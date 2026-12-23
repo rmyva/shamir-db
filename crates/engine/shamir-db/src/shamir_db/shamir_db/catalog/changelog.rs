@@ -197,6 +197,12 @@ impl ShamirDb {
         Ok(Some(jr.events))
     }
 
+    /// Shared repo-scoped pull wake. Returns `None` for an absent repo or
+    /// before the journal changefeed has been initialized; lookup is lock-free.
+    pub fn changelog_tail_notify(&self, db: &str, repo: &str) -> Option<Arc<tokio::sync::Notify>> {
+        self.get_db(db)?.get_repo(repo)?.changelog_tail_notify()
+    }
+
     /// Returns the eager latest-state publication floor for a repo.
     ///
     /// Lower versions may still be unsettled. Use
@@ -246,6 +252,13 @@ impl ShamirDb {
             .read_changelog_for_replication(from_version, limit)
             .await
             .map(Some)
+    }
+
+    /// The commit gate of the system repository. Access rules, groups and
+    /// names are catalogue writes, so its positions move whenever what an
+    /// actor may read can have changed. `None` if the repository is not open.
+    pub async fn catalogue_gate(&self) -> Option<Arc<shamir_tx::RepoTxGate>> {
+        self.system_store.system_repo().ok()?.tx_gate().await.ok()
     }
 
     /// Completion cut for subscription activation, not last committed version.

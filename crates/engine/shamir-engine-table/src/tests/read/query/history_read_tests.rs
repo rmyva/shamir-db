@@ -12,22 +12,24 @@
 //!   - `AsOf` returns the clear "not yet supported (T4-asof)" error;
 //!   - the `Latest` path is unchanged (regression).
 
-use std::sync::Arc;
-
-use shamir_query_types::filter::{FieldPath, Filter, FilterValue};
+use crate::support::test_seams::test_support::filter_field_target::field_target;
+use crate::TableManager;
+use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_query_types::batch::ResultEncoding;
+use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::select::Select;
-use shamir_query_types::read::{At, OrderDirection, ReadQuery, Temporal};
+use shamir_query_types::read::{At, FieldId, OrderDirection, QueryRecord, ReadQuery, Temporal};
+use shamir_query_types::write::DVal;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::RecordKey;
 use shamir_storage::types::Store;
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
+use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
+use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -97,18 +99,18 @@ async fn overwrite(mvcc: &MvccStore, id: RecordId, rec: &InnerValue) {
 }
 
 /// `WHERE name == "alice"` — matches our subject record.
-fn eq_name(name: &str) -> Filter {
+fn eq_name(interner: &Interner, name: &str) -> Filter {
     Filter::Eq {
-        field: FieldPath::from(vec!["name".to_string()]),
+        field: field_target(interner, "name"),
         value: FilterValue::String(name.to_string()),
     }
 }
 
 /// `SELECT n FROM t WHERE name = "alice"` with a temporal selector.
-fn history_query(name: &str, temporal: Temporal) -> ReadQuery {
+fn history_query(interner: &Interner, name: &str, temporal: Temporal) -> ReadQuery {
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["n"]))
-        .filter(eq_name(name));
+        .select(Select::fields([field_target(interner, "n")]))
+        .filter(eq_name(interner, name));
     q.temporal = temporal;
     q
 }
@@ -141,6 +143,7 @@ async fn history_returns_full_timeline_ascending() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "alice",
         Temporal::History {
             from: None,
@@ -206,6 +209,7 @@ async fn history_from_version_filters_low_end() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "alice",
         Temporal::History {
             from: Some(At::Version(2)),
@@ -245,6 +249,7 @@ async fn history_limit_caps_whole_result() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "alice",
         Temporal::History {
             from: None,
@@ -283,6 +288,7 @@ async fn history_order_desc_reverses() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "alice",
         Temporal::History {
             from: None,
@@ -315,8 +321,8 @@ async fn asof_returns_ok_on_mvcc_table() {
     let ctx = FilterContext::new(interner, &refs);
 
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["n"]))
-        .filter(eq_name("alice"));
+        .select(Select::fields([field_target(interner, "n")]))
+        .filter(eq_name(interner, "alice"));
     q.temporal = Temporal::AsOf { at: At::Version(0) };
 
     // AsOf is implemented — must succeed, not error.
@@ -365,8 +371,8 @@ async fn latest_path_unchanged() {
 
     // Default temporal = Latest.
     let q = ReadQuery::new("t")
-        .select(Select::fields(["n"]))
-        .filter(eq_name("alice"));
+        .select(Select::fields([field_target(interner, "n")]))
+        .filter(eq_name(interner, "alice"));
     let result = tbl.read(&q, &ctx).await.unwrap();
 
     // Exactly one row — the current value.
@@ -441,6 +447,7 @@ async fn history_multiple_matched_records_none_dropped_or_duplicated() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "group",
         Temporal::History {
             from: None,
@@ -494,6 +501,7 @@ async fn history_requires_mvcc_table() {
     let ctx = FilterContext::new(interner, &refs);
 
     let q = history_query(
+        interner,
         "alice",
         Temporal::History {
             from: None,
@@ -513,4 +521,139 @@ async fn history_requires_mvcc_table() {
         }
         other => panic!("expected DbError::Validation, got {:?}", other),
     }
+}
+
+/// Numeric History SELECT * must emit plain `Full` field-id maps without
+/// requiring synthetic `_version`/`_ts` keys to be interned.
+#[tokio::test]
+async fn numeric_history_select_star_does_not_require_synthetic_interner_keys() {
+    let (tbl, mvcc) = make_mvcc_table().await;
+    intern_fields(&tbl).await;
+
+    let interner = tbl.interner().get().await.unwrap();
+    let name_key = interner.touch_ind("name").unwrap().into_key();
+    let n_key = interner.touch_ind("n").unwrap().into_key();
+    tbl.interner().persist().await.unwrap();
+
+    let id = insert_first(&tbl, &build_record(&name_key, &n_key, "alice", 1)).await;
+    overwrite(&mvcc, id, &build_record(&name_key, &n_key, "alice", 2)).await;
+    overwrite(&mvcc, id, &build_record(&name_key, &n_key, "alice", 3)).await;
+
+    let interner = tbl.interner().get().await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+
+    let mut q = ReadQuery::new("t");
+    q.r#where = Some(eq_name(interner, "alice"));
+    q.temporal = Temporal::History {
+        from: None,
+        to: None,
+        limit: None,
+        order: OrderDirection::Asc,
+    };
+
+    let result = tbl
+        .read_with_encoding(&q, &ctx, ResultEncoding::Id)
+        .await
+        .expect("numeric History SELECT * must not require synthetic interner keys");
+
+    assert_eq!(
+        result.records.len(),
+        3,
+        "three writes → three timeline rows"
+    );
+    let n_field = FieldId::new(interner.get_ind("n").unwrap().id()).expect("nonzero field id");
+    let mut ns = Vec::new();
+    for record in &result.records {
+        match record {
+            QueryRecord::Full(DVal::Map(map), _) => match map.get(&n_field) {
+                Some(DVal::Int(value)) => ns.push(*value),
+                other => panic!("expected n field as Int in Full map, got {other:?}"),
+            },
+            other => panic!("expected QueryRecord::Full(DVal::Map(_), _), got {other:?}"),
+        }
+    }
+    assert_eq!(
+        ns,
+        vec![1, 2, 3],
+        "n values follow _version ascending order"
+    );
+}
+
+/// Numeric History SELECT * must carry the timeline metadata (`_version` /
+/// `_ts`) keyed by their resolved field ids when the dictionary has them.
+#[tokio::test]
+async fn numeric_history_select_star_carries_timeline_fields_by_id() {
+    let (tbl, mvcc) = make_mvcc_table().await;
+    intern_fields(&tbl).await;
+
+    {
+        let interner = tbl.interner().get().await.unwrap();
+        let _ = interner.touch_ind("name").unwrap();
+        let _ = interner.touch_ind("n").unwrap();
+        let _ = interner.touch_ind("_version").unwrap();
+        let _ = interner.touch_ind("_ts").unwrap();
+    }
+    tbl.interner().persist().await.unwrap();
+
+    let interner = tbl.interner().get().await.unwrap();
+    let name_key = interner.touch_ind("name").unwrap().into_key();
+    let n_key = interner.touch_ind("n").unwrap().into_key();
+
+    let id = insert_first(&tbl, &build_record(&name_key, &n_key, "alice", 1)).await;
+    overwrite(&mvcc, id, &build_record(&name_key, &n_key, "alice", 2)).await;
+    overwrite(&mvcc, id, &build_record(&name_key, &n_key, "alice", 3)).await;
+
+    let interner = tbl.interner().get().await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+
+    let mut q = ReadQuery::new("t");
+    q.r#where = Some(eq_name(interner, "alice"));
+    q.temporal = Temporal::History {
+        from: None,
+        to: None,
+        limit: None,
+        order: OrderDirection::Asc,
+    };
+
+    let result = tbl
+        .read_with_encoding(&q, &ctx, ResultEncoding::Id)
+        .await
+        .expect("numeric History SELECT * with resolved timeline keys");
+
+    assert_eq!(
+        result.records.len(),
+        3,
+        "three writes → three timeline rows"
+    );
+    let version_field =
+        FieldId::new(interner.get_ind("_version").unwrap().id()).expect("nonzero field id");
+    let ts_field = FieldId::new(interner.get_ind("_ts").unwrap().id()).expect("nonzero field id");
+    let n_field = FieldId::new(interner.get_ind("n").unwrap().id()).expect("nonzero field id");
+    let mut versions = Vec::new();
+    let mut ts_seen = false;
+    let mut ns = Vec::new();
+    for record in &result.records {
+        match record {
+            QueryRecord::Full(DVal::Map(map), _) => {
+                match map.get(&version_field) {
+                    Some(DVal::Int(v)) => versions.push(*v),
+                    other => panic!("expected _version field as Int in Full map, got {other:?}"),
+                }
+                match map.get(&ts_field) {
+                    Some(DVal::Int(_)) | Some(DVal::Null) => ts_seen = true,
+                    other => panic!("expected _ts field as Int/Null in Full map, got {other:?}"),
+                }
+                match map.get(&n_field) {
+                    Some(DVal::Int(value)) => ns.push(*value),
+                    other => panic!("expected n field as Int in Full map, got {other:?}"),
+                }
+            }
+            other => panic!("expected QueryRecord::Full(DVal::Map(_), _), got {other:?}"),
+        }
+    }
+    assert!(ts_seen, "_ts must be present under its resolved field id");
+    assert_eq!(versions, vec![1, 2, 3], "_version ascending per write");
+    assert_eq!(ns, vec![1, 2, 3], "n values follow _version order");
 }

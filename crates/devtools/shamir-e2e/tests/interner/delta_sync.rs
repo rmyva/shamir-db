@@ -1,8 +1,11 @@
-//! Ambient interner epoch-delta sync (Stage 5-wire Part A) over the real
-//! server: two clients with independent field-map caches — client A mints a
-//! field, client B learns it from its next response's `interner_delta`
-//! WITHOUT an explicit dump; the empty delta when up-to-date; the CAS-max
-//! epoch advance.
+//! Explicit interner delta sync (field-id-wire §B.2/§B.3) over the real
+//! server: the ambient `interner_delta` merge is retired (the server no
+//! longer attaches deltas to ordinary responses), so two clients with
+//! independent field-map caches converge through `refresh_repo` — the first
+//! refresh falls back to a full dump, later ones are delta refreshes fenced
+//! on the cached Inc with `since = ` the completeness watermark. Covers
+//! cross-client convergence, the up-to-date delta, and the monotonic
+//! watermark advance.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -32,7 +35,6 @@ fn fast_kdf() -> KdfConfig {
 fn make_config(temp: &TempDir) -> Config {
     let data_dir: PathBuf = temp.path().to_path_buf();
     Config {
-        tokens: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -42,6 +44,7 @@ fn make_config(temp: &TempDir) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: fast_kdf(),
         argon2_concurrent_max: 4,
         listeners: vec![ListenerConfig {
@@ -51,7 +54,7 @@ fn make_config(temp: &TempDir) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -115,7 +118,7 @@ where
 
     // Provision a db + repo + table so write/interner ops have a target.
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(1);
     mk_db.create_db("ic", ddl::create_db("ic"));
     client_a
         .execute("default", mk_db.build())
@@ -123,7 +126,7 @@ where
         .expect("create db");
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(2);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     client_a
@@ -139,11 +142,18 @@ where
     handle.shutdown().await;
 }
 
-/// Core ambient sync test: A touches a new field → B learns from its next
-/// request's response delta WITHOUT an explicit dump.
+/// Core explicit sync test: A touches a new field → B learns it only via
+/// `refresh_repo` (fallback full dump, then an Inc-fenced delta), never via
+/// an ambient response delta.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ambient_delta_client_b_learns_without_dump() {
+async fn refresh_repo_client_b_learns_a_names_without_ambient_delta() {
     with_two_clients(|client_a: Client, client_b: Client| async move {
+        // Cold bootstrap (§B.2): A's op-60 dump delivers the Inc its
+        // op-61 touch is fenced on.
+        client_a
+            .dump_repo("ic", "main")
+            .await
+            .expect("A bootstrap dump");
         // Client A touches "alpha" on repo "main" — server mints id.
         let mappings_a = client_a
             .touch_fields("ic", "main", &["alpha"])
@@ -156,142 +166,202 @@ async fn ambient_delta_client_b_learns_without_dump() {
         // Client B has a fresh cache (epoch=0) and does NOT know "alpha".
         assert!(
             client_b.resolve_field("ic", "main", "alpha").is_none(),
-            "B must not know 'alpha' before its request"
+            "B must not know 'alpha' before its refresh"
         );
 
-        // Client B issues a normal READ on repo "main". Its execute() populates
-        // interner_epochs[main]=0; the server attaches the delta; B's cache
-        // merges it — WITHOUT an explicit dump.
-        let mut read_batch = Batch::new();
-        read_batch.id("b-read");
-        read_batch.query("r", shamir_query_builder::Query::from("items"));
-        let resp = client_b
-            .execute("ic", read_batch.build())
+        // Client B's first refresh has no cached Inc, so op 60 falls back
+        // to a full dump — the only path that teaches B the dictionary now
+        // that the ambient delta merge is retired.
+        client_b
+            .refresh_repo("ic", "main")
             .await
-            .expect("B read");
-
-        // B's cache must now resolve "alpha" to the SAME id A got.
+            .expect("B first refresh");
         let b_alpha = client_b.resolve_field("ic", "main", "alpha");
         assert_eq!(
             b_alpha,
             Some(alpha_id),
-            "B must learn 'alpha'={alpha_id} via ambient delta, got {b_alpha:?}"
+            "B must learn 'alpha'={alpha_id} via refresh_repo, got {b_alpha:?}"
         );
 
-        // The response must have carried the delta.
-        assert!(
-            resp.interner_delta.contains_key("main"),
-            "response must carry interner_delta for 'main'"
-        );
-
-        (client_a, client_b)
-    })
-    .await;
-}
-
-/// Empty delta when B is already up-to-date: after B learns via ambient sync,
-/// a second request to the same repo produces no new entries (B's epoch
-/// matches the server's high-water).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ambient_delta_empty_when_up_to_date() {
-    with_two_clients(|client_a: Client, client_b: Client| async move {
-        // A touches two fields.
-        client_a
-            .touch_fields("ic", "main", &["beta", "gamma"])
+        // Explicit delta path: A mints a second name; B refreshes again —
+        // now fenced on the cached Inc with `since` = B's watermark — and
+        // converges on the same id.
+        let bravo_mappings = client_a
+            .touch_fields("ic", "main", &["bravo"])
             .await
-            .expect("A touch");
-
-        // B learns via ambient sync (first read).
-        let mut read1 = Batch::new();
-        read1.id("b1");
-        read1.query("r", shamir_query_builder::Query::from("items"));
+            .expect("A touch bravo");
+        let bravo_id = bravo_mappings[0].1;
+        assert!(bravo_id > alpha_id, "ids are minted monotonically");
+        let fm_b = client_b.interner_cache().get_or_create("ic", "main");
+        let epoch_before = fm_b.epoch();
         client_b
-            .execute("ic", read1.build())
+            .refresh_repo("ic", "main")
             .await
-            .expect("B first read");
-
-        assert!(client_b.resolve_field("ic", "main", "beta").is_some());
-        assert!(client_b.resolve_field("ic", "main", "gamma").is_some());
-
-        // Second read: B is now up-to-date → delta entries should be empty.
-        let mut read2 = Batch::new();
-        read2.id("b2");
-        read2.query("r", shamir_query_builder::Query::from("items"));
-        let resp2 = client_b
-            .execute("ic", read2.build())
-            .await
-            .expect("B second read");
-
-        if let Some(delta) = resp2.interner_delta.get("main") {
-            assert!(
-                delta.entries.is_empty(),
-                "delta entries must be empty when B is up-to-date, got {:?}",
-                delta.entries
+            .expect("B delta refresh");
+        assert_eq!(
+            client_b.resolve_field("ic", "main", "bravo"),
+            Some(bravo_id),
+            "B learns 'bravo' via the Inc-fenced delta refresh"
+        );
+        let epoch_after = fm_b.epoch();
+        assert!(
+            epoch_after >= epoch_before,
+            "delta watermark must not regress: was {epoch_before}, now {epoch_after}"
+        );
+        assert!(
+            epoch_after >= bravo_id,
+            "watermark {epoch_after} must cover the learned id {bravo_id}"
+        );
+        // Cross-client convergence: same names resolve to the same ids on
+        // both clients (no stale id survives the refresh).
+        for name in ["alpha", "bravo"] {
+            assert_eq!(
+                client_b.resolve_field("ic", "main", name),
+                client_a.resolve_field("ic", "main", name),
+                "clients must converge on {name}"
             );
         }
-        // If the key is absent entirely that's also fine (server may omit
-        // empty deltas depending on entries_after behaviour).
 
         (client_a, client_b)
     })
     .await;
 }
 
-/// Epoch advances (CAS-max): after ambient learning, B's epoch must be ≥ the
-/// server's high-water mark. A subsequent touch of a NEW field by A, followed
-/// by B's read, must surface only the new entry (delta).
+/// Up-to-date delta: after B refreshes and learns A's fields, a second
+/// `refresh_repo` is an Inc-fenced delta with `since = W` that brings no
+/// new entries — the merged cache and watermark are unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ambient_delta_epoch_advances_cas_max() {
+async fn delta_refresh_is_idempotent_when_up_to_date() {
     with_two_clients(|client_a: Client, client_b: Client| async move {
-        // A touches delta_epoch_advances_cas_max_1.
+        // Cold bootstrap (§B.2) before the fenced touches.
         client_a
+            .dump_repo("ic", "main")
+            .await
+            .expect("A bootstrap dump");
+        // A touches two fields.
+        let beta_id = client_a
+            .touch_fields("ic", "main", &["beta"])
+            .await
+            .expect("A touch beta")[0]
+            .1;
+        let gamma_id = client_a
+            .touch_fields("ic", "main", &["gamma"])
+            .await
+            .expect("A touch gamma")[0]
+            .1;
+
+        // B learns via its first refresh (full-dump fallback).
+        client_b
+            .refresh_repo("ic", "main")
+            .await
+            .expect("B first refresh");
+        assert_eq!(client_b.resolve_field("ic", "main", "beta"), Some(beta_id));
+        assert_eq!(
+            client_b.resolve_field("ic", "main", "gamma"),
+            Some(gamma_id)
+        );
+
+        let fm_b = client_b.interner_cache().get_or_create("ic", "main");
+        let len_after_first = fm_b.len();
+        let epoch_after_first = fm_b.epoch();
+        assert!(epoch_after_first > 0, "B watermark advanced past 0");
+
+        // Second refresh: B is now up-to-date → the delta is empty.
+        client_b
+            .refresh_repo("ic", "main")
+            .await
+            .expect("B second refresh");
+        assert_eq!(
+            fm_b.len(),
+            len_after_first,
+            "an up-to-date delta must not change the cached entries"
+        );
+        assert_eq!(
+            fm_b.epoch(),
+            epoch_after_first,
+            "an up-to-date delta must not move the watermark"
+        );
+        assert_eq!(client_b.resolve_field("ic", "main", "beta"), Some(beta_id));
+        assert_eq!(
+            client_b.resolve_field("ic", "main", "gamma"),
+            Some(gamma_id)
+        );
+
+        (client_a, client_b)
+    })
+    .await;
+}
+
+/// Watermark advances monotonically (CAS-max): after B's first refresh its
+/// watermark is past 0; A's touch of a NEW field followed by B's second,
+/// Inc-fenced delta refresh surfaces the new entry and never lowers the
+/// watermark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delta_refresh_watermark_advances_monotonically() {
+    with_two_clients(|client_a: Client, client_b: Client| async move {
+        // Cold bootstrap (§B.2) before the fenced touches.
+        client_a
+            .dump_repo("ic", "main")
+            .await
+            .expect("A bootstrap dump");
+        let deac_1_id = client_a
             .touch_fields("ic", "main", &["deac_1"])
             .await
-            .expect("A touch deac_1");
+            .expect("A touch deac_1")[0]
+            .1;
 
-        // B learns.
-        let mut read1 = Batch::new();
-        read1.id("b1");
-        read1.query("r", shamir_query_builder::Query::from("items"));
+        // B learns through the explicit refresh path.
         client_b
-            .execute("ic", read1.build())
+            .refresh_repo("ic", "main")
             .await
-            .expect("B read 1");
-        let epoch_after_first = client_b
-            .interner_cache()
-            .get_or_create("ic", "main")
-            .epoch();
+            .expect("B refresh 1");
+        assert_eq!(
+            client_b.resolve_field("ic", "main", "deac_1"),
+            Some(deac_1_id)
+        );
+        let fm_b = client_b.interner_cache().get_or_create("ic", "main");
+        let epoch_after_first = fm_b.epoch();
         assert!(
             epoch_after_first > 0,
-            "B epoch must advance past 0 after learning"
+            "B watermark must advance past 0 after learning"
         );
 
         // A touches a NEW field.
-        client_a
+        let deac_2_id = client_a
             .touch_fields("ic", "main", &["deac_2"])
             .await
-            .expect("A touch deac_2");
+            .expect("A touch deac_2")[0]
+            .1;
 
-        // B reads again — must learn deac_2 (delta) and epoch must not regress.
-        let mut read2 = Batch::new();
-        read2.id("b2");
-        read2.query("r", shamir_query_builder::Query::from("items"));
+        // B refreshes again — must learn deac_2 (delta) and never regress
+        // its watermark.
         client_b
-            .execute("ic", read2.build())
+            .refresh_repo("ic", "main")
             .await
-            .expect("B read 2");
-
-        assert!(
-            client_b.resolve_field("ic", "main", "deac_2").is_some(),
-            "B must learn deac_2 via the second ambient delta"
+            .expect("B refresh 2");
+        assert_eq!(
+            client_b.resolve_field("ic", "main", "deac_2"),
+            Some(deac_2_id),
+            "B must learn deac_2 via the second (fenced delta) refresh"
         );
-        let epoch_after_second = client_b
-            .interner_cache()
-            .get_or_create("ic", "main")
-            .epoch();
+        assert_eq!(
+            client_b.resolve_field("ic", "main", "deac_1"),
+            Some(deac_1_id),
+            "earlier id stays bound (no stale id after refresh)"
+        );
+        let epoch_after_second = fm_b.epoch();
         assert!(
             epoch_after_second >= epoch_after_first,
-            "B epoch must not regress: was {epoch_after_first}, now {epoch_after_second}"
+            "B watermark must not regress: was {epoch_after_first}, now {epoch_after_second}"
+        );
+        assert!(
+            epoch_after_second >= deac_2_id,
+            "B watermark {epoch_after_second} must cover the new id {deac_2_id}"
+        );
+        assert_eq!(
+            client_b.resolve_field("ic", "main", "deac_2"),
+            client_a.resolve_field("ic", "main", "deac_2"),
+            "clients converge on deac_2"
         );
 
         (client_a, client_b)

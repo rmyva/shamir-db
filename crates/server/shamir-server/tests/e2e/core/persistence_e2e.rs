@@ -19,24 +19,27 @@
 //! valid on boot #2).
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::OpSlot;
 use tempfile::TempDir;
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
-use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
+use shamir_connect::common::envelope::ResponseEnvelope;
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 
-use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
+use shamir_test_diag::ring::shared_ring;
+use shamir_test_diag::{try_install_global_tracing_ring, FlakeGuard};
+
+use shamir_scram_test_support::{decode_auth_ok, Activation, Binding, HeldSession};
+
+use shamir_transport_tcp::framing::{read_frame, write_frame, FrameError, MAX_FRAME_SIZE_DEFAULT};
 use shamir_transport_tcp::tls::{
     extract_tls_exporter, make_client_config_app_authenticated, AppLayerServerAuth,
 };
@@ -46,6 +49,8 @@ use shamir_server::config::{
 };
 use shamir_server::db_handler::{DbRequest, DbResponse};
 use shamir_server::server::{BootstrapMode, ServerHandle, ServerLauncher};
+
+const PERSISTENCE_WATCHDOG: Duration = Duration::from_secs(120);
 
 // --------------------------------------------------------------------------
 // Shared wire-frame mirrors (same as mvp_e2e.rs)
@@ -61,44 +66,9 @@ struct WireAuthInit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WireChallenge {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
 struct WireClientProof {
     #[serde(with = "serde_bytes")]
     client_proof: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireAuthOk {
-    #[serde(with = "serde_bytes")]
-    server_signature: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    server_pub_key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    identity_sig: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    session_id: Vec<u8>,
-    expires_at_ns: u64,
-    #[serde(default, with = "serde_bytes")]
-    resumption_ticket: Vec<u8>,
-    #[serde(default)]
-    resumption_expires_at_ns: u64,
-    #[serde(default)]
-    server_query_version: u8,
-    #[serde(default)]
-    _rotation_in_progress: Option<shamir_connect::common::wire::RotationInProgressWire>,
-    #[serde(default)]
-    _kdf_upgrade_required: Option<bool>,
 }
 
 // --------------------------------------------------------------------------
@@ -118,10 +88,10 @@ fn fast_kdf() -> KdfConfig {
 /// so we can reuse the same address even though the first boot used 0
 /// (OS-picked).
 fn make_config(data_dir: PathBuf, port: u16) -> Config {
-    Config {
+    let mut config = Config {
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -138,7 +108,7 @@ fn make_config(data_dir: PathBuf, port: u16) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -152,7 +122,14 @@ fn make_config(data_dir: PathBuf, port: u16) -> Config {
         },
         replication: None,
         backup: None,
-    }
+    };
+    // The auth_init token buckets are rehydrated across a restart on the same
+    // data dir (secure direction: no free refill) and the restart warmup window
+    // divides the rate by 4, so the first login after boot #2 is dropped as
+    // `rate_limit` once boot #1 spent its burst. This test is about data
+    // persistence, not the limiter: lift the per-subnet rate.
+    config.security.auth_init_rate_per_second = 100_000;
+    config
 }
 
 // --------------------------------------------------------------------------
@@ -162,31 +139,109 @@ fn make_config(data_dir: PathBuf, port: u16) -> Config {
 /// Boot a server on `data_dir`. No retry: `ServerHandle::shutdown()` returns only
 /// once the connections ended and the stores released their locks, so an
 /// immediate relaunch must succeed.
-async fn launch(data_dir: PathBuf, port: u16, password: &[u8]) -> ServerHandle {
+async fn launch(data_dir: PathBuf, port: u16, password: &[u8], guard: &FlakeGuard) -> ServerHandle {
+    guard.mark(format!("launch: server starting (port {port})"));
     let bootstrap = BootstrapMode::Password {
         username: "admin".into(),
         password: Zeroizing::new(password.to_vec()),
     };
-    (ServerLauncher {
+    let handle = (ServerLauncher {
         config: make_config(data_dir, port),
         bootstrap,
         node_mode: Default::default(),
     })
     .launch()
     .await
-    .unwrap_or_else(|e| panic!("launcher boot: {e:?}"))
+    .unwrap_or_else(|e| panic!("launcher boot: {e:?}"));
+    guard.mark("launch: server ready");
+    handle
+}
+
+/// Extract the server-side close reason from the shared tracing ring if a
+/// matching warn was emitted since the attempt started.
+fn server_close_reason_since(started: Instant) -> Option<String> {
+    shared_ring()
+        .snapshot()
+        .into_iter()
+        .rev()
+        .find(|record| {
+            record.at >= started
+                && record
+                    .message
+                    .contains("connection closed before SCRAM challenge")
+        })
+        .map(|record| format!("{} {}", record.level, record.message))
 }
 
 /// Drive a SCRAM client through to authentication, returning the open
-/// connection halves and the session_id ready for post-auth use.
+/// connection halves and the held session ready for post-auth use.
+///
+/// Retryable: a `PeerEof` on the challenge read (the server's silent
+/// pre-challenge reject — slow-loris `auth_init` window, warmup rate
+/// limit, policy). Everything after a challenge ARRIVED is a real bug
+/// and panics without retry.
 async fn login(
     addr: std::net::SocketAddr,
     password: &[u8],
+    guard: &FlakeGuard,
 ) -> (
     tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>,
     tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
-    [u8; 32],
+    HeldSession,
 ) {
+    match login_once(addr, password, guard).await {
+        Ok(halves) => halves,
+        Err(LoginError::ChallengeEof) => {
+            // The server closes pre-challenge rejects without writing any
+            // frame (anti-enumeration, handshake.rs), so the wire cannot
+            // say which one fired. The only nondeterministic one is the 5s
+            // slow-loris first-frame window: server and client share this
+            // test's 4-worker runtime and boot churn can starve the client
+            // past it. One fresh-connection retry; a deterministic boot bug
+            // (decode/policy/version/lockout) fails the retry too.
+            guard.mark("login: retrying after silent pre-challenge EOF");
+            login_once(addr, password, guard)
+                .await
+                .unwrap_or_else(|e| panic!("login retry after silent pre-challenge close: {e}"))
+        }
+        Err(e) => panic!("login: {e}"),
+    }
+}
+
+/// Failure kinds of one login attempt.
+enum LoginError {
+    /// Server closed before the challenge — the silent-reject family.
+    ChallengeEof,
+    Other(String),
+}
+
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoginError::ChallengeEof => write!(
+                f,
+                "server closed before the SCRAM challenge (silent pre-challenge \
+                 reject: slow-loris auth_init window / warmup rate limit / policy)"
+            ),
+            LoginError::Other(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+async fn login_once(
+    addr: std::net::SocketAddr,
+    password: &[u8],
+    guard: &FlakeGuard,
+) -> Result<
+    (
+        tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>,
+        tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
+        HeldSession,
+    ),
+    LoginError,
+> {
+    let attempt_started = Instant::now();
+    guard.mark(format!("login attempt: connecting (port {})", addr.port()));
     let username = NormalizedUsername::from_raw("admin").expect("username");
     let client_cfg =
         make_client_config_app_authenticated(AppLayerServerAuth::exporter_bound()).unwrap();
@@ -210,9 +265,10 @@ async fn login(
     .accept_new_host(true)
     .build()
     .expect("handshake builder");
+    guard.mark("login attempt: tls ready, sending auth_init");
 
     // auth_init
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -222,31 +278,38 @@ async fn login(
     write_frame(&mut w, &rmp_serde::to_vec(&init_wire).unwrap())
         .await
         .expect("send auth_init");
+    guard.mark("login attempt: auth_init sent, awaiting first frame");
 
     // challenge
-    let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT)
-        .await
-        .expect("read challenge");
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
+    let ch_bytes = match read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await {
+        Ok(b) => {
+            guard.mark("login attempt: first frame = challenge");
+            b
+        }
+        // Clean EOF before any frame — the server's silent pre-challenge
+        // reject family (handshake.rs closes rejects with no wire error).
+        Err(FrameError::PeerEof) => {
+            guard.mark("login attempt: first frame = EOF (silent pre-challenge close)");
+            match server_close_reason_since(attempt_started) {
+                Some(reason) => guard.note("login attempt: server-side close reason", reason),
+                None => guard.note(
+                    "login attempt: server-side close reason",
+                    "not available in the tracing ring",
+                ),
+            }
+            return Err(LoginError::ChallengeEof);
+        }
+        Err(e) => {
+            guard.mark(format!("login attempt: first frame read error: {e}"));
+            return Err(LoginError::Other(format!("read challenge: {e}")));
+        }
     };
+    let challenge = crate::common::decode_signed_challenge(&ch_bytes, &hs);
 
     // proof
     let mut password_buf = password.to_vec();
     let (proof, derived, am) = hs
-        .process_challenge(&challenge, &mut password_buf)
+        .process_challenge_version(&challenge, &mut password_buf, ProtocolVersion(2))
         .expect("process challenge");
     let proof_wire = WireClientProof {
         client_proof: proof.to_vec(),
@@ -254,12 +317,13 @@ async fn login(
     write_frame(&mut w, &rmp_serde::to_vec(&proof_wire).unwrap())
         .await
         .expect("send proof");
+    guard.mark("login attempt: proof sent, awaiting auth_ok");
 
     // auth_ok
     let ok_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT)
         .await
         .expect("read auth_ok");
-    let ok_wire: WireAuthOk = rmp_serde::from_slice(&ok_bytes).unwrap();
+    let ok_wire = decode_auth_ok(&ok_bytes).unwrap();
     let mut sig32 = [0u8; 32];
     sig32.copy_from_slice(&ok_wire.server_signature);
     let mut pub32 = [0u8; 32];
@@ -274,21 +338,36 @@ async fn login(
         identity_sig: id_sig,
         session_id,
         expires_at_ns: ok_wire.expires_at_ns,
-        resumption_ticket: Some(ok_wire.resumption_ticket.clone()),
-        resumption_expires_at_ns: Some(ok_wire.resumption_expires_at_ns),
+        resumption_ticket: None,
+        resumption_expires_at_ns: None,
         rotation_in_progress: None,
         kdf_upgrade_required: None,
     };
     let _success = hs
         .process_auth_ok(&auth_ok, &derived, &am, |_pin| {})
         .expect("process auth_ok");
+    guard.mark("login attempt: auth_ok accepted");
 
-    (r, w, session_id)
+    let session = Activation::new(
+        &derived.client_key,
+        &am,
+        session_id,
+        Binding {
+            transport: TransportKind::Tcp,
+            mode: BindingMode::TlsExporter,
+            exporter,
+        },
+    )
+    .run(&mut r, &mut w)
+    .await;
+    guard.mark("login attempt: session activated");
+
+    Ok((r, w, session))
 }
 
 async fn roundtrip<R, W>(
     req: &DbRequest,
-    sid: [u8; 32],
+    sid: HeldSession,
     rid: u32,
     w: &mut W,
     r: &mut R,
@@ -297,10 +376,10 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let bytes = rmp_serde::to_vec_named(req).expect("encode req");
-    let envelope = RequestEnvelope::new(sid, Some(rid), bytes);
-    let envelope_bytes = envelope.to_msgpack().expect("envelope encode");
-    write_frame(w, &envelope_bytes).await.expect("send request");
+    let bytes = shamir_query_types::wire::codec::wire_encode(req).expect("encode req");
+    write_frame(w, &sid.request(rid, bytes))
+        .await
+        .expect("send request");
     let resp_bytes = tokio::time::timeout(
         Duration::from_secs(10),
         read_frame(r, MAX_FRAME_SIZE_DEFAULT),
@@ -309,12 +388,12 @@ where
     .expect("response within 10s")
     .expect("read response");
     let resp_envelope = ResponseEnvelope::from_msgpack(&resp_bytes).expect("response envelope");
-    rmp_serde::from_slice(&resp_envelope.res).expect("decode DbResponse")
+    shamir_query_types::wire::codec::wire_decode(&resp_envelope.res).expect("decode DbResponse")
 }
 
 fn create_table_req(name: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("tbl");
+    b.id(1);
     b.create_table("tb", shamir_query_builder::ddl::create_table(name));
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -323,13 +402,19 @@ fn create_table_req(name: &str) -> DbRequest {
     }
 }
 
-fn write_req(table: &str, sku: &str, qty: i64) -> DbRequest {
+fn write_req(
+    table: &str,
+    sku: &str,
+    qty: i64,
+    dict: &std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("wr");
+    b.id(2);
     b.try_upsert(
         "ins",
         shamir_query_builder::write::upsert(table)
-            .key(mpack!({"sku": @(QueryValue::from(sku))}))
+            .scoped(dict.clone())
+            .key(shamir_query_builder::doc! { "sku" => sku })
             .value(shamir_query_builder::doc! { "sku" => sku, "qty" => qty }),
     )
     .unwrap();
@@ -340,10 +425,17 @@ fn write_req(table: &str, sku: &str, qty: i64) -> DbRequest {
     }
 }
 
-fn read_req(table: &str) -> DbRequest {
+fn read_req(
+    table: &str,
+    dict: &std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("rd");
-    b.query("rd", shamir_query_builder::Query::from(table));
+    b.id(3);
+    b.try_query(
+        "rd",
+        shamir_query_builder::Query::from(table).with_scope(dict.clone()),
+    )
+    .expect("query build");
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
         db: "default".into(),
@@ -359,16 +451,33 @@ fn read_req(table: &str) -> DbRequest {
 async fn data_written_via_wire_survives_restart() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
+    let guard = FlakeGuard::with_watchdog(
+        "data_written_via_wire_survives_restart",
+        PERSISTENCE_WATCHDOG,
+    );
+    let tracing_ring = try_install_global_tracing_ring();
+    guard.note(
+        "tracing ring",
+        if tracing_ring {
+            "installed"
+        } else {
+            "not installed (a global subscriber was already set)"
+        },
+    );
+    guard.mark("test start");
+
     let temp = TempDir::new().expect("tempdir");
     let data_dir = temp.path().to_path_buf();
     let password: &[u8] = b"correct horse battery staple";
 
     // ----- BOOT #1: create table + write data -----
     let port: u16 = {
-        let handle = launch(data_dir.clone(), 0, password).await;
+        let handle = launch(data_dir.clone(), 0, password, &guard).await;
+        guard.mark("boot #1 launched");
         let addr = handle.first_tls_exporter_addr().expect("bound");
 
-        let (mut r, mut w, sid) = login(addr, password).await;
+        let (mut r, mut w, sid) = login(addr, password, &guard).await;
+        guard.mark("boot #1 authenticated");
 
         // create_table requires superuser — admin is bootstrapped as such.
         let create = roundtrip(&create_table_req("widgets"), sid, 1, &mut w, &mut r).await;
@@ -376,49 +485,100 @@ async fn data_written_via_wire_survives_restart() {
             DbResponse::Batch { .. } => {}
             other => panic!("create_table failed: {:?}", other),
         }
+        guard.mark("boot #1 table created");
 
-        let written = roundtrip(&write_req("widgets", "X1", 42), sid, 2, &mut w, &mut r).await;
+        let dict_client = shamir_client::Client::connect(shamir_client::ConnectOptions {
+            addr,
+            server_name: "localhost".to_string(),
+            username: "admin".to_string(),
+            password: Zeroizing::new(password.to_vec()),
+            accept_new_host: true,
+            trusted_pin: None,
+            connect_timeout: None,
+            handshake_timeout: None,
+            request_timeout: None,
+        })
+        .await
+        .expect("dictionary client connect");
+        let dict =
+            crate::common::repo_field_dict(&dict_client, "default", "main", &["sku", "qty"]).await;
+
+        let written = roundtrip(
+            &write_req("widgets", "X1", 42, &dict),
+            sid,
+            2,
+            &mut w,
+            &mut r,
+        )
+        .await;
         match &written {
             DbResponse::Batch { response } => {
-                assert!(response.results.contains_key("ins"));
+                assert!(response.results.contains_key(&OpSlot(0)));
             }
             other => panic!("write failed: {:?}", other),
         }
 
         // Read back inside the same boot to confirm the path works.
-        let read = roundtrip(&read_req("widgets"), sid, 3, &mut w, &mut r).await;
+        let read = roundtrip(&read_req("widgets", &dict), sid, 3, &mut w, &mut r).await;
         match &read {
             DbResponse::Batch { response } => {
-                let rd = response.results.get("rd").expect("rd alias");
+                let rd = response.results.get(&OpSlot(0)).expect("rd alias");
                 assert_eq!(rd.records.len(), 1);
-                assert_eq!(rd.records[0].get_value_str("sku"), Some("X1"));
-                assert_eq!(rd.records[0].get_value_i64("qty"), Some(42));
+                assert_eq!(
+                    crate::common::record_str(&rd.records[0], dict.as_ref(), "sku"),
+                    Some("X1")
+                );
+                assert_eq!(
+                    crate::common::record_i64(&rd.records[0], dict.as_ref(), "qty"),
+                    Some(42)
+                );
             }
             other => panic!("read failed inside boot #1: {:?}", other),
         }
+        guard.mark("boot #1 write and read verified");
+        dict_client.close().await;
 
+        guard.mark("boot #1 closing clients");
         let _ = w.shutdown().await;
         let mut tmp = [0u8; 1];
         let _ = r.read(&mut tmp).await;
         let port = addr.port();
         handle.shutdown().await;
+        guard.mark("boot #1 shutdown done");
         port
     };
 
     // ----- BOOT #2: same data_dir, expect data + table to still be there -----
-    let handle = launch(data_dir.clone(), port, password).await;
+    let handle = launch(data_dir.clone(), port, password, &guard).await;
+    guard.mark("boot #2 launched");
     let addr = handle
         .first_tls_exporter_addr()
         .expect("bound after restart");
     assert_eq!(addr.port(), port, "second boot must reuse the same port");
 
-    let (mut r, mut w, sid) = login(addr, password).await;
-    let read = roundtrip(&read_req("widgets"), sid, 1, &mut w, &mut r).await;
+    let (mut r, mut w, sid) = login(addr, password, &guard).await;
+    guard.mark("boot #2 authenticated");
+    let dict_client = shamir_client::Client::connect(shamir_client::ConnectOptions {
+        addr,
+        server_name: "localhost".to_string(),
+        username: "admin".to_string(),
+        password: Zeroizing::new(password.to_vec()),
+        accept_new_host: true,
+        trusted_pin: None,
+        connect_timeout: None,
+        handshake_timeout: None,
+        request_timeout: None,
+    })
+    .await
+    .expect("post-restart dictionary client connect");
+    let dict =
+        crate::common::repo_field_dict(&dict_client, "default", "main", &["sku", "qty"]).await;
+    let read = roundtrip(&read_req("widgets", &dict), sid, 1, &mut w, &mut r).await;
     match &read {
         DbResponse::Batch { response } => {
             let rd = response
                 .results
-                .get("rd")
+                .get(&OpSlot(0))
                 .expect("rd alias must exist after restart");
             assert_eq!(
                 rd.records.len(),
@@ -427,22 +587,25 @@ async fn data_written_via_wire_survives_restart() {
                 rd.records.len()
             );
             assert_eq!(
-                rd.records[0].get_value_str("sku"),
+                crate::common::record_str(&rd.records[0], dict.as_ref(), "sku"),
                 Some("X1"),
                 "sku must match what was written in boot #1"
             );
             assert_eq!(
-                rd.records[0].get_value_i64("qty"),
+                crate::common::record_i64(&rd.records[0], dict.as_ref(), "qty"),
                 Some(42),
                 "qty must match what was written in boot #1"
             );
         }
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = shamir_server::db_handler::db_fault_parts(fault);
             panic!("expected persisted data, got error {{ code: {code:?}, message: {message:?} }}");
         }
         other => panic!("expected Batch on second boot read, got {:?}", other),
     }
+    guard.mark("boot #2 persisted record read");
 
+    dict_client.close().await;
     let _ = w.shutdown().await;
     let mut tmp = [0u8; 1];
     let _ = r.read(&mut tmp).await;

@@ -368,8 +368,8 @@ async fn p12_drop_index_sweep_failure_enriched() {
     let def = IndexDefinition::new(name_interned, vec![IndexInfoItem::new(vec![field_key])]);
     let info = IndexInfo::from_definitions(vec![def]);
     let key = RecordId::system("indexes").to_bytes();
-    let bytes = bincode::serialize(&info).unwrap();
-    info_store.set(key.into(), bytes.into()).await.unwrap();
+    let bytes = info.encode_bytes().unwrap();
+    info_store.set(key.into(), bytes).await.unwrap();
 
     // Write a posting so the sweep has something to remove.
     let val = make_value(field_key, "hello");

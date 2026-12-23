@@ -100,12 +100,12 @@ L1 drainer как single-writer — потенциал для шардирова
 ## Команды
 
 ```sh
-CARGO_TARGET_DIR='D:/dev/rust/.cargo-target-bench' \
+CARGO_TARGET_DIR='$DEV/.cargo-target-bench' \
   cargo bench -p shamir-engine --bench backend_matrix \
   --features "redb fjall sled nebari persy canopy"
 
 # FULL (more samples, tighter CIs, ~2h):
-BENCH_FULL=1 CARGO_TARGET_DIR='D:/dev/rust/.cargo-target-bench' \
+BENCH_FULL=1 CARGO_TARGET_DIR='$DEV/.cargo-target-bench' \
   cargo bench -p shamir-engine --bench backend_matrix \
   --features "redb fjall sled nebari persy canopy"
 

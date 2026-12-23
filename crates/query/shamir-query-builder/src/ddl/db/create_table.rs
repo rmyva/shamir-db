@@ -43,7 +43,9 @@ impl CreateTable {
         self
     }
 
-    /// Attach a declarative schema at creation time.
+    /// Declare rules the table has from its creation: it appears with them
+    /// or not at all. A new table has no index, so `unique` is refused.
+    /// Rules carry field ids: add the op with `Batch::create_table_scoped`.
     pub fn schema(mut self, rules: impl IntoIterator<Item = FieldRuleDto>) -> Self {
         self.schema = Some(rules.into_iter().collect());
         self

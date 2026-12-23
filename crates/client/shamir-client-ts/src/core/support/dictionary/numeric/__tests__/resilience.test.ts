@@ -1,0 +1,171 @@
+/** Stale and concurrent dictionaries, read-only misses, repos of the batch itself. */
+
+import { describe, expect, it } from 'vitest';
+import { DictionaryCache, NEVER_ISSUED_FIELD_ID } from '../../dictionary-cache.js';
+import { ShamirDbError } from '../../../errors.js';
+import { Query } from '../../../../builders/read/query.js';
+import { filter } from '../../../../builders/read/filter.js';
+import { NumericSession } from '../session.js';
+import { lowerForWire } from '../executor.js';
+import { cacheWith, execute, fakeServer, snapshot } from './fixtures.js';
+
+const OK = async () => ({ kind: 'batch', response: { results: {} } }) as Record<string, unknown>;
+const read = execute({ r: Query.from('t').where(filter.eq('age', 1)).build() });
+const write = execute({ w: { set: 't', key: { age: 1 }, value: { age: 1 } } });
+const denied = () => {
+  throw new ShamirDbError('access_denied', 'no write');
+};
+
+function scopeInc(req: object, cache: DictionaryCache): number {
+  const lowered = lowerForWire(cache, req) as unknown as { batch: { scopes: [string, Uint8Array][] } };
+  return lowered.batch.scopes[0]![1][0]!;
+}
+
+describe('stale dictionary', () => {
+  it('dictionary_mismatch: forget, dump again and send exactly once more', async () => {
+    const cache = cacheWith(['age']);
+    const server = fakeServer(['age']);
+    server.dump = async (_db, repo) => {
+      server.log.push(`dump ${repo}`);
+      return { ...snapshot(['age'], repo), incarnation: new Uint8Array(16).fill(9) };
+    };
+    const incs: number[] = [];
+    await new NumericSession(cache, server).send(read, async (r) => {
+      incs.push(scopeInc(r, cache));
+      if (incs.length === 1) throw new ShamirDbError('dictionary_mismatch', 'stale');
+      return OK();
+    });
+    expect(incs).toEqual([7, 9]);
+    expect(server.log).toEqual(['dump main']);
+  });
+
+  it('a second refusal is returned, and other errors are never retried', async () => {
+    for (const [code, sends] of [['dictionary_mismatch', 2], ['wal_outcome_unknown', 1], ['invalid_request', 1]] as const) {
+      let sent = 0;
+      const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
+      await expect(session.send(read, async () => {
+        sent += 1;
+        throw new ShamirDbError(code, 'no');
+      })).rejects.toThrow(code);
+      expect(sent).toBe(sends);
+    }
+  });
+
+  it('a cursor refused by the scope fence retries only if the Inc moved', async () => {
+    const cursor = { op: 'create_cursor', db: 'app', query: { from: 'items' }, page_size: 1 };
+    for (const [fill, sends] of [[9, 2], [7, 1]] as const) {
+      const server = fakeServer([]);
+      server.dump = async (_db, repo) => ({ ...snapshot([], repo), incarnation: new Uint8Array(16).fill(fill) });
+      let sent = 0;
+      await new NumericSession(cacheWith([]), server).send(cursor, async () => {
+        sent += 1;
+        if (sent === 1) throw new ShamirDbError('invalid_request', 'fence');
+        return { kind: 'cursor_closed' };
+      }).catch(() => {});
+      expect(sent).toBe(sends);
+    }
+  });
+
+  it('dropping or re-creating a repository forgets its dictionary', async () => {
+    for (const ddl of [{ drop_repo: 'main' }, { create_repo: 'main' }, { drop_db: 'app' }]) {
+      const cache = cacheWith(['age']);
+      await new NumericSession(cache, fakeServer()).send(execute({ d: ddl }), OK);
+      expect(cache.incarnationOf('app', 'main')).toBeUndefined();
+    }
+  });
+});
+
+describe('concurrent cold requests', () => {
+  it('share one dump and neither loses its touched names', async () => {
+    const cache = new DictionaryCache();
+    const server = fakeServer();
+    const slow = <A extends unknown[], R>(f: (...args: A) => Promise<R>) => async (...args: A) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return f(...args);
+    };
+    server.dump = slow(server.dump.bind(server));
+    server.touch = slow(server.touch.bind(server));
+    const session = new NumericSession(cache, server);
+    const send = async (r: object) => {
+      lowerForWire(cache, r);
+      return OK();
+    };
+    const other = execute({ r: Query.from('t').where(filter.eq('name', 'x')).build() });
+    await Promise.all([session.send(read, send), session.send(other, send)]);
+    expect(server.log).toEqual(['dump main', 'touch main age', 'touch main name']);
+  });
+});
+
+describe('a read-only user', () => {
+  it('a never-written filter field matches nothing instead of access_denied', async () => {
+    const cache = cacheWith([]);
+    const server = fakeServer();
+    server.touch = async () => denied();
+    let field: unknown;
+    await new NumericSession(cache, server).send(read, async (r, absent) => {
+      const lowered = lowerForWire(cache, r, absent) as unknown as { batch: { queries: any } };
+      field = lowered.batch.queries['0'].op.where.field;
+      return OK();
+    });
+    expect(JSON.stringify(field, (_k, v) => (typeof v === 'bigint' ? String(v) : v)))
+      .toContain(String(NEVER_ISSUED_FIELD_ID));
+    // Nothing is cached for the absent name: a later writer may register it.
+    expect(cache.fieldMap('app', 'main')?.getId('age')).toBeUndefined();
+  });
+
+  it('a write is still denied', async () => {
+    const server = fakeServer();
+    server.touch = async () => denied();
+    await expect(new NumericSession(cacheWith([]), server).send(write, OK)).rejects.toThrow('access_denied');
+  });
+});
+
+describe('a repository created by the same batch', () => {
+  const batch = execute({
+    r: { create_repo: 'logs' },
+    w: { set: ['logs', 't'], key: { id: 1 }, value: { id: 1 } },
+  });
+
+  it('is refused with a clear error when names need its dictionary', async () => {
+    const server = fakeServer();
+    server.dump = async () => {
+      throw new ShamirDbError('internal', 'Repository not found');
+    };
+    await expect(new NumericSession(new DictionaryCache(), server).send(batch, OK))
+      .rejects.toThrow(/"logs" is created by this batch/);
+  });
+
+  it('works when it already exists (if_not_exists)', async () => {
+    const server = fakeServer();
+    await new NumericSession(new DictionaryCache(), server).send(batch, OK);
+    expect(server.log).toEqual(['dump logs', 'touch logs id']);
+  });
+});
+
+describe('a host transport with its own ShamirDbError class', () => {
+  // What the Node package throws: the same name and code, another prototype.
+  const hostError = (code: string) => Object.assign(new Error(code), { name: 'ShamirDbError', code });
+
+  it('is retried on dictionary_mismatch', async () => {
+    let sent = 0;
+    await new NumericSession(cacheWith(['age']), fakeServer(['age'])).send(read, async () => {
+      sent += 1;
+      if (sent === 1) throw hostError('dictionary_mismatch');
+      return OK();
+    });
+    expect(sent).toBe(2);
+  });
+
+  it('keeps a read of a never-written field working without Write', async () => {
+    const server = fakeServer();
+    server.touch = async () => {
+      throw hostError('access_denied');
+    };
+    let absent: ReadonlySet<string> | undefined;
+    await new NumericSession(cacheWith([]), server).send(read, async (_r, missing) => {
+      absent = missing.get('main');
+      return OK();
+    });
+    expect([...(absent ?? [])]).toEqual(['age']);
+  });
+});

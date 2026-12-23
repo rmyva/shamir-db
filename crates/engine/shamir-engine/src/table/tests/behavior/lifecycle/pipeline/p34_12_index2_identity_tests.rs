@@ -18,6 +18,7 @@ use shamir_index::{MetaEnvelope, MetaError};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
+use shamir_types::codecs::basic::postcard;
 use shamir_types::core::interner::{InternerKey, TouchInd};
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::record_id::RecordId;
@@ -649,7 +650,10 @@ async fn crash_case(point: Index2CrashPoint) {
     for descriptor in &mut expected.descriptors {
         descriptor.state = IndexState::Building;
     }
-    let expected_bytes = bincode::serialize(&expected).unwrap();
+    // The payload the crash path persisted, re-encoded with the same
+    // Postcard encoder: byte equality here proves the reconcile kept every
+    // field of the descriptor set, not just the ids.
+    let expected_bytes = postcard::to_bytes(&expected).unwrap();
     let failure = Arc::new(Index2FailureStore::new(Arc::clone(&raw_info), point));
     let wrapped: Arc<dyn Store> = failure.clone();
     let attempt = TableManager::create("t".into(), Arc::clone(&data), Arc::clone(&wrapped)).await;
@@ -675,7 +679,7 @@ async fn crash_case(point: Index2CrashPoint) {
         .descriptors
         .iter()
         .all(|d| d.state == IndexState::Building));
-    assert_eq!(bincode::serialize(&indexes).unwrap(), expected_bytes);
+    assert_eq!(postcard::to_bytes(&indexes).unwrap(), expected_bytes);
     assert_eq!(
         before,
         (

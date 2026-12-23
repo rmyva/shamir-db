@@ -52,6 +52,10 @@ async fn callable_catalog_reads_settings_once_for_multiple_candidate_rows() {
             .expect("open candidate Execute metadata");
     }
 
+    db.set_resource_meta(&ResourcePath::WasmCompiler, &ResourceMeta::open())
+        .await
+        .expect("let the user compile source");
+
     let store = db.system_store();
     store.reset_function_catalogue_reads();
     store.reset_invocation_settings_reads();
@@ -170,7 +174,7 @@ async fn rv_db_5977a782_group_name_resolution_is_keyed() {
 
 #[tokio::test]
 async fn rv_db_a7a29b02_factory_skip_has_repository_context_in_source() {
-    let source = include_str!("../../shamir_db/core.rs");
+    let source = include_str!("../../shamir_db/db/db_management/catalogue_repair/open.rs");
     assert!(source.contains("skipping repository '{}/{}'"));
     assert!(source.contains("backend='{}', path={:?}"));
     assert!(source.contains("no factory available"));
@@ -246,9 +250,9 @@ async fn invocation_reads_one_function_and_one_settings_snapshot() {
 
 #[tokio::test]
 async fn rv_db_3eb43ac7_boot_groups_tables_before_repository_iteration() {
-    let source = include_str!("../../shamir_db/core.rs");
+    let source = include_str!("../../shamir_db/db/db_management/catalogue_repair/open.rs");
     let grouping = source
-        .find("catalog::group_tables_by_repo")
+        .find("= group_tables_by_repo(")
         .expect("boot grouping helper call");
     let repo_loop = source[grouping..]
         .find("for rec in &repo_records")
@@ -302,8 +306,8 @@ async fn rv_db_c58706f9_chmod_between_requests_is_not_memoized() {
     .expect("open table");
     let mut batch = Batch::new();
     batch.id(1);
-    batch.query("first", Query::with_repo("main", "items"));
-    let request = batch.to_request_via_msgpack().expect("request");
+    batch.query("first", Query::with_repo("main", "items").unwrap_build());
+    let request = batch.try_build().expect("request");
     assert!(db
         .execute_as(Actor::User(7), "authdb", &request)
         .await
@@ -361,9 +365,15 @@ async fn rv_db_c58706f9_batch_denial_names_table() {
     }
     let mut batch = Batch::new();
     batch.id(1);
-    batch.query("public-read", Query::with_repo("main", "allowed"));
-    batch.query("private-read", Query::with_repo("main", "private"));
-    let request = batch.to_request_via_msgpack().expect("request");
+    batch.query(
+        "public-read",
+        Query::with_repo("main", "allowed").unwrap_build(),
+    );
+    batch.query(
+        "private-read",
+        Query::with_repo("main", "private").unwrap_build(),
+    );
+    let request = batch.try_build().expect("request");
     let error = db
         .execute_as(Actor::User(7), "authdb", &request)
         .await
@@ -412,9 +422,12 @@ async fn rv_db_c58706f9_batch_auth_reads_shared_ancestors_once() {
     let mut batch = Batch::new();
     batch.id(1);
     for i in 0..8 {
-        batch.query(format!("q{i}"), Query::with_repo("main", format!("t{i}")));
+        batch.query(
+            format!("q{i}"),
+            Query::with_repo("main", format!("t{i}")).unwrap_build(),
+        );
     }
-    let request = batch.to_request_via_msgpack().expect("build batch");
+    let request = batch.try_build().expect("build batch");
     let result = db.execute_as(Actor::User(7), "authdb", &request).await;
     assert!(result.is_ok());
     assert_eq!(store.catalogue_access_count(), 11);

@@ -1,4 +1,3 @@
-#[cfg(feature = "fjall")]
 use shamir_query_builder::batch::Batch;
 #[cfg(feature = "fjall")]
 use shamir_query_builder::doc;
@@ -6,9 +5,12 @@ use shamir_query_builder::doc;
 use shamir_query_builder::write;
 #[cfg(feature = "fjall")]
 use shamir_query_builder::Query;
+#[cfg(feature = "fjall")]
+use shamir_query_types::read::OpSlot;
 
 use crate::engine::repo::{BoxRepoFactory, RepoConfig};
 use crate::engine::table::TableConfig;
+use crate::shamir_db::dict_scope::field_scope;
 use crate::shamir_db::ShamirDb;
 #[cfg(feature = "fjall")]
 use crate::shamir_db::SystemStoreConfig;
@@ -146,10 +148,11 @@ async fn test_multiple_repos_persist() {
 async fn read_count(shamir: &ShamirDb, db: &str, repo: &str, table: &str) -> usize {
     let mut b = Batch::new();
     b.id(1);
-    b.query("q", Query::with_repo(repo, table));
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    b.try_query("q", Query::with_repo(repo, table))
+        .expect("fixture query build");
+    let req = b.try_build().expect("batch request encoding");
     let resp = shamir.execute(db, &req).await.unwrap();
-    resp.results["q"].records.len()
+    resp.results[&OpSlot(0)].records.len()
 }
 
 /// Re-open the system store, retrying briefly while the previous session's
@@ -207,16 +210,20 @@ async fn table_catalogue_survives_restart() {
         // persists interner + counter).
         let mut b = Batch::new();
         b.id(1);
-        b.insert(
+        let rs = field_scope(&shamir, "production", "data", &["name", "email"]).await;
+        b.scopes([rs.scope]);
+        b.try_insert(
             "ins",
             write::Insert::with_repo("data", "users").row(doc! {
                 "name" => "Alice",
                 "email" => "alice@example.com",
             }),
-        );
-        let ins = b.to_request_via_msgpack().expect("batch request encoding");
+            &*rs.resolver,
+        )
+        .expect("fixture insert build");
+        let ins = b.try_build().expect("batch request encoding");
         let resp = shamir.execute("production", &ins).await.unwrap();
-        assert_eq!(resp.results["ins"].records.len(), 1);
+        assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
 
         assert_eq!(read_count(&shamir, "production", "data", "users").await, 1);
     }
@@ -272,13 +279,17 @@ async fn table_added_after_repo_survives_restart() {
 
         let mut b = Batch::new();
         b.id(1);
-        b.insert(
+        let rs = field_scope(&shamir, "production", "data", &["kind"]).await;
+        b.scopes([rs.scope]);
+        b.try_insert(
             "ins",
             write::Insert::with_repo("data", "events").row(doc! {
                 "kind" => "click",
             }),
-        );
-        let ins = b.to_request_via_msgpack().expect("batch request encoding");
+            &*rs.resolver,
+        )
+        .expect("fixture insert build");
+        let ins = b.try_build().expect("batch request encoding");
         shamir.execute("production", &ins).await.unwrap();
     }
 
@@ -352,4 +363,60 @@ async fn table_catalogue_records_are_persisted() {
         .collect();
     assert!(names.contains(&"users"));
     assert!(names.contains(&"orders"));
+}
+
+/// Lane fkp5: every fixed system field spelling must be minted when the
+/// system store opens, so the lookup-only read paths (`field_target` in
+/// `load_database`, the databases-catalogue filters in `create_db`, the
+/// cascade drop's `tables`-catalogue filters) never see an un-interned
+/// fixed spelling. Session 1 only opens and drops the store, so the
+/// reopened store is EMPTY — before the open-time mint, `load_database`'s
+/// lookup-only `name` probe against the never-written databases catalogue
+/// fails with `system field "name" is not interned` (the `internal`
+/// empty-message faults from CI), and the later steps never even run.
+#[cfg(feature = "fjall")]
+#[tokio::test]
+async fn reopened_persistent_system_store_mints_fixed_fields() {
+    let sys_dir = tempfile::tempdir().unwrap();
+    let sys_path = sys_dir.path().join("system.redb");
+
+    // === Session 1: fresh persistent store, opened and dropped with ZERO rows ===
+    {
+        // Bound the handle so the block's end drops the store before reopen.
+        let shamir = ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone()))
+            .await
+            .unwrap();
+        let _released = shamir;
+    }
+
+    // === Session 2: reopen the SAME persistent store ===
+    let shamir = reinit_with_retry(sys_path).await;
+
+    // `load_database` builds a `FieldTarget` for the `name` spelling of the
+    // EMPTY databases catalogue — pre-fix this is exactly the
+    // `system field "name" is not interned` internal failure from CI;
+    // absence of the row must read as `None`, not as an error.
+    let loaded = shamir
+        .system_store()
+        .load_database("production")
+        .await
+        .expect("load_database on the empty reopened catalogue");
+    assert!(loaded.is_none(), "nothing was persisted in session 1");
+
+    // `create_db` over the reopened store, then the reloaded catalogue.
+    shamir.create_db("production").await.expect("create_db");
+    assert!(shamir.has_db("production"));
+    let dbs = shamir.system_store().load_databases().await.unwrap();
+    assert!(dbs.iter().any(|d| d["name"] == "production"));
+
+    // A repo + table so the `tables` catalogue carries rows for the cascade.
+    let config =
+        RepoConfig::new("data", BoxRepoFactory::in_memory()).add_table(TableConfig::new("users"));
+    shamir.add_repo("production", config).await.unwrap();
+
+    // Cascade drop: `remove_db` tears down the repo and filters the
+    // `tables` catalogue by `db_name`/`repo_name`/`table_name`.
+    let removed = shamir.remove_db("production").await.expect("cascade drop");
+    assert!(removed, "production must be removed by the cascade drop");
+    assert!(!shamir.has_db("production"));
 }

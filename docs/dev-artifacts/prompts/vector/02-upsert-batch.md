@@ -3,7 +3,7 @@
 # V0.2 — upsert_batch в VectorAdapter (parallel_insert, батчевый rebuild)
 
 > Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), рабочая директория
-> D:\dev\rust\shamir-db. Реализуешь лист 0.2 плана
+> $REPO. Реализуешь лист 0.2 плана
 > `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`.
 
 ## Контекст (проверенные факты из спайка V0.0, коммит 5ec84564)

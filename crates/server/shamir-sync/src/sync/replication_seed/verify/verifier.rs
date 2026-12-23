@@ -6,6 +6,7 @@ use std::path::Path;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 
+use serde::Deserialize;
 use shamir_types::types::value::QueryValue;
 
 use crate::replication_seed::codec::{
@@ -15,6 +16,12 @@ use crate::replication_seed::codec::{
 use crate::replication_seed::error::invalid;
 use crate::replication_seed::schema_digest::schema_digest;
 use crate::replication_seed::{Manifest, SeedError, TableRecord};
+
+/// The one member every manifest version has.
+#[derive(Deserialize)]
+struct FormatVersion {
+    format_version: u32,
+}
 
 /// Verify a static, operator-owned tree. No repository is opened. SHA-256 is
 /// integrity, not provenance; the printed digest needs a trusted operator channel.
@@ -28,6 +35,16 @@ pub fn verify(root: &Path) -> Result<String, SeedError> {
     let mut actual_dirs = BTreeSet::new();
     inventory(root, "", &mut actual, &mut actual_dirs, 0)?;
     let bytes = read_bounded(&root.join("manifest.mpack"), METADATA_LIMIT)?;
+    // Read the version alone first: a newer manifest has members this build
+    // would refuse without saying why.
+    let FormatVersion { format_version } = decode(&bytes)?;
+    if format_version > Manifest::FORMAT_VERSION {
+        return Err(invalid(format!(
+            "seed artifact format version {format_version} is newer than this build reads \
+             (up to {}): use the release that exported it, or a newer one",
+            Manifest::FORMAT_VERSION
+        )));
+    }
     let manifest: Manifest = decode(&bytes)?;
     if encode(&manifest)? != bytes {
         return Err(invalid("noncanonical manifest"));
@@ -36,7 +53,12 @@ pub fn verify(root: &Path) -> Result<String, SeedError> {
     if read_bounded(&root.join("Complete"), 64)? != hash.as_bytes() {
         return Err(invalid("Complete digest mismatch"));
     }
-    if manifest.format_version != 1
+    if manifest.format_version == 0
+        || (manifest.format_version == 1
+            && manifest
+                .tables
+                .iter()
+                .any(|table| table.source_incarnation.is_some()))
         || manifest.codec_version != 1
         || manifest.index_policy != "EXCLUDED"
         || manifest.requirements != vec!["mvcc", "raw-inner-value", "schema-names"]

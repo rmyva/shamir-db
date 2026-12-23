@@ -360,39 +360,71 @@ describe.skipIf(!SERVER_AVAILABLE)(
 
     // ── 7. Buffer config lifecycle ─────────────────────────────────────
 
-    it('buffer-config: setBufferConfig -> getBufferConfig reflects -> alterBufferConfig', async () => {
-      const db = await setupDb(client!, 'ddl_buf', ['data']);
+    it('buffer-config: refused without a buffer; set -> get -> alter with one', async () => {
+      const config = {
+        max_bytes: 1048576,
+        max_entries: 500,
+        flush_interval_ms: 500,
+        flush_batch_size: 256,
+      };
 
-      // set buffer config (all required fields per BufferConfigDto)
+      // An in_memory repository has no buffer to configure.
+      const mem = uniqueDbName('ddl_buf_mem');
+      br(await Batch.create('mk-mem-db')
+        .add('c', ddl.createDb(mem))
+        .execute(client!, 'default'));
+      br(await Batch.create('mk-mem')
+        .add('r', ddl.createRepo('main', { engine: 'in_memory' }))
+        .add('t', ddl.createTable('data', { repo: 'main' }))
+        .execute(client!, mem));
+      await expect(
+        Batch.create('set-mem').add('s', ddl.setBufferConfig('data', config)).execute(client!, mem),
+      ).rejects.toMatchObject({ code: 'buffer_config_no_effect' });
+
+      // A repository made by createRepo takes it.
+      const made = await setupDb(client!, 'ddl_buf', ['data']);
+      br(await Batch.create('set-made')
+        .add('s', ddl.setBufferConfig('data', config))
+        .execute(client!, made));
+      const got = br(await Batch.create('get-made')
+        .add('g', ddl.getBufferConfig('data'))
+        .execute(client!, made));
+      const madeRow = got.results.g.records[0] as Record<string, unknown>;
+      expect((madeRow.config as Record<string, unknown>).max_entries).toBe(500);
+
+      // So does the server's own `default.main`.
+      const table = uniqueDbName('ddl_buf_t');
+      br(await Batch.create('mk-buf')
+        .add('t', ddl.createTable(table, { repo: 'main' }))
+        .execute(client!, 'default'));
       br(await Batch.create('set-buf')
-        .add('s', ddl.setBufferConfig('data', {
-          max_bytes: 1048576,
-          max_entries: 500,
-          flush_interval_ms: 2000,
-          flush_batch_size: 100,
-        }))
-        .execute(client!, db));
+        .add('s', ddl.setBufferConfig(table, config))
+        .execute(client!, 'default'));
 
       // get buffer config — must reflect
       const get1 = br(await Batch.create('get-buf-1')
-        .add('g', ddl.getBufferConfig('data'))
-        .execute(client!, db));
+        .add('g', ddl.getBufferConfig(table))
+        .execute(client!, 'default'));
       const row1 = get1.results.g.records[0] as Record<string, unknown>;
       const cfg1 = row1.config as Record<string, unknown>;
       expect(cfg1.max_entries).toBe(500);
-      expect(cfg1.flush_interval_ms).toBe(2000);
+
+      // the write-back members cannot be changed
+      await expect(
+        Batch.create('alter-flush')
+          .add('a', ddl.alterBufferConfig(table, { flush_interval_ms: 2000 }))
+          .execute(client!, 'default'),
+      ).rejects.toMatchObject({ code: 'buffer_config_no_effect' });
 
       // alter buffer config (partial update)
       br(await Batch.create('alter-buf')
-        .add('a', ddl.alterBufferConfig('data', {
-          max_entries: 1000,
-        }))
-        .execute(client!, db));
+        .add('a', ddl.alterBufferConfig(table, { max_entries: 1000 }))
+        .execute(client!, 'default'));
 
       // get buffer config — must reflect alter
       const get2 = br(await Batch.create('get-buf-2')
-        .add('g', ddl.getBufferConfig('data'))
-        .execute(client!, db));
+        .add('g', ddl.getBufferConfig(table))
+        .execute(client!, 'default'));
       const row2 = get2.results.g.records[0] as Record<string, unknown>;
       const cfg2 = row2.config as Record<string, unknown>;
       expect(cfg2.max_entries).toBe(1000);

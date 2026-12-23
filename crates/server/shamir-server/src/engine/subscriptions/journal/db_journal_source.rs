@@ -3,15 +3,41 @@ use shamir_db::ShamirDb;
 use shamir_tunables::instance_defaults::JOURNAL_BACKFILL_LIMIT;
 
 use super::journal_source::JournalSource;
+use crate::subscriptions::core::dictionary_watch::DictionaryWatch;
 
 pub(crate) struct DbJournalSource<'a> {
     pub db: &'a ShamirDb,
     pub name: &'a str,
+    pub watch: &'a DictionaryWatch,
 }
 
 impl JournalSource for DbJournalSource<'_> {
     fn quarantined(&self, repo: &str) -> bool {
         self.db.read_quarantine_reason(self.name, repo).is_some()
+    }
+
+    async fn end_cut(&self, repo: &str) -> Option<u64> {
+        // One source gone ends the stream: every repository is drained to what
+        // it holds now.
+        if !self.watch.source_gone(self.db, self.name, None) {
+            return None;
+        }
+        // The drop waited for the table's writes: none has a later version. A
+        // repository that cannot be read any more has nothing left to deliver.
+        let instance = self.db.get_db(self.name).and_then(|db| db.get_repo(repo));
+        let Some(instance) = instance else {
+            return Some(0);
+        };
+        Some(
+            instance
+                .tx_gate()
+                .await
+                .map_or(0, |gate| gate.version_allocation_high_water_mark()),
+        )
+    }
+
+    async fn end_changed(&self) {
+        self.watch.wait_source_gone(self.db, self.name).await
     }
 
     async fn read(&self, repo: &str, from: u64) -> Result<BoundedJournalRead, String> {

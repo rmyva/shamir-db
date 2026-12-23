@@ -2,7 +2,7 @@
 
 # CRIT-2 — WAL F6b truncation не гейтится на interner HWM (#436)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #436 —
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #436 —
 > CRITICAL находка панельного ревью
 > (`docs/dev-artifacts/audits/2026-07-06-durability-storage-wal-tx.md` §1.2). Область:
 > `crates/shamir-engine/src/tx/drainer.rs`,

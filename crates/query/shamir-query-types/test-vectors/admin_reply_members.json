@@ -1,0 +1,369 @@
+{
+  "replies": {
+    "create_db": [
+      [
+        "created",
+        "existed",
+        "db"
+      ]
+    ],
+    "drop_db": [
+      [
+        "dropped",
+        "existed"
+      ]
+    ],
+    "rename_db": [
+      [
+        "renamed_db",
+        "to"
+      ]
+    ],
+    "create_repo": [
+      [
+        "created_repo",
+        "created",
+        "existed"
+      ]
+    ],
+    "drop_repo": [
+      [
+        "dropped_repo",
+        "existed"
+      ]
+    ],
+    "rename_repo": [
+      [
+        "renamed_repo",
+        "to"
+      ]
+    ],
+    "create_table": [
+      [
+        "created_table",
+        "repo",
+        "created",
+        "existed"
+      ]
+    ],
+    "drop_table": [
+      [
+        "dropped_table",
+        "existed"
+      ]
+    ],
+    "rename_table": [
+      [
+        "renamed_table",
+        "to",
+        "repo"
+      ]
+    ],
+    "create_index": [
+      [
+        "created_index",
+        "table",
+        "index_type"
+      ],
+      [
+        "created_index",
+        "table",
+        "unique",
+        "sorted"
+      ],
+      [
+        "created_index",
+        "table",
+        "repo",
+        "created",
+        "existed"
+      ]
+    ],
+    "drop_index": [
+      [
+        "dropped_index",
+        "existed"
+      ]
+    ],
+    "rename_index": [
+      [
+        "renamed_index",
+        "existed"
+      ],
+      [
+        "renamed_index",
+        "to",
+        "table",
+        "repo",
+        "existed"
+      ]
+    ],
+    "create_user": [
+      [
+        "created_user"
+      ]
+    ],
+    "drop_user": [
+      [
+        "dropped_user",
+        "existed"
+      ]
+    ],
+    "grant_role": [
+      [
+        "granted_role",
+        "user"
+      ]
+    ],
+    "revoke_role": [
+      [
+        "revoked_role",
+        "user"
+      ]
+    ],
+    "create_group": [
+      [
+        "created_group",
+        "group_id"
+      ]
+    ],
+    "drop_group": [
+      [
+        "dropped_group_id",
+        "existed"
+      ]
+    ],
+    "rename_group": [
+      [
+        "renamed_group",
+        "to"
+      ]
+    ],
+    "add_group_member": [
+      [
+        "added_to_group",
+        "user"
+      ]
+    ],
+    "remove_group_member": [
+      [
+        "removed_from_group",
+        "user"
+      ]
+    ],
+    "create_validator": [
+      [
+        "created_validator",
+        "id"
+      ]
+    ],
+    "drop_validator": [
+      [
+        "dropped_validator",
+        "existed"
+      ]
+    ],
+    "rename_validator": [
+      [
+        "renamed_validator",
+        "to"
+      ]
+    ],
+    "bind_validator": [
+      [
+        "bound_validator",
+        "table"
+      ]
+    ],
+    "unbind_validator": [
+      [
+        "unbound_validator",
+        "table",
+        "existed"
+      ]
+    ],
+    "create_function": [
+      [
+        "created_function"
+      ]
+    ],
+    "drop_function": [
+      [
+        "dropped_function",
+        "existed"
+      ]
+    ],
+    "rename_function": [
+      [
+        "renamed_function",
+        "to"
+      ]
+    ],
+    "create_function_folder": [
+      [
+        "created_function_folder",
+        "created"
+      ]
+    ],
+    "rename_function_folder": [
+      [
+        "renamed_function_folder",
+        "to"
+      ]
+    ],
+    "alter_function": [
+      [
+        "altered_function",
+        "optimize"
+      ]
+    ],
+    "export_function": [
+      [
+        "wasm",
+        "source",
+        "hash"
+      ]
+    ],
+    "check_function": [
+      [
+        "ok",
+        "size",
+        "abi",
+        "origin",
+        "hash",
+        "functions",
+        "imports",
+        "exports"
+      ]
+    ],
+    "start_migration": [
+      [
+        "migration_id",
+        "phase",
+        "table",
+        "src_repo",
+        "dst_repo",
+        "dst_engine"
+      ]
+    ],
+    "commit_migration": [
+      [
+        "migration_id",
+        "phase",
+        "tail_drained",
+        "src_records",
+        "dst_records",
+        "records_copied"
+      ]
+    ],
+    "rollback_migration": [
+      [
+        "migration_id",
+        "phase"
+      ]
+    ],
+    "migration_status": [
+      [
+        "migration_id",
+        "phase",
+        "table",
+        "src_repo",
+        "dst_repo",
+        "dst_engine",
+        "snapshot_lsn",
+        "last_lsn_applied",
+        "records_copied",
+        "shadow_lag"
+      ]
+    ],
+    "create_replication_profile": [
+      [
+        "created_replication_profile"
+      ]
+    ],
+    "drop_replication_profile": [
+      [
+        "dropped_replication_profile",
+        "existed"
+      ]
+    ],
+    "create_publication": [
+      [
+        "created_publication"
+      ]
+    ],
+    "drop_publication": [
+      [
+        "dropped_publication",
+        "existed"
+      ]
+    ],
+    "create_subscription": [
+      [
+        "created_subscription"
+      ]
+    ],
+    "drop_subscription": [
+      [
+        "dropped_subscription",
+        "existed"
+      ]
+    ],
+    "alter_subscription": [
+      [
+        "altered_subscription"
+      ]
+    ],
+    "set_retention": [
+      [
+        "set_retention",
+        "repo",
+        "ok"
+      ]
+    ],
+    "purge_history": [
+      [
+        "purge_history",
+        "repo",
+        "purged"
+      ]
+    ],
+    "list_journal_holds": [
+      [
+        "repo",
+        "journal_holds"
+      ]
+    ],
+    "cancel_journal_hold": [
+      [
+        "cancel_journal_hold",
+        "repo",
+        "ok"
+      ]
+    ],
+    "list_databases": [
+      [
+        "databases"
+      ]
+    ],
+    "list_repos": [
+      [
+        "repos"
+      ]
+    ],
+    "list_tables": [
+      [
+        "tables",
+        "repo"
+      ]
+    ]
+  },
+  "journal_hold": [
+    "id",
+    "account",
+    "follower_id",
+    "node_id",
+    "floor",
+    "expires_in_secs"
+  ]
+}

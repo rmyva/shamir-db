@@ -432,6 +432,14 @@ impl WalSink {
         }
     }
 
+    /// See [`SegmentSet::sealed_bytes_between`].
+    pub fn sealed_bytes_between(&self, from: u64, through: u64) -> u64 {
+        match self {
+            Self::File(segset) => segset.sealed_bytes_between(from, through),
+            Self::Mem(_) => 0,
+        }
+    }
+
     // ---- Sync scrape accessors for the §2.4 WAL gauges (never on the
     // append path). `Mem` reports 0: `shamir_wal_backend_mem` already tells
     // the operator the backend, and the in-RAM sink has no on-disk size.

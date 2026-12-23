@@ -117,7 +117,7 @@
    работает. Образец — `e2e-rename-index.test.ts` (F.1) + `e2e-harness.ts`.
 
 > e2e требует СВЕЖЕСОБРАННЫЙ release-сервер: `cargo build --release -p
-> shamir-server` (бинарь `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target\release`;
+> shamir-server` (бинарь `CARGO_TARGET_DIR=$DEV\.cargo-target\release`;
 > ~28 мин — заложи). Без новой wire-op изменений сервера здесь может не быть (op
 > RENAME TABLE уже существовала в E.4) — но поведение сервера меняется, так что
 > пересборка нужна для e2e.

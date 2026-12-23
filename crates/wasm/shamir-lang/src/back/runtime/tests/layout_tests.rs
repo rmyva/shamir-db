@@ -1,4 +1,4 @@
-use super::super::layout::LayoutError;
+use super::super::mem::layout::LayoutError;
 use super::super::{Layout, MAX_STATIC_BYTES};
 
 #[test]

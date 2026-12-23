@@ -1,11 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
-use shamir_engine::db_instance::replay_to::ReplayScope;
+use shamir_engine::db_instance::replay_to::{DroppedTable, ReplayScope};
 use shamir_types::types::record_id::RecordId;
 
 use crate::types::value::QueryValue;
 use crate::{DbError, DbResult};
 
+use super::super::settings::{DROPPED_TABLES, PENDING_REMOVALS};
 use super::super::SystemStore;
 
 pub(crate) fn table_config_from_catalogue_record(
@@ -41,6 +43,174 @@ pub(crate) fn table_config_from_catalogue_record(
         }
     }
     Ok(config)
+}
+
+/// Catalogue paths of the repository directories recorded for removal. A
+/// captured repository listed here was dropped while the backup ran.
+pub async fn load_dropped_repo_paths(store: &SystemStore) -> DbResult<BTreeSet<String>> {
+    Ok(store
+        .load_drop_list(PENDING_REMOVALS)
+        .await?
+        .iter()
+        .filter_map(|item| match item.as_array()?.as_slice() {
+            [dir] => dir.as_str().map(str::to_string),
+            _ => None,
+        })
+        .collect())
+}
+
+// The settings key of one repository's list.
+fn dropped_key(path: &str) -> String {
+    format!("{DROPPED_TABLES}:{path}")
+}
+
+/// `[name, store id or "", upto]`.
+fn encode_dropped(table: &DroppedTable) -> QueryValue {
+    let store_id = table.store_id.map(|id| id.to_string()).unwrap_or_default();
+    QueryValue::List(vec![
+        QueryValue::Str(table.name.clone()),
+        QueryValue::Str(store_id),
+        QueryValue::Int(table.upto as i64),
+    ])
+}
+
+fn decode_dropped(value: &QueryValue) -> Option<DroppedTable> {
+    let [name, store_id, upto] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    let store_id = match store_id.as_str()? {
+        "" => None,
+        id => Some(id.parse::<RecordId>().ok()?),
+    };
+    let upto = match upto {
+        QueryValue::Int(version) => u64::try_from(*version).ok()?,
+        _ => return None,
+    };
+    Some(DroppedTable {
+        name: name.as_str()?.to_string(),
+        store_id,
+        upto,
+    })
+}
+
+impl SystemStore {
+    async fn dropped_tables_at(&self, path: &str) -> DbResult<Vec<DroppedTable>> {
+        Ok(self
+            .load_drop_list(&dropped_key(path))
+            .await?
+            .iter()
+            .filter_map(decode_dropped)
+            .collect())
+    }
+
+    async fn save_dropped_tables(&self, path: &str, tables: &[DroppedTable]) -> DbResult<()> {
+        let items = tables.iter().map(encode_dropped).collect();
+        self.save_drop_list(&dropped_key(path), items).await
+    }
+
+    // The catalogue form of the path of a repository that keeps files.
+    async fn raw_repo_path(&self, (db_name, repo_name): (&str, &str)) -> DbResult<Option<String>> {
+        Ok(self
+            .load_raw_repositories()
+            .await?
+            .iter()
+            .find(|row| {
+                row["db_name"].as_str() == Some(db_name)
+                    && row["repo_name"].as_str() == Some(repo_name)
+            })
+            .and_then(|row| row["path"].as_str().map(str::to_string)))
+    }
+
+    /// The dropped-table records of repository `route`.
+    pub(in crate::shamir_db) async fn dropped_tables_of(
+        &self,
+        route: (&str, &str),
+    ) -> DbResult<Vec<DroppedTable>> {
+        match self.raw_repo_path(route).await? {
+            Some(path) => self.dropped_tables_at(&path).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The dropped-table records of every repository that has some.
+    pub(in crate::shamir_db) async fn dropped_tables_by_repo(
+        &self,
+    ) -> DbResult<BTreeMap<(String, String), Vec<DroppedTable>>> {
+        let mut by_repo = BTreeMap::new();
+        for row in self.load_raw_repositories().await? {
+            let (Some(db), Some(repo), Some(path)) = (
+                row["db_name"].as_str(),
+                row["repo_name"].as_str(),
+                row["path"].as_str(),
+            ) else {
+                continue;
+            };
+            let tables = self.dropped_tables_at(path).await?;
+            if !tables.is_empty() {
+                by_repo.insert((db.to_string(), repo.to_string()), tables);
+            }
+        }
+        Ok(by_repo)
+    }
+
+    /// Remember a table dropped or renamed away in a disk repository: its
+    /// journal may still carry it. `Some`: the list changed and now holds so
+    /// many. The caller serializes these updates.
+    pub(in crate::shamir_db) async fn record_dropped_table(
+        &self,
+        route: (&str, &str),
+        record: &DroppedTable,
+    ) -> DbResult<Option<usize>> {
+        let Some(path) = self.raw_repo_path(route).await? else {
+            return Ok(None);
+        };
+        let mut tables = self.dropped_tables_at(&path).await?;
+        let known = tables
+            .iter_mut()
+            .find(|old| old.name == record.name && old.store_id == record.store_id);
+        match known {
+            Some(old) if old.upto >= record.upto => return Ok(None),
+            Some(old) => old.upto = record.upto,
+            None => tables.push(record.clone()),
+        }
+        self.save_dropped_tables(&path, &tables).await?;
+        Ok(Some(tables.len()))
+    }
+
+    /// Forget `gone`. The caller serializes these updates.
+    pub(in crate::shamir_db) async fn remove_dropped_tables(
+        &self,
+        route: (&str, &str),
+        gone: &[DroppedTable],
+    ) -> DbResult<()> {
+        let Some(path) = self.raw_repo_path(route).await? else {
+            return Ok(());
+        };
+        let mut tables = self.dropped_tables_at(&path).await?;
+        tables.retain(|table| !gone.contains(table));
+        self.save_dropped_tables(&path, &tables).await
+    }
+
+    /// The repository of `dir` was dropped: its records go with it.
+    pub(in crate::shamir_db) async fn forget_dropped_tables(&self, dir: &Path) -> DbResult<()> {
+        let relative = self
+            .base_dir
+            .as_deref()
+            .and_then(|base| dir.strip_prefix(base).ok())
+            .filter(|rest| !rest.as_os_str().is_empty());
+        let path = match relative {
+            Some(rest) => rest
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/"),
+            None => dir.to_string_lossy().into_owned(),
+        };
+        if self.dropped_tables_at(&path).await?.is_empty() {
+            return Ok(());
+        }
+        self.save_dropped_tables(&path, &[]).await
+    }
 }
 
 /// Derive the [`ReplayScope`] of every captured `(db, repo)` key from the
@@ -127,13 +297,14 @@ pub async fn load_replay_scopes(
             })?,
         );
     }
-    Ok(configs_by_repo
-        .into_iter()
-        .map(|((db, repo), configs)| {
-            (
-                (db.to_string(), repo.to_string()),
-                ReplayScope::new(configs),
-            )
-        })
-        .collect())
+    let mut scopes = BTreeMap::new();
+    for ((db, repo), configs) in configs_by_repo {
+        let dropped = match captured.get(&(db, repo)) {
+            Some(path) => store.dropped_tables_at(path).await?,
+            None => Vec::new(),
+        };
+        let scope = ReplayScope::new(configs).with_dropped(dropped);
+        scopes.insert((db.to_string(), repo.to_string()), scope);
+    }
+    Ok(scopes)
 }

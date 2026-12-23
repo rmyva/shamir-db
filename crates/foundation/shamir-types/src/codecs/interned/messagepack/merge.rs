@@ -51,8 +51,8 @@ use shamir_collections::{TFxMap, THasher};
 ///   the exact byte sequence `v` occupies as a map value inside `to_bytes(whole_map)`.
 /// - **Verbatim old value == re-encode:** old_bytes were produced by our encoder,
 ///   and `to_bytes(from_bytes(x)) == x` for all values our encoder emits (minimal
-///   int widths, F64, str/bin — no u64>i64::MAX, no F32-from-our-encoder). Copying
-///   the old value span is identical to the tree-merge re-encoding it.
+///   int widths, uint64 above i64::MAX, F64, str/bin, no F32-from-our-encoder).
+///   Copying the old value span is identical to the tree-merge re-encoding it.
 /// - **Order:** IndexMap keeps old positions (values updated in place) and appends
 ///   new keys in insertion order → exactly the old-order-then-new-set-order we emit.
 /// - **Header:** rmp_serde picks FixMap/Map16/Map32 by count — we match those exact

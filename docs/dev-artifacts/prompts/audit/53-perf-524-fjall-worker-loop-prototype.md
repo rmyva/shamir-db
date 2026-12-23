@@ -15,7 +15,7 @@ dispatch costs ~1-5µs of threadpool hand-off + task migration, on top of
 the actual fjall operation cost.
 
 Baseline numbers (already measured, `crates/shamir-storage/benches/storage_fjall_pump.rs`,
-`CARGO_TARGET_DIR=/d/dev/rust/.cargo-target-bench cargo bench -p
+`CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench -p
 shamir-storage --bench storage_fjall_pump`):
 ```
 insert:        46,095 ns/op

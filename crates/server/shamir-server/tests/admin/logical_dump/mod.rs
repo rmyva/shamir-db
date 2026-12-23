@@ -6,7 +6,11 @@
 mod budget_tests;
 #[path = "fixture.rs"]
 mod fixture;
+#[path = "import_durability_tests.rs"]
+mod import_durability_tests;
 #[path = "online_tests.rs"]
 mod online_tests;
 #[path = "pinned_properties.rs"]
 mod pinned_properties;
+#[path = "reserved_name_refusal_tests.rs"]
+mod reserved_name_refusal_tests;

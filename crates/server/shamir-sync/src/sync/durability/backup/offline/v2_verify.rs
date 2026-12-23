@@ -12,9 +12,23 @@ use shamir_collections::new_fx_set_wc;
 
 use super::super::online::manifest::{self as online_manifest, BackupKind};
 use super::{
-    hash_file_streaming, is_cache_manifest_path, BackupError, HashCancelled, ManifestVerifyReport,
-    MANIFEST_FILE_NAME,
+    hash_file_streaming, is_cache_manifest_path, list_strict, BackupError, EntryKind,
+    HashCancelled, ManifestVerifyReport, MANIFEST_FILE_NAME,
 };
+
+/// Refuse a present fixed-name catalogue unless its snapshot entry is a directory.
+/// The recursive file inventory ignores wrong-type entries, so this fixed-name check must precede it.
+pub(super) fn require_snapshot_catalogue_directory(snapshot_dir: &Path) -> Result<(), BackupError> {
+    let catalogue_path = snapshot_dir.join("shamir_db_meta.redb");
+    match fs::symlink_metadata(&catalogue_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(BackupError::Io(error)),
+        Ok(metadata) if !metadata.file_type().is_dir() => Err(BackupError::ManifestInvalid(
+            "shamir_db_meta.redb exists but is not a directory".into(),
+        )),
+        Ok(_) => Ok(()),
+    }
+}
 
 /// Full offline verify of a v2 snapshot. Returns the report AND the exact
 /// decoded [`online_manifest::ManifestV2`] so restore can consume the
@@ -314,14 +328,13 @@ pub(super) fn verify_decoded_manifest_v2(
             if !wal_dir_scan_components(snapshot_dir, &dir.dir)? {
                 continue;
             }
-            let disk_entries = match fs::read_dir(&wal_dir_abs) {
+            let disk_entries = match list_strict(&wal_dir_abs) {
                 Ok(entries) => entries,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(BackupError::Io(e)),
             };
-            for disk_entry in disk_entries {
-                let disk_entry = disk_entry?;
-                let name = disk_entry.file_name().to_string_lossy().into_owned();
+            for (name, _) in disk_entries {
+                let name = name.to_string_lossy().into_owned();
                 if !declared_wal_names.contains(&name) && is_numeric_wal_file_name(&name) {
                     return Err(BackupError::UndeclaredWalFile {
                         dir: dir.dir.clone(),
@@ -647,22 +660,22 @@ pub(super) fn collect_relative_file_paths(
     dir: &Path,
     out: &mut Vec<String>,
 ) -> Result<(), BackupError> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
-            collect_relative_file_paths(root, &path, out)?;
-        } else if ft.is_file() {
-            let mut rel = Vec::new();
-            for component in path.strip_prefix(root).unwrap_or(&path).components() {
-                let Some(name) = component.as_os_str().to_str() else {
-                    // A JSON manifest cannot name this physically present file; refuse it as unmanifested.
-                    return Err(BackupError::UnmanifestedFile(path.to_path_buf()));
-                };
-                rel.push(name.to_string());
+    for (name, kind) in list_strict(dir)? {
+        let path = dir.join(name);
+        match kind {
+            EntryKind::Dir => collect_relative_file_paths(root, &path, out)?,
+            EntryKind::File => {
+                let mut rel = Vec::new();
+                for component in path.strip_prefix(root).unwrap_or(&path).components() {
+                    let Some(name) = component.as_os_str().to_str() else {
+                        // A JSON manifest cannot name this physically present file; refuse it as unmanifested.
+                        return Err(BackupError::UnmanifestedFile(path.to_path_buf()));
+                    };
+                    rel.push(name.to_string());
+                }
+                out.push(rel.join("/"));
             }
-            out.push(rel.join("/"));
+            EntryKind::Other => {}
         }
     }
     Ok(())

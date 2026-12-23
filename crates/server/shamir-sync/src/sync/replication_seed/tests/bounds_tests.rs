@@ -12,9 +12,11 @@ use shamir_db::{ShamirDb, SystemStoreConfig};
 #[cfg(unix)]
 use shamir_query_builder::ddl::{create_index, Tokenizer};
 #[cfg(unix)]
-use shamir_query_builder::doc;
+use shamir_query_builder::dict::LocalFieldDictionary;
 #[cfg(unix)]
 use shamir_query_types::batch::BatchOp;
+#[cfg(unix)]
+use shamir_query_types::read::FieldId;
 #[cfg(unix)]
 use shamir_types::codecs::interned::query_value_to_inner;
 #[cfg(unix)]
@@ -30,6 +32,17 @@ use crate::replication_seed::validate_lengths::validate_lengths;
 #[cfg(unix)]
 use crate::replication_seed::Manifest;
 use crate::replication_seed::{verify, SeedError};
+
+// String-keyed record literal (the pre-interning shape `doc!` used to lower to).
+#[cfg(unix)]
+fn doc_value(
+    name: &str,
+    value: impl Into<shamir_db::types::value::QueryValue>,
+) -> shamir_db::types::value::QueryValue {
+    let mut fields = shamir_db::types::common::new_map();
+    fields.insert(name.to_string(), value.into());
+    shamir_db::types::value::QueryValue::Map(fields)
+}
 
 // Red before the prefix preflight: serde receives forged container size hints
 // (or EOF instead of the explicit pre-allocation bound error).
@@ -227,7 +240,7 @@ async fn sorted_registry_exports_full_descriptors_and_rows() {
         .await
         .unwrap();
     let interner = table.interner_for_test().get().await.unwrap();
-    let payload = query_value_to_inner(&doc! { "body" => "seed row" }.into(), interner)
+    let payload = query_value_to_inner(&doc_value("body", "seed row"), interner)
         .unwrap()
         .to_bytes()
         .unwrap();
@@ -283,15 +296,19 @@ async fn index2_registry_exports_full_descriptors_and_rows() {
         .unwrap();
     let repo = source.get_db("app").unwrap().get_repo("main").unwrap();
     let table = repo.get_table("rows").await.unwrap();
+    let interner = table.interner_for_test().get().await.unwrap();
+    let mut dict = LocalFieldDictionary::new();
+    let key = interner.touch_ind("body").unwrap().into_key();
+    let id = FieldId::new(key.id()).unwrap();
+    dict.touch("body", id).unwrap();
     let BatchOp::CreateIndex(op) = create_index("body_fts", "rows")
-        .fts(vec!["body".to_string()], Tokenizer::Unicode)
+        .fts(&dict, vec!["body".to_string()], Tokenizer::Unicode)
         .unwrap()
     else {
         panic!("builder must produce CreateIndex");
     };
     table.create_index_v2(&op).await.unwrap();
-    let interner = table.interner_for_test().get().await.unwrap();
-    let payload = query_value_to_inner(&doc! { "body" => "seed row" }.into(), interner)
+    let payload = query_value_to_inner(&doc_value("body", "seed row"), interner)
         .unwrap()
         .to_bytes()
         .unwrap();
@@ -392,6 +409,9 @@ async fn descriptor_set_over_budget_refuses_without_truncating() {
     assert_eq!(entries, before);
     assert_eq!(used, limit);
     assert_eq!(table.sorted_indexes_for_test().iter_indexes().len(), 2);
+    // An export refuses a repository nobody wrote to.
+    let gate = repo.tx_gate().await.unwrap();
+    gate.abort_unwritten(gate.assign_next_version());
     let dir = TempDir::new().unwrap();
     let out = dir.path().join("seed");
     let error = export_open_with_index_limit(&source, "app", "main", &out, 1024, limit)

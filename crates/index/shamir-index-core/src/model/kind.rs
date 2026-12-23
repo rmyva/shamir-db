@@ -46,11 +46,10 @@ pub enum TokenizerKind {
 /// list (where available).  Serialises as a lowercase string
 /// (`"english"` / `"russian"` / ...).
 ///
-/// # Bincode ordinal stability: append only
+/// # Ordinal stability: append only
 ///
-/// This enum is persisted via bincode which encodes variants by their
-/// ordinal position.  **Never** reorder or insert variants before
-/// existing ones — only append new languages at the end.
+/// The persisted ordinal is the variant's position: **never** reorder or
+/// insert variants before existing ones — only append new languages at the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StemLanguage {
     // ordinal 0 — DO NOT MOVE
@@ -134,7 +133,7 @@ pub enum VectorMetric {
 /// Vector quantization strategy for an HNSW index (opt-in).
 ///
 /// Descriptor persistence stores this intent as a stable string in the
-/// versioned `IndexDescriptor::options` map, not as a bincode ordinal.
+/// versioned `IndexDescriptor::options` map, not as a variant ordinal.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum VectorQuantization {
     // ordinal 0 — DO NOT MOVE
@@ -164,14 +163,15 @@ pub struct VectorConfig {
     ///
     /// # Serialization
     ///
-    /// `#[serde(skip)]` excludes this field from BOTH the bincode-persisted
+    /// `#[serde(skip)]` excludes this field from BOTH the persisted
     /// `IndexDescriptor` (the `PersistedIndexes` envelope) AND any JSON/msgpack
-    /// serialization. Rationale: bincode 1.3.3 does NOT honour
-    /// `#[serde(default)]` for skipped fields on read (it tries to read the
-    /// field bytes and fails with `UnexpectedEof`), so adding a non-`skip`
-    /// field would break every pre-#411 persisted index descriptor. The
-    /// persistence layer carries intent in `IndexDescriptor::options`; the
-    /// wire operation carries it separately as a string.
+    /// serialization. Rationale: a positional codec (Postcard, like the removed
+    /// bincode generation) does NOT honour `#[serde(default)]` for skipped
+    /// fields on read (it tries to read the field bytes and fails at the end of
+    /// the buffer), so adding a non-`skip` field would break every pre-#411
+    /// persisted index descriptor. The persistence layer carries intent in
+    /// `IndexDescriptor::options`; the wire operation carries it separately as a
+    /// string.
     #[serde(skip)]
     pub quantization: Option<VectorQuantization>,
 }

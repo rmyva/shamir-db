@@ -17,30 +17,32 @@ pub(crate) mod transport;
 pub mod cursor_stream;
 pub mod subscription;
 
-pub use handshake::{login, LoginChannels, LoginMode, LoginOptions, LoginOutcome, LoginScope};
-pub use session::{ApiToken, AuthKind, TokenHttpClient, TokenHttpOptions, TokenWsOptions};
-pub use transport::token::{TokenEndpoint, TokenTrust};
+pub use transport::WssTrust;
 
+pub use api::{KeyEnrollmentChallenge, RestPreparedRequest, RestSession, Signable};
+pub use handshake::{CredentialKey, CredentialSigner, SignFuture, SignerError};
 pub use session::{
-    bound_until, resolve_host, BrowserResumeOptions, BrowserWsOptions, Client, ConnectLocalOptions,
-    ConnectOptions, ResumeLocalOptions, ResumeOptions, SecureResumeOptions,
+    batch_deadline, bound_until, effective_timeout, is_long_operation, request_deadline,
+    resolve_host, BrowserWsOptions, Client, ConnectLocalOptions, ConnectOptions, KeyConnectOptions,
+    KeyLocalOptions, ReconnectLocalOptions, ReconnectOptions, ReconnectState,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
 };
 
 #[cfg(test)]
-pub(crate) use api::admin_request_tag_for_test as admin_request_tag;
+pub(crate) use api::{decode_db_response, encode_request_into};
 #[cfg(test)]
-pub(crate) use api::encode_named_into;
-pub(crate) use api::should_advertise_interner_epochs;
+pub(crate) use api::{decode_replication_status, replication_status_via};
+
 #[cfg(test)]
-pub(crate) use handshake::{
-    resume_wire_exchange, run_scram, verify_resume_identity_proof, ScramRequest,
+pub(crate) use api::TestRequestFrame;
+
+#[cfg(test)]
+pub(crate) use handshake::{run_key_login, run_scram, KeyLoginRequest, ScramRequest};
+#[cfg(test)]
+pub(crate) use session::{
+    test_holder_verifier, TEST_CONNECTION_NONCE, TEST_GENERATION, TEST_GENERATION_NONCE,
+    TEST_HANDLE, TEST_HOLDER_KEY, TEST_INTERNAL_IDENTITY,
 };
-#[cfg(test)]
-pub(crate) use session::entry::resume_security::{
-    read_resume_frame, serialize_resume, ProtectedResumeBuffer,
-};
-#[cfg(test)]
-pub(crate) use session::entry::take_resume_wipes;
 
 #[cfg(test)]
 pub(crate) use transport::{

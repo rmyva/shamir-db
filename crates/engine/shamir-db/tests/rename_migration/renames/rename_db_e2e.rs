@@ -14,6 +14,12 @@
 //! - guards: refuse for a non-existent source (NotFound), refuse when the
 //!   destination already exists, refuse to rename SYSTEM_DB.
 
+use shamir_query_types::read::receipts::{
+    ListIndexesReceipt, SchemaGetReceipt, SchemaReceiptDto, TypedReplyDto,
+};
+use shamir_query_types::read::QueryRecord;
+
+use crate::row_util::ScopeFieldIds;
 use shamir_db::query::batch::{BatchError, BatchRequest, BatchResponse};
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
@@ -22,6 +28,7 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::Insert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::OpSlot;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Helpers
@@ -40,10 +47,7 @@ async fn setup_shamir() -> ShamirDb {
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").engine("in_memory"));
     let _ = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     shamir
@@ -74,6 +78,7 @@ async fn exec_err(shamir: &ShamirDb, db_name: &str, req: &BatchRequest) -> Batch
 #[tokio::test]
 async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     let shamir = setup_shamir().await;
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "main", &["name"]).await;
 
     // Create a table `events` under testdb/main.
     let mut b = Batch::new();
@@ -82,7 +87,7 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     let _ = exec(
         &shamir,
         "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
 
@@ -91,13 +96,16 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     b.id(2);
     b.set_table_schema(
         "sc",
-        ddl::set_table_schema("events")
-            .rules(vec![ddl::field(["name"]).string().required().build()]),
+        ddl::set_table_schema("events").rules(vec![ddl::field(["name"])
+            .string()
+            .required()
+            .build(scope.resolver.as_ref())
+            .unwrap()]),
     );
     let _ = exec(
         &shamir,
         "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
 
@@ -105,14 +113,18 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     for name in ["Alice", "Bob", "Carol"] {
         let mut b = Batch::new();
         b.id(3);
+        b.scopes([scope.scope.clone()]);
         b.insert(
             "ins",
-            Insert::with_repo("main", "events").row(doc! { "name" => name }),
+            Insert::with_repo("main", "events")
+                .row(doc! { "name" => name })
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
         let _ = exec(
             &shamir,
             "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
+            &b.try_build().expect("batch request encoding"),
         )
         .await;
     }
@@ -120,11 +132,18 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     // Build a secondary index on `name`.
     let mut b = Batch::new();
     b.id(4);
-    b.create_index("ix", ddl::create_index("idx_name", "events").field("name"));
+    b.scopes([scope.scope.clone()]);
+    b.create_index(
+        "ix",
+        ddl::create_index("idx_name", "events")
+            .field("name")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
     let _ = exec(
         &shamir,
         "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
 
@@ -135,15 +154,15 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     let resp = exec(
         &shamir,
         "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
     assert_eq!(
-        resp.results["rn"].records[0].get_value_str("renamed_db"),
+        crate::admin_str::admin_get_str(&resp.results[&OpSlot(0)].records[0], 0),
         Some("testdb")
     );
     assert_eq!(
-        resp.results["rn"].records[0].get_value_str("to"),
+        crate::admin_str::admin_get_str(&resp.results[&OpSlot(0)].records[0], 1),
         Some("production")
     );
 
@@ -158,16 +177,22 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     );
 
     // Query the table data under the new db name — all 3 rows intact.
+    let read_scope = crate::scope_util::field_scope(&shamir, "production", "main", &["name"]).await;
     let mut b = Batch::new();
     b.id(6);
-    b.query("all", Query::with_repo("main", "events"));
+    b.scopes([read_scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::with_repo("main", "events").with_scope(std::rc::Rc::clone(&read_scope.resolver)),
+    )
+    .unwrap();
     let resp = exec(
         &shamir,
         "production",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
-    let records = &resp.results["all"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 3, "table data must survive db rename");
 
     // The schema survives the rename — get_table_schema under production
@@ -178,18 +203,27 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     let resp = exec(
         &shamir,
         "production",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
-    let schema_qv = resp.results["gs"].records[0]
-        .as_value()
-        .as_ref()
-        .get("schema")
-        .cloned();
-    assert!(
-        schema_qv.is_some(),
+    let receipt = schema_get_receipt(&resp.results[&OpSlot(0)].records[0]);
+    assert_eq!(
+        receipt.table, "events",
         "schema must survive the db rename (re-keyed via save_table_meta)"
     );
+    // The rule projection itself must survive: non-empty schema, and the
+    // `name` field still carries the required constraint.
+    assert!(
+        !receipt.schema.is_empty(),
+        "rule projection must survive the db rename"
+    );
+    let name_id = read_scope.field_id("name");
+    let name_rule = receipt
+        .schema
+        .iter()
+        .find(|r| r.path.segments().contains(&name_id))
+        .expect("name rule must survive the db rename");
+    assert_eq!(name_rule.constraints.required, Some(true));
 
     // The index still works under the new db name — list_indexes shows it.
     let mut b = Batch::new();
@@ -198,18 +232,16 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     let resp = exec(
         &shamir,
         "production",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
-    let rec = resp.results["ixs"]
-        .records
-        .first()
-        .expect("list_indexes must return a record")
-        .as_value()
-        .into_owned();
-    let found = rec["indexes"]
-        .as_array()
-        .is_some_and(|arr| arr.iter().any(|v| v["name"].as_str() == Some("idx_name")));
+    let receipt = list_indexes_receipt(
+        resp.results[&OpSlot(0)]
+            .records
+            .first()
+            .expect("list_indexes must return a record"),
+    );
+    let found = receipt.indexes.iter().any(|i| i.name == "idx_name");
     assert!(found, "index must still be listed under the new db name");
 
     // Catalogue re-key: load_databases must show `production`, not `testdb`.
@@ -264,32 +296,42 @@ async fn rename_db_rekeys_all_catalogues_and_preserves_data() {
     // Append a new row under the new db name — must be readable.
     let mut b = Batch::new();
     b.id(10);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "ins",
-        Insert::with_repo("main", "events").row(doc! { "name" => "Dave" }),
+        Insert::with_repo("main", "events")
+            .row(doc! { "name" => "Dave" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let _ = exec(
         &shamir,
         "production",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
 
     let mut b = Batch::new();
     b.id(11);
-    b.query("final", Query::with_repo("main", "events"));
+    let read_scope = crate::scope_util::field_scope(&shamir, "production", "main", &["name"]).await;
+    b.scopes([read_scope.scope.clone()]);
+    b.try_query(
+        "final",
+        Query::with_repo("main", "events").with_scope(std::rc::Rc::clone(&read_scope.resolver)),
+    )
+    .unwrap();
     let resp = exec(
         &shamir,
         "production",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
-    let records = &resp.results["final"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 4, "table must have 4 rows after append");
     assert!(
-        records
-            .iter()
-            .any(|r| r.get_value_str("name") == Some("Dave")),
+        records.iter().any(|r| {
+            crate::row_util::row_get_str(r, read_scope.field_id("name")) == Some("Dave")
+        }),
         "appended row must be readable under the new db name"
     );
 }
@@ -344,34 +386,30 @@ async fn rename_db_survives_durable_reopen() {
         // Default engine (fjall when data_root is set) so data survives reopen.
         b.create_repo("cr", ddl::create_repo("main").tables(["items"]));
         let _ = shamir
-            .execute(
-                "olddb",
-                &b.to_request_via_msgpack().expect("batch request encoding"),
-            )
+            .execute("olddb", &b.try_build().expect("batch request encoding"))
             .await;
+        let scope = crate::scope_util::field_scope(&shamir, "olddb", "main", &["sku"]).await;
 
         // Insert a row.
         let mut b = Batch::new();
         b.id(3);
+        b.scopes([scope.scope.clone()]);
         b.insert(
             "ins",
-            Insert::with_repo("main", "items").row(doc! { "sku" => "A-1" }),
+            Insert::with_repo("main", "items")
+                .row(doc! { "sku" => "A-1" })
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
         let _ = shamir
-            .execute(
-                "olddb",
-                &b.to_request_via_msgpack().expect("batch request encoding"),
-            )
+            .execute("olddb", &b.try_build().expect("batch request encoding"))
             .await;
 
         let mut b = Batch::new();
         b.id(4);
         b.rename_db("rn", ddl::rename_db("olddb", "newdb"));
         let _ = shamir
-            .execute(
-                "olddb",
-                &b.to_request_via_msgpack().expect("batch request encoding"),
-            )
+            .execute("olddb", &b.try_build().expect("batch request encoding"))
             .await;
 
         // Flush MemBuffer-wrapped stores so the catalogue re-key is
@@ -411,7 +449,7 @@ async fn rename_db_survives_durable_reopen() {
     );
     assert_eq!(
         newdb_repo.get("engine").and_then(|v| v.as_str()),
-        Some("fjall_raw"), // raw DDL repos reboot raw (atomic-batch capable)
+        Some("fjall"),
         "engine must be preserved across rename + reopen"
     );
 
@@ -426,24 +464,27 @@ async fn rename_db_survives_durable_reopen() {
     );
 
     // Query the table data under the new db name — the row is intact.
+    let read_scope = crate::scope_util::field_scope(&shamir, "newdb", "main", &["sku"]).await;
     let mut b = Batch::new();
     b.id(10);
-    b.query("all", Query::with_repo("main", "items"));
+    b.scopes([read_scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::with_repo("main", "items").with_scope(std::rc::Rc::clone(&read_scope.resolver)),
+    )
+    .unwrap();
     let resp = shamir
-        .execute(
-            "newdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("newdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    let records = &resp.results["all"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         1,
         "table data must survive rename + reopen (1 row)"
     );
     assert_eq!(
-        records[0].get_value_str("sku"),
+        crate::row_util::row_get_str(&records[0], read_scope.field_id("sku")),
         Some("A-1"),
         "the inserted row must be intact"
     );
@@ -470,14 +511,17 @@ async fn rename_db_refuses_source_absent() {
     let err = exec_err(
         &shamir,
         "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
-    assert!(
-        matches!(err, BatchError::QueryError { .. }),
-        "expected QueryError for source-absent, got {:?}",
-        err
-    );
+    match err {
+        BatchError::QueryError { code, .. } => assert_eq!(
+            code.as_deref(),
+            Some("unknown_db"),
+            "a missing source database must carry the typed unknown_db code"
+        ),
+        other => panic!("expected QueryError for source-absent, got {other:?}"),
+    }
 }
 
 /// Renaming onto an existing db name is refused with a QueryError.
@@ -492,7 +536,7 @@ async fn rename_db_refuses_destination_exists() {
     let err = exec_err(
         &shamir,
         "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
     assert!(
@@ -513,7 +557,7 @@ async fn rename_db_refuses_system_db() {
     let err = exec_err(
         &shamir,
         "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
     assert!(
@@ -539,6 +583,7 @@ async fn rename_db_refuses_system_db() {
 #[tokio::test]
 async fn rename_db_preserves_table_data_on_same_handle() {
     let shamir = setup_shamir().await;
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "main", &["id", "label"]).await;
 
     let mut b = Batch::new();
     b.id(1);
@@ -546,21 +591,25 @@ async fn rename_db_preserves_table_data_on_same_handle() {
     let _ = exec(
         &shamir,
         "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
 
     // Insert a row.
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "ins",
-        Insert::with_repo("main", "records").row(doc! { "id" => 42i64, "label" => "hello" }),
+        Insert::with_repo("main", "records")
+            .row(doc! { "id" => 42i64, "label" => "hello" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let _ = exec(
         &shamir,
         "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
 
@@ -571,24 +620,30 @@ async fn rename_db_preserves_table_data_on_same_handle() {
     let _ = exec(
         &shamir,
         "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
 
     // Read under the new name.
+    let read_scope = crate::scope_util::field_scope(&shamir, "renamed", "main", &["label"]).await;
     let mut b = Batch::new();
     b.id(4);
-    b.query("q", Query::with_repo("main", "records"));
+    b.scopes([read_scope.scope.clone()]);
+    b.try_query(
+        "q",
+        Query::with_repo("main", "records").with_scope(std::rc::Rc::clone(&read_scope.resolver)),
+    )
+    .unwrap();
     let resp = exec(
         &shamir,
         "renamed",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        &b.try_build().expect("batch request encoding"),
     )
     .await;
-    let records = &resp.results["q"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 1, "row must be found under the new db name");
     assert_eq!(
-        records[0].get_value_str("label"),
+        crate::row_util::row_get_str(&records[0], read_scope.field_id("label")),
         Some("hello"),
         "data must be intact on the same physical handle"
     );
@@ -618,13 +673,35 @@ async fn rename_db_wire_shape() {
         rename_db: "old".to_string(),
         to: "new".to_string(),
     });
-    let bytes = rmp_serde::to_vec_named(&batch_op).unwrap();
-    let decoded: BatchOp = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = shamir_query_types::wire::codec::wire_encode(&batch_op).unwrap();
+    let decoded: BatchOp = shamir_query_types::wire::codec::wire_decode(&bytes).unwrap();
     match decoded {
         BatchOp::RenameDb(op) => {
             assert_eq!(op.rename_db, "old");
             assert_eq!(op.to, "new");
         }
         other => panic!("decoded to {:?}, expected RenameDb", other),
+    }
+}
+
+// ─── Typed reply unwrappers (numeric wire) ──────────────────────────────
+
+fn schema_get_receipt(rec: &QueryRecord) -> SchemaGetReceipt {
+    match rec {
+        QueryRecord::TypedReply(dto) => match &**dto {
+            TypedReplyDto::SchemaReceipt(SchemaReceiptDto::Get(receipt)) => receipt.clone(),
+            other => panic!("expected a SchemaReceipt::Get typed reply, got: {other:?}"),
+        },
+        other => panic!("expected a typed reply record, got: {other:?}"),
+    }
+}
+
+fn list_indexes_receipt(rec: &QueryRecord) -> ListIndexesReceipt {
+    match rec {
+        QueryRecord::TypedReply(dto) => match &**dto {
+            TypedReplyDto::ListIndexes(receipt) => receipt.clone(),
+            other => panic!("expected a ListIndexes typed reply, got: {other:?}"),
+        },
+        other => panic!("expected a typed reply record, got: {other:?}"),
     }
 }

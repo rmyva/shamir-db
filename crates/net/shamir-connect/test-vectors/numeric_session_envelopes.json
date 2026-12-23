@@ -1,0 +1,30 @@
+[
+  {
+    "name": "session-envelope-request",
+    "family": "session-envelope",
+    "type": "RequestEnvelope",
+    "kind": "accept",
+    "hex": "9400c420000000000000000000000000000000000000000000000000000000000000000007c402aabb"
+  },
+  {
+    "name": "session-envelope-response",
+    "family": "session-envelope",
+    "type": "ResponseEnvelope",
+    "kind": "accept",
+    "hex": "930107c402aabb"
+  },
+  {
+    "name": "session-envelope-error",
+    "family": "session-envelope",
+    "type": "ErrorEnvelope",
+    "kind": "accept",
+    "hex": "9302c0af696e76616c69645f72657175657374"
+  },
+  {
+    "name": "session-envelope-push-ready",
+    "family": "session-envelope",
+    "type": "PushEnvelope",
+    "kind": "accept",
+    "hex": "920383000301010202"
+  }
+]

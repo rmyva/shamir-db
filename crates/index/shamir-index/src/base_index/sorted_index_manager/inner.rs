@@ -1,16 +1,30 @@
-use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use bytes::Bytes;
+
+use super::covering::extract_and_encode;
+use super::scan::ReadState;
 use super::SortedIndexDefinition;
-use crate::base_index::sorted_index_definition::{
-    SortedIndexDefinitionNoState, SortedIndexDefinitionV1,
+use crate::durable_family::{
+    self, FAMILY_SORTED_DEFS, FAMILY_SORTED_DROP, MAX_INDEX_METADATA_BYTES,
 };
 use shamir_storage::error::DbResult;
 use shamir_storage::types::Store;
+use shamir_types::core::sort_codec;
+use shamir_types::record_view::RecordRef;
 use shamir_types::types::common::THasher;
 use shamir_types::types::record_id::RecordId;
+
+/// What is known of whether every row holds a value the index posts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowProof {
+    /// True for the latest rows and for every version from `since` on.
+    Holds { since: u64 },
+    /// A row without a value was seen. Kept until restart or a new CREATE.
+    Broken,
+}
 
 /// Manages a set of sorted indexes for one table.
 ///
@@ -141,6 +155,8 @@ pub struct SortedIndexManager {
     /// is: a write applied through one clone's commit pipeline must advance
     /// the high-water for every other clone's `read_as_of` gate read.
     pub(super) last_mutation_version: Arc<scc::HashMap<u64, AtomicU64, THasher>>,
+    /// Per index; not persisted. No entry: a loaded index not yet counted.
+    pub(super) row_proofs: Arc<scc::HashMap<u64, RowProof, THasher>>,
 
     /// P0-3b (#972): in-memory mirror of the persisted tombstone set for
     /// in-progress DROP INDEX operations on the SORTED family. When
@@ -236,6 +252,8 @@ pub struct SortedIndexManager {
     /// `crate::reader_drain_gate`'s module doc for the full design (flag +
     /// counter + reader back-off, not epoch-parity RCU).
     pub(super) reader_gate: crate::reader_drain_gate::ReaderDrainGate,
+    /// What a read may not take, and the floor for indexes loaded from disk.
+    pub(super) read_state: Arc<ReadState>,
 }
 
 impl Clone for SortedIndexManager {
@@ -250,12 +268,14 @@ impl Clone for SortedIndexManager {
             indexes: Arc::clone(&self.indexes),
             generation: Arc::clone(&self.generation),
             last_mutation_version: Arc::clone(&self.last_mutation_version),
+            row_proofs: Arc::clone(&self.row_proofs),
             dropping_sorted: Arc::clone(&self.dropping_sorted),
             drop_index_pause_hook: Arc::clone(&self.drop_index_pause_hook),
             drop_index_post_sweep_hook: Arc::clone(&self.drop_index_post_sweep_hook),
             renaming_sorted: Arc::clone(&self.renaming_sorted),
             rename_rekey_pause_hook: Arc::clone(&self.rename_rekey_pause_hook),
             reader_gate: self.reader_gate.clone(),
+            read_state: Arc::clone(&self.read_state),
         }
     }
 }
@@ -281,12 +301,14 @@ impl SortedIndexManager {
             )),
             generation: Arc::new(AtomicU64::new(0)),
             last_mutation_version: Arc::new(scc::HashMap::with_hasher(THasher::default())),
+            row_proofs: Arc::new(scc::HashMap::with_hasher(THasher::default())),
             dropping_sorted: Arc::new(Mutex::new(BTreeSet::new())),
             drop_index_pause_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
             drop_index_post_sweep_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
             renaming_sorted: Arc::new(Mutex::new(BTreeMap::new())),
             rename_rekey_pause_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
             reader_gate: crate::reader_drain_gate::ReaderDrainGate::new(),
+            read_state: Arc::new(ReadState::default()),
         };
         m.load().await?;
         // P0-3b (#972): resume any in-progress DROP INDEX operations that were
@@ -399,10 +421,11 @@ impl SortedIndexManager {
     /// bumped THIS index's counter before the observation, and this
     /// Acquire load is guaranteed to see it (or a later value).
     pub fn last_mutation_version(&self, name_interned: u64) -> u64 {
-        match self.last_mutation_version.get_sync(&name_interned) {
+        let seen = match self.last_mutation_version.get_sync(&name_interned) {
             Some(entry) => entry.get().load(Ordering::Acquire),
             None => 0,
-        }
+        };
+        seen.max(self.restart_floor(name_interned))
     }
 
     /// F-67 (#893): advance the mutation high-water for ONE specific index
@@ -483,6 +506,13 @@ impl SortedIndexManager {
     /// directly, but a future retry safely could) is a no-op state-wise.
     pub async fn mark_ready_at(&self, name_interned: u64, table_version: u64) -> DbResult<()> {
         self.note_mutation_at_version(name_interned, table_version);
+        // A rebuilt index says nothing about rows older than this.
+        if let Some(mut entry) = self.row_proofs.get_sync(&name_interned) {
+            let proof = entry.get_mut();
+            if let RowProof::Holds { since } = proof {
+                *since = (*since).max(table_version);
+            }
+        }
         let mut found = false;
         self.indexes.rcu(|cur| {
             let mut new_vec: Vec<SortedIndexDefinition> = (*cur).clone();
@@ -593,9 +623,21 @@ impl SortedIndexManager {
     /// the caller scans the table and calls `insert_entry` for each
     /// existing record.
     ///
-    /// Last-write-wins matches the previous `DashMap::insert` semantics:
-    /// if a definition with the same `name_interned` exists, it is
-    /// replaced in-place; otherwise appended.
+    /// #2205 (same-name direct-create race): registration is now
+    /// add-if-ABSENT — an existing same-`name_interned` definition is
+    /// rejected with `DbError::KeyExists` and NOTHING is modified (no
+    /// generation bump, no persist). The historical last-write-wins
+    /// `DashMap::insert` replacement is gone: a second same-name register
+    /// (raw `SortedIndexManager` is publicly reachable via
+    /// `TableManager::sorted_indexes()`) must not silently overwrite an
+    /// in-flight `Building` definition nor re-register over a live one —
+    /// otherwise the first build's name-keyed `mark_ready_at` flip could
+    /// prematurely publish the foreign definition. Legitimate
+    /// register-over-the-same-name flows all DROP first (doctor `repair`
+    /// drops every definition before its `register` loop; the p03b
+    /// drop-then-recreate flow), so the reject-if-present guard does not
+    /// affect them. Atomic: the check and the insert are one `rcu` CAS
+    /// pass, so no check-then-act window exists.
     pub async fn register(&self, def: SortedIndexDefinition) -> DbResult<()> {
         // P0-3b (#972) sub-bug 3b: reject CREATE for a name whose DROP is
         // still in flight — a tombstoned name has had (or is having) its
@@ -609,17 +651,34 @@ impl SortedIndexManager {
                 def.name_interned
             )));
         }
+        // Before the publish, so a writer that sees the definition can only
+        // take the proof away. CREATE is serialised by the DDL barrier.
+        if self.find_by_name_interned(def.name_interned).is_none() {
+            self.set_row_proof(def.name_interned, RowProof::Holds { since: 0 });
+        }
+        let rejected = std::cell::Cell::new(None);
         self.indexes.rcu(|cur| {
+            rejected.set(None);
             let mut new_vec: Vec<SortedIndexDefinition> = (*cur).clone();
-            match new_vec
+            if let Some(existing) = new_vec
                 .iter()
-                .position(|d| d.name_interned == def.name_interned)
+                .find(|d| d.name_interned == def.name_interned)
             {
-                Some(pos) => new_vec[pos] = def.clone(),
-                None => new_vec.push(def.clone()),
+                rejected.set(Some(existing.clone()));
+                return (*cur).clone();
             }
+            new_vec.push(def.clone());
             new_vec
         });
+        if let Some(existing) = rejected.into_inner() {
+            return Err(shamir_storage::error::DbError::KeyExists(format!(
+                "sorted index '{}' already exists (state={:?}, instance_epoch={}); \
+                 a CREATE SORTED INDEX may not overlap an in-flight or completed \
+                 same-name registration — drop the existing index first or use \
+                 a different name",
+                existing.name_interned, existing.state, existing.instance_epoch
+            )));
+        }
         // F-50 Step 2 (#870): the queryable def set changed — advance the
         // generation so the commit pipeline's re-derivation gate fires for
         // any tx that staged before this register.
@@ -633,13 +692,9 @@ impl SortedIndexManager {
 
     pub(super) async fn persist_defs(&self) -> DbResult<()> {
         let defs: Vec<SortedIndexDefinition> = self.iter_indexes();
-        let bytes = bincode::serialize(&defs).map_err(|e| {
-            shamir_storage::error::DbError::Codec(format!("sorted-index defs encode: {e}"))
-        })?;
+        let bytes = durable_family::seal(FAMILY_SORTED_DEFS, &defs)?;
         let sys_id = RecordId::system("sorted_indexes");
-        self.info_store
-            .set(sys_id.to_bytes().into(), Bytes::from(bytes))
-            .await?;
+        self.info_store.set(sys_id.to_bytes().into(), bytes).await?;
         Ok(())
     }
 
@@ -658,48 +713,19 @@ impl SortedIndexManager {
         if bytes.is_empty() {
             return Ok(());
         }
-        // F-72 (#899): three-tier decode, try current shape first, falling
-        // back to progressively older shapes — mirrors
-        // `persistence::load_index2_metadata`'s pattern (see
-        // `sorted_index_definition.rs`'s `state` field doc for why
-        // `#[serde(default)]` alone does NOT rescue a pre-`state` blob under
-        // this workspace's pinned bincode). Tier 2 (`SortedIndexDefinitionNoState`)
-        // handles a blob written after covering indexes but before F-72's
-        // `state` field; tier 3 (`SortedIndexDefinitionV1`) handles the
-        // original pre-covering-index shape. A legacy tier's definitions are
-        // lifted to `state = Ready` — every pre-`state` persisted index was,
-        // by definition, fully built.
-        let defs: Vec<SortedIndexDefinition> =
-            match bincode::deserialize::<Vec<SortedIndexDefinition>>(bytes.as_ref()) {
-                Ok(d) => d,
-                Err(new_err) => {
-                    match bincode::deserialize::<Vec<SortedIndexDefinitionNoState>>(bytes.as_ref())
-                    {
-                        Ok(no_state) => {
-                            log::warn!(
-                                "sorted-index defs: decoded with pre-`state` legacy fallback \
-                                 ({} definition(s) lifted to state=Ready). New-shape decode \
-                                 error: {}",
-                                no_state.len(),
-                                new_err
-                            );
-                            no_state
-                                .into_iter()
-                                .map(SortedIndexDefinition::from)
-                                .collect()
-                        }
-                        Err(_) => {
-                            let v1s: Vec<SortedIndexDefinitionV1> =
-                                bincode::deserialize(bytes.as_ref()).map_err(|e| {
-                                    shamir_storage::error::DbError::Codec(format!(
-                                        "sorted-index defs decode: {e}"
-                                    ))
-                                })?;
-                            v1s.into_iter().map(SortedIndexDefinition::from).collect()
-                        }
-                    }
-                }
-            };
+        // One format, one decoder (design §3: never "try postcard then
+        // bincode"). The three pre-`state` / pre-F-71 / pre-covering legacy
+        // shapes this loader used to lift to `state = Ready` are gone: their
+        // bytes do not carry this crate's `SDBI` framing, so they are refused
+        // with a typed error naming the unsupported old format. Lifting them
+        // silently is exactly what the old four-tier chain did, and it cannot
+        // be told apart from a truncated current record by byte position.
+        let defs: Vec<SortedIndexDefinition> = durable_family::open::<Vec<SortedIndexDefinition>>(
+            FAMILY_SORTED_DEFS,
+            "system:sorted_indexes",
+            bytes.as_ref(),
+            MAX_INDEX_METADATA_BYTES,
+        )?;
         // Last-write-wins dedup by name_interned (matches the previous
         // DashMap::insert loop, on disk Vec is already deduped via
         // persist_defs / iter_indexes but we defensively dedup here too).
@@ -728,6 +754,7 @@ impl SortedIndexManager {
         // further) default for data written before this fix shipped.
         for def in &new_vec {
             self.note_mutation_at_version(def.name_interned, def.ready_at_version);
+            self.mark_loaded(def.name_interned);
         }
         self.indexes.store(new_vec);
         Ok(())
@@ -787,12 +814,11 @@ impl SortedIndexManager {
             self.persist_defs().await?;
         }
 
-        // Clear the tombstone (write empty Vec<u64>; the load path treats
-        // empty-vec and NotFound identically — cheaper than a remove).
-        let empty = bincode::serialize(&Vec::<u64>::new())
-            .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
+        // Clear the tombstone (write an empty framed Vec<u64>; the load path
+        // treats empty-vec and NotFound identically — cheaper than a remove).
+        let empty = durable_family::seal(FAMILY_SORTED_DROP, &Vec::<u64>::new())?;
         let key = RecordId::system("sidx_drop").to_bytes();
-        self.info_store.set(key.into(), Bytes::from(empty)).await?;
+        self.info_store.set(key.into(), empty).await?;
 
         log::info!(
             "P0-3b (#972): recovery complete — {} sorted DROP(s) finalized",
@@ -800,5 +826,142 @@ impl SortedIndexManager {
         );
 
         Ok(())
+    }
+}
+
+// Physical key layout shared by the planner and the readers.
+impl SortedIndexManager {
+    fn row_proof(&self, name_interned: u64) -> Option<RowProof> {
+        self.row_proofs.read_sync(&name_interned, |_, proof| *proof)
+    }
+
+    pub(super) fn set_row_proof(&self, name_interned: u64, proof: RowProof) {
+        *self
+            .row_proofs
+            .entry_sync(name_interned)
+            .or_insert(proof)
+            .get_mut() = proof;
+    }
+
+    /// Whether every row of the table is known to hold a non-null value the
+    /// index posts.
+    pub fn holds_every_row(&self, name_interned: u64) -> bool {
+        matches!(self.row_proof(name_interned), Some(RowProof::Holds { .. }))
+    }
+
+    /// [`holds_every_row`](Self::holds_every_row) for the rows as of `version`.
+    pub fn holds_every_row_since(&self, name_interned: u64, version: u64) -> bool {
+        matches!(
+            self.row_proof(name_interned),
+            Some(RowProof::Holds { since }) if since <= version
+        )
+    }
+
+    /// Whether no row without a value has been seen.
+    pub fn may_hold_every_row(&self, name_interned: u64) -> bool {
+        self.row_proof(name_interned) != Some(RowProof::Broken)
+    }
+
+    /// Whether the index still waits for its rows to be counted.
+    pub fn row_proof_open(&self, name_interned: u64) -> bool {
+        self.row_proof(name_interned).is_none()
+    }
+
+    /// Outcome of a count taken with writers held out, current at `version`.
+    /// A row seen without a value while it ran wins.
+    pub fn record_row_count(&self, name_interned: u64, every_row: bool, version: u64) {
+        if every_row {
+            let _ = self
+                .row_proofs
+                .entry_sync(name_interned)
+                .or_insert(RowProof::Holds { since: version });
+        } else {
+            self.set_row_proof(name_interned, RowProof::Broken);
+        }
+    }
+
+    /// Whether `record` has a value other than null that the index posts.
+    pub fn posts_value(
+        &self,
+        field_path: &[u64],
+        record: &(impl RecordRef + ?Sized),
+    ) -> DbResult<bool> {
+        Ok(extract_and_encode(record, field_path)?
+            .is_some_and(|encoded| !sort_codec::is_null(&encoded)))
+    }
+
+    /// Break the proof when a planned row has no such value: also before a
+    /// count, which a transaction staged earlier would otherwise slip past.
+    pub(super) fn note_row(&self, name_interned: u64, encoded: Option<&[u8]>) {
+        if encoded.is_none_or(sort_codec::is_null) && self.may_hold_every_row(name_interned) {
+            self.set_row_proof(name_interned, RowProof::Broken);
+        }
+    }
+
+    /// Build inclusive (lower, upper) physical-key bounds for one
+    /// sorted-index range query.
+    ///
+    /// - `start_encoded = None` → lower = `prefix` itself (start of
+    ///   the index's keyspace).
+    /// - `end_encoded = None` → upper = `prefix || [0xFF; 64]`,
+    ///   strictly greater than any real entry in this prefix and
+    ///   strictly less than the start of the next prefix
+    ///   (`name_interned + 1`), so it correctly bounds "everything in
+    ///   this index" without leaking into neighbours.
+    /// - Otherwise the bounds are `prefix || encoded[ || 0xFF×16]`.
+    pub(super) fn range_bounds(
+        &self,
+        prefix: &Bytes,
+        start_encoded: Option<&[u8]>,
+        end_encoded: Option<&[u8]>,
+    ) -> (Bytes, Bytes) {
+        let lower = match start_encoded {
+            Some(enc) => {
+                let mut k = Vec::with_capacity(prefix.len() + enc.len());
+                k.extend_from_slice(prefix);
+                k.extend_from_slice(enc);
+                Bytes::from(k)
+            }
+            None => prefix.clone(),
+        };
+        let upper = match end_encoded {
+            Some(enc) => {
+                let mut k = Vec::with_capacity(prefix.len() + enc.len() + 16);
+                k.extend_from_slice(prefix);
+                k.extend_from_slice(enc);
+                k.extend_from_slice(
+                    &shamir_types::core::sorted_index_layout::inclusive_hi_suffix(),
+                );
+                Bytes::from(k)
+            }
+            None => {
+                let mut k = Vec::with_capacity(prefix.len() + 64);
+                k.extend_from_slice(prefix);
+                k.extend_from_slice(&[0xFFu8; 64]);
+                Bytes::from(k)
+            }
+        };
+        (lower, upper)
+    }
+
+    /// Prefix common to every entry of one sorted index.
+    pub(super) fn entry_prefix(&self, name_interned: u64) -> Bytes {
+        Bytes::copy_from_slice(&shamir_types::core::sorted_index_layout::sorted_prefix(
+            name_interned,
+        ))
+    }
+
+    /// Full entry key for one (value, record_id) pair.
+    pub(super) fn build_entry_key(
+        &self,
+        name_interned: u64,
+        encoded_value: &[u8],
+        record_id: &RecordId,
+    ) -> Bytes {
+        Bytes::from(shamir_types::core::sorted_index_layout::sorted_posting_key(
+            name_interned,
+            encoded_value,
+            record_id.as_bytes(),
+        ))
     }
 }

@@ -2,11 +2,92 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
+use shamir_connect::common::key_login::canonical_authority;
+use shamir_query_types::admin::schema_migration::SchemaMigrationAdminOp;
+use shamir_query_types::batch::{BatchOp, BatchRequest};
+use shamir_query_types::wire::DbRequest;
 use zeroize::Zeroizing;
 
-use crate::client::transport::token::TokenTrust;
+use crate::client::handshake::CredentialKey;
+use crate::client::transport::WssTrust;
 use crate::error::ClientError;
+
+/// Deadline of the TCP or IPC dial when `connect_timeout` is `None`.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Deadline of the whole login or reconnect when `handshake_timeout` is `None`.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Deadline of one request when `request_timeout` is `None`: above the server's
+/// default execution limit of 30 s, so a slow batch is bounded by the server.
+/// A long operation ([`is_long_operation`]) has no default.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// The deadline a timeout option stands for, the same rule in every SDK:
+/// `None` takes `default`, zero is no deadline.
+pub fn effective_timeout(option: Option<Duration>, default: Option<Duration>) -> Option<Duration> {
+    match option {
+        None => default,
+        Some(limit) => Some(limit).filter(|d| !d.is_zero()),
+    }
+}
+
+/// Whether the server's work for `op` grows with the stored data or compiles
+/// code. It replies only when done, so a request that carries it has no default
+/// deadline, in every SDK.
+pub fn is_long_operation(op: &BatchOp) -> bool {
+    match op {
+        BatchOp::CreateIndex(_)
+        | BatchOp::RenameIndex(_)
+        | BatchOp::RenameTable(_)
+        | BatchOp::SetTableSchema(_)
+        | BatchOp::AddSchemaRule(_)
+        | BatchOp::RemoveSchemaRule(_)
+        | BatchOp::StartMigration(_)
+        | BatchOp::CommitMigration(_)
+        | BatchOp::PurgeHistory(_)
+        | BatchOp::CreateFunction(_)
+        | BatchOp::AlterFunction(_)
+        | BatchOp::CheckFunction(_)
+        | BatchOp::CreateValidator(_) => true,
+        BatchOp::ApplicationSchema(admin) => matches!(
+            admin,
+            SchemaMigrationAdminOp::ApplyApplicationSchemaMigration(_)
+        ),
+        BatchOp::Batch(sub) => long_batch(&sub.batch),
+        BatchOp::ForEach(for_each) => long_batch(&for_each.batch),
+        _ => false,
+    }
+}
+
+fn long_batch(batch: &BatchRequest) -> bool {
+    batch
+        .queries
+        .values()
+        .any(|entry| is_long_operation(&entry.op))
+}
+
+/// The deadline of one request under a `request_timeout` option: a given value
+/// always applies (zero is none); unset is [`DEFAULT_REQUEST_TIMEOUT`], or none
+/// for a long operation.
+pub fn request_deadline(option: Option<Duration>, request: &DbRequest) -> Option<Duration> {
+    match request {
+        DbRequest::Execute { batch, .. } | DbRequest::TxExecute { batch, .. } => {
+            batch_deadline(option, batch)
+        }
+        _ => effective_timeout(option, Some(DEFAULT_REQUEST_TIMEOUT)),
+    }
+}
+
+/// [`request_deadline`] of a request that carries `batch`.
+pub fn batch_deadline(option: Option<Duration>, batch: &BatchRequest) -> Option<Duration> {
+    effective_timeout(
+        option,
+        (!long_batch(batch)).then_some(DEFAULT_REQUEST_TIMEOUT),
+    )
+}
 
 /// Connection parameters.
 #[derive(Clone)]
@@ -29,28 +110,28 @@ pub struct ConnectOptions {
     /// `ServerIdentityChanged`). When `None`, requires
     /// `accept_new_host = true` and captures the pin during handshake;
     /// retrieve it via [`Client::server_pub_key_pin`] for persistence.
+    /// Without either, the login fails with [`ClientError::UnknownServer`],
+    /// which carries the presented pin.
     pub trusted_pin: Option<[u8; 32]>,
     /// Deadline for establishing the underlying TCP connection
-    /// ([`TcpStream::connect`]). `Some(d)` bounds the connect attempt and
-    /// returns [`ClientError::ConnectTimeout`] if the socket does not
-    /// connect within `d`. `None` (the default for existing callers)
-    /// preserves the prior unbounded-wait behaviour — the OS TCP stack's
-    /// own timeout is the only bound. Mirrors the TS SDK's
-    /// `connectTimeoutMs`.
+    /// ([`TcpStream::connect`]). `None` is [`DEFAULT_CONNECT_TIMEOUT`], zero
+    /// is no deadline (the OS TCP stack is the only bound), otherwise the
+    /// attempt fails with [`ClientError::ConnectTimeout`] after that long.
+    /// Mirrors the TS SDK's `connectTimeoutMs`.
     pub connect_timeout: Option<std::time::Duration>,
     /// Deadline for the WHOLE TCP→TLS→SCRAM handshake ([`Client::connect`]).
-    /// `Some(d)` bounds the TLS handshake and the SCRAM frame awaits —
-    /// previously only the TCP connect was bounded, leaving the TLS and
-    /// SCRAM awaits unbounded (RV-CLIENT-NODE-1CFB3796). Elapsing returns
-    /// [`ClientError::HandshakeTimeout`]. `None` (the default for existing
-    /// callers) preserves the prior unbounded behaviour.
+    /// `Some(d)` bounds the TLS handshake and the SCRAM frame awaits
+    /// (RV-CLIENT-NODE-1CFB3796); elapsing returns
+    /// [`ClientError::HandshakeTimeout`]. `None` is
+    /// [`DEFAULT_HANDSHAKE_TIMEOUT`], zero is no deadline.
     pub handshake_timeout: Option<std::time::Duration>,
     /// Deadline for a single request/response round-trip in
-    /// [`Client::execute`]/[`Client::ping`]/etc. `Some(d)` bounds the
-    /// response await and returns [`ClientError::RequestTimeout`] if no
-    /// response arrives within `d`. `None` (the default) preserves the
-    /// prior unbounded-wait behaviour. Mirrors the TS SDK's
-    /// `requestTimeoutMs`.
+    /// [`Client::execute`]/[`Client::ping`]/etc.; no reply in time is
+    /// [`ClientError::RequestTimeout`], and a sent write then has an unknown
+    /// outcome. `None` is [`DEFAULT_REQUEST_TIMEOUT`], except that a long
+    /// operation ([`is_long_operation`]) then has no deadline; zero is no
+    /// deadline at all; a given value applies to every request. Mirrors the TS
+    /// SDK's `requestTimeoutMs`.
     pub request_timeout: Option<std::time::Duration>,
 }
 
@@ -95,66 +176,6 @@ pub async fn resolve_host(host: &str, port: u16) -> Result<SocketAddr, ClientErr
     })
 }
 
-/// Options for fast session resumption via a previously-issued ticket.
-///
-/// Obtain the ticket and `pinned_hash` from a prior [`Client::connect`] via
-/// [`Client::resumption_ticket`] and [`Client::server_pub_key_pin`].
-///
-/// The ticket is an ordinary `Vec`: retaining these options, or dropping the
-/// future returned by `Client::resume` before its first poll, does not wipe it.
-/// Prefer [`SecureResumeOptions`] for retained or cancellable options. Rust-owned
-/// protection does not erase copies held by JavaScript or other foreign callers.
-pub struct ResumeOptions {
-    /// Server address (host:port).
-    pub addr: SocketAddr,
-    /// SNI hostname for TLS.
-    pub server_name: String,
-    /// Resumption ticket bytes obtained from a prior session.
-    pub ticket: Vec<u8>,
-    /// `SHA256(server_ed25519_pub_key)` pinned during the initial connection.
-    /// The resumed session will carry the same pin.
-    pub pinned_hash: [u8; 32],
-}
-
-/// Resumption options whose Rust-owned ticket is wiped on drop, including
-/// when retained or when an unpolled resume future is cancelled. This does not
-/// wipe copies owned by JavaScript or other foreign callers.
-pub struct SecureResumeOptions {
-    /// Server address (host:port).
-    pub addr: SocketAddr,
-    /// SNI hostname for TLS.
-    pub server_name: String,
-    /// Resumption ticket, wiped when its owner is dropped.
-    pub ticket: Zeroizing<Vec<u8>>,
-    /// Pinned SHA256 of the server identity key.
-    pub pinned_hash: [u8; 32],
-}
-
-/// Resumption options for [`Client::resume_local`] (local IPC: Unix domain
-/// socket / Windows Named Pipe, binding mode 0x00). The ticket is wiped on
-/// drop; there is no TLS and no server name.
-pub struct ResumeLocalOptions {
-    /// Raw platform endpoint, as in [`ConnectLocalOptions::addr`].
-    pub addr: String,
-    /// Resumption ticket, wiped when its owner is dropped.
-    pub ticket: Zeroizing<Vec<u8>>,
-    /// Pinned SHA256 of the server identity key; the resumed session carries it.
-    pub pinned_hash: [u8; 32],
-    /// Deadline for establishing the IPC connection (`None` = unbounded).
-    pub connect_timeout: Option<std::time::Duration>,
-}
-
-impl From<ResumeOptions> for SecureResumeOptions {
-    fn from(opts: ResumeOptions) -> Self {
-        Self {
-            addr: opts.addr,
-            server_name: opts.server_name,
-            ticket: Zeroizing::new(opts.ticket),
-            pinned_hash: opts.pinned_hash,
-        }
-    }
-}
-
 /// Connection parameters for [`Client::connect_local`] — local IPC
 /// transport (Unix domain socket / Windows Named Pipe), spec
 /// TRANSPORT_UNIX.md. No TLS, no `server_name`/CA — the OS-level access
@@ -177,6 +198,9 @@ pub struct ConnectLocalOptions {
     /// Deadline for establishing the underlying IPC connection — see
     /// [`ConnectOptions::connect_timeout`].
     pub connect_timeout: Option<std::time::Duration>,
+    /// Deadline for the WHOLE handshake — see
+    /// [`ConnectOptions::handshake_timeout`].
+    pub handshake_timeout: Option<std::time::Duration>,
     /// Deadline for a single request/response round-trip — see
     /// [`ConnectOptions::request_timeout`].
     pub request_timeout: Option<std::time::Duration>,
@@ -201,11 +225,11 @@ pub struct BrowserWsOptions {
     /// the header is omitted entirely (and is refused by the listener).
     pub origin: String,
     /// Which certificate authorities the TLS connection trusts.
-    pub trust: TokenTrust,
+    pub trust: WssTrust,
 }
 
 impl BrowserWsOptions {
-    pub fn new(inner: ConnectOptions, origin: impl Into<String>, trust: TokenTrust) -> Self {
+    pub fn new(inner: ConnectOptions, origin: impl Into<String>, trust: WssTrust) -> Self {
         Self {
             inner,
             origin: origin.into(),
@@ -218,7 +242,7 @@ impl BrowserWsOptions {
         self
     }
 
-    pub fn with_trust(mut self, trust: TokenTrust) -> Self {
+    pub fn with_trust(mut self, trust: WssTrust) -> Self {
         self.trust = trust;
         self
     }
@@ -237,52 +261,150 @@ impl fmt::Debug for BrowserWsOptions {
     }
 }
 
-/// Options for
-/// [`Client::resume_ws_browser`](crate::Client::resume_ws_browser)
-/// — ticket resumption over the browser-profile WebSocket listener (binding
-/// mode 0x02). There is no `resume_proof` preamble on this binding (the
-/// profile has no TLS exporter): the server is authenticated by the TLS
-/// certificate check against `trust`, and the pinned hash rides unchanged on
-/// the resumed session.
-#[non_exhaustive]
-pub struct BrowserResumeOptions {
-    /// Resumption options (address, SNI, ticket, pinned hash). The ticket is
-    /// an ordinary `Vec` until the future is polled — see [`ResumeOptions`].
-    pub inner: ResumeOptions,
-    /// `Origin` header value sent on the WebSocket upgrade (empty = omitted).
-    pub origin: String,
-    /// Which certificate authorities the TLS connection trusts.
-    pub trust: TokenTrust,
+/// Connection parameters for a key-based (Ed25519 credential) login over
+/// TCP+TLS. The credential never travels as a password: the handshake signs
+/// a server challenge and the session is then bound to a holder proof.
+#[derive(Clone)]
+pub struct KeyConnectOptions {
+    /// Server address (host:port).
+    pub addr: SocketAddr,
+    /// SNI hostname for TLS — see [`ConnectOptions::server_name`].
+    pub server_name: String,
+    /// Username (raw — will be NFC + UsernameCaseMapped normalised).
+    pub username: String,
+    /// Key id selecting the enrolled credential on the server.
+    pub kid: String,
+    /// The credential signing key.
+    pub credential: CredentialKey,
+    /// Pre-pinned `SHA256(server_ed25519_pub_key)` — the key login REQUIRES a
+    /// pin; there is no accept-on-first-use path. A signed rotation away from
+    /// it fails with [`ClientError::ServerIdentityChanged`].
+    pub trusted_pin: [u8; 32],
+    /// Canonical authority bound into the challenge transcript. Empty: the
+    /// address when it is loopback, else `server_name` and the port.
+    pub canonical_authority: String,
+    /// `Origin` header value (browser profile) — `None` on native transports.
+    pub origin: Option<String>,
+    /// Deadline for establishing the TCP connection — see
+    /// [`ConnectOptions::connect_timeout`].
+    pub connect_timeout: Option<std::time::Duration>,
+    /// Deadline for the WHOLE handshake — see
+    /// [`ConnectOptions::handshake_timeout`].
+    pub handshake_timeout: Option<std::time::Duration>,
+    /// Deadline for a single request/response round-trip — see
+    /// [`ConnectOptions::request_timeout`].
+    pub request_timeout: Option<std::time::Duration>,
 }
 
-impl BrowserResumeOptions {
-    pub fn new(inner: ResumeOptions, origin: impl Into<String>, trust: TokenTrust) -> Self {
-        Self {
-            inner,
-            origin: origin.into(),
-            trust,
-        }
-    }
-
-    pub fn with_origin(mut self, origin: impl Into<String>) -> Self {
-        self.origin = origin.into();
-        self
-    }
-
-    pub fn with_trust(mut self, trust: TokenTrust) -> Self {
-        self.trust = trust;
-        self
-    }
-}
-
-impl fmt::Debug for BrowserResumeOptions {
+impl fmt::Debug for KeyConnectOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `inner` carries the bearer ticket: it never appears in `Debug`.
-        f.debug_struct("BrowserResumeOptions")
-            .field("addr", &self.inner.addr)
-            .field("server_name", &self.inner.server_name)
-            .field("origin", &self.origin)
-            .field("trust", &self.trust)
+        // The credential signing key never appears in `Debug`.
+        f.debug_struct("KeyConnectOptions")
+            .field("addr", &self.addr)
+            .field("server_name", &self.server_name)
+            .field("username", &self.username)
+            .field("kid", &self.kid)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("request_timeout", &self.request_timeout)
             .finish_non_exhaustive()
     }
+}
+
+impl KeyConnectOptions {
+    /// The authority to sign: `canonical_authority`, or for an empty one the
+    /// endpoint a server without a configured `authority` (loopback) or a
+    /// normal deployment (the dialled name) expects.
+    pub(crate) fn authority_to_sign(&self) -> String {
+        if !self.canonical_authority.is_empty() {
+            self.canonical_authority.clone()
+        } else if self.addr.ip().to_canonical().is_loopback() {
+            self.addr.to_string()
+        } else {
+            canonical_authority(&self.server_name, self.addr.port())
+        }
+    }
+}
+
+/// Connection parameters for a key-based login over local IPC (Unix domain
+/// socket / Windows Named Pipe, binding mode 0x00) — see
+/// [`ConnectLocalOptions`] for the transport contract.
+#[derive(Clone)]
+pub struct KeyLocalOptions {
+    /// Raw platform endpoint, as in [`ConnectLocalOptions::addr`].
+    pub addr: String,
+    /// Username (raw — will be NFC + UsernameCaseMapped normalised).
+    pub username: String,
+    /// Key id selecting the enrolled credential on the server.
+    pub kid: String,
+    /// The credential signing key.
+    pub credential: CredentialKey,
+    /// Pre-pinned `SHA256(server_ed25519_pub_key)` — always required.
+    pub trusted_pin: [u8; 32],
+    /// Canonical authority bound into the challenge transcript. Empty: `addr`.
+    pub canonical_authority: String,
+    /// `Origin` header value — `None` on local IPC.
+    pub origin: Option<String>,
+    /// Deadline for establishing the IPC connection — see
+    /// [`ConnectOptions::connect_timeout`].
+    pub connect_timeout: Option<std::time::Duration>,
+    /// Deadline for the WHOLE handshake — see
+    /// [`ConnectOptions::handshake_timeout`].
+    pub handshake_timeout: Option<std::time::Duration>,
+    /// Deadline for a single request/response round-trip — see
+    /// [`ConnectOptions::request_timeout`].
+    pub request_timeout: Option<std::time::Duration>,
+}
+
+impl fmt::Debug for KeyLocalOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The credential signing key never appears in `Debug`.
+        f.debug_struct("KeyLocalOptions")
+            .field("addr", &self.addr)
+            .field("username", &self.username)
+            .field("kid", &self.kid)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Reconnection parameters for an existing session endpoint (TCP+TLS): the
+/// transport-level counterpart of [`KeyConnectOptions`] without credential
+/// material — the caller re-runs its own login handshake over the dialed
+/// channel.
+#[derive(Clone)]
+pub struct ReconnectOptions {
+    /// Server address (host:port).
+    pub addr: SocketAddr,
+    /// SNI hostname for TLS — see [`ConnectOptions::server_name`].
+    pub server_name: String,
+    /// Deadline for establishing the TCP connection — see
+    /// [`ConnectOptions::connect_timeout`].
+    pub connect_timeout: Option<std::time::Duration>,
+    /// Deadline for the WHOLE handshake — see
+    /// [`ConnectOptions::handshake_timeout`].
+    pub handshake_timeout: Option<std::time::Duration>,
+    /// Deadline for a single request/response round-trip — see
+    /// [`ConnectOptions::request_timeout`].
+    pub request_timeout: Option<std::time::Duration>,
+}
+
+/// Reconnection parameters for an existing session endpoint over local IPC —
+/// the transport-level counterpart of [`KeyLocalOptions`] without credential
+/// material.
+#[derive(Clone)]
+pub struct ReconnectLocalOptions {
+    /// Raw platform endpoint, as in [`ConnectLocalOptions::addr`].
+    pub addr: String,
+    /// Deadline for establishing the IPC connection — see
+    /// [`ConnectOptions::connect_timeout`].
+    pub connect_timeout: Option<std::time::Duration>,
+    /// Deadline for the WHOLE reconnect — see
+    /// [`ConnectOptions::handshake_timeout`].
+    pub handshake_timeout: Option<std::time::Duration>,
+    /// Deadline for a single request/response round-trip — see
+    /// [`ConnectOptions::request_timeout`].
+    pub request_timeout: Option<std::time::Duration>,
 }

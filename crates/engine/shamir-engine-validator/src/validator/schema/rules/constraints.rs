@@ -38,9 +38,10 @@ pub struct Constraints {
     /// The field may be `Null`.  If `false` and the field is present as
     /// `Null`, validation fails with `null_not_allowed`.
     pub nullable: bool,
-    /// Minimum numeric value (inclusive).  Applies to `Int` / `F64` fields.
+    /// Minimum numeric value (inclusive).  Applies to numbers: `Int`, `F64`,
+    /// `Dec` and, under `Any`, big integers.
     pub min: Option<Num>,
-    /// Maximum numeric value (inclusive).  Applies to `Int` / `F64` fields.
+    /// Maximum numeric value (inclusive).  Applies to the same numbers as `min`.
     pub max: Option<Num>,
     /// Exact length for strings (`String` tag) or exact item count for
     /// collections (`List` / `Map` / `Set` tags).

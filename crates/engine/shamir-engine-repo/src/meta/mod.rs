@@ -16,7 +16,7 @@ pub mod repo_identity;
 
 pub use envelope::{MetaEnvelope, MetaError, ENVELOPE_MAGIC, ENVELOPE_VERSION};
 pub use namespace::MetaKey;
-pub use repo_identity::LifecycleState;
+pub use repo_identity::{DictionaryFence, LifecycleState, RepoIdentity};
 
 #[cfg(test)]
 mod tests;

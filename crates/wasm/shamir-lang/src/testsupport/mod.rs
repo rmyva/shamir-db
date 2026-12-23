@@ -26,5 +26,5 @@ pub use msgpack::{
     enc_array, enc_bin, enc_bool, enc_call_envelope, enc_f64, enc_i64, enc_map_sorted, enc_nil,
     enc_str, key_payload,
 };
-pub use vectors::{codec_vectors, CodecVector, VectorExpectation};
-pub use wasm::runtime_module;
+pub use vectors::{codec_vectors, CodecVector, KeyContext, VectorExpectation};
+pub use wasm::{runtime_module, runtime_module_with_context};

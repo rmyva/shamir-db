@@ -35,8 +35,9 @@ pub use compile::{
     WASM_COMPILE_TIMEOUT,
 };
 pub use gateway::{
-    check_url_allowed, check_url_allowed_resolved, DbGateway, DbGatewayError, EnvPolicy,
-    HttpRequest, HttpResponse, NetGateway, NetGatewayError, ResolvedPin,
+    check_url_allowed, check_url_allowed_resolved, names_blob, DbGateway, DbGatewayError,
+    EnvPolicy, HttpRequest, HttpResponse, MockDictionaryGateway, NetGateway, NetGatewayError,
+    ResolvedPin, SharedMockDictionaryGateway,
 };
 pub use runtime::{
     BatchContext, FnAdapter, FnBatch, FnCtx, FnResult, FunctionError, FunctionRegistry, GlobalVars,

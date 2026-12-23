@@ -4,8 +4,10 @@ use std::future::Future;
 use crate::query::batch::{BatchError, BatchOp, QueryEntry};
 use crate::query::read::QueryResult;
 use shamir_query_types::batch::{TransactionInfo, VisibilityState};
-use shamir_query_types::read::{VisibilityDependencyCode, VisibilityDependencyPending};
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::write::DVal;
+
+const PENDING_MARKER: &str = "visibility_dependency_pending";
 
 tokio::task_local! {
     static PENDING: RefCell<Vec<(String, u64, u64)>>;
@@ -53,28 +55,85 @@ pub(in crate::query::batch) fn required(entry: &QueryEntry) -> Option<(u64, u64)
 }
 
 pub(in crate::query::batch) fn failure(result: &QueryResult) -> Option<(u64, u64)> {
-    failure_value(result.value.as_ref()?)
+    match result.value.as_ref()? {
+        // Structured containers recurse into child operation results.
+        QueryResultValue::SubBatch(children) => children.values().find_map(failure),
+        QueryResultValue::Loop(iterations) => iterations
+            .iter()
+            .find_map(|iteration| iteration.values().find_map(failure)),
+        // Wire-decoded results arrive as raw MessagePack until the request
+        // resolves them; only a skipped result carries the pending marker,
+        // and recognition applies to the result envelope itself — never to
+        // marker-shaped data buried in a non-skipped payload. Nested child
+        // results are scanned only by contextualizing each `QueryResult`
+        // (SubBatch/Loop arms above), so each supplies its own `skipped`.
+        QueryResultValue::Unresolved(value) if result.skipped => unresolved_failure(value),
+        QueryResultValue::Unresolved(_) => None,
+        // The internal pending marker is carried as a skipped Call DVal;
+        // user-shaped non-skipped Call payloads are never receipts.
+        QueryResultValue::Call(value) if result.skipped => marker_failure(value),
+        QueryResultValue::Call(_) | QueryResultValue::Grant(_) => None,
+        // Opaque raw payload: carries no navigable nested result, so no
+        // failure marker can be read from it.
+        QueryResultValue::UnresolvedRaw(_) => None,
+    }
 }
 
-fn failure_value(value: &QueryValue) -> Option<(u64, u64)> {
+/// Exact carrier shape: [String(tag), Binary(16 = commit_version LE +
+/// visible_through LE)]. Full u64 ranges survive via the fixed-width bytes.
+fn marker_failure(value: &DVal) -> Option<(u64, u64)> {
+    let DVal::Array(fields) = value else {
+        return None;
+    };
+    if fields.len() != 2 {
+        return None;
+    }
+    let DVal::String(tag) = &fields[0] else {
+        return None;
+    };
+    if tag.as_str() != PENDING_MARKER {
+        return None;
+    }
+    let DVal::Binary(bytes) = &fields[1] else {
+        return None;
+    };
+    if bytes.len() != 16 {
+        return None;
+    }
+    Some((
+        u64::from_le_bytes(bytes[..8].try_into().ok()?),
+        u64::from_le_bytes(bytes[8..].try_into().ok()?),
+    ))
+}
+
+fn unresolved_failure(value: &rmpv::Value) -> Option<(u64, u64)> {
     match value {
-        QueryValue::List(values) => values.iter().find_map(failure_value),
-        QueryValue::Map(fields) => {
-            if matches!(fields.get("code"), Some(QueryValue::Str(code))
-                if code == "visibility_dependency_pending")
-            {
-                return Some((
-                    unsigned(fields.get("commit_version")?)?,
-                    unsigned(fields.get("visible_through")?)?,
-                ));
+        rmpv::Value::Array(values) => {
+            // Wire-decoded skipped marker: the in-process carrier serializes
+            // as a bare [String(tag), Binary(16)] array, so a pending marker
+            // that survives a wire roundtrip arrives in exactly this shape.
+            // Strict single-array contract: recognized only here, never
+            // buried inside recursively traversed arrays.
+            if let [tag, bytes] = values.as_slice() {
+                if tag.as_str() == Some(PENDING_MARKER) {
+                    if let rmpv::Value::Binary(bytes) = bytes {
+                        if bytes.len() == 16 {
+                            return Some((
+                                u64::from_le_bytes(bytes[..8].try_into().ok()?),
+                                u64::from_le_bytes(bytes[8..].try_into().ok()?),
+                            ));
+                        }
+                    }
+                }
             }
-            fields.values().find_map(|envelope| {
-                let QueryValue::Map(envelope) = envelope else {
-                    return None;
-                };
-                envelope.get("value").and_then(failure_value)
-            })
+            None
         }
+        // Named-map shapes are never a marker source: the pending marker
+        // survives the wire only as the exact bare
+        // [String(tag), Binary(16)] array above, recognized solely on a
+        // `skipped` result envelope (`failure`'s guard). Map-shaped payload
+        // data is not traversed because a child envelope's `skipped` flag
+        // cannot be verified through a raw value here.
         _ => None,
     }
 }
@@ -82,13 +141,22 @@ fn failure_value(value: &QueryValue) -> Option<(u64, u64)> {
 pub(in crate::query::batch) fn failure_result(
     position: (u64, u64),
 ) -> Result<QueryResult, BatchError> {
-    let failure = VisibilityDependencyPending {
-        code: VisibilityDependencyCode::VisibilityDependencyPending,
-        commit_version: position.0,
-        visible_through: position.1,
-    };
-    let value = crate::query::batch::query_value_serializer::to_query_value(&failure)
-        .map_err(|e| BatchError::query_coded("", "codec", e.to_string()))?;
+    // Approximate in-lane carrier: `VisibilityDependencyPending` has no
+    // dedicated `QueryResultValue` variant, so the nearest typed variant
+    // (`Call`) hosts a structured `DVal::Array` marker. Bytes preserve full
+    // u64 versions without overflow; `skipped` distinguishes the marker
+    // from user CALL payloads.
+    let value = QueryResultValue::Call(DVal::Array(vec![
+        DVal::String(PENDING_MARKER.to_owned()),
+        DVal::Binary(
+            position
+                .0
+                .to_le_bytes()
+                .into_iter()
+                .chain(position.1.to_le_bytes())
+                .collect(),
+        ),
+    ]));
     Ok(QueryResult {
         skipped: true,
         ..QueryResult::with_value(value)
@@ -101,14 +169,46 @@ pub(in crate::query::batch) fn has_receipt(result: &QueryResult) -> bool {
         || result.value.as_ref().is_some_and(has_nested_receipt)
 }
 
-fn has_nested_receipt(value: &QueryValue) -> bool {
+fn has_nested_receipt(value: &QueryResultValue) -> bool {
     match value {
-        QueryValue::List(values) => values.iter().any(has_nested_receipt),
-        QueryValue::Map(aliases) => aliases.values().any(|value| {
-            let QueryValue::Map(fields) = value else {
+        QueryResultValue::SubBatch(children) => children.values().any(|child| {
+            child.receipt.is_some() || child.value.as_ref().is_some_and(has_nested_receipt)
+        }),
+        QueryResultValue::Loop(iterations) => iterations.iter().any(|iteration| {
+            iteration.values().any(|child| {
+                child.receipt.is_some() || child.value.as_ref().is_some_and(has_nested_receipt)
+            })
+        }),
+        QueryResultValue::Unresolved(value) => match value {
+            rmpv::Value::Array(values) => values.iter().any(has_nested_unresolved),
+            rmpv::Value::Map(aliases) => aliases.iter().map(|(_, value)| value).any(|value| {
+                let rmpv::Value::Map(fields) = value else {
+                    return false;
+                };
+                fields
+                    .iter()
+                    .any(|(key, _)| key.as_str() == Some("receipt"))
+                    || named(fields, "value").is_some_and(has_nested_unresolved)
+            }),
+            _ => false,
+        },
+        QueryResultValue::Call(_) | QueryResultValue::Grant(_) => false,
+        // Opaque raw payload: no navigable nested result, no receipt.
+        QueryResultValue::UnresolvedRaw(_) => false,
+    }
+}
+
+fn has_nested_unresolved(value: &rmpv::Value) -> bool {
+    match value {
+        rmpv::Value::Array(values) => values.iter().any(has_nested_unresolved),
+        rmpv::Value::Map(aliases) => aliases.iter().map(|(_, value)| value).any(|value| {
+            let rmpv::Value::Map(fields) = value else {
                 return false;
             };
-            fields.contains_key("receipt") || fields.get("value").is_some_and(has_nested_receipt)
+            fields
+                .iter()
+                .any(|(key, _)| key.as_str() == Some("receipt"))
+                || named(fields, "value").is_some_and(has_nested_unresolved)
         }),
         _ => false,
     }
@@ -133,35 +233,64 @@ fn position(receipt: &TransactionInfo) -> Option<(u64, u64)> {
     }
 }
 
-fn nested(value: &QueryValue) -> Option<(u64, u64)> {
+fn nested(value: &QueryResultValue) -> Option<(u64, u64)> {
     match value {
-        QueryValue::List(iterations) => iterations.iter().find_map(nested),
-        QueryValue::Map(aliases) => aliases.values().find_map(|envelope| {
-            let QueryValue::Map(fields) = envelope else {
+        QueryResultValue::SubBatch(children) => children.values().find_map(|child| {
+            child
+                .receipt
+                .as_ref()
+                .and_then(position)
+                .or_else(|| child.value.as_ref().and_then(nested))
+        }),
+        QueryResultValue::Loop(iterations) => iterations.iter().find_map(|iteration| {
+            iteration.values().find_map(|child| {
+                child
+                    .receipt
+                    .as_ref()
+                    .and_then(position)
+                    .or_else(|| child.value.as_ref().and_then(nested))
+            })
+        }),
+        QueryResultValue::Unresolved(value) => nested_unresolved(value),
+        QueryResultValue::Call(_) | QueryResultValue::Grant(_) => None,
+        // Opaque raw payload: no navigable nested result, no pending marker.
+        QueryResultValue::UnresolvedRaw(_) => None,
+    }
+}
+
+fn nested_unresolved(value: &rmpv::Value) -> Option<(u64, u64)> {
+    match value {
+        rmpv::Value::Array(iterations) => iterations.iter().find_map(nested_unresolved),
+        rmpv::Value::Map(aliases) => aliases.iter().map(|(_, value)| value).find_map(|envelope| {
+            let rmpv::Value::Map(fields) = envelope else {
                 return None;
             };
-            if let Some(QueryValue::Map(receipt)) = fields.get("receipt") {
-                if let Some(QueryValue::Map(visibility)) = receipt.get("visibility") {
-                    if matches!(visibility.get("state"), Some(QueryValue::Str(state))
-                        if state == "pending")
-                    {
+            if let Some(rmpv::Value::Map(receipt)) = named(fields, "receipt") {
+                if let Some(rmpv::Value::Map(visibility)) = named(receipt, "visibility") {
+                    if matches!(
+                        named(visibility, "state").and_then(rmpv::Value::as_str),
+                        Some("pending")
+                    ) {
                         return Some((
-                            unsigned(receipt.get("commit_version")?)?,
-                            unsigned(visibility.get("visible_through")?)?,
+                            named(receipt, "commit_version").and_then(unsigned)?,
+                            named(visibility, "visible_through").and_then(unsigned)?,
                         ));
                     }
                 }
             }
-            fields.get("value").and_then(nested)
+            named(fields, "value").and_then(nested_unresolved)
         }),
         _ => None,
     }
 }
 
-fn unsigned(value: &QueryValue) -> Option<u64> {
-    match value {
-        QueryValue::Int(n) => u64::try_from(*n).ok(),
-        QueryValue::Big(n) => n.to_string().parse().ok(),
-        _ => None,
-    }
+fn named<'a>(fields: &'a [(rmpv::Value, rmpv::Value)], name: &str) -> Option<&'a rmpv::Value> {
+    fields
+        .iter()
+        .find(|(key, _)| key.as_str() == Some(name))
+        .map(|(_, value)| value)
+}
+
+fn unsigned(value: &rmpv::Value) -> Option<u64> {
+    value.as_u64()
 }

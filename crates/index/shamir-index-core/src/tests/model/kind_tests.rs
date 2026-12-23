@@ -3,30 +3,82 @@ use crate::kind::{
     IndexKind, StemLanguage, VectorBackendRef, VectorConfig, VectorMetric, VectorQuantization,
 };
 use crate::persistence::{decode_persisted_indexes, PersistedIndexes};
-use crate::MetaEnvelope;
+use crate::{MetaEnvelope, ENVELOPE_MAGIC, ENVELOPE_VERSION};
+use serde::Deserialize;
+use shamir_types::codecs::basic::postcard::{from_bytes, to_bytes};
 use smallvec::SmallVec;
 
-const VECTOR_PERSISTED_GOLDEN: &[u8] = &[
-    // Header: magic (4), version (2), timestamp (8).
-    0x53, 0x44, 0x42, 0x32, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, // next_id (4).
-    2, 0, 0, 0, // descriptors length (8).
-    1, 0, 0, 0, 0, 0, 0, 0, // descriptor id (4).
-    1, 0, 0, 0, // name length (8), name (1).
-    1, 0, 0, 0, 0, 0, 0, 0, b'v', // name_interned (8).
-    1, 0, 0, 0, 0, 0, 0, 0, // paths length (8).
-    0, 0, 0, 0, 0, 0, 0, 0, // IndexKind::Vector tag (3), dim (3), metric Cosine (1).
-    3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0,
-    // VectorBackendRef::InProcessHnsw tag (0), ef_construct (200), m (16).
-    0, 0, 0, 0, 200, 0, 0, 0, 16, 0, 0, 0,
-    // created_at_nanos (8), options length (8), IndexState::Ready (0).
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
+/// `[magic: 4][version: u16][written_at_nanos: u64]` — the envelope's fixed
+/// header, so the payload starts here in both generations.
+const HEADER_LEN: usize = 14;
+
+/// Decode ceiling for the round-trip oracles; every fixture here is smaller.
+const MAX_BYTES: usize = 64 * 1024;
+
+/// Bounded hex preview for failure messages.
+fn hex(bytes: &[u8]) -> String {
+    const CAP: usize = 96;
+    let take = bytes.len().min(CAP);
+    let mut text = String::with_capacity(take * 2 + 8);
+    text.push('[');
+    for byte in &bytes[..take] {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    if bytes.len() > take {
+        text.push_str(&format!("...(+{} bytes)", bytes.len() - take));
+    }
+    text.push(']');
+    text
+}
+
+/// Byte equality with actual/expected hex and the first differing offset.
+fn assert_same_bytes(case: &str, actual: &[u8], expected: &[u8]) {
+    if actual == expected {
+        return;
+    }
+    let shared = actual.len().min(expected.len());
+    let offset = (0..shared)
+        .find(|index| actual[*index] != expected[*index])
+        .unwrap_or(shared);
+    panic!(
+        "{case}: bytes differ at offset {offset} (actual {} byte(s), expected {} byte(s)): \
+         actual={} expected={}",
+        actual.len(),
+        expected.len(),
+        hex(actual),
+        hex(expected)
+    );
+}
+
+/// Consume one field of real writer bytes with the real Postcard decoder.
+fn skip_field<T>(rest: &mut &[u8])
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let (_value, tail) =
+        postcard::take_from_bytes::<T>(rest).expect("walk the real writer bytes field by field");
+    *rest = tail;
+}
+
+/// Offset of the `IndexKind` variant tag inside real writer bytes, derived by
+/// walking the descriptor's field sequence (`id`, `name`, `name_interned`,
+/// `paths`, then `kind`) with the real decoder — never a hand-computed offset.
+fn kind_tag_offset(bytes: &[u8]) -> usize {
+    let mut rest = &bytes[HEADER_LEN..];
+    skip_field::<u32>(&mut rest);
+    skip_field::<u32>(&mut rest);
+    skip_field::<u32>(&mut rest);
+    skip_field::<String>(&mut rest);
+    skip_field::<u64>(&mut rest);
+    skip_field::<SmallVec<[Vec<u64>; 2]>>(&mut rest);
+    bytes.len() - rest.len()
+}
 
 #[test]
 fn serde_round_trip_btree() {
     let k = IndexKind::Btree { unique: true };
-    let bytes = bincode::serialize(&k).unwrap();
-    let got: IndexKind = bincode::deserialize(&bytes).unwrap();
+    let bytes = to_bytes(&k).expect("postcard encode");
+    let got: IndexKind = from_bytes(&bytes, MAX_BYTES).expect("postcard decode");
     assert!(matches!(got, IndexKind::Btree { unique: true }));
 }
 
@@ -41,8 +93,8 @@ fn serde_round_trip_vector() {
         },
         quantization: None,
     }));
-    let bytes = bincode::serialize(&k).unwrap();
-    let got: IndexKind = bincode::deserialize(&bytes).unwrap();
+    let bytes = to_bytes(&k).expect("postcard encode");
+    let got: IndexKind = from_bytes(&bytes, MAX_BYTES).expect("postcard decode");
     match got {
         IndexKind::Vector(c) => assert_eq!(c.dim, 384),
         _ => panic!("wrong variant"),
@@ -71,16 +123,17 @@ fn vector_quantization_from_dsl() {
 
 #[test]
 fn vector_quantization_sq8_ordinal_zero() {
-    // Bincode ordinal stability: Sq8 MUST remain ordinal 0 (append-only).
-    let bytes = bincode::serialize(&VectorQuantization::Sq8).unwrap();
-    let ordinal: u32 = bincode::deserialize(&bytes).unwrap();
+    // Variant ordinals are persisted (Postcard writes them as a varint): Sq8
+    // MUST remain ordinal 0 (append-only).
+    let bytes = to_bytes(&VectorQuantization::Sq8).expect("postcard encode");
+    let ordinal: u32 = from_bytes(&bytes, MAX_BYTES).expect("tag as a varint");
     assert_eq!(ordinal, 0, "Sq8 must remain ordinal 0");
 }
 
 #[test]
 fn serde_round_trip_vector_with_sq8() {
     // NOTE: `VectorConfig.quantization` is `#[serde(skip)]` (see the struct
-    // doc) — bincode does NOT persist the quantization mode in #411. The
+    // doc) — the codec does NOT persist the quantization mode in #411. The
     // round-trip therefore yields `None`; the mode is carried by the WIRE
     // op (`CreateIndexOp.vector_quantization`) and threaded into the
     // adapter at create time, NOT by the persisted IndexDescriptor.
@@ -94,8 +147,8 @@ fn serde_round_trip_vector_with_sq8() {
         },
         quantization: Some(VectorQuantization::Sq8),
     }));
-    let bytes = bincode::serialize(&k).unwrap();
-    let got: IndexKind = bincode::deserialize(&bytes).unwrap();
+    let bytes = to_bytes(&k).expect("postcard encode");
+    let got: IndexKind = from_bytes(&bytes, MAX_BYTES).expect("postcard decode");
     match got {
         IndexKind::Vector(c) => {
             assert_eq!(c.dim, 128);
@@ -162,44 +215,82 @@ fn vector_backend_persisted_indexes_golden_bytes() {
         }],
     };
     let envelope = MetaEnvelope {
-        magic: crate::ENVELOPE_MAGIC,
-        version: 1,
+        magic: ENVELOPE_MAGIC,
+        version: ENVELOPE_VERSION,
         written_at_nanos: 0,
-        payload: persisted,
+        payload: persisted.clone(),
     };
-    assert_eq!(
-        envelope.encode().unwrap().as_slice(),
-        VECTOR_PERSISTED_GOLDEN
+    let bytes = envelope.encode().expect("encode");
+
+    // Structural facts of the `SDP1` generation, then the payload region
+    // against the shared Postcard encoder applied to the same value: two
+    // independent encoders must agree byte for byte.
+    assert_same_bytes("magic", &bytes[..4], &ENVELOPE_MAGIC);
+    assert_same_bytes(
+        "payload schema version",
+        &bytes[4..6],
+        &ENVELOPE_VERSION.to_le_bytes(),
     );
-    let decoded = decode_persisted_indexes(VECTOR_PERSISTED_GOLDEN).unwrap();
+    assert_same_bytes(
+        "written_at_nanos",
+        &bytes[6..HEADER_LEN],
+        &0u64.to_le_bytes(),
+    );
+    let expected_payload = to_bytes(&persisted).expect("postcard payload");
+    assert_same_bytes("payload region", &bytes[HEADER_LEN..], &expected_payload);
+
+    let decoded = decode_persisted_indexes(&bytes).expect("production decode");
     assert!(matches!(
         &decoded.descriptors[0].kind,
         IndexKind::Vector(config) if matches!(config.backend, VectorBackendRef::InProcessHnsw { .. })
     ));
 }
 
+/// An `IndexKind` variant ordinal that no longer exists must be a typed decode
+/// refusal, not a misparse of whatever follows it.
 #[test]
-fn vector_backend_removed_legacy_variant_fails_decode() {
-    let mut bytes = VECTOR_PERSISTED_GOLDEN[..67].to_vec();
-    bytes.extend_from_slice(&1u32.to_le_bytes());
-    bytes.extend_from_slice(
-        &bincode::serialize(&(
-            "legacy-driver".to_string(),
-            "https://example.invalid".to_string(),
-            "legacy-key".to_string(),
-        ))
-        .unwrap(),
-    );
-    bytes.extend_from_slice(&VECTOR_PERSISTED_GOLDEN[79..]);
+fn unknown_index_kind_ordinal_fails_decode() {
+    let persisted = PersistedIndexes {
+        next_id: 2,
+        descriptors: vec![IndexDescriptor::new(
+            1,
+            "v",
+            1,
+            SmallVec::new(),
+            IndexKind::Vector(Box::new(VectorConfig {
+                dim: 3,
+                metric: VectorMetric::Cosine,
+                backend: VectorBackendRef::InProcessHnsw {
+                    ef_construct: 200,
+                    m: 16,
+                },
+                quantization: None,
+            })),
+        )],
+    };
+    let mut bytes = MetaEnvelope {
+        magic: ENVELOPE_MAGIC,
+        version: ENVELOPE_VERSION,
+        written_at_nanos: 0,
+        payload: persisted,
+    }
+    .encode()
+    .expect("encode");
 
-    let legacy_payload: (String, String, String) = bincode::deserialize(&bytes[71..]).unwrap();
-    assert_eq!(legacy_payload.0, "legacy-driver");
-    assert_eq!(legacy_payload.1, "https://example.invalid");
-    assert_eq!(legacy_payload.2, "legacy-key");
-    assert!(matches!(
-        MetaEnvelope::<PersistedIndexes>::open(&bytes),
-        Err(crate::MetaError::Decode(_))
-    ));
+    let tag = kind_tag_offset(&bytes);
+    assert_eq!(
+        bytes[tag], 3,
+        "precondition: the live `IndexKind::Vector` ordinal is the walked tag"
+    );
+    bytes[tag] = 9;
+    assert!(
+        matches!(
+            MetaEnvelope::<PersistedIndexes>::open_exact(&bytes),
+            Err(crate::MetaError::Decode(_))
+        ),
+        "an out-of-range variant ordinal must refuse at the envelope level, got {:?}",
+        MetaEnvelope::<PersistedIndexes>::open_exact(&bytes).err()
+    );
     assert!(matches!(
         decode_persisted_indexes(&bytes),
         Err(shamir_storage::error::DbError::Internal(_))
@@ -210,15 +301,15 @@ fn vector_backend_removed_legacy_variant_fails_decode() {
 
 #[test]
 fn stem_language_english_ordinal_zero() {
-    let bytes = bincode::serialize(&StemLanguage::English).unwrap();
-    let ordinal: u32 = bincode::deserialize(&bytes).unwrap();
+    let bytes = to_bytes(&StemLanguage::English).expect("postcard encode");
+    let ordinal: u32 = from_bytes(&bytes, MAX_BYTES).expect("tag as a varint");
     assert_eq!(ordinal, 0, "English must remain ordinal 0");
 }
 
 #[test]
 fn stem_language_russian_ordinal_one() {
-    let bytes = bincode::serialize(&StemLanguage::Russian).unwrap();
-    let ordinal: u32 = bincode::deserialize(&bytes).unwrap();
+    let bytes = to_bytes(&StemLanguage::Russian).expect("postcard encode");
+    let ordinal: u32 = from_bytes(&bytes, MAX_BYTES).expect("tag as a varint");
     assert_eq!(ordinal, 1, "Russian must remain ordinal 1");
 }
 

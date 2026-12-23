@@ -6,7 +6,11 @@
 //! [`Validation`].  Phase B adds `FieldRule::check_extended` which layers
 //! scalar-bridge / format / cross-field checks on top.
 
-use shamir_types::record_view::{Kind, ScalarRef};
+use std::cmp::Ordering;
+
+use shamir_query_types::read::{FieldId, IdPath};
+use shamir_query_types::wire::WireFaultCode;
+use shamir_types::record_view::{scalar_ref_cmp_qv, Kind, ScalarRef};
 use shamir_types::types::value::{InnerValue, QueryValue};
 
 use crate::validator::encode::Validation;
@@ -26,8 +30,8 @@ use super::type_tag::TypeTag;
 /// collection / enum checks.
 #[derive(Debug, Clone)]
 pub struct FieldRule {
-    /// Dotted field path (each segment is a map key).
-    pub path: Vec<String>,
+    /// Ordered numeric field path (repository-published ids, root to leaf).
+    pub path: IdPath,
     /// Expected type tag.
     pub ty: TypeTag,
     /// Additional constraints (min/max/len/unsigned/one_of/...).
@@ -66,6 +70,8 @@ impl FieldRule {
     /// that bypass `SchemaValidator` (direct `FieldRule::check` in tests)
     /// stay correct, just without the amortized-set speedup.
     ///
+    /// Returns `false` on a type mismatch: no further check of the rule applies.
+    ///
     /// `pub(crate)` (narrowed from `pub` alongside `check_extended` when
     /// `one_of_set: Option<&OneOfSet>` was added) — `OneOfSet` itself is
     /// `pub(crate)`, and a `pub` method may not expose a less-visible type
@@ -78,32 +84,35 @@ impl FieldRule {
     pub(crate) fn check(
         &self,
         fields: &dyn RecordFields,
-        path: &[&str],
+        path: &[FieldId],
+        repo: u64,
         one_of_set: Option<&OneOfSet>,
         v: &mut Validation,
-    ) {
+    ) -> bool {
         // ── Type assertion ──────────────────────────────────────────────
         if !self.type_matches(fields, path) {
-            v.field_error(self.path.clone(), "type_mismatch");
-            return; // no point checking constraints on wrong type
+            v.field_error(repo, &self.path, WireFaultCode::TypeMismatch);
+            return false; // no point checking constraints on wrong type
         }
 
         // ── Constraints ─────────────────────────────────────────────────
         match self.ty {
-            TypeTag::Int => self.check_int(fields, path, v),
-            TypeTag::F64 => self.check_f64(fields, path, v),
-            TypeTag::String => self.check_string(fields, path, v),
-            TypeTag::List => self.check_collection(fields, path, v),
-            TypeTag::Map => self.check_collection(fields, path, v),
-            TypeTag::Set => self.check_collection(fields, path, v),
-            TypeTag::Any => self.check_any(fields, path, v),
-            // Bool, Bin, Dec, Null — no numeric/string constraints apply;
+            TypeTag::Int => self.check_int(fields, path, repo, v),
+            TypeTag::F64 => self.check_f64(fields, path, repo, v),
+            TypeTag::String => self.check_string(fields, path, repo, v),
+            TypeTag::List => self.check_collection(fields, path, repo, v),
+            TypeTag::Map => self.check_collection(fields, path, repo, v),
+            TypeTag::Set => self.check_collection(fields, path, repo, v),
+            TypeTag::Any => self.check_any(fields, path, repo, v),
+            TypeTag::Dec => self.check_dec(fields, path, repo, v),
+            // Bool, Bin, Null — no numeric/string constraints apply;
             // only `one_of` is relevant, checked below.
             _ => {}
         }
 
         // one_of applies to any type (it compares materialised values).
-        self.check_one_of(fields, path, one_of_set, v);
+        self.check_one_of(fields, path, repo, one_of_set, v);
+        true
     }
 
     /// Public test-only entry point for a downstream crate's test harness
@@ -115,14 +124,20 @@ impl FieldRule {
     /// (`pub(crate)`) to begin with, so this is not a behavior regression
     /// for them, only a missed amortization.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn check_for_test(&self, fields: &dyn RecordFields, path: &[&str], v: &mut Validation) {
-        self.check(fields, path, None, v);
+    pub fn check_for_test(
+        &self,
+        fields: &dyn RecordFields,
+        path: &[FieldId],
+        repo: u64,
+        v: &mut Validation,
+    ) {
+        let _ = self.check(fields, path, repo, None, v);
     }
 
     // ── Type matching ───────────────────────────────────────────────────
 
     /// Returns `true` if the runtime value matches the expected [`TypeTag`].
-    fn type_matches(&self, fields: &dyn RecordFields, path: &[&str]) -> bool {
+    fn type_matches(&self, fields: &dyn RecordFields, path: &[FieldId]) -> bool {
         match self.ty {
             TypeTag::Any => true,
             TypeTag::Null => {
@@ -162,51 +177,101 @@ impl FieldRule {
 
     // ── Numeric checks ──────────────────────────────────────────────────
 
-    fn check_int(&self, fields: &dyn RecordFields, path: &[&str], v: &mut Validation) {
+    fn check_int(
+        &self,
+        fields: &dyn RecordFields,
+        path: &[FieldId],
+        repo: u64,
+        v: &mut Validation,
+    ) {
         let val = match fields.scalar(path) {
             Some(ScalarRef::Int(i)) => i,
             _ => return,
         };
 
         if self.constraints.unsigned && val < 0 {
-            v.field_error(self.path.clone(), "out_of_range");
+            v.field_error(repo, &self.path, WireFaultCode::OutOfRange);
         }
 
-        if let Some(Num::Int(min)) = self.constraints.min {
-            if val < min {
-                v.field_error(self.path.clone(), "out_of_range");
-            }
-        }
-
-        if let Some(Num::Int(max)) = self.constraints.max {
-            if val > max {
-                v.field_error(self.path.clone(), "out_of_range");
-            }
-        }
+        self.check_bounds(ScalarRef::Int(val), repo, v);
     }
 
-    fn check_f64(&self, fields: &dyn RecordFields, path: &[&str], v: &mut Validation) {
+    fn check_f64(
+        &self,
+        fields: &dyn RecordFields,
+        path: &[FieldId],
+        repo: u64,
+        v: &mut Validation,
+    ) {
         let val = match fields.scalar(path) {
             Some(ScalarRef::F64(f)) => f,
             _ => return,
         };
 
-        if let Some(Num::F64(min)) = self.constraints.min {
-            if val < min {
-                v.field_error(self.path.clone(), "out_of_range");
+        self.check_bounds(ScalarRef::F64(val), repo, v);
+    }
+
+    /// `min` / `max` hold whichever numeric kind the bound was written in.
+    fn check_bounds(&self, value: ScalarRef<'_>, repo: u64, v: &mut Validation) {
+        let order = |bound: &Num| {
+            let bound = match bound {
+                Num::Int(i) => QueryValue::Int(*i),
+                Num::F64(f) => QueryValue::F64(*f),
+            };
+            scalar_ref_cmp_qv(value, &bound)
+        };
+        self.check_ordered_bounds(order, repo, v);
+    }
+
+    /// The bounds of a decimal or big integer, ordered as filters order them.
+    fn check_exact_bounds(&self, value: &QueryValue, repo: u64, v: &mut Validation) {
+        let order = |bound: &Num| {
+            let bound = match bound {
+                Num::Int(i) => ScalarRef::Int(*i),
+                Num::F64(f) => ScalarRef::F64(*f),
+            };
+            scalar_ref_cmp_qv(bound, value).map(Ordering::reverse)
+        };
+        self.check_ordered_bounds(order, repo, v);
+    }
+
+    fn check_ordered_bounds(
+        &self,
+        order: impl Fn(&Num) -> Option<Ordering>,
+        repo: u64,
+        v: &mut Validation,
+    ) {
+        for (bound, refused) in [
+            (&self.constraints.min, Ordering::Less),
+            (&self.constraints.max, Ordering::Greater),
+        ] {
+            if bound.as_ref().and_then(&order) == Some(refused) {
+                v.field_error(repo, &self.path, WireFaultCode::OutOfRange);
             }
         }
+    }
 
-        if let Some(Num::F64(max)) = self.constraints.max {
-            if val > max {
-                v.field_error(self.path.clone(), "out_of_range");
-            }
+    fn check_dec(
+        &self,
+        fields: &dyn RecordFields,
+        path: &[FieldId],
+        repo: u64,
+        v: &mut Validation,
+    ) {
+        if let Some(value) = fields.named_value(path) {
+            self.check_exact_bounds(&value, repo, v);
         }
     }
 
     // ── String checks ───────────────────────────────────────────────────
 
-    fn check_string(&self, fields: &dyn RecordFields, path: &[&str], v: &mut Validation) {
+    fn check_string(
+        &self,
+        fields: &dyn RecordFields,
+        path: &[FieldId],
+        repo: u64,
+        v: &mut Validation,
+    ) {
         let s = match fields.str(path) {
             Some(s) => s,
             None => return,
@@ -216,26 +281,32 @@ impl FieldRule {
 
         if let Some(exact) = self.constraints.len {
             if char_len != exact {
-                v.field_error(self.path.clone(), "wrong_length");
+                v.field_error(repo, &self.path, WireFaultCode::WrongLength);
             }
         }
 
         if let Some(max) = self.constraints.max_len {
             if char_len > max {
-                v.field_error(self.path.clone(), "too_long");
+                v.field_error(repo, &self.path, WireFaultCode::TooLong);
             }
         }
 
         if let Some(min) = self.constraints.min_len {
             if char_len < min {
-                v.field_error(self.path.clone(), "too_short");
+                v.field_error(repo, &self.path, WireFaultCode::TooShort);
             }
         }
     }
 
     // ── Collection checks ───────────────────────────────────────────────
 
-    fn check_collection(&self, fields: &dyn RecordFields, path: &[&str], v: &mut Validation) {
+    fn check_collection(
+        &self,
+        fields: &dyn RecordFields,
+        path: &[FieldId],
+        repo: u64,
+        v: &mut Validation,
+    ) {
         let mat = match fields.materialize(path) {
             Some(m) => m,
             None => return,
@@ -250,32 +321,38 @@ impl FieldRule {
 
         if let Some(exact) = self.constraints.len {
             if item_count != exact {
-                v.field_error(self.path.clone(), "wrong_length");
+                v.field_error(repo, &self.path, WireFaultCode::WrongLength);
             }
         }
 
         if let Some(max) = self.constraints.max_len {
             if item_count > max {
-                v.field_error(self.path.clone(), "too_long");
+                v.field_error(repo, &self.path, WireFaultCode::TooLong);
             }
         }
 
         if let Some(min) = self.constraints.min_len {
             if item_count < min {
-                v.field_error(self.path.clone(), "too_short");
+                v.field_error(repo, &self.path, WireFaultCode::TooShort);
             }
         }
 
         // array_of — element type check for List only.
         if let (TypeTag::List, Some(elem_tag)) = (self.ty, self.constraints.array_of) {
             if let InnerValue::List(items) = &mat {
-                self.check_array_of(items, elem_tag, v);
+                self.check_array_of(items, elem_tag, repo, v);
             }
         }
     }
 
     /// Verify every element in a list matches `elem_tag`.
-    fn check_array_of(&self, items: &[InnerValue], elem_tag: TypeTag, v: &mut Validation) {
+    fn check_array_of(
+        &self,
+        items: &[InnerValue],
+        elem_tag: TypeTag,
+        repo: u64,
+        v: &mut Validation,
+    ) {
         for item in items {
             let matches = match elem_tag {
                 TypeTag::String => matches!(item, InnerValue::Str(_)),
@@ -291,7 +368,7 @@ impl FieldRule {
                 TypeTag::Any => true,
             };
             if !matches {
-                v.field_error(self.path.clone(), "type_mismatch");
+                v.field_error(repo, &self.path, WireFaultCode::TypeMismatch);
                 return; // one error per rule, not per element
             }
         }
@@ -302,7 +379,8 @@ impl FieldRule {
     fn check_one_of(
         &self,
         fields: &dyn RecordFields,
-        path: &[&str],
+        path: &[FieldId],
+        repo: u64,
         one_of_set: Option<&OneOfSet>,
         v: &mut Validation,
     ) {
@@ -311,25 +389,25 @@ impl FieldRule {
             // with a BORROWED scalar — no `materialize_as_qv` allocation.
             if let Some(sr) = fields.scalar(path) {
                 if !set.contains_scalar(sr) {
-                    v.field_error(self.path.clone(), "not_in_enum");
+                    v.field_error(repo, &self.path, WireFaultCode::NotInEnum);
                 }
                 return;
             }
             if let Some(value) = fields.borrowed_value(path) {
                 if !set.contains_materialized(value) {
-                    v.field_error(self.path.clone(), "not_in_enum");
+                    v.field_error(repo, &self.path, WireFaultCode::NotInEnum);
                 }
                 return;
             }
             // Non-scalar values without a compatible borrowed representation.
-            match fields.materialize(path) {
-                Some(iv) => {
-                    if !set.contains_materialized(&inner_to_qv(iv)) {
-                        v.field_error(self.path.clone(), "not_in_enum");
+            match fields.named_value(path) {
+                Some(value) => {
+                    if !set.contains_materialized(&value) {
+                        v.field_error(repo, &self.path, WireFaultCode::NotInEnum);
                     }
                 }
                 None => {
-                    v.field_error(self.path.clone(), "not_in_enum");
+                    v.field_error(repo, &self.path, WireFaultCode::NotInEnum);
                 }
             }
             return;
@@ -354,13 +432,13 @@ impl FieldRule {
                 _ => false,
             });
             if !matches {
-                v.field_error(self.path.clone(), "not_in_enum");
+                v.field_error(repo, &self.path, WireFaultCode::NotInEnum);
             }
             return;
         }
         if let Some(actual) = fields.borrowed_value(path) {
             if !allowed.contains(actual) {
-                v.field_error(self.path.clone(), "not_in_enum");
+                v.field_error(repo, &self.path, WireFaultCode::NotInEnum);
             }
             return;
         }
@@ -370,13 +448,13 @@ impl FieldRule {
         let actual = match actual {
             Some(qv) => qv,
             None => {
-                v.field_error(self.path.clone(), "not_in_enum");
+                v.field_error(repo, &self.path, WireFaultCode::NotInEnum);
                 return;
             }
         };
 
         if !allowed.contains(&actual) {
-            v.field_error(self.path.clone(), "not_in_enum");
+            v.field_error(repo, &self.path, WireFaultCode::NotInEnum);
         }
     }
 
@@ -384,33 +462,52 @@ impl FieldRule {
     pub fn materialize_as_qv(
         &self,
         fields: &dyn RecordFields,
-        path: &[&str],
+        path: &[FieldId],
     ) -> Option<QueryValue> {
         // Try scalar first (cheap, borrow-based).
         if let Some(sr) = fields.scalar(path) {
             return Some(scalar_ref_to_qv(sr));
         }
-        // Fall back to materialise for containers / Dec.
-        fields.materialize(path).map(inner_to_qv)
+        // Containers / Dec, map keys spelled.
+        fields.named_value(path)
     }
 
     // ── Any-typed constraints ───────────────────────────────────────────
 
     /// For `TypeTag::Any`, we still check numeric/string/collection
     /// constraints if the runtime value happens to be of the matching kind.
-    fn check_any(&self, fields: &dyn RecordFields, path: &[&str], v: &mut Validation) {
+    fn check_any(
+        &self,
+        fields: &dyn RecordFields,
+        path: &[FieldId],
+        repo: u64,
+        v: &mut Validation,
+    ) {
         // Try numeric checks if the value is Int or F64.
         match fields.scalar(path) {
-            Some(ScalarRef::Int(_)) => self.check_int(fields, path, v),
-            Some(ScalarRef::F64(_)) => self.check_f64(fields, path, v),
-            Some(ScalarRef::Str(_)) => self.check_string(fields, path, v),
+            Some(ScalarRef::Int(_)) => self.check_int(fields, path, repo, v),
+            Some(ScalarRef::F64(_)) => self.check_f64(fields, path, repo, v),
+            Some(ScalarRef::Str(_)) => self.check_string(fields, path, repo, v),
             _ => {}
         }
-        // Collection checks if materialised as a container.
-        if let Some(InnerValue::List(_) | InnerValue::Map(_) | InnerValue::Set(_)) =
-            fields.materialize(path)
-        {
-            self.check_collection(fields, path, v);
+        // Collection checks if materialised as a container. A big integer or a
+        // decimal is no borrowed scalar.
+        match fields.materialize(path) {
+            Some(InnerValue::List(_) | InnerValue::Map(_) | InnerValue::Set(_)) => {
+                self.check_collection(fields, path, repo, v);
+            }
+            Some(InnerValue::Big(_) | InnerValue::Dec(_)) => {
+                let Some(value) = fields.named_value(path) else {
+                    return;
+                };
+                if self.constraints.unsigned
+                    && scalar_ref_cmp_qv(ScalarRef::Int(0), &value) == Some(Ordering::Greater)
+                {
+                    v.field_error(repo, &self.path, WireFaultCode::OutOfRange);
+                }
+                self.check_exact_bounds(&value, repo, v);
+            }
+            _ => {}
         }
     }
 
@@ -427,17 +524,20 @@ impl FieldRule {
     pub(crate) fn check_extended(
         &self,
         fields: &dyn RecordFields,
-        path: &[&str],
+        path: &[FieldId],
+        repo: u64,
         ctx: Option<&ValidatorCtx<'_>>,
         one_of_set: Option<&OneOfSet>,
         v: &mut Validation,
     ) {
-        // Phase A pure checks.
-        self.check(fields, path, one_of_set, v);
+        // Phase A pure checks. A wrong type is one fault, not one per check.
+        if !self.check(fields, path, repo, one_of_set, v) {
+            return;
+        }
 
         // Phase B — format (pure, no ctx needed).
         if let Some(fmt) = self.constraints.format {
-            self.check_format(fields, path, fmt, v);
+            self.check_format(fields, path, repo, fmt, v);
         }
 
         // Phase B — scalar-bridge (needs the resolver; skipped silently if
@@ -445,7 +545,7 @@ impl FieldRule {
         if let Some(name) = &self.constraints.scalar {
             let resolver = ctx.and_then(|c| c.scalars());
             match resolver {
-                Some(r) => self.check_scalar_bridge(fields, path, name, r, v),
+                Some(r) => self.check_scalar_bridge(fields, path, repo, name, r, v),
                 None => {
                     // No resolver wired — scalar-bridge rule is silently
                     // skipped.  This is the documented behaviour for paths
@@ -456,7 +556,7 @@ impl FieldRule {
 
         // Phase B — cross-field (pure, no ctx needed).
         if let Some(cmp) = &self.constraints.compare {
-            self.check_cross_field(fields, path, cmp, v);
+            self.check_cross_field(fields, path, repo, cmp, v);
         }
     }
 
@@ -464,7 +564,8 @@ impl FieldRule {
     fn check_format(
         &self,
         fields: &dyn RecordFields,
-        path: &[&str],
+        path: &[FieldId],
+        repo: u64,
         fmt: FormatKind,
         v: &mut Validation,
     ) {
@@ -472,12 +573,12 @@ impl FieldRule {
             Some(s) => s,
             None => {
                 // Non-string value where a format is required.
-                v.field_error(self.path.clone(), "format_type_mismatch");
+                v.field_error(repo, &self.path, WireFaultCode::BadFormat);
                 return;
             }
         };
         if !fmt.matches(s) {
-            v.field_error(self.path.clone(), "bad_format");
+            v.field_error(repo, &self.path, WireFaultCode::BadFormat);
         }
     }
 
@@ -490,7 +591,8 @@ impl FieldRule {
     fn check_scalar_bridge(
         &self,
         fields: &dyn RecordFields,
-        path: &[&str],
+        path: &[FieldId],
+        repo: u64,
         name: &str,
         resolver: &shamir_funclib::scalar_resolver::ScalarResolver,
         v: &mut Validation,
@@ -498,7 +600,7 @@ impl FieldRule {
         let arg = match self.materialize_as_qv(fields, path) {
             Some(qv) => qv,
             None => {
-                v.field_error(self.path.clone(), "scalar_check_failed");
+                v.field_error(repo, &self.path, WireFaultCode::Validation);
                 return;
             }
         };
@@ -507,15 +609,15 @@ impl FieldRule {
                 // Predicate passed.
             }
             Ok(QueryValue::Bool(false)) => {
-                v.field_error(self.path.clone(), "scalar_rejected");
+                v.field_error(repo, &self.path, WireFaultCode::Validation);
             }
             Ok(_) => {
                 // Non-bool return — the scalar is not a valid predicate.
-                v.field_error(self.path.clone(), "scalar_not_predicate");
+                v.field_error(repo, &self.path, WireFaultCode::Validation);
             }
             Err(_) => {
                 // Unknown function / arity / type error — fail closed.
-                v.field_error(self.path.clone(), "scalar_check_failed");
+                v.field_error(repo, &self.path, WireFaultCode::Validation);
             }
         }
     }
@@ -524,17 +626,23 @@ impl FieldRule {
     fn check_cross_field(
         &self,
         fields: &dyn RecordFields,
-        path: &[&str],
+        path: &[FieldId],
+        repo: u64,
         cmp: &super::cross_field::CrossFieldCompare,
         v: &mut Validation,
     ) {
+        // `compare` on a container field is refused now; a stored one stays
+        // without effect, as before.
+        if matches!(self.ty, TypeTag::List | TypeTag::Map | TypeTag::Set) {
+            return;
+        }
         match cmp.check(fields, path) {
             CrossFieldResult::Ok => {}
             CrossFieldResult::Violated => {
-                v.field_error(self.path.clone(), "compare_violation");
+                v.field_error(repo, &self.path, WireFaultCode::CompareViolation);
             }
             CrossFieldResult::TypeMismatch => {
-                v.field_error(self.path.clone(), "compare_type_mismatch");
+                v.field_error(repo, &self.path, WireFaultCode::CompareViolation);
             }
             CrossFieldResult::Skipped => {
                 // Either path absent — silently skip (a `required` rule on
@@ -554,33 +662,5 @@ fn scalar_ref_to_qv(sr: ScalarRef<'_>) -> QueryValue {
         ScalarRef::F64(f) => QueryValue::F64(f),
         ScalarRef::Str(s) => QueryValue::Str(s.to_owned()),
         ScalarRef::Bin(b) => QueryValue::Bin(b.to_vec()),
-    }
-}
-
-fn inner_to_qv(iv: InnerValue) -> QueryValue {
-    match iv {
-        InnerValue::Null => QueryValue::Null,
-        InnerValue::Bool(b) => QueryValue::Bool(b),
-        InnerValue::Int(i) => QueryValue::Int(i),
-        InnerValue::F64(f) => QueryValue::F64(f),
-        InnerValue::Str(s) => QueryValue::Str(s),
-        InnerValue::Bin(b) => QueryValue::Bin(b),
-        InnerValue::Dec(d) => QueryValue::Dec(d),
-        InnerValue::Big(b) => QueryValue::Big(b),
-        InnerValue::List(l) => QueryValue::List(l.into_iter().map(inner_to_qv).collect()),
-        InnerValue::Set(s) => {
-            let mut ts = shamir_types::types::common::new_set();
-            for item in s {
-                ts.insert(inner_to_qv(item));
-            }
-            QueryValue::Set(ts)
-        }
-        InnerValue::Map(m) => {
-            // InnerValue::Map keys are InternerKey — we cannot convert them
-            // back to strings without an interner, so we drop to Null.
-            // one_of on Map values is an edge case rarely used in practice.
-            let _ = m;
-            QueryValue::Null
-        }
     }
 }

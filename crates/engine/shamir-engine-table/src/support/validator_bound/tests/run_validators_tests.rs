@@ -4,19 +4,17 @@
 //! (fail-closed), and empty bindings fast-path using stub validators.
 
 use crate::table_manager::TableManager;
-use shamir_storage::storage_in_memory::InMemoryStore;
-
-use std::sync::Arc;
-
 use async_trait::async_trait;
-use smallvec::smallvec;
-
 use shamir_engine_validator::validator::{
     RecordFields, RecordValidator, Validation, ValidatorBinding, ValidatorCtx, ValidatorFailure,
     ValidatorRegistry, WriteOp,
 };
+use shamir_query_types::wire::WireFaultCode;
+use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_types::access::Actor;
 use shamir_types::types::record_id::RecordId;
+use smallvec::smallvec;
+use std::sync::Arc;
 
 // ── Stub validators ─────────────────────────────────────────────────────
 
@@ -35,9 +33,10 @@ impl RecordValidator for AcceptValidator {
     }
 }
 
-/// A validator that returns a single error with the given code.
+/// A validator that returns a single record-level error with the given
+/// typed fault code.
 struct RejectValidator {
-    code: String,
+    code: WireFaultCode,
 }
 
 #[async_trait]
@@ -48,13 +47,15 @@ impl RecordValidator for RejectValidator {
         _old: Option<&dyn RecordFields>,
         _ctx: &ValidatorCtx<'_>,
     ) -> Validation {
-        Validation::reject(&self.code)
+        let mut v = Validation::default();
+        v.error(self.code);
+        v
     }
 }
 
-/// A validator that returns errors + `stop: true`.
+/// A validator that returns an error + `stop: true`.
 struct StopValidator {
-    code: String,
+    code: WireFaultCode,
 }
 
 #[async_trait]
@@ -65,13 +66,16 @@ impl RecordValidator for StopValidator {
         _old: Option<&dyn RecordFields>,
         _ctx: &ValidatorCtx<'_>,
     ) -> Validation {
-        let mut v = Validation::reject(&self.code);
+        let mut v = Validation::default();
+        v.error(self.code);
         v.stop();
         v
     }
 }
 
-/// A validator that simulates an invocation error via the sentinel code.
+/// A validator that reproduces the WASM bridge's sentinel-marked
+/// invocation-failure shape: exactly one stop-flagged fault stamped with
+/// `INVOCATION_FAULT_REPO` and no path, on an invocation code.
 struct TrapValidator;
 
 #[async_trait]
@@ -82,13 +86,12 @@ impl RecordValidator for TrapValidator {
         _old: Option<&dyn RecordFields>,
         _ctx: &ValidatorCtx<'_>,
     ) -> Validation {
-        // Simulate the sentinel code that WasmRecordValidator produces on trap.
         let mut v = Validation::default();
+        let mut fault = shamir_query_types::wire::WireFault::code(WireFaultCode::Validation);
+        fault.repo =
+            Some(shamir_engine_validator::validator::wasm_record_validator::INVOCATION_FAULT_REPO);
         v.errors
-            .push(shamir_query_types::validator::ValidationError {
-                field: None,
-                code: "__wasm_err:wasm trap".to_owned(),
-            });
+            .push(shamir_query_types::validator::ValidationError(fault));
         v.stop = true;
         v
     }
@@ -132,7 +135,10 @@ async fn no_bindings_returns_ok() {
             None,
             &Actor::System,
             None,
-            super::super::validator_db::ValidatorFkCtx::default(),
+            super::super::validator_db::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
         )
         .await;
     assert!(result.is_ok());
@@ -146,7 +152,9 @@ async fn no_matching_op_returns_ok() {
     reg.register(
         id,
         "val_a",
-        Arc::new(RejectValidator { code: "bad".into() }) as Arc<dyn RecordValidator>,
+        Arc::new(RejectValidator {
+            code: WireFaultCode::Validation,
+        }) as Arc<dyn RecordValidator>,
     )
     .unwrap();
 
@@ -164,7 +172,10 @@ async fn no_matching_op_returns_ok() {
             None,
             &Actor::System,
             None,
-            super::super::validator_db::ValidatorFkCtx::default(),
+            super::super::validator_db::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
         )
         .await;
     assert!(result.is_ok());
@@ -196,7 +207,10 @@ async fn accept_validator_returns_ok() {
             None,
             &Actor::System,
             None,
-            super::super::validator_db::ValidatorFkCtx::default(),
+            super::super::validator_db::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
         )
         .await;
     assert!(result.is_ok());
@@ -211,7 +225,7 @@ async fn reject_validator_returns_failed() {
         id,
         "val_reject",
         Arc::new(RejectValidator {
-            code: "invalid_email".into(),
+            code: WireFaultCode::Validation,
         }) as Arc<dyn RecordValidator>,
     )
     .unwrap();
@@ -230,13 +244,16 @@ async fn reject_validator_returns_failed() {
             None,
             &Actor::System,
             None,
-            super::super::validator_db::ValidatorFkCtx::default(),
+            super::super::validator_db::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
         )
         .await;
     match result {
         Err(ValidatorFailure::Failed(errors)) => {
             assert_eq!(errors.len(), 1);
-            assert_eq!(errors[0].code, "invalid_email");
+            assert_eq!(errors[0].0.code, WireFaultCode::Validation);
         }
         other => panic!("expected Failed, got: {other:?}"),
     }
@@ -255,7 +272,7 @@ async fn priority_order_and_collect_all() {
         id_a,
         "val_a",
         Arc::new(RejectValidator {
-            code: "first".into(),
+            code: WireFaultCode::FkViolation,
         }) as Arc<dyn RecordValidator>,
     )
     .unwrap();
@@ -263,7 +280,7 @@ async fn priority_order_and_collect_all() {
         id_b,
         "val_b",
         Arc::new(RejectValidator {
-            code: "second".into(),
+            code: WireFaultCode::UniqueViolation,
         }) as Arc<dyn RecordValidator>,
     )
     .unwrap();
@@ -290,15 +307,18 @@ async fn priority_order_and_collect_all() {
             None,
             &Actor::System,
             None,
-            super::super::validator_db::ValidatorFkCtx::default(),
+            super::super::validator_db::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
         )
         .await;
     match result {
         Err(ValidatorFailure::Failed(errors)) => {
             assert_eq!(errors.len(), 2, "both validators should contribute errors");
-            // Priority 1000 (val_b = "second") fires first.
-            assert_eq!(errors[0].code, "second");
-            assert_eq!(errors[1].code, "first");
+            // Priority 1000 (val_b) fires first.
+            assert_eq!(errors[0].0.code, WireFaultCode::UniqueViolation);
+            assert_eq!(errors[1].0.code, WireFaultCode::FkViolation);
         }
         other => panic!("expected Failed with 2 errors, got: {other:?}"),
     }
@@ -317,7 +337,7 @@ async fn stop_halts_remaining_validators() {
         id_stop,
         "val_stop",
         Arc::new(StopValidator {
-            code: "stopped".into(),
+            code: WireFaultCode::UniqueViolation,
         }) as Arc<dyn RecordValidator>,
     )
     .unwrap();
@@ -325,7 +345,7 @@ async fn stop_halts_remaining_validators() {
         id_after,
         "val_after",
         Arc::new(RejectValidator {
-            code: "should_not_appear".into(),
+            code: WireFaultCode::FkViolation,
         }) as Arc<dyn RecordValidator>,
     )
     .unwrap();
@@ -351,13 +371,16 @@ async fn stop_halts_remaining_validators() {
             None,
             &Actor::System,
             None,
-            super::super::validator_db::ValidatorFkCtx::default(),
+            super::super::validator_db::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
         )
         .await;
     match result {
         Err(ValidatorFailure::Failed(errors)) => {
             assert_eq!(errors.len(), 1, "only the stop-validator's error");
-            assert_eq!(errors[0].code, "stopped");
+            assert_eq!(errors[0].0.code, WireFaultCode::UniqueViolation);
         }
         other => panic!("expected Failed with 1 error, got: {other:?}"),
     }
@@ -384,7 +407,10 @@ async fn missing_validator_fails_closed() {
             None,
             &Actor::System,
             None,
-            super::super::validator_db::ValidatorFkCtx::default(),
+            super::super::validator_db::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
         )
         .await;
     match result {
@@ -421,7 +447,10 @@ async fn trap_validator_fails_closed() {
             None,
             &Actor::System,
             None,
-            super::super::validator_db::ValidatorFkCtx::default(),
+            super::super::validator_db::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
         )
         .await;
     match result {
@@ -460,7 +489,10 @@ async fn no_registry_returns_ok() {
             None,
             &Actor::System,
             None,
-            super::super::validator_db::ValidatorFkCtx::default(),
+            super::super::validator_db::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
         )
         .await;
     assert!(result.is_ok(), "no registry = validators disabled");

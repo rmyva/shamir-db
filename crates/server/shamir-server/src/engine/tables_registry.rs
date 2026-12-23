@@ -8,6 +8,10 @@
 //! The boot path replays the file by calling `DbInstance::create_table` on
 //! each entry before the server starts accepting connections.
 //!
+//! The system store's table catalogue is authoritative: an entry it does not
+//! name (a dropped or renamed table whose entry could not be removed) is not
+//! replayed and is removed from the file.
+//!
 //! The registry is updated by `ShamirDbHandler` AFTER a batch executes
 //! successfully — so a planner-rejected or query-failing batch never
 //! pollutes the file.
@@ -32,6 +36,7 @@
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use shamir_db::ShamirDb;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -79,6 +84,16 @@ impl RegistrySnapshot {
         false
     }
 
+    /// Forget every table of the repositories `matches` selects.
+    fn remove_repos(&mut self, matches: impl Fn(&str, &str) -> bool) -> bool {
+        let before = self.tables_by_repo.len();
+        self.tables_by_repo.retain(|key, _| {
+            key.split_once('.')
+                .is_none_or(|(db, repo)| !matches(db, repo))
+        });
+        self.tables_by_repo.len() != before
+    }
+
     /// Iterator over `(db, repo, table)` triples for boot replay.
     pub fn iter_entries(&self) -> impl Iterator<Item = (&str, &str, &str)> {
         self.tables_by_repo
@@ -119,7 +134,18 @@ impl TablesRegistry {
             if bytes.is_empty() {
                 RegistrySnapshot::default()
             } else {
-                rmp_serde::from_slice(&bytes)?
+                let mut de = rmp_serde::Deserializer::new(std::io::Cursor::new(&bytes[..]));
+                let snapshot: RegistrySnapshot = serde::Deserialize::deserialize(&mut de)?;
+                let consumed = de.position() as usize;
+                if consumed != bytes.len() {
+                    return Err(RegistryError::Decode(rmp_serde::decode::Error::Syntax(
+                        format!(
+                            "{} trailing byte(s) after the MessagePack value",
+                            bytes.len() - consumed
+                        ),
+                    )));
+                }
+                snapshot
             }
         } else {
             RegistrySnapshot::default()
@@ -151,6 +177,73 @@ impl TablesRegistry {
             return Ok(());
         }
         Self::write_atomic(&self.path, &guard)
+    }
+
+    /// Forget every table of a dropped repository and persist.
+    pub fn remove_repo(&self, db: &str, repo: &str) -> Result<(), RegistryError> {
+        let mut guard = self.state.lock();
+        if !guard.remove_repos(|d, r| d == db && r == repo) {
+            return Ok(());
+        }
+        Self::write_atomic(&self.path, &guard)
+    }
+
+    /// Forget every table of a dropped database and persist.
+    pub fn remove_database(&self, db: &str) -> Result<(), RegistryError> {
+        let mut guard = self.state.lock();
+        if !guard.remove_repos(|d, _| d == db) {
+            return Ok(());
+        }
+        Self::write_atomic(&self.path, &guard)
+    }
+
+    /// Boot replay: re-register what the table catalogue still names and remove
+    /// the other entries, so a dropped table is never brought back.
+    pub async fn replay(&self, shamir: &ShamirDb) {
+        for (db_name, repo_name, table_name) in self.snapshot().iter_entries() {
+            let row = shamir
+                .system_store()
+                .load_table_record(db_name, repo_name, table_name)
+                .await;
+            match row {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    tracing::warn!(
+                        db = db_name,
+                        repo = repo_name,
+                        table = table_name,
+                        "tables_registry replay: removing an entry the catalogue does not name"
+                    );
+                    if let Err(e) = self.remove(db_name, repo_name, table_name) {
+                        tracing::warn!(?e, "tables_registry remove failed");
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        db = db_name,
+                        repo = repo_name,
+                        table = table_name,
+                        ?e,
+                        "tables_registry replay: catalogue read failed"
+                    );
+                    continue;
+                }
+            }
+            if let Some(db) = shamir.get_db(db_name) {
+                if !db.has_table(repo_name, table_name) {
+                    if let Err(e) = db.create_table_checked(repo_name, table_name).await {
+                        tracing::warn!(
+                            db = db_name,
+                            repo = repo_name,
+                            table = table_name,
+                            ?e,
+                            "tables_registry replay: create_table failed"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Atomic write: serialize to a temp file in the same directory, then

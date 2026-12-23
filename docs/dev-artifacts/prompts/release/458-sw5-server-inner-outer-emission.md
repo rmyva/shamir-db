@@ -1,0 +1,45 @@
+# 458 - SW5: server-side typed inner data and numeric outer push frames behind an immutable bridge profile, default OFF (tasks #2028 #2029 #2030)
+
+Strategy: ONE executor, do the work yourself (no sub-agents, wait on nothing). Own worktree and branch `sw5-server-emission-2210`, based on `sw1-subscription-wire-2210` (which sits on `batch-m-2210`, the second wire batch, plus the research report and the shared Rust wire contract of lane 1). The orchestrator gates, commits and pushes. Nothing may be built or tested.
+
+## What and why
+
+Read IN FULL first: `docs/dev-artifacts/reports/2026-12-13-sub-push.md` (in your worktree), all of it; your lane is **lane 5** of its section 5, verbatim there; sections 1-4 hold the evidence and the contract (inner `SubscriptionData` union and the outer `SubscriptionPush` root in section 2; rollout order and the proven-peer rule in section 3). The wire DTOs and strict codecs you emit with were delivered by lane 1 and are on your base: `crates/query/shamir-query-types/src/ops/subscription_wire/**` (public paths are the crate-root re-exports: `shamir_query_types::subscription_wire::{SubscriptionData, SubscriptionRecord, SubscriptionKeyRecord, SubscriptionDataOp, ReactiveError, encode_subscription_data, SubscriptionPush, PushKind, encode_push, ...}`; `ops` itself is a PRIVATE module, never write `shamir_query_types::ops::...`). Do not edit that folder; report defects.
+
+Write set exactly as lane 5 lists it (path key `U` = the server subscription core: find it under `crates/server/shamir-sync/src/sync/...` or `crates/server/shamir-server/src/engine/...` by reading where `core/payload.rs`, `core/bridge.rs` and `flow/{push.rs,reactive.rs}` of the subscription bridge live; the report's `B`, `F`, `U` abbreviations are defined in its section 1 key): the subscription payload and bridge core files, the push and reactive flow files, and their tests under `tests/{payload,flow,bridge}/**`. You do NOT edit the grant/ack producer, the admission code, the request handlers (`A`/`H` lane 4), the global cache implementation or the wn4 cache-key/codec plumbing already landed (extend, do not redo).
+
+Deliver in TWO commits' worth of change, both gated by the profile and both OFF unless an opt-in selects them:
+1. **Typed inner data.** Provide the immutable bridge-profile interface (a small value type `{ack profile, inner codec, outer codec}` snapshotted at subscribe time; Named request always selects the legacy triple) that lane 4 will pass in. With the numeric INNER profile, encode live/replay/snapshot Records and Keys, and reactive Batch/Call success and failure with `SubscriptionData` (tags 0-3) using lane 1's encoders. Keep the query bindings distinct from wire metadata: `$event.key` is raw-key hex and `$event.commit_version` is currently an i64 in the reactive binding (`F/reactive.rs`): do not derive an unsigned envelope position from that cast. Preserve real aliases, original actor and limits, raw storage-key semantics. Propagate an encode failure as a failure: never cache or send an empty success. The named outer envelope is unchanged in this commit.
+2. **Numeric outer frames.** A single borrowing numeric frame encoder used for all five kinds (Event, SlowConsumer, Gap, Ready, Closed) with the same accepted-frame sequence, leases and terminal behavior as today; named stays the default.
+
+Oracles (server bridge/flow/cache tests, real encoders, byte literals taken from lane 1's frozen vectors by name or decoded with a throwaway standard-library `python -I` script; never typed by eye): both orders and the eviction boundary with rebuild, nested literal data, snapshot version zero vs live journal keys, replay+initial, reactive data vs error, accepted-retry bytes identical, per-kind bin / no-bin / gap, quarantine/abort; named baselines kept byte-identical; the previous numeric error-map oracle in the bridge codec tests is updated deliberately to the tagged strict output (name the test you change in the report).
+
+## Hard constraints
+
+- DEFAULT OFF: no default changes, no new config key, no handshake or protocol-version change, no negotiation, no probe by retrying a subscribe; the selection value is the only switch and nothing in this lane sets it to numeric (lane 4 does, behind its cohort selector). Do not touch `shamir-connect`, manifests, dependencies or versions, TypeScript, the scanner/ledger/snapshot/vectors (lane 6), any client crate, the grant producer.
+- Hot-path rules of the repo: no new `std::sync::Mutex`, lock-free structures as in the neighbouring code, no allocation per frame beyond what the named path already does without justification in a comment.
+- Layout: at most 1000 lines per file, at most 7 entries per folder (count yourself, untracked included), one primary item per `.rs` file, `mod.rs` re-exports only, no inline `#[cfg(test)] mod`, no local `use`, no new `#[allow]`, no visibility widening beyond what neighbouring tests already use.
+
+## Allowed local checks (the only ones)
+
+`python -I scripts/ci/check_layout.py`; `rustfmt --edition 2021 <file>` on every Rust file you changed; reading files; throwaway standard-library Python. NO cargo of any kind (the orchestrator runs the gates), no npm, no test run, no git mutation. Re-read every changed file for undefined names, imports (trait methods whose traits are not imported, private module paths), privacy, unused items and `mut`, `Option` vs `Result` in every `?`, async receivers, `cfg(test)` gating, and that every new file is wired into its `mod.rs`. Nothing can be compiled here: grep each identifier you reference across your tests and confirm its definition, signature and visibility.
+
+## Report (at most fifteen lines)
+
+What changed (files, line counts); each oracle and what breaks it; defects found in lane 1's folder; the profile type's exact public name and signature (lane 4 depends on it); which existing test you deliberately re-pinned; the exact `rustfmt` and `check_layout.py` exit codes; the crates to gate (expected `shamir-query-types shamir-sync shamir-server`); what is NOT done and why.
+
+## Rules (verbatim from the repository policy, binding)
+
+**Compile / build / test policy.** Compilation, builds and tests run on GitHub CI, not on this machine. NEVER run `cargo test`, `cargo nextest`, `./scripts/test.sh`, `cargo t` / `cargo tl`, `cargo build`, `cargo run`, `cargo bench`, `cargo doc`, any `npm` / `tsc` / `vitest` build or test, WASM builds, e2e or integration harnesses, python unit tests of the CI helpers. A worker that ran a build or a test had its result rejected. Allowed locally, scoped to the crates you touched: `cargo check -p <crate> --all-targets`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo fmt -p <crate>` and `cargo fmt -p <crate> -- --check`, `python -I scripts/ci/check_layout.py`. In THIS lane do NOT run any cargo command at all: the orchestrator runs every gate through the machine-wide cargo FIFO after you finish and sends you the findings. Every child you start carries this policy verbatim.
+
+⛔ NEVER run `git reset` / `checkout` / `clean` / `stash` / `restore` / `rm`, or any git command that mutates the working tree or index. Only edit files; the orchestrator commits.
+
+HARD RULES: NEVER run `rm`, `rmdir`, `del`, `mv` or any command that deletes or moves files, in the worktree or anywhere else; NEVER write, create or delete anything outside the worktree. If a file must disappear, overwrite it with the corrected content or name it in the report. A Python or shell edit run in a background command can fail silently: verify each edit by reading the file afterwards.
+
+At most 1000 lines per source file, at most 7 entries per folder (count the direct entries of every folder you touch yourself, untracked new files included), one primary item per `.rs` file, `mod.rs` re-exports only, no inline `#[cfg(test)] mod`, no local `use`, no new `#[allow]`, no visibility widening of an existing item. Queries in tests and code are built with the query builder, never hand-assembled JSON (serde round-trip tests of the wire shape are the documented exception). No machine path, drive letter, user name or temp folder in any repository file. Format single files with `rustfmt --edition 2021 <file>` after your LAST edit (TypeScript: keep the surrounding style; prettier is not run).
+
+A RED ORACLE is a test named `red_*` with the doc comment `RED ORACLE (suspected production defect, kept red on purpose)`. When your production fix makes it pass, rename it to a plain descriptive name (drop `red_` and the RED ORACLE doc line, keep the assertion strict and unchanged in meaning). Never weaken an oracle to make it pass; if you conclude an oracle itself is wrong, keep it and explain with the code line.
+
+## Report (fifteen lines at most)
+
+What changed (files and lines), the tests and what each proves (renamed oracles named old -> new, any oracle still red and why), the real `rustfmt` and `check_layout.py` exit codes after your last edit, the crates the orchestrator must gate, and what is NOT done and why.

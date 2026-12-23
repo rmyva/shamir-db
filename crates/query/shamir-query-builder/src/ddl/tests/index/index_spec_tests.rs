@@ -17,12 +17,45 @@ use std::num::NonZeroU32;
 
 use shamir_query_types::admin::CreateIndexOp;
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::{FieldId, IdPath};
+use shamir_query_types::wire::codec::wire_encode;
+
+use crate::dict::{DictError, FieldResolver};
 
 use crate::ddl::{create_index, CreateIndex, CreateIndexBuildError, IndexSpec};
 
+/// Deterministic test dictionary (FNV-1a spelling → stable nonzero id).
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn sc() -> &'static dyn FieldResolver {
+    &TestDict
+}
+
+fn ip(names: &[&str]) -> IdPath {
+    IdPath::new(names.iter().map(|n| fid(n)).collect()).expect("nonempty path")
+}
+
 /// Serialize a `BatchOp` to lowercase hex (same encoding the matrix fixtures use).
 fn batch_op_to_hex(op: &BatchOp) -> String {
-    let bytes = rmp_serde::to_vec_named(op).expect("serialize op");
+    // `FieldId` requires numeric wire mode, so the op must be encoded through
+    // the wire codec (not plain named msgpack).
+    let bytes = wire_encode(op).expect("wire-encode op");
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
@@ -45,18 +78,21 @@ fn hash_variant_round_trips_to_op() {
         unique: true,
         index_type: None,
     };
-    let op = spec.into_op(
-        "idx".to_string(),
-        "users".to_string(),
-        "main".to_string(),
-        false,
-    );
+    let op = spec
+        .into_op(
+            "idx".to_string(),
+            "users".to_string(),
+            "main".to_string(),
+            false,
+            sc(),
+        )
+        .expect("field resolution must succeed");
     assert_eq!(
         op,
         CreateIndexOp {
             create_index: "idx".to_string(),
             table: "users".to_string(),
-            fields: vec![vec!["email".to_string()]],
+            fields: vec![ip(&["email"])],
             unique: true,
             sorted: false,
             repo: "main".to_string(),
@@ -81,17 +117,20 @@ fn sorted_variant_round_trips_to_op() {
         include: vec![vec!["email".to_string()]],
         index_type: None,
     };
-    let op = spec.into_op(
-        "idx".to_string(),
-        "users".to_string(),
-        "main".to_string(),
-        false,
-    );
+    let op = spec
+        .into_op(
+            "idx".to_string(),
+            "users".to_string(),
+            "main".to_string(),
+            false,
+            sc(),
+        )
+        .expect("field resolution must succeed");
     // `field` (singular) re-expands to a single-element `fields`.
-    assert_eq!(op.fields, vec![vec!["age".to_string()]]);
+    assert_eq!(op.fields, vec![ip(&["age"])]);
     assert!(op.sorted);
     assert!(!op.unique);
-    assert_eq!(op.include, vec![vec!["email".to_string()]]);
+    assert_eq!(op.include, vec![ip(&["email"])]);
     assert_eq!(op.index_type, None);
 }
 
@@ -102,12 +141,15 @@ fn fts_variant_round_trips_to_op() {
         tokenizer: Some("whitespace".to_string()),
         language: Some("en".to_string()),
     };
-    let op = spec.into_op(
-        "idx".to_string(),
-        "posts".to_string(),
-        "main".to_string(),
-        false,
-    );
+    let op = spec
+        .into_op(
+            "idx".to_string(),
+            "posts".to_string(),
+            "main".to_string(),
+            false,
+            sc(),
+        )
+        .expect("field resolution must succeed");
     assert_eq!(op.index_type.as_deref(), Some("fts"));
     assert_eq!(op.fts_tokenizer.as_deref(), Some("whitespace"));
     assert_eq!(op.fts_language.as_deref(), Some("en"));
@@ -122,12 +164,15 @@ fn functional_variant_round_trips_to_op() {
         op: Some("lower".to_string()),
         args: None,
     };
-    let op = spec.into_op(
-        "idx".to_string(),
-        "users".to_string(),
-        "main".to_string(),
-        false,
-    );
+    let op = spec
+        .into_op(
+            "idx".to_string(),
+            "users".to_string(),
+            "main".to_string(),
+            false,
+            sc(),
+        )
+        .expect("field resolution must succeed");
     assert_eq!(op.index_type.as_deref(), Some("functional"));
     assert_eq!(op.functional_op.as_deref(), Some("lower"));
     assert!(op.functional_args.is_none());
@@ -141,12 +186,15 @@ fn vector_variant_round_trips_to_op() {
         metric: Some("cosine".to_string()),
         quantization: Some("sq8".to_string()),
     };
-    let op = spec.into_op(
-        "idx".to_string(),
-        "docs".to_string(),
-        "main".to_string(),
-        false,
-    );
+    let op = spec
+        .into_op(
+            "idx".to_string(),
+            "docs".to_string(),
+            "main".to_string(),
+            false,
+            sc(),
+        )
+        .expect("field resolution must succeed");
     assert_eq!(op.index_type.as_deref(), Some("vector"));
     assert_eq!(op.vector_dim, Some(384));
     assert_eq!(op.vector_metric.as_deref(), Some("cosine"));
@@ -383,8 +431,10 @@ fn try_build_is_byte_identical_to_build_for_valid_inputs() {
     ];
 
     for mk in &builders {
-        let build_op = mk().build();
-        let try_op = mk().try_build().expect("expected try_build() to accept");
+        let build_op = mk().build(sc()).expect("build accepted");
+        let try_op = mk()
+            .try_build(sc())
+            .expect("expected try_build() to accept");
         assert_eq!(
             batch_op_to_hex(&build_op),
             batch_op_to_hex(&try_op),
@@ -403,7 +453,8 @@ fn explicit_btree_index_type_is_preserved_through_try_build() {
         create_index("idx", "users")
             .field("email")
             .index_type("btree")
-            .build(),
+            .build(sc())
+            .expect("build accepted"),
     );
     assert_eq!(build_op.index_type.as_deref(), Some("btree"));
 
@@ -411,7 +462,7 @@ fn explicit_btree_index_type_is_preserved_through_try_build() {
         create_index("idx", "users")
             .field("email")
             .index_type("btree")
-            .try_build()
+            .try_build(sc())
             .expect("btree is a valid btree-family index_type"),
     );
     assert_eq!(try_op.index_type.as_deref(), Some("btree"));
@@ -428,7 +479,7 @@ fn vector_index_without_metric_preserves_none_on_wire() {
             .field("embedding")
             .index_type("vector")
             .vector_dim(128)
-            .try_build()
+            .try_build(sc())
             .expect("vector index without metric is accepted"),
     );
     assert_eq!(op.index_type.as_deref(), Some("vector"));

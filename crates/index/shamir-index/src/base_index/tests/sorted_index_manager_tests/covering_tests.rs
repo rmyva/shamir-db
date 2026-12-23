@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
 
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
@@ -119,30 +118,18 @@ async fn included_fields_persist_and_reload() {
 }
 
 #[tokio::test]
-async fn backward_compat_v1_defs_load_with_empty_included_fields() {
-    // Simulate data written by the old code (no `included_fields` field)
-    // by serialising a V1-equivalent struct (2-field: u64, Vec<u64>) and
-    // writing it directly to the info_store.  The new manager must load
-    // it without error, producing `included_fields = []`.
-
-    #[derive(Serialize, Deserialize)]
-    struct OldDef {
-        name_interned: u64,
-        field_path: Vec<u64>,
-    }
-
+async fn old_format_v1_defs_are_refused() {
+    // A blob written before the family frame existed carries no `SDBI` header,
+    // so the loader refuses it with a typed error naming the unsupported old
+    // format instead of reloading the index with `included_fields = []`
+    // (design §3.1 — no in-place upgrade). The payload comes from the real
+    // encoder, so the case pins the FRAME dispatch.
     let old_bytes = {
         let old_defs = vec![
-            OldDef {
-                name_interned: 101,
-                field_path: vec![201],
-            },
-            OldDef {
-                name_interned: 102,
-                field_path: vec![300, 301],
-            },
+            SortedIndexDefinition::new(101, vec![201]),
+            SortedIndexDefinition::new(102, vec![300, 301]),
         ];
-        bincode::serialize(&old_defs).expect("encode old defs")
+        postcard::to_allocvec(&old_defs).expect("encode old defs")
     };
 
     let info_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
@@ -152,20 +139,14 @@ async fn backward_compat_v1_defs_load_with_empty_included_fields() {
         .await
         .unwrap();
 
-    let mgr = SortedIndexManager::new(Arc::clone(&info_store))
+    let err = SortedIndexManager::new(Arc::clone(&info_store))
         .await
-        .unwrap();
-
-    let def1 = mgr.find_by_field(&[201]).expect("def1 must load");
-    assert_eq!(def1.name_interned, 101);
+        .err()
+        .expect("the loader must refuse the old-format defs blob");
     assert!(
-        def1.included_fields.is_empty(),
-        "backward-compat: included_fields must default to empty"
+        err.to_string().contains("unsupported old format"),
+        "refusal must name the unsupported old format, got {err}"
     );
-
-    let def2 = mgr.find_by_field(&[300, 301]).expect("def2 must load");
-    assert_eq!(def2.name_interned, 102);
-    assert!(def2.included_fields.is_empty());
 }
 
 // -----------------------------------------------------------------------

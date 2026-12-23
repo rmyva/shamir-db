@@ -3,15 +3,21 @@ use std::process::Command;
 
 use tempfile::TempDir;
 use tokio::runtime::Builder;
+use zeroize::Zeroizing;
 
-use shamir_db::engine::tx::ReplicatedEvent;
+use shamir_query_types::read::{OpSlot, QueryRecord};
+use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::repl::{ReplRequest, ReplResponse};
+use shamir_query_types::wire::replicated::{ReplicatedChangeOp, ReplicatedEvent};
+use shamir_query_types::write::DVal;
 use shamir_server::backup;
 use shamir_server::db_handler::{DbRequest, DbResponse};
 use shamir_server::restore;
-use shamir_tx::ChangeOp;
 
-use super::common::{create_table_req, launch, login, read_req, roundtrip, write_req};
+use super::common::{
+    create_table_req, fast_kdf, launch, login, read_req, roundtrip, row_i64, row_str, write_row,
+    FixtureRow,
+};
 
 #[test]
 fn backup_unclean_server_restore_certifies_before_serving_pull() {
@@ -22,28 +28,58 @@ fn backup_unclean_server_restore_certifies_before_serving_pull() {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let handle = launch(PathBuf::from(path), 0, PASSWORD).await;
-            let (mut r, mut w, sid) =
+            let (mut r, mut w, sid, dicts) =
                 login(handle.first_tls_exporter_addr().unwrap(), PASSWORD).await;
-            for (rid, request) in [
-                create_table_req("unclean_backup_items"),
-                write_req("unclean_backup_items", "CRASH", 71),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let response = roundtrip(
-                    &request,
-                    sid,
-                    u32::try_from(rid + 1).unwrap(),
-                    &mut w,
-                    &mut r,
-                )
-                .await;
-                let DbResponse::Batch { response } = response else {
-                    panic!("fixture write failed: {response:?}");
-                };
-                assert!(!response.results.contains_key("__error"), "{response:?}");
-            }
+            let res = roundtrip(
+                &create_table_req("unclean_backup_items"),
+                sid,
+                1,
+                &mut w,
+                &mut r,
+            )
+            .await;
+            let DbResponse::Batch { response } = res else {
+                panic!("fixture create_table failed: {res:?}");
+            };
+            let created = response
+                .results
+                .get(&OpSlot(0))
+                .expect("create_table reply slot");
+            assert_eq!(created.records.len(), 1, "{response:?}");
+            let QueryRecord::Result(DVal::Array(values), None) = &created.records[0] else {
+                panic!("create_table must return the numeric reply array: {response:?}");
+            };
+            let expected = [
+                DVal::String("unclean_backup_items".to_owned()),
+                DVal::String("main".to_owned()),
+                DVal::Bool(true),
+                DVal::Bool(false),
+            ];
+            assert_eq!(
+                values.as_slice(),
+                &expected[..],
+                "create_table reply [table, repo, created, existed]: {response:?}"
+            );
+            let response = write_row(
+                &dicts,
+                FixtureRow {
+                    table: "unclean_backup_items",
+                    sku: "CRASH",
+                    qty: 71,
+                },
+                sid,
+                2,
+                &mut w,
+                &mut r,
+            )
+            .await;
+            let DbResponse::Batch { response } = response else {
+                panic!("fixture write failed: {response:?}");
+            };
+            assert!(
+                response.results.contains_key(&OpSlot(0)),
+                "write_row must return its per-op result: {response:?}"
+            );
             // No ServerHandle::shutdown, flush_all or shutdown_clean. This
             // models unclean termination, not a guaranteed power-loss boundary.
             drop(w);
@@ -70,19 +106,43 @@ fn backup_unclean_server_restore_certifies_before_serving_pull() {
     let restored = restore::restore(&snapshot.dest_dir, data.path(), false).unwrap();
     assert!(restored.files_restored > 0);
     assert!(restored.pre_restore_backup.unwrap().exists());
+    // The restore quarantined every restored credential; release the
+    // bootstrap admin account (offline path) before booting.
+    let release = shamir_server::quarantine_release::run(
+        data.path(),
+        &shamir_server::quarantine_release::QuarantineReleaseArgs {
+            user: "admin".to_string(),
+            actor: "test-operator".to_string(),
+        },
+        &fast_kdf(),
+        || Ok(Zeroizing::new(PASSWORD.to_vec())),
+    )
+    .expect("release restored credential quarantine");
+    assert!(
+        release.released,
+        "the restore must have quarantined the account"
+    );
 
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
         let handle = launch(data.path().to_path_buf(), 0, PASSWORD).await;
-        let (mut r, mut w, sid) = login(handle.first_tls_exporter_addr().unwrap(), PASSWORD).await;
-        let response = roundtrip(&read_req("unclean_backup_items"), sid, 1, &mut w, &mut r).await;
+        let (mut r, mut w, sid, dicts) =
+            login(handle.first_tls_exporter_addr().unwrap(), PASSWORD).await;
+        let response = roundtrip(
+            &read_req("unclean_backup_items", &dicts),
+            sid,
+            1,
+            &mut w,
+            &mut r,
+        )
+        .await;
         let DbResponse::Batch { response } = response else {
             panic!("restored repository did not open: {response:?}");
         };
-        let rows = &response.results["rd"].records;
+        let rows = &response.results[&shamir_query_types::read::OpSlot(0)].records;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].get_value_str("sku"), Some("CRASH"));
-        assert_eq!(rows[0].get_value_i64("qty"), Some(71));
+        assert_eq!(row_str(&rows[0], &dicts, "sku"), Some("CRASH"));
+        assert_eq!(row_i64(&rows[0], &dicts, "qty"), Some(71));
 
         let response = roundtrip(
             &DbRequest::Repl(ReplRequest::Pull {
@@ -110,13 +170,14 @@ fn backup_unclean_server_restore_certifies_before_serving_pull() {
         };
         assert!(current_version >= 1, "restored committed horizon");
         assert_eq!(gap_at, None, "surviving WAL commits are recoverable");
-        let decoded: Vec<ReplicatedEvent> = rmp_serde::from_slice(&events).unwrap();
+        let decoded: Vec<ReplicatedEvent> =
+            wire_decode(&events).expect("Pull events are numeric frames");
         assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].event.commit_version, current_version);
-        assert_eq!(decoded[0].event.changes.len(), 1);
-        let change = &decoded[0].event.changes[0];
+        assert_eq!(decoded[0].commit_version, current_version);
+        assert_eq!(decoded[0].changes.len(), 1);
+        let change = &decoded[0].changes[0];
         assert_eq!(change.table, "unclean_backup_items");
-        assert_eq!(change.op, ChangeOp::Put);
+        assert_eq!(change.op, ReplicatedChangeOp::Put);
         assert!(change.value.is_some());
         drop(w);
         drop(r);

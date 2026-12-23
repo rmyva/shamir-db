@@ -13,6 +13,8 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_types::hmac as canon;
+use shamir_query_types::read::receipts::{AccessAckReceipt, TypedReplyDto};
+use shamir_query_types::read::{OpSlot, QueryRecord};
 use shamir_server::db_handler::ShamirDbHandler;
 
 /// Build a fresh in-memory ShamirDb for HMAC-gate rejection tests. Task
@@ -258,7 +260,7 @@ async fn chmod_with_correct_hmac_accepted() {
     b.id(1);
     b.chmod(
         "c",
-        ddl::chmod(resource, 0o700)
+        ddl::chmod(resource.clone(), 0o700)
             .hmac(&tag)
             .build()
             .expect("build HMAC test op"),
@@ -275,8 +277,15 @@ async fn chmod_with_correct_hmac_accepted() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    let rec = &resp.results["c"].records[0];
-    assert_eq!(rec.get_value_i64("mode"), Some(0o700));
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let QueryRecord::TypedReply(reply) = rec else {
+        panic!("expected typed access ack, got {rec:?}");
+    };
+    let TypedReplyDto::AccessAck(AccessAckReceipt::Chmod(ack)) = reply.as_ref() else {
+        panic!("expected chmod access ack, got {reply:?}");
+    };
+    assert_eq!(ack.mode, 0o700);
+    assert_eq!(ack.resource, resource);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -363,7 +372,7 @@ async fn chown_with_correct_hmac_accepted() {
     b.id(1);
     b.chown(
         "c",
-        ddl::chown(resource, 7)
+        ddl::chown(resource.clone(), 7)
             .hmac(&tag)
             .build()
             .expect("build HMAC test op"),
@@ -380,7 +389,15 @@ async fn chown_with_correct_hmac_accepted() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    assert!(!resp.results["c"].records.is_empty());
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let QueryRecord::TypedReply(reply) = rec else {
+        panic!("expected typed access ack, got {rec:?}");
+    };
+    let TypedReplyDto::AccessAck(AccessAckReceipt::Chown(ack)) = reply.as_ref() else {
+        panic!("expected chown access ack, got {reply:?}");
+    };
+    assert_eq!(ack.owner, 7);
+    assert_eq!(ack.resource, resource);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -479,7 +496,7 @@ async fn chgrp_with_correct_hmac_accepted() {
     b.id(1);
     b.chgrp(
         "c",
-        ddl::chgrp(resource, Some(gid))
+        ddl::chgrp(resource.clone(), Some(gid))
             .hmac(&tag)
             .build()
             .expect("build HMAC test op"),
@@ -496,5 +513,13 @@ async fn chgrp_with_correct_hmac_accepted() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    assert!(!resp.results["c"].records.is_empty());
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let QueryRecord::TypedReply(reply) = rec else {
+        panic!("expected typed access ack, got {rec:?}");
+    };
+    let TypedReplyDto::AccessAck(AccessAckReceipt::Chgrp(ack)) = reply.as_ref() else {
+        panic!("expected chgrp access ack, got {reply:?}");
+    };
+    assert_eq!(ack.group, Some(gid));
+    assert_eq!(ack.resource, resource);
 }

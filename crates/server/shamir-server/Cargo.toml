@@ -5,7 +5,7 @@ publish = false
 edition = "2021"
 description = "ShamirDB production server — wires shamir-connect auth + transports + durable state into a runnable binary."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/PHPCraftdream/shamir-db"
+repository = "https://github.com/shamir-db/shamir-db"
 
 [lib]
 name = "shamir_server"
@@ -28,14 +28,14 @@ path = "src/main.rs"
 #   cargo bench -p shamir-server --features bench-sefer-tuned    # sefer + LargeCacheConfig
 #   cargo bench -p shamir-server                                 # system
 [features]
-test-util = ["shamir-db/test-util"]
+test-util = ["shamir-db/test-util", "shamir-connect/test-util"]
 bench-sefer       = []
 bench-sefer-tuned = []
 
 [dependencies]
 shamir-server-security = { path = "../shamir-server-security" }
 shamir-sync = { path = "../shamir-sync" }
-shamir-connect = { path = "../../net/shamir-connect", features = ["server", "client", "durable-fjall"] }
+shamir-connect = { path = "../../net/shamir-connect", features = ["server", "client"] }
 shamir-tunables = { path = "../../foundation/shamir-tunables" }
 shamir-transport-tcp = { path = "../../net/shamir-transport-tcp" }
 shamir-transport-ws = { path = "../../net/shamir-transport-ws" }
@@ -46,6 +46,7 @@ shamir-db = { path = "../../engine/shamir-db" }
 shamir-query-types = { path = "../../query/shamir-query-types" }
 shamir-query-builder = { path = "../../query/shamir-query-builder" }
 shamir-tx = { path = "../../storage/shamir-tx" }
+shamir-wal = { path = "../../storage/shamir-wal" }
 shamir-types = { path = "../../foundation/shamir-types", default-features = false }
 # High-level TLS+SCRAM client — powers the `access-tree --connect` online
 # mode so the one binary can introspect a *running* server, not just a
@@ -64,7 +65,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 # new future each time; a notify that lands between two polls when no
 # Notified future is alive is dropped). CancellationToken sets a flag
 # that all future `.cancelled()` callers observe immediately — race-free.
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 # WebSocket transport — re-exported types appear in `framer::WsFramer`'s
 # generic parameters and as the value the WS accept loop hands to it.
 tokio-tungstenite = "0.30"
@@ -73,7 +74,7 @@ tokio-tungstenite = "0.30"
 fjall = "3.0.1"
 
 # Config (Ktav per user request)
-ktav = "0.8"
+ktav = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
 bytes = "1.11.0"
@@ -107,7 +108,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 # Lock-free RCU-style runtime log-mask swaps (single atomic load on hot path).
 arc-swap = "1.7"
-once_cell = "1.20"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
@@ -136,11 +136,9 @@ sefer-alloc = { version = "0.2.1", features = ["production"] }
 # Versions chosen to share a single `metrics` recorder with `metrics-process` —
 # version skew between the metrics 0.23 / 0.24 lines silently produces empty
 # /metrics output (the process metrics register against a different global).
-axum = { version = "0.7", default-features = false, features = ["http1", "tokio"] }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 metrics-process = "2"
-captrack = { workspace = true }
 
 # Admin shell (PR1, design §7/§9): strict profile directory ownership checks.
 # In-workspace path edge only — no new registry crate.
@@ -150,6 +148,8 @@ shamir-private-dir = { path = "../../foundation/shamir-private-dir" }
 sd-notify = "0.5"
 
 [target.'cfg(unix)'.dependencies]
+# Process-wide identity change (superuser recovery); rustix changes one thread.
+libc = "0.2"
 rustix = { version = "=1.1.6", default-features = false, features = [
     "std",
     "fs",
@@ -196,9 +196,11 @@ bytes = "1.11.0"
 # Failure-only flake diagnostics (design: docs/dev-artifacts/design/flake-failure-logs.md)
 # — dev-only crate; the `tracing` feature enables the tracing ring layer.
 shamir-test-diag = { path = "../../devtools/shamir-test-diag", features = ["tracing"] }
+shamir-scram-test-support = { path = "../../devtools/shamir-scram-test-support" }
 # Ordered-shutdown tests hold the REAL audit-appender persistence gate and
 # arm the flush fault through the security crate's test-only hooks.
 shamir-server-security = { path = "../shamir-server-security", features = ["test-hooks"] }
+shamir-connect = { path = "../../net/shamir-connect" }
 
 [[bench]]
 name = "db_handler_rps"

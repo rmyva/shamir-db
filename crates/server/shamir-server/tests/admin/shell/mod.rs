@@ -15,16 +15,28 @@
 mod harness;
 #[path = "core/interactive.rs"]
 mod interactive;
+#[path = "core/ktav_edit.rs"]
+pub(crate) mod ktav_edit;
 #[path = "core/output.rs"]
 mod output;
 #[path = "core/runtime.rs"]
 mod runtime;
+#[path = "state_data/seed_wasm.rs"]
+mod seed_wasm;
 // `secure/` holds the transport-policy refusal scenarios; `#[path]` keeps
 // the Rust module tree (and every `super::` path inside the file) exactly
 // as before the move. The secure-listener fixture moved to the same folder
 // but stays anchored at `harness.rs`, which owned it before the move.
+#[path = "secure/key_login.rs"]
+mod key_login;
+#[path = "secure/logout.rs"]
+mod logout;
+#[path = "secure/password_change.rs"]
+mod password_change;
 #[path = "secure/refusals.rs"]
 mod refusals;
+#[path = "secure/rest_commands.rs"]
+mod rest_commands;
 mod secure_transports;
 // R5 PR3: the state and narrow data views (`status`, `version show`,
 // `replication subscriptions`, `data count` / `head` / `get`). The topic
@@ -37,8 +49,19 @@ mod state_data_common;
 mod state_data_goldens;
 #[path = "state_data/subscriptions.rs"]
 mod state_data_subscriptions;
-#[path = "state_data/token_subset.rs"]
-mod state_data_token_subset;
+// Every capability of the server through the shell: data, catalogue and
+// stored code beside the state views, accounts and operator tools beside the
+// secure fixtures. `parity` holds their shared helpers.
+#[path = "secure/operator/accounts.rs"]
+mod accounts;
+#[path = "state_data/catalogue_ops.rs"]
+mod catalogue_ops;
+#[path = "state_data/data_ops.rs"]
+mod data_ops;
+#[path = "secure/operator/operate.rs"]
+mod operate;
+#[path = "state_data/parity.rs"]
+mod parity;
 // R5 PR4: the rights views and the rights mutations (`user list`,
 // `group tree`, `group members`, `rights show`, `chmod`, `chown`,
 // `chgrp`) plus the activity views and cancellation. The topic folder is

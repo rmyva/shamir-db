@@ -36,8 +36,10 @@
 //! container/seccomp/rlimit) — it is a POSIX-style access-control gate,
 //! applied *before* this module is ever reached. Only actors holding
 //! `Action::Execute` on the `ResourcePath::WasmCompiler` singleton (default
-//! mode `0o755`, mirroring `ResourcePath::Root`) may trigger
-//! [`compile_rust_source`] at all; the check lives in
+//! mode `0o700`: superuser only) may trigger [`compile_rust_source`] at all.
+//! The scan below is not a sandbox (a macro indirection or `#[path]` gets past
+//! it), so a network server takes Rust source from superusers only, whatever
+//! the mode (`ShamirDb::admitted_by_rights`). The check lives in
 //! `shamir-db`'s `create_function_with_opts_as`
 //! (`FunctionSource::Source` branch only — `FunctionSource::Wasm` uploads
 //! bypass the host compiler entirely and are unaffected), NOT in this

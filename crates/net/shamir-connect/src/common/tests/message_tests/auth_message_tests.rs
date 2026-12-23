@@ -103,6 +103,38 @@ fn matches_spec_section_16_inline_vector() {
 }
 
 #[test]
+fn version_two_vector_is_v1_vector_with_final_byte_changed() {
+    let v1: Vector = toml::from_str(TEST_VECTOR_TOML).unwrap();
+    let username = NormalizedUsername::from_raw(&v1.inputs.username).unwrap();
+    let client_nonce = hex_to_array::<32>(&v1.inputs.client_nonce_hex);
+    let server_nonce = hex_to_array::<32>(&v1.inputs.server_nonce_hex);
+    let salt = hex_to_array::<16>(&v1.inputs.salt_hex);
+    let exporter = hex_to_array::<32>(&v1.inputs.tls_exporter_hex);
+    let expected = hex::decode(v1.expected.auth_message_hex).unwrap();
+    let mut version_two = expected.clone();
+    *version_two.last_mut().unwrap() = 2;
+    let actual = AuthMessage::build(AuthMessageInputs {
+        username: &username,
+        client_nonce: &client_nonce,
+        server_nonce: &server_nonce,
+        salt: &salt,
+        kdf_params: KdfParams {
+            memory_kb: v1.inputs.kdf_params.memory_kb,
+            time: v1.inputs.kdf_params.time,
+            parallelism: v1.inputs.kdf_params.parallelism,
+            argon2_version: v1.inputs.kdf_params.argon2_version,
+        },
+        transport_kind: TransportKind::from_u8(v1.inputs.transport_kind).unwrap(),
+        binding_mode: BindingMode::from_u8(v1.inputs.binding_mode).unwrap(),
+        tls_exporter_or_zeros: &exporter,
+        supported_version: ProtocolVersion(2),
+    })
+    .unwrap();
+    assert_eq!(actual.as_bytes(), version_two);
+    assert_eq!(version_two.last(), Some(&2));
+    assert_eq!(hex::encode(&version_two), "5348414d49522d415554482d76310005616c69636500112233445566778899aabbccddeeff00112233445566778899aabbccddeeff202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f505152535455565758595a5b5c5d5e5f000200000000000400000001130101aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c902");
+}
+#[test]
 fn header_is_exactly_shamir_auth_v1() {
     let username = NormalizedUsername::from_raw("x").unwrap();
     let zero32 = [0u8; 32];

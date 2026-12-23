@@ -1,7 +1,6 @@
-//! R5 PR4 shell activity tests: the two operator activity views, the
-//! cooperative cancellation surface and the SCRAM-only token refusal for the
-//! activity commands. Drives the REAL production shell through the shared
-//! helpers of [`super::state_data_common`].
+//! R5 PR4 shell activity tests: the two operator activity views and the
+//! cooperative cancellation surface. Drives the REAL production shell
+//! through the shared helpers of [`super::state_data_common`].
 //!
 //! No test here needs a genuinely parked request: a cancel that observes a
 //! live target requires a second session running a long request, which the
@@ -11,25 +10,20 @@
 //! outcome and the local id validation only.
 
 use serde_json::Value;
-use shamir_query_builder::token_admin;
-use shamir_query_types::wire::token_admin::{ApiTokenChannels, ApiTokenMode};
 
 use shamir_client::{Client, ConnectOptions};
 use zeroize::Zeroizing;
 
 use super::harness::{
-    overwrite_profile, run_shell, seed_catalogue, seed_shell_user, ShellFixture, ADMIN, DB_NAME,
-    SHELL_USER,
+    overwrite_profile, run_shell, seed_catalogue, seed_shell_user, ShellFixture, ADMIN, SHELL_USER,
 };
-use super::secure_fixture::{
-    boot_secure, provision_token, run_token_shell, run_with_secret, write_secure_profile,
-};
-use super::state_data_common::{data, refusal, scram_profile, Relay, BOUND, TOKEN_SUBSET};
+use super::secure_fixture::{boot_secure, run_with_secret};
+use super::state_data_common::{data, refusal, scram_profile, Relay, BOUND};
 
 // ── Local shape helpers ──────────────────────────────────────────────
 
 /// Top-level fields of a projected listing (`project_page` in
-/// `shell/commands/activity.rs`).
+/// `shell/commands/views/activity.rs`).
 const PAGE_FIELDS: &[&str] = &["kind", "scope", "rows", "rows_returned", "rows_truncated"];
 
 /// Fields of one projected session row (`project_session`).
@@ -224,15 +218,17 @@ fn activity_all_denied_without_activity_view_manage() {
     let fixture = &secure.shell;
     seed_catalogue(fixture);
     let user_password = seed_shell_user(fixture);
-    let restricted = scram_profile(fixture, "tls-tcp", &fixture.tls_addr.to_string())
-        .replace("username: admin\n", &format!("username: {SHELL_USER}\n"));
+    let restricted = super::ktav_edit::set_string(
+        &scram_profile(fixture, "tls-tcp", &fixture.tls_addr.to_string()),
+        "username",
+        SHELL_USER,
+    );
     overwrite_profile(fixture, &restricted);
 
     fixture.guard.mark("activity: restricted --all");
     let run = run_with_secret(
         fixture,
         user_password.clone(),
-        false,
         &["activity", "sessions", "--all"],
     );
     assert!(
@@ -322,96 +318,6 @@ fn activity_cancel_rejects_malformed_id() {
     assert!(
         stderr.starts_with("error: usage"),
         "the pre-parse refusal must carry the fixed usage code on stderr"
-    );
-}
-
-/// §3.3: the activity commands are SCRAM only — every one of them is
-/// refused in a token session with the fixed subset message and exit 4,
-/// before any request.
-#[test]
-fn token_session_refuses_activity_commands() {
-    let secure = boot_secure("token_session_refuses_activity_commands");
-    let fixture = &secure.shell;
-    seed_catalogue(fixture);
-    seed_shell_user(fixture);
-    let token = provision_token(
-        fixture,
-        token_admin::create_api_token("https")
-            .for_user(SHELL_USER)
-            .databases([DB_NAME])
-            .mode(ApiTokenMode::ReadOnly)
-            .channels(ApiTokenChannels::Both),
-    );
-    write_secure_profile(
-        fixture,
-        "https",
-        secure.http_addr,
-        DB_NAME,
-        Some(&secure.ca_path),
-    );
-    for (args, command_part) in [
-        (&["activity", "sessions"][..], "sessions"),
-        (&["activity", "requests"][..], "requests"),
-        (&["activity", "cancel", "1", "--yes"][..], "cancel"),
-    ] {
-        fixture.guard.mark(format!("token: {}", args.join(" ")));
-        let run = run_token_shell(fixture, &token, args);
-        let value = refusal(&run, command_part, "token_request_denied", 4);
-        assert!(
-            value["message"].as_str() == Some(TOKEN_SUBSET),
-            "wrong fixed token-subset message for `{}`",
-            args.join(" ")
-        );
-    }
-}
-
-/// §3.3 for the activity commands, proven by the counting relay: the token
-/// profile points at a relay in front of the HTTPS listener, so ANY dial is
-/// counted (the relay reports `1` for a real token dial — see
-/// `state_data::token_subset::token_subset_zero_dial_proven_by_relay_counter`)
-/// and would also surface with a different outcome. Every command still
-/// exits 4 with the fixed subset message, and the relay observes ZERO
-/// accepted connections.
-///
-/// Mutants caught: a command that re-entered the token allowlist, and a
-/// refusal that dials first and discards the result.
-#[test]
-fn token_session_refuses_activity_commands_without_dialing() {
-    let secure = boot_secure("token_session_refuses_activity_commands_without_dialing");
-    let fixture = &secure.shell;
-    seed_catalogue(fixture);
-    seed_shell_user(fixture);
-    let token = provision_token(
-        fixture,
-        token_admin::create_api_token("https")
-            .for_user(SHELL_USER)
-            .databases([DB_NAME])
-            .mode(ApiTokenMode::ReadOnly)
-            .channels(ApiTokenChannels::Both),
-    );
-    // The counting relay in front of the HTTPS listener observes every
-    // accepted downstream connection: the token gate must refuse all three
-    // activity commands without accepting one.
-    let relay = Relay::start(fixture, secure.http_addr);
-    write_secure_profile(fixture, "https", relay.addr, DB_NAME, Some(&secure.ca_path));
-    for (args, command_part) in [
-        (&["activity", "sessions"][..], "sessions"),
-        (&["activity", "requests"][..], "requests"),
-        (&["activity", "cancel", "1", "--yes"][..], "cancel"),
-    ] {
-        fixture.guard.mark(format!("token: {}", args.join(" ")));
-        let run = run_token_shell(fixture, &token, args);
-        let value = refusal(&run, command_part, "token_request_denied", 4);
-        assert!(
-            value["message"].as_str() == Some(TOKEN_SUBSET),
-            "wrong fixed token-subset message for `{}`",
-            args.join(" ")
-        );
-    }
-    assert_eq!(
-        relay.finish(fixture),
-        0,
-        "a refused activity command must not open a downstream connection"
     );
 }
 

@@ -1,6 +1,7 @@
 //! In-memory route validation for staged WAL, before any store is opened.
 
 use shamir_collections::{TFxMap, TFxSet};
+use shamir_types::types::record_id::RecordId;
 use shamir_wal::{WalEntryV2, WalOpV2};
 
 use crate::table::{table_store_names, table_token_for, TableConfig};
@@ -15,6 +16,54 @@ use crate::tx::recovery::is_supported_posting_key;
 #[derive(Debug)]
 pub struct ReplayScope {
     configs: Vec<TableConfig>,
+    dropped: Vec<DroppedTable>,
+}
+
+/// A table dropped, or renamed away, whose journal entries may remain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedTable {
+    pub name: String,
+    /// Its incarnation; `None` for a table without a store id.
+    pub store_id: Option<RecordId>,
+    /// Highest version it may have written under `name`.
+    pub upto: u64,
+}
+
+impl DroppedTable {
+    /// Whether `entry` holds an operation this record is about.
+    pub fn is_journaled_in(&self, entry: &WalEntryV2) -> bool {
+        let token = table_token_for(&self.name);
+        let recorded = entry.ops.iter().find_map(|op| match op {
+            WalOpV2::TableIncarnation {
+                table_id_interned,
+                incarnation,
+            } if *table_id_interned == token => Some(*incarnation),
+            _ => None,
+        });
+        entry.ops.iter().any(|op| op.table_token() == Some(token))
+            && match recorded {
+                Some(id) => Some(id) == self.store_id,
+                None => entry.commit_version <= self.upto,
+            }
+    }
+}
+
+/// The highest version, per name token, written by a table no longer held under
+/// that name. A record whose table `configs` still holds says nothing: that
+/// drop or rename did not happen.
+pub(crate) fn retired_names(configs: &[TableConfig], dropped: &[DroppedTable]) -> TFxMap<u64, u64> {
+    let mut bounds: TFxMap<u64, u64> = TFxMap::default();
+    for table in dropped.iter().filter(|table| !held(configs, table)) {
+        let bound = bounds.entry(table_token_for(&table.name)).or_default();
+        *bound = table.upto.max(*bound);
+    }
+    bounds
+}
+
+fn held(configs: &[TableConfig], dropped: &DroppedTable) -> bool {
+    configs
+        .iter()
+        .any(|config| config.name == dropped.name && config.store_id == dropped.store_id)
 }
 
 /// A replay route could not be established without opening a store.
@@ -48,7 +97,59 @@ pub enum ReplayScopeError {
 impl ReplayScope {
     /// Carry the caller's normal-boot catalogue configurations without changing them.
     pub fn new(configs: Vec<TableConfig>) -> Self {
-        Self { configs }
+        Self {
+            configs,
+            dropped: Vec::new(),
+        }
+    }
+
+    /// Tables the catalogue records as dropped: their operations are not replayed.
+    pub fn with_dropped(mut self, dropped: Vec<DroppedTable>) -> Self {
+        self.dropped = dropped;
+        self
+    }
+
+    /// Remove what dropped and renamed-away tables left in the journal: it has
+    /// no route, and a table created again under the name must not receive it.
+    ///
+    /// An entry that records the incarnation is judged by it, whatever its
+    /// version; one that records none, by the version bound. A record whose
+    /// table the catalogue still holds says nothing: that drop or rename did
+    /// not happen. Anything unrecorded stays, so any other loss still refuses.
+    pub(super) fn discard_dropped(&self, entries: &mut [WalEntryV2]) {
+        let bounds = retired_names(&self.configs, &self.dropped);
+        if bounds.is_empty() {
+            return;
+        }
+        let retired: TFxSet<(u64, RecordId)> = self
+            .dropped
+            .iter()
+            .filter(|table| !held(&self.configs, table))
+            .filter_map(|table| Some((table_token_for(&table.name), table.store_id?)))
+            .collect();
+        for entry in entries {
+            let version = entry.commit_version;
+            let recorded: TFxMap<u64, RecordId> = entry
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    WalOpV2::TableIncarnation {
+                        table_id_interned,
+                        incarnation,
+                    } => Some((*table_id_interned, *incarnation)),
+                    _ => None,
+                })
+                .collect();
+            entry.ops.retain(|op| {
+                let Some(token) = op.table_token() else {
+                    return true;
+                };
+                match recorded.get(&token) {
+                    Some(id) => !retired.contains(&(token, *id)),
+                    None => bounds.get(&token).is_none_or(|&upto| version > upto),
+                }
+            });
+        }
     }
 
     /// Validate the catalogue routes and every staged operation without I/O.
@@ -147,7 +248,7 @@ fn validate_op(
             }
             (table_id_interned, broadcast)
         }
-        WalOpV2::InternerOverlayMerge { .. } => return Ok(()),
+        WalOpV2::InternerOverlayMerge { .. } | WalOpV2::TableIncarnation { .. } => return Ok(()),
     };
     if tables.is_empty() {
         return Err(ReplayScopeError::EmptyTableScope { txn_id });

@@ -81,6 +81,14 @@ async fn coarse_gate_describe_and_get_schema_follow_own_table_authz() {
         secret_table,
         resp
     );
+    let scope = main_scope(
+        db_name,
+        admin_sid,
+        &mut admin_rid,
+        &mut admin_w,
+        &mut admin_r,
+    )
+    .await;
 
     // Open the database + store ancestors (a *separate* pre-check from the
     // coarse admin gate under test: `execute_as` requires `Action::Read` on
@@ -171,7 +179,7 @@ async fn coarse_gate_describe_and_get_schema_follow_own_table_authz() {
     // (a) DescribeTable/GetTableSchema on the readable table: coarse gate
     // passes (allowlisted) AND the per-table Read check passes → allowed.
     let resp = roundtrip(
-        &describe_table_req(db_name, readable_table),
+        &declared(describe_table_req(db_name, readable_table), &scope),
         alice_sid,
         &mut alice_rid,
         &mut alice_w,
@@ -185,7 +193,7 @@ async fn coarse_gate_describe_and_get_schema_follow_own_table_authz() {
     );
 
     let resp = roundtrip(
-        &get_table_schema_req(db_name, readable_table),
+        &declared(get_table_schema_req(db_name, readable_table), &scope),
         alice_sid,
         &mut alice_rid,
         &mut alice_w,
@@ -204,7 +212,7 @@ async fn coarse_gate_describe_and_get_schema_follow_own_table_authz() {
     // an absent table, proving the coarse-gate relaxation does not itself
     // grant access.
     let resp = roundtrip(
-        &describe_table_req(db_name, secret_table),
+        &declared(describe_table_req(db_name, secret_table), &scope),
         alice_sid,
         &mut alice_rid,
         &mut alice_w,
@@ -212,7 +220,8 @@ async fn coarse_gate_describe_and_get_schema_follow_own_table_authz() {
     )
     .await;
     match resp {
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
             assert_eq!(
                 code, "unknown_table",
                 "DescribeTable(secret) should be unknown_table"
@@ -225,7 +234,7 @@ async fn coarse_gate_describe_and_get_schema_follow_own_table_authz() {
     }
 
     let resp = roundtrip(
-        &get_table_schema_req(db_name, secret_table),
+        &declared(get_table_schema_req(db_name, secret_table), &scope),
         alice_sid,
         &mut alice_rid,
         &mut alice_w,
@@ -233,7 +242,8 @@ async fn coarse_gate_describe_and_get_schema_follow_own_table_authz() {
     )
     .await;
     match resp {
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
             assert_eq!(
                 code, "unknown_table",
                 "GetTableSchema(secret) should be unknown_table"
@@ -364,7 +374,8 @@ async fn coarse_gate_access_tree_and_list_semantics() {
     )
     .await;
     match resp {
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _) = shamir_server::db_handler::db_fault_parts(&fault);
             assert_eq!(
                 code, "access_denied",
                 "AccessTree should be access_denied, not permission_denied"
@@ -383,7 +394,8 @@ async fn coarse_gate_access_tree_and_list_semantics() {
     )
     .await;
     match resp {
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _) = shamir_server::db_handler::db_fault_parts(&fault);
             assert_eq!(code, "access_denied", "List(Users) should be access_denied");
         }
         other => panic!("expected access_denied for List(Users), got {:?}", other),
@@ -401,7 +413,8 @@ async fn coarse_gate_access_tree_and_list_semantics() {
     )
     .await;
     match resp {
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _) = shamir_server::db_handler::db_fault_parts(&fault);
             assert_eq!(
                 code, "access_denied",
                 "List(Databases) should be access_denied by default (task #615/#620)"
@@ -426,10 +439,11 @@ async fn coarse_gate_access_tree_and_list_semantics() {
 /// refused with the structured `access_denied` instead of executing.
 /// (f) Every OTHER non-exempted `is_admin()` op remains superuser-only:
 /// `CreateDb`, `Chmod`, `CreateUser` (representative DML/DDL sample) plus
-/// explicitly the 8 ops the REJECTED `is_write()`-based relaxation would
+/// explicitly the ops the REJECTED `is_write()`-based relaxation would
 /// have silently exempted (`GetBufferConfig`, `MigrationStatus`,
-/// `InternerDump`, `ChangesSince`, `ListValidators`, `ListPublications`,
-/// `ListSubscriptions`, `ReplicationStatus`).
+/// `ChangesSince`, `ListValidators`, `ListPublications`,
+/// `ListSubscriptions`, `ReplicationStatus`). `InternerDump` is exempt: the
+/// engine checks `Read` on the repo.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coarse_gate_non_exempted_ops_stay_superuser_only() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -549,7 +563,6 @@ async fn coarse_gate_non_exempted_ops_stay_superuser_only() {
             get_buffer_config_only_req(db_name, table_name),
         ),
         ("MigrationStatus", migration_status_only_req(db_name)),
-        ("InternerDump", interner_dump_only_req(db_name)),
         ("ChangesSince", changes_since_only_req(db_name)),
         (
             "ListValidators",
@@ -563,7 +576,8 @@ async fn coarse_gate_non_exempted_ops_stay_superuser_only() {
     for (label, req) in cases {
         let resp = roundtrip(&req, eve_sid, &mut eve_rid, &mut eve_w, &mut eve_r).await;
         match resp {
-            DbResponse::Error { code, message } => {
+            DbResponse::Error { fault } => {
+                let (code, message) = shamir_server::db_handler::db_fault_parts(&fault);
                 assert_eq!(
                     code, "permission_denied",
                     "{} should be permission_denied for a non-superuser, got code={}, msg={}",
@@ -576,6 +590,43 @@ async fn coarse_gate_non_exempted_ops_stay_superuser_only() {
             ),
         }
     }
+
+    // The dictionary dump passes the coarse gate: the engine's rights on the
+    // database and on `main` decide. Both are private until opened.
+    let resp = roundtrip(
+        &interner_dump_only_req(db_name),
+        eve_sid,
+        &mut eve_rid,
+        &mut eve_w,
+        &mut eve_r,
+    )
+    .await;
+    match resp {
+        DbResponse::Error { fault } => {
+            let (code, message) = shamir_server::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "access_denied", "InternerDump: {message}");
+        }
+        other => panic!("InternerDump of a closed database: {other:?}"),
+    }
+    for open in [
+        chmod_db_batch(admin_sid, db_name, 0o755),
+        chmod_store_batch(admin_sid, db_name, "main", 0o755),
+    ] {
+        let resp = roundtrip(&open, admin_sid, &mut admin_rid, &mut admin_w, &mut admin_r).await;
+        assert!(matches!(resp, DbResponse::Batch { .. }), "open: {resp:?}");
+    }
+    let resp = roundtrip(
+        &interner_dump_only_req(db_name),
+        eve_sid,
+        &mut eve_rid,
+        &mut eve_w,
+        &mut eve_r,
+    )
+    .await;
+    assert!(
+        matches!(resp, DbResponse::Batch { .. }),
+        "InternerDump: {resp:?}"
+    );
 
     cleanup(&mut eve_w, &mut eve_r).await;
     cleanup(&mut admin_w, &mut admin_r).await;

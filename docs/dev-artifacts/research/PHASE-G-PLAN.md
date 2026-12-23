@@ -183,7 +183,7 @@ G.4c, поэтому регрессии локализуются.
 
 ## Тестовая инфраструктура (e2e на всех фазах)
 - Образец — `e2e-permissions.test.ts`, `e2e-rename-*.test.ts` + `e2e-harness.ts`.
-- e2e через `SHAMIR_SERVER_BIN=D:\dev\rust\.cargo-target\debug\shamir-server.exe`
+- e2e через `SHAMIR_SERVER_BIN=$DEV\.cargo-target\debug\shamir-server.exe`
   (`cargo build -p shamir-server` — debug, быстро). Пересобирать ПЕРЕД e2e, если
   фаза изменила wire/серверное поведение (G.2, G.4c — да; G.1/G.3 — проверить).
 

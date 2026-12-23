@@ -32,6 +32,7 @@ use super::super::helpers::{
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
 use crate::query::batch::BatchError;
+use crate::shamir_db::dict_scope;
 use crate::shamir_db::system_store::{DatabaseIdentity, JournalEventKind};
 use crate::ShamirDb;
 
@@ -68,19 +69,22 @@ async fn assert_alpha_intact(db: &ShamirDb, alpha: &DatabaseIdentity, context: &
         "{context}: the real table sentinel must survive untouched"
     );
     // The in-doubt state still refuses an ordinary write on ALPHA: nothing
-    // in the refused lifecycle operations cleared the marker.
+    // in the refused lifecycle operations cleared the marker. The probe
+    // lowers through ALPHA's real dictionary scope (field-ID wire).
+    let scope = dict_scope::field_scope(db, "alpha", "main", &["id"]).await;
     let mut b = Batch::new();
-    b.insert(
+    b.scopes([scope.scope.clone()]);
+    b.try_insert(
         "w",
-        shamir_query_builder::write::insert("sentinel_items")
-            .row(
-                shamir_query_builder::write::doc()
-                    .set("id", 1i64)
-                    .expect("typed doc field"),
-            )
-            .build(),
-    );
-    let request = b.to_request_via_msgpack().unwrap();
+        shamir_query_builder::write::insert("sentinel_items").row(
+            shamir_query_builder::write::doc()
+                .set("id", 1i64)
+                .expect("typed doc field"),
+        ),
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
+    let request = b.try_build().unwrap();
     let error = db
         .execute_as(OWNER, "alpha", &request)
         .await
@@ -188,7 +192,7 @@ fn rename_and_drop_are_refused_under_a_live_gate_then_admitted_after_release() {
                 "ct",
                 ddl::create_table("sentinel_items").repo("main").build(),
             );
-            let request = sentinel_batch.to_request_via_msgpack().unwrap();
+            let request = sentinel_batch.try_build().unwrap();
             db.execute_as(OWNER, "alpha", &request)
                 .await
                 .expect("the sentinel create-table runs before the fence exists");
@@ -266,7 +270,22 @@ fn rename_and_drop_are_refused_under_a_live_gate_then_admitted_after_release() {
                 run_admin_op(&db, "beta", "rn", ddl::rename_db("alpha", "alpha2").build())
                     .await
                     .expect("the rename is admitted once the gate is released");
-            assert_eq!(str_field(&renamed, "renamed_db"), "alpha");
+            assert_eq!(
+                renamed
+                    .as_array()
+                    .expect("the rename-db reply is a declaration-order array")[0]
+                    .as_str(),
+                Some("alpha"),
+                "the reply names the renamed database"
+            );
+            assert_eq!(
+                renamed
+                    .as_array()
+                    .expect("the rename-db reply is a declaration-order array")[1]
+                    .as_str(),
+                Some("alpha2"),
+                "the reply carries the new name"
+            );
             assert!(!db.has_db("alpha"), "the old name is gone after the rename");
             assert_alpha_target_intact(&db, &alpha, "alpha2", "after the admitted rename").await;
 
@@ -324,7 +343,7 @@ fn rename_and_drop_of_an_in_doubt_database_are_refused_and_identity_and_journal_
                 "ct",
                 ddl::create_table("sentinel_items").repo("main").build(),
             );
-            let request = sentinel_batch.to_request_via_msgpack().unwrap();
+            let request = sentinel_batch.try_build().unwrap();
             db.execute_as(OWNER, "alpha", &request)
                 .await
                 .expect("the sentinel create-table runs before the fence is held");
@@ -338,7 +357,8 @@ fn rename_and_drop_of_an_in_doubt_database_are_refused_and_identity_and_journal_
                     alpha,
                     0,
                     alpha_body.metadata.clone(),
-                    alpha_body,
+                    alpha_body.clone(),
+                    checksum(&alpha_body),
                     false,
                     &context(),
                 )
@@ -452,12 +472,16 @@ fn rename_and_drop_of_an_in_doubt_database_are_refused_and_identity_and_journal_
             )
             .await
             .expect("create-if-not-exists for the existing name is a no-op");
+            let created_fields = created
+                .as_array()
+                .expect("the create-db reply is a declaration-order array");
             assert_eq!(
-                field(&created, "created").as_bool(),
+                created_fields[0].as_bool(),
                 Some(false),
                 "nothing was created for the existing name"
             );
-            assert_eq!(field(&created, "existed").as_bool(), Some(true));
+            assert_eq!(created_fields[1].as_bool(), Some(true), "the name existed");
+            assert_eq!(created_fields[2].as_str(), Some("alpha"));
             assert_alpha_intact(&db, &alpha, "after the no-op create-if-not-exists").await;
 
             // Plain CREATE DATABASE alpha: returns the typed `exists` error

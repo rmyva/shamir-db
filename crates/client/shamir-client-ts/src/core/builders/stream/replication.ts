@@ -26,6 +26,10 @@ import type {
   ListPublicationsOp,
   ListSubscriptionsOp,
   ReplicationStatusOp,
+  ListJournalHoldsOp,
+  CancelJournalHoldOp,
+  ReplHelloRequest,
+  ReplPullRequest,
 } from '../../types/stream/replication.js';
 import type { HmacSigner } from '../../types/schema/ddl.js';
 import { canonicalBatchOp } from '../../protocol/hmac.js';
@@ -114,19 +118,21 @@ export function dropPublication(signer: HmacSigner, name: string): DropPublicati
 
 /**
  * Subscribe this node to a remote publication, bound to a local replication
- * profile. All four fields are required.
- * Wire shape: `{ create_subscription, upstream, publication, profile }`.
+ * profile. `paused` starts it stopped.
+ * Wire shape: `{ create_subscription, upstream, publication, profile, paused? }`.
  */
 export function subscription(
   name: string,
-  opts: { upstream: string; publication: string; profile: string },
+  opts: { upstream: string; publication: string; profile: string; paused?: boolean },
 ): CreateSubscriptionOp {
-  return {
+  const op: CreateSubscriptionOp = {
     create_subscription: name,
     upstream: opts.upstream,
     publication: opts.publication,
     profile: opts.profile,
   };
+  if (opts.paused) op.paused = true;
+  return op;
 }
 
 /** Drop a subscription (HMAC-gated). */
@@ -171,6 +177,52 @@ export function replicationStatus(): ReplicationStatusOp {
   return { replication_status: true };
 }
 
+// ── Journal holds (superuser) ───────────────────────────────────────
+
+export function listJournalHolds(repo: string): ListJournalHoldsOp {
+  return { list_journal_holds: repo };
+}
+
+export function cancelJournalHold(repo: string, id: string): CancelJournalHoldOp {
+  return { cancel_journal_hold: id, repo };
+}
+
+// ── Pull requests (`client.repl`, replicator or superuser) ──────────
+
+/** Replication protocol version this client speaks. */
+export const REPL_PROTO_VERSION = 1;
+
+/** Handshake: learn the leader's epoch and replicable repositories. */
+export function replHello(
+  nodeId: string,
+  opts?: { protoVer?: number; capabilities?: string[] },
+): ReplHelloRequest {
+  const req: ReplHelloRequest = { variant: 'hello', proto_ver: opts?.protoVer ?? REPL_PROTO_VERSION, node_id: nodeId };
+  if (opts?.capabilities !== undefined) req.capabilities = opts.capabilities;
+  return req;
+}
+
+/** Pull changelog events of one repository from `fromVersion` (inclusive). */
+export function replPull(opts: {
+  db: string;
+  repo: string;
+  fromVersion: number | bigint;
+  limit: number;
+  waitMs?: number;
+  capabilities?: string[];
+}): ReplPullRequest {
+  const req: ReplPullRequest = {
+    variant: 'pull',
+    db: opts.db,
+    repo: opts.repo,
+    from_version: opts.fromVersion,
+    limit: opts.limit,
+  };
+  if (opts.waitMs !== undefined) req.wait_ms = opts.waitMs;
+  if (opts.capabilities !== undefined) req.capabilities = opts.capabilities;
+  return req;
+}
+
 // ── Aggregate namespace ─────────────────────────────────────────────
 
 /** Aggregate namespace — every replication constructor in one object. */
@@ -187,4 +239,8 @@ export const replication = {
   listPublications,
   listSubscriptions,
   replicationStatus,
+  listJournalHolds,
+  cancelJournalHold,
+  replHello,
+  replPull,
 };

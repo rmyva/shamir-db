@@ -67,7 +67,7 @@ tl = "nextest run --lib --no-fail-fast"
 # wrapping release-profile benches is a pointless slowdown of the wrapper
 # itself, not the benches. The cargo-runner guard below explicitly lets
 # `bench-cli` through by executable name — see that entry's comment.
-bench-tool = "run --manifest-path=D:/dev/rust/bench-scale-tool/Cargo.toml --release --bin bench-cli --"
+bench-tool = "run --manifest-path=../bench-scale-tool/Cargo.toml --release --bin bench-cli --"
 
 # ---------------------------------------------------------------------------
 # Cargo runner — perimeter defense.

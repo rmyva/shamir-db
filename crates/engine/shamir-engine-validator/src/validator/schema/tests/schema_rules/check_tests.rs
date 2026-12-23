@@ -3,6 +3,7 @@
 //! All tests use [`OwnedFields`] (backed by `QueryValue::Map`) because it is
 //! the simplest to construct and covers the INSERT/UPDATE path.
 
+use shamir_query_types::wire::WireFaultCode;
 use shamir_types::types::common::{new_map, new_set};
 use shamir_types::types::value::QueryValue;
 
@@ -11,6 +12,7 @@ use crate::validator::record_fields::OwnedFields;
 use crate::validator::schema::constraints::{Constraints, Num};
 use crate::validator::schema::field_rule::FieldRule;
 use crate::validator::schema::type_tag::TypeTag;
+use crate::validator::tests::support::{fid_path, lazy_dict};
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -22,17 +24,19 @@ fn fields_from(pairs: Vec<(&str, QueryValue)>) -> QueryValue {
     QueryValue::Map(m)
 }
 
+/// Repo scope slot for rule-check fixtures.
+const REPO: u64 = 0;
+
 fn check_rule(rule: &FieldRule, qv: &QueryValue) -> Validation {
-    let fields = OwnedFields { qv };
-    let path_refs: Vec<&str> = rule.path.iter().map(String::as_str).collect();
+    let fields = OwnedFields::new(qv, lazy_dict());
     let mut v = Validation::accept();
-    rule.check(&fields, &path_refs, None, &mut v);
+    rule.check(&fields, rule.path.segments(), REPO, None, &mut v);
     v
 }
 
 fn simple_rule(path: &str, ty: TypeTag) -> FieldRule {
     FieldRule {
-        path: vec![path.to_string()],
+        path: fid_path(&[path]),
         ty,
         constraints: Constraints::default(),
         keyset_safe: false,
@@ -54,7 +58,7 @@ fn string_rejects_int() {
     let qv = fields_from(vec![("name", QueryValue::Int(42))]);
     let v = check_rule(&rule, &qv);
     assert!(!v.is_ok());
-    assert_eq!(v.errors[0].code, "type_mismatch");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::TypeMismatch);
 }
 
 #[test]
@@ -69,7 +73,7 @@ fn int_rejects_str() {
     let rule = simple_rule("age", TypeTag::Int);
     let qv = fields_from(vec![("age", QueryValue::Str("twenty".into()))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "type_mismatch");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::TypeMismatch);
 }
 
 #[test]
@@ -84,7 +88,7 @@ fn f64_rejects_int() {
     let rule = simple_rule("score", TypeTag::F64);
     let qv = fields_from(vec![("score", QueryValue::Int(3))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "type_mismatch");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::TypeMismatch);
 }
 
 #[test]
@@ -99,7 +103,7 @@ fn bool_rejects_str() {
     let rule = simple_rule("active", TypeTag::Bool);
     let qv = fields_from(vec![("active", QueryValue::Str("true".into()))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "type_mismatch");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::TypeMismatch);
 }
 
 #[test]
@@ -124,7 +128,7 @@ fn list_rejects_map() {
     let rule = simple_rule("tags", TypeTag::List);
     let qv = fields_from(vec![("tags", QueryValue::Map(new_map()))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "type_mismatch");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::TypeMismatch);
 }
 
 #[test]
@@ -168,7 +172,7 @@ fn any_accepts_anything() {
 #[test]
 fn int_min_max_accept() {
     let rule = FieldRule {
-        path: vec!["age".into()],
+        path: fid_path(&["age"]),
         ty: TypeTag::Int,
         constraints: Constraints {
             min: Some(Num::Int(0)),
@@ -184,7 +188,7 @@ fn int_min_max_accept() {
 #[test]
 fn int_min_reject() {
     let rule = FieldRule {
-        path: vec!["age".into()],
+        path: fid_path(&["age"]),
         ty: TypeTag::Int,
         constraints: Constraints {
             min: Some(Num::Int(0)),
@@ -194,13 +198,13 @@ fn int_min_reject() {
     };
     let qv = fields_from(vec![("age", QueryValue::Int(-1))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "out_of_range");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::OutOfRange);
 }
 
 #[test]
 fn int_max_reject() {
     let rule = FieldRule {
-        path: vec!["age".into()],
+        path: fid_path(&["age"]),
         ty: TypeTag::Int,
         constraints: Constraints {
             max: Some(Num::Int(150)),
@@ -210,13 +214,13 @@ fn int_max_reject() {
     };
     let qv = fields_from(vec![("age", QueryValue::Int(200))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "out_of_range");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::OutOfRange);
 }
 
 #[test]
 fn int_unsigned_reject_negative() {
     let rule = FieldRule {
-        path: vec!["count".into()],
+        path: fid_path(&["count"]),
         ty: TypeTag::Int,
         constraints: Constraints {
             unsigned: true,
@@ -226,13 +230,13 @@ fn int_unsigned_reject_negative() {
     };
     let qv = fields_from(vec![("count", QueryValue::Int(-5))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "out_of_range");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::OutOfRange);
 }
 
 #[test]
 fn int_unsigned_accept_zero() {
     let rule = FieldRule {
-        path: vec!["count".into()],
+        path: fid_path(&["count"]),
         ty: TypeTag::Int,
         constraints: Constraints {
             unsigned: true,
@@ -247,7 +251,7 @@ fn int_unsigned_accept_zero() {
 #[test]
 fn f64_min_max_accept() {
     let rule = FieldRule {
-        path: vec!["score".into()],
+        path: fid_path(&["score"]),
         ty: TypeTag::F64,
         constraints: Constraints {
             min: Some(Num::F64(0.0)),
@@ -263,7 +267,7 @@ fn f64_min_max_accept() {
 #[test]
 fn f64_out_of_range() {
     let rule = FieldRule {
-        path: vec!["score".into()],
+        path: fid_path(&["score"]),
         ty: TypeTag::F64,
         constraints: Constraints {
             max: Some(Num::F64(100.0)),
@@ -273,7 +277,7 @@ fn f64_out_of_range() {
     };
     let qv = fields_from(vec![("score", QueryValue::F64(100.1))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "out_of_range");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::OutOfRange);
 }
 
 // ── String constraints ──────────────────────────────────────────────────────
@@ -281,7 +285,7 @@ fn f64_out_of_range() {
 #[test]
 fn string_exact_len_accept() {
     let rule = FieldRule {
-        path: vec!["zip".into()],
+        path: fid_path(&["zip"]),
         ty: TypeTag::String,
         constraints: Constraints {
             len: Some(5),
@@ -296,7 +300,7 @@ fn string_exact_len_accept() {
 #[test]
 fn string_exact_len_reject() {
     let rule = FieldRule {
-        path: vec!["zip".into()],
+        path: fid_path(&["zip"]),
         ty: TypeTag::String,
         constraints: Constraints {
             len: Some(5),
@@ -306,13 +310,13 @@ fn string_exact_len_reject() {
     };
     let qv = fields_from(vec![("zip", QueryValue::Str("1234".into()))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "wrong_length");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::WrongLength);
 }
 
 #[test]
 fn string_max_len_accept() {
     let rule = FieldRule {
-        path: vec!["name".into()],
+        path: fid_path(&["name"]),
         ty: TypeTag::String,
         constraints: Constraints {
             max_len: Some(10),
@@ -327,7 +331,7 @@ fn string_max_len_accept() {
 #[test]
 fn string_max_len_reject() {
     let rule = FieldRule {
-        path: vec!["name".into()],
+        path: fid_path(&["name"]),
         ty: TypeTag::String,
         constraints: Constraints {
             max_len: Some(3),
@@ -337,13 +341,13 @@ fn string_max_len_reject() {
     };
     let qv = fields_from(vec![("name", QueryValue::Str("alice".into()))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "too_long");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::TooLong);
 }
 
 #[test]
 fn string_min_len_reject() {
     let rule = FieldRule {
-        path: vec!["name".into()],
+        path: fid_path(&["name"]),
         ty: TypeTag::String,
         constraints: Constraints {
             min_len: Some(5),
@@ -353,7 +357,7 @@ fn string_min_len_reject() {
     };
     let qv = fields_from(vec![("name", QueryValue::Str("ab".into()))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "too_short");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::TooShort);
 }
 
 // ── Collection constraints ──────────────────────────────────────────────────
@@ -361,7 +365,7 @@ fn string_min_len_reject() {
 #[test]
 fn list_exact_len_accept() {
     let rule = FieldRule {
-        path: vec!["items".into()],
+        path: fid_path(&["items"]),
         ty: TypeTag::List,
         constraints: Constraints {
             len: Some(2),
@@ -379,7 +383,7 @@ fn list_exact_len_accept() {
 #[test]
 fn list_exact_len_reject() {
     let rule = FieldRule {
-        path: vec!["items".into()],
+        path: fid_path(&["items"]),
         ty: TypeTag::List,
         constraints: Constraints {
             len: Some(2),
@@ -389,13 +393,13 @@ fn list_exact_len_reject() {
     };
     let qv = fields_from(vec![("items", QueryValue::List(vec![QueryValue::Int(1)]))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "wrong_length");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::WrongLength);
 }
 
 #[test]
 fn list_max_len_reject() {
     let rule = FieldRule {
-        path: vec!["items".into()],
+        path: fid_path(&["items"]),
         ty: TypeTag::List,
         constraints: Constraints {
             max_len: Some(1),
@@ -408,13 +412,13 @@ fn list_max_len_reject() {
         QueryValue::List(vec![QueryValue::Int(1), QueryValue::Int(2)]),
     )]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "too_long");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::TooLong);
 }
 
 #[test]
 fn list_min_len_reject() {
     let rule = FieldRule {
-        path: vec!["items".into()],
+        path: fid_path(&["items"]),
         ty: TypeTag::List,
         constraints: Constraints {
             min_len: Some(3),
@@ -424,7 +428,7 @@ fn list_min_len_reject() {
     };
     let qv = fields_from(vec![("items", QueryValue::List(vec![QueryValue::Int(1)]))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "too_short");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::TooShort);
 }
 
 // ── array_of ────────────────────────────────────────────────────────────────
@@ -432,7 +436,7 @@ fn list_min_len_reject() {
 #[test]
 fn array_of_string_accept() {
     let rule = FieldRule {
-        path: vec!["tags".into()],
+        path: fid_path(&["tags"]),
         ty: TypeTag::List,
         constraints: Constraints {
             array_of: Some(TypeTag::String),
@@ -453,7 +457,7 @@ fn array_of_string_accept() {
 #[test]
 fn array_of_string_reject_mixed() {
     let rule = FieldRule {
-        path: vec!["tags".into()],
+        path: fid_path(&["tags"]),
         ty: TypeTag::List,
         constraints: Constraints {
             array_of: Some(TypeTag::String),
@@ -466,13 +470,13 @@ fn array_of_string_reject_mixed() {
         QueryValue::List(vec![QueryValue::Str("a".into()), QueryValue::Int(42)]),
     )]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "type_mismatch");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::TypeMismatch);
 }
 
 #[test]
 fn array_of_int_accept_empty() {
     let rule = FieldRule {
-        path: vec!["ids".into()],
+        path: fid_path(&["ids"]),
         ty: TypeTag::List,
         constraints: Constraints {
             array_of: Some(TypeTag::Int),
@@ -489,7 +493,7 @@ fn array_of_int_accept_empty() {
 #[test]
 fn one_of_accept() {
     let rule = FieldRule {
-        path: vec!["status".into()],
+        path: fid_path(&["status"]),
         ty: TypeTag::String,
         constraints: Constraints {
             one_of: Some(vec![
@@ -507,7 +511,7 @@ fn one_of_accept() {
 #[test]
 fn one_of_reject() {
     let rule = FieldRule {
-        path: vec!["status".into()],
+        path: fid_path(&["status"]),
         ty: TypeTag::String,
         constraints: Constraints {
             one_of: Some(vec![
@@ -520,13 +524,13 @@ fn one_of_reject() {
     };
     let qv = fields_from(vec![("status", QueryValue::Str("deleted".into()))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "not_in_enum");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::NotInEnum);
 }
 
 #[test]
 fn one_of_int_accept() {
     let rule = FieldRule {
-        path: vec!["priority".into()],
+        path: fid_path(&["priority"]),
         ty: TypeTag::Int,
         constraints: Constraints {
             one_of: Some(vec![
@@ -545,7 +549,7 @@ fn one_of_int_accept() {
 #[test]
 fn one_of_const_single_element() {
     let rule = FieldRule {
-        path: vec!["version".into()],
+        path: fid_path(&["version"]),
         ty: TypeTag::Int,
         constraints: Constraints {
             one_of: Some(vec![QueryValue::Int(1)]),
@@ -558,7 +562,7 @@ fn one_of_const_single_element() {
 
     let qv2 = fields_from(vec![("version", QueryValue::Int(2))]);
     let v = check_rule(&rule, &qv2);
-    assert_eq!(v.errors[0].code, "not_in_enum");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::NotInEnum);
 }
 
 // ── Nested path ─────────────────────────────────────────────────────────────
@@ -566,7 +570,7 @@ fn one_of_const_single_element() {
 #[test]
 fn nested_path_accepts() {
     let rule = FieldRule {
-        path: vec!["address".into(), "zip".into()],
+        path: fid_path(&["address", "zip"]),
         ty: TypeTag::String,
         constraints: Constraints {
             len: Some(5),
@@ -584,7 +588,7 @@ fn nested_path_accepts() {
 #[test]
 fn nested_path_wrong_type() {
     let rule = FieldRule {
-        path: vec!["address".into(), "zip".into()],
+        path: fid_path(&["address", "zip"]),
         ty: TypeTag::String,
         constraints: Constraints::default(),
         keyset_safe: false,
@@ -594,7 +598,7 @@ fn nested_path_wrong_type() {
     addr.insert("zip".to_string(), QueryValue::Int(12345));
     let qv = fields_from(vec![("address", QueryValue::Map(addr))]);
     let v = check_rule(&rule, &qv);
-    assert_eq!(v.errors[0].code, "type_mismatch");
+    assert_eq!(v.errors[0].0.code, WireFaultCode::TypeMismatch);
 }
 
 #[test]
@@ -656,16 +660,34 @@ fn one_of_optimized_matches_fallback_for_float_and_containers() {
         );
         for probe in &values {
             let qv = fields_from(vec![("x", probe.clone())]);
-            let fields = OwnedFields { qv: &qv };
+            let fields = OwnedFields::new(&qv, lazy_dict());
             let mut fast = Validation::accept();
             let mut fallback = Validation::accept();
-            rule.check(&fields, &["x"], set.as_ref(), &mut fast);
-            rule.check(&fields, &["x"], None, &mut fallback);
+            rule.check(&fields, rule.path.segments(), REPO, set.as_ref(), &mut fast);
+            rule.check(&fields, rule.path.segments(), REPO, None, &mut fallback);
             assert_eq!(
                 fast.is_ok(),
                 fallback.is_ok(),
                 "allowed={allowed:?}, probe={probe:?}"
             );
         }
+    }
+}
+
+#[test]
+fn a_decimal_is_held_by_its_bounds() {
+    let mut rule = simple_rule("price", TypeTag::Dec);
+    rule.constraints.min = Some(Num::F64(1.5));
+    rule.constraints.max = Some(Num::Int(10));
+    let decimal = |units: i64| {
+        let value = QueryValue::Dec(rust_decimal::Decimal::new(units, 2));
+        check_rule(&rule, &fields_from(vec![("price", value)]))
+    };
+
+    assert!(decimal(150).is_ok());
+    assert!(decimal(1000).is_ok());
+    for refused in [149, 1001] {
+        let v = decimal(refused);
+        assert_eq!(v.errors[0].0.code, WireFaultCode::OutOfRange, "{refused}");
     }
 }

@@ -2,7 +2,7 @@
 
 # V2.1 — snapshot-кодек HNSW (dump/load round-trip, chunks+crc32 в info_store)
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 2.1 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`
 > (фаза P2 — persisted HNSW; см. раздел «Персистентность HNSW»). Это ПЕРВЫЙ
 > лист P2: только КОДЕК (dump→байты→info_store и обратно), БЕЗ startup-

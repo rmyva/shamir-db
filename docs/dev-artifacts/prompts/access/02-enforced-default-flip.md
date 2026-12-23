@@ -78,11 +78,11 @@ mode 0o700. System байпасит гейт, поэтому admin читает 
    - `./scripts/test.sh --full`  (ВЕСЬ workspace, lib+integration — НЕ один крейт!)
      Тесты ТОЛЬКО так; вывод в файл, грепай файл (не inline-pipe).
 2. Пересобрать debug-сервер (серверный код зависит от изменённого):
-   `cargo build -p shamir-server` (бинарь D:/dev/rust/.cargo-target/debug/).
+   `cargo build -p shamir-server` (бинарь $DEV/.cargo-target/debug/).
 3. e2e (КРИТИЧНО — здесь основной churn):
    ```
    cd crates/shamir-client-ts && \
-   SHAMIR_SERVER_BIN=D:/dev/rust/.cargo-target/debug/shamir-server.exe \
+   SHAMIR_SERVER_BIN=$DEV/.cargo-target/debug/shamir-server.exe \
    npx vitest run 2>&1 | tail -80
    ```
    ⚠️ ВЕСЬ e2e-набор (не только ddl/permissions) — enforced может задеть

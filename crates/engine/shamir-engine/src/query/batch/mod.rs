@@ -152,18 +152,24 @@ pub(crate) use exec::exec_scope;
 use exec::{batch_execute, batch_validate, execution_deadline, executor_traits, interactive_tx};
 pub use fk::reverse_fk_scan::build_reverse_fk_entries;
 use fk::{fk_actions, fk_on_update, fk_restrict};
-use runner::{param_subst, query_runner, query_value_serializer, result_size};
+use runner::{param_subst, producers, query_runner, result_size};
 // Only the executor (which actually drives a TableManager) lives here.
 // DTOs, the topological planner, and the `$query` reference parser are
 // all pure-data and live in `shamir-query-types::batch` — re-exported
 // here so callers keep using `shamir_db::query::batch::*` paths.
-pub use authorized::{AccessGate, Authorized};
+pub use authorized::{registration_changed, AccessGate, Authorized};
 pub use batch_execute::execute_batch;
+pub use control::scope_fence::check_field_scopes;
 pub use exec_scope::ExecScope;
 pub use execution_deadline::ExecutionDeadline;
-pub use executor_traits::{AdminExecutor, BatchResolver, FunctionInvoker, TableResolver};
-pub use interactive_tx::{commit_interactive_tx, execute_in_open_tx, open_interactive_tx};
+pub use executor_traits::{
+    AdminExecutor, BatchResolver, CommitClaim, FunctionInvoker, TableResolver,
+};
+pub use interactive_tx::{
+    commit_interactive_tx, execute_in_open_tx, open_interactive_tx, rollback_only_error,
+};
 pub use query_runner::QueryRunner;
+pub use runner::bound_value::CallInputs;
 pub use shamir_query_types::batch::{
     collect_required_access, BatchError, BatchLimits, BatchOp, BatchPlan, BatchPlanner,
     BatchRequest, BatchResponse, InternerDelta, QueryEntry, QueryPath, QueryReference,
@@ -190,8 +196,12 @@ pub(crate) use op_watchdog::{register_op_watchdog, IN_ITER_SYNC, REGISTRY, THREA
 // injectable-failure resolver, instead of having to reproduce the whole
 // `execute_batch` call sequence just to reach the error branches. Mirrors
 // the `execute_batch_with_permissions` re-export pattern above.
+// #2196: bounded to `pub(in crate::query::batch)` — the re-exported bindings
+// in `query_runner` carry exactly that visibility, so a wider re-export
+// here would be an illegal visibility expansion (and all consumers — the
+// FK fail-closed/races test files — live inside `crate::query::batch`).
 #[cfg(test)]
-pub(crate) use query_runner::{
+pub(in crate::query::batch) use query_runner::{
     implicit_tx_isolation_for_fk_parent, require_footprint_if_fk_child, FkParentOpKind,
 };
 

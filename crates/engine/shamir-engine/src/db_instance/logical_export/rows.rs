@@ -12,6 +12,13 @@ const MAX_ROW_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONTAINER_ENTRIES: usize = 65_536;
 const NODE_WORKING_BYTES: usize = 192;
 const MAP_KEY_WORKING_BYTES: usize = 64;
+/// Access entries of the settings catalogue; counters and secrets stay private.
+const ACCESS_SETTING_KEYS: [&str; 4] = [
+    "root_meta",
+    "fn_namespace_meta",
+    "wasm_compiler_meta",
+    "activity_view_meta",
+];
 type RawRows<'a> = BoxStream<'a, DbResult<Vec<(Bytes, Bytes)>>>;
 
 /// Single-row pages deliberately bound source buffering independently of row
@@ -109,10 +116,10 @@ impl<'a> LogicalRows<'a> {
                 let value = interner.inner_to_query_value(&inner)?;
                 if self.catalogue
                     && self.table.name() == "settings"
-                    && !matches!(
-                        value.get("key").and_then(QueryValue::as_str),
-                        Some("root_meta" | "fn_namespace_meta")
-                    )
+                    && !value
+                        .get("key")
+                        .and_then(QueryValue::as_str)
+                        .is_some_and(|key| ACCESS_SETTING_KEYS.contains(&key))
                 {
                     continue;
                 }

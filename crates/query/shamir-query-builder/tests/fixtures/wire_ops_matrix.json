@@ -134,6 +134,24 @@
     }
   },
   {
+    "name": "insert_on_conflict_select",
+    "builder": "rust: insert(tags).row(doc(name=gold)).on_conflict_select([name])",
+    "wire": {
+      "insert_into": "tags",
+      "values": [
+        {
+          "name": "gold"
+        }
+      ],
+      "on_conflict": {
+        "target": [
+          "name"
+        ],
+        "action": "select"
+      }
+    }
+  },
+  {
     "name": "update",
     "builder": "rust: update(users).set(doc(name=Ada)).where(eq(id,1)).expected_version(7); ts: update(users).set({name:Ada}).where(eq(id,1)).expectedVersion(7)",
     "wire": {

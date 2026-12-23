@@ -1,7 +1,7 @@
 # Адверсариальное ревью волны R0 (коммиты `5935b346`, `125b7981`, `6602ea4e`, `a73c57c6`)
 
 **Дата:** 2026-08-06
-**Репозиторий:** `D:\dev\rust\shamir-db`, `HEAD = e2f034ee` (`master`)
+**Репозиторий:** `$REPO`, `HEAD = e2f034ee` (`master`)
 **Предмет:** четыре correctness-фикса волны R0, закрывающие 8 P0 из двух ревью
 `2026-08-05-new-wave-readonly-review.md` (@fh) и `...-codex.md`, по карте
 `docs/dev-artifacts/roadmap/2026-08-05-release-blocker-execution-map.md`.

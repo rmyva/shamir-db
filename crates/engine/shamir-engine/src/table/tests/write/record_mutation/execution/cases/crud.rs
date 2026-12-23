@@ -1,5 +1,8 @@
+use std::rc::Rc;
+
 use crate::query::write::InsertOp;
 use crate::table::tests::write::record_mutation::execution::shared::write_exec_tests::*;
+use crate::table::tests::write::support::dict_scope;
 use shamir_query_builder::filter;
 use shamir_query_builder::write::{self, doc, UpdateReturnMode};
 use shamir_types::types::common::new_map;
@@ -20,7 +23,8 @@ async fn test_execute_insert_single() {
                 .set("age", 30_i64)
                 .unwrap(),
         )
-        .build();
+        .build(dict_scope(&table, &["name", "age"]).await.as_ref())
+        .unwrap();
 
     let result = insert_via_tx(&repo, &table, &op, true).await.unwrap();
 
@@ -68,7 +72,8 @@ async fn test_execute_insert_multiple() {
                 .set("age", 35_i64)
                 .unwrap(),
         )
-        .build();
+        .build(dict_scope(&table, &["name", "age"]).await.as_ref())
+        .unwrap();
 
     let result = insert_via_tx(&repo, &table, &op, true).await.unwrap();
 
@@ -81,7 +86,9 @@ async fn test_execute_insert_multiple() {
 async fn test_execute_insert_empty() {
     let (table, repo) = setup_empty_table().await;
 
-    let op: InsertOp = write::insert("users").build();
+    let op: InsertOp = write::insert("users")
+        .build(dict_scope(&table, &[]).await.as_ref())
+        .unwrap();
 
     let result = insert_via_tx(&repo, &table, &op, true).await.unwrap();
 
@@ -98,9 +105,11 @@ async fn test_execute_update_with_filter() {
     let (table, repo) = setup_table_with_users().await;
     let refs = new_map();
 
+    let scope = dict_scope(&table, &["status"]).await;
     // Update active users: set status = "premium"
     let op = write::update("users")
-        .where_(filter::eq("status", "active"))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "status", "active").unwrap())
         .set(doc().set("status", "premium").unwrap())
         .build()
         .unwrap();
@@ -120,8 +129,10 @@ async fn test_execute_update_returns_changed() {
     let (table, repo) = setup_table_with_users().await;
     let refs = new_map();
 
+    let scope = dict_scope(&table, &["status"]).await;
     let op = write::update("users")
-        .where_(filter::eq("status", "active"))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "status", "active").unwrap())
         .set(doc().set("status", "premium").unwrap())
         .returning(UpdateReturnMode::Changed)
         .build()
@@ -147,8 +158,10 @@ async fn test_execute_update_no_match() {
     let (table, repo) = setup_table_with_users().await;
     let refs = new_map();
 
+    let scope = dict_scope(&table, &["status"]).await;
     let op = write::update("users")
-        .where_(filter::eq("status", "deleted"))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "status", "deleted").unwrap())
         .set(doc().set("status", "active").unwrap())
         .build()
         .unwrap();
@@ -164,6 +177,7 @@ async fn test_execute_update_all_records() {
 
     // No where clause — update all
     let op = write::update("users")
+        .scoped(dict_scope(&table, &["verified"]).await)
         .set(doc().set("verified", true).unwrap())
         .returning(UpdateReturnMode::All)
         .build()
@@ -185,9 +199,11 @@ async fn test_execute_update_unchanged_mode() {
     let (table, repo) = setup_table_with_users().await;
     let refs = new_map();
 
+    let scope = dict_scope(&table, &["status"]).await;
     // Set status = "active" on active users — no actual change
     let op = write::update("users")
-        .where_(filter::eq("status", "active"))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "status", "active").unwrap())
         .set(doc().set("status", "active").unwrap())
         .returning(UpdateReturnMode::Unchanged)
         .build()
@@ -209,8 +225,9 @@ async fn test_execute_delete_with_filter() {
     let (table, repo) = setup_table_with_users().await;
     let refs = new_map();
 
+    let scope = dict_scope(&table, &["status"]).await;
     let op = write::delete("users")
-        .where_(filter::eq("status", "inactive"))
+        .where_(filter::eq(scope.as_ref(), "status", "inactive").unwrap())
         .build()
         .unwrap();
 
@@ -226,8 +243,9 @@ async fn test_execute_delete_no_match() {
     let (table, repo) = setup_table_with_users().await;
     let refs = new_map();
 
+    let scope = dict_scope(&table, &["status"]).await;
     let op = write::delete("users")
-        .where_(filter::eq("status", "deleted"))
+        .where_(filter::eq(scope.as_ref(), "status", "deleted").unwrap())
         .build()
         .unwrap();
 
@@ -242,8 +260,9 @@ async fn test_execute_delete_multiple() {
     let refs = new_map();
 
     // Delete all active users (Alice, Bob)
+    let scope = dict_scope(&table, &["status"]).await;
     let op = write::delete("users")
-        .where_(filter::eq("status", "active"))
+        .where_(filter::eq(scope.as_ref(), "status", "active").unwrap())
         .build()
         .unwrap();
 

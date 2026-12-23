@@ -50,7 +50,7 @@ pub struct DropTableOp {
     pub if_exists: bool,
     /// When `true`, the table's own artifacts (bound validators, schema,
     /// indexes) are cleaned up atomically before the table is removed.
-    /// Does **not** bypass the reverse-FK guard (`drop_refused_fk`) —
+    /// Does **not** bypass the reverse-FK guard (`still_referenced`) —
     /// a foreign key from another table still blocks the drop.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cascade: bool,

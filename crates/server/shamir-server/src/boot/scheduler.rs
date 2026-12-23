@@ -1,7 +1,6 @@
 //! Background task scheduler — periodic GC, audit checkpoint, identity finalize.
 //!
 //! Spec coverage:
-//! - `consumed_counters` GC every 60s (spec §6.2 — `RESUMPTION_MAX_CHAIN_AGE_NS` cutoff).
 //! - Lockout GC every 5 min (spec §5.2.5 — drop entries idle > 5 min).
 //! - Rate-limit GC every 5 min — drop bucket entries idle > 5 min.
 //! - Session GC every 60s (spec §7.4 + §7.7 — evict by max-age / idle TTL).
@@ -15,9 +14,9 @@
 use shamir_connect::common::error::EnvironmentError;
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::server::audit_chain::{AuditAppender, AuditChain};
+use shamir_connect::server::family::store::SessionFamilyStore;
 use shamir_connect::server::lockout::LockoutStore;
 use shamir_connect::server::rate_limit::RateLimiter;
-use shamir_connect::server::resume::ConsumedCounterStore;
 use shamir_connect::server::rotation::ServerIdentityState;
 use shamir_connect::server::session::SessionStore;
 use shamir_db::engine::db_instance::logical_export::MaintenanceGate;
@@ -30,8 +29,6 @@ use tokio::task::JoinHandle;
 /// Periods for each scheduler task. Defaults from spec.
 #[derive(Debug, Clone)]
 pub struct SchedulerConfig {
-    /// Counter store GC interval (spec §6.2).
-    pub counter_gc_period: Duration,
     /// Lockout store GC interval (spec §5.2.5).
     pub lockout_gc_period: Duration,
     /// Rate-limit GC interval.
@@ -49,7 +46,6 @@ impl SchedulerConfig {
     /// identity finalize at 1h.
     pub const fn default_for_production() -> Self {
         Self {
-            counter_gc_period: Duration::from_secs(60),
             lockout_gc_period: Duration::from_secs(5 * 60),
             rate_limit_gc_period: Duration::from_secs(5 * 60),
             session_gc_period: Duration::from_secs(60),
@@ -71,14 +67,14 @@ impl Default for SchedulerConfig {
 /// `Arc<dyn ...>` (or `Arc<Concrete>` for `SessionStore` / `ServerIdentityState`
 /// because their inherent methods are what the GC tasks call directly).
 pub struct SchedulerInputs {
-    /// Per-(user, family) replay-counter store (spec §6.2).
-    pub counters: Arc<dyn ConsumedCounterStore>,
     /// Per-(subnet, username) lockout / backoff store (spec §5.2.5).
     pub lockout: Arc<dyn LockoutStore>,
     /// Per-subnet `auth_init` rate limiter (spec §8 / §8.6).
     pub rate_limit: Arc<dyn RateLimiter>,
     /// Live session store (spec §7).
     pub session_store: Arc<SessionStore>,
+    /// Session families (reconnectable sessions); they carry their own TTLs.
+    pub family_store: Arc<SessionFamilyStore>,
     /// Session max-age for GC (spec §7.4 — typically 24h).
     pub session_max_age_ns: u64,
     /// Session idle TTL for GC (spec §7.7 — typically 30 min).
@@ -142,7 +138,7 @@ fn tick_now_or_skip(task: &'static str) -> Option<u64> {
 }
 
 impl Scheduler {
-    /// Spawn all six periodic tasks with no maintenance gate enrolled.
+    /// Spawn all five periodic tasks with no maintenance gate enrolled.
     ///
     /// Equivalent to [`Self::spawn_with_maintenance`] with `maintenance:
     /// None`. Boot should prefer [`Self::spawn_with_maintenance`] so the
@@ -151,10 +147,10 @@ impl Scheduler {
         Self::spawn_with_maintenance(inputs, config, None)
     }
 
-    /// Spawn all six periodic tasks, enrolling the shared online-export
+    /// Spawn all five periodic tasks, enrolling the shared online-export
     /// [`MaintenanceGate`] when one is supplied.
     ///
-    /// Only the periodic server-identity overlap finalization (task 6) is a
+    /// Only the periodic server-identity overlap finalization (task 5) is a
     /// state-mutating background job from the gate's perspective; the GC,
     /// token and audit tasks are admitted unconditionally. The finalize tick
     /// takes a **nonblocking** `enter_mutation()`: if the gate is frozen
@@ -169,39 +165,14 @@ impl Scheduler {
     ) -> Self {
         // Capacity 1 is enough — we only ever send a single shutdown message.
         let (shutdown_tx, _) = broadcast::channel::<()>(1);
-        let mut handles = Vec::with_capacity(6);
+        let mut handles = Vec::with_capacity(5);
 
         // Each subscriber MUST be created synchronously (in `spawn`, not
         // inside the async block) so the receiver exists before `Scheduler::
         // spawn` returns. Otherwise an immediate `shutdown()` could race
         // with the task starting up.
 
-        // 1. Counter GC.
-        {
-            let store = inputs.counters.clone();
-            let rx = shutdown_tx.subscribe();
-            let period = config.counter_gc_period;
-            handles.push(tokio::spawn(async move {
-                // OFF the runtime worker: counter GC takes the store's own
-                // synchronous lock and can `SyncAll`, and on a current-thread
-                // runtime that would starve the shutdown deadline timer (finding:
-                // synchronous GC of the counters is not preemptible by the
-                // deadline). `join()` still waits for an in-flight tick.
-                run_periodic_off_thread("counter_gc", period, rx, move || {
-                    let now_ns = match tick_now_or_skip("counter_gc") {
-                        Some(now_ns) => now_ns,
-                        None => return,
-                    };
-                    let store = store.clone();
-                    safe_run("counter_gc", move || {
-                        store.gc(now_ns);
-                    });
-                })
-                .await;
-            }));
-        }
-
-        // 2. Lockout GC.
+        // 1. Lockout GC.
         {
             let store = inputs.lockout.clone();
             let rx = shutdown_tx.subscribe();
@@ -221,7 +192,7 @@ impl Scheduler {
             }));
         }
 
-        // 3. Rate-limit GC.
+        // 2. Rate-limit GC.
         {
             let store = inputs.rate_limit.clone();
             let rx = shutdown_tx.subscribe();
@@ -241,9 +212,10 @@ impl Scheduler {
             }));
         }
 
-        // 4. Session GC.
+        // 3. Session GC.
         {
             let store = inputs.session_store.clone();
+            let families = inputs.family_store.clone();
             let rx = shutdown_tx.subscribe();
             let period = config.session_gc_period;
             let max_age_ns = inputs.session_max_age_ns;
@@ -255,7 +227,9 @@ impl Scheduler {
                         None => return,
                     };
                     let store = store.clone();
+                    let families = families.clone();
                     safe_run("session_gc", move || {
+                        families.gc_expired(now_ns);
                         let evicted = store.gc_expired(now_ns, max_age_ns, idle_ttl_ns);
                         if evicted > 0 {
                             tracing::info!(evicted, "session_gc evicted expired sessions");
@@ -266,7 +240,7 @@ impl Scheduler {
             }));
         }
 
-        // 5. Audit checkpoint.
+        // 4. Audit checkpoint.
         {
             let chain = inputs.audit_chain.clone();
             let appender = inputs.audit_appender.clone();
@@ -286,7 +260,7 @@ impl Scheduler {
             }));
         }
 
-        // 6. Identity rotation finalize.
+        // 5. Identity rotation finalize.
         {
             let identity = inputs.identity.clone();
             let gate = maintenance;

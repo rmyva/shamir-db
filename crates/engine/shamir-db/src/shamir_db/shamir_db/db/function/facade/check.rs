@@ -5,6 +5,7 @@ use shamir_engine::function::{
     check_module, check_shamir_source, AdmissionPolicy, CompileOptions, ModuleReport, ShamirStage,
     TierMode, WasmLimits,
 };
+use shamir_types::core::own_frame::on_heap;
 
 impl ShamirDb {
     /// Dry-run a function creation as the system actor.
@@ -38,27 +39,31 @@ impl ShamirDb {
                     stage: ShamirStage::Procedures,
                     ..CompileOptions::default()
                 };
-                options.callable_catalog = self.callable_catalog_snapshot(&actor, src).await?;
-                check_shamir_source(
-                    self.wasm_engine.clone(),
-                    src.to_string(),
-                    options,
-                    WasmLimits::default(),
-                    optimize,
-                )
+                options.callable_catalog =
+                    on_heap(|| self.callable_catalog_snapshot(&actor, src)).await?;
+                on_heap(|| {
+                    check_shamir_source(
+                        self.wasm_engine.clone(),
+                        src.to_string(),
+                        options,
+                        WasmLimits::default(),
+                        optimize,
+                    )
+                })
                 .await
                 .map_err(|e| DbError::Function(e.to_string()))
             }
             other => {
-                let (bytes, _, _, _, _) = self
-                    .materialize_function_source(other, &actor, optimize)
-                    .await?;
-                check_module(
-                    self.wasm_engine.clone(),
-                    &bytes,
-                    AdmissionPolicy::Admission(*self.wasm_engine.admission_limits()),
-                    optimize,
-                )
+                let (bytes, _, _, _, _) =
+                    on_heap(|| self.materialize_function_source(other, &actor, optimize)).await?;
+                on_heap(|| {
+                    check_module(
+                        self.wasm_engine.clone(),
+                        &bytes,
+                        AdmissionPolicy::Admission(*self.wasm_engine.admission_limits()),
+                        optimize,
+                    )
+                })
                 .await
                 .map_err(|e| DbError::Function(e.to_string()))
             }

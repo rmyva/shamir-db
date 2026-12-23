@@ -6,15 +6,28 @@
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use zeroize::Zeroizing;
 
+use shamir_client::CredentialKey;
+
 use super::grammar::{AuthKind, Mode, ShellArgs};
+use crate::shell::commands::data::OpenTx;
 use crate::shell::connect;
 use crate::shell::connect::{Profile, SessionClient};
 use crate::shell::output::ShellError;
 use crate::shell::terminal::secret::Terminal;
 use crate::shell::terminal::{self, SecretSource};
+
+/// Where `password change` reads its two passwords.
+#[derive(Clone, Copy)]
+pub(super) enum PasswordInput {
+    /// The no-echo prompt; the new password is typed twice.
+    Prompt,
+    /// Two further lines of standard input.
+    Stdin,
+}
 
 /// An attempted session without a live client stays dead until explicit connect.
 pub(super) struct Session {
@@ -24,6 +37,8 @@ pub(super) struct Session {
     /// `export online start`): the envelope database of its later
     /// `export online status` / `cancel` (`jobs.rs::status_envelope`).
     pub(super) job_database: Option<String>,
+    /// The interactive transaction this session holds open.
+    pub(super) tx: Option<OpenTx>,
 }
 
 /// Injectable environment behind [`super::run_scripted`]: injected input,
@@ -78,6 +93,21 @@ impl Ctx<'_> {
     }
 }
 
+/// Bound of the closing logout: the command's outcome is already settled.
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Log out the live session before it is dropped: the shell can never resume
+/// it, and left behind it counts against the account's session cap for a
+/// minute. Best effort. cancel-safe: NO.
+pub(super) fn end_session(session: &mut Option<Session>, runtime: &tokio::runtime::Runtime) {
+    let Some((_, client)) = session.as_mut().and_then(|state| state.live.take()) else {
+        return;
+    };
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(LOGOUT_TIMEOUT, client.logout(false)).await;
+    });
+}
+
 /// Ensures a live session (implicit dial when none); the routing database
 /// is validated before any dial or secret read; a failed implicit dial
 /// sticks the disconnected sentinel.
@@ -95,20 +125,14 @@ pub(super) fn with_session<'a>(
             auth,
             live: None,
             job_database: None,
+            tx: None,
         });
-        let live = establish_profile(
-            shell,
-            mode,
-            (auth, None),
-            runtime,
-            require_database,
-            false,
-            ctx,
-        )?;
+        let live = establish_profile(shell, mode, (auth, None), runtime, require_database, ctx)?;
         *session = Some(Session {
             auth,
             live: Some(live),
             job_database: None,
+            tx: None,
         });
     }
     let (profile, client) = session
@@ -125,7 +149,6 @@ pub(super) fn establish_profile(
     (auth, name): (AuthKind, Option<&str>),
     runtime: &tokio::runtime::Runtime,
     require_database: bool,
-    explicit_auth: bool,
     ctx: &mut Ctx<'_>,
 ) -> Result<(Profile, SessionClient), ShellError> {
     auth.check()?;
@@ -136,25 +159,179 @@ pub(super) fn establish_profile(
     }
     let client = match auth {
         AuthKind::Scram => {
-            let connection = connect::prepare(&profile)?;
+            let connection = connect::prepare(&profile)
+                .map_err(|refusal| show_presented_pin(refusal, &profile, runtime, ctx))?;
             let secret = read_secret(shell, mode, auth, ctx)?;
             runtime.block_on(interruptible(async move {
                 connection
                     .connect(secret)
                     .await
-                    .map(SessionClient::Scram)
+                    .map(SessionClient::new)
                     .map_err(connect::request_error)
             }))?
         }
-        AuthKind::Token => {
-            let connection = connect::prepare_token(&profile)?;
-            let secret = read_secret(shell, mode, auth, ctx)?;
-            runtime.block_on(interruptible(connection.connect(secret, explicit_auth)))?
+        AuthKind::Key => {
+            let connection = connect::prepare_key(&profile)
+                .map_err(|refusal| show_presented_pin(refusal, &profile, runtime, ctx))?;
+            let credential = read_credential(shell, mode, ctx)?;
+            runtime.block_on(interruptible(async move {
+                connection
+                    .connect_key(credential)
+                    .await
+                    .map(SessionClient::new)
+                    .map_err(connect::request_error)
+            }))?
         }
-        AuthKind::Browser | AuthKind::HttpLogin => return Err(ShellError::Deferred),
+        AuthKind::Browser => return Err(ShellError::Deferred),
         AuthKind::Resume => return Err(ShellError::Resume),
     };
     Ok((profile, client))
+}
+
+/// A profile without a pin is refused either way. Before that, show the pin
+/// the server presents and how to accept it; no secret is read or sent.
+fn show_presented_pin(
+    refusal: ShellError,
+    profile: &Profile,
+    runtime: &tokio::runtime::Runtime,
+    ctx: &mut Ctx<'_>,
+) -> ShellError {
+    if refusal != ShellError::MissingPin {
+        return refusal;
+    }
+    let Ok(probe) = connect::prepare_unpinned(profile) else {
+        return refusal;
+    };
+    match runtime.block_on(interruptible(probe.presented_pin())) {
+        Ok(pin) => {
+            let pin = hex::encode(pin);
+            ctx.write_fixed(&format!(
+                "server presented pin: {pin}\nverify it over a trusted channel, then add \
+                 `pin: {pin}` to the profile\n"
+            ));
+            refusal
+        }
+        Err(ShellError::Interrupted) => ShellError::Interrupted,
+        // Unreachable or no SCRAM challenge: the missing pin stands alone.
+        Err(_) => refusal,
+    }
+}
+
+/// The input of `password change`: the no-echo prompt, or standard input in
+/// batch mode. Never argv, a descriptor or the environment.
+pub(super) fn password_input(shell: &ShellArgs, mode: Mode) -> Result<PasswordInput, ShellError> {
+    check_secret_conflict(shell)?;
+    if mode == Mode::Interactive || shell.secret_prompt {
+        Ok(PasswordInput::Prompt)
+    } else if shell.secret_stdin {
+        Ok(PasswordInput::Stdin)
+    } else {
+        Err(ShellError::PasswordSource)
+    }
+}
+
+/// The password of a new account: the prompt asks twice, stdin gives one
+/// further line.
+pub(super) fn read_new_password(
+    input: PasswordInput,
+    ctx: &mut Ctx<'_>,
+) -> Result<Zeroizing<Vec<u8>>, ShellError> {
+    match input {
+        PasswordInput::Stdin => {
+            terminal::secret::read_secret_with_writer(SecretSource::Stdin, ctx.terminal, ctx.stderr)
+        }
+        PasswordInput::Prompt => {
+            let new = terminal::secret::read_password_prompt_with_writer(
+                ctx.terminal,
+                ctx.stderr,
+                b"new password: ",
+            )?;
+            let again = terminal::secret::read_password_prompt_with_writer(
+                ctx.terminal,
+                ctx.stderr,
+                b"repeat new password: ",
+            )?;
+            if *again != *new {
+                return Err(ShellError::PasswordMismatch);
+            }
+            Ok(new)
+        }
+    }
+}
+
+/// The current and the new password.
+type PasswordPair = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+
+pub(super) fn read_password_change(
+    input: PasswordInput,
+    ctx: &mut Ctx<'_>,
+) -> Result<PasswordPair, ShellError> {
+    match input {
+        PasswordInput::Stdin => {
+            let mut line = || {
+                terminal::secret::read_secret_with_writer(
+                    SecretSource::Stdin,
+                    ctx.terminal,
+                    ctx.stderr,
+                )
+            };
+            Ok((line()?, line()?))
+        }
+        PasswordInput::Prompt => {
+            let mut prompt = |label: &[u8]| {
+                terminal::secret::read_password_prompt_with_writer(ctx.terminal, ctx.stderr, label)
+            };
+            let current = prompt(b"current password: ")?;
+            let new = prompt(b"new password: ")?;
+            if *prompt(b"repeat new password: ")? != *new {
+                return Err(ShellError::PasswordMismatch);
+            }
+            Ok((current, new))
+        }
+    }
+}
+
+/// Reads the login private key (key auth): `--key-file PATH` or the hidden
+/// prompt; never stdin, an fd or the environment.
+fn read_credential(
+    shell: &ShellArgs,
+    mode: Mode,
+    ctx: &mut Ctx<'_>,
+) -> Result<CredentialKey, ShellError> {
+    read_credential_source(shell.key_file.as_deref(), shell, mode, ctx)
+}
+
+/// Shared private-key source policy for key login and `key enroll`: only
+/// `--key-file PATH` or the no-echo prompt is accepted. Any other explicit
+/// secret source is `KeySourceRequired`; a file and an explicit prompt at
+/// once is `SecretSourceConflict`.
+pub(super) fn read_credential_source(
+    key_file: Option<&str>,
+    shell: &ShellArgs,
+    mode: Mode,
+    ctx: &mut Ctx<'_>,
+) -> Result<CredentialKey, ShellError> {
+    check_secret_conflict(shell)?;
+    if shell.secret_stdin || shell.secret_fd.is_some() || shell.secret_env.is_some() {
+        return Err(ShellError::KeySourceRequired);
+    }
+    if let Some(path) = key_file {
+        if shell.secret_prompt {
+            return Err(ShellError::SecretSourceConflict);
+        }
+        if !valid_key_path(path) {
+            return Err(ShellError::Usage);
+        }
+        return connect::read_credential_file(path, ctx.stderr);
+    }
+    if shell.secret_prompt || mode == Mode::Interactive {
+        return connect::read_credential_prompt(ctx.terminal, ctx.stderr);
+    }
+    Err(ShellError::KeySourceRequired)
+}
+
+fn valid_key_path(path: &str) -> bool {
+    !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
 }
 
 fn read_secret(
@@ -177,6 +354,9 @@ fn secret_source(
     auth: AuthKind,
 ) -> Result<SecretSource, ShellError> {
     check_secret_conflict(shell)?;
+    if shell.key_file.is_some() {
+        return Err(ShellError::SecretSourceConflict);
+    }
     #[cfg(windows)]
     if shell.secret_fd.is_some() {
         return Err(ShellError::SecretFdWindows);
@@ -191,7 +371,6 @@ fn secret_source(
     if let Some(name) = shell.secret_env.as_deref() {
         return match (auth, name) {
             (AuthKind::Scram, "SHAMIR_SHELL_PASSWORD") => Ok(SecretSource::Env),
-            (AuthKind::Token, "SHAMIR_SHELL_TOKEN") => Ok(SecretSource::EnvToken),
             _ => Err(ShellError::Usage),
         };
     }
@@ -226,8 +405,21 @@ pub(super) async fn interruptible<T>(
     }
 }
 
+/// A long operation (`Work::is_long`) has no deadline, only Ctrl+C; every
+/// other command gets [`guarded`]. cancel-safe: NO.
+pub(super) async fn bounded<T>(
+    long: bool,
+    future: impl Future<Output = Result<T, ShellError>>,
+) -> Result<T, ShellError> {
+    if long {
+        interruptible(future).await
+    } else {
+        guarded(future).await
+    }
+}
+
 /// The handshake-phase budget (TLS + authentication) is owned entirely by
-/// the connectors in [`crate::shell::connect::token`]; per-command requests use the
+/// the SCRAM connector (`shell/connect/scram.rs`); per-command requests use the
 /// 60 s request deadline below. Expiry of that budget is a CONNECTION
 /// failure: a locally elapsed budget proves nothing about dispatch, and §5
 /// exit 7 (timeout after send / unknown outcome) is reserved for an actual
@@ -242,3 +434,7 @@ pub(super) async fn guarded<T>(
         .await
         .map_err(|_| ShellError::Timeout)?
 }
+
+#[cfg(test)]
+#[path = "../tests/commands/maintenance/long_operation_tests.rs"]
+mod long_operation_tests;

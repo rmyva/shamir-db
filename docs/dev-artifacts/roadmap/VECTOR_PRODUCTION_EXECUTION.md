@@ -238,7 +238,7 @@ R4 — dev-dep для RSS (`memory-stats`). R5 — delta-log = двойная з
 
 - Каждый лист: `./scripts/test.sh @vector` (+`--full`/`@oracle`/`@e2e` где указано),
   `fmt --check`, `clippy --all-targets -D warnings`.
-- Бенчи (QUICK): `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench scripts/bench-vector.sh`
+- Бенчи (QUICK): `CARGO_TARGET_DIR=$DEV\.cargo-target-bench scripts/bench-vector.sh`
   (SMOKE в CI, QUICK локально).
 - Фазовые DoD-отчёты в `docs/dev-artifacts/benchmarks/vector/` — воспроизводимы одной командой.
 - Cross-language wire-parity фикстуры (Rust↔TS) для каждого нового поля/op.

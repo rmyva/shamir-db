@@ -194,6 +194,15 @@ fn parse_json_array_produces_list() {
 }
 
 #[test]
+fn an_integer_above_i64_max_is_a_json_number_both_ways() {
+    let r = reg();
+    let value = QueryValue::from(u64::MAX);
+    let text = r.call("to_json", std::slice::from_ref(&value)).unwrap();
+    assert_eq!(text, s("18446744073709551615"));
+    assert_eq!(r.call("parse_json", &[text]).unwrap(), value);
+}
+
+#[test]
 fn parse_json_malformed_returns_decode_failed() {
     let r = reg();
     assert_eq!(

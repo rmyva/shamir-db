@@ -98,9 +98,9 @@ populated-rename до F.2) — переиспользуй drain ПЕРЕД лю�
 
 > **e2e — БЫСТРО через debug**: харнесс теперь чтит env `SHAMIR_SERVER_BIN`
 > (приоритетный путь к бинарю). Собери DEBUG-сервер (быстро):
-> `cargo build -p shamir-server` (бинарь в `D:\dev\rust\.cargo-target\debug\
+> `cargo build -p shamir-server` (бинарь в `$DEV\.cargo-target\debug\
 > shamir-server.exe`), затем гоняй vitest с
-> `SHAMIR_SERVER_BIN=D:\dev\rust\.cargo-target\debug\shamir-server.exe`.
+> `SHAMIR_SERVER_BIN=$DEV\.cargo-target\debug\shamir-server.exe`.
 > НЕ собирай release (долго).
 
 ---

@@ -19,10 +19,15 @@
 
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
+use crate::record_names::record_field_names;
+use crate::record_util::record_doc;
+use crate::scope_util::field_scope;
 use shamir_query_builder::ddl;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::{delete, insert};
 use shamir_query_types::admin::FkAction;
+use shamir_query_types::read::OpSlot;
 use shamir_test_diag::FlakeGuard;
 use shamir_types::mpack;
 
@@ -38,44 +43,48 @@ async fn setup() -> ShamirDb {
         "cr",
         ddl::create_repo("main").tables(["departments", "employees"]),
     );
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Index on departments.dept_id (FK target) + employees.dept_id (FK field).
+    let idx_scope = field_scope(&db, "testdb", "main", &["dept_id"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([idx_scope.scope.clone()]);
     b.create_index(
         "idx_p",
-        ddl::create_index("dept_id_idx", "departments").field("dept_id"),
+        ddl::create_index("dept_id_idx", "departments")
+            .field("dept_id")
+            .build(idx_scope.resolver.as_ref())
+            .expect("build create_index"),
     );
     b.create_index(
         "idx_c",
-        ddl::create_index("emp_dept_idx", "employees").field("dept_id"),
+        ddl::create_index("emp_dept_idx", "employees")
+            .field("dept_id")
+            .build(idx_scope.resolver.as_ref())
+            .expect("build create_index"),
     );
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Parent row.
     let mut b = Batch::new();
     b.id(3);
-    b.insert(
+    let rec = mpack!({ "dept_id": 100, "name": "Engineering" });
+    let ins_scope = field_scope(&db, "testdb", "main", &record_field_names(&rec)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
         "ins",
-        insert("departments").row(mpack!({ "dept_id": 100, "name": "Engineering" })),
-    );
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        insert("departments").row(record_doc(&rec, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
     )
-    .await
     .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     db
 }
@@ -91,22 +100,21 @@ async fn set_child_fk_schema(db: &ShamirDb, action: FkAction, nullable: bool) {
     };
     let field = field.foreign_key_on_delete("departments", "dept_id", action);
 
+    let scope = field_scope(db, "testdb", "main", &["dept_id"]).await;
+    let rules = vec![field
+        .build(scope.resolver.as_ref())
+        .expect("build field rule")];
     let mut b = Batch::new();
     b.id(10);
-    b.set_table_schema(
-        "ss",
-        ddl::set_table_schema("employees").rules(vec![field.build()]),
-    );
+    b.scopes([scope.scope.clone()]);
+    b.set_table_schema("ss", ddl::set_table_schema("employees").rules(rules));
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .expect("set_table_schema execute");
     // Surface a DDL-level rejection (e.g. fk_requires_index) loudly.
     assert!(
-        resp.results.contains_key("ss"),
+        resp.results.contains_key(&OpSlot(0)),
         "set_table_schema produced no result for alias 'ss': {resp:?}"
     );
 }
@@ -117,18 +125,20 @@ async fn insert_child_tx(db: &ShamirDb, dept_id: i64, name: &str) {
     let mut b = Batch::new();
     b.id(20);
     b.transactional();
-    b.insert(
+    let rec = mpack!({
+        "dept_id": @(shamir_types::types::value::QueryValue::Int(dept_id)),
+        "name": @(shamir_types::types::value::QueryValue::Str(name.to_string()))
+    });
+    let ins_scope = field_scope(db, "testdb", "main", &record_field_names(&rec)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
         "ins",
-        insert("employees").row(mpack!({
-            "dept_id": @(shamir_types::types::value::QueryValue::Int(dept_id)),
-            "name": @(shamir_types::types::value::QueryValue::Str(name.to_string()))
-        })),
-    );
+        insert("employees").row(record_doc(&rec, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
+    )
+    .unwrap();
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .expect("child insert execute");
     if let Some(ref tx) = resp.transaction {
@@ -144,19 +154,20 @@ async fn insert_child_tx(db: &ShamirDb, dept_id: i64, name: &str) {
 async fn count_employees(db: &ShamirDb, dept_id: Option<i64>) -> usize {
     let mut b = Batch::new();
     b.id(30);
+    let scope = field_scope(db, "testdb", "main", &["dept_id"]).await;
+    b.scopes([scope.scope.clone()]);
     let q = match dept_id {
-        Some(v) => Query::from("employees").where_eq("dept_id", v),
-        None => Query::from("employees"),
+        Some(v) => Query::from("employees")
+            .with_scope(scope.resolver.clone())
+            .where_eq("dept_id", v),
+        None => Query::from("employees").with_scope(scope.resolver.clone()),
     };
-    b.query("q", q);
+    b.try_query("q", q).unwrap();
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .expect("count query execute");
-    resp.results["q"].records.len()
+    resp.results[&OpSlot(0)].records.len()
 }
 
 /// Delete the parent `dept_id=100`. `transactional` selects the explicit-tx
@@ -165,22 +176,23 @@ async fn delete_parent(
     db: &ShamirDb,
     transactional: bool,
 ) -> Result<shamir_query_types::batch::BatchResponse, String> {
+    let scope = field_scope(db, "testdb", "main", &["dept_id"]).await;
     let mut b = Batch::new();
     b.id(40);
+    b.scopes([scope.scope.clone()]);
     if transactional {
         b.transactional();
     }
     b.try_delete(
         "d",
-        delete("departments").where_(shamir_query_builder::filter::eq("dept_id", 100)),
+        delete("departments").where_(
+            shamir_query_builder::filter::eq(scope.resolver.as_ref(), "dept_id", 100).unwrap(),
+        ),
     )
     .unwrap();
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .map_err(|e| e.to_string())
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -319,18 +331,83 @@ async fn drop_guard_refuses_referenced_parent() {
             .build()
             .unwrap(),
     );
-    // The drop must be refused with drop_refused_fk. The refusal surfaces as a
+    // The drop must be refused with still_referenced. The refusal surfaces as a
     // top-level Err from `execute` (a coded BatchError).
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string());
-    let refused = format!("{resp:?}").contains("drop_refused_fk");
+    let refused = format!("{resp:?}").contains("still_referenced");
     assert!(
         refused,
-        "drop-guard: dropping referenced parent should be refused (drop_refused_fk); got: {resp:?}"
+        "drop-guard: dropping referenced parent should be refused (still_referenced); got: {resp:?}"
     );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// A filter without a row form is refused before any FK action
+// ═══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn vector_filter_delete_is_refused_and_cascades_nothing() {
+    let db = setup().await;
+    set_child_fk_schema(&db, FkAction::Cascade, false).await;
+    insert_child_tx(&db, 100, "Alice").await;
+
+    let scope = field_scope(&db, "testdb", "main", &["dept_id"]).await;
+    let resolver = scope.resolver.as_ref();
+    for transactional in [false, true] {
+        let mut b = Batch::new();
+        b.id(41);
+        b.scopes([scope.scope.clone()]);
+        if transactional {
+            b.transactional();
+        }
+        b.try_delete(
+            "d",
+            delete("departments").where_(shamir_query_builder::filter::or([
+                shamir_query_builder::filter::eq(resolver, "dept_id", 100).unwrap(),
+                shamir_query_builder::filter::vector_similarity(resolver, "dept_id", vec![1.0], 1)
+                    .unwrap(),
+            ])),
+        )
+        .unwrap();
+        let error = db
+            .execute("testdb", &b.try_build().expect("batch request encoding"))
+            .await
+            .expect_err("a vector predicate must not select rows to delete");
+        assert!(error.to_string().contains("vector similarity"), "{error}");
+    }
+
+    assert_eq!(count_employees(&db, Some(100)).await, 1);
+}
+
+/// `when` has no row, so it refuses a vector predicate before the op runs.
+#[tokio::test]
+async fn vector_predicate_in_when_is_refused() {
+    let db = setup().await;
+    let scope = field_scope(&db, "testdb", "main", &["dept_id"]).await;
+    let resolver = scope.resolver.as_ref();
+    let mut b = Batch::new();
+    b.id(42);
+    b.scopes([scope.scope.clone()]);
+    let handle = b
+        .try_delete(
+            "d",
+            delete("departments")
+                .where_(shamir_query_builder::filter::eq(resolver, "dept_id", 100).unwrap()),
+        )
+        .unwrap();
+    b.when(
+        &handle,
+        shamir_query_builder::filter::not(
+            shamir_query_builder::filter::vector_similarity(resolver, "dept_id", vec![1.0], 1)
+                .unwrap(),
+        ),
+    );
+    let error = db
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .expect_err("`when` cannot evaluate a vector predicate");
+    assert!(error.to_string().contains("vector similarity"), "{error}");
 }

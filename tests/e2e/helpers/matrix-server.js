@@ -1,10 +1,10 @@
 /**
  * Connection-matrix server helper.
  *
- * Spawns the prebuilt `shamir-server` with SEVEN listeners at once (TCP+TLS,
+ * Spawns the prebuilt `shamir-server` with FIVE listeners at once (TCP+TLS,
  * WebSocket+TLS, browser-profile WebSocket+TLS (path /shamir/v1/browser,
- * Origin allowlist), plain loopback TCP, HTTPS and plain HTTP with password
- * login, local IPC) so one process serves every napi connection variant.
+ * Origin allowlist), plain loopback TCP, local IPC) so one process serves every
+ * napi connection variant, and the HTTPS REST listener.
  * Separate from helpers/server.js so the shared single-listener server used
  * by the other suites stays untouched.
  */
@@ -28,7 +28,7 @@ const { ADMIN_USER, ADMIN_PASSWORD } = require('./server');
 
 const HOST = '127.0.0.1';
 const BROWSER_ORIGIN = 'https://shamir.test';
-const LISTENER_COUNT = 7;
+const LISTENER_COUNT = 5;
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 
 /**
@@ -36,17 +36,14 @@ const ANSI_RE = /\x1b\[[0-9;]*m/g;
  * terminated by a newline) into the real ephemeral ports. Returns undefined
  * until every socket listener has been reported.
  *
- * Log shape: `local_addr=127.0.0.1:PORT kind=Tcp profile=Some(TlsExporter)`;
- * http listeners log `kind="http"` with no profile and are told apart by
- * config order (TLS first, plain second).
+ * Log shape: `local_addr=127.0.0.1:PORT kind=Tcp profile=Some(TlsExporter)`.
  */
 function readBoundListeners(logs, ipcAddr) {
-  const lines = logs.replace(ANSI_RE, '').split('\n');
-  const complete = lines.slice(0, -1).filter((l) => /listener bound/i.test(l));
+  const lines = logs.replace(ANSI_RE, '').split('\n').slice(0, -1);
+  const complete = lines.filter((l) => /listener bound/i.test(l));
   const ipcBound = complete.some((l) => /kind="?unix"?/i.test(l) && l.includes(ipcAddr));
   const tcp = [];
   const ws = [];
-  const http = [];
   for (const line of complete) {
     const addr = /local_addr=([^\s,]+)/.exec(line);
     if (!addr) continue;
@@ -59,20 +56,20 @@ function readBoundListeners(logs, ipcAddr) {
     const k = kind[1].toLowerCase();
     if (k === 'tcp') tcp.push(entry);
     else if (k === 'ws') ws.push(entry);
-    else if (k === 'http') http.push(entry);
   }
   const tcpTls = tcp.find((e) => e.profile === 'tlsexporter');
   const tcpPlain = tcp.find((e) => e.profile === 'plain');
   const wsTls = ws.find((e) => e.profile === 'tlsexporter');
   const wsBrowser = ws.find((e) => e.profile === 'tlsnoexport');
-  if (!ipcBound || !tcpTls || !tcpPlain || !wsTls || !wsBrowser || http.length < 2) return undefined;
+  // The REST line is logged before the stream listeners bind.
+  const rest = /REST endpoint ready.*local_addr=\S*:(\d+)/.exec(lines.join('\n'));
+  if (!ipcBound || !tcpTls || !tcpPlain || !wsTls || !wsBrowser || !rest) return undefined;
   return {
+    rest: Number(rest[1]),
     tcp: tcpTls.port,
     ws: wsTls.port,
     browser: wsBrowser.port,
     plain: tcpPlain.port,
-    httpTls: http[0].port,
-    httpPlain: http[1].port,
   };
 }
 
@@ -128,22 +125,6 @@ listeners: [
         profile: plain
     }
     {
-        kind: http
-        addr: ${HOST}:0
-        tls: true
-        login: {
-            enabled: true
-        }
-    }
-    {
-        kind: http
-        addr: ${HOST}:0
-        tls: false
-        login: {
-            enabled: true
-        }
-    }
-    {
         kind: unix
         addr: ${ipcAddr}
         profile: plain
@@ -167,6 +148,11 @@ security: {
         max_result_size_bytes:    10485760
         max_execution_time_secs:  10
         max_queries_per_batch:    32
+    }
+    rest_listener: {
+        enabled: true
+        addr: ${HOST}:0
+        authority: ${HOST}:0
     }
 }
 
@@ -204,7 +190,7 @@ async function readCert(dir) {
 
 /**
  * Start the multi-listener server. Returns
- * `{ host, ports: {tcp, ws, browser, plain, httpTls, httpPlain}, ipcAddr,
+ * `{ host, ports: {tcp, ws, browser, plain, rest}, ipcAddr,
  *    browserOrigin, caPem, user, password, stop, logs }`.
  */
 async function startMatrixServer() {

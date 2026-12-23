@@ -1,17 +1,17 @@
 use shamir_query_types::admin::types::schema_ops::{
     AddSchemaRuleOp, ConstraintsDto, FieldRuleDto, SetTableSchemaOp,
 };
-use shamir_query_types::batch::{BatchLimits, BatchOp, BatchRequest, QueryEntry, ResultEncoding};
+use shamir_query_types::batch::{BatchLimits, BatchOp, BatchRequest, QueryEntry};
 use shamir_query_types::call::CallOp;
 use shamir_query_types::filter::{Cond, Filter, FilterValue};
-use shamir_query_types::read::QueryResult;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OpSlot, QueryResult};
 use shamir_types::access::Actor;
-use shamir_types::types::common::{new_map, TMap};
-use shamir_types::types::value::QueryValue;
+use shamir_types::types::common::new_map;
 
 use super::filter_guard_tests::{setup, TestResolver};
 use crate::query::batch::{
-    execute_batch_unchecked as execute_batch, AdminExecutor, BatchError, FunctionInvoker,
+    execute_batch_unchecked as execute_batch, AdminExecutor, BatchError, CallInputs,
+    FunctionInvoker,
 };
 use shamir_query_types::subscribe::{SubscribeOp, SubscriptionSource};
 use shamir_query_types::TableRef;
@@ -40,7 +40,7 @@ impl FunctionInvoker for NullInvoker {
         &self,
         _op: &CallOp,
         _actor: &Actor,
-        _resolved_refs: &TMap<String, QueryResult>,
+        _inputs: &CallInputs<'_>,
     ) -> Result<QueryResult, BatchError> {
         Ok(QueryResult::default())
     }
@@ -48,8 +48,9 @@ impl FunctionInvoker for NullInvoker {
 
 fn request(op: BatchOp) -> BatchRequest {
     let mut queries = new_map();
+    // Single declared op → slot 0.
     queries.insert(
-        "surface".into(),
+        OpSlot(0),
         QueryEntry {
             op,
             return_result: true,
@@ -59,7 +60,7 @@ fn request(op: BatchOp) -> BatchRequest {
         },
     );
     BatchRequest {
-        id: QueryValue::Int(9),
+        id: 9,
         name: None,
         transactional: false,
         isolation: None,
@@ -71,15 +72,19 @@ fn request(op: BatchOp) -> BatchRequest {
         return_only: None,
         limits: BatchLimits::default(),
         interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+        scopes: Vec::new(),
     }
+}
+
+fn source(id: FieldId) -> FieldTarget {
+    FieldTarget::Source(IdPath::new(vec![id]).unwrap())
 }
 
 fn invalid_cond() -> FilterValue {
     FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Regex {
-                field: vec!["x".into()],
+                field: source(FieldId::new(7).unwrap()),
                 pattern: "(bad".into(),
             },
             FilterValue::Bool(true),
@@ -102,12 +107,13 @@ async fn rejected(resolver: &TestResolver, op: BatchOp) {
     .await
     .unwrap_err();
     match &err {
-        BatchError::QueryError { alias, message, .. } => {
-            assert_eq!(alias, "surface");
+        BatchError::QueryError { message, .. } => {
             // Distinguish the pattern-guard failure from the old dispatch-time
             // errors ("Function calls not supported" / "Admin operations not
             // supported in this context") — this is what makes the test red
-            // on pre-fix code.
+            // on pre-fix code. The op is the only declared slot (slot 0); the
+            // numeric wire no longer carries the presentation alias, so the
+            // slot — not the alias — is the identity that must be blamed.
             assert!(
                 message.contains("regex pattern") || message.contains("exceeds"),
                 "expected a pattern-guard message, got {message:?}"
@@ -137,8 +143,8 @@ async fn rv_engine_2a18b647_over_cap_pattern_in_call_params_rejected() {
     let value = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Regex {
-                field: vec!["x".into()],
-                pattern: "x".repeat(crate::query::filter::MAX_FILTER_PATTERN_LENGTH + 1),
+                field: source(FieldId::new(7).unwrap()),
+                pattern: "x".repeat(pattern_length_cap() + 1),
             },
             FilterValue::Bool(true),
             FilterValue::Bool(false),
@@ -159,10 +165,11 @@ async fn rv_engine_2a18b647_over_cap_pattern_in_call_params_rejected() {
 async fn rv_engine_2a18b647_invalid_pattern_in_subscribe_filter_rejected() {
     let resolver = setup().await;
     let op = BatchOp::Subscribe(SubscribeOp {
+        incarnations: false,
         subscribe: vec![SubscriptionSource {
             table: TableRef::new("users"),
             filter: Some(Filter::Regex {
-                field: vec!["x".into()],
+                field: source(FieldId::new(7).unwrap()),
                 pattern: "(bad".into(),
             }),
             events: Default::default(),
@@ -178,11 +185,12 @@ async fn rv_engine_2a18b647_invalid_pattern_in_subscribe_filter_rejected() {
 async fn rv_engine_2a18b647_over_cap_pattern_in_subscribe_filter_rejected() {
     let resolver = setup().await;
     let op = BatchOp::Subscribe(SubscribeOp {
+        incarnations: false,
         subscribe: vec![SubscriptionSource {
             table: TableRef::new("users"),
             filter: Some(Filter::Regex {
-                field: vec!["x".into()],
-                pattern: "x".repeat(crate::query::filter::MAX_FILTER_PATTERN_LENGTH + 1),
+                field: source(FieldId::new(7).unwrap()),
+                pattern: "x".repeat(pattern_length_cap() + 1),
             }),
             events: Default::default(),
         }],
@@ -197,10 +205,11 @@ async fn rv_engine_2a18b647_over_cap_pattern_in_subscribe_filter_rejected() {
 async fn rv_engine_2a18b647_valid_pattern_in_subscribe_filter_passes_pattern_guard() {
     let resolver = setup().await;
     let op = BatchOp::Subscribe(SubscribeOp {
+        incarnations: false,
         subscribe: vec![SubscriptionSource {
             table: TableRef::new("users"),
             filter: Some(Filter::Regex {
-                field: vec!["x".into()],
+                field: source(FieldId::new(7).unwrap()),
                 pattern: "^ok".into(),
             }),
             events: Default::default(),
@@ -216,8 +225,9 @@ async fn rv_engine_2a18b647_valid_pattern_in_subscribe_filter_passes_pattern_gua
         .await
         .unwrap_err();
     match &err {
-        BatchError::QueryError { alias, code, .. } => {
-            assert_eq!(alias, "surface");
+        BatchError::QueryError { code, .. } => {
+            // The op is the only declared slot (slot 0); the numeric wire no
+            // longer carries the presentation alias.
             assert_eq!(
                 code.as_deref(),
                 Some("subscription_filter_unsupported_operator"),
@@ -228,12 +238,19 @@ async fn rv_engine_2a18b647_valid_pattern_in_subscribe_filter_passes_pattern_gua
     }
 }
 
+/// Mirrors `crate::query::filter::MAX_FILTER_PATTERN_LENGTH` without an
+/// engine-internal import path in the module header (kept local since it's
+/// only needed to compute "one byte past the cap").
+fn pattern_length_cap() -> usize {
+    crate::query::filter::MAX_FILTER_PATTERN_LENGTH
+}
+
 fn cond_default(pattern: &str) -> ConstraintsDto {
     ConstraintsDto {
         default: Some(FilterValue::Cond {
             cond: Box::new(Cond::new(
                 Filter::Regex {
-                    field: vec!["x".into()],
+                    field: source(FieldId::new(7).unwrap()),
                     pattern: pattern.into(),
                 },
                 FilterValue::Bool(true),
@@ -251,7 +268,7 @@ async fn rv_engine_2a18b647_invalid_pattern_in_set_table_schema_default_rejected
         set_table_schema: "users".into(),
         repo: "main".into(),
         schema: vec![FieldRuleDto {
-            path: vec!["x".into()],
+            path: IdPath::new(vec![FieldId::new(7).unwrap()]).unwrap(),
             r#type: "bool".into(),
             constraints: cond_default("(bad"),
             keyset_safe: false,
@@ -268,11 +285,9 @@ async fn rv_engine_2a18b647_over_cap_pattern_in_add_schema_rule_default_rejected
         add_schema_rule: "users".into(),
         repo: "main".into(),
         rule: FieldRuleDto {
-            path: vec!["x".into()],
+            path: IdPath::new(vec![FieldId::new(7).unwrap()]).unwrap(),
             r#type: "bool".into(),
-            constraints: cond_default(
-                &"x".repeat(crate::query::filter::MAX_FILTER_PATTERN_LENGTH + 1),
-            ),
+            constraints: cond_default(&"x".repeat(pattern_length_cap() + 1)),
             keyset_safe: false,
         },
     });
@@ -286,7 +301,7 @@ async fn rv_engine_2a18b647_valid_pattern_in_schema_defaults_passes() {
         set_table_schema: "users".into(),
         repo: "main".into(),
         schema: vec![FieldRuleDto {
-            path: vec!["x".into()],
+            path: IdPath::new(vec![FieldId::new(7).unwrap()]).unwrap(),
             r#type: "bool".into(),
             constraints: cond_default("^ok"),
             keyset_safe: false,
@@ -309,7 +324,7 @@ async fn rv_engine_2a18b647_valid_pattern_in_schema_defaults_passes() {
         add_schema_rule: "users".into(),
         repo: "main".into(),
         rule: FieldRuleDto {
-            path: vec!["y".into()],
+            path: IdPath::new(vec![FieldId::new(8).unwrap()]).unwrap(),
             r#type: "bool".into(),
             constraints: cond_default("^ok"),
             keyset_safe: false,

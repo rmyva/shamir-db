@@ -4,5 +4,6 @@
 
 pub(crate) mod dispatch;
 pub(crate) mod execution;
+pub(crate) mod numeric_row;
 pub(crate) mod planning;
 pub(crate) mod vector;

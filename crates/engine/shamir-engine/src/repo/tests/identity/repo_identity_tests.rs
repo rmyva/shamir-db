@@ -57,6 +57,26 @@ async fn cloned_handles_serialize_create_and_bump() {
     assert_eq!(repo.repo_identity().await.unwrap().history_epoch, 2);
 }
 
+/// The core method is public: a caller that skips the `RepoInstance` wrapper
+/// must not leave the old dictionary token valid.
+#[tokio::test]
+async fn core_bump_retires_the_dictionary_incarnation() {
+    let repo = handle(&Arc::new(InMemoryRepo::new()));
+    let permit = repo.write_domain().admit().await.unwrap();
+    repo.dictionary_incarnation_admitted(&permit).await.unwrap();
+    assert!(repo
+        .write_domain()
+        .current_dictionary_incarnation()
+        .is_some());
+
+    repo.core
+        .bump_history_epoch_admitted(&permit)
+        .await
+        .unwrap();
+
+    assert_eq!(repo.write_domain().current_dictionary_incarnation(), None);
+}
+
 #[tokio::test]
 async fn overflow_refused_without_identity_change() {
     let backing = Arc::new(InMemoryRepo::new());
@@ -163,23 +183,26 @@ async fn identity_version_length_and_receipt_roundtrip_validation() {
         lineage_id: [1; 16],
         history_epoch: 0,
     };
-    let valid = MetaEnvelope::new((1u16, identity, None::<[u8; 16]>))
-        .encode()
+    RepoIdentity::save_record(&store, identity, None)
+        .await
         .unwrap();
+    // The production writer's own bytes: every mutation below is a mutation of
+    // a record this release accepts.
+    let valid = store
+        .get(RecordKey::from_slice(
+            MetaKey::RepoIdentity.as_record_id().as_bytes(),
+        ))
+        .await
+        .unwrap()
+        .to_vec();
     let mut bad_magic = valid.clone();
     bad_magic[0] ^= 1;
     let mut trailing = valid.clone();
     trailing.push(0);
-    let unsupported = MetaEnvelope::new((2u16, identity, None::<[u8; 16]>))
-        .encode()
-        .unwrap();
-    for bytes in [
-        vec![],
-        bad_magic,
-        trailing,
-        unsupported,
-        valid[..40].to_vec(),
-    ] {
+    // A payload generation this release never wrote.
+    let unsupported = MetaEnvelope::new(vec![u8::MAX]).encode().unwrap();
+    let truncated = valid[..valid.len() - 1].to_vec();
+    for bytes in [vec![], bad_magic, trailing, unsupported, truncated] {
         store
             .set(
                 RecordKey::from_slice(MetaKey::RepoIdentity.as_record_id().as_bytes()),

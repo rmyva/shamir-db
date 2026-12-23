@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::api::{CompileLimits, Span};
 use crate::back::batch::BatchStatics;
 use crate::back::ir::{BlockId, IrBuilder, IrError, ParamProjection, TypeNode};
-use crate::front::{ExprId, Module, StatementId};
+use crate::front::{ExprId, FunctionId, Module, StatementId};
 use crate::sem::{TypeData, TypeId, TypedModule};
 
 /// One enclosing loop: its region id shared by every block opened inside the
@@ -12,6 +12,18 @@ use crate::sem::{TypeData, TypeId, TypedModule};
 #[derive(Clone, Copy)]
 pub(crate) struct LoopFrame {
     pub(crate) region: u32,
+}
+
+/// A lambda met in some function, lowered after all of them. The slots are
+/// those of the source function that wrote it.
+pub(crate) struct PendingLambda {
+    pub(crate) expr: ExprId,
+    pub(crate) source: FunctionId,
+    pub(crate) parameters: Vec<u32>,
+    pub(crate) captures: Vec<u32>,
+    /// True when the source function is recursive: the lambda then counts
+    /// against the recursion depth too.
+    pub(crate) recursive: bool,
 }
 
 /// Per-lowering context: the builder, the call-order function map, the
@@ -56,6 +68,19 @@ pub(crate) struct LowerCtx<'a, 'b> {
     pub(crate) type_nodes: Vec<TypeNode>,
     /// Static DTO templates of the typed builder intrinsics, baked on first use.
     pub(crate) batch_statics: Option<BatchStatics>,
+    /// The source function whose body, or lambda, is being lowered.
+    pub(crate) source: FunctionId,
+    /// Source slot -> slot of the lambda function being lowered; empty in a
+    /// source function, whose slots are its own.
+    pub(crate) slot_map: BTreeMap<u32, u32>,
+    /// Lambdas still to lower, in the order of their function indices.
+    pub(crate) pending_lambdas: VecDeque<PendingLambda>,
+    /// The function index of the next queued lambda.
+    pub(crate) next_lambda: u32,
+    /// The recursion flag of each queued lambda, in function-index order.
+    pub(crate) lambda_recursive: Vec<bool>,
+    /// The source function of each lowered lambda, in the same order.
+    pub(crate) lambda_sources: Vec<FunctionId>,
 }
 
 impl<'a, 'b> LowerCtx<'a, 'b> {
@@ -89,6 +114,30 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
             .types
             .data(id)
             .ok_or(IrError::Internal("lower: missing interned type"))
+    }
+
+    /// The slot of the function being lowered that holds `source_slot`.
+    pub(crate) fn local_slot(&self, source_slot: u32) -> u32 {
+        self.slot_map
+            .get(&source_slot)
+            .copied()
+            .unwrap_or(source_slot)
+    }
+
+    /// The type of a slot of the source function; parameters first.
+    pub(crate) fn source_slot_type(&self, slot: u32) -> Result<TypeId, IrError> {
+        let function = self
+            .typed
+            .function(self.source)
+            .ok_or(IrError::Internal("lower: missing source function"))?;
+        let params = function.parameters.len();
+        let index = slot as usize;
+        let ty = if index < params {
+            function.parameters.get(index).map(|parameter| parameter.ty)
+        } else {
+            function.locals.get(index - params).map(|local| local.ty)
+        };
+        ty.ok_or(IrError::Internal("lower: missing source slot"))
     }
 
     /// The declared type of one slot; parameters first, then locals.

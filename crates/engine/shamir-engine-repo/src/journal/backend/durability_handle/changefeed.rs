@@ -40,15 +40,33 @@ impl DurabilityHandle {
         );
         if let Some(handle) = self.changefeed.get() {
             handle.feed.mark_gap(version);
+            handle.feed.notify_tail_waiters();
         }
     }
 
     /// Live only: never re-enqueue an event already handled before publish.
     pub fn broadcast_changefeed_event(&self, event: Option<Arc<shamir_tx::ChangelogEvent>>) {
-        if let (Some(event), Some(handle)) = (event, self.changefeed.get()) {
+        self.broadcast_changefeed_events(event);
+    }
+
+    /// Broadcast a published event batch, then wake armed pull waiters once. An empty batch
+    /// (a commit without a journal event) publishes nothing and wakes nobody.
+    pub fn broadcast_changefeed_events(
+        &self,
+        events: impl IntoIterator<Item = Arc<shamir_tx::ChangelogEvent>>,
+    ) {
+        let Some(handle) = self.changefeed.get() else {
+            return;
+        };
+        let mut published = false;
+        for event in events {
+            published = true;
             if handle.feed.subscriber_count() > 0 {
                 handle.feed.broadcast(event);
             }
+        }
+        if published {
+            handle.feed.notify_tail_waiters();
         }
     }
 

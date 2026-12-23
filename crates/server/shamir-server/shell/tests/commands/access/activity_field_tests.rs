@@ -4,7 +4,7 @@
 //! `NormalizedUsername::from_raw`
 //! (`crates/net/shamir-connect/src/common/user/username.rs`, RFC 8265
 //! PRECIS `UsernameCaseMapped`) and keeps the value only when it is already
-//! canonical, and never a token shape — `db` must match the engine's own
+//! canonical — `db` must match the engine's own
 //! component-name rule, `transport` must be one of the three labels the
 //! server emits, `op_kind` must be a wire operation discriminant. Anything
 //! else is the fixed `<invalid>` placeholder, so a peer cannot smuggle a
@@ -22,10 +22,10 @@ use super::{project_request, project_session};
 /// The fixed placeholder every out-of-shape field renders as.
 const INVALID: &str = "<invalid>";
 
-/// A credential-looking blob: a token shape the shell must never echo, in
-/// any field (for `user` it is redundant with the login rule, and that
-/// over-redaction is deliberate).
-const TOKEN_SHAPE: &str = "shk1.7f3a9c.4b1d2e6f8a0c";
+/// A credential-looking blob the shell must never echo in a non-`user`
+/// field: its `.` and `/` separators fall outside both the component-name
+/// and the `op_kind` alphabets.
+const TOKEN_SHAPE: &str = "shk1.credential/blob";
 
 /// One session row with the four free-text fields under test.
 fn session_row(user: &str, transport: &str) -> ActivityRow {
@@ -80,7 +80,7 @@ fn documented_values_pass_through() {
 /// value in ANY free-text field render as the one fixed placeholder (mutant:
 /// echoing `sanitize`d wire text — an escape-only sanitiser still lets
 /// whitespace and the long blob through). A credential shape is hostile in
-/// every field, `user` included (see [`user_field_rejects_token_shaped_names`]);
+/// every field;
 /// a login name is legitimately any Unicode text the server accepts (see
 /// [`user_field_accepts_precis_names`]).
 #[test]
@@ -373,32 +373,6 @@ fn user_field_rejects_server_rejected_names() {
         let request = project_request(&request_row(user, "shelldb", "write")).expect("projects");
         assert_eq!(request["user"], INVALID, "non-canonical request user");
     }
-}
-
-/// A credential-shaped login is redacted even though the PRECIS profile
-/// accepts it as a name: the `shk1.<id>.<secret>` shape
-/// `crate::shell::connect::token` refuses to echo is mirrored in
-/// `user_field`, and over-redacting a token-shaped value is the owner's
-/// accepted choice. Mutant: a login rule without the token check, which would
-/// print a pasted API token in the operator's terminal.
-#[test]
-fn user_field_rejects_token_shaped_names() {
-    let session = project_session(&session_row(TOKEN_SHAPE, "tcp")).expect("projects");
-    assert_eq!(session["user"], INVALID, "a token-shaped session user");
-    let request = project_request(&request_row(TOKEN_SHAPE, "shelldb", "write")).expect("projects");
-    assert_eq!(request["user"], INVALID, "a token-shaped request user");
-    // The shape is redacted anywhere in the cell, not only at its start.
-    let embedded = format!("bob.{TOKEN_SHAPE}");
-    let session = project_session(&session_row(&embedded, "tcp")).expect("projects");
-    assert_eq!(
-        session["user"], INVALID,
-        "an embedded token in a session user"
-    );
-    let request = project_request(&request_row(&embedded, "shelldb", "write")).expect("projects");
-    assert_eq!(
-        request["user"], INVALID,
-        "an embedded token in a request user"
-    );
 }
 
 /// A `user` value that is not terminal-safe is still the placeholder, even

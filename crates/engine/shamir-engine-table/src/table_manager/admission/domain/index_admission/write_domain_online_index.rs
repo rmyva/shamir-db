@@ -4,7 +4,6 @@ use futures::StreamExt;
 use shamir_engine_repo::RepoWritePermit;
 use shamir_index::base_index::index_keys::{build_index_key_from_record, build_posting_key};
 use shamir_storage::error::DbResult;
-use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
 impl TableManager {
@@ -123,7 +122,10 @@ impl TableManager {
         // in the dirty-set (activated by mark_build_in_flight above). Phase C
         // (#1088) drains and applies those deltas.
 
-        let mvcc = self.mvcc_store().ok_or_else(|| {
+        // Precondition kept explicit: `open_index_build_snapshot` succeeding
+        // implies an attached MVCC store (the backfill stream below pins a
+        // version, which only exists on an MVCC-backed table).
+        let _mvcc = self.mvcc_store().ok_or_else(|| {
             shamir_storage::error::DbError::Internal(
                 "phase_b_a_backfill: mvcc_store unavailable but open_index_build_snapshot succeeded"
                     .to_string(),
@@ -131,26 +133,29 @@ impl TableManager {
         })?;
 
         // Stream from the pinned snapshot (same at_version for all batches).
-        let stream = mvcc.snapshot_stream(batch_size, pin);
+        // Task #2202: the shared backfill scan source — serial
+        // `snapshot_stream` at this pin for small estimates, parallel
+        // key-range chunks (`snapshot_stream_range` at the SAME pin, #2200
+        // ordered bounded merge) for a large table. `guard` below still pins
+        // the version floor; the dirty-set catch-up (Phase C) is untouched.
+        // STRICT decode: the pre-#2202 online scan failed closed on a
+        // non-16-byte record key (`Failed to parse RecordId from key`); the
+        // shared relaxed decode would silently skip such rows, so the online
+        // Phase A scan keeps the old fail-closed contract via the strict
+        // twin stream.
+        let stream = self.backfill_record_stream_strict(batch_size, Some(pin));
 
-        // Adapt each batch: decode (Bytes, Bytes) to (RecordId, InnerValue).
+        // Adapt each batch: decode the RecordCow rows to decoded InnerValues.
         let posting_stream = stream.map(move |batch_result| {
             batch_result.and_then(|batch| {
                 batch
                     .into_iter()
-                    .map(|(key_bytes, value_bytes)| {
-                        let record_id = RecordId::try_from_bytes(&key_bytes).ok_or_else(|| {
-                            shamir_storage::error::DbError::Internal(
-                                "Failed to parse RecordId from key".to_string(),
-                            )
-                        })?;
-
-                        let inner_value = InnerValue::from_bytes(&value_bytes).map_err(|e| {
+                    .map(|(record_id, cow)| {
+                        let inner_value = cow.into_inner().map_err(|e| {
                             shamir_storage::error::DbError::Internal(format!(
                                 "Failed to decode InnerValue: {e}"
                             ))
                         })?;
-
                         Ok((record_id, inner_value))
                     })
                     .collect::<DbResult<Vec<_>>>()

@@ -19,14 +19,17 @@
 //! and shared read-only across every iteration (reads never mutate the
 //! fixture) → `bench_async`.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bench_scale_tool::Harness;
 use shamir_engine::query::filter::eval_context::FilterContext;
 use shamir_engine::query::read::ReadQuery;
 use shamir_engine::table::table_manager::TableManager;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::filter::{and, eq, gt, gte};
 use shamir_query_builder::query::Query;
+use shamir_query_types::read::FieldId;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
@@ -181,29 +184,47 @@ async fn accumulate_history(mgr: &TableManager, record_ids: &[RecordId]) {
 
 // ── Query builders ──────────────────────────────────────────────────────
 
+/// Dictionary scope for query lowering: textual field spellings are refused
+/// by the pure builder until resolved against the fixture interner's actual
+/// ids (FK1: no implicit allocation, unknown spelling is a typed refusal).
+async fn dict_scope(mgr: &TableManager) -> Rc<dyn FieldResolver> {
+    let interner = mgr.interner_for_test().get().await.unwrap();
+    let mut dict = LocalFieldDictionary::new();
+    for name in ["x", "y", "name"] {
+        let key = match interner.touch_ind(name).unwrap() {
+            TouchInd::Exists(k) | TouchInd::New(k) => k,
+        };
+        dict.touch(name, FieldId::new(key.id()).unwrap()).unwrap();
+    }
+    Rc::new(dict)
+}
+
 /// Shape 1: ORDER BY y LIMIT 10, sorted index on y. Fast-path baseline.
-fn query_fast_path() -> ReadQuery {
+fn query_fast_path(scope: &Rc<dyn FieldResolver>) -> ReadQuery {
     Query::from("bench_table")
+        .with_scope(Rc::clone(scope))
         .order_by_asc("y")
         .limit(10)
-        .build()
+        .unwrap_build()
 }
 
 /// Shape 2: ORDER BY y LIMIT 10, NO index on y. Full materialize+sort.
-fn query_s2_no_index() -> ReadQuery {
+fn query_s2_no_index(scope: &Rc<dyn FieldResolver>) -> ReadQuery {
     Query::from("bench_table")
+        .with_scope(Rc::clone(scope))
         .order_by_asc("y")
         .limit(10)
-        .build()
+        .unwrap_build()
 }
 
 /// Shape 3: WHERE x > 5 ORDER BY y LIMIT 10, no index. Full scan + sort.
-fn query_s2_s3_combo() -> ReadQuery {
+fn query_s2_s3_combo(scope: &Rc<dyn FieldResolver>) -> ReadQuery {
     Query::from("bench_table")
-        .where_(gt("x", 5i64))
+        .with_scope(Rc::clone(scope))
+        .where_(gt(scope.as_ref(), "x", 5i64).unwrap())
         .order_by_asc("y")
         .limit(10)
-        .build()
+        .unwrap_build()
 }
 
 /// Shape 4: WHERE x >= 10 AND name = "foo", sorted index on x.
@@ -211,31 +232,40 @@ fn query_s2_s3_combo() -> ReadQuery {
 /// On non-selective ranges, sorted-index scan + per-rid record fetch
 /// (2 reads/row) is SLOWER than full table scan (1 read/row). This shape
 /// is a tipping-point regression guard, NOT an optimization target.
-fn query_s3_range_and() -> ReadQuery {
+fn query_s3_range_and(scope: &Rc<dyn FieldResolver>) -> ReadQuery {
     Query::from("bench_table")
-        .where_(and([gte("x", 10i64), eq("name", "foo")]))
-        .build()
+        .with_scope(Rc::clone(scope))
+        .where_(and([
+            gte(scope.as_ref(), "x", 10i64).unwrap(),
+            eq(scope.as_ref(), "name", "foo").unwrap(),
+        ]))
+        .unwrap_build()
 }
 
 /// Shape 4b: WHERE x >= 990 AND name = "foo", sorted index on x.
 /// `x = i % 1000` -> `x >= 990` keeps 1% of records (selective range).
 /// This is the realistic case Phase 2 (S3 range-AND extraction) targets:
 /// sorted-index scan reads ~1% of records vs full table scan reading 100%.
-fn query_s3_range_and_selective() -> ReadQuery {
+fn query_s3_range_and_selective(scope: &Rc<dyn FieldResolver>) -> ReadQuery {
     Query::from("bench_table")
-        .where_(and([gte("x", 990i64), eq("name", "foo")]))
-        .build()
+        .with_scope(Rc::clone(scope))
+        .where_(and([
+            gte(scope.as_ref(), "x", 990i64).unwrap(),
+            eq(scope.as_ref(), "name", "foo").unwrap(),
+        ]))
+        .unwrap_build()
 }
 
 /// Shape 5: AsOf(Timestamp) filtered read. Triggers version_at_or_before_ts
 /// resolution (S1 ts-index lookup) followed by snapshot filtering.
 /// The first seeded row is updated later; its original name identifies it.
-fn query_s1_asof(ts_millis: u64) -> ReadQuery {
+fn query_s1_asof(ts_millis: u64, scope: &Rc<dyn FieldResolver>) -> ReadQuery {
     Query::from("bench_table")
+        .with_scope(Rc::clone(scope))
         .as_of_timestamp(ts_millis)
-        .where_(eq("name", "00000000"))
+        .where_(eq(scope.as_ref(), "name", "00000000").unwrap())
         .limit(1)
-        .build()
+        .unwrap_build()
 }
 
 fn main() {
@@ -252,7 +282,8 @@ fn main() {
                 create_sorted_index(&f.mgr, "y_sorted", "y").await;
                 f
             });
-            let q = query_fast_path();
+            let scope = rt.block_on(dict_scope(&fixture.mgr));
+            let q = query_fast_path(&scope);
             let mgr = fixture.mgr.clone();
             h.bench_async(&format!("fast_path/{n}"), move || {
                 let mgr = mgr.clone();
@@ -269,7 +300,8 @@ fn main() {
         // ── Shape 2: s2_no_index (no index on y) ───────────────────
         {
             let fixture = rt.block_on(build_table(n));
-            let q = query_s2_no_index();
+            let scope = rt.block_on(dict_scope(&fixture.mgr));
+            let q = query_s2_no_index(&scope);
             let mgr = fixture.mgr.clone();
             h.bench_async(&format!("s2_no_index/{n}"), move || {
                 let mgr = mgr.clone();
@@ -286,7 +318,8 @@ fn main() {
         // ── Shape 3: s2_s3_combo (WHERE + ORDER BY, no index) ──────
         {
             let fixture = rt.block_on(build_table(n));
-            let q = query_s2_s3_combo();
+            let scope = rt.block_on(dict_scope(&fixture.mgr));
+            let q = query_s2_s3_combo(&scope);
             let mgr = fixture.mgr.clone();
             h.bench_async(&format!("s2_s3_combo/{n}"), move || {
                 let mgr = mgr.clone();
@@ -315,7 +348,8 @@ fn main() {
                 create_sorted_index(&f.mgr, "x_sorted", "x").await;
                 f
             });
-            let q = query_s3_range_and();
+            let scope = rt.block_on(dict_scope(&fixture.mgr));
+            let q = query_s3_range_and(&scope);
             let mgr = fixture.mgr.clone();
             h.bench_async(&format!("s3_range_and/{n}"), move || {
                 let mgr = mgr.clone();
@@ -336,7 +370,8 @@ fn main() {
                 create_sorted_index(&f.mgr, "x_sorted", "x").await;
                 f
             });
-            let q = query_s3_range_and_selective();
+            let scope = rt.block_on(dict_scope(&fixture.mgr));
+            let q = query_s3_range_and_selective(&scope);
             let mgr = fixture.mgr.clone();
             h.bench_async(&format!("s3_range_and_selective/{n}"), move || {
                 let mgr = mgr.clone();
@@ -376,7 +411,8 @@ fn main() {
                 }
                 (f, 1_000)
             });
-            let q = query_s1_asof(ts_millis);
+            let scope = rt.block_on(dict_scope(&fixture.mgr));
+            let q = query_s1_asof(ts_millis, &scope);
             let mgr = fixture.mgr.clone();
             h.bench_async(&format!("s1_asof/{n}"), move || {
                 let mgr = mgr.clone();

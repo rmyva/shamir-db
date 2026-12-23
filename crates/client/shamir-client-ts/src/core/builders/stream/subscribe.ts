@@ -15,9 +15,13 @@ import type {
   DeliverMode,
   SubscribeOp,
   UnsubscribeOp,
+  SubId,
 } from '../../types/stream/subscribe.js';
+import { normalizeSubId } from '../../support/wire-dict/adapters/impl/c4k/subscription/ids.js';
 import { filter } from '../read/filter.js';
 import { Batch } from '../write/batch.js';
+
+export type { SubId };
 
 // ── Public config types ─────────────────────────────────────────────
 
@@ -26,8 +30,8 @@ export type EventName = 'put' | 'delete' | 'any';
 
 /** User-friendly subscription source config. */
 export interface SubscribeSource {
-  /** Repository name. */
-  store: string;
+  /** Repository name; `'main'` when left out. */
+  store?: string;
   /** Table name. */
   table: string;
   /** Filter — callback receiving the filter namespace, or a literal Filter. */
@@ -51,7 +55,10 @@ export interface SubscribeSource {
 /** Options for the subscribe builder. */
 export interface SubscribeOpts {
   initial?: boolean;
-  fromVersion?: number;
+  /** Exact u64 journal position: safe number or bigint. */
+  fromVersion?: SubId;
+  /** Name each change's table incarnation, so a re-created table shows. */
+  incarnations?: boolean;
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -83,6 +90,10 @@ function resolveDeliverMode(src: SubscribeSource): DeliverMode | undefined {
     );
   }
 
+  if (!src.handle && src.bind && Object.keys(src.bind).length > 0) {
+    throw new Error('subscribe: `bind` is only meaningful with `handle`');
+  }
+
   if (src.handle) {
     const inner = src.handle(Batch.create());
     const req: BatchRequest = inner.build();
@@ -96,6 +107,11 @@ function resolveDeliverMode(src: SubscribeSource): DeliverMode | undefined {
   if (src.deliver === 'keys') return 'keys';
   if (src.deliver === 'records') return 'records';
   return undefined;
+}
+
+/** A comparable form of a mode; its values may hold bigints. */
+function modeKey(mode: DeliverMode): string {
+  return JSON.stringify(mode, (_key, value: unknown) => (typeof value === 'bigint' ? `${value}n` : value));
 }
 
 // ── Builder functions ───────────────────────────────────────────────
@@ -112,41 +128,35 @@ export function subscribe(
 
   const wireSources: SubscriptionSource[] = arr.map((src) => {
     const ws: SubscriptionSource = {
-      table: resolveTableRef(src.store, src.table),
+      table: resolveTableRef(src.store ?? 'main', src.table),
     };
     const f = resolveFilter(src.where);
     if (f) ws.filter = f;
-    const ev = resolveEventMask(src.on);
-    if (ev) ws.events = ev;
+    // `events` (SubscriptionSource member 2) is a required named-form field;
+    // the Rust decode defaults an absent member to `EventMask::All`, so the
+    // builder materializes that same default locally.
+    ws.events = resolveEventMask(src.on) ?? 'all';
     return ws;
   });
 
   // Server-side `deliver` is op-level: one DeliverMode for the whole
-  // SubscribeOp. If sources disagree, user intent is ambiguous — throw
-  // rather than silently picking the first.
-  const resolvedModes: DeliverMode[] = [];
-  for (const src of arr) {
-    const m = resolveDeliverMode(src);
-    if (m !== undefined) resolvedModes.push(m);
-  }
-  let deliver: DeliverMode | undefined;
-  if (resolvedModes.length > 0) {
-    const first = resolvedModes[0];
-    const firstKey = JSON.stringify(first);
-    for (let i = 1; i < resolvedModes.length; i++) {
-      if (JSON.stringify(resolvedModes[i]) !== firstKey) {
-        throw new Error(
-          'subscribe: conflicting deliver/handle/call across sources — all sources in one subscription must agree on delivery mode',
-        );
-      }
+  // SubscribeOp. A source that names none means the default, 'records'.
+  const modes = arr.map(resolveDeliverMode);
+  const deliver = modes.find((mode) => mode !== undefined);
+  if (deliver !== undefined) {
+    const firstKey = modeKey(deliver);
+    if (modes.some((mode) => modeKey(mode ?? 'records') !== firstKey)) {
+      throw new Error(
+        'subscribe: conflicting deliver/handle/call across sources — all sources in one subscription must agree on delivery mode',
+      );
     }
-    deliver = first;
   }
 
   const op: SubscribeOp = { subscribe: wireSources };
   if (deliver) op.deliver = deliver;
   if (opts?.initial) op.initial = true;
-  if (opts?.fromVersion !== undefined) op.from_version = opts.fromVersion;
+  if (opts?.fromVersion !== undefined) op.from_version = normalizeSubId(opts.fromVersion);
+  if (opts?.incarnations) op.incarnations = true;
 
   return op;
 }
@@ -155,6 +165,6 @@ export function subscribe(
  * Build a wire `UnsubscribeOp`.
  * Returns `{ unsubscribe: subId }` ready to be passed to `batch.add()`.
  */
-export function unsubscribeOp(subId: number): UnsubscribeOp {
-  return { unsubscribe: subId };
+export function unsubscribeOp(subId: SubId): UnsubscribeOp {
+  return { unsubscribe: normalizeSubId(subId) };
 }

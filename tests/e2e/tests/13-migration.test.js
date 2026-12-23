@@ -157,7 +157,7 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq, ass
     // Status should fail — migration removed
     await assertThrows(
       () => client.execute(db, { id: 3, queries: { s: ddl.migrationStatus(migId) } }),
-      (e) => /not found/.test(e.message || ''),
+      (e) => e.code === 'not_found',
       'status of rolled-back migration should fail'
     );
   });
@@ -171,7 +171,7 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq, ass
     const op = hmac.start_migration_op(client, db, 'main', 'items', 'dst', 'postgres');
     await assertThrows(
       () => client.execute(db, { id: 1, queries: { m: op } }),
-      (e) => /not.*supported/.test(e.message || ''),
+      (e) => e.code === 'unsupported_operation',
       'expected unsupported engine error'
     );
   });
@@ -184,7 +184,7 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq, ass
     const db = await fixtures.setupDb(client, 'mig_404', []);
     await assertThrows(
       () => client.execute(db, { id: 1, queries: { s: ddl.migrationStatus('nonexistent') } }),
-      (e) => /not found/.test(e.message || ''),
+      (e) => e.code === 'not_found',
       'status of nonexistent migration should fail'
     );
   });

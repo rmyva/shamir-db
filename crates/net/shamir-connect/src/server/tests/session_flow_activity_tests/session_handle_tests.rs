@@ -4,11 +4,7 @@
 //! activity_snapshot`).
 
 use crate::server::admission::{Admission, ACTIVE_WINDOW_NS};
-use crate::server::auth::token::Verified;
 use crate::server::session::{Session, SessionPermissions, SessionStore};
-use crate::server::state::token_session::TokenSocketCaps;
-use crate::server::token::{TokenChannels, TokenMode, TokenRecord, TokenState};
-use crate::server::TokenSessionStore;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::thread;
@@ -236,65 +232,4 @@ fn activity_snapshot_tracks_replacement_and_removal() {
     assert!(store.activity_snapshot().is_empty());
     assert_eq!(store.len(), 0);
     assert_eq!(registry_count(&store), 0);
-}
-
-fn token_session(id: u8, owner: [u8; 16]) -> Session {
-    let record = TokenRecord {
-        id: [id; 16],
-        owner_user_id: owner,
-        label: "label".into(),
-        mac: [0; 32],
-        key_id: 1,
-        format_version: 1,
-        created_at_ns: 1,
-        expires_at_ns: 100,
-        mode: TokenMode::ReadOnly,
-        channels: TokenChannels::Ws,
-        databases: None,
-        roles: vec![],
-        revoked_at_ns: None,
-    };
-    Session::for_token(
-        &Verified {
-            state: Arc::new(TokenState::new(record)),
-        },
-        "u".into(),
-        2,
-        [9; 32],
-    )
-}
-
-/// Unified non-secret wire handles: token sessions mint from the same
-/// process-wide counter as `SessionStore`, so every stored session across
-/// both stores has a unique nonzero handle; the token store's projection is
-/// gauge-balanced (`len()`) and lock-free readable via `activity_snapshot`.
-#[test]
-fn token_store_handles_unified_and_projection_balanced() {
-    let scram = SessionStore::new();
-    let tokens = TokenSessionStore::new();
-    let mut all = BTreeSet::new();
-    let scram_session = expect_admitted(&scram, sid([11; 32]), uid(1), T, 0);
-    assert!(all.insert(scram_session.activity_handle()));
-    let caps = TokenSocketCaps {
-        per_token: 8,
-        per_owner: 8,
-    };
-    for i in 0..3u8 {
-        let session = tokens
-            .admit([100 + i; 32], token_session(1, uid(2)), caps)
-            .expect("caps permit 3 sessions");
-        assert_ne!(session.activity_handle(), 0);
-        assert!(all.insert(session.activity_handle()), "duplicate handle");
-    }
-    assert_eq!(tokens.len(), 3);
-    assert_eq!(tokens.activity_snapshot().len(), 3);
-    assert!(tokens.remove(&[100; 32]));
-    assert!(!tokens.remove(&[100; 32]));
-    assert_eq!(tokens.len(), 2);
-    assert_eq!(tokens.activity_snapshot().len(), 2);
-    assert!(!tokens
-        .activity_snapshot()
-        .iter()
-        .any(|s| s.session_id == [100; 32]));
-    assert_eq!(all.len(), 4, "SCRAM + token handles all unique");
 }

@@ -15,19 +15,25 @@
 //!   into ~1 MiB pieces, written as raw bytes under
 //!   `<keyspace>.g<N>.graph.KKKK` / `<keyspace>.g<N>.data.KKKK` where `KKKK`
 //!   is a 6-digit zero-padded chunk index. Each chunk carries its own crc32 in
-//!   the [`ChunkHeader`] (checksums-everywhere pillar): a bit-flip in any
+//!   the chunk header (checksums-everywhere pillar): a bit-flip in any
 //!   chunk surfaces as [`SnapshotError::Corrupt`] at load, not as a silent
 //!   graph corruption.
-//! * **Sidecar** — `<keyspace>.g<N>.sidecar` (MetaEnvelope-wrapped, bincode):
-//!   everything the graph dump itself does NOT carry — the adapter's maps
-//!   (`rid_map`, `rid_to_internal`, `tombstones`, `vectors`), the build
-//!   parameters, and the cross-section crc32. `RESERVED` fields
-//!   (`quantization`) are `Option`s left `None` until P5.
-//! * **Manifest** — `<keyspace>.manifest` (MetaEnvelope-wrapped): the single
+//! * **Sidecar** — `<keyspace>.g<N>.sidecar` (a postcard record): everything
+//!   the graph dump itself does NOT carry — the adapter's maps (`rid_map`,
+//!   `rid_to_internal`, `tombstones`, `vectors`), the build parameters, and
+//!   the cross-section crc32.
+//! * **Manifest** — `<keyspace>.manifest` (a postcard record): the single
 //!   source of truth for "which generation is live". Points at `gen N`, the
 //!   chunk counts, and the basename `hnsw_rs::file_dump` actually used (it can
 //!   be uniquified by the loader when a name collision is detected, so we MUST
 //!   record the returned name — see `DumpInit::get_basename`).
+//!
+//! Every record is framed as `[magic "SV<kind><generation>"][postcard
+//! payload]` (see the `codec` module): a record written by the removed bincode format
+//! is refused with [`SnapshotError::UnsupportedOldFormat`] before any payload
+//! byte is decoded, and the payload's leading field is the snapshot layout
+//! version, so an unsupported layout reports `VersionMismatch` instead of a
+//! decode error.
 //!
 //! ## Lifetime: how `Hnsw<'static>` is produced from a load
 //!
@@ -75,7 +81,15 @@ pub use codec::SnapshotSidecar;
 pub(crate) use codec::HNSW_RS_VERSION;
 #[cfg(test)]
 pub(crate) use codec::SNAPSHOT_FORMAT_VERSION;
+#[cfg(test)]
+pub(crate) use codec::{
+    chunk_record_for_test, chunk_record_parts_for_test, manifest_record_for_test,
+    quant_meta_from_record_for_test, quant_meta_record_for_test, sidecar_from_record_for_test,
+    sidecar_record_for_test,
+};
 pub use load::append_delta;
+#[cfg(test)]
+pub(crate) use load::decode_delta_chunk_for_test;
 pub use load::flip_generation;
 pub use load::highest_delta_index;
 pub use load::load_snapshot;

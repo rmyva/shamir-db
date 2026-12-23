@@ -10,6 +10,10 @@
 //! protocol's `CancelFlag`, whose cleanup removes the destination and
 //! releases pins/seals (R4).
 //!
+//! Every runner thread is counted in the server's `BackgroundJobs` until its
+//! body ends, so shutdown waits for a manual run as it does for a scheduled
+//! one; once shutdown closed the registry, `start` refuses.
+//!
 //! Snapshot lease (R2d-FIX-C): the protocol's private self-check uses the
 //! crate-private unleased entry (`verify_writer_snapshot`) only for the
 //! fresh child it just created; it takes no lease and cannot unlease an
@@ -104,6 +108,7 @@ use parking_lot::Mutex;
 use shamir_db::engine::db_instance::logical_export::MaintenanceGate;
 use shamir_db::engine::table::writer_drain_barrier::WriterDrainGuard;
 use shamir_db::ShamirDb;
+use shamir_server_security::background::{BackgroundJobs, JobKind};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -121,7 +126,7 @@ mod guard;
 use self::guard::RunGuard;
 use super::super::metrics as backup_metrics;
 use super::super::progress_attribution::{
-    final_per_repo_progress, final_per_repo_progress_bytes, full_error_chain, live_repo_count,
+    final_per_repo_progress, final_per_repo_progress_bytes, full_error_chain, live_copied_repos,
     unix_nanos,
 };
 use super::super::schedule::destination::{scheduled_preflight, validate_destination};
@@ -218,6 +223,8 @@ pub struct OnlineBackupRegistry {
     /// runner thread and the admin adapter — never a process global, so two
     /// registries in one process report independent sections.
     schedule: Arc<backup_metrics::ScheduleState>,
+    /// Counts each runner thread until its body ends.
+    background_jobs: Arc<BackgroundJobs>,
 }
 
 /// Test-only post-run callback: given the protocol's published snapshot
@@ -271,6 +278,7 @@ impl OnlineBackupRegistry {
             pending_post_run_callback: Mutex::new(None),
             maintenance: None,
             schedule: Arc::new(backup_metrics::ScheduleState::default()),
+            background_jobs: Arc::default(),
         }
     }
 
@@ -281,6 +289,12 @@ impl OnlineBackupRegistry {
     /// tests can seed and assert this exact cell.
     pub(crate) fn schedule_cell(&self) -> Arc<backup_metrics::ScheduleState> {
         Arc::clone(&self.schedule)
+    }
+
+    /// Count the runner threads in `jobs`, the registry shutdown waits on.
+    pub fn with_background_jobs(mut self, jobs: Arc<BackgroundJobs>) -> Self {
+        self.background_jobs = jobs;
+        self
     }
 
     /// R3-2b: install the shared server-wide maintenance gate (`shamir_db::
@@ -343,6 +357,13 @@ impl OnlineBackupRegistry {
         scheduled: Option<ScheduledRun>,
         signals: Option<RunSignals>,
     ) -> Result<(String, PathBuf), StartBackupError> {
+        // Refused once shutdown began, before any filesystem work.
+        let Some(running_job) = self.background_jobs.try_start(JobKind::OnlineBackup) else {
+            return Err(StartBackupError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the server is shutting down",
+            )));
+        };
         if scheduled.is_none() {
             validate_destination(&to, &self.data_dir)?;
         }
@@ -458,7 +479,7 @@ impl OnlineBackupRegistry {
         );
         let spawned = std::thread::Builder::new()
             .name("online-backup".to_string())
-            .spawn(move || job.run(guard));
+            .spawn(running_job.cover_blocking(move || job.run(guard)));
         if let Err(spawn_error) = spawned {
             let stage = BackupStage::Preparing;
             // A SCHEDULED run stores the path-free vocabulary; a manual run
@@ -627,7 +648,8 @@ impl RunJob {
             data_dir.clone(),
             runtime.clone(),
             run_state.clone(),
-        );
+        )
+        .with_cancel(cancel.clone());
         let mut progress = BackupProgress::new();
         let options = CopyOptions::default();
         let cap = production_seal_cap();
@@ -733,14 +755,13 @@ impl RunJob {
                 }
             }
         }
-        let snapshot_count = run_state.snapshot_count();
         // Skip the post-run live catalogue read after a preflight failure or
         // cancellation. There is nothing to attribute, and `block_on` a
         // straggler store load only extends teardown.
         let repos_created_during = if cancel.is_cancelled() || preflight_failed {
             0
         } else {
-            live_repo_count(&db, &runtime).saturating_sub(snapshot_count)
+            run_state.created_since_snapshot(|| live_copied_repos(&db, &runtime))
         };
         // Release the mutation admission and runner-owned handles before
         // taking the record lock to publish idle.

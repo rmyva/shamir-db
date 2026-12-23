@@ -386,9 +386,9 @@ async fn test_get_record() {
 #[tokio::test]
 async fn rv_funclib_5fa455f7_batch_dup_canonical_key() {
     // Regression (RV-FUNCLIB-5FA455F7): the batch-local `batch_seen`
-    // duplicate map must key rows by the CANONICAL index key, not
-    // bincode-serialized leaves — F64(1.0) and Int(1) are one unique
-    // value; NaN never conflicts with NaN.
+    // duplicate map must key rows by the CANONICAL index key, not by
+    // serialized leaves — F64(1.0) and Int(1) are one unique value; NaN never
+    // conflicts with NaN.
     let configs = vec![TableConfig::new("users")];
     let repo_config = RepoConfig {
         name: "default".to_string(),

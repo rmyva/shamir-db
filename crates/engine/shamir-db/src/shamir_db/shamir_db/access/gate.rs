@@ -3,9 +3,11 @@ use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
 use crate::access::{AccessError, Action, Actor, Mode, ResourceMeta, ResourcePath};
-use crate::query::batch::AccessGate;
+use crate::query::batch::{AccessGate, BatchOp};
 
 use super::super::ShamirDb;
+use super::batch_gate::AclMemo;
+use super::meta::checked_meta;
 
 #[async_trait::async_trait]
 impl AccessGate for ShamirDb {
@@ -16,6 +18,148 @@ impl AccessGate for ShamirDb {
         action: Action,
     ) -> Result<(), AccessError> {
         self.authorize_access(actor, path, action).await
+    }
+}
+
+impl ShamirDb {
+    /// Who may read the field dictionary of a repository: `Read` on the
+    /// repository, or `Read` or `Write` on one of its tables. Ids are small
+    /// and can be probed, so no part of a dictionary is secret from someone
+    /// who works with any of it. The refusal is that of the repository.
+    pub async fn authorize_dictionary_read(
+        &self,
+        actor: &Actor,
+        db: &str,
+        repo: &str,
+    ) -> Result<(), AccessError> {
+        self.authorize_dictionary(
+            (actor, db, repo),
+            Action::Read,
+            &[Action::Read, Action::Write],
+        )
+        .await
+    }
+
+    /// Who may register field names in a repository: `Write` on the
+    /// repository or on one of its tables. The refusal is that of the
+    /// repository.
+    pub async fn authorize_dictionary_write(
+        &self,
+        actor: &Actor,
+        db: &str,
+        repo: &str,
+    ) -> Result<(), AccessError> {
+        self.authorize_dictionary((actor, db, repo), Action::Write, &[Action::Write])
+            .await
+    }
+
+    async fn authorize_dictionary(
+        &self,
+        (actor, db, repo): (&Actor, &str, &str),
+        on_store: Action,
+        on_a_table: &[Action],
+    ) -> Result<(), AccessError> {
+        let store = ResourcePath::store(db, repo);
+        let Err(denial) = self.authorize_access(actor, &store, on_store).await else {
+            return Ok(());
+        };
+        if self.allows_on_a_table(actor, db, repo, on_a_table).await {
+            Ok(())
+        } else {
+            Err(denial)
+        }
+    }
+
+    /// Whether `actor` may take one of `actions` on some table of `repo`.
+    async fn allows_on_a_table(
+        &self,
+        actor: &Actor,
+        db: &str,
+        repo: &str,
+        actions: &[Action],
+    ) -> bool {
+        let Some(instance) = self.get_db(db).and_then(|db| db.get_repo(repo)) else {
+            return false;
+        };
+        let memo = AclMemo::default();
+        // A repository that is closed to traversal closes all its tables.
+        let store = ResourcePath::store(db, repo);
+        if self
+            .authorize_access_in(actor, &store, Action::Execute, Some(&memo))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        self.remember_table_metas(db, repo, &memo).await;
+        for table in instance.list_table_names() {
+            let path = ResourcePath::table(db, repo, table);
+            for &action in actions {
+                if self
+                    .authorize_access_in(actor, &path, action, Some(&memo))
+                    .await
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Reads the metadata of all tables of `repo` at once: a lookup of one
+    /// scans the catalogue. What is not found here is looked up when checked.
+    async fn remember_table_metas(&self, db: &str, repo: &str, memo: &AclMemo) {
+        let Ok(rows) = self.system_store.load_tables().await else {
+            return;
+        };
+        for row in &rows {
+            let text = |field: &str| row.get(field).and_then(QueryValue::as_str);
+            if text("db_name") != Some(db) || text("repo_name") != Some(repo) {
+                continue;
+            }
+            let (Some(table), Ok(meta)) = (text("table_name"), checked_meta(row, "table")) else {
+                continue;
+            };
+            let path = ResourcePath::table(db, repo, table);
+            // Of several rows the first counts, as in a single lookup.
+            if memo.meta(path.as_ref()).is_none() {
+                memo.insert_meta(path.as_ref(), meta);
+            }
+        }
+    }
+
+    /// Whether a network server may pass an admin `op` of a non-superuser on to
+    /// the engine. Schema rules are refused by their handler without `Manage` on
+    /// the table. Compiling `shamir` source, which stays in process, needs
+    /// `Execute` on `compiler://`. Rust source runs on the host behind a scan
+    /// that is no sandbox: it, validators, uploaded bytes and grants of egress or
+    /// secrets do not pass.
+    pub async fn admitted_by_rights(&self, actor: &Actor, op: &BatchOp) -> bool {
+        let compiles_shamir = match op {
+            BatchOp::SetTableSchema(_)
+            | BatchOp::AddSchemaRule(_)
+            | BatchOp::RemoveSchemaRule(_) => return true,
+            BatchOp::CreateFunction(op) => {
+                op.lang.as_deref() == Some("shamir")
+                    && op.source.is_some()
+                    && op.wasm.is_none()
+                    && op.net_grants.is_empty()
+                    && op.secret_grants.is_empty()
+            }
+            BatchOp::CheckFunction(op) => {
+                let spec = &op.check_function;
+                spec.lang.as_deref() == Some("shamir")
+                    && spec.source.is_some()
+                    && spec.wasm.is_none()
+            }
+            _ => return false,
+        };
+        compiles_shamir
+            && self
+                .authorize_access(actor, &ResourcePath::WasmCompiler, Action::Execute)
+                .await
+                .is_ok()
     }
 }
 

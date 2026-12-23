@@ -68,6 +68,14 @@ impl TableRegistration {
         Self(cell)
     }
 
+    /// Whether `table` is the manager this registration opened (clones of it
+    /// count).
+    pub fn holds(&self, table: &TableManager) -> bool {
+        self.0
+            .get()
+            .is_some_and(|own| Arc::ptr_eq(&own.ddl_admission, &table.ddl_admission))
+    }
+
     /// Whether both tokens name the SAME live registration.
     pub fn same_registration(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)

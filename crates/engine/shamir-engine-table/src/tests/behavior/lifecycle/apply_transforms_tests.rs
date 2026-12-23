@@ -7,8 +7,11 @@ use shamir_query_types::filter::FilterValue;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
+use crate::support::test_seams::test_support::filter_field_target::{field_target, id_path};
 use crate::write::write_helpers::apply_transforms;
 use shamir_engine_validator::validator::TransformSpec;
+use shamir_query_types::read::IdPath;
+use shamir_types::core::interner::Interner;
 use shamir_wasm_host::builtin_scalars;
 
 // Fixed timestamp used across all tests for determinism.
@@ -51,8 +54,31 @@ fn has_key(rec: &QueryValue, field: &str) -> bool {
     }
 }
 
-fn spec(field: &str, s: TransformSpec) -> (Vec<String>, TransformSpec) {
-    (vec![field.to_string()], s)
+/// Scratch interner covering every field spelling used by the specs below.
+/// `apply_transforms` resolves transform paths by ID through the repo
+/// dictionary — never minting — so tests pre-register their fields.
+fn test_interner() -> Interner {
+    let interner = Interner::new();
+    for name in [
+        "updated_at",
+        "created_at",
+        "field",
+        "role",
+        "score",
+        "source_role",
+        "nonexistent_field",
+        "address",
+        "zip",
+    ] {
+        interner
+            .touch_ind(name)
+            .unwrap_or_else(|e| panic!("touch {name:?}: {e:?}"));
+    }
+    interner
+}
+
+fn spec(field: &str, s: TransformSpec) -> (IdPath, TransformSpec) {
+    (id_path(&test_interner(), field), s)
 }
 
 // ── AutoNow tests ─────────────────────────────────────────────────────────────
@@ -62,7 +88,14 @@ fn auto_now_overwrites_existing_value() {
     let mut rec = map_with(&[("updated_at", QueryValue::Int(999))]);
     let transforms = vec![spec("updated_at", TransformSpec::AutoNow)];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     assert_eq!(get_int(&rec, "updated_at"), Some(NOW_NS as i64));
 }
@@ -72,7 +105,14 @@ fn auto_now_stamps_absent_field() {
     let mut rec = map_with(&[("name", QueryValue::Str("alice".into()))]);
     let transforms = vec![spec("updated_at", TransformSpec::AutoNow)];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     assert_eq!(get_int(&rec, "updated_at"), Some(NOW_NS as i64));
 }
@@ -84,7 +124,14 @@ fn auto_now_fires_on_update_path() {
     let transforms = vec![spec("updated_at", TransformSpec::AutoNow)];
 
     // is_insert=false — the UPDATE path.
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, false);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        false,
+    );
 
     // AutoNow is unconditional: fires even on UPDATE.
     assert_eq!(get_int(&rec, "updated_at"), Some(NOW_NS as i64));
@@ -96,7 +143,14 @@ fn auto_now_overwrites_on_update_path() {
     let mut rec = map_with(&[("updated_at", QueryValue::Int(42))]);
     let transforms = vec![spec("updated_at", TransformSpec::AutoNow)];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, false);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        false,
+    );
 
     assert_eq!(get_int(&rec, "updated_at"), Some(NOW_NS as i64));
 }
@@ -108,7 +162,14 @@ fn auto_now_add_stamps_absent_field() {
     let mut rec = map_with(&[("name", QueryValue::Str("bob".into()))]);
     let transforms = vec![spec("created_at", TransformSpec::AutoNowAdd)];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     assert_eq!(get_int(&rec, "created_at"), Some(NOW_NS as i64));
 }
@@ -119,7 +180,14 @@ fn auto_now_add_does_not_overwrite_present_value() {
     let mut rec = map_with(&[("created_at", QueryValue::Int(original_ts))]);
     let transforms = vec![spec("created_at", TransformSpec::AutoNowAdd)];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     // Must remain unchanged — an explicitly-supplied value is preserved.
     assert_eq!(get_int(&rec, "created_at"), Some(original_ts));
@@ -130,7 +198,14 @@ fn auto_now_add_does_not_overwrite_explicit_null() {
     let mut rec = map_with(&[("created_at", QueryValue::Null)]);
     let transforms = vec![spec("created_at", TransformSpec::AutoNowAdd)];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     // Explicit Null is present → absence check fails → no stamp.
     assert!(has_key(&rec, "created_at"));
@@ -148,7 +223,14 @@ fn auto_now_add_skipped_on_update_path() {
     let transforms = vec![spec("created_at", TransformSpec::AutoNowAdd)];
 
     // is_insert=false — the UPDATE path (partial set-map, no created_at present).
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, false);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        false,
+    );
 
     // AutoNowAdd must NOT fire on UPDATE — created_at stays absent.
     assert!(!has_key(&rec, "created_at"));
@@ -164,7 +246,14 @@ fn computed_default_literal_stamps_absent_field() {
         TransformSpec::ComputedDefault(FilterValue::String("user".to_string())),
     )];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     assert_eq!(get_str(&rec, "role"), Some("user".to_string()));
 }
@@ -177,7 +266,14 @@ fn computed_default_does_not_overwrite_present_value() {
         TransformSpec::ComputedDefault(FilterValue::String("user".to_string())),
     )];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     // Present value must be preserved.
     assert_eq!(get_str(&rec, "role"), Some("admin".to_string()));
@@ -191,7 +287,14 @@ fn computed_default_int_literal() {
         TransformSpec::ComputedDefault(FilterValue::Int(0)),
     )];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     assert_eq!(get_int(&rec, "score"), Some(0));
 }
@@ -206,7 +309,14 @@ fn computed_default_skipped_on_update_path() {
     )];
 
     // is_insert=false — the UPDATE path.
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, false);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        false,
+    );
 
     // ComputedDefault must NOT fire on UPDATE.
     assert!(!has_key(&rec, "score"));
@@ -220,10 +330,20 @@ fn computed_default_ref_resolves_against_sibling_field() {
     let mut rec = map_with(&[("source_role", QueryValue::Str("guest".into()))]);
     let transforms = vec![spec(
         "role",
-        TransformSpec::ComputedDefault(FilterValue::field_ref("source_role")),
+        TransformSpec::ComputedDefault(FilterValue::field_ref(field_target(
+            &test_interner(),
+            "source_role",
+        ))),
     )];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     assert_eq!(get_str(&rec, "role"), Some("guest".to_string()));
 }
@@ -244,10 +364,20 @@ fn computed_default_eval_failure_is_fail_open() {
     let mut rec = map_with(&[("name", QueryValue::Str("dave".into()))]);
     let transforms = vec![spec(
         "score",
-        TransformSpec::ComputedDefault(FilterValue::field_ref("nonexistent_field")),
+        TransformSpec::ComputedDefault(FilterValue::field_ref(field_target(
+            &test_interner(),
+            "nonexistent_field",
+        ))),
     )];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     // Fail-open: the field is simply absent — no error, no stamp.
     assert!(!has_key(&rec, "score"));
@@ -263,7 +393,14 @@ fn non_map_record_is_noop() {
     let transforms = vec![spec("field", TransformSpec::AutoNow)];
     let before = rec.clone();
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     assert_eq!(rec, before);
 }
@@ -275,7 +412,14 @@ fn empty_transforms_is_noop() {
     let mut rec = map_with(&[("x", QueryValue::Int(1))]);
     let before = rec.clone();
 
-    apply_transforms(&mut rec, &[], builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &[],
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     assert_eq!(rec, before);
 }
@@ -286,11 +430,18 @@ fn empty_transforms_is_noop() {
 fn multi_segment_path_is_skipped() {
     let mut rec = map_with(&[("a", QueryValue::Int(1))]);
     let transforms = vec![(
-        vec!["address".to_string(), "zip".to_string()],
+        id_path(&test_interner(), "address.zip"),
         TransformSpec::AutoNow,
     )];
 
-    apply_transforms(&mut rec, &transforms, builtin_scalars(), NOW_NS, true);
+    apply_transforms(
+        &mut rec,
+        &test_interner(),
+        &transforms,
+        builtin_scalars(),
+        NOW_NS,
+        true,
+    );
 
     // Multi-segment: skipped — no "address" key inserted.
     assert!(!has_key(&rec, "address"));

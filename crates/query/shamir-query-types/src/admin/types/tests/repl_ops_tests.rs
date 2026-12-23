@@ -12,10 +12,12 @@ use shamir_types::types::value::QueryValue;
 
 use crate::admin::{
     AlterSubscriptionOp, CreatePublicationOp, CreateReplicationProfileOp, CreateSubscriptionOp,
-    DropPublicationOp, DropReplicationProfileOp, DropSubscriptionOp, ListPublicationsOp,
-    ListSubscriptionsOp, ReplDirection, ReplMode, ReplScope, ReplStream, ReplicationStatusOp,
-    SubAction,
+    DropPublicationOp, DropReplicationProfileOp, DropSubscriptionOp, JournalHoldInfo,
+    ListPublicationsOp, ListSubscriptionsOp, ReplDirection, ReplMode, ReplScope, ReplStream,
+    ReplicationStatusOp, SubAction,
 };
+use crate::read::QueryRecord;
+use crate::write::DVal;
 
 fn from_qv<T: serde::de::DeserializeOwned>(qv: QueryValue) -> T {
     let bytes = rmp_serde::to_vec_named(&qv).unwrap();
@@ -326,4 +328,40 @@ fn replication_status_op_roundtrip_and_default() {
     let qv = mpack!({"replication_status": true});
     let op: ReplicationStatusOp = from_qv(qv);
     assert!(op.replication_status);
+}
+
+#[test]
+fn journal_hold_rows_read_from_the_positional_reply() {
+    let text = |value: &str| DVal::String(value.to_owned());
+    let reply =
+        |rows| QueryRecord::Result(DVal::Array(vec![text("main"), DVal::Array(rows)]), None);
+    let export = DVal::Array(vec![
+        text("digest"),
+        DVal::Null,
+        DVal::Null,
+        DVal::Null,
+        DVal::Int(11),
+        DVal::Int(60),
+    ]);
+    let follower = DVal::Array(vec![
+        text("f:01:ab"),
+        text("replicator"),
+        text("ab"),
+        text("node-1"),
+        DVal::Uint(u64::MAX),
+        DVal::Int(0),
+    ]);
+
+    let holds = JournalHoldInfo::from_reply(&reply(vec![export, follower])).unwrap();
+    assert_eq!((holds[0].id.as_str(), holds[0].floor), ("digest", 11));
+    assert_eq!(holds[0].account, None);
+    assert_eq!(holds[1].account.as_deref(), Some("replicator"));
+    assert_eq!(holds[1].node_id.as_deref(), Some("node-1"));
+    assert_eq!(holds[1].floor, u64::MAX);
+    assert_eq!(
+        JournalHoldInfo::from_reply(&reply(Vec::new())),
+        Some(Vec::new())
+    );
+    let short = DVal::Array(vec![text("digest")]);
+    assert_eq!(JournalHoldInfo::from_reply(&reply(vec![short])), None);
 }

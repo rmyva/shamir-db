@@ -49,7 +49,6 @@ fn run(args: &[&str]) -> Output {
     let mut command = Command::new(SERVER_BIN);
     for var in [
         "SHAMIR_SHELL_PASSWORD",
-        "SHAMIR_SHELL_TOKEN",
         "XDG_CONFIG_HOME",
         "HOME",
         "LOCALAPPDATA",

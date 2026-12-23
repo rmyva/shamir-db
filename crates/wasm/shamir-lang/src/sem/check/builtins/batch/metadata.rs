@@ -1,8 +1,9 @@
 use crate::front::{ExprId, ExprKind};
 use crate::sem::effects::BuiltinId;
 
-use super::super::super::entry::{Checker, PlanFact, PlanOperation};
-use super::super::super::statement::FunctionFrame;
+use super::super::super::pass::entry::{expr_span, report, Checker, PlanFact, PlanOperation};
+use super::super::super::pass::statement::FunctionFrame;
+use super::super::literal::literal_string;
 
 pub(in crate::sem::check::builtins) fn record_plan_fact(
     c: &mut Checker,
@@ -93,7 +94,7 @@ pub(in crate::sem::check) fn reference_sink_provenance(
     else {
         return Err("query_ref_field requires a known batch plan");
     };
-    let alias = literal_alias(c, producer_alias)
+    let alias = literal_string(c, producer_alias)
         .ok_or("query_ref_field requires a literal producer alias")?;
     if operations.iter().enumerate().any(|(index, (known, _))| {
         operations[..index]
@@ -130,14 +131,6 @@ fn plan_argument(c: &Checker, frame: &FunctionFrame, expr: ExprId) -> Option<Pla
     }
 }
 
-fn literal_alias(c: &Checker, expr: ExprId) -> Option<String> {
-    match c.module.expression(expr).map(|node| node.kind.clone()) {
-        Some(ExprKind::Group(inner)) => literal_alias(c, inner),
-        Some(ExprKind::String(value)) => Some(value),
-        _ => None,
-    }
-}
-
 fn append_legacy(
     c: &mut Checker,
     bid: BuiltinId,
@@ -153,26 +146,27 @@ fn append_legacy(
     else {
         return Some(PlanFact::Unknown);
     };
-    let alias = literal_alias(c, expr);
+    let alias = literal_string(c, expr);
     let has_mutation = operations
         .iter()
         .any(|(_, kind)| matches!(kind, PlanOperation::Update | PlanOperation::Delete));
-    if has_mutation
-        && (alias.is_none()
-            || alias
-                .as_ref()
-                .is_some_and(|value| operations.iter().any(|(old, _)| old == value)))
-    {
-        crate::sem::check::entry::report(
-            c,
-            "T010",
-            format!(
-                "builtin {} cannot prove unique aliases after a mutation",
-                crate::sem::effects::builtin_name(bid)
-            ),
-            crate::sem::check::entry::expr_span(c, expr),
-        );
-        return Some(PlanFact::Unknown);
+    if has_mutation {
+        match alias.as_ref() {
+            Some(value) if operations.iter().any(|(old, _)| old == value) => {
+                report(
+                    c,
+                    "T010",
+                    format!(
+                        "builtin {} cannot prove unique aliases after a mutation",
+                        crate::sem::effects::builtin_name(bid)
+                    ),
+                    expr_span(c, expr),
+                );
+                return Some(PlanFact::Unknown);
+            }
+            None => return Some(PlanFact::Unknown),
+            Some(_) => {}
+        }
     }
     if let Some(alias) = alias {
         let kind = if bid == BuiltinId::BatchRead {

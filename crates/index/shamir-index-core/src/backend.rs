@@ -119,7 +119,6 @@ pub fn contextualize_db_error(error: DbError, context: String) -> DbError {
         DbError::Internal(_) => DbError::Internal(context),
         DbError::Validation(_) => DbError::Validation(context),
         DbError::Function(_) => DbError::Function(context),
-        DbError::ValidatorRejected(_) => DbError::ValidatorRejected(context),
         DbError::ValidatorInvalid(_) => DbError::ValidatorInvalid(context),
         DbError::Conflict(_) => DbError::Conflict(context),
         DbError::VersionConflict(_) => DbError::VersionConflict(context),
@@ -133,6 +132,7 @@ pub fn contextualize_db_error(error: DbError, context: String) -> DbError {
             },
         )),
         structured @ (DbError::UniqueIndexCreationFailed(..)
+        | DbError::ValidatorRejected(_)
         | DbError::IndexRebuildFailed { .. }
         | DbError::SchemaMigrationJournalUnreadable(_)
         | DbError::WriteCommittedVisibilityPending { .. }
@@ -147,7 +147,9 @@ pub fn contextualize_db_error(error: DbError, context: String) -> DbError {
         | DbError::SubscriptionCatalogue(_)
         | DbError::ReplicationDestinationBound { .. }
         | DbError::ReplicationDestinationQuarantined { .. }
-        | DbError::InternerQuotaExceeded { .. }) => structured,
+        | DbError::InternerQuotaExceeded { .. }
+        | DbError::NestingTooDeep { .. }
+        | DbError::ImplicitSetSnapshotRace) => structured,
     }
 }
 

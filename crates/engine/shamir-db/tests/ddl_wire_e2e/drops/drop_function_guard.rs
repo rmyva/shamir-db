@@ -16,6 +16,7 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::ddl::WriteOp;
 
 use crate::helpers::*;
+use shamir_query_types::read::OpSlot;
 
 // ═══════════════════════════════════════════════════════════════════════
 // drop_function refused while a same-named validator is bound
@@ -29,7 +30,7 @@ async fn drop_function_refused_when_validator_bound() {
 
     // 1. Create a function named "shared_name".
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("shared_name")
@@ -37,13 +38,13 @@ async fn drop_function_refused_when_validator_bound() {
             .build()
             .expect("create function builder should succeed"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     // 2. Create a validator with the SAME name (independent registry,
     //    same FunctionNamespace — this is the collision the guard catches).
     let mut b = Batch::new();
-    b.id("cv");
+    b.id(2);
     b.create_validator(
         "op",
         ddl::create_validator("shared_name")
@@ -51,12 +52,12 @@ async fn drop_function_refused_when_validator_bound() {
             .build()
             .expect("create validator builder should succeed"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     // 3. Bind the validator to the "users" table.
     let mut b = Batch::new();
-    b.id("bv");
+    b.id(3);
     b.bind_validator(
         "op",
         ddl::bind_validator("shared_name", "users")
@@ -64,12 +65,12 @@ async fn drop_function_refused_when_validator_bound() {
             .ops([WriteOp::Insert])
             .priority(1500),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     // 4. Drop the FUNCTION → must be refused with drop_refused_bound.
     let mut b = Batch::new();
-    b.id("df");
+    b.id(4);
     b.drop_function(
         "op",
         ddl::drop_function("shared_name")
@@ -77,7 +78,7 @@ async fn drop_function_refused_when_validator_bound() {
             .build()
             .expect("drop function builder requires HMAC"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let err = db.execute("testdb", &req).await.unwrap_err();
     assert_eq!(
         err.code(),
@@ -116,7 +117,7 @@ async fn drop_function_succeeds_after_unbind() {
 
     // Create function + same-named bound validator.
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("shared_name")
@@ -124,11 +125,11 @@ async fn drop_function_succeeds_after_unbind() {
             .build()
             .expect("create function builder should succeed"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("cv");
+    b.id(2);
     b.create_validator(
         "op",
         ddl::create_validator("shared_name")
@@ -136,11 +137,11 @@ async fn drop_function_succeeds_after_unbind() {
             .build()
             .expect("create validator builder should succeed"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("bv");
+    b.id(3);
     b.bind_validator(
         "op",
         ddl::bind_validator("shared_name", "users")
@@ -148,12 +149,12 @@ async fn drop_function_succeeds_after_unbind() {
             .ops([WriteOp::Insert])
             .priority(1500),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     // Drop while bound → refused.
     let mut b = Batch::new();
-    b.id("df1");
+    b.id(5);
     b.drop_function(
         "op",
         ddl::drop_function("shared_name")
@@ -161,23 +162,23 @@ async fn drop_function_succeeds_after_unbind() {
             .build()
             .expect("drop function builder requires HMAC"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let err = db.execute("testdb", &req).await.unwrap_err();
     assert_eq!(err.code(), Some("drop_refused_bound"));
 
     // Unbind the validator.
     let mut b = Batch::new();
-    b.id("uv");
+    b.id(6);
     b.unbind_validator(
         "op",
         ddl::unbind_validator("shared_name", "users").db("testdb"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     // Now the function drop must succeed with existed: true.
     let mut b = Batch::new();
-    b.id("df2");
+    b.id(7);
     b.drop_function(
         "op",
         ddl::drop_function("shared_name")
@@ -185,10 +186,10 @@ async fn drop_function_succeeds_after_unbind() {
             .build()
             .expect("drop function builder requires HMAC"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_bool("existed"),
+        crate::helpers::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1),
         Some(true),
         "drop should succeed with existed:true after unbind"
     );
@@ -213,7 +214,7 @@ async fn drop_function_succeeds_after_drop_validator() {
     let wasm = accept_wasm();
 
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("shared_name")
@@ -221,11 +222,11 @@ async fn drop_function_succeeds_after_drop_validator() {
             .build()
             .expect("create function builder should succeed"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("cv");
+    b.id(2);
     b.create_validator(
         "op",
         ddl::create_validator("shared_name")
@@ -233,11 +234,11 @@ async fn drop_function_succeeds_after_drop_validator() {
             .build()
             .expect("create validator builder should succeed"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("bv");
+    b.id(3);
     b.bind_validator(
         "op",
         ddl::bind_validator("shared_name", "users")
@@ -245,22 +246,22 @@ async fn drop_function_succeeds_after_drop_validator() {
             .ops([WriteOp::Insert])
             .priority(1500),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     // Unbind first (drop_validator itself refuses while bound).
     let mut b = Batch::new();
-    b.id("uv");
+    b.id(6);
     b.unbind_validator(
         "op",
         ddl::unbind_validator("shared_name", "users").db("testdb"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     // Drop the validator entirely.
     let mut b = Batch::new();
-    b.id("dv");
+    b.id(8);
     b.drop_validator(
         "op",
         ddl::drop_validator("shared_name")
@@ -268,16 +269,16 @@ async fn drop_function_succeeds_after_drop_validator() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_bool("existed"),
+        crate::helpers::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1),
         Some(true)
     );
 
     // Now the function drop must succeed.
     let mut b = Batch::new();
-    b.id("df");
+    b.id(4);
     b.drop_function(
         "op",
         ddl::drop_function("shared_name")
@@ -285,10 +286,10 @@ async fn drop_function_succeeds_after_drop_validator() {
             .build()
             .expect("drop function builder requires HMAC"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_bool("existed"),
+        crate::helpers::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1),
         Some(true),
         "function drop should succeed after validator is dropped"
     );
@@ -306,7 +307,7 @@ async fn drop_function_if_exists_does_not_bypass_guard() {
     let wasm = accept_wasm();
 
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("shared_name")
@@ -314,11 +315,11 @@ async fn drop_function_if_exists_does_not_bypass_guard() {
             .build()
             .expect("create function builder should succeed"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("cv");
+    b.id(2);
     b.create_validator(
         "op",
         ddl::create_validator("shared_name")
@@ -326,11 +327,11 @@ async fn drop_function_if_exists_does_not_bypass_guard() {
             .build()
             .expect("create validator builder should succeed"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("bv");
+    b.id(3);
     b.bind_validator(
         "op",
         ddl::bind_validator("shared_name", "users")
@@ -338,13 +339,13 @@ async fn drop_function_if_exists_does_not_bypass_guard() {
             .ops([WriteOp::Insert])
             .priority(1500),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     // drop_function with if_exists — the function EXISTS and is bound, so the
     // guard must still refuse (if_exists only short-circuits non-existence).
     let mut b = Batch::new();
-    b.id("df");
+    b.id(4);
     b.drop_function(
         "op",
         ddl::drop_function("shared_name")
@@ -353,7 +354,7 @@ async fn drop_function_if_exists_does_not_bypass_guard() {
             .build()
             .expect("drop function builder requires HMAC"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let err = db.execute("testdb", &req).await.unwrap_err();
     assert_eq!(
         err.code(),
@@ -374,7 +375,7 @@ async fn drop_function_unbound_succeeds() {
     let wasm = accept_wasm();
 
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(1);
     b.create_function(
         "op",
         ddl::create_function("lonely_fn")
@@ -382,12 +383,12 @@ async fn drop_function_unbound_succeeds() {
             .build()
             .expect("create function builder should succeed"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     // No validator named "lonely_fn" exists → guard is a no-op.
     let mut b = Batch::new();
-    b.id("df");
+    b.id(4);
     b.drop_function(
         "op",
         ddl::drop_function("lonely_fn")
@@ -395,10 +396,10 @@ async fn drop_function_unbound_succeeds() {
             .build()
             .expect("drop function builder requires HMAC"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_bool("existed"),
+        crate::helpers::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1),
         Some(true)
     );
 }

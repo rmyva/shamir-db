@@ -68,32 +68,53 @@ pub struct PortLease {
     _lock: std::fs::File,
 }
 
+/// Leased ports lie below every OS ephemeral range (Linux from 32768, macOS
+/// and Windows from 49152).
+const LEASE_PORT_FIRST: u32 = 20_000;
+const LEASE_PORT_COUNT: u32 = 10_000;
+
 /// Reserve a free loopback port for the whole test, including leader restarts.
 ///
-/// Bind-and-drop alone leaves the port unbound between this call and the
-/// child's bind (and between a kill and a respawn), so a concurrent seed test
-/// can be handed the same number and two tests end up talking to one leader.
-/// An OS file lock per port number, released when the process dies, makes the
-/// reservation exclusive among the seed tests.
+/// The port is unbound between a kill and the respawn (seconds, while the
+/// seed is exported and installed). An OS file lock per port number, released
+/// when the process dies, keeps other seed tests off it. Ports outside the
+/// ephemeral range keep everything else off it: an ephemeral pick (another
+/// test's bind-and-drop `:0`, the server's own `:0` listeners, the source port
+/// of a client retrying the dead upstream, which can even connect to itself)
+/// can only land in that range, so the respawned leader's bind cannot fail
+/// with `Address already in use`.
 pub fn free_addr() -> PortLease {
     let dir = std::env::temp_dir().join("shamir-seed-e2e-ports");
     std::fs::create_dir_all(&dir).expect("port lease dir");
-    loop {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind :0");
-        let addr = listener.local_addr().expect("local addr");
-        drop(listener);
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    let start = (clock ^ std::process::id().wrapping_mul(2_654_435_761)) % LEASE_PORT_COUNT;
+    for step in 0..LEASE_PORT_COUNT {
+        let port = u16::try_from(LEASE_PORT_FIRST + (start + step) % LEASE_PORT_COUNT)
+            .expect("lease port fits u16");
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join(addr.port().to_string()))
+            .open(dir.join(port.to_string()))
             .expect("port lease file");
         // Held by another live seed test (its leader may be between spawn and
         // restart): pick another port.
-        if lock.try_lock_exclusive().is_ok() {
-            return PortLease { addr, _lock: lock };
+        if lock.try_lock_exclusive().is_err() {
+            continue;
         }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        // Bound by a foreign process or reserved by the OS: pick another port.
+        if TcpListener::bind(addr).is_err() {
+            continue;
+        }
+        return PortLease { addr, _lock: lock };
     }
+    panic!(
+        "no free loopback port in {LEASE_PORT_FIRST}..{}",
+        LEASE_PORT_FIRST + LEASE_PORT_COUNT
+    );
 }
 
 /// Spec-floor-but-fast KDF, matching the shared harness `fast_kdf`.

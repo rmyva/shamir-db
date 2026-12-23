@@ -1,5 +1,6 @@
 use shamir_engine::table::TableManager;
 use shamir_query_types::admin::{ReplDirection, ReplStream};
+use shamir_types::codecs::basic::{from_query_value, to_query_value};
 use shamir_types::types::value::QueryValue;
 
 use crate::query::read::ReadQuery;
@@ -21,10 +22,8 @@ impl ShamirDb {
                 // No resolvable profile means no destination pull owner.
                 continue;
             };
-            let bytes = rmp_serde::to_vec_named(&profile["streams"])
-                .map_err(|e| DbError::Codec(e.to_string()))?;
             let streams: Vec<ReplStream> =
-                rmp_serde::from_slice(&bytes).map_err(|e| DbError::Codec(e.to_string()))?;
+                from_query_value(&profile["streams"]).map_err(|e| DbError::Codec(e.to_string()))?;
             if streams.iter().any(|stream| {
                 matches!(stream.direction, ReplDirection::Pull)
                     && stream.scope.db == db
@@ -37,10 +36,8 @@ impl ShamirDb {
                     if let Some(shamir_engine::repo::SeedInstallState::Complete(receipt)) =
                         shamir_engine::repo::SeedInstallState::load(&info).await?
                     {
-                        let bytes = rmp_serde::to_vec_named(&receipt)
-                            .map_err(|e| DbError::Codec(e.to_string()))?;
-                        let expected: QueryValue = rmp_serde::from_slice(&bytes)
-                            .map_err(|e| DbError::Codec(e.to_string()))?;
+                        let expected =
+                            to_query_value(&receipt).map_err(|e| DbError::Codec(e.to_string()))?;
                         if bound == &expected {
                             continue;
                         }

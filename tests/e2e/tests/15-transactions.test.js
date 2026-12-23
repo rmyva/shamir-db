@@ -7,7 +7,7 @@
 
 'use strict';
 
-const { Query, write } = require('@shamir/client');
+const { Batch, Query, write, ddl } = require('@shamir/client');
 
 module.exports = async function ({ client, fixtures, test, assert, assertEq }) {
   let db;
@@ -110,5 +110,26 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq }) {
     // No transaction block.
     assert(!resp.transaction || resp.transaction === null, 'no tx info');
     assert(resp.results.ins.records.length >= 1);
+  });
+
+  // An administrative write of a tx batch commits at once, so a refusal of a
+  // later operation leaves it behind.
+  test('a refused txExecute after an administrative write has an unknown outcome', async () => {
+    const opened = await client.txBegin(db, 'main');
+    const create = ddl.createTable('tx_admin_leftover', { repo: 'main' });
+    const batch = Batch.create('tx-admin')
+      .add('first', create)
+      .add('again', create, { after: ['first'] })
+      .build();
+    let refusal;
+    try {
+      await client.txExecute(db, opened.tx_handle, batch);
+    } catch (error) {
+      refusal = error;
+    } finally {
+      await client.txRollback(db, opened.tx_handle).catch(() => undefined);
+    }
+    assert(refusal, 'the second create is refused');
+    assertEq(refusal.unknownOutcome, true);
   });
 };

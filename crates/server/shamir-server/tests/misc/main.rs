@@ -10,6 +10,8 @@ mod common;
 mod create_function_gating;
 #[path = "runtime/db_handler/mod.rs"]
 mod db_handler;
+#[path = "held_repository.rs"]
+mod held_repository;
 #[path = "runtime/hmac_gate/mod.rs"]
 mod hmac_gate;
 #[path = "audit_log/logging_batch.rs"]

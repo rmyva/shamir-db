@@ -9,6 +9,7 @@ pub fn interner_dump() -> InternerDump {
     InternerDump {
         repo: "main".to_owned(),
         since: None,
+        incarnation: None,
     }
 }
 
@@ -16,6 +17,7 @@ pub fn interner_dump() -> InternerDump {
 pub struct InternerDump {
     repo: String,
     since: Option<u64>,
+    incarnation: Option<[u8; 16]>,
 }
 
 impl InternerDump {
@@ -31,11 +33,18 @@ impl InternerDump {
         self
     }
 
+    /// Fence the delta on the exact incarnation the cursor came from.
+    pub fn incarnation(mut self, incarnation: [u8; 16]) -> Self {
+        self.incarnation = Some(incarnation);
+        self
+    }
+
     /// Finalize into a [`BatchOp`].
     pub fn build(self) -> BatchOp {
         BatchOp::InternerDump(InternerDumpOp {
             interner_dump: self.repo,
             since: self.since,
+            incarnation: self.incarnation,
         })
     }
 }
@@ -58,6 +67,7 @@ pub fn interner_touch(names: impl IntoIterator<Item = impl Into<String>>) -> Int
     InternerTouch {
         repo: "main".to_owned(),
         names: names.into_iter().map(Into::into).collect(),
+        incarnation: [0; 16],
     }
 }
 
@@ -65,6 +75,7 @@ pub fn interner_touch(names: impl IntoIterator<Item = impl Into<String>>) -> Int
 pub struct InternerTouch {
     repo: String,
     names: Vec<String>,
+    incarnation: [u8; 16],
 }
 
 impl InternerTouch {
@@ -74,11 +85,19 @@ impl InternerTouch {
         self
     }
 
+    /// Incarnation fence of the dictionary the names are minted against
+    /// (default all-zero, which a live server refuses as stale).
+    pub fn incarnation(mut self, incarnation: [u8; 16]) -> Self {
+        self.incarnation = incarnation;
+        self
+    }
+
     /// Finalize into a [`BatchOp`].
     pub fn build(self) -> BatchOp {
         BatchOp::InternerTouch(InternerTouchOp {
             interner_touch: self.repo,
             names: self.names,
+            incarnation: self.incarnation,
         })
     }
 }

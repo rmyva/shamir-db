@@ -16,6 +16,8 @@ use crate::repo::durability_policy::{
     RetentionOverflow, BOUND_WAIT_MS_FOR_TEST, DEFAULT_WAL_RETENTION_MAX_BYTES,
 };
 use shamir_wal::wal_group_commit::WalCoverage;
+use std::future::Future;
+use std::task::Poll;
 
 use super::helpers;
 
@@ -221,8 +223,6 @@ async fn durable_limited_page_issues_no_tail_sync() {
 /// Completion abort callbacks must wake a registered recoverability waiter.
 #[tokio::test]
 async fn abort_hole_wakes_waiter_without_another_sync() {
-    use std::future::Future;
-    use std::task::Poll;
     let fx = helpers::disk_repo("abort_wake").await;
     let gate = fx.repo.tx_gate().await.unwrap();
     let guard = gate.assign_next_version_guarded();

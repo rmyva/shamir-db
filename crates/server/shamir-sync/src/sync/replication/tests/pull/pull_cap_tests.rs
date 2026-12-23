@@ -11,6 +11,7 @@ use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_types::wire::repl::ReplResponse;
 
+use crate::replication::follower_loop::test_support::{field_scope, pull_body_events};
 use crate::replication::in_process::{InProcessReplSource, MAX_PULL_EVENTS};
 use crate::replication::source::ReplSource;
 
@@ -33,19 +34,24 @@ async fn committed_fixture(n: usize, payload_bytes: usize) -> (ShamirDb, Vec<Cha
     for i in 0..n {
         let mut batch = Batch::named("insert");
         batch.transactional();
-        batch.insert(
-            "row",
-            insert("items").rows([doc! {
-                "id" => format!("k{i}"),
-                "payload" => payload.clone(),
-            }]),
-        );
+        let (resolver, scope) = field_scope(&db, "app", "main", &["id", "payload"]).await;
+        batch.scopes([scope]);
+        batch
+            .try_insert(
+                "row",
+                insert("items").row(doc! {
+                    "id" => format!("k{i}"),
+                    "payload" => payload.clone(),
+                }),
+                resolver.as_ref(),
+            )
+            .expect("fixture insert lowers through the dictionary scope");
         let response = db
             .execute_as(owner.clone(), "app", &batch.build())
             .await
             .expect("commit row");
         assert!(
-            !response.results.contains_key("__error"),
+            !response.results.is_empty(),
             "fixture commit failed: {response:?}",
         );
         let version = db
@@ -92,10 +98,51 @@ fn decode_pull(response: ReplResponse, current: u64) -> Vec<ChangelogEvent> {
             assert_eq!(leader_epoch, 1);
             assert_eq!(gap_at, None);
             assert_eq!(current_version, current);
-            rmp_serde::from_slice(&events).expect("decode Pull events")
+            pull_body_events(&events)
+                .into_iter()
+                .map(|event| event.event)
+                .collect()
         }
         other => panic!("expected Pull, got {other:?}"),
     }
+}
+
+/// The two pages are equal. A failure names the first difference by version: the
+/// pages hold megabytes, and printing them stops the CI runner.
+fn assert_same_page(actual: &[ChangelogEvent], expected: &[ChangelogEvent], what: &str) {
+    if actual == expected {
+        return;
+    }
+    let at = actual
+        .iter()
+        .zip(expected)
+        .position(|(left, right)| left != right)
+        .unwrap_or(actual.len().min(expected.len()));
+    let shape = |events: &[ChangelogEvent]| {
+        events.get(at).map(|event| {
+            let changes: Vec<_> = event
+                .changes
+                .iter()
+                .map(|change| {
+                    (
+                        &change.table,
+                        change.value.as_ref().map(|value| value.len()),
+                    )
+                })
+                .collect();
+            format!(
+                "version {} of {}, changes {changes:?}, incarnations {:?}",
+                event.commit_version, event.repo, event.table_incarnations
+            )
+        })
+    };
+    panic!(
+        "{what}: {} events against {}, first difference at {at}: {:?} against {:?}",
+        actual.len(),
+        expected.len(),
+        shape(actual),
+        shape(expected)
+    );
 }
 
 // The journal budgets compact per-entry encoding, NOT the named wire envelope.
@@ -130,7 +177,11 @@ async fn oversized_event_limit_returns_ordered_cap_and_resumes() {
         cap,
         "ready small events must fill the capped page",
     );
-    assert_eq!(first, expected[..cap], "inclusive start and ordered prefix");
+    assert_same_page(
+        &first,
+        &expected[..cap],
+        "inclusive start and ordered prefix",
+    );
     let resume = first.last().expect("nonempty page").commit_version + 1;
     let second = decode_pull(
         source
@@ -139,10 +190,10 @@ async fn oversized_event_limit_returns_ordered_cap_and_resumes() {
             .expect("resume Pull"),
         current,
     );
-    assert_eq!(
-        second,
-        expected[cap..],
-        "resume without loss or duplication"
+    assert_same_page(
+        &second,
+        &expected[cap..],
+        "resume without loss or duplication",
     );
 }
 
@@ -167,7 +218,11 @@ async fn byte_budget_returns_nonempty_prefix_and_resumes() {
     );
     let used = journal_bytes(&first);
     assert!(used < BYTE_BUDGET, "journal bytes {used} exceed budget");
-    assert_eq!(first, committed[..first.len()], "ordered resumable prefix");
+    assert_same_page(
+        &first,
+        &committed[..first.len()],
+        "ordered resumable prefix",
+    );
     assert!(
         used + journal_bytes(&committed[first.len()..first.len() + 1]) > BYTE_BUDGET,
         "prefix must stop at the first entry that would exceed the budget",
@@ -181,9 +236,9 @@ async fn byte_budget_returns_nonempty_prefix_and_resumes() {
         current,
     );
     assert!(journal_bytes(&second) <= BYTE_BUDGET);
-    assert_eq!(
-        second,
-        committed[first.len()..],
+    assert_same_page(
+        &second,
+        &committed[first.len()..],
         "resume without loss or duplication",
     );
 }

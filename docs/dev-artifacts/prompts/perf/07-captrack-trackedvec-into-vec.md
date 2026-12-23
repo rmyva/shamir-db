@@ -20,7 +20,7 @@
 - **off**: раскрывается в `::std::vec::Vec::with_capacity(cap)` → тип `Vec<T>`. Здесь всё работает.
 - **on**: раскрывается в `$crate::TrackedVec::with_capacity_named(cap, name)` → тип `TrackedVec<T>`.
 
-`TrackedVec<T>` (`D:\dev\rust\captrack\src\tracked\vec.rs`):
+`TrackedVec<T>` (`$DEV\captrack\src\tracked\vec.rs`):
 - `Deref<Target = Vec<T>>` + `DerefMut` → 90% операций работают через автодереф (push/iter/len/index).
 - `Drop` → пишет `peak_capacity = inner.capacity()` в registry.
 - `IntoIterator` → корректно: `record_peak` сначала, `mem::take` + `mem::forget(self)` (Drop не запускается дважды).
@@ -39,7 +39,7 @@ let mut staged: Vec<Bytes> = tvec!("engine/write_exec/staged_bytes", op.values.l
 
 ### Шаг 1. captrack: добавить `From<TrackedVec<T>> for Vec<T>`
 
-В `D:\dev\rust\captrack\src\tracked\vec.rs` — добавить под существующий `impl IntoIterator`:
+В `$DEV\captrack\src\tracked\vec.rs` — добавить под существующий `impl IntoIterator`:
 
 ```rust
 impl<T> From<TrackedVec<T>> for Vec<T> {
@@ -56,7 +56,7 @@ impl<T> From<TrackedVec<T>> for Vec<T> {
 
 Гейт для captrack:
 ```
-cd D:\dev\rust\captrack
+cd $DEV\captrack
 cargo build --all-features
 cargo build  # default features (no telemetry)
 cargo test
@@ -106,7 +106,7 @@ Ok(Some(result.into()))
 ## Гейт (агент сам прогоняет, приложи ПОЛНЫЙ вывод)
 
 ```
-cd D:\dev\rust\shamir-db
+cd $REPO
 cargo build -p shamir-engine --benches
 cargo build -p shamir-engine --benches --features captrack/telemetry
 cargo clippy -p shamir-engine --all-targets -- -D warnings

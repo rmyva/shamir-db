@@ -31,6 +31,7 @@ use shamir_query_builder::batch::{Batch, Isolation};
 use shamir_query_builder::{doc, filter, write};
 use shamir_query_types::admin::CancelOutcome;
 use shamir_query_types::batch::IsolationLevel;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_sync::durability::tx_cancel::TxParkedState;
 use tokio_util::task::AbortOnDropHandle;
@@ -73,17 +74,50 @@ async fn fixture() -> (Arc<ShamirDb>, ShamirDbHandler, Actor) {
     (db, handler, owner)
 }
 
+/// Live dictionary resolver (`items.n`) and scope fence for the fixture
+/// repo, built the public write-admission way.
+async fn repo_scope(
+    db: &ShamirDb,
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::FieldId;
+    let database = db.get_db(DB).expect("db exists");
+    let repo = database.get_repo(REPO).expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    let key = interner
+        .touch_ind("n")
+        .expect("interner touch n")
+        .into_key();
+    let id = FieldId::new(key.id()).expect("nonzero field id");
+    dict.touch("n", id).expect("dictionary touch failed");
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: REPO.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (std::rc::Rc::new(dict), scope)
+}
+
 async fn wire_request(
     handler: &ShamirDbHandler,
     caller: &Session,
     request: DbRequest,
 ) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(&request).expect("encode request");
+    let bytes = wire_encode(&request).expect("encode request");
     let raw = handler
         .handle(caller, &bytes, &ConnectionServices::without_push(0))
         .await
         .expect("handle request");
-    rmp_serde::from_slice(&raw).expect("decode reply")
+    wire_decode(&raw).expect("decode reply")
 }
 
 fn execute(batch: shamir_query_builder::BatchRequest) -> DbRequest {
@@ -94,15 +128,22 @@ fn execute(batch: shamir_query_builder::BatchRequest) -> DbRequest {
     }
 }
 
-fn update_where(where_n: i64, set_n: i64) -> shamir_query_types::write::UpdateOp {
+async fn update_where(
+    db: &ShamirDb,
+    where_n: i64,
+    set_n: i64,
+) -> shamir_query_types::write::UpdateOp {
+    let (resolver, _) = repo_scope(db).await;
     write::Update::with_repo(REPO, TABLE)
-        .where_(filter::eq("n", where_n))
+        .where_(filter::eq(resolver.as_ref(), "n", where_n).expect("filter"))
         .set(doc! { "n" => set_n })
+        .scoped(resolver.clone())
         .build()
         .expect("build fixture update")
 }
 
 async fn begin_locked(handler: &ShamirDbHandler, owner: &Session, set_n: i64) -> u64 {
+    let scope = repo_scope(handler.db()).await;
     let handle = match wire_request(
         handler,
         owner,
@@ -119,7 +160,8 @@ async fn begin_locked(handler: &ShamirDbHandler, owner: &Session, set_n: i64) ->
         other => panic!("pessimistic begin: {other:?}"),
     };
     let mut staged = Batch::new();
-    staged.update("staged", update_where(1, set_n));
+    staged.scopes([scope.1.clone()]);
+    staged.update("staged", update_where(handler.db(), 1, set_n).await);
     // The interactive stage goes through `DbRequest::TxExecute` carrying the
     // tx handle (handler/core.rs routes it to `tx_execute_with_rid`); a plain
     // `Execute` would run OUTSIDE the transaction and hold no record lock.
@@ -160,8 +202,15 @@ async fn cancel_reply_awaits_the_record_lock_release() {
         // plain user would be refused at the seed insert.
         let writer = session(3, 3, true);
         let mut seed = Batch::new();
-        seed.id("ins");
-        seed.insert("i", write::insert(TABLE).rows([doc! { "n" => 1 }]));
+        let (resolver, scope) = repo_scope(db.as_ref()).await;
+        seed.scopes([scope]);
+        seed.id(1);
+        seed.try_insert(
+            "i",
+            write::insert(TABLE).rows([doc! { "n" => 1 }]),
+            resolver.as_ref(),
+        )
+        .expect("insert builder");
         assert!(matches!(
             wire_request(&handler, &writer, execute(seed.build())).await,
             DbResponse::Batch { .. }
@@ -204,9 +253,11 @@ async fn cancel_reply_awaits_the_record_lock_release() {
         // usable end-to-end.
         let waiter_handler = Arc::new(handler.clone());
         let waiter_session = session(4, 4, true);
+        let blocked_scope = repo_scope(handler.db()).await;
         let mut blocked = Batch::new();
         blocked.transactional().isolation(Isolation::Pessimistic);
-        blocked.update("blocked", update_where(1, -1));
+        blocked.scopes([blocked_scope.1.clone()]);
+        blocked.update("blocked", update_where(handler.db(), 1, -1).await);
         let waiter = AbortOnDropHandle::new(tokio::spawn(async move {
             wire_request(&waiter_handler, &waiter_session, execute(blocked.build())).await
         }));
@@ -241,8 +292,15 @@ async fn registry_drop_release_after_close_is_not_lost() {
             let (db, handler, _owner_actor) = fixture().await;
             let writer = session(1, 1, true);
             let mut seed = Batch::new();
-            seed.id("ins");
-            seed.insert("i", write::insert(TABLE).rows([doc! { "n" => 1 }]));
+            let (resolver, scope) = repo_scope(db.as_ref()).await;
+            seed.scopes([scope]);
+            seed.id(1);
+            seed.try_insert(
+                "i",
+                write::insert(TABLE).rows([doc! { "n" => 1 }]),
+                resolver.as_ref(),
+            )
+            .expect("insert builder");
             assert!(matches!(
                 wire_request(&handler, &writer, execute(seed.build())).await,
                 DbResponse::Batch { .. }
@@ -261,9 +319,11 @@ async fn registry_drop_release_after_close_is_not_lost() {
             );
             let waiter_handler = Arc::new(handler.clone());
             let waiter_session = session(2, 2, true);
+            let blocked_scope = repo_scope(handler.db()).await;
             let mut blocked = Batch::new();
             blocked.transactional().isolation(Isolation::Pessimistic);
-            blocked.update("blocked", update_where(1, -1));
+            blocked.scopes([blocked_scope.1.clone()]);
+            blocked.update("blocked", update_where(handler.db(), 1, -1).await);
             let waiter = AbortOnDropHandle::new(tokio::spawn(async move {
                 wire_request(&waiter_handler, &waiter_session, execute(blocked.build())).await
             }));

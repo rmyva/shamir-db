@@ -80,11 +80,11 @@ self.shamir
 - e2e (создаёт db/repo/table как admin — критично, что гейт пропускает):
   ```
   cd crates/shamir-client-ts && \
-  SHAMIR_SERVER_BIN=D:/dev/rust/.cargo-target/debug/shamir-server.exe \
+  SHAMIR_SERVER_BIN=$DEV/.cargo-target/debug/shamir-server.exe \
   npx vitest run e2e-ddl e2e-permissions 2>&1 | tail -40
   ```
   ⚠️ Если правка трогает серверный код — пересобери debug-сервер ПЕРЕД e2e:
-  `cargo build -p shamir-server` (бинарь в D:/dev/rust/.cargo-target/debug/).
+  `cargo build -p shamir-server` (бинарь в $DEV/.cargo-target/debug/).
   Все тесты должны остаться зелёными (admin проходит Create под OPEN).
 
 ## Дисциплина (ОБЯЗАТЕЛЬНО)

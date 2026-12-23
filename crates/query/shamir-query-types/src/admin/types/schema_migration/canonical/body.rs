@@ -6,12 +6,16 @@
 //!
 //! Exclude actor/time/connections, request IDs, HMAC tags, journal state; exact code/order are identity; sort maps/sets.
 //!
+//! Journals written before field ids hold checksums of an older rule encoding (`legacy.rs`);
+//! [`journaled_body_checksum_with`] recognises them.
+//!
 //! Admission remains deliberately narrow: no DML because existing DTOs lack bounded-work receipts/postconditions for uncertainty; Big/Dec/Set because wire DTO conversion is lossy; scalar and dynamic schema expressions because external semantics can change. The closed `SchemaMigrationOp` model stores neither arbitrary callbacks nor the full `BatchOp` enum.
 
 use sha2::{Digest, Sha256};
 
-use super::{ddl, function};
+use super::{ddl, dictionary::MigrationDictionaries, function};
 use crate::admin::types::schema_migration::{SchemaMigrationBody, SchemaMigrationOp};
+use crate::admin::types::FieldRuleDto;
 
 pub(crate) const DOMAIN_SEPARATOR: &[u8] = b"shamir-db schema migration\0";
 
@@ -39,6 +43,13 @@ impl std::fmt::Display for SchemaMigrationCanonicalError {
 }
 
 impl std::error::Error for SchemaMigrationCanonicalError {}
+
+/// Which encoding of a schema rule enters the bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RuleForm {
+    Current,
+    BeforeFieldIds,
+}
 
 pub(crate) struct Encoder {
     pub(crate) bytes: Vec<u8>,
@@ -100,15 +111,34 @@ impl Encoder {
         Ok(())
     }
 
-    pub(crate) fn strings(
+    pub(crate) fn optional_u64(
         &mut self,
-        values: &[String],
+        value: Option<&u64>,
     ) -> Result<(), SchemaMigrationCanonicalError> {
-        self.count(values.len())?;
-        for value in values {
-            self.str(value)?;
-        }
-        Ok(())
+        self.optional(value, |e, v| {
+            e.u64(*v);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn optional_u32(
+        &mut self,
+        value: Option<&u32>,
+    ) -> Result<(), SchemaMigrationCanonicalError> {
+        self.optional(value, |e, v| {
+            e.u32(*v);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn optional_bool(
+        &mut self,
+        value: Option<&bool>,
+    ) -> Result<(), SchemaMigrationCanonicalError> {
+        self.optional(value, |e, v| {
+            e.bool(*v);
+            Ok(())
+        })
     }
 
     pub(crate) fn count(&mut self, count: usize) -> Result<(), SchemaMigrationCanonicalError> {
@@ -119,6 +149,23 @@ impl Encoder {
 
 pub fn canonical_body(
     body: &SchemaMigrationBody,
+) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
+    canonical_body_with(body, &MigrationDictionaries::new())
+}
+
+/// Canonical body bytes with each operation's pinned repository dictionary;
+/// id-addressed DDL field paths resolve back to their semantic spellings.
+pub fn canonical_body_with(
+    body: &SchemaMigrationBody,
+    dictionaries: &MigrationDictionaries,
+) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
+    body_bytes(body, dictionaries, RuleForm::Current)
+}
+
+fn body_bytes(
+    body: &SchemaMigrationBody,
+    dictionaries: &MigrationDictionaries,
+    form: RuleForm,
 ) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
     if body.metadata.canonical_version != 1 {
         return Err(SchemaMigrationCanonicalError::UnknownVersion(
@@ -145,7 +192,7 @@ pub fn canonical_body(
     }
     encoder.count(body.operations.len())?;
     for operation in &body.operations {
-        encoder.bytes(&operation_bytes(operation)?)?;
+        encoder.bytes(&operation_bytes(operation, dictionaries, form)?)?;
     }
     Ok(encoder.bytes)
 }
@@ -153,16 +200,71 @@ pub fn canonical_body(
 pub fn canonical_body_checksum(
     body: &SchemaMigrationBody,
 ) -> Result<[u8; 32], SchemaMigrationCanonicalError> {
-    let bytes = canonical_body(body)?;
+    canonical_body_checksum_with(body, &MigrationDictionaries::new())
+}
+
+/// SHA-256 checksum with each operation's pinned repository dictionary.
+pub fn canonical_body_checksum_with(
+    body: &SchemaMigrationBody,
+    dictionaries: &MigrationDictionaries,
+) -> Result<[u8; 32], SchemaMigrationCanonicalError> {
+    let bytes = canonical_body_with(body, dictionaries)?;
+    Ok(digest(body, &bytes))
+}
+
+fn digest(body: &SchemaMigrationBody, bytes: &[u8]) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(DOMAIN_SEPARATOR);
     digest.update(body.metadata.canonical_version.to_be_bytes());
     digest.update(bytes);
-    Ok(digest.finalize().into())
+    digest.finalize().into()
+}
+
+/// Checksum of the encoding used before field ids.
+pub fn canonical_body_checksum_before_field_ids(
+    body: &SchemaMigrationBody,
+    dictionaries: &MigrationDictionaries,
+) -> Result<[u8; 32], SchemaMigrationCanonicalError> {
+    let bytes = body_bytes(body, dictionaries, RuleForm::BeforeFieldIds)?;
+    Ok(digest(body, &bytes))
+}
+
+/// Whether a rule of the body carries `one_of`, `foreign_key` or `unique`:
+/// such a migration was applied before field ids and cannot be applied anew.
+pub fn has_constraints_without_current_form(body: &SchemaMigrationBody) -> bool {
+    body.operations.iter().any(|operation| {
+        let rules: &[FieldRuleDto] = match operation {
+            SchemaMigrationOp::CreateTable(value) => value.schema.as_deref().unwrap_or_default(),
+            SchemaMigrationOp::SetTableSchema(value) => &value.schema,
+            SchemaMigrationOp::AddSchemaRule(value) => std::slice::from_ref(&value.rule),
+            _ => return false,
+        };
+        rules.iter().any(|rule| {
+            let constraints = &rule.constraints;
+            constraints.one_of.is_some()
+                || constraints.foreign_key.is_some()
+                || constraints.unique.is_some()
+        })
+    })
+}
+
+/// The checksum under which a journal may know a recorded body: the current
+/// form, or the older one for a body the current form refuses.
+pub fn journaled_body_checksum_with(
+    body: &SchemaMigrationBody,
+    dictionaries: &MigrationDictionaries,
+) -> Result<[u8; 32], SchemaMigrationCanonicalError> {
+    if has_constraints_without_current_form(body) {
+        canonical_body_checksum_before_field_ids(body, dictionaries)
+    } else {
+        canonical_body_checksum_with(body, dictionaries)
+    }
 }
 
 fn operation_bytes(
     operation: &SchemaMigrationOp,
+    dictionaries: &MigrationDictionaries,
+    form: RuleForm,
 ) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
     match operation {
         SchemaMigrationOp::DropTable(value) => {
@@ -179,13 +281,21 @@ fn operation_bytes(
         SchemaMigrationOp::DropValidator(value) => {
             function::existing_encoding(crate::batch::BatchOp::DropValidator((**value).clone()))
         }
-        SchemaMigrationOp::CreateTable(value) => ddl::encode_create_table(value),
+        SchemaMigrationOp::CreateTable(value) => {
+            ddl::encode_create_table(value, dictionaries, form)
+        }
         SchemaMigrationOp::RenameTable(value) => ddl::encode_rename_table(value),
-        SchemaMigrationOp::CreateIndex(value) => ddl::encode_create_index(value),
+        SchemaMigrationOp::CreateIndex(value) => ddl::encode_create_index(value, dictionaries),
         SchemaMigrationOp::RenameIndex(value) => ddl::encode_rename_index(value),
-        SchemaMigrationOp::SetTableSchema(value) => ddl::encode_set_schema(value),
-        SchemaMigrationOp::AddSchemaRule(value) => ddl::encode_add_schema_rule(value),
-        SchemaMigrationOp::RemoveSchemaRule(value) => ddl::encode_remove_schema_rule(value),
+        SchemaMigrationOp::SetTableSchema(value) => {
+            ddl::encode_set_schema(value, dictionaries, form)
+        }
+        SchemaMigrationOp::AddSchemaRule(value) => {
+            ddl::encode_add_schema_rule(value, dictionaries, form)
+        }
+        SchemaMigrationOp::RemoveSchemaRule(value) => {
+            ddl::encode_remove_schema_rule(value, dictionaries)
+        }
         SchemaMigrationOp::RenameFunction(value) => ddl::encode_rename_function(value),
         SchemaMigrationOp::CheckFunction(value) => ddl::encode_check_function(value),
         SchemaMigrationOp::AlterFunction(value) => ddl::encode_alter_function(value),

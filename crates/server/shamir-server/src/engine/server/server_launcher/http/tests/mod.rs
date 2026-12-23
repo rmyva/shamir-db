@@ -1,4 +1,5 @@
-//! Proxy adapter tests.
+//! HTTP listener launch support tests.
 
-#[path = "proxy_tests.rs"]
-mod proxy_tests;
+pub mod rest_dispatcher_tests;
+pub mod rest_session_end_tests;
+pub mod rest_session_verifier_tests;

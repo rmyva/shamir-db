@@ -1,9 +1,9 @@
 /**
- * End-to-end tests for identity pinning and browser-entry resume (T9-8d):
+ * End-to-end tests for identity pinning and browser-entry reconnect (T9-8d):
  * (a) connect with the right pin succeeds on the browser WS listener and on
  *     native TCP+TLS; (b) a wrong pin is refused with the typed error;
- * (c) resume from the BROWSER entry point over the browser WS listener after
- *     a browser-profile session.
+ * (c) reconnect from the BROWSER entry point over the browser WS listener
+ *     after a browser-profile session, using the in-memory handle + holder.
  *
  * The whole file is skipped when no release server binary exists
  * (`describe.skipIf(!SERVER_AVAILABLE)`).
@@ -13,7 +13,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
 import type { ShamirClient } from '../../../index.js';
 import { connect } from '../../../index.js';
-import { connect as connectBrowser, resume as resumeBrowser, ServerIdentityChangedError as BrowserServerIdentityChangedError } from '../../../browser.js';
+import { connect as connectBrowser, reconnect as reconnectBrowser, ServerIdentityChangedError as BrowserServerIdentityChangedError } from '../../../browser.js';
 import {
   SERVER_AVAILABLE,
   HOST,
@@ -22,18 +22,17 @@ import {
   ADMIN_PASSWORD,
   startMultiListenerServer,
 } from '../../e2e-harness.js';
-import { installBrowserSocket } from '../token/support/browser-socket.js';
-import { FailureRecorder, withFailureDiagnostics } from '../token/support/failure-diagnostics.js';
-import type { BrowserSocketObserver } from '../token/support/browser-socket.js';
+import { installBrowserSocket } from '../support/browser-socket.js';
+import { FailureRecorder, withFailureDiagnostics } from '../support/failure-diagnostics.js';
+import type { BrowserSocketObserver } from '../support/browser-socket.js';
 import type { MultiServerHandle } from '../../e2e-harness.js';
 
 describe.skipIf(!SERVER_AVAILABLE)(
-  'e2e browser resume + identity pin (requires release binary)',
+  'e2e browser reconnect + identity pin (requires release binary)',
   () => {
     let server: MultiServerHandle | null = null;
     let first: ShamirClient | null = null;
     let firstPin: Uint8Array | null = null;
-    let firstTicket: Uint8Array | undefined;
     let browserSocket: BrowserSocketObserver | null = null;
 
     beforeAll(async () => {
@@ -41,7 +40,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
       // Browser entry points on Node: install the ws-based WebSocket
       // adapter that sends the allow-listed Origin and trusts the harness
       // CA (same approach as e2e-browser.test.ts). Left installed for the
-      // whole suite — `resumeBrowser` needs it too — and restored in afterAll.
+      // whole suite — `reconnectBrowser` needs it too — and restored in afterAll.
       browserSocket = installBrowserSocket(ORIGIN, server.caPem);
       const recorder = new FailureRecorder();
       recorder.mark('browser connect');
@@ -52,11 +51,9 @@ describe.skipIf(!SERVER_AVAILABLE)(
           port: server!.browserPort,
           username: ADMIN_USER,
           password: ADMIN_PASSWORD,
+          acceptNewHost: true,
         });
         firstPin = first.trustedPin();
-        firstTicket = first.resumptionTicket();
-        expect(firstTicket).toBeInstanceOf(Uint8Array);
-        expect(firstTicket!.length).toBeGreaterThan(0);
       });
     }, 60_000);
 
@@ -123,19 +120,31 @@ describe.skipIf(!SERVER_AVAILABLE)(
       await expect(attempt).rejects.toThrow();
     }, 30_000);
 
-    it('resume from the browser entry point over the browser WS listener', async () => {
-      const resumed = await resumeBrowser({
+    it('reconnect from the browser entry point over the browser WS listener', async () => {
+      const handle = first!.sessionHandle();
+      const holder = first!.holderSigner();
+      const generationBefore = first!.generation();
+      const identityBefore = first!.sessionId();
+
+      const reconnected = await reconnectBrowser({
         host: HOST,
         port: server!.browserPort,
-        ticket: firstTicket!,
-        serverPubKey: first!.serverPubKeyPin(),
+        handle,
+        holder,
+        trustedPin: firstPin!,
+        internalIdentity: identityBefore,
       });
       try {
-        expect(await resumed.ping()).toBeDefined();
-        expect(resumed.sessionId().length).toBe(32);
-        expect(Buffer.from(resumed.trustedPin()).equals(Buffer.from(firstPin!))).toBe(true);
+        expect(await reconnected.ping()).toBeDefined();
+        expect(reconnected.sessionId().length).toBe(32);
+        expect(Buffer.from(reconnected.trustedPin()).equals(Buffer.from(firstPin!))).toBe(true);
+        // The internal identity survives the reconnect; the generation is
+        // incremented by the grant and the handle is fresh.
+        expect(Buffer.from(reconnected.sessionId()).equals(Buffer.from(identityBefore))).toBe(true);
+        expect(reconnected.generation()).toBe(generationBefore + 1n);
+        expect(reconnected.sessionHandle().toWireString()).not.toBe(handle.toWireString());
       } finally {
-        try { await resumed.close(); } catch { /* ok */ }
+        try { await reconnected.close(); } catch { /* ok */ }
       }
     }, 30_000);
   },

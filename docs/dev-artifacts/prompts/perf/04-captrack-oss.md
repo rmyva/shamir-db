@@ -3,19 +3,19 @@
 # perf-#295 — captrack OSS-generalize
 
 > **Target:** создать самостоятельный OSS-крейт `captrack` в ОТДЕЛЬНОЙ папке
-> **`D:\dev\rust\captrack`** (ВНЕ workspace shamir-db), который любой может взять
+> **`$DEV\captrack`** (ВНЕ workspace shamir-db), который любой может взять
 > и настроить под себя по трём ортогональным осям: трекинг on/off · хешер
 > (дефолт/per-call/произвольный) · запрет (политика потребителя). Дизайн —
-> `D:\dev\rust\shamir-db\docs\design\capacity-telemetry.md §5.5` (читай ОБЯЗАТЕЛЬНО).
+> `$REPO\docs\design\capacity-telemetry.md §5.5` (читай ОБЯЗАТЕЛЬНО).
 
 ## ⛔ Локация и инструменты (ВНИМАТЕЛЬНО — другая папка!)
 
-- **Весь код создаётся в `D:\dev\rust\captrack\`** (= `/d/dev/rust/captrack/` в
+- **Весь код создаётся в `$DEV\captrack\`** (= `$DEV/captrack/` в
   bash). Это НЕ shamir-db, отдельный greenfield проект.
 - Это **НЕ часть workspace shamir-db** — НЕ добавляй в shamir-db Cargo.toml members.
-- **Тесты — обычный `cargo test` / `cargo nextest run` прямо в `/d/dev/rust/captrack`**.
+- **Тесты — обычный `cargo test` / `cargo nextest run` прямо в `$DEV/captrack`**.
   Там НЕТ perimeter-guard'а shamir-db (он завязан на shamir-db/.cargo/config.toml).
-  `./scripts/test.sh` там НЕ существует. Используй `cd /d/dev/rust/captrack && cargo ...`.
+  `./scripts/test.sh` там НЕ существует. Используй `cd $DEV/captrack && cargo ...`.
 - **НЕ делай git-операций** (init/add/commit) в новой папке — оркестратор сам
   сделает `git init` + initial commit после твоей сдачи. Ты создаёшь ТОЛЬКО файлы.
 - НЕ трогай shamir-db (ни workspace, ни crates/) — там ничего менять не нужно.
@@ -23,19 +23,19 @@
 
 ## Источник для копирования
 
-`D:\dev\rust\shamir-db\crates\shamir-captrack\` (#288) — готовая ОСНОВА: 13
+`$REPO\crates\shamir-captrack\` (#288) — готовая ОСНОВА: 13
 макросов, TrackedX обёртки, registry (scc), dump (JSON), тесты. **Прочитай его
-целиком**, скопируй и обобщи в новую локацию `D:\dev\rust\captrack`. Не
+целиком**, скопируй и обобщи в новую локацию `$DEV\captrack`. Не
 переписывай с нуля — адаптируй под OSS (отличия ниже). Старую
 `crates/shamir-captrack/` НЕ трогай — оркестратор уберёт её отдельно.
 
 ## Задача
 
-### 0. Структура папки `D:\dev\rust\captrack\`
+### 0. Структура папки `$DEV\captrack\`
 
 2-crate workspace, крейт в корне + proc-macro sub-member:
 ```
-D:\dev\rust\captrack\
+$DEV\captrack\
 ├── Cargo.toml               # [package] captrack + [workspace] members=[".","captrack-macros"]
 ├── src/
 │   ├── lib.rs
@@ -64,7 +64,7 @@ name = "captrack"
 members = [".", "captrack-macros"]
 ```
 
-### 1. Крейт `captrack` (корень `D:\dev\rust\captrack\Cargo.toml`)
+### 1. Крейт `captrack` (корень `$DEV\captrack\Cargo.toml`)
 
 `Cargo.toml` (package-секция):
 ```toml
@@ -204,7 +204,7 @@ impl<K, V, S> TrackedHashMap<K, V, S> {
 `TrackedDashMap<K,V,S>`, `TrackedSccHashMap<K,V,S>`, `TrackedSccHashSet<T,S>`.
 Удали `TrackedFxHashMap` (заменён `TrackedHashMap<K,V,CapHasher>` через макрос).
 
-### 5. Companion proc-macro `D:\dev\rust\captrack\captrack-macros\` (ось 2C)
+### 5. Companion proc-macro `$DEV\captrack\captrack-macros\` (ось 2C)
 
 `Cargo.toml`:
 ```toml
@@ -244,11 +244,11 @@ captrack `lib.rs`: `pub use captrack_macros::declare_collections;`.
 
 ### 6. clippy.toml.example + README (ось 3)
 
-`D:\dev\rust\captrack\clippy.toml.example` — полный список disallowed-methods (см.
+`$DEV\captrack\clippy.toml.example` — полный список disallowed-methods (см.
 дизайн-док §3.1 / реальный список голых конструкторов). Каждый с
 `reason = "use captrack::tX!(...)"`.
 
-`D:\dev\rust\captrack\README.md` — секции:
+`$DEV\captrack\README.md` — секции:
 - What it does (peak capacity tracking, zero-overhead off).
 - Quick start (`use captrack::tvec; let v = tvec!("name", 16);`).
 - Ось 1: enable telemetry (`features=["telemetry"]`) + dump.
@@ -275,7 +275,7 @@ captrack `lib.rs`: `pub use captrack_macros::declare_collections;`.
 ### 8. Гейт (прогони сам, приложи ПОЛНЫЙ вывод) — ОБЫЧНЫЙ cargo в новой папке
 
 ```
-cd /d/dev/rust/captrack
+cd $DEV/captrack
 cargo test                                       # off-feature default (RandomState)
 cargo test --features telemetry
 cargo test --features fxhash
@@ -286,7 +286,7 @@ cargo clippy --all-targets --features telemetry -- -D warnings
 cargo fmt --all -- --check
 ```
 ⚠ Обычный `cargo test` — НЕ `./scripts/test.sh` (его там нет; perimeter-guard
-shamir-db не действует в `/d/dev/rust/captrack`). Если `cargo nextest` установлен —
+shamir-db не действует в `$DEV/captrack`). Если `cargo nextest` установлен —
 можешь использовать `cargo nextest run` для красоты, но обычный `cargo test`
 достаточен (новый крейт без deadlock-рисков).
 
@@ -294,7 +294,7 @@ shamir-db не действует в `/d/dev/rust/captrack`). Если `cargo ne
 
 ## Финальный отчёт
 
-Новые файлы (все пути в `D:\dev\rust\captrack\`); публичный API (CapHasher, 13
+Новые файлы (все пути в `$DEV\captrack\`); публичный API (CapHasher, 13
 макросов с `;`-арм, declare_collections!, Tracked*<K,V,S>); пример всех 3 уровней
 хешера (off-default RandomState / features=ahash / per-call `;` / declare_collections);
 вывод всего гейта (test-комбо + clippy + fmt). НЕ делал git — оркестратор

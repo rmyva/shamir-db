@@ -1,6 +1,8 @@
-//! Secure-listener extension, typed ACL/token setup, and shared child runner.
+//! Secure-listener extension, typed ACL setup, and shared child runner.
 
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -9,10 +11,10 @@ use shamir_db::access::{principal64, Actor, ResourceMeta, ResourcePath};
 use shamir_db::{ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
-use shamir_query_builder::token_admin::CreateApiToken;
 use shamir_query_types::admin::ResourceRef;
 use shamir_query_types::hmac as canon;
-use shamir_server::config::HttpListenerSettings;
+use shamir_query_types::read::receipts::{AccessAckReceipt, TypedReplyDto};
+use shamir_query_types::read::QueryRecord;
 use shamir_server::config::ListenerConfig;
 use shamir_server::config::ListenerKind;
 use shamir_server::config::ProfileKind;
@@ -42,15 +44,13 @@ use super::SHELL_BOUND;
 pub(in crate::shell_tests) struct SecureFixture {
     pub(in crate::shell_tests) shell: ShellFixture,
     pub(in crate::shell_tests) wss_addr: SocketAddr,
-    pub(in crate::shell_tests) http_addr: SocketAddr,
     /// A real native WSS listener serving a path the SDK never dials
     /// (`/decoy/v1`): pointing a native-WSS profile at it provokes an
     /// upgrade rejection BEFORE SCRAM (review item 3b).
     pub(in crate::shell_tests) decoy_wss_addr: SocketAddr,
-    pub(in crate::shell_tests) ca_path: PathBuf,
 }
 
-/// Boot WSS SCRAM and HTTPS REST/token WSS alongside the PR1 listeners.
+/// Boot WSS SCRAM alongside the PR1 listeners.
 /// READ-ONLY path of the fixture's held data directory (e.g. verifying
 /// the on-disk format stamp against what `status` reports). A descendant
 /// helper of `harness`: it reaches the private `_data_dir` field from
@@ -59,12 +59,19 @@ pub(in crate::shell_tests) fn data_dir(fixture: &ShellFixture) -> &std::path::Pa
     fixture._data_dir.path()
 }
 
-pub(in crate::shell_tests) fn boot_secure(name: &str) -> SecureFixture {
-    boot_secure_with(name, false, |_| None)
+/// A key file only this account can read: the shell refuses any other.
+pub(in crate::shell_tests) fn private_key_file(fixture: &ShellFixture, contents: &str) -> String {
+    let dir = fixture.profile_home.path().join("keys");
+    shamir_private_dir::create_private_dir(&dir).expect("private key dir");
+    let path = dir.join("credential.hex");
+    std::fs::write(&path, contents).expect("write key file");
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    path.display().to_string()
 }
 
-pub(in crate::shell_tests) fn boot_secure_root_list(name: &str) -> SecureFixture {
-    boot_secure_with(name, true, |_| None)
+pub(in crate::shell_tests) fn boot_secure(name: &str) -> SecureFixture {
+    boot_secure_with(name, false, |_| None)
 }
 
 /// Boot with the two named principals minted OFFLINE into this fixture's
@@ -99,7 +106,7 @@ fn boot_secure_with(
     root_list: bool,
     seed_root_owner: impl FnOnce(&Path) -> Option<u64> + Send + 'static,
 ) -> SecureFixture {
-    let (shell, bound_addrs, cert_path) = boot_with(
+    let (shell, bound_addrs, _cert_path) = boot_with(
         name,
         root_list,
         Default::default(),
@@ -112,19 +119,7 @@ fn boot_secure_with(
                     path: Some("/shamir/v1".into()),
                     kdf_override: None,
                     browser_origin_allowlist: vec![],
-                    http: Default::default(),
-                },
-                ListenerConfig {
-                    kind: ListenerKind::Http,
-                    addr: "127.0.0.1:0".into(),
-                    profile: None,
-                    path: None,
-                    kdf_override: None,
-                    browser_origin_allowlist: vec![],
-                    http: HttpListenerSettings {
-                        tls: Some(true),
-                        ..Default::default()
-                    },
+                    authority: None,
                 },
                 ListenerConfig {
                     kind: ListenerKind::Ws,
@@ -133,30 +128,23 @@ fn boot_secure_with(
                     path: Some("/decoy/v1".into()),
                     kdf_override: None,
                     browser_origin_allowlist: vec![],
-                    http: Default::default(),
+                    authority: None,
                 },
             ]);
         },
         seed_root_owner,
     );
-    let [.., Some(wss_addr), Some(http_addr), Some(decoy_wss_addr)] = bound_addrs.as_slice() else {
+    let [.., Some(wss_addr), Some(decoy_wss_addr)] = bound_addrs.as_slice() else {
         panic!("secure fixture listeners did not bind");
     };
-    let ca_path = profile_home_path(&shell).join("fixture-ca.pem");
-    // This copies only the public certificate. The child gets no path into
-    // the server data directory, and verifies the certificate normally.
-    std::fs::copy(cert_path, &ca_path).expect("copy fixture public certificate");
     shell.guard.note("wss_addr", wss_addr.to_string());
-    shell.guard.note("http_addr", http_addr.to_string());
     shell
         .guard
         .note("decoy_wss_addr", decoy_wss_addr.to_string());
     SecureFixture {
         shell,
         wss_addr: *wss_addr,
-        http_addr: *http_addr,
         decoy_wss_addr: *decoy_wss_addr,
-        ca_path,
     }
 }
 
@@ -249,74 +237,26 @@ struct SecureProfile<'a> {
     database: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pin: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ca_path: Option<&'a Path>,
 }
 
-/// Write a pinned SCRAM profile (`None`) or a token profile with a trusted PEM.
+/// Write a pinned SCRAM profile.
 pub(in crate::shell_tests) fn write_secure_profile(
     fixture: &ShellFixture,
     transport: &str,
     addr: SocketAddr,
     database: &str,
-    ca_path: Option<&Path>,
 ) -> PathBuf {
     let profile = SecureProfile {
         transport,
         address: addr.to_string(),
-        username: ca_path.is_none().then_some(ADMIN),
+        username: Some(ADMIN),
         sni: "localhost",
         database,
-        pin: ca_path.is_none().then(|| fixture.pin_hex()),
-        ca_path,
+        pin: Some(fixture.pin_hex()),
     };
     let text = ktav::to_string(&profile).expect("serialize secure fixture profile");
     assert!(ktav::parse_strict(&text).is_ok(), "strict secure profile");
     overwrite_profile(fixture, &text)
-}
-
-/// Issue a real fresh token over the pinned admin SCRAM connection. The
-/// caller chooses the owner, databases, mode and channels on `request`.
-pub(in crate::shell_tests) fn provision_token(
-    fixture: &ShellFixture,
-    request: CreateApiToken,
-) -> Zeroizing<String> {
-    fixture.guard.mark("seed: API token");
-    let addr = fixture.tls_addr;
-    let pin = fixture.pin;
-    let password = Zeroizing::new(fixture.canary.as_bytes().to_vec());
-    fixture.rt.run(bound(BOOT_BOUND, async move {
-        let client = connect_tls_owned(addr, pin, password)
-            .await
-            .expect("verified admin connection for token issuance");
-        // Do not format a response or issuance error that could carry a secret.
-        let created = client
-            .create_api_token(request)
-            .await
-            .unwrap_or_else(|_| panic!("fixture token issuance failed"));
-        let secret = Zeroizing::new(created.token.reveal().to_owned());
-        client.close().await;
-        secret
-    }))
-}
-
-/// Revoke an issued token by its public ID over pinned admin SCRAM.
-pub(in crate::shell_tests) fn revoke_fixture_token(fixture: &ShellFixture, token_id: &str) {
-    fixture.guard.mark("seed: revoke API token");
-    let addr = fixture.tls_addr;
-    let pin = fixture.pin;
-    let password = Zeroizing::new(fixture.canary.as_bytes().to_vec());
-    let token_id = token_id.to_owned();
-    fixture.rt.run(bound(BOOT_BOUND, async move {
-        let client = connect_tls_owned(addr, pin, password)
-            .await
-            .expect("verified admin connection for token revocation");
-        client
-            .revoke_api_token(&token_id)
-            .await
-            .expect("revoke fixture token");
-        client.close().await;
-    }));
 }
 
 /// Set a resource's mode through an authenticated, signed typed operation.
@@ -335,7 +275,7 @@ pub(in crate::shell_tests) fn set_acl_mode_timeout(
     mode: u16,
     timeout: std::time::Duration,
 ) {
-    fixture.guard.mark("seed: token catalogue ACL");
+    fixture.guard.mark("seed: resource ACL");
     let addr = fixture.tls_addr;
     let pin = fixture.pin;
     let password = Zeroizing::new(fixture.canary.as_bytes().to_vec());
@@ -355,25 +295,30 @@ pub(in crate::shell_tests) fn set_acl_mode_timeout(
             .build()
             .expect("signed typed chmod");
         let mut batch = Batch::new();
-        batch.id("shell_fixture_acl");
         batch.chmod("mode", op);
         let result = client
             .execute(ROUTING_DB, batch.build())
             .await
             .expect("apply ACL");
-        let result = result.results.get("mode").expect("chmod result alias");
+        let result = result
+            .results
+            .get(&shamir_query_types::read::OpSlot(0))
+            .expect("chmod result alias");
         assert_eq!(result.records.len(), 1, "chmod returned one record");
-        assert_eq!(
-            result.records[0].get_value_i64("mode"),
-            Some(i64::from(mode))
-        );
+        let QueryRecord::TypedReply(reply) = &result.records[0] else {
+            panic!("chmod must return its typed access ack");
+        };
+        let TypedReplyDto::AccessAck(AccessAckReceipt::Chmod(ack)) = reply.as_ref() else {
+            panic!("chmod must return a chmod access ack");
+        };
+        assert_eq!(ack.mode, mode, "the server must echo the applied mode");
         client.close().await;
     }));
 }
 
-/// The meaningful suffix of a secret: the token's bearer tail after the
-/// final dot, else the last 8 bytes (a leaked prefix alone still shows the
-/// secret shape; the tail is the high-entropy part an echo would carry).
+/// The meaningful suffix of a secret: the tail after the final dot, else
+/// the last 8 bytes (a leaked prefix alone still shows the secret shape;
+/// the tail is the high-entropy part an echo would carry).
 pub(in crate::shell_tests) fn secret_suffix(secret: &str) -> &str {
     if let Some((_, tail)) = secret.rsplit_once('.') {
         if !tail.is_empty() {
@@ -420,33 +365,14 @@ pub(in crate::shell_tests) fn scan_operator_home(fixture: &ShellFixture, needles
     }
 }
 
-/// Run the token shell and scan both streams and the operator home for
-/// the token (including its secret suffix) and for unexpected history.
-pub(in crate::shell_tests) fn run_token_shell(
-    fixture: &ShellFixture,
-    token: &Zeroizing<String>,
-    args: &[&str],
-) -> ShellRun {
-    assert!(!token.is_empty(), "fixture token must not be empty");
-    let run = run_with_secret(fixture, token.clone(), true, args);
-    let suffix = secret_suffix(token);
-    assert!(
-        !run.contains_canary(token) && !run.contains_canary(suffix),
-        "token leaked in shell output"
-    );
-    scan_operator_home(fixture, &[token.as_str(), suffix]);
-    run
-}
-
 /// Run the real binary with a zeroizing, stdin-only secret. Arguments with
 /// an explicit `--` are used as supplied; otherwise they are the command.
 pub(in crate::shell_tests) fn run_with_secret(
     fixture: &ShellFixture,
     secret: Zeroizing<String>,
-    token_auth: bool,
     args: &[&str],
 ) -> ShellRun {
-    run_secret_process(fixture, Some(secret), token_auth, None, &[], args)
+    run_secret_process(fixture, Some(secret), None, &[], args)
 }
 
 /// Generalized child shell run (review items 5 and 6c): optional stdin
@@ -455,27 +381,17 @@ pub(in crate::shell_tests) fn run_with_secret(
 pub(in crate::shell_tests) fn run_secret_process(
     fixture: &ShellFixture,
     secret: Option<Zeroizing<String>>,
-    token_auth: bool,
     current_dir: Option<&Path>,
     extra_env: &[(&'static str, String)],
     args: &[&str],
 ) -> ShellRun {
-    run_secret_process_timeout(
-        fixture,
-        secret,
-        token_auth,
-        current_dir,
-        extra_env,
-        args,
-        SHELL_BOUND,
-    )
+    run_secret_process_timeout(fixture, secret, current_dir, extra_env, args, SHELL_BOUND)
 }
 
 /// Narrow timeout override for shell tests that share one absolute deadline.
 pub(in crate::shell_tests) fn run_secret_process_timeout(
     fixture: &ShellFixture,
     secret: Option<Zeroizing<String>>,
-    token_auth: bool,
     current_dir: Option<&Path>,
     extra_env: &[(&'static str, String)],
     args: &[&str],
@@ -484,7 +400,6 @@ pub(in crate::shell_tests) fn run_secret_process_timeout(
     run_secret_process_timeout_scanned(
         fixture,
         secret,
-        token_auth,
         current_dir,
         args,
         timeout,
@@ -496,7 +411,6 @@ pub(in crate::shell_tests) fn run_secret_process_timeout(
 pub(in crate::shell_tests) fn run_secret_process_timeout_scanned(
     fixture: &ShellFixture,
     secret: Option<Zeroizing<String>>,
-    token_auth: bool,
     current_dir: Option<&Path>,
     args: &[&str],
     timeout: std::time::Duration,
@@ -508,9 +422,6 @@ pub(in crate::shell_tests) fn run_secret_process_timeout_scanned(
     let mut argv: Vec<String> = vec!["shell".into(), "--profile".into(), PROFILE_NAME.into()];
     if secret.is_some() {
         argv.push("--secret-stdin".into());
-    }
-    if token_auth {
-        argv.extend(["--auth".into(), "token".into()]);
     }
     if args.contains(&"--") {
         // Caller-supplied shape: use exactly as given, no inserted or
@@ -607,7 +518,6 @@ pub(in crate::shell_tests) fn scripted_child_command(
         .env(gate, "1");
     for var in [
         "SHAMIR_SHELL_PASSWORD",
-        "SHAMIR_SHELL_TOKEN",
         "XDG_CONFIG_HOME",
         "HOME",
         "LOCALAPPDATA",

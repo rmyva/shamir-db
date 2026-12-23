@@ -28,7 +28,7 @@ permission → handler → билдеры (Rust + TS) → тесты вплот�
   perimeter-guard'ом). Узко: `./scripts/test.sh -p shamir-db -- rename_index`.
   Вывод тестов — в ФАЙЛ, не inline-grep: `./scripts/test.sh ... > run.log 2>&1;
   rc=$?` затем grep по файлу.
-- **Бенчи** (если понадобятся) — `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench`.
+- **Бенчи** (если понадобятся) — `CARGO_TARGET_DIR=$DEV\.cargo-target-bench`.
 - **Queries — только через query-builder.** `serde_json::Value` ЗАПРЕЩЁН
   (исключения: napi/FFI, serde round-trip тесты, WASM-bridge, protocol-spec доки).
 - **`scc::*::len()` ЗАПРЕЩЁН** (O(N), clippy disallowed) — если нужна

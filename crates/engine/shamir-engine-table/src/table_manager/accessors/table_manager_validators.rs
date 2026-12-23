@@ -331,7 +331,7 @@ impl TableManager {
     /// All write paths feed `QueryValue` directly: INSERT passes `resolved_values`
     /// from `write_exec.rs`; UPDATE/UPSERT merge at the `QueryValue` level in
     /// `write_exec.rs` before calling here. DELETE goes through
-    /// `run_validators_view` (RecordView lens).
+    /// `run_validators_views` (RecordView lens).
     ///
     /// Algorithm (per the VALIDATORS.md spec):
     /// 1. If no registry is set, return `Ok(())` (validators disabled).
@@ -398,8 +398,8 @@ impl TableManager {
         // 4. Build OwnedFields backings (transitional — INSERT/UPDATE already
         //    have QueryValue; ViewFields will replace this when the write path
         //    exposes RecordView directly).
-        let new_fields = new_record.map(|qv| OwnedFields { qv });
-        let old_fields = old_record.map(|qv| OwnedFields { qv });
+        let new_fields = new_record.map(|qv| OwnedFields::new(qv, interner));
+        let old_fields = old_record.map(|qv| OwnedFields::new(qv, interner));
 
         let new_dyn: Option<&dyn RecordFields> =
             new_fields.as_ref().map(|f| f as &dyn RecordFields);
@@ -417,42 +417,45 @@ impl TableManager {
         // (fail-open, matching the scalar-bridge precedent).
         let scalar_res = self.scalar_resolver.load_full();
         if let Some(tx) = tx {
-            let vdb = match fk_ctx.fk_cache {
+            let mut vdb = match fk_ctx.fk_cache {
                 Some(cache) => ValidatorDb::new_with_fk_cache(tx, self, fk_ctx.resolver, cache),
                 None => ValidatorDb::new(tx, self, fk_ctx.resolver),
             };
-            let ctx = ValidatorCtx::with_db(actor, interner, scalar_res.as_ref(), &vdb);
+            vdb.repo_name = fk_ctx.repo_name;
+            let ctx =
+                ValidatorCtx::with_db(actor, fk_ctx.repo, interner, scalar_res.as_ref(), &vdb);
             self.run_validators_loop(&applicable, reg, &ctx, new_dyn, old_dyn)
                 .await
         } else {
-            let ctx = ValidatorCtx::with_scalars(actor, interner, scalar_res.as_ref());
+            let ctx = ValidatorCtx::with_scalars(actor, fk_ctx.repo, interner, scalar_res.as_ref());
             self.run_validators_loop(&applicable, reg, &ctx, new_dyn, old_dyn)
                 .await
         }
     }
 
-    /// `RecordView`-input entry point for the DELETE write path (W6-delete).
+    /// `RecordView`-input entry point for byte-backed write paths
+    /// (W6-delete and the ID-keyed INSERT / on-conflict paths).
     ///
-    /// The delete path holds the raw storage bytes from the scan — no
-    /// `InnerValue` tree is decoded on the index-planner path. This entry
-    /// builds a [`ViewFields`] lens over `old_view` so native validators can
-    /// probe fields by name WITHOUT a full de-intern.  WASM validators
-    /// materialise the full record internally via `RecordFields::to_query_value`.
+    /// Both records are lensed with [`ViewFields`] (zero-copy over raw
+    /// msgpack bytes) — this is the ID-backed `RecordFields` path, so
+    /// `record_fields` never spells ids into names for validation. WASM
+    /// validators materialise internally via `RecordFields::to_query_value`.
     ///
-    /// Overlay-key resolution: the deleted record's fields are already in the
-    /// base interner — they were committed when the record was inserted,
-    /// before this delete. The tx overlay holds only brand-new field names
-    /// staged in the CURRENT tx; a DELETE never introduces new fields.
-    /// Base-only resolution via `ViewFields` is therefore correct and complete.
+    /// Overlay-key resolution: fields of committed records are already in
+    /// the base interner. The tx overlay holds only brand-new field names
+    /// staged in the CURRENT tx, which byte-backed INSERT rows never
+    /// introduce (their keys are pre-interned by the client and rejected
+    /// unless they resolve). Base-only resolution via `ViewFields` is
+    /// therefore correct and complete here.
     ///
-    /// `new_record` is `None` for Delete.
+    /// `new_view` is `None` for DELETE; `old_view` is `None` for INSERT.
     ///
-    /// Phase C1: `tx` (previously `_tx`) is now used to build a [`ValidatorDb`]
-    /// for relational validators.
-    pub(crate) async fn run_validators_view(
+    /// Phase C1: `tx` is used to build a [`ValidatorDb`] for relational
+    /// validators.
+    pub(crate) async fn run_validators_views(
         &self,
         op: WriteOp,
-        new_record: Option<&QueryValue>,
+        new_view: Option<&RecordView<'_>>,
         old_view: Option<&RecordView<'_>>,
         actor: &shamir_types::access::Actor,
         tx: &shamir_tx::TxContext,
@@ -491,11 +494,11 @@ impl TableManager {
                 reason: format!("interner load failed: {e}"),
             })?;
 
-        // 3. Build ViewFields lens (zero-copy over raw msgpack bytes) for the
-        //    old record.  No full de-intern — native validators probe by name
-        //    lazily; WASM materialises internally via to_query_value().
+        // 3. Build ViewFields lenses (zero-copy over raw msgpack bytes) for
+        //    both records.  No full de-intern — native validators probe by
+        //    name lazily; WASM materialises internally via to_query_value().
         let old_fields = old_view.map(|view| ViewFields::new(view, interner));
-        let new_fields = new_record.map(|qv| OwnedFields { qv });
+        let new_fields = new_view.map(|view| ViewFields::new(view, interner));
 
         let new_dyn: Option<&dyn RecordFields> =
             new_fields.as_ref().map(|f| f as &dyn RecordFields);
@@ -506,18 +509,19 @@ impl TableManager {
         // Phase C1 — attach a [`ValidatorDb`] from `tx` for relational
         // validators (DELETE may have FK-referenced records, etc.).
         let scalar_res = self.scalar_resolver.load_full();
-        let vdb = match fk_ctx.fk_cache {
+        let mut vdb = match fk_ctx.fk_cache {
             Some(cache) => ValidatorDb::new_with_fk_cache(tx, self, fk_ctx.resolver, cache),
             None => ValidatorDb::new(tx, self, fk_ctx.resolver),
         };
-        let ctx = ValidatorCtx::with_db(actor, interner, scalar_res.as_ref(), &vdb);
+        vdb.repo_name = fk_ctx.repo_name;
+        let ctx = ValidatorCtx::with_db(actor, fk_ctx.repo, interner, scalar_res.as_ref(), &vdb);
 
         self.run_validators_loop(&applicable, reg, &ctx, new_dyn, old_dyn)
             .await
     }
 
     /// Per-validator invocation loop shared by `run_validators_qv` and
-    /// [`run_validators_view`](Self::run_validators_view).
+    /// [`run_validators_views`](Self::run_validators_views).
     ///
     /// Resolves each binding to a `RecordValidator`, calls `.validate(...)`,
     /// accumulates errors, and applies the stop-flag semantics.
@@ -551,14 +555,27 @@ impl TableManager {
             // Invoke the validator (async — WASM needs await for guest call).
             let result = validator.validate(new, old, ctx).await;
 
-            // Detect WASM invocation errors encoded as sentinel codes.
-            // WasmRecordValidator encodes errors as `__wasm_err:<reason>`.
+            // Detect WASM-bridge invocation failures by their typed sentinel
+            // shape, never a sentinel string: the bridge emits exactly one
+            // stop-flagged fault stamped with `INVOCATION_FAULT_REPO` and no
+            // path (genuine guest record-level faults carry no repo scope),
+            // and only on the invocation codes (Validation / UnknownFieldId).
             if result.stop && result.errors.len() == 1 {
-                let code = &result.errors[0].code;
-                if let Some(reason) = code.strip_prefix("__wasm_err:") {
+                let fault = &result.errors[0].0;
+                if fault.path.is_none()
+                    && fault.repo
+                        == Some(
+                            shamir_engine_validator::validator::wasm_record_validator::INVOCATION_FAULT_REPO,
+                        )
+                    && matches!(
+                        fault.code,
+                        shamir_query_types::wire::WireFaultCode::Validation
+                            | shamir_query_types::wire::WireFaultCode::UnknownFieldId
+                    )
+                {
                     return Err(ValidatorFailure::Invocation {
                         id: binding.validator_id,
-                        reason: reason.to_string(),
+                        reason: format!("wasm invocation failed with code {:?}", fault.code),
                     });
                 }
             }
@@ -597,7 +614,7 @@ impl TableManager {
     ///
     /// Used by Phase D reverse-FK discovery (the RESTRICT gate needs to find
     /// which child tables reference a given parent table).
-    pub fn collect_fk_refs(&self) -> Vec<(Vec<String>, ForeignKeyRef)> {
+    pub fn collect_fk_refs(&self) -> Vec<(shamir_query_types::read::IdPath, ForeignKeyRef)> {
         let reg = match &self.validator_registry {
             Some(r) => r,
             None => return Vec::new(),
@@ -625,7 +642,7 @@ impl TableManager {
     /// Used by Phase ②.4c — `execute_insert_tx` / `execute_set_tx` call this
     /// once per batch and stamp each absent field with its literal default
     /// BEFORE encode + validation.
-    pub fn schema_defaults(&self) -> Vec<(Vec<String>, QueryValue)> {
+    pub fn schema_defaults(&self) -> Vec<(shamir_query_types::read::IdPath, QueryValue)> {
         let reg = match &self.validator_registry {
             Some(r) => r,
             None => return Vec::new(),
@@ -656,7 +673,7 @@ impl TableManager {
     /// The wiring is inert until `SchemaValidator::transforms()` returns
     /// non-empty entries (arriving in #281/#282 with the schema-surface
     /// fields `auto_now` / `auto_now_add` / expression-default).
-    pub fn schema_transforms(&self) -> Vec<(Vec<String>, TransformSpec)> {
+    pub fn schema_transforms(&self) -> Vec<(shamir_query_types::read::IdPath, TransformSpec)> {
         let reg = match &self.validator_registry {
             Some(r) => r,
             None => return Vec::new(),

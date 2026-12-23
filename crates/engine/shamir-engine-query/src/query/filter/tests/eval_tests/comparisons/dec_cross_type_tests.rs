@@ -15,11 +15,15 @@
 
 use crate::query::filter::eval::{compare_values, compile_filter, resolve_filter_query};
 use crate::query::filter::eval_context::FilterContext;
+use crate::query::filter::tests::eval_tests::shared::helpers::{empty_slot_keys, order_asc};
 use crate::query::filter::{Filter, FilterExpr, FilterExprOp, FilterValue, FnCall};
 use shamir_types::core::interner::Interner;
 use shamir_types::types::value::QueryValue;
 
-use crate::query::filter::tests::eval_tests::shared::helpers::{empty_refs, make_alice_record};
+use crate::query::filter::tests::eval_tests::shared::helpers::{
+    empty_refs, id_path, make_alice_record,
+};
+use shamir_query_types::read::FieldTarget;
 use std::cmp::Ordering;
 
 // ============================================================================
@@ -35,7 +39,7 @@ fn filter_lt_int_field_vs_dec_fn_result() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Lt {
-        field: vec!["age".into()],
+        field: FieldTarget::Source(id_path(&interner, &["age"])),
         value: FilterValue::FnCall {
             call: FnCall::complex("math/abs", vec![FilterValue::Int(-100)]),
         },
@@ -56,7 +60,7 @@ fn filter_gt_int_field_vs_dec_fn_result() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Gt {
-        field: vec!["age".into()],
+        field: FieldTarget::Source(id_path(&interner, &["age"])),
         value: FilterValue::FnCall {
             call: FnCall::complex("math/abs", vec![FilterValue::Int(-10)]),
         },
@@ -81,7 +85,7 @@ fn filter_eq_ne_int_field_vs_dec_fn_result() {
 
     // Eq: 30 == Dec(100) → false.
     let eq_filter = Filter::Eq {
-        field: vec!["age".into()],
+        field: FieldTarget::Source(id_path(&interner, &["age"])),
         value: FilterValue::FnCall {
             call: FnCall::complex("math/abs", vec![FilterValue::Int(-100)]),
         },
@@ -91,7 +95,7 @@ fn filter_eq_ne_int_field_vs_dec_fn_result() {
 
     // Ne: 30 != Dec(100) → true.
     let ne_filter = Filter::Ne {
-        field: vec!["age".into()],
+        field: FieldTarget::Source(id_path(&interner, &["age"])),
         value: FilterValue::FnCall {
             call: FnCall::complex("math/abs", vec![FilterValue::Int(-100)]),
         },
@@ -110,7 +114,7 @@ fn filter_eq_int_field_vs_equal_dec_fn_result() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let filter = Filter::Eq {
-        field: vec!["age".into()],
+        field: FieldTarget::Source(id_path(&interner, &["age"])),
         value: FilterValue::FnCall {
             call: FnCall::complex("math/abs", vec![FilterValue::Int(-30)]),
         },
@@ -298,7 +302,6 @@ fn compare_values_big_vs_dec_close_boundary_is_exact() {
 #[test]
 fn order_by_mixed_int_and_big_close_values_exact_total_order() {
     use crate::query::read::order::apply_order_by_qv;
-    use crate::query::read::OrderBy;
     use num_bigint::BigInt;
     use shamir_types::types::common::new_map_wc;
 
@@ -320,7 +323,13 @@ fn order_by_mixed_int_and_big_close_values_exact_total_order() {
         qv_map(&[("v", QueryValue::Int(i64::MAX - 1))]),
     ];
 
-    apply_order_by_qv(&mut qvs, &OrderBy::asc("v"));
+    let interner = Interner::default();
+    apply_order_by_qv(
+        &mut qvs,
+        &order_asc(&interner, "v"),
+        &interner,
+        &empty_slot_keys(),
+    );
 
     assert_eq!(qvs[0]["v"], QueryValue::Int(i64::MAX - 1));
     assert_eq!(qvs[1]["v"], QueryValue::Int(i64::MAX));
@@ -515,7 +524,6 @@ fn compare_values_int_f64_exact_integer_negative_operand_is_equal() {
 #[test]
 fn order_by_mixed_int_and_f64_negative_fractional_exact_total_order() {
     use crate::query::read::order::apply_order_by_qv;
-    use crate::query::read::OrderBy;
     use shamir_types::types::common::new_map_wc;
 
     fn qv_map(pairs: &[(&str, QueryValue)]) -> QueryValue {
@@ -532,7 +540,13 @@ fn order_by_mixed_int_and_f64_negative_fractional_exact_total_order() {
         qv_map(&[("v", QueryValue::Int(-5))]),
     ];
 
-    apply_order_by_qv(&mut qvs, &OrderBy::asc("v"));
+    let interner = Interner::default();
+    apply_order_by_qv(
+        &mut qvs,
+        &order_asc(&interner, "v"),
+        &interner,
+        &empty_slot_keys(),
+    );
 
     assert_eq!(qvs[0]["v"], QueryValue::Int(-6));
     assert_eq!(qvs[1]["v"], QueryValue::Int(-5));
@@ -561,7 +575,6 @@ fn compare_values_int_vs_f64_nan_is_none() {
 #[test]
 fn order_by_mixed_int_and_f64_close_values_exact_total_order() {
     use crate::query::read::order::apply_order_by_qv;
-    use crate::query::read::OrderBy;
     use shamir_types::types::common::new_map_wc;
 
     fn qv_map(pairs: &[(&str, QueryValue)]) -> QueryValue {
@@ -591,7 +604,13 @@ fn order_by_mixed_int_and_f64_close_values_exact_total_order() {
         qv_map(&[("v", QueryValue::Int(b))]),
     ];
 
-    apply_order_by_qv(&mut qvs, &OrderBy::asc("v"));
+    let interner = Interner::default();
+    apply_order_by_qv(
+        &mut qvs,
+        &order_asc(&interner, "v"),
+        &interner,
+        &empty_slot_keys(),
+    );
 
     assert_eq!(qvs[0]["v"], QueryValue::F64(c as f64));
     assert_eq!(qvs[1]["v"], QueryValue::Int(b));

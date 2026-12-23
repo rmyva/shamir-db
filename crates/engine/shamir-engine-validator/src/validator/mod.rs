@@ -29,7 +29,7 @@ pub use execution::{
 pub use registry::{persisted_validators, validator_binding, validator_db_probe};
 
 pub use codecs::decode::{decode_validation_result, ValidatorDecodeError};
-pub use codecs::encode::{validation_to_query_value, Validation};
+pub use codecs::encode::{validation_to_query_value, Validation, ValidationEncodeError};
 pub use codecs::native_adapter::{NativeValidatorAdapter, NativeValidatorFn};
 pub use codecs::query_value_conv::{inner_to_query_value, inner_to_query_value_with};
 pub use execution::native_record_validator::{NativeRecordValidator, NativeValidatorFnNew};

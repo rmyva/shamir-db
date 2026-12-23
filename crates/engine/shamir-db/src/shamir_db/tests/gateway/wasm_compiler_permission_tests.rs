@@ -2,13 +2,42 @@
 //!
 //! Compiling Rust source into WASM runs a host compiler process; per the
 //! user's explicit direction this is gated as a separate POSIX-style
-//! permission (Execute bit on the `WasmCompiler` singleton, default `0o755`
-//! mirroring `Root`) rather than folded into `FunctionNamespace`'s bare
+//! permission (Execute bit on the `WasmCompiler` singleton, System-owned
+//! `0o700` by default) rather than folded into `FunctionNamespace`'s bare
 //! Create right, and NOT via OS-level sandboxing.
 
+use shamir_query_builder::batch::Batch;
+use shamir_query_builder::ddl;
+
 use crate::access::Action;
-use crate::shamir_db::ShamirDb;
+use crate::shamir_db::{FunctionSource, ShamirDb};
+use shamir_engine::function::TierMode;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
+
+const SHAMIR_SOURCE: &str = "@entry scalar five() -> i64 { return 5; }";
+
+/// `chmod compiler://` through the ordinary access operation.
+async fn chmod_compiler(db: &ShamirDb, actor: Actor, mode: u16) -> Result<(), String> {
+    let mut batch = Batch::new();
+    batch.id(1);
+    let op = ddl::chmod(ddl::res::compiler(), mode)
+        .hmac("unchecked in embedded use")
+        .build()
+        .expect("chmod builder");
+    batch.chmod("cm", op);
+    let request = batch.try_build().expect("chmod request");
+    db.execute_as(actor, "testdb", &request)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.code().unwrap_or("uncoded").to_string())
+}
+
+async fn compiles(db: &ShamirDb, actor: Actor) -> Result<(), String> {
+    db.check_function_as(actor, FunctionSource::Shamir(SHAMIR_SOURCE), TierMode::Auto)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
 
 const DOUBLE_SOURCE: &str = r#"
 use shamir::prelude::*;
@@ -21,11 +50,11 @@ pub async fn double(_ctx: Ctx, _batch: Batch, params: Params) -> Result<Value> {
 "#;
 
 // ============================================================================
-// 1. Default meta: absent settings key -> System-owned, 0o755 (mirrors Root).
+// 1. Default meta: absent settings key -> System-owned, 0o700.
 // ============================================================================
 
 #[tokio::test]
-async fn wasm_compiler_meta_defaults_to_system_0o755() {
+async fn wasm_compiler_meta_defaults_to_system_0o700() {
     let shamir = ShamirDb::init_memory().await.unwrap();
 
     let meta = shamir
@@ -34,26 +63,65 @@ async fn wasm_compiler_meta_defaults_to_system_0o755() {
         .unwrap();
     assert_eq!(meta.owner, Actor::System);
     assert_eq!(meta.group, None);
-    assert_eq!(meta.mode, 0o755);
+    assert_eq!(meta.mode, 0o700);
 }
 
 // ============================================================================
-// 2. Under the default 0o755 (everyone-execute), a non-System actor is
-//    permitted `Execute` on `WasmCompiler`.
+// 2. Under the default only a superuser may compile; an administrator opens it
+//    with `chmod compiler://`, and nobody else can.
 // ============================================================================
 
 #[tokio::test]
-async fn non_system_actor_permitted_execute_under_default_mode() {
+async fn compiler_is_closed_by_default_and_opened_by_chmod() {
     let shamir = ShamirDb::init_memory().await.unwrap();
-    let actor = Actor::User(123);
+    shamir.create_db("testdb").await.unwrap();
+    let user = Actor::User(123);
 
-    let result = shamir
-        .authorize_access(&actor, &ResourcePath::WasmCompiler, Action::Execute)
-        .await;
+    let denied = compiles(&shamir, user.clone()).await.unwrap_err();
     assert!(
-        result.is_ok(),
-        "0o755 = everyone-execute by design ('as in linux'); got {result:?}"
+        denied.contains("access denied") && denied.contains("EXECUTE"),
+        "got: {denied}"
     );
+    compiles(&shamir, Actor::Admin(1))
+        .await
+        .expect("a superuser compiles under the default");
+
+    assert_eq!(
+        chmod_compiler(&shamir, user.clone(), 0o777).await,
+        Err("access_denied".to_string())
+    );
+    chmod_compiler(&shamir, Actor::Admin(1), 0o711)
+        .await
+        .expect("a superuser opens the compiler");
+    compiles(&shamir, user)
+        .await
+        .expect("an opened compiler admits the user");
+}
+
+/// A database that stored the old `0o755` keeps it until someone changes it.
+#[tokio::test]
+async fn stored_compiler_meta_is_honoured_as_written() {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    shamir
+        .set_resource_meta(
+            &ResourcePath::WasmCompiler,
+            &ResourceMeta {
+                owner: Actor::System,
+                group: None,
+                mode: 0o755,
+            },
+        )
+        .await
+        .unwrap();
+
+    shamir
+        .authorize_access(
+            &Actor::User(123),
+            &ResourcePath::WasmCompiler,
+            Action::Execute,
+        )
+        .await
+        .expect("a stored 0o755 still grants Execute");
 }
 
 // ============================================================================
@@ -91,7 +159,7 @@ async fn non_owner_actor_denied_execute_after_owner_only_mode() {
 // ============================================================================
 // 4. End-to-end: create_function_with_opts_as(FunctionSource::Source(..))
 //    is denied BEFORE compilation under a 0o700-hardened WasmCompiler for a
-//    non-owner actor, and still succeeds under the default 0o755.
+//    non-owner actor, and succeeds once the compiler is opened to others.
 // ============================================================================
 
 #[tokio::test]
@@ -130,14 +198,14 @@ async fn create_function_from_source_denied_under_hardened_wasm_compiler() {
 }
 
 #[tokio::test]
-async fn create_function_from_source_succeeds_under_default_wasm_compiler_mode() {
+async fn create_function_from_source_succeeds_under_an_opened_wasm_compiler() {
     let shamir = ShamirDb::init_memory().await.unwrap();
     let actor = Actor::User(999);
+    shamir
+        .set_resource_meta(&ResourcePath::WasmCompiler, &ResourceMeta::open())
+        .await
+        .unwrap();
 
-    // Default WasmCompiler mode (0o755) — actor is not owner (System is),
-    // but "other" execute bit is set, so this must succeed exactly as
-    // before this gate was introduced (mustn't break the existing working
-    // path).
     let result = shamir
         .create_function_from_source_as("double_allowed", DOUBLE_SOURCE, false, actor)
         .await;
@@ -151,7 +219,7 @@ async fn create_function_from_source_succeeds_under_default_wasm_compiler_mode()
                 "expected either success or a toolchain-unavailable skip, got: {msg}"
             );
             eprintln!(
-                "SKIP create_function_from_source_succeeds_under_default_wasm_compiler_mode: {msg}"
+                "SKIP create_function_from_source_succeeds_under_an_opened_wasm_compiler: {msg}"
             );
         }
     }

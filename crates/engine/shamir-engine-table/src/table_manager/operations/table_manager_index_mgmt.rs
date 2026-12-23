@@ -179,7 +179,11 @@ impl TableManager {
         &self,
         backend: &dyn shamir_index::backend::IndexBackend,
     ) -> Result<(), shamir_index::IndexError> {
-        let stream = self.list_stream(1000);
+        // Task #2202: the scan source is the shared backfill stream — serial
+        // for small estimates / non-MVCC tables (unchanged output), parallel
+        // key-range chunks for a large MVCC-backed table. The write-barrier
+        // semantics documented above are the CALLER's and are untouched.
+        let stream = self.backfill_record_stream(1000, None);
         futures::pin_mut!(stream);
         while let Some(batch_result) = stream.next().await {
             let batch = batch_result?;

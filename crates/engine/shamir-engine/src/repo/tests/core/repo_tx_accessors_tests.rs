@@ -2,8 +2,12 @@ use std::sync::Arc;
 
 use crate::repo::repo_instance::RepoInstance;
 use crate::repo::repo_types::BoxRepo;
+#[cfg(feature = "fjall")]
+use crate::repo::BoxRepoFactory;
 use crate::table::TableConfig;
 use shamir_storage::storage_in_memory::InMemoryRepo;
+#[cfg(feature = "fjall")]
+use shamir_wal::{WalDurability, WalEntryV2, WalOpV2};
 
 fn create_test_instance() -> RepoInstance {
     let repo = Arc::new(InMemoryRepo::new());
@@ -46,9 +50,6 @@ async fn repo_wal_initializes_lazy() {
 #[cfg(feature = "fjall")]
 #[tokio::test]
 async fn repo_wal_seeds_txn_id_floor_above_inflight() {
-    use crate::repo::BoxRepoFactory;
-    use shamir_wal::{WalDurability, WalEntryV2, WalOpV2};
-
     // F5e: the single WAL write path uses a per-instance `Mem` sink for
     // in-memory repos, so an injected inflight entry only genuinely survives a
     // restart on the file segment — this test is therefore disk-backed.

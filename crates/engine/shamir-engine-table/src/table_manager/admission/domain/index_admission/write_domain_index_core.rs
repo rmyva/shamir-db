@@ -1,9 +1,12 @@
 use super::TableManager;
 use futures::StreamExt;
 use shamir_engine_repo::RepoWritePermit;
+use shamir_index::base_index::index_keys::build_index_key_from_record;
 use shamir_storage::error::DbResult;
 use shamir_types::time::unix_millis;
+use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::InnerValue;
 use std::time::Instant;
 
 use crate::index_metrics::{observe_build, IndexMetricKind};
@@ -114,7 +117,14 @@ impl TableManager {
                 // a row written at the registration boundary gets its posting
                 // maintained by that hook — the SAME mechanism the old path relied on.
                 // Streaming adds no new lost-write window and needs no new mechanism.
-                let stream = self.list_stream(1000).map(|batch| {
+                // Task #2202: shared backfill scan source (serial fallback for
+                // small estimates, parallel key-range chunks for a large MVCC
+                // table). The barrier + lock above still serialize every
+                // writer for the whole create, and Phase 1's register-at-
+                // Building live write-hook still covers the registration
+                // boundary — this swaps only the row READ source, never the
+                // write-barrier semantics.
+                let stream = self.backfill_record_stream(1000, None).map(|batch| {
                     batch.and_then(|rows| {
                         rows.into_iter()
                             .map(|(id, cow)| cow.into_inner().map(|v| (id, v)))
@@ -241,31 +251,122 @@ impl TableManager {
         // independently from `list_stream` — neither depends on the
         // interner having been durably persisted.
         self.interner.persist().await?;
-        // Always use the seam: collect_all_current_records routes
-        // attached→log / unattached→data_store, so it is correct for
-        // both cases. Collected UNDER the lock (held by caller) so no
-        // writer can interpose.
+        // Always use the seam: the shared backfill stream routes
+        // attached→MVCC / unattached→data_store, so it is correct for both
+        // cases. Streamed UNDER the lock (held by caller) so no writer can
+        // interpose.
         //
-        // F-78 (#905) — DEFERRED for the unique family: unlike the regular
-        // `create_index` path (which now streams via
-        // `create_index_from_stream`), the unique path still materializes the
-        // whole table here because duplicate detection needs global knowledge.
-        // See `create_unique_index_from_records`'s F-78 doc for the full
-        // rationale + the bounded-memory approaches tracked as follow-up. The
-        // regular-hash streaming fix landed fully tested + benchmarked; this
-        // unique-family gap is the documented escape-hatch deferral.
-        //
+        // Task #2202 (reviewer finding #4): duplicates are validated
+        // INCREMENTALLY during the backfill stream. Detection reuses the
+        // SAME `shamir_index` index-key helper and canonical encoding as
+        // `IndexManager::create_unique_index_from_records`
+        // (`build_index_key_from_record(true, …)`), NOT a parallel
+        // hand-rolled encoding, so:
+        //   * same index key + identical canonical bytes → the established
+        //     `DbError::UniqueIndexCreationFailed(name_interned.to_string(),
+        //     count, "<duplicate indexed values>")` for the duplicate groups,
+        //     returned BEFORE any index registration. Each duplicate group's
+        //     record count is accumulated through the COMPLETE stream (every
+        //     duplicate row of every >1 group is summed — the same SUM-of-
+        //     counts semantics the manager build reports), so the count is
+        //     exact regardless of which chunk order the parallel merge sees;
+        //   * same digest key + DIFFERENT canonical bytes → the SAME
+        //     `Internal` digest-collision error the manager build produces
+        //     (digest-collision behavior preserved verbatim, detected
+        //     immediately during the stream).
+        // On a duplicate-free scan the collected rows are still handed to
+        // `create_unique_index_from_records`, which re-runs its own (now
+        // duplicate-free) validation and performs posting writes +
+        // registration exactly as before — the registration sequence is
+        // unchanged, only the failure detection moved into the stream.
         // P1-4 (#969): the unique family has no per-batch progress point (it
         // materializes-then-writes in one shot), so at minimum log start and
         // completion of the table scan so an operator can see the DDL is
         // progressing.
         log::info!(
-            "CREATE UNIQUE INDEX '{}': starting backfill (scanning whole table — \
-             unique family materializes all rows, no streaming)",
+            "CREATE UNIQUE INDEX '{}': starting backfill (streaming the table with \
+             incremental duplicate validation — full-scan SUM-of-counts
+             duplicate accounting)",
             index_def.name_interned
         );
         let backfill_start = Instant::now();
-        let records = self.collect_all_current_records().await?;
+        let name_interned = index_def.name_interned;
+        let paths = index_def.paths.clone();
+        // Per index key: (record count seen so far, canonical encoding).
+        let mut seen_keys: TMap<bytes::Bytes, (usize, Vec<u8>)> = new_map();
+        let mut records: Vec<(RecordId, InnerValue)> = Vec::new();
+        let stream = self.backfill_record_stream(1000, None);
+        futures::pin_mut!(stream);
+        let mut scan_error: Option<shamir_storage::error::DbError> = None;
+        while let Some(batch_result) = stream.next().await {
+            let batch = match batch_result {
+                Ok(batch) => batch,
+                Err(e) => {
+                    scan_error = Some(e);
+                    break;
+                }
+            };
+            for (record_id, cow) in batch {
+                let value = match cow.into_inner() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        scan_error = Some(e);
+                        break;
+                    }
+                };
+                if let Some((irk, canonical)) =
+                    build_index_key_from_record(true, name_interned, &value, &paths)
+                {
+                    let index_key = irk.to_bytes();
+                    match seen_keys.get_mut(&index_key) {
+                        Some(entry) => {
+                            let (count, prior_canonical) = (&mut entry.0, &entry.1);
+                            if prior_canonical != &canonical {
+                                // Digest collision — the exact error the
+                                // manager's own duplicate map produces.
+                                let detail = format!(
+                                    "unique index identity digest collision during creation \
+                                     for index {name_interned}"
+                                );
+                                log::error!("{}", detail);
+                                return Err(shamir_storage::error::DbError::Internal(detail));
+                            }
+                            // Another row of this duplicate group: count it
+                            // and keep scanning — the SUM over all duplicate
+                            // groups is reported only after the scan fully
+                            // drains (matching the manager build's count).
+                            *count += 1;
+                        }
+                        None => {
+                            seen_keys.insert(index_key, (1, canonical));
+                        }
+                    }
+                }
+                records.push((record_id, value));
+            }
+            if scan_error.is_some() {
+                break;
+            }
+        }
+        if let Some(e) = scan_error {
+            return Err(e);
+        }
+        // The scan fully drained (or errored above): SUM the record counts of
+        // every duplicate group and fail BEFORE registration — the composed
+        // chunk stream is finished here, so no remaining chunks or stream
+        // worker are left behind at this return.
+        let duplicate_record_count: usize = seen_keys
+            .values()
+            .filter(|(count, _)| *count > 1)
+            .map(|(count, _)| count)
+            .sum();
+        if duplicate_record_count > 0 {
+            return Err(shamir_storage::error::DbError::UniqueIndexCreationFailed(
+                name_interned.to_string(),
+                duplicate_record_count,
+                "<duplicate indexed values>".to_string(),
+            ));
+        }
         log::info!(
             "CREATE UNIQUE INDEX '{}': scanned {} records in {:.1}s, \
              writing unique index...",

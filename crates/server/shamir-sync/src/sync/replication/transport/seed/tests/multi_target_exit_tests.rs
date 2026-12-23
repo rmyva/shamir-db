@@ -19,6 +19,7 @@ use shamir_query_types::wire::repl::ReplResponse;
 use tokio::sync::Notify;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::follower_loop::ApplyParkHook;
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
@@ -51,10 +52,7 @@ async fn create_two_target_subscription(follower: &ShamirDb) {
         subscription("sub_a", "tcp://leader:9000", "pub_a", "prof_ab"),
     );
     follower
-        .execute(
-            "app",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("app", &b.try_build().expect("batch request encoding"))
         .await
         .expect("create two-target subscription");
 }
@@ -66,23 +64,25 @@ async fn write_other_rows(leader: &ShamirDb, base: usize, n: usize) {
         shamir_db::access::Actor::User(shamir_db::access::principal64_from_username("alice"));
     for i in base..(base + n) {
         let mut batch = Batch::named("ins");
-        batch.id("ins");
+        batch.id(1);
         batch.transactional();
-        batch.insert(
-            "i",
-            Insert::with_repo("other", "items").rows([doc! {
-                "id" => format!("o{i}"),
-                "v" => i as i64,
-            }]),
-        );
+        let (resolver, scope) = field_scope(leader, "app", "other", &["id", "v"]).await;
+        batch.scopes([scope]);
+        batch
+            .try_insert(
+                "i",
+                Insert::with_repo("other", "items").row(doc! {
+                    "id" => format!("o{i}"),
+                    "v" => i as i64,
+                }),
+                resolver.as_ref(),
+            )
+            .expect("fixture insert lowers through the dictionary scope");
         let resp = leader
             .execute_as(owner.clone(), "app", &batch.build())
             .await
             .expect("fixture write");
-        assert!(
-            !resp.results.contains_key("__error"),
-            "write failed: {resp:?}"
-        );
+        assert!(!resp.results.is_empty(), "write failed: {resp:?}");
     }
 }
 
@@ -776,4 +776,151 @@ async fn begin_stop_does_not_wait_for_a_silent_upstream() {
             });
         assert!(!sup.is_running("sub_a"));
     }
+}
+
+/// `app/other` answers its first pull with a regressed epoch: its loop ends on
+/// an error that marks nothing, `app/main` runs on. Later pulls of `app/other`
+/// are served, or never answered when `then_silent`.
+struct OtherFailsOnce {
+    inner: InProcessReplSource,
+    failed: Arc<AtomicUsize>,
+    main_pulls: Arc<AtomicUsize>,
+    then_silent: bool,
+}
+
+#[async_trait]
+impl ReplSource for OtherFailsOnce {
+    async fn hello(&self, node_id: &str) -> Result<ReplResponse, ReplError> {
+        self.inner.hello(node_id).await
+    }
+
+    async fn pull(
+        &self,
+        db: &str,
+        repo: &str,
+        from_version: u64,
+        limit: u32,
+        wait_ms: Option<u32>,
+    ) -> Result<ReplResponse, ReplError> {
+        if repo == "main" {
+            self.main_pulls.fetch_add(1, Ordering::SeqCst);
+        } else if self.failed.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(ReplError::StaleLeaderEpoch {
+                observed: 0,
+                max_seen: 1,
+            });
+        } else if self.then_silent {
+            return std::future::pending().await;
+        }
+        self.inner
+            .pull(db, repo, from_version, limit, wait_ms)
+            .await
+    }
+}
+
+/// A two-target follower over [`OtherFailsOnce`], and its count of `app/main`
+/// pulls.
+async fn stopping_other(then_silent: bool) -> (SubscriptionSupervisor, Arc<AtomicUsize>) {
+    let leader = build_db().await;
+    write_rows(&leader, 0, 3).await;
+    write_other_rows(&leader, 0, 2).await;
+    let follower = build_db().await;
+    create_two_target_subscription(&follower).await;
+    let failed = Arc::new(AtomicUsize::new(0));
+    let main_pulls = Arc::new(AtomicUsize::new(0));
+    let factory: ReplSourceFactory = {
+        let main_pulls = Arc::clone(&main_pulls);
+        Arc::new(move |_sub: &Subscription| {
+            Arc::new(OtherFailsOnce {
+                inner: InProcessReplSource::new((*leader).clone()),
+                failed: Arc::clone(&failed),
+                main_pulls: Arc::clone(&main_pulls),
+                then_silent,
+            }) as Arc<dyn ReplSource>
+        })
+    };
+    let sup = SubscriptionSupervisor::new(follower, factory, "follower-1").with_poll_wait_ms(50);
+    (sup, main_pulls)
+}
+
+/// Waits for a `status_message` containing `part`.
+async fn wait_for_note(sup: &SubscriptionSupervisor, part: &str) {
+    let mut last = None;
+    for _ in 0..500 {
+        let row = sup
+            .read_subscription_row("sub_a")
+            .await
+            .expect("catalogue read")
+            .expect("row");
+        last = row
+            .get("status_message")
+            .and_then(|value| value.as_str())
+            .map(String::from);
+        if last.as_deref().is_some_and(|text| text.contains(part)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("status never said {part:?}: {last:?}");
+}
+
+#[tokio::test]
+async fn one_stopped_target_is_started_again_and_its_note_cleared() {
+    let (sup, _) = stopping_other(false).await;
+    sup.reconcile().await;
+    wait_for_note(&sup, "app/other stopped").await;
+    // One reconcile tick of the server; the loop flags its failure after the note.
+    for _ in 0..500 {
+        sup.reconcile().await;
+        let row = sup.read_subscription_row("sub_a").await.unwrap().unwrap();
+        let note = row.get("status_message").and_then(|value| value.as_str());
+        if !note.is_some_and(|text| text.contains("stopped")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    wait_for_note(&sup, "replication progress restored").await;
+    let other = sup.local.get_db("app").and_then(|db| db.get_repo("other"));
+    let other = other.expect("follower repo");
+    let mut applied = 0;
+    for _ in 0..500 {
+        applied = other.replication_bookmark().await.expect("bookmark");
+        if applied > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(applied > 0, "app/other was never started again");
+    sup.stop_all().await;
+}
+
+#[tokio::test]
+async fn a_healthy_target_keeps_the_note_of_a_stopped_one() {
+    let (sup, main_pulls) = stopping_other(true).await;
+    sup.reconcile().await;
+    wait_for_note(&sup, "app/other stopped").await;
+    // Restart both targets: `app/other` then stays silent, `app/main` pulls.
+    let before_restart = main_pulls.load(Ordering::SeqCst);
+    let lease = sup.local.subscription_lease("sub_a");
+    for _ in 0..500 {
+        sup.reconcile().await;
+        let live = sup.local.subscription_lease("sub_a");
+        if let (Some(old), Some(new)) = (&lease, &live) {
+            if !Arc::ptr_eq(old, new) {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A second pull of the new loop shows that its first one was processed.
+    let target = main_pulls.load(Ordering::SeqCst).max(before_restart) + 2;
+    for _ in 0..500 {
+        if main_pulls.load(Ordering::SeqCst) >= target {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(main_pulls.load(Ordering::SeqCst) >= target);
+    wait_for_note(&sup, "app/other stopped").await;
+    sup.stop_all().await;
 }

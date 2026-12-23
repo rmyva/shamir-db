@@ -25,6 +25,7 @@ pub use shamir_storage::error::{DbError, DbResult};
 
 pub mod api;
 pub mod repl_binding;
+pub mod replication_wait;
 pub mod shamir_db;
 
 // Top-level convenience re-exports — `shamir_db::ShamirDb` etc. resolve
@@ -32,6 +33,7 @@ pub mod shamir_db;
 pub use crate::shamir_db::execute::replication_seed::{
     fence_metadata, validate_seed_hello, ResumeProbe, SeedRefusal,
 };
+pub use crate::shamir_db::execute::{AdminExecOptions, TxExecOptions};
 pub use crate::shamir_db::OnlineBackupAdminError;
 pub use crate::shamir_db::OnlineBackupAdminPort;
 pub use crate::shamir_db::{
@@ -39,7 +41,11 @@ pub use crate::shamir_db::{
 };
 pub use crate::shamir_db::{ShamirDb, SystemStoreConfig};
 
-pub use crate::shamir_db::shamir_db::ShutdownReport;
+pub use crate::shamir_db::shamir_db::{
+    database_name_refusal_rule, is_reserved_db_name, RESERVED_DB_NAMES,
+};
+
+pub use crate::shamir_db::shamir_db::{ExpiredOwnerWait, ShutdownReport, ShutdownWaitStage};
 
 // S5c-X PR8b-2: durable subscription binding (shamir-server stage W2 needs
 // the type and the version constant).

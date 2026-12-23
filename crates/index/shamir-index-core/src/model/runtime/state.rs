@@ -17,25 +17,23 @@
 //!
 //! # Serialization / forward-compat (PROVEN, not assumed)
 //!
-//! bincode 1.3.3 (this workspace's pinned version) is a positional,
-//! non-self-describing format: `#[serde(default)]` on a NEW trailing field
-//! does NOT rescue a read of OLD bytes that predate the field — the read
-//! fails with `io error: unexpected end of file` (`ErrorKind::Io(
-//! UnexpectedEof)`). This was empirically proven for THIS struct's exact
-//! shape by the F-50 Step 3a round-trip test
-//! (`tests/index_state_compat_tests.rs`) — the same failure the
+//! The envelope payload codec is Postcard (the `SDP1` generation), a positional,
+//! non-self-describing format: `#[serde(default)]` on a NEW trailing field does
+//! NOT rescue a read of OLD bytes that predate the field — the read fails at the
+//! end of the buffer. This was empirically proven for THIS struct's exact shape
+//! by the F-50 Step 3a round-trip test
+//! (`tests/model/index_state_compat_tests.rs`) — the same failure the
 //! `VectorConfig::quantization` doc comment (`kind.rs`) flagged for
 //! `#[serde(skip)]` now confirmed for `#[serde(default)]`.
 //!
-//! Forward-compat is therefore provided NOT by `#[serde(default)]` but by
-//! the LOAD path: [`crate::persistence::load_index2_metadata`] first
-//! attempts the current (with-`state`) shape and, on a decode failure,
-//! falls back to a legacy pre-`state` shadow shape, lifting each legacy
-//! descriptor to `state = Ready` (every pre-`state` on-disk index was
-//! fully built — a `Building` index could never have been persisted before
-//! this field existed). The `#[serde(default)]` attribute below is kept
-//! for JSON/msgpack friendliness and consistency with `options`; it is a
-//! no-op for the bincode path.
+//! Forward-compat is therefore NOT `#[serde(default)]`: a shape change needs a
+//! new envelope payload version or a new field that old readers cannot see. The
+//! pre-`state` shadow fallback that used to lift old blobs to `state = Ready` is
+//! gone (#2208) — those blobs were written by the removed `SDB2` bincode
+//! generation, whose magic the envelope refuses before reading a payload byte
+//! (the alpha has no in-place upgrade path). The `#[serde(default)]` attribute
+//! below is kept for JSON/msgpack friendliness and consistency with `options`;
+//! it is a no-op for a positional decode.
 
 use serde::{Deserialize, Serialize};
 
@@ -43,8 +41,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// Minimal two-variant form for the F-50 Step 3a spike, extended with
 /// `Failed` by R0-D (#1013): any new variant is an additive,
-/// backward-compatible enum change (bincode tags enum variants by ordinal,
-/// so appending is safe — only a re-order is breaking).
+/// backward-compatible enum change (variant tags are positional ordinals, so
+/// appending is safe — only a re-order is breaking).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum IndexState {
     /// Fully built and queryable. The default: every pre-`state` on-disk

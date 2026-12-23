@@ -310,3 +310,22 @@ fn rv_funclib_f1354271_matches_uses_cached_regex() {
         "matches must reuse the shared compiled-regex cache"
     );
 }
+
+#[test]
+fn in_range_orders_floats_below_the_decimal_range() {
+    let r = reg();
+    let float = QueryValue::F64;
+    let check = |x: f64, lo: f64, hi: f64| {
+        r.call("in_range", &[float(x), float(lo), float(hi)])
+            .unwrap()
+    };
+    assert_eq!(check(-1e-30, 0.0, 1.0), v_bool(false));
+    assert_eq!(check(1e-30, 0.0, 1.0), v_bool(true));
+    assert_eq!(check(0.0, 1e-30, 1.0), v_bool(false));
+    assert_eq!(
+        r.call("in_range", &[float(0.0), float(1e-30), float(0.0)])
+            .unwrap_err()
+            .code,
+        "bad_bounds"
+    );
+}

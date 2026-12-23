@@ -1,0 +1,27 @@
+# Brief: AUTH-TAIL (task #2436) - the last findings before the authorization lands
+
+The security re-check of this branch found no blocker. These items remain. Verify each one yourself first; a wrong finding is refuted with code and left alone.
+
+1. TypeScript over local IPC reads the session grant under the 4 KiB pre-login limit: `markAuthenticated` is called only after the grant is read (`crates/client/shamir-client-ts/src/core/protocol/session/open.ts`, password, key and reconnect; the limit is in `src/platform/node.ts`). The grant carries the dictionaries, so login fails once a database has a few KiB of field names. Raise the limit as soon as the server is VERIFIED (after `verifyAuthOkIdentity`, `verifyKeyLoginChallenge`, `verifyReconnectChallenge`), never earlier. Test each path with a grant above 4 KiB on the real IPC socket class.
+2. The dictionaries get the whole 16 MiB frame as their budget (`crates/server/shamir-server/src/engine/server/server_launcher/support/helpers.rs`), so the grant with its other members can exceed the frame limit. Reserve room for the envelope and for the headers of repositories sent as incomplete; the total must fit in every case. Test at the boundary.
+3. `localhost` and the default authority: a server on `127.0.0.1:7331` without `authority` refuses a key login dialled as `localhost:7331`. Without the setting, a loopback listener accepts exactly its own address and `localhost` with the same port; nothing else. The signed transcript still contains the authority the client used, and both sides must hash the same value. If this cannot be done without weakening the binding, leave the behaviour, and make the refusal and the guide say what to set.
+4. TypeScript normalizes the account name in the enrollment transcript as lower case plus NFC; the server applies the PRECIS username profile, which also maps full-width and half-width forms (`src/core/builders/admin/auth-key/wire.ts`). Make them equal, also wherever else the TypeScript client normalizes a user name for a signature; shared vectors with such a name in Rust and TypeScript.
+5. `classify_first_frame` (`crates/server/shamir-sync/src/sync/connection/handshake.rs`): a four-element array whose first slot is an unknown integer is classified as a password login. Require that no tag was read.
+6. TypeScript reconnect does not check that the granted `internalIdentity` is the one of the session; Rust does. Carry it in the reconnect state and compare.
+7. Key login has never been tested against a real server except from Rust over TCP with TLS. Add tests that enroll a key, log in with it and SEND A REQUEST: TypeScript live suite (TCP or WebSocket, and local IPC), Node suite under `tests/e2e`, the shell (scripted), Rust over WebSocket, plain TCP and IPC. Follow the harness and the skip rules of the neighbouring live tests. They run in CI.
+
+Not yours: `.github/**`, `scripts/ci/**`, the wire-dict adapters and builders of the TypeScript client other than the auth-key ones (another lane is fixing them), REST.
+
+## Compile / build / test policy - MANDATORY, highest priority
+
+Compilation, builds and tests run on GitHub CI, not on this machine. BANNED: `cargo test`, `cargo nextest`, `./scripts/test.sh`, `cargo build`, `cargo run`, `cargo bench`, `cargo doc`, npm/tsc/vitest builds and runs, WASM builds, e2e and integration harnesses, and any other command whose purpose is to build the project or run its tests. ALLOWED locally, scoped to the touched crates (plus dependents when a public signature changed): `cargo check -p <crate> --all-targets`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo fmt -p <crate>`, `cargo fmt -p <crate> -- --check`, `python -I scripts/ci/check_layout.py`. If you believe a build or a test run is needed, say so in the final message.
+
+Every cargo command goes through the machine-wide lock and the CPU cap given in the launch message, with `-j 1` (before the `--` of clippy) and `RUSTC_WRAPPER=` empty. Write its output to a log file OUTSIDE the repository and read the file; never pipe cargo output. A command that can take longer than ten minutes is started with the tool's `run_in_background: true` and you wait for its notification: never a bare `&`, never `sleep` polling. Never kill a process you did not start.
+
+⛔ NEVER run `git reset` / `checkout` / `clean` / `stash` / `restore` / `rm`, or any git command that mutates the working tree or index. Only edit files; the orchestrator commits. Read-only git (`status`, `diff`, `log`, `show`, `grep`) is allowed. Do not push, do not open pull requests, do not start sub-agents.
+
+Repository rules (`CLAUDE.md`) bind you: at most 7 entries per folder and 1000 lines per source file, `mod.rs` only re-exports, tests in `tests/` directories, imports at the top, no `#[allow]` added, terse comments, no private machine path in any file, no scratch files left in the tree. No test is deleted, ignored or weakened to make a gate pass; a test whose subject no longer exists is removed and listed in the report with the reason.
+
+For this lane: run `cargo fmt` for the touched crates and the layout gate; do NOT run clippy or check, the orchestrator compiles the merged branch. In `crates/client/shamir-client-ts` you may run `npm ci` once, `npm run typecheck` and single vitest files, under the CPU cap of the launch message; live suites do not run here.
+
+Report: one standalone message in English: per item the change (file and line), the test and why it fails without the fix; wire or API changes; the gates you ran; what is open.

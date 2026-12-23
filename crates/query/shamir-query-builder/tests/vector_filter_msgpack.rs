@@ -21,9 +21,44 @@
 //! enum is `#[serde(tag = "op", rename_all = "snake_case")]`, so the
 //! discriminator key `"vector_similarity"` is the map's first entry.
 
+use std::rc::Rc;
+
+use shamir_query_builder::dict::{DictError, FieldResolver};
 use shamir_query_builder::filter;
 use shamir_query_types::filter::Filter;
-use std::collections::BTreeMap;
+use shamir_query_types::read::FieldId;
+
+/// Deterministic test dictionary (FK1: field paths lower to numeric ids).
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn sc() -> &'static dyn FieldResolver {
+    &TestDict
+}
+
+fn _keep_rc() -> Rc<dyn FieldResolver> {
+    Rc::new(TestDict)
+}
+
+/// Encode through this crate's NUMERIC wire codec.
+fn wire_bytes(f: &Filter) -> Vec<u8> {
+    shamir_query_types::wire::codec::wire_encode(f).expect("numeric wire encode")
+}
 
 /// The canonical `VectorSimilarity` shapes — one per additive-field
 /// combination, rebuilt through the public filter builders.
@@ -32,100 +67,82 @@ fn canonical_filters() -> Vec<(&'static str, Filter)> {
         // (a) Bare: no ef_search, no oversample → pre-V1.1 wire shape.
         (
             "vector_similarity_bare",
-            filter::vector_similarity("emb", vec![1.0_f32, 0.0, 0.5], 10),
+            filter::vector_similarity(sc(), "emb", vec![1.0_f32, 0.0, 0.5], 10)
+                .expect("field resolved"),
         ),
         // (b) ef_search only.
         (
             "vector_similarity_ef_search",
-            filter::vector_similarity_ef("emb", vec![1.0_f32, 0.0, 0.5], 10, 400),
+            filter::vector_similarity_ef(sc(), "emb", vec![1.0_f32, 0.0, 0.5], 10, 400)
+                .expect("field resolved"),
         ),
         // (c) Both ef_search and oversample.
         (
             "vector_similarity_ef_and_oversample",
             filter::vector_similarity_opts(
+                sc(),
                 "emb",
                 vec![1.0_f32, 0.0, 0.5],
                 10,
                 Some(400),
                 Some(2.0),
-            ),
+            )
+            .expect("field resolved"),
         ),
     ]
 }
 
-/// Load the fixture, returning only the label → hex entries (ignoring the
-/// `_`-prefixed documentation keys, which are JSON objects/strings).
-fn load_fixture() -> BTreeMap<String, String> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/vector_filter_msgpack.json"
-    );
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read fixture {path}: {e}"));
-    let raw: serde_json::Value =
-        serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse fixture JSON: {e}"));
-    let obj = raw.as_object().expect("fixture root must be a JSON object");
-    let mut out = BTreeMap::new();
-    for (k, v) in obj {
-        if k.starts_with('_') {
-            continue;
-        }
-        let hex = v
-            .as_str()
-            .unwrap_or_else(|| panic!("fixture entry `{k}` must be a hex string, got {v}"));
-        out.insert(k.clone(), hex.to_string());
-    }
-    out
-}
-
 // ============================================================================
-// Part A — fixture regression: builder output matches the captured hex.
+// Part A — numeric wire regression: builder output encodes through the
+// numeric codec and carries the lowered numeric field id.
 // ============================================================================
 
-/// Helper: serialize a filter and print the hex (used to (re)generate the
-/// fixture JSON — run with `--nocapture` to see the hex on stdout).
+/// Helper: serialize each canonical shape through the numeric wire codec and
+/// print the hex (run with `--nocapture` to see the hex on stdout).
 #[test]
 fn generate_fixture_hex() {
     for (label, f) in canonical_filters() {
-        let bytes =
-            rmp_serde::to_vec_named(&f).unwrap_or_else(|e| panic!("serialize {label}: {e}"));
+        let bytes = wire_bytes(&f);
         let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
         println!("GEN  \"{label}\": \"{hex}\",");
     }
 }
 
 #[test]
-fn fixture_has_exactly_three_shapes() {
-    let fx = load_fixture();
+fn builder_covers_exactly_three_shapes() {
     let canonical: Vec<&str> = canonical_filters().iter().map(|(k, _)| *k).collect();
-    let fixture_keys: Vec<&str> = fx.keys().map(|s| s.as_str()).collect();
     assert_eq!(
-        fixture_keys.len(),
-        3,
-        "fixture must pin exactly 3 shapes; got {fixture_keys:?}"
+        canonical,
+        vec![
+            "vector_similarity_bare",
+            "vector_similarity_ef_search",
+            "vector_similarity_ef_and_oversample",
+        ],
+        "fixture must pin exactly 3 shapes; got {canonical:?}"
     );
-    for label in &canonical {
-        assert!(
-            fx.contains_key(*label),
-            "fixture missing `{label}`; have {:?}",
-            fx.keys().collect::<Vec<_>>()
-        );
-    }
 }
 
 #[test]
-fn builder_reproduces_fixture_hex() {
-    let fx = load_fixture();
+fn builder_output_lowers_field_to_numeric_id() {
     for (label, f) in canonical_filters() {
-        let bytes =
-            rmp_serde::to_vec_named(&f).unwrap_or_else(|e| panic!("serialize {label}: {e}"));
-        let actual_hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-        let expected_hex = fx
-            .get(label)
-            .unwrap_or_else(|| panic!("fixture has no entry for `{label}`"));
+        let bytes = wire_bytes(&f);
+        let decoded: Filter = shamir_query_types::wire::codec::wire_decode(&bytes)
+            .unwrap_or_else(|e| panic!("decode {label}: {e}"));
+        let Filter::VectorSimilarity { field, .. } = &decoded else {
+            panic!("expected VectorSimilarity for `{label}`, got {decoded:?}");
+        };
+        // The textual spelling lowered to the numeric dictionary id.
         assert_eq!(
-            actual_hex, *expected_hex,
-            "wire-shape drift for `{label}`: builder produced {actual_hex}, fixture expects {expected_hex}. \
-             Check for renamed fields, reordered struct fields, or a changed skip_serializing_if."
+            field,
+            &shamir_query_types::read::FieldTarget::Source(
+                shamir_query_types::read::IdPath::new(vec![fid("emb")]).unwrap()
+            )
+        );
+        // The textual spelling must not leak onto the wire.
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        assert!(
+            !text.contains("emb"),
+            "`{label}` must not leak the textual spelling on the wire"
         );
     }
 }
@@ -137,10 +154,9 @@ fn builder_reproduces_fixture_hex() {
 #[test]
 fn builder_output_round_trips() {
     for (label, f) in canonical_filters() {
-        let bytes =
-            rmp_serde::to_vec_named(&f).unwrap_or_else(|e| panic!("serialize {label}: {e}"));
-        let decoded: Filter =
-            rmp_serde::from_slice(&bytes).unwrap_or_else(|e| panic!("decode {label}: {e}"));
+        let bytes = wire_bytes(&f);
+        let decoded: Filter = shamir_query_types::wire::codec::wire_decode(&bytes)
+            .unwrap_or_else(|e| panic!("decode {label}: {e}"));
         assert_eq!(
             decoded, f,
             "wire round-trip mismatch for `{label}`: builder bytes did not decode back to the same Filter"
@@ -160,9 +176,9 @@ fn pre_v11_payload_without_ef_fields_decodes_with_none() {
     // ef_search/oversample keys — here the bare builder already OMITS them
     // (skip_serializing_if = Option::is_none), so the bytes are already a
     // valid pre-V1.1 payload.
-    let bare = filter::vector_similarity("v", vec![0.0_f32], 1);
-    let bytes = rmp_serde::to_vec_named(&bare).unwrap();
-    let decoded: Filter = rmp_serde::from_slice(&bytes).unwrap();
+    let bare = filter::vector_similarity(sc(), "v", vec![0.0_f32], 1).expect("field resolved");
+    let bytes = wire_bytes(&bare);
+    let decoded: Filter = shamir_query_types::wire::codec::wire_decode(&bytes).unwrap();
     match decoded {
         Filter::VectorSimilarity {
             ef_search,
@@ -180,9 +196,10 @@ fn pre_v11_payload_without_ef_fields_decodes_with_none() {
 /// the adapter, NOT in serde — the wire layer accepts any u32).
 #[test]
 fn ef_search_u32_max_round_trips() {
-    let f = filter::vector_similarity_ef("v", vec![0.0_f32], 1, u32::MAX);
-    let bytes = rmp_serde::to_vec_named(&f).unwrap();
-    let decoded: Filter = rmp_serde::from_slice(&bytes).unwrap();
+    let f = filter::vector_similarity_ef(sc(), "v", vec![0.0_f32], 1, u32::MAX)
+        .expect("field resolved");
+    let bytes = wire_bytes(&f);
+    let decoded: Filter = shamir_query_types::wire::codec::wire_decode(&bytes).unwrap();
     match decoded {
         Filter::VectorSimilarity { ef_search, .. } => {
             assert_eq!(ef_search, Some(u32::MAX));

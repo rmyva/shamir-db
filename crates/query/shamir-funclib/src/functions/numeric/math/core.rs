@@ -9,7 +9,9 @@
 //! Conventions established here for the rest of the library:
 //! - Exact ops (`abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `neg`,
 //!   `mod`) operate on [`Decimal`] via [`arg_dec`] and return a `Dec`,
-//!   preserving precision across the numeric variants.
+//!   preserving precision across the numeric variants. An `f64` too small for
+//!   a `Dec` still has its sign in `ceil`, `floor` and `sign`, and stays `F64`
+//!   where the result is the value itself (`abs`, `neg`, `mod`).
 //! - Transcendental ops (`pow`, `sqrt`, `exp`, `ln`, `log`) compute in `f64`
 //!   and return a `Dec` via [`v_f64`]; domain errors (e.g. `sqrt(-1)`,
 //!   `ln(0)`) yield `ScalarError("domain")`.
@@ -20,10 +22,10 @@
 
 use crate::compare::compare;
 use crate::registry::{
-    arg_dec, arg_f64, v_bool, v_dec, v_f64, v_int, FnEntry, ScalarError, ScalarRegistry,
+    arg_dec, arg_f64, stays_f64, v_bool, v_dec, v_f64, v_int, FnEntry, ScalarError, ScalarRegistry,
     ScalarResult,
 };
-use rust_decimal::RoundingStrategy;
+use rust_decimal::{Decimal, RoundingStrategy};
 use shamir_types::types::value::QueryValue;
 use std::cmp::Ordering;
 
@@ -31,15 +33,47 @@ use std::cmp::Ordering;
 pub fn register(reg: &mut ScalarRegistry) {
     reg.register(
         "abs",
-        FnEntry::pure(|a| Ok(v_dec(arg_dec(a, 0)?.abs())), 1, Some(1)),
+        FnEntry::pure(
+            |a| {
+                let x = arg_dec(a, 0)?;
+                Ok(match a.first() {
+                    Some(QueryValue::F64(f)) if stays_f64(*f) => QueryValue::F64(f.abs()),
+                    _ => v_dec(x.abs()),
+                })
+            },
+            1,
+            Some(1),
+        ),
     );
     reg.register(
         "ceil",
-        FnEntry::pure(|a| Ok(v_dec(arg_dec(a, 0)?.ceil())), 1, Some(1)),
+        FnEntry::pure(
+            |a| {
+                let x = arg_dec(a, 0)?;
+                Ok(v_dec(match a.first() {
+                    // positive, though its decimal form is zero
+                    Some(QueryValue::F64(f)) if x.is_zero() && *f > 0.0 => Decimal::ONE,
+                    _ => x.ceil(),
+                }))
+            },
+            1,
+            Some(1),
+        ),
     );
     reg.register(
         "floor",
-        FnEntry::pure(|a| Ok(v_dec(arg_dec(a, 0)?.floor())), 1, Some(1)),
+        FnEntry::pure(
+            |a| {
+                let x = arg_dec(a, 0)?;
+                Ok(v_dec(match a.first() {
+                    // negative, though its decimal form is zero
+                    Some(QueryValue::F64(f)) if x.is_zero() && *f < 0.0 => Decimal::NEGATIVE_ONE,
+                    _ => x.floor(),
+                }))
+            },
+            1,
+            Some(1),
+        ),
     );
     reg.register(
         "round",
@@ -71,7 +105,12 @@ pub fn register(reg: &mut ScalarRegistry) {
         FnEntry::pure(
             |a| {
                 let x = arg_dec(a, 0)?;
-                let s = if x.is_zero() {
+                let zero = match a.first() {
+                    Some(QueryValue::F64(f)) => *f == 0.0,
+                    _ => x.is_zero(),
+                };
+                // the decimal keeps the sign of a float it reads as zero
+                let s = if zero {
                     0
                 } else if x.is_sign_negative() {
                     -1
@@ -86,7 +125,17 @@ pub fn register(reg: &mut ScalarRegistry) {
     );
     reg.register(
         "neg",
-        FnEntry::pure(|a| Ok(v_dec(-arg_dec(a, 0)?)), 1, Some(1)),
+        FnEntry::pure(
+            |a| {
+                let x = arg_dec(a, 0)?;
+                Ok(match a.first() {
+                    Some(QueryValue::F64(f)) if stays_f64(*f) => QueryValue::F64(-f),
+                    _ => v_dec(-x),
+                })
+            },
+            1,
+            Some(1),
+        ),
     );
     reg.register(
         "pow",
@@ -178,9 +227,18 @@ pub fn register(reg: &mut ScalarRegistry) {
                 let x = arg_dec(a, 0)?;
                 let m = arg_dec(a, 1)?;
                 if m.is_zero() {
-                    return Err(ScalarError::builtin("div_by_zero"));
+                    // a nonzero float below the decimal range is no zero divisor
+                    let code = match a.get(1) {
+                        Some(QueryValue::F64(f)) if *f != 0.0 => "out_of_range",
+                        _ => "div_by_zero",
+                    };
+                    return Err(ScalarError::builtin(code));
                 }
-                Ok(v_dec(x % m))
+                Ok(match a.first() {
+                    // below every decimal divisor, so its own remainder
+                    Some(QueryValue::F64(f)) if x.is_zero() && *f != 0.0 => QueryValue::F64(*f),
+                    _ => v_dec(x % m),
+                })
             },
             2,
             Some(2),

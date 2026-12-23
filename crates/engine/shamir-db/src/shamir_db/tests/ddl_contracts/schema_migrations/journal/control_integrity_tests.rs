@@ -16,8 +16,8 @@ use shamir_test_diag::FlakeGuard;
 
 use super::super::helpers::on_big_stack;
 use super::super::helpers::{
-    body, context, fence_generation_from_status, find_journal_row, journal_table, persistent_db,
-    predecessor, prepare_database, run_apply, run_plan, run_status, submission,
+    body, checksum, context, fence_generation_from_status, find_journal_row, journal_table,
+    persistent_db, predecessor, prepare_database, run_apply, run_plan, run_status, submission,
     try_init_waiting_for_locks, wal_delete_journal_row, wal_patch_journal_row,
     wal_replace_journal_row_without_key,
 };
@@ -25,6 +25,7 @@ use crate::query::batch::BatchError;
 use crate::shamir_db::system_store::DatabaseIdentity;
 use crate::types::value::QueryValue;
 use crate::ShamirDb;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 
 /// Which persisted damage the scenario sows into ALPHA's control plane.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -220,7 +221,8 @@ async fn control_integrity_scenario(damage: Damage) {
             alpha,
             0,
             alpha_body.metadata.clone(),
-            alpha_body,
+            alpha_body.clone(),
+            checksum(&alpha_body),
             false,
             &context(),
         )
@@ -320,7 +322,7 @@ async fn sow_unattributable_damage(
         UnattributableDamage::EventPayloadIdentityContradictsKey => {
             // Envelope and key stay ALPHA-routed; only the payload's typed
             // `JournalEvent.database_identity` is mutated and re-serialized
-            // in the actual named format — no generic field round-trip.
+            // in the actual stored format — no generic field round-trip.
             let QueryValue::Bin(bytes) = envelope
                 .get("event")
                 .expect("event payload present")
@@ -329,10 +331,9 @@ async fn sow_unattributable_damage(
                 panic!("the event row payload is binary");
             };
             let mut event: crate::shamir_db::system_store::JournalEvent =
-                rmp_serde::from_slice(&bytes).expect("started event payload decodes");
+                wire_decode(&bytes).expect("started event payload decodes");
             event.database_identity = *beta;
-            let mutated =
-                rmp_serde::to_vec_named(&event).expect("mutated started event payload re-encodes");
+            let mutated = wire_encode(&event).expect("mutated started event payload re-encodes");
             wal_patch_journal_row(
                 db,
                 &record_key,
@@ -377,7 +378,8 @@ async fn unattributable_row_scenario(damage: UnattributableDamage) {
             alpha,
             0,
             alpha_body.metadata.clone(),
-            alpha_body,
+            alpha_body.clone(),
+            checksum(&alpha_body),
             false,
             &context(),
         )

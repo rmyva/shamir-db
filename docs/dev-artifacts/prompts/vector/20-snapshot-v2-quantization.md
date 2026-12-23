@@ -2,7 +2,7 @@
 
 # V5.3 — снапшот v2 (quantization) + миграция + компакция-aware + бенч
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Реализуешь
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Реализуешь
 > лист 5.3 (#412, фаза P5, последний). Персист квантованного индекса
 > (#411 отложил персист на этот лист: `VectorConfig.quantization` сейчас
 > `#[serde(skip)]`, при рестарте квант-индекс ребилдится как f32). Здесь —
@@ -86,7 +86,7 @@ u8-граф через parallel_insert из кодов (граф-структу�
   `./scripts/test.sh @vector --full` (несколько раз — персист+квант concurrency);
   `cargo clippy -p shamir-index --all-targets -- -D warnings`; `cargo fmt
   -p shamir-index -- --check`. Бенч — изоляция кэша
-  `CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench` (forward-slash!), QUICK.
+  `CARGO_TARGET_DIR=$DEV/.cargo-target-bench` (forward-slash!), QUICK.
 - Пиллары: lock-free, spawn_blocking для file_dump/build, crc32 на чанках,
   atomic transact. Импорты в шапке. Один основной экспорт на файл. Не ломай
   v1 персист (существующие crash_recovery/restore тесты зелёные).

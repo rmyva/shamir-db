@@ -17,6 +17,10 @@ pub(crate) fn lower_stmt(ctx: &mut LowerCtx, id: StatementId) -> Result<(), IrEr
     match &node.kind {
         StatementKind::Block(children) => {
             for child in children {
+                // Nothing after `return`, `throw`, `break` or `continue` runs.
+                if ctx.builder.current_block().is_none() {
+                    break;
+                }
                 lower_stmt(ctx, *child)?;
             }
             Ok(())
@@ -167,56 +171,58 @@ fn lower_if(
     else_branch: Option<StatementId>,
 ) -> Result<(), IrError> {
     let cond = lower_expr(ctx, condition)?;
-    // The condition's value inst lives in the block the BranchIf terminates;
-    // capturing it after the condition leaves the branch block unterminated.
+    // A `&&`, `||` or `?:` condition has moved on to a later block; the
+    // split belongs to the block the condition ends in.
     let cond_block = ctx
         .builder
         .current_block()
         .ok_or(IrError::Internal("lower: if outside a block"))?;
     let region = ctx.block_region();
-    // Arms are created BEFORE the BranchIf is emitted, and the join LAST
-    // (after the arms are filled), so every branch target is forward and
-    // blocks tile in fill order.
     let then_b = ctx.builder.open_block(region)?;
     let else_b = match else_branch {
         Some(_) => Some(ctx.builder.open_block(region)?),
         None => None,
     };
-    ctx.builder.set_current(cond_block)?;
-    match else_b {
-        Some(else_b) => ctx.builder.terminate_branch_if(cond, then_b, else_b)?,
-        None => ctx.builder.terminate_branch_if_then(cond, then_b)?,
-    }
     ctx.builder.set_current(then_b)?;
     lower_stmt(ctx, then_block)?;
-    let mut then_pending = None;
-    if let Some(tail) = ctx.builder.current_block() {
-        ctx.builder.terminate_pending_branch()?;
-        then_pending = Some(tail);
-    }
-    let mut else_pending = None;
+    let then_tail = ctx.builder.current_block();
+    let mut else_tail = None;
     if let (Some(branch), Some(else_b)) = (else_branch, else_b) {
         ctx.builder.set_current(else_b)?;
         lower_stmt(ctx, branch)?;
-        if let Some(tail) = ctx.builder.current_block() {
-            ctx.builder.terminate_pending_branch()?;
-            else_pending = Some(tail);
-        }
+        else_tail = ctx.builder.current_block();
     }
-    let join = ctx.builder.open_block(region)?;
-    if let Some(block) = then_pending {
-        ctx.builder.patch_pending_branch(block, join)?;
+    // Arms that both leave have no join; an `if` without `else` always has one.
+    let join = if else_b.is_none() || then_tail.is_some() || else_tail.is_some() {
+        Some(join_tails(ctx, region, &[then_tail, else_tail])?)
+    } else {
+        None
+    };
+    let else_target = else_b
+        .or(join)
+        .ok_or(IrError::Internal("lower: if without an else target"))?;
+    ctx.builder.set_current(cond_block)?;
+    ctx.builder
+        .terminate_branch_if(cond, then_b, else_target, join)?;
+    if let Some(join) = join {
+        ctx.builder.set_current(join)?;
     }
-    if let Some(block) = else_pending {
-        ctx.builder.patch_pending_branch(block, join)?;
-    }
-    // No-else if: the BranchIf's else target was pending (the join did not
-    // exist when it was emitted); name it now.
-    if else_b.is_none() {
-        ctx.builder.patch_branch_if(cond_block, join)?;
-    }
-    ctx.builder.set_current(join)?;
     Ok(())
+}
+
+/// Opens the block where the still-open arm tails meet and branches them into
+/// it.
+fn join_tails(
+    ctx: &mut LowerCtx,
+    region: Option<u32>,
+    tails: &[Option<BlockId>],
+) -> Result<BlockId, IrError> {
+    let join = ctx.builder.open_block(region)?;
+    for tail in tails.iter().flatten() {
+        ctx.builder.set_current(*tail)?;
+        ctx.builder.terminate_branch(join)?;
+    }
+    Ok(join)
 }
 
 /// Patches the pending branches recorded since `exit_mark`/`cont_mark` (the
@@ -251,17 +257,19 @@ fn lower_while(ctx: &mut LowerCtx, condition: ExprId, body: StatementId) -> Resu
     ctx.loop_stack.push(LoopFrame { region });
     let exit_mark = ctx.pending_exits.len();
     let cont_mark = ctx.pending_continues.len();
-    ctx.builder.set_current(header)?;
-    let cond = lower_expr(ctx, condition)?;
-    let body_b = ctx.builder.open_block(Some(region))?;
-    // The entry falls into the header (forward: the header was created after
-    // the entry stopped appending); the header tests and branches forward.
     ctx.builder.set_current(entry)?;
     ctx.builder.terminate_branch(header)?;
-    ctx.builder.set_current(body_b)?;
+    ctx.builder.set_current(header)?;
+    let cond = lower_expr(ctx, condition)?;
+    // A `&&`, `||` or `?:` condition ends in a later block than the header.
+    let test = ctx
+        .builder
+        .current_block()
+        .ok_or(IrError::Internal("lower: loop condition outside a block"))?;
+    let body_b = ctx.builder.open_block(Some(region))?;
     lower_stmt(ctx, body)?;
-    // The body fallthrough and every `continue` reach the header test; the
-    // exit block is created after the body so every `break` stays forward.
+    // The body fallthrough and every `continue` reach the header; the exit
+    // block is created after the body so every `break` stays forward.
     if let Some(tail) = ctx.builder.current_block() {
         ctx.builder.terminate_pending_branch()?;
         ctx.pending_continues.push(tail);
@@ -269,8 +277,9 @@ fn lower_while(ctx: &mut LowerCtx, condition: ExprId, body: StatementId) -> Resu
     ctx.loop_stack.pop();
     let exit_b = ctx.builder.open_block(Some(region))?;
     patch_loop_branches(ctx, exit_mark, cont_mark, exit_b, header)?;
-    ctx.builder.set_current(header)?;
-    ctx.builder.terminate_branch_if(cond, body_b, exit_b)?;
+    ctx.builder.set_current(test)?;
+    ctx.builder
+        .terminate_loop_test(cond, false, body_b, exit_b, None)?;
     ctx.builder.set_current(exit_b)?;
     Ok(())
 }
@@ -290,10 +299,6 @@ fn lower_for_range(
     body: StatementId,
 ) -> Result<(), IrError> {
     let span = ctx.stmt_span(id);
-    let entry = ctx
-        .builder
-        .current_block()
-        .ok_or(IrError::Internal("lower: loop outside a block"))?;
     let start_data = ctx.type_data(ctx.expr_type(start)?)?;
     let end_data = ctx.type_data(ctx.expr_type(end)?)?;
     let width = match (start_data, end_data) {
@@ -319,6 +324,11 @@ fn lower_for_range(
     lower_expr(ctx, end)?;
     ctx.builder
         .append(InstKind::LocalSet(end_t), ctx.expr_span(end))?;
+    // A `?:` bound has moved on: the loop is entered from where it ended.
+    let entry = ctx
+        .builder
+        .current_block()
+        .ok_or(IrError::Internal("lower: loop outside a block"))?;
     let region = ctx.loop_region()?;
     let header = ctx.builder.open_loop(region)?;
     ctx.loop_stack.push(LoopFrame { region });
@@ -353,10 +363,42 @@ fn lower_for_range(
         ctx.pending_continues.push(tail);
     }
     ctx.loop_stack.pop();
-    let incr_b = ctx.builder.open_block(Some(region))?;
+    let latch = open_latch(ctx, region, cont_mark)?;
     let exit_b = ctx.builder.open_block(Some(region))?;
-    patch_loop_branches(ctx, exit_mark, cont_mark, exit_b, incr_b)?;
-    ctx.builder.set_current(incr_b)?;
+    patch_loop_branches(ctx, exit_mark, cont_mark, exit_b, latch.unwrap_or(header))?;
+    if let Some(latch) = latch {
+        ctx.builder.set_current(latch)?;
+        step_range(ctx, cur, width, header, span)?;
+    }
+    ctx.builder.set_current(header)?;
+    ctx.builder
+        .terminate_loop_test(done, true, body_b, exit_b, latch)?;
+    ctx.builder.set_current(exit_b)?;
+    Ok(())
+}
+
+/// The increment block of a `for`, only when the body or a `continue` reaches
+/// it: a body that always leaves has none.
+fn open_latch(
+    ctx: &mut LowerCtx,
+    region: u32,
+    cont_mark: usize,
+) -> Result<Option<BlockId>, IrError> {
+    if ctx.pending_continues.len() > cont_mark {
+        Ok(Some(ctx.builder.open_block(Some(region))?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// `cur + 1` and the back edge; the checked add cannot trap while cur < end.
+fn step_range(
+    ctx: &mut LowerCtx,
+    cur: u32,
+    width: ValueKind,
+    header: BlockId,
+    span: Span,
+) -> Result<(), IrError> {
     let one = match width {
         ValueKind::I64 => InstKind::ConstI64(1),
         _ => InstKind::ConstI32(1),
@@ -374,11 +416,7 @@ fn lower_for_range(
     )?;
     ctx.builder.append(InstKind::LocalSet(cur), span)?;
     // Back edge to the header re-runs the exit test.
-    ctx.builder.terminate_branch(header)?;
-    ctx.builder.set_current(header)?;
-    ctx.builder.terminate_branch_if(done, exit_b, body_b)?;
-    ctx.builder.set_current(exit_b)?;
-    Ok(())
+    ctx.builder.terminate_branch(header)
 }
 
 /// List for: the header only tests `idx >= len` (an empty list never
@@ -391,10 +429,6 @@ fn lower_for_list(
     body: StatementId,
 ) -> Result<(), IrError> {
     let span = ctx.stmt_span(id);
-    let entry = ctx
-        .builder
-        .current_block()
-        .ok_or(IrError::Internal("lower: loop outside a block"))?;
     let item_slot = ctx.binding_slot(id)?;
     let list_t = ctx.builder.declare_local(ValueKind::I32)?;
     let len_t = ctx.builder.declare_local(ValueKind::I32)?;
@@ -408,6 +442,11 @@ fn lower_for_list(
     ctx.builder.append(InstKind::LocalSet(len_t), span)?;
     ctx.builder.append(InstKind::ConstI32(0), span)?;
     ctx.builder.append(InstKind::LocalSet(idx), span)?;
+    // A `?:` list has moved on: the loop is entered from where it ended.
+    let entry = ctx
+        .builder
+        .current_block()
+        .ok_or(IrError::Internal("lower: loop outside a block"))?;
     let region = ctx.loop_region()?;
     let header = ctx.builder.open_loop(region)?;
     ctx.loop_stack.push(LoopFrame { region });
@@ -451,12 +490,22 @@ fn lower_for_list(
         ctx.pending_continues.push(tail);
     }
     ctx.loop_stack.pop();
-    let incr_b = ctx.builder.open_block(Some(region))?;
+    let latch = open_latch(ctx, region, cont_mark)?;
     let exit_b = ctx.builder.open_block(Some(region))?;
-    patch_loop_branches(ctx, exit_mark, cont_mark, exit_b, incr_b)?;
-    ctx.builder.set_current(incr_b)?;
-    // Increment: idx + 1 cannot trap because idx < len when it runs; the
-    // back edge to the header re-runs the exit test.
+    patch_loop_branches(ctx, exit_mark, cont_mark, exit_b, latch.unwrap_or(header))?;
+    if let Some(latch) = latch {
+        ctx.builder.set_current(latch)?;
+        step_index(ctx, idx, header, span)?;
+    }
+    ctx.builder.set_current(header)?;
+    ctx.builder
+        .terminate_loop_test(done, true, body_b, exit_b, latch)?;
+    ctx.builder.set_current(exit_b)?;
+    Ok(())
+}
+
+/// `idx + 1` and the back edge; the add cannot trap while idx < len.
+fn step_index(ctx: &mut LowerCtx, idx: u32, header: BlockId, span: Span) -> Result<(), IrError> {
     let one = ctx.builder.append(InstKind::ConstI32(1), span)?;
     let idx_get = ctx.builder.append(InstKind::LocalGet(idx), span)?;
     ctx.builder.append(
@@ -469,11 +518,7 @@ fn lower_for_list(
         span,
     )?;
     ctx.builder.append(InstKind::LocalSet(idx), span)?;
-    ctx.builder.terminate_branch(header)?;
-    ctx.builder.set_current(header)?;
-    ctx.builder.terminate_branch_if(done, exit_b, body_b)?;
-    ctx.builder.set_current(exit_b)?;
-    Ok(())
+    ctx.builder.terminate_branch(header)
 }
 
 /// Appends the load of one for-list item slot value by its declared type.
@@ -586,11 +631,9 @@ pub(super) fn reload(ctx: &mut LowerCtx, slot: u32, span: Span) -> Result<InstId
     ctx.builder.append(InstKind::LocalGet(slot), span)
 }
 
-/// Short-circuit `&&`/`||` through a temp local. The join block is opened
-/// LAST (after both arms are filled), so both arms are forward targets and
-/// the branch condition is the lowered left value directly (no temp
-/// round-trip) — `lower_expr(left)` leaves `current_block()` on the
-/// unterminated block the BranchIf terminates.
+/// Short-circuit `&&`/`||` through a temp local: two arms write it and meet
+/// in a join that reads it. The branch condition is the lowered left value
+/// itself, in the block `left` ends in.
 pub(super) fn short_circuit(
     ctx: &mut LowerCtx,
     is_and: bool,
@@ -607,33 +650,26 @@ pub(super) fn short_circuit(
     let region = ctx.block_region();
     let eval = ctx.builder.open_block(region)?;
     let constant = ctx.builder.open_block(region)?;
-    ctx.builder.set_current(current)?;
-    if is_and {
-        ctx.builder.terminate_branch_if(cond, eval, constant)?;
-    } else {
-        ctx.builder.terminate_branch_if(cond, constant, eval)?;
-    }
     ctx.builder.set_current(eval)?;
     let _rhs = lower_expr(ctx, right)?;
     ctx.builder
         .append(InstKind::LocalSet(tmp), ctx.expr_span(right))?;
-    // The join does not exist yet; patch after it is created. The holder is
-    // wherever the right operand left the current block (a nested arm may
-    // have terminated `eval` itself); captured before the pending terminate
-    // clears `current`.
-    let eval_join = ctx.builder.current_block().ok_or(IrError::Internal(
-        "lower: short-circuit without a pending arm",
-    ))?;
-    ctx.builder.terminate_pending_branch()?;
+    // `right` may have moved past `eval` through blocks of its own.
+    let eval_tail = ctx.builder.current_block();
     ctx.builder.set_current(constant)?;
     let _value = ctx
         .builder
         .append(InstKind::ConstI32(if is_and { 0 } else { 1 }), span)?;
     ctx.builder.append(InstKind::LocalSet(tmp), span)?;
-    ctx.builder.terminate_pending_branch()?;
-    let join = ctx.builder.open_block(region)?;
-    ctx.builder.patch_pending_branch(eval_join, join)?;
-    ctx.builder.patch_pending_branch(constant, join)?;
+    let join = join_tails(ctx, region, &[eval_tail, Some(constant)])?;
+    let (then_b, else_b) = if is_and {
+        (eval, constant)
+    } else {
+        (constant, eval)
+    };
+    ctx.builder.set_current(current)?;
+    ctx.builder
+        .terminate_branch_if(cond, then_b, else_b, Some(join))?;
     ctx.builder.set_current(join)?;
     ctx.builder.append(InstKind::LocalGet(tmp), span)
 }
@@ -657,47 +693,35 @@ pub(super) fn lower_conditional(
     let region = ctx.block_region();
     let then_b = ctx.builder.open_block(region)?;
     let else_b = ctx.builder.open_block(region)?;
-    ctx.builder.set_current(current)?;
-    ctx.builder.terminate_branch_if(cond, then_b, else_b)?;
     ctx.builder.set_current(then_b)?;
-    let then_inst = lower_expr(ctx, then_value)?;
+    let then_tail = lower_arm(ctx, tmp, result_ty, then_value)?;
+    ctx.builder.set_current(else_b)?;
+    let else_tail = lower_arm(ctx, tmp, result_ty, else_value)?;
+    let join = join_tails(ctx, region, &[then_tail, else_tail])?;
+    ctx.builder.set_current(current)?;
+    ctx.builder
+        .terminate_branch_if(cond, then_b, else_b, Some(join))?;
+    ctx.builder.set_current(join)?;
+    ctx.builder.append(InstKind::LocalGet(tmp), span)
+}
+
+/// Lowers one `?:` arm into the temp; returns the block it ended in.
+fn lower_arm(
+    ctx: &mut LowerCtx,
+    tmp: u32,
+    result_ty: TypeId,
+    value: ExprId,
+) -> Result<Option<BlockId>, IrError> {
+    let inst = lower_expr(ctx, value)?;
     // The converted value is the last appended inst; LocalSet reads it.
     convert(
         ctx,
         result_ty,
-        ctx.expr_type(then_value)?,
-        then_inst,
-        ctx.expr_span(then_value),
+        ctx.expr_type(value)?,
+        inst,
+        ctx.expr_span(value),
     )?;
     ctx.builder
-        .append(InstKind::LocalSet(tmp), ctx.expr_span(then_value))?;
-    // The join does not exist yet; patch after both arms are filled so the
-    // nested arms' own blocks are created first (all targets stay forward).
-    // The holder is wherever the arm left the current block — a nested
-    // conditional may have terminated `then_b` itself; captured before the
-    // pending terminate clears `current`.
-    let then_join = ctx.builder.current_block().ok_or(IrError::Internal(
-        "lower: conditional without a pending arm",
-    ))?;
-    ctx.builder.terminate_pending_branch()?;
-    ctx.builder.set_current(else_b)?;
-    let else_inst = lower_expr(ctx, else_value)?;
-    convert(
-        ctx,
-        result_ty,
-        ctx.expr_type(else_value)?,
-        else_inst,
-        ctx.expr_span(else_value),
-    )?;
-    ctx.builder
-        .append(InstKind::LocalSet(tmp), ctx.expr_span(else_value))?;
-    let else_join = ctx.builder.current_block().ok_or(IrError::Internal(
-        "lower: conditional without a pending arm",
-    ))?;
-    ctx.builder.terminate_pending_branch()?;
-    let join = ctx.builder.open_block(region)?;
-    ctx.builder.patch_pending_branch(then_join, join)?;
-    ctx.builder.patch_pending_branch(else_join, join)?;
-    ctx.builder.set_current(join)?;
-    ctx.builder.append(InstKind::LocalGet(tmp), span)
+        .append(InstKind::LocalSet(tmp), ctx.expr_span(value))?;
+    Ok(ctx.builder.current_block())
 }

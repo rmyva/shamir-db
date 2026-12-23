@@ -11,15 +11,17 @@
 # Cargo.lock only if it was published at least 3 days before admission. "New"
 # means absent from the protected base (current master); presence in a proposed
 # lockfile is never approval, and `cargo update --precise` records a resolution,
-# not an authorization. A younger version may be admitted only for a security
-# fix, through an entry in `cooldown-exceptions.toml` naming the exact package,
+# not an authorization. A younger version may be admitted for a security fix
+# through an entry in `cooldown-exceptions.toml` naming the exact package,
 # source, version, checksum and registry publication time; the RUSTSEC
 # advisories it fixes (or the exact primary it is a required lockstep companion
 # of); the reason; the approver and approval date; and an expiry equal to its
-# 3-day maturity date. Exceptions waive publication age only - never advisory,
-# license, source, integrity or test gates. Wildcards, families, ranges and
-# labels are not exceptions. CI fails on a missing, mismatched, unused or
-# expired exception; at maturity the entry is deleted by a reconciliation PR
+# 3-day maturity date. An owner-approved first-party package listed in
+# `[first-party].packages` may instead use `first_party = true` with the same
+# exact metadata and expiry. Either exception waives publication age only -
+# never advisory, license, source, integrity or test gates. Wildcards, families,
+# ranges and labels are not exceptions. CI fails on a missing, mismatched,
+# unused or expired exception; at maturity the entry is deleted by a reconciliation PR
 # (history keeps the record) and the version is never downgraded.
 #
 # ENFORCEMENT: the CI job `cooldown` runs
@@ -45,3 +47,6 @@ lockfile-baseline = "floor"
 
 [registry]
 global-min-publish-age = "3 days"
+
+[first-party]
+packages = ["ktav"]

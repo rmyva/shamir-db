@@ -5,11 +5,15 @@ use serde_bytes;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::Store;
 use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
+use shamir_types::codecs::basic::postcard;
 use shamir_types::types::record_id::RecordId;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::shadow_key::ShadowKey;
+
+#[cfg(test)]
+mod hostile_input;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ShadowOp {
@@ -38,9 +42,21 @@ pub struct ShadowEntry {
 /// a crash to reconstruct in-flight writes) — an unrecognized version
 /// byte MUST fail closed with a coded error rather than risk silently
 /// misparsing recovery state.
-const SHADOW_LOG_VERSION: u8 = 0x01;
+///
+/// `0x01` was the bincode generation and is now an explicit refusal: the
+/// body coding changed, so reusing the byte would decode old entries as
+/// Postcard garbage (design §3.1 — no in-place upgrade).
+const SHADOW_LOG_VERSION: u8 = 0x02;
 
-/// Encode a `ShadowEntry` as `[VERSION_BYTE | bincode(entry)]`.
+/// Decode budget for one entry body, enforced BEFORE decoding.
+///
+/// An entry carries a whole record value, so the ceiling mirrors the WAL
+/// frame payload limit (`shamir-wal`'s `MAX_FRAME_BYTES` = 64 MiB): any
+/// record this database can log through the WAL fits here, and a hostile
+/// length claim above it is refused before allocation.
+const SHADOW_ENTRY_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Encode a `ShadowEntry` as `[VERSION_BYTE | postcard(entry)]`.
 ///
 /// Round 8: `#[cfg(test)]` — the only writers of shadow entries are the
 /// engine tests that seed the log. Production never appends: commit
@@ -51,28 +67,42 @@ const SHADOW_LOG_VERSION: u8 = 0x01;
 #[cfg(test)]
 fn encode_entry(entry: &ShadowEntry) -> DbResult<Bytes> {
     let body =
-        bincode::serialize(entry).map_err(|e| DbError::Codec(format!("shadow_log encode: {e}")))?;
+        postcard::to_bytes(entry).map_err(|e| DbError::Codec(format!("shadow_log encode: {e}")))?;
     let mut bytes = Vec::with_capacity(1 + body.len());
     bytes.push(SHADOW_LOG_VERSION);
     bytes.extend_from_slice(&body);
     Ok(Bytes::from(bytes))
 }
 
-/// Decode a `[VERSION_BYTE | bincode(entry)]` blob. Fails closed (coded
+/// Decode a `[VERSION_BYTE | postcard(entry)]` blob. Fails closed (coded
 /// `DbError::Codec`, no panic, no silent misparse as the current shape)
-/// on an empty value or an unrecognized version byte.
+/// on an empty value, the retired `0x01` bincode generation, any other
+/// unrecognized version byte, an input over [`SHADOW_ENTRY_MAX_BYTES`],
+/// a truncated body, or ANY trailing bytes after the value: the stored
+/// entry bytes must be exactly the writer's canonical output, never a
+/// longer byte string for the same entry (bare `postcard::from_bytes`
+/// silently ignores an unused suffix).
 fn decode_entry(bytes: &[u8]) -> DbResult<ShadowEntry> {
     let Some((&version, body)) = bytes.split_first() else {
         return Err(DbError::Codec(
             "shadow_log decode: empty entry (missing version byte)".to_string(),
         ));
     };
+    if version == 0x01 {
+        return Err(DbError::Codec(
+            "shadow_log decode: version 0x01 is the retired bincode generation and is not \
+             read — unsupported old format, export the repository with the previous release \
+             and import it into this one"
+                .to_string(),
+        ));
+    }
     if version != SHADOW_LOG_VERSION {
         return Err(DbError::Codec(format!(
             "shadow_log decode: unrecognized version {version:#04x} (expected {SHADOW_LOG_VERSION:#04x})"
         )));
     }
-    bincode::deserialize(body).map_err(|e| DbError::Codec(format!("shadow_log decode: {e}")))
+    postcard::from_bytes(body, SHADOW_ENTRY_MAX_BYTES)
+        .map_err(|e| DbError::Codec(format!("shadow_log decode: {e}")))
 }
 
 /// Max entries a single `read_from` call returns. Keys are BE-lsn
@@ -105,10 +135,14 @@ impl MigrationShadowLog {
         let mut stream = store.scan_prefix_stream(prefix, MAINT_SCAN_BATCH);
         while let Some(batch) = stream.next().await {
             for (key, _) in batch? {
-                if let Some(lsn) = Self::parse_lsn_from_key(key.as_ref()) {
-                    if lsn > max_lsn {
-                        max_lsn = lsn;
-                    }
+                let lsn = Self::parse_lsn_from_key(key.as_ref()).ok_or_else(|| {
+                    DbError::Codec(format!(
+                        "shadow_log recover: malformed key in migration prefix {:?}",
+                        migration_id
+                    ))
+                })?;
+                if lsn > max_lsn {
+                    max_lsn = lsn;
                 }
             }
         }

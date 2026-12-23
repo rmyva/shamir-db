@@ -1,3 +1,5 @@
+use crate::meta::repl::receipt::encode_within;
+use crate::meta::repl::tests::hostile_input::mutations::envelope_with_generation;
 use crate::meta::repl::{
     decode_receipt, encode_receipt, receipt_id, ReceiptBinding, ReceiptCounterDelta, ReceiptOp,
     ReceiptPhase, ReceiptTimestamp, ReceiptVersionMapping, ReplicationReceipt, MAX_RECEIPT_EVENTS,
@@ -142,23 +144,19 @@ fn decode_rejects_trailing_bytes() {
 }
 
 #[test]
-fn decode_rejects_v1_tagged_receipt() {
-    // Tuple version 1 never shipped a writer; the codec bumped to 2 so the
-    // same binary that writes a receipt can always recover it. A v1-tagged
-    // envelope must fail closed.
+fn decode_rejects_retired_generation() {
+    // A record written before the Postcard migration carries no generation
+    // byte at all, so the previous generation is refused rather than
+    // re-interpreted.
     let receipt = full_receipt();
-    let bytes = crate::meta::MetaEnvelope::new((1u16, receipt.clone()))
-        .encode()
-        .unwrap();
+    let bytes = envelope_with_generation(1, &receipt);
     assert!(decode_receipt(&receipt_id(&receipt), &bytes).is_err());
 }
 
 #[test]
-fn decode_rejects_unknown_version() {
+fn decode_rejects_unknown_generation() {
     let receipt = full_receipt();
-    let bytes = crate::meta::MetaEnvelope::new((7u16, receipt.clone()))
-        .encode()
-        .unwrap();
+    let bytes = envelope_with_generation(7, &receipt);
     assert!(decode_receipt(&receipt_id(&receipt), &bytes).is_err());
 }
 
@@ -172,6 +170,27 @@ fn decode_rejects_oversized_receipt() {
         })
         .collect();
     assert!(encode_receipt(&receipt).is_err());
+}
+
+/// One transaction may carry more operations than a batch may carry events.
+#[test]
+fn one_event_of_many_operations_round_trips() {
+    let mut receipt = full_receipt();
+    let op = receipt.ops[0].clone();
+    receipt.ops = vec![op; MAX_RECEIPT_EVENTS + 904];
+    receipt.ops_per_event = vec![receipt.ops.len() as u32 - 1, 1];
+    let bytes = encode_receipt(&receipt).unwrap();
+    assert!(decode_receipt(&receipt_id(&receipt), &bytes).unwrap() == receipt);
+}
+
+/// What the reader would refuse is never handed to the writer.
+#[test]
+fn a_record_above_its_cap_is_refused_before_it_is_stored() {
+    let receipt = full_receipt();
+    let len = encode_receipt(&receipt).unwrap().len();
+    assert!(encode_within(&receipt, len).is_ok());
+    let error = encode_within(&receipt, len - 1).unwrap_err().to_string();
+    assert!(error.contains("budget"), "wrong refusal: {error}");
 }
 
 #[test]

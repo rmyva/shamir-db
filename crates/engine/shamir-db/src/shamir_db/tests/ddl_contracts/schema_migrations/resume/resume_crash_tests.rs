@@ -8,6 +8,7 @@
 //! acquire(1), intent(2), complete(3), applied(4), release(5), and arming
 //! `skip = 2k-2, n = 1` fails the run exactly BEFORE append `k` is written.
 
+use crate::shamir_db::dict_scope::field_scope;
 use std::time::Duration;
 
 use shamir_query_builder::batch::Batch;
@@ -22,7 +23,7 @@ use super::super::helpers::on_big_stack;
 use super::helpers::{
     apply_request, assert_code, completions_for, empty_predecessor, field, identity, journal_kinds,
     journal_prefix, persistent_owner_db, persistent_owner_db_fjall_repo, reopen_owner_db,
-    run_apply, str_field, submission,
+    run_apply, str_field, submission, submission_with_fields,
 };
 use crate::shamir_db::system_store::JournalEventKind;
 use crate::shamir_db::ShamirDb;
@@ -30,18 +31,19 @@ use crate::shamir_db::ShamirDb;
 async fn create_table(db: &ShamirDb, name: &str) {
     let mut b = Batch::new();
     b.op("ct", ddl::create_table(name).build());
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     db.execute_as(super::helpers::OWNER, "testdb", &request)
         .await
         .unwrap();
 }
 
 /// A two-operation body: create a table, then an index on it.
-fn multi_op_body() -> SchemaMigrationBody {
+fn multi_op_body(scope: &dyn shamir_query_builder::dict::FieldResolver) -> SchemaMigrationBody {
     let create = ddl::create_table("items_1").build();
     let index = ddl::create_index("ix_items_name", "items_1")
         .field("name")
-        .build();
+        .build(scope)
+        .unwrap();
     SchemaMigration::new("alpha-001", 1, "multi operation migration")
         .op(create)
         .expect("typed create-table operation is admitted")
@@ -279,14 +281,80 @@ async fn crash_after_create_effect_before_completion_resumes_without_replaying()
     assert!(db.get_db("testdb").unwrap().has_table("main", "items_1"));
 }
 
+#[test]
+fn resume_accepts_a_created_table_only_with_the_rules_of_its_operation() {
+    on_big_stack(|| async {
+        for with_rules in [true, false] {
+            let (dir, db) = persistent_owner_db_fjall_repo().await;
+            let scope = field_scope(&db, "testdb", "main", &["name"]).await;
+            // A client's touch is durable before it replies; so must this id be.
+            db.resolve_repo_interner("testdb", "main")
+                .await
+                .expect("interner")
+                .persist()
+                .await
+                .expect("durable ids");
+            let rule = ddl::field(["name"])
+                .string()
+                .build(scope.resolver.as_ref())
+                .expect("build rule");
+            let create = ddl::create_table("items_1").schema([rule.clone()]);
+            let migration = SchemaMigration::new("alpha-001", 1, "create with rules")
+                .op(create.build())
+                .expect("typed create-table operation is admitted")
+                .build()
+                .expect("test migration body is valid");
+            journal_prefix(
+                &db,
+                &migration,
+                &[(
+                    JournalEventKind::OperationIntent,
+                    0,
+                    Some("pre_state=absent"),
+                )],
+            )
+            .await;
+            let mut b = Batch::new();
+            b.scopes([scope.scope.clone()]);
+            b.create_table(
+                "ct",
+                ddl::create_table("items_1").schema(with_rules.then_some(rule)),
+            );
+            db.execute_as(super::helpers::OWNER, "testdb", &b.try_build().unwrap())
+                .await
+                .unwrap();
+            drop(db);
+
+            let db = reopen_owner_db(&dir).await;
+            let target = identity(&db).await;
+            let resumed = run_apply(
+                &db,
+                apply_request(&target, empty_predecessor(), 0, submission(&migration)),
+            )
+            .await;
+            if with_rules {
+                let value = resumed.expect("the table carries the operation's rules");
+                assert_eq!(str_field(&value, "status"), "applied");
+            } else {
+                assert_code(
+                    resumed.expect_err("a table without the rules is not this effect"),
+                    "schema_migration_in_doubt",
+                );
+            }
+        }
+    })
+}
+
 #[tokio::test]
 async fn crash_after_index_effect_before_completion_resumes_without_replaying() {
-    let (dir, db) = persistent_owner_db().await;
+    let (dir, db) = persistent_owner_db_fjall_repo().await;
     create_table(&db, "items_1").await;
+    let scope = field_scope(&db, "testdb", "main", &["name"]).await;
     let migration = SchemaMigration::new("alpha-001", 1, "index migration")
         .op(ddl::create_index("ix_items_name", "items_1")
             .field("name")
-            .build())
+            .build(scope.resolver.as_ref())
+            .unwrap())
         .expect("typed create-index operation is admitted")
         .build()
         .expect("test migration body is valid");
@@ -310,12 +378,14 @@ async fn crash_after_index_effect_before_completion_resumes_without_replaying() 
         "ix",
         ddl::create_index("ix_items_name", "items_1")
             .field("name")
-            .build(),
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    effect.scopes([scope.scope.clone()]);
     db.execute_as(
         super::helpers::OWNER,
         "testdb",
-        &effect.to_request_via_msgpack().unwrap(),
+        &effect.try_build().unwrap(),
     )
     .await
     .unwrap();
@@ -327,7 +397,12 @@ async fn crash_after_index_effect_before_completion_resumes_without_replaying() 
     let target = identity(&db).await;
     let value = run_apply(
         &db,
-        apply_request(&target, empty_predecessor(), 0, submission(&migration)),
+        apply_request(
+            &target,
+            empty_predecessor(),
+            0,
+            submission_with_fields(&migration, "main", scope.resolver.as_ref(), &["name"]),
+        ),
     )
     .await
     .expect("absent at intent and present now proves the index create applied");
@@ -380,7 +455,7 @@ async fn crash_after_rename_effect_resumes_and_appends_the_completion_without_re
     db.execute_as(
         super::helpers::OWNER,
         "testdb",
-        &effect.to_request_via_msgpack().unwrap(),
+        &effect.try_build().unwrap(),
     )
     .await
     .unwrap();
@@ -439,8 +514,9 @@ async fn crash_after_rename_effect_resumes_and_appends_the_completion_without_re
 
 #[tokio::test]
 async fn crash_between_operations_resumes_completed_op_without_replay_and_runs_the_next() {
-    let (dir, db) = persistent_owner_db().await;
-    let migration = multi_op_body();
+    let (dir, db) = persistent_owner_db_fjall_repo().await;
+    let scope = field_scope(&db, "testdb", "main", &["name"]).await;
+    let migration = multi_op_body(scope.resolver.as_ref());
 
     // Crash built directly in the journal (see `journal_prefix`): the crash
     // point must not depend on how many durable tails a DDL effect spends.
@@ -466,10 +542,28 @@ async fn crash_between_operations_resumes_completed_op_without_replay_and_runs_t
     create_table(&db, "items_1").await;
     drop(db);
     let db = reopen_owner_db(&dir).await;
+    // The resumed apply re-canonicalizes the submitted body against the LIVE
+    // repository dictionary of the REOPENED repo (§11 pinned dictionaries are
+    // built from the repo interner), so the migrated field must be registered
+    // there too: `field_scope` touches `name` in the reopened repo's interner
+    // the same way the pre-crash fixture did, and the identical submission is
+    // lowered through that resolver (a fresh interner assigns `name` the same
+    // id, so the checksum is unchanged).
+    let resumed_scope = field_scope(&db, "testdb", "main", &["name"]).await;
     let target = identity(&db).await;
     let value = run_apply(
         &db,
-        apply_request(&target, empty_predecessor(), 0, submission(&migration)),
+        apply_request(
+            &target,
+            empty_predecessor(),
+            0,
+            submission_with_fields(
+                &migration,
+                "main",
+                resumed_scope.resolver.as_ref(),
+                &["name"],
+            ),
+        ),
     )
     .await
     .expect("the identical submission resumes between the operations");
@@ -603,7 +697,7 @@ async fn unprovable_rename_stays_in_doubt_and_blocks_later_operations() {
     db.execute_as(
         super::helpers::OWNER,
         "testdb",
-        &effect.to_request_via_msgpack().unwrap(),
+        &effect.try_build().unwrap(),
     )
     .await
     .unwrap();

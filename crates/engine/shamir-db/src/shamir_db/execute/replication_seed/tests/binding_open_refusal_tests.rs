@@ -9,8 +9,6 @@
 //! the recovery tests it does NOT need `#[cfg(unix)]` and runs on every
 //! platform.
 
-use shamir_types::mpack;
-
 use super::binding_lifecycle_tests::{create_profile, seed_row, setup, subscription_row_opt};
 use crate::query::write::SetOp;
 use crate::query::TableRef;
@@ -90,8 +88,21 @@ async fn open_after_persisting(
             .to_string();
         let set_op = SetOp {
             set: TableRef::new("subscriptions"),
-            key: mpack!({"name": @(QueryValue::Str(name))}),
-            value: row,
+            key: crate::shamir_db::system_store::dval_map1(
+                shamir.system_store(),
+                &table,
+                "name",
+                QueryValue::Str(name),
+            )
+            .await
+            .unwrap(),
+            value: crate::shamir_db::system_store::dval_from_qv(
+                shamir.system_store(),
+                &table,
+                &row,
+            )
+            .await
+            .unwrap(),
         };
         shamir
             .system_store()
@@ -248,7 +259,7 @@ async fn binding_cancellation_dropped_at_final_write_boundary_leaves_pending_dur
     let mut b = Batch::new();
     b.id(2);
     b.op("sub", subscription("sub", "tcp://peer:9000", "pub", "prof"));
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     let mut create = Box::pin(shamir.execute("testdb", &request));
     let mut wait = Box::pin(shamir.final_write_arrived.notified());
     // Biased order polls `wait` first, so the seam's notify_one cannot be

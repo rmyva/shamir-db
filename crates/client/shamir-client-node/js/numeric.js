@@ -1,0 +1,161 @@
+// The optional peer `@shamir/client`: its numeric executor lowers names to ids
+// and back, its builders make the requests. One executor per client.
+
+'use strict';
+
+const { peerDependencies } = require('../package.json');
+
+const PEER = '@shamir/client';
+const MIN_I64 = -(1n << 63n);
+const MAX_U64 = (1n << 64n) - 1n;
+
+/**
+ * `true` for an object copied member by member. A built-in, an object with
+ * `toJSON` and a class instance without own members are passed on as they are:
+ * a copy would be another value, and `@shamir/client` refuses the original.
+ */
+function isCopyable(value) {
+  if (Object.prototype.toString.call(value) !== '[object Object]') return false;
+  if (typeof value.toJSON === 'function') return false;
+  const prototype = Object.getPrototypeOf(value);
+  // Any realm's `Object.prototype` has no prototype of its own.
+  return prototype === null || Object.getPrototypeOf(prototype) === null
+    || Object.keys(value).length > 0;
+}
+
+/**
+ * Copy of a request taken before the first `await`, so later changes by the
+ * caller are not sent; refuses integers the wire cannot carry.
+ */
+function snapshot(value) {
+  if (typeof value === 'bigint' && (value < MIN_I64 || value > MAX_U64)) {
+    throw new RangeError('BigInt outside MessagePack int64/uint64 range');
+  }
+  if (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)) {
+    throw new RangeError('Unsafe integer Number; use BigInt');
+  }
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (Array.isArray(value)) return value.map(snapshot);
+  if (value !== null && typeof value === 'object') {
+    if (!isCopyable(value)) return value;
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, snapshot(item)]));
+  }
+  return value;
+}
+
+/** Integers that are exact as `number` become one; the rest stay `bigint`. */
+function publicNumbers(value) {
+  if (typeof value === 'bigint') {
+    return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number(value) : value;
+  }
+  if (ArrayBuffer.isView(value)) return value;
+  if (Array.isArray(value)) return value.map(publicNumbers);
+  if (value !== null && typeof value === 'object') {
+    const out = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, publicNumbers(item)]));
+    // What the SDK attaches out of band (the checked grants) travels with it.
+    for (const symbol of Object.getOwnPropertySymbols(value)) {
+      Object.defineProperty(out, symbol, Object.getOwnPropertyDescriptor(value, symbol));
+    }
+    return out;
+  }
+  return value;
+}
+
+/** `true` when the failed import is of the peer itself, not of something it needs. */
+function isPeerMissing(error) {
+  if (error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') return /@shamir[\\/]client/.test(error.message);
+  return error.code === 'ERR_MODULE_NOT_FOUND' &&
+    /Cannot find (?:package|module) '[^']*@shamir[\\/]client/.test(error.message);
+}
+
+function peerImport(load) {
+  let module;
+  return () => {
+    module ??= load().catch((error) => {
+      module = undefined;
+      if (!isPeerMissing(error)) throw error;
+      const version = peerDependencies[PEER];
+      throw new Error(
+        `this call needs ${PEER} ${version}, the optional peer dependency that turns field names ` +
+          `into ids: npm install ${PEER}@${version} (release file shamir-client-ts-<tag>.tgz)`,
+        { cause: error },
+      );
+    });
+    return module;
+  };
+}
+
+const importNumeric = peerImport(() => import('@shamir/client/numeric'));
+let numericModule;
+let numericFailure;
+/** `@shamir/client/numeric`: the executor. */
+const loadNumeric = () => importNumeric().then(
+  (module) => (numericModule = module),
+  (error) => {
+    numericFailure = error;
+    throw error;
+  },
+);
+const importSdk = peerImport(() => import('@shamir/client'));
+let sdkModule;
+let sdkFailure;
+/** `@shamir/client`: the builders, the facade and the cursor iterator. */
+const loadSdk = () => importSdk().then(
+  (module) => (sdkModule = module),
+  (error) => {
+    sdkFailure = error;
+    throw error;
+  },
+);
+
+function loaded(module, failure) {
+  if (module === undefined) {
+    throw failure ?? new Error(`${PEER} is not loaded: connect with this package first`);
+  }
+  return module;
+}
+
+/** The loaded `@shamir/client`, for the calls that cannot wait for it. */
+const requireSdk = () => loaded(sdkModule, sdkFailure);
+/** The loaded `@shamir/client/numeric`, likewise. */
+const requireNumeric = () => loaded(numericModule, numericFailure);
+
+/**
+ * One executor, and so one dictionary cache, per client instance.
+ * `transportOf(client)` gives the native calls it sends through;
+ * `deliveredOf(client)` the dictionaries its authorization delivered, which
+ * seed the cache.
+ */
+function executorCache(transportOf, deliveredOf = () => undefined) {
+  const executors = new WeakMap();
+  const caches = new WeakMap();
+  const executorFor = (client) => {
+    let executor = executors.get(client);
+    if (executor === undefined) {
+      executor = loadNumeric().then(({ createNumericExecutor, DictionaryCache, decodeDictionarySnapshots }) => {
+        const cache = new DictionaryCache();
+        const delivered = deliveredOf(client);
+        if (delivered !== undefined) cache.applySnapshots(decodeDictionarySnapshots(delivered));
+        caches.set(client, cache);
+        return createNumericExecutor(transportOf(client), cache);
+      });
+      executors.set(client, executor);
+      executor.catch(() => executors.delete(client));
+    }
+    return executor;
+  };
+  /** The cache of the executor of `client`, once it exists. */
+  executorFor.dictionariesOf = (client) => caches.get(client);
+  return executorFor;
+}
+
+module.exports = {
+  snapshot,
+  publicNumbers,
+  loadNumeric,
+  loadSdk,
+  requireSdk,
+  requireNumeric,
+  executorCache,
+};

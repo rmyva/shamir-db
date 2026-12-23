@@ -47,11 +47,7 @@ const SECRET_LINE_MAX_BYTES: usize = 4096;
 
 /// Fixed messages and codes shared by the probes in this folder.
 pub(in crate::shell_tests) const DENIED: &str = "permission denied by the server";
-pub(in crate::shell_tests) const UNKNOWN_RESOURCE: &str =
-    "the addressed resource does not exist on this server";
 pub(in crate::shell_tests) const CONNECT_FAILURE: &str = "connection to the server failed";
-pub(in crate::shell_tests) const TOKEN_SUBSET: &str =
-    "token sessions expose only the read-only shell subset; log in with SCRAM for this command";
 
 // ── Child entry ──────────────────────────────────────────────────────
 
@@ -236,7 +232,12 @@ pub(in crate::shell_tests) fn record(run: &ShellRun, command: &str) -> Value {
 }
 
 pub(in crate::shell_tests) fn result(run: &ShellRun, command: &str, op: Option<&str>) -> Value {
-    assert_eq!(run.exit_code, 0, "{command}: expected success");
+    assert_eq!(
+        run.exit_code,
+        0,
+        "{command}: expected success; stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     let value = record(run, command);
     assert!(value["kind"].as_str() == Some("result"), "expected result");
     assert!(

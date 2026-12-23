@@ -27,6 +27,7 @@ use bytes::Bytes;
 use futures::Stream;
 
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
@@ -132,6 +133,11 @@ impl Store for ReadCountingStore {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
+fn id_path(key: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(key).expect("interned field id")])
+        .expect("single-segment field path")
+}
+
 fn make_stores() -> (Arc<dyn Store>, Arc<dyn Store>) {
     let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
@@ -185,11 +191,11 @@ fn build_building_functional_backend(
 /// `create_index_v2` path (as opposed to `build_building_functional_backend`'s
 /// direct backend construction) — mirrors
 /// `index2_create_barrier_tests::functional_lower_op`.
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: IdPath) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![field],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -312,6 +318,7 @@ async fn degraded_index_count_live_in_progress_create_index2_not_degraded() {
         .await
         .unwrap();
     let name_field = key_id(&tbl, "name").await;
+    let name_path = id_path(name_field);
 
     for n in ["Alice", "Bob", "Carol"] {
         tbl.insert(&str_record(name_field, n)).await.unwrap();
@@ -323,7 +330,7 @@ async fn degraded_index_count_live_in_progress_create_index2_not_degraded() {
     let tbl_c = tbl.clone();
     let create = tokio::spawn(async move {
         tbl_c
-            .create_index_v2(&functional_lower_op("lower_name", "t", "name"))
+            .create_index_v2(&functional_lower_op("lower_name", "t", name_path))
             .await
     });
 
@@ -404,6 +411,11 @@ async fn degraded_index_count_unrelated_in_flight_create_does_not_mask_stuck_ind
         .find_by_name_interned(sorted_id)
         .expect("by_id sorted index registered");
     stuck.state = IndexState::Building;
+    // `register` is add-if-absent (#2205): drop first, as the doctor repair does.
+    tbl.sorted_indexes()
+        .drop_index(sorted_id, None, None)
+        .await
+        .unwrap();
     tbl.sorted_indexes().register(stuck).await.unwrap();
 
     assert_eq!(
@@ -418,10 +430,11 @@ async fn degraded_index_count_unrelated_in_flight_create_does_not_mask_stuck_ind
     // 0 to the raw tally while genuinely holding the in-flight guard.
     let hook = Arc::new(Index2BackfillPauseHook::new());
     tbl.set_create_index2_backfill_hook(Some(Arc::clone(&hook)));
+    let name_path = id_path(key_id(&tbl, "name").await);
     let tbl_c = tbl.clone();
     let create = tokio::spawn(async move {
         tbl_c
-            .create_index_v2(&functional_lower_op("lower_name", "t", "name"))
+            .create_index_v2(&functional_lower_op("lower_name", "t", name_path))
             .await
     });
     hook.wait_until_parked().await;

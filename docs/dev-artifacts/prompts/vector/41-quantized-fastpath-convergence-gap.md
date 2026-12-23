@@ -2,7 +2,7 @@
 
 # Post-VR-8 — quantized-fast-path convergence undercounting (#433)
 
-> Ты — агент `@oh` в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Область:
+> Ты — агент `@oh` в S.H.A.M.I.R. (Rust DB), $REPO. Область:
 > `crates/shamir-index/src/vector/hnsw_adapter.rs` (методы `upsert`,
 > `upsert_batch`, `backfill_if_absent`) + их тесты.
 

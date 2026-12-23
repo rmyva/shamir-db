@@ -3,9 +3,10 @@
  * (T9-8c, matrix rows 1b, 6d, 6e): `profile: plain` listeners —
  * `kind: tcp` on loopback and `kind: unix` (socket path / named pipe).
  *
- * Covers sessions, small query round-trips, resumption tickets crossing
- * listeners (plain TCP -> TLS TCP allowed, TLS TCP -> plain TCP refused as a downgrade), resume over IPC, and rejection paths
- * (bogus ticket, non-loopback host refused before connecting).
+ * Covers sessions, small query round-trips, reconnect (in-memory handle +
+ * holder; no tickets) crossing listeners and binding modes (plain ↔ TLS
+ * mismatch refused), reconnect over IPC, and rejection paths
+ * (bogus handle, non-loopback host refused before connecting).
  *
  * The whole file is skipped when no release server binary exists
  * (`describe.skipIf(!SERVER_AVAILABLE)`).
@@ -14,7 +15,16 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
 import type { ShamirClient } from '../../../index.js';
-import { connect, connectLocal, resume, resumeLocal, Query, Batch } from '../../../index.js';
+import {
+  connect,
+  connectLocal,
+  reconnect,
+  reconnectLocal,
+  ReconnectRequiredError,
+  SessionHandle,
+  Query,
+  Batch,
+} from '../../../index.js';
 import {
   SERVER_AVAILABLE,
   HOST,
@@ -27,10 +37,10 @@ import {
   seed,
 } from '../../e2e-harness.js';
 import type { MultiServerHandle } from '../../e2e-harness.js';
-import { FailureRecorder, withFailureDiagnostics } from '../token/support/failure-diagnostics.js';
+import { FailureRecorder, withFailureDiagnostics } from '../support/failure-diagnostics.js';
 
 describe.skipIf(!SERVER_AVAILABLE)(
-  'e2e plain TCP + IPC session and resume (requires release binary)',
+  'e2e plain TCP + IPC session and reconnect (requires release binary)',
   () => {
     let server: MultiServerHandle | null = null;
     let admin: ShamirClient | null = null;
@@ -46,6 +56,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
         username: ADMIN_USER,
         password: ADMIN_PASSWORD,
         transport: 'tcp-plain',
+        acceptNewHost: true,
       }));
     }, 60_000);
 
@@ -77,54 +88,53 @@ describe.skipIf(!SERVER_AVAILABLE)(
       expect(ids).toEqual(['n1', 'n2']);
     }, 30_000);
 
-    it('resume over plain loopback TCP', async () => {
-      const ticket = admin!.resumptionTicket();
-      expect(ticket).toBeInstanceOf(Uint8Array);
-      expect(ticket!.length).toBeGreaterThan(0);
+    it('reconnect over plain loopback TCP: identity preserved, generation incremented', async () => {
+      const handle = admin!.sessionHandle();
+      const generationBefore = admin!.generation();
+      const identityBefore = admin!.sessionId();
 
-      const resumed = await resume({
+      const reconnected = await reconnect({
         host: HOST,
         port: server!.tcpPlainPort,
-        ticket: ticket!,
-        serverPubKey: admin!.serverPubKeyPin(),
+        ...admin!.reconnectState(),
         transport: 'tcp-plain',
       });
       try {
-        expect(await resumed.ping()).toBeDefined();
-        expect(resumed.sessionId().length).toBe(32);
-        expect(Buffer.from(resumed.sessionId()).equals(Buffer.from(admin!.sessionId()))).toBe(false);
+        expect(await reconnected.ping()).toBeDefined();
+        expect(reconnected.sessionId().length).toBe(32);
+        // Same activation identity; the session HANDLE is the fresh one.
+        expect(Buffer.from(reconnected.sessionId()).equals(Buffer.from(identityBefore))).toBe(true);
+        expect(reconnected.generation()).toBe(generationBefore + 1n);
+        expect(reconnected.sessionHandle().toWireString()).not.toBe(handle.toWireString());
       } finally {
-        try { await resumed.close(); } catch { /* ok */ }
+        try { await reconnected.close(); } catch { /* ok */ }
       }
     }, 30_000);
 
-    // The server refuses a resume whose channel binding is WEAKER than the one the ticket was
-    // issued under (anti-downgrade: plain 0x00 < browser 0x02 < TLS exporter 0x01 in strength).
-    it('ticket crossing: plain ticket resumes over TLS TCP; TLS ticket is refused over plain TCP', async () => {
+    // The server refuses a reconnect whose connection binding MODE differs
+    // from the one the session handle was issued under (no ticket exists, so
+    // every reconnect must bind to the same class of listener; a mismatch
+    // surfaces as `ReconnectRequiredError` — primary login required).
+    it('binding crossing: plain-session reconnect is refused over TLS TCP and vice versa', async () => {
       const plainClient = await connect({
         host: HOST,
         port: server!.tcpPlainPort,
         username: ADMIN_USER,
         password: ADMIN_PASSWORD,
         transport: 'tcp-plain',
+        acceptNewHost: true,
       });
       try {
-        // Plain ticket -> TLS TCP (an upgrade: allowed).
-        const plainTicket = plainClient.resumptionTicket();
-        expect(plainTicket!.length).toBeGreaterThan(0);
-        const overTls = await resume({
-          host: HOST,
-          port: server!.tcpPort,
-          ticket: plainTicket!,
-          serverPubKey: plainClient.serverPubKeyPin(),
-          transport: 'tcp',
-          tls: { ca: server!.caPem },
-        });
-        try {
-          expect(await overTls.ping()).toBeDefined();
-        } finally {
-          try { await overTls.close(); } catch { /* ok */ }
-        }
+        // Plain-session handle -> TLS TCP listener: binding-mode mismatch.
+        await expect(
+          reconnect({
+            host: HOST,
+            port: server!.tcpPort,
+            ...plainClient.reconnectState(),
+            transport: 'tcp',
+            tls: { ca: server!.caPem },
+          }),
+        ).rejects.toBeInstanceOf(ReconnectRequiredError);
       } finally {
         try { await plainClient.close(); } catch { /* ok */ }
       }
@@ -138,63 +148,61 @@ describe.skipIf(!SERVER_AVAILABLE)(
         ADMIN_PASSWORD,
       );
       try {
-        const tlsTicket = tlsClient.resumptionTicket();
-        expect(tlsTicket!.length).toBeGreaterThan(0);
-        // TLS-exporter ticket -> plain TCP (a downgrade: refused).
+        // TLS-exporter session handle -> plain TCP listener: mismatch again.
         await expect(
-          resume({
+          reconnect({
             host: HOST,
             port: server!.tcpPlainPort,
-            ticket: tlsTicket!,
-            serverPubKey: tlsClient.serverPubKeyPin(),
+            ...tlsClient.reconnectState(),
             transport: 'tcp-plain',
           }),
-        ).rejects.toThrow();
+        ).rejects.toBeInstanceOf(ReconnectRequiredError);
       } finally {
         try { await tlsClient.close(); } catch { /* ok */ }
       }
     }, 30_000);
 
-    it('IPC session then resume over IPC', async () => {
+    it('IPC session then reconnectLocal over IPC', async () => {
       const first = await connectLocal({
         addr: server!.ipcAddr,
         username: ADMIN_USER,
         password: ADMIN_PASSWORD,
+        acceptNewHost: true,
       });
       try {
-        const ticket = first.resumptionTicket();
-        expect(ticket).toBeInstanceOf(Uint8Array);
-        expect(ticket!.length).toBeGreaterThan(0);
+        const handle = first.sessionHandle();
+        const generationBefore = first.generation();
+        const identityBefore = first.sessionId();
 
-        const resumed = await resumeLocal({
+        const reconnected = await reconnectLocal({
           addr: server!.ipcAddr,
-          ticket: ticket!,
-          serverPubKey: first.serverPubKeyPin(),
+          ...first.reconnectState(),
         });
         try {
-          expect(await resumed.ping()).toBeDefined();
-          expect(resumed.sessionId().length).toBe(32);
-          expect(Buffer.from(resumed.sessionId()).equals(Buffer.from(first.sessionId()))).toBe(false);
+          expect(await reconnected.ping()).toBeDefined();
+          expect(reconnected.sessionId().length).toBe(32);
+          expect(Buffer.from(reconnected.sessionId()).equals(Buffer.from(identityBefore))).toBe(true);
+          expect(reconnected.generation()).toBe(generationBefore + 1n);
+          expect(reconnected.sessionHandle().toWireString()).not.toBe(handle.toWireString());
         } finally {
-          try { await resumed.close(); } catch { /* ok */ }
+          try { await reconnected.close(); } catch { /* ok */ }
         }
       } finally {
         try { await first.close(); } catch { /* ok */ }
       }
     }, 30_000);
 
-    it('resume over plain TCP rejects a wrong ticket', async () => {
-      const ticket = new Uint8Array(96);
-      for (let i = 0; i < ticket.length; i += 1) ticket[i] = 0xde;
+    it('reconnect over plain TCP rejects a bogus handle with ReconnectRequiredError', async () => {
+      const bogus = SessionHandle.fromBytes(new Uint8Array(32).fill(0xde));
       await expect(
-        resume({
+        reconnect({
           host: HOST,
           port: server!.tcpPlainPort,
-          ticket,
-          serverPubKey: admin!.serverPubKeyPin(),
+          ...admin!.reconnectState(),
+          handle: bogus,
           transport: 'tcp-plain',
         }),
-      ).rejects.toThrow();
+      ).rejects.toBeInstanceOf(ReconnectRequiredError);
     }, 30_000);
 
     it('non-loopback host is refused before connecting', async () => {

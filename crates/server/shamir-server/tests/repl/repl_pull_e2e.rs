@@ -29,18 +29,23 @@ use crate::common;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::admin::DictionaryReceipt;
+use shamir_query_types::read::receipts::TypedReplyDto;
+use shamir_query_types::read::{OpSlot, QueryRecord};
+use shamir_query_types::wire::codec::wire_decode;
+use shamir_query_types::wire::replicated::ReplicatedEvent as WireReplicatedEvent;
+use shamir_query_types::wire::WireFaultCode;
 use tempfile::TempDir;
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
-use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
+use shamir_connect::common::envelope::ResponseEnvelope;
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
+
+use shamir_scram_test_support::{decode_auth_ok, Activation, Binding, HeldSession};
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 use shamir_transport_tcp::tls::{
@@ -69,44 +74,9 @@ struct WireAuthInit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WireChallenge {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
 struct WireClientProof {
     #[serde(with = "serde_bytes")]
     client_proof: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireAuthOk {
-    #[serde(with = "serde_bytes")]
-    server_signature: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    server_pub_key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    identity_sig: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    session_id: Vec<u8>,
-    expires_at_ns: u64,
-    #[serde(default, with = "serde_bytes")]
-    resumption_ticket: Vec<u8>,
-    #[serde(default)]
-    resumption_expires_at_ns: u64,
-    #[serde(default)]
-    server_query_version: u8,
-    #[serde(default)]
-    _rotation_in_progress: Option<shamir_connect::common::wire::RotationInProgressWire>,
-    #[serde(default)]
-    _kdf_upgrade_required: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -116,7 +86,7 @@ struct WireAuthOk {
 /// Send `req`, read back the decoded `DbResponse`, echoing `request_id`.
 async fn roundtrip<R, W>(
     req: &DbRequest,
-    sid: [u8; 32],
+    sid: HeldSession,
     next_rid: &mut u32,
     w: &mut W,
     r: &mut R,
@@ -125,12 +95,12 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let bytes = rmp_serde::to_vec_named(req).expect("encode req");
+    let bytes = shamir_query_types::wire::codec::wire_encode(req).expect("encode req");
     let rid = *next_rid;
     *next_rid += 1;
-    let envelope = RequestEnvelope::new(sid, Some(rid), bytes);
-    let envelope_bytes = envelope.to_msgpack().expect("envelope encode");
-    write_frame(w, &envelope_bytes).await.expect("send request");
+    write_frame(w, &sid.request(rid, bytes))
+        .await
+        .expect("send request");
     let resp_bytes = tokio::time::timeout(
         Duration::from_secs(10),
         read_frame(r, MAX_FRAME_SIZE_DEFAULT),
@@ -140,18 +110,114 @@ where
     .expect("read response");
     let resp_envelope = ResponseEnvelope::from_msgpack(&resp_bytes).expect("response envelope");
     assert_eq!(resp_envelope.request_id, Some(rid), "request_id echoed");
-    rmp_serde::from_slice(&resp_envelope.res).expect("decode DbResponse")
+    shamir_query_types::wire::codec::wire_decode(&resp_envelope.res).expect("decode DbResponse")
+}
+
+/// The delivered `sku`/`qty` repo dictionary scope, built through the real
+/// numeric op-60 dump and op-61 touch replies (server-issued incarnation and
+/// field ids; never stub ids the server interner does not know).
+async fn repo_dictionary<R, W>(
+    db: &str,
+    repo: &str,
+    sid: HeldSession,
+    next_rid: &mut u32,
+    w: &mut W,
+    r: &mut R,
+) -> std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    const FIELDS: [&str; 2] = ["sku", "qty"];
+    let mut dump_batch = shamir_query_builder::batch::Batch::new();
+    dump_batch.id(20);
+    dump_batch.op(
+        "dump",
+        shamir_query_builder::ddl::interner_dump().repo(repo),
+    );
+    let req = DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: db.into(),
+        batch: dump_batch.build(),
+    };
+    let resp = roundtrip(&req, sid, next_rid, w, r).await;
+    let DbResponse::Batch { response } = resp else {
+        panic!("interner dump: {resp:?}");
+    };
+    let record = response
+        .results
+        .get(&OpSlot(0))
+        .and_then(|result| result.records.first())
+        .expect("interner dump returned a record");
+    let QueryRecord::TypedReply(dto) = record else {
+        panic!("interner dump must arrive as the typed DictionaryReceipt, got {record:?}");
+    };
+    let TypedReplyDto::DictionaryReceipt(DictionaryReceipt::Dump(dump)) = &**dto else {
+        panic!("interner dump reply mismatch: {dto:?}");
+    };
+
+    let mut touch_batch = shamir_query_builder::batch::Batch::new();
+    touch_batch.id(21);
+    touch_batch.op(
+        "touch",
+        shamir_query_builder::ddl::interner_touch(FIELDS.iter().copied())
+            .repo(repo)
+            .incarnation(dump.incarnation),
+    );
+    let req = DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: db.into(),
+        batch: touch_batch.build(),
+    };
+    let resp = roundtrip(&req, sid, next_rid, w, r).await;
+    let DbResponse::Batch { response } = resp else {
+        panic!("interner touch: {resp:?}");
+    };
+    let record = response
+        .results
+        .get(&OpSlot(0))
+        .and_then(|result| result.records.first())
+        .expect("interner touch returned a record");
+    let QueryRecord::TypedReply(dto) = record else {
+        panic!("interner touch must arrive as the typed DictionaryReceipt, got {record:?}");
+    };
+    let TypedReplyDto::DictionaryReceipt(DictionaryReceipt::Touch(touch)) = &**dto else {
+        panic!("interner touch reply mismatch: {dto:?}");
+    };
+    assert_eq!(
+        touch.incarnation, dump.incarnation,
+        "dictionary incarnation moved between dump and touch"
+    );
+    assert_eq!(
+        touch.ids.len(),
+        FIELDS.len(),
+        "touch returns one id per requested name"
+    );
+
+    let mut entries: Vec<(u64, String)> = dump
+        .entries
+        .iter()
+        .filter(|entry| !touch.ids.contains(&entry.0) && !FIELDS.contains(&entry.1.as_str()))
+        .cloned()
+        .collect();
+    for (name, id) in FIELDS.iter().zip(&touch.ids) {
+        entries.push((*id, (*name).to_string()));
+    }
+    std::rc::Rc::new(
+        shamir_query_builder::RepoDictionaryScope::from_entries(repo, dump.incarnation, &entries)
+            .expect("delivered dictionary is a bijection"),
+    )
 }
 
 type HalfStream = tokio_rustls::client::TlsStream<TcpStream>;
 
-/// Full TLS + SCRAM-Argon2id login. Returns `(session_id, read, write, next_rid)`.
+/// Full TLS + SCRAM-Argon2id login. Returns `(session, read, write, next_rid)`.
 async fn scram_login(
     server_addr: std::net::SocketAddr,
     username: &str,
     password: &[u8],
 ) -> (
-    [u8; 32],
+    HeldSession,
     tokio::io::ReadHalf<HalfStream>,
     tokio::io::WriteHalf<HalfStream>,
     u32,
@@ -178,7 +244,7 @@ async fn scram_login(
     let (mut r, mut w) = split(tls);
 
     // auth_init
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -193,26 +259,12 @@ async fn scram_login(
     let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT)
         .await
         .expect("read challenge");
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = common::decode_signed_challenge(&ch_bytes, &hs);
 
     // derive + send proof
     let mut password_buf = password.to_vec();
     let (proof, derived, am) = hs
-        .process_challenge(&challenge, &mut password_buf)
+        .process_challenge_version(&challenge, &mut password_buf, ProtocolVersion(2))
         .expect("process challenge");
     let proof_wire = WireClientProof {
         client_proof: proof.to_vec(),
@@ -225,7 +277,7 @@ async fn scram_login(
     let ok_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT)
         .await
         .expect("read auth_ok");
-    let ok_wire: WireAuthOk = rmp_serde::from_slice(&ok_bytes).unwrap();
+    let ok_wire = decode_auth_ok(&ok_bytes).unwrap();
 
     let mut sig32 = [0u8; 32];
     sig32.copy_from_slice(&ok_wire.server_signature);
@@ -242,8 +294,8 @@ async fn scram_login(
         identity_sig: id_sig,
         session_id,
         expires_at_ns: ok_wire.expires_at_ns,
-        resumption_ticket: Some(ok_wire.resumption_ticket.clone()),
-        resumption_expires_at_ns: Some(ok_wire.resumption_expires_at_ns),
+        resumption_ticket: None,
+        resumption_expires_at_ns: None,
         rotation_in_progress: None,
         kdf_upgrade_required: None,
     };
@@ -251,7 +303,20 @@ async fn scram_login(
     hs.process_auth_ok(&auth_ok, &derived, &am, |_pin| {})
         .expect("process auth_ok");
 
-    (session_id, r, w, 1)
+    let session = Activation::new(
+        &derived.client_key,
+        &am,
+        session_id,
+        Binding {
+            transport: TransportKind::Tcp,
+            mode: BindingMode::TlsExporter,
+            exporter,
+        },
+    )
+    .run(&mut r, &mut w)
+    .await;
+
+    (session, r, w, 1)
 }
 
 /// Graceful socket teardown.
@@ -264,7 +329,7 @@ async fn cleanup(w: &mut (impl AsyncWriteExt + Unpin), r: &mut (impl AsyncReadEx
 /// Build a `create_db` request issued against `default`.
 fn create_db_req(db_name: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("mkdb");
+    b.id(1);
     b.create_db("mk", shamir_query_builder::ddl::create_db(db_name));
     DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
@@ -276,7 +341,7 @@ fn create_db_req(db_name: &str) -> DbRequest {
 /// Build a `create_repo` + `create_table` request.
 fn create_repo_table_req(db_name: &str, repo: &str, table: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("setup");
+    b.id(2);
     b.create_repo("mr", shamir_query_builder::ddl::create_repo(repo));
     b.create_table("tb", shamir_query_builder::ddl::create_table(table));
     DbRequest::Execute {
@@ -290,14 +355,14 @@ fn create_repo_table_req(db_name: &str, repo: &str, table: &str) -> DbRequest {
 /// access path for the non-superuser `replicator` session. `session_id`
 /// is the signing session's bearer token — chmod is HMAC-gated (task #542).
 fn chmod_req(
-    session_id: [u8; 32],
+    session_id: HeldSession,
     db: &str,
     repo: Option<&str>,
     table: Option<&str>,
     mode: u16,
 ) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("chmod");
+    b.id(3);
     let res = match (repo, table) {
         (Some(r), Some(t)) => shamir_query_builder::ddl::res::table(db, r, t),
         (Some(r), None) => shamir_query_builder::ddl::res::store(db, r),
@@ -426,14 +491,13 @@ async fn repl_deny_by_default_no_replicator_role() {
     match resp {
         DbResponse::Repl(ReplResponse::Error {
             leader_epoch,
-            code,
-            message,
+            fault_code,
         }) => {
             assert_eq!(leader_epoch, 1, "default leader_epoch is 1");
-            assert_eq!(code, "bad_role", "deny-by-default: {message}");
-            assert!(
-                message.contains("replicator"),
-                "message should name the missing role: {message}",
+            assert_eq!(
+                fault_code,
+                WireFaultCode::AccessDenied,
+                "deny-by-default: {fault_code:?}"
             );
         }
         other => panic!("expected Repl(Error(bad_role)), got: {other:?}"),
@@ -454,7 +518,7 @@ async fn repl_deny_by_default_no_replicator_role() {
 /// `replicator` session:
 ///   1. `ReplHello` → `leader_epoch == 1`, `repos` contains `app/main`
 ///      with `current_version > 0`.
-///   2. `ReplPull { from_version: 0 }` → encoded `Vec<ChangelogEvent>`
+///   2. `ReplPull { from_version: 0 }` → numeric `Vec<ReplicatedEvent>` frames
 ///      containing changes on `items`, `current_version > 0`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repl_hello_and_pull_with_events() {
@@ -515,18 +579,29 @@ async fn repl_hello_and_pull_with_events() {
         );
     }
 
+    let dict = repo_dictionary(
+        db,
+        repo,
+        admin_sid,
+        &mut admin_rid,
+        &mut admin_w,
+        &mut admin_r,
+    )
+    .await;
+
     // --- Admin: write rows (each upsert commits → emits a changelog
     //     event). The journal writer is async, so we poll a ReplPull until
     //     events land. ---
     for i in 0..3u64 {
         let sku = format!("X{i}");
         let mut wb = shamir_query_builder::batch::Batch::new();
-        wb.id("write");
+        wb.id(100 + i);
         wb.transactional();
         wb.try_upsert(
             "ins",
             shamir_query_builder::write::upsert(table)
-                .key(mpack!({"sku": @(QueryValue::from(sku.clone()))}))
+                .scoped(dict.clone())
+                .key(shamir_query_builder::doc! { "sku" => sku.clone() })
                 .value(shamir_query_builder::doc! { "sku" => sku, "qty" => i as i64 }),
         )
         .unwrap();
@@ -536,9 +611,16 @@ async fn repl_hello_and_pull_with_events() {
             batch: wb.build(),
         };
         let resp = roundtrip(&req, admin_sid, &mut admin_rid, &mut admin_w, &mut admin_r).await;
+        let DbResponse::Batch { response } = resp else {
+            panic!("write {i}: {resp:?}");
+        };
+        let tx = response
+            .transaction
+            .as_ref()
+            .expect("transactional write reports transaction info");
         assert!(
-            matches!(resp, DbResponse::Batch { .. }),
-            "write {i}: {resp:?}"
+            tx.is_committed() && tx.error.is_none(),
+            "write {i} did not commit: {tx:?}",
         );
     }
 
@@ -652,7 +734,7 @@ async fn repl_hello_and_pull_with_events() {
         main.current_version,
     );
 
-    // --- Pull from 0 → encoded Vec<ChangelogEvent> with changes on items. ---
+    // --- Pull from 0 → numeric Vec<ReplicatedEvent> frames with changes on items. ---
     let resp = roundtrip(
         &repl_pull(db, repo, 0, 100, None),
         repl_sid,
@@ -681,8 +763,8 @@ async fn repl_hello_and_pull_with_events() {
         "no gap expected on a fresh journal: {gap_at:?}"
     );
 
-    let decoded: Vec<shamir_db::engine::ChangelogEvent> =
-        rmp_serde::from_slice(&events_bytes).expect("events should decode");
+    let decoded: Vec<WireReplicatedEvent> =
+        wire_decode(&events_bytes).expect("Pull events are numeric frames");
     assert!(!decoded.is_empty(), "pull should return at least one event");
     assert!(
         decoded.iter().all(|e| e.repo == repo),
@@ -765,13 +847,24 @@ async fn repl_long_poll_empty_tail_does_not_hang() {
         );
     }
 
+    let dict = repo_dictionary(
+        db,
+        repo,
+        admin_sid,
+        &mut admin_rid,
+        &mut admin_w,
+        &mut admin_r,
+    )
+    .await;
+
     let mut wb = shamir_query_builder::batch::Batch::new();
-    wb.id("seed");
+    wb.id(200);
     wb.transactional();
     wb.try_upsert(
         "ins",
         shamir_query_builder::write::upsert(table)
-            .key(mpack!({"sku": "S1"}))
+            .scoped(dict)
+            .key(shamir_query_builder::doc! { "sku" => "S1" })
             .value(shamir_query_builder::doc! { "sku" => "S1", "qty" => 1i64 }),
     )
     .unwrap();
@@ -781,9 +874,16 @@ async fn repl_long_poll_empty_tail_does_not_hang() {
         batch: wb.build(),
     };
     let resp = roundtrip(&req, admin_sid, &mut admin_rid, &mut admin_w, &mut admin_r).await;
+    let DbResponse::Batch { response } = resp else {
+        panic!("seed write: {resp:?}");
+    };
+    let tx = response
+        .transaction
+        .as_ref()
+        .expect("transactional write reports transaction info");
     assert!(
-        matches!(resp, DbResponse::Batch { .. }),
-        "seed write: {resp:?}"
+        tx.is_committed() && tx.error.is_none(),
+        "seed write did not commit: {tx:?}",
     );
 
     // --- Admin: create the user, then grant the `replicator` capability
@@ -878,8 +978,8 @@ async fn repl_long_poll_empty_tail_does_not_hang() {
         other => panic!("expected Repl(Pull), got: {other:?}"),
     };
 
-    let decoded: Vec<shamir_db::engine::ChangelogEvent> =
-        rmp_serde::from_slice(&events_bytes).expect("events should decode");
+    let decoded: Vec<WireReplicatedEvent> =
+        wire_decode(&events_bytes).expect("decode empty Pull event bytes as numeric frames");
     assert!(decoded.is_empty(), "no events expected on the empty tail");
 
     // The poll budget was 200ms; allow generous headroom for scheduler

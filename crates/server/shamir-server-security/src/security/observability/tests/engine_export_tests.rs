@@ -1,5 +1,8 @@
 use std::collections::BTreeSet;
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use metrics_exporter_prometheus::PrometheusBuilder;
 use shamir_db::engine::repo::durability_policy::HistogramSnapshot;
 use shamir_db::engine::repo::instance::support::metrics::{
@@ -8,14 +11,19 @@ use shamir_db::engine::repo::instance::support::metrics::{
 };
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
-use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::{batch::Batch, ddl, write};
-use shamir_types::types::common::new_map;
+use shamir_query_types::read::{FieldId, ScopeTable};
+use shamir_types::core::interner::{
+    process_interner_budget, process_resident_bytes, Interner, ProcessInternerBudget,
+    ProcessInternerQuota,
+};
 
 use super::super::export::engine::{record_engine_metrics, register_engine_metrics};
 use super::super::export::index_interner::{
-    record_index_interner_metrics, register_index_interner_metrics,
+    record_index_interner_metrics, record_process_budget_metrics, record_process_budget_usage,
+    register_index_interner_metrics,
 };
 
 fn sample<'a>(rendered: &'a str, name: &str, labels: &[&str]) -> &'a str {
@@ -28,6 +36,13 @@ fn sample<'a>(rendered: &'a str, name: &str, labels: &[&str]) -> &'a str {
             metric == name && labels.iter().all(|label| rest.contains(label))
         })
         .unwrap_or_else(|| panic!("missing {name} with labels {labels:?}:\n{rendered}"))
+}
+
+fn unlabelled_sample<'a>(rendered: &'a str, name: &str) -> &'a str {
+    rendered
+        .lines()
+        .find(|line| !line.starts_with('#') && line.split_whitespace().next() == Some(name))
+        .unwrap_or_else(|| panic!("missing unlabelled {name}:\n{rendered}"))
 }
 
 fn assert_label_keys(line: &str, expected: &[&str]) {
@@ -327,12 +342,13 @@ fn index_interner_export_renders_every_series_with_other_and_truncation() {
     let rendered = handle.render();
     // build: 3 kinds x (3 buckets + count + sum); rebuild: the torn regular
     // histogram is skipped, so 2 kinds x (3 buckets + count + sum); plus
-    // 1 named row + 1 (other) row + 2 interner gauges + 2 cardinality gauges.
+    // 1 named row + 1 (other) row + 2 interner gauges + 2 cardinality gauges
+    // + the 6 zero-touch process budget series.
     let samples: Vec<_> = rendered
         .lines()
         .filter(|line| !line.starts_with('#') && !line.is_empty())
         .collect();
-    assert_eq!(samples.len(), 31, "{rendered}");
+    assert_eq!(samples.len(), 37, "{rendered}");
 
     let entries = sample(
         &rendered,
@@ -519,16 +535,53 @@ async fn boot_testdb(tables: Vec<TableConfig>) -> ShamirDb {
     shamir
 }
 
-/// Run one builder batch against `testdb` and fail the test on error.
-async fn execute_batch(shamir: &ShamirDb, build: impl FnOnce(&mut Batch)) {
+/// The live dictionary resolver and scope fence for `testdb`/`main`, built
+/// the public way (`shamir-db/tests/rename_repo_e2e/scope_util.rs`): touch
+/// the fields in the repo interner, mint the resolver from the touched ids,
+/// and stamp the batch with the write-admission dictionary incarnation —
+/// without the `ScopeTable` entry the engine refuses the op with
+/// `unknown_repo_scope`.
+async fn repo_scope(shamir: &ShamirDb, fields: &[&str]) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let db = shamir.get_db("testdb").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (Rc::new(dict), scope)
+}
+
+/// Run one builder batch against `testdb` and fail the test on error. The
+/// touched `fields` lower through the repo's live dictionary and the batch
+/// carries the repo's dictionary-incarnation scope fence.
+async fn execute_batch(
+    shamir: &ShamirDb,
+    fields: &[&str],
+    build: impl FnOnce(&mut Batch, &dyn FieldResolver),
+) {
+    let (resolver, scope) = repo_scope(shamir, fields).await;
     let mut b = Batch::new();
     b.id(1);
-    build(&mut b);
+    b.scopes([scope]);
+    build(&mut b, resolver.as_ref());
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .expect("batch executes");
 }
@@ -562,11 +615,12 @@ fn numeric_suffix(line: &str) -> f64 {
 #[tokio::test]
 async fn index_build_exports_count_one_with_positive_sum() {
     let shamir = boot_testdb(vec![TableConfig::new("users")]).await;
-    execute_batch(&shamir, |b| {
-        b.create_index(
-            "idx",
-            ddl::create_index("email_idx", "users").field("email"),
-        );
+    execute_batch(&shamir, &["email"], |b, scope| {
+        let op = ddl::create_index("email_idx", "users")
+            .field("email")
+            .build(scope)
+            .expect("create_index builder");
+        b.create_index("idx", op);
     })
     .await;
     let rendered = exporter_render(&shamir).await;
@@ -592,11 +646,12 @@ async fn index_build_exports_count_one_with_positive_sum() {
 #[tokio::test]
 async fn repair_exports_one_rebuild_without_new_build() {
     let shamir = boot_testdb(vec![TableConfig::new("users")]).await;
-    execute_batch(&shamir, |b| {
-        b.create_index(
-            "idx",
-            ddl::create_index("email_idx", "users").field("email"),
-        );
+    execute_batch(&shamir, &["email"], |b, scope| {
+        let op = ddl::create_index("email_idx", "users")
+            .field("email")
+            .build(scope)
+            .expect("create_index builder");
+        b.create_index("idx", op);
     })
     .await;
     let table = shamir
@@ -633,21 +688,24 @@ async fn repair_exports_one_rebuild_without_new_build() {
 #[tokio::test]
 async fn entries_gauge_equals_written_row_count() {
     let shamir = boot_testdb(vec![TableConfig::new("users")]).await;
-    execute_batch(&shamir, |b| {
-        b.create_index(
-            "idx",
-            ddl::create_index("email_idx", "users").field("email"),
-        );
+    execute_batch(&shamir, &["email"], |b, scope| {
+        let op = ddl::create_index("email_idx", "users")
+            .field("email")
+            .build(scope)
+            .expect("create_index builder");
+        b.create_index("idx", op);
     })
     .await;
-    execute_batch(&shamir, |b| {
+    execute_batch(&shamir, &["email"], |b, scope| {
         for i in 0..5 {
-            let mut m = new_map();
-            m.insert("email".to_string(), QueryValue::Str(format!("u{i}@x")));
-            b.insert(
-                format!("ins{i}"),
-                write::insert("users").row(QueryValue::Map(m)),
-            );
+            let doc = write::doc()
+                .set("email", format!("u{i}@x"))
+                .expect("doc field");
+            let op = write::insert("users")
+                .row(doc)
+                .build(scope)
+                .expect("insert builder");
+            b.insert(format!("ins{i}"), op);
         }
     })
     .await;
@@ -678,12 +736,13 @@ async fn table_cap_aggregates_into_other_with_companion_gauges() {
     // A batch is capped at 50 queries: create the indexes in chunks.
     for chunk in (0..70).collect::<Vec<_>>().chunks(35) {
         let chunk = chunk.to_vec();
-        execute_batch(&shamir, |b| {
+        execute_batch(&shamir, &["k"], |b, scope| {
             for i in chunk {
-                b.create_index(
-                    format!("idx{i}"),
-                    ddl::create_index(format!("idx_t{i:02}"), format!("t{i:02}")).field("k"),
-                );
+                let op = ddl::create_index(format!("idx_t{i:02}"), format!("t{i:02}"))
+                    .field("k")
+                    .build(scope)
+                    .expect("create_index builder");
+                b.create_index(format!("idx{i}"), op);
             }
         })
         .await;
@@ -728,18 +787,25 @@ async fn table_cap_aggregates_into_other_with_companion_gauges() {
 #[tokio::test]
 async fn interner_gauges_match_repo_interner_state() {
     let shamir = boot_testdb(vec![TableConfig::new("users")]).await;
-    execute_batch(&shamir, |b| {
-        b.create_index(
-            "idx",
-            ddl::create_index("email_idx", "users").field("email"),
-        );
+    execute_batch(&shamir, &["email"], |b, scope| {
+        let op = ddl::create_index("email_idx", "users")
+            .field("email")
+            .build(scope)
+            .expect("create_index builder");
+        b.create_index("idx", op);
     })
     .await;
-    execute_batch(&shamir, |b| {
-        let mut m = new_map();
-        m.insert("email".to_string(), QueryValue::Str("a@x".into()));
-        m.insert("note".to_string(), QueryValue::Str("first".into()));
-        b.insert("ins1", write::insert("users").row(QueryValue::Map(m)));
+    execute_batch(&shamir, &["email", "note"], |b, scope| {
+        let doc = write::doc()
+            .set("email", "a@x")
+            .expect("doc field")
+            .set("note", "first")
+            .expect("doc field");
+        let op = write::insert("users")
+            .row(doc)
+            .build(scope)
+            .expect("insert builder");
+        b.insert("ins1", op);
     })
     .await;
     let instance = shamir.get_db("testdb").expect("db exists");
@@ -766,4 +832,111 @@ async fn interner_gauges_match_repo_interner_state() {
         high_water.ends_with(&format!(" {expected_high_water}")),
         "high water matches persisted mark: {high_water}"
     );
+}
+
+#[test]
+fn process_budget_export_renders_unlabelled_series_values() {
+    let budget = Arc::new(ProcessInternerBudget::new(ProcessInternerQuota::new(3, 5)));
+    let interner = Interner::with_process_budget(Arc::clone(&budget));
+    interner.touch_ind("aa").expect("touch aa");
+    interner.touch_ind("bb").expect("touch bb");
+    assert!(
+        interner.touch_ind("ccc").is_err(),
+        "bytes limit trips after names rollback"
+    );
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        register_index_interner_metrics();
+        record_process_budget_usage(&budget.usage());
+        record_process_budget_usage(&budget.usage());
+    });
+    let rendered = handle.render();
+    let resident = process_resident_bytes(2, 4).to_string();
+    let expected = [
+        ("shamir_interner_process_names", "2"),
+        ("shamir_interner_process_logical_bytes", "4"),
+        ("shamir_interner_process_resident_bytes", resident.as_str()),
+        ("shamir_interner_process_max_names", "3"),
+        ("shamir_interner_process_max_bytes", "5"),
+        ("shamir_interner_process_rejected_total", "1"),
+    ];
+    for (name, value) in expected {
+        let line = unlabelled_sample(&rendered, name);
+        assert_eq!(
+            line,
+            format!("{name} {value}").as_str(),
+            "unlabelled sample: {rendered}"
+        );
+    }
+    for name in [
+        "shamir_interner_process_names",
+        "shamir_interner_process_logical_bytes",
+        "shamir_interner_process_resident_bytes",
+        "shamir_interner_process_max_names",
+        "shamir_interner_process_max_bytes",
+    ] {
+        assert!(
+            rendered.contains(&format!("# TYPE {name} gauge")),
+            "gauge type line for {name}: {rendered}"
+        );
+    }
+    assert!(
+        rendered.contains("# TYPE shamir_interner_process_rejected_total counter"),
+        "counter type line: {rendered}"
+    );
+    assert!(
+        interner.touch_ind("ddd").is_err(),
+        "second rejection keeps the counter monotonic"
+    );
+    metrics::with_local_recorder(&recorder, || {
+        record_process_budget_usage(&budget.usage());
+    });
+    let rendered = handle.render();
+    assert_eq!(
+        unlabelled_sample(&rendered, "shamir_interner_process_rejected_total"),
+        "shamir_interner_process_rejected_total 2",
+        "monotonic counter: {rendered}"
+    );
+    assert_eq!(
+        unlabelled_sample(&rendered, "shamir_interner_process_names"),
+        "shamir_interner_process_names 2",
+        "names stay absolute: {rendered}"
+    );
+    assert_eq!(
+        unlabelled_sample(&rendered, "shamir_interner_process_logical_bytes"),
+        "shamir_interner_process_logical_bytes 4",
+        "bytes stay absolute: {rendered}"
+    );
+}
+
+#[test]
+fn process_budget_export_reads_process_global_usage() {
+    let usage = process_interner_budget().usage();
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        register_index_interner_metrics();
+        record_process_budget_metrics();
+    });
+    let rendered = handle.render();
+    let expected = [
+        ("shamir_interner_process_names", usage.names),
+        ("shamir_interner_process_logical_bytes", usage.logical_bytes),
+        (
+            "shamir_interner_process_resident_bytes",
+            usage.resident_bytes,
+        ),
+        ("shamir_interner_process_max_names", usage.max_names),
+        ("shamir_interner_process_max_bytes", usage.max_bytes),
+        ("shamir_interner_process_rejected_total", usage.rejections),
+    ];
+    for (name, value) in expected {
+        let line = unlabelled_sample(&rendered, name);
+        assert_eq!(
+            line,
+            format!("{name} {value}").as_str(),
+            "process-global sample for {name}: {rendered}"
+        );
+    }
 }

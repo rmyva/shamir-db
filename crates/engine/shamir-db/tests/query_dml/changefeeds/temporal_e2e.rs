@@ -34,7 +34,11 @@ use shamir_query_builder::filter::eq;
 use shamir_query_builder::write::{insert, update};
 use shamir_query_builder::Query;
 use shamir_query_types::admin::{PurgeScope, Retention};
+use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, TypedReplyDto};
 use shamir_types::types::value::QueryValue;
+
+use crate::row_util::{self, ScopeFieldIds};
+use crate::scope_util::{field_scope, RepoScope};
 
 // ---------------------------------------------------------------------------
 // Fixtures & helpers
@@ -88,42 +92,63 @@ async fn table_retention(
     **mvcc.retention()
 }
 
+/// Resolver + wire scope for the `users` fields (FK1 numeric wire).
+/// History rows inject the timeline metadata `_version`/`_ts`, which the
+/// numeric row contract keys through the same repo interner, so the fixture
+/// registers those spellings too.
+async fn users_scope(shamir: &ShamirDb) -> RepoScope {
+    field_scope(
+        shamir,
+        "testdb",
+        "main",
+        &["name", "age", "_version", "_ts"],
+    )
+    .await
+}
+
+/// Field id for a `users` spelling, resolved through the repo interner the
+/// same way `users_scope` builds the wire scope.
+async fn users_fid(shamir: &ShamirDb, field: &str) -> FieldId {
+    users_scope(shamir).await.field_id(field)
+}
+
 /// Insert a single record `(name, age)` into `table` via its own batch.
 async fn insert_record(shamir: &ShamirDb, db: &str, table: &str, name: &str, age: i64) {
+    let scope = users_scope(shamir).await;
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.scopes([scope.scope.clone()]);
+    b.try_insert(
         "i",
         insert(table).rows([doc! {
             "name" => name,
             "age"  => age,
         }]),
-    );
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     shamir
-        .execute(
-            db,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db, &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 }
 
 /// Update the record named `name` to `new_age` via its own batch.
 async fn update_record(shamir: &ShamirDb, db: &str, table: &str, name: &str, new_age: i64) {
+    let scope = users_scope(shamir).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.try_update(
         "u",
         update(table)
-            .where_(eq("name", name))
+            .scoped(scope.resolver.clone())
+            .where_(eq(scope.resolver.as_ref(), "name", name).unwrap())
             .set(doc! { "name" => name, "age" => new_age }),
     )
     .unwrap();
     shamir
-        .execute(
-            db,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db, &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 }
@@ -141,23 +166,25 @@ async fn recv_version(rx: &mut ChangelogReceiver) -> u64 {
 }
 
 /// Run a `Query` (any temporal mode) filtered by `name` and return its
-/// record list. The query already carries its target table via `Query::from`.
-async fn run_query(shamir: &ShamirDb, db: &str, q: Query) -> Vec<QueryValue> {
+/// numeric row records. The query already carries its target table via
+/// `Query::from`; rows are read back by field id (`row_util::row_get_*`).
+async fn run_query(shamir: &ShamirDb, db: &str, q: Query) -> Vec<QueryRecord> {
+    let scope = users_scope(shamir).await;
     let mut b = Batch::new();
     b.id(3);
-    b.query("q", q.where_eq("name", "alice").clone());
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "q",
+        q.with_scope(scope.resolver.clone())
+            .where_eq("name", "alice")
+            .clone(),
+    )
+    .unwrap();
     let resp = shamir
-        .execute(
-            db,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db, &b.try_build().expect("batch request encoding"))
         .await
         .expect("query execute");
-    resp.results["q"]
-        .records
-        .iter()
-        .map(|r| r.as_value().into_owned())
-        .collect()
+    resp.results[&OpSlot(0)].records.clone()
 }
 
 /// Run `ChangesSince { changes_since: cursor }` against `(db, main)` and
@@ -167,13 +194,17 @@ async fn run_changes_since(shamir: &ShamirDb, db: &str, cursor: u64) -> QueryVal
     b.id(4);
     b.changes_since("cs", ddl::changes_since(cursor));
     let resp = shamir
-        .execute(
-            db,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db, &b.try_build().expect("batch request encoding"))
         .await
         .expect("ChangesSince execute");
-    resp.results["cs"].records[0].as_value().into_owned()
+    let QueryRecord::TypedReply(dto) = &resp.results[&OpSlot(0)].records[0] else {
+        panic!("ChangesSince result is a typed response record");
+    };
+    let TypedReplyDto::ChangesSinceResponse(response) = dto.as_ref() else {
+        panic!("typed reply is a ChangesSinceResponse");
+    };
+    let bytes = rmp_serde::to_vec_named(response).expect("ChangesSince response encoding");
+    rmp_serde::from_slice(&bytes).expect("ChangesSince named response value")
 }
 
 // ---------------------------------------------------------------------------
@@ -216,18 +247,15 @@ async fn temporal_lifecycle_e2e() {
         }),
     );
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     assert_eq!(
-        resp.results["ct"].records[0].get_value_str("created_table"),
+        crate::row_util::admin_get_str(&resp.results[&OpSlot(0)].records[0], 0),
         Some("users")
     );
     assert_eq!(
-        resp.results["ct"].records[0].get_value_bool("created"),
+        crate::row_util::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 2),
         Some(true)
     );
     // Fails if CreateTable silently drops the retention knob.
@@ -266,12 +294,14 @@ async fn temporal_lifecycle_e2e() {
     // resolves the record state AS IT WAS at v2.
     let early = run_query(&shamir, "testdb", Query::from("users").as_of_version(v2)).await;
     assert_eq!(early.len(), 1, "as_of returns the one alice record");
-    let early_age = early[0]["age"].as_i64().expect("age is int");
+    let early_age =
+        row_util::row_get_i64(&early[0], users_fid(&shamir, "age").await).expect("age is int");
     // At v2 the age was 31. Fails if AsOf returns the current (33) or v1 (30).
     assert_eq!(early_age, 31, "as_of(v2) returns the v2 value (age=31)");
 
     let late = run_query(&shamir, "testdb", Query::from("users").as_of_version(v4)).await;
-    let late_age = late[0]["age"].as_i64().expect("age is int");
+    let late_age =
+        row_util::row_get_i64(&late[0], users_fid(&shamir, "age").await).expect("age is int");
     // Fails if AsOf and Latest disagree on the current state.
     assert_eq!(late_age, 33, "as_of(v4) returns the latest value (age=33)");
     assert_ne!(early_age, late_age, "as_of early vs latest differ");
@@ -282,9 +312,10 @@ async fn temporal_lifecycle_e2e() {
     let hist = run_query(&shamir, "testdb", Query::from("users").history()).await;
     // 4 writes → 4 timeline rows (current only retention is OFF, max_count=5).
     assert_eq!(hist.len(), 4, "history covers all 4 writes");
+    let version_fid = users_fid(&shamir, "_version").await;
     let versions: Vec<u64> = hist
         .iter()
-        .filter_map(|r| r.get("_version").and_then(|v| v.as_u64()))
+        .filter_map(|r| row_util::row_get_u64(r, version_fid))
         .collect();
     // _version must be present and ascending. Fails if History stops
     // injecting _version or returns out-of-order rows.
@@ -293,9 +324,10 @@ async fn temporal_lifecycle_e2e() {
         vec![v1, v2, v3, v4],
         "history _version ascends across all writes"
     );
+    let age_fid = users_fid(&shamir, "age").await;
     let ages: Vec<i64> = hist
         .iter()
-        .filter_map(|r| r.get("age").and_then(|v| v.as_i64()))
+        .filter_map(|r| row_util::row_get_i64(r, age_fid))
         .collect();
     // Fails if History returns the wrong value at a version.
     assert_eq!(
@@ -366,16 +398,13 @@ async fn temporal_lifecycle_e2e() {
             .expect("build PurgeHistory"),
     );
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    let rec = &resp.results["ph"].records[0];
-    assert_eq!(rec.get_value_str("purge_history"), Some("users"));
-    assert_eq!(rec.get_value_str("repo"), Some("main"));
-    let purged = rec.get_value_u64("purged").expect("purged is u64");
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    assert_eq!(crate::row_util::admin_get_str(rec, 0), Some("users"));
+    assert_eq!(crate::row_util::admin_get_str(rec, 1), Some("main"));
+    let purged = crate::row_util::admin_get_u64(rec, 2).expect("purged is u64");
     // At least one old version (ts < 25_000) must be reclaimed.
     // Fails if purge_below_ts's ts-predicate path is broken (purged == 0).
     assert!(
@@ -406,7 +435,8 @@ async fn temporal_lifecycle_e2e() {
     // the in-main current version). A Latest read returns age=33.
     let latest = run_query(&shamir, "testdb", Query::from("users")).await;
     assert_eq!(latest.len(), 1, "Latest read returns the one alice record");
-    let latest_age = latest[0]["age"].as_i64().expect("age is int");
+    let latest_age =
+        row_util::row_get_i64(&latest[0], users_fid(&shamir, "age").await).expect("age is int");
     assert_eq!(
         latest_age, 33,
         "Latest read still correct after purge (age=33)"
@@ -414,7 +444,7 @@ async fn temporal_lifecycle_e2e() {
     // Latest must NOT attach _version (only History does).
     // Fails if a regression accidentally leaks _version into Latest reads.
     assert!(
-        latest[0].get("_version").is_none(),
+        row_util::row_field(&latest[0], users_fid(&shamir, "_version").await).is_none(),
         "Latest read must not carry _version"
     );
 
@@ -441,18 +471,15 @@ async fn temporal_lifecycle_e2e() {
         .expect("build SetRetention"),
     );
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     assert_eq!(
-        resp.results["sr"].records[0].get_value_str("set_retention"),
+        crate::row_util::admin_get_str(&resp.results[&OpSlot(0)].records[0], 0),
         Some("users")
     );
     assert_eq!(
-        resp.results["sr"].records[0].get_value_bool("ok"),
+        crate::row_util::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 2),
         Some(true)
     );
     // Fails if SetRetention didn't take effect on the MvccStore.
@@ -485,9 +512,10 @@ async fn temporal_lifecycle_e2e() {
         hist_bounded.len()
     );
     // The current value is still correct after the retention tighten.
+    let bounded_age_fid = users_fid(&shamir, "age").await;
     let cur_age = hist_bounded
         .last()
-        .and_then(|r| r.get("age").and_then(|v| v.as_i64()))
+        .and_then(|r| row_util::row_get_i64(r, bounded_age_fid))
         .expect("current value present");
     assert_eq!(
         cur_age, 35,
@@ -523,10 +551,7 @@ async fn as_of_timestamp_resolves_point_in_time() {
         }),
     );
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 
@@ -546,7 +571,7 @@ async fn as_of_timestamp_resolves_point_in_time() {
     )
     .await;
     assert_eq!(rows.len(), 1);
-    let age = rows[0]["age"].as_i64().expect("age is int");
+    let age = row_util::row_get_i64(&rows[0], users_fid(&shamir, "age").await).expect("age is int");
     // Fails if as_of_timestamp returns the current (31) instead of v1 (30).
     assert_eq!(age, 30, "as_of_timestamp(5_000) resolves to v1 (age=30)");
 
@@ -557,6 +582,6 @@ async fn as_of_timestamp_resolves_point_in_time() {
         Query::from("users").as_of_timestamp(15_000),
     )
     .await;
-    let age = rows[0]["age"].as_i64().expect("age is int");
+    let age = row_util::row_get_i64(&rows[0], users_fid(&shamir, "age").await).expect("age is int");
     assert_eq!(age, 31, "as_of_timestamp(15_000) resolves to v2 (age=31)");
 }

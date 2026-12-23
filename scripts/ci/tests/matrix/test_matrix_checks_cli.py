@@ -126,6 +126,21 @@ class ExternalEdgeCheckTest(unittest.TestCase):
                                      edge_config=checks.load_edges(edge))
             self.assertIn("reader", {item["name"] for item in selected["crates"]})
 
+    def test_inert_edge_without_crates_or_flags_is_a_finding(self):
+        with tempfile.TemporaryDirectory() as root:
+            metadata = {"packages": [package("a", "crates/a", root)]}
+            with mock.patch.object(checks, "_top_entries", return_value=["crates"]), \
+                    mock.patch.object(checks, "_tracked_rust", return_value=[]), \
+                    mock.patch.object(checks, "_ts_external_refs", return_value=[]):
+                inert = checks.run_checks(
+                    root, metadata,
+                    '[[edge]]\npaths=["private/**"]\npropagate="tests"\nreason="selects nothing"\n')
+                flagged = checks.run_checks(
+                    root, metadata,
+                    '[[edge]]\npaths=["private/**"]\nflags=["ts"]\nreason="TS readers only"\n')
+        self.assertTrue(any("selects neither crates nor flags" in item for item in inert), inert)
+        self.assertFalse(any("selects neither crates nor flags" in item for item in flagged), flagged)
+
     def test_check_reports_findings_to_stderr_without_partial_stdout(self):
         with tempfile.TemporaryDirectory() as root:
             metadata = os.path.join(root, "metadata.json")

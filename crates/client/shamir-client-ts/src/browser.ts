@@ -1,60 +1,80 @@
-import { loginBrowser } from './login/browser/browser.js';
-import type { LoginOptions, LoginResult } from './login/types.js';
-export function login(options: LoginOptions): Promise<LoginResult> {
-  return loginBrowser(options);
-}
-export { LoginError } from './login/errors.js';
-export type { LoginErrorCode } from './login/errors.js';
-export type { LoginOptions, LoginResult, LoginMetadata, LoginScope } from './login/types.js';
-
 import { ShamirClient } from './core/client/client.js';
 import { BrowserPlatform } from './platform/browser.js';
-import type { ConnectOptions, BrowserConnectOptions, BrowserTokenConnectOptions, ResumeOptions } from './core/types/connection.js';
-import { connectTokenBrowser } from './platform/connect/browser-connect.js';
-import type { TokenHttpClient } from './entry/token-client.js';
-import type { TokenWsClient, PublicTokenClient } from './entry/ws/token-client.js';
-import { TokenTransportError } from './core/protocol/token/errors.js';
+import type { ConnectOptions } from './core/types/connection.js';
+import type {
+  KeyLoginConnectOptions,
+  KeyLoginOpenOptions,
+  ReconnectOptions,
+  ReconnectSessionOptions,
+  ReconnectState,
+} from './core/protocol/session/index.js';
+import { SessionHandle } from './session-wire/proof.js';
+import {
+  Ed25519Keypair,
+  Ed25519HolderSigner,
+  MacHolderSigner,
+  createEd25519HolderSigner,
+  createMacHolderSigner,
+  type Ed25519KeyHandle,
+  type HolderSigner,
+  type HolderKind,
+} from './session-wire/credential.js';
+import type { SessionGrant, ServerSessionFrame } from './session-wire/session.js';
+import { ShamirDbError } from './core/support/errors.js';
 
 /**
  * Open an authenticated ShamirDB connection from a browser.
  * Uses native WebSocket and WebCrypto / argon2-browser.
  */
-export function connect(opts: ConnectOptions): Promise<ShamirClient>;
-export function connect(opts: BrowserTokenConnectOptions & ({ channel: 'http' } | { url: `http://${string}` | `https://${string}` })): Promise<TokenHttpClient>;
-export function connect(opts: BrowserTokenConnectOptions & ({ channel: 'ws' } | { url: `ws://${string}` | `wss://${string}` })): Promise<TokenWsClient>;
-export function connect(opts: BrowserTokenConnectOptions): Promise<PublicTokenClient>;
-export function connect(opts: BrowserConnectOptions): Promise<ShamirClient | PublicTokenClient>;
-export async function connect(opts: BrowserConnectOptions): Promise<ShamirClient | PublicTokenClient> {
-  if (!opts || typeof opts !== 'object') throw new TokenTransportError('invalid_request', 'Invalid connection options');
-  if ('auth' in opts) {
-    if (opts.auth !== 'token' || !('token' in opts) || !('url' in opts)) throw new TokenTransportError('invalid_request', 'Invalid token connection options');
-    return connectTokenBrowser(opts);
-  }
-  if ('token' in opts) throw new TokenTransportError('invalid_request', 'Token authentication must be explicit');
+export async function connect(opts: ConnectOptions): Promise<ShamirClient> {
+  if (!opts || typeof opts !== 'object') throw new ShamirDbError('invalid_request', 'Invalid connection options');
   return ShamirClient.connect(BrowserPlatform, opts);
 }
 
 /**
- * Fast reconnection from the browser using a resumption ticket from a
- * previous browser-profile session (binding mode 0x02: no `resume_proof`
- * exchange — the ticket is sent right after the WSS link is up, exactly as
- * the Node `resume` does for this profile). Transports 'tcp' and 'ws-native'
- * are Node only and throw here (no `openNativeLink` on the browser platform).
+ * Primary login with an Ed25519 credential key. The caller must pass a
+ * credential obtained from `generateBrowserKeyCredential` /
+ * `loadBrowserKeyCredential` after `detectBrowserKeySupport` returned ok;
+ * unsupported environments return the typed `BrowserCredentialResult` /
+ * `BrowserKeySupport` failure. Never falls back to password login.
  */
-export async function resume(opts: ResumeOptions): Promise<ShamirClient> {
-  return ShamirClient.resume(BrowserPlatform, opts);
+export async function connectWithKey(opts: KeyLoginConnectOptions): Promise<ShamirClient> {
+  return ShamirClient.connectWithKey(BrowserPlatform, opts);
 }
 
-export { ApiToken } from './entry/api-token.js';
-export { TokenTransportError } from './core/protocol/token/errors.js';
-export type { TokenTransportErrorCode, TokenTransportErrorOptions } from './core/protocol/token/errors.js';
-export type { TokenConnectOptions, BrowserTokenConnectOptions, BrowserConnectOptions, BrowserTokenHttpConnectOptions, BrowserTokenWsConnectOptions } from './core/types/connection.js';
-export type { PublicTokenClient, TokenWsClient } from './entry/ws/token-client.js';
-export type { TokenHttpClient } from './entry/token-client.js';
-export type { TokenCursor } from './entry/ws/token-cursor.js';
-export type { TokenHttpDb, TokenLiveResult, TokenLiveSubscription, TokenTransactionContext } from './entry/token-db.js';
+/**
+ * Reconnect with the in-memory session state of a live `ShamirClient`
+ * (`reconnectState()`: handle, holder, server pin); a lost or rejected
+ * reconnect surfaces as `ReconnectRequiredError` — primary login required,
+ * never an automatic fallback.
+ */
+export async function reconnect(opts: ReconnectOptions): Promise<ShamirClient> {
+  return ShamirClient.reconnect(BrowserPlatform, opts);
+}
+
+export * from './platform/browser-key/index.js';
+export * from './core/protocol/rest/index.js';
+export { SessionHandle };
+export {
+  Ed25519Keypair,
+  Ed25519HolderSigner,
+  MacHolderSigner,
+  createEd25519HolderSigner,
+  createMacHolderSigner,
+};
+export type {
+  Ed25519KeyHandle,
+  HolderSigner,
+  HolderKind,
+  SessionGrant,
+  ServerSessionFrame,
+  KeyLoginConnectOptions,
+  KeyLoginOpenOptions,
+  ReconnectOptions,
+  ReconnectSessionOptions,
+  ReconnectState,
+};
 export type { SubscriptionEvent } from './core/client/subscription-router.js';
-export type { TokenWsDb } from './entry/ws/token-client.js';
 export { VisibilityError } from './core/visibility/errors.js';
 export type { TransactionResult, TransactionOptions } from './core/visibility/types.js';
 export {
@@ -75,16 +95,39 @@ export {
   ShamirDbError,
   ShamirTimeoutError,
   ServerIdentityChangedError,
+  UnknownServerError,
+  PasswordChangedError,
+  LoggedOutError,
+  ChallengeLayoutError,
+  HandshakeVersionMismatchError,
+  LoginRefusedError,
+  SessionAuthError,
+  ReconnectRequiredError,
+  ConnectionLostError,
+  ShamirServerError,
+  ShamirAbortError,
+  isOutcomeUnknown,
+  RestConfigError,
+  RestNonceReuseError,
+  RestHttpError,
+  RestNotSentError,
+  RestUnknownOutcomeError,
   isRetryableCode,
   isVersionConflict,
+  faultCodeClientAction,
+  isCursorHandleLost,
   RETRYABLE_ERROR_CODES,
-  TOKEN_ADMIN_ERROR_CODES,
-  isTokenAdminError,
 } from './core/support/errors.js';
-export type { TokenAdminErrorCode } from './core/support/errors.js';
-export type { TxOpened, ScramUserCreated } from './core/client/client.js';
+export type { FaultClientAction, FieldFault, PendingRotation } from './core/support/errors.js';
+export type { CallOptions } from './core/client/client.js';
+export type { RotationInProgress } from './core/protocol/protocol.js';
+// The client signs gated operations itself (`client.signOp`); these are for special cases.
+export { canonicalBatchOp, canonicalDbRequest } from './core/protocol/hmac.js';
+export type { BatchCanonicalOp, DbCanonicalOp } from './core/protocol/hmac.js';
+export type { TxOpened, ScramUserCreated, LogoutOptions } from './core/client/client.js';
 export type { Db, Tx } from './core/client/db.js';
 export * from './core/builders/index.js';
 export * from './core/builders/admin/schema-migration/index.js';
 export * from './core/builders/admin/activity/index.js';
+export * from './core/builders/admin/auth-key/index.js';
 export type * from './core/types/index.js';

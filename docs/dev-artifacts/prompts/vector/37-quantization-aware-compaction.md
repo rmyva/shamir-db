@@ -2,7 +2,7 @@
 
 # VR-6 — quantization-aware компакция (П-1) (#428)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #428 —
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #428 —
 > MEDIUM находка ревью кампании. Область: `crates/shamir-index/src/vector/
 > hnsw_adapter.rs` (`new_compaction_target`, `backfill_if_absent`,
 > `collect_live_vectors`, ~:656-768) + `crates/shamir-index/src/vector/

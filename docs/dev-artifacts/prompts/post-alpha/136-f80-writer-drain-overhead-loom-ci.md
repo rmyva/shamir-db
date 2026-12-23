@@ -61,7 +61,7 @@ at minimum:
   write to a barriered table.
 - **Barriered-path cost**: latency when a DDL has raised the intent bit
   and a writer must actually participate in / wait behind a drain.
-- Run it with `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench` per
+- Run it with `CARGO_TARGET_DIR=$DEV\.cargo-target-bench` per
   CLAUDE.md's bench-cache-isolation rule so it doesn't invalidate the
   test/clippy incremental cache.
 

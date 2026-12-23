@@ -9,6 +9,7 @@ use shamir_query_builder::ddl;
 use shamir_types::access::ResourcePath;
 
 use crate::helpers::*;
+use shamir_query_types::read::OpSlot;
 
 // =====================================================================
 // rename_function_folder — basic rename + readback
@@ -20,40 +21,28 @@ async fn rename_function_folder_basic() {
 
     // Create ["a","b"].
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["a", "b"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Rename ["a","b"] → ["a","c"].
     let mut b = Batch::new();
-    b.id("rff");
+    b.id(2);
     b.rename_function_folder("op", ddl::rename_function_folder(["a", "b"], ["a", "c"]));
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
+    let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(
-        rec["renamed_function_folder"].as_array().unwrap(),
-        &[
-            shamir_types::types::value::QueryValue::Str("a".to_string()),
-            shamir_types::types::value::QueryValue::Str("b".to_string()),
-        ]
+        crate::helpers::admin_str_list(rec, 0),
+        vec!["a".to_string(), "b".to_string()]
     );
     assert_eq!(
-        rec["to"].as_array().unwrap(),
-        &[
-            shamir_types::types::value::QueryValue::Str("a".to_string()),
-            shamir_types::types::value::QueryValue::Str("c".to_string()),
-        ]
+        crate::helpers::admin_str_list(rec, 1),
+        vec!["a".to_string(), "c".to_string()]
     );
 
     // Readback via list_function_folders(): a/c present, a/b absent, a present.
@@ -85,25 +74,19 @@ async fn rename_function_folder_nested_rekeys_descendants() {
 
     // Create ["a","b","c"] (mkdir -p creates a, a/b, a/b/c).
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["a", "b", "c"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Rename ["a","b"] → ["a","x"].
     let mut b = Batch::new();
-    b.id("rff");
+    b.id(2);
     b.rename_function_folder("op", ddl::rename_function_folder(["a", "b"], ["a", "x"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // a/x and a/x/c present, all a/b* gone, a remains.
     let folders = db.list_function_folders().await.unwrap();
@@ -149,20 +132,20 @@ async fn rename_function_folder_preserves_resource_meta() {
 
     // Create ["meta","src"] as user 77.
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["meta", "src"]));
     shamir
         .execute_as(
             user_actor.clone(),
             "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
+            &b.try_build().expect("batch request encoding"),
         )
         .await
         .unwrap();
 
     // Rename ["meta","src"] → ["meta","dst"] as the same user.
     let mut b = Batch::new();
-    b.id("rff");
+    b.id(2);
     b.rename_function_folder(
         "op",
         ddl::rename_function_folder(["meta", "src"], ["meta", "dst"]),
@@ -171,7 +154,7 @@ async fn rename_function_folder_preserves_resource_meta() {
         .execute_as(
             user_actor.clone(),
             "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
+            &b.try_build().expect("batch request encoding"),
         )
         .await
         .unwrap();
@@ -200,13 +183,10 @@ async fn rename_function_folder_source_missing_errors() {
     let db = setup_db().await;
 
     let mut b = Batch::new();
-    b.id("rff");
+    b.id(2);
     b.rename_function_folder("op", ddl::rename_function_folder(["nope"], ["renamed"]));
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await;
     assert!(resp.is_err(), "renaming a non-existent folder must error");
     let err = resp.unwrap_err().to_string();
@@ -224,25 +204,19 @@ async fn rename_function_folder_destination_occupied_errors() {
     // Create both ["a","b"] and ["a","c"].
     for path in [["a", "b"], ["a", "c"]] {
         let mut b = Batch::new();
-        b.id("cff");
+        b.id(1);
         b.create_function_folder("op", ddl::create_function_folder(path));
-        db.execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
-        .await
-        .unwrap();
+        db.execute("testdb", &b.try_build().expect("batch request encoding"))
+            .await
+            .unwrap();
     }
 
     // Rename ["a","b"] → ["a","c"] — destination is taken.
     let mut b = Batch::new();
-    b.id("rff");
+    b.id(2);
     b.rename_function_folder("op", ddl::rename_function_folder(["a", "b"], ["a", "c"]));
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await;
     assert!(
         resp.is_err(),
@@ -263,25 +237,19 @@ async fn rename_function_folder_destination_descendant_occupied_errors() {
     // Create ["a","b","c"] and ["a","x","y"].
     for path in [["a", "b", "c"], ["a", "x", "y"]] {
         let mut b = Batch::new();
-        b.id("cff");
+        b.id(1);
         b.create_function_folder("op", ddl::create_function_folder(path));
-        db.execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
-        .await
-        .unwrap();
+        db.execute("testdb", &b.try_build().expect("batch request encoding"))
+            .await
+            .unwrap();
     }
 
     // Rename ["a","b"] → ["a","x"]: destination ["a","x"] already exists.
     let mut b = Batch::new();
-    b.id("rff");
+    b.id(2);
     b.rename_function_folder("op", ddl::rename_function_folder(["a", "b"], ["a", "x"]));
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await;
     assert!(
         resp.is_err(),

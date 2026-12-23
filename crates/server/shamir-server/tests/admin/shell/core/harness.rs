@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
-use base64::Engine as _;
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -36,6 +35,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::BatchRequest;
 use shamir_query_types::hmac as canon;
+use shamir_query_types::write::DVal;
 use shamir_server::config::Config;
 use shamir_server::config::ListenerConfig;
 use shamir_server::config::ListenerKind;
@@ -76,10 +76,6 @@ pub const INDEX_NAME: &str = "by_score";
 /// Table with a NONEMPTY schema so `table describe` / `table schema`
 /// return real rule rows.
 pub const SCHEMA_TABLE: &str = "schemakv";
-
-/// Known function seeded from raw WASM (echo module, slice-2 ABI) so
-/// `function list` returns a real entry without the wasm32 toolchain.
-pub const FN_NAME: &str = "shellecho";
 
 /// Index whose NAME carries TAB + ESC + ANSI SGR + BEL — the reflection
 /// fixture. Identifiers are server-restricted to `[A-Za-z0-9_-]`, but
@@ -163,25 +159,42 @@ impl ShellFixture {
         hex::encode(self.pin)
     }
 
+    pub fn rest_addr(&self) -> Option<SocketAddr> {
+        self.server.as_ref().and_then(|server| server.rest_addr)
+    }
+
     /// Shut down the server under an absolute deadline. The job's own timeout is
     /// recomputed from the deadline when the job runs and an overrun PANICS the
     /// job (it is never discarded as a success); the caller-side bound carries a
     /// slack so that panic is the one reported. Callers on Drop paths must catch
     /// the resulting caller panic.
     pub fn shutdown_with_deadline(&mut self, deadline: Instant) {
+        let _ = self.shutdown_with_deadline_report(deadline);
+    }
+
+    /// Same absolute-deadline shutdown as [`Self::shutdown_with_deadline`], but
+    /// returns the server shutdown's report: `None` means no server existed, proving nothing.
+    /// `pub(super)`: `harness` and the topic modules are sibling children of `shell`.
+    pub(super) fn shutdown_with_deadline_report(
+        &mut self,
+        deadline: Instant,
+    ) -> Option<shamir_db::ShutdownReport> {
         if let Some(server) = self.server.take() {
             let cap = deadline.saturating_duration_since(Instant::now());
-            self.rt
-                .run_timeout(cap + super::runtime::DEADLINE_SLACK, async move {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if tokio::time::timeout(remaining, server.shutdown())
-                        .await
-                        .is_err()
-                    {
-                        panic!("fixture server shutdown exceeded the common deadline");
-                    }
-                });
+            return Some(
+                self.rt
+                    .run_timeout(cap + super::runtime::DEADLINE_SLACK, async move {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        match tokio::time::timeout(remaining, server.shutdown()).await {
+                            Ok(report) => report,
+                            Err(_) => {
+                                panic!("fixture server shutdown exceeded the common deadline")
+                            }
+                        }
+                    }),
+            );
         }
+        None
     }
 }
 
@@ -266,7 +279,7 @@ pub fn boot_follower(name: &str) -> ShellFixture {
 /// `ResourcePath::Root`: Root is not addressable by any wire ACL op, so a
 /// non-bootstrap owner has to be in place before the launcher takes the
 /// store lock.
-fn boot_with(
+pub(super) fn boot_with(
     name: &str,
     root_list: bool,
     node_mode: NodeMode,
@@ -411,7 +424,7 @@ fn fixture_config(data_dir: &TempDir) -> Config {
         path: None,
         kdf_override: None,
         browser_origin_allowlist: vec![],
-        http: Default::default(),
+        authority: None,
     });
     config
 }
@@ -557,23 +570,32 @@ pub fn write_profile(fixture: &ShellFixture) -> PathBuf {
 /// Like [`write_profile`] but with a caller-supplied pin hex — for
 /// mismatch/no-pin refusal tests. An empty pin string omits the field.
 pub fn write_profile_with_pin(fixture: &ShellFixture, pin_hex: &str) -> PathBuf {
+    write_profile_to(fixture, pin_hex, DB_NAME)
+}
+
+/// The profile of [`write_profile`], routed to another database.
+pub fn write_profile_on(fixture: &ShellFixture, database: &str) -> PathBuf {
+    write_profile_to(fixture, &fixture.pin_hex(), database)
+}
+
+fn write_profile_to(fixture: &ShellFixture, pin_hex: &str, database: &str) -> PathBuf {
     let dir = profiles_dir(fixture);
     std::fs::create_dir_all(dir.parent().expect("profiles parent")).expect("create config root");
     create_private_dir(&dir).expect("create private profiles dir");
     verify_private_dir(&dir);
     let path = dir.join(format!("{PROFILE_NAME}.ktav"));
-    let pin_line = if pin_hex.is_empty() {
-        String::new()
-    } else {
-        format!("pin: {pin_hex}\n")
-    };
-    let text = profile_text(
+    let profile = profile_text(
         "tls-tcp",
         &format!("127.0.0.1:{}", fixture.tls_addr.port()),
         Some("localhost"),
-        Some(DB_NAME),
-    )
-    .replacen("pin: <PIN>\n", &pin_line, 1);
+        Some(database),
+    );
+    let text = if pin_hex.is_empty() {
+        super::ktav_edit::remove_setting(&profile, "pin")
+    } else {
+        super::ktav_edit::set_string(&profile, "pin", pin_hex)
+    };
+
     write_private_file(&path, &text);
     path
 }
@@ -698,7 +720,7 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 
 /// A child `Command` for [`SERVER_BIN`] with EVERY variable the production
 /// shell actually reads (audited `shell/` reads: `XDG_CONFIG_HOME`+`HOME`,
-/// `LOCALAPPDATA`, `SHAMIR_SHELL_PASSWORD`, `SHAMIR_SHELL_TOKEN`; plus
+/// `LOCALAPPDATA`, `SHAMIR_SHELL_PASSWORD`; plus
 /// `USERPROFILE` so a Windows
 /// caller's real home cannot survive a regression) stripped BEFORE the
 /// per-fixture overrides the callers apply.
@@ -706,7 +728,6 @@ pub(super) fn server_command() -> tokio::process::Command {
     let mut command = tokio::process::Command::new(SERVER_BIN);
     for var in [
         "SHAMIR_SHELL_PASSWORD",
-        "SHAMIR_SHELL_TOKEN",
         "XDG_CONFIG_HOME",
         "HOME",
         "LOCALAPPDATA",
@@ -719,7 +740,7 @@ pub(super) fn server_command() -> tokio::process::Command {
 
 /// Run a real shell subprocess with the bootstrap password on stdin.
 pub fn run_shell(fixture: &ShellFixture, args: &[&str]) -> ShellRun {
-    secure_fixture::run_with_secret(fixture, fixture.canary.clone(), false, args)
+    secure_fixture::run_with_secret(fixture, fixture.canary.clone(), args)
 }
 
 /// Assert one run exited with `code`; the message carries only the exit code.
@@ -755,36 +776,11 @@ pub fn run_shell_refused(fixture: &ShellFixture, args: &[&str]) -> ShellRun {
 }
 
 // ── Catalogue seeding ────────────────────────────────────────────────
-/// One bounded seed round-trip: execute `batch` on `db`, then require the
-/// `alias` result echoing `expected` at `field`.
-async fn seed_expect(
-    client: &Client,
-    db: &str,
-    alias: &str,
-    batch: BatchRequest,
-    field: &str,
-    expected: &str,
-) {
-    let response = client
-        .execute(db, batch)
-        .await
-        .expect("seed batch executes");
-    let result = response
-        .results
-        .get(alias)
-        .expect("seed response carries the registered alias");
-    assert_eq!(
-        (result.records.len(), result.records[0].get_value_str(field)),
-        (1, Some(expected)),
-        "seed op must return exactly one record echoing the created item",
-    );
-}
-
 /// Seed the catalogue over the REAL wire with the existing builders only:
 /// one database, one repository with ALL three tables (the schema-bearing
 /// one starts PLAIN — its rules land via `set_table_schema` below), a plain
-/// index, a control/ESC-byte index and one known function — every execute
-/// validated via [`seed_expect`]; indexes carry an EXPLICIT
+/// index and a control/ESC-byte index — every execute validated via
+/// `seed_expect`; indexes carry an EXPLICIT
 /// `.repo(REPO_NAME)` (create_index defaults to repo `"main"`).
 pub fn seed_catalogue(fixture: &ShellFixture) {
     seed_catalogue_timeout(fixture, BOOT_BOUND)
@@ -806,36 +802,68 @@ pub fn seed_catalogue_timeout(fixture: &ShellFixture, timeout: Duration) {
             "reflection index name lost its control chars",
         );
         // `seed_expect` bound to `DB_NAME` — keeps every call one line.
-        async fn seed_db(c: &Client, alias: &str, batch: BatchRequest, field: &str, want: &str) {
-            seed_expect(c, DB_NAME, alias, batch, field, want).await;
+        async fn seed_db(c: &Client, alias: &str, batch: BatchRequest, expected: &[DVal]) {
+            super::seed_wasm::seed_expect(c, DB_NAME, alias, batch, expected).await;
         }
 
         let mut b = Batch::new();
-        b.id("mk_shell_db");
         b.create_db("mkdb", ddl::create_db(DB_NAME));
-        seed_expect(&client, ROUTING_DB, "mkdb", b.build(), "db", DB_NAME).await;
+        super::seed_wasm::seed_expect(
+            &client,
+            ROUTING_DB,
+            "mkdb",
+            b.build(),
+            &[
+                DVal::Bool(true),
+                DVal::Bool(false),
+                DVal::String(DB_NAME.to_string()),
+            ],
+        )
+        .await;
 
         let mut b = Batch::new();
-        b.id("mk_shell_repo");
         b.create_repo(
             "mkrepo",
             ddl::create_repo(REPO_NAME)
                 .engine(ddl::RepoEngine::Fjall)
                 .tables([PLAIN_TABLE, INDEXED_TABLE, SCHEMA_TABLE]),
         );
-        seed_db(&client, "mkrepo", b.build(), "created_repo", REPO_NAME).await;
+        seed_db(
+            &client,
+            "mkrepo",
+            b.build(),
+            &[
+                DVal::String(REPO_NAME.to_string()),
+                DVal::Bool(true),
+                DVal::Bool(false),
+            ],
+        )
+        .await;
 
-        // The schema table starts PLAIN (registered with the repo above) —
-        // an ordinary `CreateTable` NEVER applies rules, so they reach the
-        // catalogue only through the typed `set_table_schema` op. Assert its
-        // FULL actual echo (persist + activate; `admin_schema.rs:583-588`).
+        // Real per-repo dictionary: schema rules and index fields lower to
+        // the server's interned field ids and the write batches carry the
+        // live scope fence.
+        let scope =
+            super::seed_wasm::dictionary_scope(&client, DB_NAME, REPO_NAME, &["score", "label"])
+                .await;
+
+        // The schema table starts PLAIN (the repo's `tables` carry no rules),
+        // so they reach the catalogue through `set_table_schema`. Assert its
+        // FULL actual typed receipt (persist + activate; `admin_schema.rs:583`).
         let mut b = Batch::new();
-        b.id("mk_shell_schema_apply");
+        b.scopes(scope.tables.clone());
         b.set_table_schema(
             "mkset",
             ddl::set_table_schema(SCHEMA_TABLE).repo(REPO_NAME).rules([
-                ddl::field(["score"]).int().required().build(),
-                ddl::field(["label"]).string().build(),
+                ddl::field(["score"])
+                    .int()
+                    .required()
+                    .build(&scope.dict)
+                    .expect("seed rule lowers"),
+                ddl::field(["label"])
+                    .string()
+                    .build(&scope.dict)
+                    .expect("seed rule lowers"),
             ]),
         );
         let response = client
@@ -844,76 +872,55 @@ pub fn seed_catalogue_timeout(fixture: &ShellFixture, timeout: Duration) {
             .expect("seed batch executes");
         let result = response
             .results
-            .get("mkset")
+            .get(&shamir_query_types::read::OpSlot(0))
             .expect("seed response carries the alias");
-        assert_eq!(
-            result.records.len(),
-            1,
-            "set_table_schema returns one record"
-        );
-        let record = &result.records[0];
-        assert_eq!(record.get_value_str("set_table_schema"), Some(SCHEMA_TABLE));
-        assert_eq!(record.get_value_str("repo"), Some(REPO_NAME));
-        assert_eq!(record.get_value_bool("ok"), Some(true));
-        assert_eq!(record.get_value_i64("schema_version"), Some(1));
+        super::seed_wasm::assert_schema_mutation(result, SCHEMA_TABLE, REPO_NAME, 1);
 
         let mut b = Batch::new();
-        b.id("mk_shell_index");
-        b.create_index(
+        b.scopes(scope.tables.clone());
+        let built = ddl::create_index(INDEX_NAME, INDEXED_TABLE)
+            .repo(REPO_NAME)
+            .field("score")
+            .build(&scope.dict)
+            .expect("seed index builds");
+        b.op("mkindex", built);
+        seed_db(
+            &client,
             "mkindex",
-            ddl::create_index(INDEX_NAME, INDEXED_TABLE)
-                .repo(REPO_NAME)
-                .field("score"),
-        );
-        seed_db(&client, "mkindex", b.build(), "created_index", INDEX_NAME).await;
+            b.build(),
+            &[
+                DVal::String(INDEX_NAME.to_string()),
+                DVal::String(INDEXED_TABLE.to_string()),
+                DVal::Bool(false),
+                DVal::Bool(false),
+            ],
+        )
+        .await;
 
         // Distinct field, so it never collides with `by_score` — escape it.
         let mut b = Batch::new();
-        b.id("mk_shell_odd_index");
-        b.create_index(
+        b.scopes(scope.tables.clone());
+        let built = ddl::create_index(INDEX_ODD_NAME, INDEXED_TABLE)
+            .repo(REPO_NAME)
+            .field("label")
+            .build(&scope.dict)
+            .expect("seed index builds");
+        b.op("mkoddindex", built);
+        seed_db(
+            &client,
             "mkoddindex",
-            ddl::create_index(INDEX_ODD_NAME, INDEXED_TABLE)
-                .repo(REPO_NAME)
-                .field("label"),
-        );
-        let odd = INDEX_ODD_NAME;
-        seed_db(&client, "mkoddindex", b.build(), "created_index", odd).await;
-
-        let mut b = Batch::new();
-        b.id("mk_shell_function");
-        b.create_function(
-            "mkfn",
-            ddl::create_function(FN_NAME)
-                .wasm(echo_wasm_b64())
-                .build()
-                .expect("echo function builder"),
-        );
-        seed_db(&client, "mkfn", b.build(), "created_function", FN_NAME).await;
+            b.build(),
+            &[
+                DVal::String(INDEX_ODD_NAME.to_string()),
+                DVal::String(INDEXED_TABLE.to_string()),
+                DVal::Bool(false),
+                DVal::Bool(false),
+            ],
+        )
+        .await;
 
         client.close().await;
     }));
-}
-
-/// Identity-echo WASM (slice-2 ABI) — same no-toolchain shape as
-/// `create_function_gating.rs`.
-const FN_ECHO_WAT: &str = r#"
-(module
-  (memory (export "memory") 2)
-  (global $bump (mut i32) (i32.const 1024))
-  (func (export "shamir_alloc") (param $len i32) (result i32)
-    (local $ptr i32)
-    (local.set $ptr (global.get $bump))
-    (global.set $bump (i32.add (global.get $bump) (local.get $len)))
-    (local.get $ptr))
-  (func (export "shamir_call") (param $ptr i32) (param $len i32) (result i64)
-    (i64.or
-      (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
-      (i64.extend_i32_u (local.get $len)))))
-"#;
-
-fn echo_wasm_b64() -> String {
-    let wasm = wat::parse_str(FN_ECHO_WAT).expect("echo WAT parses");
-    base64::engine::general_purpose::STANDARD.encode(&wasm)
 }
 
 /// Create the non-superuser shell account over the REAL wire and return
@@ -963,15 +970,13 @@ pub fn seed_shell_user_named_timeout(
             .build()
             .expect("typed create-user builder");
         let mut b = Batch::new();
-        b.id("mk_shell_user");
         b.create_user("mkuser", op);
-        seed_expect(
+        super::seed_wasm::seed_expect(
             &client,
             ROUTING_DB,
             "mkuser",
             b.build(),
-            "created_user",
-            username.as_str(),
+            &[DVal::String(username.clone())],
         )
         .await;
 
@@ -982,5 +987,5 @@ pub fn seed_shell_user_named_timeout(
 
 // ── Shutdown bound ───────────────────────────────────────────────────
 
-/// Graceful-shutdown hang bound (≥ [`BOOT_BOUND`]).
+/// Graceful-shutdown hang bound (≥ [`BOOT_BOUND`]). Private: only the fixture's own Drop path uses it; tests needing an explicit deadline duplicate it locally (no visibility widening).
 const SHUTDOWN_BOUND: Duration = Duration::from_secs(150);

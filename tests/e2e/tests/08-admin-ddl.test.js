@@ -173,8 +173,8 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq, ass
           id: 'drop2',
           queries: { d: hmac.drop_index_op(client, dbName, 'main', 't', 'to_drop') },
         }),
-      (e) => /index_not_found/.test(e.message || ''),
-      'expected index_not_found error'
+      (e) => e.code === 'not_found',
+      'expected a not_found refusal'
     );
 
     // Step 3: re-drop WITH if_exists:true — clean no-op, existed:false.

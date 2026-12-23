@@ -1,6 +1,6 @@
 //! Basic interner lifecycle, state initialisation, and edge-case tests.
 
-use crate::core::interner::{Interner, InternerKey, UserKey};
+use crate::core::interner::{Interner, InternerError, InternerKey, TouchInd, UserKey};
 use std::sync::Arc;
 use std::thread;
 
@@ -93,11 +93,26 @@ fn test_interned_key_equality_by_id() {
 fn test_edge_cases_empty_and_unicode() {
     let interner = Interner::new();
 
-    // Empty string
-    let id1 = interner.touch_ind("").unwrap();
-    assert_eq!(id1.key().id(), 1);
-    assert_eq!(interner.get_ind(""), Some(InternerKey::new(1)));
-    assert_eq!(interner.get_str(&InternerKey::new(1)), Some(arc_str("")));
+    // Empty and NUL-containing names are refused by the numeric field-id
+    // contract (`validate_registration_name`); `*` is reserved.
+    assert_eq!(
+        interner.touch_ind("") as Result<TouchInd, InternerError>,
+        Err(InternerError::InvalidName)
+    );
+    assert_eq!(
+        interner.touch_ind("a\0b").map(|t| t.key().id()),
+        Err(InternerError::InvalidName)
+    );
+    assert_eq!(
+        interner.touch_ind("*").map(|t| t.key().id()),
+        Err(InternerError::ReservedName)
+    );
+
+    // Refused spellings are never interned and consume no ids.
+    assert_eq!(interner.get_ind(""), None);
+    assert_eq!(interner.get_ind("a\0b"), None);
+    assert_eq!(interner.get_ind("*"), None);
+    assert!(interner.is_empty());
 
     // Unicode strings
     let unicode_keys = vec!["привет", "🚀🎉🔥", "مرحبا", "مرحبا2", "😀😃😄😁"];
@@ -106,29 +121,50 @@ fn test_edge_cases_empty_and_unicode() {
         interner.touch_ind(key).unwrap();
     }
 
-    // Verify unicode keys work
-    assert_eq!(interner.get_ind("привет"), Some(InternerKey::new(2)));
-    assert_eq!(interner.get_ind("🚀🎉🔥"), Some(InternerKey::new(3)));
-    assert_eq!(interner.get_ind("مرحبا"), Some(InternerKey::new(4)));
+    // Verify unicode keys work: consecutive ids starting at 1, because the
+    // refused spellings above did not advance the counter.
+    assert_eq!(interner.len(), unicode_keys.len());
+    assert_eq!(interner.max_published_id(), 5);
+    assert_eq!(interner.get_ind("привет"), Some(InternerKey::new(1)));
+    assert_eq!(interner.get_ind("🚀🎉🔥"), Some(InternerKey::new(2)));
+    assert_eq!(interner.get_ind("مرحبا"), Some(InternerKey::new(3)));
     assert_eq!(
-        interner.get_str(&InternerKey::new(5)),
+        interner.get_str(&InternerKey::new(4)),
         Some(arc_str("مرحبا2"))
     );
-    assert_eq!(interner.get_ind("😀😃😄😁"), Some(InternerKey::new(6)));
+    assert_eq!(interner.get_ind("😀😃😄😁"), Some(InternerKey::new(5)));
 }
 
 #[test]
 fn test_edge_cases_very_long_keys() {
     let interner = Interner::new();
 
-    // Very long key (10KB)
+    let over_cap = "a".repeat(257);
+    assert_eq!(
+        interner.touch_ind(&over_cap).map(|t| t.key().id()),
+        Err(InternerError::InvalidName)
+    );
+    assert_eq!(interner.get_ind(&over_cap), None);
+    assert_eq!(interner.len(), 0);
+    assert_eq!(interner.generation(), 0);
+
     let long_key = "a".repeat(10_000);
-    let id = interner.touch_ind(&long_key).unwrap();
+    assert_eq!(
+        interner.touch_ind(&long_key).map(|t| t.key().id()),
+        Err(InternerError::InvalidName)
+    );
+    assert_eq!(interner.get_ind(&long_key), None);
+    assert_eq!(interner.len(), 0);
+    assert_eq!(interner.generation(), 0);
+
+    // Exactly at the wire cap (256 bytes) is still accepted.
+    let max_key = "a".repeat(256);
+    let id = interner.touch_ind(&max_key).unwrap();
     assert_eq!(id.key().id(), 1);
-    assert_eq!(interner.get_ind(&long_key), Some(InternerKey::new(1)));
+    assert_eq!(interner.get_ind(&max_key), Some(InternerKey::new(1)));
     assert_eq!(
         interner.get_str(&InternerKey::new(1)),
-        Some(arc_str(&long_key))
+        Some(arc_str(&max_key))
     );
 }
 

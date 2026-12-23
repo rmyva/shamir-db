@@ -2,7 +2,7 @@
 
 # V0.3 — criterion-бенч rewrite (tune_tiered, ступени, dim, clustered data)
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 0.3 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`
 > (раздел «Бенч-фундамент (P0)»).
 
@@ -48,7 +48,7 @@
 ## Дисциплина + гейт
 
 - НЕ запускай полный `cargo bench` без изоляции. Smoke-прогон:
-  `BENCH_SMOKE=1 CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine --bench vector_search -- --profile-time 1`
+  `BENCH_SMOKE=1 CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-engine --bench vector_search -- --profile-time 1`
   ИЛИ просто убедись, что компилируется + пара вариантов проходит быстро.
   (НЕ гоняй 100K на каждом варианте вручную помногу — QUICK-дефолт короткий.)
 - fmt `cargo fmt -p shamir-engine -- --check` чист; clippy

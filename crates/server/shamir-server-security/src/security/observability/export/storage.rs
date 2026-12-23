@@ -8,6 +8,7 @@
 //! export no fsync series for that repo on that scrape (design §3.4).
 
 use shamir_db::engine::repo::durability_policy::{DurabilityMetricsSnapshot, HistogramSnapshot};
+use shamir_db::storage::storage_membuffer::ReadCacheBudget;
 
 /// `le` label for bucket `i` in seconds; the trailing cell is the overflow
 /// (`+Inf`). Cells are nanoseconds — six decimals keep every
@@ -17,6 +18,26 @@ fn le_label(bounds: &[u64], i: usize) -> String {
         Some(&ns) => format!("{:.6}", ns as f64 / 1e9),
         None => "+Inf".to_string(),
     }
+}
+
+/// Memory of all read caches together, read from the process budget.
+/// Described here, not at registration: every registered sample of this
+/// module carries `db`/`repo` labels, and this pair has none.
+pub(crate) fn record_read_cache_metrics() {
+    metrics::describe_gauge!(
+        "shamir_read_cache_bytes",
+        metrics::Unit::Bytes,
+        "Accounted size of all read caches: key and value bytes, each entry at least its \
+         cache's minimum weight"
+    );
+    metrics::describe_gauge!(
+        "shamir_read_cache_max_bytes",
+        metrics::Unit::Bytes,
+        "Configured ceiling of all read caches together"
+    );
+    let budget = ReadCacheBudget::process();
+    metrics::gauge!("shamir_read_cache_bytes").set(budget.held_bytes() as f64);
+    metrics::gauge!("shamir_read_cache_max_bytes").set(budget.max_bytes() as f64);
 }
 
 /// Describe at recorder initialization. Zero-touch is per registered repo at

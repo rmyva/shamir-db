@@ -108,7 +108,8 @@ async fn collect_index_interner_snapshot(repo: &RepoInstance) -> DbResult<IndexM
     let mut rows: Vec<(u64, String, String, IndexMetricKind, u64)> = Vec::new();
     for name in &table_names {
         let table = repo.get_table(name).await?;
-        let count = table.count().await? as u64;
+        // The raw counter: a scrape only orders rows and must not count a table.
+        let count = table.counter().get().await?;
         let interner = table.interner().get().await?;
         let index_manager = table.index_manager_ref();
         for def in index_manager.iter_indexes() {

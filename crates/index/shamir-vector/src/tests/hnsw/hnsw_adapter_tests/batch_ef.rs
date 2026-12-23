@@ -156,6 +156,54 @@ async fn upsert_batch_dim_mismatch_is_atomic() {
     );
 }
 
+#[tokio::test]
+async fn upsert_batch_rejects_nonfinite_vector_before_any_mutation() {
+    let adapter = HnswAdapter::new(2, VectorMetric::L2, HnswConfig::default());
+    adapter.upsert(rid(1), &[1.0, 0.0]).await.unwrap();
+
+    let batch = vec![
+        (rid(1), vec![9.0, 9.0]),
+        (rid(2), vec![2.0, 0.0]),
+        (rid(3), vec![f32::NAN, 0.0]),
+        (rid(4), vec![f32::INFINITY, 0.0]),
+        (rid(5), vec![f32::NEG_INFINITY, 0.0]),
+    ];
+    let error = adapter.upsert_batch(&batch).await.unwrap_err();
+    assert!(
+        matches!(&error, VectorError::Internal(message) if message == "non-finite vector body"),
+        "expected non-finite body refusal, got {error:?}"
+    );
+    assert_eq!(adapter.len(), 1, "a rejected batch must not change len");
+
+    let results = adapter
+        .search(&[1.0, 0.0], 10, SearchOpts::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(results, vec![(rid(1), 0.0)]);
+}
+
+#[tokio::test]
+async fn upsert_rejects_nonfinite_vector_before_mutation() {
+    let adapter = HnswAdapter::new(2, VectorMetric::L2, HnswConfig::default());
+    adapter.upsert(rid(1), &[1.0, 0.0]).await.unwrap();
+    for coordinate in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let error = adapter
+            .upsert(rid(1), &[coordinate, 0.0])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, VectorError::Internal(message) if message == "non-finite vector body"),
+            "expected non-finite body refusal, got {error:?}"
+        );
+    }
+    assert_eq!(adapter.len(), 1);
+    let results = adapter
+        .search(&[1.0, 0.0], 10, SearchOpts::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(results, vec![(rid(1), 0.0)]);
+}
+
 /// D12 regression for the batch path: a concurrent `upsert_batch` and
 /// `upsert` of the SAME rid must leave the rid mapped to exactly ONE live
 /// internal — never two. Mirrors `upsert_same_rid_concurrent_no_duplicate`

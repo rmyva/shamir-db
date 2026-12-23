@@ -1,8 +1,9 @@
 //! Decoder emission, split per concern: shared root context (`root.rs`),
-//! rejection plumbing (`reject.rs`), leaf payloads (`payload.rs`) and
-//! container frames (`container.rs`).
+//! rejection plumbing (`reject.rs`), leaf payloads (`payload.rs`), container
+//! frames (`container.rs`) and context-aware key validation (`keys.rs`).
 
 mod container;
+mod keys;
 mod payload;
 mod reject;
 mod root;

@@ -1,7 +1,6 @@
 //! Tests for the `vals!` macro.
 
 use shamir_query_types::filter::FilterValue;
-use shamir_types::mpack;
 
 use crate::val::lit;
 
@@ -35,10 +34,24 @@ fn vals_macro_trailing_comma() {
 
 #[test]
 fn vals_macro_wire_shape() {
+    // FK1: FilterValue is numeric-only, so the named msgpack path emits the
+    // same bytes as the wire codec: array(3) of {2:1}, {5:"hello"}, {1:true}.
     let v = vals![1, "hello", true];
     let bytes = rmp_serde::to_vec_named(&v).expect("serialize");
-    let got: shamir_types::types::value::QueryValue =
-        rmp_serde::from_slice(&bytes).expect("decode");
-    let expected = mpack!([1, "hello", true]);
-    assert_eq!(got, expected);
+    assert_eq!(
+        bytes,
+        shamir_query_types::wire::codec::wire_encode(&v).expect("wire encode")
+    );
+    let back: Vec<FilterValue> =
+        shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
+    assert_eq!(back, v);
+    assert_eq!(
+        bytes,
+        [
+            0x93, //
+            0x81, 0x02, 0x01, //
+            0x81, 0x05, 0xa5, b'h', b'e', b'l', b'l', b'o', //
+            0x81, 0x01, 0xc3,
+        ]
+    );
 }

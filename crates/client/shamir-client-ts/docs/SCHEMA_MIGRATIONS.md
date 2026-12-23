@@ -47,6 +47,15 @@ reported checksum is never proof). A body is immutable once applied: changing
 it changes its checksum — drift, refused before any apply. Correct a released
 migration with a new **forward** migration, never by editing the old body.
 
+### Migrations applied before field ids
+
+A journal written before the numeric field ids keeps checksums of an older
+canonical form (other tags for string, binary and list `default`s). Keep the
+migration files unchanged: the server verifies the stored checksum and reports
+the one your set computes. A migration with `foreign_key`, `unique` or `one_of`
+rules has no current form: the set accepts it as applied history, and `plan` /
+`applyNext` refuse it as a new migration before any send.
+
 ### Functional indexes in migrations
 
 `migrationDdl.createIndex` admits functional indexes only with
@@ -145,7 +154,7 @@ if (st.server_error === 'schema_migration_identity_mismatch') {
 
 A transport error, timeout or close **after an apply was sent** throws a
 typed error with `error.code === 'unknown_outcome'` and an `error.attempt`
-token. The client does **not** resend — no reconnect, resume or
+token. The client does **not** resend — no reconnect, retry or
 "retryable"-flag path can re-send an apply. Ask the server what happened:
 
 ```ts
@@ -154,7 +163,7 @@ try {
 } catch (e) {
   if (e instanceof MigrationError && e.code === 'unknown_outcome' && e.attempt) {
     // The old client may be closed. Obtain a fresh, authenticated client
-    // through the app's usual connect/resume path, build a new
+    // through the app's usual connect/reconnect path, build a new
     // ApplicationMigrationClient over the SAME target and SAME set, then
     // reconcile.
     const reconnectedClient = await app.connectOrResume();
@@ -207,6 +216,31 @@ identical only if you build against the **exact same set** — if your build
 changed any body, its checksum changed and the resume is refused (drift).
 This is the operator-approved path; it is not an automatic retry.
 
+## Refusal codes
+
+Each server refusal has its own wire code, and `MigrationError.code` is that
+code: `schema_migration_in_progress`, `_in_doubt`, `_checksum_mismatch`,
+`_gap`, `_predecessor_mismatch`, `_follower_read_only`,
+`_durability_unavailable`, `_postcondition_failed` and `_identity_mismatch`.
+`schema_migration_operation_deferred` surfaces as `deferred_operation`
+(`serverCode` keeps the wire code). `message` is rendered locally; the server
+sends no prose and no ordinal, so read positions from `status`.
+
+## Refused before anything is journaled
+
+`plan` and a fresh `apply` refuse what the catalogue already decides, with the
+code of the same DDL outside a migration: renaming a table that is referenced by
+a foreign key or carries a schema (`validation`), a taken or missing name (a
+create over an existing table or index is taken with `if_not_exists` too, and so
+is a function or validator name), contradicting index options, schema rules on a
+missing table or with a stale `expected_version`. Nothing is journaled, so the
+database is not fenced.
+
+An `apply` while an online backup runs is refused the same way with
+`tx_conflict`: repeat it when the backup ends. A backup started during a
+migration waits for it. Codes outside the list above arrive as
+`code: 'server'` with the wire code in `serverCode`.
+
 ## Forward-only
 
 There is no down/rollback migration API, client- or server-side. To correct a
@@ -215,11 +249,11 @@ operator procedure outside this API.
 
 ## Known server limitation
 
-An HMAC-gated migration entry can be canonicalized and accepted, but the
-server currently **refuses to execute that step** (the engine cannot verify
-nested session tags on migration bodies). The failure surfaces as a typed
-server error; it is not a client-side format problem. Do not work around it
-with hand-built bodies.
+An HMAC-gated migration entry (every drop) can be canonicalized, but the
+server currently **refuses that step** (the engine cannot verify nested session
+tags on migration bodies): `plan` and `apply` answer `hmac_required` before
+anything is journaled. It is not a client-side format problem. Do not work
+around it with hand-built bodies.
 
 ## Node binding note
 

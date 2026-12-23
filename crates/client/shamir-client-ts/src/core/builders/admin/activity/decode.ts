@@ -1,5 +1,42 @@
+import { DB_RESPONSE_IDS } from '../../../support/wire-dict/ids/generated/ids.gen.js';
 import { ActivityProtocolError } from './error.js';
-import type { ActivityPage, ActivityRow } from './model.js';
+import type { ActivityPage, ActivityRequestState, ActivityRow } from './model.js';
+
+const REQUEST_STATES: ReadonlySet<unknown> = new Set<ActivityRequestState>([
+  'running', 'done', 'committing', 'cancelled', 'waiting_lock', 'waiting_visibility', 'waiting_budget',
+]);
+
+/**
+ * The wire variant id of the Rust `ActivityPage` root variant
+ * (`DbResponse::ActivityPage`) from the generated response table.
+ */
+const ACTIVITY_PAGE_VARIANT_ID = Object.values(DB_RESPONSE_IDS)
+  .find((entry) => entry.rust === 'ActivityPage')?.id;
+
+/**
+ * True when a numeric reply body's root variant id is
+ * `DbResponse::ActivityPage` (a bare unsigned unit id, or the FIRST unsigned
+ * key of the root map — the same grammar `isNumericReplyBody` pins). Used to
+ * classify a body the root decoder refuses BEFORE `decodeActivityPage` ever
+ * runs: the root variant is ActivityPage but its wire payload is malformed
+ * (`shape_mismatch`), distinct from a non-ActivityPage / unparseable body
+ * (`unexpected_response`).
+ */
+export function isActivityPageWire(bytes: Uint8Array): boolean {
+  if (ACTIVITY_PAGE_VARIANT_ID === undefined || bytes.length < 2) return false;
+  const first = bytes[0] as number;
+  let id: number | undefined;
+  if (first <= 0x7f) {
+    id = first;
+  } else if (first >= 0x80 && first <= 0x8f) {
+    id = bytes[1];
+  } else if (first === 0xde && bytes.length > 3) {
+    id = bytes[3];
+  } else if (first === 0xdf && bytes.length > 5) {
+    id = bytes[5];
+  }
+  return id === ACTIVITY_PAGE_VARIANT_ID;
+}
 
 function mismatch(field: string): never {
   throw new ActivityProtocolError('shape_mismatch', `invalid activity ${field}`);
@@ -54,14 +91,14 @@ function decodeRow(value: unknown): ActivityRow {
       };
     case 'request': {
       const state = own(row, 'state');
-      if (state !== 'running' && state !== 'done') mismatch('request state');
+      if (!REQUEST_STATES.has(state)) mismatch('request state');
       const result: ActivityRow = {
         kind,
         request_exec_id: u64(own(row, 'request_exec_id'), 'request_exec_id'),
         user: text(own(row, 'user'), 'user'),
         db: text(own(row, 'db'), 'db'),
         op_kind: text(own(row, 'op_kind'), 'op_kind'),
-        state,
+        state: state as ActivityRequestState,
         elapsed_ns: u64(own(row, 'elapsed_ns'), 'elapsed_ns'),
       };
       if (Object.hasOwn(row, 'session_handle')) result.session_handle = u64(row.session_handle, 'session_handle');

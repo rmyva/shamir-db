@@ -36,7 +36,7 @@ pub(crate) fn register_engine_metrics() {
     metrics::describe_gauge!(
         "shamir_shapes_tracked",
         metrics::Unit::Count,
-        "Number of distinct query-shape rows currently tracked for the repository, excluding the (other) fold row, capped at 256"
+        "Shape slot reservations (may briefly precede insertion), excluding (other), capped at 256"
     );
 }
 

@@ -476,6 +476,11 @@ mod tests {
             let bytes = value.to_bytes().unwrap();
             let reconstructed = UserValue::from_bytes(&bytes).unwrap();
 
+            // An integer above i64::MAX that fits u64 stays a number.
+            if u64::try_from(&bigint).is_ok_and(|n| n > i64::MAX as u64) {
+                assert_eq!(reconstructed, value, "'{input_str}' is a uint64");
+                continue;
+            }
             match reconstructed {
                 UserValue::Str(s) => {
                     // Сравниваем строковое представление

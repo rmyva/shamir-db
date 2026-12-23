@@ -3,16 +3,32 @@
 //! bug cannot hide. It handles exactly the guest runtime's supported subset
 //! — nil, bool, signed/unsigned ints (u64 above `i64::MAX` rejects), f32
 //! promoted to f64, f64 (non-finite rejects), str (fix/8/16/32), bin
-//! (8/16/32), arrays and maps with string keys (duplicates reject) — and
-//! rejects extension families, reserved markers, truncated input, trailing
-//! bytes, over-deep nesting and the default-cap violations.
+//! (8/16/32), arrays and maps whose keys follow the explicit context
+//! grammar: record contexts admit string keys only, protocol contexts only
+//! unsigned integer markers (signed markers reject even when positive),
+//! document contexts only canonical `K(F)` BIN keys with a nonzero field id
+//! in the minimal 1/2/4/8-byte width. Duplicates reject within a map,
+//! string keys carry the cumulative key-byte cap, extension families,
+//! reserved markers, truncated input, trailing bytes, over-deep nesting and
+//! the default-cap violations reject.
 //!
 //! Decoded values re-encode through the reference encoder in canonical form
-//! (shortest widths, map keys sorted by UTF-8 payload bytes), mirroring the
-//! guest encoder contract.
+//! (shortest widths; record maps sorted by UTF-8 key bytes, protocol and
+//! document single-entry maps in input order), mirroring the guest encoder
+//! contract.
+use crate::testsupport::vectors::KeyContext;
 use crate::RuntimeCaps;
 
 use super::super::msgpack::{enc_array, enc_bin, enc_f64, enc_i64, enc_map_sorted, enc_str};
+
+/// Reference map key: a record string, a protocol unsigned integer, or a
+/// document canonical field id (re-encodes to its minimal BIN width).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefKey {
+    Str(String),
+    Int(i64),
+    Field(u64),
+}
 
 /// Reference value tree a successful decode produces.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,10 +40,36 @@ pub enum RefValue {
     Str(String),
     Bin(Vec<u8>),
     Array(Vec<RefValue>),
-    Map(Vec<(String, RefValue)>),
+    Map(Vec<(RefKey, RefValue)>),
 }
 
-/// Canonical re-encoding of a decoded value (shortest widths, sorted keys).
+/// Encoded key bytes in canonical form.
+fn enc_key(key: &RefKey) -> Vec<u8> {
+    match key {
+        RefKey::Str(text) => enc_str(text),
+        RefKey::Int(int) => enc_i64(*int),
+        RefKey::Field(id) => enc_field_key(*id),
+    }
+}
+
+/// Canonical `K(F)`: the smallest of 1/2/4/8 bytes little-endian holding a
+/// nonzero id.
+fn enc_field_key(id: u64) -> Vec<u8> {
+    let width = if id <= 0xff {
+        1
+    } else if id <= 0xffff {
+        2
+    } else if id <= 0xffff_ffff {
+        4
+    } else {
+        8
+    };
+    let bytes = id.to_le_bytes();
+    enc_bin(&bytes[..width])
+}
+
+/// Canonical re-encoding of a decoded value (shortest widths; record maps
+/// sorted by string key bytes, other contexts keep input order).
 pub fn enc_value(value: &RefValue) -> Vec<u8> {
     match value {
         RefValue::Nil => enc_nil_ref(),
@@ -41,10 +83,36 @@ pub fn enc_value(value: &RefValue) -> Vec<u8> {
         RefValue::Map(entries) => {
             let encoded: Vec<(Vec<u8>, Vec<u8>)> = entries
                 .iter()
-                .map(|(key, value)| (enc_str(key), enc_value(value)))
+                .map(|(key, value)| (enc_key(key), enc_value(value)))
                 .collect();
-            enc_map_sorted(&encoded)
+            if entries
+                .first()
+                .is_some_and(|(key, _)| matches!(key, RefKey::Str(_)))
+            {
+                enc_map_sorted(&encoded)
+            } else {
+                let mut out = Vec::new();
+                append_map_header(&mut out, encoded.len());
+                for (key, value) in &encoded {
+                    out.extend_from_slice(key);
+                    out.extend_from_slice(value);
+                }
+                out
+            }
         }
+    }
+}
+
+/// Map header in the shortest width (fixmap, map16, map32).
+fn append_map_header(out: &mut Vec<u8>, count: usize) {
+    if count <= 15 {
+        out.push(0x80 + count as u8);
+    } else if count <= u16::MAX as usize {
+        out.push(0xde);
+        out.extend_from_slice(&(count as u16).to_be_bytes());
+    } else {
+        out.push(0xdf);
+        out.extend_from_slice(&(count as u32).to_be_bytes());
     }
 }
 
@@ -88,17 +156,17 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Iterative decode of one root value under the default runtime caps.
-/// Returns the value and asserts nothing; errors carry the same ASCII
-/// class markers the guest codec raises.
-pub fn decode_reference(input: &[u8]) -> Result<RefValue, String> {
+/// Iterative decode of one root value under the default runtime caps and the
+/// given map-key context. Errors carry the same ASCII class markers the
+/// guest codec raises.
+pub fn decode_reference(input: &[u8], context: KeyContext) -> Result<RefValue, String> {
     let caps = RuntimeCaps::default();
     if input.len() > caps.input_bytes as usize {
         return Err("input".to_string());
     }
     let mut reader = Reader::new(input);
     // the root envelope counts as a container frame, like the guest decoder
-    let value = read_value(&mut reader, &caps, 1usize)?;
+    let value = read_value(&mut reader, &caps, context, 1usize)?;
     if reader.cursor != reader.end {
         return Err("trail".to_string());
     }
@@ -132,30 +200,81 @@ fn read_bin(reader: &mut Reader<'_>, len: usize) -> Result<RefValue, String> {
     Ok(RefValue::Bin(reader.take(len)?.to_vec()))
 }
 
-/// Reads a string key and enforces the cumulative key-byte cap plus
-/// duplicate-free insertion into `seen`.
+/// Reads a map key per the context grammar. Record keys carry the
+/// cumulative key-byte cap and string duplicate detection; protocol keys
+/// accept only the unsigned marker family (positive fixint, uint8/16/32/64);
+/// document keys accept only canonical nonzero `K(F)` BIN payloads.
 fn read_map_key(
     reader: &mut Reader<'_>,
     caps: &RuntimeCaps,
+    context: KeyContext,
     key_bytes: &mut u64,
-    seen: &mut Vec<String>,
-) -> Result<String, String> {
+    seen: &mut Vec<RefKey>,
+) -> Result<RefKey, String> {
     let op = reader.byte()?;
-    let len = match op {
-        0xa0..=0xbf => read_len(reader, 0, u64::from(op & 0x1f))?,
-        0xd9 => read_len(reader, 1, 0)?,
-        0xda => read_len(reader, 2, 0)?,
-        0xdb => read_len(reader, 4, 0)?,
-        _ => return Err("key".to_string()),
+    let key = match context {
+        KeyContext::Record => {
+            let len = match op {
+                0xa0..=0xbf => read_len(reader, 0, u64::from(op & 0x1f))?,
+                0xd9 => read_len(reader, 1, 0)?,
+                0xda => read_len(reader, 2, 0)?,
+                0xdb => read_len(reader, 4, 0)?,
+                _ => return Err("key".to_string()),
+            };
+            *key_bytes += len as u64;
+            if *key_bytes > caps.key_bytes {
+                return Err("keys".to_string());
+            }
+            let RefValue::Str(key) = read_string(reader, caps, len)? else {
+                return Err("key".to_string());
+            };
+            RefKey::Str(key)
+        }
+        KeyContext::Protocol => {
+            // signed markers (d0..d3, negative fixint) reject even when the
+            // decoded mathematical value is positive
+            let raw = match op {
+                0x00..=0x7f => u64::from(op),
+                0xcc => reader.be(1)?,
+                0xcd => reader.be(2)?,
+                0xce => reader.be(4)?,
+                0xcf => reader.be(8)?,
+                _ => return Err("key".to_string()),
+            };
+            if raw > i64::MAX as u64 {
+                return Err("u64".to_string());
+            }
+            RefKey::Int(raw as i64)
+        }
+        KeyContext::Document => {
+            let len = match op {
+                0xc4 => read_len(reader, 1, 0)?,
+                0xc5 => read_len(reader, 2, 0)?,
+                0xc6 => read_len(reader, 4, 0)?,
+                _ => return Err("key".to_string()),
+            };
+            // width must be exactly 1, 2, 4 or 8
+            if !matches!(len, 1 | 2 | 4 | 8) {
+                return Err("key".to_string());
+            }
+            let raw = reader.take(len)?;
+            let mut bytes = [0u8; 8];
+            bytes[..len].copy_from_slice(raw);
+            let id = u64::from_le_bytes(bytes);
+            // nonzero id, minimal width
+            let minimal = match len {
+                1 => true,
+                2 => id > 0xff,
+                4 => id > 0xffff,
+                _ => id > 0xffff_ffff,
+            };
+            if id == 0 || !minimal {
+                return Err("key".to_string());
+            }
+            RefKey::Field(id)
+        }
     };
-    *key_bytes += len as u64;
-    if *key_bytes > caps.key_bytes {
-        return Err("keys".to_string());
-    }
-    let RefValue::Str(key) = read_string(reader, caps, len)? else {
-        return Err("key".to_string());
-    };
-    if seen.iter().any(|existing| existing == &key) {
+    if seen.contains(&key) {
         return Err("dup".to_string());
     }
     seen.push(key.clone());
@@ -167,6 +286,7 @@ fn read_map_key(
 fn read_value(
     reader: &mut Reader<'_>,
     caps: &RuntimeCaps,
+    context: KeyContext,
     depth: usize,
 ) -> Result<RefValue, String> {
     let op = reader.byte()?;
@@ -210,7 +330,7 @@ fn read_value(
             };
             Ok(RefValue::Int(raw))
         }
-        0x80..=0x8f => read_map(reader, caps, depth, usize::from(op & 0x0f)),
+        0x80..=0x8f => read_map(reader, caps, context, depth, usize::from(op & 0x0f)),
         0xde | 0xdf => {
             let count = match op {
                 0xde => reader.be(2)?,
@@ -220,9 +340,9 @@ fn read_value(
             if count > caps.entries as usize {
                 return Err("ent".to_string());
             }
-            read_map(reader, caps, depth, count)
+            read_map(reader, caps, context, depth, count)
         }
-        0x90..=0x9f => read_array(reader, caps, depth, usize::from(op & 0x0f)),
+        0x90..=0x9f => read_array(reader, caps, context, depth, usize::from(op & 0x0f)),
         0xdc | 0xdd => {
             let count = match op {
                 0xdc => reader.be(2)?,
@@ -232,7 +352,7 @@ fn read_value(
             if count > caps.entries as usize {
                 return Err("ent".to_string());
             }
-            read_array(reader, caps, depth, count)
+            read_array(reader, caps, context, depth, count)
         }
         0xa0..=0xbf => {
             let len = usize::from(op & 0x1f);
@@ -268,6 +388,7 @@ fn float_value(value: f64) -> Result<RefValue, String> {
 fn read_array(
     reader: &mut Reader<'_>,
     caps: &RuntimeCaps,
+    context: KeyContext,
     depth: usize,
     count: usize,
 ) -> Result<RefValue, String> {
@@ -276,7 +397,7 @@ fn read_array(
     }
     let mut items = Vec::with_capacity(count.min(64));
     for _ in 0..count {
-        items.push(read_value(reader, caps, depth + 1)?);
+        items.push(read_value(reader, caps, context, depth + 1)?);
     }
     Ok(RefValue::Array(items))
 }
@@ -284,6 +405,7 @@ fn read_array(
 fn read_map(
     reader: &mut Reader<'_>,
     caps: &RuntimeCaps,
+    context: KeyContext,
     depth: usize,
     pairs: usize,
 ) -> Result<RefValue, String> {
@@ -292,10 +414,10 @@ fn read_map(
     }
     let mut entries = Vec::with_capacity(pairs.min(64));
     let mut key_bytes = 0u64;
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: Vec<RefKey> = Vec::new();
     for _ in 0..pairs {
-        let key = read_map_key(reader, caps, &mut key_bytes, &mut seen)?;
-        let value = read_value(reader, caps, depth + 1)?;
+        let key = read_map_key(reader, caps, context, &mut key_bytes, &mut seen)?;
+        let value = read_value(reader, caps, context, depth + 1)?;
         entries.push((key, value));
     }
     Ok(RefValue::Map(entries))

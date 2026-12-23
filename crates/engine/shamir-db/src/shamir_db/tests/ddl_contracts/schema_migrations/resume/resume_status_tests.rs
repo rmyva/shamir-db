@@ -5,7 +5,12 @@
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
-use shamir_query_types::admin::types::schema_migration::SchemaMigrationBody;
+use shamir_query_types::admin::types::schema_migration::{
+    SchemaMigrationBody, SchemaMigrationStatusRequest, SchemaMigrationStatusResult,
+    SchemaMigrationTarget,
+};
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 
 use super::super::helpers::on_big_stack;
 use super::helpers::{
@@ -18,7 +23,7 @@ use crate::shamir_db::system_store::JournalEventKind;
 async fn create_table(db: &crate::ShamirDb, name: &str) {
     let mut b = Batch::new();
     b.op("ct", ddl::create_table(name).build());
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     db.execute_as(super::helpers::OWNER, "testdb", &request)
         .await
         .unwrap();
@@ -36,12 +41,42 @@ fn rename_body() -> SchemaMigrationBody {
         .expect("test migration body is valid")
 }
 
-/// The exact reconcile evidence `reconcile_pending` records for a rename
-/// whose source AND destination are present (apply_operations.rs): the
-/// doubt closure prefixes `operation {index} is unresolved after restart:`.
-const RENAME_BOTH_PRESENT_EVIDENCE: &str = "operation 0 is unresolved after restart: rename \
-     table 'main/items_1' → 'renamed_items': source and destination are in an ambiguous \
-     state after restart";
+/// Run the read-only application-schema STATUS op as [`OWNER`] and return
+/// the TYPED migration-status DTO directly: a status whose `in_flight`
+/// carries an `in_doubt_reason` projects the reason as a numeric `WireFault`,
+/// which cannot round-trip through the named `QueryValue` view the shared
+/// `run_status` helper builds, so the typed variant is matched here instead.
+async fn run_status_typed(
+    db: &crate::ShamirDb,
+    target: &crate::shamir_db::system_store::DatabaseIdentity,
+) -> SchemaMigrationStatusResult {
+    let mut b = Batch::new();
+    b.op(
+        "status",
+        shamir_query_builder::application_schema_status(SchemaMigrationStatusRequest {
+            protocol_version: 1,
+            target: SchemaMigrationTarget {
+                database_identity: target.0,
+            },
+        }),
+    );
+    let request = b.try_build().unwrap();
+    let response = db
+        .execute_as(super::helpers::OWNER, "testdb", &request)
+        .await
+        .unwrap();
+    match &response.results[&OpSlot(0)].records[0] {
+        shamir_query_types::read::QueryRecord::TypedReply(dto) => match dto.as_ref() {
+            shamir_query_types::read::TypedReplyDto::SchemaMigrationStatusResult(status) => {
+                status.clone()
+            }
+            other => panic!(
+                "expected the typed migration-status reply, got a different typed reply: {other:?}"
+            ),
+        },
+        other => panic!("expected a typed reply record on the status op, got {other:?}"),
+    }
+}
 
 #[test]
 fn status_reports_in_doubt_reason_for_unresolved_migration() {
@@ -64,7 +99,7 @@ fn status_reports_in_doubt_reason_for_unresolved_migration() {
         db.execute_as(
             super::helpers::OWNER,
             "testdb",
-            &effect.to_request_via_msgpack().unwrap(),
+            &effect.try_build().unwrap(),
         )
         .await
         .unwrap();
@@ -92,20 +127,24 @@ fn status_reports_in_doubt_reason_for_unresolved_migration() {
         // evidence: `unresolved.last()` is the InDoubt status event itself, so
         // `status` is the in-doubt kind string, the fence generation is the
         // refused resume's takeover generation 2 (the crashed run held 1), and
-        // `in_doubt_reason` is exactly the marker's evidence. The InDoubt marker names the blocked operation
+        // `in_doubt_reason` projects the marker's evidence as the numeric
+        // `WireFault` code, never persisted prose. The InDoubt marker names the blocked operation
         // (index 0 — the rename), so `operation_index` is that pending index.
-        let value = run_status(&db, &target).await;
-        let in_flight = field(&value, "in_flight");
-        assert_eq!(str_field(in_flight, "migration_id"), "alpha-001");
-        assert_eq!(field(in_flight, "ordinal").as_i64(), Some(1));
-        assert_eq!(field(in_flight, "fence_generation").as_i64(), Some(2));
-        assert_eq!(str_field(in_flight, "status"), "in_doubt");
+        let value = run_status_typed(&db, &target).await;
+        let in_flight = value
+            .in_flight
+            .expect("the unresolved migration has an in-flight record");
+        assert_eq!(in_flight.migration_id, "alpha-001");
+        assert_eq!(in_flight.ordinal, 1);
+        assert_eq!(in_flight.fence_generation, 2);
+        assert_eq!(in_flight.status, "in_doubt");
         assert_eq!(
-            str_field(in_flight, "in_doubt_reason"),
-            RENAME_BOTH_PRESENT_EVIDENCE
+            in_flight.in_doubt_reason,
+            Some(WireFault::code(WireFaultCode::Internal)),
+            "the recorded in-doubt reason projects as the numeric wire-fault code, never persisted prose"
         );
         assert_eq!(
-            field(in_flight, "operation_index").as_i64(),
+            in_flight.operation_index,
             Some(0),
             "the in-doubt marker names the blocked operation index"
         );

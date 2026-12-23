@@ -1,5 +1,8 @@
+use std::cmp::Ordering;
+
 use crate::core::sort_codec::{
-    encode_bool, encode_bytes, encode_f64, encode_i64, encode_null, encode_str, encode_u64,
+    compare_keys, comparison_ranges, encode_bool, encode_bytes, encode_f64, encode_i64,
+    encode_null, encode_str, encode_u64, ordered_segments,
 };
 
 fn enc_i64(v: i64) -> Vec<u8> {
@@ -179,4 +182,63 @@ fn composite_via_concatenation() {
     encode_str(&mut k3, "aaa");
     // (5, "aaa") < (5, "zzz")
     assert!(k3 < k1);
+}
+
+/// Whether a range of `comparison_ranges` holds the key.
+fn covered(lower: Option<&[u8]>, upper: Option<&[u8]>, key: &[u8]) -> bool {
+    comparison_ranges(lower, upper)
+        .iter()
+        .any(|(low, high)| low.as_slice() <= key && key <= high.as_slice())
+}
+
+#[test]
+fn keys_compare_by_number_across_tags() {
+    assert_eq!(compare_keys(&enc_i64(2), &enc_f64(1.5)), Ordering::Greater);
+    assert_eq!(compare_keys(&enc_i64(1), &enc_f64(1.0)), Ordering::Equal);
+    assert_eq!(compare_keys(&enc_f64(-0.0), &enc_f64(0.0)), Ordering::Equal);
+    assert_eq!(
+        compare_keys(&enc_u64(1 << 63), &enc_f64(1e19)),
+        Ordering::Less
+    );
+    assert_eq!(compare_keys(&enc_f64(1e30), &enc_str("1")), Ordering::Less);
+}
+
+#[test]
+fn ranges_of_a_float_bound_hold_the_integers_past_it() {
+    let low = enc_f64(1.5);
+    assert!(covered(Some(&low), None, &enc_i64(2)));
+    assert!(!covered(Some(&low), None, &enc_i64(1)));
+    assert!(covered(Some(&low), None, &enc_u64(u64::MAX)));
+    assert!(covered(Some(&low), None, &enc_f64(1.5)));
+    assert!(!covered(Some(&low), None, &enc_str("2")));
+    assert!(!covered(None, Some(&low), &enc_bool(true)));
+    let zero = enc_f64(0.0);
+    assert!(covered(Some(&zero), Some(&zero), &enc_f64(-0.0)));
+    assert!(covered(Some(&zero), Some(&zero), &enc_i64(0)));
+}
+
+#[test]
+fn ranges_of_a_text_integer_bound_hold_texts_and_large_integers() {
+    let low = enc_str("10");
+    assert!(covered(Some(&low), None, &enc_str("7")));
+    assert!(covered(Some(&low), None, &enc_u64(1 << 63)));
+    assert!(!covered(Some(&low), None, &enc_i64(11)));
+}
+
+#[test]
+fn ordered_segments_split_the_two_zeros() {
+    let [_, numbers, _] = ordered_segments();
+    assert_eq!(numbers[2].0, enc_f64(0.0));
+    assert!(enc_f64(-0.0) < numbers[2].0);
+}
+
+/// A stored integer above `i64::MAX` is not rounded to the float bound.
+#[test]
+fn ranges_of_a_float_bound_are_exact_for_large_integers() {
+    let bound = enc_f64(9_223_372_036_854_775_808.0);
+    let (at, past) = (enc_u64(1 << 63), enc_u64((1 << 63) + 1));
+    assert!(covered(Some(&bound), Some(&bound), &at));
+    assert!(!covered(Some(&bound), Some(&bound), &past));
+    assert!(covered(Some(&bound), None, &past));
+    assert!(!covered(None, Some(&bound), &past));
 }

@@ -23,12 +23,11 @@
 //! * `shamir_cancellations_total{result="not_cancellable"}` = 0
 //!
 //! Why the sessions are seeded into the real store instead of obtained
-//! from a `ShamirClient`: the only data listener this fixture boots is a
-//! plain (`tls: false`) HTTP listener. It serves REST and WebSocket with
-//! bearer tokens, whereas `shamir_client`'s SCRAM entry points are
-//! TLS-bound (`connect`/`connect_ws`) or raw plain TCP (`connect_plain`,
-//! not HTTP); `BootstrapMode::Skip` over an empty tempdir also leaves no
-//! credentials to authenticate. The handler under test is still driven
+//! from a `ShamirClient`: `BootstrapMode::Skip` over an empty tempdir
+//! leaves no credentials to authenticate, and the only data listener
+//! this fixture boots is a plain (`tls: false`) TCP listener that the
+//! TLS-bound client entry points (`connect`/`connect_ws`) cannot reach.
+//! The handler under test is still driven
 //! through the real wire `RequestHandler::handle` path. `not_cancellable`
 //! is asserted at 0 because the only crate-visible test seam
 //! (`track_committing_request_for_test`) registers a cancellable request,
@@ -61,12 +60,14 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::{cancel_cursor_admin, cancel_request, cancel_tx};
 use shamir_query_types::admin::activity::{CancelOutcome, RequestExecId};
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::wire::preflight::decode_db_response;
 use shamir_query_types::wire::{CursorId, DbRequest};
 use shamir_test_diag::{try_install_global_tracing_ring, FlakeGuard};
 
 use crate::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ObservabilityConfig,
-    SecurityConfig, TlsConfig,
+    ProfileKind, SecurityConfig, TlsConfig,
 };
 use crate::db_handler::{DbResponse, NodeMode, ShamirDbHandler};
 use crate::server::{BootstrapMode, ServerLauncher};
@@ -99,7 +100,7 @@ where
 }
 
 /// Minimal production-launcher config over a real temp data dir: one plain
-/// loopback HTTP data listener (no TLS material needed) and observability
+/// loopback TCP data listener (no TLS material needed) and observability
 /// on port 0 (the ACTUAL bound port is read through the test seam, never
 /// picked or retried by this test).
 fn boot_config(data_dir: std::path::PathBuf) -> Config {
@@ -113,7 +114,7 @@ fn boot_config(data_dir: std::path::PathBuf) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: KdfConfig {
             memory_kb: 19_456,
             time: 2,
@@ -122,16 +123,13 @@ fn boot_config(data_dir: std::path::PathBuf) -> Config {
         },
         argon2_concurrent_max: 64,
         listeners: vec![ListenerConfig {
-            kind: ListenerKind::Http,
+            kind: ListenerKind::Tcp,
             addr: "127.0.0.1:0".into(),
-            profile: None,
-            http: crate::boot::config::HttpListenerSettings {
-                tls: Some(false),
-                ..Default::default()
-            },
+            profile: Some(ProfileKind::TlsExporter),
             path: None,
             kdf_override: None,
             browser_origin_allowlist: Vec::new(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -235,7 +233,7 @@ async fn cancel_via_wire(
         db: "app".into(),
         batch: batch.build(),
     };
-    let bytes = rmp_serde::to_vec_named(&request).expect("encode cancel request");
+    let bytes = wire_encode(&request).expect("encode cancel request");
     let raw = tokio::time::timeout(
         CALL_TIMEOUT,
         handler.handle(session, &bytes, &ConnectionServices::without_push(0)),
@@ -243,7 +241,7 @@ async fn cancel_via_wire(
     .await
     .expect("bounded cancel handle")
     .expect("cancel handle");
-    match rmp_serde::from_slice::<DbResponse>(&raw).expect("decode cancel reply") {
+    match decode_db_response(&raw).expect("decode cancel reply") {
         DbResponse::CancelOutcome { outcome } => outcome,
         other => panic!("expected CancelOutcome, got {other:?}"),
     }
@@ -358,7 +356,7 @@ async fn run() {
         repo: "main".into(),
         isolation: None,
     };
-    let bytes = rmp_serde::to_vec_named(&begin).expect("encode TxBegin");
+    let bytes = wire_encode(&begin).expect("encode TxBegin");
     let raw = tokio::time::timeout(
         CALL_TIMEOUT,
         handler.handle(&owner, &bytes, &ConnectionServices::without_push(0)),
@@ -366,7 +364,7 @@ async fn run() {
     .await
     .expect("bounded TxBegin")
     .expect("TxBegin handle");
-    let tx_handle = match rmp_serde::from_slice::<DbResponse>(&raw).expect("decode TxBegin") {
+    let tx_handle = match decode_db_response(&raw).expect("decode TxBegin") {
         DbResponse::TxOpened { tx_handle, .. } => tx_handle,
         other => panic!("expected TxOpened, got {other:?}"),
     };
@@ -383,7 +381,7 @@ async fn run() {
     // the production `TxRegistry::begin_commit` path. The registry's
     // `Committing` reservation makes `cancel_tx` answer `already_committing`
     // while the guard is held.
-    let (parked_tx, parked_snapshot) = db
+    let (parked_tx, parked_snapshot, _) = db
         .tx_begin_as(owner_actor.clone(), "app", "main", "snapshot")
         .await
         .expect("begin parked transaction");

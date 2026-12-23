@@ -25,6 +25,7 @@ fn event(version: u64, marker: u8) -> ChangelogEvent {
             op: ChangeOp::Put,
             value: Some(Bytes::from(vec![marker])),
         }],
+        table_incarnations: Vec::new(),
     }
 }
 
@@ -132,4 +133,48 @@ async fn bounded_scan_rejects_malformed_nonmetadata_key() {
 #[test]
 fn gap_marker_is_excluded_by_key_classifier() {
     assert_eq!(key_version(&gap_marker_key()).unwrap(), None);
+}
+
+#[tokio::test]
+async fn an_event_journaled_without_incarnations_is_still_the_same_commit() {
+    let store = store();
+    let journaled = event(4, 1);
+    put_event_if_missing(store.as_ref(), &journaled)
+        .await
+        .unwrap();
+    let original = store.get(version_key(4).into()).await.unwrap();
+
+    let mut derived = journaled.clone();
+    derived.table_incarnations = vec![("items".into(), [7; 16])];
+    put_event_if_missing(store.as_ref(), &derived)
+        .await
+        .unwrap();
+    assert_eq!(store.get(version_key(4).into()).await.unwrap(), original);
+    assert!(derived.matches_stored(&journaled));
+
+    let mut other = event(4, 2);
+    other.table_incarnations = derived.table_incarnations.clone();
+    assert!(put_event_if_missing(store.as_ref(), &other).await.is_err());
+    assert!(!other.matches_stored(&journaled));
+}
+
+#[tokio::test]
+async fn journaled_incarnations_are_read_back_and_never_ignored() {
+    let store = store();
+    let mut recorded = event(5, 1);
+    recorded.table_incarnations = vec![("items".into(), [7; 16])];
+    put_event_if_missing(store.as_ref(), &recorded)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_event(store.as_ref(), 5).await.unwrap().unwrap(),
+        recorded
+    );
+
+    let mut replaced = recorded.clone();
+    replaced.table_incarnations = vec![("items".into(), [8; 16])];
+    assert!(put_event_if_missing(store.as_ref(), &replaced)
+        .await
+        .is_err());
+    assert!(!replaced.matches_stored(&recorded));
 }

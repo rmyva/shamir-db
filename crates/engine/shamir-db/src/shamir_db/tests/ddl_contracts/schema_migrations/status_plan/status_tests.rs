@@ -10,14 +10,16 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationStatusRequest, SchemaMigrationTarget,
 };
+use shamir_query_types::read::OpSlot;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
 
-use super::helpers::{body, checksum, context, rows};
+use super::helpers::{body, checksum, checksum_value, context, rows};
 use crate::shamir_db::system_store::{
     DatabaseIdentity, JournalEventKind, SchemaMigrationStep, SystemStoreConfig,
 };
 use crate::types::value::QueryValue;
 use crate::ShamirDb;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 
 /// Stage a fully applied migration through the 2a journal API and release
 /// its fence, returning (identity, checksum).
@@ -28,7 +30,15 @@ async fn stage_applied(db: &ShamirDb, name: &str) -> (DatabaseIdentity, [u8; 32]
     let metadata = migration.metadata.clone();
     let digest = checksum(&migration);
     let generation = store
-        .acquire_schema_migration_fence(identity, 0, metadata.clone(), migration, false, &context())
+        .acquire_schema_migration_fence(
+            identity,
+            0,
+            metadata.clone(),
+            migration.clone(),
+            checksum(&migration),
+            false,
+            &context(),
+        )
         .await
         .unwrap();
     for step in [
@@ -79,11 +89,9 @@ fn status_op(identity: DatabaseIdentity) -> shamir_query_types::batch::BatchOp {
 async fn run_status(db: &ShamirDb, identity: DatabaseIdentity) -> QueryValue {
     let mut b = Batch::new();
     b.op("status", status_op(identity));
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     let response = db.execute("testdb", &request).await.unwrap();
-    response.results["status"].records[0]
-        .as_value()
-        .into_owned()
+    super::super::helpers::reply_value(&response.results[&OpSlot(0)].records[0])
 }
 
 /// The journal needs a persistent system store; the directory must outlive the db.
@@ -139,7 +147,7 @@ async fn status_after_applied_events_reports_last_applied_and_valid_checksum() {
     assert_eq!(field(&value, "last_applied_ordinal").as_i64(), Some(1));
     assert_eq!(
         field(&value, "last_applied_checksum"),
-        &QueryValue::Bin(digest.to_vec())
+        &checksum_value(digest)
     );
     assert_eq!(str_field(&value, "checksum_validation"), "valid");
     assert!(value.get("in_flight").is_none());
@@ -153,10 +161,7 @@ async fn status_after_applied_events_reports_last_applied_and_valid_checksum() {
     assert_eq!(entries.len(), 1);
     assert_eq!(str_field(&entries[0], "id"), "alpha-001");
     assert_eq!(field(&entries[0], "ordinal").as_i64(), Some(1));
-    assert_eq!(
-        field(&entries[0], "checksum"),
-        &QueryValue::Bin(digest.to_vec())
-    );
+    assert_eq!(field(&entries[0], "checksum"), &checksum_value(digest));
 }
 
 #[tokio::test]
@@ -168,7 +173,15 @@ async fn status_with_an_owned_fence_reports_the_in_flight_owner() {
     let migration = body("alpha-001", 1);
     let metadata = migration.metadata.clone();
     store
-        .acquire_schema_migration_fence(identity, 0, metadata, migration, false, &context())
+        .acquire_schema_migration_fence(
+            identity,
+            0,
+            metadata,
+            migration.clone(),
+            checksum(&migration),
+            false,
+            &context(),
+        )
         .await
         .unwrap();
 
@@ -198,7 +211,15 @@ async fn status_in_doubt_reports_the_pending_operation() {
     let metadata = migration.metadata.clone();
     let digest = checksum(&migration);
     let generation = store
-        .acquire_schema_migration_fence(identity, 0, metadata.clone(), migration, false, &context())
+        .acquire_schema_migration_fence(
+            identity,
+            0,
+            metadata.clone(),
+            migration.clone(),
+            checksum(&migration),
+            false,
+            &context(),
+        )
         .await
         .unwrap();
     store
@@ -231,8 +252,10 @@ async fn status_refuses_a_journal_whose_stored_body_no_longer_matches_its_checks
     let (identity, _digest) = stage_applied(&db, "testdb").await;
 
     // Corrupt ONLY the stored body of the started event: the journal reader
-    // validates every row's body against its recorded checksum, so a tampered
-    // body is refused as an integrity failure before any status is built.
+    // validates every row's body/metadata identity, so tampered metadata is
+    // refused as an integrity failure before any status is built (the
+    // canonical checksum itself is verified at the migration boundary over
+    // the pinned dictionaries).
     let table = db
         .system_store()
         .system_repo()
@@ -249,26 +272,21 @@ async fn status_refuses_a_journal_whose_stored_body_no_longer_matches_its_checks
         Some(QueryValue::Bin(bytes)) => bytes.clone(),
         _ => panic!("started event payload is binary"),
     };
-    let mut event: crate::shamir_db::system_store::JournalEvent =
-        rmp_serde::from_slice(&payload).unwrap();
+    let mut event: crate::shamir_db::system_store::JournalEvent = wire_decode(&payload).unwrap();
     if let Some(body) = event.body.as_mut() {
-        let extra = shamir_query_builder::ddl::create_table("unplanned_items").build();
-        body.operations.push(
-            shamir_query_types::admin::types::schema_migration::SchemaMigrationOp::try_from(extra)
-                .expect("typed create-table operation is admitted"),
-        );
+        body.metadata.ordinal = body.metadata.ordinal.wrapping_add(1);
     }
     if let QueryValue::Map(fields) = &mut envelope {
         fields.insert(
             "event".into(),
-            QueryValue::Bin(rmp_serde::to_vec_named(&event).unwrap()),
+            QueryValue::Bin(wire_encode(&event).unwrap()),
         );
     }
     super::helpers::overwrite_row(&table, event_id, envelope).await;
 
     let mut b = Batch::new();
     b.op("status", status_op(identity));
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     let error = db
         .execute("testdb", &request)
         .await
@@ -279,9 +297,7 @@ async fn status_refuses_a_journal_whose_stored_body_no_longer_matches_its_checks
         "{error}"
     );
     assert!(
-        error
-            .to_string()
-            .contains("body metadata/checksum mismatch"),
+        error.to_string().contains("body metadata mismatch"),
         "{error}"
     );
 }
@@ -318,7 +334,7 @@ async fn status_requires_database_read() {
 
     let mut b = Batch::new();
     b.op("status", status_op(identity));
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
 
     // A user with no grant is refused.
     let denied = db
@@ -346,6 +362,6 @@ async fn status_requires_database_read() {
         .execute_as(Actor::User(7), "testdb", &request)
         .await
         .expect("the database owner holds Read");
-    let value = allowed.results["status"].records[0].as_value().into_owned();
+    let value = super::super::helpers::reply_value(&allowed.results[&OpSlot(0)].records[0]);
     assert_eq!(field(&value, "last_applied_ordinal").as_i64(), Some(0));
 }

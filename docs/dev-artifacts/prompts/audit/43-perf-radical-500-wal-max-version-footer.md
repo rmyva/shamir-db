@@ -107,7 +107,7 @@ soak: накопить N сегментов → замерить open"). Accumul
 segments of realistic size, measure `SegmentSet::open` time before
 (full replay of every segment) vs after (footer/sidecar fast path).
 Report honest before/after numbers with the speedup ratio, following
-this repo's `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo
+this repo's `CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo
 bench` convention.
 
 ## Test scope

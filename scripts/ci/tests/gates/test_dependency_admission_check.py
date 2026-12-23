@@ -20,7 +20,7 @@ sys.path.insert(
 import dependency_admission_check as dac  # noqa: E402
 
 SRC = dac.REGISTRY
-CONFIG = '[registry]\nglobal-min-publish-age = "30 days"\n'
+CONFIG = '[registry]\nglobal-min-publish-age = "30 days"\n[first-party]\npackages = ["ktav"]\n'
 TODAY = datetime.date(2026, 10, 21)
 UTC = datetime.timezone.utc
 
@@ -29,6 +29,7 @@ PUBLISHED = {
     ("fresh", "2.0.0"): datetime.datetime(2026, 10, 19, 19, 16, 54, tzinfo=UTC),
     ("dep", "3.0.0"): datetime.datetime(2026, 10, 19, 19, 15, 0, tzinfo=UTC),
     ("other", "4.0.0"): datetime.datetime(2026, 10, 20, 8, 0, 0, tzinfo=UTC),
+    ("ktav", "0.9.0"): datetime.datetime(2026, 12, 15, 4, 21, 23, tzinfo=UTC),
 }
 
 
@@ -66,7 +67,10 @@ def entry(name, version, **extra):
     fields.update(extra)
     lines = ["[[exception]]"]
     for key, value in fields.items():
-        if isinstance(value, list):
+        if isinstance(value, bool):
+            rendered = "true" if value else "false"
+            lines.append(f"{key} = {rendered}")
+        elif isinstance(value, list):
             rendered = ", ".join(f'"{v}"' for v in value)
             lines.append(f"{key} = [{rendered}]")
         else:
@@ -209,9 +213,50 @@ class EntryRuleTests(unittest.TestCase):
         errors = self.errors_for(one + "\n" + one)
         self.assertTrue(any("duplicate" in e for e in errors))
 
-    def test_kind_must_be_security(self):
+    def test_kind_must_be_security_or_first_party(self):
         text = entry("fresh", "2.0.0", advisories=["RUSTSEC-2026-0001"], kind="convenience")
         self.assertTrue(any("`kind` must be" in e for e in self.errors_for(text)))
+
+    def test_first_party_entry_passes(self):
+        head = lock(("ktav", "0.9.0", []))
+        text = entry("ktav", "0.9.0", kind="first_party", first_party=True,
+                     checksum="sum-ktav-0.9.0")
+        errors, _ = run("", head, text)
+        self.assertEqual(errors, [])
+
+    def test_first_party_entry_outside_allowlist_fails(self):
+        head = lock(("fresh", "2.0.0", []))
+        text = entry("fresh", "2.0.0", kind="first_party", first_party=True)
+        errors, _ = run("", head, text)
+        self.assertTrue(any("not in cooldown.toml [first-party].packages" in e for e in errors))
+
+    def test_first_party_and_advisories_are_mutually_exclusive(self):
+        head = lock(("ktav", "0.9.0", []))
+        text = entry("ktav", "0.9.0", kind="first_party", first_party=True,
+                     advisories=["RUSTSEC-2026-0001"], checksum="sum-ktav-0.9.0")
+        errors, _ = run("", head, text)
+        self.assertTrue(any("exactly one of" in e for e in errors))
+
+    def test_first_party_entry_expired_fails(self):
+        head = lock(("ktav", "0.9.0", []))
+        text = entry("ktav", "0.9.0", kind="first_party", first_party=True,
+                     checksum="sum-ktav-0.9.0")
+        errors, _ = run("", head, text, today=datetime.date(2027, 1, 15))
+        self.assertTrue(any("exception expired" in e for e in errors))
+
+    def test_first_party_entry_unused_fails(self):
+        text = entry("ktav", "0.9.0", kind="first_party", first_party=True,
+                     checksum="sum-ktav-0.9.0")
+        errors, _ = run("", lock(("fresh", "2.0.0", [])), text)
+        self.assertTrue(any("unused exception" in e for e in errors))
+
+    def test_first_party_checksum_mismatch_fails(self):
+        head = lock(("ktav", "0.9.0", []))
+        text = entry("ktav", "0.9.0", kind="first_party", first_party=True,
+                     checksum="forged")
+        errors, _ = run("", head, text)
+        self.assertTrue(any("no matching entry" in e for e in errors))
+        self.assertTrue(any("unused exception" in e for e in errors))
 
 
 class CompanionTests(unittest.TestCase):

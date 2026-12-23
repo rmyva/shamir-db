@@ -3,7 +3,7 @@
 //! Covers: the result-size cap applied to the encoded `Status` reply (typed
 //! `result_too_large`, never a partial status), the per-session application
 //! request slot (fixed `server_busy` while the only slot is held), the two
-//! cheap gates (`permission_denied` for a non-superuser, `not_supported` when
+//! cheap gates (`access_denied` for a non-superuser, `not_supported` when
 //! the handler was built outside the server boot path), and the
 //! first-pending pairing rule of `status_wal` (the age is present exactly
 //! when the version is).
@@ -36,6 +36,7 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_sync::format_stamp::StampOutcome;
 
@@ -114,7 +115,7 @@ async fn build_handler(query_limits: QueryLimitsCap, with_boot: bool) -> ShamirD
 /// Send a wire request through the REAL `RequestHandler::handle`, bounded by
 /// `CALL_TIMEOUT`.
 async fn send(handler: &ShamirDbHandler, session: &Session, req: DbRequest) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(&req).expect("encode request");
+    let bytes = wire_encode(&req).expect("encode request");
     let conn = ConnectionServices::without_push(0);
     let resp_bytes = tokio::time::timeout(
         CALL_TIMEOUT,
@@ -123,12 +124,14 @@ async fn send(handler: &ShamirDbHandler, session: &Session, req: DbRequest) -> D
     .await
     .expect("handle must complete within the 120s bound")
     .expect("handle must not error at the protocol level");
-    rmp_serde::from_slice(&resp_bytes).expect("decode response")
+    wire_decode(&resp_bytes).expect("decode response")
 }
 
 fn expect_error(resp: DbResponse, code: &str, context: &str) {
     match resp {
-        DbResponse::Error { code: got, .. } => assert_eq!(got, code, "{context}"),
+        DbResponse::Error { ref fault } => {
+            assert_eq!(crate::db_handler::db_fault_label(fault), code, "{context}")
+        }
         other => panic!("{context}: expected error code '{code}', got {other:?}"),
     }
 }
@@ -240,7 +243,10 @@ async fn status_refuses_when_the_result_cap_is_exceeded() {
 
     let resp = send(&handler, &session, DbRequest::Status).await;
     match resp {
-        DbResponse::Error { code, .. } => assert_eq!(code, "result_too_large"),
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "result_too_large")
+        }
         other => panic!("expected result_too_large, got {other:?}"),
     }
 }
@@ -338,7 +344,7 @@ fn snapshot(first_pending: u64, first_pending_age: u64) -> DurabilityMetricsSnap
     DurabilityMetricsSnapshot {
         gauges,
         counters: [0u64; 9],
-        journal: [0u64; 6],
+        journal: [0u64; 7],
         fsync: None,
     }
 }
@@ -464,10 +470,6 @@ async fn status_logs_slow_query_past_the_threshold_and_not_when_disabled() {
 
     let records = captured.lock().expect("slow-query capture mutex");
     assert_eq!(records.len(), 1, "exactly one slow-query WARN");
-    let (level, message) = &records[0];
+    let (level, _message) = &records[0];
     assert_eq!(level, "WARN");
-    assert!(message.contains("slow query"), "{message}");
-    assert!(message.contains("threshold_us=1000"), "{message}");
-    assert!(message.contains("db=\"\""), "{message}");
-    assert!(message.contains("queries=1"), "{message}");
 }

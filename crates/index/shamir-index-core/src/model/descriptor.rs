@@ -23,7 +23,7 @@ pub struct IndexDescriptor {
     pub paths: SmallVec<[Vec<u64>; 2]>,
     pub kind: IndexKind,
     pub created_at_nanos: u64,
-    /// Opaque backend-specific tuning (bincode-friendly). Encoded
+    /// Opaque backend-specific tuning (a codec-friendly byte blob). Encoded
     /// as msgpack or whatever the backend wants; empty by default.
     #[serde(default)]
     pub options: Vec<u8>,
@@ -31,8 +31,8 @@ pub struct IndexDescriptor {
     /// freshly-constructed descriptor; `Building` is set by Step 3b's
     /// `create_index_v2` between the backfill start and the final
     /// `save_index2_metadata`. See `state::IndexState` for why
-    /// `#[serde(default)]` alone does NOT provide bincode forward-compat
-    /// (the load path in `persistence::load_index2_metadata` does).
+    /// `#[serde(default)]` alone does NOT provide positional-codec
+    /// forward-compat (a shape change needs a new envelope payload version).
     #[serde(default)]
     pub state: IndexState,
 }

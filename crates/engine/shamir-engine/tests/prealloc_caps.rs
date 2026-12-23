@@ -1,4 +1,5 @@
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -6,14 +7,15 @@ use bytes::Bytes;
 use shamir_engine::query::read::order::TopKHeap;
 use shamir_engine::repo::changelog_store::StoreChangelog;
 use shamir_engine::table::TableManager;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::query::Query;
-use shamir_query_types::read::{OrderBy, Pagination};
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OrderBy, Pagination};
+use shamir_query_types::write::DVal;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_tx::{ChangelogStore, MvccStore, RepoTxGate};
-use shamir_types::types::common::new_map;
-use shamir_types::types::value::QueryValue;
+use shamir_types::types::common::{new_map, TMap};
 
 struct CountingAllocator;
 
@@ -79,14 +81,33 @@ async fn empty_pagination_and_journal_preallocations_are_bounded() {
     let mvcc = Arc::new(MvccStore::new(history, Arc::new(RepoTxGate::fresh())));
     let table = table.with_mvcc_store(mvcc);
     let journal = StoreChangelog::new(Arc::new(InMemoryStore::new()));
-    let order = OrderBy::asc("score");
     let refs = new_map();
+
+    // FK1: textual field spellings lower through a dictionary scope built
+    // from the fixture's actual interner ids (touch admits the spellings the
+    // queries and the indexes below use).
+    let interner = table.interner_for_test().get().await.unwrap();
+    let score_id = interner.touch_ind("score").unwrap().into_key().id();
+    let status_id = interner.touch_ind("status").unwrap().into_key().id();
+    let dict = LocalFieldDictionary::from_pairs([
+        ("score", FieldId::new(score_id).unwrap()),
+        ("status", FieldId::new(status_id).unwrap()),
+    ])
+    .unwrap();
+    let scope: Rc<dyn FieldResolver> = Rc::new(dict);
+    let order = OrderBy::asc(FieldTarget::Source(
+        IdPath::new(vec![FieldId::new(score_id).unwrap()]).unwrap(),
+    ));
+    // TopKHeap::new now takes the interner and the output-slot key map; the
+    // heap is never pushed to below, so an empty slot map preserves the
+    // original empty-heap / bounded-preallocation accounting.
+    let slot_keys: TMap<u64, String> = new_map();
 
     LARGEST.store(0, Ordering::Relaxed);
     COUNTING.store(true, Ordering::Relaxed);
     let guard = CountingGuard;
     for (skip, take) in [(0, usize::MAX), (usize::MAX, 1), (usize::MAX, usize::MAX)] {
-        let heap = TopKHeap::new(&order, skip, take, false);
+        let heap = TopKHeap::new(&order, interner, &slot_keys, skip, take, false);
         assert!(heap.is_empty());
         assert!(heap.into_sorted().0.is_empty());
     }
@@ -114,42 +135,58 @@ async fn empty_pagination_and_journal_preallocations_are_bounded() {
             .unwrap();
         let queries = [
             Query::from("t")
+                .with_scope(Rc::clone(&scope))
                 .order_by_asc("score")
                 .limit(u64::MAX)
-                .build(),
+                .build()
+                .unwrap(),
             Query::from("t")
+                .with_scope(Rc::clone(&scope))
                 .order_by_asc("score")
                 .limit(1)
                 .offset(u64::MAX)
-                .build(),
+                .build()
+                .unwrap(),
             Query::from("t")
+                .with_scope(Rc::clone(&scope))
                 .order_by_asc("score")
                 .page(u64::MAX, u64::MAX)
-                .build(),
+                .build()
+                .unwrap(),
             Query::from("t")
+                .with_scope(Rc::clone(&scope))
                 .order_by_asc("score")
-                .after(vec![QueryValue::Int(0)], Some(u64::MAX))
-                .build(),
+                .after(vec![DVal::Int(0)], Some(u64::MAX))
+                .build()
+                .unwrap(),
             Query::from("t")
+                .with_scope(Rc::clone(&scope))
                 .where_eq("status", 1_i64)
                 .limit(u64::MAX)
-                .build(),
+                .build()
+                .unwrap(),
             Query::from("t")
+                .with_scope(Rc::clone(&scope))
                 .order_by_asc("score")
                 .limit(u64::MAX)
                 .as_of_version(0)
-                .build(),
+                .build()
+                .unwrap(),
             Query::from("t")
+                .with_scope(Rc::clone(&scope))
                 .order_by_asc("score")
                 .page(u64::MAX, u64::MAX)
                 .as_of_version(0)
-                .build(),
+                .build()
+                .unwrap(),
             Query::from("t")
+                .with_scope(Rc::clone(&scope))
                 .order_by_asc("score")
                 .limit(u64::MAX)
                 .offset(u64::MAX)
                 .count_total(true)
-                .build(),
+                .build()
+                .unwrap(),
         ];
         for query in queries {
             match table.read(&query, &ctx).await {

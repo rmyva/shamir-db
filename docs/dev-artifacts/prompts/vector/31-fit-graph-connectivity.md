@@ -2,7 +2,7 @@
 
 # VR-1 — fit-переход: потеря graph-связности (Б-1) + ранний convergence-exit (Б-3) (#423)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #423 —
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #423 —
 > HIGH CONFIRMED находка ревью кампании. Файл:
 > `crates/shamir-index/src/vector/hnsw_adapter.rs` (`try_fit_and_rebuild` и
 > смежные пути). Прочитай функцию целиком прежде чем менять.

@@ -35,6 +35,13 @@ pub struct CompileLimits {
     pub max_ir_nodes_per_function: usize,
     pub max_ir_nodes: usize,
     pub max_call_chain: usize,
+    /// Bounds the emitted recursive frame (parameters, locals, generated
+    /// temporaries, operand stack, call overhead).
+    pub max_recursive_frame_bytes: usize,
+    /// Bounds the frames that can be active at once, estimated at compile time
+    /// (`B001`). Leaves the engine's 512 KiB Wasm stack a reserve for the
+    /// entry wrapper and the guest runtime helpers.
+    pub max_stack_bytes: usize,
     pub compile_fuel: u64,
 }
 
@@ -56,6 +63,9 @@ pub struct CompileOptions {
     pub admission: AdmissionLimits,
     /// Previously emitted callable signatures indexed by arbitrary target name.
     pub callable_catalog: BTreeMap<String, Vec<u8>>,
+    /// Whether functions may recurse; on by default. Off, a call cycle is
+    /// `T008`.
+    pub allow_recursion: bool,
 }
 
 impl CompileLimits {
@@ -100,6 +110,12 @@ impl CompileLimits {
             )?,
             max_ir_nodes: clamp_usize(self.max_ir_nodes, 200_000, "max_ir_nodes")?,
             max_call_chain: clamp_usize(self.max_call_chain, 64, "max_call_chain")?,
+            max_recursive_frame_bytes: clamp_usize(
+                self.max_recursive_frame_bytes,
+                2_048,
+                "max_recursive_frame_bytes",
+            )?,
+            max_stack_bytes: clamp_usize(self.max_stack_bytes, 458_752, "max_stack_bytes")?,
             compile_fuel: clamp_u64(self.compile_fuel, 20_000_000, "compile_fuel")?,
         })
     }
@@ -126,6 +142,8 @@ impl Default for CompileLimits {
             max_ir_nodes_per_function: 500_000,
             max_ir_nodes: 200_000,
             max_call_chain: 64,
+            max_recursive_frame_bytes: 2_048,
+            max_stack_bytes: 458_752,
             compile_fuel: 20_000_000,
         }
     }
@@ -138,6 +156,7 @@ impl Default for CompileOptions {
             limits: CompileLimits::default(),
             admission: AdmissionLimits::default(),
             callable_catalog: BTreeMap::new(),
+            allow_recursion: true,
         }
     }
 }

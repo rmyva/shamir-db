@@ -1,0 +1,503 @@
+//! A live bridge ends with `unknown_table` when the name of a repository or
+//! source table it delivers under leads nowhere or to another table (a drop, a
+//! rename), after the changes made before a table's drop, and with
+//! `dictionary_mismatch` when another repository instance takes the name. A
+//! subscriber who is not a superuser gets nothing of a table that left its
+//! name, nor of another table under it.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_db::access::{principal64, Actor, ResourceMeta, ResourcePath};
+use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
+use shamir_db::engine::table::TableConfig;
+use shamir_db::ShamirDb;
+use shamir_query_builder::batch::subscribe::SourceBuilder;
+use shamir_query_builder::batch::Batch;
+use shamir_query_builder::Query;
+use shamir_query_types::batch::{BatchLimits, SubBatchOp};
+use shamir_query_types::subscribe::deliver_mode::DeliverMode;
+use shamir_query_types::subscribe::source::SubscriptionSource;
+use shamir_query_types::subscription_wire::{
+    decode_push, decode_subscription_data, PushKind, SubscriptionData, SubscriptionPush,
+    SubscriptionRecord,
+};
+use shamir_query_types::wire::WireFaultCode;
+use shamir_query_types::write::DVal;
+use shamir_query_types::TableRef;
+use tokio::sync::mpsc;
+
+use super::super::super::bridge::{
+    bridge_task, bridge_task_gated, BridgeTask, RequestActivationGate,
+};
+use super::super::super::registry::SubscriptionRegistry;
+use super::quarantine_termination_tests::{bridge_database, write_row, write_user};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+struct Frames(mpsc::Sender<SubscriptionPush>);
+
+impl PushSink for Frames {
+    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+        self.0
+            .try_send(decode_push(&frame).unwrap())
+            .map_err(|_| PushRejected)
+    }
+}
+
+async fn next(frames: &mut mpsc::Receiver<SubscriptionPush>) -> SubscriptionPush {
+    tokio::time::timeout(WAIT, frames.recv())
+        .await
+        .expect("frame within bound")
+        .expect("sender alive")
+}
+
+/// Start a bridge on `app.main.users` and wait for its `Ready`.
+async fn live_bridge(db: &Arc<ShamirDb>, deliver: DeliverMode) -> mpsc::Receiver<SubscriptionPush> {
+    let registry = Arc::new(SubscriptionRegistry::new());
+    registry.try_reserve().unwrap();
+    registry.reserve_pending(7);
+    let (sender, mut frames) = mpsc::channel(32);
+    tokio::spawn(bridge_task(
+        7,
+        db.clone(),
+        "app".to_owned(),
+        vec![SourceBuilder::table("users").build()],
+        deliver,
+        Actor::System,
+        Arc::new(Frames(sender)),
+        None,
+        true,
+        BatchLimits::default(),
+        registry,
+    ));
+    while next(&mut frames).await.kind != PushKind::Ready {}
+    frames
+}
+
+/// Drop `app.<repo>` and create it again under the same name.
+async fn replace(db: &ShamirDb, repo: &str, table: &str) {
+    assert!(db.remove_repo("app", repo).await.expect("drop repo"));
+    let config =
+        RepoConfig::new(repo, BoxRepoFactory::in_memory()).add_table(TableConfig::new(table));
+    db.add_repo_as("app", config, Actor::User(principal64([0xAB; 16])))
+        .await
+        .expect("add repo");
+}
+
+async fn assert_ends_with(frames: &mut mpsc::Receiver<SubscriptionPush>, code: WireFaultCode) {
+    let reason = next(frames).await;
+    assert_eq!(reason.kind, PushKind::Event);
+    let data = decode_subscription_data(reason.data.as_deref().expect("reason data"))
+        .expect("subscription data");
+    let SubscriptionData::ReactiveError(error) = data else {
+        panic!("expected the refusal before Closed, got {data:?}");
+    };
+    assert_eq!(error.error.code, code);
+    assert_eq!(next(frames).await.kind, PushKind::Closed);
+}
+
+#[tokio::test]
+async fn a_dropped_and_recreated_source_repository_ends_the_stream_at_the_drop() {
+    let db = bridge_database().await;
+    let mut frames = live_bridge(&db, DeliverMode::Records).await;
+
+    replace(&db, "main", "users").await;
+    write_user(&db, "after").await;
+
+    assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}
+
+#[tokio::test]
+async fn a_dropped_reactive_target_ends_the_stream_with_its_reason() {
+    let db = bridge_database().await;
+    let config =
+        RepoConfig::new("side", BoxRepoFactory::in_memory()).add_table(TableConfig::new("items"));
+    db.add_repo_as("app", config, Actor::User(principal64([0xAB; 16])))
+        .await
+        .expect("add repo");
+    db.set_resource_meta(&ResourcePath::store("app", "side"), &ResourceMeta::open())
+        .await
+        .expect("open side repo");
+    let mut reactive = Batch::new();
+    reactive.query(
+        "q",
+        Query::with_repo("side", "items").build().expect("query"),
+    );
+    let deliver = DeliverMode::Batch(SubBatchOp {
+        batch: reactive.build(),
+        bind: Default::default(),
+    });
+    let mut frames = live_bridge(&db, deliver).await;
+
+    replace(&db, "side", "items").await;
+
+    assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}
+
+#[tokio::test]
+async fn another_repository_instance_under_the_name_is_a_dictionary_mismatch() {
+    let db = bridge_database().await;
+    let mut frames = live_bridge(&db, DeliverMode::Records).await;
+
+    let config =
+        RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("users"));
+    db.get_db("app")
+        .expect("database")
+        .add_repo(config)
+        .await
+        .expect("install over the repository");
+
+    assert_ends_with(&mut frames, WireFaultCode::DictionaryMismatch).await;
+}
+
+#[tokio::test]
+async fn a_dropped_source_repository_ends_the_stream_with_unknown_table() {
+    let db = bridge_database().await;
+    let mut frames = live_bridge(&db, DeliverMode::Records).await;
+
+    assert!(db.remove_repo("app", "main").await.expect("drop repo"));
+
+    assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}
+
+#[tokio::test]
+async fn a_dropped_database_ends_the_stream_with_unknown_table() {
+    let db = bridge_database().await;
+    let mut frames = live_bridge(&db, DeliverMode::Records).await;
+
+    assert!(db.remove_db("app").await.expect("drop database"));
+
+    assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}
+
+// Nothing is written after the drop: without the removal signal the stream
+// stays silent and `next` times out.
+#[tokio::test]
+async fn a_dropped_source_table_ends_the_stream_after_its_changes() {
+    let db = bridge_database().await;
+    let mut frames = live_bridge(&db, DeliverMode::Records).await;
+
+    write_user(&db, "before").await;
+    assert!(db
+        .drop_table("app", "main", "users")
+        .await
+        .expect("drop table"));
+
+    assert_eq!(user_id(&next(&mut frames).await), "before");
+    assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}
+
+#[tokio::test]
+async fn a_renamed_source_table_ends_the_stream() {
+    let db = bridge_database().await;
+    let mut frames = live_bridge(&db, DeliverMode::Records).await;
+
+    db.rename_table("app", "main", "users", "people")
+        .await
+        .expect("rename table");
+
+    assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}
+
+// A journal resume of a table that is dropped while it runs: the rows of the
+// table and of the one before it under the name arrive, with their values.
+#[tokio::test]
+async fn a_resume_delivers_what_the_dropped_table_wrote_before_ending() {
+    let db = bridge_database().await;
+    write_user(&db, "first").await;
+    assert!(db
+        .drop_table("app", "main", "users")
+        .await
+        .expect("drop table"));
+    let owner = Actor::User(principal64([0xAB; 16]));
+    db.add_table_as("app", "main", "users", false, owner)
+        .await
+        .expect("create table");
+    db.set_resource_meta(
+        &ResourcePath::table("app", "main", "users"),
+        &ResourceMeta::open(),
+    )
+    .await
+    .expect("open the new table");
+    write_user(&db, "second").await;
+
+    let registry = Arc::new(SubscriptionRegistry::new());
+    registry.try_reserve().unwrap();
+    let ready = registry.reserve_pending_ready(9).expect("reserved");
+    let (sender, mut frames) = mpsc::channel(32);
+    let gate = Arc::new(RequestActivationGate::new());
+    tokio::spawn(bridge_task_gated(
+        BridgeTask {
+            sub_id: 9,
+            db: db.clone(),
+            db_name: "app".to_owned(),
+            sources: vec![SourceBuilder::table("users").build()],
+            deliver: DeliverMode::Records,
+            actor: Actor::System,
+            push: Arc::new(Frames(sender)),
+            from_version: Some(1),
+            initial: false,
+            query_limits: BatchLimits::default(),
+            registry,
+            liveness: None,
+            declared: Vec::new(),
+            incarnations: false,
+        },
+        Arc::clone(&gate),
+    ));
+    tokio::time::timeout(WAIT, ready)
+        .await
+        .expect("attached in time")
+        .expect("attached");
+
+    assert!(db
+        .drop_table("app", "main", "users")
+        .await
+        .expect("drop table"));
+    gate.release(true);
+
+    assert_eq!(user_id(&next(&mut frames).await), "first");
+    assert_eq!(user_id(&next(&mut frames).await), "second");
+    assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}
+
+// Without the table check the stream delivers the new table's row under the
+// old subscription.
+#[tokio::test]
+async fn a_replaced_source_table_ends_the_stream_with_its_reason() {
+    let db = bridge_database().await;
+    let mut frames = live_bridge(&db, DeliverMode::Records).await;
+
+    assert!(db
+        .drop_table("app", "main", "users")
+        .await
+        .expect("drop table"));
+    let owner = Actor::User(principal64([0xAB; 16]));
+    db.add_table_as("app", "main", "users", false, owner)
+        .await
+        .expect("create table");
+    db.set_resource_meta(
+        &ResourcePath::table("app", "main", "users"),
+        &ResourceMeta::open(),
+    )
+    .await
+    .expect("open the new table");
+    write_user(&db, "after").await;
+
+    assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}
+
+fn record(push: &SubscriptionPush) -> SubscriptionRecord {
+    assert_eq!(push.kind, PushKind::Event);
+    let data = decode_subscription_data(push.data.as_deref().expect("data")).expect("data");
+    let SubscriptionData::Records(record) = data else {
+        panic!("expected a record change, got {data:?}");
+    };
+    record
+}
+
+/// The one string member of a `write_user` row: its `_id`.
+fn user_id(push: &SubscriptionPush) -> String {
+    let Some(DVal::Map(members)) = record(push).value else {
+        panic!("a put carries its record");
+    };
+    members
+        .values()
+        .find_map(|member| match member {
+            DVal::String(id) => Some(id.clone()),
+            _ => None,
+        })
+        .expect("the row has its `_id`")
+}
+
+fn record_incarnation(push: &SubscriptionPush) -> Option<[u8; 16]> {
+    record(push).incarnation
+}
+
+#[tokio::test]
+async fn a_subscriber_that_asks_is_told_the_table_incarnation() {
+    let db = bridge_database().await;
+    write_user(&db, "before").await;
+    let users = db
+        .get_db("app")
+        .and_then(|database| database.get_repo("main"))
+        .and_then(|repo| repo.core().table_incarnation("users"))
+        .expect("the table has an incarnation")
+        .0;
+    let registry = Arc::new(SubscriptionRegistry::new());
+    registry.try_reserve().unwrap();
+    registry.reserve_pending(8);
+    let (sender, mut frames) = mpsc::channel(32);
+    let gate = Arc::new(RequestActivationGate::new());
+    gate.release(true);
+    tokio::spawn(bridge_task_gated(
+        BridgeTask {
+            sub_id: 8,
+            db: db.clone(),
+            db_name: "app".to_owned(),
+            sources: vec![SourceBuilder::table("users").build()],
+            deliver: DeliverMode::Records,
+            actor: Actor::System,
+            push: Arc::new(Frames(sender)),
+            from_version: None,
+            initial: true,
+            query_limits: BatchLimits::default(),
+            registry,
+            liveness: None,
+            declared: Vec::new(),
+            incarnations: true,
+        },
+        gate,
+    ));
+
+    assert_eq!(record_incarnation(&next(&mut frames).await), Some(users));
+    assert_eq!(next(&mut frames).await.kind, PushKind::Ready);
+    write_user(&db, "after").await;
+    assert_eq!(record_incarnation(&next(&mut frames).await), Some(users));
+}
+
+fn reader() -> Actor {
+    Actor::User(principal64([0xB0; 16]))
+}
+
+/// A resume from version 1 of `sources` as `actor`, attached and parked before
+/// its first delivery until the returned gate is released.
+async fn parked_resume(
+    db: &Arc<ShamirDb>,
+    actor: Actor,
+    sources: Vec<SubscriptionSource>,
+) -> (mpsc::Receiver<SubscriptionPush>, Arc<RequestActivationGate>) {
+    let registry = Arc::new(SubscriptionRegistry::new());
+    registry.try_reserve().unwrap();
+    let ready = registry.reserve_pending_ready(11).expect("reserved");
+    let (sender, frames) = mpsc::channel(32);
+    let gate = Arc::new(RequestActivationGate::new());
+    tokio::spawn(bridge_task_gated(
+        BridgeTask {
+            sub_id: 11,
+            db: db.clone(),
+            db_name: "app".to_owned(),
+            sources,
+            deliver: DeliverMode::Records,
+            actor,
+            push: Arc::new(Frames(sender)),
+            from_version: Some(1),
+            initial: false,
+            query_limits: BatchLimits::default(),
+            registry,
+            liveness: None,
+            declared: Vec::new(),
+            incarnations: false,
+        },
+        Arc::clone(&gate),
+    ));
+    tokio::time::timeout(WAIT, ready)
+        .await
+        .expect("attached in time")
+        .expect("attached");
+    (frames, gate)
+}
+
+async fn drop_users(db: &ShamirDb) {
+    assert!(db
+        .drop_table("app", "main", "users")
+        .await
+        .expect("drop table"));
+}
+
+#[tokio::test]
+async fn a_reader_is_given_the_changes_of_the_table_under_the_name() {
+    let db = bridge_database().await;
+    write_user(&db, "first").await;
+    let sources = vec![SourceBuilder::table("users").build()];
+    let (mut frames, gate) = parked_resume(&db, reader(), sources).await;
+    gate.release(true);
+
+    assert_eq!(user_id(&next(&mut frames).await), "first");
+}
+
+// A dropped table has no record, and an absent one reads as open: without the
+// identity check the rows written after the revocation are delivered.
+#[tokio::test]
+async fn a_revoked_reader_gets_nothing_of_the_table_once_it_is_dropped() {
+    let db = bridge_database().await;
+    write_user(&db, "before").await;
+    let sources = vec![SourceBuilder::table("users").build()];
+    let (mut frames, gate) = parked_resume(&db, reader(), sources).await;
+
+    db.set_resource_meta(
+        &ResourcePath::table("app", "main", "users"),
+        &ResourceMeta {
+            owner: Actor::User(principal64([0xAB; 16])),
+            group: None,
+            mode: 0o700,
+        },
+    )
+    .await
+    .expect("revoke");
+    write_user(&db, "after").await;
+    drop_users(&db).await;
+    gate.release(true);
+
+    assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}
+
+// The name is open to the reader now; the rows of the table that held it before
+// are not the reader's to see.
+#[tokio::test]
+async fn a_resume_on_a_recreated_table_ends_before_the_earlier_tables_rows() {
+    let db = bridge_database().await;
+    write_user(&db, "first").await;
+    drop_users(&db).await;
+    let owner = Actor::User(principal64([0xAB; 16]));
+    db.add_table_as("app", "main", "users", false, owner)
+        .await
+        .expect("create table");
+    db.set_resource_meta(
+        &ResourcePath::table("app", "main", "users"),
+        &ResourceMeta::open(),
+    )
+    .await
+    .expect("open the new table");
+    write_user(&db, "second").await;
+    let sources = vec![SourceBuilder::table("users").build()];
+    let (mut frames, gate) = parked_resume(&db, reader(), sources).await;
+    gate.release(true);
+
+    assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}
+
+// The other repository is drained to the drop: with no cut of its own the
+// stream never ends here.
+#[tokio::test]
+async fn a_dropped_table_leaves_the_other_repository_its_changes() {
+    let db = bridge_database().await;
+    let config =
+        RepoConfig::new("side", BoxRepoFactory::in_memory()).add_table(TableConfig::new("items"));
+    db.add_repo_as("app", config, Actor::User(principal64([0xAB; 16])))
+        .await
+        .expect("add repo");
+    for path in [
+        ResourcePath::store("app", "side"),
+        ResourcePath::table("app", "side", "items"),
+    ] {
+        db.set_resource_meta(&path, &ResourceMeta::open())
+            .await
+            .expect("open the side table");
+    }
+    write_user(&db, "withheld").await;
+    write_row(&db, "side", "items", "kept").await;
+    let sources = vec![
+        SourceBuilder::table("users").build(),
+        SourceBuilder::table(TableRef::with_repo("side", "items")).build(),
+    ];
+    let (mut frames, gate) = parked_resume(&db, reader(), sources).await;
+
+    drop_users(&db).await;
+    gate.release(true);
+
+    assert_eq!(user_id(&next(&mut frames).await), "kept");
+    assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}

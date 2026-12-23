@@ -67,7 +67,7 @@
 - Rust e2e: `./scripts/test.sh -p shamir-db --full` и/или
   `-p shamir-server --full` (в зависимости от того, куда добавил тест).
 - TS e2e: из `crates/shamir-client-ts` — сначала `cargo build --release -p
-  shamir-server` (CARGO_TARGET_DIR=D:\dev\rust\.cargo-target) чтобы снять
+  shamir-server` (CARGO_TARGET_DIR=$DEV\.cargo-target) чтобы снять
   stale-binary guard, ЗАТЕМ `npm test`. Если сборка release долгая — это
   ожидаемо, дождись завершения.
 - `cargo fmt`/`cargo clippy -- -D warnings` на затронутых Rust-крейтах.

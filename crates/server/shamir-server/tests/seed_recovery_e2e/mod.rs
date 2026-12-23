@@ -20,5 +20,5 @@
 
 #![cfg(unix)]
 
-mod harness;
+pub(crate) mod harness;
 mod scenarios;

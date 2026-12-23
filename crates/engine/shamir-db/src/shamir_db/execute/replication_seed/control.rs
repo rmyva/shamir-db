@@ -1,6 +1,7 @@
 use shamir_engine::repo::SeedReceipt;
 use shamir_query_types::admin::ReplDirection;
 use shamir_query_types::wire::repl::{ReplRepoInfo, ReplResponse};
+use shamir_types::codecs::basic::from_query_value;
 
 use crate::query::admin::CreateSubscriptionOp;
 use crate::query::batch::BatchError;
@@ -264,10 +265,8 @@ impl ShamirDb {
         // branch remains.
         let scope = streams(self, profile).await?;
         if let Some(bound) = record.get("seed_receipt") {
-            let bytes =
-                rmp_serde::to_vec_named(bound).map_err(|_| SeedRefusal::ConflictingBinding)?;
             let bound: SeedReceipt =
-                rmp_serde::from_slice(&bytes).map_err(|_| SeedRefusal::ConflictingBinding)?;
+                from_query_value(bound).map_err(|_| SeedRefusal::ConflictingBinding)?;
             if !matches_scope(&scope, &bound) {
                 return Err(SeedRefusal::WrongScope);
             }

@@ -2,7 +2,7 @@
 
 # V2.4 — crash-тесты персистентности + cold-start бенч + отчёт (закрывает P2)
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 2.4 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`
 > (последний лист фазы P2). Предыдущие: V2.1 кодек (c80d99f9), V2.2 load-on-open
 > (6596ac24), V2.3 delta-log+фоновый снапшот (a33cc120).

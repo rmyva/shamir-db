@@ -212,7 +212,15 @@ fn push_value_children<'a>(value: &'a FilterValue, stack: &mut Vec<PatternNode<'
         | FilterValue::Binary(_)
         | FilterValue::FieldRef { .. }
         | FilterValue::QueryRef { .. }
-        | FilterValue::Param { .. } => {}
+        | FilterValue::Param { .. }
+        // Reactive built-ins (wire tag 16) are event-scope fields, never
+        // evaluated on this path: typed refusal, no regex patterns.
+        | FilterValue::Reactive { .. }
+        // Row-10 reflective / literal-document operands carry no regex
+        // patterns.
+        | FilterValue::LiteralKey { .. }
+        | FilterValue::Navigation { .. }
+        | FilterValue::LiteralDocument { .. } => {}
     }
 }
 

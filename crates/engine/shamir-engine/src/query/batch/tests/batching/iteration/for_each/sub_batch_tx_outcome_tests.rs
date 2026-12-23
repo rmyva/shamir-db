@@ -1,11 +1,13 @@
 #[cfg(feature = "fjall")]
 use futures::StreamExt;
-use shamir_query_builder::batch::{Batch, Isolation};
-use shamir_query_builder::write::{self, doc};
-use shamir_query_types::batch::BatchError;
+use shamir_query_builder::dict::FieldResolver;
+use shamir_query_types::batch::{BatchOp, IsolationLevel, TransactionStatus};
 use shamir_types::access::Actor;
 
-use super::super::support::TxTestResolver;
+use super::super::support::{
+    batch_req, entry, entry_silent, f_eq, insert_row_op, nav_field, nav_index, order_ids_repo,
+    qref, read_all, read_where, sub_batch_entry, user_ids_repo, TxTestResolver,
+};
 use crate::query::batch::execute_batch_unchecked as execute_batch;
 use crate::query::TableRef;
 use crate::repo::repo_types::BoxRepoFactory;
@@ -13,6 +15,8 @@ use crate::repo::RepoInstance;
 use crate::table::TableConfig;
 #[cfg(feature = "fjall")]
 use crate::tx::tests::drain::truncation::truncation_tests::reopen_disk_repo;
+use shamir_collections::new_map;
+use shamir_query_types::write::UpdateOp;
 
 /// Resolver: on the EXECUTION-phase resolve of `gate` it runs `writer` (a real
 /// transactional batch), committing a concurrent update between the body's
@@ -52,7 +56,11 @@ impl crate::query::batch::TableResolver for CommitConflictResolver {
                 .await
                 .expect("the concurrent writer batch must execute");
                 let info = resp.transaction.expect("writer batch carries tx metadata");
-                assert_eq!(info.status, "committed", "writer must commit, got {info:?}");
+                assert_eq!(
+                    info.status,
+                    TransactionStatus::Committed,
+                    "writer must commit, got {info:?}"
+                );
             }
         }
         self.repo.get_table(&table_ref.table).await
@@ -82,6 +90,81 @@ async fn count_orders(repo: &RepoInstance) -> usize {
     rows.len()
 }
 
+/// Seed the one `users` row the child's SELECT must record a version of.
+fn seed_alice(users: &super::super::support::UserIds) -> shamir_query_types::batch::BatchRequest {
+    batch_req(
+        0,
+        false,
+        vec![(
+            0,
+            entry_silent(BatchOp::Insert(insert_row_op(
+                "users",
+                &[
+                    (
+                        users.name,
+                        super::super::support::RowVal::Str("alice".into()),
+                    ),
+                    (
+                        users.uid,
+                        super::super::support::RowVal::Str("initial".into()),
+                    ),
+                ],
+            ))),
+        )],
+    )
+}
+
+/// The concurrent writer: a transactional update that flips the seeded row's
+/// `uid` field to `"rewritten"`.
+fn writer_for(users: &super::super::support::UserIds) -> shamir_query_types::batch::BatchRequest {
+    let mut set = new_map();
+    set.insert(
+        users.uid,
+        shamir_query_types::write::DVal::String("rewritten".into()),
+    );
+    batch_req(
+        1,
+        true,
+        vec![(
+            0,
+            entry_silent(BatchOp::Update(UpdateOp {
+                update: TableRef::new("users"),
+                where_clause: Some(f_eq(
+                    users.name,
+                    shamir_query_types::filter::FilterValue::String("alice".into()),
+                )),
+                set: shamir_query_types::write::DVal::Map(set),
+                select: None,
+                expected_version: None,
+            })),
+        )],
+    )
+}
+
+/// Transactional Serializable child: SELECT the seeded row, then a gate read
+/// in a later stage that runs the writer; the child's commit must detect it.
+fn conflicting_child(
+    users: &super::super::support::UserIds,
+    probe: shamir_query_types::read::FieldId,
+) -> shamir_query_types::batch::BatchRequest {
+    let mut child = batch_req(
+        2,
+        true,
+        vec![
+            (0, entry(BatchOp::Read(read_all("users")))),
+            (
+                1,
+                entry(BatchOp::Read(read_where(
+                    "gate",
+                    f_eq(probe, qref(0, vec![nav_index(0), nav_field(users.name)])),
+                ))),
+            ),
+        ],
+    );
+    child.isolation = Some(IsolationLevel::Serializable);
+    child
+}
+
 /// RED on the parent commit: `run_sub_batch_arm`'s non-tx arm used to keep
 /// only `.results`, so an aborted transactional child commit looked like an
 /// empty child value and the outer batch reported success.
@@ -96,62 +179,27 @@ async fn transactional_sub_batch_aborted_commit_fails_the_container_not_empty_su
     .await
     .unwrap();
     let tx_resolver = TxTestResolver { repo: repo.clone() };
+    let users = user_ids_repo(&repo).await;
+    let mut gate_dict = super::super::support::empty_scope();
+    super::super::support::intern_ids_repo(&repo, "gate", &["probe"], &mut gate_dict).await;
+    let probe = gate_dict.field("probe").unwrap();
 
     // Seed one visible row so the body's SELECT records a real version.
-    let mut seed = Batch::new();
-    seed.id("seed");
-    seed.insert(
-        "seed",
-        write::insert("users").row(
-            doc()
-                .set("name", "alice")
-                .unwrap()
-                .set("val", "initial")
-                .unwrap(),
-        ),
-    );
-    let seed_req = seed.build();
-    execute_batch(&seed_req, &tx_resolver, None, None, Actor::System, "test")
+    let seed = seed_alice(&users);
+    execute_batch(&seed, &tx_resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
-    // Concurrent writer: a transactional update that bumps the seeded row's
-    // version while the child body's tx is still open.
-    let mut wb = Batch::new();
-    wb.id("writer");
-    wb.transactional();
-    wb.try_update(
-        "w",
-        write::update("users")
-            .where_(shamir_query_builder::filter::eq("name", "alice"))
-            .set(doc().set("val", "rewritten").unwrap()),
-    )
-    .unwrap();
-    let writer_req = wb.build();
+    let writer = writer_for(&users);
+    let child = conflicting_child(&users, probe);
 
-    // Transactional child body (Serializable): SELECT the seeded row, then a
-    // gate read in a later stage that runs the writer; the child's commit
-    // must detect it.
-    let mut bb = Batch::new();
-    bb.id("child");
-    bb.transactional();
-    bb.isolation(Isolation::Serializable);
-    let r = bb.query("r", shamir_query_builder::query::Query::from("users"));
-    bb.query(
-        "g",
-        shamir_query_builder::query::Query::from("gate").where_eq("probe", r.first().field("name")),
-    );
-    let child = bb.build();
-
-    let mut outer = Batch::new();
-    outer.id("outer");
-    outer.sub_batch_no_bind("sub", child);
-    let req = outer.build();
+    // Outer: a no-bind sub-batch over the conflicting child.
+    let req = batch_req(3, false, vec![(0, sub_batch_entry(child))]);
     let resolver = CommitConflictResolver {
         repo: repo.clone(),
         gate_resolves: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         writer_resolve_index: 1,
-        writer: writer_req,
+        writer,
     };
 
     let err = execute_batch(&req, &resolver, None, None, Actor::System, "test")
@@ -164,9 +212,11 @@ async fn transactional_sub_batch_aborted_commit_fails_the_container_not_empty_su
          code (tx_conflict) must never classify the request, got: {err:?}"
     );
     match &err {
-        BatchError::QueryError { message, .. } => {
+        crate::query::batch::BatchError::QueryError { message, .. } => {
             assert!(
-                message.contains("abort code tx_conflict"),
+                // The abort's typed classification (TxConflict = 15) stays in the text.
+                message.contains("fault tx_conflict (15)")
+                    && message.contains("abort code tx_conflict"),
                 "the abort cause must stay in the message, got: {message}"
             );
         }
@@ -205,25 +255,23 @@ async fn transactional_sub_batch_indeterminate_commit_reports_typed_reopen_with_
     )
     .await;
     let resolver = TxTestResolver { repo: repo.clone() };
+    let orders = order_ids_repo(&repo).await;
 
     // Baseline: one successful transactional commit pins the version clock.
-    let mut baseline = Batch::new();
-    baseline.id("baseline");
-    baseline.transactional();
-    baseline.insert(
-        "ins",
-        write::insert("orders").row(doc().set("user_id", 0_i64).unwrap()),
+    let baseline = batch_req(
+        0,
+        true,
+        vec![(
+            0,
+            entry_silent(BatchOp::Insert(insert_row_op(
+                "orders",
+                &[(orders.user_id, super::super::support::RowVal::Int(0))],
+            ))),
+        )],
     );
-    let baseline_response = execute_batch(
-        &baseline.build(),
-        &resolver,
-        None,
-        None,
-        Actor::System,
-        "test",
-    )
-    .await
-    .expect("baseline transaction must commit");
+    let baseline_response = execute_batch(&baseline, &resolver, None, None, Actor::System, "test")
+        .await
+        .expect("baseline transaction must commit");
     let v0 = baseline_response
         .transaction
         .expect("baseline response must include transaction info")
@@ -235,21 +283,29 @@ async fn transactional_sub_batch_indeterminate_commit_reports_typed_reopen_with_
     // never run once the child's outcome is unknown.
     // A literal insert: a body with an unbound `$param` would abort during
     // substitution and never reach the armed seal fault.
-    let mut child = Batch::new();
-    child.transactional();
-    child.insert(
-        "ins",
-        write::insert("orders").row(doc().set("user_id", 1_i64).unwrap()),
+    let child = batch_req(
+        1,
+        true,
+        vec![(
+            0,
+            entry_silent(BatchOp::Insert(insert_row_op(
+                "orders",
+                &[(orders.user_id, super::super::support::RowVal::Int(1))],
+            ))),
+        )],
     );
-    let body = child.build();
-    let mut outer = Batch::new();
-    outer.id("outer");
-    outer.sub_batch_no_bind("sub", body);
-    outer.insert(
-        "after",
-        write::insert("orders").row(doc().set("user_id", 9_999_i64).unwrap()),
+    let later = insert_row_op(
+        "orders",
+        &[(orders.user_id, super::super::support::RowVal::Int(9_999))],
     );
-    let req = outer.build();
+    let req = batch_req(
+        2,
+        false,
+        vec![
+            (0, sub_batch_entry(child)),
+            (1, entry_silent(BatchOp::Insert(later))),
+        ],
+    );
 
     let wal = repo.wal_group().await.unwrap();
     wal.arm_fail_next_seal_sync_for_test();
@@ -267,7 +323,7 @@ async fn transactional_sub_batch_indeterminate_commit_reports_typed_reopen_with_
         "the indeterminate outcome must map to the reopen disposition, got: {err:?}"
     );
     match err {
-        BatchError::WalOutcomeUnknown { commit_version, .. } => {
+        crate::query::batch::BatchError::WalOutcomeUnknown { commit_version, .. } => {
             assert_eq!(
                 commit_version,
                 v0 + 1,

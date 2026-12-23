@@ -1,4 +1,6 @@
-//! Real-wire configured-pin mismatch and durable terminal state.
+//! Real-wire configured-pin mismatch: shown in the status and retried. A
+//! presented key proves nothing, so it does not end the subscription (anyone
+//! answering once on the leader's address could otherwise stop the follower).
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +12,7 @@ use shamir_server::replication::{
 use super::super::harness::{child, follower, ops, wire};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rv_server_e8e1d11b_mismatch_stops_and_persists() {
+async fn rv_server_e8e1d11b_mismatch_is_shown_and_retried() {
     Box::pin(mismatch_body()).await;
 }
 
@@ -61,14 +63,19 @@ async fn mismatch_body() {
                 follower::status_of(&home, "sub")
                     .await
                     .is_some_and(|entry| {
-                        follower::str_field(&entry, "state") == "upstream_key_mismatch"
+                        entry
+                            .get("status_message")
+                            .and_then(|note| note.as_str())
+                            .is_some_and(|note| note.starts_with("leader key mismatch: "))
                     })
             }
         },
     )
     .await;
+    let entry = follower::status_of(&home, "sub").await.expect("status");
+    assert_eq!(follower::str_field(&entry, "state"), "active");
     supervisor.reconcile().await;
-    assert!(!supervisor.is_running("sub"));
+    assert!(supervisor.is_running("sub"));
     assert_eq!(follower::bookmark(&home).await, 0);
     supervisor.stop_all().await;
     drop(admin);

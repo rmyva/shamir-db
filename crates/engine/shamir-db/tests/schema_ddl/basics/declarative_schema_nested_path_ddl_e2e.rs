@@ -13,12 +13,15 @@
 //! with `nested_path_transform_not_supported`, while single-segment rules
 //! (the working case) continue to be accepted and function exactly as before.
 
+use crate::record_names::record_field_names;
+use crate::record_util::record_doc;
+use crate::scope_util::field_scope;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::write::insert;
+use shamir_query_types::read::OpSlot;
 use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Helpers
@@ -32,23 +35,28 @@ async fn exec_set_schema(
     table: &str,
     rules: Vec<ddl::FieldBuilder>,
     expected_version: Option<u64>,
-) -> Result<QueryValue, String> {
-    let rules: Vec<_> = rules.into_iter().map(|b| b.build()).collect();
+    rule_fields: &[&str],
+) -> Result<crate::record_names::SchemaMutationReceipt, String> {
+    let scope = field_scope(db, db_name, "main", rule_fields).await;
+    let rules: Vec<_> = rules
+        .into_iter()
+        .map(|b| b.build(scope.resolver.as_ref()).expect("build field rule"))
+        .collect();
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     let mut builder = ddl::set_table_schema(table).rules(rules);
     if let Some(v) = expected_version {
         builder = builder.expected_version(v);
     }
     b.set_table_schema(alias, builder);
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string())?;
-    Ok(resp.results[alias].records[0].as_value().as_ref().clone())
+    Ok(crate::record_names::schema_mutation_receipt(
+        &resp.results[&OpSlot(0)].records[0],
+    ))
 }
 
 /// Execute an `add_schema_rule` DDL op and return the response result map.
@@ -58,20 +66,25 @@ async fn exec_add_schema_rule(
     alias: &str,
     table: &str,
     rule: ddl::FieldBuilder,
-) -> Result<QueryValue, String> {
-    let rule = rule.build();
+    rule_fields: &[&str],
+) -> Result<crate::record_names::SchemaMutationReceipt, String> {
+    let scope = field_scope(db, db_name, "main", rule_fields).await;
     let mut b = Batch::new();
     b.id(1);
-    b.try_add_schema_rule(alias, ddl::add_schema_rule(table).rule(rule))
-        .unwrap();
+    b.scopes([scope.scope.clone()]);
+    b.try_add_schema_rule(
+        alias,
+        ddl::add_schema_rule(table).rule(rule),
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string())?;
-    Ok(resp.results[alias].records[0].as_value().as_ref().clone())
+    Ok(crate::record_names::schema_mutation_receipt(
+        &resp.results[&OpSlot(0)].records[0],
+    ))
 }
 
 /// Set up a db + repo with a table (no indexes needed for these tests).
@@ -82,12 +95,9 @@ async fn setup() -> ShamirDb {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     db
 }
@@ -110,6 +120,7 @@ async fn nested_path_default_rejected_at_ddl() {
             .string()
             .default(mpack!("00000"))],
         None,
+        &["address", "zip"],
     )
     .await;
     assert!(
@@ -138,6 +149,7 @@ async fn nested_path_auto_now_rejected_at_ddl() {
         "users",
         vec![ddl::field(["meta", "updated_at"]).int().auto_now()],
         None,
+        &["meta", "updated_at"],
     )
     .await;
     assert!(
@@ -166,6 +178,7 @@ async fn nested_path_auto_now_add_rejected_at_ddl() {
         "users",
         vec![ddl::field(["meta", "created_at"]).int().auto_now_add()],
         None,
+        &["meta", "created_at"],
     )
     .await;
     assert!(
@@ -195,6 +208,7 @@ async fn nested_path_default_rejected_via_add_schema_rule() {
         "users",
         vec![ddl::field(["name"]).string()],
         None,
+        &["name"],
     )
     .await;
     assert!(
@@ -212,6 +226,7 @@ async fn nested_path_default_rejected_via_add_schema_rule() {
         ddl::field(["address", "zip"])
             .string()
             .default(mpack!("00000")),
+        &["address", "zip"],
     )
     .await;
     assert!(
@@ -249,6 +264,7 @@ async fn single_segment_transforms_still_accepted_and_functional() {
             ddl::field(["updated_at"]).int().auto_now(),
         ],
         None,
+        &["name", "status", "created_at", "updated_at"],
     )
     .await;
     assert!(
@@ -263,12 +279,17 @@ async fn single_segment_transforms_still_accepted_and_functional() {
     let mut b = Batch::new();
     b.id(2);
     b.transactional();
-    b.insert("ins", insert("users").row(mpack!({ "name": "Alice" })));
+    let rec = mpack!({ "name": "Alice" });
+    let ins_scope = field_scope(&db, "testdb", "main", &record_field_names(&rec)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
+        "ins",
+        insert("users").row(record_doc(&rec, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
+    )
+    .unwrap();
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 
@@ -299,6 +320,7 @@ async fn nested_path_unique_rejection_still_works() {
         "users",
         vec![ddl::field(["address", "zip"]).string().unique()],
         None,
+        &["address", "zip"],
     )
     .await;
     assert!(

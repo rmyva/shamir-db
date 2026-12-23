@@ -6,12 +6,15 @@ use crate::Persistable;
 use bytes::Bytes;
 use futures::StreamExt;
 use shamir_engine_repo::meta::MetaKey;
-use shamir_storage::error::DbResult;
+use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::{RecordKey, Store};
 use shamir_tunables::instance_defaults;
 use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
-use shamir_types::codecs::basic::bincode;
-use shamir_types::core::interner::{Interner, InternerKey, InternerQuota, UserKey};
+use shamir_types::codecs::basic::postcard;
+use shamir_types::core::interner::{
+    configure_process_interner_budget, process_interner_budget, Interner, InternerError,
+    InternerKey, InternerQuota, ProcessInternerBudget, ProcessInternerQuota, UserKey,
+};
 use shamir_types::types::record_id::RecordId;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -30,15 +33,21 @@ use tokio::sync::{Mutex, OnceCell};
 /// **On-disk layout (chunked):**
 /// * Chunk N at `RecordId::system("i.dNNNNNNNNN")` (9-digit zero-padded
 ///   decimal index — fits in the 12-byte system-name budget). Each
-///   chunk is `bincode::Vec<(InternerKey, UserKey)>` containing only
-///   the entries added between persist call N-1 and N.
-/// * Legacy single-blob format at `MetaKey::Internals` is still read on
-///   boot (backward compatibility for repos written by older code).
-///   New code does NOT write to `MetaKey::Internals`; the legacy blob
-///   acts as the "chunk -1" seed.
+///   chunk is `[CHUNK_MAGIC][CHUNK_VERSION][postcard(Vec<(InternerKey,
+///   UserKey)>)]` containing only the entries added between persist
+///   call N-1 and N.
+/// * The pre-Postcard single-blob format at `MetaKey::Internals` and the
+///   pre-Postcard chunk bodies are NOT read: both are refused with a
+///   typed "unsupported old format, export and import" error (the
+///   project is alpha, there is no in-place upgrade —
+///   `docs/dev-artifacts/design/bincode-to-postcard.md` §3.1). Failing
+///   loudly is mandatory here: silently ignoring an old blob would open
+///   with a truncated dictionary and mint ids over already-occupied
+///   ones.
 ///
 /// **Boot reconstruction:**
-/// 1. Read legacy `MetaKey::Internals` blob — apply if present.
+/// 1. A `MetaKey::Internals` blob is a typed refusal (it can only be the
+///    old generation — new code never writes it).
 /// 2. `scan_prefix_stream("\\0\\0\\0\\0i.d", ...)` — apply chunks in
 ///    lexicographic key order (which equals chunk-index order thanks
 ///    to zero-padded decimal).
@@ -85,6 +94,10 @@ pub struct InternerManager {
     /// must not mutate).
     #[cfg(any(test, feature = "test-util"))]
     test_quota: Option<InternerQuota>,
+    /// Test-only process-budget override: when set, hydration charges this
+    /// budget instead of the process-global one.
+    #[cfg(any(test, feature = "test-util"))]
+    test_process_budget: Option<Arc<ProcessInternerBudget>>,
 }
 
 /// System-record-name prefix for an incremental delta chunk. Combined
@@ -92,12 +105,76 @@ pub struct InternerManager {
 /// `RecordId::system` name budget (`"i.d" + 9 = 12`).
 const CHUNK_TAG_PREFIX: &str = "i.d";
 
+/// Magic that opens the current (Postcard) generation of a chunk body.
+///
+/// A chunk used to be a bare bincode `Vec<(InternerKey, UserKey)>`, i.e. an
+/// unversioned list whose first byte is the low byte of a `u64` element
+/// count — putting a low version byte in front would collide with a
+/// one-element legacy list (the `0x81` lesson,
+/// `docs/dev-artifacts/design/bincode-to-postcard.md` §1.2). The 4-byte
+/// ASCII magic cannot be produced by that encoder for a list this manager
+/// could ever write, so the generations are distinguishable and an old chunk
+/// is refused instead of mis-decoded.
+const CHUNK_MAGIC: [u8; 4] = *b"SHIC";
+
+/// Layout version of the `[CHUNK_MAGIC][version][postcard payload]` body.
+const CHUNK_VERSION: u8 = 1;
+
+/// Decode budget for one chunk, enforced BEFORE decoding.
+///
+/// A chunk can hold every name of a repository, so the ceiling is derived
+/// from the interner's own name-byte budget
+/// (`INTERNER_MAX_NAME_BYTES` = 64 MiB, `shamir-tunables`) with 2x slack for
+/// the per-entry id and length prefix. A chunk above it is a typed refusal
+/// rather than an unbounded allocation.
+const CHUNK_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Encode a delta chunk as `[CHUNK_MAGIC][CHUNK_VERSION][postcard payload]`.
+fn encode_chunk(entries: &[(InternerKey, UserKey)]) -> DbResult<Bytes> {
+    // `to_bytes` takes a sized `T`; `&[..]` serializes the same bytes as the slice.
+    let body = postcard::to_bytes(&entries)
+        .map_err(|e| DbError::Codec(format!("Failed to serialize interner chunk: {e}")))?;
+    let mut bytes = Vec::with_capacity(CHUNK_MAGIC.len() + 1 + body.len());
+    bytes.extend_from_slice(&CHUNK_MAGIC);
+    bytes.push(CHUNK_VERSION);
+    bytes.extend_from_slice(&body);
+    Ok(Bytes::from(bytes))
+}
+
+/// Decode a chunk body written by [`encode_chunk`].
+///
+/// Every refusal is fatal at open (audit §2.6): a corrupt or old-format
+/// chunk must fail the open, never be skipped — skipping would hydrate a
+/// truncated dictionary and mint ids over already-occupied ones.
+fn decode_chunk(bytes: &[u8], what: &str) -> DbResult<Vec<(InternerKey, UserKey)>> {
+    let Some(rest) = bytes.strip_prefix(CHUNK_MAGIC.as_slice()) else {
+        return Err(DbError::Codec(format!(
+            "{what}: unsupported old interner format ({} bytes without the current \
+             {CHUNK_MAGIC:?} magic) — pre-Postcard bincode data is not read, export the \
+             repository with the previous release and import it into this one",
+            bytes.len()
+        )));
+    };
+    let Some((&version, body)) = rest.split_first() else {
+        return Err(DbError::Codec(format!(
+            "{what}: ends after its magic (missing version byte)"
+        )));
+    };
+    if version != CHUNK_VERSION {
+        return Err(DbError::Codec(format!(
+            "{what}: unsupported version {version:#04x} (expected {CHUNK_VERSION:#04x})"
+        )));
+    }
+    postcard::from_bytes(body, CHUNK_MAX_BYTES)
+        .map_err(|e| DbError::Codec(format!("{what}: decode failed: {e}")))
+}
+
 /// 9-digit zero-padded decimal index → 10^9 chunks max. At one chunk
 /// per persist on the schema-growth path that's 1B persists per repo,
 /// way past any realistic working set.
 fn chunk_record_id(idx: usize) -> RecordId {
     // `format!` is fine here — chunks are written at most once per
-    // genuinely-new-key persist, and the bincode + storage write that
+    // genuinely-new-key persist, and the postcard + storage write that
     // follows dwarfs an 11-byte format call.
     let tag = format!("{}{:09}", CHUNK_TAG_PREFIX, idx);
     RecordId::system(&tag)
@@ -126,6 +203,8 @@ impl Clone for InternerManager {
             label: self.label.clone(),
             #[cfg(any(test, feature = "test-util"))]
             test_quota: self.test_quota,
+            #[cfg(any(test, feature = "test-util"))]
+            test_process_budget: self.test_process_budget.clone(),
         }
     }
 }
@@ -149,6 +228,8 @@ impl InternerManager {
             label,
             #[cfg(any(test, feature = "test-util"))]
             test_quota: None,
+            #[cfg(any(test, feature = "test-util"))]
+            test_process_budget: None,
         }
     }
 
@@ -157,6 +238,14 @@ impl InternerManager {
     #[cfg(any(test, feature = "test-util"))]
     pub fn with_quota_for_test(mut self, q: InternerQuota) -> Self {
         self.test_quota = Some(q);
+        self
+    }
+
+    /// Test-only process-budget injection: hydration charges `budget` instead
+    /// of the process-global budget.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_process_budget_for_test(mut self, budget: Arc<ProcessInternerBudget>) -> Self {
+        self.test_process_budget = Some(budget);
         self
     }
 
@@ -205,28 +294,34 @@ impl InternerManager {
         let label = self.label.clone();
         #[cfg(any(test, feature = "test-util"))]
         let test_quota = self.test_quota;
+        #[cfg(any(test, feature = "test-util"))]
+        let injected_process_budget = self.test_process_budget.clone();
+        #[cfg(not(any(test, feature = "test-util")))]
+        let injected_process_budget: Option<Arc<ProcessInternerBudget>> = None;
 
         self.interner
             .get_or_try_init(|| async move {
-                // 1) Legacy single-blob seed — repos written by older
-                //    code stored the whole dictionary under
-                //    `MetaKey::Internals`. New code never writes here,
-                //    but must still read it to upgrade old data in
-                //    place. If absent we fall through to the chunk scan;
-                //    a corrupt blob is a FATAL open error (audit §2.6).
+                // 1) The pre-chunking single blob under `MetaKey::Internals`
+                //    can only be the old (bincode) generation: new code has
+                //    not written that key since chunking landed. Reading it
+                //    is refused outright per the no-in-place-upgrade policy
+                //    (design §3.1) instead of being decoded as a "chunk -1"
+                //    seed; a corrupt blob stays just as fatal (audit §2.6).
                 let internals_id =
                     RecordKey::from_slice(MetaKey::Internals.as_record_id().as_bytes());
-                let mut entries: Vec<(InternerKey, UserKey)> =
-                    match info_store.get(internals_id).await {
-                        Ok(bytes) => bincode::from_bytes(&bytes).map_err(|e| {
-                            shamir_storage::error::DbError::Codec(format!(
-                                "Failed to deserialize legacy interner blob (audit §2.6 — \
-                                 corruption is fatal, not skippable): {e}"
-                            ))
-                        })?,
-                        Err(shamir_storage::error::DbError::NotFound(_)) => Vec::new(),
-                        Err(e) => return Err(e),
-                    };
+                match info_store.get(internals_id).await {
+                    Ok(bytes) => {
+                        return Err(shamir_storage::error::DbError::Codec(format!(
+                            "unsupported old interner format at MetaKey::Internals ({} bytes): \
+                             the pre-chunking bincode blob is not read — export the repository \
+                             with the previous release and import it into this one",
+                            bytes.len()
+                        )))
+                    }
+                    Err(shamir_storage::error::DbError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+                let mut entries: Vec<(InternerKey, UserKey)> = Vec::new();
 
                 // 2) Apply append-only delta chunks in order. The
                 //    `scan_prefix_stream` API yields records in
@@ -245,13 +340,11 @@ impl InternerManager {
                         ))
                     })?;
                     for (_key, val) in batch {
-                        let chunk: Vec<(InternerKey, UserKey)> = bincode::from_bytes(&val)
-                            .map_err(|e| {
-                                shamir_storage::error::DbError::Codec(format!(
-                                    "Failed to deserialize interner delta chunk (audit §2.6 — \
-                                     corruption is fatal, not skippable): {e}"
-                                ))
-                            })?;
+                        let what = format!(
+                            "interner delta chunk #{chunk_count} (audit §2.6 — corruption is \
+                             fatal, not skippable)"
+                        );
+                        let chunk = decode_chunk(&val, &what)?;
                         entries.extend(chunk);
                         chunk_count += 1;
                     }
@@ -289,12 +382,31 @@ impl InternerManager {
                 if let Some(q) = test_quota {
                     quota = q;
                 }
-                let interner =
-                    Interner::with_labeled_quota(entries, quota, label).map_err(|e| {
+                let process_budget = match injected_process_budget {
+                    Some(budget) => budget,
+                    None => {
+                        configure_process_interner_budget(ProcessInternerQuota {
+                            max_names: instance_defaults::interner_process_max_names(),
+                            max_bytes: instance_defaults::interner_process_max_name_bytes(),
+                        });
+                        process_interner_budget()
+                    }
+                };
+                let interner = Interner::with_labeled_quota_and_process_budget(
+                    entries,
+                    quota,
+                    label,
+                    process_budget,
+                )
+                .map_err(|error| {
+                    if matches!(&error, InternerError::QuotaExceeded { .. }) {
+                        shamir_storage::error::DbError::from(error)
+                    } else {
                         shamir_storage::error::DbError::Codec(format!(
-                            "Corrupt interner state: {e}"
+                            "Corrupt interner state: {error}"
                         ))
-                    })?;
+                    }
+                })?;
                 last_persisted_generation.store(interner.generation() as usize, Ordering::Release);
                 // Acceptance 9: warn once at load when at/above 80% of
                 // either limit (new names will be refused soon).
@@ -341,12 +453,7 @@ impl InternerManager {
 
         let _guard = self.persist_lock.lock().await;
         let idx = self.next_chunk_idx.load(Ordering::Acquire);
-        let bytes = bincode::to_bytes(&new_keys.to_vec()).map_err(|e| {
-            shamir_storage::error::DbError::Codec(format!(
-                "Failed to serialize interner chunk: {}",
-                e
-            ))
-        })?;
+        let bytes = encode_chunk(new_keys)?;
         self.info_store
             .set(
                 RecordKey::from_slice(chunk_record_id(idx).as_bytes()),
@@ -438,12 +545,7 @@ impl InternerManager {
         }
 
         let idx = self.next_chunk_idx.load(Ordering::Acquire);
-        let bytes = bincode::to_bytes(&delta).map_err(|e| {
-            shamir_storage::error::DbError::Codec(format!(
-                "Failed to serialize interner chunk: {}",
-                e
-            ))
-        })?;
+        let bytes = encode_chunk(&delta)?;
         self.info_store
             .set(
                 RecordKey::from_slice(chunk_record_id(idx).as_bytes()),

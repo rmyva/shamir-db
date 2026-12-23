@@ -13,6 +13,13 @@ fn default_options() -> CompileOptions {
     CompileOptions::default()
 }
 
+fn without_recursion() -> CompileOptions {
+    CompileOptions {
+        allow_recursion: false,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn compiles_deterministically() {
     let first = compile(FIXTURE, &default_options()).expect("fixture compiles");
@@ -433,8 +440,10 @@ fn compile_procedure_with_the_typed_builder_imports_db_execute() {
         module.signature.as_deref(),
         Some(b"procedure()->i64".as_slice())
     );
-    // Derivation: `raise_error` plus the single `db_execute` import.
-    assert_eq!(module.report.import_count, 2);
+    // Derivation: `raise_error`, `db_execute`, and the three dictionary
+    // imports (`db_dictionary`, `db_touch_fields`, `db_refresh`) the record
+    // filters and the `response_rows` document conversion require.
+    assert_eq!(module.report.import_count, 5);
     let again = compile(source, &procedure_options()).expect("second compile");
     assert_eq!(module.wasm, again.wasm);
 }
@@ -579,8 +588,8 @@ fn mutation_predicates_reject_invalid_shapes_for_update_and_delete() {
     assert_invalid_filter_both_operations("null", "", "T001");
     assert_invalid_filter_both_operations("key", "key: i64", "T001");
     assert_invalid_filter_both_operations("{ id: maybe }", "maybe: i64?", "T001");
-    assert_invalid_filter_both_operations("filter", "filter: { id: i64 }?", "T001");
-    assert_invalid_filter_both_operations("filter", "filter: { id: i64 }", "T001");
+    assert_invalid_filter_both_operations("predicate", "predicate: { id: i64 }?", "T001");
+    assert_invalid_filter_both_operations("predicate", "predicate: { id: i64 }", "T001");
     assert_invalid_filter_both_operations("{ id: key + 1 }", "key: i64", "T001");
     assert_invalid_filter_both_operations("{ id: to_i32(key) }", "key: i64", "T001");
     // Record-field access stands for a reference-shaped expression; references
@@ -658,8 +667,29 @@ fn mutation_alias_and_table_must_be_literals_for_both_operations() {
     let update_table = "@entry procedure p(table: string) -> i64 { batch_update(batch(), \"u\", table, { id: 1 }, { name: \"x\" }); return 0; }";
     let delete_table = "@entry procedure p(table: string) -> i64 { batch_delete(batch(), \"d\", table, { id: 1 }); return 0; }";
     for source in [update_alias, delete_alias, update_table, delete_table] {
-        assert_procedure_diagnostic_codes(source, &["T001"]);
+        assert_procedure_diagnostic_codes(source, &["T012"]);
     }
+}
+
+#[test]
+fn parenthesized_identifiers_compile() {
+    let source = r#"
+@entry procedure p(key: i64) -> i64 {
+  const user: { id: i64 }? = db_get(("users"), key);
+  const rows: [{ id: i64 }] = db_query(("users"), null);
+  const stored: { id: i64 } = db_insert(("users"), { id: key });
+  const b0 = batch_id(batch(), ("r"));
+  const b1 = batch_read(b0, ("a"), ("users"), null);
+  const b2 = batch_insert(b1, ("i"), ("users"), { id: key });
+  const b3 = batch_update(b2, ("u"), ("users"), { id: key }, { name: "x" });
+  const b4 = batch_delete(b3, ("d"), ("users"), { id: key });
+  const response = db_execute(request(b4));
+  const inserted: [{ id: i64 }]? = response_inserted(response, ("i"));
+  const affected: i64? = response_affected(response, ("u"));
+  return 0;
+}
+"#;
+    compile(source, &procedure_options()).expect("parenthesized identifiers compile");
 }
 
 #[test]
@@ -801,4 +831,86 @@ fn batch_metadata_from_else_arm_does_not_leak_after_if() {
 }
 "#;
     assert_procedure_diagnostic_codes(source, &["T010"]);
+}
+
+fn recursive_fixture() -> &'static str {
+    r"
+fn f(n: i64) -> i64 {
+  if (n <= 0) { return 0; }
+  return 1 + f(n - 1);
+}
+@entry scalar probe() -> i64 { return f(3); }
+"
+}
+
+fn codes_of(error: CompileError) -> Vec<&'static str> {
+    match error {
+        CompileError::Diagnostics(diags) => diags.iter().map(|d| d.code).collect(),
+        other => panic!("expected Diagnostics, got {other:?}"),
+    }
+}
+
+#[test]
+fn recursion_turned_off_is_t008() {
+    let source = recursive_fixture();
+    let error = compile(source, &without_recursion()).expect_err("recursion is gated off");
+    assert!(codes_of(error).contains(&"T008"));
+}
+
+#[test]
+fn gated_recursion_compiles_deterministically() {
+    let source = recursive_fixture();
+    let options = default_options();
+    let first = compile(source, &options).expect("gated recursion compiles");
+    let second = compile(source, &options).expect("gated recursion compiles");
+    assert_eq!(first.wasm, second.wasm);
+    assert_eq!(first.signature, second.signature);
+    // The recursion gate adds no globals or imports beyond the fixture's own.
+    assert_eq!(first.report.global_count, 2);
+    assert_eq!(first.report.import_count, 1);
+}
+
+#[test]
+fn gated_mutual_recursion_compiles_without_the_gate_it_fails() {
+    let source = r"
+fn even(n: i64) -> i64 {
+  if (n == 0) { return 1; }
+  return odd(n - 1);
+}
+fn odd(n: i64) -> i64 {
+  if (n == 0) { return 0; }
+  return even(n - 1);
+}
+@entry scalar probe() -> i64 { return even(4); }
+";
+    assert!(compile(source, &default_options()).is_ok());
+    let error = compile(source, &without_recursion()).expect_err("gate off rejects cycles");
+    assert!(codes_of(error).contains(&"T008"));
+}
+
+#[test]
+fn recursive_frame_cap_rejects_oversized_frames() {
+    let source = recursive_fixture();
+    let options = CompileOptions {
+        allow_recursion: true,
+        limits: CompileLimits {
+            max_recursive_frame_bytes: 16,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let error = compile(source, &options).expect_err("16-byte frame cap is exceeded");
+    match error {
+        CompileError::LimitExceeded { .. } => {}
+        other @ CompileError::Diagnostics(_) => {
+            assert!(codes_of(other).contains(&"B001"));
+        }
+        other => panic!("expected B001, got {other:?}"),
+    }
+    // The same source compiles under the default frame ceiling.
+    let relaxed = CompileOptions {
+        allow_recursion: true,
+        ..Default::default()
+    };
+    assert!(compile(source, &relaxed).is_ok());
 }

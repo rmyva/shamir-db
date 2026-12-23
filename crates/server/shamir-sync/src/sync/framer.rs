@@ -92,7 +92,20 @@ impl FramerError {
     }
 }
 
-pub use crate::security::http_ws::close_reason;
+/// Return the standard reason phrase used for a WebSocket close code.
+/// (Rehomed from `shamir-server-security` `http_ws`, which is removed
+/// with the token transports; the token-specific 4000–4014 codes are gone.)
+pub fn close_reason(code: u16) -> &'static str {
+    match code {
+        1000 => "normal closure",
+        1002 => "protocol error",
+        1003 => "unsupported data",
+        1009 => "message too large",
+        1013 => "server_busy",
+        4003 => "heartbeat_timeout",
+        _ => "",
+    }
+}
 
 /// Share a pending rejection close code between the reader and writer tasks.
 #[derive(Clone, Default)]

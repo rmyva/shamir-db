@@ -1,6 +1,6 @@
 use wasm_encoder::{BlockType, Function, Instruction, MemArg, ValType};
 
-use crate::back::runtime::layout::RuntimeCaps;
+use crate::back::runtime::mem::layout::RuntimeCaps;
 
 use super::decode::{
     reject_message, FAIL_DEPTH, FAIL_ENTRIES, FAIL_LENGTH, FAIL_NONFINITE, FAIL_STR,
@@ -10,8 +10,10 @@ use super::frames::{
     CONTEXT_SCRATCH_OFFSET, FRAME_BYTES,
 };
 
+mod pre;
 mod sort;
 
+use pre::emit_pre_encoded;
 use sort::{build_pair_index, insertion_sort_pairs, resolve_sort_base, sort_window_entries};
 
 /// Function indices and caps the encoder emitters need at emission time. Only
@@ -38,6 +40,10 @@ const TAG_STRING: i32 = 6;
 const TAG_BYTES: i32 = 7;
 const TAG_LIST: i32 = 8;
 const TAG_RECORD: i32 = 9;
+/// Internal pre-encoded operand cell: payload low = heap pointer to raw
+/// MessagePack FilterValue payload bytes, aux = byte length. The encoder
+/// wraps them in the shortest EXT header with type +1.
+const TAG_PRE_ENCODED: i32 = 10;
 const TAG_DYNAMIC_MAP: i32 = 14;
 
 const KIND_ARRAY: i32 = 1;
@@ -730,6 +736,8 @@ fn emit_cell_dispatch(function: &mut Function, params: &EncodeEmit, exit_depth: 
     emit_map_value(function, params);
     function.instruction(&Instruction::Br(exit_depth));
     function.instruction(&Instruction::End);
+    // pre-encoded operand (tag 10), emitted for every encoder mode
+    emit_pre_encoded(function, params, exit_depth);
     if params.records {
         lg(function, L_TAG);
         ic(function, TAG_RECORD);

@@ -1,10 +1,14 @@
 //! Index/interner exporter (R4a PR-4): renders the scrape-time
 //! [`IndexMetricsSnapshot`] into the `shamir_index_*` / `shamir_interner_*` /
 //! `shamir_export_tables_*` families, next to the PR-2 query exporter.
+//! Also renders the process-wide `shamir_interner_process_*` budget family.
 
 use shamir_db::engine::repo::instance::support::metrics::{
     index_metrics_snapshot, IndexMetricKind, IndexMetricsSnapshot,
 };
+use shamir_types::core::interner::{process_interner_budget, ProcessBudgetUsage};
+
+use super::record_read_cache_metrics;
 
 pub(crate) fn register_index_interner_metrics() {
     metrics::describe_gauge!(
@@ -52,6 +56,42 @@ pub(crate) fn register_index_interner_metrics() {
         metrics::Unit::Count,
         "Number of open tables known at scrape (before the cardinality cap)"
     );
+    metrics::describe_gauge!(
+        "shamir_interner_process_names",
+        metrics::Unit::Count,
+        "Process-wide admitted field-name count across all interners"
+    );
+    metrics::describe_gauge!(
+        "shamir_interner_process_logical_bytes",
+        metrics::Unit::Bytes,
+        "Process-wide admitted logical UTF-8 name bytes across all interners"
+    );
+    metrics::describe_gauge!(
+        "shamir_interner_process_resident_bytes",
+        metrics::Unit::Bytes,
+        "Estimated process-wide resident bytes for admitted field names (telemetry only)"
+    );
+    metrics::describe_gauge!(
+        "shamir_interner_process_max_names",
+        metrics::Unit::Count,
+        "Configured process-wide interner limit on admitted distinct names"
+    );
+    metrics::describe_gauge!(
+        "shamir_interner_process_max_bytes",
+        metrics::Unit::Bytes,
+        "Configured process-wide interner limit on admitted logical name bytes"
+    );
+    metrics::describe_counter!(
+        "shamir_interner_process_rejected_total",
+        metrics::Unit::Count,
+        "Process-wide interner admissions rejected by the dictionary budget"
+    );
+    metrics::gauge!("shamir_interner_process_names").set(0.0);
+    metrics::gauge!("shamir_interner_process_logical_bytes").set(0.0);
+    metrics::gauge!("shamir_interner_process_resident_bytes").set(0.0);
+    metrics::gauge!("shamir_interner_process_max_names").set(0.0);
+    metrics::gauge!("shamir_interner_process_max_bytes").set(0.0);
+    metrics::counter!("shamir_interner_process_rejected_total").increment(0);
 }
 
 /// Walk the open-repository registry and record one snapshot per repo.
@@ -157,4 +197,19 @@ pub(crate) fn record_index_interner_metrics(db: &str, repo: &str, snapshot: &Ind
     .set(u8::from(snapshot.tables_truncated) as f64);
     metrics::gauge!("shamir_export_tables_known", "db" => db.to_owned(), "repo" => repo.to_owned())
         .set(snapshot.tables_known as f64);
+}
+
+/// Values are read atomically from the process-global budgets at scrape time.
+pub(crate) fn record_process_budget_metrics() {
+    record_read_cache_metrics();
+    record_process_budget_usage(&process_interner_budget().usage());
+}
+
+pub(crate) fn record_process_budget_usage(usage: &ProcessBudgetUsage) {
+    metrics::gauge!("shamir_interner_process_names").set(usage.names as f64);
+    metrics::gauge!("shamir_interner_process_logical_bytes").set(usage.logical_bytes as f64);
+    metrics::gauge!("shamir_interner_process_resident_bytes").set(usage.resident_bytes as f64);
+    metrics::gauge!("shamir_interner_process_max_names").set(usage.max_names as f64);
+    metrics::gauge!("shamir_interner_process_max_bytes").set(usage.max_bytes as f64);
+    metrics::counter!("shamir_interner_process_rejected_total").absolute(usage.rejections);
 }

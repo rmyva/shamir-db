@@ -12,205 +12,280 @@ import { validateTransactionVisibility, normalizeWait } from '../visibility/posi
 import { commitTransaction } from '../visibility/commit.js';
 import { waitForVisibility } from '../visibility/wait.js';
 import { executeWithReceipts, requestChangesSince, type AliasReceipt, type ChangesSinceResult } from '../receipts/index.js';
-import { responseError } from '../visibility/errors.js';
 import { decodeActivityPage } from '../builders/admin/activity/decode.js';
-import { ActivityProtocolError } from '../builders/admin/activity/error.js';
 import type { ActivityPage, ListActivityRequest } from '../builders/admin/activity/model.js';
-import { activityRequest } from '../builders/admin/activity/wire.js';
+import {
+  activityRequest,
+  cancelCursorAdmin,
+  cancelRequest,
+  cancelTx,
+  listShapeStats,
+  resetShapeStats,
+} from '../builders/admin/activity/wire.js';
+import {
+  backupStatus,
+  cancelBackup,
+  cancelExport,
+  exportStatus,
+  startBackup,
+  startExport,
+} from '../builders/ddl/ddl-misc.js';
 import type { Platform } from '../support/platform.js';
-import type { ConnectOptions as ScramConnectOptions, ConnectLocalOptions, ResumeOptions, ResumeLocalOptions } from '../types/connection.js';
-import { DEFAULT_REQUEST_TIMEOUT_MS } from '../types/connection.js';
-import type { BatchResponse, TransactionInfo, IsolationLevel } from '../types/write/batch.js';
+import type { ConnectOptions as ScramConnectOptions, ConnectLocalOptions } from '../types/connection.js';
+import type { BatchResponse, TransactionInfo, IsolationLevel, DdlOpStatus } from '../types/write/batch.js';
+import type { WireValue } from '../types/write/write.js';
 import type { ReadQuery } from '../types/read/query.js';
+import type { CreateCursorRequest, FetchNextRequest, CancelCursorRequest } from '../types/read/cursor.js';
+import type { JournalHold, ReplRequest, ReplResponse } from '../types/stream/replication.js';
 import type {
-  CreateCursorRequest,
-  FetchNextRequest,
-  CancelCursorRequest,
-} from '../types/read/cursor.js';
-import { ShamirTimeoutError } from '../support/errors.js';
+  BackupStatusReceipt,
+  CancelBackupReceipt,
+  CancelOutcome,
+  ExportCancelReceipt,
+  ExportScope,
+  ExportStartReceipt,
+  ExportStatusReceipt,
+  OperatorStatus,
+  ShapeStatsPage,
+  ShapeStatsRequest,
+  StartBackupReceipt,
+} from '../types/access/operator.js';
+import { PasswordChangedError, LoggedOutError } from '../support/errors.js';
 import { CursorIterator } from './cursor-iterator.js';
 import type { QueryBuildable } from './cursor-iterator.js';
-import { WsFramer, encode, decode } from '../protocol/framing.js';
 import { CURRENT_QUERY_LANG_VERSION } from '../protocol/scram.js';
+import type { RotationInProgress } from '../protocol/protocol.js';
 import { signCanonical } from '../protocol/hmac.js';
+import {
+  openScramSession,
+  openLocalSession,
+  openKeyLoginConnect,
+  openReconnectConnect,
+  openReconnectLocal,
+  type SessionOpened,
+  type ChannelBinding,
+  type KeyLoginConnectOptions,
+  type KeyLoginLocalOptions,
+  type ReconnectOptions,
+  type ReconnectLocalOptions,
+  type ReconnectState,
+} from '../protocol/session/index.js';
+import type { SessionHandle } from '../../session-wire/proof.js';
+import type { HolderSigner } from '../../session-wire/credential.js';
+import type { ServerSessionFrame } from '../../session-wire/session.js';
 import { Db } from './db.js';
 import { SubscriptionRouter } from './subscription-router.js';
-import type { PushEnvelope } from '../types/stream/subscribe.js';
-import { InternerCacheRegistry } from '../support/field-map.js';
-import { apiTokenAdmin, getDdlOpStatus } from './client-internals.js';
-import { openScramSession, openLocalSession, resumeSession, resumeLocalSession } from '../protocol/session/index.js';
-import type { SessionOpened, ChannelBinding } from '../protocol/session/index.js';
-import type { ApiTokenAdmin } from '../types/access/token-admin.js';
+import type { DictionaryCache } from '../support/dictionary/dictionary-cache.js';
+import { RestSession, type RestSessionOptions } from '../protocol/rest/session.js';
+import { RequestChannel, type CallOptions } from './api/channel.js';
+import { signBatchOp } from './api/signing.js';
+import * as operator from './api/operator.js';
 import {
+  getDdlOpStatus,
   createScramUser,
   setSuperuser,
   setReplicator,
   changePassword,
   resolvePrincipal,
-  mergeInternerDelta,
-  touchFields,
-  executeWithTouch,
+  logoutSession,
+  kickSessions,
+  type LogoutOptions,
   type TxOpened,
   type ScramUserCreated,
   type SuperuserSet,
   type ReplicatorSet,
-} from './client-internals.js';
+} from './api/internals.js';
+import { assertAuthKeyChannelAllowed } from '../builders/admin/auth-key/channel.js';
+import { buildAuthKeyEnrollmentTranscript } from '../builders/admin/auth-key/wire.js';
+import {
+  sendAddAuthKey,
+  sendBeginAuthKeyEnrollment,
+  sendListAuthKeys,
+  sendRevokeAuthKey,
+} from '../builders/admin/auth-key/client.js';
+import type {
+  AuthKeyAddOptions,
+  AuthKeyAdded,
+  AuthKeyEnrollmentChallenge,
+  AuthKeyEnrollmentOptions,
+  AuthKeyListOptions,
+  AuthKeyRevoked,
+  AuthKeyRevokeOptions,
+  AuthKeysListed,
+  ActiveKeysChoice,
+} from '../builders/admin/auth-key/model.js';
 
-export type { TxOpened, ScramUserCreated, SuperuserSet, ReplicatorSet } from './client-internals.js';
+export type { TxOpened, ScramUserCreated, SuperuserSet, ReplicatorSet, LogoutOptions } from './api/internals.js';
+export type { CallOptions } from './api/channel.js';
 
-/** Pending request slot awaiting a server response. */
-interface PendingRequest {
-  resolve: (v: Record<string, unknown>) => void;
-  reject: (e: Error) => void;
-  expectedResponse?: 'activity_page';
-  /**
-   * Per-request timeout handle (Finding 2.2). Cleared when the response
-   * arrives / the request is rejected. `undefined` when timeouts are disabled
-   * (`requestTimeoutMs === 0`).
-   */
-  timer?: ReturnType<typeof setTimeout>;
+/** Quiet time before a ping; twice this is within the server's idle limits. */
+const DEFAULT_KEEPALIVE_MS = 180_000;
+/** How long `close` waits for the server to end the session. */
+const CLOSE_LOGOUT_MS = 5_000;
+
+/** The auth-key builders refuse unknown options: `signal` belongs to the call. */
+function withoutSignal<T extends CallOptions>(options: T | undefined): T | undefined {
+  if (typeof options !== 'object' || options === null || !('signal' in options)) return options;
+  const { signal: _signal, ...own } = options;
+  return own as T;
 }
 
 export class ShamirClient {
   private readonly platform: Platform;
-  private readonly framer: WsFramer;
-  private readonly _sessionId: Uint8Array;
+  /** Frames out, replies in; see {@link RequestChannel}. */
+  private readonly channel: RequestChannel;
+  /**
+   * Internal identity (activation / family identity, `auth_ok.session_id`):
+   * keys the admin HMAC and `changePassword`. DISTINCT from the opaque
+   * session handle (a bearer secret kept only in memory).
+   */
+  private readonly _internalIdentity: Uint8Array;
+  /** Opaque session handle (bearer secret; in-memory only, redacted). */
+  private readonly _handle: SessionHandle;
+  private readonly _generation: bigint;
+  private readonly _generationNonce: Uint8Array;
+  private readonly _connectionNonce: Uint8Array;
+  /** In-memory holder signer; never persisted/logged. */
+  private readonly _holder: HolderSigner;
   private readonly _serverPubKey: Uint8Array;
   private readonly _expiresAtNs: bigint;
-  private readonly _resumptionTicket: Uint8Array | undefined;
-  private readonly _resumptionExpiresAtNs: bigint | undefined;
   private readonly subscriptionRouter = new SubscriptionRouter();
-  /** Per-`(db, repo)` field-name ↔ id cache (Stage 5-wire interner). */
-  private readonly _internerCache = new InternerCacheRegistry();
+  /** Per-`(db, repo)` dictionaries delivered at authorization (FK1-D §4). */
+  private readonly _dictionaries: DictionaryCache;
   /**
-   * Max query-language version advertised by the server in auth_ok / resume_ok.
-   * 0 = pre-v2 server (no id-keyed write path). Set once at connect/resume.
+   * Max query-language version advertised by the server in auth_ok / grant.
+   * 0 = pre-v2 server (no id-keyed write path). Set once at connect/reconnect.
    */
   private readonly _serverQueryVersion: number;
   /**
-   * Per-request deadline in ms (Finding 2.2); `0` disables it. A pending
-   * request with no response within this budget rejects with a
-   * {@link ShamirTimeoutError}.
-   */
-  private readonly _requestTimeoutMs: number;
-  /**
-   * NFC-normalized username from the original SCRAM handshake, needed by
-   * `changePassword` to build `auth_message_cp`. `undefined` on resumed
-   * sessions (which lack the username).
+   * NFC-normalized username from the primary login, needed by
+   * `changePassword` to build `auth_message_cp`. Reconnect keeps the stored
+   * in-memory username; `undefined` when the session came from
+   * `ReconnectOptions` without `normalizedUser`.
    */
   private readonly _normalizedUser: string | undefined;
   /** Channel binding this session was opened with (S1); may be `undefined`. */
   private readonly _channelBinding: ChannelBinding | undefined;
   /** Pin of the server identity this session is bound to: SHA256(serverPubKey). */
   private readonly _trustedPin: Uint8Array;
-  private nextRequestId = 1;
+  private readonly _rotationInProgress: RotationInProgress | undefined;
+  private readonly _kdfUpgradeRequired: boolean;
+  /** Whether `close` ends the session: not once what a reconnect needs was taken. */
+  private _endsOnClose = true;
+  private _keepalive: ReturnType<typeof setInterval> | undefined;
 
   /**
-   * In-flight requests keyed by `rid`. Concurrent callers each get their own
-   * slot; the readLoop resolves/rejects them in completion order (matching the
-   * server's multiplexed response order — not send order).
+   * Optional hook called for decoded response/error frames that carry
+   * neither a known `rid` nor a fatal (rid-less) error. By default such
+   * frames are silently dropped.
    */
-  private readonly pending = new Map<number, PendingRequest>();
+  onUnroutedFrame?: (frame: ServerSessionFrame) => void;
 
-  /**
-   * Optional hook called for frames that carry neither a known `rid` nor a
-   * fatal (rid-less) error. Designed as the entry point for future server-push
-   * / subscription frames. By default such frames are silently dropped.
-   */
-  onUnroutedFrame?: (frame: Record<string, unknown>) => void;
-
-  private constructor(
-    platform: Platform,
-    framer: WsFramer,
-    sessionId: Uint8Array,
-    serverPubKey: Uint8Array,
-    expiresAtNs: bigint,
-    resumptionTicket?: Uint8Array,
-    resumptionExpiresAtNs?: bigint,
-    serverQueryVersion?: number,
-    requestTimeoutMs?: number,
-    normalizedUser?: string,
-    channelBinding?: ChannelBinding,
-    trustedPin: Uint8Array = new Uint8Array(32),
-  ) {
+  private constructor(platform: Platform, opened: SessionOpened, requestTimeoutMs?: number) {
     this.platform = platform;
-    this.framer = framer;
-    this._sessionId = sessionId;
-    this._serverPubKey = serverPubKey;
-    this._expiresAtNs = expiresAtNs;
-    this._resumptionTicket = resumptionTicket;
-    this._resumptionExpiresAtNs = resumptionExpiresAtNs;
-    this._serverQueryVersion = serverQueryVersion ?? 0;
-    this._requestTimeoutMs = requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-    this._normalizedUser = normalizedUser;
-    this._channelBinding = channelBinding;
-    this._trustedPin = trustedPin;
-
-    // Start the persistent read loop immediately. The loop is the sole consumer
-    // of framer.recv(); it routes each incoming frame to the matching pending
-    // slot by rid.
-    void this.readLoop();
+    this._internalIdentity = opened.internalIdentity;
+    this._handle = opened.handle;
+    this._generation = opened.generation;
+    this._generationNonce = opened.generationNonce;
+    this._connectionNonce = opened.connectionNonce;
+    this._holder = opened.holder;
+    this._serverPubKey = opened.serverPubKey;
+    this._expiresAtNs = opened.expiresAtNs;
+    this._serverQueryVersion = opened.serverQueryVersion ?? 0;
+    this._normalizedUser = opened.normalizedUser;
+    this._channelBinding = opened.binding;
+    this._trustedPin = opened.trustedPin;
+    this._rotationInProgress = opened.rotationInProgress;
+    this._kdfUpgradeRequired = opened.kdfUpgradeRequired ?? false;
+    this._dictionaries = opened.dictionaries;
+    this.channel = new RequestChannel(
+      platform,
+      opened.framer,
+      {
+        handleDigest: opened.handle.digest(platform),
+        generation: opened.generation,
+        generationNonce: opened.generationNonce,
+        connectionNonce: opened.connectionNonce,
+        holder: opened.holder,
+      },
+      this.subscriptionRouter,
+      opened.dictionaries,
+      requestTimeoutMs,
+      // The dictionary control ops ride this session's execute (FK1-D §2).
+      (db, batch) => this.execute(db, batch),
+      (frame) => this.onUnroutedFrame?.(frame),
+    );
+    this.setKeepalive(DEFAULT_KEEPALIVE_MS);
   }
 
   /** Open a WS connection, run SCRAM, and return an authenticated client. */
   static async connect(platform: Platform, opts: ScramConnectOptions): Promise<ShamirClient> {
-    return ShamirClient.fromOpened(platform, await openScramSession(platform, opts),
-      opts.requestTimeoutMs);
+    return ShamirClient.fromOpened(platform, await openScramSession(platform, opts), opts.requestTimeoutMs);
   }
 
   /** Local IPC (Unix socket / Named Pipe, TRANSPORT_UNIX.md); Node-only, see `openLocalSession`. */
   static async connectLocal(platform: Platform, opts: ConnectLocalOptions): Promise<ShamirClient> {
-    return ShamirClient.fromOpened(platform, await openLocalSession(platform, opts),
-      opts.requestTimeoutMs);
+    return ShamirClient.fromOpened(platform, await openLocalSession(platform, opts), opts.requestTimeoutMs);
+  }
+
+  /** Primary login with an Ed25519 credential key (hello → challenge → proofs → grant). */
+  static async connectWithKey(platform: Platform, opts: KeyLoginConnectOptions | KeyLoginLocalOptions): Promise<ShamirClient> {
+    return ShamirClient.fromOpened(platform, await openKeyLoginConnect(platform, opts), opts.requestTimeoutMs);
   }
 
   /**
-   * Fast reconnection with a resumption ticket instead of full SCRAM.
-   * Throws (and closes the socket) if rejected or the response is malformed.
+   * Reconnect with the in-memory {@link reconnectState} (fresh
+   * challenge/proof exchange; no tickets). Throws `ReconnectRequiredError`
+   * (primary login required) when rejected — never a silent fallback.
    */
-  static async resume(platform: Platform, opts: ResumeOptions): Promise<ShamirClient> {
-    return ShamirClient.fromOpened(platform, await resumeSession(platform, opts),
-      opts.requestTimeoutMs);
+  static async reconnect(platform: Platform, opts: ReconnectOptions): Promise<ShamirClient> {
+    return ShamirClient.fromOpened(platform, await openReconnectConnect(platform, opts), opts.requestTimeoutMs);
   }
 
-  /**
-   * Fast reconnection over local IPC (Unix socket / Named Pipe) with a
-   * resumption ticket. Node-only, see `resumeLocalSession`; throws (and
-   * closes the socket) if rejected or the response is malformed.
-   */
-  static async resumeLocal(platform: Platform, opts: ResumeLocalOptions): Promise<ShamirClient> {
-    return ShamirClient.fromOpened(platform, await resumeLocalSession(platform, opts),
-      opts.requestTimeoutMs);
+  /** Reconnect over local IPC (Unix socket / Named Pipe); Node-only. */
+  static async reconnectLocal(platform: Platform, opts: ReconnectLocalOptions): Promise<ShamirClient> {
+    return ShamirClient.fromOpened(platform, await openReconnectLocal(platform, opts), opts.requestTimeoutMs);
   }
 
   private static fromOpened(platform: Platform, o: SessionOpened, requestTimeoutMs: number | undefined): ShamirClient {
-    return new ShamirClient(
-      platform, o.framer, o.sessionId, o.serverPubKey, o.expiresAtNs,
-      o.resumptionTicket, o.resumptionExpiresAtNs, o.serverQueryVersion,
-      requestTimeoutMs, o.normalizedUser, o.binding, o.trustedPin,
-    );
+    return new ShamirClient(platform, o, requestTimeoutMs);
   }
 
-  /** 32-byte session id assigned by the server. */
+  /**
+   * Internal identity (32 bytes) used for admin HMAC keying and
+   * `changePassword` — DISTINCT from the opaque session handle, which is
+   * never exposed as bytes.
+   */
   sessionId(): Uint8Array {
-    return this._sessionId;
+    return this._internalIdentity;
   }
 
-  /** Raw 32-byte Ed25519 server public key from `auth_ok`. */
+  /** Same as {@link trustedPin}, under the name the Rust SDK and the Node package use. */
   serverPubKeyPin(): Uint8Array {
-    return this._serverPubKey;
+    return this._trustedPin;
   }
 
   /**
    * `SHA256(server_pub_key)` (32 bytes) — the pin of the server identity this
    * session is bound to. Verified against `ConnectOptions.trustedPin` when one
-   * was supplied; on first contact (trust-on-first-use) this is the captured
-   * pin. Persist it and pass it back as `trustedPin` on later connections
-   * (recommended hardening). Companion to {@link serverPubKeyPin}, which
-   * returns the RAW 32-byte public key (what `resume` needs).
+   * was supplied; with `acceptNewHost` this is the captured pin. Persist it
+   * and pass it back as `trustedPin` on later connections.
    */
   trustedPin(): Uint8Array {
     return this._trustedPin;
+  }
+
+  /**
+   * `auth_ok.rotation_in_progress` of a password login: the server is in an
+   * identity key rotation overlap. A hint; no pin is updated.
+   */
+  rotationInProgress(): RotationInProgress | undefined {
+    return this._rotationInProgress;
+  }
+
+  /** `auth_ok.kdf_upgrade_required`: change the password to upgrade its KDF. */
+  kdfUpgradeRequired(): boolean {
+    return this._kdfUpgradeRequired;
   }
 
   /** Absolute session expiry (unix nanoseconds). */
@@ -219,227 +294,87 @@ export class ShamirClient {
   }
 
   /**
-   * Resumption ticket issued by the server, if any. Present only when the
-   * server returned one (either at `connect()` or `resume()` time).
-   * Pass to {@link ShamirClient.resume} for fast reconnection.
+   * Opaque session handle for later `reconnect` calls, the holder signer,
+   * and the session generation. ALL are in-memory only — never persist or
+   * log them; if the handle or holder is lost (process restart etc.) the
+   * caller must do a primary login (`connect` / `connectWithKey`). A lost
+   * or rejected reconnect never silently falls back to primary login.
    */
-  resumptionTicket(): Uint8Array | undefined {
-    return this._resumptionTicket;
+  sessionHandle(): SessionHandle {
+    this._endsOnClose = false;
+    return this._handle;
+  }
+
+  /** In-memory holder signer for `reconnect`; redacted debug output. */
+  holderSigner(): HolderSigner {
+    this._endsOnClose = false;
+    return this._holder;
   }
 
   /**
-   * Absolute expiry of the resumption ticket (unix nanoseconds), or
-   * `undefined` if no ticket was issued.
+   * What `reconnect` / `reconnectLocal` need, spread into their options:
+   * handle, holder signer, server pin and identity. Never persist or log it.
    */
-  resumptionExpiresAtNs(): bigint | undefined {
-    return this._resumptionExpiresAtNs;
+  reconnectState(): ReconnectState {
+    this._endsOnClose = false;
+    return {
+      handle: this._handle, holder: this._holder, trustedPin: this._trustedPin,
+      internalIdentity: this._internalIdentity, normalizedUser: this._normalizedUser,
+      requestTimeoutMs: this.channel.requestTimeoutMs,
+    };
+  }
+
+  /** Session generation (incremented per reconnect grant). */
+  generation(): bigint {
+    return this._generation;
   }
 
   /**
-   * Hex HMAC-SHA256 tag over `canonical`, keyed by this session's derived
-   * HMAC key (`SHA256("shamir-db hmac key v1\0" || session_id)`). The
+   * Hex HMAC-SHA256 tag over `canonical`, keyed by the internal identity
+   * (`SHA256("shamir-db hmac key v1\0" || internal_identity)`) — NEVER the
+   * opaque session handle. The
    * "did-you-mean-it" intent tag the server requires on destructive
    * `drop_*` / migration ops. Pair with the `hmac.canonical*` builders.
    */
   hmacTagHex(canonical: Uint8Array): string {
-    return signCanonical(this.platform, this._sessionId, canonical);
+    return signCanonical(this.platform, this._internalIdentity, canonical);
   }
 
   /**
-   * Persistent read loop — the sole consumer of `framer.recv()`.
-   *
-   * Routing rules for each decoded envelope:
-   *   • `error` field present AND `rid` present → reject that pending request.
-   *   • `error` field present AND `rid` absent → fatal protocol error; reject
-   *     all pending requests and stop the loop.
-   *   • `res` bytes present AND `rid` present → resolve that pending request.
-   *   • Neither routable → call `onUnroutedFrame` (server-push / subscription
-   *     frames); default is silent drop.
-   *
-   * On socket close (`framer.recv()` rejects): every pending request is
-   * rejected with the close error and the loop terminates.
+   * REST session for `authority` (`host[:port]` of the server's REST listener);
+   * ends with this connection and takes its request deadline.
    */
-  private async readLoop(): Promise<void> {
-    for (;;) {
-      let frameBytes: Uint8Array;
-      try {
-        frameBytes = await this.framer.recv();
-      } catch (err) {
-        // Socket closed or errored — reject all pending and stop.
-        const closeErr =
-          err instanceof Error ? err : new Error(String(err));
-        this.rejectAll(closeErr);
-        return;
-      }
-
-      let frame: Record<string, unknown>;
-      try {
-        frame = decode(frameBytes) as Record<string, unknown>;
-      } catch (err) {
-        // Malformed frame — treat as fatal.
-        const parseErr =
-          err instanceof Error ? err : new Error(String(err));
-        this.rejectAll(parseErr);
-        return;
-      }
-
-      const rid = typeof frame.rid === 'number' ? frame.rid : undefined;
-      const errorMsg =
-        typeof frame.error === 'string' ? frame.error : undefined;
-
-      if (errorMsg !== undefined) {
-        if (rid !== undefined) {
-          // Request-scoped protocol error — reject only this request.
-          const waiter = this.takePending(rid);
-          if (waiter) {
-            waiter.reject(new Error(`protocol error: ${errorMsg}`));
-          }
-          // If rid is unknown, the server sent an unsolicited error frame —
-          // fall through to onUnroutedFrame so it isn't silently lost.
-          else {
-            this.onUnroutedFrame?.(frame);
-          }
-        } else {
-          // Fatal protocol error — no rid to route to; tear down everything.
-          this.rejectAll(new Error(`protocol error: ${errorMsg}`));
-          return;
-        }
-        continue;
-      }
-
-      if (rid !== undefined) {
-        const waiter = this.takePending(rid);
-        if (waiter) {
-          if (frame.res instanceof Uint8Array) {
-            let dbResponse: Record<string, unknown>;
-            try {
-              dbResponse = decode(frame.res) as Record<string, unknown>;
-            } catch (err) {
-              waiter.reject(
-                err instanceof Error ? err : new Error(String(err)),
-              );
-              continue;
-            }
-            if (waiter.expectedResponse !== undefined &&
-                dbResponse?.kind !== waiter.expectedResponse && dbResponse?.kind !== 'error') {
-              waiter.reject(new ActivityProtocolError('unexpected_response', 'Expected an activity page response'));
-              continue;
-            }
-            if (dbResponse.kind === 'error' || dbResponse.kind === 'as_of_visibility_timeout') {
-              // Finding 2.1: surface a typed ShamirDbError carrying the
-              // server's `code` + a `retryable` classification, instead of an
-              // opaque interpolated-string Error the caller has to regex.
-              waiter.reject(
-                responseError(dbResponse),
-              );
-            } else {
-              waiter.resolve(dbResponse);
-            }
-          } else {
-            waiter.reject(
-              new Error('response envelope missing `res` bytes'),
-            );
-          }
-          continue;
-        }
-        // rid present but not in pending — unrouted (e.g. late/stale push).
-      }
-
-      // No rid, no error — server-push or subscription frame.
-      if (typeof frame.push === 'string') {
-        this.subscriptionRouter.route(frame as unknown as PushEnvelope);
-        continue;
-      }
-      this.onUnroutedFrame?.(frame);
-    }
+  openRestSession(authority: string, options?: RestSessionOptions): Promise<RestSession> {
+    return RestSession.open({
+      platform: this.platform,
+      holder: this._holder,
+      requestTimeoutMs: this.channel.requestTimeoutMs,
+      control: (req) => this.channel.send(req),
+      carry: (req, transport) => this.channel.carry(req, transport),
+    }, authority, options);
   }
 
   /**
-   * Remove and return the pending slot for `rid`, clearing its timeout timer
-   * (Finding 2.2) so a settled request never fires a spurious timeout.
+   * A copy of `op` tagged for `db` (the database its batch runs on) with this
+   * session's key, as `sign_op` of the Rust SDK: destructive drops, grants,
+   * migrations, and `createFunction`/`createValidator`, in a sub-batch or loop
+   * body too. An operation the server cannot gate comes back unchanged.
    */
-  private takePending(rid: number): PendingRequest | undefined {
-    const waiter = this.pending.get(rid);
-    if (waiter) {
-      this.pending.delete(rid);
-      if (waiter.timer !== undefined) clearTimeout(waiter.timer);
-    }
-    return waiter;
+  signOp<T extends object>(db: string, op: T): T {
+    return signBatchOp(this, db, op);
   }
 
-  /** Reject every pending request with `err`, clearing timers and the map. */
-  private rejectAll(err: Error): void {
-    for (const waiter of this.pending.values()) {
-      if (waiter.timer !== undefined) clearTimeout(waiter.timer);
-      waiter.reject(err);
-    }
-    this.pending.clear();
-  }
-
-  /**
-   * Round-trip one `DbRequest` and return the decoded `DbResponse` object.
-   *
-   * Calls are CONCURRENT: each request is assigned a unique `rid` and
-   * registered in the pending map before the frame is sent (eliminating the
-   * race between a fast server response and registration). The persistent
-   * `readLoop` demultiplexes responses by `rid`, so multiple overlapping
-   * round-trips (`Promise.all([db.run(a), db.run(b)])`) proceed in parallel
-   * and resolve in server-completion order — not send order.
-   *
-   * On send failure the pending slot is removed immediately and the returned
-   * promise rejects with the send error.
-   */
-  private sendDbRequest(req: object, expectedResponse?: PendingRequest['expectedResponse']): Promise<Record<string, unknown>> {
-    const rid = this.nextRequestId++;
-
-    return new Promise<Record<string, unknown>>((resolve, reject) => {
-      // Register BEFORE sending to avoid missing a fast response.
-      const slot: PendingRequest = { resolve, reject, expectedResponse };
-      this.pending.set(rid, slot);
-
-      // Finding 2.2: arm a per-request deadline. Without this a Ping /
-      // TxCommit / CreateScramUser (none bounded by the server's
-      // `max_execution_time_secs`) or a lost response id would hang the caller
-      // forever. On fire, reject with a typed, retryable timeout and drop the
-      // slot; a late response then routes to nothing (harmless).
-      if (this._requestTimeoutMs > 0) {
-        slot.timer = setTimeout(() => {
-          if (this.pending.get(rid) === slot) {
-            this.pending.delete(rid);
-            reject(new ShamirTimeoutError('request', this._requestTimeoutMs));
-          }
-        }, this._requestTimeoutMs);
-        // Do not keep the Node event loop alive solely for this timer.
-        (slot.timer as { unref?: () => void }).unref?.();
-      }
-
-      let envelope: Uint8Array;
-      try {
-        // Outer request envelope. `req` is opaque msgpack bytes (serde_bytes)
-        // carrying the internally-tagged DbRequest (tag = "op").
-        envelope = encode({ sid: this._sessionId, rid, req: encode(req) });
-      } catch (err) {
-        this.takePending(rid);
-        reject(err instanceof Error ? err : new Error(String(err)));
-        return;
-      }
-
-      try {
-        this.framer.send(envelope);
-      } catch (err) {
-        // Socket already closed — remove the slot and reject immediately.
-        this.takePending(rid);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
+  /** The send of one call; calls run concurrently and settle in reply order. */
+  private sender(options?: CallOptions): operator.Send {
+    return (req) => this.channel.send(req, options);
   }
 
   /**
    * Health-check ping — zero DB cost. Returns the decoded `DbResponse`
    * (`{ kind: "pong" }`). Uses `DbRequest::Ping`.
    */
-  async ping(): Promise<object> {
-    return this.sendDbRequest({ op: 'ping' });
+  async ping(options?: CallOptions): Promise<object> {
+    return this.channel.send({ op: 'ping' }, options);
   }
 
   /**
@@ -449,55 +384,21 @@ export class ShamirClient {
    * matching the napi binding's ergonomics. Throws on transport, protocol,
    * or DB-layer (`kind:"error"`) failures.
    *
-   * Stage 5-wire interner integration (ambient sync):
-   * - Attaches `interner_epochs` from the client's cached epochs for `db`,
-   *   so the server knows which entries to include in its delta.
-   * - After receiving the response, merges any `interner_delta` entries into
-   *   the per-repo FieldMap caches.
+   * `BatchRequest.interner_epochs` (member 11) is a retired tombstone: the
+   * encoder refuses it, so no epoch attachment happens here.
    */
-  async execute(db: string, batch: object, visibilityWait?: VisibilityWait): Promise<BatchResponse> {
-    // Attach ambient interner epochs so the server returns only the delta.
-    const epochs = this._internerCache.allEpochs(db);
+  async execute(db: string, batch: object, visibilityWait?: VisibilityWait, options?: CallOptions): Promise<BatchResponse> {
     const enrichedBatch: Record<string, unknown> =
       typeof batch === 'object' && batch !== null
         ? { ...(batch as Record<string, unknown>) }
         : { ...(batch as object) };
-    if (Object.keys(epochs).length > 0) {
-      // Convert bigint epochs to numbers for msgpack serialisation. The
-      // epoch values are gap-free high-water marks and will fit in a JS
-      // safe integer for any realistic number of fields (2^53 fields would
-      // require a universe-sized interner). The framing encoder
-      // (@msgpack/msgpack) does NOT encode BigInt by default — it throws
-      // "Unrecognized object: [object BigInt]" — so we narrow to Number
-      // here; the server reads u64 and accepts the msgpack uint just fine.
-      const wireEpochs: Record<string, number> = {};
-      for (const [repo, e] of Object.entries(epochs)) {
-        wireEpochs[repo] = Number(e);
-      }
-      // Merge with any epochs already present (e.g. from executeWithTouch
-      // which may include epoch-0 cold repos for delta bootstrapping).
-      const existing = enrichedBatch['interner_epochs'] as
-        | Record<string, number>
-        | undefined;
-      enrichedBatch['interner_epochs'] = existing
-        ? { ...existing, ...wireEpochs }
-        : wireEpochs;
-    }
-
     if (visibilityWait !== undefined) enrichedBatch.visibility_wait = normalizeWait(visibilityWait);
-    const r = await this.sendDbRequest({
-      op: 'execute',
-      query_version: CURRENT_QUERY_LANG_VERSION,
-      db,
-      batch: enrichedBatch,
-    });
+    const r = await this.channel.send({ op: 'execute', query_version: CURRENT_QUERY_LANG_VERSION, db, batch: enrichedBatch }, options);
     // DbResponse::Batch is `{ kind: "batch", response: BatchResponse }` —
     // unwrap the envelope so callers get the BatchResponse directly.
     if (r.kind === 'batch' && r.response !== undefined) {
       const response = r.response as BatchResponse;
       if (response.transaction != null) validateTransactionVisibility(response.transaction);
-      // Merge any interner_delta from the response into the local cache.
-      this.mergeInternerDelta(db, response);
       return response;
     }
     throw new Error(
@@ -506,39 +407,12 @@ export class ShamirClient {
   }
 
   /**
-   * Merge `response.interner_delta` into the per-repo FieldMap caches for
-   * `db`. Called after every successful `execute` response.
-   *
-   * Monotonic: the FieldMap's `applyDelta` rejects stale epochs, so
-   * out-of-order or duplicate deltas are harmless.
+   * The authorization-delivered dictionary cache (FK1-D §4): per-`(db, repo)`
+   * name ↔ id mirrors plus the exact `Inc` per repo, wholesale-replaced at
+   * every fresh auth or reconnect grant. Read-only via this accessor.
    */
-  private mergeInternerDelta(db: string, response: BatchResponse): void {
-    mergeInternerDelta(this._internerCache, db, response);
-  }
-
-  /**
-   * Register field `names` against the server's interner for `(db, repo)`
-   * and merge the returned `(name, id)` mappings into the local cache.
-   *
-   * Returns the resolved `{ name → id }` map in input order. Idempotent:
-   * the server returns existing ids for already-interned names.
-   *
-   * Short-circuits when every name is already cached (no roundtrip).
-   */
-  async touchFields(
-    db: string,
-    repo: string,
-    names: string[],
-  ): Promise<Map<string, bigint>> {
-    return touchFields(this._internerCache, (execDb, execBatch) => this.execute(execDb, execBatch), db, repo, names);
-  }
-
-  /**
-   * Access the interner cache registry. Allows callers to read cached
-   * field name ↔ id mappings without a roundtrip (cache-hit path only).
-   */
-  get internerCache(): InternerCacheRegistry {
-    return this._internerCache;
+  get dictionaries(): DictionaryCache {
+    return this._dictionaries;
   }
 
   /**
@@ -549,28 +423,11 @@ export class ShamirClient {
   }
 
   /**
-   * Execute a batch with automatic client-side field interning (Stage 5-wire).
-   *
-   * 1. Collects field names from INSERT/SET/UPDATE ops, grouped by repo.
-   * 2. Touches unknown field names per repo (populates the FieldMap cache).
-   * 3. On v2+ servers: encodes fully-literal INSERT records into id-keyed
-   *    msgpack (`records_idmsgpack`); removes them from `values`. Records
-   *    with `$fn` markers stay on `values` (server-side eval). Sets
-   *    `result_encoding = "id"` so the server returns id-keyed rows.
-   * 4. Calls `execute()`.
-   * 5. De-interns any id-keyed result rows back to name-keyed objects.
-   *
-   * Mirrors the Rust `Client::execute_with_touch`.
+   * The entry of the builders' `.execute()`. {@link ShamirClient.execute}
+   * learns dictionaries and names the reply itself, so this is the same call.
    */
-  async executeWithTouch(db: string, batch: object): Promise<BatchResponse> {
-    return executeWithTouch(
-      this._internerCache,
-      this._serverQueryVersion,
-      (execDb, execBatch) => this.execute(execDb, execBatch),
-      (touchDb, touchRepo, touchNames) => this.touchFields(touchDb, touchRepo, touchNames),
-      db,
-      batch,
-    );
+  async executeWithTouch(db: string, batch: object, options?: CallOptions): Promise<BatchResponse> {
+    return this.execute(db, batch, undefined, options);
   }
 
   // ── Interactive (multi-call) transactions ─────────────────────────
@@ -584,19 +441,20 @@ export class ShamirClient {
     db: string,
     repo: string,
     isolation?: IsolationLevel,
+    options?: CallOptions,
   ): Promise<TxOpened> {
-    const r = await this.sendDbRequest({
+    const r = await this.channel.send({
       op: 'tx_begin',
       query_version: CURRENT_QUERY_LANG_VERSION,
       db,
       repo,
       ...(isolation !== undefined ? { isolation } : {}),
-    });
+    }, options);
     if (r.kind !== 'tx_opened') {
       throw new Error(`unexpected DbResponse kind for tx_begin: ${r.kind}`);
     }
     return {
-      tx_handle: r.tx_handle as number,
+      tx_handle: r.tx_handle as number | bigint,
       snapshot_version: r.snapshot_version as number | bigint,
       isolation: r.isolation as string,
     };
@@ -609,16 +467,11 @@ export class ShamirClient {
    */
   async txExecute(
     db: string,
-    txHandle: number,
+    txHandle: number | bigint,
     batch: object,
+    options?: CallOptions,
   ): Promise<BatchResponse> {
-    const r = await this.sendDbRequest({
-      op: 'tx_execute',
-      query_version: CURRENT_QUERY_LANG_VERSION,
-      db,
-      tx_handle: txHandle,
-      batch,
-    });
+    const r = await this.channel.send({ op: 'tx_execute', query_version: CURRENT_QUERY_LANG_VERSION, db, tx_handle: txHandle, batch }, options);
     if (r.kind === 'tx_batch' && r.response !== undefined) {
       return r.response as BatchResponse;
     }
@@ -626,32 +479,120 @@ export class ShamirClient {
   }
 
   /** Settlement observation; open a fresh snapshot afterwards. */
-  waitForVisibility(db: string, repo: string, version: bigint, wait: VisibilityWait): Promise<VisibilityState> {
-    return waitForVisibility((req) => this.sendDbRequest(req), db, repo, version, wait);
+  waitForVisibility(db: string, repo: string, version: bigint, wait: VisibilityWait, options?: CallOptions): Promise<VisibilityState> {
+    return waitForVisibility(this.sender(options), db, repo, version, wait);
   }
 
-  async txCommit(db: string, txHandle: number, visibilityWait?: VisibilityWait): Promise<TransactionInfo> {
-    return commitTransaction((req) => this.sendDbRequest(req), db, txHandle, visibilityWait);
+  /**
+   * One attempt. Resolves only for a committed transaction: an aborted or
+   * indeterminate outcome rejects with a `ShamirDbError` carrying `transaction`.
+   */
+  async txCommit(db: string, txHandle: number | bigint, visibilityWait?: VisibilityWait, options?: CallOptions): Promise<TransactionInfo> {
+    return commitTransaction(this.sender(options), db, txHandle, visibilityWait);
   }
 
   executeWithReceipts(db: string, batch: object, visibilityWait?: VisibilityWait): Promise<{ response: BatchResponse; receipts: AliasReceipt[] }> { return executeWithReceipts(this, db, batch, visibilityWait); }
-  changesSince(db: string, repo: string, cursor: number | bigint, limit?: number): Promise<ChangesSinceResult> { return requestChangesSince(this, db, repo, cursor, limit); }
+  changesSince(db: string, repo: string, cursor: number | bigint, limit?: number, incarnations?: boolean): Promise<ChangesSinceResult> { return requestChangesSince(this, db, repo, cursor, limit, incarnations); }
 
   /** Roll back (abort) an open interactive transaction. */
-  async txRollback(db: string, txHandle: number): Promise<void> {
-    const r = await this.sendDbRequest({
+  async txRollback(db: string, txHandle: number | bigint, options?: CallOptions): Promise<void> {
+    const r = await this.channel.send({
       op: 'tx_rollback',
       db,
       tx_handle: txHandle,
-    });
+    }, options);
     if (r.kind !== 'tx_rolled_back') {
       throw new Error(`unexpected DbResponse kind for tx_rollback: ${r.kind}`);
     }
   }
 
-  async listActivity(db: string, request: ListActivityRequest): Promise<ActivityPage> {
-    const response = await this.sendDbRequest(activityRequest(db, request), 'activity_page');
+  async listActivity(db: string, request: ListActivityRequest, options?: CallOptions): Promise<ActivityPage> {
+    const response = await this.channel.send(activityRequest(db, request), options, 'activity_page');
     return decodeActivityPage(response.page);
+  }
+
+  // ── Operator calls ─────────────────────────────────────────────────
+  // Each admin op is the sole operation of a standalone batch on `db`; the
+  // server authorizes it (superuser, or `ActivityView` manage).
+
+  /** Cancel an in-flight batch by the request id the activity view shows. */
+  cancelRequest(db: string, requestId: number | bigint, options?: CallOptions): Promise<CancelOutcome> {
+    return operator.cancelWork(this.sender(options), db, cancelRequest(requestId));
+  }
+
+  /** Cancel an open interactive transaction by its activity-view handle. */
+  cancelTx(db: string, txHandle: number | bigint, options?: CallOptions): Promise<CancelOutcome> {
+    return operator.cancelWork(this.sender(options), db, cancelTx(txHandle));
+  }
+
+  /** Cancel another session's result cursor. */
+  cancelCursorAdmin(db: string, cursorId: number | bigint, options?: CallOptions): Promise<CancelOutcome> {
+    return operator.cancelWork(this.sender(options), db, cancelCursorAdmin(cursorId));
+  }
+
+  listShapeStats(db: string, request: ShapeStatsRequest, options?: CallOptions): Promise<ShapeStatsPage> {
+    return operator.listShapeStats(this.sender(options), db, listShapeStats(request));
+  }
+
+  resetShapeStats(db: string, repo: string, options?: CallOptions): Promise<void> {
+    return operator.resetShapeStats(this.sender(options), db, resetShapeStats(repo));
+  }
+
+  /** The journal holds of `repo`, kept for replicas' first loads (superuser). */
+  listJournalHolds(db: string, repo: string, options?: CallOptions): Promise<JournalHold[]> {
+    return operator.listHolds(this.sender(options), db, repo);
+  }
+
+  /** Cancel a journal hold by its listed id (superuser). */
+  cancelJournalHold(db: string, repo: string, id: string, options?: CallOptions): Promise<void> {
+    return operator.cancelHold(this.sender(options), db, repo, id);
+  }
+
+  /** Server version, format stamp, replication and WAL state (superuser). */
+  operatorStatus(options?: CallOptions): Promise<OperatorStatus> {
+    return operator.operatorStatus(this.sender(options));
+  }
+
+  /**
+   * Exact-key point read; `key` is a row's `_id` or its 16 bytes. A missing
+   * record is a `ShamirDbError` with code `not_found`.
+   */
+  getRecord(db: string, repo: string, table: string, key: string | Uint8Array, options?: CallOptions): Promise<Record<string, WireValue>> {
+    return operator.getRecord(this.sender(options), db, repo, table, key);
+  }
+
+  /** Replication pull request (`replHello` / `replPull`); replicator or superuser. */
+  repl(request: ReplRequest, options?: CallOptions): Promise<ReplResponse> {
+    return operator.repl(this.sender(options), request);
+  }
+
+  /** Start an online backup into the destination root `to` on the server. */
+  startBackup(db: string, to: string, options?: CallOptions): Promise<StartBackupReceipt> {
+    return operator.backupReceipt(this.sender(options), db, startBackup(to), 'start');
+  }
+
+  backupStatus(db: string, options?: CallOptions): Promise<BackupStatusReceipt> {
+    return operator.backupReceipt(this.sender(options), db, backupStatus(), 'status');
+  }
+
+  cancelBackup(db: string, options?: CallOptions): Promise<CancelBackupReceipt> {
+    return operator.backupReceipt(this.sender(options), db, cancelBackup(), 'cancel');
+  }
+
+  /**
+   * Start a logical export of `db`. After a lost reply read `exportStatus`;
+   * do not send the start again.
+   */
+  startExport(db: string, scope?: ExportScope, options?: CallOptions): Promise<ExportStartReceipt> {
+    return operator.exportStarted(this.sender(options), db, startExport(db, scope));
+  }
+
+  exportStatus(db: string, options?: CallOptions): Promise<ExportStatusReceipt> {
+    return operator.exportState(this.sender(options), db, exportStatus());
+  }
+
+  cancelExport(db: string, options?: CallOptions): Promise<ExportCancelReceipt> {
+    return operator.exportCancelled(this.sender(options), db, cancelExport());
   }
 
   // ── SCRAM user provisioning ───────────────────────────────────────
@@ -668,8 +609,9 @@ export class ShamirClient {
     name: string,
     password: string,
     roles: string[] = [],
+    options?: CallOptions,
   ): Promise<ScramUserCreated> {
-    return createScramUser(name, password, roles, (req) => this.sendDbRequest(req), (canonical) => this.hmacTagHex(canonical));
+    return createScramUser(name, password, roles, this.sender(options), (canonical) => this.hmacTagHex(canonical));
   }
 
   /**
@@ -680,8 +622,8 @@ export class ShamirClient {
    * Mirrors `createScramUser`'s top-level shape; the signed wire op is
    * built by the `setSuperuser` admin builder.
    */
-  async setSuperuser(user: string, on: boolean): Promise<SuperuserSet> {
-    return setSuperuser(user, on, (req) => this.sendDbRequest(req), (canonical) => this.hmacTagHex(canonical));
+  async setSuperuser(user: string, on: boolean, options?: CallOptions): Promise<SuperuserSet> {
+    return setSuperuser(user, on, this.sender(options), (canonical) => this.hmacTagHex(canonical));
   }
 
   /**
@@ -692,25 +634,72 @@ export class ShamirClient {
    * key). Mirrors `setSuperuser`'s top-level shape and gate exactly; the
    * signed wire op is built by the `setReplicator` admin builder.
    */
-  async setReplicator(user: string, on: boolean): Promise<ReplicatorSet> {
-    return setReplicator(user, on, (req) => this.sendDbRequest(req), (canonical) => this.hmacTagHex(canonical));
+  async setReplicator(user: string, on: boolean, options?: CallOptions): Promise<ReplicatorSet> {
+    return setReplicator(user, on, this.sender(options), (canonical) => this.hmacTagHex(canonical));
+  }
+
+  /** List the authenticated principal's auth keys. Forbidden over the browser-profile channel; REST has no client binding (server enforces). */
+  async listAuthKeys(options?: AuthKeyListOptions & CallOptions): Promise<AuthKeysListed> {
+    assertAuthKeyChannelAllowed(this._channelBinding);
+    return sendListAuthKeys(this.sender(options), withoutSignal(options));
+  }
+
+  /** Begin auth-key enrollment: the server issues a challenge. */
+  async beginAuthKeyEnrollment(
+    publicKey: Uint8Array,
+    label: string,
+    options?: AuthKeyEnrollmentOptions & CallOptions,
+  ): Promise<AuthKeyEnrollmentChallenge> {
+    assertAuthKeyChannelAllowed(this._channelBinding);
+    return sendBeginAuthKeyEnrollment(this.sender(options), publicKey, label, withoutSignal(options));
+  }
+
+  /** What the new key signs for `addAuthKey`: this session's server and account (or `forUser`). */
+  authKeyEnrollmentTranscript(
+    publicKey: Uint8Array,
+    challenge: AuthKeyEnrollmentChallenge,
+    options?: AuthKeyListOptions,
+  ): Uint8Array {
+    const account = options?.forUser ?? this._normalizedUser;
+    return buildAuthKeyEnrollmentTranscript(this.platform, this._serverPubKey, account, publicKey, challenge);
+  }
+
+  /** Complete auth-key enrollment with the transcript signature. */
+  async addAuthKey(
+    challengeId: string,
+    publicKey: Uint8Array,
+    signature: Uint8Array,
+    options?: AuthKeyAddOptions & CallOptions,
+  ): Promise<AuthKeyAdded> {
+    assertAuthKeyChannelAllowed(this._channelBinding);
+    return sendAddAuthKey(this.sender(options), challengeId, publicKey, signature, withoutSignal(options));
+  }
+
+  /** Revoke an auth key by id. */
+  async revokeAuthKey(kid: string, options?: AuthKeyRevokeOptions & CallOptions): Promise<AuthKeyRevoked> {
+    assertAuthKeyChannelAllowed(this._channelBinding);
+    return sendRevokeAuthKey(this.sender(options), kid, withoutSignal(options));
   }
 
   /**
-   * Change the password for the currently-authenticated user (spec §12.5).
-   * Two-step flow over the active session: challenge (server issues fresh
-   * nonce + echoes current salt/KDF), then verify (client submits SCRAM
-   * proof-of-old-password + pre-derived new credentials). On success every
-   * other live session for this user is killed server-side.
-   *
-   * NOT available on resumed sessions — the client needs the normalized
-   * username from the original SCRAM handshake to build `auth_message_cp`.
+   * Change the password for the currently-authenticated user (spec §12.5):
+   * challenge, then SCRAM proof-of-old-password + pre-derived new
+   * credentials. `activeKeys` is mandatory: `'keep_active'` keeps the login
+   * keys, `'revoke_all'` revokes every one. On success every session of this
+   * user ends, this one included: the client closes, later requests reject
+   * with {@link PasswordChangedError}; log in with the new password.
+   * A reconnect from `reconnectState()` keeps the username it needs.
+   * In a session opened with the bootstrap token, `oldPassword` is that token:
+   * the account's first password can be chosen there, once.
    */
   async changePassword(
     oldPassword: string,
     newPassword: string,
+    activeKeys: ActiveKeysChoice,
+    options?: CallOptions,
   ): Promise<void> {
-    return changePassword(oldPassword, newPassword, this.platform, this._sessionId, this._normalizedUser, this._channelBinding, (req) => this.sendDbRequest(req));
+    await changePassword(oldPassword, newPassword, activeKeys, this.platform, this._internalIdentity, this._normalizedUser, this._channelBinding, this.sender(options));
+    this.channel.fail(new PasswordChangedError());
   }
 
   /**
@@ -730,44 +719,42 @@ export class ShamirClient {
    * server-side, so any db context the caller can traverse works; `"default"`
    * matches the established pattern in `createUser`/`grantRole` callers.
    */
-  async resolvePrincipal(username: string): Promise<bigint> {
-    return resolvePrincipal(username, (execDb, execBatch) => this.execute(execDb, execBatch));
+  async resolvePrincipal(username: string, options?: CallOptions): Promise<bigint> {
+    return resolvePrincipal(username, (execDb, execBatch) => this.execute(execDb, execBatch, undefined, options));
   }
 
   /**
    * Open a server-side cursor over `query` on database `db` and return an
    * idiomatic {@link CursorIterator} — usable via
    * `for await (const record of client.streamCursor(...)) { ... }`.
-   * `pageSize` bounds the first (and, by default, every subsequent) page.
-   *
-   * `sendDbRequest` is `private`, so `CursorIterator` (a separate module)
-   * cannot call it directly — this method injects a bound closure instead
-   * (dependency injection over visibility widening), the same pattern
-   * `execute` follows for `sendDbRequest` itself.
+   * `pageSize` bounds each page; change it with `setPageSize`. `options.signal`
+   * aborts the page fetches, never the closing `cancel_cursor`.
    */
   streamCursor(
     db: string,
     query: ReadQuery | QueryBuildable,
     pageSize: number,
+    options?: CallOptions,
   ): CursorIterator {
-    return new CursorIterator((req) => this.sendDbRequest(req), db, query, pageSize);
+    return new CursorIterator(
+      (req) => this.channel.send(req, (req as { op?: string }).op === 'cancel_cursor' ? undefined : options),
+      db,
+      query,
+      pageSize,
+    );
   }
 
   /**
    * Send a raw cursor-lifecycle request (`create_cursor` / `fetch_next` /
-   * `cancel_cursor`, as built by `builders/cursor.ts`) and return the
-   * decoded `DbResponse`. Deliberately narrow: unlike a general
-   * `sendDbRequest` widening, this only accepts the cursor op shapes —
-   * exists so tests can drive a follow-up request against a cursor id
-   * obtained from a live {@link CursorIterator} (via its `cursorId`
-   * property) to prove server-side state (e.g. that `cancel_cursor` / a
-   * drained cursor actually removed the registry entry), mirroring FG-5c's
-   * Rust test's use of the crate-internal `Client::roundtrip`.
+   * `cancel_cursor`, as built by `builders/cursor.ts`) and return the decoded
+   * `DbResponse`, so a test can drive a follow-up request against the id of a
+   * live {@link CursorIterator}.
    */
   async probeCursorOp(
     req: CreateCursorRequest | FetchNextRequest | CancelCursorRequest,
+    options?: CallOptions,
   ): Promise<Record<string, unknown>> {
-    return this.sendDbRequest(req);
+    return this.channel.send(req, options);
   }
 
   /**
@@ -786,14 +773,10 @@ export class ShamirClient {
     db: string,
     repo: string,
     table: string,
-    opId: string
-  ): Promise<import('../types/write/batch.js').DdlOpStatus | null> {
-    return getDdlOpStatus(db, repo, table, opId, (req) => this.sendDbRequest(req));
-  }
-
-  /** API-token administration for this SCRAM session (TOKEN_API §12). */
-  get apiTokens(): ApiTokenAdmin {
-    return apiTokenAdmin((req) => this.sendDbRequest(req), (canonical) => this.hmacTagHex(canonical));
+    opId: string,
+    options?: CallOptions,
+  ): Promise<DdlOpStatus | null> {
+    return getDdlOpStatus(db, repo, table, opId, this.sender(options));
   }
 
   /**
@@ -805,14 +788,91 @@ export class ShamirClient {
     return new Db(this, name);
   }
 
+  /** Names the pushes of a granted `subscribe(...)` op of this client. */
+  pushNamer(db: string, op: object): (data: Uint8Array) => Promise<Record<string, unknown>> {
+    return this.channel.pushNamer(db, op);
+  }
+
   /** Access the subscription router for registering/unregistering push handlers. */
   get subscriptions(): SubscriptionRouter {
     return this.subscriptionRouter;
   }
 
-  /** Close the WS (normal closure). Idempotent. */
+  /**
+   * End this session on the server, then erase its handle, holder key and
+   * identity and close. With `otherSessions` every other session of this
+   * user ends too. Resolves to the number of sessions ended; the secrets are
+   * erased even when the request fails. Enrolled login keys are untouched.
+   */
+  async logout(options: LogoutOptions & CallOptions = {}): Promise<number> {
+    this._endsOnClose = false;
+    this.channel.closeByCaller();
+    try {
+      return await logoutSession(options, this.sender(options));
+    } finally {
+      this.setKeepalive(null);
+      this.channel.fail(new LoggedOutError());
+      for (const secret of [this._internalIdentity, this._generationNonce, this._connectionNonce]) secret.fill(0);
+      this._handle.destroy();
+      this._holder.destroy?.();
+    }
+  }
+
+  /** Superuser: end the sessions of `user`, or the one with `session` as `session_handle`. */
+  async kickSessions(user: string, session?: number | bigint, options?: CallOptions): Promise<number> {
+    return kickSessions(user, session, this.sender(options), (canonical) => this.hmacTagHex(canonical));
+  }
+
+  /**
+   * How long the connection may send nothing before the client pings by itself
+   * (milliseconds), so that a session which only holds subscriptions is not
+   * dropped as idle; `null` or `0` switches it off. On by default, at three
+   * minutes. The timer never keeps a Node process running.
+   */
+  setKeepalive(quietMs: number | null): void {
+    if (this._keepalive !== undefined) clearInterval(this._keepalive);
+    this._keepalive = undefined;
+    if (quietMs === null || quietMs <= 0) return;
+    let seen = this.channel.requestsSent;
+    this._keepalive = setInterval(() => {
+      if (this.channel.isClosed) {
+        this.setKeepalive(null);
+        return;
+      }
+      // A lost ping is not an error of anyone's call.
+      if (this.channel.requestsSent === seen) void this.channel.send({ op: 'ping' }).catch(() => undefined);
+      seen = this.channel.requestsSent;
+    }, quietMs);
+    (this._keepalive as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * End the session, which gives its place back (an account has 16), and close.
+   * A client whose session is to be resumed (`reconnectState()`,
+   * `sessionHandle()` or `holderSigner()` was taken) only closes, as
+   * {@link disconnect}. Idempotent.
+   */
   async close(): Promise<void> {
-    await this.framer.close();
+    if (this._endsOnClose && !this.channel.isClosed) {
+      this._endsOnClose = false;
+      this.channel.closeByCaller();
+      try {
+        await this.channel.send({ op: 'logout', other_sessions: false }, { signal: AbortSignal.timeout(CLOSE_LOGOUT_MS) });
+      } catch {
+        // Unanswered, the session ends by the server's own rules.
+      }
+    }
+    await this.disconnect();
+  }
+
+  /**
+   * Close the connection only (normal closure): the session stays until the
+   * server ends it by its own rules and counts against the account meanwhile.
+   */
+  async disconnect(): Promise<void> {
+    this._endsOnClose = false;
+    this.setKeepalive(null);
+    await this.channel.close();
   }
 }
 

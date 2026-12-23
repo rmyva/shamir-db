@@ -323,8 +323,8 @@ impl HnswAdapter {
 
     /// V5.3 (#412) — Reconstruct a FITTED quantized adapter from snapshot
     /// parts. Used by `snapshot::load` when the sidecar carries a
-    /// `quantization = Some(bincode(QuantMeta))` field and the manifest
-    /// points at `qgraph`/`qdata` sections (a quantized v2 snapshot).
+    /// `quantization = Some(postcard(QuantMeta))` field and the manifest
+    /// points at `qgraph`/`qdata` sections (a quantized snapshot).
     ///
     /// This is the load counterpart of the dump branch in
     /// [`dump_snapshot_with_gen`](crate::snapshot::dump_snapshot_with_gen):

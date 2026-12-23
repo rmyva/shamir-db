@@ -31,8 +31,14 @@ use shamir_engine::validator::schema::rule_builder::rule;
 use shamir_engine::validator::schema::SchemaValidator;
 use shamir_engine::validator::{RecordFields, Validation, ValidatorCtx};
 use shamir_query_builder::batch::Batch;
+
+use crate::record_names::record_field_names;
+use crate::record_util::record_doc;
+use crate::scope_util::field_scope;
 use shamir_query_builder::write::insert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::{IdPath, OpSlot};
+use shamir_query_types::wire::WireFaultCode;
 use shamir_types::mpack;
 use shamir_types::types::value::QueryValue;
 
@@ -61,18 +67,33 @@ async fn setup_db_two_tables() -> ShamirDb {
     db
 }
 
-fn insert_request(id: &str, table: &str, record: QueryValue) -> BatchRequest {
+async fn insert_request(
+    _id: &str,
+    table: &str,
+    record: QueryValue,
+    shamir: &ShamirDb,
+) -> BatchRequest {
     let mut b = Batch::new();
-    b.id(id);
-    b.insert("ins", insert(table).row(record));
-    b.to_request_via_msgpack().expect("batch request encoding")
+    b.id(1);
+    let ins_scope = field_scope(shamir, "testdb", "main", &record_field_names(&record)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
+        "ins",
+        insert(table).row(record_doc(&record, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
+    )
+    .unwrap();
+    b.try_build().expect("batch request encoding")
 }
 
-fn read_all_request(id: &str, table: &str) -> BatchRequest {
+async fn read_all_request(_id: &str, table: &str, shamir: &ShamirDb) -> BatchRequest {
     let mut b = Batch::new();
-    b.id(id);
-    b.query("all", Query::from(table));
-    b.to_request_via_msgpack().expect("batch request encoding")
+    b.id(1);
+    let _ = _id;
+    let rd_scope = field_scope(shamir, "testdb", "main", &[]).await;
+    b.scopes([rd_scope.scope.clone()]);
+    b.query("all", Query::from(table).unwrap_build());
+    b.try_build().expect("batch request encoding")
 }
 
 /// Synchronous schema check — mirrors [`SchemaValidator::validate`] logic
@@ -89,19 +110,19 @@ fn sync_schema_check(schema: &SchemaValidator, new: Option<&dyn RecordFields>) -
     let mut v = Validation::accept();
 
     for rule in &schema.rules {
-        let path_refs: Vec<&str> = rule.path.iter().map(String::as_str).collect();
+        let path = rule.path.segments();
 
-        match fields.present(&path_refs) {
+        match fields.present(path) {
             None if rule.constraints.required => {
-                v.field_error(rule.path.clone(), "missing_required");
+                v.field_error(0, &rule.path, WireFaultCode::MissingRequired);
             }
             None => {}
             Some(Kind::Null) if rule.constraints.nullable => {}
             Some(Kind::Null) => {
-                v.field_error(rule.path.clone(), "null_not_allowed");
+                v.field_error(0, &rule.path, WireFaultCode::NullNotAllowed);
             }
             Some(_) => {
-                rule.check_for_test(fields, &path_refs, &mut v);
+                rule.check_for_test(fields, path, 0, &mut v);
             }
         }
     }
@@ -148,10 +169,16 @@ async fn register_and_bind_schema(
 #[tokio::test]
 async fn schema_rejects_invalid_and_accepts_valid() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["email", "age"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
     let rules = vec![
-        rule(["email"]).string().max_len(255).required().build(),
-        rule(["age"]).int().min(0).max(150).build(),
+        rule([fid("email")])
+            .string()
+            .max_len(255)
+            .required()
+            .build(),
+        rule([fid("age")]).int().min(0).max(150).build(),
     ];
     let schema = SchemaValidator::new(rules);
 
@@ -162,32 +189,31 @@ async fn schema_rejects_invalid_and_accepts_valid() {
         "ok",
         "users",
         mpack!({"email": "alice@example.com", "age": 30}),
-    );
+        &db,
+    )
+    .await;
     let resp = db.execute("testdb", &req).await;
     assert!(resp.is_ok(), "valid write should succeed: {:?}", resp.err());
 
     // Verify persisted.
-    let read = read_all_request("verify", "users");
+    let read = read_all_request("verify", "users", &db).await;
     let read_resp = db.execute("testdb", &read).await.unwrap();
-    assert_eq!(read_resp.results["all"].records.len(), 1);
+    assert_eq!(read_resp.results[&OpSlot(0)].records.len(), 1);
 
     // Invalid write — missing required "email".
-    let req_bad = insert_request("bad", "users", mpack!({"age": 25}));
+    let req_bad = insert_request("bad", "users", mpack!({"age": 25}), &db).await;
     let resp_bad = db.execute("testdb", &req_bad).await;
     assert!(
         resp_bad.is_err(),
         "missing required field should be rejected"
     );
     let err_msg = resp_bad.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("missing_required"),
-        "error should mention 'missing_required', got: {err_msg}"
-    );
+    crate::record_names::assert_validator_fault(&err_msg, 86);
 
     // Verify the bad write was NOT persisted (still 1 row).
-    let read2 = read_all_request("verify2", "users");
+    let read2 = read_all_request("verify2", "users", &db).await;
     let read_resp2 = db.execute("testdb", &read2).await.unwrap();
-    assert_eq!(read_resp2.results["all"].records.len(), 1);
+    assert_eq!(read_resp2.results[&OpSlot(0)].records.len(), 1);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -197,21 +223,20 @@ async fn schema_rejects_invalid_and_accepts_valid() {
 #[tokio::test]
 async fn schema_rejects_type_mismatch() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["age"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
-    let rules = vec![rule(["age"]).int().required().build()];
+    let rules = vec![rule([fid("age")]).int().required().build()];
     let schema = SchemaValidator::new(rules);
 
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
 
     // Wrong type: string where int expected.
-    let req = insert_request("bad", "users", mpack!({"age": "twenty-five"}));
+    let req = insert_request("bad", "users", mpack!({"age": "twenty-five"}), &db).await;
     let resp = db.execute("testdb", &req).await;
     assert!(resp.is_err(), "type mismatch should be rejected");
     let err_msg = resp.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("type_mismatch"),
-        "error should contain 'type_mismatch', got: {err_msg}"
-    );
+    crate::record_names::assert_validator_fault(&err_msg, 87);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -221,25 +246,28 @@ async fn schema_rejects_type_mismatch() {
 #[tokio::test]
 async fn schema_accumulates_multiple_errors() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["email", "age", "name"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
     let rules = vec![
-        rule(["email"]).string().required().build(),
-        rule(["age"]).int().required().build(),
-        rule(["name"]).string().required().build(),
+        rule([fid("email")]).string().required().build(),
+        rule([fid("age")]).int().required().build(),
+        rule([fid("name")]).string().required().build(),
     ];
     let schema = SchemaValidator::new(rules);
 
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
 
     // All three required fields missing.
-    let req = insert_request("bad", "users", mpack!({"x": 1}));
+    let req = insert_request("bad", "users", mpack!({"x": 1}), &db).await;
     let resp = db.execute("testdb", &req).await;
     assert!(resp.is_err(), "all-missing should be rejected");
     let err_msg = resp.unwrap_err().to_string();
     // All three missing_required errors should be present.
+    let fault_count = err_msg.matches("]: 86").count();
     assert!(
-        err_msg.contains("missing_required"),
-        "should contain 'missing_required', got: {err_msg}"
+        err_msg.contains("Validator rejected") && fault_count >= 3,
+        "expected three numeric missing-required faults, got: {err_msg}"
     );
 }
 
@@ -252,7 +280,13 @@ async fn table_without_schema_writes_freely() {
     let db = setup_db().await;
 
     // No schema validator registered — any write should succeed.
-    let req = insert_request("free", "users", mpack!({"anything": "goes", "numbers": 42}));
+    let req = insert_request(
+        "free",
+        "users",
+        mpack!({"anything": "goes", "numbers": 42}),
+        &db,
+    )
+    .await;
     let resp = db.execute("testdb", &req).await;
     assert!(
         resp.is_ok(),
@@ -268,14 +302,20 @@ async fn table_without_schema_writes_freely() {
 #[tokio::test]
 async fn schema_validates_nested_path() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["address", "zip"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
-    let rules = vec![rule(["address", "zip"]).string().len(5).required().build()];
+    let rules = vec![rule([fid("address"), fid("zip")])
+        .string()
+        .len(5)
+        .required()
+        .build()];
     let schema = SchemaValidator::new(rules);
 
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
 
     // Valid nested path.
-    let req = insert_request("ok", "users", mpack!({"address": {"zip": "12345"}}));
+    let req = insert_request("ok", "users", mpack!({"address": {"zip": "12345"}}), &db).await;
     let resp = db.execute("testdb", &req).await;
     assert!(
         resp.is_ok(),
@@ -284,14 +324,11 @@ async fn schema_validates_nested_path() {
     );
 
     // Invalid nested path (wrong length).
-    let req_bad = insert_request("bad", "users", mpack!({"address": {"zip": "123"}}));
+    let req_bad = insert_request("bad", "users", mpack!({"address": {"zip": "123"}}), &db).await;
     let resp_bad = db.execute("testdb", &req_bad).await;
     assert!(resp_bad.is_err(), "wrong zip length should be rejected");
     let err_msg = resp_bad.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("wrong_length"),
-        "error should contain 'wrong_length', got: {err_msg}"
-    );
+    crate::record_names::assert_validator_fault(&err_msg, 90);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -301,8 +338,10 @@ async fn schema_validates_nested_path() {
 #[tokio::test]
 async fn schema_one_of_constraint() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["status"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
-    let rules = vec![rule(["status"])
+    let rules = vec![rule([fid("status")])
         .string()
         .one_of(vec![
             QueryValue::Str("active".into()),
@@ -315,7 +354,7 @@ async fn schema_one_of_constraint() {
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
 
     // Valid value.
-    let req = insert_request("ok", "users", mpack!({"status": "active"}));
+    let req = insert_request("ok", "users", mpack!({"status": "active"}), &db).await;
     let resp = db.execute("testdb", &req).await;
     assert!(
         resp.is_ok(),
@@ -324,14 +363,11 @@ async fn schema_one_of_constraint() {
     );
 
     // Invalid value.
-    let req_bad = insert_request("bad", "users", mpack!({"status": "deleted"}));
+    let req_bad = insert_request("bad", "users", mpack!({"status": "deleted"}), &db).await;
     let resp_bad = db.execute("testdb", &req_bad).await;
     assert!(resp_bad.is_err(), "invalid one_of should be rejected");
     let err_msg = resp_bad.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("not_in_enum"),
-        "error should contain 'not_in_enum', got: {err_msg}"
-    );
+    crate::record_names::assert_validator_fault(&err_msg, 89);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -341,14 +377,16 @@ async fn schema_one_of_constraint() {
 #[tokio::test]
 async fn schema_int_unsigned() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["count"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
-    let rules = vec![rule(["count"]).int().unsigned().required().build()];
+    let rules = vec![rule([fid("count")]).int().unsigned().required().build()];
     let schema = SchemaValidator::new(rules);
 
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
 
     // Valid: positive int.
-    let req = insert_request("ok", "users", mpack!({"count": 42}));
+    let req = insert_request("ok", "users", mpack!({"count": 42}), &db).await;
     let resp = db.execute("testdb", &req).await;
     assert!(
         resp.is_ok(),
@@ -357,7 +395,7 @@ async fn schema_int_unsigned() {
     );
 
     // Valid: zero.
-    let req_zero = insert_request("zero", "users", mpack!({"count": 0}));
+    let req_zero = insert_request("zero", "users", mpack!({"count": 0}), &db).await;
     let resp_zero = db.execute("testdb", &req_zero).await;
     assert!(
         resp_zero.is_ok(),
@@ -371,14 +409,11 @@ async fn schema_int_unsigned() {
         m.insert("count".to_string(), QueryValue::Int(-1));
         QueryValue::Map(m)
     };
-    let req_neg = insert_request("neg", "users", neg_record);
+    let req_neg = insert_request("neg", "users", neg_record, &db).await;
     let resp_neg = db.execute("testdb", &req_neg).await;
     assert!(resp_neg.is_err(), "negative unsigned should be rejected");
     let err_msg = resp_neg.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("out_of_range"),
-        "error should contain 'out_of_range', got: {err_msg}"
-    );
+    crate::record_names::assert_validator_fault(&err_msg, 88);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -388,18 +423,20 @@ async fn schema_int_unsigned() {
 #[tokio::test]
 async fn schema_int_boundaries() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["age"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
-    let rules = vec![rule(["age"]).int().min(0).max(150).required().build()];
+    let rules = vec![rule([fid("age")]).int().min(0).max(150).required().build()];
     let schema = SchemaValidator::new(rules);
 
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
 
     // At lower boundary — accepted.
-    let req_min = insert_request("min", "users", mpack!({"age": 0}));
+    let req_min = insert_request("min", "users", mpack!({"age": 0}), &db).await;
     assert!(db.execute("testdb", &req_min).await.is_ok());
 
     // At upper boundary — accepted.
-    let req_max = insert_request("max", "users", mpack!({"age": 150}));
+    let req_max = insert_request("max", "users", mpack!({"age": 150}), &db).await;
     assert!(db.execute("testdb", &req_max).await.is_ok());
 
     // Below minimum — rejected.
@@ -408,16 +445,16 @@ async fn schema_int_boundaries() {
         m.insert("age".to_string(), QueryValue::Int(-1));
         QueryValue::Map(m)
     };
-    let req_low = insert_request("low", "users", low_record);
+    let req_low = insert_request("low", "users", low_record, &db).await;
     let resp_low = db.execute("testdb", &req_low).await;
     assert!(resp_low.is_err());
-    assert!(resp_low.unwrap_err().to_string().contains("out_of_range"));
+    crate::record_names::assert_validator_fault(&resp_low.unwrap_err().to_string(), 88);
 
     // Above maximum — rejected.
-    let req_high = insert_request("high", "users", mpack!({"age": 200}));
+    let req_high = insert_request("high", "users", mpack!({"age": 200}), &db).await;
     let resp_high = db.execute("testdb", &req_high).await;
     assert!(resp_high.is_err());
-    assert!(resp_high.unwrap_err().to_string().contains("out_of_range"));
+    crate::record_names::assert_validator_fault(&resp_high.unwrap_err().to_string(), 88);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -427,14 +464,16 @@ async fn schema_int_boundaries() {
 #[tokio::test]
 async fn schema_nullable_field() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["bio"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
-    let rules = vec![rule(["bio"]).string().required().nullable().build()];
+    let rules = vec![rule([fid("bio")]).string().required().nullable().build()];
     let schema = SchemaValidator::new(rules);
 
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
 
     // Null accepted because nullable.
-    let req = insert_request("ok_null", "users", mpack!({"bio": null}));
+    let req = insert_request("ok_null", "users", mpack!({"bio": null}), &db).await;
     let resp = db.execute("testdb", &req).await;
     assert!(
         resp.is_ok(),
@@ -443,7 +482,7 @@ async fn schema_nullable_field() {
     );
 
     // String value accepted.
-    let req_str = insert_request("ok_str", "users", mpack!({"bio": "hello"}));
+    let req_str = insert_request("ok_str", "users", mpack!({"bio": "hello"}), &db).await;
     assert!(db.execute("testdb", &req_str).await.is_ok());
 }
 
@@ -454,21 +493,20 @@ async fn schema_nullable_field() {
 #[tokio::test]
 async fn schema_null_not_allowed() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["email"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
     // required but NOT nullable.
-    let rules = vec![rule(["email"]).string().required().build()];
+    let rules = vec![rule([fid("email")]).string().required().build()];
     let schema = SchemaValidator::new(rules);
 
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
 
-    let req = insert_request("bad", "users", mpack!({"email": null}));
+    let req = insert_request("bad", "users", mpack!({"email": null}), &db).await;
     let resp = db.execute("testdb", &req).await;
     assert!(resp.is_err(), "null on non-nullable should be rejected");
     let err_msg = resp.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("null_not_allowed"),
-        "error should contain 'null_not_allowed', got: {err_msg}"
-    );
+    crate::record_names::assert_validator_fault(&err_msg, 93);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -482,7 +520,13 @@ async fn empty_schema_accepts_anything() {
     let schema = SchemaValidator::new(vec![]);
     register_and_bind_schema(&db, "empty_schema", "testdb", "main", "users", schema).await;
 
-    let req = insert_request("free", "users", mpack!({"anything": "goes", "numbers": 42}));
+    let req = insert_request(
+        "free",
+        "users",
+        mpack!({"anything": "goes", "numbers": 42}),
+        &db,
+    )
+    .await;
     let resp = db.execute("testdb", &req).await;
     assert!(
         resp.is_ok(),
@@ -500,20 +544,26 @@ async fn schema_and_native_validator_coexist() {
     use shamir_types::record_view::ScalarRef;
 
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["email", "age"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
     // Schema validator: email is required string.
-    let rules = vec![rule(["email"]).string().required().build()];
+    let rules = vec![rule([fid("email")]).string().required().build()];
     let schema = SchemaValidator::new(rules);
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
+
+    // Resolve "age" up front: the native-validator closure must be
+    // `Send + Sync`, so it may not capture the scope helper's `Rc` resolver.
+    let age_id = fid("age");
 
     // Native validator: age must be >= 18.
     db.register_native_validator(
         "check_age",
         false,
-        |new: Option<&dyn RecordFields>,
-         _prev: Option<&dyn RecordFields>,
-         _ctx: &ValidatorCtx<'_>| {
-            let age = new.and_then(|f| f.scalar(&["age"])).and_then(|s| {
+        move |new: Option<&dyn RecordFields>,
+              _prev: Option<&dyn RecordFields>,
+              _ctx: &ValidatorCtx<'_>| {
+            let age = new.and_then(|f| f.scalar(&[age_id])).and_then(|s| {
                 if let ScalarRef::Int(i) = s {
                     Some(i)
                 } else {
@@ -523,7 +573,11 @@ async fn schema_and_native_validator_coexist() {
             match age {
                 Some(a) if a < 18 => {
                     let mut v = Validation::accept();
-                    v.field_error(vec!["age".into()], "too_young");
+                    v.field_error(
+                        0,
+                        &IdPath::new(vec![age_id]).unwrap(),
+                        WireFaultCode::Validation,
+                    );
                     v
                 }
                 _ => Validation::accept(),
@@ -549,24 +603,37 @@ async fn schema_and_native_validator_coexist() {
         "ok",
         "users",
         mpack!({"email": "alice@example.com", "age": 30}),
-    );
+        &db,
+    )
+    .await;
     assert!(db.execute("testdb", &req).await.is_ok());
 
     // Schema fails (missing email) — rejected.
-    let req_no_email = insert_request("no_email", "users", mpack!({"age": 30}));
+    let req_no_email = insert_request("no_email", "users", mpack!({"age": 30}), &db).await;
     let resp = db.execute("testdb", &req_no_email).await;
     assert!(resp.is_err());
-    assert!(resp.unwrap_err().to_string().contains("missing_required"));
+    crate::record_names::assert_validator_fault(&resp.unwrap_err().to_string(), 86);
 
     // Native fails (age < 18) — rejected.
     let req_young = insert_request(
         "young",
         "users",
         mpack!({"email": "bob@example.com", "age": 12}),
-    );
+        &db,
+    )
+    .await;
     let resp = db.execute("testdb", &req_young).await;
     assert!(resp.is_err());
-    assert!(resp.unwrap_err().to_string().contains("too_young"));
+    // §15: the native validator's rule kind carries no string label — the
+    // rejection is the numeric Validation fault bound to the `age` field id:
+    // `Validator rejected: 0/[<age_id>]: 6`. Asserting the exact path keeps
+    // this distinct from the schema validator's email fault above.
+    let err_msg = resp.unwrap_err().to_string();
+    let expected = format!("Validator rejected: 0/[{}]: 6", age_id.get());
+    assert!(
+        err_msg.contains(&expected),
+        "native age fault must be numeric code 6 on the age field ({expected}), got: {err_msg}"
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -576,8 +643,10 @@ async fn schema_and_native_validator_coexist() {
 #[tokio::test]
 async fn drop_table_cleans_up_schema_binding() {
     let db = setup_db_two_tables().await;
+    let scope = field_scope(&db, "testdb", "main", &["email"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
-    let rules = vec![rule(["email"]).string().required().build()];
+    let rules = vec![rule([fid("email")]).string().required().build()];
     let schema = SchemaValidator::new(rules);
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
 
@@ -604,7 +673,7 @@ async fn drop_table_cleans_up_schema_binding() {
     }
 
     // The other table (posts) is unaffected — write freely.
-    let req = insert_request("free", "posts", mpack!({"title": "hello"}));
+    let req = insert_request("free", "posts", mpack!({"title": "hello"}), &db).await;
     let resp = db.execute("testdb", &req).await;
     assert!(
         resp.is_ok(),
@@ -620,8 +689,10 @@ async fn drop_table_cleans_up_schema_binding() {
 #[tokio::test]
 async fn schema_string_length_constraints() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["code"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
-    let rules = vec![rule(["code"])
+    let rules = vec![rule([fid("code")])
         .string()
         .min_len(2)
         .max_len(5)
@@ -631,19 +702,19 @@ async fn schema_string_length_constraints() {
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
 
     // Too short.
-    let req_short = insert_request("short", "users", mpack!({"code": "a"}));
+    let req_short = insert_request("short", "users", mpack!({"code": "a"}), &db).await;
     let resp = db.execute("testdb", &req_short).await;
     assert!(resp.is_err());
-    assert!(resp.unwrap_err().to_string().contains("too_short"));
+    crate::record_names::assert_validator_fault(&resp.unwrap_err().to_string(), 91);
 
     // Too long.
-    let req_long = insert_request("long", "users", mpack!({"code": "abcdef"}));
+    let req_long = insert_request("long", "users", mpack!({"code": "abcdef"}), &db).await;
     let resp = db.execute("testdb", &req_long).await;
     assert!(resp.is_err());
-    assert!(resp.unwrap_err().to_string().contains("too_long"));
+    crate::record_names::assert_validator_fault(&resp.unwrap_err().to_string(), 92);
 
     // Just right.
-    let req_ok = insert_request("ok", "users", mpack!({"code": "abc"}));
+    let req_ok = insert_request("ok", "users", mpack!({"code": "abc"}), &db).await;
     assert!(db.execute("testdb", &req_ok).await.is_ok());
 }
 
@@ -654,16 +725,18 @@ async fn schema_string_length_constraints() {
 #[tokio::test]
 async fn schema_optional_field_absent_accepted() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["email", "age"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
     // age is NOT required — absent is fine.
     let rules = vec![
-        rule(["email"]).string().required().build(),
-        rule(["age"]).int().min(0).max(150).build(),
+        rule([fid("email")]).string().required().build(),
+        rule([fid("age")]).int().min(0).max(150).build(),
     ];
     let schema = SchemaValidator::new(rules);
     register_and_bind_schema(&db, "users_schema", "testdb", "main", "users", schema).await;
 
-    let req = insert_request("ok", "users", mpack!({"email": "alice@example.com"}));
+    let req = insert_request("ok", "users", mpack!({"email": "alice@example.com"}), &db).await;
     let resp = db.execute("testdb", &req).await;
     assert!(
         resp.is_ok(),
@@ -715,9 +788,11 @@ async fn register_and_bind_schema_validator(
 #[tokio::test]
 async fn phase_b_scalar_bridge_email_through_engine() {
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["email"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
     // scalar-bridge: validate "email" via the built-in `validate/is_email`.
-    let rules = vec![rule(["email"])
+    let rules = vec![rule([fid("email")])
         .string()
         .scalar("validate/is_email")
         .required()
@@ -727,19 +802,16 @@ async fn phase_b_scalar_bridge_email_through_engine() {
         .await;
 
     // Valid email — accepted.
-    let req = insert_request("ok", "users", mpack!({"email": "alice@example.com"}));
+    let req = insert_request("ok", "users", mpack!({"email": "alice@example.com"}), &db).await;
     let resp = db.execute("testdb", &req).await;
     assert!(resp.is_ok(), "valid email should pass: {:?}", resp.err());
 
     // Invalid email — rejected.
-    let req_bad = insert_request("bad", "users", mpack!({"email": "not-an-email"}));
+    let req_bad = insert_request("bad", "users", mpack!({"email": "not-an-email"}), &db).await;
     let resp_bad = db.execute("testdb", &req_bad).await;
     assert!(resp_bad.is_err(), "invalid email should be rejected");
     let err_msg = resp_bad.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("scalar_rejected"),
-        "error should contain 'scalar_rejected', got: {err_msg}"
-    );
+    crate::record_names::assert_validator_fault(&err_msg, 6);
 }
 
 // ── Test 17: format (email) through the engine ─────────────────────────────
@@ -749,8 +821,10 @@ async fn phase_b_format_email_through_engine() {
     use shamir_engine::validator::schema::FormatKind;
 
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["email"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
-    let rules = vec![rule(["email"])
+    let rules = vec![rule([fid("email")])
         .string()
         .format(FormatKind::Email)
         .required()
@@ -759,14 +833,14 @@ async fn phase_b_format_email_through_engine() {
     register_and_bind_schema_validator(&db, "fmt_email", "testdb", "main", "users", schema).await;
 
     // Valid email — accepted.
-    let req = insert_request("ok", "users", mpack!({"email": "bob@example.com"}));
+    let req = insert_request("ok", "users", mpack!({"email": "bob@example.com"}), &db).await;
     assert!(db.execute("testdb", &req).await.is_ok());
 
     // Invalid email — rejected.
-    let req_bad = insert_request("bad", "users", mpack!({"email": "garbage"}));
+    let req_bad = insert_request("bad", "users", mpack!({"email": "garbage"}), &db).await;
     let resp_bad = db.execute("testdb", &req_bad).await;
     assert!(resp_bad.is_err(), "bad format should be rejected");
-    assert!(resp_bad.unwrap_err().to_string().contains("bad_format"));
+    crate::record_names::assert_validator_fault(&resp_bad.unwrap_err().to_string(), 94);
 }
 
 // ── Test 18: format (uuid) through the engine ──────────────────────────────
@@ -776,8 +850,10 @@ async fn phase_b_format_uuid_through_engine() {
     use shamir_engine::validator::schema::FormatKind;
 
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["device_id"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
-    let rules = vec![rule(["device_id"])
+    let rules = vec![rule([fid("device_id")])
         .string()
         .format(FormatKind::Uuid)
         .required()
@@ -790,14 +866,16 @@ async fn phase_b_format_uuid_through_engine() {
         "ok",
         "users",
         mpack!({"device_id": "550e8400-e29b-41d4-a716-446655440000"}),
-    );
+        &db,
+    )
+    .await;
     assert!(db.execute("testdb", &req).await.is_ok());
 
     // Invalid UUID — rejected.
-    let req_bad = insert_request("bad", "users", mpack!({"device_id": "not-a-uuid"}));
+    let req_bad = insert_request("bad", "users", mpack!({"device_id": "not-a-uuid"}), &db).await;
     let resp_bad = db.execute("testdb", &req_bad).await;
     assert!(resp_bad.is_err());
-    assert!(resp_bad.unwrap_err().to_string().contains("bad_format"));
+    crate::record_names::assert_validator_fault(&resp_bad.unwrap_err().to_string(), 94);
 }
 
 // ── Test 19: format (date) through the engine ──────────────────────────────
@@ -807,8 +885,10 @@ async fn phase_b_format_date_through_engine() {
     use shamir_engine::validator::schema::FormatKind;
 
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["created_at"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
-    let rules = vec![rule(["created_at"])
+    let rules = vec![rule([fid("created_at")])
         .string()
         .format(FormatKind::Date)
         .required()
@@ -821,18 +901,20 @@ async fn phase_b_format_date_through_engine() {
         "ok",
         "users",
         mpack!({"created_at": "2024-01-31T08:30:00Z"}),
-    );
+        &db,
+    )
+    .await;
     assert!(db.execute("testdb", &req).await.is_ok());
 
     // Valid bare calendar date — accepted.
-    let req_bare = insert_request("bare", "users", mpack!({"created_at": "2024-01-31"}));
+    let req_bare = insert_request("bare", "users", mpack!({"created_at": "2024-01-31"}), &db).await;
     assert!(db.execute("testdb", &req_bare).await.is_ok());
 
     // Invalid date — rejected.
-    let req_bad = insert_request("bad", "users", mpack!({"created_at": "hello"}));
+    let req_bad = insert_request("bad", "users", mpack!({"created_at": "hello"}), &db).await;
     let resp_bad = db.execute("testdb", &req_bad).await;
     assert!(resp_bad.is_err());
-    assert!(resp_bad.unwrap_err().to_string().contains("bad_format"));
+    crate::record_names::assert_validator_fault(&resp_bad.unwrap_err().to_string(), 94);
 }
 
 // ── Test 20: cross-field (start <= end) through the engine ─────────────────
@@ -842,30 +924,29 @@ async fn phase_b_cross_field_le_through_engine() {
     use shamir_engine::validator::schema::CompareOp;
 
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["start", "end"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
     let rules = vec![
-        rule(["start"]).int().required().build(),
-        rule(["end"])
+        rule([fid("start")]).int().required().build(),
+        rule([fid("end")])
             .int()
             .required()
-            .compare(vec!["start".into()], CompareOp::Ge)
+            .compare(IdPath::new(vec![fid("start")]).unwrap(), CompareOp::Ge)
             .build(),
     ];
     let schema = SchemaValidator::new(rules);
     register_and_bind_schema_validator(&db, "xfield", "testdb", "main", "users", schema).await;
 
     // start=10, end=20 (end >= start) — accepted.
-    let req = insert_request("ok", "users", mpack!({"start": 10, "end": 20}));
+    let req = insert_request("ok", "users", mpack!({"start": 10, "end": 20}), &db).await;
     assert!(db.execute("testdb", &req).await.is_ok());
 
     // start=10, end=5 (end < start) — rejected.
-    let req_bad = insert_request("bad", "users", mpack!({"start": 10, "end": 5}));
+    let req_bad = insert_request("bad", "users", mpack!({"start": 10, "end": 5}), &db).await;
     let resp_bad = db.execute("testdb", &req_bad).await;
     assert!(resp_bad.is_err(), "end < start should be rejected");
-    assert!(resp_bad
-        .unwrap_err()
-        .to_string()
-        .contains("compare_violation"));
+    crate::record_names::assert_validator_fault(&resp_bad.unwrap_err().to_string(), 95);
 }
 
 // ── Test 21: cross-field absent other path is skipped ───────────────────────
@@ -875,17 +956,19 @@ async fn phase_b_cross_field_skipped_when_other_absent() {
     use shamir_engine::validator::schema::CompareOp;
 
     let db = setup_db().await;
+    let scope = field_scope(&db, "testdb", "main", &["end", "start"]).await;
+    let fid = |n: &str| scope.resolver.field(n).unwrap();
 
     // Rule: end >= start, but only `end` is provided (start absent).
-    let rules = vec![rule(["end"])
+    let rules = vec![rule([fid("end")])
         .int()
-        .compare(vec!["start".into()], CompareOp::Ge)
+        .compare(IdPath::new(vec![fid("start")]).unwrap(), CompareOp::Ge)
         .build()];
     let schema = SchemaValidator::new(rules);
     register_and_bind_schema_validator(&db, "xfield_skip", "testdb", "main", "users", schema).await;
 
     // Only `end` present — cross-field check silently skips, write succeeds.
-    let req = insert_request("ok", "users", mpack!({"end": 42}));
+    let req = insert_request("ok", "users", mpack!({"end": 42}), &db).await;
     let resp = db.execute("testdb", &req).await;
     assert!(
         resp.is_ok(),

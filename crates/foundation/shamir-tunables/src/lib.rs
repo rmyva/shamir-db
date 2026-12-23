@@ -25,6 +25,19 @@ pub mod store_defaults {
     /// Batch size for version-log history range reads (get_at slow path,
     /// history-of, seek-latest) — small bounded reads.
     pub const HISTORY_SCAN_BATCH: usize = 64;
+    /// Row-count estimate at or below which a pinned snapshot scan stays on
+    /// the serial `MvccStore::snapshot_stream` path instead of paying the
+    /// chunk-split + ordered-merge overhead of `ChunkedSnapshotScan`.
+    /// Conservative: small tables gain nothing from parallel chunks, and the
+    /// estimate is the O(1) stored counter (never an exact count), so the
+    /// threshold is deliberately coarse.
+    pub const SMALL_TABLE_SCAN_ROW_ESTIMATE: u64 = 8_192;
+    /// Maximum number of chunk streams (scan "workers") a single chunked
+    /// snapshot scan may run concurrently. Caps both the key-space split
+    /// granularity and the active-chunk merge width; replaces an unbounded
+    /// `available_parallelism()`-derived count so a 64-core host cannot
+    /// multiply scan memory footprint.
+    pub const MAX_SCAN_WORKERS: usize = 4;
 }
 
 /// Knobs whose natural owner is the instance / deployment level.
@@ -80,6 +93,11 @@ pub mod instance_defaults {
     /// subscriptions on one connection are rejected. `256` is generous for
     /// legitimate reactive workloads while bounding the fan-out.
     pub const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 256;
+
+    /// Writing batches one server runs at once, whatever the number of
+    /// sessions. A write outlives its connection, so the per-connection limit
+    /// does not bound them; past this one the answer is `server_busy`.
+    pub const SERVER_MAX_RUNNING_WRITES: usize = 1024;
 
     /// Maximum number of journal events to backfill when a subscription
     /// resumes from a specific `from_version`.
@@ -164,11 +182,26 @@ pub mod instance_defaults {
     pub const VECTOR_COMPACTION_MIN_LIVE: usize = 1000;
 
     /// Maximum number of distinct names admitted by each repository interner.
-    pub const INTERNER_MAX_NAMES: u64 = 1_048_576;
+    /// The interner clamps any configured value to a hard ceiling of 1,000,000.
+    pub const INTERNER_MAX_NAMES: u64 = 1_000_000;
     /// Maximum cumulative UTF-8 bytes admitted by each repository interner.
+    /// The interner clamps any configured value to a hard ceiling of 64 MiB.
     pub const INTERNER_MAX_NAME_BYTES: u64 = 64 * 1024 * 1024;
     pub const INTERNER_MAX_NAMES_ENV: &str = "SHAMIR_INTERNER_MAX_NAMES";
     pub const INTERNER_MAX_NAME_BYTES_ENV: &str = "SHAMIR_INTERNER_MAX_NAME_BYTES";
+
+    /// Process-wide dictionary budget in distinct names across all repository
+    /// interners. Both process limits must admit a new name admission;
+    /// exceeding either refuses registration with `interner_quota_exceeded`.
+    pub const INTERNER_PROCESS_MAX_NAMES: u64 = 4_000_000;
+    /// Process-wide dictionary budget in admitted LOGICAL UTF-8 name bytes —
+    /// the same unit as the per-repository `INTERNER_MAX_NAME_BYTES` quota.
+    /// Each admitted name charges its UTF-8 length. Both process limits must
+    /// admit a new name; exceeding either refuses registration with
+    /// `interner_quota_exceeded`.
+    pub const INTERNER_PROCESS_MAX_NAME_BYTES: u64 = 256 * 1024 * 1024;
+    pub const INTERNER_PROCESS_MAX_NAMES_ENV: &str = "SHAMIR_INTERNER_PROCESS_MAX_NAMES";
+    pub const INTERNER_PROCESS_MAX_NAME_BYTES_ENV: &str = "SHAMIR_INTERNER_PROCESS_MAX_NAME_BYTES";
 
     pub fn parse_interner_max_names(raw: Option<&str>) -> u64 {
         raw.and_then(|s| s.trim().parse::<u64>().ok())
@@ -190,13 +223,44 @@ pub mod instance_defaults {
         parse_interner_max_name_bytes(std::env::var(INTERNER_MAX_NAME_BYTES_ENV).ok().as_deref())
     }
 
+    pub fn parse_interner_process_max_names(raw: Option<&str>) -> u64 {
+        raw.and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(INTERNER_PROCESS_MAX_NAMES)
+    }
+
+    pub fn parse_interner_process_max_name_bytes(raw: Option<&str>) -> u64 {
+        raw.and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(INTERNER_PROCESS_MAX_NAME_BYTES)
+    }
+
+    pub fn interner_process_max_names() -> u64 {
+        parse_interner_process_max_names(
+            std::env::var(INTERNER_PROCESS_MAX_NAMES_ENV)
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    pub fn interner_process_max_name_bytes() -> u64 {
+        parse_interner_process_max_name_bytes(
+            std::env::var(INTERNER_PROCESS_MAX_NAME_BYTES_ENV)
+                .ok()
+                .as_deref(),
+        )
+    }
+
     /// Env var name honoured at startup for `VECTOR_SNAPSHOT_DELTA_THRESHOLD`.
     pub const VECTOR_SNAPSHOT_DELTA_THRESHOLD_ENV: &str = "SHAMIR_VECTOR_SNAPSHOT_DELTA_THRESHOLD";
 
     /// Pure so tests can cover the parse policy without touching process-global
-    /// env: trimmed u64 parse, else fall back to the compiled-in default.
+    /// env: trimmed positive u64 parse, else fall back to the compiled-in
+    /// default. Zero is refused: the consumer's `count < threshold` guard
+    /// would be always false and snapshot on every commit.
     pub fn parse_vector_snapshot_delta_threshold(raw: Option<&str>) -> u64 {
         raw.and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
             .unwrap_or(VECTOR_SNAPSHOT_DELTA_THRESHOLD)
     }
 

@@ -2,10 +2,10 @@
 
 use wasm_encoder::{BlockType, Function, Instruction, MemArg, ValType};
 
-use crate::back::emit::module::{EmissionPlan, EmitError};
+use crate::back::emit::core::module::{EmissionPlan, EmitError};
 use crate::back::runtime::{
-    CONTEXT_INPUT_LEN_OFFSET, CONTEXT_INPUT_PTR_OFFSET, CONTEXT_OUTPUT_LEN_OFFSET,
-    CONTEXT_OUTPUT_PTR_OFFSET,
+    CONTEXT_INPUT_LEN_OFFSET, CONTEXT_INPUT_PTR_OFFSET, CONTEXT_KEEP_ORDER_OFFSET,
+    CONTEXT_KEY_MODE_OFFSET, CONTEXT_OUTPUT_LEN_OFFSET, CONTEXT_OUTPUT_PTR_OFFSET, KEY_MODE_RECORD,
 };
 
 use super::implementation::{emit_context_init, CONTEXT_DB_BUFFER_OFFSET, DB_BUFFER_BYTES};
@@ -58,6 +58,13 @@ pub(crate) fn emit_checked_call_helper(
     function.instruction(&Instruction::I32Const(ctx as i32));
     function.instruction(&Instruction::I32Const(0));
     function.instruction(&Instruction::I32Store(mem32(CONTEXT_OUTPUT_LEN_OFFSET)));
+    // helpers may run after a db helper left protocol key mode
+    function.instruction(&Instruction::I32Const(ctx as i32));
+    function.instruction(&Instruction::I32Const(KEY_MODE_RECORD));
+    function.instruction(&Instruction::I32Store(mem32(CONTEXT_KEY_MODE_OFFSET)));
+    function.instruction(&Instruction::I32Const(ctx as i32));
+    function.instruction(&Instruction::I32Const(0));
+    function.instruction(&Instruction::I32Store(mem32(CONTEXT_KEEP_ORDER_OFFSET)));
     function.instruction(&Instruction::I32Const(bases.scratch as i32));
     function.instruction(&Instruction::LocalGet(2));
     function.instruction(&Instruction::I32Load(mem32(0)));
@@ -104,6 +111,9 @@ pub(crate) fn emit_checked_call_helper(
     function.instruction(&Instruction::Unreachable);
     function.instruction(&Instruction::End);
     emit_context_init(&mut function, &bases, bases.output_cap);
+    function.instruction(&Instruction::I32Const(ctx as i32));
+    function.instruction(&Instruction::I32Const(KEY_MODE_RECORD));
+    function.instruction(&Instruction::I32Store(mem32(CONTEXT_KEY_MODE_OFFSET)));
     function.instruction(&Instruction::I32Const(ctx as i32));
     function.instruction(&Instruction::LocalGet(packed));
     function.instruction(&Instruction::I64Const(32));

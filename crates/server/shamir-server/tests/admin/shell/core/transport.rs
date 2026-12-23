@@ -25,8 +25,8 @@ use crate::shell::terminal::secret::Terminal;
 use super::harness::{
     boot, overwrite_profile, profile_env, profile_text, run_shell, run_shell_ok, seed_catalogue,
     seed_shell_user, write_profile, write_profile_with_pin, ShellFixture, ShellRun, DB_NAME,
-    FN_NAME, INDEXED_TABLE, INDEX_NAME, INDEX_ODD_NAME, PLAIN_TABLE, PROFILE_NAME, REPO_NAME,
-    SCHEMA_TABLE, SHELL_USER,
+    INDEXED_TABLE, INDEX_NAME, INDEX_ODD_NAME, PLAIN_TABLE, PROFILE_NAME, REPO_NAME, SCHEMA_TABLE,
+    SHELL_USER,
 };
 
 /// `shell/output.rs` `sanitize` (upper hex `{:04X}`) of [`super::harness::INDEX_ODD_NAME`]: the DECODED record string the projection emits — backslash-u literals, the exact expected text.
@@ -223,9 +223,9 @@ fn run_catalogue_matrix(fixture: &ShellFixture) {
         .expect("functions array");
     let seeded = functions
         .iter()
-        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(FN_NAME))
-        .expect("function list must contain the seeded function");
-    // WASM artifact; the server's `ArtifactKind::Wasm.as_str()` is "wasm".
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some("argon2id"))
+        .expect("function list must contain the server's builtin function");
+    // Builtin without a catalogue row defaults to the `wasm` kind label.
     assert_eq!(seeded.get("kind").and_then(Value::as_str), Some("wasm"));
     for entry in functions {
         let entry = entry.as_object().expect("function entries are objects");
@@ -326,6 +326,11 @@ fn shell_transport_tcp_ping_and_catalogue() {
     assert_profile_clean(&fixture, &path);
     seed_catalogue(&fixture);
     run_catalogue_matrix(&fixture);
+    let run = run_shell_ok(&fixture, &["connect"]);
+    assert_no_leak(&fixture, &run);
+    let record = parse_one_record(&run);
+    expect_result(&record, "connect", None);
+    assert_eq!(record.pointer("/data/connected"), Some(&Value::Bool(true)));
 }
 
 /// The IPC transport profile: the same matrix over the local IPC endpoint (SCRAM + pin, no TLS — §3.2 T4).
@@ -365,20 +370,15 @@ fn pinned_profile(
     sni: Option<&str>,
     database: &str,
 ) -> String {
-    profile_text(transport, address, sni, Some(database)).replacen(
-        "pin: <PIN>\n",
-        &format!("pin: {}\n", fixture.pin_hex()),
-        1,
+    super::ktav_edit::set_string(
+        &profile_text(transport, address, sni, Some(database)),
+        "pin",
+        &fixture.pin_hex(),
     )
 }
 
-/// The §3.2 typed refusals for `--auth token` (fixed local message).
-const TOKEN_REFUSAL_MESSAGE: &str =
-    "API tokens require HTTPS REST or the native token WSS listener";
-
-/// The §3.2 typed deferral for browser/http-login auth (fixed local message).
-const DEFERRAL_MESSAGE: &str =
-    "browser profile and HTTP password login are deferred; HTTP login mints a reusable API token, not a session";
+/// The §3.2 typed deferral for browser auth (fixed local message).
+const DEFERRAL_MESSAGE: &str = "browser profile is deferred";
 
 /// The typed resume refusal (fixed local message).
 const RESUME_MESSAGE: &str = "session resume is never used by the admin shell; log in fresh";
@@ -407,9 +407,16 @@ fn shell_transport_typed_refusals() {
         )
     };
 
-    // Missing pin (empty pin string omits the field): refusal before any dial.
+    // Missing pin (empty pin string omits the field): refused before any secret
+    // is read; the shell dials only to show the pin the server presents.
     write_profile_with_pin(&fixture, "");
     expect_refusal(&fixture, &["ping"], "ping", "missing_pin", 6);
+    let shown = run_shell(&fixture, &["ping"]);
+    assert!(
+        String::from_utf8_lossy(&shown.stderr)
+            .contains(&format!("server presented pin: {}", fixture.pin_hex())),
+        "the presented pin is shown"
+    );
 
     // Wrong pin (well-formed 64 hex, not the server identity): exit 6.
     write_profile_with_pin(&fixture, &"ab".repeat(32));
@@ -422,8 +429,8 @@ fn shell_transport_typed_refusals() {
     // Plaintext alias (loopback included): refused before any socket.
     refuse_profile_text(&fixture, pinned("plain", DB_NAME), "plaintext_refused", 6);
 
-    // Token-only spellings still refuse the default SCRAM auth; native WSS
-    // is now supported and its pin checks live in the PR2 refusal tests.
+    // Removed token/HTTP transport spellings refuse; native WSS is now
+    // supported and its pin checks live in the PR2 refusal tests.
     for (transport, code) in [
         ("token", "unsupported"),
         ("https", "unsupported"),
@@ -434,31 +441,8 @@ fn shell_transport_typed_refusals() {
         refuse_profile_text(&fixture, pinned(transport, DB_NAME), code, 6);
     }
 
-    // Token auth via `--auth token` is refused after the command parse —
-    // one batch error record, the fixed local message, exit 6, no dial —
-    // against a valid IPC profile AND (identically) the TLS-TCP profile.
-    for (transport, address, sni) in [
-        ("ipc", fixture.ipc_addr.clone(), None),
-        ("tls-tcp", fixture.tls_addr.to_string(), Some("localhost")),
-    ] {
-        let profile = pinned_profile(&fixture, transport, &address, sni, DB_NAME);
-        overwrite_profile(&fixture, &profile);
-        let run = run_shell(&fixture, &["--auth", "token", "--", "ping"]);
-        assert_no_leak(&fixture, &run);
-        let record = parse_one_record(&run);
-        expect_error(
-            &run,
-            &record,
-            "ping",
-            "token_transport_refused",
-            6,
-            Some(TOKEN_REFUSAL_MESSAGE),
-        );
-    }
-
-    // Wrong credentials: a profile whose username does not exist — the
-    // live server rejects SCRAM → exit 3.
-    let ghost = pinned("tls-tcp", DB_NAME).replacen("username: admin\n", "username: ghost\n", 1);
+    // Wrong credentials: a profile whose username does not exist — the live server rejects SCRAM → exit 3.
+    let ghost = super::ktav_edit::set_string(&pinned("tls-tcp", DB_NAME), "username", "ghost");
     refuse_profile_text(&fixture, ghost, "authentication_failed", 3);
 
     // `--accept-new-host` does not exist in any stage: a malformed startup
@@ -486,15 +470,19 @@ fn shell_transport_typed_refusals() {
 
 // ── `connect --auth` routing and `--resume` (design §3.2/§4.1) ───────
 
-/// Production auth-kind routing as `parser.rs` dispatches it: browser/http-login defer; resume routes are the typed refusal (exit 6) BEFORE any dial (server never contacted).
+/// Production auth-kind routing as `parser.rs` dispatches it: browser
+/// defers; the removed `http-login` spelling is an unknown --auth value
+/// (pre-parse usage refusal, exit 1, stderr-only); resume routes are the
+/// typed refusal (exit 6) BEFORE any dial (server never contacted).
 #[test]
 fn shell_transport_connect_auth_and_resume_routing() {
     let fixture = boot("shell_transport_connect_auth_and_resume_routing");
     // The good profile is written first (valid, but never dialed here).
     write_profile(&fixture);
 
-    // `connect --auth browser` / `--auth http-login`: the typed deferral.
-    for auth in ["browser", "http-login"] {
+    // `connect --auth browser`: the typed deferral.
+    {
+        let auth = "browser";
         let run = run_shell(&fixture, &["connect", "--auth", auth]);
         assert_no_leak(&fixture, &run);
         let record = parse_one_record(&run);
@@ -507,6 +495,17 @@ fn shell_transport_connect_auth_and_resume_routing() {
             Some(DEFERRAL_MESSAGE),
         );
     }
+
+    // `connect --auth http-login` no longer parses (HTTP login was removed):
+    // the pre-parse typed usage refusal - stderr-only fixed line, exit 1,
+    // no stdout record, no argv echo.
+    let run = run_shell(&fixture, &["connect", "--auth", "http-login"]);
+    assert_no_leak(&fixture, &run);
+    assert!(run.stdout.is_empty(), "no record for a pre-parse refusal");
+    assert_eq!(run.exit_code, 1, "wrong exit for the unknown --auth value");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("error: usage invalid command usage"));
+    assert!(!stderr.contains("http-login"), "argv echoed in the refusal");
 
     // `connect --auth resume` (connect command shape) and top-level
     // `--resume -- ping` (after the batch command parse): the typed resume
@@ -854,19 +853,20 @@ fn shell_transport_non_superuser_denied() {
     let path = write_profile(&fixture);
     seed_catalogue(&fixture);
     let user_secret = seed_shell_user(&fixture);
-    // ADMIN positive control FIRST — the profile still carries admin
-    // credentials here, so this run proves the server itself serves the
-    // catalogue probe. The limited-credential profile replaces it after.
+    // ADMIN positive control FIRST — the profile still carries admin credentials here, so this run proves the server itself serves the catalogue probe. The limited-credential profile replaces it after.
     let run = run_shell_ok(&fixture, &["db", "list"]);
     assert_no_leak(&fixture, &run);
-    let text = pinned_profile(
-        &fixture,
-        "tls-tcp",
-        &fixture.tls_addr.to_string(),
-        Some("localhost"),
-        DB_NAME,
-    )
-    .replacen("username: admin\n", &format!("username: {SHELL_USER}\n"), 1);
+    let text = super::ktav_edit::set_string(
+        &pinned_profile(
+            &fixture,
+            "tls-tcp",
+            &fixture.tls_addr.to_string(),
+            Some("localhost"),
+            DB_NAME,
+        ),
+        "username",
+        SHELL_USER,
+    );
     // The limited profile never carries the user's secret.
     assert!(
         !text.contains(user_secret.as_str()),
@@ -973,8 +973,8 @@ fn shell_transport_scripted_interactive() {
     // failed command would carry the fixed error block instead).
     let human = String::from_utf8_lossy(&stderr);
     assert!(
-        human.contains("ping"),
-        "interactive stderr must contain the ping success table"
+        human.contains("ping\nfield  value\nok     true\n"),
+        "interactive stderr must contain the ping success table (legacy bytes)"
     );
     assert!(
         human.contains("index list"),

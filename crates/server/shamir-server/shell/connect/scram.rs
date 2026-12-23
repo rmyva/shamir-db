@@ -7,7 +7,9 @@
 //!   secret is read or any dial is attempted**; every unsupported transport,
 //!   plaintext alias, deferral, resume marker, missing pin and incompatible
 //!   profile field is refused here as a typed [`ShellError`] (exit 6 rows of
-//!   the §3.2 table), nothing is ever sent.
+//!   the §3.2 table). For a missing pin only, the runner then dials the
+//!   [`Connection::prepare_unpinned`] target to show the presented pin: the
+//!   login stops at the verified challenge and no secret is read or sent.
 //! * [`Connection::connect`] dials with absolute deadlines: one 10 s
 //!   budget covering DNS and the TCP connect (or the IPC dial) and a
 //!   separate 30 s budget for the whole auth (TLS + SCRAM). ONE resolved
@@ -15,33 +17,45 @@
 //!   failure. A bad password/proof surfaces as the typed peer EOF at the
 //!   `read auth_ok` phase (the server closes without a wire error) and
 //!   [`request_error`] maps it to [`ShellError::Authentication`].
-//! * [`REQUEST_TIMEOUT`] is the 60 s outer per-command deadline the runner
-//!   applies and that is configured into the SDK's `request_timeout` (send +
-//!   wait); [`request_error`] maps every SDK error to the bounded typed
-//!   [`ShellError`] set — never a verbatim server string, never argv, never
-//!   handshake metadata.
+//! * [`REQUEST_TIMEOUT`] is the 60 s per-command deadline the runner
+//!   applies (send + wait). The SDK's own `request_timeout` is off, so the
+//!   runner alone decides; a long operation gets no deadline and waits for
+//!   the server or Ctrl+C. [`request_error`] maps every SDK error to the
+//!   bounded typed [`ShellError`] set — never a verbatim server string,
+//!   never argv, never handshake metadata.
 //!
 //! No plaintext path, no resume, no `--accept-new-host`, no CA bypass, no
-//! fallback, no unbounded wait: `accept_new_host` is always `false` and the
-//! trusted pin is always `Some`.
+//! fallback: `accept_new_host` is always `false`, so without a pin no
+//! session can ever be established.
 
+use shamir_types::core::own_frame::on_heap;
+use std::io::Read;
 use std::time::Duration;
 
 use zeroize::Zeroizing;
 
-use shamir_client::{Client, ClientError, CloseCause, ConnectLocalOptions, ConnectOptions};
+use shamir_client::{
+    Client, ClientError, CloseCause, ConnectLocalOptions, ConnectOptions, CredentialKey,
+    KeyConnectOptions, KeyLocalOptions, LostOutcome,
+};
+use shamir_connect::common::key_login::canonical_authority;
 use shamir_connect::Error as ConnectError;
+use shamir_query_types::batch::TransactionStatus;
 use shamir_transport_ipc::validate_endpoint;
 use shamir_transport_tcp::framing::FrameError;
 use tokio_tungstenite::tungstenite::Error as WsError;
 
 use super::profile::{Profile, Transport as ProfileTransport};
 use crate::shell::output::ShellError;
+use crate::shell::terminal::secret::Terminal;
 
-/// Outer per-command deadline: 60 s per command including send and wait,
-/// configured as the SDK `request_timeout` AND applied by the runner around
-/// each command (design §3.2 timeouts, §6 outcome-after-send rules).
+/// Per-command deadline: 60 s including send and wait, applied by the runner
+/// around each command that is not a long operation (design §3.2 timeouts,
+/// §6 outcome-after-send rules).
 pub(in crate::shell) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Zero is no SDK deadline: the runner bounds each command itself.
+const NO_SDK_DEADLINE: Duration = Duration::ZERO;
 
 /// ONE absolute deadline covering DNS resolution AND the TCP connect (or
 /// the IPC dial). Never re-armed per attempt.
@@ -77,26 +91,21 @@ pub(in crate::shell) struct Connection {
     /// IPC only: raw platform endpoint, already `validate_endpoint`-checked.
     endpoint: String,
     username: String,
-    /// Verified `SHA256(server_pub_key)` pin from the profile; `prepare`
-    /// refuses with [`ShellError::MissingPin`] when absent.
-    pin: [u8; 32],
+    /// Canonical authority bound into the challenge transcript: the profile's
+    /// `host:port` for TLS/WSS, the platform endpoint for IPC.
+    authority: String,
+    /// Verified `SHA256(server_pub_key)` pin from the profile; `None` only
+    /// for the target that learns the presented pin.
+    pin: Option<[u8; 32]>,
 }
 
 impl Connection {
     /// Validate a profile into a dial target **before any secret or dial**:
     /// the transport is classified first (§3.2 R5a refusals), then the pin
-    /// and the transport-specific address/fields. Incompatible fields (token
-    /// CA path on a SCRAM transport, SNI on IPC) are rejected, never ignored.
+    /// and the transport-specific address/fields. Incompatible fields (SNI
+    /// on IPC) are rejected, never ignored.
     pub(in crate::shell) fn prepare(profile: &Profile) -> Result<Connection, ShellError> {
-        let transport = match profile.transport_kind()? {
-            ProfileTransport::TlsTcp => Transport::TlsTcp,
-            ProfileTransport::Ipc => Transport::Ipc,
-            ProfileTransport::NativeWss => Transport::NativeWss,
-            ProfileTransport::Plaintext => return Err(ShellError::Plaintext),
-            ProfileTransport::TokenRest | ProfileTransport::TokenWss => {
-                return Err(ShellError::Unsupported);
-            }
-        };
+        let transport = classify(profile)?;
 
         // Verified pin only (§3.2, §6): missing pin is a hard refusal and
         // the stored value must be a 64-hex-digit SHA256 capture.
@@ -104,13 +113,20 @@ impl Connection {
             None => return Err(ShellError::MissingPin),
             Some(pin) => decode_pin(pin).ok_or(ShellError::InvalidProfile)?,
         };
+        Connection::target(profile, transport, Some(pin))
+    }
 
-        // The CA path is a token-transport field (§3.2 token TLS): on a
-        // SCRAM transport it is a profile error, never an ignored option.
-        if profile.ca_path.is_some() {
-            return Err(ShellError::InvalidProfile);
-        }
+    /// The dial target of a profile without a pin, for
+    /// [`Connection::presented_pin`] only.
+    pub(in crate::shell) fn prepare_unpinned(profile: &Profile) -> Result<Connection, ShellError> {
+        Connection::target(profile, classify(profile)?, None)
+    }
 
+    fn target(
+        profile: &Profile,
+        transport: Transport,
+        pin: Option<[u8; 32]>,
+    ) -> Result<Connection, ShellError> {
         let username = profile.username.clone().ok_or(ShellError::InvalidProfile)?;
         match transport {
             Transport::TlsTcp | Transport::NativeWss => {
@@ -120,6 +136,7 @@ impl Connection {
                     Some(sni) if !sni.trim().is_empty() => sni.trim().to_string(),
                     _ => host.clone(),
                 };
+                let authority = canonical_authority(&host, port);
                 Ok(Connection {
                     transport,
                     host,
@@ -127,6 +144,7 @@ impl Connection {
                     sni,
                     endpoint: String::new(),
                     username,
+                    authority,
                     pin,
                 })
             }
@@ -138,18 +156,30 @@ impl Connection {
                 }
                 // The existing platform endpoint validator runs before any
                 // dial; its diagnostics are local, never peer text.
-                validate_endpoint(profile.address.trim())
-                    .map_err(|_| ShellError::InvalidProfile)?;
+                let endpoint = profile.address.trim().to_string();
+                validate_endpoint(&endpoint).map_err(|_| ShellError::InvalidProfile)?;
                 Ok(Connection {
                     transport,
                     host: String::new(),
                     port: 0,
                     sni: String::new(),
-                    endpoint: profile.address.trim().to_string(),
+                    endpoint: endpoint.clone(),
                     username,
+                    authority: endpoint,
                     pin,
                 })
             }
+        }
+    }
+
+    /// Learn the pin of the server behind an unpinned target: the login stops
+    /// at the verified challenge, so no password is needed or sent.
+    pub(in crate::shell) async fn presented_pin(self) -> Result<[u8; 32], ShellError> {
+        match on_heap(|| self.connect(Zeroizing::new(Vec::new()))).await {
+            Err(ClientError::UnknownServer { presented_pin }) => Ok(presented_pin),
+            Err(error) => Err(request_error(error)),
+            // Without a pin and without consent no session is established.
+            Ok(_) => Err(ShellError::MissingPin),
         }
     }
 
@@ -162,8 +192,10 @@ impl Connection {
         password: Zeroizing<Vec<u8>>,
     ) -> Result<Client, ClientError> {
         match self.transport {
-            Transport::TlsTcp | Transport::NativeWss => self.connect_network(password).await,
-            Transport::Ipc => self.connect_ipc(password).await,
+            Transport::TlsTcp | Transport::NativeWss => {
+                on_heap(|| self.connect_network(password)).await
+            }
+            Transport::Ipc => on_heap(|| self.connect_ipc(password)).await,
         }
     }
 
@@ -197,21 +229,24 @@ impl Connection {
             password,
             // Verified-pin only; enrollment is a profile step (§6).
             accept_new_host: false,
-            trusted_pin: Some(self.pin),
+            trusted_pin: self.pin,
+            // Never zero: zero would be no deadline.
             connect_timeout: Some(
-                dial_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                dial_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .max(Duration::from_nanos(1)),
             ),
             handshake_timeout: Some(CONNECT_TOTAL),
-            request_timeout: Some(REQUEST_TIMEOUT),
+            request_timeout: Some(NO_SDK_DEADLINE),
         };
         // Absolute 30 s backstop around the whole auth; the SDK's own
         // `HandshakeTimeout` (same budget, started at handshake begin) is
         // the typed primary outcome, this only fires if it cannot.
         tokio::time::timeout_at(auth_deadline, async {
             if native_wss {
-                Client::connect_ws(opts).await
+                on_heap(|| Client::connect_ws(opts)).await
             } else {
-                Client::connect(opts).await
+                on_heap(|| Client::connect(opts)).await
             }
         })
         .await
@@ -219,9 +254,7 @@ impl Connection {
     }
 
     /// IPC path: the endpoint was validated in `prepare`; a 10 s dial
-    /// deadline inside the absolute 30 s auth budget (the SDK's local
-    /// options carry no handshake deadline, so the outer bound here covers
-    /// the SCRAM frames). One dial, no retry.
+    /// deadline inside the absolute 30 s auth budget. One dial, no retry.
     async fn connect_ipc(self, password: Zeroizing<Vec<u8>>) -> Result<Client, ClientError> {
         let auth_deadline = tokio::time::Instant::now() + CONNECT_TOTAL;
         let opts = ConnectLocalOptions {
@@ -229,20 +262,178 @@ impl Connection {
             username: self.username,
             password,
             accept_new_host: false,
-            trusted_pin: Some(self.pin),
+            trusted_pin: self.pin,
             connect_timeout: Some(DIAL_TIMEOUT),
-            request_timeout: Some(REQUEST_TIMEOUT),
+            handshake_timeout: Some(CONNECT_TOTAL),
+            request_timeout: Some(NO_SDK_DEADLINE),
         };
-        tokio::time::timeout_at(auth_deadline, Client::connect_local(opts))
+        tokio::time::timeout_at(auth_deadline, on_heap(|| Client::connect_local(opts)))
             .await
             .map_err(|_| ClientError::HandshakeTimeout(CONNECT_TOTAL, "scram".into()))?
     }
+}
+
+/// The transport of a profile; plaintext is refused.
+fn classify(profile: &Profile) -> Result<Transport, ShellError> {
+    Ok(match profile.transport_kind()? {
+        ProfileTransport::TlsTcp => Transport::TlsTcp,
+        ProfileTransport::Ipc => Transport::Ipc,
+        ProfileTransport::NativeWss => Transport::NativeWss,
+        ProfileTransport::Plaintext => return Err(ShellError::Plaintext),
+    })
+}
+
+/// Free-function alias of [`Connection::prepare_unpinned`].
+pub(in crate::shell) fn prepare_unpinned(profile: &Profile) -> Result<Connection, ShellError> {
+    Connection::prepare_unpinned(profile)
 }
 
 /// Free-function alias of [`Connection::prepare`] — the parser-facing
 /// form of the pre-dial validation seam.
 pub(in crate::shell) fn prepare(profile: &Profile) -> Result<Connection, ShellError> {
     Connection::prepare(profile)
+}
+
+/// Validated key-login target built from a profile before any secret read
+/// or dial. Carries the key id only; the credential enters separately in
+/// [`KeyConnection::connect_key`].
+#[derive(Debug, Clone)]
+pub(in crate::shell) struct KeyConnection {
+    inner: Connection,
+    kid: String,
+    pin: [u8; 32],
+}
+
+pub(in crate::shell) fn prepare_key(profile: &Profile) -> Result<KeyConnection, ShellError> {
+    let inner = Connection::prepare(profile)?;
+    let kid = profile.kid.clone().ok_or(ShellError::InvalidProfile)?;
+    let pin = inner.pin.ok_or(ShellError::MissingPin)?;
+    Ok(KeyConnection { inner, kid, pin })
+}
+
+impl KeyConnection {
+    /// Dial and run the fresh key-login handshake. Same absolute deadline
+    /// discipline as [`Connection::connect`]: 10 s dial, 30 s whole auth,
+    /// one resolved address, no fallback, no retry.
+    pub(in crate::shell) async fn connect_key(
+        self,
+        credential: CredentialKey,
+    ) -> Result<Client, ClientError> {
+        match self.inner.transport {
+            Transport::TlsTcp | Transport::NativeWss => {
+                on_heap(|| self.connect_key_network(credential)).await
+            }
+            Transport::Ipc => on_heap(|| self.connect_key_ipc(credential)).await,
+        }
+    }
+
+    /// TLS TCP / native WSS key login; mirrors `Connection::connect_network`.
+    async fn connect_key_network(self, credential: CredentialKey) -> Result<Client, ClientError> {
+        let native_wss = self.inner.transport == Transport::NativeWss;
+        let start = tokio::time::Instant::now();
+        let dial_deadline = start + DIAL_TIMEOUT;
+        let auth_deadline = start + CONNECT_TOTAL;
+        let lookup = tokio::net::lookup_host((self.inner.host.as_str(), self.inner.port));
+        let addr = tokio::time::timeout_at(dial_deadline, lookup)
+            .await
+            .map_err(|_| ClientError::ConnectTimeout(DIAL_TIMEOUT))?
+            .map_err(ClientError::from)?
+            .next()
+            .ok_or_else(|| {
+                ClientError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "host resolved to no addresses",
+                ))
+            })?;
+        let opts = KeyConnectOptions {
+            addr,
+            server_name: self.inner.sni,
+            username: self.inner.username,
+            kid: self.kid,
+            credential,
+            trusted_pin: self.pin,
+            canonical_authority: self.inner.authority,
+            origin: None,
+            // Never zero: zero would be no deadline.
+            connect_timeout: Some(
+                dial_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .max(Duration::from_nanos(1)),
+            ),
+            handshake_timeout: Some(CONNECT_TOTAL),
+            request_timeout: Some(NO_SDK_DEADLINE),
+        };
+        tokio::time::timeout_at(auth_deadline, async {
+            if native_wss {
+                on_heap(|| Client::connect_key_ws(opts)).await
+            } else {
+                on_heap(|| Client::connect_key(opts)).await
+            }
+        })
+        .await
+        .map_err(|_| ClientError::HandshakeTimeout(CONNECT_TOTAL, "key_login".into()))?
+    }
+
+    /// IPC key login; mirrors `Connection::connect_ipc`.
+    async fn connect_key_ipc(self, credential: CredentialKey) -> Result<Client, ClientError> {
+        let auth_deadline = tokio::time::Instant::now() + CONNECT_TOTAL;
+        let opts = KeyLocalOptions {
+            addr: self.inner.endpoint,
+            username: self.inner.username,
+            kid: self.kid,
+            credential,
+            trusted_pin: self.pin,
+            canonical_authority: self.inner.authority,
+            origin: None,
+            connect_timeout: Some(DIAL_TIMEOUT),
+            handshake_timeout: Some(CONNECT_TOTAL),
+            request_timeout: Some(NO_SDK_DEADLINE),
+        };
+        tokio::time::timeout_at(auth_deadline, on_heap(|| Client::connect_key_local(opts)))
+            .await
+            .map_err(|_| ClientError::HandshakeTimeout(CONNECT_TOTAL, "key_login".into()))?
+    }
+}
+
+/// Hard cap for a hex credential file; a longer file is refused, never
+/// truncated.
+const MAX_KEY_FILE_BYTES: usize = 4096;
+
+/// A file another account can read or change is refused unread, and the
+/// command that repairs it is written to `stderr`.
+pub(in crate::shell) fn read_credential_file(
+    path: &str,
+    stderr: &mut dyn std::io::Write,
+) -> Result<CredentialKey, ShellError> {
+    let file = std::fs::File::open(path).map_err(|_| ShellError::InvalidSecret)?;
+    if let Some(repair) = shamir_private_dir::private_file_repair(&file, std::path::Path::new(path))
+        .map_err(|_| ShellError::InvalidSecret)?
+    {
+        // The refusal stands whether or not the hint can be written.
+        let _ = writeln!(stderr, "repair the key file with:\n{repair}");
+        return Err(ShellError::KeyFileExposed);
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_KEY_FILE_BYTES + 1));
+    file.take((MAX_KEY_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ShellError::InvalidSecret)?;
+    if bytes.is_empty() || bytes.len() > MAX_KEY_FILE_BYTES {
+        return Err(ShellError::InvalidCredential);
+    }
+    parse_credential(&bytes)
+}
+
+pub(in crate::shell) fn read_credential_prompt(
+    terminal: &dyn Terminal,
+    stderr: &mut dyn std::io::Write,
+) -> Result<CredentialKey, ShellError> {
+    let bytes = crate::shell::terminal::secret::read_key_prompt_with_writer(terminal, stderr)?;
+    parse_credential(&bytes)
+}
+
+fn parse_credential(bytes: &[u8]) -> Result<CredentialKey, ShellError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ShellError::InvalidCredential)?;
+    CredentialKey::from_hex(text).map_err(|_| ShellError::InvalidCredential)
 }
 
 /// Map a completed-request or handshake [`ClientError`] onto the bounded
@@ -253,19 +444,41 @@ pub(in crate::shell) fn prepare(profile: &Profile) -> Result<Connection, ShellEr
 pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
     match error {
         // Sent and no response within the deadline: outcome unknown (§6).
-        ClientError::RequestTimeout(_) => ShellError::Timeout,
+        ClientError::RequestTimeout(..) => ShellError::Timeout,
         // A bad password or proof makes the SERVER close the wire without
         // any error frame (server handshake: the proof-rejection path runs
         // its bounded close/shutdown and returns), so the client observes a
         // typed peer EOF/close at the `read auth_ok` phase. That typed EOF
         // IS the credentials outcome — Authentication, not a transport
         // outage. Any other transport phase stays a connection failure.
+        // A REST request left and no reply arrived: never resent.
+        ClientError::RestOutcomeUnknown { .. } => ShellError::OutcomeUnknown,
+        // The REST listener refused: only the status class is classified.
+        ClientError::RestStatus { status: 401, .. } => ShellError::PrimaryLoginRequired,
+        ClientError::RestStatus { status: 403, .. } => ShellError::Denied,
+        ClientError::RestStatus { .. } => ShellError::Server,
         ClientError::Transport {
-            context: "read auth_ok",
+            context: "read auth_ok" | "read key login challenge" | "read key login grant",
             source: FrameError::PeerEof | FrameError::PeerClose,
         } => ShellError::Authentication,
-        // Identity rotation pending: hard shell-policy refusal (§3.2/§6).
-        ClientError::IdentityRotationPending { .. } => ShellError::PinMismatch,
+        // Session-level invalidation after a successful connect (typed
+        // server code): the authenticated session is gone; re-login.
+        ClientError::PrimaryLoginRequired => ShellError::PrimaryLoginRequired,
+        // Malformed private key material (64 ASCII hex digits expected);
+        // the detail string is dropped, never reproduced.
+        ClientError::InvalidCredential(_) | ClientError::CredentialSigner(_) => {
+            ShellError::InvalidCredential
+        }
+        // Every shell dial pins, so this is the missing-pin refusal.
+        ClientError::UnknownServer { .. } => ShellError::MissingPin,
+        ClientError::InvalidPassword(_) => ShellError::PasswordPolicy,
+        // This session changed the password, so the server ended it.
+        ClientError::ConnectionClosed(CloseCause::PasswordChanged, _) => {
+            ShellError::PrimaryLoginRequired
+        }
+        // A changed identity, pending rotation included: hard shell-policy
+        // refusal (§3.2/§6).
+        ClientError::ServerIdentityChanged(_) => ShellError::PinMismatch,
         // Native WSS upgrade rejected BEFORE SCRAM: dial_ws.rs wraps the
         // typed tungstenite error under `Handshake.source` — a connection
         // failure, not an authentication failure. Real SCRAM failures
@@ -285,32 +498,43 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
         ClientError::ConnectTimeout(_) | ClientError::HandshakeTimeout(..) => {
             ShellError::Connection
         }
-        ClientError::ConnectionClosed(CloseCause::PeerClosed {
-            code: 4010..=4012, ..
-        }) => ShellError::Authentication,
         // Transport/TLS framing failures, typed and local.
         ClientError::Io(_)
         | ClientError::Tls { .. }
         | ClientError::Transport { .. }
-        | ClientError::ConnectionClosed(_) => ShellError::Connection,
+        | ClientError::ConnectionClosed(..)
+        | ClientError::RestNotSent { .. } => ShellError::Connection,
         // Typed replication-quarantine refusal: the SDK's response mapper
         // rewrites the server's stable `resync_required` code into this
         // variant BEFORE the shell sees it, so the `Db` code match below
         // never fires for it — classify the variant directly (the typed
         // `resync_required` outcome, exit 5).
         ClientError::ResyncRequired { .. } => ShellError::ResyncRequired,
+        // A refusal behind which writes may have run: its code alone would
+        // invite a repeat. `cancelled` says so itself.
+        ClientError::Db {
+            ref code,
+            outcome: LostOutcome::Unknown,
+            ..
+        } if code != "cancelled" => ShellError::OutcomeUnknown,
         // Envelope or DB error: only the allowlisted stable codes are
         // classified; the code/message strings are never carried onward.
-        ClientError::Server { code } | ClientError::Db { code, .. } => server_code(&code),
+        ClientError::Server { code, .. } | ClientError::Db { code, .. } => server_code(&code),
         // Profile-shaped input problem (username normalisation).
         ClientError::InvalidUsername(_) => ShellError::InvalidProfile,
+        // A commit whose outcome is known to be unknown, or an abort.
+        ClientError::TransactionOutcome(info)
+            if info.status == TransactionStatus::Indeterminate =>
+        {
+            ShellError::Timeout
+        }
+        ClientError::TransactionOutcome(_) => ShellError::TransactionAborted,
         // Local request-construction failures: server-side classification
         // (exit 5), no detail forwarded.
         ClientError::Protocol(_)
         | ClientError::Encode(_)
         | ClientError::Decode(_)
         | ClientError::RequestIdMismatch { .. }
-        | ClientError::TransactionOutcome(_)
         | ClientError::AsOfVisibilityTimeout { .. }
         | ClientError::AsOfFutureVersion { .. }
         | ClientError::AsOfReopenRequired { .. }
@@ -318,16 +542,6 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
         | ClientError::VisibilityWaitInvalid { .. }
         | ClientError::WriteCommittedVisibilityPending { .. }
         | ClientError::IdEncodingWithRefs { .. } => ShellError::Server,
-        // REST and token upgrade errors use status for generic auth/policy
-        // failures. Structured 400/403 denials reach the Db arm above.
-        ClientError::InvalidToken | ClientError::Http { status: 401, .. } => {
-            ShellError::Authentication
-        }
-        ClientError::Http { status: 403, .. } => ShellError::Denied,
-        // REST server answered 408 AFTER the request was dispatched:
-        // post-send timeout, outcome unknown (§6) — not generic exit 5.
-        ClientError::Http { status: 408, .. } => ShellError::Timeout,
-        ClientError::Http { .. } => ShellError::Server,
     }
 }
 
@@ -341,7 +555,7 @@ fn handshake_source(source: Option<Box<dyn std::error::Error + Send + Sync>>) ->
         Ok(error) => match &*error {
             // The wire authentication failure (unknown user, bad password,
             // bad proof, lockout — spec §14.1 collapse set).
-            ConnectError::AuthFailed => ShellError::Authentication,
+            ConnectError::AuthFailed | ConnectError::LoginRefused => ShellError::Authentication,
             // Client-side server-identity/proof failures: pin-class hard
             // refusals (mismatch semantics, §3.2/§6).
             ConnectError::ServerIdentityChanged
@@ -353,6 +567,8 @@ fn handshake_source(source: Option<Box<dyn std::error::Error + Send + Sync>>) ->
                 ShellError::Server
             }
             ConnectError::UnsupportedVersion => ShellError::Unsupported,
+            ConnectError::HandshakeVersionMismatch => ShellError::Unsupported,
+            ConnectError::ChallengeLayout => ShellError::ChallengeLayout,
             // Every other handshake cause (KDF limits, input, storage, …)
             // stays inside the authentication/connection boundary without
             // forwarding its text.
@@ -366,15 +582,13 @@ fn handshake_source(source: Option<Box<dyn std::error::Error + Send + Sync>>) ->
 /// generic server error — the arbitrary code string is never reproduced.
 fn server_code(code: &str) -> ShellError {
     match code {
-        "permission_denied" | "access_denied" | "token_database_denied" | "token_read_only"
-        // REST-only token used on the token WSS upgrade: the server's
-        // typed 403 `token_channel_denied` decoded by the SDK as `Db`
-        // (transport/token/status.rs) — permission refusal (§5 exit 4).
-        | "token_channel_denied" => ShellError::Denied,
-        "token_request_denied" => ShellError::TokenRequestDenied,
+        "permission_denied" | "access_denied" => ShellError::Denied,
         // Typed P2 point-read miss (`DbResponse::Error` code `not_found`).
         "not_found" => ShellError::NotFound,
-        "not_supported" => ShellError::Unsupported,
+        // Unsupported-operation refusals render as the canonical numeric
+        // label (FK1 §15): the SDK folds `not_supported` to
+        // `unsupported_operation`.
+        "not_supported" | "unsupported_operation" => ShellError::Unsupported,
         // Typed ACL-mutation refusals (§4.5/§5): each keeps its own stable
         // code and a fixed local message; the server text is never echoed.
         "invalid_owner" => ShellError::InvalidOwner,
@@ -385,14 +599,13 @@ fn server_code(code: &str) -> ShellError {
         "unknown_db" => ShellError::UnknownDb,
         // Session-level invalidation after a successful connect: the
         // authenticated session is gone; re-login required.
-        "session_expired" | "session_invalidated" | "token_revoked" | "token_expired" => {
-            ShellError::Authentication
-        }
+        "session_expired" | "session_invalidated" => ShellError::Authentication,
         // Typed bounded server conditions (§5 server-error class, exit 5,
         // each with its own stable code and fixed local message; the
         // arbitrary server text is never echoed):
         // missing table, replication quarantine, oversized result.
         "unknown_table" => ShellError::UnknownTable,
+        "tx_rollback_only" => ShellError::TransactionRollbackOnly,
         "resync_required" => ShellError::ResyncRequired,
         "result_too_large" => ShellError::ResultTooLarge,
         // Read-only follower write refusal (§6 "follower behavior": the
@@ -410,16 +623,34 @@ fn server_code(code: &str) -> ShellError {
         "export_scope_denied" => ShellError::Denied,
         // Invalid form/scope, unsupported scope, unavailable scope, and the
         // internal codec error deliberately use the fixed generic server outcome.
-        "online_export_invalid_scope" | "online_export_unsupported" | "online_export_scope_unavailable"
-        | "online_export_invalid_form" | "internal_error" => ShellError::Server,
-        "online_export_unavailable" | "online_export_not_configured" => ShellError::ExportUnavailable,
+        "online_export_invalid_scope"
+        | "online_export_unsupported"
+        | "online_export_scope_unavailable"
+        | "online_export_invalid_form"
+        | "internal_error" => ShellError::Server,
+        "online_export_unavailable" | "online_export_not_configured" => {
+            ShellError::ExportUnavailable
+        }
         "online_export_not_found" => ShellError::ExportNotFound,
 
         "schema_migration_follower_read_only" => ShellError::SchemaMigrationFollowerReadOnly,
+        "schema_migration_in_progress" => ShellError::SchemaMigrationInProgress,
+        "schema_migration_in_doubt" => ShellError::SchemaMigrationInDoubt,
+        "schema_migration_checksum_mismatch" => ShellError::SchemaMigrationChecksumMismatch,
+        "schema_migration_gap" => ShellError::SchemaMigrationGap,
+        "schema_migration_predecessor_mismatch" => ShellError::SchemaMigrationPredecessorMismatch,
+        "schema_migration_durability_unavailable" => {
+            ShellError::SchemaMigrationDurabilityUnavailable
+        }
+        "schema_migration_postcondition_failed" => ShellError::SchemaMigrationPostconditionFailed,
+        "schema_migration_identity_mismatch" => ShellError::SchemaMigrationIdentityMismatch,
+        "schema_migration_operation_deferred" => ShellError::SchemaMigrationOperationDeferred,
         // The VICTIM side of a cooperative cancellation: this session's own
         // batch was cancelled by another operator. Its effects may be partial,
         // so it is its own typed refusal, not a generic server failure.
         "cancelled" => ShellError::Cancelled,
+        // A nesting bound refused the request: the command must be simpler.
+        "nesting_too_deep" => ShellError::NestingTooDeep,
         _ => ShellError::Server,
     }
 }

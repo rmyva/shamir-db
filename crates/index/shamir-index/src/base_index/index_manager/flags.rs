@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use bytes::Bytes;
 use futures::StreamExt;
 use shamir_storage::error::DbResult;
 use shamir_storage::types::{RecordKey, Store};
@@ -12,6 +11,7 @@ use shamir_types::types::record_id::RecordId;
 use crate::base_index::index_record_key::IndexRecordKey;
 use crate::base_index::write_barrier_flags::WriteBarrierFlags;
 use crate::base_index::write_barrier_flags::{REGULAR_INDEX_EXISTS, UNIQUE_INDEX_EXISTS};
+use crate::durable_family::{self, FAMILY_HASH_DROP, FAMILY_HASH_RENAME, MAX_TOMBSTONE_BYTES};
 
 use super::inner::{HashRenameTombstone, IndexManager};
 
@@ -41,11 +41,10 @@ impl IndexManager {
     // reuse.
     //
     // Tombstone shape: `Vec<(u64, Option<String>)>` (id, op_id — #1051)
-    // serialized via bincode under `system:idx_drop` (regular) /
-    // `system:uidx_drop` (unique). A separate key was chosen over extending
-    // `IndexInfo`'s serialized shape to avoid touching `IndexInfo::decode_bytes`'s delicate
-    // bincode forward-compat fallback chain (current-shape → pre-`state`
-    // legacy shape). An absent key or empty vec means "no in-progress drops".
+    // framed by `crate::durable_family` (family `FAMILY_HASH_DROP`) under
+    // `system:idx_drop` (regular) / `system:uidx_drop` (unique). A separate key
+    // was chosen over extending `IndexInfo`'s serialized shape to avoid
+    // changing its persisted record.
     //
     // **CRITICAL**: the key names `"idx_drop"` and `"uidx_drop"` are short by
     // design — `RecordId::system(name)` truncates `name` to 12 bytes, so the
@@ -63,9 +62,8 @@ impl IndexManager {
             map.iter().map(|(&k, v)| (k, v.clone())).collect()
         };
         let key = RecordId::system("idx_drop").to_bytes();
-        let bytes = bincode::serialize(&snapshot)
-            .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
-        self.info_store.set(key.into(), Bytes::from(bytes)).await?;
+        let bytes = durable_family::seal(FAMILY_HASH_DROP, &snapshot)?;
+        self.info_store.set(key.into(), bytes).await?;
         Ok(())
     }
 
@@ -77,9 +75,8 @@ impl IndexManager {
             map.iter().map(|(&k, v)| (k, v.clone())).collect()
         };
         let key = RecordId::system("uidx_drop").to_bytes();
-        let bytes = bincode::serialize(&snapshot)
-            .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
-        self.info_store.set(key.into(), Bytes::from(bytes)).await?;
+        let bytes = durable_family::seal(FAMILY_HASH_DROP, &snapshot)?;
+        self.info_store.set(key.into(), bytes).await?;
         Ok(())
     }
 
@@ -87,9 +84,11 @@ impl IndexManager {
     /// an empty `Vec` if the key is absent (`NotFound`) or contains an empty vec —
     /// both mean "no in-progress drops".
     ///
-    /// #1051 backward compatibility: tries to deserialize as `Vec<(u64, Option<String>)>`
-    /// first (new format with op_id). If that fails, falls back to `Vec<u64>` (old format
-    /// without op_id), treating all entries as having `op_id = None`.
+    /// Only the current framing is decoded. The pre-#1051 `Vec<u64>` shape and
+    /// the bare `bincode` `Vec<(u64, Option<String>)>` shape are REFUSED with a
+    /// typed `DbError::Codec` naming the unsupported old format: the alpha has
+    /// no in-place upgrade, so a stale tombstone must fail closed instead of
+    /// being reinterpreted (design §3.1).
     pub(in crate::base_index) async fn load_dropping_set(
         &self,
         is_unique: bool,
@@ -102,7 +101,7 @@ impl IndexManager {
     /// to write SucceededViaCrashRecovery status for recovered hash DROP operations.
     /// Returns an empty `Vec` if the key is absent or contains an empty vec.
     ///
-    /// #1051 backward compatibility: see `load_dropping_set`.
+    /// Old-format records are refused: see `load_dropping_set`.
     pub async fn load_dropping_set_standalone(
         is_unique: bool,
         info_store: &Arc<dyn Store>,
@@ -114,20 +113,17 @@ impl IndexManager {
                 if bytes.is_empty() {
                     return Ok(Vec::new());
                 }
-                // Try new format first: Vec<(u64, Option<String>)>
-                match bincode::deserialize::<Vec<(u64, Option<String>)>>(&bytes) {
-                    Ok(new_format) => Ok(new_format),
-                    Err(_) => {
-                        // Fall back to old format: Vec<u64> (pre-#1051)
-                        let old_format: Vec<u64> = bincode::deserialize(&bytes).map_err(|e| {
-                            shamir_storage::error::DbError::Codec(format!(
-                                "system:{key_str} decode failed: {e}"
-                            ))
-                        })?;
-                        // Convert to new format with op_id = None
-                        Ok(old_format.into_iter().map(|id| (id, None)).collect())
-                    }
-                }
+                // One format, one decoder: the `bincode`-era `Vec<u64>` list and
+                // the bare `Vec<(u64, Option<String>)>` list are both refused
+                // with a typed error naming the old format (see
+                // `crate::durable_family`). There is no "try new, then legacy"
+                // dispatch.
+                durable_family::open::<Vec<(u64, Option<String>)>>(
+                    FAMILY_HASH_DROP,
+                    &format!("system:{key_str}"),
+                    &bytes,
+                    MAX_TOMBSTONE_BYTES,
+                )
             }
             Err(shamir_storage::error::DbError::NotFound(_)) => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -211,9 +207,8 @@ impl IndexManager {
         // Persist first.
         let key_str = if is_unique { "uidx_drop" } else { "idx_drop" };
         let key = RecordId::system(key_str).to_bytes();
-        let bytes = bincode::serialize(&snapshot)
-            .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
-        self.info_store.set(key.into(), Bytes::from(bytes)).await?;
+        let bytes = durable_family::seal(FAMILY_HASH_DROP, &snapshot)?;
+        self.info_store.set(key.into(), bytes).await?;
         // Only now update in-memory.
         {
             let mut map = Self::lock_ddl_guard(dropping);
@@ -328,9 +323,10 @@ impl IndexManager {
     // on restart (it needs the record stream + interner for a backfill, so
     // it cannot live on `IndexManager`).
     //
-    // Tombstone shape: `Vec<HashRenameTombstone>` serialized via bincode
-    // under `system:idx_ren` (regular) / `system:uidx_ren` (unique). An
-    // absent key or empty vec means "no in-progress renames".
+    // Tombstone shape: `Vec<HashRenameTombstone>` framed by
+    // `crate::durable_family` (family `FAMILY_HASH_RENAME`) under
+    // `system:idx_ren` (regular) / `system:uidx_ren` (unique). An absent key or
+    // empty vec means "no in-progress renames".
     //
     // **CRITICAL** (the hard-won #959 collision lesson): `RecordId::system(name)`
     // truncates `name` to 12 bytes (see `shamir_types::types::record_id::system`).
@@ -363,9 +359,8 @@ impl IndexManager {
             map.values().cloned().collect()
         };
         let key = RecordId::system("idx_ren").to_bytes();
-        let bytes = bincode::serialize(&snapshot)
-            .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
-        self.info_store.set(key.into(), Bytes::from(bytes)).await?;
+        let bytes = durable_family::seal(FAMILY_HASH_RENAME, &snapshot)?;
+        self.info_store.set(key.into(), bytes).await?;
         Ok(())
     }
 
@@ -377,9 +372,8 @@ impl IndexManager {
             map.values().cloned().collect()
         };
         let key = RecordId::system("uidx_ren").to_bytes();
-        let bytes = bincode::serialize(&snapshot)
-            .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
-        self.info_store.set(key.into(), Bytes::from(bytes)).await?;
+        let bytes = durable_family::seal(FAMILY_HASH_RENAME, &snapshot)?;
+        self.info_store.set(key.into(), bytes).await?;
         Ok(())
     }
 
@@ -395,11 +389,12 @@ impl IndexManager {
                 if bytes.is_empty() {
                     return Ok(Vec::new());
                 }
-                bincode::deserialize::<Vec<HashRenameTombstone>>(&bytes).map_err(|e| {
-                    shamir_storage::error::DbError::Codec(format!(
-                        "system:{key_str} decode failed: {e}"
-                    ))
-                })
+                durable_family::open::<Vec<HashRenameTombstone>>(
+                    FAMILY_HASH_RENAME,
+                    &format!("system:{key_str}"),
+                    &bytes,
+                    MAX_TOMBSTONE_BYTES,
+                )
             }
             Err(shamir_storage::error::DbError::NotFound(_)) => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -472,9 +467,8 @@ impl IndexManager {
         };
         let key_str = if is_unique { "uidx_ren" } else { "idx_ren" };
         let key = RecordId::system(key_str).to_bytes();
-        let bytes = bincode::serialize(&snapshot)
-            .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
-        self.info_store.set(key.into(), Bytes::from(bytes)).await?;
+        let bytes = durable_family::seal(FAMILY_HASH_RENAME, &snapshot)?;
+        self.info_store.set(key.into(), bytes).await?;
         {
             let mut map = Self::lock_ddl_guard(renaming);
             map.remove(&old_name_interned);
@@ -507,9 +501,8 @@ impl IndexManager {
         };
         let key_str = if is_unique { "uidx_ren" } else { "idx_ren" };
         let key = RecordId::system(key_str).to_bytes();
-        let empty = bincode::serialize(&Vec::<HashRenameTombstone>::new())
-            .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
-        self.info_store.set(key.into(), Bytes::from(empty)).await?;
+        let empty = durable_family::seal(FAMILY_HASH_RENAME, &Vec::<HashRenameTombstone>::new())?;
+        self.info_store.set(key.into(), empty).await?;
         {
             let mut map = Self::lock_ddl_guard(renaming);
             map.clear();
@@ -629,16 +622,13 @@ impl IndexManager {
         // ── Clear both tombstones ────────────────────────────────────────
         // Write empty Vec<(u64, Option<String>)> for both keys (cheaper than a remove, and
         // the load path treats empty-vec and NotFound identically).
-        let empty = bincode::serialize(&Vec::<(u64, Option<String>)>::new())
-            .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
+        let empty = durable_family::seal(FAMILY_HASH_DROP, &Vec::<(u64, Option<String>)>::new())?;
         let key_regular = RecordId::system("idx_drop").to_bytes();
         self.info_store
-            .set(key_regular.into(), Bytes::from(empty.clone()))
+            .set(key_regular.into(), empty.clone())
             .await?;
         let key_unique = RecordId::system("uidx_drop").to_bytes();
-        self.info_store
-            .set(key_unique.into(), Bytes::from(empty))
-            .await?;
+        self.info_store.set(key_unique.into(), empty).await?;
 
         // Sync in-memory flags one more time after recovery.
         self.sync_flags();

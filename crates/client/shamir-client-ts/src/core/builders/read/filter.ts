@@ -20,6 +20,7 @@ import type {
   FilterExprValue,
   CondValue,
   ValueCompareOp,
+  EventField,
 } from '../../types/read/filter.js';
 
 /** Normalise a field spec (bare string or path array) to the wire form. */
@@ -368,6 +369,17 @@ export function param(name: string): { $param: string } {
   return { $param: name };
 }
 
+// ── Subscription event ──────────────────────────────────────────────
+
+/**
+ * A member of the event behind a `batch` or `call` subscription delivery:
+ * the changed table, `"put"`/`"delete"`, the hex record key or the commit
+ * version. Refused outside such a delivery.
+ */
+export function event(field: EventField): { $event: EventField } {
+  return { $event: field };
+}
+
 // ── Value references ────────────────────────────────────────────────
 
 /**
@@ -477,37 +489,16 @@ export function bin(bytes: Uint8Array | number[]): Uint8Array {
 /**
  * u64 filter literal. Mirrors Rust `lit_u64` (`filter_value.rs`).
  *
- * Unified u64 contract (FG-1): values representable in `i64`
- * (`<= 9223372036854775807`) stay a `number` (unchanged, msgpack-safe
- * integer). Values above `i64::MAX` become their EXACT decimal `string` —
- * matching how Rust `Value::Big` / `QueryValue::Big` serialises on the wire
- * (`serializer.serialize_str(&b.to_string())`) and how Rust
- * `FilterValue::String(v.to_string())` represents the same overflow case.
- *
- * JS strings are exact for arbitrary-precision decimal text, so no `bigint`
- * is needed on this side for correctness (the value only needs a wire
- * representation here, never arithmetic). The old behaviour wrapped via
- * `Number(v)`, silently losing precision above `2^53` AND sign-flipping
- * above `i64::MAX`; that silent data corruption is gone.
- *
- * NO runtime range checks are added — no throw.
+ * A `bigint` keeps its exact value: a safe integer comes back as a `number`,
+ * a larger one stays a `bigint`, so a written value stores it exactly. In a
+ * filter one above `i64::MAX` is sent as its decimal text (a literal has no
+ * unsigned form; the server compares such text with a stored number by value).
+ * A `number` passes through: one that cannot be exact is refused when the
+ * request is lowered.
  */
-export function litU64(v: bigint | number): number | string {
-  if (typeof v === 'bigint') {
-    if (v <= 9223372036854775807n) {
-      return Number(v);
-    }
-    return v.toString();
-  }
-  // number input: in the safe i64 range it passes through unchanged; a
-  // `number` already above i64::MAX (only reachable via lossy callers) is
-  // emitted as its exact decimal text to stay lossless.
-  if (v <= 9223372036854775807) {
-    return v;
-  }
-  // Above i64::MAX the number is emitted as its exact decimal string (no
-  // further-precision `Number()` round-trip).
-  return v.toString();
+export function litU64(v: bigint | number): number | bigint {
+  if (typeof v !== 'bigint') return v;
+  return v <= BigInt(Number.MAX_SAFE_INTEGER) && v >= BigInt(Number.MIN_SAFE_INTEGER) ? Number(v) : v;
 }
 
 // ── Logical combinators ──────────────────────────────────────────────
@@ -589,6 +580,7 @@ export const filter = {
   queryRef,
   ref,
   param,
+  event,
   fn,
   expr,
   cond,

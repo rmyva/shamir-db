@@ -196,7 +196,9 @@ impl VersionedOverlay {
     /// snapshots or by the overlay-aware read path; removing them would
     /// cause data loss.
     ///
-    /// Scans the version-major range one candidate at a time.
+    /// Captures the eligible version-major prefix in ONE range pass, then erases
+    /// each captured entry by identity (a per-entry reseek after the cursor key
+    /// was erased is a failed predecessor search in `scc`, super-linear overall).
     pub fn gc_upto(&self, durable_watermark: u64, floor: u64) {
         let threshold = durable_watermark.min(floor);
         if threshold == 0 {
@@ -207,25 +209,20 @@ impl VersionedOverlay {
     }
 
     fn gc_candidates(&self, threshold: u64, mut visit: impl FnMut(u64, &RecordKey)) {
-        let mut cursor: Option<(u64, RecordKey)> = None;
-        loop {
-            let candidate = {
-                let guard = scc::Guard::new();
-                let lower = cursor.clone().map_or(Unbounded, Excluded);
-                let upper = threshold
-                    .checked_add(1)
-                    .map(|v| Excluded((v, RecordKey::from_slice(b""))))
-                    .unwrap_or(Unbounded);
-                self.by_version
-                    .range((lower, upper), &guard)
-                    .next()
-                    .map(|(key, entry)| (key.clone(), Arc::clone(entry)))
-            };
-            let Some(((version, key), entry)) = candidate else {
-                break;
-            };
+        let lower: std::ops::Bound<(u64, RecordKey)> = Unbounded;
+        let upper = threshold
+            .checked_add(1)
+            .map(|v| Excluded((v, RecordKey::from_slice(b""))))
+            .unwrap_or(Unbounded);
+        let candidates: Vec<((u64, RecordKey), Arc<OverlayEntry>)> = {
+            let guard = scc::Guard::new();
+            self.by_version
+                .range((lower, upper), &guard)
+                .map(|(key, entry)| (key.clone(), Arc::clone(entry)))
+                .collect()
+        };
+        for ((version, key), entry) in candidates {
             visit(version, &key);
-            cursor = Some((version, key.clone()));
             self.remove_if_current(&(key, version), Some(&entry));
         }
     }

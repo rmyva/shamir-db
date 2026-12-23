@@ -13,4 +13,4 @@ pub use config::diagnostics::{
 };
 pub(crate) use policy::maintenance_lock;
 pub(crate) use policy::transactions_config;
-pub use policy::{service, tokens, version};
+pub use policy::{offline_access, quarantine_release, service, superuser_recovery, version};

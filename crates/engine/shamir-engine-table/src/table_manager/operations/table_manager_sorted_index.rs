@@ -1,13 +1,78 @@
 use futures::StreamExt;
 use shamir_storage::error::DbResult;
+use shamir_types::record_view::RecordView;
 use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::InnerValue;
 
 use crate::index_metrics::{observe_build, IndexMetricKind};
+use crate::support::storage::record_cow::RecordCow;
 use crate::table_manager::TableManager;
 use shamir_engine_repo::RepoWritePermit;
 use shamir_index::base_index::sorted_index_manager::SortedIndexDefinition;
+use shamir_index::base_index::write_barrier_flags::REGULAR_INDEX_CREATE;
+use shamir_index::state::IndexState;
+use shamir_tunables::store_defaults::FULL_SCAN_BATCH;
 
 impl TableManager {
+    /// Whether every row holds a value the sorted index posts. An index loaded
+    /// from disk is counted once, with writers held out; `false` while that
+    /// count cannot start (DDL running).
+    pub(crate) async fn prove_sorted_index_rows(&self, name_interned: u64) -> DbResult<bool> {
+        let indexes = self.sorted_indexes();
+        if !indexes.row_proof_open(name_interned) {
+            return Ok(indexes.holds_every_row(name_interned));
+        }
+        let Some(def) = indexes
+            .find_by_name_interned(name_interned)
+            .filter(|def| def.state == IndexState::Ready)
+        else {
+            return Ok(false);
+        };
+        self.ensure_repo_readable()?;
+        if self.ensure_attached().is_err() {
+            return Ok(false);
+        }
+        let Some(_permit) = self.write_domain.try_admit() else {
+            return Ok(false);
+        };
+        let Ok(admission) = self.ddl_admission.clone().try_lock_owned() else {
+            return Ok(false);
+        };
+        let _barrier = self
+            .raise_write_barrier(REGULAR_INDEX_CREATE, admission)
+            .await;
+        if !indexes.row_proof_open(name_interned) {
+            return Ok(indexes.holds_every_row(name_interned));
+        }
+        let mut every_row = true;
+        let stream = self.list_stream(FULL_SCAN_BATCH);
+        futures::pin_mut!(stream);
+        'rows: while let Some(batch) = stream.next().await {
+            for (_, row) in batch? {
+                let posts = match row {
+                    RecordCow::Borrowed(bytes) => match RecordView::new(&bytes) {
+                        Ok(view) => indexes.posts_value(&def.field_path, &view)?,
+                        Err(_) => match InnerValue::from_bytes(bytes.as_ref()) {
+                            Ok(record) => indexes.posts_value(&def.field_path, &record)?,
+                            Err(_) => false,
+                        },
+                    },
+                    RecordCow::Owned(record) => indexes.posts_value(&def.field_path, &record)?,
+                };
+                if !posts {
+                    every_row = false;
+                    break 'rows;
+                }
+            }
+        }
+        // No published write is newer than this.
+        let version = self.changefeed.as_ref().map_or(u64::MAX, |feed| {
+            feed.gate.version_allocation_high_water_mark()
+        });
+        indexes.record_row_count(name_interned, every_row, version);
+        Ok(indexes.holds_every_row(name_interned))
+    }
+
     /// Register a new sorted (B-tree-by-value) index over a single
     /// scalar field, then backfill it from existing records.
     ///
@@ -204,7 +269,11 @@ impl TableManager {
         // documented gap (mirrors the pre-existing `create_sorted_index`
         // doc's "cancel-safe: NO" note) — automatic base_index-family
         // self-healing is out of scope for this task.
-        let stream = self.list_stream(1000);
+        // Task #2202: shared backfill scan source (serial fallback for small
+        // estimates, parallel key-range chunks for a large MVCC table); the
+        // write barrier + lock above and the ordered stream contract below
+        // are unchanged.
+        let stream = self.backfill_record_stream(1000, None);
         futures::pin_mut!(stream);
         // P1-4 (#969): periodic progress log so an operator watching logs can
         // see the DDL is progressing, not hung, during a long backfill scan.

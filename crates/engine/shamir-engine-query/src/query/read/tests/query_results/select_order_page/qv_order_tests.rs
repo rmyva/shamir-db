@@ -9,12 +9,15 @@
 //! apply_distinct / apply_select legacy path) have been replaced with
 //! concrete assertions against known-correct QueryValue results.
 
+use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::QueryValue;
 
+use super::helpers::{empty_slot_keys, field_path, order_asc, order_desc, order_item_asc};
 use crate::query::read::exec::{apply_distinct_qv, apply_pagination};
 use crate::query::read::order::apply_order_by_qv;
 use crate::query::read::{NullsOrder, OrderBy, OrderByItem, OrderDirection, Pagination};
+use shamir_query_types::read::FieldTarget;
 
 /// Helper: build a QueryValue map from key-value pairs.
 pub(in crate::query::read::tests) fn qv_map(pairs: &[(&str, QueryValue)]) -> QueryValue {
@@ -170,8 +173,9 @@ fn order_by_qv_int_asc() {
         qv_map(&[("age", QueryValue::Int(30))]),
     ];
 
-    let order = OrderBy::asc("age");
-    apply_order_by_qv(&mut qvs, &order);
+    let interner = Interner::default();
+    let order = order_asc(&interner, "age");
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
 
     assert_eq!(qvs[0]["age"], QueryValue::Int(25));
     assert_eq!(qvs[1]["age"], QueryValue::Int(30));
@@ -186,8 +190,9 @@ fn order_by_qv_int_desc() {
         qv_map(&[("age", QueryValue::Int(30))]),
     ];
 
-    let order = OrderBy::desc("age");
-    apply_order_by_qv(&mut qvs, &order);
+    let interner = Interner::default();
+    let order = order_desc(&interner, "age");
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
 
     assert_eq!(qvs[0]["age"], QueryValue::Int(35));
     assert_eq!(qvs[1]["age"], QueryValue::Int(30));
@@ -202,8 +207,9 @@ fn order_by_qv_f64() {
         qv_map(&[("v", QueryValue::F64(2.25))]),
     ];
 
-    let order = OrderBy::asc("v");
-    apply_order_by_qv(&mut qvs, &order);
+    let interner = Interner::default();
+    let order = order_asc(&interner, "v");
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
 
     assert_eq!(qvs[0]["v"], QueryValue::F64(1.0));
     assert_eq!(qvs[1]["v"], QueryValue::F64(2.25));
@@ -219,8 +225,9 @@ fn order_by_qv_mixed_int_float() {
         qv_map(&[("v", QueryValue::F64(0.5))]),
     ];
 
-    let order = OrderBy::asc("v");
-    apply_order_by_qv(&mut qvs, &order);
+    let interner = Interner::default();
+    let order = order_asc(&interner, "v");
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
 
     assert_eq!(qvs[0]["v"], QueryValue::F64(0.5));
     assert_eq!(qvs[1]["v"], QueryValue::Int(1));
@@ -236,8 +243,9 @@ fn order_by_qv_string() {
         qv_map(&[("s", QueryValue::Str("banana".into()))]),
     ];
 
-    let order = OrderBy::asc("s");
-    apply_order_by_qv(&mut qvs, &order);
+    let interner = Interner::default();
+    let order = order_asc(&interner, "s");
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
 
     assert_eq!(qvs[0]["s"], QueryValue::Str("apple".into()));
     assert_eq!(qvs[1]["s"], QueryValue::Str("banana".into()));
@@ -253,12 +261,13 @@ fn order_by_qv_null_first_last() {
             qv_map(&[("v", QueryValue::Int(5))]),
         ];
 
+        let interner = Interner::default();
         let order = OrderBy::new([OrderByItem {
-            field: vec!["v".into()],
+            field: FieldTarget::Source(field_path(&interner, &["v"])),
             direction: OrderDirection::Asc,
             nulls: Some(nulls),
         }]);
-        apply_order_by_qv(&mut qvs, &order);
+        apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
 
         match nulls {
             NullsOrder::First => {
@@ -284,12 +293,13 @@ fn order_by_qv_desc_nulls_first_last() {
             qv_map(&[("v", QueryValue::Int(5))]),
         ];
 
+        let interner = Interner::default();
         let order = OrderBy::new([OrderByItem {
-            field: vec!["v".into()],
+            field: FieldTarget::Source(field_path(&interner, &["v"])),
             direction: OrderDirection::Desc,
             nulls: Some(nulls),
         }]);
-        apply_order_by_qv(&mut qvs, &order);
+        apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
 
         match nulls {
             NullsOrder::First => {
@@ -316,8 +326,9 @@ fn order_by_qv_dec_numeric() {
         qv_map(&[("d", QueryValue::Dec("2.0".parse().unwrap()))]),
     ];
 
-    let order = OrderBy::asc("d");
-    apply_order_by_qv(&mut qvs, &order);
+    let interner = Interner::default();
+    let order = order_asc(&interner, "d");
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
 
     // Numeric order: 2.0 < 9.0 < 10.0
     let extract_dec_str = |qv: &QueryValue| match qv {
@@ -344,8 +355,9 @@ fn order_by_qv_bin_is_unsortable() {
         ]),
     ];
 
-    let order = OrderBy::asc("b");
-    apply_order_by_qv(&mut qvs, &order);
+    let interner = Interner::default();
+    let order = order_asc(&interner, "b");
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
 
     // Insertion order preserved (both are "Other")
     assert_eq!(qvs[0]["n"], QueryValue::Int(2));
@@ -354,6 +366,7 @@ fn order_by_qv_bin_is_unsortable() {
 
 #[test]
 fn order_by_qv_multiple_fields() {
+    let interner = Interner::default();
     let mut qvs = vec![
         qv_map(&[
             ("city", QueryValue::Str("NYC".into())),
@@ -373,8 +386,11 @@ fn order_by_qv_multiple_fields() {
         ]),
     ];
 
-    let order = OrderBy::new([OrderByItem::asc("city"), OrderByItem::asc("age")]);
-    apply_order_by_qv(&mut qvs, &order);
+    let order = OrderBy::new([
+        order_item_asc(&interner, "city"),
+        order_item_asc(&interner, "age"),
+    ]);
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
 
     assert_eq!(qvs[0]["city"], QueryValue::Str("LA".into()));
     assert_eq!(qvs[0]["age"], QueryValue::Int(25));
@@ -390,13 +406,14 @@ fn order_by_qv_multiple_fields() {
 fn order_by_qv_empty_and_single() {
     // Empty
     let mut qvs: Vec<QueryValue> = vec![];
-    let order = OrderBy::asc("x");
-    apply_order_by_qv(&mut qvs, &order);
+    let interner = Interner::default();
+    let order = order_asc(&interner, "x");
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
     assert!(qvs.is_empty());
 
     // Single
     let mut qvs = vec![qv_map(&[("x", QueryValue::Int(1))])];
-    apply_order_by_qv(&mut qvs, &order);
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
     assert_eq!(qvs.len(), 1);
     assert_eq!(qvs[0], qv_map(&[("x", QueryValue::Int(1))]));
 }
@@ -422,7 +439,13 @@ fn combined_distinct_order_paginate_qv() {
     assert_eq!(q_distinct.len(), 4);
 
     let mut q_sorted = q_distinct;
-    apply_order_by_qv(&mut q_sorted, &OrderBy::asc("v"));
+    let interner = Interner::default();
+    apply_order_by_qv(
+        &mut q_sorted,
+        &order_asc(&interner, "v"),
+        &interner,
+        &empty_slot_keys(),
+    );
     // sorted: [1, 2, 3, 4]
 
     let (q_paged, q_info) = apply_pagination(
@@ -458,7 +481,13 @@ fn combined_with_dec_divergence_case() {
     assert_eq!(q_distinct.len(), 3);
 
     let mut q_sorted = q_distinct;
-    apply_order_by_qv(&mut q_sorted, &OrderBy::asc("v"));
+    let interner = Interner::default();
+    apply_order_by_qv(
+        &mut q_sorted,
+        &order_asc(&interner, "v"),
+        &interner,
+        &empty_slot_keys(),
+    );
 
     // Numeric order: 1.0 < 2.0 < 3.0
     let str_of = |qv: &QueryValue| match qv {
@@ -481,8 +510,9 @@ fn order_by_qv_bool_asc_desc() {
         qv_map(&[("b", QueryValue::Bool(false))]),
     ];
 
-    let order = OrderBy::asc("b");
-    apply_order_by_qv(&mut qvs, &order);
+    let interner = Interner::default();
+    let order = order_asc(&interner, "b");
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
     assert_eq!(qvs[0]["b"], QueryValue::Bool(false));
     assert_eq!(qvs[1]["b"], QueryValue::Bool(false));
     assert_eq!(qvs[2]["b"], QueryValue::Bool(true));
@@ -494,8 +524,8 @@ fn order_by_qv_bool_asc_desc() {
         qv_map(&[("b", QueryValue::Bool(false))]),
     ];
 
-    let order = OrderBy::desc("b");
-    apply_order_by_qv(&mut qvs, &order);
+    let order = order_desc(&interner, "b");
+    apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
     assert_eq!(qvs[0]["b"], QueryValue::Bool(true));
     assert_eq!(qvs[1]["b"], QueryValue::Bool(false));
 }

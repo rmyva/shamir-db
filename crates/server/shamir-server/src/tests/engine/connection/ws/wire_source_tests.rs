@@ -42,7 +42,7 @@ fn leader_config(temp: &tempfile::TempDir) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: KdfConfig {
             memory_kb: 19_456,
             time: 2,
@@ -57,7 +57,7 @@ fn leader_config(temp: &tempfile::TempDir) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -117,7 +117,9 @@ async fn rv_p2_u01_long_poll_does_not_serialize_other_pull_targets() {
         .await
         .expect("create db");
     assert!(
-        response.results.contains_key("mk"),
+        response
+            .results
+            .contains_key(&shamir_query_types::read::OpSlot(0)),
         "create_db must succeed"
     );
     for repo in ["first", "second"] {
@@ -128,7 +130,9 @@ async fn rv_p2_u01_long_poll_does_not_serialize_other_pull_targets() {
             .await
             .expect("create repo");
         assert!(
-            response.results.contains_key("mr"),
+            response
+                .results
+                .contains_key(&shamir_query_types::read::OpSlot(0)),
             "create_repo {repo} must succeed"
         );
     }

@@ -1,31 +1,68 @@
 //! [`Doc`] — record-value builder.
+//!
+//! FK1: a record is a `DVal` map keyed by published [`FieldId`]s (wire keys
+//! are `K(F)` BINs). The builder keeps the ergonomic textual API; textual
+//! keys are resolved through a [`FieldResolver`] at `build` time. Field
+//! values are literals or computed expressions (`DVal::Executable`, EXT +1,
+//! executable write-slot context) — an EXT marks a template, never storage
+//! bytes.
 
+use crate::dict::{DictError, FieldResolver};
 use crate::write::builder_error::BuilderError;
-use shamir_query_types::filter::{
-    check_filter_depth_at, filter_value_to_query_value, FilterValue, MAX_FILTER_DEPTH,
-};
+use crate::write::finite::dval_is_finite;
+use shamir_query_types::filter::{check_filter_depth_at, FilterValue, MAX_FILTER_DEPTH};
+use shamir_query_types::read::FieldId;
+use shamir_query_types::write::DVal;
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::QueryValue;
 
-/// A record-value builder that produces a [`QueryValue::Map`].
+/// A record-value builder that produces a [`DVal::Map`] keyed by field IDs.
 ///
 /// Field values are either literals or computed expressions — both go
 /// through [`Doc::set`], which accepts any `impl Into<FilterValue>`.
 /// Literals (`i32`, `&str`, `bool`, etc.) and expressions (`col(...)`,
-/// `func(...)`, `qref(...)`) all implement `Into<FilterValue>`.
+/// `func(...)`, ...) all implement `Into<FilterValue>`.
 ///
-/// For a nested map that you have already assembled as a `QueryValue`, use
-/// [`Doc::set_value`].
-///
-/// Insertion order is preserved (backed by an `IndexMap`).
+/// Textual keys stay unresolved until [`Doc::build`] lowers them through the
+/// dictionary scope; an unknown spelling is a typed refusal — no implicit
+/// allocation.
 #[derive(Debug, Clone, Default)]
 pub struct Doc {
-    fields: TMap<String, QueryValue>,
+    fields: TMap<String, DocValue>,
+}
+
+/// One field of a [`Doc`] before lowering.
+#[derive(Debug, Clone)]
+enum DocValue {
+    /// Already a wire value.
+    Ready(DVal),
+    /// A literal tree whose object keys are still spellings.
+    Literal(QueryValue),
 }
 
 /// Create an empty [`Doc`].
 pub fn doc() -> Doc {
     Doc::new()
+}
+
+/// Convert a literal or executable [`FilterValue`] into a write-slot
+/// [`DVal`]. Scalars map directly; arrays recurse; executable nodes
+/// (`FnCall`/`Expr`/`Cond`/refs/params/literal keys/navigation/literal
+/// documents) become `DVal::Executable` — the types crate validates the
+/// admitted tag/context on serialization.
+pub fn filter_value_to_dval(value: FilterValue) -> DVal {
+    match value {
+        FilterValue::Null => DVal::Null,
+        FilterValue::Bool(v) => DVal::Bool(v),
+        FilterValue::Int(v) => DVal::Int(v),
+        FilterValue::Float(v) => DVal::Float(v),
+        FilterValue::Binary(v) => DVal::Binary(v),
+        FilterValue::String(v) => DVal::String(v),
+        FilterValue::Array(items) => {
+            DVal::Array(items.into_iter().map(filter_value_to_dval).collect())
+        }
+        other => DVal::Executable(other),
+    }
 }
 
 impl Doc {
@@ -39,103 +76,123 @@ impl Doc {
     /// Accepts anything that converts `Into<FilterValue>`:
     /// - Literals: `i8`..`i64`, `u8`..`u32`, `f32`, `f64`, `bool`,
     ///   `&str`, `String`.
-    /// - Expressions: `col(...)`, `func(...)`, `qref(...)`, `qref_all(...)`.
-    ///
-    /// Literal values (scalars, binary, arrays) are converted directly via
-    /// [`filter_value_to_query_value`] — no serialization round-trip on the
-    /// per-row hot path (RV-QUERY-BUILDER-7B79D840). Expression markers
-    /// (`col(...)`, `func(...)`, ...) still go through the msgpack
-    /// round-trip, which is fallible and mapped to [`BuilderError`]
-    /// (RV-QUERY-BUILDER-20D9732A) instead of panicking.
+    /// - Expressions: `col(&scope, ...)`, `func(...)`, `qref(...)`,
+    ///   `qref_all(...)`, `param(slot)`.
     ///
     /// # Errors
     ///
     /// Returns [`BuilderError::FieldValueCodec`] when a value nested deeper
-    /// than `MAX_FILTER_DEPTH` is supplied, or when the expression-marker
-    /// fallback round-trip fails to decode — both previously `.expect()`ed
-    /// panics.
+    /// than `MAX_FILTER_DEPTH` is supplied — bounded early-cutoff traversal,
+    /// no panic.
     pub fn set(
         mut self,
         key: impl Into<String>,
         value: impl Into<FilterValue>,
     ) -> Result<Self, BuilderError> {
+        let key = key.into();
         let fv: FilterValue = value.into();
-        // Local depth guard shared by both paths: the converter recurses
-        // unboundedly, and the msgpack fallback round-trip has no decoder
-        // depth budget either — cap both at MAX_FILTER_DEPTH so pathological
-        // nesting surfaces as a typed error, not a stack overflow or panic.
-        // Bounded early-cutoff traversal: descends into expression markers
-        // (`$fn`/`$expr`/`$cond`) too, so deep trees are rejected here and
-        // never reach the recursive msgpack serialization.
         if !filter_value_is_shallow_enough(&fv) {
             return Err(BuilderError::FieldValueCodec(format!(
-                "field {:?}: value nesting exceeds MAX_FILTER_DEPTH ({MAX_FILTER_DEPTH})",
-                key.into()
+                "field {key:?}: value nesting exceeds MAX_FILTER_DEPTH ({MAX_FILTER_DEPTH})"
             )));
         }
-        // Fast path (RV-QUERY-BUILDER-7B79D840): literals convert directly.
-        let qv = match filter_value_to_query_value(&fv) {
-            Some(qv) => qv,
-            None => {
-                // Expression markers etc.: FilterValue and QueryValue share
-                // the same serde wire encoding; fall back to the msgpack
-                // round-trip, mapping codec failures to a typed error
-                // (RV-QUERY-BUILDER-20D9732A) instead of `.expect()`-panicking.
-                let bytes = rmp_serde::to_vec_named(&fv).map_err(|e| {
-                    BuilderError::FieldValueCodec(format!("msgpack encode failed: {e}"))
-                })?;
-                rmp_serde::from_slice(&bytes).map_err(|e| {
-                    BuilderError::FieldValueCodec(format!(
-                        "FilterValue→QueryValue round-trip failed: {e}"
-                    ))
-                })?
-            }
-        };
-        self.fields.insert(key.into(), qv);
+        self.fields
+            .insert(key, DocValue::Ready(filter_value_to_dval(fv)));
         Ok(self)
     }
 
-    /// Set a field to a [`QueryValue`] directly.
-    ///
-    /// Use this for nested maps or lists that you have already assembled as
-    /// a `QueryValue` (e.g. from `mpack!({...})`).  For scalar literals and
-    /// expressions, prefer [`Doc::set`].
-    pub fn set_value(mut self, key: impl Into<String>, value: impl Into<QueryValue>) -> Self {
-        self.fields.insert(key.into(), value.into());
+    /// Set a field to a [`DVal`] directly (pre-lowered nested maps etc.).
+    pub fn set_dval(mut self, key: impl Into<String>, value: DVal) -> Self {
+        self.fields.insert(key.into(), DocValue::Ready(value));
         self
     }
 
-    /// Consume the builder and return the record as a `QueryValue::Map`.
-    pub fn build(self) -> QueryValue {
-        QueryValue::Map(self.fields)
+    /// Set a field to a literal tree: a nested object, a list, a list of
+    /// objects. Object keys at any depth are field names, lowered through the
+    /// scope by [`Doc::build`]; nothing in it is read as an expression.
+    pub fn set_literal(mut self, key: impl Into<String>, value: impl Into<QueryValue>) -> Self {
+        self.fields
+            .insert(key.into(), DocValue::Literal(value.into()));
+        self
+    }
+
+    /// Lower textual keys through `scope` and return the wire record.
+    pub fn build(self, scope: &dyn FieldResolver) -> Result<DVal, BuilderError> {
+        let mut out = new_map();
+        for (key, value) in self.fields {
+            let id = scope.field(&key).map_err(BuilderError::Dictionary)?;
+            let id = FieldId::new(id.get()).ok_or(DictError::InvalidFieldId(id.get()))?;
+            let value = match value {
+                DocValue::Ready(value) => value,
+                DocValue::Literal(value) => literal_to_dval(&value, scope, 1)?,
+            };
+            if !dval_is_finite(&value) {
+                return Err(BuilderError::NonFiniteFloat);
+            }
+            out.insert(id, value);
+        }
+        Ok(DVal::Map(out))
     }
 }
 
-impl From<Doc> for QueryValue {
-    fn from(doc: Doc) -> Self {
-        doc.build()
+/// The wire form of a literal tree: object keys at any depth are field names,
+/// lowered through `scope`.
+pub fn literal_dval(value: &QueryValue, scope: &dyn FieldResolver) -> Result<DVal, BuilderError> {
+    let dval = literal_to_dval(value, scope, 1)?;
+    if !dval_is_finite(&dval) {
+        return Err(BuilderError::NonFiniteFloat);
     }
+    Ok(dval)
+}
+
+/// Lower a literal tree, spelling object keys through `scope`.
+fn literal_to_dval(
+    value: &QueryValue,
+    scope: &dyn FieldResolver,
+    depth: usize,
+) -> Result<DVal, BuilderError> {
+    if depth > MAX_FILTER_DEPTH {
+        return Err(BuilderError::FieldValueCodec(format!(
+            "literal nesting exceeds MAX_FILTER_DEPTH ({MAX_FILTER_DEPTH})"
+        )));
+    }
+    let unsupported =
+        |kind: &str| BuilderError::FieldValueCodec(format!("a literal {kind} has no wire form"));
+    Ok(match value {
+        QueryValue::Null => DVal::Null,
+        QueryValue::Bool(v) => DVal::Bool(*v),
+        QueryValue::Int(v) => DVal::Int(*v),
+        QueryValue::F64(v) => DVal::Float(*v),
+        QueryValue::Str(v) => DVal::String(v.clone()),
+        QueryValue::Bin(v) => DVal::Binary(v.clone()),
+        QueryValue::Dec(v) => DVal::String(v.to_string()),
+        QueryValue::Big(v) => match (i64::try_from(v.clone()), u64::try_from(v.clone())) {
+            (Ok(v), _) => DVal::Int(v),
+            (_, Ok(v)) => DVal::Uint(v),
+            _ => return Err(unsupported("integer beyond 64 bits")),
+        },
+        QueryValue::List(items) => DVal::Array(
+            items
+                .iter()
+                .map(|item| literal_to_dval(item, scope, depth + 1))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        QueryValue::Map(entries) => {
+            let mut out = new_map();
+            for (key, item) in entries {
+                let id = scope.field(key).map_err(BuilderError::Dictionary)?;
+                out.insert(id, literal_to_dval(item, scope, depth + 1)?);
+            }
+            DVal::Map(out)
+        }
+        QueryValue::Set(_) => return Err(unsupported("set")),
+    })
 }
 
 /// Bounded check that a [`FilterValue`] tree nests no deeper than
-/// `MAX_FILTER_DEPTH`, with early cutoff: the walk aborts as soon as any
-/// node is found past the limit, so the checker itself cannot stack- or
-/// overflow on the very trees it rejects. Iterative worklist, no recursion.
-///
-/// Unlike a leaf-treating walk, this descends into expression markers —
-/// `FnCall` args, `Expr` args, and `Cond` (`condition`/`then`/`or_else`) —
-/// because the msgpack fallback serializes those recursively and a deeply
-/// nested `$fn`/`$expr`/`$cond` chain would otherwise overflow the stack
-/// below this guard.
-///
-/// For `Cond`'s embedded `Filter` (`condition`), the public
-/// [`check_filter_depth_at`] from `shamir-query-types` is reused rather than
-/// reimplemented: it is an iterative walker over the full `Filter` enum
-/// (all variants, including nested values), already tested, and keeps the
-/// builder's depth semantics tied to the shared limit's canonical checker.
-/// It is called with the ACCUMULATED depth (`depth + 1`), not from 1, so an
-/// outer chain near the limit plus a legal-looking condition subtree cannot
-/// jointly exceed `MAX_FILTER_DEPTH`.
+/// `MAX_FILTER_DEPTH`, with early cutoff (iterative worklist, no recursion).
+/// Descends into expression markers too, matching the recursive execution
+/// semantics of the executable write-slot context.
 fn filter_value_is_shallow_enough(fv: &FilterValue) -> bool {
     let mut stack: Vec<(&FilterValue, usize)> = vec![(fv, 1)];
     while let Some((current, depth)) = stack.pop() {
@@ -176,7 +233,11 @@ fn filter_value_is_shallow_enough(fv: &FilterValue) -> bool {
             | FilterValue::Binary(_)
             | FilterValue::FieldRef { .. }
             | FilterValue::QueryRef { .. }
-            | FilterValue::Param { .. } => {}
+            | FilterValue::Param { .. }
+            | FilterValue::LiteralKey { .. }
+            | FilterValue::Navigation { .. }
+            | FilterValue::Reactive { .. }
+            | FilterValue::LiteralDocument { .. } => {}
         }
     }
     true

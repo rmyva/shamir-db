@@ -85,6 +85,7 @@ fn event(version: u64) -> ChangelogEvent {
         actor: Actor::System,
         timestamp_ns: 0,
         changes: Vec::new(),
+        table_incarnations: Vec::new(),
     }
 }
 
@@ -101,6 +102,7 @@ fn fixture(capacity: usize) -> (RepoChangefeed, mpsc::Receiver<JournalMsg>) {
         RepoChangefeed {
             live,
             journal_tx,
+            tail_notify: Arc::new(Notify::new()),
             notify,
             shutdown: Arc::new(AtomicBool::new(false)),
             journal_dropped: AtomicU64::new(0),

@@ -6,12 +6,13 @@ use shamir_query_types::batch::VisibilityWait;
 use shamir_tx::IsolationLevel;
 use shamir_types::types::value::InnerValue;
 
+use crate::repo::{BoxRepoFactory, RepoInstance};
+use crate::table::TableConfig;
+
 const STATUS: VisibilityWait = VisibilityWait::Bounded { timeout_ms: 0 };
 
 #[tokio::test]
 async fn hybrid_reopen_starts_a_new_lineage_and_keeps_no_table_data() {
-    use crate::repo::{BoxRepoFactory, RepoInstance};
-    use crate::table::TableConfig;
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("hybrid-info");
     let policy = crate::repo::durability_policy::DurabilityPolicy::new(

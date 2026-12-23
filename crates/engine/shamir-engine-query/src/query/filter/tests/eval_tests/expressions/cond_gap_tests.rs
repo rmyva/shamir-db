@@ -21,12 +21,13 @@ use crate::query::filter::eval::resolve_filter_query;
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::{Cond, Filter, FilterExpr, FilterValue, FnCall};
 use crate::query::read::{QueryRecord, QueryResult};
+use shamir_query_types::read::{BindingSlot, NavStep, OpSlot};
 use shamir_types::core::interner::Interner;
 use shamir_types::mpack;
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::QueryValue;
 
-use crate::query::filter::tests::eval_tests::shared::helpers::{empty_refs, make_alice_record};
+use shamir_query_types::read::FieldTarget;
 
 /// 3-level nested `$cond`, evaluated by the engine end-to-end.
 ///
@@ -44,6 +45,9 @@ use crate::query::filter::tests::eval_tests::shared::helpers::{empty_refs, make_
 /// Alice (age 30, active) must resolve through all three levels to
 /// "senior-adult-active" — the innermost `$cond` picks its `then` branch,
 /// not a hardcoded default.
+use crate::query::filter::tests::eval_tests::shared::helpers::{
+    empty_refs, fid, id_path, make_alice_record,
+};
 #[test]
 fn test_cond_nested_three_levels_engine_evaluated() {
     let interner = Interner::new();
@@ -54,7 +58,7 @@ fn test_cond_nested_three_levels_engine_evaluated() {
     let innermost = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Gt {
-                field: vec!["age".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["age"])),
                 value: FilterValue::Int(25),
             },
             FilterValue::String("senior-adult-active".to_string()),
@@ -65,7 +69,7 @@ fn test_cond_nested_three_levels_engine_evaluated() {
     let middle = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Gt {
-                field: vec!["age".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["age"])),
                 value: FilterValue::Int(18),
             },
             innermost,
@@ -76,7 +80,7 @@ fn test_cond_nested_three_levels_engine_evaluated() {
     let outer = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Eq {
-                field: vec!["status".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["status"])),
                 value: FilterValue::String("active".to_string()),
             },
             middle,
@@ -114,7 +118,7 @@ fn test_cond_nested_three_levels_switches_on_record_data() {
     let innermost = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Gt {
-                field: vec!["age".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["age"])),
                 value: FilterValue::Int(25),
             },
             FilterValue::String("senior-adult-active".to_string()),
@@ -125,7 +129,7 @@ fn test_cond_nested_three_levels_switches_on_record_data() {
     let middle = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Gt {
-                field: vec!["age".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["age"])),
                 value: FilterValue::Int(18),
             },
             innermost,
@@ -136,7 +140,7 @@ fn test_cond_nested_three_levels_switches_on_record_data() {
     let outer = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Eq {
-                field: vec!["status".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["status"])),
                 value: FilterValue::String("active".to_string()),
             },
             middle,
@@ -165,7 +169,7 @@ fn test_fn_call_with_cond_argument() {
     let cond_arg = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Eq {
-                field: vec!["status".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["status"])),
                 value: FilterValue::String("active".to_string()),
             },
             FilterValue::String("yes".to_string()),
@@ -196,7 +200,7 @@ fn test_fn_call_with_cond_argument_or_else_branch() {
     let cond_arg = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Eq {
-                field: vec!["status".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["status"])),
                 value: FilterValue::String("inactive".to_string()),
             },
             FilterValue::String("yes".to_string()),
@@ -222,9 +226,9 @@ fn test_cond_then_branch_is_query_ref() {
     let interner = Interner::new();
     let record = make_alice_record(&interner); // status: "active"
 
-    let mut refs: TMap<String, QueryResult> = new_map();
+    let mut refs: TMap<OpSlot, QueryResult> = new_map();
     refs.insert(
-        "users".to_string(),
+        OpSlot(0),
         QueryResult::records_only(vec![QueryRecord::Direct(
             mpack!({"id": 42, "name": "Alice"}),
         )]),
@@ -234,13 +238,13 @@ fn test_cond_then_branch_is_query_ref() {
     let fv = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Eq {
-                field: vec!["status".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["status"])),
                 value: FilterValue::String("active".to_string()),
             },
-            FilterValue::QueryRef {
-                alias: "users".to_string(),
-                path: Some("[0].id".to_string()),
-            },
+            FilterValue::query_ref_with_path(
+                OpSlot(0),
+                vec![NavStep::Index(0), NavStep::Field(fid(&interner, "id"))],
+            ),
             FilterValue::Int(-1),
         )),
     };
@@ -260,23 +264,20 @@ fn test_cond_or_else_branch_is_param_ref() {
     let record = make_alice_record(&interner); // status: "active"
     let refs = empty_refs();
 
-    let mut params: TMap<String, QueryValue> = new_map();
-    params.insert(
-        "fallback".to_string(),
-        QueryValue::Str("from-param".to_string()),
-    );
+    let mut params: TMap<u64, QueryValue> = new_map();
+    params.insert(0u64, QueryValue::Str("from-param".to_string()));
     let ctx = FilterContext::new(&interner, &refs).with_params(&params);
 
     // Condition is false (status != "inactive") => or_else (the $param) is picked.
     let fv = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Eq {
-                field: vec!["status".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["status"])),
                 value: FilterValue::String("inactive".to_string()),
             },
             FilterValue::String("literal-then".to_string()),
             FilterValue::Param {
-                name: "fallback".to_string(),
+                slot: BindingSlot(0),
             },
         )),
     };
@@ -302,10 +303,10 @@ fn test_expr_arg_unresolvable_query_ref_is_none() {
     let fv = FilterValue::Expr {
         expr: FilterExpr::add(vec![
             FilterValue::Int(10),
-            FilterValue::QueryRef {
-                alias: "undeclared".to_string(),
-                path: Some("[0].amount".to_string()),
-            },
+            FilterValue::query_ref_with_path(
+                OpSlot(9),
+                vec![NavStep::Index(0), NavStep::Field(fid(&interner, "amount"))],
+            ),
         ]),
     };
 

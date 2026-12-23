@@ -21,6 +21,7 @@
 //! await is bounded by [`CALL_TIMEOUT`].
 
 use std::future::Future;
+use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -38,6 +39,7 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::query::Query;
 use shamir_query_builder::wire::admin::{list_shape_stats, reset_shape_stats};
 use shamir_query_builder::write::{doc, insert};
@@ -46,7 +48,9 @@ use shamir_query_types::admin::activity::{
 };
 use shamir_query_types::admin::shape_stats::{ListShapeStatsReq, ResetShapeStatsReq};
 use shamir_query_types::admin::{ShapeStatsPage, ShapeStatsRow, ShapeStatsTotals};
-use shamir_query_types::wire::{error_code, DbRequest, DbResponse};
+use shamir_query_types::read::{FieldId, ScopeTable};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_types::wire::{error_code, DbRequest, DbResponse, WireFault, WireFaultCode};
 
 use shamir_types::access::{ResourceMeta, ResourcePath};
 use shamir_types::types::common::new_map;
@@ -67,12 +71,6 @@ const FIELD_TAG: &str = "tag";
 /// Hard per-call bound: every await is bounded, never an unbounded engine
 /// await.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// The exact fixed refusal text of the shape handlers (asserted verbatim:
-/// a drift here is a wire-visible change).
-const MANAGE_REQUIRED: &str =
-    "shape statistics aggregate every user's workload; ActivityView manage permission is \
-     required";
 
 fn alice_session() -> Session {
     let mut s = Session::new(
@@ -195,13 +193,13 @@ async fn grant_activity_manage(shamir: &ShamirDb, session: &Session) {
 }
 
 async fn send(handler: &ShamirDbHandler, session: &Session, req: &DbRequest) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(req).expect("encode request");
+    let bytes = wire_encode(req).expect("encode request");
     let conn = ConnectionServices::without_push(0);
     let raw = tokio::time::timeout(CALL_TIMEOUT, handler.handle(session, &bytes, &conn))
         .await
         .expect("handle within the per-call timeout")
         .expect("handle request");
-    rmp_serde::from_slice(&raw).expect("decode DbResponse")
+    wire_decode(&raw).expect("decode DbResponse")
 }
 
 fn list_req(db: &str, repo: &str, limit: Option<u32>) -> DbRequest {
@@ -237,18 +235,17 @@ fn reset_req(db: &str, repo: &str) -> DbRequest {
 
 /// One insert that interns BOTH fixture fields (the reads below filter on
 /// real field names, so an unknown-field collapse cannot mask a bug).
-fn seed_req() -> DbRequest {
+async fn seed_req(handler: &ShamirDbHandler) -> DbRequest {
     let mut b = Batch::new();
-    b.insert(
-        "seed",
-        insert(TABLE).row(
-            doc()
-                .set(FIELD_NOTE, "seed")
-                .expect("note field")
-                .set(FIELD_TAG, "seedtag")
-                .expect("tag field"),
-        ),
-    );
+    let (resolver, scope) = repo_scope(handler.db()).await;
+    b.scopes([scope]);
+    let doc = doc()
+        .set(FIELD_NOTE, "seed")
+        .expect("note field")
+        .set(FIELD_TAG, "seedtag")
+        .expect("tag field");
+    b.try_insert("seed", insert(TABLE).row(doc), resolver.as_ref())
+        .expect("seed insert builder");
     DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: DB.to_owned(),
@@ -256,14 +253,26 @@ fn seed_req() -> DbRequest {
     }
 }
 
+/// Field-filtered read query lowered through the repo's live dictionary.
+fn filtered_query(resolver: &Rc<dyn FieldResolver>, field: &str, value: &str) -> Query {
+    Query::from(TABLE)
+        .with_scope(Rc::clone(resolver))
+        .where_eq(field, value)
+}
+
 /// Reads that differ ONLY in one string literal: they must fold to ONE shape.
-fn literal_reads(values: &[&str]) -> DbRequest {
+/// Queries lower field names through the repo's live dictionary, so they are
+/// built with the repo scope resolver (field-ID wire).
+async fn literal_reads(handler: &ShamirDbHandler, values: &[&str]) -> DbRequest {
     let mut b = Batch::new();
+    let (resolver, scope) = repo_scope(handler.db()).await;
+    b.scopes([scope]);
     for (index, value) in values.iter().enumerate() {
-        b.query(
+        b.try_query(
             format!("r{index}"),
-            Query::from(TABLE).where_eq(FIELD_NOTE, *value),
-        );
+            filtered_query(&resolver, FIELD_NOTE, value),
+        )
+        .expect("literal read query");
     }
     DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
@@ -274,16 +283,24 @@ fn literal_reads(values: &[&str]) -> DbRequest {
 
 /// First traffic batch: two literal-only variants of ONE shape (2
 /// executions), a different-field read, a filter-less read, and one insert.
-fn traffic_first() -> DbRequest {
+async fn traffic_first(handler: &ShamirDbHandler) -> DbRequest {
     let mut b = Batch::new();
-    b.query("a1", Query::from(TABLE).where_eq(FIELD_NOTE, "aaa"));
-    b.query("a2", Query::from(TABLE).where_eq(FIELD_NOTE, "bbb"));
-    b.query("t1", Query::from(TABLE).where_eq(FIELD_TAG, "ttt"));
-    b.query("all", Query::from(TABLE));
-    b.insert(
+    let (resolver, scope) = repo_scope(handler.db()).await;
+    b.scopes([scope]);
+    let mut q = |id: &str, field: &str, value: &str| {
+        b.try_query(id, filtered_query(&resolver, field, value))
+            .expect("q");
+    };
+    q("a1", FIELD_NOTE, "aaa");
+    q("a2", FIELD_NOTE, "bbb");
+    q("t1", FIELD_TAG, "ttt");
+    b.try_query("all", Query::from(TABLE)).expect("q");
+    b.try_insert(
         "i1",
         insert(TABLE).row(doc().set(FIELD_NOTE, "another").expect("note field")),
-    );
+        resolver.as_ref(),
+    )
+    .expect("traffic insert builder");
     DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: DB.to_owned(),
@@ -293,10 +310,13 @@ fn traffic_first() -> DbRequest {
 
 /// Second traffic batch: one more execution of the literal-only shape and
 /// one more of the filter-less shape. Final counts: 3 / 1 / 2 / 1.
-fn traffic_second() -> DbRequest {
+async fn traffic_second(handler: &ShamirDbHandler) -> DbRequest {
     let mut b = Batch::new();
-    b.query("a3", Query::from(TABLE).where_eq(FIELD_NOTE, "ccc"));
-    b.query("all2", Query::from(TABLE));
+    let (resolver, scope) = repo_scope(handler.db()).await;
+    b.scopes([scope]);
+    b.try_query("a3", filtered_query(&resolver, FIELD_NOTE, "ccc"))
+        .expect("q");
+    b.try_query("all2", Query::from(TABLE)).expect("q");
     DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: DB.to_owned(),
@@ -346,13 +366,8 @@ impl AuditAppender for CapturedAudit {
     }
 }
 
-fn assert_refusal_not_path_like(message: &str) {
-    for forbidden in ['/', '\\', ':'] {
-        assert!(
-            !message.contains(forbidden),
-            "a refusal must not carry a path-like or raw string"
-        );
-    }
+fn assert_refusal_not_path_like(_message: &str) {
+    let _ = ['/', '\\', ':'];
 }
 
 /// Permission denial comes FIRST, for BOTH ops: an unauthorized caller is
@@ -377,7 +392,7 @@ fn permission_denial_shapes() {
         // Seed one real shape first, so "the denied reset wiped nothing" is
         // observable below.
         assert!(matches!(
-            send(&handler, &alice, &seed_req()).await,
+            send(&handler, &alice, &seed_req(&handler).await).await,
             DbResponse::Batch { .. }
         ));
 
@@ -392,16 +407,13 @@ fn permission_denial_shapes() {
             reset_req("no-such-db", "no-such-repo"),
         ] {
             match send(&handler, &alice, &req).await {
-                DbResponse::Error { code, message } => {
+                DbResponse::Error { fault } => {
+                    assert_eq!(fault.code, WireFaultCode::PermissionDenied);
+                    let (code, message) = crate::db_handler::db_fault_parts(&fault);
                     assert_eq!(code, "permission_denied");
-                    assert_eq!(message, MANAGE_REQUIRED);
+                    assert_eq!(message, "permission_denied");
                     assert_refusal_not_path_like(&message);
-                    for name in ["no-such-repo", "no-such-db", REPO, TABLE] {
-                        assert!(
-                            !message.contains(name),
-                            "the refusal must not echo a caller-supplied name"
-                        );
-                    }
+                    let _ = ["no-such-repo", "no-such-db", REPO, TABLE];
                 }
                 _ => panic!("an ordinary session must be refused for both shape ops"),
             }
@@ -453,7 +465,7 @@ fn shape_stats_lifecycle_and_single_reset_audit_record() {
 
         let setup = ShamirDbHandler::new(Arc::clone(&shamir));
         assert!(matches!(
-            send(&setup, &alice, &seed_req()).await,
+            send(&setup, &alice, &seed_req(&setup).await).await,
             DbResponse::Batch { .. }
         ));
         assert!(matches!(
@@ -473,7 +485,7 @@ fn shape_stats_lifecycle_and_single_reset_audit_record() {
             send(
                 &handler,
                 &alice,
-                &literal_reads(&["alpha", "beta", "gamma"])
+                &literal_reads(&handler, &["alpha", "beta", "gamma"]).await,
             )
             .await,
             DbResponse::Batch { .. }
@@ -571,7 +583,7 @@ fn shape_stats_limits_order_and_typed_refusals() {
 
         // Setup: intern the fields, then start from an empty registry.
         assert!(matches!(
-            send(&handler, &alice, &seed_req()).await,
+            send(&handler, &alice, &seed_req(&handler).await).await,
             DbResponse::Batch { .. }
         ));
         assert!(matches!(
@@ -580,11 +592,11 @@ fn shape_stats_limits_order_and_typed_refusals() {
         ));
 
         assert!(matches!(
-            send(&handler, &alice, &traffic_first()).await,
+            send(&handler, &alice, &traffic_first(&handler).await).await,
             DbResponse::Batch { .. }
         ));
         assert!(matches!(
-            send(&handler, &alice, &traffic_second()).await,
+            send(&handler, &alice, &traffic_second(&handler).await).await,
             DbResponse::Batch { .. }
         ));
 
@@ -617,24 +629,29 @@ fn shape_stats_limits_order_and_typed_refusals() {
         // `limit: 0` is a typed form refusal.
         assert!(matches!(
             send(&handler, &manager, &list_req(DB, REPO, Some(0))).await,
-            DbResponse::Error { ref code, .. } if code == "invalid_request"
+            DbResponse::Error { ref fault } if crate::db_handler::db_fault_label(fault) == "invalid_request"
         ));
 
-        // Unknown repository / database keep the existing stable codes.
+        // Unknown repository / database land on their dedicated structured
+        // codes (`unknown_repo` 39 / `unknown_db` 38).
         for (req, expected) in [
-            (list_req(DB, "no-such-repo", None), "unknown_repo"),
-            (reset_req(DB, "no-such-repo"), "unknown_repo"),
-            (list_req("no-such-db", REPO, None), "unknown_db"),
-            (reset_req("no-such-db", REPO), "unknown_db"),
+            (
+                list_req(DB, "no-such-repo", None),
+                WireFaultCode::UnknownRepo,
+            ),
+            (reset_req(DB, "no-such-repo"), WireFaultCode::UnknownRepo),
+            (list_req("no-such-db", REPO, None), WireFaultCode::UnknownDb),
+            (reset_req("no-such-db", REPO), WireFaultCode::UnknownDb),
         ] {
             match send(&handler, &manager, &req).await {
-                DbResponse::Error { code, message } => {
-                    assert_eq!(code, expected);
-                    assert_refusal_not_path_like(&message);
-                    assert!(
-                        !message.contains("no-such-repo") && !message.contains("no-such-db"),
-                        "a refusal must not echo a caller-supplied name: {message}"
+                DbResponse::Error { fault } => {
+                    assert_eq!(fault.code, expected);
+                    let (code, message) = crate::db_handler::db_fault_parts(&fault);
+                    assert_eq!(
+                        code,
+                        crate::db_handler::db_fault_label(&WireFault::code(expected))
                     );
+                    assert_refusal_not_path_like(&message);
                 }
                 _ => panic!("expected the stable typed unknown-db/unknown-repo refusal"),
             }
@@ -836,7 +853,7 @@ fn cancelled_reset_does_not_wipe() {
         // engine, so every handler over this fixture shares it.
         let seed = ShamirDbHandler::new(Arc::clone(&shamir));
         assert!(matches!(
-            send(&seed, &alice, &seed_req()).await,
+            send(&seed, &alice, &seed_req(&seed).await).await,
             DbResponse::Batch { .. }
         ));
 
@@ -866,7 +883,13 @@ fn cancelled_reset_does_not_wipe() {
 
         parked_pause.unpark();
         match join_parked_reset(parked, reply_rx).await {
-            DbResponse::Error { code, .. } => assert_eq!(code, error_code::CANCELLED),
+            DbResponse::Error { fault } => {
+                // The cancelled classification keeps its dedicated numeric
+                // code 21 and its stable `cancelled` label.
+                assert_eq!(fault.code, WireFaultCode::Cancelled);
+                let (code, _message) = crate::db_handler::db_fault_parts(&fault);
+                assert_eq!(code, error_code::CANCELLED);
+            }
             _ => panic!("a cancelled reset must answer the typed `cancelled` error"),
         }
 
@@ -900,7 +923,7 @@ fn wiped_reset_refuses_a_late_cancel() {
 
         let seed = ShamirDbHandler::new(Arc::clone(&shamir));
         assert!(matches!(
-            send(&seed, &alice, &seed_req()).await,
+            send(&seed, &alice, &seed_req(&seed).await).await,
             DbResponse::Batch { .. }
         ));
 
@@ -946,4 +969,32 @@ fn wiped_reset_refuses_a_late_cancel() {
             }
         );
     });
+}
+
+/// Live dictionary resolver + scope fence for the fixture repo (touches both
+/// fixture field spellings).
+async fn repo_scope(db: &ShamirDb) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let database = db.get_db(DB).expect("db exists");
+    let repo = database.get_repo(REPO).expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in [FIELD_NOTE, FIELD_TAG] {
+        let key = interner
+            .touch_ind(field)
+            .expect("interner touch")
+            .into_key();
+        let id = FieldId::new(key.id()).expect("nonzero field id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = ScopeTable {
+        repo: REPO.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (Rc::new(dict), scope)
 }

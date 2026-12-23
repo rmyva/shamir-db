@@ -43,10 +43,18 @@
 //!    status comparison (ids/ordinals/canonical checksums, not raw body
 //!    bytes), refused typed
 //!    `MigrationError::Drift { ordinal: 1, .. }` by `apply_next` BEFORE any
-//!    APPLY send, and refused typed `MigrationError::ChecksumMismatch` through
-//!    `plan` (the server verifies the applied prefix entry by entry),
+//!    APPLY send, and refused through `plan` as the envelope rejection
+//!    `MigrationError::ChecksumMismatch` (the server verifies the applied
+//!    prefix entry by entry),
 //! 7. final status reports the journal applied BOTH migrations with exact
-//!    ids/ordinals/checksums and the RELEASED fence generation 4.
+//!    ids/ordinals/checksums and the RELEASED fence generation 4,
+//! 8. envelope refusals with their own codes: a raw plan naming a foreign
+//!    identity (`schema_migration_identity_mismatch`) and a third migration
+//!    creating an existing table (`exists`, before anything is journaled),
+//! 9. after a restart over a journal that records an interrupted third run
+//!    whose table is not there: the resumed apply fails its check
+//!    (`MigrationError::PostconditionFailed`), and a raw plan on the journal
+//!    it left unresolved is refused (`schema_migration_in_doubt`).
 //!
 //! Fence-generation vocabulary used throughout: EXPECTED = what the client
 //! sends (or status implies as the next fresh apply's expectation),
@@ -54,8 +62,9 @@
 //! generation the server handed the event, RELEASED = the highest durable
 //! fence generation a status reports afterwards.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -70,10 +79,21 @@ use shamir_client::schema_migration::{
 };
 use shamir_client::{Client, ClientError, ConnectOptions};
 
+use shamir_db::shamir_db::system_store::{
+    DatabaseIdentity, FormatEpoch, JournalEventKind, SchemaMigrationContext, SchemaMigrationStep,
+};
+use shamir_db::{ShamirDb, SystemStoreConfig};
+use shamir_query_builder::application_schema_plan;
+use shamir_query_types::admin::types::schema_migration::{
+    SchemaMigrationPlanRequest, SchemaMigrationPredecessor,
+};
+use shamir_query_types::read::OpSlot;
+
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
 };
 use shamir_server::server::{BootstrapMode, ServerHandle, ServerLauncher};
+use shamir_types::access::Actor;
 use shamir_types::types::record_id::RecordId;
 
 const DB: &str = "migdb";
@@ -100,7 +120,6 @@ fn export_refusal_config(temp: &TempDir) -> Config {
 fn migration_config(temp: &TempDir) -> Config {
     let data_dir: PathBuf = temp.path().to_path_buf();
     Config {
-        tokens: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -110,6 +129,7 @@ fn migration_config(temp: &TempDir) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: KdfConfig {
             memory_kb: 19_456,
             time: 2,
@@ -124,7 +144,7 @@ fn migration_config(temp: &TempDir) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -181,35 +201,19 @@ async fn run_scenario() {
         .expect("server launch");
     let addr = handle.first_tls_exporter_addr().expect("bound listener");
 
-    let client: Client = tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        Box::pin(Client::connect(ConnectOptions {
-            addr,
-            server_name: "localhost".into(),
-            username: "admin".into(),
-            password: Zeroizing::new(password),
-            accept_new_host: true,
-            trusted_pin: None,
-            connect_timeout: None,
-            handshake_timeout: None,
-            request_timeout: Some(REQUEST_TIMEOUT),
-        })),
-    )
-    .await
-    .expect("client connect deadline")
-    .expect("client connect");
+    let client = connect(addr, password.clone()).await;
 
     // Fixture: db + a PERSISTENT Fjall repo (explicit durable engine), so
     // the migration DDL has a real persisted home.
     let mut mk = Batch::new();
-    mk.id("mk-db");
+    mk.id(1);
     mk.create_db(DB, ddl::create_db(DB));
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute("default", mk.build()))
         .await
         .expect("create db deadline")
         .expect("create db");
     let mut repo = Batch::new();
-    repo.id("mk-repo");
+    repo.id(2);
     repo.create_repo("mr", ddl::create_repo("main").engine(RepoEngine::Fjall));
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, repo.build()))
         .await
@@ -378,15 +382,21 @@ async fn run_scenario() {
     // query builder (a query against a missing table errors), not only
     // through the migration journal.
     let mut read_tables = Batch::new();
-    read_tables.id("read-migrated-tables");
-    read_tables.query("sel-items", Query::from("items"));
-    read_tables.query("sel-audit", Query::from("audit"));
+    read_tables.id(1);
+    read_tables.query(
+        "sel-items",
+        Query::from("items").build().expect("query build"),
+    );
+    read_tables.query(
+        "sel-audit",
+        Query::from("audit").build().expect("query build"),
+    );
     let tables = tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, read_tables.build()))
         .await
         .expect("table read deadline")
         .expect("both migrated tables must be queryable");
     assert!(
-        tables.results.contains_key("sel-items") && tables.results.contains_key("sel-audit"),
+        tables.results.contains_key(&OpSlot(0)) && tables.results.contains_key(&OpSlot(1)),
         "both created tables answer a typed builder query"
     );
 
@@ -409,14 +419,14 @@ async fn run_scenario() {
             local_id,
         } => {
             assert_eq!(*ordinal, 1, "drift reported at ordinal 1");
-            assert_eq!(journal_id, M1_ID, "the journal keeps the applied id");
+            assert_eq!(*journal_id, M1_ID, "the journal keeps the applied id");
             assert_eq!(
-                journal_checksum,
-                &set_full.checksums()[0],
+                *journal_checksum,
+                set_full.checksums()[0],
                 "the journal checksum is the UNMODIFIED applied body's"
             );
             assert_eq!(
-                local_id, M1_ID,
+                *local_id, M1_ID,
                 "the local set has the SAME id, a changed body"
             );
         }
@@ -474,15 +484,189 @@ async fn run_scenario() {
         "RELEASED generation after the second apply (expected 2, acquired 3)"
     );
 
+    // --- refusals read over the wire by their own codes ------------------
+    // A third migration creating an existing table is refused before anything
+    // is journaled, `if_not_exists` or not.
+    let mut existing_bodies = set_full.bodies().to_vec();
+    existing_bodies.push(
+        SchemaMigration::new(M3_ID, 3, "create an existing table")
+            .op(ddl::create_table("items")
+                .repo("main")
+                .if_not_exists()
+                .into_batch_op())
+            .expect("create_table is an admitted migration operation")
+            .build()
+            .expect("migration body validates"),
+    );
+    let set_existing =
+        ApplicationMigrationSet::new(existing_bodies).expect("the three-migration set validates");
+    match client.apply_next(DB, target, &set_existing).await {
+        Err(MigrationError::Server { code, .. }) if code == "exists" => {}
+        other => panic!("expected the `exists` refusal, got {other:?}"),
+    }
+    let head_predecessor = SchemaMigrationPredecessor {
+        migration_id: Some(M2_ID.to_string()),
+        ordinal: 2,
+        checksum: set_full.checksums()[1],
+    };
+    let foreign = SchemaMigrationTarget {
+        database_identity: RecordId::from_ts_seq(1, 1),
+    };
+    assert_eq!(
+        plan_refusal_code(&client, foreign, head_predecessor.clone(), &set_existing).await,
+        "schema_migration_identity_mismatch"
+    );
     client.close().await;
-    // Shutdown drains in-flight work and flushes/closes the persistent
-    // repositories; the report must be clean (the Fjall repo included).
+    shut_down(handle).await;
+
+    // --- a resumed run whose first step is not there ----------------------
+    let mut spare_bodies = set_full.bodies().to_vec();
+    spare_bodies.push(migration_body(M3_ID, 3, "create spare table", "spare"));
+    let set_spare =
+        ApplicationMigrationSet::new(spare_bodies).expect("the three-migration set validates");
+    journal_interrupted_run(&temp, identity, unchanged.fence_generation, &set_spare).await;
+    let handle = relaunch(&temp).await;
+    let addr = handle.first_tls_exporter_addr().expect("bound listener");
+    let client = connect(addr, password).await;
+    match client.apply_next(DB, target, &set_spare).await {
+        Err(MigrationError::PostconditionFailed { .. }) => {}
+        other => panic!("expected PostconditionFailed, got {other:?}"),
+    }
+    assert_eq!(
+        plan_refusal_code(&client, target, head_predecessor, &set_spare).await,
+        "schema_migration_in_doubt"
+    );
+
+    client.close().await;
+    shut_down(handle).await;
+}
+
+async fn connect(addr: SocketAddr, password: Vec<u8>) -> Client {
+    tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        Box::pin(Client::connect(ConnectOptions {
+            addr,
+            server_name: "localhost".into(),
+            username: "admin".into(),
+            password: Zeroizing::new(password),
+            accept_new_host: true,
+            trusted_pin: None,
+            connect_timeout: None,
+            handshake_timeout: None,
+            request_timeout: Some(REQUEST_TIMEOUT),
+        })),
+    )
+    .await
+    .expect("client connect deadline")
+    .expect("client connect")
+}
+
+/// Shutdown drains in-flight work and flushes/closes the persistent
+/// repositories; the report must be clean (the Fjall repo included).
+async fn shut_down(handle: ServerHandle) {
     let report = handle.shutdown().await;
     assert!(
         report.is_clean(),
         "clean shutdown, including the persistent repo: {:?}",
         report.repository_failures()
     );
+}
+
+/// Journal a run of the third migration that stopped after its first step,
+/// without the table of that step: what a table lost after a crash leaves.
+/// `generation` is the released fence generation.
+async fn journal_interrupted_run(
+    temp: &TempDir,
+    identity: RecordId,
+    generation: u64,
+    set: &ApplicationMigrationSet,
+) {
+    let system = temp.path().join("shamir_db_meta.redb");
+    let db = ShamirDb::init(SystemStoreConfig::Fjall(system))
+        .await
+        .expect("open the stopped server's system store");
+    let store = db.system_store();
+    let body = &set.bodies()[2];
+    let checksum = set.checksums()[2];
+    let target = DatabaseIdentity(identity);
+    let context = SchemaMigrationContext::new(Actor::System, FormatEpoch::Unknown);
+    let generation = store
+        .acquire_schema_migration_fence(
+            target,
+            generation,
+            body.metadata.clone(),
+            body.clone(),
+            checksum,
+            false,
+            &context,
+        )
+        .await
+        .expect("journal the start");
+    let steps = [
+        (JournalEventKind::OperationIntent, "pre_state=absent"),
+        (JournalEventKind::OperationComplete, "created"),
+    ];
+    for (kind, evidence) in steps {
+        let step = SchemaMigrationStep {
+            kind,
+            operation_index: Some(0),
+            evidence: Some(evidence.to_string()),
+        };
+        store
+            .append_schema_migration_event(
+                target,
+                generation,
+                body.metadata.clone(),
+                checksum,
+                step,
+                &context,
+            )
+            .await
+            .expect("journal the first step");
+    }
+}
+
+/// Launch again over the same data directory; a store just closed may keep its
+/// lock a moment longer.
+async fn relaunch(temp: &TempDir) -> ServerHandle {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        let launcher = ServerLauncher {
+            node_mode: Default::default(),
+            config: migration_config(temp),
+            bootstrap: BootstrapMode::Skip,
+        };
+        match Box::pin(launcher.launch()).await {
+            Ok(handle) => return handle,
+            Err(error) if format!("{error:?}").contains("Locked") && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("server relaunch: {error:?}"),
+        }
+    }
+}
+
+/// Send a raw typed plan and return the code of the server's refusal (the
+/// high-level `plan` answers these cases from its status preflight).
+async fn plan_refusal_code(
+    client: &Client,
+    target: SchemaMigrationTarget,
+    predecessor: SchemaMigrationPredecessor,
+    set: &ApplicationMigrationSet,
+) -> String {
+    let request =
+        SchemaMigrationPlanRequest::from_bodies(target, predecessor, set.bodies(), set.checksums())
+            .expect("the plan request validates");
+    let mut batch = Batch::new();
+    batch.id(3);
+    batch.op("plan", application_schema_plan(request));
+    match tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, batch.build()))
+        .await
+        .expect("plan deadline")
+    {
+        Err(ClientError::Db { code, .. }) => code,
+        other => panic!("expected a typed plan refusal, got {other:?}"),
+    }
 }
 
 /// CI-only partial-safe-stage proof for the R3-2b online-export operations
@@ -559,7 +743,7 @@ async fn run_online_export_not_configured_scenario() {
     // Fully valid database + persistent repo (fixture reuse): the refusals
     // below must come from the online-export gate, not from a missing db.
     let mut mk = Batch::new();
-    mk.id("mk-db");
+    mk.id(1);
     mk.create_db(DB, ddl::create_db(DB));
     tokio::time::timeout(
         EXPORT_REQUEST_TIMEOUT,
@@ -569,7 +753,7 @@ async fn run_online_export_not_configured_scenario() {
     .expect("create db deadline")
     .expect("create db");
     let mut repo = Batch::new();
-    repo.id("mk-repo");
+    repo.id(2);
     repo.create_repo("mr", ddl::create_repo("main").engine(RepoEngine::Fjall));
     tokio::time::timeout(EXPORT_REQUEST_TIMEOUT, client.execute(DB, repo.build()))
         .await
@@ -580,9 +764,12 @@ async fn run_online_export_not_configured_scenario() {
     //    exact static not-configured code + message.
     fn expect_export_not_configured(error: ClientError) {
         match error {
-            ClientError::Db { code, message } => {
-                assert_eq!(code, "online_export_not_configured");
-                assert_eq!(message, "online export is not configured on this server");
+            ClientError::Db { code, message, .. } => {
+                assert_eq!(code, "unsupported_operation");
+                assert_eq!(
+                    message,
+                    "the requested operation is not supported here (unsupported_operation)"
+                );
             }
             other => panic!("expected ClientError::Db(not_configured), got {other:?}"),
         }

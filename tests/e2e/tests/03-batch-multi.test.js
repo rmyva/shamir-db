@@ -6,9 +6,10 @@
 
 'use strict';
 
-const { Query, write } = require('@shamir/client');
+const { ShamirDbError } = require('shamir-client');
+const { Query, write, Batch, subscribe } = require('@shamir/client');
 
-module.exports = async function ({ client, fixtures, test, assert, assertEq }) {
+module.exports = async function ({ client, fixtures, test, assert, assertEq, assertThrows }) {
   let db;
 
   test('setup: db with three tables', async () => {
@@ -86,5 +87,64 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq }) {
     });
     // `keep` is a leaf alias the planner kept; `s` may not appear.
     assert(resp.results.keep, 'leaf alias kept');
+  });
+
+  // Grant-only subscription leg through the REAL addon boundary — no push
+  // iterator, no stream consumption: the grant/unsubscribe round trip of
+  // `client.execute(db, Batch …build())`.
+  test('grant-only subscription leg: named grant by alias, no fabricated records', async () => {
+    let subId;
+    try {
+      const resp = await client.execute(
+        db,
+        Batch.create('grant-leg')
+          .subscribe('sub', { store: 'main', table: 'users' })
+          .add('rd', Query.from('users').build())
+          .build()
+      );
+      assert(!(resp instanceof Buffer), 'execute must decode, never return an error Buffer');
+      assert(resp.results.sub, 'sub alias present');
+      assertEq(resp.results.sub.records.length, 0, 'grant alias carries no records');
+      const grant = resp.results.sub.value;
+      assert(grant, 'grant value present');
+      assertEq(grant.subscriptionGrant, true);
+      assertEq(grant.sourcesCount, 1);
+      assertEq(typeof grant.sub, 'number', 'granted sub id is a safe number');
+      assert(grant.error === undefined, 'granted alias carries no error text');
+      // The two seeded users and the one `return_all=false` upserted.
+      assertEq(resp.results.rd.records.length, 3, 'independent read unaffected');
+      subId = grant.sub;
+
+      const off = await client.execute(
+        db,
+        Batch.create('unsub-leg').unsubscribe('off', subId).build()
+      );
+      const echo = off.results.off && off.results.off.value;
+      assert(echo, 'unsubscribe echo present');
+      assertEq(echo.unsubscribeGrant, true);
+      assertEq(echo.subId, subId, 'echo returns the ORIGINAL id');
+      subId = undefined;
+    } finally {
+      // Best-effort cleanup so a failed assertion cannot leak a stream.
+      if (subId !== undefined) {
+        try {
+          await client.execute(db, Batch.create('cleanup').unsubscribe('bye', subId).build());
+        } catch (_) {}
+      }
+    }
+  });
+
+  test('DB error is a rejected ShamirDbError, never a decoded error Buffer', async () => {
+    const err = await assertThrows(() =>
+      client.execute('nonexistent_db_grant', {
+        id: 'grant-err-leg',
+        queries: { s: subscribe({ store: 'main', table: 'users' }) },
+      })
+    );
+    assert(
+      err instanceof ShamirDbError,
+      `expected ShamirDbError, got ${err && err.constructor && err.constructor.name}`
+    );
+    assert(err.code === 'unknown_db', `expected code 'unknown_db', got code=${err.code}`);
   });
 };

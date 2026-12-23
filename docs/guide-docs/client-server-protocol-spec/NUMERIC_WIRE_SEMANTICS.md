@@ -18,13 +18,17 @@ Before FG-1, the decoder silently wrapped via `value as i64` (sign-flipping
 corruption; both are now replaced by lossless promotion to the existing
 `Big` variant.
 
-## Wire representation
+## Wire representation and stored form
 
-- **`Value::Big(b)`** serialises on the wire as a plain decimal **string**
-  (`serializer.serialize_str(&b.to_string())`). This is pre-existing,
-  established behavior — `Big` has always been a string on the wire.
+- **`Value::Big(b)`** and **`QueryValue::Big(b)`** with
+  `i64::MAX < b <= u64::MAX` serialise as a msgpack `uint64` (`0xcf`), the form
+  a decode reads them from. This is also the one stored form of such an integer,
+  whatever kind of write produced it.
+- Any other `Big` serialises as a plain decimal **string**.
 
-- **`QueryValue::Big(b)`** follows the same rule.
+Earlier versions wrote every `Big` as a string, so `update` and upsert stored an
+integer above `i64::MAX` as a string while `insert` stored a number. Such rows
+keep the string until they are written again.
 
 ## Filter literals (`lit_u64` / `litU64`)
 
@@ -37,45 +41,44 @@ TS type), values above `i64::MAX` are represented as their exact decimal
 |----------------------|----------------|----------------------------------|
 | Rust `lit_u64(v)`    | `v <= i64::MAX` | `FilterValue::Int(v as i64)`    |
 | Rust `lit_u64(v)`    | `v > i64::MAX`  | `FilterValue::String(v.to_string())` |
-| TS `litU64(v)`       | `v <= 9223372036854775807n` | `number`             |
-| TS `litU64(v)`       | `v > 9223372036854775807n`  | `string` (exact decimal) |
+| TS `litU64(v)`       | safe integer                | `number`             |
+| TS `litU64(v)`       | larger                      | `bigint`             |
 
-This matches how `Value::Big` itself serialises on the wire. The engine's
-cross-type comparison layer bridges `Big`↔`Str` for equality in the
-dedup/group-by path (`canonical_eq`), in `FilterNode::Compare` /
-`Filter::ValueCompare` (`compare_values`, see below), and in ORDER BY
-(`QvSortKey`). Values stored via the normal write path (as decimal strings)
-round-trip and match filters correctly.
+A TypeScript `bigint` above `i64::MAX` is sent as that decimal string inside a
+filter or condition, stored as the number where it is a written value, and
+refused everywhere else (`$fn` argument or `$cond` branch of a written value,
+`bind`, `for_each` list, call parameter, schema `default`): the text could end
+up stored. Pass the decimal text there if it is only compared.
 
-## `Eq` filter and ORDER BY over raw `uint64` storage (FG-6)
+The engine's cross-type comparison layer bridges `Big`↔`Str` in
+`FilterNode::Compare` / `Filter::ValueCompare` (`compare_values`, see below),
+`Between`, `In`/`NotIn` and the index planner: an equality with such a string
+looks up both the string and the number in a hash or unique index, and a range
+with it reads both the strings and the large integers of a sorted index.
 
-When raw `uint64` bytes (`0xcf` marker) are stored directly (e.g. by an
-external non-Rust/non-TS encoder), the read-path `scalar_at` extraction
-returns `None` for the field:
+A sorted index answers what a scan answers: integers and floats are ordered and
+bounded by value in ranges, `ORDER BY` with a limit, keyset pages, `min` and
+`max`, although their index keys sit apart. `count(*)` counts a row once when
+several members of an `In` match it.
 
-- **Lens path** (`RecordView`): the decimal text is `Cow::Owned` (not
-  borrowed from the buffer), and `ScalarRef::Str(&'a str)` cannot borrow
-  an owned `String`. `scalar_at` returns `None`.
-- **Tree path** (`InnerValue::Big`): `ScalarRef` has no `Big` variant by
-  design. `scalar_at` returns `None`.
+## Filters and ORDER BY over a stored `uint64`
 
-`FilterNode::Compare` handles this by falling back to
-`RecordRef::materialize_at` (one owned leaf, off the hot path — every
-ordinary Bool/Int/F64/Str/Bin field still resolves via the zero-copy
-`scalar_at` fast path) whenever `scalar_at` returns `None` but the field is
-present (`present_kind_at` reports it exists). The materialised leaf is
-compared via `compare_values`, which has a `Big`↔`Str` arm: if the string
-operand parses as an exact integer, the comparison is numeric and exact
-(`BigInt: Ord`), matching a `lit_u64`-built `Eq`/`Gt`/`Gte`/`Lt`/`Lte` filter
-against a raw-`uint64`-stored field correctly on both the lens and tree
-paths.
+`scalar_at` returns `None` for a stored integer above `i64::MAX`: `ScalarRef`
+has no `Big` variant. `FilterNode::Compare`, `Between`, `In` and `NotIn` then
+materialise the one leaf (`RecordRef::materialize_at`, off the hot path) and
+compare it with `compare_values`, whose `Big`↔`Str` arm compares numerically
+when the string operand parses as an integer. Sorted indexes encode it with the
+unsigned sort tag, after every signed integer.
 
-ORDER BY (`apply_order_by_qv`) similarly gained a dedicated `Big` sort-key
-variant with `Int`/`F64`/`Dec` cross-type arms (f64-fallback, mirroring
-`compare_values`), so a column mixing ordinary `Int` values and promoted
-`Big` values now sorts numerically instead of falling back to
-insertion-order preservation.
+ORDER BY (`apply_order_by_qv`) has a `Big` sort-key variant with
+`Int`/`F64`/`Dec` cross-type arms (f64-fallback, mirroring `compare_values`).
+A row that still holds the integer as a string sorts and compares as a string
+against another string.
 
-Values stored via the normal write path (as `msgpack str`, which is how
-`Value::Big` serialises) round-trip as borrowed strings and match/sort
-correctly regardless of this fallback.
+## Computed decimals
+
+A numeric row has no decimal type. A decimal computed by the query travels as a
+number: `avg`, `stddev` and `variance` always as `f64`; `sum`, `range`,
+functions and expressions as an integer when the value is one exactly, else as
+`f64`. A stored decimal picked by a query (`min`, `max`, a plain field) is not
+converted and is refused.

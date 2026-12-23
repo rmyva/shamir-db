@@ -3,6 +3,19 @@ use crate::engine::table::TableConfig;
 use crate::shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_types::read::{OpSlot, QueryRecord};
+use shamir_query_types::write::DVal;
+
+/// Admin success rows are `Result(DVal::Array(values in declaration order), None)`.
+fn admin_bool0(rec: &QueryRecord, idx: usize) -> Option<bool> {
+    match rec {
+        QueryRecord::Result(DVal::Array(vals), None) => match vals.get(idx) {
+            Some(DVal::Bool(b)) => Some(*b),
+            other => panic!("expected bool at slot {idx}, got {other:?}"),
+        },
+        other => panic!("expected admin result array, got {other:?}"),
+    }
+}
 
 /// Deterministic proof that `db_create_lock` actually brackets
 /// `handle_create_db`'s exists-check -> authorize -> create sequence.
@@ -15,7 +28,7 @@ async fn create_db_lock_actually_serialises_concurrent_callers() {
     let mut b = Batch::new();
     b.id(1);
     b.create_db("cd", ddl::create_db("lockedb"));
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let shamir2 = shamir.clone();
     let spawned = tokio::spawn(async move { shamir2.execute("router", &req).await });
 
@@ -29,8 +42,9 @@ async fn create_db_lock_actually_serialises_concurrent_callers() {
         .expect("spawned create_db must complete promptly after lock release")
         .expect("task must not panic")
         .expect("create_db must succeed once the lock is free");
+    // create_db payload order: created, existed, db
     assert_eq!(
-        resp.results["cd"].records[0].get_value_bool("created"),
+        admin_bool0(&resp.results[&OpSlot(0)].records[0], 0),
         Some(true)
     );
     assert!(shamir.has_db("lockedb"));
@@ -51,7 +65,7 @@ async fn create_repo_lock_actually_serialises_concurrent_callers() {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("lockedrepo").engine("in_memory"));
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let shamir2 = shamir.clone();
     let spawned = tokio::spawn(async move { shamir2.execute("testdb", &req).await });
 
@@ -66,8 +80,9 @@ async fn create_repo_lock_actually_serialises_concurrent_callers() {
         .expect("spawned create_repo must complete promptly after lock release")
         .expect("task must not panic")
         .expect("create_repo must succeed once the lock is free");
+    // create_repo payload order: created_repo, created, existed
     assert_eq!(
-        resp.results["cr"].records[0].get_value_bool("created"),
+        admin_bool0(&resp.results[&OpSlot(0)].records[0], 1),
         Some(true)
     );
     assert!(db.has_repo("lockedrepo"));

@@ -9,7 +9,7 @@
 //!   numeric variant plus `Bool` and `Str`, parsing strings where it makes
 //!   sense; an unconvertible value yields `ScalarError("cast_failed")`.
 //! - `to_int` returns `Int`; `to_float`/`to_dec` return `Dec` (decimal-first
-//!   value model); `to_string` returns `Str`; `to_bool` returns `Bool`.
+//!   value model), though `to_float` keeps an `f64` too small for a `Dec`; `to_string` returns `Str`; `to_bool` returns `Bool`.
 //! - `parse_int`/`parse_float` require a `Str` argument and fail with
 //!   `"cast_failed"` on a malformed literal.
 //! - `try_cast(value, type_name)` dispatches on a target-type name string
@@ -18,7 +18,9 @@
 //!
 //! Every function is pure + deterministic, but is unvouched for indexing.
 
-use crate::registry::{v_bool, v_dec, v_int, v_str, FnEntry, ScalarError, ScalarRegistry};
+use crate::registry::{
+    stays_f64, v_bool, v_dec, v_int, v_str, FnEntry, ScalarError, ScalarRegistry,
+};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use shamir_types::types::value::QueryValue;
@@ -32,7 +34,7 @@ pub fn register(reg: &mut ScalarRegistry) {
     );
     reg.register(
         "to_float",
-        FnEntry::pure(|a| cast_to_dec(arg(a, 0)?), 1, Some(1)),
+        FnEntry::pure(|a| cast_to_float(arg(a, 0)?), 1, Some(1)),
     );
     reg.register(
         "to_dec",
@@ -76,7 +78,7 @@ pub fn register(reg: &mut ScalarRegistry) {
                 let ty = as_str(arg(a, 1)?)?;
                 match ty {
                     "int" => cast_to_int(value),
-                    "float" => cast_to_dec(value),
+                    "float" => cast_to_float(value),
                     "dec" => cast_to_dec(value),
                     "string" => Ok(v_str(stringify(value))),
                     "bool" => cast_to_bool(value),
@@ -134,6 +136,14 @@ fn cast_to_int(v: &QueryValue) -> Result<QueryValue, ScalarError> {
             .ok_or_else(|| ScalarError::builtin("cast_failed")),
         QueryValue::Str(s) => parse_int_str(s),
         _ => Err(ScalarError::builtin("cast_failed")),
+    }
+}
+
+/// [`cast_to_dec`], except that a float too small for a `Dec` stays itself.
+fn cast_to_float(v: &QueryValue) -> Result<QueryValue, ScalarError> {
+    match v {
+        QueryValue::F64(f) if stays_f64(*f) => Ok(v.clone()),
+        _ => cast_to_dec(v),
     }
 }
 

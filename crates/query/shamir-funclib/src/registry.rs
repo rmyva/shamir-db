@@ -351,10 +351,20 @@ pub fn v_bool(b: bool) -> QueryValue {
     QueryValue::Bool(b)
 }
 
+/// True for a nonzero `f64` too small for the 28 decimal places of a `Dec` to
+/// keep its digits (the smallest ones would read as zero).
+pub(crate) fn stays_f64(f: f64) -> bool {
+    f != 0.0 && f.abs() < 1e-11
+}
+
 /// Construct a numeric value from an `f64`, stored as `Dec` to keep the value
-/// model decimal-first (per the design doc: "decimal math uses `Dec`"). A
-/// non-finite `f64` (NaN/±∞) yields `ScalarError("out_of_range")`.
+/// model decimal-first (per the design doc: "decimal math uses `Dec`"), except
+/// that a nonzero value below `1e-11` in magnitude stays `F64`. A non-finite
+/// `f64` (NaN/±∞) yields `ScalarError("out_of_range")`.
 pub fn v_f64(f: f64) -> ScalarResult {
+    if stays_f64(f) {
+        return Ok(QueryValue::F64(f));
+    }
     Decimal::from_f64_retain(f)
         .map(QueryValue::Dec)
         .ok_or_else(|| ScalarError::builtin("out_of_range"))

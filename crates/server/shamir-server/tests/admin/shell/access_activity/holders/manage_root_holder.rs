@@ -39,8 +39,11 @@ const NON_OWNER: &str = "shelloutsider";
 
 /// Point the shell's profile at a named principal over TLS-TCP.
 fn use_profile(fixture: &ShellFixture, user: &str) {
-    let text = scram_profile(fixture, "tls-tcp", &fixture.tls_addr.to_string())
-        .replace("username: admin\n", &format!("username: {user}\n"));
+    let text = super::super::ktav_edit::set_string(
+        &scram_profile(fixture, "tls-tcp", &fixture.tls_addr.to_string()),
+        "username",
+        user,
+    );
     overwrite_profile(fixture, &text);
 }
 
@@ -67,7 +70,7 @@ fn root_owner_without_superuser_manages_root_and_non_owner_is_denied() {
     // 1) The OWNER: a plain, non-superuser principal, no roles, no flag.
     use_profile(fixture, SHELL_USER);
     fixture.guard.mark("owner: user list under Manage(Root)");
-    let owner_run = run_with_secret(fixture, owner_secret.clone(), false, &["user", "list"]);
+    let owner_run = run_with_secret(fixture, owner_secret.clone(), &["user", "list"]);
     assert!(
         !owner_run.contains_canary(owner_secret.as_str())
             && !owner_run.contains_canary(other_secret.as_str()),
@@ -93,7 +96,7 @@ fn root_owner_without_superuser_manages_root_and_non_owner_is_denied() {
     fixture
         .guard
         .mark("non-owner: db list proves the database floor is open");
-    let floor = run_with_secret(fixture, other_secret.clone(), false, &["db", "list"]);
+    let floor = run_with_secret(fixture, other_secret.clone(), &["db", "list"]);
     assert!(
         !floor.contains_canary(owner_secret.as_str())
             && !floor.contains_canary(other_secret.as_str()),
@@ -111,7 +114,7 @@ fn root_owner_without_superuser_manages_root_and_non_owner_is_denied() {
     fixture
         .guard
         .mark("non-owner: user list refused by Manage(Root)");
-    let denied = run_with_secret(fixture, other_secret.clone(), false, &["user", "list"]);
+    let denied = run_with_secret(fixture, other_secret.clone(), &["user", "list"]);
     assert!(
         !denied.contains_canary(owner_secret.as_str())
             && !denied.contains_canary(other_secret.as_str()),

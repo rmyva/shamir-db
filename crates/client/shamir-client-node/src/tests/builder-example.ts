@@ -1,5 +1,4 @@
-import { Batch } from '../../../shamir-client-ts/src/core/builders/write/batch.js';
-import { Query } from '../../../shamir-client-ts/src/core/builders/read/query.js';
+import { Batch, Query } from '@shamir/client';
 import type { ShamirClient } from '../../js/wrapper.js';
 
 // The same builder-to-object FFI path documented for Node consumers.

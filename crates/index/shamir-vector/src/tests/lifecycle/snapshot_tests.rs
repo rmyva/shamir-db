@@ -17,7 +17,6 @@ use crate::snapshot::{
 use bytes::Bytes;
 use shamir_collections::TFxSet;
 use shamir_index_core::kind::VectorMetric;
-use shamir_index_core::meta_envelope::MetaEnvelope;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::types::record_id::RecordId;
@@ -163,32 +162,24 @@ async fn corrupted_chunk_crc_yields_corrupt_error() {
         .await
         .unwrap();
 
-    // Corrupt ONE graph chunk: decode its `ChunkHeader`, BUMP the stored
+    // Corrupt ONE graph chunk: decode its chunk record, BUMP the stored
     // `crc32` field so it no longer matches `crc32fast::hash(bytes)`,
     // re-encode, and put it back. The per-chunk crc check at load must
     // catch it. This is the cleanest corruption — we change ONLY the crc
     // field, so the payload bytes are byte-identical to the original, and
     // the mismatch is unambiguous (no chance of a coincidental match).
-    use serde::{Deserialize, Serialize};
-    #[derive(Serialize, Deserialize)]
-    struct ChunkHeaderWire {
-        idx: u32,
-        crc32: u32,
-        bytes: Vec<u8>,
-    }
     let chunk_key = snapshot::chunk_key_for_test(KEYSPACE, 0, "graph", 0);
     let original = store.get(chunk_key.clone()).await.unwrap();
-    let mut header: ChunkHeaderWire = bincode::deserialize(&original).unwrap();
+    let (idx, _, body) = snapshot::chunk_record_parts_for_test(&original).unwrap();
     // Force a guaranteed mismatch: pick a crc value that differs from the
     // correct one (computed from the unchanged payload bytes).
-    let correct_crc = crc32fast::hash(&header.bytes);
+    let correct_crc = crc32fast::hash(&body);
     let mut bad_crc = correct_crc.wrapping_add(1);
     if bad_crc == correct_crc {
         bad_crc = correct_crc.wrapping_add(2);
     }
-    header.crc32 = bad_crc;
-    let corrupted = bincode::serialize(&header).unwrap();
-    store.set(chunk_key, Bytes::from(corrupted)).await.unwrap();
+    let corrupted = snapshot::chunk_record_for_test(idx, bad_crc, &body);
+    store.set(chunk_key, corrupted).await.unwrap();
 
     // Use `match` (not `.unwrap_err()`) because `HnswAdapter` intentionally
     // does not implement `Debug` (its `scc::HashMap` cursor types and the
@@ -220,22 +211,18 @@ async fn foreign_format_version_yields_version_mismatch() {
         .await
         .unwrap();
 
-    // Tamper with the SIDEcar's `format_version` (not the envelope version —
-    // that path is exercised by the envelope's own BadMagic check). We
-    // decode → bump → re-encode under a NEW MetaEnvelope so the envelope
-    // itself stays valid.
+    // Tamper with the SIDEcar's inner `format_version` (the frame generation
+    // is a separate check). We decode -> bump -> re-encode through the
+    // production framing so the record itself stays well formed.
     let sidecar_k = snapshot::sidecar_key_for_test(KEYSPACE, 0);
     let sidecar_bytes = store.get(sidecar_k.clone()).await.unwrap();
-    let mut sidecar: SnapshotSidecar = MetaEnvelope::open(&sidecar_bytes)
+    let mut sidecar: SnapshotSidecar = snapshot::sidecar_from_record_for_test(&sidecar_bytes)
         .map_err(|e| e.to_string())
         .unwrap();
     // Must be a value DIFFERENT from the supported one to trip the check.
     let bad_version = SNAPSHOT_FORMAT_VERSION.wrapping_add(1);
     sidecar.format_version = bad_version;
-    let new_bytes = MetaEnvelope::new(sidecar)
-        .encode()
-        .map_err(|e| e.to_string())
-        .unwrap();
+    let new_bytes = snapshot::sidecar_record_for_test(&sidecar);
     store.set(sidecar_k, Bytes::from(new_bytes)).await.unwrap();
     // Exercise the semantic version check as legacy metadata, without a companion.
     store
@@ -272,14 +259,11 @@ async fn foreign_hnsw_rs_version_yields_version_mismatch() {
 
     let sidecar_k = snapshot::sidecar_key_for_test(KEYSPACE, 0);
     let sidecar_bytes = store.get(sidecar_k.clone()).await.unwrap();
-    let mut sidecar: SnapshotSidecar = MetaEnvelope::open(&sidecar_bytes)
+    let mut sidecar: SnapshotSidecar = snapshot::sidecar_from_record_for_test(&sidecar_bytes)
         .map_err(|e| e.to_string())
         .unwrap();
     sidecar.hnsw_rs_version = "0.0.0-fake".to_string();
-    let new_bytes = MetaEnvelope::new(sidecar)
-        .encode()
-        .map_err(|e| e.to_string())
-        .unwrap();
+    let new_bytes = snapshot::sidecar_record_for_test(&sidecar);
     store.set(sidecar_k, Bytes::from(new_bytes)).await.unwrap();
     // Exercise the semantic version check as legacy metadata, without a companion.
     store

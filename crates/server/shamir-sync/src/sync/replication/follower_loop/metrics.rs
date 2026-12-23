@@ -16,6 +16,7 @@ use shamir_collections::THasher;
 use shamir_server_security::observability::{
     install_replication_metrics_source, ReplicationSnapshot, StreamState,
 };
+use tokio_util::sync::CancellationToken;
 
 const MAX_STREAM_KEYS: usize = 256;
 const PRUNE_EVERY: u64 = 64;
@@ -509,6 +510,33 @@ impl Drop for OwnerMetrics {
 
 /// Per-loop handle resolved once at loop entry; subsequent updates are atomic.
 pub(super) struct StreamMetrics(OwnerMetrics);
+
+/// Initial backoff for transient transport errors. Doubled on each
+/// consecutive failure, capped at `MAX_BACKOFF_MS`. Reset to this on the
+/// first success after a failure streak.
+pub(super) const INITIAL_BACKOFF_MS: u64 = 200;
+
+/// Cap for the transient-error exponential backoff. Matches the
+/// `reconnect_backoff_ms.max` tunable in REPLICATION §6.1.
+const MAX_BACKOFF_MS: u64 = 30_000;
+
+/// Exponential backoff sleep that is cancellation-aware. Doubles
+/// `backoff_ms` on each call (capped at `MAX_BACKOFF_MS`); leaves it
+/// untouched on cancellation (the loop is about to return anyway).
+pub(super) async fn sleep_backoff(
+    cancel: &CancellationToken,
+    backoff_ms: &mut u64,
+    stream_metrics: &StreamMetrics,
+) {
+    stream_metrics.set_state(StreamState::BackingOff);
+    let this = *backoff_ms;
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = tokio::time::sleep(std::time::Duration::from_millis(this)) => {
+            *backoff_ms = (*backoff_ms * 2).min(MAX_BACKOFF_MS);
+        }
+    }
+}
 
 impl StreamMetrics {
     pub(super) fn start(

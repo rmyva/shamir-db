@@ -1,4 +1,4 @@
-//! Wire-level oracle for the terminal-fetch serialized-response stash.
+//! Discriminates terminal fetch stash leakage and a cancel that fails to claim terminal during final-page removal.
 //!
 //! The 1,000,000-byte budget is finite (so `budget_active` is true) but far
 //! above the few-hundred-byte page; `CursorLimitsCap::UNLIMITED` leaves
@@ -20,6 +20,7 @@ use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_connect::server::session::Session;
 use shamir_query_builder::cursor::{cancel_cursor, fetch_next};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 
 use super::super::common::{alice_session, build_handler_with_rows, create_cursor_req, send};
@@ -34,7 +35,7 @@ async fn send_in_stash_scope(
     session: &Session,
     req: DbRequest,
 ) -> (DbResponse, Option<ByteBudgetGuard>) {
-    let wire = rmp_serde::to_vec_named(&req).expect("encode request");
+    let wire = wire_encode(&req).expect("encode request");
     let (bytes, guard) = tokio::time::timeout(
         CALL_TIMEOUT,
         run_with_guard_slot(async {
@@ -48,10 +49,7 @@ async fn send_in_stash_scope(
     )
     .await
     .expect("handle within the 120s bound");
-    (
-        rmp_serde::from_slice(&bytes).expect("decode response"),
-        guard,
-    )
+    (wire_decode(&bytes).expect("decode response"), guard)
 }
 
 async fn open_final_page_cursor() -> (ShamirDbHandler, Session, shamir_query_types::wire::CursorId)
@@ -64,9 +62,13 @@ async fn open_final_page_cursor() -> (ShamirDbHandler, Session, shamir_query_typ
         &handler,
         &session,
         create_cursor_req(
-            shamir_query_builder::query::Query::with_repo("main", "items").build(),
+            &handler,
+            shamir_query_builder::query::Query::with_repo("main", "items")
+                .build()
+                .expect("query builder"),
             1,
-        ),
+        )
+        .await,
     )
     .await;
     let cursor_id = match response {
@@ -100,22 +102,40 @@ async fn losing_terminal_fetch_discards_the_stashed_page_on_the_wire() {
             tokio::time::timeout(CALL_TIMEOUT, reached.wait())
                 .await
                 .expect("fetch reaches terminal-removal pause");
-            assert!(matches!(
-                tokio::time::timeout(
-                    CALL_TIMEOUT,
-                    send(&handler, &session, cancel_cursor(cursor_id))
-                )
-                .await
-                .expect("close within bound"),
-                DbResponse::CursorClosed { .. }
-            ));
+            let cursor = handler
+                .cursor_registry()
+                .get_owned(cursor_id.0, &session.session_id)
+                .expect("cursor remains registered while fetch is paused");
+            let close_handler = handler.clone();
+            let close = tokio::spawn(async move {
+                send(&close_handler, &alice_session(), cancel_cursor(cursor_id)).await
+            });
+            tokio::time::timeout(CALL_TIMEOUT, async {
+                while !cursor.is_terminal() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancel claims terminal flag before fetch resumes");
             tokio::time::timeout(CALL_TIMEOUT, resume.wait())
                 .await
                 .expect("resume within bound");
+            assert!(matches!(
+                tokio::time::timeout(CALL_TIMEOUT, close)
+                    .await
+                    .expect("close joins")
+                    .expect("close task"),
+                DbResponse::CursorClosed { .. }
+            ));
         },
     );
     match fetch_result {
-        DbResponse::Error { code, .. } => assert_eq!(code, "cursor_not_found"),
+        DbResponse::Error { fault } => {
+            assert_eq!(
+                fault.code,
+                shamir_query_types::wire::WireFaultCode::CursorNotFound
+            )
+        }
         other => panic!("lost terminal fetch must return cursor_not_found: {other:?}"),
     }
     let guard = guard.expect("page response budget guard was stashed in scope");

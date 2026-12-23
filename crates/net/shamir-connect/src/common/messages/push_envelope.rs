@@ -18,8 +18,7 @@ pub enum PushKind {
     Closed,
 }
 
-/// Server-initiated push envelope — distinguished from ResponseEnvelope
-/// by the presence of a `"push"` key (vs `"rid"`).
+/// Numeric push payload, carried after role tag 3.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PushEnvelope {
     /// The kind of push notification.

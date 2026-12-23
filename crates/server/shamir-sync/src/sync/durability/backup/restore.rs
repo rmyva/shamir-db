@@ -6,40 +6,13 @@
 //! of scope (beta roadmap).
 //!
 //! Procedure:
-//! 1. **Liveness probe** (LEGACY kind only, unless `force`; moved AFTER the
-//!    staged presence re-check of step 3b — finding 6, R2d-FIX-C review): the
-//!    supplied probe opens the server metadata store —
-//!    the same store opened at boot. fjall already takes an exclusive OS-level
-//!    advisory file lock per keyspace directory on open, so a lock-
-//!    contention error (`MetaError::Fjall(fjall::Error::Locked)`) means a
-//!    real server process is running against `data_dir` — refuse. ANY
-//!    other open error (corruption, etc.) also refuses by default
-//!    (fail-closed: a probe failure could equally mean genuine corruption,
-//!    not liveness). `--force` skips this probe entirely. The probe is the
-//!    ONLY supplied step that can MUTATE the target (`open_or_init`
-//!    persists `last_started_at`), so on the legacy path it now runs only
-//!    after verification, the stamp gate, the copy and the staged presence
-//!    re-check have ALL succeeded — a missing staged file refuses before the
-//!    probe can write anything, leaving the target untouched. A probe that
-//!    RUNS (all earlier checks passed) and then refuses has already persisted
-//!    `last_started_at` in the original `data_dir` (the swap never ran, so
-//!    no rename moved it away); the restore itself cleans the staged copy
-//!    and adds nothing to the target beyond that probe write.
-//!    ONLINE snapshots bypass this probe in favor of the READ-ONLY
-//!    `backup::probe_source_stopped` source-lock probes (early, after
-//!    verify, and final, just before the swap).
-//! 2. **Verify the SOURCE snapshot's manifest** (`backup::verify_manifest`)
-//!    BEFORE touching `data_dir` at all. A checksum mismatch or missing
-//!    manifest aborts the whole restore with no side effects.
-//! 3. **Copy to a TEMPORARY sibling directory** (same filesystem as
-//!    `data_dir`'s parent — required for the atomic rename in step 5). The
-//!    temp dir is created with `fs::create_dir` (W-5(b), #790: NOT
-//!    `create_dir_all` — a single atomic syscall that itself fails with
-//!    `AlreadyExists` if the target is already there, closing the
-//!    check-then-act TOCTOU a separate `exists()` probe used to leave open;
-//!    safe here because `parent` is guaranteed to already exist). A copy
-//!    failure here best-effort removes the staged temp dir
-//!    ([`cleanup_staged_temp_dir`]) before propagating the original error.
+//! 1. **Liveness probe**: legacy restore invokes the supplied callback at
+//!    step 3b', after staged presence verification; production supplies a
+//!    read-only lock probe. Online restore uses read-only lock probes.
+//!    `force` skips liveness probes.
+//! 2. **Verify source manifest and format stamp** before staging.
+//! 3. **Copy and verify staged files** in an external sibling directory. A
+//!    filesystem-root target without external staging is refused before source access.
 //!
 //! 3b. **Staged presence re-check** (staged_listing.rs): every file the
 //!    VERIFIED manifest lists must exist as a regular file under the staged
@@ -54,10 +27,10 @@
 //!    copy and leaves `data_dir` untouched.
 //! 4. **Invalidate sessions IN THE STAGED COPY, before anything touches the
 //!    live `data_dir`**: open the `users` store INSIDE the temp dir (NOT
-//!    `data_dir`'s) and call `invalidate_all_tickets(now_ns)` there, then
-//!    release it. This validates that the staged snapshot's user store is
-//!    structurally loadable AND invalidates pre-restore resumption tickets
-//!    in the copy that is about to become live — a failure here (e.g. a
+//!    `data_dir`'s) and call `invalidate_all_tickets(now_ns)` and
+//!    `quarantine_all_credentials` there, then release it. This validates
+//!    that the staged snapshot's user store is structurally loadable AND
+//!    invalidates pre-restore sessions and credentials in the copy that is about to become live — a failure here (e.g. a
 //!    corrupt/unopenable `users` store in the snapshot) aborts the restore
 //!    with the CURRENT `data_dir` completely untouched, since the swap
 //!    (step 5) has not run yet. Same best-effort temp-dir cleanup as step 3.
@@ -93,13 +66,12 @@ use shamir_db::ShamirDb;
 use thiserror::Error;
 
 use super::offline::{
-    self as backup, copy_dir_recursive, BackupError, CopyGateError, RestoreCopyLedger,
-    VerifiedManifest,
+    self as backup, copy_dir_recursive, describe_refusal, resolve_source, BackupError,
+    CopyGateError, RestoreCopyLedger, VerifiedManifest,
 };
 use super::online::manifest::{BackupKind, ManifestV2};
 use super::snapshot_lease;
 use crate::format_stamp::{restore_snapshot_gate, EpochPolicy};
-use crate::meta_port::MetaError;
 use crate::user_directory::FjallUserDirectory;
 
 use classify::{classify_snapshot_kind, SnapshotKind};
@@ -117,18 +89,16 @@ mod wire_registry;
 pub enum RestoreError {
     #[error("restore io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("restore target has no external sibling staging location: {0}")]
+    DataDirHasNoStagingLocation(PathBuf),
     #[error(
         "server appears to be running against this data_dir ({0}) — stop it first, \
          or pass --force if you are certain it is not"
     )]
     ServerRunning(PathBuf),
-    #[error(
-        "liveness probe of {0} failed (not a lock-contention error — could indicate \
-         corruption): {1}; pass --force to bypass this check"
-    )]
-    ProbeFailed(PathBuf, MetaError),
-    #[error("snapshot manifest verification failed: {0}")]
-    ManifestVerification(#[from] BackupError),
+    /// Its message names no file, size or hash; see `describe_refusal`.
+    #[error("snapshot manifest verification failed: {}", describe_refusal(.0))]
+    ManifestVerification(BackupError),
     #[error("snapshot format stamp refused: {0}")]
     FormatStamp(#[from] crate::format_stamp::StampError),
     #[error(
@@ -206,31 +176,24 @@ pub enum RestoreError {
     /// walk found that the verified manifest does not list (outside the
     /// format's root control files). Manifest-relative path only.
     #[error(
-        "snapshot contains a file the verified manifest does not list: {0} — \
-         refusing to publish a restore that verification never covered"
+        "snapshot contains a file the verified manifest does not list — refusing to publish a \
+         restore that verification never covered"
     )]
     StagedFileUnmanifested(String),
     /// Finding 5 (round 2): the file IS present but its bytes differ from
     /// the verified manifest entry (size and/or sha256) — truthfully
     /// distinct from [`Self::StagedFileMissing`]. Manifest-relative only.
-    #[error(
-        "staged file differs from the verified manifest entry: {path} \
-         (expected sha256 {expected_sha256}, {expected_size_bytes} bytes; \
-         found sha256 {actual_sha256}, {actual_size_bytes} bytes)"
-    )]
+    #[error("a staged file differs from the verified manifest entry")]
     StagedFilePresentButDifferent {
         path: String,
         expected_sha256: String,
         expected_size_bytes: u64,
-        actual_sha256: String,
-        actual_size_bytes: u64,
     },
     /// Finding 5 (round 2): the manifest-listed name exists under the
     /// staged copy but the no-follow open refused it as a link / directory
     /// / other non-regular object — truthfully distinct from absence.
     #[error(
-        "staged copy holds a non-regular file where the verified manifest \
-         lists a regular file: {0}"
+        "staged copy holds a non-regular file where the verified manifest lists a regular one"
     )]
     StagedFileNotARegularFile(String),
     /// Restore step 0 (kind classification): the classifier's no-follow
@@ -245,6 +208,22 @@ pub enum RestoreError {
          point): {path} — refusing before any probe or copy runs"
     )]
     ControlFileNotRegular { path: String },
+}
+
+impl From<BackupError> for RestoreError {
+    /// What was found in a refused file does not leave the verifier.
+    fn from(mut error: BackupError) -> Self {
+        if let BackupError::ChecksumMismatch {
+            actual_sha256,
+            actual_size_bytes,
+            ..
+        } = &mut error
+        {
+            actual_sha256.clear();
+            *actual_size_bytes = 0;
+        }
+        Self::ManifestVerification(error)
+    }
 }
 
 /// Outcome of a successful restore.
@@ -268,22 +247,24 @@ pub struct RestoreReport {
     pub excluded_repositories: Vec<String>,
 }
 
-/// Run the canonical restore procedure using the supplied liveness probe.
+/// Run the canonical restore procedure using the supplied liveness callback.
+/// Legacy restores call it after staged presence verification; a veto cleans
+/// staging and propagates its typed error. Online restores use read-only
+/// lock probes instead. `force` skips liveness probes.
 ///
-/// See the module doc for the full step-by-step procedure. `force` skips
-/// the supplied probe entirely — use only when certain no server process
-/// holds `data_dir`.
+/// Before publication, refusals from the production read-only probe leave
+/// the live target byte-identical; a caller-supplied callback can itself
+/// write to `data_dir`, so that promise does not apply to a writing callback.
+/// The production probe checks the three lock artifacts (`.shamir.lock`,
+/// `server_meta/lock`, and `shamir_db_meta.redb/lock`) without opening or
+/// validating live `server_meta`, updating `last_started_at`, or backfilling
+/// a token key. `--force` skips liveness checks, but never skips the staged
+/// catalogue scan. `SwapFailedRollbackSucceeded` and `SwapPartialFailure` are separate swap
+/// failures; the latter may leave the live pathname absent. A target without
+/// an external sibling staging location is refused before source access.
 ///
-/// Kind-aware (design `online-backup.md` §5): a v2 ONLINE manifest runs
-/// the online pipeline (staged replay + consistency, `restore/online.rs`)
-/// and BYPASSES the supplied probe in favor of the read-only
-/// `backup::probe_source_stopped` source-lock probe, because the caller's
-/// probe (the server's liveness wrapper) can MUTATE the target on refusal
-/// and must not touch `data_dir` for a valid online snapshot. For a v1 or
-/// v2-offline manifest the supplied probe still runs, but AFTER the staged
-/// presence re-check succeeds (finding 6: the probe's `open_or_init`
-/// persists `last_started_at` in the target, so a missing staged file must
-/// refuse before the probe can write anything).
+/// Kind-aware: online manifests bypass the callback and use the read-only
+/// source-lock probe; offline/v1 manifests invoke the callback at step 3b'.
 ///
 /// Operator prerequisites, holding for the WHOLE command: `data_dir`'s
 /// server stays STOPPED (no handler is ever started against the live
@@ -327,6 +308,14 @@ where
     F: FnOnce(&Path) -> Result<(), RestoreError>,
     B: FnOnce(),
 {
+    let canonical_target =
+        staged_listing::canonicalize_target(data_dir).map_err(RestoreError::Io)?;
+    if !staged_listing::has_external_staging_location(&canonical_target) {
+        return Err(RestoreError::DataDirHasNoStagingLocation(
+            canonical_target.to_path_buf(),
+        ));
+    }
+
     // Shared cross-process read lease on a MANAGED-root snapshot (no-op for
     // an exported copy): held from before the first read of the snapshot
     // through its last source read, so scheduled retention skips it. The
@@ -334,17 +323,25 @@ where
     // this point refuses (a child that appears afterwards is never read
     // unleased by re-opening the original pathname), and every later read
     // consumes ONLY the resolved canonical path — no second lookup.
-    let (source, source_lease) = match snapshot_lease::read_snapshot(from)
-        .map_err(BackupError::Io)?
-    {
+    // Resolved once, through no link another account could have placed: what
+    // is read below is absolute.
+    let from = &resolve_source(from).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => RestoreError::ManifestVerification(
+            BackupError::ManifestMissing(from.join(backup::MANIFEST_FILE_NAME)),
+        ),
+        _ => RestoreError::Io(error),
+    })?;
+    let source_lease = match snapshot_lease::read_snapshot(from).map_err(BackupError::Io)? {
         snapshot_lease::SourceSnapshot::Missing => {
             return Err(RestoreError::ManifestVerification(
                 BackupError::ManifestMissing(from.join(backup::MANIFEST_FILE_NAME)),
             ));
         }
-        snapshot_lease::SourceSnapshot::Unmanaged { canonical } => (canonical, None),
-        snapshot_lease::SourceSnapshot::Managed { canonical, lease } => (canonical, Some(lease)),
+        snapshot_lease::SourceSnapshot::Unmanaged { .. } => None,
+        snapshot_lease::SourceSnapshot::Managed { lease, .. } => Some(lease),
     };
+    // The path that was checked, not a second resolution of it.
+    let source = from.clone();
 
     // ---- Step 0: classify the snapshot kind from the raw manifest (pure
     // read, FAIL-CLOSED). A recognized v1 or v2-offline header stays on the
@@ -448,11 +445,11 @@ where
     // W-5(b) (#790, Wave D review): a separate `exists()` check followed by
     // `create_dir_all` was a check-then-act TOCTOU (a second concurrent
     // `restore()` call could create `temp_dir` in the gap between the check
-    // and the create). `fs::create_dir` closes this atomically — it is a
+    // and the create). One `mkdir` closes this atomically — it is a
     // single syscall that itself fails with `ErrorKind::AlreadyExists` if
     // the target already exists, so there is no window between "check" and
     // "create" at all.
-    if let Err(e) = fs::create_dir(&temp_dir) {
+    if let Err(e) = snapshot_lease::create_private_dir(&temp_dir) {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             return Err(RestoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -502,14 +499,10 @@ where
                 path,
                 expected_sha256,
                 expected_size_bytes,
-                actual_sha256,
-                actual_size_bytes,
             } => RestoreError::StagedFilePresentButDifferent {
                 path,
                 expected_sha256,
                 expected_size_bytes,
-                actual_sha256,
-                actual_size_bytes,
             },
         });
     }
@@ -595,15 +588,9 @@ where
         return Err(e);
     }
 
-    // ---- Step 3b' (LEGACY kind only, unless force): liveness probe, run
-    // ONLY after the staged presence re-check succeeded (finding 6, R2d-FIX-C
-    // review). The CLI probe's `server_meta::open_or_init` persists
-    // `last_started_at` in the target, so a missing staged file now refuses
-    // BEFORE the probe can write anything. A probe failure at this point
-    // cleans the staged copy and leaves `data_dir` untouched by the restore
-    // itself. The ONLINE path bypasses this probe entirely and keeps its
-    // read-only `probe_source_stopped` probes (early, after verify; final,
-    // before the swap). ----
+    // ---- Step 3b' (LEGACY kind only, unless force): invoke the supplied
+    // liveness callback after staged presence verification. A veto cleans
+    // staging and propagates the callback's typed error before publication. ----
     let probe_result = if !online_classified && !force {
         probe(data_dir)
     } else {
@@ -628,6 +615,42 @@ where
     } else {
         Vec::new()
     };
+
+    // Offline staged-catalogue boot gate before ticket mutation/swap; preserve typed Validation.
+    if !online_classified {
+        let stage = temp_dir.clone();
+        let thread = std::thread::Builder::new()
+            .name("restore-offline-catalogue-names".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| RestoreError::Io(std::io::Error::other(e)))?;
+                let result = runtime.block_on(catalogue::validate_staged_db_names(&stage));
+                drop(runtime);
+                result
+            });
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(error) => {
+                cleanup_staged_temp_dir(&temp_dir);
+                return Err(RestoreError::Io(error));
+            }
+        };
+        let result = match thread.join() {
+            Ok(result) => result,
+            Err(_) => {
+                cleanup_staged_temp_dir(&temp_dir);
+                return Err(RestoreError::Io(std::io::Error::other(
+                    "catalogue validation thread panicked",
+                )));
+            }
+        };
+        if let Err(error) = result {
+            cleanup_staged_temp_dir(&temp_dir);
+            return Err(error);
+        }
+    }
 
     // ---- Step 4: invalidate sessions IN THE STAGED COPY, before the swap.
     // A failure here (e.g. a corrupt/unopenable `users` store in the
@@ -673,7 +696,9 @@ where
         }
     }
 
-    // ---- Step 5: atomic swap ----
+    // Pre-publication refusals leave the target byte-identical. The two
+    // swap-failure variants below are separate; SwapPartialFailure may leave
+    // the live pathname absent after rollback itself fails.
     let pre_restore_backup = if data_dir.exists() {
         let backup_sibling = parent.join(format!(
             "{}.pre_restore_backup_{stamp}",
@@ -769,7 +794,6 @@ where
 
 const RESTORE_MARKER: &str = ".shamir_restore_epoch";
 const RESTORE_MAGIC: &[u8; 4] = b"SRE1";
-
 pub fn write_restore_marker(data_dir: &Path) -> Result<[u8; 16], RestoreError> {
     let operation = RepoIdentity::new_lineage_id()?;
     // Staging is exclusively owned by this offline restore. Truncation is
@@ -835,8 +859,10 @@ fn sync_restore_directory(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Step 4 body: open the staged copy's `users` store and invalidate every
-/// ticket. Split out of [`restore`] so both callers (the real step and the
+/// Step 4 body: open the staged copy's `users` store, invalidate every
+/// session issued before the restore and quarantine every credential, so a key
+/// or password revoked after the snapshot cannot come back with it. The
+/// operator releases accounts one by one (`release-quarantine`). Split out of [`restore`] so both callers (the real step and the
 /// N-6 cleanup-on-failure path around it) share one `?`-propagating body.
 ///
 /// N-9/N-6 note: `FjallUserDirectory::open` materializes an empty `users`
@@ -846,6 +872,7 @@ fn sync_restore_directory(_dir: &Path) -> std::io::Result<()> {
 fn open_and_invalidate_users(temp_dir: &Path, now_ns: u64) -> Result<usize, RestoreError> {
     let users = FjallUserDirectory::open(temp_dir.join("users"))?;
     let n = users.invalidate_all_tickets(now_ns)?;
+    users.quarantine_all_credentials("restore", now_ns)?;
     drop(users); // release fjall's lock before the swap renames this tree
     Ok(n)
 }

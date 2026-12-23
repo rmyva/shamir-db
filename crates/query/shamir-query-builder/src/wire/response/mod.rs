@@ -9,6 +9,7 @@
 //! downstream code does not need a direct `shamir-query-types` import.
 
 mod batch_response_ext;
+mod value_de;
 
 pub use batch_response_ext::*;
 

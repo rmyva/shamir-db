@@ -8,6 +8,8 @@ use shamir_query_builder::write::{doc, insert};
 use shamir_tx::IsolationLevel;
 use shamir_types::access::Actor;
 
+use super::super::validator_db_tests::{dict_for, field_id};
+
 #[tokio::test]
 async fn rv_engine_0db9257b_staged_probe_is_not_linear() {
     let repo_config = RepoConfig {
@@ -23,6 +25,8 @@ async fn rv_engine_0db9257b_staged_probe_is_not_linear() {
     .await
     .unwrap();
     let table = repo.get_table("items").await.unwrap();
+    let uid_id = field_id(&table, "uid").await;
+    let scope = dict_for(&table, &["uid"]).await;
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     tx.set_implicit(true);
 
@@ -30,12 +34,19 @@ async fn rv_engine_0db9257b_staged_probe_is_not_linear() {
     for i in 0..200i64 {
         let db = ValidatorDb::new(&tx, &table, None);
         assert!(!db
-            .exists_in_self("uid", &shamir_types::types::value::QueryValue::Int(i), None)
+            .exists_in_self(
+                uid_id,
+                &shamir_types::types::value::QueryValue::Int(i),
+                None
+            )
             .await
             .unwrap());
-        let op = insert("items").row(doc().set("uid", i).unwrap()).build();
+        let op = insert("items")
+            .row(doc().set("uid", i).unwrap())
+            .build(&scope)
+            .unwrap();
         table
-            .execute_insert_tx(&op, &mut tx, false, None, &Actor::System)
+            .execute_insert_tx(&op, &mut tx, false, None, &Actor::System, 0u64)
             .await
             .unwrap();
     }
@@ -43,7 +54,7 @@ async fn rv_engine_0db9257b_staged_probe_is_not_linear() {
         let db = ValidatorDb::new(&tx, &table, None);
         assert!(db
             .exists_in_self(
-                "uid",
+                uid_id,
                 &shamir_types::types::value::QueryValue::Int(137),
                 None,
             )

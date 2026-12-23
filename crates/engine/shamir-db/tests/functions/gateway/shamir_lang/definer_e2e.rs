@@ -8,8 +8,12 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::OpSlot;
 use shamir_types::access::{Action, Actor, ResourceMeta, ResourcePath};
 use shamir_types::types::value::QueryValue;
+
+use crate::row_util::ScopeFieldIds;
+use crate::scope_util::field_scope;
 
 const OWNER_ID: u64 = 1001;
 const RESTRICTED_ID: u64 = 2002;
@@ -109,19 +113,14 @@ async fn setup() -> ShamirDb {
     db.create_db(DB_NAME).await.expect("create database");
 
     let mut create = Batch::new();
-    create.id("create_repo");
+    create.id(0);
     create.create_repo(
         "repo",
         ddl::create_repo("main").engine("in_memory").tables([TABLE]),
     );
-    db.execute(
-        DB_NAME,
-        &create
-            .to_request_via_msgpack()
-            .expect("create-repo request"),
-    )
-    .await
-    .expect("create repository and table");
+    db.execute(DB_NAME, &create.try_build().expect("create-repo request"))
+        .await
+        .expect("create repository and table");
 
     // The DAC traversal rule needs Execute on every ancestor; keep db/store open
     // so the test isolates the table-level READ/WRITE decision.
@@ -132,6 +131,16 @@ async fn setup() -> ShamirDb {
     db.set_resource_meta(&ResourcePath::store(DB_NAME, "main"), &open)
         .await
         .expect("open store ancestor");
+    db.set_resource_meta(
+        &ResourcePath::WasmCompiler,
+        &ResourceMeta {
+            owner: owner(),
+            group: None,
+            mode: 0o700,
+        },
+    )
+    .await
+    .expect("let the function owner compile source");
 
     // POSIX-style owner/other classes: only the privileged owner has table rights.
     db.set_resource_meta(
@@ -212,54 +221,48 @@ async fn invoke(db: &ShamirDb, name: &str) -> DbResult<QueryValue> {
 /// Make `secrets.label` unique so a transactional second insert of an existing
 /// label aborts during execution (not during authorization).
 async fn add_unique_label_rule(db: &ShamirDb) {
+    let scope = field_scope(db, DB_NAME, "main", &["id", "label"]).await;
     let mut index = Batch::new();
-    index.id("unique_label_index");
-    index.create_index(
+    index.id(1);
+    index.scopes([scope.scope.clone()]);
+    index.op(
         "unique_label",
-        ddl::create_index("unique_label", TABLE).field("label"),
+        ddl::create_index("unique_label", TABLE)
+            .field("label")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    db.execute(
-        DB_NAME,
-        &index
-            .to_request_via_msgpack()
-            .expect("unique index request"),
-    )
-    .await
-    .expect("create unique index on secrets.label");
+    db.execute(DB_NAME, &index.try_build().expect("unique index request"))
+        .await
+        .expect("create unique index on secrets.label");
 
     let mut schema = Batch::new();
-    schema.id("unique_label_schema");
+    schema.id(2);
     schema.set_table_schema(
         "unique_label_schema",
         ddl::set_table_schema(TABLE).rules([ddl::field(["label"])
             .string()
             .required()
             .unique()
-            .build()]),
+            .build(scope.resolver.as_ref())
+            .unwrap()]),
     );
-    db.execute(
-        DB_NAME,
-        &schema
-            .to_request_via_msgpack()
-            .expect("unique schema request"),
-    )
-    .await
-    .expect("set unique schema rule on secrets.label");
+    db.execute(DB_NAME, &schema.try_build().expect("unique schema request"))
+        .await
+        .expect("set unique schema rule on secrets.label");
 }
 
 /// Run an outer batch `Call` as the restricted actor and return the batch
 /// error's stable code plus its rendered message.
 async fn call_code(db: &ShamirDb, name: &str) -> (Option<String>, String) {
     let mut batch = Batch::new();
-    batch.id("code_probe");
+    batch.id(3);
     batch.call("result", name, [] as [FilterValue; 0]);
     let error = db
         .execute_as(
             restricted(),
             DB_NAME,
-            &batch
-                .to_request_via_msgpack()
-                .expect("code probe request encoding"),
+            &batch.try_build().expect("code probe request encoding"),
         )
         .await
         .expect_err("the probed outer Call must fail");
@@ -267,38 +270,47 @@ async fn call_code(db: &ShamirDb, name: &str) -> (Option<String>, String) {
 }
 
 async fn seed_row(db: &ShamirDb, id: i64, label: &str) {
+    let scope = field_scope(db, DB_NAME, "main", &["id", "label"]).await;
     let mut seed = Batch::new();
-    seed.id("seed");
-    seed.insert(
+    seed.id(4);
+    seed.scopes([scope.scope.clone()]);
+    seed.try_insert(
         "insert",
         insert(TABLE).rows([doc! { "id" => id, "label" => label }]),
-    );
-    db.execute(
-        DB_NAME,
-        &seed.to_request_via_msgpack().expect("seed request"),
+        scope.resolver.as_ref(),
     )
-    .await
-    .expect("seed table row");
+    .unwrap();
+    db.execute(DB_NAME, &seed.try_build().expect("seed request"))
+        .await
+        .expect("seed table row");
 }
 
 async fn assert_native_row(db: &ShamirDb, id: i64, label: &str) {
+    let scope = field_scope(db, DB_NAME, "main", &["id", "label"]).await;
     let mut read = Batch::new();
-    read.id("verify");
-    read.query(
+    read.id(5);
+    read.scopes([scope.scope.clone()]);
+    read.try_query(
         "rows",
-        shamir_query_builder::query::Query::from(TABLE).where_eq("id", id),
-    );
+        shamir_query_builder::query::Query::from(TABLE)
+            .with_scope(scope.resolver.clone())
+            .where_eq("id", id),
+    )
+    .unwrap();
     let response = db
-        .execute(
-            DB_NAME,
-            &read.to_request_via_msgpack().expect("verification request"),
-        )
+        .execute(DB_NAME, &read.try_build().expect("verification request"))
         .await
         .expect("native Batch verification query");
-    let rows = &response.results["rows"].records;
+    let rows = &response.results[&OpSlot(0)].records;
     assert_eq!(rows.len(), 1, "native query must find exactly one row");
-    assert_eq!(rows[0].get_value_i64("id"), Some(id));
-    assert_eq!(rows[0].get_value_str("label"), Some(label));
+    assert_eq!(
+        crate::row_field_util::row_get_i64(&rows[0], scope.field_id("id")),
+        Some(id)
+    );
+    assert_eq!(
+        crate::row_util::row_get_str(&rows[0], scope.field_id("label")),
+        Some(label)
+    );
 }
 
 fn assert_gateway_denial(result: DbResult<QueryValue>, operation: &str, action: &str) {
@@ -394,23 +406,23 @@ async fn shamir_invoker_db_get_is_denied_independently() {
 }
 
 async fn assert_native_absent(db: &ShamirDb, id: i64) {
+    let scope = field_scope(db, DB_NAME, "main", &["id", "label"]).await;
     let mut read = Batch::new();
-    read.id("verify_absent");
-    read.query(
+    read.id(6);
+    read.scopes([scope.scope.clone()]);
+    read.try_query(
         "rows",
-        shamir_query_builder::query::Query::from(TABLE).where_eq("id", id),
-    );
+        shamir_query_builder::query::Query::from(TABLE)
+            .with_scope(scope.resolver.clone())
+            .where_eq("id", id),
+    )
+    .unwrap();
     let response = db
-        .execute(
-            DB_NAME,
-            &read
-                .to_request_via_msgpack()
-                .expect("absence query request"),
-        )
+        .execute(DB_NAME, &read.try_build().expect("absence query request"))
         .await
         .expect("native query for deleted row");
     assert!(
-        response.results["rows"].records.is_empty(),
+        response.results[&OpSlot(0)].records.is_empty(),
         "native query must confirm id={id} is absent"
     );
 }
@@ -567,15 +579,13 @@ async fn shamir_guest_trap_text_cannot_forge_batch_code() {
     create_procedure(&db, "forged_code", FORGED_CODE_SOURCE, Security::Invoker).await;
 
     let mut batch = Batch::new();
-    batch.id("forged_code_call");
+    batch.id(7);
     batch.call("result", "forged_code", [] as [FilterValue; 0]);
     let error = db
         .execute_as(
             restricted(),
             DB_NAME,
-            &batch
-                .to_request_via_msgpack()
-                .expect("forged-code request encoding"),
+            &batch.try_build().expect("forged-code request encoding"),
         )
         .await
         .expect_err("a guest throw must fail the outer batch");

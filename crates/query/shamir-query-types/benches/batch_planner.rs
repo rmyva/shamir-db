@@ -12,32 +12,32 @@ use std::hint::black_box;
 
 use bench_scale_tool::Harness;
 use shamir_collections::TMap;
-use shamir_types::types::value::QueryValue;
 
 use shamir_query_types::batch::{BatchLimits, BatchOp, BatchPlanner, BatchRequest, QueryEntry};
-use shamir_query_types::filter::{Filter, FilterValue};
-use shamir_query_types::read::ReadQuery;
+use shamir_query_types::filter::{FieldId, Filter, FilterValue, IdPath};
+use shamir_query_types::read::{NavStep, OpSlot, ReadQuery};
 
 fn make_batch(n: usize, chain: bool) -> BatchRequest {
-    let mut queries: TMap<String, QueryEntry> = TMap::default();
+    let mut queries: TMap<OpSlot, QueryEntry> = TMap::default();
     for i in 0..n {
-        let alias = format!("q{i}");
+        let slot = OpSlot(i as u64);
         let op = if chain && i > 0 {
-            let prev = format!("q{}", i - 1);
             let mut rq = ReadQuery::new("t");
             rq.r#where = Some(Filter::Eq {
-                field: vec!["id".to_string()],
-                value: FilterValue::QueryRef {
-                    alias: prev,
-                    path: Some("[0].id".to_string()),
-                },
+                field: shamir_query_types::read::FieldTarget::Source(
+                    IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap(),
+                ),
+                value: FilterValue::query_ref_with_path(
+                    OpSlot((i - 1) as u64),
+                    vec![NavStep::Index(0), NavStep::Field(FieldId::new(1).unwrap())],
+                ),
             });
             BatchOp::Read(rq)
         } else {
             BatchOp::Read(ReadQuery::new("t"))
         };
         queries.insert(
-            alias,
+            slot,
             QueryEntry {
                 op,
                 return_result: true,
@@ -48,7 +48,7 @@ fn make_batch(n: usize, chain: bool) -> BatchRequest {
         );
     }
     BatchRequest {
-        id: QueryValue::Int(1),
+        id: 1,
         name: None,
         transactional: false,
         isolation: None,
@@ -60,7 +60,7 @@ fn make_batch(n: usize, chain: bool) -> BatchRequest {
         return_only: None,
         limits: BatchLimits::default(),
         interner_epochs: TMap::default(),
-        result_encoding: Default::default(),
+        scopes: Vec::new(),
     }
 }
 

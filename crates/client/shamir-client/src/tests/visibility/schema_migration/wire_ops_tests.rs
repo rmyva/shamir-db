@@ -11,16 +11,15 @@
 //! apply).
 
 use shamir_query_types::admin::types::schema_migration::{
-    SchemaMigrationAdminOp, SchemaMigrationAppliedEntry,
+    SchemaMigrationAdminOp, SchemaMigrationAppliedEntry, SchemaMigrationOperationKind,
 };
 
-use crate::schema_migration::{MigrationError, PrefixCoverage};
+use crate::schema_migration::PrefixCoverage;
 
 use super::harness::{
     apply_result_value, body, bound, client_on, empty_journal_value, head_value, in_flight_value,
-    is_status, migration_set, old_head_value, plan_result_value, populated_status_value,
-    predecessor_value, read_request, respond_admin_payload, single_admin_op, with_error,
-    with_in_flight, DB,
+    is_status, migration_set, plan_result_value, populated_status_value, predecessor_value,
+    read_request, respond_admin_payload, single_admin_op, with_error, with_in_flight, DB,
 };
 
 /// One scripted peer: reads exactly the expected number of requests,
@@ -37,10 +36,10 @@ macro_rules! script_peer {
                 let (rid, request) = bound(read_request(&mut reader))
                     .await
                     .expect("scripted peer reads the next request");
-                let (alias, op) = single_admin_op(&request);
+                let (slot, op) = single_admin_op(&request);
                 seen.push(op.clone());
                 if let $expect = &op {
-                    respond_admin_payload(&mut writer, rid, &alias, $answer).await;
+                    respond_admin_payload(&mut writer, rid, slot, &op, $answer).await;
                 } else {
                     panic!("unexpected operation on the wire: {op:?}");
                 }
@@ -137,7 +136,10 @@ async fn rust_migration_status_plan_apply_send_typed_admin_operations() {
     assert_eq!(plan.checksum, head_checksum);
     assert_eq!(plan.predecessor.ordinal, 0);
     assert_eq!(plan.operations.len(), 1);
-    assert_eq!(plan.operations[0].operation_kind, "create_index");
+    assert_eq!(
+        plan.operations[0].operation_kind,
+        SchemaMigrationOperationKind::CreateIndex
+    );
     assert!(plan.warnings.is_empty());
     drop(server_writer2);
     drop(server_reader2);
@@ -390,55 +392,8 @@ async fn rust_migration_fresh_apply_pins_reported_fence_generation_and_last_entr
     drop(client);
 }
 
-/// A populated journal whose head predates R1c step 3a (the explicit
-/// compatibility fixture: `last_applied_*` present, BOTH `fence_generation`
-/// and `applied` absent) is refused typed as unsupported-server — the client
-/// can neither verify the full applied prefix nor start the next migration
-/// without a reported generation, and it never guesses. Only the preflight
-/// STATUS was ever sent: after dropping the client the peer's read half must
-/// hit EOF, proving zero apply bytes (not merely zero scripted reads).
-#[tokio::test]
-async fn rust_migration_old_populated_head_without_new_fields_refuses_unsupported_server() {
-    let set = migration_set(&["mig_items", "mig_audit"]);
-    let target = super::harness::target();
-    let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
-    let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
-    let client = client_on(client_reader, client_to_server);
-    let head = old_head_value("mig_items", 1, set.checksums()[0]);
-    let peer = tokio::spawn(async move {
-        let mut seen = Vec::new();
-        let (rid, request) = bound(read_request(&mut server_reader))
-            .await
-            .expect("peer reads the preflight status request");
-        let (alias, op) = single_admin_op(&request);
-        assert!(
-            is_status(&op),
-            "the only send is the typed status operation"
-        );
-        seen.push(op);
-        respond_admin_payload(&mut server_writer, rid, &alias, head).await;
-        (seen, server_reader)
-    });
-    let error = bound(client.apply_next(DB, target, &set))
-        .await
-        .expect_err("an old populated journal cannot support this client");
-    let MigrationError::UnsupportedServer { message } = &error else {
-        panic!("typed unsupported-server refusal, got {error:?}")
-    };
-    assert!(
-        message.contains("too old") || message.contains("full applied prefix"),
-        "the refusal names the old-server cause: {message}"
-    );
-    // Drain AFTER the caller returned: dropping the client closes its write
-    // half; the peer must observe EOF with NO extra buffered frame — zero
-    // apply bytes ever reached the wire.
-    drop(client);
-    let (seen, mut server_reader) = bound(peer).await.expect("peer task");
-    assert_eq!(seen.len(), 1, "one status read, no scripted apply");
-    assert!(
-        bound(read_request(&mut server_reader)).await.is_none(),
-        "no apply or plan reached the wire after the unsupported-server refusal"
-    );
-    // `server_writer` was moved into the spawned peer and dropped there.
-    drop(server_reader);
-}
+// The OLD-server compatibility probe is gone with the named wire: the
+// numeric surface refuses string-tagged batch ops at encode time
+// ("BatchOp requires the numeric wire codec"), so a pre-R1c-3a populated
+// head is unreachable for this client and the historical test was removed
+// with the surface it exercised.

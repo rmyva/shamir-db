@@ -2,7 +2,7 @@ use crate::base_index::index_definition::IndexDefinition;
 use crate::base_index::index_info::IndexInfo;
 use crate::base_index::index_info_item::IndexInfoItem;
 use crate::base_index::index_status::IndexStatus;
-use shamir_types::codecs::basic::bincode;
+use shamir_types::codecs::basic::postcard;
 
 #[test]
 fn test_selective_mode_with_definitions() {
@@ -66,8 +66,8 @@ fn test_serialization() {
     let target = IndexInfo::from_definitions(vec![index_def]);
     target.mark_pending();
 
-    let serialized = bincode::to_bytes(&target).unwrap();
-    let deserialized: IndexInfo = bincode::from_bytes(&serialized).unwrap();
+    let serialized = postcard::to_bytes(&target).unwrap();
+    let deserialized: IndexInfo = postcard::from_bytes(&serialized, 4096).unwrap();
 
     // PartialEq compares indexes only
     assert_eq!(deserialized, target);
@@ -81,8 +81,8 @@ fn test_roundtrip() {
     let target = IndexInfo::from_definitions(vec![index_def]);
     target.mark_pending();
 
-    let bytes = bincode::to_bytes(&target).unwrap();
-    let deserialized: IndexInfo = bincode::from_bytes(&bytes).unwrap();
+    let bytes = postcard::to_bytes(&target).unwrap();
+    let deserialized: IndexInfo = postcard::from_bytes(&bytes, 4096).unwrap();
 
     // Indexes should be preserved
     assert_eq!(deserialized, target);
@@ -100,8 +100,8 @@ fn test_zero_copy() {
     );
     let target = IndexInfo::from_definitions(vec![index_def]);
 
-    let bytes = bincode::to_bytes(&target).unwrap();
-    let info2 = bincode::from_bytes::<IndexInfo>(&bytes).unwrap();
+    let bytes = postcard::to_bytes(&target).unwrap();
+    let info2 = postcard::from_bytes::<IndexInfo>(&bytes, 4096).unwrap();
 
     // Can access indexes without allocation - IndexInfo PartialEq compares indexes
     assert_eq!(info2, target);

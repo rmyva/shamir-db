@@ -359,46 +359,32 @@ runner's kill; `mark` `:129` / `note` `:138` for timeline points):
 
 ---
 
-## 6. Implementation plan
+## 6. Implemented file map (replaces the implementation plan)
 
-| Step | Files | Content | Risk |
-|---|---|---|---|
-| 1 | `crates/engine/shamir-engine/src/repo/instance/repo_instance/*` (core struct + `lifecycle/journal.rs`) | Add `tail_notify: Arc<Notify>` field, accessor; `broadcast_changefeed_event` (`journal.rs:194-198`) also `notify_waiters()`. | Low — additive; the call site already runs on both commit paths. |
-| 2 | `crates/engine/shamir-db/src/shamir_db/shamir_db/catalog/changelog.rs` | `changelog_tail_notify(db, repo) -> Option<Arc<Notify>>` (lock-free lookup, style of `current_commit_version`, `changelog.rs:202-206`). | Low. |
-| 3 | `crates/server/shamir-server/src/engine/db_handler/handlers/repl_handler.rs` | Replace `sleep(remaining.min(POLL_STEP))` (`:422-424`) with the arm-subscribe-read-`select!` loop of §3.1; keep deadline/clamp untouched. Keep `POLL_STEP` as the select timeout granularity fallback. | Medium — the only behavioural change; the race-proof of §3.2 must survive review line-by-line. |
-| 4 | server + engine `#[cfg(test)]` tests (§5) + `shamir-test-diag` dev-deps | Tests 1-5 with FlakeGuard instrumentation. | Low-medium; test seam (1) reuses `journal_publish_hook`. |
+| Files | Change |
+|---|---|
+| `crates/storage/shamir-tx/src/changefeed/feed/core.rs` | One shared runtime-only `tail_notify`, accessor, and notify method. No persistence, journal, or writer logic changed. |
+| `crates/engine/shamir-engine-repo/src/journal/backend/durability_handle/changefeed.rs` | Unconditional notify at live broadcast, batch broadcast, and pending gap. |
+| `crates/engine/shamir-engine/src/tx/commit/core/journal_access.rs`; `.../receipt/apply.rs` | Forward batch and gap notifications; cascade batch wakes once after loop. |
+| `crates/engine/shamir-engine/src/repo/instance/repo_instance/lifecycle/journal.rs`; `crates/engine/shamir-db/src/shamir_db/shamir_db/catalog/changelog.rs` | Pure shared-handle lookup across engine/facade. |
+| `crates/engine/shamir-db/src/replication_wait.rs` | Shared arm-enable-read-wait step and wait state. |
+| `crates/server/shamir-server/src/engine/db_handler/handlers/repl_handler.rs`; `crates/server/shamir-sync/src/sync/replication/transport/in_process.rs` | Both long-poll loops use the shared mechanism; server header reflects not-a-subscription invariant. |
+| Test files in `shamir-tx`, `shamir-db` | Shared API and wait behavior coverage; `shamir-test-diag` dev-dependency where already present. |
 
-Not changed: wire types (`shamir-query-types`), storage/`shamir-tx`,
-`subscribe_changelog`, the drainer, quarantine gating.
+The one `shamir-tx` change is the explicitly authorized runtime-only notify
+state/method required by section 7; storage persistence, append ordering,
+serialization, and journal writer logic remain unchanged.
 
-Risk summary: the single substantive risk is a subtle wakeup bug in step 3
-(missed arm, `notify_one` used instead of `notify_waiters`, or subscribe
-placed after the re-read). The design's defence is the §3.2 ordering rule
-plus test 1, which exercises exactly that interleave via the existing
-post-publish/pre-broadcast hook.
+Accepted bounds of the wake (review of the implementation, 2026-11-30): a wake that finds the
+page still empty is followed by the lag burst at +5, +10, +20 ms and the dwell end at +50 ms from
+the wake. A completion watermark that catches up later than that, along a path with no broadcast
+(orphan repair, repair-pending delivery), is seen by the coarse fallback, up to
+`PULL_FALLBACK_STEP`, not by the burst. A repository that disappears is reported at the first read
+(`Page(None)` is returned at once), not at the deadline. A commit without a journal event wakes
+nobody.
 
-**Review needed:**
-
-1. **Concurrency review by the replication/tx owner** (the §3.2 race proof
-   and the `Notify` arm/enable discipline; `finalize.rs` vs
-   `legacy_and_lockfree.rs` call-site parity). This is the blocking review.
-2. **Server/API review** that the header invariant "not a subscription"
-   still reads true and that no `lock_replication_control` appears on the
-   poll path.
-3. Standard PR gates (fmt/clippy/layout scoped to the touched crates;
-   `./scripts/test.sh @server @engine` in CI) per CLAUDE.md.
-
-Open questions for the owner:
-
-* Should the wake fire from `broadcast_changefeed_event` (visibility) or
-  from a journal-completion point? This design chooses visibility + 50 ms
-  fallback (§3.2 subtlety); a completion-point wake is stricter but adds a
-  barrier wait to the read path.
-* Repo-scoped vs db-scoped `Notify`: this design is repo-scoped (matches
-  the pull's (db, repo) key); a db-scoped one would trade spurious wakes
-  for fewer channels.
-* Whether `subscribe_changelog`'s `lock_replication_control()`
-  (`changelog.rs:137`) should eventually shrink too — out of scope here.
+Constants (in `shamir-sync` `replication::in_process`, shared with the server handler):
+`PULL_MIN_PARK_DWELL` = 50 ms, `PULL_FALLBACK_STEP` = 1 s, `PULL_LAG_BURST` = [5, 10, 20] ms.
 
 ---
 

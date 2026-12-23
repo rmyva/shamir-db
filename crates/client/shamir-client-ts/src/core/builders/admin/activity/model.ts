@@ -7,6 +7,10 @@ export interface ListActivityRequest {
 
 export type ListActivityOp = ListActivityRequest & { list_activity: true };
 
+export type ActivityRequestState =
+  | 'running' | 'done' | 'committing' | 'cancelled'
+  | 'waiting_lock' | 'waiting_visibility' | 'waiting_budget';
+
 export type ActivityRow =
   | {
       kind: 'session';
@@ -25,7 +29,7 @@ export type ActivityRow =
       user: string;
       db: string;
       op_kind: string;
-      state: 'running' | 'done';
+      state: ActivityRequestState;
       elapsed_ns: bigint;
     }
   | {

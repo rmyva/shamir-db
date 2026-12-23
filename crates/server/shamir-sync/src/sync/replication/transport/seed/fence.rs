@@ -5,10 +5,11 @@ use shamir_db::engine::repo::{SeedInstallState, SeedReceipt};
 use shamir_db::{ResumeProbe, SeedRefusal, ShamirDb};
 use shamir_query_types::admin::CreatePublicationOp;
 use shamir_query_types::wire::repl::ReplResponse;
+use shamir_types::codecs::basic::from_query_value;
 
 use crate::replication::error::ReplError;
 use crate::replication::supervisor::{ReplSourceFactory, Subscription};
-use crate::replication_seed::schema_as_names::schema_as_names;
+use crate::replication_seed::schema_as_names::schema_for_digest;
 use crate::replication_seed::schema_digest::schema_digest;
 use crate::replication_seed::TableRecord;
 
@@ -90,7 +91,7 @@ pub async fn live_schema(home: &ShamirDb, db: &str, repo: &str) -> Result<String
             .await
             .map_err(|error| ReplError::Transport(error.to_string()))?
             .unwrap_or(shamir_db::types::value::QueryValue::Null);
-        let schema = schema_as_names(
+        let schema = schema_for_digest(
             row.get("schema")
                 .unwrap_or(&shamir_db::types::value::QueryValue::Null),
             interner,
@@ -111,6 +112,7 @@ pub async fn live_schema(home: &ShamirDb, db: &str, repo: &str) -> Result<String
             follower_enable_indexes: false,
             excluded_indexes: Vec::new(),
             live_records: 0,
+            source_incarnation: None,
         });
     }
     schema_digest(&tables).map_err(|_| ReplError::Seed(SeedRefusal::WrongSchema))
@@ -143,11 +145,9 @@ pub(crate) async fn publications(home: &ShamirDb) -> Result<Vec<CreatePublicatio
         let name = row["name"]
             .as_str()
             .ok_or(ReplError::Seed(SeedRefusal::WrongPublication))?;
-        let bytes = rmp_serde::to_vec_named(&row["scopes"])
-            .map_err(|e| ReplError::Transport(e.to_string()))?;
         publications.push(CreatePublicationOp {
             create_publication: name.into(),
-            scopes: rmp_serde::from_slice(&bytes)
+            scopes: from_query_value(&row["scopes"])
                 .map_err(|e| ReplError::Transport(e.to_string()))?,
         });
     }

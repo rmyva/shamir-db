@@ -30,6 +30,53 @@ def select(paths, packages=None, edges=None, root=ROOT, **kwargs):
     return select_matrix(paths, metadata, root, edge_config=edges or {"edge": [], "canary": []}, **kwargs)
 
 
+def addon_package(root=ROOT):
+    """shamir-client-node declares no lib tests: two [[test]] targets instead."""
+    return {"id": "shamir-client-node", "name": "shamir-client-node", "version": "1.0.0",
+            "manifest_path": f"{root}/crates/client/shamir-client-node/Cargo.toml",
+            "dependencies": [{"name": "shamir-client"}, {"name": "shamir-query-types"}],
+            "targets": [{"name": "shamir_client_node", "kind": ["lib"], "test": False,
+                         "src_path": f"{root}/crates/client/shamir-client-node/src/lib.rs"},
+                        {"name": "error_wire", "kind": ["test"], "test": True,
+                         "src_path": f"{root}/crates/client/shamir-client-node/src/tests/error_wire.rs"},
+                        {"name": "secrets_lifecycle", "kind": ["test"], "test": True,
+                         "src_path": f"{root}/crates/client/shamir-client-node/src/tests/secrets_lifecycle.rs"}]}
+
+
+def real_edges():
+    return load_edges(open(os.path.join(os.path.dirname(__file__), "../../matrix/edges.toml"),
+                           encoding="utf-8").read())
+
+
+def without_edges(config, needle):
+    return {"edge": [edge for edge in config["edge"]
+                     if not any(needle in pattern for pattern in edge["paths"])],
+            "canary": config["canary"]}
+
+
+def numeric_packages(root=ROOT):
+    """The Cargo graph around the numeric wire, edges only where reality has them."""
+    return [
+        pkg("shamir-wire-derive", directory="crates/query/shamir-wire-derive", root=root),
+        pkg("shamir-query-types", directory="crates/query/shamir-query-types",
+            deps=[("shamir-wire-derive", {})], root=root),
+        pkg("shamir-connect", directory="crates/net/shamir-connect", root=root),
+        pkg("shamir-client", directory="crates/client/shamir-client",
+            deps=[("shamir-query-types", {}), ("shamir-connect", {})], root=root),
+        addon_package(root),
+        pkg("shamir-engine", directory="crates/engine/shamir-engine", root=root),
+        pkg("shamir-db", directory="crates/engine/shamir-db",
+            deps=[("shamir-engine", {}), ("shamir-query-types", {})], root=root),
+        pkg("shamir-server-security", directory="crates/server/shamir-server-security", root=root),
+        pkg("shamir-server", directory="crates/server/shamir-server",
+            deps=[("shamir-db", {}), ("shamir-client", {}), ("shamir-connect", {}),
+                  ("shamir-server-security", {}), ("shamir-engine", {})], root=root),
+        pkg("shamir-e2e", directory="crates/devtools/shamir-e2e",
+            deps=[("shamir-client", {"kind": "dev"}), ("shamir-db", {"kind": "dev"}),
+                  ("shamir-server", {"kind": "dev"})], root=root),
+    ]
+
+
 def crate(result, name):
     return next(item for item in result["crates"] if item["name"] == name)
 
@@ -227,6 +274,54 @@ class DeclaredEdgeAndPathRuleTest(unittest.TestCase):
         unit_widened = select(["crates/server/shamir-server/src/boot/config/diagnostics/logical/export_online/tests/registry_tests.rs"], packages, config)
         self.assertEqual({item["name"] for item in unit_widened["crates"]}, {"shamir-server", "shamir-db"})
 
+    def test_wire_dictionary_selects_rust_and_ts_but_neighboring_protocol_docs_do_not(self):
+        config = load_edges(open(os.path.join(os.path.dirname(__file__),
+                                              "../../matrix/edges.toml"),
+                                  encoding="utf-8").read())
+        packages = [pkg("shamir-query-types", directory="crates/query/shamir-query-types"),
+                    addon_package()]
+        dictionary = select(["docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"],
+                           packages, config)
+        self.assertEqual(dictionary["scope"], "bounded")
+        self.assertEqual({item["name"] for item in dictionary["crates"]},
+                         {"shamir-query-types", "shamir-client-node"})
+        self.assertTrue(crate(dictionary, "shamir-query-types")["lib"])
+        self.assertTrue(crate(dictionary, "shamir-client-node")["integration"] == "all")
+        self.assertTrue(dictionary["flags"]["ts"])
+        self.assertTrue(dictionary["flags"]["node"])
+
+        prose = select(["docs/guide-docs/client-server-protocol-spec/README.md"],
+                       packages, config)
+        self.assertEqual(prose["scope"], "none")
+        self.assertEqual(prose["crates"], [])
+        self.assertFalse(prose["flags"]["ts"])
+
+    def test_browser_guide_alone_runs_the_ts_suite_that_pins_its_example(self):
+        guide = "docs/guide-docs/client-server-protocol-spec/CLIENT_BROWSER.md"
+        packages = [pkg("shamir-query-types", directory="crates/query/shamir-query-types")]
+        result = select([guide], packages, real_edges())
+        self.assertTrue(result["flags"]["ts"])
+        self.assertFalse(result["flags"]["live"])
+        self.assertEqual(result["crates"], [])
+        trimmed = without_edges(real_edges(), "CLIENT_BROWSER.md")
+        self.assertFalse(select([guide], packages, trimmed)["flags"]["ts"])
+
+    def test_numeric_vectors_alone_set_ts_flag_and_stay_bounded(self):
+        # A vectors-only change must run ts-unit (the TS wire-dictionary
+        # suites read the file) and the Node binding's error_wire target (it
+        # pins the same legacy bodies), without widening to the whole workspace.
+        config = load_edges(open(os.path.join(os.path.dirname(__file__), "../../matrix/edges.toml"), encoding="utf-8").read())
+        packages = [pkg("shamir-query-types", directory="crates/query/shamir-query-types"), addon_package()]
+        vectors = select(["crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json"],
+                         packages, config)
+        self.assertTrue(vectors["flags"]["ts"])
+        self.assertTrue(vectors["flags"]["node"])
+        self.assertNotEqual(vectors["scope"], "all")
+        self.assertEqual({item["name"] for item in vectors["crates"]},
+                         {"shamir-query-types", "shamir-client-node"})
+        self.assertTrue(crate(vectors, "shamir-query-types")["lib"])
+        self.assertEqual(crate(vectors, "shamir-client-node")["integration"], "all")
+
     def test_migration_fixture_sets_ts_flag_but_builder_source_does_not(self):
         # A schema_migration_canonical_vectors.json change must set the ts flag
         # (so the TS parity suite cannot be skipped) while staying bounded, and
@@ -386,13 +481,20 @@ class MigrationCompatibilityFlagTest(unittest.TestCase):
             self.assertTrue(result["flags"]["ts"], path)
             self.assertNotEqual(result["scope"], "all", path)
 
-    def test_adjacent_non_migration_db_path_leaves_flags_off(self):
+    def test_adjacent_non_migration_db_path_leaves_node_off(self):
         packages = [pkg("shamir-db", directory="crates/engine/shamir-db")]
-        result = select(["crates/engine/shamir-db/src/shamir_db/execute/admin_db/other.rs"],
-                        packages, self.config)
-        self.assertFalse(result["flags"]["node"])
-        self.assertFalse(result["flags"]["ts"])
-        self.assertNotEqual(result["scope"], "all")
+        # The reply-projection edge deliberately sets ts for every engine
+        # execute path (the TS typed readers decode these projections), but it
+        # must never widen a plain db path to the Node binding checks.
+        projection = select(["crates/engine/shamir-db/src/shamir_db/execute/admin_db/other.rs"],
+                            packages, self.config)
+        self.assertFalse(projection["flags"]["node"])
+        self.assertTrue(projection["flags"]["ts"])
+        outside = select(["crates/engine/shamir-db/src/shamir_db/shamir_db/db/db_gateway.rs"],
+                         packages, self.config)
+        self.assertFalse(outside["flags"]["node"])
+        self.assertFalse(outside["flags"]["ts"])
+        self.assertNotEqual(outside["scope"], "all")
 
     def test_ts_migration_producer_sets_node_flag(self):
         packages = [pkg("shamir-client-ts", directory="crates/client/shamir-client-ts")]
@@ -402,13 +504,249 @@ class MigrationCompatibilityFlagTest(unittest.TestCase):
         self.assertTrue(result["flags"]["ts"])
         self.assertNotEqual(result["scope"], "all")
 
-    def test_adjacent_non_migration_ts_path_leaves_node_off(self):
+    def test_every_ts_builder_path_sets_node_and_other_ts_sources_do_not(self):
         packages = [pkg("shamir-client-ts", directory="crates/client/shamir-client-ts")]
-        result = select(["crates/client/shamir-client-ts/src/core/builders/admin/other/plan.ts"],
-                        packages, self.config)
-        self.assertFalse(result["flags"]["node"])
+        for path in ("crates/client/shamir-client-ts/src/core/builders/admin/other/plan.ts",
+                     "crates/client/shamir-client-ts/src/core/builders/write/batch.ts"):
+            with self.subTest(path=path):
+                result = select([path], packages, self.config)
+                self.assertTrue(result["flags"]["node"], path)
+                self.assertTrue(result["flags"]["ts"], path)
+                self.assertNotEqual(result["scope"], "all", path)
+        outside = select(["crates/client/shamir-client-ts/src/core/client/other.ts"],
+                         packages, self.config)
+        self.assertFalse(outside["flags"]["node"])
+        self.assertTrue(outside["flags"]["ts"])
+        self.assertNotEqual(outside["scope"], "all")
+
+
+DICTIONARY = "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"
+GENERATED_IDS = "crates/client/shamir-client-ts/src/core/support/wire-dict/ids/generated/ids.gen.ts"
+REGISTER = "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/register/refusal_register.json"
+BUILDER = "crates/client/shamir-client-ts/src/core/builders/write/batch.ts"
+
+
+class LiveClientGateSelectionTest(unittest.TestCase):
+    """`live` follows what is compiled into the server or the binding."""
+
+    def setUp(self):
+        self.config = real_edges()
+        self.packages = numeric_packages() + [
+            pkg("shamir-test-diag", directory="crates/devtools/shamir-test-diag"),
+        ]
+        server = next(p for p in self.packages if p["name"] == "shamir-server")
+        server["dependencies"].append({"name": "shamir-test-diag", "kind": "dev"})
+
+    def live(self, *paths):
+        return select(list(paths), self.packages, self.config)["flags"]["live"]
+
+    def test_server_binding_and_client_changes_run_the_live_lanes(self):
+        for path in (
+            "crates/server/shamir-server/src/lib.rs",
+            "crates/server/shamir-server-security/src/lib.rs",
+            "crates/engine/shamir-engine/src/lib.rs",
+            "crates/query/shamir-query-types/src/lib.rs",
+            "crates/net/shamir-connect/src/lib.rs",
+            "crates/client/shamir-client/src/lib.rs",
+            "crates/client/shamir-client-node/js/wrapper.js",
+            "crates/client/shamir-client-ts/src/core/client/client.ts",
+            "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json",
+            "tests/e2e/e2e.test.js",
+            "rust-toolchain.toml",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(self.live(path))
+
+    def test_changes_that_reach_neither_build_do_not_pay(self):
+        for path in (
+            "docs/guide-docs/KNOWN_LIMITATIONS.md",
+            "crates/client/shamir-client-ts/README.md",
+            "crates/server/shamir-server/tests/it.rs",
+            "crates/engine/shamir-engine/src/table/tests/a_tests.rs",
+            "crates/engine/shamir-engine/benches/b.rs",
+            "crates/devtools/shamir-test-diag/src/lib.rs",
+            "crates/devtools/shamir-e2e/src/lib.rs",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(self.live(path))
+
+    def test_dictionary_edge_alone_carries_its_live_flag(self):
+        trimmed = without_edges(self.config, "wire-dictionary.json")
+        result = select(["docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"],
+                        self.packages, trimmed)
+        self.assertFalse(result["flags"]["live"])
+
+
+class NumericWireLiveReaderTest(unittest.TestCase):
+    """Brief 478 lane A4: a numeric producer change selects its live readers.
+
+    Each case is a synthetic diff of one wire artefact plus the exact
+    crates/jobs it must produce; the negative cases drop the declared edge and
+    assert the reader disappears, which is what makes a missing edge fail a
+    pull request instead of silently shrinking its coverage.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.config = real_edges()
+        cls.packages = numeric_packages()
+
+    def names(self, paths, config=None):
+        return {item["name"] for item in select(paths, self.packages, config or self.config)["crates"]}
+
+    def test_dictionary_only_selects_rust_oracle_ts_and_addon_reader(self):
+        result = select([DICTIONARY], self.packages, self.config)
+        self.assertEqual({item["name"] for item in result["crates"]},
+                         {"shamir-query-types", "shamir-client-node"})
+        self.assertTrue(crate(result, "shamir-query-types")["lib"])
+        self.assertEqual(crate(result, "shamir-client-node")["integration"], "all")
         self.assertTrue(result["flags"]["ts"])
-        self.assertNotEqual(result["scope"], "all")
+        self.assertTrue(result["flags"]["node"])
+        self.assertEqual(result["scope"], "bounded")
+
+    def test_generated_table_only_selects_the_rust_dictionary_oracle(self):
+        result = select([GENERATED_IDS], self.packages, self.config)
+        self.assertEqual({item["name"] for item in result["crates"]}, {"shamir-query-types"})
+        self.assertTrue(crate(result, "shamir-query-types")["lib"])
+        self.assertTrue(result["flags"]["ts"])
+        self.assertFalse(result["flags"]["node"])
+        self.assertEqual(result["scope"], "bounded")
+
+    def test_fixture_and_refusal_register_only_selects_corpus_readers(self):
+        for path in (REGISTER,
+                     "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/scan/parts/corpus_checks.rs"):
+            with self.subTest(path=path):
+                result = select([path], self.packages, self.config)
+                self.assertEqual({item["name"] for item in result["crates"]},
+                                 {"shamir-query-types", "shamir-client-node"})
+                self.assertTrue(crate(result, "shamir-query-types")["lib"])
+                # The addon has no lib tests: an edge must select its [[test]]
+                # targets, never an empty check-only row.
+                addon = crate(result, "shamir-client-node")
+                self.assertFalse(addon["lib"])
+                self.assertFalse(addon["check_only"])
+                self.assertEqual(addon["integration"], "all")
+                self.assertTrue(result["flags"]["ts"])
+                self.assertTrue(result["flags"]["node"])
+                self.assertEqual(result["scope"], "bounded")
+
+    def test_projection_only_change_selects_ts_readers_not_addon_checks(self):
+        result = select(["crates/engine/shamir-db/src/shamir_db/execute/core/helpers.rs"],
+                        self.packages, self.config)
+        self.assertEqual(self.names(["crates/engine/shamir-db/src/shamir_db/execute/core/helpers.rs"]),
+                         {"shamir-db", "shamir-server", "shamir-e2e"})
+        self.assertTrue(result["flags"]["ts"])
+        self.assertFalse(result["flags"]["node"])
+        self.assertEqual(result["scope"], "bounded")
+
+    def test_envelope_producer_selects_ts_session_readers(self):
+        path = "crates/net/shamir-connect/src/common/messages/envelope.rs"
+        result = select([path], self.packages, self.config)
+        self.assertTrue(result["flags"]["ts"], path)
+        self.assertEqual(result["scope"], "bounded", path)
+        self.assertEqual(self.names([path]),
+                         {"shamir-connect", "shamir-client", "shamir-client-node",
+                          "shamir-server", "shamir-e2e"})
+
+    def test_subscription_producer_selects_ts_grant_and_push_readers(self):
+        result = select(["crates/server/shamir-server/src/engine/db_handler/handlers/subscribe_handler.rs"],
+                        self.packages, self.config)
+        self.assertEqual({item["name"] for item in result["crates"]}, {"shamir-server", "shamir-e2e"})
+        self.assertTrue(result["flags"]["ts"])
+        self.assertFalse(result["flags"]["node"])
+
+    def test_shell_change_stays_rust_only(self):
+        # Deliberate exclusion: the shell prints human/JSON output for operators
+        # and has no TypeScript or addon reader, so its own Cargo closure is the
+        # whole requirement and neither JS job may be pulled in.
+        result = select(["crates/server/shamir-server/src/shell/connect/scram.rs"],
+                        self.packages, self.config)
+        self.assertEqual({item["name"] for item in result["crates"]}, {"shamir-server", "shamir-e2e"})
+        self.assertFalse(result["flags"]["ts"])
+        self.assertFalse(result["flags"]["node"])
+        self.assertFalse(result["flags"]["docs_only"])
+
+    def test_derive_crate_needs_no_edge_because_cargo_reaches_every_reader(self):
+        path = "crates/query/shamir-wire-derive/src/lib.rs"
+        declared = select([path], self.packages, self.config)
+        cargo_only = select([path], self.packages, {"edge": [], "canary": []})
+        self.assertEqual(declared, cargo_only)
+        self.assertIn("shamir-query-types", self.names([path]))
+        self.assertIn("shamir-client-node", self.names([path]))
+        self.assertTrue(declared["flags"]["ts"])
+        self.assertTrue(declared["flags"]["node"])
+
+    def test_addon_only_change_runs_its_integration_targets_and_binding_checks(self):
+        result = select(["crates/client/shamir-client-node/src/client.rs"], self.packages, self.config)
+        self.assertEqual({item["name"] for item in result["crates"]}, {"shamir-client-node"})
+        addon = crate(result, "shamir-client-node")
+        self.assertFalse(addon["lib"])
+        self.assertFalse(addon["check_only"])
+        self.assertEqual(addon["integration"], "all")
+        self.assertTrue(result["flags"]["node"])
+        self.assertFalse(result["flags"]["ts"])
+
+    def test_reference_fixture_helper_generator_and_committed_tree(self):
+        generator = "scripts/runners/make_reference_datadir.py"
+        built = select([generator], self.packages, self.config)
+        self.assertEqual({item["name"] for item in built["crates"]}, {"shamir-server"})
+        self.assertTrue(crate(built, "shamir-server")["lib"])
+        self.assertEqual(built["scope"], "bounded")
+        self.assertFalse(built["flags"]["docs_only"])
+        trimmed = select([generator], self.packages, without_edges(self.config, "make_reference_datadir.py"))
+        self.assertEqual(trimmed["scope"], "none")
+
+        helper = select(["crates/devtools/shamir-e2e/examples/reference_fixture.rs"],
+                        self.packages, self.config)
+        self.assertEqual({item["name"] for item in helper["crates"]}, {"shamir-server", "shamir-e2e"})
+        self.assertTrue(crate(helper, "shamir-server")["lib"])
+        self.assertTrue(crate(helper, "shamir-e2e")["check_only"])
+
+        fixture = select(["crates/server/shamir-server/tests/misc/fixtures/reference_epoch_1/meta.json"],
+                         self.packages, self.config)
+        self.assertEqual({item["name"] for item in fixture["crates"]}, {"shamir-server"})
+        self.assertEqual(crate(fixture, "shamir-server")["integration"], "all")
+
+    def test_ts_builder_change_selects_the_addon_checks(self):
+        result = select([BUILDER], self.packages, self.config)
+        self.assertEqual(result["crates"], [])
+        self.assertEqual(result["scope"], "none")
+        self.assertTrue(result["flags"]["node"])
+        self.assertTrue(result["flags"]["ts"])
+        self.assertFalse(result["flags"]["docs_only"])
+
+    def test_added_deleted_and_moved_paths_keep_the_same_readers(self):
+        # Git reports a deleted or added path exactly like a modified one, and a
+        # rename as two paths; edge matching must not depend on the file
+        # existing, so the planned lane-A1 register selects today already.
+        deleted = "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/scan/parts/corpus_checks.rs"
+        added = "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/scan/parts/new_scan.rs"
+        self.assertEqual(self.names([deleted]), self.names([added]))
+        moved = select([REGISTER, GENERATED_IDS], self.packages, self.config)
+        self.assertEqual({item["name"] for item in moved["crates"]},
+                         self.names([REGISTER]) | self.names([GENERATED_IDS]))
+        self.assertTrue(moved["flags"]["ts"])
+        self.assertTrue(moved["flags"]["node"])
+
+    def test_missing_crate_edge_drops_the_reader(self):
+        self.assertIn("shamir-client-node", self.names([DICTIONARY]))
+        self.assertEqual(self.names([DICTIONARY], without_edges(self.config, "wire-dictionary.json")), set())
+        self.assertIn("shamir-query-types", self.names([GENERATED_IDS]))
+        self.assertEqual(self.names([GENERATED_IDS], without_edges(self.config, "wire-dict/ids")), set())
+        self.assertIn("shamir-client-node", self.names([REGISTER]))
+        self.assertNotIn("shamir-client-node", self.names([REGISTER], without_edges(self.config, "wire_dictionary/**")))
+        self.assertNotIn("shamir-server",
+                         self.names(["crates/devtools/shamir-e2e/examples/reference_fixture.rs"],
+                                    without_edges(self.config, "reference_fixture.rs")))
+
+    def test_missing_flag_edge_drops_the_job(self):
+        self.assertTrue(select([BUILDER], self.packages, self.config)["flags"]["node"])
+        self.assertFalse(select([BUILDER], self.packages,
+                                without_edges(self.config, "core/builders/"))["flags"]["node"])
+        projection = "crates/engine/shamir-db/src/shamir_db/execute/core/helpers.rs"
+        self.assertTrue(select([projection], self.packages, self.config)["flags"]["ts"])
+        self.assertFalse(select([projection], self.packages,
+                                without_edges(self.config, "src/read/receipts/**"))["flags"]["ts"])
 
 
 if __name__ == "__main__":

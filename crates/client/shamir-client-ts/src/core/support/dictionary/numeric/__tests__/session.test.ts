@@ -1,0 +1,225 @@
+/** The client seam: learn before lowering, name the reply after. */
+
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { DictionaryCache } from '../../dictionary-cache.js';
+import { Query } from '../../../../builders/read/query.js';
+import { filter } from '../../../../builders/read/filter.js';
+import { createCursor } from '../../../../builders/read/cursor.js';
+import { NumericSession } from '../session.js';
+import { ADMIN_MEMBERS, HOLD_MEMBERS, LIST_MEMBERS } from '../service-records.js';
+import { ShamirDbError } from '../../../errors.js';
+import { execute, fakeServer, wire } from './fixtures.js';
+
+const map = (entries: [bigint, unknown][]) => ({ entries: entries.map(([key, value]) => ({ key, value })) });
+const full = (entries: [bigint, unknown][]) => ({ rowKind: 'full', value: map(entries), id: 'abc' });
+const slots = (values: unknown[]) => ({
+  rowKind: 'projection',
+  values: { entries: values.map((value, key) => ({ key, value })) },
+});
+const admin = (...value: unknown[]) => ({ rowKind: 'result', value });
+
+function batchReply(results: Record<string, unknown>) {
+  return async () => ({ kind: 'batch', response: { id: 0, results, execution_plan: [] } }) as Record<string, unknown>;
+}
+
+async function run(session: NumericSession, req: object, results: Record<string, unknown>) {
+  const reply = await session.send(req, batchReply(results));
+  return (reply['response'] as { id: unknown; results: Record<string, any> });
+}
+
+describe('NumericSession', () => {
+  it('dumps and touches the names of a fresh repository before sending', async () => {
+    const cache = new DictionaryCache();
+    const server = fakeServer();
+    const session = new NumericSession(cache, server);
+    const req = execute({
+      i: { create_index: 'by_email', table: 't', repo: 'main', fields: [['email']], unique: false, sorted: false },
+      r: Query.from('t').where(filter.eq('age', 1)).build(),
+    });
+    let sent: Record<string, any> | undefined;
+    await session.send(req, async (r) => {
+      sent = wire(r, cache);
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main', 'touch main age,email']);
+    expect(sent!['batch'].scopes).toHaveLength(1);
+  });
+
+  it('registers the history metadata names a SELECT * history read returns', async () => {
+    const server = fakeServer();
+    const session = new NumericSession(new DictionaryCache(), server);
+    await session.send(execute({ r: Query.from('log').history({ order: 'asc' }).build() }), batchReply({}));
+    expect(server.log).toEqual(['dump main', 'touch main _ts,_version']);
+  });
+
+  it('sends synchronously when every name is known', () => {
+    const session = new NumericSession(new DictionaryCache(), fakeServer());
+    let sent = false;
+    void session.send({ op: 'ping' }, async () => {
+      sent = true;
+      return {};
+    });
+    expect(sent).toBe(true);
+  });
+
+  it('names full and projected rows, restoring the caller id', async () => {
+    const session = new NumericSession(new DictionaryCache(), fakeServer(['id', 'name', 'qty']));
+    const req = execute({
+      all: Query.from('t').build(),
+      some: {
+        from: 't',
+        select: { items: [{ type: 'field', path: ['name'] }, { type: 'count_all', alias: 'n' }], distinct: false },
+      },
+    }, 'read-1');
+    const response = await run(session, req, {
+      all: { records: [full([[1n, 'a'], [3n, 2]])] },
+      some: { records: [slots(['bob', { f64: 2.5 }])] },
+    });
+    expect(response.id).toBe('read-1');
+    expect(response.results['all'].records).toEqual([{ _id: 'abc', id: 'a', qty: 2 }]);
+    expect(response.results['some'].records).toEqual([{ name: 'bob', n: 2.5 }]);
+  });
+
+  it('names admin arrays by the producing operation', async () => {
+    const session = new NumericSession(new DictionaryCache(), fakeServer());
+    const response = await run(session, execute({
+      g: { create_group: 'readers' },
+      l: { list: 'tables', repo: 'main' },
+      d: { drop_db: 'x' },
+    }), {
+      g: { records: [admin('readers', 3)] },
+      l: { records: [admin(['a'], 'main')] },
+      d: { records: [admin('x', true)] },
+    });
+    expect(response.results['g'].records).toEqual([{ created_group: 'readers', group_id: 3 }]);
+    expect(response.results['l'].records).toEqual([{ tables: ['a'], repo: 'main' }]);
+    expect(response.results['d'].records).toEqual([{ dropped: 'x', existed: true }]);
+  });
+
+  it('names admin replies by the table the server and the Rust client use', () => {
+    const vectors = JSON.parse(readFileSync(new URL(
+      '../../../../../../../../query/shamir-query-types/test-vectors/admin_reply_members.json',
+      import.meta.url,
+    ), 'utf8')) as { replies: Record<string, string[][]>; journal_hold: string[] };
+    const lists = Object.fromEntries(Object.entries(LIST_MEMBERS).map(([key, members]) => [`list_${key}`, [members]]));
+    expect({ ...ADMIN_MEMBERS, ...lists }).toEqual(vectors.replies);
+    expect(HOLD_MEMBERS).toEqual(vectors.journal_hold);
+  });
+
+  it('tells an index that was already there from a new sorted one', async () => {
+    const session = new NumericSession(new DictionaryCache(), fakeServer(['age']));
+    const index = { create_index: 'by_age', table: 't', repo: 'main', fields: [['age']], sorted: true,
+      unique: false, if_not_exists: true };
+    const created = await run(session, execute({ i: index }), { i: { records: [admin('by_age', 't', false, true)] } });
+    expect(created.results['i'].records).toEqual([
+      { created_index: 'by_age', table: 't', unique: false, sorted: true },
+    ]);
+    const existed = await run(session, execute({ i: index }), {
+      i: { records: [admin('by_age', 't', 'main', false, true)] },
+    });
+    expect(existed.results['i'].records).toEqual([
+      { created_index: 'by_age', table: 't', repo: 'main', created: false, existed: true },
+    ]);
+  });
+
+  it('names typed replies and the field paths of a schema receipt', async () => {
+    const session = new NumericSession(new DictionaryCache(), fakeServer(['age']));
+    const response = await run(session, execute({
+      u: { list: 'users' },
+      g: { get_table_schema: 't', repo: 'main' },
+    }), {
+      u: { records: [{ typedReply: 26, target: 'users', entries: [{ name: 'a', principal64: 5n }] }] },
+      g: {
+        records: [{
+          typedReply: 18, schemaTag: 55, table: 't', repo: 'main', schema_version: 2n,
+          schema: [{ path: [1], type: 'int', min: { variant: 'Int', 0: 0n }, max: null, keyset_safe: false }],
+        }],
+      },
+    });
+    expect(response.results['u'].records).toEqual([{ users: [{ name: 'a', principal64: 5 }] }]);
+    expect(response.results['g'].records).toEqual([
+      { get_table_schema: 't', repo: 'main', schema_version: 2, schema: [{ path: ['age'], type: 'int', min: 0 }] },
+    ]);
+  });
+
+  it('names the table of a typed reply after its op', async () => {
+    const session = new NumericSession(new DictionaryCache(), fakeServer(['age']));
+    const buffer = (op_kind: string) => ({
+      records: [{ typedReply: 20, config: { max_entries: 5n }, op_kind, table: 't', repo: 'main' }],
+    });
+    const response = await run(session, execute({
+      set: { set_buffer_config: 't', repo: 'main', config: {} },
+      alter: { alter_buffer_config: 't', repo: 'main', patch: {} },
+      get: { get_buffer_config: 't', repo: 'main' },
+      about: { describe_table: 't', repo: 'main' },
+      indexes: { list: 'indexes', table: 't', repo: 'main' },
+    }), {
+      set: buffer('set'),
+      alter: buffer('alter'),
+      get: buffer('get'),
+      about: { records: [{ typedReply: 25, table: 't', repo: 'main' }] },
+      indexes: { records: [{ typedReply: 13, target: 3, indexes: [] }] },
+    });
+    const config = { max_entries: 5 };
+    expect(response.results['set'].records).toEqual([{ set_buffer_config: 't', repo: 'main', config }]);
+    expect(response.results['alter'].records).toEqual([{ alter_buffer_config: 't', repo: 'main', config }]);
+    expect(response.results['get'].records).toEqual([{ table: 't', repo: 'main', config }]);
+    expect(response.results['about'].records).toEqual([{ describe_table: 't', repo: 'main' }]);
+    expect(response.results['indexes'].records).toEqual([{ indexes: [], table: 't', repo: 'main' }]);
+  });
+
+  it('turns a sub-batch value into aliased results', async () => {
+    const session = new NumericSession(new DictionaryCache(), fakeServer(['id']));
+    // QueryResult members: 1 = records; a full row is {22: {0: BIN map}}.
+    const row = map([[22n, map([[0n, new Uint8Array([0x81, 0xc4, 0x01, 0x01, 0x07])]])]]);
+    const response = await run(session, execute({ p: { batch: { id: 1, queries: { found: { from: 't' } } } } }), {
+      p: { records: [], value: map([[0n, map([[1n, [row]]])]]) },
+    });
+    expect(response.results['p'].value.found.records).toEqual([{ id: 7 }]);
+  });
+
+  it('a cursor declares its scope and its pages are named', async () => {
+    const cache = new DictionaryCache();
+    const session = new NumericSession(cache, fakeServer(['qty']));
+    let sent: Record<string, any> | undefined;
+    const request = createCursor('app', Query.from('items').where(filter.eq('qty', 1)).build(), 2);
+    const page = (hasMore: boolean) => ({
+      kind: 'cursor_page', cursor_id: 9, has_more: hasMore, page: { records: [full([[1n, 4]])] },
+    });
+    const first = await session.send(request, async (r) => {
+      sent = wire(r, cache);
+      return page(true);
+    });
+    expect(sent!['scopes']).toHaveLength(1);
+    const next = await session.send({ op: 'fetch_next', cursor_id: 9 }, async () => page(false));
+    for (const reply of [first, next]) {
+      expect((reply['page'] as { records: unknown[] }).records).toEqual([{ _id: 'abc', qty: 4 }]);
+    }
+  });
+});
+
+describe('dictionary control ops', () => {
+  const refusal = () => Promise.reject(new ShamirDbError('permission_denied', 'refused'));
+  const insert = execute({ i: { insert_into: 't', values: [{ age: 1 }] } });
+
+  it.each(['dump', 'touch'] as const)('a refused %s is access_denied for the caller', async (op) => {
+    const server = fakeServer();
+    server[op] = refusal;
+    const session = new NumericSession(new DictionaryCache(), server);
+    await expect(session.send(insert, batchReply({}))).rejects.toMatchObject({ code: 'access_denied' });
+  });
+
+  it('a caller\'s interner ops answer with names, epoch, entries and mappings', async () => {
+    const session = new NumericSession(new DictionaryCache(), fakeServer(['age']));
+    const receipt = (kind: number, payload: unknown[]) => ({
+      records: [{ typedReply: 21, '0': kind, '1': new Uint8Array(16), '2': 2n, '3': payload }],
+    });
+    const response = await run(session, execute({
+      d: { interner_dump: 'main' },
+      t: { interner_touch: 'main', names: ['name'] },
+    }), { d: receipt(60, [[1n, 'age']]), t: receipt(61, [2n]) });
+    expect(response.results['d'].records[0]).toMatchObject({ interner_dump: 'main', epoch: 2, entries: [[1, 'age']] });
+    expect(response.results['t'].records[0]).toMatchObject({ interner_touch: 'main', mappings: [['name', 2]] });
+  });
+});

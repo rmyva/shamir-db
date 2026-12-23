@@ -5,7 +5,7 @@
 //!   * `visibility` — no gate (Private is the default; Public on your own
 //!     new resource is harmless). Verified by threading + persisted metadata.
 //!   * `security: "definer"` — CONDITIONAL HMAC gate (tag required IFF
-//!     definer). missing → `hmac_required`; wrong → `hmac_mismatch`;
+//!     definer). missing → `hmac_required`, wrong → `hmac_mismatch`;
 //!     correct → succeeds and persists `Security::Definer`.
 //!   * `secret_grants` non-empty — CONDITIONAL HMAC gate (same as definer)
 //!     AND an additional `Manage(Root)` authorization gate. The auth gate
@@ -36,7 +36,10 @@ use shamir_db::engine::function::{Security, Visibility};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_types::hmac as canon;
-use shamir_server::db_handler::{DbRequest, DbResponse, ShamirDbHandler};
+use shamir_query_types::read::{OpSlot, QueryRecord};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_types::write::DVal;
+use shamir_server::db_handler::{db_fault_parts, DbRequest, DbResponse, ShamirDbHandler};
 
 // --------------------------------------------------------------------------
 // Fixtures
@@ -69,11 +72,11 @@ async fn make_db(db: &str) -> Arc<ShamirDb> {
 }
 
 fn encode(req: &DbRequest) -> Vec<u8> {
-    rmp_serde::to_vec_named(req).expect("encode req")
+    wire_encode(req).expect("encode req")
 }
 
 fn decode(bytes: &[u8]) -> DbResponse {
-    rmp_serde::from_slice(bytes).expect("decode response")
+    wire_decode(bytes).expect("decode response")
 }
 
 fn execute_built(db: &str, batch: BatchRequest) -> DbRequest {
@@ -86,16 +89,25 @@ fn execute_built(db: &str, batch: BatchRequest) -> DbRequest {
 
 fn expect_error(res: DbResponse) -> (String, String) {
     match res {
-        DbResponse::Error { code, message } => (code, message),
+        DbResponse::Error { fault } => db_fault_parts(&fault),
         other => panic!("expected Error, got {:?}", other),
     }
 }
 
-fn expect_batch_ok(res: DbResponse) -> shamir_db::query::batch::BatchResponse {
-    match res {
+/// The name carried by the positional `created_function` result record.
+fn created_name(res: DbResponse) -> String {
+    let response = match res {
         DbResponse::Batch { response } => response,
         other => panic!("expected Batch, got {:?}", other),
-    }
+    };
+    let record = &response.results[&OpSlot(0)].records[0];
+    let QueryRecord::Result(DVal::Array(values), None) = record else {
+        panic!("expected numeric array result, got {record:?}");
+    };
+    let Some(DVal::String(name)) = values.first() else {
+        panic!("expected a name, got {values:?}");
+    };
+    name.clone()
 }
 
 /// Identity-echo WAT — a minimal valid WASM module that satisfies the
@@ -151,9 +163,7 @@ async fn create_function_visibility_public_no_hmac_succeeds_a3d93402() {
     b.id(1);
     b.create_function("f", op);
     let res = handle(&handler, &session, &execute_built("scratch", b.build())).await;
-    let resp = expect_batch_ok(res);
-    let rec = &resp.results["f"].records[0];
-    assert_eq!(rec.get_value_str("created_function"), Some("vis_pub"));
+    assert_eq!(created_name(res), "vis_pub");
 
     // Persisted metadata must reflect the requested visibility.
     let meta = shamir.function_meta("vis_pub").expect("meta present");
@@ -235,9 +245,7 @@ async fn create_function_security_definer_with_correct_hmac_succeeds_a3d93402() 
     b.id(1);
     b.create_function("f", op);
     let res = handle(&handler, &session, &execute_built("scratch", b.build())).await;
-    let resp = expect_batch_ok(res);
-    let rec = &resp.results["f"].records[0];
-    assert_eq!(rec.get_value_str("created_function"), Some("sec_def_ok"));
+    assert_eq!(created_name(res), "sec_def_ok");
 
     let meta = shamir.function_meta("sec_def_ok").expect("meta present");
     assert_eq!(meta.security, Security::Definer);
@@ -355,9 +363,7 @@ async fn create_function_secret_grants_with_correct_hmac_succeeds_a3d93402() {
     b.id(1);
     b.create_function("f", op);
     let res = handle(&handler, &session, &execute_built("scratch", b.build())).await;
-    let resp = expect_batch_ok(res);
-    let rec = &resp.results["f"].records[0];
-    assert_eq!(rec.get_value_str("created_function"), Some("grants_ok"));
+    assert_eq!(created_name(res), "grants_ok");
 
     let meta = shamir.function_meta("grants_ok").expect("meta present");
     assert_eq!(meta.secret_grants, grants);
@@ -382,9 +388,7 @@ async fn create_function_plain_no_hmac_required_a3d93402() {
     b.id(1);
     b.create_function("f", op);
     let res = handle(&handler, &session, &execute_built("scratch", b.build())).await;
-    let resp = expect_batch_ok(res);
-    let rec = &resp.results["f"].records[0];
-    assert_eq!(rec.get_value_str("created_function"), Some("plain_fn"));
+    assert_eq!(created_name(res), "plain_fn");
 
     // Defaults preserved.
     let meta = shamir.function_meta("plain_fn").expect("meta present");

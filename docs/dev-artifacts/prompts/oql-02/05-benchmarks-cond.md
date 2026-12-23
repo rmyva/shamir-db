@@ -41,7 +41,7 @@ Criterion" в `CLAUDE.md`, и любой существующий файл в
 ### 2. Прогон и вывод
 
 ```
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine --bench cond_expr_eval
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-engine --bench cond_expr_eval
 ```
 
 Получи реальные числа. Ожидаемый вывод (подтверди или опровергни):

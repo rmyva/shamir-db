@@ -1,10 +1,76 @@
 use super::super::fuel::{pool_refund, FuelLease};
-use super::super::wasm_function::{read_guest_mem, HostState};
+use super::super::wasm_function::{read_guest_mem, write_bytes_to_guest, HostState};
+use crate::builtin::scalar_call::{
+    prepare_scalar, scalar_input_fuel, MAX_SCALAR_ARG_BYTES, MAX_SCALAR_NAME_BYTES,
+};
 use crate::runtime::context::{FnBatch, FnCtx};
+use crate::runtime::error::FunctionError;
 use crate::runtime::params::Params;
 use shamir_lang::api::CompileLimits;
 use shamir_types::types::value::QueryValue;
 use std::sync::atomic::Ordering;
+
+// ── Async host import: scalar_call ────────────────────────────────────
+
+fn scalar_fault(message: String) -> wasmtime::Error {
+    wasmtime::Error::new(FunctionError::Compute(format!("scalar_call: {message}")))
+}
+
+/// A guest length within `0..=max`.
+fn scalar_length(length: i32, max: usize, what: &str) -> Result<usize, wasmtime::Error> {
+    usize::try_from(length)
+        .ok()
+        .filter(|length| *length <= max)
+        .ok_or_else(|| scalar_fault(format!("{what} length {length} outside 0..={max}")))
+}
+
+/// The guest bytes `[ptr, ptr + length)`.
+fn scalar_window(data: &[u8], ptr: i32, length: usize) -> Result<&[u8], wasmtime::Error> {
+    usize::try_from(ptr)
+        .ok()
+        .and_then(|start| data.get(start..start.checked_add(length)?))
+        .ok_or_else(|| scalar_fault("pointer outside guest memory".to_string()))
+}
+
+/// Takes `units` from the running Store; the invocation's lease settlement
+/// counts them as spent like executed instructions.
+fn charge_fuel(
+    caller: &mut wasmtime::Caller<'_, HostState>,
+    units: u64,
+) -> Result<(), wasmtime::Error> {
+    let rest = caller
+        .get_fuel()?
+        .checked_sub(units)
+        .ok_or_else(|| wasmtime::Error::new(FunctionError::FuelExhausted))?;
+    caller.set_fuel(rest)
+}
+
+/// Host implementation of `scalar_call(name_ptr, name_len, args_ptr,
+/// args_len) -> i64`: one pure builtin of the host allowlist. Fuel is taken
+/// for the input before it is read and for the result before it is computed.
+pub(in crate::wasm) fn host_scalar_call(
+    mut caller: wasmtime::Caller<'_, HostState>,
+    (name_ptr, name_len, args_ptr, args_len): (i32, i32, i32, i32),
+) -> Box<dyn std::future::Future<Output = Result<i64, wasmtime::Error>> + Send + '_> {
+    Box::new(async move {
+        let name_len = scalar_length(name_len, MAX_SCALAR_NAME_BYTES, "name")?;
+        let args_len = scalar_length(args_len, MAX_SCALAR_ARG_BYTES, "arguments")?;
+        charge_fuel(&mut caller, scalar_input_fuel(args_len))?;
+        let prepared = {
+            let memory = caller
+                .get_export("memory")
+                .and_then(|e| e.into_memory())
+                .ok_or_else(|| scalar_fault("missing export `memory`".to_string()))?;
+            let data = memory.data(&caller);
+            let name = scalar_window(data, name_ptr, name_len)?;
+            let args = scalar_window(data, args_ptr, args_len)?;
+            prepare_scalar(name, args).map_err(wasmtime::Error::new)?
+        };
+        charge_fuel(&mut caller, prepared.output_fuel())?;
+        let encoded = prepared.run().map_err(wasmtime::Error::new)?;
+        write_bytes_to_guest(&mut caller, &encoded).await
+    })
+}
 
 // ── Async host import: call ───────────────────────────────────────────
 //

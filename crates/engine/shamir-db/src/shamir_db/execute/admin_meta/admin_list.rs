@@ -8,7 +8,11 @@ use crate::types::value::QueryValue;
 use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::helpers::{admin_result, index2_kind};
+use super::helpers::{admin_result, admin_typed_result, index2_kind};
+use shamir_query_types::read::receipts::{
+    FunctionDirectoryEntry, ListDirectoryReceipt, ListIndexesReceipt, SchemaIndexEntry,
+    TypedReplyDto, UserDirectoryEntry, ValidatorDirectoryEntry,
+};
 
 impl ShamirAdminExecutor {
     pub(super) async fn handle_list(&self, list_op: &ListOp) -> Result<QueryResult, BatchError> {
@@ -34,7 +38,7 @@ impl ShamirAdminExecutor {
                 let dbs = self.shamir.list_dbs();
                 Ok(admin_result(mpack!({
                     "databases": @(QueryValue::List(dbs.into_iter().map(QueryValue::Str).collect())),
-                })))
+                })))?
             }
             ListOp::Repos => {
                 self.shamir
@@ -52,7 +56,7 @@ impl ShamirAdminExecutor {
                 let repos = db.list_repos();
                 Ok(admin_result(mpack!({
                     "repos": @(QueryValue::List(repos.into_iter().map(QueryValue::Str).collect())),
-                })))
+                })))?
             }
             ListOp::Tables { repo } => {
                 self.shamir
@@ -71,7 +75,7 @@ impl ShamirAdminExecutor {
                 Ok(admin_result(mpack!({
                     "tables": @(QueryValue::List(tables.into_iter().map(QueryValue::Str).collect())),
                     "repo": @(QueryValue::Str(repo.clone())),
-                })))
+                })))?
             }
             ListOp::Users => {
                 self.shamir
@@ -91,24 +95,19 @@ impl ShamirAdminExecutor {
                         "user directory is not configured on this server".to_string(),
                     ));
                 };
-                let users: Vec<QueryValue> = resolver
+                let entries: Vec<UserDirectoryEntry> = resolver
                     .list()
                     .into_iter()
-                    .map(|p| {
-                        mpack!({
-                            "name": @(QueryValue::Str(p.name)),
-                            "principal64": @(QueryValue::Int(p.principal64 as i64)),
-                            "superuser": @(QueryValue::Bool(p.superuser)),
-                            "database": @(match p.database {
-                                Some(d) => QueryValue::Str(d),
-                                None => QueryValue::Null,
-                            }),
-                        })
+                    .map(|p| UserDirectoryEntry {
+                        name: p.name,
+                        principal64: p.principal64,
+                        superuser: p.superuser,
+                        database: p.database.map(Some),
                     })
                     .collect();
-                Ok(admin_result(mpack!({
-                    "users": @(QueryValue::List(users)),
-                })))
+                admin_typed_result(TypedReplyDto::ListDirectory(ListDirectoryReceipt::Users(
+                    entries,
+                )))
             }
             ListOp::Indexes { table, repo } => {
                 self.shamir
@@ -135,46 +134,58 @@ impl ShamirAdminExecutor {
                     .await
                     .map_err(|e| err(e.to_string()))?;
 
-                let mut indexes: Vec<QueryValue> = Vec::new();
+                let mut indexes: Vec<SchemaIndexEntry> = Vec::new();
                 for def in tm.index_definitions() {
                     let name = names
                         .get_str(&crate::core::interner::InternerKey::new(def.name_interned))
                         .map(|arc| arc.to_string())
                         .unwrap_or_else(|| def.name_interned.to_string());
-                    indexes.push(mpack!({"name": @(QueryValue::Str(name)), "unique": false}));
+                    indexes.push(SchemaIndexEntry {
+                        name,
+                        unique: false,
+                        // Legacy btree entries carry no kind member.
+                        kind: None,
+                    });
                 }
                 for def in tm.unique_index_definitions() {
                     let name = names
                         .get_str(&crate::core::interner::InternerKey::new(def.name_interned))
                         .map(|arc| arc.to_string())
                         .unwrap_or_else(|| def.name_interned.to_string());
-                    indexes.push(mpack!({"name": @(QueryValue::Str(name)), "unique": true}));
+                    indexes.push(SchemaIndexEntry {
+                        name,
+                        unique: true,
+                        kind: None,
+                    });
                 }
                 for def in tm.sorted_index_definitions() {
                     let name = names
                         .get_str(&crate::core::interner::InternerKey::new(def.name_interned))
                         .map(|arc| arc.to_string())
                         .unwrap_or_else(|| def.name_interned.to_string());
-                    indexes.push(mpack!({
-                        "name": @(QueryValue::Str(name)),
-                        "unique": false,
-                        "kind": @(QueryValue::Str("sorted".to_owned())),
-                    }));
+                    indexes.push(SchemaIndexEntry {
+                        name,
+                        unique: false,
+                        kind: Some("sorted".to_owned()),
+                    });
                 }
                 for desc in tm.index2_descriptors().await {
                     let (kind, unique) = index2_kind(&desc.kind);
-                    indexes.push(mpack!({
-                        "name": @(QueryValue::Str(desc.name)),
-                        "unique": @(QueryValue::Bool(unique)),
-                        "kind": @(kind),
-                    }));
+                    let kind = match kind {
+                        QueryValue::Str(label) => Some(label),
+                        _ => None,
+                    };
+                    indexes.push(SchemaIndexEntry {
+                        name: desc.name,
+                        unique,
+                        kind,
+                    });
                 }
 
-                Ok(admin_result(mpack!({
-                    "indexes": @(QueryValue::List(indexes)),
-                    "table": @(QueryValue::Str(table.clone())),
-                    "repo": @(QueryValue::Str(repo.clone())),
-                })))
+                admin_typed_result(TypedReplyDto::ListIndexes(ListIndexesReceipt {
+                    target: 3,
+                    indexes,
+                }))
             }
             ListOp::Functions { folder } => {
                 self.shamir
@@ -194,18 +205,16 @@ impl ShamirAdminExecutor {
                     };
                     entries.retain(|(n, _)| n.starts_with(&prefix_slash));
                 }
-                let items: Vec<QueryValue> = entries
+                let entries: Vec<FunctionDirectoryEntry> = entries
                     .into_iter()
-                    .map(|(name, kind)| {
-                        mpack!({
-                            "name": @(QueryValue::Str(name)),
-                            "kind": @(QueryValue::Str(kind.as_str().to_string())),
-                        })
+                    .map(|(name, kind)| FunctionDirectoryEntry {
+                        name,
+                        kind: kind.as_str().to_string(),
                     })
                     .collect();
-                Ok(admin_result(mpack!({
-                    "functions": @(QueryValue::List(items)),
-                })))
+                admin_typed_result(TypedReplyDto::ListDirectory(
+                    ListDirectoryReceipt::Functions(entries),
+                ))
             }
             ListOp::Validators => {
                 self.shamir
@@ -217,21 +226,18 @@ impl ShamirAdminExecutor {
                     .list_validators_with_kind()
                     .await
                     .map_err(|e| err(e.to_string()))?;
-                let items: Vec<QueryValue> = entries
+                let entries: Vec<ValidatorDirectoryEntry> = entries
                     .iter()
-                    .map(|(id, name, kind)| {
-                        let bound = self.shamir.validators().bound_tables(id);
-                        mpack!({
-                            "id": @(QueryValue::Str(id.to_string())),
-                            "name": @(QueryValue::Str(name.clone())),
-                            "kind": @(QueryValue::Str(kind.as_str().to_string())),
-                            "bound_in": @(QueryValue::List(bound.into_iter().map(QueryValue::Str).collect())),
-                        })
+                    .map(|(id, name, kind)| ValidatorDirectoryEntry {
+                        id: id.to_string(),
+                        name: name.clone(),
+                        kind: kind.as_str().to_string(),
+                        bound_in: self.shamir.validators().bound_tables(id),
                     })
                     .collect();
-                Ok(admin_result(mpack!({
-                    "validators": @(QueryValue::List(items)),
-                })))
+                admin_typed_result(TypedReplyDto::ListDirectory(
+                    ListDirectoryReceipt::Validators(entries),
+                ))
             }
             ListOp::FunctionFolders { parent } => {
                 self.shamir
@@ -251,9 +257,9 @@ impl ShamirAdminExecutor {
                     };
                     folders.retain(|f| f.starts_with(&prefix_slash));
                 }
-                Ok(admin_result(mpack!({
-                    "function_folders": @(QueryValue::List(folders.into_iter().map(QueryValue::Str).collect())),
-                })))
+                admin_typed_result(TypedReplyDto::ListDirectory(
+                    ListDirectoryReceipt::FunctionFolders(folders),
+                ))
             }
         }
     }

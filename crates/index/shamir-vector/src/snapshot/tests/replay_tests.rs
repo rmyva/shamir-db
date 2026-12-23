@@ -118,6 +118,32 @@ async fn replay_batches_are_bounded_and_preserve_order_across_boundaries() {
 }
 
 #[tokio::test]
+async fn replay_rejects_nonfinite_delta_vector_without_mutating_adapter() {
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    append_delta(
+        &store,
+        "nonfinite",
+        0,
+        &[DeltaOp::Upsert(rid(1), vec![f32::NAN])],
+    )
+    .await
+    .unwrap();
+
+    let adapter = HnswAdapter::new(1, VectorMetric::L2, HnswConfig::default());
+    let result = replay_delta(&store, "nonfinite", 0, &adapter).await;
+    assert!(
+        matches!(&result, Err(SnapshotError::Backend(message)) if message.contains("non-finite vector body")),
+        "expected non-finite delta refusal, got {result:?}"
+    );
+    assert_eq!(adapter.len(), 0);
+    assert!(adapter
+        .search(&[0.0], 10, SearchOpts::default(), None)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn replay_batch_error_stops_later_operations() {
     let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     let ops = vec![

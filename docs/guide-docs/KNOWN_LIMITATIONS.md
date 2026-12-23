@@ -18,9 +18,24 @@ artifact).
 
 Table catalogue records may contain an optional node-local `store_id`, and tables created or renamed by a new binary use incarnation-qualified physical store names. New binaries open old id-less catalogue rows and old store names unchanged; old binaries are not guaranteed to open ID-bearing tables. Rolling back after new CREATE/RENAME requires restoring a pre-change backup. No migration or orphan-store purge is performed by this change.
 
+`RENAME TABLE` leaves the old stores on disk, and a later `DROP TABLE` removes only the current ones. Stores and repository directories nothing owns (left by a rename or by earlier versions) are reported in the log at start and never removed automatically; `DROP REPO` removes the whole directory with them.
+
 ## P34-03e — rename-in-doubt fence has no clean rollback exit
 
 Once a rename attempt ends in doubt, the rename fence stays raised and there is no "known rolled back" exit from it short of a process restart: a fenced retry that the catalogue answers `NotCommitted` transfers back into doubt (the fence is re-raised), so the pair can never be proven rolled back from inside the running process. Additionally, every fenced retry copies the source table's three stores again, and each failed attempt leaves those copies behind; orphaned store copies accumulate until cleanup runs. Sources: `crates/engine/shamir-engine/src/repo/instance/repo_instance/catalog/rename_attempt.rs`, `crates/engine/shamir-engine/src/repo/instance/repo_instance/catalog/rename_fence.rs`, `crates/engine/shamir-engine/src/repo/instance/repo_instance/catalog/rename_freeze.rs`.
+
+## Границы первого релиза
+
+- **High availability is not provided: there is one write leader, no leader election, quorum, or automatic failover.** This is recovery, not promotion. After a leader crash: stop replication and writes; take offline backups of leader and followers; do not treat `Resume` or a raised bookmark as repair; for full replay export verified authoritative logical data into a new independent lineage with the same schema and load it via ordinary writes; create empty followers with the same schema and no secondary indexes; recreate profiles/subscriptions, rebind them to the new upstream, and start replay; verify the new head before returning writes. The seed path is distinct from this replay repair: install the seed artifact into a NEW follower data directory (the installer refuses an existing ordinary destination), then `Resume` the fresh subscription the installer created on that directory — see `guide/09-seed-recovery.md:28–42`. An alternative matching follower image (data plus its upstream bookmark) requires separate verified tooling. Missing pieces: fencing/isolation of the old leader, promotion, readiness validation of the promoted leader's data, and client/service redirection ([runbook](guide/07-operations.md#after-a-leader-crash); [seed recovery](guide/09-seed-recovery.md)).
+- **HTTPS REST is bound to an open connection.** A REST session works only while the connection that opened it is open, serves only `ping` and stateless requests, and the listener has no CORS, so a browser reaches it only from its own origin ([TRANSPORT_HTTP.md](client-server-protocol-spec/TRANSPORT_HTTP.md)).
+- **No at-rest encryption.** Operators must encrypt data, WAL, backup, and export volumes, restrict access to data and parent directories, and protect seed artifacts ([data protection](security/data-protection.md)).
+- **Rollback restores a verified pre-upgrade backup.**
+- **Upgrade requires stopping the service** for backup and format migration ([operations guide](guide/07-operations.md#штамп-формата-и-обновление-версии-format-epoch)).
+- **Data compatibility begins with the first released format epoch.** This is not a promise to open arbitrary pre-release catalogs; data from before the first release requires logical export/import ([compatibility policy](COMPATIBILITY_POLICY.md); [operations guide](guide/07-operations.md)).
+- **Procedures are not wholly transactional:** individual `db_*` calls and ordinary batches do not undo completed operations. Only a transactional `db_execute` batch is atomic; it does not make DDL, database rename, or replication Pull apply atomic under the schema-migration fence. The fence's residual windows and manual operator actions are listed in [the fence design, §4.6](../dev-artifacts/design/app-schema-migrations.md#46-residual-limits-of-the-maintenance-fence-documented-not-redesigned).
+- **No long-running memory test and no full-volume test.** Resident memory has been measured in one-shot runs only (up to 4.7 GiB after loading 1,000,000 rows with all six index families), not over a long soak, so unbounded growth over days is not ruled out. Failure of the disk is covered by injected errors (WAL, checkpoint, online backup) and one real I/O failure, but no test fills a real volume: the behaviour of the server on `ENOSPC` is not verified. Keep free disk space and monitor memory.
+
+See [detailed first-release boundaries](guide/first-release-boundaries.md).
 
 ## 1. Transactions
 
@@ -170,8 +185,20 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
     at version/timestamp X", not "what does the current transaction see
     right now").
 
+- **A refused batch of an interactive transaction has no savepoint.** If it
+  staged anything, the whole transaction can only be rolled back
+  (`tx_rollback_only`), including the earlier successful batches; see
+  [the outcome reference](client-server-protocol-spec/TRANSACTION_OUTCOMES.md#a-refused-batch-in-an-interactive-transaction).
+  Undoing only that batch would have to restore overwritten staged values,
+  index operations, reservations and read tracking.
+
 ## 2. Schemas
 
+- **Rules given to `create_table` are enforced; earlier builds ignored
+  them.** A table created with `schema` by an earlier build has no rules:
+  apply them with `set_table_schema`. A new table has no index, so `unique`
+  and a self-referencing `foreign_key` are refused at creation; add them
+  after the index. A migration body cannot carry `foreign_key` or `unique`.
 - **`default`/`auto_now`/`auto_now_add` apply to single-segment (top-level)
   field paths only.** A rule with a multi-segment path is rejected at DDL
   time with `nested_path_transform_not_supported` — the write path
@@ -390,6 +417,9 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
   freeze. This replaces write interception, not the remaining limitations:
   - **Only `dst_engine: "in_memory"` is supported.** Destination data does
     not survive restart; this is not a durability-preserving migration.
+  - **The destination is superuser-only.** It has no catalogue row, hence no
+    owner or mode: every other actor is refused, also after
+    `CommitMigration`.
   - **Limited restart recovery, not absent persisted state.** The coordinator
     uses `persist_state` / `load_state` in the source info store, whose
     durability depends on its backend. Commit retries recover persisted
@@ -459,6 +489,26 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
   `crates/index/shamir-index/src/backends/functional_backend.rs`,
   `crates/index/shamir-index/src/model/meta/persistence.rs`.
 
+- **Some sorted-index shortcuts run only where the index gives a scan's rows.**
+  Rows without the field, and nulls, have no place in an index page. A `LIMIT`
+  page with `NULLS FIRST` (the descending default), and a short page with
+  `NULLS LAST` (the ascending default), come from the index only when every row
+  is known to hold a value. For an index loaded at start the server checks this
+  once, on the first such page, by reading the table while writers wait. A table
+  with a row without a value is not checked again, and such pages scan it, until
+  the server restarts or the index is created again. A schema rule does not
+  replace the check. An as-of page uses the index this way only if the check
+  ran before anything was written after the pinned version. `min`/`max` use the
+  index when it holds one kind of value (numbers, texts or booleans) besides
+  nulls. Source:
+  `crates/engine/shamir-engine-table/src/read/planning/read_ordered.rs`.
+- **Orders with no defined answer.** A scan treats a number against a text or a
+  boolean, and arrays, objects and `NaN` against anything, as equal, so `ORDER
+  BY`, `min` and `max` over such mixtures depend on row order, and an index may
+  order them differently. A decimal compares with a float through `f64` (a record
+  holds a decimal as text, so only computed values meet this).
+- **`DISTINCT` with `ORDER BY` on plain rows sorts before it removes
+  duplicates**, so it holds every matching row in memory.
 - **`unique` and `sorted` are mutually exclusive on the same index.**
   Creating an index with both `unique: true` and `sorted: true` is
   rejected. See
@@ -532,13 +582,13 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
     separately-scoped task. See `create_unique_index_body`'s F-78 deferral
     comment in `crates/engine/shamir-engine/src/table/table_manager_index_mgmt.rs`.
   - **Operational recommendation: run `CREATE INDEX` (unique/sorted/index2) on
-    large tables during a maintenance window.** For TS/JS client callers, pass
-    a generous `requestTimeoutMs` (or `0` to disable) on the `execute`/
-    `Batch.execute` call that carries the `create_index`/`create_unique_index`/
-    `create_sorted_index` op — the default 35 s client timeout will abort the
-    request long before a 100k-row build completes. There is NO server-side
-    per-DDL timeout, so the only timeout that can fire is the client's. See
-    the JSDoc on `createIndex` in `crates/client/shamir-client-ts/src/core/builders/ddl/`.
+    large tables during a maintenance window.** There is NO server-side per-DDL
+    timeout, and every SDK and the shell wait for a request that carries an
+    index build without a deadline of their own. A request deadline set on the
+    connection (`requestTimeoutMs` in TypeScript and Node,
+    `ConnectOptions::request_timeout` in Rust) does apply to it: one shorter
+    than the build ends the wait with an unknown outcome while the build runs
+    on.
   - **Progress visibility + post-crash recovery.** The backfill now emits
     periodic `log::info!` progress lines (rows processed so far, elapsed time)
     so an operator watching logs can confirm the DDL is progressing, not hung.
@@ -569,7 +619,7 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
   independent of table size. `doctor::repair()`'s regular-family rebuild
   path was deliberately NOT switched to online build (`#1089` found this
   would reopen a serialization race — F-3, #1030 — between concurrent
-  `CREATE INDEX` calls and `repair()`'s multi-family drop-then-recreate loop;
+  `CREATE INDEX` calls and `repair()`'s multi-family rebuild;
   a safe fix needs its own bulk online-build entry point, tracked as a
   follow-up, not attempted here). Crash recovery for an interrupted online
   build (`#1060`) is intentionally conservative for this first landing:
@@ -579,8 +629,26 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
   for the full design and `crates/engine/shamir-engine/benches/f78_writer_latency.rs`
   for the bench and its complete measured numbers.
 
+- **`repair()` holds writes for its whole run.** While it runs, reads of a
+  regular or sorted index being rebuilt scan the table. If it fails or the
+  process stops, that index stays `Building`: no definition is lost, reads keep
+  scanning, and only another `repair()` makes it usable again. A unique index
+  keeps its entries throughout; duplicate values make `repair()` fail with the
+  index unchanged.
+
 ## 4. Subscriptions
 
+- **A subscription cannot name a field no record has yet, unless the account
+  may write.** A subscription is compiled once, so the clients refuse it with
+  `unknown_field` (naming the field) instead of subscribing to something that
+  would never match; this covers source filters and every name in a `deliver`
+  body, a resumed or repeated subscription included. Write one record with the
+  field first, or subscribe as an account that may write (it registers the
+  name). The server refuses the reserved absent ids (2^63 and above) with
+  `unknown_field_id`. One-time reads of such a field keep matching nothing.
+  Sources: `crates/client/shamir-client/src/interner_cache/named/execute.rs`,
+  `crates/client/shamir-client-ts/src/core/support/dictionary/numeric/session.ts`,
+  `crates/server/shamir-server/src/engine/db_handler/handlers/subscribe_prevalidate.rs`.
 - **Best-effort delivery; a supported subset of filter shapes only.**
   Subscription filters only support
   `Eq, Ne, Gt, Gte, Lt, Lte, In, NotIn, IsNull, IsNotNull, Exists,
@@ -630,17 +698,48 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
   Existing cross-interner/next-hop coverage:
   `crates/engine/shamir-engine/src/tx/tests/replication_interner_tests.rs:97-148`
   (source inspected, not executed here).
-- **Upstream identity pinning.** `[replication].upstream_pins` maps a normalized upstream address (so `tcp://`, `tls://` and bare `host:port` identify the same key) to a list of 64-hex SHA256 hashes of the leader Ed25519 public key. Configured pins are the only durable, verified enrollment. Without one, the first successful connection in each process is trusted (TOFU), logged at `warn` with a ready-to-paste enrollment line, then enforced for the rest of that process; learned pins are not persisted and must be re-learned after every restart. The leader logs its own identity pin at `info` on boot for out-of-band comparison. During leader-key rotation, add the new pin alongside the old one during the 7-day overlap; otherwise the subscription stops with `upstream_key_mismatch`. Sources: `crates/server/shamir-server/src/sync/replication/transport/prod_factory.rs` and `crates/server/shamir-server/src/sync/replication/transport/replication_config.rs`.
+- **Creating, dropping and renaming tables is not replicated; a replaced source
+  table stops the follower.** Each event names the incarnation of the table it
+  wrote, and the follower records which one its own table of that name follows.
+  When the source one changes while the follower's table is the same, nothing of
+  the new table is applied, the subscription takes the state `table_replaced`
+  with the reason in `status_message`, and reads stay available. Drop and
+  re-create the table on the follower, then `Resume`. Limits: a source or journal
+  entry without an incarnation (older versions) is applied by table name, as
+  before; the first incarnation a follower table sees is the one it follows, so a
+  replacement that happened before the follower recorded any is not detected if
+  no change of the earlier table is left to read (a follower upgraded to this
+  version, or one installed from a seed); the subscription's `status_message`
+  names the tables taken on trust, until they are re-created or the replica is
+  seeded anew. A source `RENAME` also gives the table a
+  new incarnation, and rows that moved with it are not in the journal. See
+  [`guide/08-interconnect.md`](guide/08-interconnect.md).
+- **What stops a follower, and what it retries.** Only a proven difference ends
+  a subscription: another leader lineage or history epoch, a schema digest that
+  differs from the seed's (seeded followers only), or a listing without
+  identity. A regressed leader epoch ends only the current run: the subscription
+  is started again within seconds and then follows the epoch it finds. A wrong leader key does not end it (see below). A
+  failed Hello (transport
+  error, any error reply, or a reply that does not list the repository) is
+  retried with back-off and reported in `status_message` after 10 attempts.
+  After a lost connection the follower opens a new session and sends a Hello
+  before it pulls. A leader leaves a repository it cannot describe out of the
+  Hello and still serves the others.
+- **The live schema digest covers every rule.** `default`, `auto_now`,
+  `auto_now_add`, `foreign_key`, `scalar` and `transform` rules still cannot be
+  exported into a seed, but no longer make the leader's Hello and Pull fail. The
+  digest of a schema without them is unchanged, so followers seeded earlier are
+  not affected. A rule of that kind added after a seed changes the digest, and
+  the seeded follower stops with `seed_wrong_schema` (state `resync_required`);
+  it could not be served at all before. Unseeded followers do not compare it.
+- **Upstream identity pinning.** `[replication].upstream_pins` maps a normalized upstream address (so `tcp://`, `tls://` and bare `host:port` identify the same key) to a list of 64-hex SHA256 hashes of the leader Ed25519 public key. Configured pins are the only durable, verified enrollment, and are checked before the password is proven (so is a learned one on reconnect). Without one, the first successful connection in each process is trusted (TOFU), logged at `warn` with a ready-to-paste enrollment line, then enforced for the rest of that process; learned pins are not persisted and must be re-learned after every restart. The leader logs its own identity pin at `info` on boot for out-of-band comparison. A key that does not match never receives the password proof and does not end the subscription: it is retried with back-off and shown at once in `status_message` (`leader key mismatch: ...`, with the presented key). If the leader's key really changed, confirm the new one out of band, set it in `upstream_pins` and restart the follower. During leader-key rotation, add the new pin alongside the old one during the 7-day overlap. Sources: `crates/server/shamir-server/src/sync/replication/transport/prod_factory.rs` and `crates/server/shamir-server/src/sync/replication/transport/replication_config.rs`.
 - **Follower secondary indexes are unsupported and fail closed.** An event
   touching a table with any index (hash, unique, sorted, FTS, functional or
   vector) is rejected before any data or version is applied; the typed
   rejection names the table and index. Index maintenance is a later project.
-  **`COUNT(*)` is maintained best effort:** each table's final operation per
-  key is compared with its current pre-image, data is applied, then the row
-  counter is incremented before the next table. Raw replay and retries after
-  an earlier table succeeded do not double-count. Counter increment failures
-  are logged, not rolled back or repaired by replay; persistence/crash repair
-  and failures after MVCC overlay publication are not atomic with the counter.
+  **`COUNT(*)` on a follower:** each table's final operation per key is
+  compared with its current pre-image, and the new count is written in the same
+  atomic batch as the data. After an unclean stop the table is counted once.
 - **DDL, schema and metadata are not replicated; only transaction data
   writes are.** Create the same databases, repos and tables on the follower
   first; **do not create secondary indexes there**. A missing follower repo
@@ -732,8 +831,10 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
   `AtomicBatchUnsupported` before allocation (wrapper/hybrid backends
   excluded). The leader commit path and the non-follower apply path are
   UNCHANGED; the follower apply path gains one receipt write + one atomic batch
-  + one checkpoint sync per batch, split at `MAX_RECEIPT_EVENTS` /
-  `MAX_RECEIPT_OPS` rather than weakening atomicity. Limits that REMAIN:
+  + one checkpoint sync per batch, cut at `MAX_RECEIPT_EVENTS`
+  entries or `TARGET_RECEIPT_BYTES` (8 MiB) rather than weakening atomicity; one
+  transaction is never split, so its receipt may be larger, up to
+  `MAX_RECEIPT_BYTES` (128 MiB). Limits that REMAIN:
   admission is the repository write-domain permit (DDL and local writes are
   excluded for the pipeline's whole run, and a paused reservation rejects
   ordinary admission with `RepoWriteError::Reserved` until the receipt
@@ -794,7 +895,10 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
   online snapshot: `replication-seed-export` / `-verify` / `-install` move the
   leader's logical state at a settled version `V >= certified_gap.through`
   into a NEW follower repository with a paused, receipt-bound subscription,
-  and validated `Resume` starts the first pull at `V+1` (runbook:
+  and validated `Resume` starts the first pull at `V+1`. The export leaves a
+  time-limited journal hold on the leader so that retention does not overtake
+  the loading follower; an interrupted install continues, an interrupted export
+  starts over (runbook:
   `guide/09-seed-recovery.md`; format:
   `guide-docs/architecture/SEED_FORMAT.md`). It does NOT replicate DDL (schema
   divergence is refused), does NOT seed secondary indexes, is Unix-only,
@@ -1025,7 +1129,8 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
     has no cross-type comparison arm, so those rows silently vanish from
     later pages. F-17 (#810) closes this properly: each schema rule now
     carries a server-computed `keyset_safe` proof, stamped
-    `table.count().await? == 0` at the exact moment the rule is bound
+    `table.is_proven_empty()` (read from the records, not the counter) at the
+    exact moment the rule is bound
     (persisted in the catalogue; preserved, not recomputed, when an
     unchanged rule is re-declared via upsert-by-path). The keyset gate
     now requires BOTH an accepted `TypeTag` AND `keyset_safe == true`.
@@ -1047,7 +1152,9 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
     (`crates/engine/shamir-engine/src/validator/schema/field_rule.rs`): the schema
     validator's `F64` type check does NOT reject `NaN`, so schema enforcement
     cannot close this gap the way it closes the mixed-type gap above — even a
-    schema-declared `F64` field can still hold a `NaN` value. `NaN`'s
+    schema-declared `F64` field can still hold a `NaN` value. The write path
+    now refuses `NaN` and infinities, so only rows stored before that, or
+    copied as stored bytes, carry one. `NaN`'s
     `partial_cmp` always returns `None` (`compare_values`'s `(F64, F64)`
     arm), so a `NaN`-valued row would still be silently dropped the same way
     if this column ever reached the keyset boundary-filter scheme; `NaN`
@@ -1237,6 +1344,18 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
 
 ## 7. Numbers
 
+- **A large integer literal in an operand position is a string.** A filter,
+  `for_each` list, `$fn` argument, `$cond` branch, call parameter or schema
+  `default` has no unsigned literal. Rust `lit_u64` sends the decimal string, and
+  a write that takes it stores a string. TypeScript `litU64` sends it in a
+  filter only and is refused in the other positions. Rows that earlier versions stored
+  this way by `update` or upsert stay strings; see "Integers above `i64::MAX`"
+  in [`guide/07-operations.md`](guide/07-operations.md).
+- **A WASM guest reads an integer above `i64::MAX` as a string** (`shamir-sdk`
+  `Value` has no unsigned variant), so writing it back stores a string. A
+  `shamir` language procedure refuses such a value.
+- **No decimal or set type in a record.** A schema rule of type `dec` or `set`
+  is refused.
 - **`u64` → `Big` promotion contract.** A `u64` value greater than
   `i64::MAX` promotes losslessly to `Value::Big`/`QueryValue::Big`
   instead of silently wrapping or clamping. `Eq`/`Gt`/`Gte`/`Lt`/`Lte`
@@ -1269,16 +1388,43 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
 
 ## 8. `ttl_ms`
 
-- **`ttl_ms` governs the in-memory write-back buffer, not
-  data-expiration.** `MemBufferConfig::ttl_ms` (in
-  `crates/storage/shamir-storage/src/storage_membuffer.rs:104-105`) controls how
-  long an entry stays in the RAM cache in front of the durable backend
-  before `moka`'s eviction listener flushes it to the inner store — see
-  the durability/eviction contract documented at
-  `crates/storage/shamir-storage/src/storage_membuffer.rs:48-60`. It is **not** a
-  data-expiration/TTL-eviction feature: there is no automatic deletion of
-  "expired" records: an evicted entry is written to the durable backend,
-  never dropped.
+- **`ttl_ms` governs the in-memory read cache, not data expiration.**
+  `MemBufferConfig::ttl_ms` controls how long an entry stays cached in RAM in
+  front of the storage engine; the next read after that goes to the engine.
+  Nothing is deleted: no write is held in the cache.
+
+- **The buffer configuration needs a buffered repository.** `in_memory` and
+  `hybrid` repositories have no buffer, nor have those recorded as
+  `fjall_raw` (made by `CREATE REPO` in an earlier release, or loaded from a
+  seed); they are not converted. `set`/`alter` of a table's buffer
+  configuration there are refused (`buffer_config_no_effect`). No write is
+  delayed, so `flush_interval_ms` and `flush_batch_size` cannot be changed
+  from their defaults.
+
+- **The read cache ceiling counts entries, not the cache's own memory.** All
+  read caches share one ceiling (`read_cache.max_bytes`, default 512 MiB),
+  counted as key and value bytes with a floor of `max_bytes / max_entries` per
+  entry; the bookkeeping of the cache is not counted. Under pressure idle
+  caches are emptied first and busy ones give up a share, so a working set
+  larger than the ceiling is read from disk again and again. The posting list
+  caches of indexes and `hybrid` / `in_memory` data are not under it.
+
+- **After an unclean stop the first `count(*)` of a table scans it.** The stored
+  counter is written at a clean shutdown; otherwise it is not trusted, and
+  writes to the table wait while it is counted once. The same holds for a
+  directory written by an earlier release and for a restored online backup.
+  Two concurrent `Snapshot` transactions that delete the same record can still
+  leave the counter one short until the next count or `doctor --apply`.
+
+- **A logical export carries only `ttl_ms` of the buffer configuration.** An
+  import leaves `max_bytes` and `max_entries` at their defaults; set them
+  again.
+
+- **History retention is per node and needs a durable repository.** A
+  replication follower (seeded or not) does not take the leader's
+  `set_retention` policy. An `in_memory` repository loses it on restart, like
+  its other table metadata. Releases that kept the policy in memory only wrote
+  nothing to disk: set it again after upgrading.
 
 ## 9. Backup / Restore durability
 
@@ -1362,7 +1508,7 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
 - **`hybrid` repo engine — residual scope (F-33, #840).** `CREATE REPO
   ... ENGINE 'hybrid'` is a working feature: table configuration
   (index/sorted-index/functional-index definitions, schema validators,
-  buffer config, the field-name interner) durably mirrors to disk while
+  the field-name interner) durably mirrors to disk while
   table data stays fully ephemeral in-memory (wiped on every restart).
   Two residuals to be aware of:
   - **Not yet a supported `dst_engine` for `MigrateRepo`/
@@ -1385,67 +1531,111 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
 ## 11. Scale and performance envelope
 
 No comparative benchmarks have been published; the numbers below are internal
-measurements on one development host and are a floor, not a promise.
+measurements (hosted-Linux CI runner, 2026-12-06, the `scale_envelope` bench,
+each a single unrepeated run) and are a floor, not a promise.
 
-- `CREATE INDEX` on the unique / sorted / FTS / functional / vector families
-  blocks all writers for the whole backfill (§3): ~150 ms at 5k rows,
-  ~140–160 s at 100k rows (`f78_writer_latency`); the scan is superlinear, so
-  1M rows extrapolates to hours. Only regular/hash builds online.
+- Loading through the production batch path (client chunks of 1,000 rows, one
+  implicit transaction per chunk, file WAL with buffered commits, background
+  drainer): 1,000,000 rows in 27 s (about 37,000 rows/s); 400,000 rows in 5.2 s.
+  Load time grows linearly with the row count (fitted exponent 1.06 over
+  50,000 to 400,000 rows). After the load at most about 1,000 entries remained
+  undrained in memory at 400,000 and 1,000,000 rows, and the drain finished in
+  42 ms at 1,000,000 rows.
+- A full scan of 1,000,000 rows takes 0.66 s straight after the load, 0.61 s
+  after the drain and 0.65 s after a restart (about 1.5 million rows/s); 0.32 s
+  at 400,000 rows. Scan time grows linearly (fitted exponent 1.0 to 1.3 over
+  50,000 to 400,000 rows). Restart (close, reopen, first read, row count
+  equal) takes 0.75 s at 1,000,000 rows and 0.97 s at 400,000 rows for a table
+  without secondary indexes.
+- `CREATE INDEX` on an already loaded table: the regular (online) build takes
+  21.0 s and the sorted build 20.6 s at 1,000,000 rows (9.3 s and 7.2 s at
+  400,000 rows), growing linearly (exponent 1.1 to 1.2). The process
+  resident-memory high-water mark was 0.8 GB (heap peak 0.41 GB) for the whole
+  1,000,000-row run. The unique, FTS, functional and vector families were not
+  re-measured at this size.
+- The unique / sorted / FTS / functional / vector families block all writers
+  for the whole backfill (§3): about 150 ms at 5,000 rows and 140 to 160 s at
+  100,000 rows (`f78_writer_latency`, measured before the overlay fixes of
+  2026-12-06 and not repeated). Only regular/hash builds online.
+- The embedded table handle returned by `ShamirDb::get_table` writes rows
+  directly: no WAL, no drainer. Such rows stay in the in-memory overlay until the
+  table is flushed or reopened, so for bulk loads use the batch path above.
+  Scans stay linear with a full overlay (143 ms for 80,000 such rows, fitted
+  exponent 1.0); clearing a full overlay of 80,000 entries takes 71 ms.
+- Measured earlier at 1,000,000 rows with the indexes created BEFORE the load
+  (the `indexed` mode of the same bench, direct loader, one run on
+  2026-12-06): the index is created on the empty table (about 10 ms), then the
+  rows are loaded: 50 s with a regular index (20,100 rows/s), 65 s unique
+  (15,500 rows/s), 51 s sorted (19,800 rows/s), 57 s FTS (17,500 rows/s), 48 s
+  functional (20,700 rows/s), 359 s vector (dimension 64, 2,800 rows/s) and
+  653 s with all six families together (1,530 rows/s). Process resident-memory
+  high-water mark: 1.8 to 2.2 GiB for the scalar families, 4.0 GiB with the
+  vector index, 4.5 GiB with all six. Restart (close, reopen, first read, row
+  count equal, every index ready): 4.5 s regular, 4.8 s unique, 5.1 s sorted,
+  2.2 s FTS, 4.4 s functional, 7.3 s vector, 8.8 s all six.
 - FTS and functional indexes are rebuilt from data on every table open (every
-  restart): O(rows × indexes). Vector indexes restore from their snapshot.
+  restart): O(rows × indexes); the measured restart above (2.2 to 8.8 s at
+  1,000,000 rows) is the cost of that on the bench's row shape. Vector indexes
+  restore from their snapshot.
 - Non-keyset cursor pages re-scan the pinned snapshot in full (§6).
 - `ORDER BY` / `GROUP BY` / `DISTINCT` materialize the full matching set
   server-side before the first page.
 - `$cond` / `$expr` are ~29×–190× slower than a flat comparison
   (`crates/engine/shamir-engine/benches/cond_expr_eval.rs`).
-- Benchmarks in the repository go up to 100k rows per table; larger tables
-  have no published measurements (`docs/dev-artifacts/ops/CAPACITY_PLANNING.md`).
+- The `scale_envelope` bench (manual CI dispatch) measures up to 1,000,000 rows
+  per table; the other benchmarks in the repository go up to 100,000 rows;
+  larger tables have no published measurements
+  (`docs/dev-artifacts/ops/CAPACITY_PLANNING.md`).
 
-## Token API
+## Client coverage and shutdown limits
 
-The v1 token API adds HTTP REST, native WebSocket, browser WebSocket, and password-login issuance paths. See the [token API operator guide](guide/token-api.md).
-
-### Client coverage
-
-- **Client coverage.** Every handshake x transport cell the protocol admits is implemented in the Rust client, the napi binding and the TypeScript clients, except the cells that are physically impossible on a platform (for example TCP in a browser). Changing the password over a local IPC session from the TypeScript client is not verified and is expected to fail. The full table with per-cell status and the test that proves each cell is in the [client matrix](guide/client-matrix.md). Token over TCP/IPC, session over HTTP, QUIC and mTLS are not part of the protocol.
-
-### Credential lifecycle
-
-- **Bearer tokens are plaintext credentials.** A stolen token can be used until expiry or revocation. The remote-plaintext write rail (`allow_plaintext_write: false`) does not keep a `read_write` secret safe: the secret is exposed before the server rejects it with 403 and emits `api_token_exposed`. Protect tokens as secrets, use TLS outside loopback, and avoid URLs. Query-string token authentication is ignored; a valid `Authorization` header still works alongside a query string. Creation returns the secret once; listings omit it. Sources: `crates/server/shamir-server/src/security/tokens/cli/secret_output.rs`, `crates/server/shamir-server/src/security/perimeter/`.
-- **`kick_session` is not a supported API-token revocation mechanism.** TOKEN_API §5 specifies no token effect. The legacy connect helper at `crates/net/shamir-connect/src/server/ops/admin.rs:154-170` bumps the shared credential floor, but only integration-test callers were found and runtime behavior is unverified. Explicit token revocation is supported.
-- **Shared credential invalidation has a strict timestamp boundary.** Tokens are invalidated when `created_at_ns <= tickets_invalid_before_ns`; validity requires `created_at_ns > floor`. Password changes, actual role/flag changes, and `revoke_user_tickets` advance the shared floor; user deletion removes the owner's identity from the cache, while restore advances the floor. A `kick_session` helper also bumps the shared floor, but production callers were not found and runtime behavior is unverified; do not rely on it for API-token revocation. Sources: `crates/server/shamir-server/src/security/tokens/service/token_service.rs:544-557`, `crates/server/shamir-server/src/sync/durability/restore.rs:394-398`, `crates/net/shamir-connect/src/server/ops/admin.rs:154-170`.
-- **A lost login response can leave a token active.** If issuance completes but the response is lost, the client may not know the secret while the server-side credential remains valid until TTL or administrative revocation. Treat uncertain issuance as a credential-cleanup incident; no client acknowledgement protocol is claimed here.
-
-### Protocol and policy boundaries
-
-- **REST is request/response only.** Interactive multi-request transactions, cursors and subscriptions are unsupported over REST (`not_supported_over_rest`). Single-request transactional Execute batches remain available; use token WebSocket for interactive/session features. Source: `crates/server/shamir-server/src/security/perimeter/http_rest/scope.rs:63-75,97-105,185-187`.
-- **No cross-origin browser REST/CORS support in v1.** The token listener does not provide CORS headers. Same-origin access is an implementation/deployment possibility without CORS, not a verified runtime claim. Browser WebSocket has Host/Origin policy controls. Sources: `docs/guide-docs/client-server-protocol-spec/ADMIN_UI_HOSTING.md:86,123`, `crates/server/shamir-server/src/security/perimeter/http_ws/browser/`.
-- **Scoped-token global listing interpretation remains BLOCKED SPEC.** The implementation denies top-level `ListDatabases` and `ListUsers` for tokens with a non-null `databases` list (including an empty one), while `databases: null` tokens may use them; (`crates/server/shamir-server/src/security/perimeter/http_rest/scope.rs:157-164`); `AccessTree` allows an explicitly allowlisted database and denies absent/out-of-scope databases (165-178). Do not present unresolved global-list interpretation as normative permission.
-
-### Shutdown and evidence limits
-
-- **Shutdown is not a request-completion guarantee.** The observed bounds are 5 seconds for connections, `min(request_timeout, 7s)` for workers, and 2 seconds for audit, subject to an outer 10-second deadline; these are not a guaranteed additive grace period. Forced shutdown can interrupt work. Sources: `crates/server/shamir-server/src/boot/config/http_mapping.rs:30`, `crates/net/shamir-transport-http/src/server/accept.rs:368-398`, `crates/server/shamir-server/src/engine/server/server_launcher/http/launcher.rs:432-445`, `crates/server/shamir-server/src/engine/server/server_handle.rs:192-218`.
-- **T7 evidence gaps are not proven runtime failures.** Its BLOCKED response-byte-guard row means no real-socket assertion/counter seam demonstrated permit ownership through body write; SCRAM-store absence is likewise unproven because no public store/seam permits direct proof. T7 DONE/PARTIAL entries indicate source assertions, not that tests compiled or passed. Linux and Windows CI were not observed there.
-- **Audit and memory guarantees are limited.** Response-write permit ownership through actual body completion, credential redaction in blocking threads, per-listener audit queues, and a full measured memory bound remain unresolved or unproven. A global process-audit event semaphore bounds logical events; it does not remove per-listener queue allocations or establish a full-memory bound. Sources: `crates/server/shamir-server/src/security/perimeter/http_login/service/audit.rs:11-22,76`; see `docs/dev-artifacts/audits/2026-11-02-token-auth1/DESIGN.md`.
-
-### Other status
-
-- **More T7 and AUTH1 evidence gaps.** T7: the privilege sweep over real sockets is PARTIAL (fixture decode round-trip not run), the WebSocket revoke race is a post-revoke refusal check without an in-flight WS request, and the no-sleep rule is not audited suite-wide. AUTH1: transport refusals before the login hook, body-read refusals and timeouts are not counted in login metrics; there are no cross-tests through the native wire and admin dispatch; the `shamir_login_http_pair_slots` gauge has no decrement on store drop or observer replacement, so several servers in one process can exceed the 8,192 slot capacity; input and pending pins together can exceed 3,072 of 4,096 table buckets, in which case a debit that cannot be charged is answered 503.
+- **Client coverage.** Every handshake x transport cell the protocol admits is implemented in the Rust client, the napi binding and the TypeScript clients, except the cells that are physically impossible on a platform (for example TCP in a browser). The full table with per-cell status and the test that proves each cell is in the [client matrix](guide/client-matrix.md). Session over HTTP, QUIC and mTLS are not part of the protocol.
+- **Shutdown is not a request-completion guarantee.** Shutdown bounds waits, not synchronous work: the connection-drain stage budget is `CONN_DRAIN_TIMEOUT` = 10 seconds (`crates/server/shamir-server/src/engine/server/server_handle/shutdown_owner.rs:68`), the outer shutdown deadline is 30 seconds (`crates/server/shamir-server/src/boot/runtime.rs:29`), and the login-worker drain budget is zero (`crates/server/shamir-server/src/engine/server/server_handle/shutdown_owner.rs:248`). These are not a guaranteed additive grace period; forced shutdown can interrupt work.
 - **Fjall status is unverified.** Reviewed material provides no current evidence to classify a Fjall-specific flake as present or closed; reassess if current CI evidence is reported.
 
 ## 12. Security defaults
 
-- New resources are open (`0o777`) until `chmod`-ed
-  (`crates/foundation/shamir-types/src/access.rs:135-136`).
-- Server-side Rust→WASM compilation (`compiler://`, default `0o755`) is
-  available to every authenticated user and runs `cargo` on the host; the
+- A new database, repo, table, function, function folder or validator is
+  private to its creator (`0o700`) until `chmod`-ed. The function namespace
+  `fn://` is open (`0o777`) by default, as are folders that exist only as part of
+  a function name and catalogue records stored without a mode
+  (`crates/foundation/shamir-types/src/entries/access/resource_meta.rs`).
+- Server-side source compilation (`compiler://`) is System-owned `0o700` by
+  default: only a superuser can compile. A superuser grants it with
+  `chmod` / `chown` / `chgrp` on `compiler://`. Over the network the grant covers
+  only `lang = "shamir"`: Rust source runs `cargo` on the host and the
   forbidden-macro guard is a lexical scan, not a sandbox
-  (`crates/wasm/shamir-wasm-host/src/compile.rs:8-47`,
-  `crates/engine/shamir-db/src/shamir_db/shamir_db/access_control.rs:163-173`).
-- The TypeScript client neither verifies the server's Ed25519 identity nor
-  uses TLS channel binding
-  (`crates/client/shamir-client-ts/src/core/types/connection.ts:43-49`); use a
-  CA-verified certificate outside local development.
+  (`crates/wasm/shamir-wasm-host/src/compile.rs`), so Rust source and validators
+  from it are taken from superusers only. An embedded caller holding the right
+  still compiles Rust. A grantee's function runs with the rights of whoever
+  calls it, unless it is a `definer` function. A database that already stores a
+  `compiler://` entry keeps it, including an old `0o755`, which now lets every
+  authenticated user compile `shamir` source over the network — review it; the
+  server never writes the default itself, so an entry exists only if somebody
+  set it. Logical export and import carry it; a group on it is refused, like
+  every group ACL.
+- Over the network, other function and validator DDL needs a superuser,
+  including inside an application schema migration: Rust source, validators,
+  uploading WASM bytes, `net_grants`, `secret_grants`, rename, `alter_function`,
+  bind, unbind and drop are refused to everybody else with `permission_denied`,
+  whatever `compiler://` or `fn://` grant. Drops need an HMAC tag and are refused
+  inside a migration for everybody.
+- Schema rules of a table are changed by its owner or a superuser; data `Write`
+  is not enough. The one owner is the only grant: there is no group grant for
+  schema rules. A `foreign_key` needs the referenced table's owner too. An interactive transaction (`TxExecute`) takes these operations,
+  and the compile operations, from a superuser only.
+- Functions and validators that a database manager created through a migration
+  on an earlier version stay registered and keep running; review them.
+- A stored function that returns a map can be called over the network only if
+  every key is a registered field of the call's repo; otherwise the call is
+  refused with `unknown_field_id`. This includes the `args` and positional
+  keys of the parameters when a function echoes them
+  (`crates/engine/shamir-db/src/shamir_db/execute/core/helpers.rs`,
+  `query_value_to_dval`).
+- The browser profile (`tls_no_export`) cannot bind a session to TLS: browsers
+  offer no TLS exporter. The server identity is still verified against the pin;
+  use a CA-verified certificate
+  (`docs/guide-docs/client-server-protocol-spec/CLIENT_BROWSER.md` §4).
 - No at-rest encryption (`security/data-protection.md`); the audit log covers
   authentication events only.
 

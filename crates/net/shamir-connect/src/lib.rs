@@ -21,6 +21,7 @@
 #![warn(missing_docs)]
 
 pub mod common;
+pub mod frames;
 
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]

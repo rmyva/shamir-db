@@ -33,6 +33,17 @@ pub(in crate::sem) fn check_with_stage(
     sem::check(&module, limits, stage)
 }
 
+/// Parses with default limits and checks with an explicit recursion gate.
+pub(super) fn check_with_recursion(
+    source: &str,
+    limits: &CompileLimits,
+    stage: Stage,
+    allow_recursion: bool,
+) -> Result<TypedModule, Vec<Diagnostic>> {
+    let module = front::parse(source, &CompileLimits::default()).expect("fixture source parses");
+    sem::check_with_recursion(&module, limits, stage, allow_recursion)
+}
+
 /// Asserts the source is rejected and returns the diagnostic codes in the
 /// order the checker emits them.
 pub(super) fn expect_codes(source: &str) -> Vec<&'static str> {

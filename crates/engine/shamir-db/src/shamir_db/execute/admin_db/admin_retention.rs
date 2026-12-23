@@ -1,15 +1,82 @@
-//! Admin handlers: SetRetention, PurgeHistory, ChangesSince.
+//! Admin handlers: SetRetention, PurgeHistory, ChangesSince, and the journal
+//! holds that keep WAL retention off a replica's first load.
 
-use crate::access::{Action, ResourcePath};
+use crate::access::{Action, Actor, ResourcePath};
+use crate::engine::repo::{RepoInstance, SeedFollower, SeedHold};
 use crate::query::batch::{BatchError, BatchOp};
-use crate::query::read::QueryResult;
+use crate::query::read::{QueryRecord, QueryResult};
 use crate::types::value::QueryValue;
+use shamir_query_types::admin::types::ChangeOpKind;
+use shamir_query_types::admin::{CancelJournalHoldOp, ChangesSinceResponse, ListJournalHoldsOp};
+use shamir_tx::changefeed::{ChangeOp, ChangelogEvent, RecordChange};
 use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::helpers::{admin_result, apply_table_retention, resolve_table_mvcc, to_qv};
+use super::helpers::{admin_result, apply_table_retention, db_error_to_batch, resolve_table_mvcc};
+use super::scope_pin::NameHeld;
 
 impl ShamirAdminExecutor {
+    /// `list_journal_holds`. One record: the repository and one row per hold,
+    /// `[id, account, follower_id, node_id, floor, expires_in_secs]`, with
+    /// nils for an export's hold.
+    pub(super) async fn handle_list_journal_holds(
+        &self,
+        op: &ListJournalHoldsOp,
+    ) -> Result<QueryResult, BatchError> {
+        let instance = self.journal_hold_repo(&op.list_journal_holds)?;
+        let holds = instance.journal_holds().await.map_err(db_error_to_batch)?;
+        let now_ms = SeedHold::now_ms();
+        let rows = holds
+            .iter()
+            .map(|hold| journal_hold_row(hold, now_ms))
+            .collect();
+        admin_result(mpack!({
+            "repo": @(QueryValue::Str(op.list_journal_holds.clone())),
+            "journal_holds": @(QueryValue::List(rows)),
+        }))
+    }
+
+    /// `cancel_journal_hold`, reported to the audit observer.
+    pub(super) async fn handle_cancel_journal_hold(
+        &self,
+        op: &CancelJournalHoldOp,
+    ) -> Result<QueryResult, BatchError> {
+        let instance = self.journal_hold_repo(&op.repo)?;
+        let hold = instance
+            .cancel_journal_hold(&op.cancel_journal_hold)
+            .await
+            .map_err(db_error_to_batch)?
+            .ok_or_else(|| BatchError::QueryError {
+                alias: String::new(),
+                message: "no journal hold in force has this id".to_string(),
+                code: Some("not_found".to_string()),
+            })?;
+        if let Some(observer) = &self.repo_admin_observer {
+            observer.journal_hold_cancelled(&self.db_name, &op.repo, &hold);
+        }
+        admin_result(mpack!({
+            "cancel_journal_hold": @(QueryValue::Str(hold.id)),
+            "repo": @(QueryValue::Str(op.repo.clone())),
+            "ok": true,
+        }))
+    }
+
+    /// The repository of a journal-hold request; superuser only.
+    fn journal_hold_repo(&self, repo: &str) -> Result<RepoInstance, BatchError> {
+        if !matches!(self.actor, Actor::System | Actor::Admin(_)) {
+            return Err(BatchError::QueryError {
+                alias: String::new(),
+                message: "journal holds require administrator authority".to_string(),
+                code: Some("access_denied".to_string()),
+            });
+        }
+        self.live_repo(repo).ok_or_else(|| BatchError::QueryError {
+            alias: String::new(),
+            message: format!("unknown repository '{repo}'"),
+            code: Some("unknown_repo".to_string()),
+        })
+    }
+
     // T3: change a live table's history-retention policy on the fly.
     pub(super) async fn handle_set_retention(
         &self,
@@ -32,6 +99,7 @@ impl ShamirAdminExecutor {
         let err_access =
             |e: shamir_types::access::AccessError| err_code("access_denied", e.to_string());
 
+        let held = NameHeld::observe(&self.actor, self.live_repo(&op.repo), &op.set_retention);
         self.shamir
             .authorize_access(
                 &self.actor,
@@ -52,13 +120,14 @@ impl ShamirAdminExecutor {
             &op.repo,
             &op.set_retention,
             policy,
+            &held,
         )
         .await?;
         Ok(admin_result(mpack!({
             "set_retention": @(QueryValue::Str(op.set_retention.clone())),
             "repo": @(QueryValue::Str(op.repo.clone())),
             "ok": true,
-        })))
+        })))?
     }
 
     // T4-purge: imperative one-shot history purge by a time
@@ -89,6 +158,7 @@ impl ShamirAdminExecutor {
         let err_access =
             |e: shamir_types::access::AccessError| err_code("access_denied", e.to_string());
 
+        let held = NameHeld::observe(&self.actor, self.live_repo(&op.repo), &op.purge_history);
         self.shamir
             .authorize_access(
                 &self.actor,
@@ -103,6 +173,7 @@ impl ShamirAdminExecutor {
             .map_err(err_access)?;
         let mvcc =
             resolve_table_mvcc(&self.shamir, &self.db_name, &op.repo, &op.purge_history).await?;
+        held.require(self.live_repo(&op.repo), &op.purge_history)?;
 
         // D2 P1d-2b: drain the repo's inflight WAL tail into `history` BEFORE
         // purging. Post-cutover, freshly-committed versions live in the
@@ -143,7 +214,7 @@ impl ShamirAdminExecutor {
             "purge_history": @(QueryValue::Str(op.purge_history.clone())),
             "repo": @(QueryValue::Str(op.repo.clone())),
             "purged": @(QueryValue::Int(purged as i64)),
-        })))
+        })))?
     }
 
     // T4-changes-since: one-shot "changes since version V" journal
@@ -235,26 +306,77 @@ impl ShamirAdminExecutor {
                 )))
             }
         };
-        // Serialize the events via msgpack round-trip (ChangelogEvent is Serialize).
-        // gap_at is surfaced verbatim (null when no gap).
-        let events_qv: Vec<QueryValue> = jr.events.iter().map(to_qv).collect::<Result<_, _>>()?;
-        let gap_at_qv = match jr.gap_at {
-            Some(v) => QueryValue::Int(v as i64),
-            None => QueryValue::Null,
+        // The journal is read by name: it must be the declared repo's.
+        self.pinned
+            .require_live(self.shamir.get_db(&self.db_name).as_ref(), &op.repo)?;
+        let response = ChangesSinceResponse {
+            changes_since: op.changes_since,
+            events: jr
+                .events
+                .iter()
+                .map(|event| changes_event_from_source(event, op.incarnations))
+                .collect(),
+            gap_at: jr.gap_at,
+            visible_through,
         };
-        let payload = match visible_through {
-            Some(w) => mpack!({
-                "changes_since": @(QueryValue::Int(op.changes_since as i64)),
-                "events": @(QueryValue::List(events_qv)),
-                "gap_at": @(gap_at_qv),
-                "visible_through": @(QueryValue::Int(w as i64)),
-            }),
-            None => mpack!({
-                "changes_since": @(QueryValue::Int(op.changes_since as i64)),
-                "events": @(QueryValue::List(events_qv)),
-                "gap_at": @(gap_at_qv),
-            }),
-        };
-        Ok(admin_result(payload))
+        Ok(QueryResult {
+            records: vec![QueryRecord::TypedReply(Box::new(
+                shamir_query_types::read::TypedReplyDto::ChangesSinceResponse(response),
+            ))],
+            ..QueryResult::default()
+        })
     }
+}
+
+fn changes_event_from_source(
+    event: &ChangelogEvent,
+    incarnations: bool,
+) -> shamir_query_types::admin::ChangesSinceEvent {
+    shamir_query_types::admin::ChangesSinceEvent {
+        repo: event.repo.clone(),
+        commit_version: event.commit_version,
+        tx_id: event.tx_id,
+        actor: event.actor.clone(),
+        timestamp_ns: event.timestamp_ns,
+        changes: event
+            .changes
+            .iter()
+            .map(|change| {
+                let written = event.incarnation_of(&change.table);
+                change_from_source(change, written.filter(|_| incarnations))
+            })
+            .collect(),
+    }
+}
+
+fn change_from_source(
+    change: &RecordChange,
+    incarnation: Option<[u8; 16]>,
+) -> shamir_query_types::admin::ChangesSinceRecordChange {
+    shamir_query_types::admin::ChangesSinceRecordChange {
+        table: change.table.clone(),
+        key: change.key.to_vec(),
+        op: match change.op {
+            ChangeOp::Put => ChangeOpKind::Put,
+            ChangeOp::Delete => ChangeOpKind::Delete,
+        },
+        value: change.value.as_ref().map(|value| value.to_vec()),
+        incarnation,
+    }
+}
+
+fn journal_hold_row(hold: &SeedHold, now_ms: u64) -> QueryValue {
+    let follower = |field: fn(&SeedFollower) -> &str| {
+        hold.follower.as_ref().map_or(QueryValue::Null, |follower| {
+            QueryValue::Str(field(follower).to_owned())
+        })
+    };
+    QueryValue::List(vec![
+        QueryValue::Str(hold.id.clone()),
+        follower(|f| &f.user),
+        follower(|f| &f.follower_id),
+        follower(|f| &f.node_id),
+        QueryValue::from(hold.floor),
+        QueryValue::from(hold.expires_at_ms.saturating_sub(now_ms) / 1000),
+    ])
 }

@@ -10,18 +10,20 @@
 //! accepts the transport; this one proves the SDK itself can drive it.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
-use shamir_types::mpack;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl;
+use shamir_client::builder::dict::FieldResolver;
 use shamir_client::builder::doc;
 use shamir_client::builder::write::upsert;
 use shamir_client::builder::Query;
-use shamir_client::{Client, ConnectLocalOptions, ResumeLocalOptions};
+use shamir_client::{Client, ConnectLocalOptions, ReconnectLocalOptions};
+use shamir_query_types::read::OpSlot;
 
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
@@ -64,7 +66,6 @@ fn ipc_addr(temp: &TempDir) -> String {
 fn make_config(temp: &TempDir, addr: &str) -> Config {
     let data_dir: PathBuf = temp.path().to_path_buf();
     Config {
-        tokens: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -74,6 +75,7 @@ fn make_config(temp: &TempDir, addr: &str) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: fast_kdf(),
         argon2_concurrent_max: 4,
         listeners: vec![ListenerConfig {
@@ -83,7 +85,7 @@ fn make_config(temp: &TempDir, addr: &str) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -130,6 +132,7 @@ async fn sdk_full_lifecycle_over_local_ipc() {
         accept_new_host: true,
         trusted_pin: None,
         connect_timeout: None,
+        handshake_timeout: None,
         request_timeout: None,
     })
     .await
@@ -139,85 +142,96 @@ async fn sdk_full_lifecycle_over_local_ipc() {
     // identity pinning is layered on SCRAM, not on TLS, so it still
     // applies over a transport with no TLS at all.
     let pin = client.server_pub_key_pin();
-    assert_ne!(pin, [0u8; 32], "TOFU pin captured");
-
-    // Resumption ticket should have been issued by default, same as TCP.
-    assert!(
-        client.resumption_ticket().is_some(),
-        "server should issue a resumption ticket over the unix transport"
-    );
+    assert_ne!(pin, [0u8; 32], "production v2 TOFU pin capture");
 
     // 1. ping
     client.ping().await.expect("ping");
 
     // 2. create db
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(1);
     mk_db.create_db("mk", ddl::create_db("prod"));
     let resp = client
         .execute("default", mk_db.build())
         .await
         .expect("create db");
-    assert!(resp.results.contains_key("mk"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     // 3. create repo + table
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(2);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     let resp = client
         .execute("prod", mk_table.build())
         .await
         .expect("create table");
-    assert!(resp.results.contains_key("mr"));
-    assert!(resp.results.contains_key("tb"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
+    assert!(resp.results.contains_key(&OpSlot(1)));
+
+    // 4. register the write spellings against the repo dictionary BEFORE
+    // building any op: dump (learns the Inc), touch the names the dump did
+    // not deliver (fenced on that Inc), then lower through the resolved
+    // local dictionary.
+    client
+        .dump_repo("prod", "main")
+        .await
+        .expect("interner dump");
+    let missing: Vec<&str> = ["sku", "qty"]
+        .into_iter()
+        .filter(|name| client.resolve_field("prod", "main", name).is_none())
+        .collect();
+    if !missing.is_empty() {
+        client
+            .touch_fields("prod", "main", &missing)
+            .await
+            .expect("interner touch");
+    }
+    let scope = client
+        .repo_scope("prod", "main")
+        .expect("dictionary scope after dump/touch");
+    let dict: Rc<dyn FieldResolver> = Rc::new(scope);
 
     // 4. write + read in one batch
     let mut batch = Batch::new();
-    batch.id("rw");
+    batch.id(3);
     batch
         .try_upsert(
             "ins",
             upsert("items")
-                .key(mpack!({"sku": "X1"}))
-                .value(doc! { "sku" => "X1", "qty" => 42 }),
+                .scoped(dict.clone())
+                .key(doc! { "sku" => "X1" })
+                .value(doc! { "sku" => "X1", "qty" => 42_i64 }),
         )
         .unwrap();
-    batch.query("rd", Query::from("items"));
+    batch
+        .try_query("rd", Query::from("items").with_scope(dict.clone()))
+        .expect("query build");
     let work = batch.build();
-    let resp = client.execute("prod", work).await.expect("rw");
-    let rd = resp.results.get("rd").expect("rd alias");
+    let resp = client.execute_with_touch("prod", work).await.expect("rw");
+    let rd = resp.results.get(&OpSlot(1)).expect("rd result");
     assert_eq!(rd.records.len(), 1);
     assert_eq!(rd.records[0].get_value_str("sku"), Some("X1"));
     assert_eq!(rd.records[0].get_value_i64("qty"), Some(42));
 
-    // 5. resume over local IPC with the ticket issued above (binding 0x00, ticket first, no
-    //    identity-proof preamble): a fresh independent connection, same pin, new session id.
-    let ticket = client.resumption_ticket().expect("ticket").to_vec();
-    let resumed = Client::resume_local(ResumeLocalOptions {
-        addr: bound_addr.clone(),
-        ticket: Zeroizing::new(ticket),
-        pinned_hash: pin,
-        connect_timeout: None,
-    })
-    .await
-    .expect("resume_local");
+    // 5. reconnect over local IPC (binding 0x00): a fresh connection that
+    //    continues the same session under the same pin.
+    let resumed = client
+        .reconnect_local(ReconnectLocalOptions {
+            addr: bound_addr,
+            connect_timeout: None,
+            handshake_timeout: None,
+            request_timeout: None,
+        })
+        .await
+        .expect("reconnect_local");
     assert_eq!(resumed.server_pub_key_pin(), pin);
+    assert_eq!(resumed.session_id(), client.session_id());
     resumed
         .ping()
         .await
-        .expect("ping over the resumed IPC session");
+        .expect("ping over the reconnected IPC session");
     resumed.close().await;
-
-    // 5b. a forged ticket is refused over IPC (no panic, a clean error).
-    let forged = Client::resume_local(ResumeLocalOptions {
-        addr: bound_addr,
-        ticket: Zeroizing::new(vec![0x51; 64]),
-        pinned_hash: pin,
-        connect_timeout: None,
-    })
-    .await;
-    assert!(forged.is_err(), "forged ticket must be refused over IPC");
 
     // 6. clean close
     client.close().await;

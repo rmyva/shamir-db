@@ -310,6 +310,16 @@ def _historical_guard(snapshot: GitSnapshot, metadata: dict, changed: list[str])
     return findings, production, source_map
 
 
+def _independent_edge_flags(changed: list[str], edge_config: dict) -> set[str]:
+    """Flags the declared edges demand, without consulting the selector."""
+    flags = set()
+    for path in changed:
+        for edge in edge_config.get("edge", ()):
+            if edge_matches(edge, path):
+                flags.update(edge.get("flags", ()))
+    return flags
+
+
 def _independent_production_own(changed: list[str], metadata: dict, root: str,
                                 provider, guard_overrides: set[str]) -> set[str]:
     """Oracle from path classes, distinct from selector result traversal."""
@@ -377,7 +387,7 @@ def _backtest(revision_range: str, edge_config: dict, root: str):
     base_ref, head_ref = _validate_range(revision_range, root, "--backtest")
     commits = _git(["rev-list", "--first-parent", "--reverse", f"{base_ref}..{head_ref}"], root).splitlines()
     old_selector = _load_old_selector()
-    rows, misses = [], []
+    rows, misses, flag_misses = [], [], []
     old_all_count = new_all_count = 0
     old_reason_counts, new_reason_counts, old_trigger_paths = {}, {}, {}
     size_old, size_new = [], []
@@ -432,6 +442,8 @@ def _backtest(revision_range: str, edge_config: dict, root: str):
             new_names = {pkg["name"] for pkg in historical["packages"]}
         own = _independent_production_own(changed, historical, root, provider, guard_overrides)
         missing = sorted(own - new_names)
+        enabled_flags = {name for name, value in new["flags"].items() if value}
+        edge_missing = sorted(_independent_edge_flags(changed, edge_config) - enabled_flags)
         selected_by_name = {crate["name"]: crate for crate in new["crates"]}
         test_missing = []
         for name in own:
@@ -450,6 +462,8 @@ def _backtest(revision_range: str, edge_config: dict, root: str):
         if missing or test_missing:
             misses.append({"commit": commit, "production_own_missing": missing,
                            "test_target_missing": sorted(test_missing)})
+        if edge_missing:
+            flag_misses.append({"commit": commit, "edge_flag_missing": edge_missing})
         if new["scope"] == "all":
             new_all_count += 1
         for reason in new["all_reasons"]:
@@ -462,7 +476,8 @@ def _backtest(revision_range: str, edge_config: dict, root: str):
                      "old_reasons": (["old selector global/unbounded sentinel"] if old_all else []),
                      "all_reasons": new["all_reasons"], "crate_reasons": {c["name"]: c["reasons"] for c in new["crates"]},
                      "old": old, "new": new["args"], "guard_findings": guard_findings,
-                     "production_own_missing": missing, "test_target_missing": sorted(test_missing)})
+                     "production_own_missing": missing, "test_target_missing": sorted(test_missing),
+                     "edge_flag_missing": edge_missing})
     average_old = sum(size_old) / len(size_old) if size_old else 0
     average_new = sum(size_new) / len(size_new) if size_new else 0
     summary = {"commits": len(rows), "old_sizes": size_old, "new_sizes": size_new,
@@ -471,6 +486,7 @@ def _backtest(revision_range: str, edge_config: dict, root: str):
                "old_all": old_all_count, "new_all": new_all_count,
                "old_all_reasons": old_reason_counts, "old_trigger_paths": old_trigger_paths,
                "new_all_reasons": new_reason_counts, "production_coverage_failures": misses,
+               "edge_flag_failures": flag_misses,
                "historical_metadata": "Cargo.toml/tree-derived metadata per commit; Cargo target defaults and explicit overrides reconstructed"}
     return rows, summary
 
@@ -550,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
             for row in rows:
                 print(json.dumps(row, separators=(",", ":"), sort_keys=True))
             print("summary " + json.dumps(summary, separators=(",", ":"), sort_keys=True))
-            return int(bool(summary["production_coverage_failures"]))
+            return int(bool(summary["production_coverage_failures"]) or bool(summary["edge_flag_failures"]))
         if args.event not in {"push", "pull_request"} and (args.before or args.after):
             raise ValueError("--before/--after are valid only for push")
         if args.event in {"workflow_dispatch", "schedule"} and not args.changed and not args.range and not args.base and not args.head:

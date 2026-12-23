@@ -12,7 +12,7 @@ BENCH="${2:?bench name}"
 FILTER="${3:-}"
 SECS="${4:-20}"
 
-cd /mnt/d/dev/rust/shamir-db
+cd "$(dirname "$0")/../.." || exit 1
 
 # perf: реальный бинарь (wrapper /usr/bin/perf не находит WSL-ядро 6.18).
 PERF_DIR=$(ls -d /usr/lib/linux-tools-*/ 2>/dev/null | grep -vi generic | head -1)

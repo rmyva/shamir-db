@@ -10,7 +10,6 @@ use shamir_engine::function::{
     EnvPolicy, FnCtx, FunctionMeta, FunctionRegistry, GlobalVars, StoredCallResolver, WasmEngine,
     WasmFunction, WasmLimits,
 };
-use shamir_engine::repo::durability_policy::{effective_wal_segment_bytes, resolve};
 use shamir_engine::validator::{RecordValidator, ValidatorRegistry, WasmRecordValidator};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
@@ -50,17 +49,14 @@ pub(super) enum FunctionDdlHookPoint {
 pub(in crate::shamir_db) const SYSTEM_DB_NAME: &str = "__system__";
 
 use crate::engine::migration::MigrationCoordinator;
-use crate::engine::repo::{BoxRepoFactory, DurabilityPolicy, RepoConfig};
+use crate::engine::repo::{BoxRepoFactory, DurabilityPolicy};
 use crate::shamir_db::execute::admin_db_schema_migration::FenceState;
 use crate::shamir_db::execute::ResyncQuarantineCache;
-use crate::shamir_db::system_store::{
-    ensure_database_identity, table_config_from_catalogue_record, DatabaseIdentity,
-};
+use crate::shamir_db::system_store::{ensure_database_identity, DatabaseIdentity};
 
 use super::super::ports::{PrincipalResolver, UserAdminPort};
-use super::super::repo_durability::durability_from_record;
 use super::super::system_store::{SystemStore, SystemStoreConfig};
-use super::db::{FunctionDdlLocks, FunctionState};
+use super::db::{FunctionDdlLocks, FunctionState, Reclaimer};
 
 /// Input source for [`ShamirDb::create_function_with_opts`].
 pub enum FunctionSource<'a> {
@@ -161,6 +157,8 @@ pub struct ShamirDb {
     pub(super) validators: Arc<ValidatorRegistry>,
     /// Base directory for durable repos (`None` for in-memory homes).
     pub(super) data_root: Option<std::path::PathBuf>,
+    /// Removes dropped data from disk once nothing uses it.
+    pub(super) reclaimer: Arc<Reclaimer>,
     /// Injected write-side user-administration port (task #559); `None`
     /// until `shamir-server` wires its directory-backed impl.
     pub(super) user_admin_port: Option<Arc<dyn UserAdminPort>>,
@@ -187,6 +185,9 @@ pub struct ShamirDb {
     /// at launch (`set_node_read_only`); application-schema apply fails closed
     /// on it. One `AtomicBool`, written once at boot, read per admission.
     pub(in crate::shamir_db) node_read_only: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by a network server (`require_admin_for_migration_functions`): inside
+    /// a migration, function and validator operations keep the server's gate.
+    pub(in crate::shamir_db) migration_functions_admin_only: Arc<std::sync::atomic::AtomicBool>,
     /// S5c-X PR8b — lock-free cache of `(db, repo)` targets covered by a
     /// `resync_required` subscription; rebuilt wholesale by
     /// `refresh_resync_quarantine_cache`. READS of a covered repo fail
@@ -271,6 +272,7 @@ impl ShamirDb {
             EnvPolicy::default(),
             false,
             DurabilityPolicy::default(),
+            false,
         )
         .await
     }
@@ -283,7 +285,7 @@ impl ShamirDb {
         config: SystemStoreConfig,
         policy: EnvPolicy,
     ) -> DbResult<Self> {
-        Self::init_inner(config, policy, false, DurabilityPolicy::default()).await
+        Self::init_inner(config, policy, false, DurabilityPolicy::default(), false).await
     }
 
     /// The normal server init/recovery path with a catalogue allocation budget.
@@ -293,6 +295,7 @@ impl ShamirDb {
             EnvPolicy::default(),
             true,
             DurabilityPolicy::default(),
+            false,
         )
         .await
     }
@@ -303,13 +306,16 @@ impl ShamirDb {
         policy: EnvPolicy,
         seed: bool,
         durability: DurabilityPolicy,
+        hold_orphans: bool,
     ) -> DbResult<Self> {
         let durability = Self::resolve_durability(durability)?;
         // Derive data_root BEFORE `config` is moved into SystemStore::init.
-        let data_root: Option<std::path::PathBuf> = match &config {
+        let system_dir = match &config {
             SystemStoreConfig::InMemory => None,
-            SystemStoreConfig::Fjall(p) => p.parent().map(|d| d.to_path_buf()),
+            SystemStoreConfig::Fjall(p) => Some(p.clone()),
         };
+        let parent = system_dir.as_deref().and_then(|p| p.parent());
+        let data_root = parent.map(std::path::Path::to_path_buf);
 
         let system_store = SystemStore::init_with_durability(config, durability).await?;
 
@@ -339,6 +345,13 @@ impl ShamirDb {
 
         let validators = Arc::new(ValidatorRegistry::new());
 
+        let reclaimer = Reclaimer::new(
+            system_store.clone(),
+            Arc::clone(&dbs),
+            data_root.clone(),
+            system_dir,
+        );
+
         let shamir = Self {
             replication_control_lock: Arc::new(Mutex::new(())),
             replication_resume_probe: Arc::new(std::sync::RwLock::new(None)),
@@ -362,6 +375,7 @@ impl ShamirDb {
             repo_create_locks: Arc::new(DashMap::with_hasher(THasher::default())),
             validators,
             data_root,
+            reclaimer,
             user_admin_port: None,
             principal_resolver: None,
             experimental_migration_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -372,6 +386,7 @@ impl ShamirDb {
             schema_migration_fence_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             database_identities: Arc::new(DashMap::with_hasher(THasher::default())),
             node_read_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            migration_functions_admin_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resync_quarantine: Arc::new(ResyncQuarantineCache::new()),
             changelog_receivers: Arc::new(
                 super::revocation::registry::ChangelogReceiverRegistry::new(),
@@ -412,8 +427,11 @@ impl ShamirDb {
         if seed {
             shamir.check_seed_catalogue().await?;
         }
+        // Renames a crash cut short, before any row is read by name.
+        Box::pin(shamir.finish_renames()).await?;
         // Load existing databases; `__system__` is reserved internally.
         let db_records = shamir.system_store.load_databases().await?;
+        super::catalog::validate_catalogue_db_names(&db_records)?;
         for record in &db_records {
             if let Some(name) = record["name"].as_str() {
                 if name != SYSTEM_DB_NAME {
@@ -436,77 +454,10 @@ impl ShamirDb {
             }
         }
 
-        // Load existing repositories and register them
-        let repo_records = shamir.system_store.load_repositories().await?;
-        // Load the per-repo table catalogue once (I.2). Each repo's tables
-        // must be re-created BEFORE recovery so V2 crash-recovery's
-        // `table_by_token` resolves and Put/Delete/Index ops actually replay
-        // for disk-backed repos.
+        // Each repo's tables must be re-created BEFORE recovery (I.2), so V2
+        // crash-recovery's `table_by_token` resolves and ops replay.
         let table_records = shamir.system_store.load_tables().await?;
-        let tables_by_repo = super::catalog::group_tables_by_repo(&table_records, || {});
-        for rec in &repo_records {
-            let db_name = rec["db_name"].as_str().ok_or_else(|| {
-                DbError::Internal("repository catalogue row is missing db_name".to_string())
-            })?;
-            let repo_name = rec["repo_name"].as_str().ok_or_else(|| {
-                DbError::Internal("repository catalogue row is missing repo_name".to_string())
-            })?;
-            let engine = rec["engine"].as_str().unwrap_or("in_memory");
-            let path = rec["path"].as_str();
-
-            // Clone the `DbInstance` out of the registry (cheap Arc) so we
-            // do NOT hold the DashMap shard guard across the `add_repo` /
-            // recovery awaits below.
-            if let Some(db) = shamir.get_db(db_name) {
-                if let Some(factory) = Self::factory_from_meta(engine, path) {
-                    // I.2: re-attach the repo WITH its persisted table
-                    // catalogue, so the tables exist (and the token→name
-                    // reverse index is populated) BEFORE recovery runs.
-                    // Previously this passed an empty table list, so a
-                    // disk-backed repo's tables didn't exist on restart and
-                    // V2 recovery's `table_by_token` resolved nothing —
-                    // Put/Delete/Index replay was silently skipped.
-                    let mut config = RepoConfig::new(repo_name, factory);
-                    if let Some(tables) = tables_by_repo.get(&(db_name, repo_name)) {
-                        for trec in tables {
-                            if let Some(name) = trec["table_name"].as_str() {
-                                let table_config = table_config_from_catalogue_record(name, trec)?;
-                                config = config.add_table(table_config);
-                            }
-                        }
-                    }
-                    // Fail closed, before registry insertion, including J load
-                    // and gap/J persistence failures. Do not silently skip repos.
-                    shamir.seed_boot_gate(engine, path).await?;
-                    // S5c-X PR1b part 2: a stored per-repo durability
-                    // override takes precedence over the server default at
-                    // boot. A corrupt override fails init LOUDLY (fail
-                    // closed) — it never silently degrades to the default.
-                    let policy = match durability_from_record(rec)? {
-                        Some(over) => resolve(
-                            &shamir.durability_policy,
-                            Some(&over),
-                            effective_wal_segment_bytes(),
-                        )?,
-                        None => shamir.durability_policy,
-                    };
-                    db.add_repo_with_durability(config, policy).await?;
-                } else {
-                    log::warn!(
-                        "shamir_db::init: skipping repository '{}/{}' (backend='{}', path={:?}): no factory available",
-                        db_name,
-                        repo_name,
-                        engine,
-                        path
-                    );
-                }
-            } else {
-                return Err(DbError::Internal(format!(
-                    "repository '{}/{}' has no parent database",
-                    db_name, repo_name
-                )));
-            }
-        }
+        Box::pin(shamir.open_repositories(&table_records, hold_orphans)).await?;
         let fn_records = shamir.system_store.load_functions().await?;
         shamir.load_functions_at_boot(&fn_records).await?;
 
@@ -649,6 +600,9 @@ impl ShamirDb {
             );
         }
 
+        // Removals a drop left unfinished, and data nothing owns.
+        Box::pin(shamir.finish_drops_at_boot()).await;
+
         // S5c-X PR8b: rebuild the read-quarantine cache from the persisted
         // subscription rows — a `resync_required` quarantine survives restart.
         shamir.refresh_resync_quarantine_cache().await?;
@@ -720,6 +674,14 @@ impl ShamirDb {
     /// public accessor exposes the map; eviction could split synchronization for a live key.
     pub fn repo_create_locks(&self) -> &Arc<DashMap<String, Arc<Mutex<()>>, THasher>> {
         &self.repo_create_locks
+    }
+
+    /// The lock of `db_name` in [`repo_create_locks`](Self::repo_create_locks).
+    pub(in crate::shamir_db) fn repo_create_lock(&self, db_name: &str) -> Arc<Mutex<()>> {
+        self.repo_create_locks
+            .entry(db_name.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub fn active_migrations(&self) -> &Arc<DashMap<String, Arc<MigrationCoordinator>, THasher>> {
@@ -931,7 +893,9 @@ impl ShamirDb {
             }
             #[cfg(feature = "fjall")]
             BoxRepoFactory::Hybrid(_) => "hybrid",
-            BoxRepoFactory::MemBuffer(f) => Self::storage_type_inner(&f.inner, false),
+            BoxRepoFactory::MemBuffer(f) | BoxRepoFactory::ReadCached(f) => {
+                Self::storage_type_inner(&f.inner, false)
+            }
             BoxRepoFactory::Cached(f) => Self::storage_type_inner(&f.inner, false),
         }
     }
@@ -943,7 +907,9 @@ impl ShamirDb {
             BoxRepoFactory::Fjall(f) => Some(f.path.to_string_lossy().to_string()),
             #[cfg(feature = "fjall")]
             BoxRepoFactory::Hybrid(f) => Some(f.info_path.to_string_lossy().to_string()),
-            BoxRepoFactory::MemBuffer(f) => Self::extract_path(&f.inner),
+            BoxRepoFactory::MemBuffer(f) | BoxRepoFactory::ReadCached(f) => {
+                Self::extract_path(&f.inner)
+            }
             BoxRepoFactory::Cached(f) => Self::extract_path(&f.inner),
         }
     }

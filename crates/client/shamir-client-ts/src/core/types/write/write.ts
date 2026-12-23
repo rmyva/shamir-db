@@ -18,7 +18,7 @@
  */
 
 import type { TableRefWire } from '../read/query.js';
-import type { Filter, FilterValue } from '../read/filter.js';
+import type { Filter, FilterValue, EventField } from '../read/filter.js';
 
 // Re-export TableRefWire for the write builder.
 export type { TableRefWire } from '../read/query.js';
@@ -34,6 +34,7 @@ export type WireValue =
   | null
   | boolean
   | number
+  | bigint
   | string
   | WireValue[]
   | { [key: string]: WireValue };
@@ -62,7 +63,8 @@ export type ComputedExpr =
   | { $fn: string | { name: string; args?: FilterValue[] } }
   | { $expr: { op: string; args: FilterValue[] } }
   | { $cond: { if: Filter; then: FilterValue; else: FilterValue } }
-  | { $param: string };
+  | { $param: string }
+  | { $event: EventField };
 
 /**
  * Value accepted at a write-operation field position (`write.insert`,
@@ -83,6 +85,7 @@ export type WriteValue =
   | null
   | boolean
   | number
+  | bigint
   | string
   | WriteValue[]
   | ComputedExpr
@@ -131,6 +134,13 @@ export interface InsertSelect {
   fields?: string[];
 }
 
+/** `InsertOp.on_conflict`: return the row that already holds the target values. */
+export interface InsertOnConflict {
+  /** Field names of a unique index (or one unique schema field). */
+  target: string[];
+  action: 'select';
+}
+
 // ── Write operations ─────────────────────────────────────────────────
 
 /**
@@ -145,6 +155,8 @@ export interface InsertOp {
   insert_into: TableRefWire;
   values: WireValue[];
   select?: InsertSelect;
+  /** Get-or-create on a unique index (`FluentInsertOp.onConflictSelect`). */
+  on_conflict?: InsertOnConflict;
   /**
    * Id-keyed msgpack-encoded record payloads for the smart-write (id-on-wire)
    * path (Stage 5-wire). Each element is ONE record's id-keyed storage msgpack

@@ -1,6 +1,11 @@
 //! Cold-resolver cell retention and slot-saturation tests of the point read (a child
 //! module of `get_record_authz_tests`: it reuses that file's private helpers).
 
+use shamir_query_builder::Query;
+use shamir_query_types::read::ReadQuery;
+
+use crate::db_handler::config::CursorLimitsCap;
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -72,9 +77,12 @@ fn table_cell_count(handler: &ShamirDbHandler) -> usize {
         .table_cell_count()
 }
 
-fn batch_read_req(table: &str) -> DbRequest {
+async fn batch_read_req(handler: &ShamirDbHandler, table: &str) -> DbRequest {
     let mut batch = Batch::new();
-    batch.query("read", Query::with_repo("main", table));
+    batch.scopes(live_scopes(handler, "main").await);
+    batch
+        .try_query("read", Query::with_repo("main", table))
+        .expect("build batch read query");
     DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "app".to_string(),
@@ -82,11 +90,40 @@ fn batch_read_req(table: &str) -> DbRequest {
     }
 }
 
-fn create_cursor_req(table: &str) -> DbRequest {
+/// Local reproduction of `common.rs::cursor_scopes` for the repo named
+/// `repo`: an admitted dictionary fence is the single live scope, and any
+/// absence (or failure to admit) collapses to an empty fence so the request
+/// stays a typed server-side refusal.
+async fn live_scopes(handler: &ShamirDbHandler, repo: &str) -> Vec<ScopeTable> {
+    let shamir = handler.db();
+    let Some(db) = shamir.get_db("app") else {
+        return Vec::new();
+    };
+    let Some(repo_instance) = db.get_repo(repo) else {
+        // Foreign/absent repo: an empty fence keeps the request a typed
+        // server-side refusal (exactly what the quarantine tests assert).
+        return Vec::new();
+    };
+    let Ok(permit) = repo_instance.write_domain().admit().await else {
+        return Vec::new();
+    };
+    let Ok(fence) = repo_instance.dictionary_incarnation_admitted(&permit).await else {
+        return Vec::new();
+    };
+    vec![ScopeTable {
+        repo: repo.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    }]
+}
+
+async fn create_cursor_req(handler: &ShamirDbHandler, table: &str) -> DbRequest {
+    let query = ReadQuery::with_repo("main", table);
+    let scopes = live_scopes(handler, "main").await;
     DbRequest::CreateCursor {
+        scopes,
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "app".to_string(),
-        query: ReadQuery::with_repo("main", table),
+        query,
         page_size: 1,
     }
 }
@@ -95,11 +132,13 @@ fn create_cursor_req(table: &str) -> DbRequest {
 /// `unknown_table` response.
 fn expect_batch_unknown_table_refusal(resp: DbResponse, table: &str) {
     match resp {
-        DbResponse::Error { code, message } => assert_eq!(
-            (code.as_str(), message.as_str()),
-            ("unknown_table", "table is unavailable"),
-            "batch read of unknown table '{table}'"
-        ),
+        DbResponse::Error { fault } => {
+            assert_eq!(
+                fault.code,
+                shamir_query_types::wire::WireFaultCode::UnknownTable,
+                "typed absence refusal for unknown table '{table}'"
+            )
+        }
         other => panic!("batch read of unknown table '{table}': got {other:?}"),
     }
 }
@@ -108,14 +147,13 @@ fn expect_batch_unknown_table_refusal(resp: DbResponse, table: &str) {
 /// becomes a cursor.
 fn expect_cursor_unknown_table_refusal(resp: DbResponse, table: &str) {
     match resp {
-        DbResponse::Error { code, message } => assert_eq!(
-            (code.as_str(), message.as_str()),
-            (
-                "unknown_table",
-                "Query '' failed [unknown_table]: table is unavailable"
-            ),
-            "cursor create of unknown table '{table}'"
-        ),
+        DbResponse::Error { fault } => {
+            assert_eq!(
+                fault.code,
+                shamir_query_types::wire::WireFaultCode::UnknownTable,
+                "typed absence refusal for cursor create of unknown table '{table}'"
+            )
+        }
         other => panic!("cursor create of unknown table '{table}': got {other:?}"),
     }
 }
@@ -149,7 +187,12 @@ async fn batch_reads_of_unknown_tables_do_not_grow_catalogue_cells() {
     let before = table_cell_count(&handler);
 
     for name in unknown_names() {
-        let resp = send(&handler, &session, batch_read_req(name.as_str())).await;
+        let resp = send(
+            &handler,
+            &session,
+            batch_read_req(&handler, name.as_str()).await,
+        )
+        .await;
         expect_batch_unknown_table_refusal(resp, name.as_str());
     }
 
@@ -171,7 +214,12 @@ async fn cursor_creates_over_unknown_tables_do_not_grow_catalogue_cells() {
     let before = table_cell_count(&handler);
 
     for name in unknown_names() {
-        let resp = send(&handler, &session, create_cursor_req(name.as_str())).await;
+        let resp = send(
+            &handler,
+            &session,
+            create_cursor_req(&handler, name.as_str()).await,
+        )
+        .await;
         expect_cursor_unknown_table_refusal(resp, name.as_str());
     }
 
@@ -193,22 +241,27 @@ async fn get_record_absent_and_closed_tables_are_never_server_busy_under_saturat
     let session = store.insert(ALICE_SID, alice_session());
     chmod_items_table(&handler, 0o000).await;
     let held = session.try_acquire_request_slot(1).expect("the cap-1 slot");
-    let closed = send(&handler, &session, get_record_req(seeded)).await;
+    let closed = send(&handler, &session, get_record_req(&handler, seeded).await).await;
     let absent = send(
         &handler,
         &session,
-        get_record("app", "main", "absent_items", seeded),
+        get_record(
+            "app",
+            "main",
+            "absent_items",
+            seeded,
+            main_inc(&handler).await,
+        ),
     )
     .await;
     drop(held);
     for (resp, label) in [(closed, "closed"), (absent, "absent")] {
-        let (code, message) = match resp {
-            DbResponse::Error { code, message } => (code, message),
+        let code = match resp {
+            DbResponse::Error { fault } => crate::db_handler::db_fault_parts(&fault).0,
             other => panic!("{label} table: expected the fixed refusal, got {other:?}"),
         };
         assert_eq!(
-            (code.as_str(), message.as_str()),
-            ("unknown_table", "table is unavailable"),
+            code, "unknown_table",
             "{label} table under a saturated slot"
         );
     }

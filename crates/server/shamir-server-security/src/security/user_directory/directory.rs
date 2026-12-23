@@ -2,31 +2,48 @@
 //! [`UserDirectory`](shamir_connect::server::admin::UserDirectory)
 //! implementation, its inherent helpers, and its trait impl.
 
+use arc_swap::ArcSwapOption;
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use parking_lot::Mutex;
 use scc::HashMap as SccHashMap;
 use shamir_collections::THasher;
 use shamir_types::access::principal64;
 use std::path::Path;
+#[cfg(any(test, feature = "test-hooks"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use shamir_connect::common::crypto::StoredKey;
 use shamir_connect::common::error::{Error, Result};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::server::admin::UserDirectory;
+use shamir_connect::server::admin::{ActiveKeys, UserDirectory};
+use shamir_connect::server::changepw::ChangePwApply;
 use shamir_connect::server::user_record::UserRecord;
 
+use crate::background::BackgroundJobs;
+
 use super::record::{
-    project_user_ids_to_principal64, PersistedUser, UserDirectoryState, PRINCIPAL64_INDEX_KEYSPACE,
-    USERS_KEYSPACE, USER_ID_INDEX_KEYSPACE,
+    project_user_ids_to_principal64, strict_decode_user, PersistedUser, UserDirectoryState,
+    PRINCIPAL64_INDEX_KEYSPACE, USERS_KEYSPACE, USER_ID_INDEX_KEYSPACE,
 };
+use crate::auth_keys::record::{AUTH_KEYS_KEYSPACE, AUTH_KEY_AUDIT_KEYSPACE};
 
 // Admin-mutation methods (`remove`, `set_superuser`, `set_replicator`,
 // `insert_with_scope`, `insert_disabled_import`) live in this child module
 // — a descendant of `directory`, so it sees the type's private fields
 // (same pattern as `table_manager/operations`).
 mod directory_admin;
+
+// Key-administration methods (enroll/revoke/list, credential flags) live
+// in this child module — another descendant of `directory`, so it sees the
+// type's private fields (same pattern as `directory_admin`).
+mod key_admin;
+
+// Commit of a changed account together with its key records.
+mod epoch_change;
+
+// What a write means for the account's live sessions.
+mod session_fence;
+pub use session_fence::SessionFence;
 
 // ----------------------------------------------------------------------------
 // FjallUserDirectory
@@ -72,6 +89,24 @@ pub struct FjallUserDirectory {
     /// the only mutators are `remove()` (under `write_lock`) and the
     /// single-threaded `open()` warm.
     superuser_count: AtomicU64,
+    /// Keyspace for per-user authentication-key records (`auth_keys_v1`).
+    auth_keys: Keyspace,
+    /// Keyspace for key-administration audit records (`auth_key_audit_v1`).
+    auth_audit: Keyspace,
+    /// Monotonic audit sequence counter, warmed once at `open()` from the
+    /// maximum sequence number durably stored in `auth_audit`.
+    audit_seq: AtomicU64,
+    /// Ends the sessions a write revokes; installed by the server.
+    session_fence: ArcSwapOption<Box<dyn SessionFence>>,
+    /// The detached work of the server that owns this directory: every
+    /// producer of such work already holds the directory or is given this.
+    background_jobs: Arc<BackgroundJobs>,
+    /// Fails the fsync that follows a committed batch.
+    #[cfg(any(test, feature = "test-hooks"))]
+    persist_fault: AtomicBool,
+    /// Fails a batch commit before it writes.
+    #[cfg(any(test, feature = "test-hooks"))]
+    commit_fault: AtomicBool,
 }
 
 impl core::fmt::Debug for FjallUserDirectory {
@@ -95,6 +130,8 @@ impl FjallUserDirectory {
         let user_id_index = db.keyspace(USER_ID_INDEX_KEYSPACE, KeyspaceCreateOptions::default)?;
         let principal64_index =
             db.keyspace(PRINCIPAL64_INDEX_KEYSPACE, KeyspaceCreateOptions::default)?;
+        let auth_keys = db.keyspace(AUTH_KEYS_KEYSPACE, KeyspaceCreateOptions::default)?;
+        let auth_audit = db.keyspace(AUTH_KEY_AUDIT_KEYSPACE, KeyspaceCreateOptions::default)?;
 
         // ---- Boot-time normalization (design §6 item 2) ----
         // Step 1: build the principal64 index from the (immutable) user_id
@@ -116,6 +153,7 @@ impl FjallUserDirectory {
         let tickets_cache: SccHashMap<[u8; 16], AtomicU64, THasher> =
             SccHashMap::with_hasher(THasher::default());
         let superuser_count = Self::migrate_roles_and_warm(&db, &users, &tickets_cache)?;
+        let audit_seq = Self::load_last_audit_seq(&auth_audit);
 
         Ok(Self {
             db: Arc::new(db),
@@ -125,7 +163,41 @@ impl FjallUserDirectory {
             write_lock: Mutex::new(()),
             tickets_cache,
             superuser_count: AtomicU64::new(superuser_count),
+            auth_keys,
+            auth_audit,
+            audit_seq: AtomicU64::new(audit_seq),
+            session_fence: ArcSwapOption::const_empty(),
+            background_jobs: Arc::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            persist_fault: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-hooks"))]
+            commit_fault: AtomicBool::new(false),
         })
+    }
+
+    /// The registry shutdown waits on; see [`BackgroundJobs`].
+    pub fn background_jobs(&self) -> &Arc<BackgroundJobs> {
+        &self.background_jobs
+    }
+
+    /// Warm the audit sequence counter: scan `auth_audit` for the maximum
+    /// big-endian `u64` key so newly allocated audit records never collide
+    /// with (or rewind past) a durable record.
+    fn load_last_audit_seq(auth_audit: &Keyspace) -> u64 {
+        let mut max_seq = 0u64;
+        for guard in auth_audit.iter() {
+            let (key, _) = match guard.into_inner() {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            };
+            if key.len() != 8 {
+                continue;
+            }
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&key);
+            max_seq = max_seq.max(u64::from_be_bytes(bytes));
+        }
+        max_seq
     }
 
     /// Collect `(user_id → username)` pairs from the reverse index and
@@ -171,7 +243,7 @@ impl FjallUserDirectory {
                 Ok(pair) => pair,
                 Err(_) => continue,
             };
-            let mut user: PersistedUser = match rmp_serde::from_slice(blob.as_ref()) {
+            let mut user: PersistedUser = match strict_decode_user(blob.as_ref()) {
                 Ok(u) => u,
                 Err(_) => continue,
             };
@@ -257,7 +329,7 @@ impl FjallUserDirectory {
             Some(b) => b,
             None => return Ok(None),
         };
-        let user: PersistedUser = rmp_serde::from_slice(&blob)
+        let user: PersistedUser = strict_decode_user(&blob)
             .map_err(|e| Error::Encoding(format!("user_dir: decode PersistedUser: {e}")))?;
         let mut roles = user.roles;
         if user.superuser && !roles.iter().any(|r| r == "superuser") {
@@ -294,7 +366,12 @@ impl FjallUserDirectory {
     pub fn state_by_user_id(&self, user_id: &[u8; 16]) -> Option<UserDirectoryState> {
         let username = self.read_username_by_user_id(user_id)?;
         let blob = self.read_blob(&username).ok().flatten()?;
-        let user: PersistedUser = rmp_serde::from_slice(&blob).ok()?;
+        let user: PersistedUser = strict_decode_user(&blob).ok()?;
+        // The stored identity must agree with the index key it was reached
+        // through; a disagreeing record is refused, never resolved.
+        if user.user_id_array()? != *user_id {
+            return None;
+        }
         Some(UserDirectoryState {
             username,
             roles: user.roles,
@@ -303,6 +380,10 @@ impl FjallUserDirectory {
             database: user.database,
             tickets_invalid_before_ns: user.tickets_invalid_before_ns,
             user_id: *user_id,
+            credential_epoch: user.credential_epoch,
+            password_login_disabled: user.password_login_disabled,
+            credentials_quarantined: user.credentials_quarantined,
+            disabled: user.disabled,
         })
     }
 
@@ -375,6 +456,7 @@ impl FjallUserDirectory {
     where
         F: FnOnce(&mut PersistedUser) -> bool,
     {
+        let mut fence = self.fence_after_write();
         let _guard = self.write_lock.lock();
 
         let prior = self
@@ -385,24 +467,22 @@ impl FjallUserDirectory {
             Some(v) => v.as_ref().to_vec(),
             None => return Err(Error::UserNotFound),
         };
-        let mut user: PersistedUser = rmp_serde::from_slice(&blob)
-            .map_err(|e| Error::Encoding(format!("rmp decode: {e}")))?;
+        let mut user: PersistedUser =
+            strict_decode_user(&blob).map_err(|e| Error::Encoding(format!("rmp decode: {e}")))?;
 
+        let old_epoch = user.credential_epoch;
         let changed = mutate(&mut user);
         if !changed {
             return Ok(false);
         }
+        if let Some(id) = user.user_id_array() {
+            fence.account(id);
+        }
 
-        let new_bytes = rmp_serde::to_vec_named(&user)
-            .map_err(|e| Error::Encoding(format!("rmp encode: {e}")))?;
-        self.users
-            .insert(username.as_bytes(), new_bytes.as_slice())
-            .map_err(|e| Error::Encoding(format!("fjall: insert: {e}")))?;
-
+        let mut batch = self.db.batch();
+        self.stage_account(&mut batch, username, &user, old_epoch)?;
         // Spec §3.5 / §6.2: fsync before returning.
-        self.db
-            .persist(PersistMode::SyncAll)
-            .map_err(|e| Error::Encoding(format!("fjall: persist: {e}")))?;
+        self.commit_batch(batch)?;
 
         // Update the in-memory cache so the new tickets_invalid_before_ns is
         // visible on the very next hot-path lookup. This covers ALL
@@ -424,8 +504,12 @@ impl FjallUserDirectory {
         let entry = self.principal64_index.get(&key[..]).ok().flatten()?;
         let username = String::from_utf8(entry.as_ref().to_vec()).ok()?;
         let blob = self.read_blob(&username).ok().flatten()?;
-        let user: PersistedUser = rmp_serde::from_slice(&blob).ok()?;
+        let user: PersistedUser = strict_decode_user(&blob).ok()?;
         let user_id = user.user_id_array()?;
+        // The projection key must be the projection of the stored identity.
+        if principal64(user_id) != principal64_key {
+            return None;
+        }
         Some(UserDirectoryState {
             username,
             roles: user.roles,
@@ -434,6 +518,10 @@ impl FjallUserDirectory {
             database: user.database,
             tickets_invalid_before_ns: user.tickets_invalid_before_ns,
             user_id,
+            credential_epoch: user.credential_epoch,
+            password_login_disabled: user.password_login_disabled,
+            credentials_quarantined: user.credentials_quarantined,
+            disabled: user.disabled,
         })
     }
 
@@ -448,7 +536,7 @@ impl FjallUserDirectory {
                 Ok(pair) => pair,
                 Err(_) => continue,
             };
-            let user: PersistedUser = match rmp_serde::from_slice(blob.as_ref()) {
+            let user: PersistedUser = match strict_decode_user(blob.as_ref()) {
                 Ok(u) => u,
                 Err(_) => continue,
             };
@@ -467,6 +555,10 @@ impl FjallUserDirectory {
                     database: user.database,
                     tickets_invalid_before_ns: user.tickets_invalid_before_ns,
                     user_id: uid,
+                    credential_epoch: user.credential_epoch,
+                    password_login_disabled: user.password_login_disabled,
+                    credentials_quarantined: user.credentials_quarantined,
+                    disabled: user.disabled,
                 },
             ));
         }
@@ -491,6 +583,7 @@ impl FjallUserDirectory {
                 return false;
             }
             user.roles.push(role.to_string());
+            user.credential_epoch = user.credential_epoch.saturating_add(1);
             if now_ns > user.tickets_invalid_before_ns {
                 user.tickets_invalid_before_ns = now_ns;
             }
@@ -505,6 +598,9 @@ impl FjallUserDirectory {
             let before = user.roles.len();
             user.roles.retain(|r| r != role);
             let changed = user.roles.len() != before;
+            if changed {
+                user.credential_epoch = user.credential_epoch.saturating_add(1);
+            }
             if changed && now_ns > user.tickets_invalid_before_ns {
                 user.tickets_invalid_before_ns = now_ns;
             }
@@ -530,6 +626,7 @@ impl FjallUserDirectory {
     /// directory or every user was already past `now_ns` — both fine, not
     /// an error).
     pub fn invalidate_all_tickets(&self, now_ns: u64) -> Result<usize> {
+        let mut fence = self.fence_after_write();
         let _guard = self.write_lock.lock();
 
         let all = self.list_all()?;
@@ -545,7 +642,7 @@ impl FjallUserDirectory {
                 Some(b) => b,
                 None => continue, // raced away between list_all and here
             };
-            let mut user: PersistedUser = rmp_serde::from_slice(&blob)
+            let mut user: PersistedUser = strict_decode_user(&blob)
                 .map_err(|e| Error::Encoding(format!("rmp decode: {e}")))?;
             user.tickets_invalid_before_ns = now_ns;
 
@@ -553,6 +650,7 @@ impl FjallUserDirectory {
                 .map_err(|e| Error::Encoding(format!("rmp encode: {e}")))?;
             batch.insert(&self.users, state.username.as_bytes(), new_bytes.as_slice());
             cache_updates.push((state.user_id, now_ns));
+            fence.account(state.user_id);
             bumped += 1;
         }
 
@@ -581,8 +679,10 @@ impl FjallUserDirectory {
 impl UserDirectory for FjallUserDirectory {
     fn lookup_by_name(&self, username: &str) -> Option<UserRecord> {
         let blob = self.read_blob(username).ok().flatten()?;
-        let user: PersistedUser = rmp_serde::from_slice(&blob).ok()?;
-        // Disabled imported identities refuse authentication with EXACTLY
+        let user: PersistedUser = strict_decode_user(&blob).ok()?;
+        // Disabled imported identities, accounts with password login
+        // explicitly disabled, and accounts whose credentials are
+        // quarantined after a restore refuse authentication with EXACTLY
         // the unknown-user surface: `None` here collapses the login BEGIN
         // snapshot into the fake-verifier path and makes login-finish (and
         // replication-handshake) proof verification fail the same way an
@@ -590,7 +690,7 @@ impl UserDirectory for FjallUserDirectory {
         // do NOT go through this method (they use `user_id`,
         // `state_by_user_id`, `resolve_by_principal64`, `list_all`), so an
         // imported identity stays resolvable for ownership mapping.
-        if user.disabled {
+        if user.disabled || user.password_login_disabled || user.credentials_quarantined {
             return None;
         }
         user.to_record()
@@ -681,6 +781,7 @@ impl UserDirectory for FjallUserDirectory {
             }
             if roles_changed {
                 user.roles = roles;
+                user.credential_epoch = user.credential_epoch.saturating_add(1);
             }
             if ts_changed {
                 user.tickets_invalid_before_ns = now_ns;
@@ -702,41 +803,21 @@ impl UserDirectory for FjallUserDirectory {
 
     fn user_id(&self, username: &str) -> Option<[u8; 16]> {
         let blob = self.read_blob(username).ok().flatten()?;
-        let user: PersistedUser = rmp_serde::from_slice(&blob).ok()?;
+        let user: PersistedUser = strict_decode_user(&blob).ok()?;
         user.user_id_array()
     }
 
     fn update_credentials(
         &self,
         username: &str,
-        new_salt: [u8; 16],
-        new_stored_key: StoredKey,
-        new_server_key: [u8; 32],
-        new_kdf_params: KdfParams,
+        new: ChangePwApply,
+        active_keys: ActiveKeys,
         now_ns: u64,
     ) -> Result<bool> {
-        // Fold the `tickets_invalid_before_ns` bump into the SAME
-        // read-modify-write transaction as the credential swap (rather than
-        // a second separate `bump_tickets_invalid` call): `changepw.rs`'s doc
-        // comment on `finalize_change_password` notes the caller persists
-        // `tickets_invalid_before_ns_ns` "for atomicity reasons" — a second,
-        // independent fjall write would reopen exactly the gap that note
-        // warns about (a crash between the two writes could leave new
-        // credentials durable while the old ticket epoch is still honoured,
-        // i.e. a stolen ticket minted under the OLD password would still
-        // pass the §7.5 validity check after the password change). Doing
-        // both mutations under one `write_lock` critical section + one
-        // `persist(SyncAll)` makes the update atomic with respect to a
-        // crash: either both land or neither does.
-        self.read_modify_write(username, |user| {
-            user.salt = new_salt.to_vec();
-            user.stored_key = new_stored_key.0.to_vec();
-            user.server_key = new_server_key.to_vec();
-            user.kdf_params = (&new_kdf_params).into();
-            if now_ns > user.tickets_invalid_before_ns {
-                user.tickets_invalid_before_ns = now_ns;
-            }
-            true
-        })
+        self.commit_password_change(username, new, active_keys, false, now_ns)?;
+        Ok(true)
     }
 }
+
+#[cfg(test)]
+mod hostile_updates;

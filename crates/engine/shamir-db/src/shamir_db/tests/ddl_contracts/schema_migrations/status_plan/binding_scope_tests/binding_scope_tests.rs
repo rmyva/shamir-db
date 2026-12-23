@@ -5,11 +5,15 @@
 //! re-key of the validator `bound_in` tracking the admission discovery
 //! reads.
 
+use std::rc::Rc;
 use std::{future::Future, path::Path, time::Duration};
 
 use base64::Engine as _;
+use shamir_query_builder::dict::LocalFieldDictionary;
+use shamir_query_builder::write;
 use shamir_query_builder::{batch::Batch, ddl};
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::FieldId;
 use shamir_query_types::WriteOp;
 use shamir_storage::types::Repo as _;
 use shamir_test_diag::FlakeGuard;
@@ -114,7 +118,7 @@ async fn create_with_table(db: &ShamirDb, root: &Path, name: &str, suffix: &str)
         .unwrap();
     let mut batch = Batch::new();
     batch.op("table", ddl::create_table(TABLE).repo(REPO).build());
-    let request = batch.to_request_via_msgpack().unwrap();
+    let request = batch.try_build().unwrap();
     bounded(db.execute(name, &request)).await.unwrap();
 }
 
@@ -142,7 +146,7 @@ async fn create_with_buffered_table(db: &ShamirDb, name: &str) {
     .unwrap();
     let mut batch = Batch::new();
     batch.op("table", ddl::create_table(TABLE).repo(REPO).build());
-    let request = batch.to_request_via_msgpack().unwrap();
+    let request = batch.try_build().unwrap();
     bounded(db.execute(name, &request)).await.unwrap();
 }
 
@@ -237,7 +241,7 @@ fn bound_validator_registration_refuses_fenced_binding_holders() {
         watchdog.mark("unfenced validators stay unfenced");
         let free_hash_before = module_hash(&db, FREE).await;
         let replaced = admin(&db, SERVING, replace_validator(FREE)).await;
-        assert_eq!(replaced["created_validator"].as_str(), Some(FREE));
+        assert_eq!(replaced[0].as_str(), Some(FREE));
         assert_eq!(db.validators().id_for_name(FREE), Some(free_id));
         assert_ne!(
             module_hash(&db, FREE).await,
@@ -245,7 +249,7 @@ fn bound_validator_registration_refuses_fenced_binding_holders() {
             "the replacement artifact must actually swap the module"
         );
         let renamed = admin(&db, SERVING, rename_validator(FREE, FREE2)).await;
-        assert_eq!(renamed["renamed_validator"].as_str(), Some(FREE));
+        assert_eq!(renamed[0].as_str(), Some(FREE));
         assert_eq!(db.validators().id_for_name(FREE), None);
         assert_eq!(db.validators().id_for_name(FREE2), Some(free_id));
         let row = bounded(db.system_store().load_validator(FREE2))
@@ -313,7 +317,7 @@ fn bound_validator_registration_refuses_fenced_binding_holders() {
         watchdog.mark("replace with only free bindings succeeds and keeps them");
         let altbound_hash_before = module_hash(&db, ALTBOUND).await;
         let replaced = admin(&db, SERVING, replace_validator(ALTBOUND)).await;
-        assert_eq!(replaced["created_validator"].as_str(), Some(ALTBOUND));
+        assert_eq!(replaced[0].as_str(), Some(ALTBOUND));
         assert_eq!(db.validators().id_for_name(ALTBOUND), Some(altbound_id));
         assert_ne!(
             module_hash(&db, ALTBOUND).await,
@@ -417,11 +421,22 @@ async fn patch_bound_in(db: &ShamirDb, name: &str, refs: &[&str]) {
             .map(|reference| QueryValue::Str((*reference).to_string()))
             .collect(),
     );
-    let mut patch = shamir_types::types::common::new_map();
-    patch.insert("bound_in".to_string(), list);
+    let interner = table
+        .interner_for_test()
+        .get()
+        .await
+        .expect("validators interner is loaded");
+    let mut dict = LocalFieldDictionary::new();
+    for key in ["name", "bound_in"] {
+        let id = interner.get_ind(key).expect("interner key").id();
+        dict.touch(key, FieldId::new(id).expect("nonzero"))
+            .expect("touch");
+    }
+    let patch_doc = write::doc().set("bound_in", list).expect("literal field");
     let op = shamir_query_builder::write::update(VALIDATORS_TABLE)
-        .where_(shamir_query_builder::filter::eq("name", name))
-        .set(QueryValue::Map(patch))
+        .where_(shamir_query_builder::filter::eq(&dict, "name", name).expect("fixture eq"))
+        .set(patch_doc)
+        .scoped(Rc::new(dict))
         .build()
         .expect("typed validators row update");
     let result = db
@@ -594,15 +609,14 @@ fn bound_validator_admission_survives_a_missing_reverse_row() {
 }
 
 /// Item 1(b): the database rename re-key moves the namespace rows first and
-/// saves the validator's `bound_in` row last. Failing that LAST write for
-/// real (the 7th gated catalogue write of the rename: database save+remove,
-/// repository save+remove, table save+remove, validator save) leaves the
-/// namespace under NEW with the validator row still naming OLD. After the
-/// restart the recreated free OLD incarnation must NOT be the reserved
-/// identity — the actual binding lives in NEW's moved table, and only NEW's
-/// fence refuses, naming NEW's CURRENT ref despite the stale row. The
-/// unbind then runs at the CURRENT names and the drop goes through with the
-/// stale child names still in the reverse row.
+/// saves the validator's `bound_in` row last. A failed LAST write (the 7th
+/// gated one: database save+remove, repository save+remove, table
+/// save+remove, validator save) is completed on the spot. With a row crafted
+/// to still name OLD, the recreated free OLD incarnation must NOT be the
+/// reserved identity — the binding lives in NEW's moved table, and only NEW's
+/// fence refuses, naming NEW's CURRENT ref despite the stale row. The unbind
+/// then runs at the CURRENT names and the drop goes through with the stale
+/// name still in the reverse row.
 #[test]
 fn rename_rekey_fault_reserves_the_new_identity_alone() {
     on_big_stack(|| async {
@@ -626,30 +640,15 @@ fn rename_rekey_fault_reserves_the_new_identity_alone() {
             ddl::rename_table(TABLE, TABLE2).repo(REPO2).build(),
         )
         .await;
-        assert!(
-            bound_in_refs(&db, BOUND)
-                .await
-                .contains(&format!("{OLD}/{REPO}/{TABLE}")),
-            "the child renames leave the stale child reference"
+        assert_eq!(
+            bound_in_refs(&db, BOUND).await,
+            vec![format!("{OLD}/{REPO2}/{TABLE2}")],
+            "the reverse row follows the child renames"
         );
 
         watchdog.mark("fail the 7th gated catalogue write: the validator row re-key");
         db.system_store().arm_catalogue_write_fault(7);
-        let error: BatchError = bounded(run_admin_op(
-            &db,
-            SERVING,
-            "admin",
-            ddl::rename_db(OLD, NEW).build(),
-        ))
-        .await
-        .expect_err("the faulted rename must surface its catalogue failure");
-        assert!(
-            error
-                .to_string()
-                .contains("injected catalogue write failure"),
-            "the 7th-write fault must surface itself, got {error}"
-        );
-        // The namespace rows DID move (write-before-remove per child).
+        admin(&db, SERVING, ddl::rename_db(OLD, NEW).build()).await;
         let repos = bounded(db.system_store().load_repositories())
             .await
             .unwrap();
@@ -661,9 +660,10 @@ fn rename_rekey_fault_reserves_the_new_identity_alone() {
         );
         assert_eq!(
             bound_in_refs(&db, BOUND).await,
-            vec![format!("{OLD}/{REPO}/{TABLE}")],
-            "the validator row must still name OLD"
+            vec![format!("{NEW}/{REPO2}/{TABLE2}")],
+            "the completed rename re-keys the validator row"
         );
+        patch_bound_in(&db, BOUND, &[&format!("{OLD}/{REPO}/{TABLE}")]).await;
 
         watchdog.mark("restart and recreate a free OLD at a DISTINCT repo path");
         let db = reopen(dir.path(), db).await;
@@ -717,7 +717,7 @@ fn rename_rekey_fault_reserves_the_new_identity_alone() {
         watchdog.mark("the recreated OLD incarnation is NOT the reserved identity");
         let gate = db.reserve_schema_migration_gate(OLD).unwrap();
         let replaced = admin(&db, SERVING, replace_validator(BOUND)).await;
-        assert_eq!(replaced["created_validator"].as_str(), Some(BOUND));
+        assert_eq!(replaced[0].as_str(), Some(BOUND));
         assert_eq!(
             db.validators().id_for_name(BOUND),
             Some(bound_id),
@@ -818,7 +818,7 @@ fn stale_reverse_rows_neither_block_a_replace_nor_admit_a_bound_one() {
 
         watchdog.mark("the ghost row neither blocks nor binds the free validator");
         let replaced = admin(&db, SERVING, replace_validator(STALE)).await;
-        assert_eq!(replaced["created_validator"].as_str(), Some(STALE));
+        assert_eq!(replaced[0].as_str(), Some(STALE));
         admin(&db, SERVING, drop_validator_op(STALE)).await;
         assert_eq!(db.validators().id_for_name(STALE), None);
         assert!(
@@ -852,7 +852,7 @@ fn buffered_bindings_are_visible_to_foreign_validator_admission() {
             "lazy",
             ddl::create_table("lazy_untouched").repo(REPO).build(),
         );
-        bounded(db.execute(SERVING, &lazy.to_request_via_msgpack().unwrap()))
+        bounded(db.execute(SERVING, &lazy.try_build().unwrap()))
             .await
             .unwrap();
         let serving = db.get_db(SERVING).unwrap();

@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
-use shamir_types::codecs::basic::bincode;
 
-use crate::record_counter::RecordCounter;
+use crate::record_counter::{decode_count, encode_count, RecordCounter};
 use shamir_engine_repo::meta::MetaKey;
 use shamir_engine_repo::RepoWriteDomain;
 
@@ -16,7 +15,7 @@ fn count_key() -> RecordKey {
 
 async fn durable_count(info: &Arc<dyn Store>) -> Option<u64> {
     match info.get(count_key()).await {
-        Ok(bytes) => Some(bincode::from_bytes(&bytes).expect("decode count")),
+        Ok(bytes) => Some(decode_count(&bytes).expect("decode count")),
         Err(_) => None,
     }
 }
@@ -69,12 +68,9 @@ async fn stale_cache_persist_cannot_overwrite_new_absolute_count() {
     assert_eq!(counter.get().await.unwrap(), 7);
 
     let permit = domain.admit().await.expect("hold admission");
-    info.set(
-        count_key(),
-        bincode::to_bytes(&42_u64).expect("encode absolute"),
-    )
-    .await
-    .expect("durable absolute count");
+    info.set(count_key(), encode_count(42).expect("encode absolute"))
+        .await
+        .expect("durable absolute count");
     assert_eq!(durable_count(&info).await, Some(42));
 
     let mut persistence = Box::pin(counter.persist());
@@ -99,12 +95,9 @@ async fn unprotected_stale_cache_persistence_negative_control_overwrites() {
     let counter = RecordCounter::new(Arc::clone(&info));
     counter.increment(7).await.expect("seed stale cache");
     assert_eq!(counter.get().await.unwrap(), 7);
-    info.set(
-        count_key(),
-        bincode::to_bytes(&42_u64).expect("encode absolute"),
-    )
-    .await
-    .expect("durable absolute count");
+    info.set(count_key(), encode_count(42).expect("encode absolute"))
+        .await
+        .expect("durable absolute count");
     counter
         .persist_unprotected_for_test()
         .await

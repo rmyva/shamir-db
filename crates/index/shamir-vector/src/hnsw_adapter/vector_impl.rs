@@ -18,6 +18,9 @@ impl VectorAdapter for HnswAdapter {
                 got: vec.len() as u32,
             });
         }
+        if vec.iter().any(|coordinate| !coordinate.is_finite()) {
+            return Err(VectorError::Internal("non-finite vector body".into()));
+        }
 
         // D12: claim the rid slot atomically. Two concurrent upserts for the
         // SAME rid (reachable since III.5 moved HNSW promote outside
@@ -235,6 +238,9 @@ impl VectorAdapter for HnswAdapter {
                     expected: self.dim,
                     got: u32::try_from(v.len()).unwrap_or(u32::MAX),
                 });
+            }
+            if v.iter().any(|coordinate| !coordinate.is_finite()) {
+                return Err(VectorError::Internal("non-finite vector body".into()));
             }
         }
 

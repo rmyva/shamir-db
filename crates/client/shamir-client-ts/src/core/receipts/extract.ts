@@ -21,7 +21,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 /** Position parser for NESTED receipts only: the server's nested results
  * travel through `QueryValueSerializer`, which emits u64 values above
- * `i64::MAX` as `QueryValue::Big` — a DECIMAL STRING on the wire. Accepts
+ * `i64::MAX` as a uint64 (an earlier server: a decimal string). Accepts
  * bigint / safe-integer number / decimal string with the same range
  * checks as `position()`; the top-level path keeps using `position()`. */
 function nestedPosition(value: unknown): bigint {
@@ -134,7 +134,7 @@ function pushResult(
     const valueMap = asRecord(record.value);
     if (valueMap === null) return; // shape mismatch: skip
     for (const [nested, nestedEntry] of Object.entries(innerQueries)) {
-      pushResult(`${alias}.${nested}`, valueMap[nested], nestedEntry, null, out);
+      pushResult(`${alias}.${nested}`, nestedResult(valueMap, nested, innerQueries), nestedEntry, null, out);
     }
     return;
   }
@@ -145,25 +145,46 @@ function pushResult(
       const iter = asRecord(iteration);
       if (iter === null) return;
       for (const [nested, nestedEntry] of Object.entries(innerQueries)) {
-        pushResult(`${alias}[${i}].${nested}`, iter[nested], nestedEntry, null, out);
+        pushResult(`${alias}[${i}].${nested}`, nestedResult(iter, nested, innerQueries), nestedEntry, null, out);
       }
     });
   }
 }
 
+/**
+ * Nested result lookup under the numeric wire (FK1 §7/§14): nested batch
+ * results are keyed by the CHILD batch's op slot (declaration order), so a
+ * result for alias at index `i` travels under key `String(i)`; a slot-keyed
+ * reply wins, and a reply still carrying the presentation alias (the SDK's
+ * local label map) is accepted unchanged.
+ */
+function nestedResult(
+  container: Record<string, unknown>,
+  alias: string,
+  innerQueries: Record<string, unknown>,
+): unknown {
+  const slot = Object.keys(innerQueries).indexOf(alias);
+  if (slot >= 0 && container[String(slot)] !== undefined) return container[String(slot)];
+  return container[alias];
+}
+
 /** Extract every write alias's receipt. `results` is the raw decoded
- * `BatchResponse.results` — each entry is narrowed with runtime checks
- * inside this module (the typed `QueryResult` interface does not carry
- * the wire-only `receipt` field). */
+ * `BatchResponse.results` — under the numeric wire (FK1 §7) it is keyed by
+ * the request's op slots (declaration order); a presentation-alias key from
+ * the SDK's local label map is accepted too. Each entry is narrowed with
+ * runtime checks inside this module (the typed `QueryResult` interface does
+ * not carry the wire-only `receipt` field). */
 export function extractReceipts(
   request: { queries: Record<string, unknown> },
   results: Readonly<Record<string, unknown>>,
 ): AliasReceipt[] {
   const receipts: AliasReceipt[] = [];
-  for (const [alias, entry] of Object.entries(request.queries)) {
-    const result = results[alias];
-    if (result === undefined) continue;
+  const aliases = Object.keys(request.queries);
+  aliases.forEach((alias, slot) => {
+    const entry = request.queries[alias];
+    const result = results[String(slot)] ?? results[alias];
+    if (result === undefined) return;
     pushResult(alias, result, entry, entryRepo(entry), receipts);
-  }
+  });
   return receipts;
 }

@@ -49,7 +49,7 @@ first to internalize the convention before touching anything).
    equivalent internal crate name — grep the reference benches'
    Cargo.toml to find the actual dependency name used in this repo).
 5. Verify each migrated bench still COMPILES and RUNS correctly with
-   `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p
+   `CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p
    <crate> --bench <name>` (per CLAUDE.md's bench cache isolation
    rule) — confirm output looks sane (not necessarily record exact
    numbers; this is a harness swap, not a perf optimization, so there's

@@ -53,29 +53,12 @@ unsound = "all"
 # once the dep is patched. CI will fail on any untriaged advisory — that is the
 # point of the gate.
 ignore = [
-    # bincode 1.3.3 — the bincode project ceased development permanently after
-    # a doxxing/harassment incident against a maintainer (RUSTSEC-2025-0141).
-    # There is NO safe upgrade: the only newer release on crates.io, 3.0.0, is
-    # a deliberate tombstone (README + `compile_error!("https://xkcd.com/2347/")`,
-    # no real API) — confirmed by inspecting the published crate source, not
-    # just the version string. 1.3.3 itself is not affected by any known
-    # vulnerability; the advisory is purely "unmaintained". Migrating off
-    # bincode touches ~30 on-disk-durable call sites (WAL entries, vector
-    # index snapshots, the interner) and needs its own format-versioning
-    # project — deliberately deferred, not silently ignored. Revisit when
-    # that migration is scheduled.
-    { id = "RUSTSEC-2025-0141", reason = "bincode is unmaintained (maintainer safety incident); no safe upgrade exists (3.0.0 is a deliberate tombstone); migration off bincode is a separate, deferred project touching on-disk WAL/snapshot/interner formats" },
-    # chrono 0.4.x — RUSTSEC-2026-0543 marks the crate unmaintained (all
-    # versions affected, "No safe upgrade is available"; the advisory names
-    # `jiff` and `time` as alternatives). It is a pure "unmaintained" notice,
-    # not a vulnerability or unsoundness report. chrono is used in a handful of
-    # places (record-id timestamps in shamir-types, the datetime scalar
-    # functions of shamir-funclib, the date/time format rules of the schema
-    # validator); replacing it changes parsing/formatting semantics of
-    # user-visible datetime functions and needs its own parity-tested project —
-    # deliberately deferred, not silently ignored. Revisit when that migration
-    # is scheduled, and drop this entry with it.
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (no safe upgrade exists); a pure unmaintained notice with no known vulnerability; migration to time/jiff changes datetime function semantics and is a separate, deferred, parity-tested project" },
+    # No advisory: the retired binary codec and its unmaintained one
+    # (RUSTSEC-2025-0141) left the dependency graph with the Postcard
+    # migration, so no advisory is silenced here.
+    #
+    # Yanks only: an entry by crate name silences no advisory.
+    { crate = "saa", reason = "its author yanks almost every version once the next one is out; every scc 3.8 needs it" },
 ]
 
 [licenses]

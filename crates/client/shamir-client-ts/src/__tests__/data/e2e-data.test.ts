@@ -516,18 +516,20 @@ describe.skipIf(!SERVER_AVAILABLE)(
     });
 
     it('interner: cache is populated after write (proof id-path used)', async () => {
-      const fm = client!.internerCache.getOrCreate(intDb, 'main');
-      // After writing records with field names, the interner cache must be non-empty
-      expect(fm.size()).toBeGreaterThan(0);
-      expect(fm.epoch()).toBeGreaterThan(0n);
+      const fm = client!.dictionaries.fieldMap(intDb, 'main');
+      // After writing records with field names, the delivered dictionary
+      // mirror must be non-empty (the numeric replacement of the epoch).
+      expect(fm).toBeDefined();
+      expect(fm!.size()).toBeGreaterThan(0);
+      expect(client!.dictionaries.incarnationOf(intDb, 'main')).toBeDefined();
 
       // At least 'id', 'title', 'score', 'active' should be interned
       for (const name of ['id', 'title', 'score', 'active']) {
-        const fid = fm.getId(name);
+        const fid = fm!.getId(name);
         expect(fid).toBeDefined();
         expect(fid! > 0n).toBe(true);
         // Reverse lookup must match
-        expect(fm.getName(fid!)).toBe(name);
+        expect(fm!.getName(fid!)).toBe(name);
       }
     });
 
@@ -554,9 +556,9 @@ describe.skipIf(!SERVER_AVAILABLE)(
       expect(rows[0]['field_with_a_very_long_name_to_test_wider_id_widths']).toBe('long');
 
       // Verify these names are in the interner cache
-      const fm = client!.internerCache.getOrCreate(intDb, 'main');
+      const fm = client!.dictionaries.fieldMap(intDb, 'main');
       for (const name of ['שם', 'имя', '名前']) {
-        expect(fm.getId(name)).toBeDefined();
+        expect(fm?.getId(name)).toBeDefined();
       }
     });
 
@@ -585,10 +587,9 @@ describe.skipIf(!SERVER_AVAILABLE)(
       expect(address.zip).toBe('12345');
 
       // Nested keys should be interned
-      const fm = client!.internerCache.getOrCreate(intDb, 'main');
+      const fm = client!.dictionaries.fieldMap(intDb, 'main');
       for (const name of ['profile', 'age', 'city', 'address', 'street', 'zip']) {
-        const fid = fm.getId(name);
-        expect(fid).toBeDefined();
+        expect(fm?.getId(name)).toBeDefined();
       }
     });
 
@@ -658,8 +659,8 @@ describe.skipIf(!SERVER_AVAILABLE)(
       }
 
       // Interner cache should have all these field names
-      const fm = client!.internerCache.getOrCreate(intDb, 'main');
-      expect(fm.size()).toBeGreaterThanOrEqual(40);
+      const fm = client!.dictionaries.fieldMap(intDb, 'main');
+      expect(fm?.size()).toBeGreaterThanOrEqual(40);
     });
 
     it('interner: $fn values remain strings (not id-coded)', async () => {

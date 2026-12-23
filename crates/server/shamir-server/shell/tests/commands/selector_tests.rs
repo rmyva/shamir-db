@@ -70,6 +70,19 @@ fn slash_named_function_is_addressable() {
     ));
 }
 
+/// `compiler://` addresses the source compiler, so its right can be granted and
+/// revoked from the shell; a database called `compiler` stays a database.
+#[test]
+fn compiler_form_addresses_the_source_compiler() {
+    let selector = parse_selector("compiler://").expect("the compiler parses");
+    assert!(matches!(selector, Selector::Compiler));
+    assert_eq!(normalized_path(&selector), "compiler://");
+    assert!(matches!(
+        parse_selector("compiler").expect("a database path parses"),
+        Selector::Resource(segments) if segments == ["compiler"]
+    ));
+}
+
 /// The engine stores a function name verbatim and validates nothing about it,
 /// so the shell refuses only what it cannot address: an empty name or a
 /// control byte. Dots, colons, doubled and leading or trailing slashes are all

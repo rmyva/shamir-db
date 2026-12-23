@@ -7,7 +7,7 @@ local path pin on the `captrack` dependency (audit findings C1 + C4,
 ## Where
 
 - Workspace root `Cargo.toml:17`: `captrack = { path =
-  "D:/dev/rust/captrack", features = ["telemetry"] }` — an ABSOLUTE
+  "$DEV/captrack", features = ["telemetry"] }` — an ABSOLUTE
   LOCAL PATH that only resolves on the audit author's machine. Any
   other checkout (CI, another contributor, a release build) cannot
   build the workspace at all. `crates/shamir-db/Cargo.toml:72` and

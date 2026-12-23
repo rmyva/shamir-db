@@ -2,14 +2,17 @@
 //! page fetches and the tail-to-bookmark conversion.
 
 use shamir_db::engine::query::filter::eval_context::FilterContext;
-use shamir_db::engine::table::TableManager;
+use shamir_db::engine::table::{InternerReadView, TableManager};
 use shamir_db::engine::validator::schema::TypeTag;
 use shamir_db::query::batch::BatchError;
 use shamir_db::query::filter::Filter;
 use shamir_db::query::read::{
-    At, OrderDirection, Pagination, QueryRecord, QueryResult, ReadQuery, Temporal,
+    has_aggregates, At, OrderDirection, Pagination, QueryRecord, QueryResult, ReadQuery, Temporal,
 };
 use shamir_query_types::filter::query_value_to_filter_value;
+use shamir_query_types::read::{FieldTarget, IdPath, SelectItem};
+use shamir_query_types::write::DVal;
+use shamir_types::core::interner::InternerKey;
 use shamir_types::types::common::TMap;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
@@ -25,7 +28,7 @@ use super::budget::wrap_engine_err;
 /// returned borrow is tied to the MANAGER lifetime (not the temporary read view), so it composes with the caller's `table.read(...)`.
 pub(super) async fn build_filter_context<'a>(
     table: &'a TableManager,
-    resolved_refs: &'a TMap<String, shamir_db::query::read::QueryResult>,
+    resolved_refs: &'a TMap<shamir_query_types::read::OpSlot, QueryResult>,
 ) -> Result<FilterContext<'a>, BatchError> {
     table
         .info_store_read_view()
@@ -48,13 +51,39 @@ pub(super) async fn build_filter_context<'a>(
 /// returned" ties from "not yet returned" ties by COUNTING, since a real
 /// per-row identity (`_id`/`RecordId`) is not available on this read path
 /// (see the module doc comment).
+/// The sole source path of a `FieldTarget`, when it is a source target.
+fn source_path(field: &FieldTarget) -> Option<&IdPath> {
+    match field {
+        FieldTarget::Source(path) => Some(path),
+        _ => None,
+    }
+}
+
+/// Whether this `FieldTarget` is a single-segment source path (one
+/// top-level field) — the only shape the keyset scheme can seek on.
+fn is_single_segment_source(field: &FieldTarget) -> bool {
+    source_path(field).is_some_and(|p| p.segments().len() == 1)
+}
+
+/// Resolve the ORDER BY column's record key (the field NAME the row is
+/// keyed by) from the sole segment of a single-segment source target,
+/// through the interner read view. `None` when the target is not a
+/// single-segment source path or the id is not in the dictionary.
+fn order_by_field_key(field: &FieldTarget, interner: &InternerReadView) -> Option<String> {
+    let path = source_path(field)?;
+    let segment = path.segments().first()?;
+    interner
+        .get_str(&InternerKey::new(segment.get()))
+        .map(|name| name.to_string())
+}
+
 pub(super) fn boundary_filter(base_query: &ReadQuery, seek_key: &QueryValue) -> Option<Filter> {
     let order_by = base_query.order_by.as_ref()?;
     if order_by.items.len() != 1 {
         return None;
     }
     let item = &order_by.items[0];
-    if item.field.len() != 1 {
+    if !is_single_segment_source(&item.field) {
         return None;
     }
     let value = query_value_to_filter_value(seek_key)?;
@@ -76,6 +105,12 @@ pub(super) fn boundary_filter(base_query: &ReadQuery, seek_key: &QueryValue) -> 
     })
 }
 
+/// Whether rows are collapsed, so that no row's value can continue a page:
+/// such a cursor pages by offset.
+fn collapses_rows(query: &ReadQuery) -> bool {
+    query.group_by.is_some() || query.select.distinct || has_aggregates(&query.select)
+}
+
 /// Whether this query's ORDER BY is a single, simple (top-level-field)
 /// column — the only shape [`boundary_filter`] can build a seek from. When
 /// `false`, the cursor is pinned to [`PaginationMode::Offset`] (the
@@ -83,8 +118,13 @@ pub(super) fn boundary_filter(base_query: &ReadQuery, seek_key: &QueryValue) -> 
 /// `create_cursor` time, never re-derived per `FetchNext` — see the module
 /// doc comment on why flip-flopping bookmark kinds mid-scroll is unsafe).
 pub(super) fn pagination_mode_for_query(query: &ReadQuery) -> PaginationMode {
+    if collapses_rows(query) {
+        return PaginationMode::Offset;
+    }
     match &query.order_by {
-        Some(ob) if ob.items.len() == 1 && ob.items[0].field.len() == 1 => PaginationMode::Keyset,
+        Some(ob) if ob.items.len() == 1 && is_single_segment_source(&ob.items[0].field) => {
+            PaginationMode::Keyset
+        }
         _ => PaginationMode::Offset,
     }
 }
@@ -104,6 +144,7 @@ pub(super) fn pagination_mode_for_query(query: &ReadQuery) -> PaginationMode {
 ///   — see the module doc comment / the settled design memo §1.1 for why
 ///   extending the seek machinery to accept a residual `WHERE` is out of
 ///   scope.
+/// - no DISTINCT, GROUP BY or aggregate: the engine refuses a key for them,
 /// - `query.order_by` is `Some` with exactly one single-segment field,
 /// - a sorted index covers that field.
 ///
@@ -130,7 +171,7 @@ pub(super) async fn probe_index_seek_eligible(
     table: &TableManager,
     query: &ReadQuery,
 ) -> shamir_db::DbResult<Option<u64>> {
-    if query.r#where.is_some() {
+    if query.r#where.is_some() || collapses_rows(query) {
         return Ok(None);
     }
     let Some(order_by) = query.order_by.as_ref() else {
@@ -140,18 +181,16 @@ pub(super) async fn probe_index_seek_eligible(
         return Ok(None);
     }
     let item = &order_by.items[0];
-    if item.field.len() != 1 {
-        return Ok(None);
-    }
-    // S5c-X F1 (Round 6): the path is interned through the engine's
-    // read-only view (`get_ind` lookups only) — no `&Interner` parameter.
-    let field_path = table
-        .info_store_read_view()
-        .intern_field_path(&item.field)
-        .await?;
-    let Some(field_path) = field_path else {
+    let Some(path) = source_path(&item.field) else {
         return Ok(None);
     };
+    if path.segments().len() != 1 {
+        return Ok(None);
+    }
+    // The ORDER BY target already carries repository-published field ids —
+    // no string→id interning step is needed; map the sole segment straight
+    // to its raw id (the sorted-index registry is keyed on raw ids).
+    let field_path: Vec<u64> = path.segments().iter().map(|f| f.get()).collect();
     let def = table.sorted_index_definition_by_field(&field_path);
     Ok(def.map(|d| d.name_interned))
 }
@@ -190,7 +229,7 @@ pub(super) async fn probe_index_seek_eligible(
 /// `false`.
 pub(super) fn order_by_column_is_schema_typed_scalar(
     table: &TableManager,
-    field: &[String],
+    field: &FieldTarget,
 ) -> bool {
     // S5c-X F2 (Round 6): read-only view — no `&Arc<ValidatorRegistry>`
     // (with its register/replace/rename/remove mutators) escapes.
@@ -215,7 +254,7 @@ pub(super) fn order_by_column_is_schema_typed_scalar(
             continue;
         };
         for rule in rules {
-            if rule.path == field {
+            if FieldTarget::Source(rule.path.clone()) == *field {
                 if !rule.keyset_safe {
                     all_keyset_safe = false;
                 }
@@ -298,7 +337,7 @@ pub(super) async fn order_by_column_contains_null(
     let Some(order_by) = query.order_by.as_ref() else {
         return Ok(false);
     };
-    if order_by.items.len() != 1 || order_by.items[0].field.len() != 1 {
+    if order_by.items.len() != 1 || !is_single_segment_source(&order_by.items[0].field) {
         return Ok(false);
     }
     let field = order_by.items[0].field.clone();
@@ -342,6 +381,12 @@ pub(super) async fn order_by_column_contains_null(
 /// treat this as "can't build/refresh a keyset bookmark from this page"
 /// (see call sites).
 ///
+/// Numeric rows: `Full(DVal, Option<RecordId>)` is a field-id keyed map
+/// (read the sole ORDER BY segment from it), `Projection` maps output slots
+/// to `DVal` values (resolve the ORDER BY target's slot from the select
+/// items), and `Result` is a non-map scalar row with no field to read.
+/// Name-keyed `Direct`/`Inserted` rows keep the legacy lookup.
+///
 /// Precondition: only meaningful when `pagination_mode_for_query(query) ==
 /// PaginationMode::Keyset` (single-column simple ORDER BY) — callers only
 /// invoke this in that case.
@@ -354,23 +399,83 @@ pub(super) async fn order_by_column_contains_null(
 /// bookmark at all. Strictly additive for `Keyset` mode, whose rows are
 /// always `Direct` (the generic AsOf full-scan projection) — `get_value_
 /// owned`'s `Direct` arm behaves identically to the old `get_value` call.
-pub(super) fn order_by_field_value(query: &ReadQuery, record: &QueryRecord) -> Option<QueryValue> {
+pub(super) fn order_by_field_value(
+    query: &ReadQuery,
+    record: &QueryRecord,
+    interner: &InternerReadView,
+) -> Option<QueryValue> {
     let order_by = query.order_by.as_ref()?;
-    if order_by.items.len() != 1 || order_by.items[0].field.len() != 1 {
+    if order_by.items.len() != 1 {
         return None;
     }
-    record.get_value_owned(&order_by.items[0].field[0])
+    let item = &order_by.items[0];
+    match record {
+        QueryRecord::Full(value, _) => {
+            let path = source_path(&item.field)?;
+            let segment = path.segments().first()?;
+            match value {
+                DVal::Map(map) => map.get(segment).and_then(dval_scalar_to_query_value),
+                _ => None,
+            }
+        }
+        QueryRecord::Projection(slots, _) => {
+            let slot = match &item.field {
+                FieldTarget::Output(slot) => *slot,
+                FieldTarget::Source(path) => {
+                    query.select.items.iter().find_map(|sel| match sel {
+                        SelectItem::Field {
+                            path: FieldTarget::Source(selected),
+                            alias,
+                        } if selected == path => Some(*alias),
+                        _ => None,
+                    })?
+                }
+                FieldTarget::RecordIdentity => return None,
+            };
+            slots.get(&slot).and_then(dval_scalar_to_query_value)
+        }
+        QueryRecord::Result(_, _) | QueryRecord::TypedReply(_) | QueryRecord::IdBytes(_) => None,
+        // Name-keyed legacy rows.
+        _ => {
+            let key = order_by_field_key(&item.field, interner)?;
+            record.get_value_owned(&key)
+        }
+    }
 }
 
-/// F-53b Step 4 (#880): extract the real `RecordId` a
-/// `PaginationMode::IndexSeek` row carries. Only `QueryRecord::Inserted`
-/// (the wire shape `read_as_of_keyset_seek`/`read_keyset_seek` both use to
-/// surface `_id`) carries one — `QueryRecord::Direct` (the generic AsOf
-/// full-scan/offset projection) never does, matching the module doc
-/// comment's CR-A4 note on why `Keyset` mode needs `tie_skip` instead.
+/// Convert a leaf `DVal` scalar (recursively, for arrays) to a `QueryValue`.
+/// Non-scalar/non-convertible values (`Map`, `Executable`, `ReflectiveKey`)
+/// return `None`.
+fn dval_scalar_to_query_value(value: &DVal) -> Option<QueryValue> {
+    match value {
+        DVal::Null => Some(QueryValue::Null),
+        DVal::Bool(v) => Some(QueryValue::Bool(*v)),
+        DVal::Int(v) => Some(QueryValue::Int(*v)),
+        DVal::Uint(v) => Some(QueryValue::from(*v)),
+        DVal::Float(v) => Some(QueryValue::F64(*v)),
+        DVal::Binary(v) => Some(QueryValue::Bin(v.clone())),
+        DVal::String(v) => Some(QueryValue::Str(v.clone())),
+        DVal::Array(values) => values
+            .iter()
+            .map(dval_scalar_to_query_value)
+            .collect::<Option<Vec<_>>>()
+            .map(QueryValue::List),
+        DVal::Map(_) | DVal::Executable(_) | DVal::ReflectiveKey { .. } => None,
+    }
+}
+
+/// F-53b Step 4 (#880): extract the real `RecordId` a row carries. Legacy
+/// `QueryRecord::Inserted` (the wire shape `read_as_of_keyset_seek`/
+/// `read_keyset_seek` both use to surface `_id`) carries one, as do the
+/// numeric rows `Full`/`Projection`/`Result`. Name-keyed `Direct` and the
+/// opaque shapes never do, matching the module doc comment's CR-A4 note on
+/// why `Keyset` mode needs `tie_skip` instead.
 pub(super) fn row_record_id(record: &QueryRecord) -> Option<RecordId> {
     match record {
         QueryRecord::Inserted(rec) => rec.id,
+        QueryRecord::Full(_, id) | QueryRecord::Projection(_, id) | QueryRecord::Result(_, id) => {
+            *id
+        }
         _ => None,
     }
 }
@@ -510,20 +615,21 @@ pub(super) enum KeysetOutcome {
 /// before that value could appear).
 pub(super) fn bookmark_from_tail(
     base_query: &ReadQuery,
+    interner: &InternerReadView,
     full_fetch: &[QueryRecord],
     consumed_from_front: usize,
 ) -> (Option<QueryValue>, u64) {
     match full_fetch
         .get(..consumed_from_front)
         .and_then(|s| s.last())
-        .and_then(|r| order_by_field_value(base_query, r))
+        .and_then(|r| order_by_field_value(base_query, r, interner))
     {
         Some(last_value) => {
             let count = full_fetch[..consumed_from_front]
                 .iter()
                 .rev()
                 .take_while(|r| {
-                    order_by_field_value(base_query, r)
+                    order_by_field_value(base_query, r, interner)
                         .is_some_and(|v| same_boundary_value(&v, &last_value))
                 })
                 .count() as u64;
@@ -570,6 +676,7 @@ pub(super) async fn fetch_keyset_page(
     page_size: u32,
     pinned_version: u64,
     limit_ceiling: u32,
+    interner: &InternerReadView,
 ) -> Result<KeysetOutcome, BatchError> {
     let page_size_u64 = page_size as u64;
     let ceiling_u64 = limit_ceiling as u64;
@@ -647,7 +754,7 @@ pub(super) async fn fetch_keyset_page(
             if ties_seen >= tie_skip {
                 break;
             }
-            match order_by_field_value(base_query, record) {
+            match order_by_field_value(base_query, record, interner) {
                 Some(v) if same_boundary_value(&v, seek_key) => {
                     ties_seen += 1;
                     skip_count += 1;
@@ -679,7 +786,7 @@ pub(super) async fn fetch_keyset_page(
             let has_more = consumed_from_front < page.records.len();
 
             return Ok(KeysetOutcome::Page(Box::new(finish_keyset_page(
-                base_query, page, skip_count, take, has_more,
+                base_query, interner, page, skip_count, take, has_more,
             ))));
         }
 
@@ -710,7 +817,7 @@ pub(super) async fn fetch_keyset_page(
             let consumed_from_front = skip_count + usable_len;
             let has_more = consumed_from_front < page.records.len();
             return Ok(KeysetOutcome::Page(Box::new(finish_keyset_page(
-                base_query, page, skip_count, usable_len, has_more,
+                base_query, interner, page, skip_count, usable_len, has_more,
             ))));
         }
 
@@ -726,6 +833,7 @@ pub(super) async fn fetch_keyset_page(
 /// span the whole consumed prefix, not just the newly-returned `out` rows).
 pub(super) fn finish_keyset_page(
     base_query: &ReadQuery,
+    interner: &InternerReadView,
     mut page: QueryResult,
     skip_count: usize,
     take: usize,
@@ -733,7 +841,7 @@ pub(super) fn finish_keyset_page(
 ) -> KeysetPage {
     let consumed_from_front = skip_count + take;
     let (next_seek_key, next_tie_skip) = if has_more {
-        bookmark_from_tail(base_query, &page.records, consumed_from_front)
+        bookmark_from_tail(base_query, interner, &page.records, consumed_from_front)
     } else {
         (None, 0)
     };

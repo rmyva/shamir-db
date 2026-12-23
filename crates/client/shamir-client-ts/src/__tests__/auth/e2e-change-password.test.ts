@@ -60,10 +60,10 @@ describe.skipIf(!SERVER_AVAILABLE)(
       const user = await connectAs(HOST, PORT, uname, oldPw);
       try {
         // Change password — should resolve without error.
-        await user.changePassword(oldPw, newPw);
+        await user.changePassword(oldPw, newPw, 'keep_active');
       } finally {
-        // The server kills other sessions on password change, but the
-        // caller's own session survives — close it cleanly.
+        // The server ended every session, this one included; close() is
+        // a no-op on the client that changePassword already closed.
         try { await user.close(); } catch { /* ok */ }
       }
 
@@ -90,7 +90,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
         // Attempt with wrong old password — server should reject the
         // proof mismatch (AuthFailed), proving the verification is real.
         await expect(
-          user.changePassword(wrongPw, newPw),
+          user.changePassword(wrongPw, newPw, 'keep_active'),
         ).rejects.toThrow();
 
         // The original password must still work (change was rejected).

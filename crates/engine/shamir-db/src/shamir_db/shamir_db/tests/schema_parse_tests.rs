@@ -23,11 +23,12 @@
 //! `declarative_schema_ddl_atomic_e2e.rs`.
 
 use shamir_engine::validator::schema::FkAction;
+use shamir_query_types::filter::{FilterExpr, FilterExprOp, FilterValue, FnCall};
 use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
-use super::super::schema_management::parse_schema;
+use crate::shamir_db::shamir_db::schema_management::parse_schema;
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
@@ -42,6 +43,16 @@ fn base_rule(interner: &Interner, name: &str, type_str: &str) -> QueryValue {
     );
     m.insert("type".to_string(), QueryValue::Str(type_str.to_string()));
     QueryValue::Map(m)
+}
+
+/// Intern extra field spellings referenced by compare/FK constraints: the
+/// catalogue-load parse resolves `compare.other` / `foreign_key.ref_field`
+/// through the repo interner and refuses unknown spellings (fail closed),
+/// so the fixture must publish every referenced name.
+fn intern_all(interner: &Interner, names: &[&str]) {
+    for name in names {
+        interner.touch_ind(name).unwrap();
+    }
 }
 
 /// Insert a constraint sub-field into a rule Map.
@@ -139,6 +150,7 @@ fn valid_format_parses() {
 #[test]
 fn garbled_compare_op_rejected() {
     let interner = Interner::new();
+    intern_all(&interner, &["end"]);
     let cmp = {
         let mut m = new_map();
         m.insert(
@@ -175,6 +187,7 @@ fn absent_compare_defaults_to_none() {
 #[test]
 fn valid_compare_parses() {
     let interner = Interner::new();
+    intern_all(&interner, &["end"]);
     let cmp = {
         let mut m = new_map();
         m.insert(
@@ -227,6 +240,7 @@ fn absent_foreign_key_defaults_to_none() {
 #[test]
 fn valid_foreign_key_parses() {
     let interner = Interner::new();
+    intern_all(&interner, &["id"]);
     let fk = {
         let mut m = new_map();
         m.insert("ref_table".to_string(), QueryValue::Str("parent".into()));
@@ -241,7 +255,13 @@ fn valid_foreign_key_parses() {
         .as_ref()
         .expect("fk present");
     assert_eq!(fk.ref_table, "parent");
-    assert_eq!(fk.ref_field, "id");
+    // `ref_field` is a numeric FieldId on the field-ID wire: compare against
+    // the id the test interner issued for the "id" spelling.
+    let id_key = interner.get_ind("id").expect("id spelling interned").id();
+    assert_eq!(
+        fk.ref_field,
+        shamir_query_types::read::FieldId::new(id_key).expect("nonzero field id")
+    );
 }
 
 // ── on_delete / on_update (inside foreign_key) ───────────────────────────
@@ -260,6 +280,7 @@ fn fk_map_with(action_field: &str, action_val: &str) -> QueryValue {
 #[test]
 fn garbled_on_delete_rejected() {
     let interner = Interner::new();
+    intern_all(&interner, &["id"]); // ref_field resolves before actions parse
     let rule = with_field(
         base_rule(&interner, "parent_id", "int"),
         "foreign_key",
@@ -271,6 +292,7 @@ fn garbled_on_delete_rejected() {
 #[test]
 fn garbled_on_update_rejected() {
     let interner = Interner::new();
+    intern_all(&interner, &["id"]); // ref_field resolves before actions parse
     let rule = with_field(
         base_rule(&interner, "parent_id", "int"),
         "foreign_key",
@@ -285,6 +307,7 @@ fn absent_on_delete_on_update_default_to_no_action() {
     // default to NoAction (documented backward-compat default for legacy rows;
     // the F-4 fix only tightens what counts as "absent", not the default).
     let interner = Interner::new();
+    intern_all(&interner, &["id"]);
     let fk = {
         let mut m = new_map();
         m.insert("ref_table".to_string(), QueryValue::Str("parent".into()));
@@ -307,6 +330,7 @@ fn explicit_no_action_string_parses() {
     // The recognised "no_action" string must round-trip to NoAction (it is a
     // PRESENT, recognised value — not the absent-default path).
     let interner = Interner::new();
+    intern_all(&interner, &["id"]);
     let rule = with_field(
         base_rule(&interner, "parent_id", "int"),
         "foreign_key",
@@ -319,4 +343,53 @@ fn explicit_no_action_string_parses() {
         .as_ref()
         .expect("fk present");
     assert_eq!(fk.on_delete, FkAction::NoAction);
+}
+
+// ── expression defaults (marker maps) ────────────────────────────────────
+
+#[test]
+fn fn_marker_default_parses_to_typed_filter_value() {
+    let interner = Interner::new();
+    let mut default = new_map();
+    default.insert("$fn".to_string(), QueryValue::Str("NOW".into()));
+    let rule = with_field(
+        base_rule(&interner, "created_at", "string"),
+        "default",
+        QueryValue::Map(default),
+    );
+    let rules = parse_schema(&schema_of(rule), &interner).expect("$fn default parses");
+    assert_eq!(
+        rules[0].constraints.default,
+        Some(FilterValue::FnCall {
+            call: FnCall::simple("NOW")
+        })
+    );
+}
+
+#[test]
+fn expr_marker_default_parses_to_typed_filter_value() {
+    let interner = Interner::new();
+    let mut body = new_map();
+    body.insert("op".to_string(), QueryValue::Str("lower".into()));
+    body.insert(
+        "args".to_string(),
+        QueryValue::List(vec![QueryValue::Str("NAME".into())]),
+    );
+    let mut default = new_map();
+    default.insert("$expr".to_string(), QueryValue::Map(body));
+    let rule = with_field(
+        base_rule(&interner, "email", "string"),
+        "default",
+        QueryValue::Map(default),
+    );
+    let rules = parse_schema(&schema_of(rule), &interner).expect("$expr default parses");
+    assert_eq!(
+        rules[0].constraints.default,
+        Some(FilterValue::Expr {
+            expr: FilterExpr::new(
+                FilterExprOp::Lower,
+                vec![FilterValue::String("NAME".into())]
+            )
+        })
+    );
 }

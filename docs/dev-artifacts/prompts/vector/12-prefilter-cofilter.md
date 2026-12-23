@@ -2,7 +2,7 @@
 
 # V3.2 — pre-filter (exact SIMD) + co-filter (search_filter) + cost-based выбор
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 3.2 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`
 > (фаза P3, второй лист). V3.1 (коммит dbc46b05) дал post-filter+oversample
 > путь через `FilteredVectorQuery` (crates/shamir-engine/src/table/filtered_vector.rs

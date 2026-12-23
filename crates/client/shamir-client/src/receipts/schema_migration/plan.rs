@@ -77,6 +77,10 @@ impl Client {
             }
             return Err(MigrationError::NothingToApply);
         };
+        // The server judges every unapplied body of the set.
+        for unapplied in ordinal..=set.len() as u64 {
+            set.require_applicable(unapplied)?;
+        }
         let (bodies, checksums) = (set.bodies(), set.checksums());
         // The plan request carries ALL bodies including the applied prefix:
         // `SchemaMigrationPlanRequest::from_bodies` validates contiguity
@@ -89,11 +93,11 @@ impl Client {
             bodies,
             checksums,
         )?;
-        let response = execute_admin(self, db, PLAN_ALIAS, plan_op(request))
+        let (response, slot) = execute_admin(self, db, PLAN_ALIAS, plan_op(request))
             .await
             .map_err(MigrationError::from_read)?;
         let plan: SchemaMigrationPlanResult =
-            admin_record(&response, PLAN_ALIAS).map_err(MigrationError::from_read)?;
+            admin_record(&response, PLAN_ALIAS, slot).map_err(MigrationError::from_read)?;
         validate_plan(
             &plan,
             expected_predecessor,

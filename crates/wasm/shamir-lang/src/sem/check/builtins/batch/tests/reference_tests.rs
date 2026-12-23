@@ -238,7 +238,7 @@ fn scalar_reference_producer_alias_and_field_must_be_literal_strings() {
     let alias_source = "@entry procedure p(alias: string) -> i64 { const b0 = batch_read(batch(), \"src\", \"users\", { id: 1 }); const value: { id: i64 } = { id: query_ref_field(b0, alias, 0, \"id\") }; return 0; }";
     let diag = diagnostic(
         alias_source,
-        "T009",
+        "T012",
         "query_ref_field producer alias must be a string literal",
     );
     assert_eq!(
@@ -564,13 +564,18 @@ fn scalar_reference_sink_must_share_its_root_and_extend_its_snapshot() {
 
 #[test]
 fn scalar_reference_sink_alias_must_be_new_and_literal() {
-    for source in [
-        "@entry procedure p() -> i64 { const b0 = batch_read(batch(), \"src\", \"users\", { id: 1 }); const value: { id: i64 } = { id: query_ref_field(b0, \"src\", 0, \"id\") }; const b1 = batch_read(b0, \"src\", \"users\", value); return 0; }",
-        "@entry procedure p(alias: string) -> i64 { const b0 = batch_read(batch(), \"src\", \"users\", { id: 1 }); const value: { id: i64 } = { id: query_ref_field(b0, \"src\", 0, \"id\") }; const b1 = batch_read(b0, alias, \"users\", value); return 0; }",
-    ] {
-        let diag = diagnostic(source, "T010", "reference sink alias");
-        assert_span_contains(source, &diag, "batch_read");
-    }
+    let collision = "@entry procedure p() -> i64 { const b0 = batch_read(batch(), \"src\", \"users\", { id: 1 }); const value: { id: i64 } = { id: query_ref_field(b0, \"src\", 0, \"id\") }; const b1 = batch_read(b0, \"src\", \"users\", value); return 0; }";
+    let diag = diagnostic(collision, "T010", "reference sink alias");
+    assert_span_contains(collision, &diag, "batch_read");
+
+    let nonliteral = "@entry procedure p(alias: string) -> i64 { const b0 = batch_read(batch(), \"src\", \"users\", { id: 1 }); const value: { id: i64 } = { id: query_ref_field(b0, \"src\", 0, \"id\") }; const b1 = batch_read(b0, alias, \"users\", value); return 0; }";
+    let diag = diagnostic(
+        nonliteral,
+        "T012",
+        "builtin batch_read requires a literal alias",
+    );
+    assert_eq!(diag.message, "builtin batch_read requires a literal alias");
+    assert_span_equals(nonliteral, &diag, "alias");
 }
 
 #[test]

@@ -182,14 +182,13 @@ describe.skipIf(!SERVER_AVAILABLE)(
 
     it('a batch with an after/$query cycle rejects with a validation error', async () => {
       // Two entries whose edges close a cycle:
-      //   b2 --$query(DataFlow)--> a2   (b2's filter references a2's result)
-      //   a2 --after(Explicit)-->  b2   (a2 is explicitly ordered after b2)
-      // Registered via raw wire objects (not `Batch.add`'s typed handle
-      // helper) since the cycle spans both directions and a `Handle` for
-      // `b2` can only be obtained after `b2` is declared.
+      //   a2 --$query(DataFlow)--> b2   (a2's filter references b2's result)
+      //   b2 --after(Explicit)-->  a2   (b2 is explicitly ordered after a2)
+      // `after` may name an alias that is added later.
       const batch = Batch.create('cycle').add(
         'b2',
         Query.from('items').build(),
+        { after: ['a2'] },
       );
       const b2Handle = batch.handle('b2');
       batch.add(
@@ -198,10 +197,8 @@ describe.skipIf(!SERVER_AVAILABLE)(
           .where(filter.eq('sku', b2Handle.first().field('sku')))
           .build(),
       );
-      // Close the cycle: b2 explicitly ordered after a2.
-      batch.add('b2', Query.from('items').build(), { after: ['a2'] });
 
-      await expect(batch.execute(client!, db)).rejects.toThrow();
+      await expect(batch.execute(client!, db)).rejects.toMatchObject({ code: 'validation' });
     });
 
     // ═══════════════════════════════════════════════════════════════════

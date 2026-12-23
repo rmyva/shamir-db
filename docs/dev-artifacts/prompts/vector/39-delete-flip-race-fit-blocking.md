@@ -2,7 +2,7 @@
 
 # VR-8 — delete-гонка с флипом (Б-6) + fit в spawn_blocking (О-2) (#430)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #430.
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #430.
 > Область: `crates/shamir-index/src/vector/hnsw_adapter.rs`.
 
 ## Находка 1 — Б-6 (LOW): delete-гонка с флипом

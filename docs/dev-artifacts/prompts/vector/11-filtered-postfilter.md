@@ -2,7 +2,7 @@
 
 # V3.1 — filtered ANN: план-распознавание + post-filter с oversample
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 3.1 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`
 > (фаза P3 — filtered ANN, ПЕРВЫЙ лист). Только post-filter+oversample;
 > pre-filter/co-filter — #405, бенч — #406.

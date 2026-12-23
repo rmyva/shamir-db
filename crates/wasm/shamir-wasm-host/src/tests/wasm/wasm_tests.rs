@@ -1,6 +1,6 @@
 use crate::wasm::encode_params;
 use crate::{
-    FnBatch, FnCtx, FunctionError, FunctionRegistry, Params, ShamirFunction, WasmEngine,
+    FnBatch, FnCtx, FunctionError, FunctionRegistry, Params, ShamirFunction, TierMode, WasmEngine,
     WasmFunction, WasmLimits,
 };
 use shamir_types::types::common::new_map;
@@ -627,4 +627,77 @@ async fn rv_wasm_host_91385be0_batch_input_range_guard_traps() {
         error.contains("host import read past end of guest memory"),
         "{error}"
     );
+}
+
+const STACK_OVERFLOW_WAT: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func $recurse (call $recurse))
+  (func (export "shamir_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "shamir_call") (param i32 i32) (result i64)
+    (call $recurse)
+    (i64.const 0)
+  )
+)
+"#;
+
+const UNREACHABLE_TRAP_WAT: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "shamir_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "shamir_call") (param i32 i32) (result i64) unreachable)
+)
+"#;
+
+#[tokio::test]
+async fn rv_wasm_host_stack_overflow_has_its_own_message() {
+    for mode in [TierMode::Never, TierMode::Now] {
+        let engine = Arc::new(WasmEngine::new().expect("engine constructed"));
+        let function = WasmFunction::from_wat_with_mode(
+            engine,
+            STACK_OVERFLOW_WAT,
+            WasmLimits::default(),
+            mode,
+        )
+        .expect("stack-overflow guest compiles");
+        let error = function
+            .call(&FnCtx::new(), &FnBatch::new(), &Params::new())
+            .await
+            .expect_err("infinite recursion traps the wasm stack");
+        match &error {
+            FunctionError::Compute(message) => {
+                assert!(
+                    message.contains("wasm stack exhausted"),
+                    "{mode:?}: {message}"
+                );
+                assert!(
+                    !message.contains("call depth exceeded"),
+                    "{mode:?}: {message}"
+                );
+            }
+            other => panic!("{mode:?}: expected a stack compute error, got {other:?}"),
+        }
+        assert!(
+            !matches!(error, FunctionError::FuelExhausted),
+            "{mode:?}: fuel exhausted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rv_wasm_host_unrelated_unreachable_trap_is_not_mapped_to_depth() {
+    let engine = Arc::new(WasmEngine::new().expect("engine constructed"));
+    let function = WasmFunction::from_wat(engine, UNREACHABLE_TRAP_WAT, WasmLimits::default())
+        .expect("unreachable guest compiles");
+    let error = function
+        .call(&FnCtx::new(), &FnBatch::new(), &Params::new())
+        .await
+        .expect_err("unreachable traps");
+    match &error {
+        FunctionError::Compute(message) => {
+            assert!(message.contains("trap"), "{message}");
+            assert!(!message.contains("call depth exceeded"), "{message}");
+        }
+        other => panic!("expected compute trap error, got {other:?}"),
+    }
 }

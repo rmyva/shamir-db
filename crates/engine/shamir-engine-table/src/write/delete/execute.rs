@@ -3,6 +3,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use futures::StreamExt;
 
+use shamir_engine_query::query::filter::check_row_filter;
 use shamir_engine_query::query::filter::eval::compile_filter;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::write::{DeleteOp, InsertedRecord, WriteResult};
@@ -18,7 +19,7 @@ use shamir_types::access::Actor;
 
 use crate::record_cow::RecordCow;
 use crate::table_manager::TableManager;
-use crate::write::set::execute::project_query_value;
+use crate::write::set::execute::project_query_value_by_ids;
 use crate::write::write_helpers::validator_failure_to_db_error;
 use crate::TableResolver;
 impl TableManager {
@@ -34,8 +35,11 @@ impl TableManager {
         tx: &mut shamir_tx::TxContext,
         resolver: Option<&dyn TableResolver>,
         actor: &Actor,
+        repo: u64,
     ) -> DbResult<WriteResult> {
         let start = Instant::now();
+        // Refused before any row is read.
+        check_row_filter(&op.where_clause).map_err(shamir_storage::error::DbError::Validation)?;
         let batch_size = 1000;
         let interner = self.interner().get().await?;
 
@@ -192,13 +196,15 @@ impl TableManager {
                     // S3: run validators before staging (the W3c keystone pattern).
                     // The caller's `actor` is threaded so cross-table validator reads
                     // run with the caller's privileges (RI-7).
-                    self.run_validators_view(
+                    self.run_validators_views(
                         WriteOp::Delete,
                         None,
                         Some(&view),
                         actor,
                         tx,
                         ValidatorFkCtx {
+                            repo,
+                            repo_name: Some(op.delete_from.repo.as_str()),
                             resolver,
                             // Deletes never gain FK parents; no batch cache.
                             fk_cache: None,
@@ -231,10 +237,32 @@ impl TableManager {
         // via the base interner (always safe — these are committed rows) and
         // wrapped as `InsertedRecord { id: None, fields }` so the wire shape
         // matches UPDATE-RETURNING. When `op.select.fields` is set, each row
-        // is restricted to the named fields.
+        // is restricted to the requested one-segment `FieldTarget::Source`
+        // ids; the projection matches the de-interned display map by the
+        // dictionary spelling (local adapter — ids are never invented).
+        // `RecordIdentity` targets map to the separate `_id` channel and
+        // select nothing here, preserving the old missing-field semantics.
         let mut result_records: Vec<InsertedRecord> = Vec::new();
         if wants_records {
-            let projection = op.select.as_ref().and_then(|s| s.fields.as_deref());
+            let projection_ids: Vec<u64> = op
+                .select
+                .as_ref()
+                .and_then(|s| s.fields.as_ref())
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .filter_map(|t| match t {
+                            shamir_query_types::read::FieldTarget::Source(p)
+                                if p.segments().len() == 1 =>
+                            {
+                                p.segments().first().map(|id| id.get())
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let has_projection = op.select.as_ref().and_then(|s| s.fields.as_ref()).is_some();
             result_records.reserve(removed_with_bytes.len());
             for bytes in &removed_with_bytes {
                 let view = RecordView::new(bytes).map_err(|e| {
@@ -243,7 +271,11 @@ impl TableManager {
                     ))
                 })?;
                 let qv = record_view_to_query_value(&view, interner)?;
-                let projected = project_query_value(qv, projection);
+                let projected = if has_projection {
+                    project_query_value_by_ids(qv, interner, &projection_ids)
+                } else {
+                    qv
+                };
                 result_records.push(InsertedRecord {
                     id: None,
                     fields: projected,

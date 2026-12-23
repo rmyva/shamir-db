@@ -21,18 +21,20 @@ use std::sync::Arc;
 use bench_scale_tool::Harness;
 use shamir_engine::query::batch::{
     execute_batch as execute_batch_raw, AccessGate, AdminExecutor, Authorized, BatchError, BatchOp,
-    BatchRequest, BatchResolver, BatchResponse, FunctionInvoker, QueryEntry, ResultEncoding,
-    TableResolver,
+    BatchRequest, BatchResolver, BatchResponse, FunctionInvoker, QueryEntry, TableResolver,
 };
 use shamir_engine::query::filter::{Filter, FilterValue};
 use shamir_engine::repo::{BoxRepo, RepoInstance};
 use shamir_engine::table::{TableConfig, TableManager};
-use shamir_query_types::write::{InsertOp, UpdateOp};
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OpSlot};
+use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::write::ByteBuf;
+use shamir_query_types::write::{DVal, InsertOp, UpdateOp};
 use shamir_query_types::TableRef;
 use shamir_storage::error::DbResult;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_types::access::{AccessError, Action, Actor, ResourcePath};
-use shamir_types::mpack;
+use shamir_types::core::interner::TouchInd;
 use shamir_types::types::common::new_map;
 
 /// Bench-only always-allow [`AccessGate`] (#1199): this bench measures
@@ -67,7 +69,6 @@ async fn execute_batch(
         .expect("BenchAllowAll never denies");
     execute_batch_raw(auth, resolver, admin, invoker).await
 }
-use shamir_types::types::value::QueryValue;
 
 struct Resolver {
     repo: RepoInstance,
@@ -85,6 +86,21 @@ impl BatchResolver for Resolver {
     async fn resolve_repo(&self, _repo_name: &str) -> DbResult<shamir_engine::tx::RepoCore> {
         Ok(self.repo.core().clone())
     }
+}
+
+async fn key_id(tbl: &TableManager, name: &str) -> u64 {
+    let interner = tbl.interner_for_test().get().await.unwrap();
+    match interner.touch_ind(name).unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+    }
+}
+
+fn id_dval_record(fields: impl IntoIterator<Item = (FieldId, DVal)>) -> ByteBuf {
+    let mut m = new_map();
+    for (field, value) in fields {
+        m.insert(field, value);
+    }
+    ByteBuf::from(wire_encode(&DVal::Map(m)).expect("literal DVal record always encodes"))
 }
 
 fn main() {
@@ -119,31 +135,41 @@ fn main() {
                 tbl.create_unique_index("uniq_email", &["email"])
                     .await
                     .unwrap();
+                let email_id = key_id(&tbl, "email").await;
+                let name_id = key_id(&tbl, "name").await;
+                let score_id = key_id(&tbl, "score").await;
                 drop(tbl);
 
                 let resolver = Resolver {
                     repo: instance.clone(),
                 };
-                let insert_values: Vec<QueryValue> = (0..n)
+                let records_idmsgpack: Vec<ByteBuf> = (0..n)
                     .map(|i| {
-                        mpack!({
-                            "email": @(QueryValue::from(format!("user_{i}@example.com"))),
-                            "name": @(QueryValue::from(format!("name_{i}"))),
-                            "score": @(QueryValue::from(i as i64)),
-                        })
+                        id_dval_record([
+                            (
+                                FieldId::new(email_id).unwrap(),
+                                DVal::String(format!("user_{i}@example.com")),
+                            ),
+                            (
+                                FieldId::new(name_id).unwrap(),
+                                DVal::String(format!("name_{i}")),
+                            ),
+                            (FieldId::new(score_id).unwrap(), DVal::Int(i as i64)),
+                        ])
                     })
                     .collect();
 
                 // First, insert N rows (setup, not timed)
                 let mut insert_queries = new_map();
                 insert_queries.insert(
-                    "ins".to_string(),
+                    OpSlot(0),
                     QueryEntry {
                         op: BatchOp::Insert(InsertOp {
                             insert_into: TableRef::new("users"),
-                            values: insert_values,
-                            records_idmsgpack: Vec::new(),
+                            records_idmsgpack,
                             select: None,
+
+                            on_conflict: None,
                         }),
                         return_result: false,
                         abort_on_skip: false,
@@ -152,7 +178,7 @@ fn main() {
                     },
                 );
                 let insert_request = BatchRequest {
-                    id: QueryValue::Int(1),
+                    id: 1,
                     name: None,
                     transactional: false, // non-tx insert for fast setup
                     isolation: None,
@@ -164,22 +190,24 @@ fn main() {
                     return_only: None,
                     limits: Default::default(),
                     interner_epochs: Default::default(),
-                    result_encoding: ResultEncoding::default(),
+                    scopes: Vec::new(),
                 };
 
                 // Build the update request (timed)
-                let update_values = mpack!({
-                    "score": @(QueryValue::from(999)),
-                });
+                let mut update_set = new_map();
+                update_set.insert(FieldId::new(score_id).unwrap(), DVal::Int(999));
+                let update_values = DVal::Map(update_set);
 
                 let mut update_queries = new_map();
                 update_queries.insert(
-                    "upd".to_string(),
+                    OpSlot(0),
                     QueryEntry {
                         op: BatchOp::Update(UpdateOp {
                             update: TableRef::new("users"),
                             where_clause: Some(Filter::Gt {
-                                field: vec!["score".to_string()],
+                                field: FieldTarget::Source(
+                                    IdPath::new(vec![FieldId::new(score_id).unwrap()]).unwrap(),
+                                ),
                                 value: FilterValue::Int(0),
                             }),
                             set: update_values,
@@ -193,7 +221,7 @@ fn main() {
                     },
                 );
                 let update_request = BatchRequest {
-                    id: QueryValue::Int(2),
+                    id: 2,
                     name: None,
                     transactional: true, // TRANSACTIONAL UPDATE (the measured path)
                     isolation: None,
@@ -205,7 +233,7 @@ fn main() {
                     return_only: None,
                     limits: Default::default(),
                     interner_epochs: Default::default(),
-                    result_encoding: ResultEncoding::default(),
+                    scopes: Vec::new(),
                 };
 
                 // Insert rows (setup, not timed)

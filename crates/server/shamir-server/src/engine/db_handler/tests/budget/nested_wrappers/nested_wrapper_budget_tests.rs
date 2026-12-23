@@ -14,6 +14,7 @@ use shamir_query_builder::ddl::create_user;
 use shamir_query_types::batch::{BatchLimits, BatchRequest};
 use shamir_query_types::filter::FilterValue;
 use shamir_query_types::hmac as canon;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use tempfile::TempDir;
 
@@ -114,14 +115,14 @@ fn wrapped_busy_batch(session: &Session) -> BatchRequest {
     outer.for_each(
         "loop",
         FilterValue::Array(vec![FilterValue::Int(1)]),
-        "row",
+        0,
         loop_body.build(),
     );
     outer.build()
 }
 
 fn wire_request(batch: BatchRequest) -> Vec<u8> {
-    rmp_serde::to_vec_named(&DbRequest::Execute {
+    wire_encode(&DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "app".into(),
         batch,
@@ -149,7 +150,7 @@ async fn execute(fixture: &BusyFixture<'_>, batch: BatchRequest) -> DbResponse {
     )
     .await
     .expect("nested Execute must finish within 120 seconds");
-    rmp_serde::from_slice(&response).expect("decode response")
+    wire_decode(&response).expect("decode response")
 }
 
 /// Typed busy survives ForEach -> SubBatch with the engine result meter ON.
@@ -165,8 +166,7 @@ async fn for_each_nested_busy_with_engine_byte_meter_on() {
     let fixture = busy_fixture(&gate, ByteBudget::new(Some(4608)), true).await;
     let response = execute(&fixture, wrapped_busy_batch(&fixture.session)).await;
     assert!(
-        matches!(&response, DbResponse::Error { code, message }
-        if code == "server_busy" && message == "server_busy"),
+        matches!(&response, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::ServerBusy),
         "nested refusal must remain typed exactly once: {response:?}"
     );
     drop(fixture.held);

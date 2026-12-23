@@ -1,36 +1,92 @@
 //! Tests for `val` module — every constructor is verified against exact
 //! wire shape and round-tripped through msgpack.
 
-use shamir_query_types::batch::BatchOp;
-use shamir_query_types::filter::{Filter, FilterValue};
-use shamir_query_types::read::ReadQuery;
-use shamir_query_types::wire::db_message::DbRequest;
-use shamir_types::mpack;
+use std::rc::Rc;
 
+use crate::dict::{DictError, FieldResolver};
 use crate::val::*;
+use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, NavStep, OpSlot, RefStep};
+
+// ── dictionary scope ─────────────────────────────────────────────────
+
+/// Deterministic test dictionary: every spelling maps to a stable nonzero
+/// `FieldId` (FNV-1a), mirroring a repo-published dump without network I/O.
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+fn path(segments: &[&str]) -> IdPath {
+    IdPath::new(segments.iter().map(|s| fid(s)).collect()).expect("nonempty path")
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn scope() -> Rc<dyn FieldResolver> {
+    Rc::new(TestDict)
+}
+
+/// Local shim shadowing the glob import: resolve through the test dictionary.
+fn col(path_: impl IntoFieldPath) -> FilterValue {
+    crate::val::col(scope().as_ref(), path_).expect("field resolved")
+}
+
+/// ID-based values cannot take the named msgpack path (FieldId/FieldTarget
+/// refuse non-wire encodings), so assert exact structure plus a canonical
+/// wire encode/decode round trip instead of a named `mpack!` literal.
+fn assert_wire_struct(fv: FilterValue, expected: FilterValue) {
+    let bytes = shamir_query_types::wire::codec::wire_encode(&fv).expect("wire encode");
+    let back: FilterValue =
+        shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
+    assert_eq!(back, expected, "wire shape mismatch");
+    let again = shamir_query_types::wire::codec::wire_encode(&back).expect("re-encode");
+    assert_eq!(again, bytes, "round-trip mismatch");
+}
 
 // ── helpers ──────────────────────────────────────────────────────────
 
-/// Serialize → msgpack-decoded QueryValue, assert equality, then round-trip
-/// the original type back and assert structural equality.
-fn assert_wire(fv: FilterValue, expected: shamir_types::types::value::QueryValue) {
+/// FK1: FilterValue's `Serialize`/`Deserialize` are numeric-only, so the
+/// named msgpack path (`to_vec_named`) emits the same bytes as the wire
+/// codec; assert that identity, the expected wire shape, and both
+/// round trips.
+fn assert_wire(fv: FilterValue, expected: FilterValue) {
     let bytes = rmp_serde::to_vec_named(&fv).expect("serialize");
-    let got: shamir_types::types::value::QueryValue =
-        rmp_serde::from_slice(&bytes).expect("decode QueryValue");
-    assert_eq!(got, expected, "wire shape mismatch");
+    let wire = shamir_query_types::wire::codec::wire_encode(&fv).expect("wire encode");
+    assert_eq!(
+        bytes, wire,
+        "named-path msgpack equals the numeric wire bytes"
+    );
+    assert_eq!(
+        wire,
+        shamir_query_types::wire::codec::wire_encode(&expected).expect("expected encode"),
+        "wire shape mismatch"
+    );
     let back: FilterValue = rmp_serde::from_slice(&bytes).expect("round-trip");
     assert_eq!(back, fv, "round-trip mismatch");
+    let decoded: FilterValue =
+        shamir_query_types::wire::codec::wire_decode(&wire).expect("wire decode");
+    assert_eq!(decoded, expected);
 }
 
 #[test]
 fn rv_types_18ac0cfc_filter_entrypoint_parity() {
-    fn assert_filter_value(filter: Filter, expected: &FilterValue) {
-        match filter {
-            Filter::Eq { value, .. } => assert_eq!(&value, expected),
-            other => panic!("expected Filter::Eq, got {other:?}"),
-        }
-    }
-
+    // Builder-side parity of the `lit_u64` entrypoint with the canonical
+    // numeric wire codec (FG-1). The old named-grammar decode matrix lives
+    // in `shamir-query-types` (`filter_value_conv_tests`); the named Filter
+    // grammar is refused on the wire since FK1, so parity is asserted
+    // through `wire_encode`/`wire_decode` here.
     for value in [
         i64::MAX as u64,
         i64::MAX as u64 + 1,
@@ -38,79 +94,18 @@ fn rv_types_18ac0cfc_filter_entrypoint_parity() {
         u64::MAX,
     ] {
         for is_array in [false, true] {
-            let raw_literal = if is_array {
-                serde_json::json!([value])
-            } else {
-                serde_json::json!(value)
-            };
             let expected = if is_array {
                 FilterValue::Array(vec![crate::val::lit_u64(value)])
             } else {
                 crate::val::lit_u64(value)
             };
-            // Wire-test fixture exception: JSON values carry the exact raw u64 number.
-            let filter_json = serde_json::json!({
-                "op": "eq",
-                "field": ["n"],
-                "value": raw_literal
-            });
-            let query_json = serde_json::json!({
-                "from": "items",
-                "where": filter_json.clone()
-            });
-            let request_json = serde_json::json!({
-                "op": "create_cursor",
-                "query_version": 4,
-                "db": "app",
-                "query": query_json,
-                "page_size": 10
-            });
-
-            let msgpack_value = rmp_serde::from_slice::<FilterValue>(
-                &rmp_serde::to_vec_named(&filter_json["value"]).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(msgpack_value, expected);
-            assert_eq!(
-                serde_json::from_value::<FilterValue>(filter_json["value"].clone()).unwrap(),
-                expected
-            );
-
-            let query_msgpack =
-                rmp_serde::from_slice::<ReadQuery>(&rmp_serde::to_vec_named(&query_json).unwrap())
-                    .unwrap();
-            assert_filter_value(query_msgpack.r#where.unwrap(), &expected);
-            let query_json_decoded: ReadQuery = serde_json::from_value(query_json.clone()).unwrap();
-            assert_filter_value(query_json_decoded.r#where.unwrap(), &expected);
-
-            let batch_msgpack =
-                rmp_serde::from_slice::<BatchOp>(&rmp_serde::to_vec_named(&query_json).unwrap())
-                    .unwrap();
-            match batch_msgpack {
-                BatchOp::Read(query) => assert_filter_value(query.r#where.unwrap(), &expected),
-                other => panic!("expected BatchOp::Read, got {other:?}"),
-            }
-            let batch_json: BatchOp = serde_json::from_value(query_json.clone()).unwrap();
-            match batch_json {
-                BatchOp::Read(query) => assert_filter_value(query.r#where.unwrap(), &expected),
-                other => panic!("expected BatchOp::Read, got {other:?}"),
-            }
-
-            let request_msgpack: DbRequest =
-                rmp_serde::from_slice(&rmp_serde::to_vec_named(&request_json).unwrap()).unwrap();
-            match request_msgpack {
-                DbRequest::CreateCursor { query, .. } => {
-                    assert_filter_value(query.r#where.unwrap(), &expected)
-                }
-                other => panic!("expected CreateCursor, got {other:?}"),
-            }
-            let request_json_decoded: DbRequest = serde_json::from_value(request_json).unwrap();
-            match request_json_decoded {
-                DbRequest::CreateCursor { query, .. } => {
-                    assert_filter_value(query.r#where.unwrap(), &expected)
-                }
-                other => panic!("expected CreateCursor, got {other:?}"),
-            }
+            let bytes =
+                shamir_query_types::wire::codec::wire_encode(&expected).expect("wire encode");
+            let back: FilterValue =
+                shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
+            assert_eq!(back, expected, "value {value} array={is_array}");
+            let again = shamir_query_types::wire::codec::wire_encode(&back).expect("re-encode");
+            assert_eq!(again, bytes);
         }
     }
 }
@@ -119,42 +114,42 @@ fn rv_types_18ac0cfc_filter_entrypoint_parity() {
 
 #[test]
 fn lit_i64() {
-    assert_wire(lit(42_i64), mpack!(42));
+    assert_wire(lit(42_i64), FilterValue::Int(42));
 }
 
 #[test]
 fn lit_i32() {
-    assert_wire(lit(42_i32), mpack!(42));
+    assert_wire(lit(42_i32), FilterValue::Int(42));
 }
 
 #[test]
 fn lit_u32() {
-    assert_wire(lit(100_u32), mpack!(100));
+    assert_wire(lit(100_u32), FilterValue::Int(100));
 }
 
 #[test]
 fn lit_i16() {
-    assert_wire(lit(7_i16), mpack!(7));
+    assert_wire(lit(7_i16), FilterValue::Int(7));
 }
 
 #[test]
 fn lit_i8() {
-    assert_wire(lit(3_i8), mpack!(3));
+    assert_wire(lit(3_i8), FilterValue::Int(3));
 }
 
 #[test]
 fn lit_u8() {
-    assert_wire(lit(255_u8), mpack!(255));
+    assert_wire(lit(255_u8), FilterValue::Int(255));
 }
 
 #[test]
 fn lit_u16() {
-    assert_wire(lit(1000_u16), mpack!(1000));
+    assert_wire(lit(1000_u16), FilterValue::Int(1000));
 }
 
 #[test]
 fn test_lit_u64() {
-    assert_wire(lit_u64(999), mpack!(999));
+    assert_wire(lit_u64(999), FilterValue::Int(999));
 }
 
 // ── FG-1: lit_u64 unified u64 contract (fix site 5) ─────────────────
@@ -200,28 +195,31 @@ fn fg1_lit_u64_small_value_unchanged() {
 
 #[test]
 fn lit_f64() {
-    assert_wire(lit(2.72_f64), mpack!(2.72));
+    assert_wire(lit(2.72_f64), FilterValue::Float(2.72));
 }
 
 #[test]
 fn lit_f32() {
-    assert_wire(lit(1.5_f32), mpack!(1.5));
+    assert_wire(lit(1.5_f32), FilterValue::Float(1.5));
 }
 
 #[test]
 fn lit_bool() {
-    assert_wire(lit(true), mpack!(true));
-    assert_wire(lit(false), mpack!(false));
+    assert_wire(lit(true), FilterValue::Bool(true));
+    assert_wire(lit(false), FilterValue::Bool(false));
 }
 
 #[test]
 fn lit_string() {
-    assert_wire(lit("hello"), mpack!("hello"));
+    assert_wire(lit("hello"), FilterValue::String("hello".into()));
 }
 
 #[test]
 fn lit_owned_string() {
-    assert_wire(lit(String::from("world")), mpack!("world"));
+    assert_wire(
+        lit(String::from("world")),
+        FilterValue::String("world".into()),
+    );
 }
 
 // ── From impl msgpack round-trip ────────────────────────────────────
@@ -230,99 +228,119 @@ fn lit_owned_string() {
 fn from_i32_msgpack() {
     let fv = FilterValue::from(18_i32);
     let bytes = rmp_serde::to_vec_named(&fv).expect("serialize");
-    let got: shamir_types::types::value::QueryValue =
-        rmp_serde::from_slice(&bytes).expect("decode");
-    assert_eq!(got, mpack!(18));
+    assert_eq!(
+        bytes,
+        shamir_query_types::wire::codec::wire_encode(&fv).expect("wire encode")
+    );
+    let back: FilterValue = rmp_serde::from_slice(&bytes).expect("decode");
+    assert_eq!(back, fv);
+    // {2: 18}: one-entry map, variant 2 (Int), fixint payload.
+    assert_eq!(bytes, [0x81, 0x02, 0x12]);
 }
 
 #[test]
 fn from_f32_msgpack() {
     let fv = FilterValue::from(2.5_f32);
     let bytes = rmp_serde::to_vec_named(&fv).expect("serialize");
-    let got: shamir_types::types::value::QueryValue =
-        rmp_serde::from_slice(&bytes).expect("decode");
-    assert_eq!(got, mpack!(2.5));
+    assert_eq!(
+        bytes,
+        shamir_query_types::wire::codec::wire_encode(&fv).expect("wire encode")
+    );
+    let back: FilterValue = rmp_serde::from_slice(&bytes).expect("decode");
+    assert_eq!(back, fv);
+    // {3: f64(2.5)}: variant 3 (Float), float64 marker 0xcb.
+    assert_eq!(
+        bytes,
+        [0x81, 0x03, 0xcb, 0x40, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    );
 }
 
 #[test]
 fn from_u16_msgpack() {
     let fv = FilterValue::from(500_u16);
     let bytes = rmp_serde::to_vec_named(&fv).expect("serialize");
-    let got: shamir_types::types::value::QueryValue =
-        rmp_serde::from_slice(&bytes).expect("decode");
-    assert_eq!(got, mpack!(500));
+    assert_eq!(
+        bytes,
+        shamir_query_types::wire::codec::wire_encode(&fv).expect("wire encode")
+    );
+    let back: FilterValue = rmp_serde::from_slice(&bytes).expect("decode");
+    assert_eq!(back, fv);
+    // {2: 500}: variant 2 (Int); 500 > 127 encodes as uint16 (0xcd).
+    assert_eq!(bytes, [0x81, 0x02, 0xcd, 0x01, 0xf4]);
 }
 
 // ── null / binary ────────────────────────────────────────────────────
 
 #[test]
 fn null_value() {
-    assert_wire(null(), mpack!(null));
+    assert_wire(null(), FilterValue::Null);
 }
 
 #[test]
 fn binary_value() {
     let fv = bin(vec![0xDE, 0xAD]);
     let bytes = rmp_serde::to_vec_named(&fv).expect("serialize");
-    let got: shamir_types::types::value::QueryValue =
-        rmp_serde::from_slice(&bytes).expect("decode QueryValue");
-    // Binary serializes as Bin variant.
-    assert_eq!(
-        got,
-        shamir_types::types::value::QueryValue::Bin(vec![0xDE, 0xAD])
-    );
+    // Binary serializes as {4: bin}: variant 4, bin8 with two bytes.
+    assert_eq!(bytes, [0x81, 0x04, 0xc4, 0x02, 0xde, 0xad]);
+    let back: FilterValue = rmp_serde::from_slice(&bytes).expect("round-trip");
+    assert_eq!(back, fv);
+    let wire = shamir_query_types::wire::codec::wire_encode(&fv).expect("wire encode");
+    assert_eq!(wire, bytes);
+    let decoded: FilterValue =
+        shamir_query_types::wire::codec::wire_decode(&wire).expect("wire decode");
+    assert_eq!(decoded, fv);
 }
 
 // ── col (FieldRef) ───────────────────────────────────────────────────
 
 #[test]
 fn col_single_segment() {
-    assert_wire(
+    assert_wire_struct(
         col("email"),
-        mpack!({
-            "$ref": ["email"]
-        }),
+        FilterValue::FieldRef {
+            path: FieldTarget::Source(path(&["email"])),
+        },
     );
 }
 
 #[test]
 fn col_nested_path() {
-    assert_wire(
+    assert_wire_struct(
         col(["address", "zip"]),
-        mpack!({
-            "$ref": ["address", "zip"]
-        }),
+        FilterValue::FieldRef {
+            path: FieldTarget::Source(path(&["address", "zip"])),
+        },
     );
 }
 
 #[test]
 fn col_vec_string() {
-    assert_wire(
+    assert_wire_struct(
         col(vec!["a".to_owned(), "b".to_owned()]),
-        mpack!({
-            "$ref": ["a", "b"]
-        }),
+        FilterValue::FieldRef {
+            path: FieldTarget::Source(path(&["a", "b"])),
+        },
     );
 }
 
 #[test]
 fn col_vec_str() {
-    assert_wire(
+    assert_wire_struct(
         col(vec!["x", "y"]),
-        mpack!({
-            "$ref": ["x", "y"]
-        }),
+        FilterValue::FieldRef {
+            path: FieldTarget::Source(path(&["x", "y"])),
+        },
     );
 }
 
 #[test]
 fn col_slice() {
     let segments: &[&str] = &["p", "q"];
-    assert_wire(
+    assert_wire_struct(
         col(segments),
-        mpack!({
-            "$ref": ["p", "q"]
-        }),
+        FilterValue::FieldRef {
+            path: FieldTarget::Source(path(&["p", "q"])),
+        },
     );
 }
 
@@ -330,7 +348,7 @@ fn col_slice() {
 
 #[test]
 fn func_simple_no_args() {
-    // Simple wire form: {"$fn":"NOW"} — no "name"/"args" object.
+    // Numeric wire form: {9: {0: "NOW"}} (FnCall tag 9, Simple member 0).
     let fv = func_simple("NOW");
     // Structurally a Simple FnCall, not a Complex one.
     assert!(matches!(
@@ -341,9 +359,9 @@ fn func_simple_no_args() {
     ));
     assert_wire(
         fv,
-        mpack!({
-            "$fn": "NOW"
-        }),
+        FilterValue::FnCall {
+            call: FnCall::Simple("NOW".into()),
+        },
     );
 }
 
@@ -363,28 +381,25 @@ fn func_simple_distinct_from_func_empty_args() {
 fn func_no_args() {
     assert_wire(
         func("NOW", []),
-        mpack!({
-            "$fn": {
-                "name": "NOW"
-            }
-        }),
+        FilterValue::FnCall {
+            call: FnCall::Complex {
+                name: "NOW".into(),
+                args: vec![],
+            },
+        },
     );
 }
 
 #[test]
 fn func_with_args() {
-    assert_wire(
+    assert_wire_struct(
         func("strings/lower", [col("email")]),
-        mpack!({
-            "$fn": {
-                "name": "strings/lower",
-                "args": [
-                    {
-                        "$ref": ["email"]
-                    }
-                ]
-            }
-        }),
+        func(
+            "strings/lower",
+            [FilterValue::FieldRef {
+                path: FieldTarget::Source(path(&["email"])),
+            }],
+        ),
     );
 }
 
@@ -392,70 +407,84 @@ fn func_with_args() {
 fn func_nested() {
     let inner = func("strings/upper", [col("name")]);
     let outer = func("strings/concat", [inner, lit("!")]);
-    assert_wire(
+    assert_wire_struct(
         outer,
-        mpack!({
-            "$fn": {
-                "name": "strings/concat",
-                "args": [
-                    {
-                        "$fn": {
-                            "name": "strings/upper",
-                            "args": [
-                                {
-                                    "$ref": ["name"]
-                                }
-                            ]
-                        }
-                    },
-                    "!"
-                ]
-            }
-        }),
+        func(
+            "strings/concat",
+            [
+                func(
+                    "strings/upper",
+                    [FilterValue::FieldRef {
+                        path: FieldTarget::Source(path(&["name"])),
+                    }],
+                ),
+                lit("!"),
+            ],
+        ),
     );
 }
 
 // ── qref / qref_all (QueryRef) ──────────────────────────────────────
 
 #[test]
-fn qref_with_at_prefix() {
-    assert_wire(
-        qref("@users", "[].id"),
-        mpack!({
-            "$query": "@users",
-            "path": "[].id"
-        }),
+fn qref_navigates_all_then_field() {
+    // Pre-FK1 this was `qref("@users", "[].id")` — alias + text path. The
+    // wire form is now an op-slot reference with typed nav steps; the
+    // alias is presentation-only and never reaches the DTO.
+    let fv = qref_scoped(
+        0,
+        scope().as_ref(),
+        [NavStepInput::All, NavStepInput::Key("id".to_owned())],
+    )
+    .expect("field resolved");
+    assert_wire_struct(
+        fv,
+        FilterValue::QueryRef {
+            reference: RefStep {
+                op: OpSlot(0),
+                steps: vec![NavStep::All, NavStep::Field(fid("id"))],
+            },
+        },
     );
 }
 
 #[test]
-fn qref_auto_prepends_at() {
-    assert_wire(
-        qref("users", "[].id"),
-        mpack!({
-            "$query": "@users",
-            "path": "[].id"
-        }),
+fn qref_uses_the_given_op_slot_verbatim() {
+    let fv = qref_scoped(
+        3,
+        scope().as_ref(),
+        [NavStepInput::All, NavStepInput::Key("id".to_owned())],
+    )
+    .expect("field resolved");
+    match &fv {
+        FilterValue::QueryRef { reference } => assert_eq!(reference.op, OpSlot(3)),
+        other => panic!("expected QueryRef, got {other:?}"),
+    }
+}
+
+#[test]
+fn qref_all_with_slot() {
+    assert_wire_struct(
+        qref_all(0),
+        FilterValue::QueryRef {
+            reference: RefStep {
+                op: OpSlot(0),
+                steps: Vec::new(),
+            },
+        },
     );
 }
 
 #[test]
-fn qref_all_with_at() {
-    assert_wire(
-        qref_all("@orders"),
-        mpack!({
-            "$query": "@orders"
-        }),
-    );
-}
-
-#[test]
-fn qref_all_auto_at() {
-    assert_wire(
-        qref_all("orders"),
-        mpack!({
-            "$query": "@orders"
-        }),
+fn qref_all_other_slot() {
+    assert_wire_struct(
+        qref_all(2),
+        FilterValue::QueryRef {
+            reference: RefStep {
+                op: OpSlot(2),
+                steps: Vec::new(),
+            },
+        },
     );
 }
 
@@ -465,7 +494,14 @@ fn qref_all_auto_at() {
 fn array_via_vec() {
     let arr: Vec<FilterValue> = vec![lit(1_i64), lit("two"), lit(true)];
     let fv = FilterValue::from(arr);
-    assert_wire(fv, mpack!([1, "two", true]));
+    assert_wire(
+        fv,
+        FilterValue::Array(vec![
+            FilterValue::Int(1),
+            FilterValue::String("two".into()),
+            FilterValue::Bool(true),
+        ]),
+    );
 }
 
 // ── IntoFieldPath ────────────────────────────────────────────────────

@@ -82,7 +82,7 @@ interpretable against real query latency, not just raw atomic-op cost.
 
 1. The bench file itself, runnable via:
    ```
-   CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench -p shamir-index --bench reader_drain_gate
+   CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench -p shamir-index --bench reader_drain_gate
    ```
    (per this repo's `CLAUDE.md` bench-cache-isolation rule — use the
    dedicated target dir, not the default one test/clippy use).

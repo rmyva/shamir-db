@@ -1,7 +1,7 @@
 use crate::api::Diagnostic;
 use crate::front::{IntegerLiteral, Keyword, Operator, Punctuation, TokenKind};
 
-use super::super::ast::{BinaryOp, Expr, ExprId, ExprKind, UnaryOp, ValueField};
+use super::super::ast::{BinaryOp, Expr, ExprId, ExprKind, LambdaParameter, UnaryOp, ValueField};
 use super::parse::{join_span, Parser};
 
 /// Parses one expression with conditional as the lowest precedence form.
@@ -190,11 +190,12 @@ fn parse_postfix(parser: &mut Parser<'_>, allow_min_candidate: bool) -> Result<E
         if parser.take_punctuation(Punctuation::LeftParen)? {
             let open = parser.previous_span();
             parser.reserve_expr(open)?;
-            if !parser
-                .module
-                .expression(expression)
-                .is_some_and(|node| matches!(&node.kind, ExprKind::Identifier(_)))
-            {
+            if !parser.module.expression(expression).is_some_and(|node| {
+                matches!(
+                    &node.kind,
+                    ExprKind::Identifier(_) | ExprKind::Qualified { .. }
+                )
+            }) {
                 return Err(Diagnostic::new(
                     "P003",
                     "call target must be a direct identifier",
@@ -274,6 +275,24 @@ fn parse_call(parser: &mut Parser<'_>, target: ExprId) -> Result<ExprId, Diagnos
 
 fn parse_primary(parser: &mut Parser<'_>, allow_min_candidate: bool) -> Result<ExprId, Diagnostic> {
     let span = parser.current_span();
+    if let Some(folder) = qualified_folder(parser) {
+        return parse_qualified(parser, folder);
+    }
+    let named_record = match parser.current().map(|token| &token.kind) {
+        Some(TokenKind::Identifier(name))
+            if matches!(
+                parser.peek(1).map(|token| &token.kind),
+                Some(TokenKind::Punctuation(Punctuation::LeftBrace))
+            ) =>
+        {
+            Some(name.clone())
+        }
+        _ => None,
+    };
+    if let Some(name) = named_record {
+        let start = parser.advance()?.span;
+        return parse_record_body(parser, start, Some(name));
+    }
     let is_simple = parser.current().is_some_and(|token| {
         matches!(
             &token.kind,
@@ -326,6 +345,7 @@ fn parse_primary(parser: &mut Parser<'_>, allow_min_candidate: bool) -> Result<E
         });
     }
     match parser.current().map(|token| &token.kind) {
+        Some(TokenKind::Operator(Operator::Pipe | Operator::OrOr)) => parse_lambda(parser, span),
         Some(TokenKind::Punctuation(Punctuation::LeftParen)) => {
             parser.reserve_expr(span)?;
             parser.advance()?;
@@ -348,6 +368,74 @@ fn parse_primary(parser: &mut Parser<'_>, allow_min_candidate: bool) -> Result<E
         Some(TokenKind::Punctuation(Punctuation::LeftBrace)) => parse_record(parser, span),
         _ => Err(parser.syntax("expected an expression")),
     }
+}
+
+/// `|a, b| body`; `||` is the empty parameter list. In operator position both
+/// tokens keep their meaning, so this is only reached where a value starts.
+fn parse_lambda(parser: &mut Parser<'_>, start: crate::api::Span) -> Result<ExprId, Diagnostic> {
+    parser.reserve_expr(start)?;
+    let mut parameters = Vec::new();
+    if !parser.take_operator(Operator::OrOr)? {
+        parser.expect_operator(Operator::Pipe, "'|'")?;
+        if !parser.take_operator(Operator::Pipe)? {
+            loop {
+                if parameters.len() >= parser.limits.max_parameters {
+                    return Err(parser.bound_error(
+                        "lambda parameter count",
+                        parser.limits.max_parameters,
+                        parser.current_span(),
+                    ));
+                }
+                parser.reserve_parameter(parser.current_span())?;
+                let (name, span) = parser.identifier()?;
+                parameters.push(LambdaParameter { name, span });
+                if !parser.take_punctuation(Punctuation::Comma)? {
+                    parser.expect_operator(Operator::Pipe, "'|'")?;
+                    break;
+                }
+            }
+        }
+    }
+    parser.enter(start)?;
+    let body = parse_expression(parser);
+    parser.leave();
+    let body = body?;
+    let span = join_span(start, expr_span(parser, body));
+    let depth = child_depth(parser, &[body]).saturating_add(1);
+    parser.add_reserved_expr(Expr {
+        kind: ExprKind::Lambda { parameters, body },
+        span,
+        depth,
+    })
+}
+
+/// The folder of a `folder::name` form at the cursor; `null` is a keyword
+/// but also a funclib folder.
+fn qualified_folder(parser: &Parser<'_>) -> Option<String> {
+    if !matches!(
+        parser.peek(1).map(|token| &token.kind),
+        Some(TokenKind::Punctuation(Punctuation::DoubleColon))
+    ) {
+        return None;
+    }
+    match parser.current().map(|token| &token.kind) {
+        Some(TokenKind::Identifier(name)) => Some(name.clone()),
+        Some(TokenKind::Keyword(Keyword::Null)) => Some("null".to_owned()),
+        _ => None,
+    }
+}
+
+fn parse_qualified(parser: &mut Parser<'_>, folder: String) -> Result<ExprId, Diagnostic> {
+    let start = parser.current_span();
+    parser.reserve_expr(start)?;
+    parser.advance()?;
+    parser.advance()?;
+    let (name, name_span) = parser.identifier()?;
+    parser.add_reserved_expr(Expr {
+        kind: ExprKind::Qualified { folder, name },
+        span: join_span(start, name_span),
+        depth: 1,
+    })
 }
 
 fn parse_list(parser: &mut Parser<'_>, start: crate::api::Span) -> Result<ExprId, Diagnostic> {
@@ -382,6 +470,14 @@ fn parse_list(parser: &mut Parser<'_>, start: crate::api::Span) -> Result<ExprId
 }
 
 fn parse_record(parser: &mut Parser<'_>, start: crate::api::Span) -> Result<ExprId, Diagnostic> {
+    parse_record_body(parser, start, None)
+}
+
+fn parse_record_body(
+    parser: &mut Parser<'_>,
+    start: crate::api::Span,
+    name: Option<String>,
+) -> Result<ExprId, Diagnostic> {
     parser.reserve_expr(start)?;
     parser.advance()?;
     parser.enter(start)?;
@@ -397,11 +493,11 @@ fn parse_record(parser: &mut Parser<'_>, start: crate::api::Span) -> Result<Expr
                     ));
                 }
                 parser.reserve_record_field(parser.current_span())?;
-                let (name, field_start) = parser.identifier()?;
+                let (field_name, field_start) = parser.identifier()?;
                 parser.expect_punctuation(Punctuation::Colon, "':'")?;
                 let value = parse_expression(parser)?;
                 let field = ValueField {
-                    name,
+                    name: field_name,
                     value,
                     span: join_span(field_start, expr_span(parser, value)),
                     depth: parser
@@ -429,11 +525,15 @@ fn parse_record(parser: &mut Parser<'_>, start: crate::api::Span) -> Result<Expr
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        parser.add_reserved_expr(Expr {
+        let id = parser.add_reserved_expr(Expr {
             kind: ExprKind::Record(field_ids),
             span,
             depth,
-        })
+        })?;
+        if let Some(name) = name {
+            parser.module.named_records.push((id, name));
+        }
+        Ok(id)
     })();
     parser.leave();
     result

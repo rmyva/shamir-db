@@ -109,7 +109,7 @@ async fn finalize_sets_version_and_clears_reservation() {
     assert!(mvcc.try_reserve(RecordKey::from(key.clone()), 0, 9));
     assert_eq!(cell_state(&mvcc, &key), Some((0, 9)));
 
-    mvcc.finalize_reservation(RecordKey::from(key.clone()), 42);
+    mvcc.finalize_reservation(RecordKey::from(key.clone()), 42, false, u64::MAX);
     assert_eq!(
         cell_state(&mvcc, &key),
         Some((42, 0)),
@@ -136,7 +136,7 @@ async fn finalize_lower_after_higher_keeps_higher_version_and_latest_value() {
     // Model the delayed publisher's overlay-before-cell order, then call the
     // primitive directly so no later publish_cell can repair a regression.
     mvcc.overlay().insert(key.clone(), 11, lower);
-    mvcc.finalize_reservation(key.clone(), 11);
+    mvcc.finalize_reservation(key.clone(), 11, false, u64::MAX);
 
     assert_eq!(mvcc.version_of(&key), 12);
     assert_eq!(cell_state(&mvcc, &key), Some((12, 0)));
@@ -149,7 +149,7 @@ async fn finalize_on_vacant_cell_inserts_published_version() {
     let key = Bytes::from_static(b"k");
 
     // Defensive path: finalize a never-claimed, never-published key.
-    mvcc.finalize_reservation(RecordKey::from(key.clone()), 7);
+    mvcc.finalize_reservation(RecordKey::from(key.clone()), 7, false, u64::MAX);
     assert_eq!(cell_state(&mvcc, &key), Some((7, 0)));
 }
 
@@ -189,7 +189,7 @@ async fn release_after_finalize_is_noop() {
     let mvcc = make_mvcc();
     let key = Bytes::from_static(b"k");
     assert!(mvcc.try_reserve(RecordKey::from(key.clone()), 0, 11));
-    mvcc.finalize_reservation(RecordKey::from(key.clone()), 30);
+    mvcc.finalize_reservation(RecordKey::from(key.clone()), 30, false, u64::MAX);
 
     mvcc.release_reservation(RecordKey::from(key.clone()), 11);
     assert_eq!(cell_state(&mvcc, &key), Some((30, 0)));
@@ -234,7 +234,7 @@ async fn guard_disarm_skips_release() {
         guard.add(RecordKey::from(key.clone()));
         // Simulate the success path: publisher finalized the claim, then we
         // disarm so Drop is a no-op.
-        mvcc.finalize_reservation(RecordKey::from(key.clone()), 12);
+        mvcc.finalize_reservation(RecordKey::from(key.clone()), 12, false, u64::MAX);
         guard.disarm();
         // guard drops here (disarmed) → no release.
     }
@@ -293,7 +293,7 @@ async fn crash_drops_reservation_recovery_leaves_cell_claimable() {
         None,
         "the reopened store starts with NO cells — no reserved_by survived"
     );
-    store_b.finalize_reservation(RecordKey::from(key.clone()), 5); // recovery rebuilds the cell.
+    store_b.finalize_reservation(RecordKey::from(key.clone()), 5, false, u64::MAX); // recovery rebuilds the cell.
     assert_eq!(
         cell_state(&store_b, &key),
         Some((5, 0)),
@@ -353,4 +353,30 @@ async fn concurrent_try_reserve_exactly_one_wins() {
             "round {round}: expected exactly one winner among {CLAIMANTS} claimants"
         );
     }
+}
+
+/// The count delta of a commit is short when a removal it did not read stands:
+/// committed after its snapshot, or, for its own removal, a later version
+/// published first.
+#[tokio::test]
+async fn a_commit_learns_of_removals_it_did_not_read() {
+    let mvcc = make_mvcc();
+    let key = RecordKey::from_slice(b"k");
+    let set = [KvOp::Set(key.clone(), Bytes::from_static(b"v"))];
+    let remove = [KvOp::Remove(key.clone())];
+    mvcc.apply_committed_visible(&set, 5);
+
+    // Two removals read at 5: the second finds the first.
+    assert_eq!(mvcc.apply_committed_visible_since(&remove, 6, 5), 0);
+    assert_eq!(mvcc.apply_committed_visible_since(&remove, 7, 5), 1);
+    // A write read at 5 brings the record back; a retry of it adds nothing.
+    assert_eq!(mvcc.apply_committed_visible_since(&set, 8, 5), 1);
+    assert_eq!(mvcc.apply_committed_visible_since(&set, 8, 5), 0);
+    // A removal read after it was brought back is its own.
+    assert_eq!(mvcc.apply_committed_visible_since(&remove, 9, 8), 0);
+
+    // Published out of order: the later write stands, the removal changed
+    // nothing.
+    mvcc.apply_committed_visible(&set, 11);
+    assert_eq!(mvcc.apply_committed_visible_since(&remove, 10, 9), 1);
 }

@@ -15,7 +15,7 @@ use std::cmp::Ordering;
 use crate::types::numeric_key::NumericKey;
 use crate::types::value::{InnerValue, QueryValue};
 use num_bigint::BigInt;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 
 /// A borrowed scalar leaf extracted from a record. The cross-impl currency
@@ -127,12 +127,24 @@ fn dec_to_f64(d: &Decimal) -> f64 {
     d.to_f64().unwrap_or(f64::NAN)
 }
 
-/// Lossy `BigInt` → `f64` (NaN on overflow). Precision loss for large values
-/// is an accepted, separately-tracked tradeoff; this only stops `Big` from
-/// being a silent `None`/no-match.
-#[inline]
-fn big_to_f64(b: &num_bigint::BigInt) -> f64 {
-    b.to_f64().unwrap_or(f64::NAN)
+/// Exact order of a big integer and a float; `None` for NaN.
+pub fn cmp_big_f64(big: &BigInt, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f.is_infinite() {
+        return Some(if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    let floor = f.floor();
+    // Exact: a finite integral float is an integer.
+    Some(match big.cmp(&BigInt::from_f64(floor)?) {
+        Ordering::Equal if f > floor => Ordering::Less,
+        order => order,
+    })
 }
 
 /// Compare a borrowed [`ScalarRef`] against an [`InnerValue`] scalar literal.
@@ -166,11 +178,10 @@ pub fn scalar_ref_cmp(a: ScalarRef<'_>, b: &InnerValue) -> Option<Ordering> {
         // fallback (mirrors the Int↔F64 tradeoff).
         (ScalarRef::Int(a), InnerValue::Dec(b)) => Some(Decimal::from(a).cmp(b)),
         (ScalarRef::F64(a), InnerValue::Dec(b)) => a.partial_cmp(&dec_to_f64(b)),
-        // Big cross-type: F64↔Big stays the lossy ordering fallback. Int↔Big
-        // is EXACT via `BigInt: Ord` (RV-FUNCLIB-5FA455F7, S2 — the `as f64`
-        // cast equated distinct integers beyond 2^53).
+        // Big cross-type: exact for Int and F64 — the `as f64` cast equated
+        // distinct integers beyond 2^53.
         (ScalarRef::Int(a), InnerValue::Big(b)) => Some(BigInt::from(a).cmp(b)),
-        (ScalarRef::F64(a), InnerValue::Big(b)) => a.partial_cmp(&big_to_f64(b)),
+        (ScalarRef::F64(a), InnerValue::Big(b)) => cmp_big_f64(b, a).map(Ordering::reverse),
         (ScalarRef::Bin(a), InnerValue::Bin(b)) => Some(a.cmp(b.as_slice())),
         _ => None,
     }
@@ -199,7 +210,7 @@ pub fn scalar_ref_cmp_qv(a: ScalarRef<'_>, b: &QueryValue) -> Option<Ordering> {
         (ScalarRef::F64(a), QueryValue::Dec(b)) => a.partial_cmp(&dec_to_f64(b)),
         // Big cross-type (see `scalar_ref_cmp` for rationale).
         (ScalarRef::Int(a), QueryValue::Big(b)) => Some(BigInt::from(a).cmp(b)),
-        (ScalarRef::F64(a), QueryValue::Big(b)) => a.partial_cmp(&big_to_f64(b)),
+        (ScalarRef::F64(a), QueryValue::Big(b)) => cmp_big_f64(b, a).map(Ordering::reverse),
         (ScalarRef::Bin(a), QueryValue::Bin(b)) => Some(a.cmp(b.as_slice())),
         _ => None,
     }

@@ -3,6 +3,7 @@ mod db_gateway;
 #[cfg(test)]
 pub(crate) use db_gateway::classify_batch_error;
 mod db_management;
+pub(in crate::shamir_db::shamir_db) use db_management::Reclaimer;
 mod function;
 pub(in crate::shamir_db::shamir_db) use function::FunctionDdlLocks;
 pub use function::{FunctionDescription, FunctionExport, FunctionState};

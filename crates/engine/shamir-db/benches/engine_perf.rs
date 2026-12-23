@@ -1,4 +1,3 @@
-use std::hint::black_box;
 use std::sync::Arc;
 include!("bench_allocator.rs");
 #[cfg(feature = "fjall")]
@@ -6,19 +5,17 @@ include!("bench_allocator.rs");
 mod boot_k;
 #[path = "engine_perf/common.rs"]
 mod common;
+#[path = "engine_perf/late_groups.rs"]
+mod late_groups;
 use bench_scale_tool::Harness;
+use common::bench_scope;
 use common::*;
-use shamir_collections::new_map;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
-use shamir_query_builder::query::Query;
-use shamir_query_builder::select;
 use shamir_query_builder::write;
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
 use tokio::runtime::Runtime;
 
 fn main() {
@@ -32,7 +29,8 @@ fn main() {
             &id,
             || async move { fresh_db().await },
             move |shamir| async move {
-                let req = req_bulk_insert(0, count);
+                let scope = bench_scope::acquire(&shamir, "bench", "main", USER_FIELDS).await;
+                let req = req_bulk_insert(&scope, 0, count);
                 shamir.execute("bench", &req).await.unwrap();
             },
         );
@@ -40,24 +38,24 @@ fn main() {
 
     // ── set_existing_no_index / with_index — shared seeded fixture ──
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let target = format!("u{:08}", n - 1);
         let id = format!("set_existing_no_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_set_one(&target, 42);
+            let req = req_set_one(&scope, &target, 42);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
         });
     }
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, true));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, true));
         let target = format!("u{:08}", n - 1);
         let id = format!("set_existing_with_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_set_one(&target, 42);
+            let req = req_set_one(&scope, &target, 42);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -66,22 +64,22 @@ fn main() {
 
     // ── read_by_id_no_index / with_index ──
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let id = format!("read_by_id_no_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_read_by_id(&format!("u{:08}", n - 1));
+            let req = req_read_by_id(&scope, &format!("u{:08}", n - 1));
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
         });
     }
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, true));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, true));
         let id = format!("read_by_id_with_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_read_by_id(&format!("u{:08}", n - 1));
+            let req = req_read_by_id(&scope, &format!("u{:08}", n - 1));
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -90,26 +88,27 @@ fn main() {
 
     // ── read_by_city_no_index / with_index ──
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let id = format!("read_by_city_no_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_read_by_city("NYC");
+            let req = req_read_by_city(&scope, "NYC");
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
         });
     }
     for &n in SIZES {
-        let shamir = rt.block_on(async {
+        let (shamir, scope) = rt.block_on(async {
             let s = seeded(n, false).await;
             create_index(&s, "users", "by_city", "city", false).await;
-            s
+            let scope = bench_scope::acquire(&s, "bench", "main", USER_FIELDS).await;
+            (s, scope)
         });
         let id = format!("read_by_city_with_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_read_by_city("NYC");
+            let req = req_read_by_city(&scope, "NYC");
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -118,22 +117,22 @@ fn main() {
 
     // ── update_by_id_no_index / with_index ──
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let id = format!("update_by_id_no_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_update_by_id(&format!("u{:08}", n - 1));
+            let req = req_update_by_id(&scope, &format!("u{:08}", n - 1));
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
         });
     }
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, true));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, true));
         let id = format!("update_by_id_with_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_update_by_id(&format!("u{:08}", n - 1));
+            let req = req_update_by_id(&scope, &format!("u{:08}", n - 1));
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -145,9 +144,9 @@ fn main() {
         let id = format!("delete_by_id_no_index/{n}");
         h.bench_batched_async(
             &id,
-            move || async move { seeded(n, false).await },
-            move |shamir| {
-                let req = req_delete_by_id(&format!("u{:08}", n - 1));
+            move || async move { seeded_scoped(n, false).await },
+            move |(shamir, scope)| {
+                let req = req_delete_by_id(&scope, &format!("u{:08}", n - 1));
                 async move {
                     shamir.execute("bench", &req).await.unwrap();
                 }
@@ -158,9 +157,9 @@ fn main() {
         let id = format!("delete_by_id_with_index/{n}");
         h.bench_batched_async(
             &id,
-            move || async move { seeded(n, true).await },
-            move |shamir| {
-                let req = req_delete_by_id(&format!("u{:08}", n - 1));
+            move || async move { seeded_scoped(n, true).await },
+            move |(shamir, scope)| {
+                let req = req_delete_by_id(&scope, &format!("u{:08}", n - 1));
                 async move {
                     shamir.execute("bench", &req).await.unwrap();
                 }
@@ -170,11 +169,11 @@ fn main() {
 
     // ── complex_filter ──
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let id = format!("complex_filter/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_read_complex_filter();
+            let req = req_read_complex_filter(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -183,11 +182,11 @@ fn main() {
 
     // ── order_limit_top10 (full scan + sort, no index) ──
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let id = format!("order_limit_top10/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_read_with_order_limit();
+            let req = req_read_with_order_limit(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -196,11 +195,11 @@ fn main() {
 
     // ── count_all_no_filter ──
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let id = format!("count_all_no_filter/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_count_all();
+            let req = req_count_all(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -209,26 +208,27 @@ fn main() {
 
     // ── count_with_filter_no_index / with_index ──
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let id = format!("count_with_filter_no_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_count_with_filter("NYC");
+            let req = req_count_with_filter(&scope, "NYC");
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
         });
     }
     for &n in SIZES {
-        let shamir = rt.block_on(async {
+        let (shamir, scope) = rt.block_on(async {
             let s = seeded(n, false).await;
             create_index(&s, "users", "by_city", "city", false).await;
-            s
+            let scope = bench_scope::acquire(&s, "bench", "main", USER_FIELDS).await;
+            (s, scope)
         });
         let id = format!("count_with_filter_with_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_count_with_filter("NYC");
+            let req = req_count_with_filter(&scope, "NYC");
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -237,26 +237,27 @@ fn main() {
 
     // ── min_max_no_index / with_index ──
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let id = format!("min_max_no_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_min_max_score();
+            let req = req_min_max_score(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
         });
     }
     for &n in SIZES {
-        let shamir = rt.block_on(async {
+        let (shamir, scope) = rt.block_on(async {
             let s = seeded(n, false).await;
             create_index(&s, "users", "by_score", "score", false).await;
-            s
+            let scope = bench_scope::acquire(&s, "bench", "main", USER_FIELDS).await;
+            (s, scope)
         });
         let id = format!("min_max_with_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_min_max_score();
+            let req = req_min_max_score(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -265,26 +266,27 @@ fn main() {
 
     // ── min_only_no_index / with_index (sorted) ──
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let id = format!("min_only_no_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_min_score();
+            let req = req_min_score(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
         });
     }
     for &n in SIZES {
-        let shamir = rt.block_on(async {
+        let (shamir, scope) = rt.block_on(async {
             let s = seeded(n, false).await;
             create_sorted_index(&s, "users", "by_score", "score").await;
-            s
+            let scope = bench_scope::acquire(&s, "bench", "main", USER_FIELDS).await;
+            (s, scope)
         });
         let id = format!("min_only_with_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_min_score();
+            let req = req_min_score(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -293,15 +295,16 @@ fn main() {
 
     // ── order_limit_top10_desc_sorted (sorted index, reverse-iter fast path) ──
     for &n in SIZES {
-        let shamir = rt.block_on(async {
+        let (shamir, scope) = rt.block_on(async {
             let s = seeded(n, false).await;
             create_sorted_index(&s, "users", "by_score", "score").await;
-            s
+            let scope = bench_scope::acquire(&s, "bench", "main", USER_FIELDS).await;
+            (s, scope)
         });
         let id = format!("order_limit_top10_desc_sorted/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_read_with_order_limit();
+            let req = req_read_with_order_limit(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -310,15 +313,16 @@ fn main() {
 
     // ── order_limit_top10_asc_sorted (sorted index, forward-iter fast path) ──
     for &n in SIZES {
-        let shamir = rt.block_on(async {
+        let (shamir, scope) = rt.block_on(async {
             let s = seeded(n, false).await;
             create_sorted_index(&s, "users", "by_score", "score").await;
-            s
+            let scope = bench_scope::acquire(&s, "bench", "main", USER_FIELDS).await;
+            (s, scope)
         });
         let id = format!("order_limit_top10_asc_sorted/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_read_with_order_limit_asc();
+            let req = req_read_with_order_limit_asc(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -327,15 +331,16 @@ fn main() {
 
     // ── order_limit_top10_with_index (regular index) ──
     for &n in SIZES {
-        let shamir = rt.block_on(async {
+        let (shamir, scope) = rt.block_on(async {
             let s = seeded(n, false).await;
             create_index(&s, "users", "by_score", "score", false).await;
-            s
+            let scope = bench_scope::acquire(&s, "bench", "main", USER_FIELDS).await;
+            (s, scope)
         });
         let id = format!("order_limit_top10_with_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_read_with_order_limit();
+            let req = req_read_with_order_limit(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -344,28 +349,29 @@ fn main() {
 
     // ── range_query_no_index / with_index (sorted) ──
     for &n in SIZES {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let id = format!("range_query_no_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_range_age();
+            let req = req_range_age(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
         });
     }
     for &n in SIZES {
-        let shamir = rt.block_on(async {
+        let (shamir, scope) = rt.block_on(async {
             let s = seeded(n, false).await;
             // Sorted index for range queries — equality (hash) index
             // wouldn't help here.
             create_sorted_index(&s, "users", "by_age", "age").await;
-            s
+            let scope = bench_scope::acquire(&s, "bench", "main", USER_FIELDS).await;
+            (s, scope)
         });
         let id = format!("range_query_with_index/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_range_age();
+            let req = req_range_age(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -395,13 +401,12 @@ fn main() {
                 let shamir = fresh_db_fjall(tempdir.path()).await;
                 (shamir, tempdir)
             },
-            move |(shamir, tempdir)| {
-                let req = req_bulk_insert(0, count);
-                async move {
-                    shamir.execute("bench", &req).await.unwrap();
-                    drop(shamir);
-                    drop(tempdir);
-                }
+            move |(shamir, tempdir)| async move {
+                let scope = bench_scope::acquire(&shamir, "bench", "main", USER_FIELDS).await;
+                let req = req_bulk_insert(&scope, 0, count);
+                shamir.execute("bench", &req).await.unwrap();
+                drop(shamir);
+                drop(tempdir);
             },
         );
     }
@@ -413,7 +418,8 @@ fn main() {
             &id,
             || async move { fresh_db_membuffer_in_memory().await },
             move |shamir| async move {
-                let req = req_bulk_insert(0, count);
+                let scope = bench_scope::acquire(&shamir, "bench", "main", USER_FIELDS).await;
+                let req = req_bulk_insert(&scope, 0, count);
                 shamir.execute("bench", &req).await.unwrap();
             },
         );
@@ -434,13 +440,12 @@ fn main() {
                 let shamir = fresh_db_membuffer_fjall(tempdir.path()).await;
                 (shamir, tempdir)
             },
-            move |(shamir, tempdir)| {
-                let req = req_bulk_insert(0, count);
-                async move {
-                    shamir.execute("bench", &req).await.unwrap();
-                    drop(shamir);
-                    drop(tempdir);
-                }
+            move |(shamir, tempdir)| async move {
+                let scope = bench_scope::acquire(&shamir, "bench", "main", USER_FIELDS).await;
+                let req = req_bulk_insert(&scope, 0, count);
+                shamir.execute("bench", &req).await.unwrap();
+                drop(shamir);
+                drop(tempdir);
             },
         );
     }
@@ -450,7 +455,8 @@ fn main() {
         "steady_state_insert_500/membuffer_in_memory",
         || async move { fresh_db_membuffer_in_memory().await },
         |shamir| async move {
-            let req = req_bulk_insert(0, 500);
+            let scope = bench_scope::acquire(&shamir, "bench", "main", USER_FIELDS).await;
+            let req = req_bulk_insert(&scope, 0, 500);
             shamir.execute("bench", &req).await.unwrap();
             drop(shamir);
         },
@@ -566,7 +572,8 @@ fn main() {
         "wal_high_qps/200_single_record_batches",
         || async move { fresh_db_membuffer_in_memory().await },
         |shamir| async move {
-            let req = req_bulk_insert(0, 1);
+            let scope = bench_scope::acquire(&shamir, "bench", "main", USER_FIELDS).await;
+            let req = req_bulk_insert(&scope, 0, 1);
             for _ in 0..200 {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -639,11 +646,11 @@ fn main() {
     // shape that's the point of this workload.
     let n: usize = 500;
     {
-        let shamir = block_on_setup(&rt, seeded(n, false));
+        let (shamir, scope) = block_on_setup(&rt, seeded_scoped(n, false));
         let id = format!("batch_multi_read_8/{n}");
         h.bench_async(&id, move || {
             let shamir = Arc::clone(&shamir);
-            let req = req_batch_independent_reads();
+            let req = req_batch_independent_reads(&scope);
             async move {
                 shamir.execute("bench", &req).await.unwrap();
             }
@@ -655,13 +662,14 @@ fn main() {
     // ═══════════════════════════════════════════════════════════════════
 
     {
-        let shamir = rt.block_on(async {
+        let (shamir, _unused_scope) = rt.block_on(async {
             let s = Arc::new(ShamirDb::init_memory().await.unwrap());
             s.create_db("bench").await.expect("create_db");
             let cfg = RepoConfig::new("main", BoxRepoFactory::in_memory())
                 .add_table(TableConfig::new("users"));
             s.add_repo("bench", cfg).await.unwrap();
-            s
+            let scope = bench_scope::acquire(&s, "bench", "main", USER_FIELDS).await;
+            (s, scope)
         });
         for n_writers in [1usize, 2, 4, 8] {
             let shamir = Arc::clone(&shamir);
@@ -671,19 +679,35 @@ fn main() {
                 let shamir = Arc::clone(&shamir);
                 let counter = Arc::clone(&counter);
                 async move {
+                    let scope = bench_scope::acquire(&shamir, "bench", "main", USER_FIELDS).await;
                     let mut handles = Vec::new();
                     for _w in 0..n_writers {
                         let s = Arc::clone(&shamir);
+                        // The resolver is an Rc, so it is dropped inside
+                        // this block, before the await: the spawned
+                        // future stays Send.
+                        let scope = scope.clone();
                         let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         handles.push(tokio::spawn(async move {
-                            let mut b = Batch::new();
-                            b.id(id).try_upsert(
-                                "ups",
-                                write::upsert("users").key(mpack!({ "id": @(QueryValue::from(id)) })).value(
-                                    mpack!({ "id": @(QueryValue::from(id)), "name": @(QueryValue::from(format!("w{id}"))), "score": @(QueryValue::from(id)) }),
-                                ),
-                            ).unwrap();
-                            let req = b.build();
+                            let req = {
+                                let resolver = bench_scope::resolver(&scope);
+                                let mut b = Batch::new();
+                                b.id(id)
+                                    .try_upsert(
+                                        "ups",
+                                        write::upsert("users")
+                                            .scoped(resolver)
+                                            .key(shamir_query_builder::doc! { "id" => id as i64 })
+                                            .value(shamir_query_builder::doc! {
+                                                "id" => id as i64,
+                                                "name" => format!("w{id}"),
+                                                "score" => id as i64,
+                                            }),
+                                    )
+                                    .expect("concurrent upsert build");
+                                b.scopes([scope.stable.clone()]);
+                                b.build()
+                            };
                             s.execute("bench", &req).await.unwrap();
                         }));
                     }
@@ -710,276 +734,41 @@ fn main() {
                     .add_table(TableConfig::new("items"));
                 s.add_repo("bench", cfg).await.unwrap();
                 seed_users_inner(&s, n_records, "items").await;
-                s
+                let scope = bench_scope::acquire(&s, "bench", "main", &["score"]).await;
+                (s, scope)
             },
-            move |shamir| async move {
+            move |(shamir, scope)| async move {
+                let resolver = bench_scope::resolver(&scope);
                 let idx = ddl::create_index("by_score", "items")
                     .field("score")
-                    .build();
+                    .build(&*resolver)
+                    .expect("create index build");
                 let mut b = Batch::new();
                 b.id(1).create_index("idx", idx);
+                b.scopes([scope.stable]);
                 let req = b.build();
                 shamir.execute("bench", &req).await.unwrap();
             },
         );
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    // GROUP BY + aggregation e2e
-    // ═══════════════════════════════════════════════════════════════════
-
-    {
-        let shamir = block_on_setup(&rt, seeded(1000, false));
-
-        let mut b_sum = Batch::new();
-        b_sum.id(1).query(
-            "g",
-            Query::from("users")
-                .select([
-                    select::field("city"),
-                    select::sum("score", "total_score"),
-                    select::count_all("n"),
-                ])
-                .group_by_many(["city"]),
-        );
-        let req_group_sum = b_sum.build();
-
-        let mut b_avg = Batch::new();
-        b_avg.id(2).query(
-            "g",
-            Query::from("users")
-                .select([select::field("city"), select::avg("score", "avg_score")])
-                .group_by_many(["city"]),
-        );
-        let req_group_avg = b_avg.build();
-
-        {
-            let shamir = Arc::clone(&shamir);
-            let req = req_group_sum.clone();
-            h.bench_async("group_by_e2e/sum_count_by_city_1000", move || {
-                let s = Arc::clone(&shamir);
-                let req = req.clone();
-                async move {
-                    black_box(s.execute("bench", &req).await.unwrap());
-                }
-            });
-        }
-        {
-            let shamir = Arc::clone(&shamir);
-            let req = req_group_avg.clone();
-            h.bench_async("group_by_e2e/avg_by_city_1000", move || {
-                let s = Arc::clone(&shamir);
-                let req = req.clone();
-                async move {
-                    black_box(s.execute("bench", &req).await.unwrap());
-                }
-            });
-        }
-    }
-
-    // ═══════════════════════════════════════════════════════════════════
-    // B1a — changefeed emission overhead
-    //
-    // Regression guard: overhead of `emit_nontx_changefeed` on a single
-    // insert when (a) no subscriber is attached, and (b) one subscriber
-    // is holding a `broadcast::Receiver`.
-    // ═══════════════════════════════════════════════════════════════════
-
-    {
-        let mut b_ins = Batch::new();
-        b_ins
-            .id("b1")
-            .return_flagged()
-            .insert("ins", write::insert("users").row(gen_user(999)));
-        let req_insert = b_ins.build();
-
-        // (a) no_subscribers.
-        {
-            let shamir = block_on_setup(&rt, seeded(100, false));
-            let req = req_insert.clone();
-            h.bench_async("changefeed_overhead/no_subscribers", move || {
-                let s = Arc::clone(&shamir);
-                let r = req.clone();
-                async move {
-                    s.execute("bench", &r).await.unwrap();
-                }
-            });
-        }
-        // (b) with_subscriber — one live broadcast::Receiver held for the
-        //     duration; never polled (measures send-side cost only).
-        {
-            let shamir = block_on_setup(&rt, seeded(100, false));
-            let _subscriber = rt
-                .block_on(shamir.subscribe_changelog("bench", "main"))
-                .expect("subscribe succeeds")
-                .expect("benchmark repo exists");
-            let req = req_insert.clone();
-            h.bench_async("changefeed_overhead/with_subscriber", move || {
-                let s = Arc::clone(&shamir);
-                let r = req.clone();
-                async move {
-                    s.execute("bench", &r).await.unwrap();
-                }
-            });
-        }
-    }
-    // ═══════════════════════════════════════════════════════════════════
-    // B1b — validator dispatch overhead
-
-    {
-        use shamir_db::engine::validator::WriteOp;
-
-        let mut b_ins = Batch::new();
-        b_ins
-            .id("b1")
-            .return_flagged()
-            .insert("ins", write::insert("users").row(gen_user(999)));
-        let req_insert = b_ins.build();
-
-        // (a) no_validators.
-        {
-            let shamir = block_on_setup(&rt, seeded(100, false));
-            let req = req_insert.clone();
-            h.bench_async("validator_overhead/no_validators", move || {
-                let s = Arc::clone(&shamir);
-                let r = req.clone();
-                async move {
-                    s.execute("bench", &r).await.unwrap();
-                }
-            });
-        }
-
-        // (b) one_validator — minimal WASM module (no exported functions,
-        //     vacuous accept) bound to `users` for Insert ops.
-        {
-            const NOOP_VALIDATOR_WAT: &str = r#"
-(module
-  (memory (export "memory") 2)
-  (global $bump (mut i32) (i32.const 1024))
-  (data (i32.const 512) "\c0")
-  (func (export "shamir_alloc") (param $len i32) (result i32)
-    (local $ptr i32)
-    (local.set $ptr (global.get $bump))
-    (global.set $bump (i32.add (global.get $bump) (local.get $len)))
-    (local.get $ptr)
-  )
-  (func (export "shamir_call") (param $ptr i32) (param $len i32) (result i64)
-    (i64.or
-      (i64.shl (i64.const 512) (i64.const 32))
-      (i64.const 1)
-    )
-  )
-)
-"#;
-            let shamir = rt.block_on(async {
-                let s = seeded(100, false).await;
-                let noop_wasm = wat::parse_str(NOOP_VALIDATOR_WAT).unwrap();
-                s.create_validator_from_wasm("v_bench_noop", &noop_wasm, false)
-                    .await
-                    .expect("create validator");
-                s.bind_validator(
-                    "bench",
-                    "main",
-                    "users",
-                    "v_bench_noop",
-                    vec![WriteOp::Insert],
-                    1000,
-                )
-                .await
-                .expect("bind validator");
-                s
-            });
-            let req = req_insert.clone();
-            h.bench_async("validator_overhead/one_validator", move || {
-                let s = Arc::clone(&shamir);
-                let r = req.clone();
-                async move {
-                    s.execute("bench", &r).await.unwrap();
-                }
-            });
-        }
-    }
-
-    // ═══════════════════════════════════════════════════════════════════
-    // P7 — nested-batch overhead
-    //
-    // Measures the overhead introduced by `BatchOp::Batch` (sub_batch) —
-    // bind-resolution, recursive execution, and result-wrapping — versus
-    // the same logical work expressed as sibling ops in a flat batch.
-    // ═══════════════════════════════════════════════════════════════════
-
-    {
-        const N: usize = 1_000;
-        const TARGET: &str = "u00000999";
-        const SCORE: i64 = 42;
-
-        let shamir = block_on_setup(&rt, seeded(N, false));
-
-        // ── flat request ───────────────────────────────────────────────
-        let req_flat = {
-            let mut b = Batch::new();
-            b.id("flat_nb").return_flagged();
-            b.query("user", Query::from("users").where_eq("id", TARGET));
-            b.try_upsert(
-                "write",
-                write::upsert("users")
-                    .key(mpack!({ "id": @(QueryValue::from(TARGET)) }))
-                    .value(mpack!({ "id": @(QueryValue::from(TARGET)), "score": @(QueryValue::from(SCORE)), "name": "Bench", "active": true })),
-            ).unwrap();
-            b.build()
-        };
-
-        // ── nested request ─────────────────────────────────────────────
-        let req_nested = {
-            let inner = {
-                let mut ib = Batch::new();
-                ib.id("inner_nb").return_flagged();
-                ib.try_upsert(
-                    "write",
-                    write::upsert("users").key(mpack!({ "id": @(QueryValue::from(TARGET)) })).value(
-                        mpack!({ "id": @(QueryValue::from(TARGET)), "score": @(QueryValue::from(SCORE)), "name": "Bench", "active": true }),
-                    ),
-                ).unwrap();
-                ib.build()
-            };
-
-            let mut ob = Batch::new();
-            ob.id("nested_nb").return_flagged();
-            let user_handle = ob.query("user", Query::from("users").where_eq("id", TARGET));
-            let uid_ref = user_handle.first().field("id");
-            let mut bind = new_map();
-            bind.insert("uid".to_string(), uid_ref);
-            ob.sub_batch("proc", inner, bind);
-            ob.build()
-        };
-
-        {
-            let shamir = Arc::clone(&shamir);
-            let req = req_flat.clone();
-            h.bench_async("nested_batch/flat", move || {
-                let s = Arc::clone(&shamir);
-                let r = req.clone();
-                async move {
-                    s.execute("bench", &r).await.unwrap();
-                }
-            });
-        }
-
-        {
-            let shamir = Arc::clone(&shamir);
-            let req = req_nested.clone();
-            h.bench_async("nested_batch/nested", move || {
-                let s = Arc::clone(&shamir);
-                let r = req.clone();
-                async move {
-                    s.execute("bench", &r).await.unwrap();
-                }
-            });
-        }
-    }
+    late_groups::register_late_groups(&mut h, &rt);
 
     // ── boot_k_functions: persistent catalogue reopen; helper owns cells ──
     #[cfg(feature = "fjall")]
     boot_k::register_cells(&mut h);
     h.run();
+}
+
+/// One flagged insert of `gen_user(999)` with the fixture's wire scope:
+/// the changefeed / validator overhead benches all time the same write.
+fn req_single_insert(scope: &bench_scope::BenchScope) -> shamir_query_builder::BatchRequest {
+    let resolver = bench_scope::resolver(scope);
+    let mut b = Batch::new();
+    b.id(1)
+        .return_flagged()
+        .try_insert("ins", write::insert("users").row(gen_user(999)), &*resolver)
+        .expect("bench insert build");
+    b.scopes([scope.stable.clone()]);
+    b.build()
 }

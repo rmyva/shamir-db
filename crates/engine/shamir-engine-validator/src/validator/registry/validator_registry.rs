@@ -269,37 +269,46 @@ impl ValidatorRegistry {
         self.state.store(Arc::new(next));
     }
 
-    /// Re-key the database component of every bound table ref on a database
-    /// rename (`from/...` → `to/...`), in one publication. Durable `bound_in`
-    /// snapshots are re-keyed separately by the caller (including pending
-    /// rows that have no live registry entry).
-    pub fn rename_database_bindings(&self, from: &str, to: &str) {
-        let old_prefix = format!("{from}/");
-        let new_prefix = format!("{to}/");
+    /// Re-key, in one publication, what a rename leaves under the old names:
+    /// bound table refs, and validator names that embed a route. `table_ref`
+    /// and `name` give the new spelling, `None` to keep one. Durable `bound_in`
+    /// snapshots are re-keyed separately by the caller (including pending rows
+    /// that have no live registry entry).
+    pub fn rekey(
+        &self,
+        table_ref: impl Fn(&str) -> Option<String>,
+        name: impl Fn(&str) -> Option<String>,
+    ) {
         let _writer = self.lock_writer();
         let mut next = (**self.state.load()).clone();
-        let rekey = |set: &BTreeSet<String>| -> Option<BTreeSet<String>> {
-            if set.iter().any(|table| table.starts_with(&old_prefix)) {
-                Some(
-                    set.iter()
-                        .map(|table| match table.strip_prefix(&old_prefix) {
-                            Some(rest) => format!("{new_prefix}{rest}"),
-                            None => table.clone(),
-                        })
-                        .collect(),
-                )
-            } else {
-                None
+        let rekey_set = |set: &mut BTreeSet<String>| {
+            if set.iter().any(|table| table_ref(table).is_some()) {
+                *set = set
+                    .iter()
+                    .map(|table| table_ref(table).unwrap_or_else(|| table.clone()))
+                    .collect();
             }
         };
         for entry in next.by_id.values_mut() {
-            if let Some(rekeyed) = rekey(&entry.bound_in) {
-                entry.bound_in = rekeyed;
-            }
+            rekey_set(&mut entry.bound_in);
         }
         for set in next.pending_bindings.values_mut() {
-            if let Some(rekeyed) = rekey(set) {
-                *set = rekeyed;
+            rekey_set(set);
+        }
+        let renamed: Vec<(RecordId, String)> = next
+            .by_id
+            .iter()
+            .filter_map(|(id, entry)| Some((*id, name(&entry.name)?)))
+            .collect();
+        for (id, new_name) in renamed {
+            // An entry already under the new name belongs to nothing.
+            let previous = next.name_to_id.insert(new_name.clone(), id);
+            if let Some(stale) = previous.filter(|stale| *stale != id) {
+                next.by_id.remove(&stale);
+            }
+            if let Some(entry) = next.by_id.get_mut(&id) {
+                next.name_to_id.remove(&entry.name);
+                entry.name = new_name;
             }
         }
         self.state.store(Arc::new(next));

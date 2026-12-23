@@ -65,6 +65,30 @@ impl IndexManager {
                     ))
                 })?;
                 let record_id = RecordId(arr);
+                // Strict-MessagePack preflight (trailing-bytes lane #2203):
+                // the scanner must succeed AND consume exactly the stored
+                // byte length before `InnerValue::from_bytes` is trusted. A
+                // well-formed first value followed by trailing garbage must
+                // fail CLOSED as a typed `DbError::Codec`, not leave a unique
+                // posting gap over a torn write.
+                let stored_len = value_bytes.as_ref().len();
+                let scanned_len =
+                    crate::msgpack_scan::scan_first_value(&value_bytes).map_err(|e| {
+                        shamir_storage::error::DbError::Codec(format!(
+                            "create_unique_index backfill: record {record_id:?} value is not \
+                             strict MessagePack: {e} (fail-closed, aborting backfill rather \
+                             than silently skipping the row)"
+                        ))
+                    })?;
+                if scanned_len != stored_len {
+                    return Err(shamir_storage::error::DbError::Codec(format!(
+                        "create_unique_index backfill: record {record_id:?} value has {} \
+                         trailing bytes after the first MessagePack value (strict scan \
+                         consumed {scanned_len} of {stored_len} bytes) (fail-closed, \
+                         aborting backfill rather than silently skipping the row)",
+                        stored_len - scanned_len
+                    )));
+                }
                 let value = InnerValue::from_bytes(value_bytes).map_err(|e| {
                     shamir_storage::error::DbError::Codec(format!(
                         "create_unique_index backfill: record {record_id:?} value failed to \
@@ -432,11 +456,8 @@ impl IndexManager {
     /// Сохраняет метаданные уникальных индексов в служебное хранилище.
     pub(in crate::base_index) async fn save_index_info_unique(&self) -> DbResult<()> {
         let indexes_key = RecordId::system("indexes_unique").to_bytes();
-        let bytes = bincode::serialize(&*self.indexes_unique)
-            .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
-        self.info_store
-            .set(indexes_key.into(), Bytes::from(bytes))
-            .await?;
+        let bytes = self.indexes_unique.encode_bytes()?;
+        self.info_store.set(indexes_key.into(), bytes).await?;
         Ok(())
     }
 

@@ -10,6 +10,7 @@ use crate::query::filter::read_budget::{QueryMetrics, ReadByteMeter, ReadVisibil
 use crate::query::read::{QueryRecord, QueryResult};
 use shamir_engine_query::query::read::value_bytes::ValueBytes;
 use shamir_query_types::batch::RequestMetadata;
+use shamir_query_types::read::ScopeTable;
 use shamir_storage::error::DbError;
 use shamir_tx::CancelHandle;
 
@@ -37,12 +38,19 @@ impl<'a> ScopeRowMeter<'a> {
         match record {
             QueryRecord::Direct(value) => ValueBytes::row_bytes(value),
             QueryRecord::IdBytes(bytes) => 72u64.saturating_add(bytes.len() as u64),
-            // Sinks never produce Inserted; keep its estimator authoritative.
             QueryRecord::Inserted(_) => ResultSize::result(&QueryResult {
                 records: vec![record.clone()],
                 ..QueryResult::default()
             })
             .saturating_sub(80),
+            QueryRecord::TypedReply(reply) => ResultSize::typed_reply(reply),
+            QueryRecord::Full(_, _) | QueryRecord::Projection(_, _) | QueryRecord::Result(_, _) => {
+                ResultSize::result(&QueryResult {
+                    records: vec![record.clone()],
+                    ..QueryResult::default()
+                })
+                .saturating_sub(80)
+            }
         }
     }
 
@@ -121,6 +129,11 @@ pub struct ExecScope {
     bytes: AtomicU64,
     enforce_result_size: bool,
     root_metadata: Option<RequestMetadata>,
+    /// This request's repo scope table (FK1 §B `R` slots). Minted ONCE at the
+    /// root from `BatchRequest.scopes` and inherited unchanged by every
+    /// nested body (nested requests never re-declare scopes), so slot
+    /// indexes stay stable for the whole execution. Never serialized.
+    scopes: Vec<ScopeTable>,
     cancel: Option<Arc<CancelHandle>>,
 }
 
@@ -141,8 +154,25 @@ impl ExecScope {
             bytes: AtomicU64::new(0),
             enforce_result_size,
             root_metadata: None,
+            scopes: Vec::new(),
             cancel: None,
         }
+    }
+
+    /// Carry the outer request's scope table into this execution (root only).
+    pub(in crate::query::batch) fn with_scopes(mut self, scopes: Vec<ScopeTable>) -> Self {
+        self.scopes = scopes;
+        self
+    }
+
+    /// Zero-based index of `repo_name` in THIS request's scope table
+    /// (FK1 §A: `R` identifies a particular dictionary, not just a table
+    /// spelling). No slot is ever synthesized: an unknown repo answers `None`.
+    pub(in crate::query::batch) fn repo_scope_slot(&self, repo_name: &str) -> Option<u64> {
+        self.scopes
+            .iter()
+            .position(|entry| entry.repo == repo_name)
+            .map(|index| index as u64)
     }
 
     pub(in crate::query::batch) fn with_root_metadata(mut self, metadata: RequestMetadata) -> Self {
@@ -214,6 +244,7 @@ impl ExecScope {
             bytes: AtomicU64::new(0),
             enforce_result_size: false,
             root_metadata: None,
+            scopes: Vec::new(),
             cancel: None,
         }
     }
@@ -324,7 +355,8 @@ impl ExecScope {
         self.bytes.load(Ordering::Relaxed)
     }
 
-    /// Check both deadlines before checking request cancellation.
+    /// Asked before every operation: both deadlines, then cancellation, then
+    /// whether anyone still waits for the request.
     pub fn check(&self) -> Result<(), BatchError> {
         self.deadline.check()?;
         if let Some((deadline, budget)) = self.deadline_cap {
@@ -334,7 +366,14 @@ impl ExecScope {
                 });
             }
         }
-        self.check_cancelled()
+        self.check_cancelled()?;
+        if self
+            .cancel_handle()
+            .is_some_and(|handle| handle.is_abandoned())
+        {
+            return Err(BatchError::Cancelled);
+        }
+        Ok(())
     }
 }
 

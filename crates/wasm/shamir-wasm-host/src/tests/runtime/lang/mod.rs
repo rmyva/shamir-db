@@ -1,6 +1,6 @@
 mod batch_tests;
-mod module_tests;
+mod control;
 mod procedures;
 mod raw;
-mod scalar_tests;
+mod scalar;
 mod validator_tests;

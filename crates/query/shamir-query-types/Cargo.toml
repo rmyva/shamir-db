@@ -9,12 +9,16 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 shamir-collections = { path = "../../foundation/shamir-collections" }
 shamir-types = { path = "../../foundation/shamir-types" }
+shamir-wire-derive = { path = "../shamir-wire-derive" }
 
 # Pure data dependencies — DTOs serialize to msgpack and use
 # ordered maps for deterministic iteration.
 serde      = { version = "1.0.217", features = ["derive"] }
 serde_bytes = "0.11"
 rmp-serde  = "1.3"
+# Dynamic MessagePack capture is retained only for the IndexedKeys serializer adapter.
+rmpv = { version = "1.3", features = ["with-serde"] }
+thiserror = "2.0"
 indexmap   = { version = "2.7", features = ["serde"] }
 
 # `num-bigint` is needed to construct `QueryValue::Big(BigInt)` for the
@@ -44,6 +48,13 @@ server  = []
 [dev-dependencies]
 bench-scale-tool = { workspace = true }
 serde_json = "1"
+# Snapshot scanner (wire_dictionary_scan_tests): parses crate sources with
+# syn to rebuild the wire-dictionary table and pin declaration order.
+syn = { version = "2.0.114", features = ["derive", "parsing", "full", "visit"] }
+# Integer-keyed MessagePack construction in the decode proof tests
+# (wire_dictionary_decode_tests): hand-built indexed wire frames for the
+# real DTOs, under exact byte-level test control.
+rmp = "0.8.15"
 
 [[bench]]
 name = "batch_planner"

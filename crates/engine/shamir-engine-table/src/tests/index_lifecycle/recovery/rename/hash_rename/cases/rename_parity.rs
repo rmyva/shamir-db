@@ -52,7 +52,7 @@ async fn p1000_regular_recovery_interrupted_between_entries_preserves_sibling_to
     let entry1 = rename_entry("by_email", "by_email_new");
     let entry2 = rename_entry("by_email2", "by_email2_new");
     let key = RecordId::system("idx_ren").to_bytes();
-    let bytes = bincode::serialize(&vec![entry1.clone(), entry2.clone()]).unwrap();
+    let bytes = rename_tombstone_frame(&[entry1, entry2]);
     info_store.set(key.into(), bytes.into()).await.unwrap();
 
     // Install the between-entries pause hook, then run recovery directly

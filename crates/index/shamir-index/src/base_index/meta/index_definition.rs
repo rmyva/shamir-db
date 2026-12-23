@@ -8,7 +8,7 @@ use shamir_tx::{IndexFamily, Provenance};
 /// `PartialEq`/`Eq` are hand-written (NOT derived) so that `instance_epoch`
 /// (in-memory-only identity, see that field's doc) does NOT participate in
 /// equality — two definitions that are otherwise identical but were minted
-/// at different times (e.g. a bincode round-trip, which mints a fresh epoch
+/// at different times (e.g. a durable round-trip, which mints a fresh epoch
 /// on decode) must still compare equal, matching every pre-existing
 /// round-trip equality test (`index_definition_tests.rs`) and the general
 /// expectation that equality reflects PERSISTED content, not process-local
@@ -27,18 +27,14 @@ pub struct IndexDefinition {
     /// registry uses) rather than a parallel enum. A freshly-registered
     /// definition starts `Building` (set explicitly by the CREATE INDEX call
     /// site) and is flipped to `Ready` once its backfill fully completes —
-    /// see `IndexManager::create_index_from_records`. `Ready` is the
-    /// `#[default]`/`#[serde(default)]` value so every freshly-constructed
-    /// definition (and, via `IndexInfo`'s own decode fallback — see
-    /// `index_info.rs`'s module doc — every PRE-`state` on-disk definition)
-    /// is `Ready` unless a CREATE explicitly marks it `Building`.
+    /// see `IndexManager::create_index_from_records`.
     ///
-    /// bincode forward-compat NOTE: `#[serde(default)]` on this NEW trailing
-    /// field does NOT by itself rescue a read of pre-`state` on-disk bytes
-    /// (see `shamir_index::state`'s module doc for the proven bincode
-    /// landmine) — `IndexInfo`'s custom `Deserialize` impl provides the real
-    /// fallback (try current shape, then a pre-`state` shadow shape lifted to
-    /// `Ready`), mirroring `persistence::load_index2_metadata`.
+    /// `Ready` is the default for freshly-constructed definitions.
+    ///
+    /// Persistence NOTE: a state-less record from the `bincode` era is refused
+    /// outright — its bytes do not carry this crate's `SDBI` framing, so
+    /// `IndexInfo::decode_bytes` reports an unsupported old format instead of
+    /// inferring `Ready` from a possibly truncated current-shape record.
     #[serde(default)]
     pub state: IndexState,
 
@@ -52,11 +48,19 @@ pub struct IndexDefinition {
     /// `SortedIndexDefinition::included_fields_interned` precedent: never
     /// persisted, only needs to survive within one process's uptime.
     /// `default = "next_instance_epoch"` mints a FRESH value on every
-    /// deserialize path too (derive-based `Deserialize`, including the
-    /// `IndexDefinitionNoState`/legacy-shape `From` conversions in
-    /// `index_info.rs`), so a definition reloaded from disk on restart never
-    /// collides with a stale in-memory epoch from before the restart.
+    /// deserialize path too (derive-based `Deserialize`), so a definition
+    /// reloaded from disk on restart never collides with a stale in-memory
+    /// epoch from before the restart.
     #[serde(skip, default = "next_instance_epoch")]
+    pub instance_epoch: u64,
+}
+
+/// The definition a plan was made from. A lookup answers it only while that
+/// same instance still stands: DROP, RENAME and a later CREATE under the name
+/// all change what is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedIndex {
+    pub name_interned: u64,
     pub instance_epoch: u64,
 }
 
@@ -84,6 +88,13 @@ impl IndexDefinition {
             paths,
             state: IndexState::default(),
             instance_epoch: next_instance_epoch(),
+        }
+    }
+
+    pub fn planned(&self) -> PlannedIndex {
+        PlannedIndex {
+            name_interned: self.name_interned,
+            instance_epoch: self.instance_epoch,
         }
     }
 

@@ -4,11 +4,11 @@ use crate::sem::effects::BuiltinCategory;
 use crate::sem::tables::CheckedCall;
 use crate::sem::types::{TypeData, TypeId};
 
-use super::super::entry::{
+use super::super::pass::entry::{
     error_type, expr_span, intern_list, intern_optional, primitive_type, report, Checker,
 };
-use super::super::expression::{check_expression, type_name};
-use super::super::statement::FunctionFrame;
+use super::super::pass::expression::{check_expression, type_name};
+use super::super::pass::statement::FunctionFrame;
 
 #[derive(Clone, Debug)]
 enum SigType {
@@ -60,18 +60,15 @@ pub(in crate::sem::check) fn check_checked_call(
         return error_type(c);
     }
     let target = args[0];
-    let name = match c.module.expression(target).map(|expr| &expr.kind) {
-        Some(ExprKind::String(value)) => value.clone(),
-        _ => {
-            report(
-                c,
-                "T004",
-                "call target must be a string literal".to_string(),
-                expr_span(c, target),
-            );
-            check_expression(c, frame, None, args[1], depth);
-            return error_type(c);
-        }
+    let Some(name) = super::literal::literal_string(c, target) else {
+        report(
+            c,
+            "T012",
+            "call target must be a string literal".to_string(),
+            expr_span(c, target),
+        );
+        check_expression(c, frame, None, args[1], depth);
+        return error_type(c);
     };
     let Some(signature_len) = c.callable_catalog.get(&name).map(Vec::len) else {
         report(

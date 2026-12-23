@@ -91,6 +91,29 @@ module.exports = async function ({ client: leaderClient, server: leaderServer, t
     return Array.isArray(records) ? records.length : 0;
   }
 
+  /** The record ids of `items` as the given client reads them, sorted. */
+  async function itemIds(client) {
+    const resp = await client.execute(db, {
+      id: 'item-ids',
+      queries: { q: Query.from(table).build() },
+    });
+    return resp.results.q.records.map((row) => row._id).sort();
+  }
+
+  /** The follower must hold the leader's records, not copies of their fields. */
+  async function assertSameIds() {
+    const leader = await itemIds(leaderClient);
+    assert(
+      leader.length > 0 && leader.every((id) => typeof id === 'string'),
+      `leader rows carry no _id: ${JSON.stringify(leader)}`
+    );
+    assertEq(
+      JSON.stringify(await itemIds(followerClient)),
+      JSON.stringify(leader),
+      'follower record ids differ from the leader'
+    );
+  }
+
   /** Insert `n` transactional rows into `items` on the leader, sku-numbered from `base`. */
   async function writeRows(base, n) {
     for (let i = base; i < base + n; i += 1) {
@@ -239,6 +262,7 @@ module.exports = async function ({ client: leaderClient, server: leaderServer, t
       leaderCount,
       `follower did not converge to leader row count within ${CONVERGENCE_TIMEOUT_MS}ms`
     );
+    await assertSameIds();
   });
 
   test('increment: follower catches up after more leader writes', async () => {
@@ -253,6 +277,7 @@ module.exports = async function ({ client: leaderClient, server: leaderServer, t
       leaderCount,
       `follower did not catch up to incremented leader row count within ${CONVERGENCE_TIMEOUT_MS}ms`
     );
+    await assertSameIds();
   });
 
   // ---------------------------------------------------------------------

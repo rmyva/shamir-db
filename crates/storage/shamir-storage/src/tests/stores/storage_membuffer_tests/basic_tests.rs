@@ -410,3 +410,19 @@ async fn fully_unwrap_drills_through_chain() {
 // tombstoned keys are excluded, ordering is preserved, and dirty is left
 // UNFLUSHED after the scan.
 // ============================================================================
+
+/// A TTL past moka's limit is clamped instead of panicking, on construction
+/// and on hot reload; only a MemBuffer layer reports one to configure.
+#[tokio::test]
+async fn oversized_ttl_is_clamped() {
+    let oversized = MemBufferConfig {
+        ttl_ms: Some(u64::MAX),
+        ..MemBufferConfig::default()
+    };
+    let raw: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let buffered = MemBufferStore::new(Arc::clone(&raw), oversized.clone());
+    buffered.apply_config(&oversized).await.unwrap();
+
+    assert!(buffered.accepts_buffer_config());
+    assert!(!raw.accepts_buffer_config());
+}

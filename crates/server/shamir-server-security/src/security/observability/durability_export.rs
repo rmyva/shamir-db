@@ -86,7 +86,7 @@ const COUNTERS: [(&str, &str); 8] = [
     ),
 ];
 
-const JOURNAL_COUNTERS: [(&str, &str); 6] = [
+const JOURNAL_COUNTERS: [(&str, &str); 7] = [
     (
         "shamir_journal_checkpoint_failures_total",
         "Failed runtime clean-horizon checkpoints",
@@ -110,6 +110,10 @@ const JOURNAL_COUNTERS: [(&str, &str); 6] = [
     (
         "shamir_journal_channel_dropped_total",
         "Journal events dropped on bounded-channel overflow",
+    ),
+    (
+        "shamir_journal_holds_given_up_total",
+        "Journal holds given up for keeping more WAL than their byte limit",
     ),
 ];
 

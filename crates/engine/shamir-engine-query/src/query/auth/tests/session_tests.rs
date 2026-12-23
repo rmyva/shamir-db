@@ -6,6 +6,8 @@
 
 use crate::query::auth::{Action, Effect, Permission, Resource, Role, SessionPermissions};
 use crate::query::filter::{Filter, FilterValue};
+use shamir_query_types::read::FieldTarget;
+use shamir_query_types::read::{FieldId, IdPath};
 
 fn table_resource() -> Resource {
     Resource::Table {
@@ -15,9 +17,16 @@ fn table_resource() -> Resource {
     }
 }
 
-fn eq_filter(field: &str, value: &str) -> Filter {
+/// Canonical test field id for the (only) row-filter column, `status`.
+fn status_field_id() -> FieldId {
+    FieldId::new(1).expect("nonzero test field id")
+}
+
+fn eq_filter(value: &str) -> Filter {
     Filter::Eq {
-        field: vec![field.to_string()],
+        field: FieldTarget::Source(
+            IdPath::new(vec![status_field_id()]).expect("nonempty test path"),
+        ),
         value: FilterValue::String(value.to_string()),
     }
 }
@@ -46,7 +55,7 @@ fn row_filter_unrestricted_grant_returns_none() {
 /// A single Allow grant WITH a row_filter must return that filter verbatim.
 #[test]
 fn row_filter_single_grant_returns_its_filter() {
-    let filter = eq_filter("status", "active");
+    let filter = eq_filter("active");
     let sp = SessionPermissions::build(&[Role {
         name: "r".to_string(),
         permissions: vec![Permission {
@@ -72,7 +81,7 @@ fn row_filter_merges_unrestricted_over_filtered() {
                 effect: Effect::Allow,
                 actions: vec![Action::Read],
                 resource: table_resource(),
-                row_filter: Some(eq_filter("status", "active")),
+                row_filter: Some(eq_filter("active")),
             }],
         },
         Role {
@@ -93,8 +102,8 @@ fn row_filter_merges_unrestricted_over_filtered() {
 /// predicates, must OR the two filters together.
 #[test]
 fn row_filter_merges_two_filtered_grants_with_or() {
-    let f1 = eq_filter("status", "active");
-    let f2 = eq_filter("status", "pending");
+    let f1 = eq_filter("active");
+    let f2 = eq_filter("pending");
     let sp = SessionPermissions::build(&[
         Role {
             name: "a".to_string(),
@@ -134,7 +143,7 @@ fn row_filter_no_matching_grant_returns_none() {
             effect: Effect::Allow,
             actions: vec![Action::Insert],
             resource: table_resource(),
-            row_filter: Some(eq_filter("status", "active")),
+            row_filter: Some(eq_filter("active")),
         }],
     }]);
 

@@ -1,10 +1,11 @@
+use crate::meta::repl::tests::hostile_input::mutations::{envelope_of, envelope_with_generation};
 use crate::meta::repl::{
     decode_bookmark_v3, encode_bookmark_v3, load_bookmark_v3, save_bookmark_v3, BookmarkV3,
 };
 use crate::meta::repl_bookmark::{
     load_clean_horizon, load_fence_record, load_replication_bookmark, FenceRecord,
 };
-use crate::meta::{MetaEnvelope, MetaKey};
+use crate::meta::MetaKey;
 use bytes::Bytes;
 use shamir_storage::error::{DbError, FollowerRefusalReason};
 use shamir_storage::storage_in_memory::InMemoryStore;
@@ -74,17 +75,17 @@ async fn projections_read_v3_records() {
 #[tokio::test]
 async fn unknown_version_fails_closed() {
     let info = store();
-    let bytes = MetaEnvelope::new((
-        9u16,
-        BookmarkV3 {
+    // A generation this release never wrote: the payload is the real
+    // Postcard encoding, only its generation byte is foreign.
+    let bytes = envelope_with_generation(
+        9,
+        &BookmarkV3 {
             fence: None,
             bookmark: 5,
             clean_through: None,
             outstanding_receipt: None,
         },
-    ))
-    .encode()
-    .unwrap();
+    );
     info.set(bookmark_key(), Bytes::from(bytes.clone()))
         .await
         .unwrap();
@@ -135,8 +136,9 @@ async fn v3_consistency_check_rejects_mismatched_fence() {
         clean_through: None,
         outstanding_receipt: None,
     };
-    // Hand-build the envelope so the encoder's own record is bypassed.
-    let bytes = MetaEnvelope::new((3u16, mismatched)).encode().unwrap();
+    // Hand-build the envelope so the encoder's own consistency check is
+    // bypassed.
+    let bytes = envelope_of(&mismatched);
     assert!(matches!(
         decode_bookmark_v3(&bytes),
         Err(DbError::Storage(_))

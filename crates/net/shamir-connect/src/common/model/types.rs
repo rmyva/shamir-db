@@ -13,7 +13,7 @@ use crate::common::error::{Error, Result};
 pub struct ProtocolVersion(pub u8);
 
 impl ProtocolVersion {
-    /// Current protocol version (v1).
+    /// Protocol version 1: the legacy 6-element challenge, refused by the server.
     pub const V1: ProtocolVersion = ProtocolVersion(1);
 
     /// Wire-byte representation.

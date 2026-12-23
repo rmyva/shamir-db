@@ -45,6 +45,7 @@ import {
   MigrationError,
   type MigrationErrorCode,
 } from './error.js';
+import { wireFaultLabel } from '../../../../support/wire-dict/primitives/fault-codes.js';
 import type {
   SchemaMigrationAppliedEntryResult as AppliedEntry,
   SchemaMigrationApplyResult,
@@ -73,6 +74,89 @@ export type DecodedMigrationStatus = Omit<
   fence_generation: bigint;
   applied?: readonly AppliedEntry[];
 };
+
+// ── Typed reply envelope ────────────────────────────────────────────
+
+/**
+ * Options of the result decoders. In NUMERIC reply mode (the wire-dict
+ * adapter delivers the typed reply record of reply IDs 5/6/7, see
+ * `core/support/wire-dict/adapters/impl/c4k/query-record.ts`) the record
+ * arrives as the typed envelope `{typedReply: <kind>, ...members}` with
+ * the wire member names, checksums as `Uint8Array`, enums as their wire
+ * names, every absent optional as `null` and every `Vec::is_empty`
+ * member as `[]` (the numeric producer never writes them). All four
+ * forms normalize to EXACTLY the public result the legacy named record
+ * produces; `requireTyped` refuses a Direct numeric-slot substitute.
+ */
+export interface DecodeReplyOptions {
+  /** Numeric mode: the record MUST carry the typed reply envelope of
+   * this decoder's reply kind; a plain named-shape record is the
+   * `shape_mismatch` failure, never silently accepted. */
+  readonly requireTyped?: boolean;
+}
+
+/** Reply IDs of the migration family (the Rust `ReplyTypeId` numbers). */
+const STATUS_REPLY_KIND = 7;
+const PLAN_REPLY_KIND = 6;
+const APPLY_REPLY_KIND = 5;
+
+/** Drop `null` (the adapter's absent-optional marker) and the envelope
+ * marker itself, recursively through plain objects and arrays; binaries
+ * are checksums and stay intact. */
+function stripAdapterNulls(value: unknown): unknown {
+  if (value instanceof Uint8Array) return value;
+  if (Array.isArray(value)) return value.map(stripAdapterNulls);
+  if (isRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (item === null || key === 'typedReply') continue;
+      out[key] = stripAdapterNulls(item);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Accept BOTH reply forms: the legacy named record (no envelope marker,
+ * passed through unchanged) and the adapter's typed reply envelope. The
+ * envelope must carry EXACTLY this decoder's reply kind — a wrong reply
+ * kind (e.g. a plan record offered to the status reader) is the
+ * `shape_mismatch` failure, never a guess. With `requireTyped` a
+ * missing envelope — the Direct numeric-slot substitute — fails too.
+ */
+function acceptReplyForm(
+  record: unknown,
+  replyKind: number,
+  where: string,
+  options: DecodeReplyOptions,
+): unknown {
+  if (!isRecord(record)) return record;
+  if (record['typedReply'] === undefined) {
+    if (options.requireTyped === true) {
+      throw shapeError(
+        where,
+        `the typed reply record of reply kind ${replyKind} (numeric mode)`,
+      );
+    }
+    return record;
+  }
+  const marker = record['typedReply'];
+  if (typeof marker !== 'number' || marker !== replyKind) {
+    throw shapeError(`${where}.typedReply`, `the typed reply kind ${replyKind}`);
+  }
+  const unwrapped = stripAdapterNulls(record) as Record<string, unknown>;
+  // `skip_serializing_if = Vec::is_empty` members: the numeric producer
+  // never writes the empty vec, so a decoded empty array can only mean
+  // absence — normalized to it for parity with the named projection.
+  const skipEmptyVec =
+    replyKind === STATUS_REPLY_KIND ? 'applied' : replyKind === PLAN_REPLY_KIND ? 'warnings' : undefined;
+  if (skipEmptyVec !== undefined) {
+    const vec = unwrapped[skipEmptyVec];
+    if (Array.isArray(vec) && vec.length === 0) delete unwrapped[skipEmptyVec];
+  }
+  return unwrapped;
+}
 
 // ── Strict scalar helpers ───────────────────────────────────────────
 
@@ -149,7 +233,7 @@ function optionalString(
   where: string,
 ): string | undefined {
   const value = record[key];
-  if (value === undefined) return undefined;
+  if (value === undefined || value === null) return undefined;
   if (typeof value !== 'string') {
     throw shapeError(`${where}.${key}`, 'a string or absence');
   }
@@ -188,7 +272,9 @@ function optionalU64(
   where: string,
 ): bigint | undefined {
   const value = record[key];
-  return value === undefined ? undefined : u64(value, `${where}.${key}`);
+  return value === undefined || value === null
+    ? undefined
+    : u64(value, `${where}.${key}`);
 }
 
 function u64Field(record: Record<string, unknown>, key: string, where: string): bigint {
@@ -210,6 +296,7 @@ function optionalStringArray(
   if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
     throw shapeError(`${where}.${key}`, 'an array of strings or absence');
   }
+  if (value.length === 0) return undefined;
   return value as readonly string[];
 }
 
@@ -253,7 +340,9 @@ function optionalChecksum32(
   where: string,
 ): Uint8Array | undefined {
   const value = record[key];
-  return value === undefined ? undefined : checksum32(value, `${where}.${key}`);
+  return value === undefined || value === null
+    ? undefined
+    : checksum32(value, `${where}.${key}`);
 }
 
 /**
@@ -321,6 +410,7 @@ function appliedArray(
   if (!Array.isArray(value)) {
     throw shapeError(`${where}.applied`, 'an array or absence');
   }
+  if (value.length === 0) return undefined;
   return value.map((entry, index) => appliedEntry(entry, `${where}.applied[${index}]`));
 }
 
@@ -329,7 +419,7 @@ function inFlight(
   where: string,
 ): SchemaMigrationInFlightResult | undefined {
   const value = record.in_flight;
-  if (value === undefined) return undefined;
+  if (value === undefined || value === null) return undefined;
   const flight = object(value, `${where}.in_flight`);
   const fence = optionalU64(flight, 'fence_generation', `${where}.in_flight`);
   if (fence === undefined) {
@@ -339,8 +429,9 @@ function inFlight(
       'unresolved in-flight event without an explicit fence_generation',
     );
   }
+  // The typed reply carries the `WireFault`; its public form is the label.
   const inDoubtReason = optionalString(
-    flight,
+    { in_doubt_reason: wireFaultLabel(flight.in_doubt_reason) ?? flight.in_doubt_reason },
     'in_doubt_reason',
     `${where}.in_flight`,
   );
@@ -439,9 +530,13 @@ function decodeTarget(record: Record<string, unknown>, where: string): SchemaMig
 export function decodeMigrationStatus(
   record: unknown,
   expectedTarget: SchemaMigrationTarget,
+  options: DecodeReplyOptions = {},
 ): DecodedMigrationStatus {
   const where = 'status';
-  const value = object(record, where);
+  const value = object(
+    acceptReplyForm(record, STATUS_REPLY_KIND, where, options),
+    where,
+  );
   const version = protocol1(value, where);
   const target = decodeTarget(value, where);
   const error = errorField(value, where);
@@ -551,9 +646,13 @@ function predecessorResult(
  */
 export function decodeMigrationPlan(
   record: unknown,
+  options: DecodeReplyOptions = {},
 ): SchemaMigrationPlanResult {
   const where = 'plan';
-  const value = object(record, where);
+  const value = object(
+    acceptReplyForm(record, PLAN_REPLY_KIND, where, options),
+    where,
+  );
   const version = protocol1(value, where);
   const migration = object(value.migration, `${where}.migration`);
   const predecessor = object(value.predecessor, `${where}.predecessor`);
@@ -573,9 +672,10 @@ export function decodeMigrationPlan(
     }
     warnings = warningsRaw as readonly SchemaMigrationWarning[];
   }
-  const recoverySummary = optionalString(value, 'recovery_summary', where);
+  if (warnings !== undefined && warnings.length === 0) warnings = undefined;
+  const recoverySummary = optionalStringArray(value, 'recovery_summary', where);
   const fence = value.requires_server_wide_fence;
-  if (fence !== undefined && typeof fence !== 'boolean') {
+  if (fence !== undefined && fence !== null && typeof fence !== 'boolean') {
     throw shapeError(`${where}.requires_server_wide_fence`, 'a boolean or absence');
   }
   return {
@@ -587,7 +687,7 @@ export function decodeMigrationPlan(
     ...(totalWorkBound !== undefined ? { total_work_bound: totalWorkBound } : {}),
     ...(warnings !== undefined ? { warnings } : {}),
     ...(recoverySummary !== undefined ? { recovery_summary: recoverySummary } : {}),
-    ...(fence !== undefined ? { requires_server_wide_fence: fence } : {}),
+    ...(typeof fence === 'boolean' ? { requires_server_wide_fence: fence } : {}),
   };
 }
 
@@ -602,9 +702,13 @@ export function decodeMigrationPlan(
  */
 export function decodeMigrationApply(
   record: unknown,
+  options: DecodeReplyOptions = {},
 ): SchemaMigrationApplyResult {
   const where = 'apply';
-  const value = object(record, where);
+  const value = object(
+    acceptReplyForm(record, APPLY_REPLY_KIND, where, options),
+    where,
+  );
   const version = protocol1(value, where);
   const appliedAt = optionalU64(value, 'applied_at_unix_micros', where);
   const fence = optionalU64(value, 'fence_generation', where);

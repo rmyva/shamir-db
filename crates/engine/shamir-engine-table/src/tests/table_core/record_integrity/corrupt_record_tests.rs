@@ -10,19 +10,20 @@
 //! non-aggregate branch (ORDER BY forces the collecting path), and
 //! `read_collecting`'s aggregate/`raw_acc` branch (GROUP BY).
 
-use std::sync::Arc;
-
-use shamir_query_types::filter::{FieldPath, Filter, FilterValue};
+use crate::support::test_seams::test_support::filter_field_target::{field_target, id_path};
+use crate::TableManager;
+use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::select::Select;
-use shamir_query_types::read::{AggFunc, AggregateField, GroupBy, OrderBy, ReadQuery, SelectItem};
+use shamir_query_types::read::{
+    AggFunc, AggregateField, GroupBy, OrderBy, OutputSlot, ReadQuery, SelectItem,
+};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -122,7 +123,7 @@ async fn read_collecting_order_by_reports_corrupt_record() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let query = ReadQuery::new("corrupt").order_by(OrderBy::asc("age"));
+    let query = ReadQuery::new("corrupt").order_by(OrderBy::asc(field_target(interner, "age")));
     let result = tbl.read(&query, &ctx).await.unwrap();
 
     assert_eq!(
@@ -164,16 +165,27 @@ async fn read_collecting_aggregate_reports_corrupt_record() {
 
     let query = ReadQuery::new("corrupt")
         .select(Select {
-            items: vec![SelectItem::Aggregate {
-                func: AggFunc::Count,
-                field: AggregateField::All,
-                input: None,
-                alias: Some("cnt".into()),
-                distinct: false,
-            }],
+            items: vec![
+                // Slot 0 is the group key; the aggregate takes slot 1.
+                SelectItem::Field {
+                    path: field_target(interner, "city"),
+                    alias: OutputSlot(0),
+                },
+                SelectItem::Aggregate {
+                    func: AggFunc::Count,
+                    field: AggregateField::All,
+                    input: None,
+                    alias: OutputSlot(1),
+                    distinct: false,
+                },
+            ],
             distinct: false,
         })
-        .group_by(GroupBy::new(["city"]));
+        .group_by(GroupBy {
+            fields: vec![id_path(interner, "city")],
+            having: None,
+            output_slots: vec![OutputSlot(0)],
+        });
     let result = tbl.read(&query, &ctx).await.unwrap();
 
     // 3 valid rows, 3 distinct cities → 3 groups. The corrupt row (which
@@ -211,9 +223,16 @@ async fn no_corrupt_records_when_all_rows_valid() {
         "no corrupt rows were injected — corrupt_records must be empty"
     );
 
-    // Wire round-trip: the field is skipped when empty (backward-compatible
-    // default), so a peer that doesn't know the field never observes it.
-    let bytes = rmp_serde::to_vec_named(&result).expect("msgpack serialization failed");
+    // Wire round-trip on a wire-serializable stand-in result (the scanned
+    // Direct rows are local-only): the field is skipped when empty
+    // (backward-compatible default), so a peer that doesn't know the field
+    // never observes it.
+    let mut wire_result = result.clone();
+    wire_result.records = vec![shamir_query_types::read::QueryRecord::Result(
+        shamir_query_types::write::DVal::Int(1),
+        None,
+    )];
+    let bytes = rmp_serde::to_vec_named(&wire_result).expect("msgpack serialization failed");
     let back: shamir_query_types::read::QueryResult =
         rmp_serde::from_slice(&bytes).expect("msgpack deserialization failed");
     assert!(back.corrupt_records.is_empty());
@@ -235,7 +254,7 @@ async fn read_streaming_filtered_reports_corrupt_record() {
     let ctx = FilterContext::new(interner, &refs);
 
     let query = ReadQuery::new("corrupt").filter(Filter::Eq {
-        field: FieldPath::from(vec!["city".into()]),
+        field: field_target(interner, "city"),
         value: FilterValue::String("NYC".into()),
     });
     let result = tbl.read(&query, &ctx).await.unwrap();

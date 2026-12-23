@@ -18,14 +18,14 @@ use crate::adapter::{SearchOpts, VectorAdapter};
 use crate::hnsw_adapter::{HnswAdapter, HnswConfig};
 use crate::quantized_dist::ShamirDistU8;
 use crate::snapshot::{
-    self, dump_snapshot, load_snapshot, QuantMeta, SnapshotError, SnapshotSidecar, HNSW_RS_VERSION,
-    SNAPSHOT_FORMAT_VERSION,
+    self, dump_snapshot, load_snapshot, quant_meta_from_record_for_test,
+    quant_meta_record_for_test, sidecar_from_record_for_test, QuantMeta, SnapshotError,
+    SnapshotSidecar, HNSW_RS_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 use hnsw_rs::api::AnnT;
 use hnsw_rs::hnsw::Hnsw;
 use hnsw_rs::hnswio::HnswIo;
 use shamir_index_core::kind::{VectorMetric, VectorQuantization};
-use shamir_index_core::meta_envelope::MetaEnvelope;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::types::record_id::RecordId;
@@ -506,17 +506,18 @@ async fn non_quant_v2_round_trips() {
 
     dump_snapshot(&adapter, &store, KEYSPACE).await.unwrap();
 
-    // Verify the sidecar carries format_version = 2 and quantization = None.
+    // Verify the sidecar carries the current format_version and no quantizer.
     let sidecar_k = snapshot::sidecar_key_for_test(KEYSPACE, 0);
     let sidecar_bytes = store.get(sidecar_k).await.unwrap();
-    let sidecar: SnapshotSidecar = MetaEnvelope::open(&sidecar_bytes).unwrap();
+    let sidecar: SnapshotSidecar =
+        sidecar_from_record_for_test(&sidecar_bytes).expect("the writer's sidecar record decodes");
     assert_eq!(
         sidecar.format_version, SNAPSHOT_FORMAT_VERSION,
-        "non-quant v2 dump must stamp the current format version"
+        "non-quant dump must stamp the current format version"
     );
     assert!(
         sidecar.quantization.is_none(),
-        "non-quant v2 sidecar must have quantization = None"
+        "non-quant sidecar must have quantization = None"
     );
 
     let loaded = load_snapshot(&store, KEYSPACE).await.unwrap();
@@ -641,29 +642,42 @@ async fn snapshot_round_trip_after_concurrent_fit_no_node_loss() {
 // QuantMeta (de)serialization sanity
 // ============================================================================
 
-/// `QuantMeta` must bincode-encode/decode round-trip bit-for-bit — the v2
-/// sidecar stores `bincode(QuantMeta)` inside `quantization: Option<Vec<u8>>`.
+/// `QuantMeta` must round-trip bit-for-bit through the sidecar's framed
+/// postcard record (`quantization: Option<Vec<u8>>`), and the record must
+/// carry its own magic so a stale bincode blob is refused as an old format.
 #[test]
-fn quant_meta_bincode_round_trip() {
+fn quant_meta_record_round_trip() {
     let meta = QuantMeta {
         method: "sq8".to_string(),
         dim: 128,
         mins: vec![-1.0f32, 0.0, 1.5],
         scales: vec![0.01, 0.02, 0.03],
     };
-    let bytes = bincode::serialize(&meta).unwrap();
-    let back: QuantMeta = bincode::deserialize(&bytes).unwrap();
+    let bytes = quant_meta_record_for_test(&meta);
+    assert_eq!(
+        &bytes[..4],
+        b"SVQ1",
+        "the quantizer blob must start with its own record magic, got {:02x?}",
+        &bytes[..4]
+    );
+    let back: QuantMeta = quant_meta_from_record_for_test(&bytes).expect("framed blob decodes");
     assert_eq!(back.method, "sq8");
     assert_eq!(back.dim, 128);
     assert_eq!(back.mins, meta.mins);
     assert_eq!(back.scales, meta.scales);
+    // The removed bincode blob and a truncated record are typed refusals.
+    assert!(matches!(
+        quant_meta_from_record_for_test(b"SDB2\x01\x00"),
+        Err(SnapshotError::UnsupportedOldFormat(_))
+    ));
+    assert!(quant_meta_from_record_for_test(&bytes[..bytes.len() - 1]).is_err());
 }
 
 // Silence the unused-import warning for `SnapshotError` (kept for future
 // error-path tests) and `HNSW_RS_VERSION` (asserted here for parity).
 #[test]
 fn snapshot_constants_are_stable() {
-    assert_eq!(SNAPSHOT_FORMAT_VERSION, 2);
+    assert_eq!(SNAPSHOT_FORMAT_VERSION, 3);
     assert_eq!(HNSW_RS_VERSION, "0.3.5");
     // SnapshotError must be Debug (used in `match` arms across the suite).
     let _: Option<SnapshotError> = None;

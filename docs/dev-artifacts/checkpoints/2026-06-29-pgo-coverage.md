@@ -14,7 +14,7 @@
 решения про скелет `shamir-numa`. Затем пользователь радикально
 переключил трек на captrack-PGO experiment.
 
-**Что сделано в captrack репе (D:/dev/rust/captrack):**
+**Что сделано в captrack репе ($DEV/captrack):**
 1. **captrack lib** — autodump on exit + periodic background thread
    (atomic write через .tmp + rename, default interval 500ms, SIGKILL-
    resilient). TrackedSmallVec (14-й wrapper). TrackedBytesMut::freeze()
@@ -41,7 +41,7 @@
 tests `tests/per_type.rs` для apply phase на всех 14 типах + hasher swap
 matrix + 1 UI test. Все pass.
 
-**Что landed в shamir-db (D:/dev/rust/shamir-db):**
+**Что landed в shamir-db ($REPO):**
 - `docs(research): close perf-campaign ② — §12 #305 closed by profile`
 - `docs(research): NUMA-aware multi-socket design (#287)`
 - Никакого production-кода в shamir-db не trogано в этой сессии

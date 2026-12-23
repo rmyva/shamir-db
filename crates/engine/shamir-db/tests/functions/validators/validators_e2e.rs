@@ -23,6 +23,7 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::write::insert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::OpSlot;
 use shamir_types::mpack;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
@@ -222,19 +223,35 @@ async fn setup_db() -> ShamirDb {
 }
 
 /// Helper: build an insert batch request for one record into "users".
-fn insert_request(id: &str, record: QueryValue) -> BatchRequest {
+async fn insert_request(db: &ShamirDb, id: u64, record: QueryValue) -> BatchRequest {
+    let scope = crate::scope_util::field_scope(db, "testdb", "main", &["name", "age", "sku"]).await;
     let mut b = Batch::new();
     b.id(id);
-    b.insert("ins", insert("users").row(record));
-    b.to_request_via_msgpack().expect("batch request encoding")
+    b.scopes([scope.scope.clone()]);
+    b.try_insert(
+        "ins",
+        insert("users").row(crate::record_util::record_doc(
+            &record,
+            scope.resolver.as_ref(),
+        )),
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
+    b.try_build().expect("batch request encoding")
 }
 
 /// Helper: build a select-all batch request for "users".
-fn read_all_request(id: &str) -> BatchRequest {
+async fn read_all_request(db: &ShamirDb, id: u64) -> BatchRequest {
+    let scope = crate::scope_util::field_scope(db, "testdb", "main", &["name", "age", "sku"]).await;
     let mut b = Batch::new();
     b.id(id);
-    b.query("all", Query::from("users"));
-    b.to_request_via_msgpack().expect("batch request encoding")
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::from("users").with_scope(scope.resolver.clone()),
+    )
+    .unwrap();
+    b.try_build().expect("batch request encoding")
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -260,7 +277,7 @@ async fn accept_validator_allows_insert() {
     .await
     .unwrap();
 
-    let request = insert_request("test_accept", mpack!({"name": "Alice"}));
+    let request = insert_request(&db, 10, mpack!({"name": "Alice"})).await;
     let response = db.execute("testdb", &request).await;
     assert!(
         response.is_ok(),
@@ -297,7 +314,7 @@ async fn missing_validator_fails_closed() {
     // binding after a deploy error).
     db.validators().remove(&id);
 
-    let request = insert_request("test_missing", mpack!({"name": "Bob"}));
+    let request = insert_request(&db, 11, mpack!({"name": "Bob"})).await;
     let response = db.execute("testdb", &request).await;
     assert!(
         response.is_err(),
@@ -318,7 +335,7 @@ async fn missing_validator_fails_closed() {
 async fn insert_succeeds_without_bindings() {
     let db = setup_db().await;
 
-    let request = insert_request("test_no_bindings", mpack!({"sku": "ABC123"}));
+    let request = insert_request(&db, 12, mpack!({"sku": "ABC123"})).await;
     let response = db.execute("testdb", &request).await;
     assert!(
         response.is_ok(),
@@ -355,24 +372,26 @@ async fn reject_validator_blocks_insert_with_field_error() {
     .unwrap();
 
     // Attempt an insert — should fail with validator rejection.
-    let request = insert_request("test_reject", mpack!({"name": "Eve", "age": 12}));
+    let request = insert_request(&db, 13, mpack!({"name": "Eve", "age": 12})).await;
     let response = db.execute("testdb", &request).await;
     assert!(response.is_err(), "insert should be rejected by validator");
 
     let err_msg = response.unwrap_err().to_string();
+    // FK1 numeric fault display: guest code strings no longer surface; the
+    // fold renders per-field entries with the numeric validation code.
     assert!(
-        err_msg.contains("too_young"),
-        "error should contain the rejection code 'too_young', got: {err_msg}"
+        err_msg.contains("Validator rejected"),
+        "expected the numeric validator rejection, got: {err_msg}"
     );
     assert!(
-        err_msg.contains("age"),
-        "error should reference the field 'age', got: {err_msg}"
+        err_msg.contains(": 6"),
+        "expected the numeric validation fault code 6, got: {err_msg}"
     );
 
     // Verify the row was NOT persisted — a follow-up read returns nothing.
-    let read = read_all_request("test_reject_read");
+    let read = read_all_request(&db, 14).await;
     let read_resp = db.execute("testdb", &read).await.unwrap();
-    let results = &read_resp.results["all"];
+    let results = &read_resp.results[&OpSlot(0)];
     assert!(
         results.records.is_empty(),
         "rejected row should NOT be persisted, got {} rows",
@@ -405,18 +424,24 @@ async fn single_validator_multi_error() {
     .await
     .unwrap();
 
-    let request = insert_request("test_multi", mpack!({"name": "X", "age": 5}));
+    let request = insert_request(&db, 15, mpack!({"name": "X", "age": 5})).await;
     let response = db.execute("testdb", &request).await;
     assert!(response.is_err(), "multi-error insert should be rejected");
 
     let err_msg = response.unwrap_err().to_string();
+    // Two per-field entries: "too_young" names no server code (6), "too_short"
+    // names one and keeps it (91).
     assert!(
-        err_msg.contains("too_young"),
-        "should contain 'too_young', got: {err_msg}"
+        err_msg.contains("Validator rejected"),
+        "expected the numeric validator rejection, got: {err_msg}"
     );
-    assert!(
-        err_msg.contains("too_short"),
-        "should contain 'too_short', got: {err_msg}"
+    assert_eq!(
+        (
+            err_msg.matches(": 6").count(),
+            err_msg.matches(": 91").count()
+        ),
+        (1, 1),
+        "expected one field fault of each code, got: {err_msg}"
     );
 }
 
@@ -428,13 +453,15 @@ async fn single_validator_multi_error() {
 async fn stop_validator_halts_lower_priority() {
     let db = setup_db().await;
 
-    // High-priority validator (priority 1000) returns stop=true + "fatal".
+    // High-priority validator (priority 1000) returns stop=true + a guest
+    // code string (folds to numeric code 6 on decode, §13/§15).
     let stop_wasm = make_wat_returning(&rejection_stop());
     db.create_validator_from_wasm("v_stop", &stop_wasm, false)
         .await
         .unwrap();
 
-    // Low-priority validator (priority 9000) returns "should_not_appear".
+    // Low-priority validator (priority 9000) returns a different guest code
+    // string (would also fold to code 6 — hence the single-entry assert).
     let secondary_wasm = make_wat_returning(&rejection_secondary());
     db.create_validator_from_wasm("v_secondary", &secondary_wasm, false)
         .await
@@ -462,7 +489,7 @@ async fn stop_validator_halts_lower_priority() {
     .await
     .unwrap();
 
-    let request = insert_request("test_stop", mpack!({"name": "Halt"}));
+    let request = insert_request(&db, 16, mpack!({"name": "Halt"})).await;
     let response = db.execute("testdb", &request).await;
     assert!(
         response.is_err(),
@@ -470,13 +497,19 @@ async fn stop_validator_halts_lower_priority() {
     );
 
     let err_msg = response.unwrap_err().to_string();
+    // §15: guest code strings are unbounded, so they never cross the wire —
+    // "fatal" folds to the fixed numeric Validation code 6. Assert the exact
+    // typed summary: one record-level fault `6` (no repo/path). Exactly one
+    // entry also proves the halt: if the lower-priority validator had run,
+    // its fault would appear as a second `; `-separated entry.
     assert!(
-        err_msg.contains("fatal"),
-        "should contain the stop-validator's code 'fatal', got: {err_msg}"
+        err_msg.contains("Validator rejected: 6"),
+        "stop-validator fault must surface as numeric code 6, got: {err_msg}"
     );
     assert!(
-        !err_msg.contains("should_not_appear"),
-        "the lower-priority validator's code should NOT appear (halted by stop), got: {err_msg}"
+        !err_msg.contains(';'),
+        "exactly one fault entry expected — the lower-priority validator must be \
+         halted by stop, got: {err_msg}"
     );
 }
 
@@ -550,7 +583,7 @@ async fn ops_filtering_update_only_does_not_fire_on_insert() {
     .unwrap();
 
     // Insert should succeed because the validator is not bound on Insert.
-    let request = insert_request("test_ops_filter", mpack!({"name": "Allowed", "age": 5}));
+    let request = insert_request(&db, 17, mpack!({"name": "Allowed", "age": 5})).await;
     let response = db.execute("testdb", &request).await;
     assert!(
         response.is_ok(),
@@ -559,9 +592,9 @@ async fn ops_filtering_update_only_does_not_fire_on_insert() {
     );
 
     // Verify the row IS persisted.
-    let read = read_all_request("test_ops_filter_read");
+    let read = read_all_request(&db, 18).await;
     let read_resp = db.execute("testdb", &read).await.unwrap();
-    let results = &read_resp.results["all"];
+    let results = &read_resp.results[&OpSlot(0)];
     assert_eq!(
         results.records.len(),
         1,
@@ -597,7 +630,7 @@ async fn fail_closed_bound_id_not_in_registry() {
     // Forcibly remove from the registry to simulate a stale binding.
     db.validators().remove(&id);
 
-    let request = insert_request("test_fail_closed", mpack!({"name": "Ghost"}));
+    let request = insert_request(&db, 18, mpack!({"name": "Ghost"})).await;
     let response = db.execute("testdb", &request).await;
     assert!(
         response.is_err(),
@@ -669,7 +702,7 @@ async fn collect_all_two_validators_both_codes_present() {
     .await
     .unwrap();
 
-    let request = insert_request("test_collect_all", mpack!({"name": "X", "age": 5}));
+    let request = insert_request(&db, 19, mpack!({"name": "X", "age": 5})).await;
     let response = db.execute("testdb", &request).await;
     assert!(
         response.is_err(),
@@ -677,12 +710,18 @@ async fn collect_all_two_validators_both_codes_present() {
     );
 
     let err_msg = response.unwrap_err().to_string();
+    // Two per-field entries: "too_young" names no server code (6), "too_short"
+    // names one and keeps it (91).
     assert!(
-        err_msg.contains("too_young"),
-        "should contain validator A's code 'too_young', got: {err_msg}"
+        err_msg.contains("Validator rejected"),
+        "expected the numeric validator rejection, got: {err_msg}"
     );
-    assert!(
-        err_msg.contains("too_short"),
-        "should contain validator B's code 'too_short', got: {err_msg}"
+    assert_eq!(
+        (
+            err_msg.matches(": 6").count(),
+            err_msg.matches(": 91").count()
+        ),
+        (1, 1),
+        "expected one field fault of each code, got: {err_msg}"
     );
 }

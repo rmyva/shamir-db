@@ -10,6 +10,7 @@ use crate::common::crypto::StoredKey;
 use crate::common::error::{Error, Result};
 use crate::common::kdf_params::KdfParams;
 use crate::common::types::limits;
+use crate::server::changepw::ChangePwApply;
 use crate::server::session::{Session, SessionStore};
 use crate::server::user_record::UserRecord;
 use dashmap::mapref::entry::Entry;
@@ -20,6 +21,16 @@ use zeroize::Zeroizing;
 
 /// Fast non-cryptographic hasher alias used for the in-memory directory.
 type FxBuild = BuildHasherDefault<FxHasher>;
+
+/// What [`UserDirectory::update_credentials`] does to the user's active login
+/// keys. The caller always states it: there is no default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveKeys {
+    /// The keys stay usable under the new credentials.
+    Keep,
+    /// Every key is revoked in the same write as the new credentials.
+    Revoke,
+}
 
 /// Minimal trait for the user-storage backend used by admin commands.
 ///
@@ -42,19 +53,18 @@ pub trait UserDirectory: Send + Sync {
     fn user_id(&self, username: &str) -> Option<[u8; 16]>;
 
     /// Persist new SCRAM credentials (salt/stored_key/server_key/kdf_params)
-    /// for an existing user, atomically bumping `tickets_invalid_before_ns`
-    /// in the same transaction (spec §12.5.3: proof-of-old-password success
-    /// must invalidate every outstanding resumption ticket for this user,
-    /// with no window where the new credentials are durable but the old
-    /// tickets are still honoured). Returns `true` if the user was found and
-    /// updated, `Err` if the user does not exist.
+    /// for an existing user, atomically applying `active_keys` and bumping
+    /// `tickets_invalid_before_ns` in the same transaction (spec §12.5.3:
+    /// proof-of-old-password success must invalidate every outstanding
+    /// resumption ticket for this user, with no window where the new
+    /// credentials are durable but the old tickets are still honoured).
+    /// Returns `true` if the user was found and updated, `Err` if the user
+    /// does not exist.
     fn update_credentials(
         &self,
         username: &str,
-        new_salt: [u8; limits::SALT_BYTES],
-        new_stored_key: StoredKey,
-        new_server_key: [u8; 32],
-        new_kdf_params: KdfParams,
+        new: ChangePwApply,
+        active_keys: ActiveKeys,
         now_ns: u64,
     ) -> Result<bool>;
 }
@@ -370,18 +380,17 @@ impl UserDirectory for InMemoryUserDirectory {
     fn update_credentials(
         &self,
         username: &str,
-        new_salt: [u8; limits::SALT_BYTES],
-        new_stored_key: StoredKey,
-        new_server_key: [u8; 32],
-        new_kdf_params: KdfParams,
+        new: ChangePwApply,
+        // This directory holds no login keys.
+        _active_keys: ActiveKeys,
         now_ns: u64,
     ) -> Result<bool> {
         if let Some(mut entry) = self.by_name.get_mut(username) {
             let (_uid, record) = entry.value_mut();
-            record.salt = new_salt;
-            record.stored_key = new_stored_key;
-            record.server_key = Zeroizing::new(new_server_key);
-            record.kdf_params = new_kdf_params;
+            record.salt = new.salt;
+            record.stored_key = new.stored_key;
+            record.server_key = new.server_key;
+            record.kdf_params = new.kdf_params;
             if now_ns > record.tickets_invalid_before_ns {
                 record.tickets_invalid_before_ns = now_ns;
             }

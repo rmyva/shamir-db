@@ -18,9 +18,11 @@
 //!   comparison is ORDERING-only territory;
 //! - ordering (`<`, `>`, sort) keeps the lossy `f64` path, untouched.
 //!
-//! Stored-data note (documented v1 projection, RV-TYPES-F28FAFBF): records
-//! on disk serialise `Dec`/`Big` as their decimal STRING, so a GROUP BY /
-//! DISTINCT over STORED bytes sees them as `Str` and groups them as strings.
+//! Stored-data note (documented v1 projection, RV-TYPES-F28FAFBF): a `u64`
+//! above `i64::MAX` is stored as a uint64 and reads as `Big`. Records on disk
+//! serialise `Dec` and any other `Big` as their decimal STRING (so did earlier
+//! versions for an updated large integer), so a GROUP BY / DISTINCT over those
+//! STORED bytes sees `Str` and groups them as strings.
 //! A filter / FK comparison of a stored string against a TYPED `Dec`/`Big`
 //! literal parses the string exactly and applies this rule. The exact
 //! numeric classes above apply to the in-memory (type-preserving) path; see
@@ -189,8 +191,7 @@ pub fn decimal_exact_parts(d: &Decimal) -> (i128, u32) {
     (n.mantissa(), n.scale())
 }
 
-// Stored-data note: see the module docs (stored `Big`/`Dec` group/match as
-// strings until D2).
+// Stored-data note: see the module docs (a stored string groups as a string).
 
 /// The ONE numeric equality rule over `Value<K>` scalars — the predicate
 /// the engine uses wherever it decides `==` (filter Eq/Ne, dynamic IN,

@@ -86,9 +86,7 @@ async fn function_chmod_does_not_restore_owner_from_concurrent_chown() {
             .build()
             .expect("build chown"),
     );
-    let chown_request = chown_batch
-        .to_request_via_msgpack()
-        .expect("encode chown request");
+    let chown_request = chown_batch.try_build().expect("encode chown request");
     let chown_db = shamir.clone();
     let chown = tokio::spawn(async move {
         chown_db
@@ -108,9 +106,7 @@ async fn function_chmod_does_not_restore_owner_from_concurrent_chown() {
             .build()
             .expect("build chmod"),
     );
-    let chmod_request = chmod_batch
-        .to_request_via_msgpack()
-        .expect("encode chmod request");
+    let chmod_request = chmod_batch.try_build().expect("encode chmod request");
     let chmod_db = shamir.clone();
     let chmod = tokio::spawn(async move {
         chmod_db
@@ -263,9 +259,7 @@ async fn function_chmod_rechecks_manage_after_concurrent_admin_chown() {
             .build()
             .expect("build chown"),
     );
-    let chown_request = chown_batch
-        .to_request_via_msgpack()
-        .expect("encode chown request");
+    let chown_request = chown_batch.try_build().expect("encode chown request");
     let chown_db = shamir.clone();
     let chown = tokio::spawn(async move {
         chown_db
@@ -288,9 +282,7 @@ async fn function_chmod_rechecks_manage_after_concurrent_admin_chown() {
             .build()
             .expect("build chmod"),
     );
-    let chmod_request = chmod_batch
-        .to_request_via_msgpack()
-        .expect("encode chmod request");
+    let chmod_request = chmod_batch.try_build().expect("encode chmod request");
     let chmod_db = shamir.clone();
     let chmod = tokio::spawn(async move {
         chmod_db
@@ -346,9 +338,7 @@ async fn function_chown_rechecks_manage_after_concurrent_owner_chown() {
             .build()
             .expect("build first chown"),
     );
-    let first_request = first_batch
-        .to_request_via_msgpack()
-        .expect("encode first chown request");
+    let first_request = first_batch.try_build().expect("encode first chown request");
     let first_db = shamir.clone();
     let first_chown = tokio::spawn(async move {
         first_db
@@ -372,7 +362,7 @@ async fn function_chown_rechecks_manage_after_concurrent_owner_chown() {
             .expect("build second chown"),
     );
     let second_request = second_batch
-        .to_request_via_msgpack()
+        .try_build()
         .expect("encode second chown request");
     let second_db = shamir.clone();
     let second_chown = tokio::spawn(async move {

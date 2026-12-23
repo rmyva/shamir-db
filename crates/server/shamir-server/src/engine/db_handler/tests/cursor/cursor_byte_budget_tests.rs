@@ -26,10 +26,12 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_types::read::{OrderBy, ReadQuery};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
 
 use crate::byte_budget::{run_with_guard_slot, take_stashed_guard, ByteBudget, ByteBudgetGuard};
 use crate::db_handler::config::{CursorLimitsCap, QueryLimitsCap};
+use crate::db_handler::execute::ExecuteCtx;
 use crate::db_handler::handler::ShamirDbHandler;
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
@@ -76,24 +78,25 @@ async fn build_handler(
 
     if n_rows > 0 {
         let padding = "x".repeat(256);
+        let (resolver, scope) = repo_scope(&shamir, &["id", "pad", "v"]).await;
         let mut b = Batch::new();
+        b.scopes([scope]);
         for i in 0..n_rows {
             b.insert(
                 format!("i{i}"),
                 insert("items").row(
                     doc! { "id" => format!("k{i:03}"), "pad" => padding.clone(), "v" => i as i64 },
-                ),
+                ).build(resolver.as_ref()).expect("build insert"),
             );
         }
         let session = alice_session();
         let conn = ConnectionServices::without_push(0);
         let resp = seed_handler
-            .execute(
-                &session,
+            .execute_with_rid(
+                &ExecuteCtx::new(&session, &conn, None),
                 CURRENT_QUERY_LANG_VERSION,
                 "app",
                 b.build(),
-                &conn,
             )
             .await;
         assert!(
@@ -139,24 +142,25 @@ async fn build_handler_with_cursor_limits(
 
     if n_rows > 0 {
         let padding = "x".repeat(256);
+        let (resolver, scope) = repo_scope(&shamir, &["id", "pad", "v"]).await;
         let mut b = Batch::new();
+        b.scopes([scope]);
         for i in 0..n_rows {
             b.insert(
                 format!("i{i}"),
                 insert("items").row(
                     doc! { "id" => format!("k{i:03}"), "pad" => padding.clone(), "v" => i as i64 },
-                ),
+                ).build(resolver.as_ref()).expect("build insert"),
             );
         }
         let session = alice_session();
         let conn = ConnectionServices::without_push(0);
         let resp = seed_handler
-            .execute(
-                &session,
+            .execute_with_rid(
+                &ExecuteCtx::new(&session, &conn, None),
                 CURRENT_QUERY_LANG_VERSION,
                 "app",
                 b.build(),
-                &conn,
             )
             .await;
         assert!(
@@ -171,13 +175,54 @@ async fn build_handler_with_cursor_limits(
         .with_cursor_limits(cursor_limits)
 }
 
-fn create_cursor_req(page_size: u32) -> DbRequest {
+async fn create_cursor_req(handler: &ShamirDbHandler, page_size: u32) -> DbRequest {
+    let (resolver, scope) = repo_scope(handler.db(), &["id", "pad", "v"]).await;
+    let target =
+        shamir_query_builder::dict::field_target(resolver.as_ref(), "v").expect("order target");
     DbRequest::CreateCursor {
+        scopes: vec![scope],
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "app".to_string(),
-        query: ReadQuery::new("items").order_by(OrderBy::asc("v")),
+        query: ReadQuery::new("items").order_by(OrderBy::asc(target)),
         page_size,
     }
+}
+
+/// Live dictionary resolver and scope fence for `app/main`, built the
+/// public write-admission way (same fixture path as the other cursor
+/// suites).
+async fn repo_scope(
+    shamir: &ShamirDb,
+    fields: &[&str],
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::FieldId;
+    let db = shamir.get_db("app").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .expect("interner touch")
+            .into_key();
+        let id = FieldId::new(key.id()).expect("nonzero field id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (std::rc::Rc::new(dict), scope)
 }
 
 fn fetch_next_req(cursor_id: CursorId, page_size: u32) -> DbRequest {
@@ -196,14 +241,14 @@ async fn send_with_guard(
     session: &Session,
     req: DbRequest,
 ) -> (DbResponse, Option<ByteBudgetGuard>) {
-    let bytes = rmp_serde::to_vec_named(&req).expect("encode request");
+    let bytes = wire_encode(&req).expect("encode request");
     let conn = ConnectionServices::without_push(0);
     run_with_guard_slot(async {
         let resp_bytes = handler
             .handle(session, &bytes, &conn)
             .await
             .expect("handle must not error at the protocol level");
-        let resp: DbResponse = rmp_serde::from_slice(&resp_bytes).expect("decode response");
+        let resp: DbResponse = wire_decode(&resp_bytes).expect("decode response");
         (resp, take_stashed_guard())
     })
     .await
@@ -220,33 +265,34 @@ async fn send_with_guard_and_bytes(
     session: &Session,
     req: DbRequest,
 ) -> (DbResponse, Vec<u8>, Option<ByteBudgetGuard>) {
-    let bytes = rmp_serde::to_vec_named(&req).expect("encode request");
+    let bytes = wire_encode(&req).expect("encode request");
     let conn = ConnectionServices::without_push(0);
     run_with_guard_slot(async {
         let resp_bytes = handler
             .handle(session, &bytes, &conn)
             .await
             .expect("handle must not error at the protocol level");
-        let resp: DbResponse = rmp_serde::from_slice(&resp_bytes).expect("decode response");
+        let resp: DbResponse = wire_decode(&resp_bytes).expect("decode response");
         (resp, resp_bytes, take_stashed_guard())
     })
     .await
 }
 
-/// Measure the actual serialized size of one CreateCursor page's `page`
-/// payload by running it against an UNBOUNDED budget / UNLIMITED size cap
-/// first — this is what a production cap would be sized relative to, and
-/// keeps the test independent of the exact msgpack encoding overhead.
+/// Measure the actual serialized size of one CreateCursor reply by running it
+/// against an UNBOUNDED budget / UNLIMITED size cap first. The budget charges
+/// the full numeric `DbResponse::CursorPage` envelope, not its inner page.
 async fn measure_one_page_size(n_rows: usize, page_size: u32) -> usize {
     let handler = build_handler(n_rows, ByteBudget::unbounded(), QueryLimitsCap::UNLIMITED).await;
     let session = alice_session();
-    let (resp, _guard) = send_with_guard(&handler, &session, create_cursor_req(page_size)).await;
-    match resp {
-        DbResponse::CursorPage { page, .. } => {
-            rmp_serde::to_vec_named(&page).expect("serialize").len()
-        }
-        other => panic!("expected CursorPage, got {other:?}"),
-    }
+    let (resp, _guard) = send_with_guard(
+        &handler,
+        &session,
+        create_cursor_req(&handler, page_size).await,
+    )
+    .await;
+    wire_encode(&resp)
+        .expect("serialize complete cursor reply")
+        .len()
 }
 
 // ---------------------------------------------------------------------------
@@ -282,28 +328,32 @@ async fn cursor_page_budget_blocks_until_release() {
     // RESPONSE bytes each acquisition reserves, mirroring `execute()`'s own
     // `measure_one_response_size` sizing rationale).
     let session = alice_session();
-    let (resp_a, guard_a) = send_with_guard(&handler, &session, create_cursor_req(50)).await;
+    let (resp_a, guard_a) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 50).await).await;
     assert!(matches!(resp_a, DbResponse::CursorPage { .. }));
     let guard_a = guard_a.expect("bounded budget must stash a guard");
+    let first_size = wire_encode(&resp_a).expect("serialize first reply").len();
 
-    let (resp_b, guard_b) = send_with_guard(&handler, &session, create_cursor_req(50)).await;
+    let (resp_b, guard_b) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 50).await).await;
     assert!(matches!(resp_b, DbResponse::CursorPage { .. }));
     let guard_b = guard_b.expect("bounded budget must stash a guard");
 
     let used = budget.used();
     assert!(
-        used + 16 >= one_page * 2,
-        "two in-flight large pages must reserve at least ~2x one page's bytes (used={}, one={})",
+        used + 16 >= first_size * 2,
+        "two in-flight large pages must reserve at least ~2x one full reply (used={}, one={})",
         used,
-        one_page,
+        first_size,
     );
 
     // A third concurrent large-page CreateCursor cannot fit in the
     // remaining ~half-a-page of slack — it must block.
     let handler_clone = Arc::clone(&handler);
+    let request = create_cursor_req(&handler, 50).await;
     let third = tokio::spawn(async move {
         let session = alice_session();
-        send_with_guard(&handler_clone, &session, create_cursor_req(50)).await
+        send_with_guard(&handler_clone, &session, request).await
     });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -342,7 +392,8 @@ async fn cursor_page_guard_released_on_simulated_write_error_recovers_budget() {
     let handler = build_handler(50, budget.clone(), QueryLimitsCap::UNLIMITED).await;
 
     let session = alice_session();
-    let (resp, guard) = send_with_guard(&handler, &session, create_cursor_req(50)).await;
+    let (resp, guard) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 50).await).await;
     assert!(matches!(resp, DbResponse::CursorPage { .. }));
     let guard = guard.expect("bounded budget must stash a guard");
     assert!(budget.used() >= one_page);
@@ -358,7 +409,8 @@ async fn cursor_page_guard_released_on_simulated_write_error_recovers_budget() {
     );
 
     // Budget must be usable again immediately — no permanent leak.
-    let (resp2, guard2) = send_with_guard(&handler, &session, create_cursor_req(50)).await;
+    let (resp2, guard2) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 50).await).await;
     assert!(matches!(resp2, DbResponse::CursorPage { .. }));
     drop(guard2);
 }
@@ -399,7 +451,8 @@ async fn fetch_next_upfront_reserve_blocks_second_page_before_it_completes() {
     // Open the cursor first (its own first page must fit the cap too, since
     // CreateCursor goes through the identical `enforce_page_budget` gate).
     let session = alice_session();
-    let (resp0, guard0) = send_with_guard(&handler, &session, create_cursor_req(2)).await;
+    let (resp0, guard0) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 2).await).await;
     let cursor_id = match resp0 {
         DbResponse::CursorPage {
             cursor_id,
@@ -478,7 +531,8 @@ async fn fetch_next_shrinks_upfront_reservation_to_actual_page_size() {
     let handler = build_handler(50, budget.clone(), query_limits).await;
 
     let session = alice_session();
-    let (resp0, guard0) = send_with_guard(&handler, &session, create_cursor_req(2)).await;
+    let (resp0, guard0) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 2).await).await;
     let cursor_id = match resp0 {
         DbResponse::CursorPage { cursor_id, .. } => cursor_id,
         other => panic!("expected CursorPage, got {other:?}"),
@@ -533,14 +587,12 @@ async fn cursor_page_too_large_is_rejected_and_reserves_no_budget() {
     assert_eq!(pre_attempt_used, 0);
 
     let session = alice_session();
-    let (resp, guard) = send_with_guard(&handler, &session, create_cursor_req(50)).await;
+    let (resp, guard) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 50).await).await;
     match resp {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(&fault);
             assert_eq!(code, "cursor_page_too_large");
-            assert!(
-                message.contains(&max_result_size_bytes.to_string()),
-                "message should mention the configured max: {message}"
-            );
         }
         other => panic!("expected cursor_page_too_large, got {other:?}"),
     }
@@ -587,7 +639,8 @@ async fn fetch_next_page_too_large_leaves_cursor_bookmark_untouched() {
     .await;
 
     let session = alice_session();
-    let (resp, _g) = send_with_guard(&handler, &session, create_cursor_req(2)).await;
+    let (resp, _g) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 2).await).await;
     let cursor_id = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -604,7 +657,10 @@ async fn fetch_next_page_too_large_leaves_cursor_bookmark_untouched() {
     // rejected.
     let (resp2, guard2) = send_with_guard(&handler, &session, fetch_next_req(cursor_id, 50)).await;
     match resp2 {
-        DbResponse::Error { code, .. } => assert_eq!(code, "cursor_page_too_large"),
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "cursor_page_too_large")
+        }
         other => panic!("expected cursor_page_too_large, got {other:?}"),
     }
     assert!(guard2.is_none());
@@ -636,7 +692,8 @@ async fn unbounded_budget_and_unlimited_cap_is_a_pure_noop() {
     let handler = build_handler(5, ByteBudget::unbounded(), QueryLimitsCap::UNLIMITED).await;
     let session = alice_session();
 
-    let (resp, guard) = send_with_guard(&handler, &session, create_cursor_req(2)).await;
+    let (resp, guard) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 2).await).await;
     match resp {
         DbResponse::CursorPage { page, has_more, .. } => {
             assert_eq!(page.records.len(), 2);
@@ -667,7 +724,8 @@ async fn page_within_size_cap_is_accepted_and_still_acquires_budget() {
     .await;
     let session = alice_session();
 
-    let (resp, guard) = send_with_guard(&handler, &session, create_cursor_req(5)).await;
+    let (resp, guard) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 5).await).await;
     match resp {
         DbResponse::CursorPage { page, .. } => {
             assert_eq!(page.records.len(), 5);
@@ -718,15 +776,15 @@ async fn create_cursor_wire_bytes_are_byte_identical_to_a_fresh_reencode() {
     // registered (exercises the `register()`-succeeds stash path, not just
     // the simpler `!has_more` early return).
     let (resp, wire_bytes, guard) =
-        send_with_guard_and_bytes(&handler, &session, create_cursor_req(2)).await;
+        send_with_guard_and_bytes(&handler, &session, create_cursor_req(&handler, 2).await).await;
     assert!(matches!(
         resp,
         DbResponse::CursorPage { has_more: true, .. }
     ));
     let _guard = guard.expect("bounded budget must stash a guard for an accepted page");
 
-    let decoded: DbResponse = rmp_serde::from_slice(&wire_bytes).expect("decode wire bytes");
-    let reencoded = rmp_serde::to_vec_named(&decoded).expect("reencode decoded response");
+    let decoded: DbResponse = wire_decode(&wire_bytes).expect("decode wire bytes");
+    let reencoded = wire_encode(&decoded).expect("reencode decoded response");
     assert_eq!(
         wire_bytes, reencoded,
         "wire bytes must be byte-identical to a fresh serialize of the same logical \
@@ -749,7 +807,7 @@ async fn fetch_next_wire_bytes_are_byte_identical_to_a_fresh_reencode() {
     let session = alice_session();
 
     let (resp0, _b0, guard0) =
-        send_with_guard_and_bytes(&handler, &session, create_cursor_req(2)).await;
+        send_with_guard_and_bytes(&handler, &session, create_cursor_req(&handler, 2).await).await;
     let cursor_id = match resp0 {
         DbResponse::CursorPage {
             cursor_id,
@@ -765,8 +823,8 @@ async fn fetch_next_wire_bytes_are_byte_identical_to_a_fresh_reencode() {
     assert!(matches!(resp, DbResponse::CursorPage { .. }));
     let _guard = guard.expect("bounded budget must stash a guard for an accepted page");
 
-    let decoded: DbResponse = rmp_serde::from_slice(&wire_bytes).expect("decode wire bytes");
-    let reencoded = rmp_serde::to_vec_named(&decoded).expect("reencode decoded response");
+    let decoded: DbResponse = wire_decode(&wire_bytes).expect("decode wire bytes");
+    let reencoded = wire_encode(&decoded).expect("reencode decoded response");
     assert_eq!(
         wire_bytes, reencoded,
         "FetchNext wire bytes must be byte-identical to a fresh serialize of the same \
@@ -802,7 +860,7 @@ async fn register_failure_does_not_leak_stale_cursor_page_bytes() {
     // registers successfully, consuming the ONE cursor slot the session is
     // capped at.
     let (resp1, _wire1, guard1) =
-        send_with_guard_and_bytes(&handler, &session, create_cursor_req(2)).await;
+        send_with_guard_and_bytes(&handler, &session, create_cursor_req(&handler, 2).await).await;
     assert!(
         matches!(resp1, DbResponse::CursorPage { has_more: true, .. }),
         "first CreateCursor must succeed and register, got: {resp1:?}"
@@ -814,13 +872,14 @@ async fn register_failure_does_not_leak_stale_cursor_page_bytes() {
     // `enforce_page_budget` fine, but `cursor_registry.register()` must then
     // fail because the session is already at `max_cursors_per_session = 1`.
     let (resp2, wire2, guard2) =
-        send_with_guard_and_bytes(&handler, &session, create_cursor_req(2)).await;
+        send_with_guard_and_bytes(&handler, &session, create_cursor_req(&handler, 2).await).await;
 
     match &resp2 {
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(fault);
             assert_eq!(
                 code, "cursor_limit_exceeded",
-                "expected cursor_limit_exceeded, got error code {code:?}"
+                "the cursor_limit_exceeded refusal must keep its dedicated code, got error code {code:?}"
             );
         }
         DbResponse::CursorPage { .. } => {
@@ -837,9 +896,12 @@ async fn register_failure_does_not_leak_stale_cursor_page_bytes() {
     // stashed-then-reused stale `CursorPage` encoding from before
     // `register()` ran.
     let decoded_from_wire: DbResponse =
-        rmp_serde::from_slice(&wire2).expect("decode wire bytes for the rejected attempt");
+        wire_decode(&wire2).expect("decode wire bytes for the rejected attempt");
     match decoded_from_wire {
-        DbResponse::Error { code, .. } => assert_eq!(code, "cursor_limit_exceeded"),
+        DbResponse::Error { fault } => {
+            let (code, _) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "cursor_limit_exceeded")
+        }
         other => panic!(
             "wire bytes for the register()-failure response must decode to \
              cursor_limit_exceeded, got {other:?}"

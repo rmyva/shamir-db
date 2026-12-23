@@ -94,7 +94,7 @@ updated once both are fixed here).
 cargo fmt -p shamir-engine -- --check
 cargo clippy -p shamir-engine --all-targets -- -D warnings
 ./scripts/test.sh -p shamir-engine --full
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine --bench p1099_touched_probe
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-engine --bench p1099_touched_probe
 ```
 
 All must pass clean. Report real before/after bench numbers for the new

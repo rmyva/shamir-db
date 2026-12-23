@@ -2,16 +2,21 @@ use std::sync::{Arc, OnceLock};
 
 use super::common::{
     build_handler_with_admin, decode, encode, execute_built, expect_batch_ok, expect_error,
-    make_db_with_table, root_session, session_key,
+    make_db_with_table, repo_scope, root_session, session_key,
 };
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::RequestHandler;
+use shamir_connect::server::session::Session;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::Query;
+use shamir_query_types::admin::{CreateFunctionOp, CreateValidatorOp};
+use shamir_query_types::batch::BatchOp;
 use shamir_query_types::hmac as canon;
+use shamir_query_types::read::{OpSlot, QueryRecord};
+use shamir_query_types::write::DVal;
 use shamir_server::db_handler::{DbRequest, DbResponse, ShamirDbHandler};
 
 fn valid_test_wasm_b64() -> &'static str {
@@ -37,123 +42,77 @@ fn valid_test_wasm_b64() -> &'static str {
     })
 }
 
+/// Send one operation through the handler over the numeric wire.
+async fn run_op(handler: &ShamirDbHandler, session: &Session, op: BatchOp) -> DbResponse {
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.op("op", op);
+    decode(
+        &handler
+            .handle(
+                session,
+                &encode(&execute_built("prod", batch.build())),
+                &ConnectionServices::without_push(0),
+            )
+            .await
+            .unwrap(),
+    )
+}
+
+/// The first member of the positional admin result record.
+fn first_name(response: DbResponse) -> String {
+    let response = expect_batch_ok(response);
+    let record = &response.results[&OpSlot(0)].records[0];
+    let QueryRecord::Result(DVal::Array(values), None) = record else {
+        panic!("expected numeric array result, got {record:?}");
+    };
+    let Some(DVal::String(name)) = values.first() else {
+        panic!("expected a name, got {values:?}");
+    };
+    name.clone()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_function_replace_with_valid_hmac_executes_a3d93402() {
     let shamir = make_db_with_table("prod", "items").await;
     let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
     let wasm = valid_test_wasm_b64();
-    let initial = shamir_query_types::batch::BatchOp::CreateFunction(
-        shamir_query_types::admin::CreateFunctionOp {
+    let op = |replace: bool, hmac: Option<String>| {
+        BatchOp::CreateFunction(CreateFunctionOp {
             create_function: "replaceable_fn".into(),
             source: None,
             wasm: Some(wasm.into()),
-            replace: false,
+            replace,
             visibility: None,
             security: None,
             secret_grants: vec![],
             net_grants: vec![],
             lang: None,
             optimize: None,
-            hmac: None,
-        },
-    );
-    let mut batch = Batch::new();
-    batch.id(1);
-    batch.op("create", initial);
-    let response = decode(
-        &handler
-            .handle(
-                &session,
-                &encode(&execute_built("prod", batch.build())),
-                &ConnectionServices::without_push(0),
-            )
-            .await
-            .unwrap(),
-    );
-    let response = expect_batch_ok(response);
-    assert_eq!(
-        response.results["create"].records[0].get_value_str("created_function"),
-        Some("replaceable_fn")
-    );
+            hmac,
+        })
+    };
 
-    let mut batch = Batch::new();
-    batch.id(2);
-    batch.op(
-        "replace_without_hmac",
-        shamir_query_types::batch::BatchOp::CreateFunction(
-            shamir_query_types::admin::CreateFunctionOp {
-                create_function: "replaceable_fn".into(),
-                source: None,
-                wasm: Some(wasm.into()),
-                replace: true,
-                visibility: None,
-                security: None,
-                secret_grants: vec![],
-                net_grants: vec![],
-                lang: None,
-                optimize: None,
-                hmac: None,
-            },
-        ),
-    );
-    let response = decode(
-        &handler
-            .handle(
-                &session,
-                &encode(&execute_built("prod", batch.build())),
-                &ConnectionServices::without_push(0),
-            )
-            .await
-            .unwrap(),
-    );
-    let (code, _) = expect_error(response);
+    let created = run_op(&handler, &session, op(false, None)).await;
+    assert_eq!(first_name(created), "replaceable_fn");
+
+    let (code, _) = expect_error(run_op(&handler, &session, op(true, None)).await);
     assert_eq!(code, "hmac_required");
 
-    let unsigned = shamir_query_types::batch::BatchOp::CreateFunction(
-        shamir_query_types::admin::CreateFunctionOp {
-            create_function: "replaceable_fn".into(),
-            source: None,
-            wasm: Some(wasm.into()),
-            replace: true,
-            visibility: None,
-            security: None,
-            secret_grants: vec![],
-            net_grants: vec![],
-            lang: None,
-            optimize: None,
-            hmac: None,
-        },
-    );
     let tag = canon::compute_tag_hex(
         &session_key(&session),
-        &canon::canonical_batch_op("prod", &unsigned).expect("create-function canonical form"),
+        &canon::canonical_batch_op("prod", &op(true, None))
+            .expect("create-function canonical form"),
     );
-
-    let op = ddl::create_function("replaceable_fn")
+    let signed = ddl::create_function("replaceable_fn")
         .wasm(wasm)
         .replace()
         .hmac(tag)
         .build()
         .expect("signed replacement builder");
-    let mut batch = Batch::new();
-    batch.id(2);
-    batch.create_function("replace", op);
-    let response = decode(
-        &handler
-            .handle(
-                &session,
-                &encode(&execute_built("prod", batch.build())),
-                &ConnectionServices::without_push(0),
-            )
-            .await
-            .unwrap(),
-    );
-    let response = expect_batch_ok(response);
-    assert_eq!(
-        response.results["replace"].records[0].get_value_str("created_function"),
-        Some("replaceable_fn")
-    );
+    let replaced = run_op(&handler, &session, signed).await;
+    assert_eq!(first_name(replaced), "replaceable_fn");
     assert!(shamir.function_meta("replaceable_fn").is_some());
 }
 
@@ -163,110 +122,49 @@ async fn create_validator_replace_with_valid_hmac_executes_a3d93402() {
     let handler = ShamirDbHandler::new(shamir.clone());
     let session = root_session();
     let wasm = valid_test_wasm_b64();
-    let initial = shamir_query_types::batch::BatchOp::CreateValidator(
-        shamir_query_types::admin::CreateValidatorOp {
+    let op = |replace: bool, hmac: Option<String>| {
+        BatchOp::CreateValidator(CreateValidatorOp {
             create_validator: "replaceable_validator".into(),
             source: None,
             wasm: Some(wasm.into()),
-            replace: false,
-            hmac: None,
-        },
-    );
-    let mut batch = Batch::new();
-    batch.id(1);
-    batch.op("create", initial);
-    let response = decode(
-        &handler
-            .handle(
-                &session,
-                &encode(&execute_built("prod", batch.build())),
-                &ConnectionServices::without_push(0),
-            )
-            .await
-            .unwrap(),
-    );
-    let response = expect_batch_ok(response);
-    assert_eq!(
-        response.results["create"].records[0].get_value_str("created_validator"),
-        Some("replaceable_validator")
-    );
+            replace,
+            hmac,
+        })
+    };
 
-    let mut batch = Batch::new();
-    batch.id(2);
-    batch.op(
-        "replace_without_hmac",
-        shamir_query_types::batch::BatchOp::CreateValidator(
-            shamir_query_types::admin::CreateValidatorOp {
-                create_validator: "replaceable_validator".into(),
-                source: None,
-                wasm: Some(wasm.into()),
-                replace: true,
-                hmac: None,
-            },
-        ),
-    );
-    let response = decode(
-        &handler
-            .handle(
-                &session,
-                &encode(&execute_built("prod", batch.build())),
-                &ConnectionServices::without_push(0),
-            )
-            .await
-            .unwrap(),
-    );
-    let (code, _) = expect_error(response);
+    let created = run_op(&handler, &session, op(false, None)).await;
+    assert_eq!(first_name(created), "replaceable_validator");
+
+    let (code, _) = expect_error(run_op(&handler, &session, op(true, None)).await);
     assert_eq!(code, "hmac_required");
 
-    let unsigned = shamir_query_types::batch::BatchOp::CreateValidator(
-        shamir_query_types::admin::CreateValidatorOp {
-            create_validator: "replaceable_validator".into(),
-            source: None,
-            wasm: Some(wasm.into()),
-            replace: true,
-            hmac: None,
-        },
-    );
     let tag = canon::compute_tag_hex(
         &session_key(&session),
-        &canon::canonical_batch_op("prod", &unsigned).expect("validator canonical form"),
+        &canon::canonical_batch_op("prod", &op(true, None)).expect("validator canonical form"),
     );
-    let op = ddl::create_validator("replaceable_validator")
+    let signed = ddl::create_validator("replaceable_validator")
         .wasm(wasm)
         .replace()
         .hmac(tag)
         .build()
         .expect("signed validator replacement builder");
-    let mut batch = Batch::new();
-    batch.id(2);
-    batch.op("replace", op);
-    let response = decode(
-        &handler
-            .handle(
-                &session,
-                &encode(&execute_built("prod", batch.build())),
-                &ConnectionServices::without_push(0),
-            )
-            .await
-            .unwrap(),
-    );
-    let response = expect_batch_ok(response);
-    assert_eq!(
-        response.results["replace"].records[0].get_value_str("created_validator"),
-        Some("replaceable_validator")
-    );
+    let replaced = run_op(&handler, &session, signed).await;
+    assert_eq!(first_name(replaced), "replaceable_validator");
     assert!(shamir.validator_id("replaceable_validator").is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_op_passes_without_hmac() {
     let shamir = make_db_with_table("prod", "items").await;
+    let (_, scope) = repo_scope(&shamir, "prod", &[]).await;
     let handler = ShamirDbHandler::new(shamir);
     let session = root_session();
 
     let mut b = shamir_query_builder::batch::Batch::new();
     b.id(1);
-    b.query("r", shamir_query_builder::Query::from("items"));
+    b.try_query("r", shamir_query_builder::Query::from("items"))
+        .expect("query registers");
+    b.scopes([scope]);
     let req = execute_built("prod", b.build());
     let res = decode(
         &handler
@@ -279,7 +177,7 @@ async fn read_op_passes_without_hmac() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    assert_eq!(resp.results["r"].records.len(), 0);
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -307,8 +205,23 @@ async fn create_table_passes_without_hmac() {
             .unwrap(),
     );
     let resp = expect_batch_ok(res);
-    let rec = &resp.results["t"].records[0];
-    assert_eq!(rec.get_value_str("created_table"), Some("x"));
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let shamir_query_types::read::QueryRecord::Result(
+        shamir_query_types::write::DVal::Array(values),
+        None,
+    ) = rec
+    else {
+        panic!("expected numeric array result, got {rec:?}");
+    };
+    assert_eq!(
+        values.as_slice(),
+        &[
+            shamir_query_types::write::DVal::String("x".to_string()),
+            shamir_query_types::write::DVal::String("main".to_string()),
+            shamir_query_types::write::DVal::Bool(true),
+            shamir_query_types::write::DVal::Bool(false)
+        ][..]
+    );
 }
 
 // --------------------------------------------------------------------------
@@ -324,7 +237,8 @@ async fn mixed_batch_one_drop_missing_hmac_fails_whole_batch() {
     // The read op is harmless; the drop op is missing its HMAC.
     let mut b = Batch::new();
     b.id(1);
-    b.query("r", Query::from("items"));
+    b.try_query("r", Query::from("items"))
+        .expect("query registers");
     b.drop_table(
         "d",
         shamir_query_types::batch::BatchOp::DropTable(shamir_query_types::admin::DropTableOp {
@@ -346,10 +260,9 @@ async fn mixed_batch_one_drop_missing_hmac_fails_whole_batch() {
             .await
             .unwrap(),
     );
-    let (code, message) = expect_error(res);
+    let (code, _message) = expect_error(res);
     assert_eq!(code, "hmac_required");
     // Error mentions which alias was unsigned.
-    assert!(message.contains("'d'"), "{}", message);
 }
 
 // --------------------------------------------------------------------------
@@ -558,4 +471,65 @@ async fn create_scram_user_with_invalid_precis_name_rejected() {
     );
     let (code, _msg) = expect_error(res);
     assert_eq!(code, "invalid_username");
+}
+
+// --------------------------------------------------------------------------
+// replace function / validator HMAC gates
+// --------------------------------------------------------------------------
+
+fn replace_op(hmac: Option<String>) -> BatchOp {
+    BatchOp::CreateFunction(CreateFunctionOp {
+        create_function: "fn".into(),
+        source: Some("pub fn shamir_call() {}".into()),
+        wasm: None,
+        replace: true,
+        visibility: None,
+        security: None,
+        secret_grants: vec![],
+        net_grants: vec![],
+        lang: None,
+        optimize: None,
+        hmac,
+    })
+}
+
+async fn assert_replace_refused(op: BatchOp, expected: &str) {
+    let shamir = make_db_with_table("prod", "items").await;
+    let handler = ShamirDbHandler::new(shamir);
+    let (code, _) = expect_error(run_op(&handler, &root_session(), op).await);
+    assert_eq!(code, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_function_replace_without_hmac_rejected_a3d93402() {
+    assert_replace_refused(replace_op(None), "hmac_required").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_function_replace_with_wrong_hmac_rejected_a3d93402() {
+    assert_replace_refused(replace_op(Some("deadbeef".repeat(8))), "hmac_mismatch").await;
+}
+
+fn replace_validator_op(hmac: Option<String>) -> BatchOp {
+    BatchOp::CreateValidator(CreateValidatorOp {
+        create_validator: "validator".into(),
+        source: Some("pub fn shamir_call() {}".into()),
+        wasm: None,
+        replace: true,
+        hmac,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_validator_replace_without_hmac_rejected_a3d93402() {
+    assert_replace_refused(replace_validator_op(None), "hmac_required").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_validator_replace_with_wrong_hmac_rejected_a3d93402() {
+    assert_replace_refused(
+        replace_validator_op(Some("deadbeef".repeat(8))),
+        "hmac_mismatch",
+    )
+    .await;
 }

@@ -2,7 +2,7 @@
 
 # V5.2 Фаза B — quantization в TS-билдере + vitest + parity
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Реализуешь
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Реализуешь
 > ФАЗУ B листа #411 (V5.2). ТОЛЬКО TypeScript-клиент: провести опцию
 > `quantization` векторного индекса через TS query-builder + vitest-юниты +
 > parity с Rust wire. Фаза A (Rust core) УЖЕ закоммичена — НЕ трогай Rust.

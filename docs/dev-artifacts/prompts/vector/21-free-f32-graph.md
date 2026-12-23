@@ -2,7 +2,7 @@
 
 # V5-fix — освободить f32-граф после fit (SQ8 должен давать 4× память)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Реализуешь
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Реализуешь
 > задачу #418. Бенч #412 (`docs/dev-artifacts/benchmarks/vector/2026-07-05-quantization.md`)
 > вскрыл: SQ8 сейчас УВЕЛИЧИВАЕТ память (sq8 25.9 MiB > f32 15.7 MiB) — цель
 > квантизации не достигнута, потому что после fit f32-граф остаётся жив
@@ -69,7 +69,7 @@
   зелёные (пост-fit конкурентность + дроп графа — race-риск класса, что уже
   ловили в #411). `cargo clippy -p shamir-index --all-targets -- -D warnings`;
   `cargo fmt -p shamir-index -- --check`.
-- Бенч: `CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench` (forward-slash!), QUICK.
+- Бенч: `CARGO_TARGET_DIR=$DEV/.cargo-target-bench` (forward-slash!), QUICK.
 - Пиллары: lock-free (ArcSwapOption, guard/Arc не через await), RCU-дроп без UAF.
   Импорты в шапке. НЕ трогать код вне задачи (только f32-граф-владение + бенч/отчёт).
 - stray-логи в корне — ОТМЕТЬ, НЕ удаляй.

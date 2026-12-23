@@ -4,8 +4,8 @@
 
 # S.H.A.M.I.R. Database
 
-[![CI](https://github.com/PHPCraftdream/shamir-db/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/PHPCraftdream/shamir-db/actions/workflows/ci.yml)
-[![Supply-chain checks](https://github.com/PHPCraftdream/shamir-db/actions/workflows/supply-chain.yml/badge.svg?branch=master)](https://github.com/PHPCraftdream/shamir-db/actions/workflows/supply-chain.yml)
+[![CI](https://github.com/shamir-db/shamir-db/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/shamir-db/shamir-db/actions/workflows/ci.yml)
+[![Supply-chain checks](https://github.com/shamir-db/shamir-db/actions/workflows/supply-chain.yml/badge.svg?branch=master)](https://github.com/shamir-db/shamir-db/actions/workflows/supply-chain.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust 1.95.0](https://img.shields.io/badge/rust-1.95.0-orange.svg)](rust-toolchain.toml)
 

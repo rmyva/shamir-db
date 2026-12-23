@@ -3,9 +3,13 @@ use crate::query::batch::executor_traits::BatchResolver;
 use crate::query::batch::{BatchError, BatchOp, QueryEntry};
 use crate::query::filter::FilterValue;
 use shamir_collections::{TFxSet, TMap};
-use shamir_query_types::batch::{BatchLimits, BatchTreeVisitor, LimitKind};
+use shamir_query_types::batch::{
+    data_reads_event, reads_event, BatchLimits, BatchTreeVisitor, LimitKind,
+};
 use shamir_query_types::filter::Filter;
-use shamir_query_types::read::{ReadQuery, SelectExpr, SelectItem};
+use shamir_query_types::read::{OpSlot, ReadQuery, SelectExpr, SelectItem};
+use shamir_query_types::wire::codec::wire_decode;
+use shamir_query_types::write::DVal;
 use shamir_storage::error::DbError;
 
 /// Validate that all referenced tables exist before execution.
@@ -30,7 +34,7 @@ use shamir_storage::error::DbError;
 /// parsing the resolver's error text. Every non-read op is untouched
 /// (`code: None`, message unchanged).
 pub(in crate::query::batch) async fn validate_tables(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
     resolver: &dyn BatchResolver,
     limits: &BatchLimits,
     root_limits: &BatchLimits,
@@ -57,8 +61,14 @@ pub(in crate::query::batch) async fn validate_tables(
 
             if seen.insert(key) {
                 let is_read = matches!(&entry.op, BatchOp::Read(_));
-                let Err(error) = resolver.resolve(table_ref).await else {
-                    continue;
+                let error = match resolver.resolve(table_ref).await {
+                    Ok(table) => {
+                        if !resolver.name_still_authorized(table_ref, &table) {
+                            resolver.authorize_moved_name(table_ref, &table).await?;
+                        }
+                        continue;
+                    }
+                    Err(error) => error,
                 };
                 // A READ whose table is genuinely absent takes the shared
                 // refusal; a missing parent repository keeps the pre-parity
@@ -71,7 +81,7 @@ pub(in crate::query::batch) async fn validate_tables(
                     return Err(table_unavailable());
                 }
                 return Err(BatchError::QueryError {
-                    alias: alias.clone(),
+                    alias: alias.0.to_string(),
                     message: format!(
                         "Table '{}' in repo '{}' not found: {}",
                         table_ref.table, table_ref.repo, error
@@ -85,14 +95,14 @@ pub(in crate::query::batch) async fn validate_tables(
 }
 
 pub(in crate::query::batch) fn validate_pagination(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
     limits: &BatchLimits,
 ) -> Result<(), BatchError> {
     validate_pagination_with_root(queries, limits, limits)
 }
 
 fn validate_pagination_with_root(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
     limits: &BatchLimits,
     root_limits: &BatchLimits,
 ) -> Result<(), BatchError> {
@@ -141,7 +151,7 @@ fn validate_pagination_with_root(
 ///  - `created_repos`: set of repo names for `CreateRepo` ops (any table
 ///    inside that repo is implicitly "being created").
 pub(in crate::query::batch) fn tables_created_in_batch(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
 ) -> (TFxSet<String>, TFxSet<String>) {
     let mut created_tables = TFxSet::default();
     let mut created_repos = TFxSet::default();
@@ -163,12 +173,12 @@ pub(in crate::query::batch) fn tables_created_in_batch(
 }
 
 pub(in crate::query::batch) fn validate_abort_on_skip_scope(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
 ) -> Result<(), BatchError> {
     for visit in BatchTreeVisitor::new(queries) {
         if visit.entry.abort_on_skip {
             return Err(BatchError::query_coded(
-                visit.alias,
+                visit.op.0.to_string(),
                 "validation",
                 "abort_on_skip requires a single-call transactional batch",
             ));
@@ -180,11 +190,11 @@ pub(in crate::query::batch) fn validate_abort_on_skip_scope(
 /// Validate every executable filter/value/select-expression surface in all
 /// nested batch and foreach bodies in one iterative batch-tree walk.
 pub(in crate::query::batch) fn validate_executable_guards(
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
 ) -> Result<(), BatchError> {
     for visit in BatchTreeVisitor::new(queries) {
-        let alias = visit.alias;
-        validate_entry_surfaces(visit.entry, alias)?;
+        let alias = visit.op.0.to_string();
+        validate_entry_surfaces(visit.entry, &alias)?;
     }
     Ok(())
 }
@@ -229,14 +239,123 @@ fn validate_entry_surfaces(entry: &QueryEntry, alias: &str) -> Result<(), BatchE
     }
     for value in values {
         validate_value_surface(alias, value)?;
+        map_row_form_result(alias, crate::query::filter::check_value_row_forms(value))?;
     }
+    validate_row_forms(entry, alias)?;
+    validate_write_values(entry, alias)?;
     for expression in expressions {
         let depth = shamir_query_types::filter::check_select_expr_depth(expression);
-        map_guard_result(alias, depth)?;
+        map_depth_result(alias, depth)?;
         let patterns = crate::query::filter::check_select_expr_patterns(expression);
         map_guard_result(alias, patterns)?;
     }
+    refuse_event(entry, alias)
+}
+
+/// A delivery replaces its event references before the batch runs, so one
+/// that is still here has no value.
+fn refuse_event(entry: &QueryEntry, alias: &str) -> Result<(), BatchError> {
+    if reads_event(entry) {
+        return Err(event_refusal(alias));
+    }
     Ok(())
+}
+
+fn event_refusal(alias: &str) -> BatchError {
+    BatchError::query_coded(
+        alias,
+        "validation",
+        "the event of a subscription has a value only inside its batch or call delivery",
+    )
+}
+
+/// Refuses, before anything is read or written, a filter no row can answer.
+/// A read's WHERE is the table's to judge: a vector index may answer it.
+fn validate_row_forms(entry: &QueryEntry, alias: &str) -> Result<(), BatchError> {
+    let mut rows: Vec<&Filter> = entry.when.iter().collect();
+    match &entry.op {
+        BatchOp::Delete(delete) => rows.push(&delete.where_clause),
+        BatchOp::Update(update) => rows.extend(update.where_clause.iter()),
+        BatchOp::Subscribe(subscribe) => rows.extend(
+            subscribe
+                .subscribe
+                .iter()
+                .filter_map(|source| source.filter.as_ref()),
+        ),
+        BatchOp::Read(read) => {
+            if let Some(having) = read.group_by.as_ref().and_then(|g| g.having.as_ref()) {
+                map_row_form_result(alias, crate::query::filter::check_having_filter(having))?;
+            }
+        }
+        _ => {}
+    }
+    rows.into_iter().try_for_each(|filter| {
+        map_row_form_result(alias, crate::query::filter::check_row_filter(filter))
+    })
+}
+
+/// The values a write stores, and those a loop, sub-batch or call passes on:
+/// no row is read for them, so one that depends on a row is refused.
+fn validate_write_values(entry: &QueryEntry, alias: &str) -> Result<(), BatchError> {
+    match &entry.op {
+        BatchOp::Update(update) => check_write_value(alias, &update.set),
+        BatchOp::Set(set) => {
+            check_write_value(alias, &set.key)?;
+            check_write_value(alias, &set.value)
+        }
+        BatchOp::Insert(insert) => insert
+            .records_idmsgpack
+            .iter()
+            // Only a record with a msgpack ext byte can carry an executable.
+            .filter(|record| {
+                record
+                    .iter()
+                    .any(|byte| matches!(byte, 0xc7..=0xc9 | 0xd4..=0xd8))
+            })
+            // An undecodable record is refused by the insert itself.
+            .filter_map(|record| wire_decode::<DVal>(record.as_slice()).ok())
+            .try_for_each(|record| {
+                if data_reads_event(&record) {
+                    return Err(event_refusal(alias));
+                }
+                check_write_value(alias, &record)
+            }),
+        BatchOp::Batch(sub) => sub
+            .bind
+            .values()
+            .try_for_each(|value| check_rowless(alias, value, true)),
+        BatchOp::ForEach(for_each) => check_rowless(alias, &for_each.over, true),
+        // A call parameter has no document either: a `$ref` there was null.
+        BatchOp::Call(call) => call
+            .params
+            .iter()
+            .try_for_each(|value| check_rowless(alias, value, false)),
+        _ => Ok(()),
+    }
+}
+
+fn check_write_value(alias: &str, value: &DVal) -> Result<(), BatchError> {
+    match value {
+        DVal::Executable(value) => check_rowless(alias, value, true),
+        DVal::Map(map) => map
+            .values()
+            .try_for_each(|child| check_write_value(alias, child)),
+        DVal::Array(items) => items
+            .iter()
+            .try_for_each(|child| check_write_value(alias, child)),
+        _ => Ok(()),
+    }
+}
+
+fn check_rowless(alias: &str, value: &FilterValue, field_refs: bool) -> Result<(), BatchError> {
+    map_row_form_result(
+        alias,
+        crate::query::filter::check_rowless_value(value, field_refs),
+    )
+}
+
+fn map_row_form_result(alias: &str, result: Result<(), String>) -> Result<(), BatchError> {
+    result.map_err(|message| BatchError::query_coded(alias, "validation", message))
 }
 
 fn collect_read_surfaces<'a>(
@@ -264,7 +383,7 @@ fn collect_read_surfaces<'a>(
 }
 
 fn validate_filter_surface(alias: &str, filter: &Filter) -> Result<(), BatchError> {
-    map_guard_result(
+    map_depth_result(
         alias,
         shamir_query_types::filter::check_filter_depth(filter),
     )?;
@@ -272,7 +391,7 @@ fn validate_filter_surface(alias: &str, filter: &Filter) -> Result<(), BatchErro
 }
 
 fn validate_value_surface(alias: &str, value: &FilterValue) -> Result<(), BatchError> {
-    map_guard_result(
+    map_depth_result(
         alias,
         shamir_query_types::filter::check_filter_value_depth(value),
     )?;
@@ -280,6 +399,10 @@ fn validate_value_surface(alias: &str, value: &FilterValue) -> Result<(), BatchE
         alias,
         crate::query::filter::check_filter_value_patterns(value),
     )
+}
+
+fn map_depth_result(alias: &str, result: Result<(), String>) -> Result<(), BatchError> {
+    result.map_err(|message| BatchError::query_coded(alias, "nesting_too_deep", message))
 }
 
 fn map_guard_result(alias: &str, result: Result<(), String>) -> Result<(), BatchError> {

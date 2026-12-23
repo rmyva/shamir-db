@@ -229,12 +229,12 @@ cdb4120  perf(docs): bench-snapshot HEAD 2026-06-19 — Фаза 0 (#102, pre-wa
 git worktree add --detach .cargo-prewave-tree cdb4120
 
 # Phase 2 ядро WIN bench:
-CARGO_TARGET_DIR='D:/dev/rust/.cargo-target-bench' \
+CARGO_TARGET_DIR='$DEV/.cargo-target-bench' \
   cargo bench -p shamir-engine --bench drain_throughput \
   --features "redb fjall sled"
 
 # Phase 3 L3 proof:
-BENCH_FULL=1 CARGO_TARGET_DIR='D:/dev/rust/.cargo-target-bench-delta' \
+BENCH_FULL=1 CARGO_TARGET_DIR='$DEV/.cargo-target-bench-delta' \
   cargo bench -p shamir-engine --bench fts_indexed -- \
   --baseline prewave 'fts_indexed_selective'
 

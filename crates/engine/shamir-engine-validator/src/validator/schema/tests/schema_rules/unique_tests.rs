@@ -5,9 +5,10 @@
 //! ctx.db() == None, unique is silently skipped (same precedent as FK).
 
 use shamir_types::access::Actor;
-use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
+
+use crate::validator::tests::support::{fid_path, lazy_dict};
 
 use crate::validator::encode::Validation;
 use crate::validator::record_fields::OwnedFields;
@@ -29,7 +30,7 @@ fn fields_from(pairs: Vec<(&str, QueryValue)>) -> QueryValue {
 
 fn rule_with_unique(path: &str, ty: TypeTag) -> FieldRule {
     FieldRule {
-        path: vec![path.to_string()],
+        path: fid_path(&[path]),
         ty,
         constraints: Constraints {
             unique: true,
@@ -41,10 +42,9 @@ fn rule_with_unique(path: &str, ty: TypeTag) -> FieldRule {
 
 /// Run the SchemaValidator with no ctx.db() (unique silently skipped).
 async fn validate_no_db(validator: &SchemaValidator, qv: &QueryValue) -> Validation {
-    let fields = OwnedFields { qv };
-    let interner = Interner::new();
+    let fields = OwnedFields::new(qv, lazy_dict());
     let actor = Actor::default();
-    let ctx = ValidatorCtx::new(&actor, &interner);
+    let ctx = ValidatorCtx::new(&actor, 0, lazy_dict());
     validator
         .validate(
             Some(&fields as &dyn crate::validator::record_fields::RecordFields),
@@ -78,7 +78,7 @@ async fn unique_no_db_context_skips_silently() {
 #[tokio::test]
 async fn unique_null_value_skips() {
     let rule = FieldRule {
-        path: vec!["email".to_string()],
+        path: fid_path(&["email"]),
         ty: TypeTag::String,
         constraints: Constraints {
             unique: true,

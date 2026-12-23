@@ -1,6 +1,6 @@
 # Phase D.2/D.3 — CASCADE + SET NULL + drop-guard — implementation brief
 
-IMPLEMENTATION TASK (TDD, Rust engine). Repo: D:\dev\rust\shamir-db.
+IMPLEMENTATION TASK (TDD, Rust engine). Repo: $REPO.
 
 ⛔ ABSOLUTELY FORBIDDEN: `git reset` / `checkout` / `clean` / `stash` / `restore`
 / `rm`, or ANY git-mutating command. Only edit files; the orchestrator commits.

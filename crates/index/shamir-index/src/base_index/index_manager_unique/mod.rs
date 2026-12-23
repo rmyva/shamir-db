@@ -5,6 +5,7 @@
 
 mod create;
 mod listing;
+mod rebuild;
 mod validate;
 
 #[cfg(test)]

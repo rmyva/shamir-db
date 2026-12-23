@@ -11,7 +11,7 @@
  *   1. **ResourceRef** (access.rs, `#[serde(untagged)]`) — single-key object
  *      used by chmod/chown/chgrp: `{database}`, `{store:[…]}`,
  *      `{table:[…]}`, `{function}`, `{function_folder}`,
- *      `{function_namespace}`.
+ *      `{function_namespace}`, `{compiler}`.
  *
  *   2. **Resource** (auth/types.rs, `#[serde(tag="scope")]`) — tagged enum
  *      used inside Permission: `{scope:"global"}`, `{scope:"database",…}`,
@@ -39,7 +39,8 @@ export type ResourceRef =
   | { table: [string, string, string] }
   | { function: string }
   | { function_folder: string[] }
-  | { function_namespace: true };
+  | { function_namespace: true }
+  | { compiler: true };
 
 // ── GroupRef (access.rs, untagged) ───────────────────────────────────
 
@@ -199,14 +200,13 @@ export interface AccessTreeOp {
  * - `password` is a `SecretString` on the Rust side → plain string on wire.
  * - `roles` is `#[serde(default)]` WITHOUT skip → **always present** on the
  *   wire (emit `roles: []` when none).
- * - `profile` / `database` / `hmac` are `skip_serializing_if = "Option::is_none"`.
+ * - `database` / `hmac` are `skip_serializing_if = "Option::is_none"`.
  * - HMAC canonical v2 covers name, roles, and database, but excludes password.
  */
 export interface CreateUserOp {
   create_user: string;
   password: string;
   roles: string[];
-  profile?: WireValue;
   database?: string;
   hmac?: string;
 }
@@ -274,6 +274,25 @@ export interface SetReplicatorOp {
   op: 'set_replicator';
   user: string;
   on: boolean;
+  hmac?: string;
+}
+
+/** `DbRequest::Logout`: end the caller's own session. */
+export interface LogoutOp {
+  op: 'logout';
+  /** Also end every other session of the caller's user. */
+  other_sessions: boolean;
+}
+
+/**
+ * `DbRequest::KickSessions`: a superuser ends a user's sessions, all of them
+ * or the one `ListActivity` shows with `session` as `session_handle`. HMAC
+ * confirmation is unconditional.
+ */
+export interface KickSessionsOp {
+  op: 'kick_sessions';
+  user: string;
+  session: number | bigint | null;
   hmac?: string;
 }
 

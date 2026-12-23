@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use serde::Deserialize;
+use shamir_connect::frames::activation::ActivationGrantFrame;
 use shamir_query_builder::ddl;
 use shamir_query_types::hmac as canon;
 use shamir_transport_ipc::IpcListener;
@@ -30,8 +30,11 @@ fn remaining(deadline: Instant) -> Duration {
 }
 
 fn pinned_ipc_profile(fixture: &ShellFixture, address: &str) -> String {
-    profile_text("ipc", address, None, Some(DB_NAME))
-        .replace("pin: <PIN>\n", &format!("pin: {}\n", fixture.pin_hex()))
+    super::super::ktav_edit::set_string(
+        &profile_text("ipc", address, None, Some(DB_NAME)),
+        "pin",
+        &fixture.pin_hex(),
+    )
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -39,29 +42,6 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack
             .windows(needle.len())
             .any(|window| window == needle)
-}
-
-#[derive(Deserialize)]
-struct AuthOkWire {
-    #[serde(with = "serde_bytes")]
-    server_signature: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    server_pub_key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    identity_sig: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    session_id: Vec<u8>,
-    expires_at_ns: u64,
-    #[serde(default, with = "serde_bytes")]
-    resumption_ticket: Vec<u8>,
-    #[serde(default)]
-    resumption_expires_at_ns: u64,
-    #[serde(default)]
-    _server_query_version: u8,
-    #[serde(default)]
-    _rotation_in_progress: Option<shamir_connect::common::wire::RotationInProgressWire>,
-    #[serde(default)]
-    _kdf_upgrade_required: Option<bool>,
 }
 
 /// Real IPC server + one shell child; the relay's positive tag witness ensures
@@ -129,24 +109,9 @@ fn signed_shell_ipc_chmod_keeps_its_own_session_material_out_of_child_artifacts(
             let sid = frames
                 .iter()
                 .filter(|(direction, _)| *direction == Direction::ServerToChild)
-                .find_map(|(_, frame)| {
-                    rmp_serde::from_slice::<AuthOkWire>(frame).ok().map(|wire| {
-                        let _trailing_auth_fields = (
-                            wire.server_signature,
-                            wire.server_pub_key,
-                            wire.identity_sig,
-                            wire.expires_at_ns,
-                            wire.resumption_ticket,
-                            wire.resumption_expires_at_ns,
-                            wire._server_query_version,
-                            wire._rotation_in_progress,
-                            wire._kdf_upgrade_required,
-                        );
-                        wire.session_id
-                    })
-                })
-                .expect("server auth-ok carries child session id");
-            let sid: [u8; 32] = sid.try_into().expect("auth-ok session id is 32 bytes");
+                .find_map(|(_, frame)| ActivationGrantFrame::decode(frame).ok())
+                .map(|grant| *grant.session.internal_identity.as_bytes())
+                .expect("activation grant carries the child session identity");
             let key = canon::derive_session_hmac_key(&sid);
             let resource = ddl::res::table(DB_NAME, REPO_NAME, PLAIN_TABLE);
             let unsigned = ddl::chmod(resource, 0o751)

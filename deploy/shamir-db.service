@@ -1,6 +1,6 @@
 [Unit]
 Description=ShamirDB — production database server
-Documentation=https://github.com/PHPCraftdream/shamir-db
+Documentation=https://github.com/shamir-db/shamir-db
 After=network-online.target
 Wants=network-online.target
 

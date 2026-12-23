@@ -26,18 +26,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use shamir_types::mpack;
+use shamir_query_types::read::OpSlot;
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{Connector, MaybeTlsStream};
 use zeroize::Zeroizing;
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
-use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
+use shamir_connect::common::envelope::ResponseEnvelope;
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
+
+use shamir_scram_test_support::{decode_auth_ok, Activation, Binding};
 
 use shamir_transport_tcp::tls::{
     extract_tls_exporter, make_client_config_app_authenticated, AppLayerServerAuth,
@@ -64,44 +65,9 @@ struct WireAuthInit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WireChallenge {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
 struct WireClientProof {
     #[serde(with = "serde_bytes")]
     client_proof: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireAuthOk {
-    #[serde(with = "serde_bytes")]
-    server_signature: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    server_pub_key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    identity_sig: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    session_id: Vec<u8>,
-    expires_at_ns: u64,
-    #[serde(default, with = "serde_bytes")]
-    resumption_ticket: Vec<u8>,
-    #[serde(default)]
-    resumption_expires_at_ns: u64,
-    #[serde(default)]
-    server_query_version: u8,
-    #[serde(default)]
-    _rotation_in_progress: Option<shamir_connect::common::wire::RotationInProgressWire>,
-    #[serde(default)]
-    _kdf_upgrade_required: Option<bool>,
 }
 
 // --------------------------------------------------------------------------
@@ -122,7 +88,7 @@ fn make_test_config(temp: &TempDir) -> Config {
     Config {
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -140,7 +106,7 @@ fn make_test_config(temp: &TempDir) -> Config {
             path: Some("/shamir/v1".to_string()),
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -235,7 +201,7 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
     .expect("handshake builder");
 
     // auth_init
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -251,26 +217,12 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
     ws_recv_into(&mut ws, MAX_WS_FRAME_SIZE, &mut buf)
         .await
         .expect("read challenge");
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&buf).expect("decode challenge");
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = crate::common::decode_signed_challenge(&buf, &hs);
 
     // proof
     let mut password_buf = password.clone();
     let (proof, derived, am) = hs
-        .process_challenge(&challenge, &mut password_buf)
+        .process_challenge_version(&challenge, &mut password_buf, ProtocolVersion(2))
         .expect("process challenge");
     let proof_wire = WireClientProof {
         client_proof: proof.to_vec(),
@@ -283,7 +235,7 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
     ws_recv_into(&mut ws, MAX_WS_FRAME_SIZE, &mut buf)
         .await
         .expect("read auth_ok");
-    let ok_wire: WireAuthOk = rmp_serde::from_slice(&buf).expect("decode auth_ok");
+    let ok_wire = decode_auth_ok(&buf).expect("decode auth_ok");
     let mut sig32 = [0u8; 32];
     sig32.copy_from_slice(&ok_wire.server_signature);
     let mut pub32 = [0u8; 32];
@@ -301,8 +253,8 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
         identity_sig: id_sig,
         session_id,
         expires_at_ns: ok_wire.expires_at_ns,
-        resumption_ticket: Some(ok_wire.resumption_ticket.clone()),
-        resumption_expires_at_ns: Some(ok_wire.resumption_expires_at_ns),
+        resumption_ticket: None,
+        resumption_expires_at_ns: None,
         rotation_in_progress: None,
         kdf_upgrade_required: None,
     };
@@ -314,31 +266,52 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
     assert_eq!(success.session_id, session_id);
     assert!(pinned.lock().unwrap().is_some(), "TOFU pin captured");
 
+    // activation exchange
+    let activation = Activation::new(
+        &derived.client_key,
+        &am,
+        session_id,
+        Binding {
+            transport: TransportKind::WebSocket,
+            mode: BindingMode::TlsExporter,
+            exporter,
+        },
+    );
+    ws_recv_into(&mut ws, MAX_WS_FRAME_SIZE, &mut buf)
+        .await
+        .expect("read activation challenge");
+    ws_send(&mut ws, &activation.confirm(&buf))
+        .await
+        .expect("send activation confirm");
+    ws_recv_into(&mut ws, MAX_WS_FRAME_SIZE, &mut buf)
+        .await
+        .expect("read activation grant");
+    let session = activation.grant(&buf);
+
     // ----- Batch A: create the table (admin op) -----
     // create_table and insert can NOT live in the same batch because the
     // planner runs independent ops in a single parallel stage and the
     // insert can race ahead of the create — same constraint as mvp_e2e.
     let mut mk_batch = shamir_query_builder::batch::Batch::new();
-    mk_batch.id("ws-mk");
+    mk_batch.id(1);
     mk_batch.create_table("tb", shamir_query_builder::ddl::create_table("ws_items"));
     let req_a = DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
         db: "default".into(),
         batch: mk_batch.build(),
     };
-    let env_a = RequestEnvelope::new(
-        session_id,
-        Some(41),
-        rmp_serde::to_vec_named(&req_a).unwrap(),
+    let env_a = session.request_at(
+        0,
+        41,
+        shamir_query_types::wire::codec::wire_encode(&req_a).unwrap(),
     );
-    ws_send(&mut ws, &env_a.to_msgpack().unwrap())
-        .await
-        .expect("send mk");
+    ws_send(&mut ws, &env_a).await.expect("send mk");
     ws_recv_into(&mut ws, MAX_WS_FRAME_SIZE, &mut buf)
         .await
         .expect("read mk");
     let resp = ResponseEnvelope::from_msgpack(&buf).expect("env mk");
-    let db_resp: DbResponse = rmp_serde::from_slice(&resp.res).expect("decode mk");
+    let db_resp: DbResponse =
+        shamir_query_types::wire::codec::wire_decode(&resp.res).expect("decode mk");
     match &db_resp {
         DbResponse::Batch { .. } => {}
         other => panic!("create_table failed: {:?}", other),
@@ -348,13 +321,30 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
     // the read sees the insert from the same stage when we have only one
     // table involved — but to be deterministic we issue them in two
     // separate batches as well). -----
+    // A dictionary client against the same WS listener registers the
+    // spellings and yields the repo scope for the builder and the row check.
+    let dict_client = shamir_client::Client::connect_ws(shamir_client::ConnectOptions {
+        addr: server_addr,
+        server_name: "localhost".to_string(),
+        username: "admin".to_string(),
+        password: Zeroizing::new(password.clone()),
+        accept_new_host: true,
+        trusted_pin: None,
+        connect_timeout: None,
+        handshake_timeout: None,
+        request_timeout: None,
+    })
+    .await
+    .expect("dictionary client connect over WS");
+    let dict = crate::common::repo_field_dict(&dict_client, "default", "main", &["id", "n"]).await;
     let mut ins_batch = shamir_query_builder::batch::Batch::new();
-    ins_batch.id("ws-ins");
+    ins_batch.id(2);
     ins_batch
         .try_upsert(
             "ins",
             shamir_query_builder::write::upsert("ws_items")
-                .key(mpack!({"id": "a"}))
+                .scoped(dict.clone())
+                .key(shamir_query_builder::doc! { "id" => "a" })
                 .value(shamir_query_builder::doc! { "id" => "a", "n" => 7 }),
         )
         .unwrap();
@@ -364,57 +354,67 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
         db: "default".into(),
         batch: ins,
     };
-    let env_b = RequestEnvelope::new(
-        session_id,
-        Some(42),
-        rmp_serde::to_vec_named(&req_b).unwrap(),
+    let env_b = session.request_at(
+        1,
+        42,
+        shamir_query_types::wire::codec::wire_encode(&req_b).unwrap(),
     );
-    ws_send(&mut ws, &env_b.to_msgpack().unwrap())
-        .await
-        .expect("send ins");
+    ws_send(&mut ws, &env_b).await.expect("send ins");
     ws_recv_into(&mut ws, MAX_WS_FRAME_SIZE, &mut buf)
         .await
         .expect("read ins");
     let resp = ResponseEnvelope::from_msgpack(&buf).expect("env ins");
-    let db_resp: DbResponse = rmp_serde::from_slice(&resp.res).expect("decode ins");
+    let db_resp: DbResponse =
+        shamir_query_types::wire::codec::wire_decode(&resp.res).expect("decode ins");
     match &db_resp {
         DbResponse::Batch { .. } => {}
         other => panic!("insert failed: {:?}", other),
     }
 
     let mut rd_batch = shamir_query_builder::batch::Batch::new();
-    rd_batch.id("ws-rd");
-    rd_batch.query("rd", shamir_query_builder::Query::from("ws_items"));
+    rd_batch.id(3);
+    rd_batch
+        .try_query(
+            "rd",
+            shamir_query_builder::Query::from("ws_items").with_scope(dict.clone()),
+        )
+        .expect("query build");
     let rd = rd_batch.build();
     let req_c = DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
         db: "default".into(),
         batch: rd,
     };
-    let env_c = RequestEnvelope::new(
-        session_id,
-        Some(43),
-        rmp_serde::to_vec_named(&req_c).unwrap(),
+    let env_c = session.request_at(
+        2,
+        43,
+        shamir_query_types::wire::codec::wire_encode(&req_c).unwrap(),
     );
-    ws_send(&mut ws, &env_c.to_msgpack().unwrap())
-        .await
-        .expect("send rd");
+    ws_send(&mut ws, &env_c).await.expect("send rd");
     ws_recv_into(&mut ws, MAX_WS_FRAME_SIZE, &mut buf)
         .await
         .expect("read rd");
     let resp = ResponseEnvelope::from_msgpack(&buf).expect("env rd");
     assert_eq!(resp.request_id, Some(43), "request_id echoed");
 
-    let db_resp: DbResponse = rmp_serde::from_slice(&resp.res).expect("decode rd");
+    let db_resp: DbResponse =
+        shamir_query_types::wire::codec::wire_decode(&resp.res).expect("decode rd");
     match db_resp {
         DbResponse::Batch { response } => {
-            let rd = response.results.get("rd").expect("rd alias");
+            let rd = response.results.get(&OpSlot(0)).expect("rd alias");
             assert_eq!(rd.records.len(), 1, "exactly one record");
-            assert_eq!(rd.records[0].get_value_str("id"), Some("a"));
-            assert_eq!(rd.records[0].get_value_i64("n"), Some(7));
+            assert_eq!(
+                crate::common::record_str(&rd.records[0], dict.as_ref(), "id"),
+                Some("a")
+            );
+            assert_eq!(
+                crate::common::record_i64(&rd.records[0], dict.as_ref(), "n"),
+                Some(7)
+            );
         }
         other => panic!("expected Batch, got {:?}", other),
     }
+    dict_client.close().await;
 
     // Graceful close.
     let _ = ws.close(None).await;

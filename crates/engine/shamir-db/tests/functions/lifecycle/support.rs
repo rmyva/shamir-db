@@ -101,7 +101,7 @@ pub(crate) async fn setup_db_with_people_table() -> ShamirDb {
     shamir.create_db("testdb").await.expect("create_db");
 
     let mut b = Batch::new();
-    b.id("setup");
+    b.id(0);
     b.create_repo(
         "repo",
         ddl::create_repo("main")
@@ -109,10 +109,7 @@ pub(crate) async fn setup_db_with_people_table() -> ShamirDb {
             .tables(["people"]),
     );
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     shamir

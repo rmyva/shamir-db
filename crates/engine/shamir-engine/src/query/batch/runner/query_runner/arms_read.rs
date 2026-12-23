@@ -1,4 +1,10 @@
+use std::collections::BTreeMap;
+
+use shamir_query_types::batch::{ResultEncoding, TransactionStatus};
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::{OpSlot, RefStep};
 use shamir_types::access::{trace_access, Action};
+use shamir_types::core::own_frame::on_heap;
 
 use super::runner::{DataArm, QueryRunner};
 
@@ -13,9 +19,12 @@ use crate::query::batch::batch_execute::{
     execute_batch_impl, execute_planned_batch_impl, plan_and_validate_batch,
 };
 use crate::query::batch::result_size::ResultSize;
+use crate::query::batch::runner::bound_value::resolve_bound_value;
 use crate::query::batch::{BatchError, BatchOp, QueryEntry};
 use crate::query::filter::read_budget::ReadByteMeter;
-use crate::query::filter::FilterContext;
+use crate::query::filter::{
+    is_column_query_ref, resolve_query_ref_column, FilterContext, FilterValue,
+};
 use crate::query::read::QueryResult;
 
 impl<'a> QueryRunner<'a> {
@@ -23,7 +32,7 @@ impl<'a> QueryRunner<'a> {
         &mut self,
         alias: &str,
         entry: &QueryEntry,
-        resolved_refs: &TMap<String, QueryResult>,
+        resolved_refs: &TMap<OpSlot, QueryResult>,
         _wait: Option<shamir_query_types::batch::VisibilityWait>,
     ) -> Result<QueryResult, BatchError> {
         let BatchOp::Batch(sub) = &entry.op else {
@@ -42,49 +51,18 @@ impl<'a> QueryRunner<'a> {
         }
 
         // Resolve the `bind` map against the CURRENT scope's resolved_refs
-        // and params. Each value is a FilterValue — resolve it to a
-        // QueryValue using the same machinery as filter evaluation.
-        // We use a dummy record (Null) because bind values may only
-        // reference $query aliases or literals, not record fields.
-        let dummy_record = InnerValue::Null;
-        // We need an Interner for FilterContext, but bind values must only
-        // be literals or $query refs (not FieldRefs). Use a scratch interner.
+        // and params. Bind values read no record; a referenced result is named
+        // by its producer's dictionary, the scratch one covers the rest.
         let scratch = shamir_types::core::interner::Interner::new();
         let bind_ctx = FilterContext::new(&scratch, resolved_refs)
             .with_scalars(self.resolver.scalar_resolver())
-            .with_params(self.params);
-        let mut resolved_params: TMap<String, QueryValue> = new_map();
-        for (key, fv) in &sub.bind {
-            match fv {
-                crate::query::filter::FilterValue::Param { name } => {
-                    // $param in a bind value means look up from the
-                    // current (outer) scope's params — propagation.
-                    let v = self.params.get(name.as_str()).ok_or_else(|| {
-                        BatchError::query_coded(
-                            alias,
-                            "unbound_param",
-                            format!("$param '{}' is not bound in the current scope", name),
-                        )
-                    })?;
-                    resolved_params.insert(key.clone(), v.clone());
-                }
-                other => {
-                    let v = crate::query::filter::eval::resolve_filter_query(
-                        other,
-                        &dummy_record,
-                        &bind_ctx,
-                    )
-                    .ok_or_else(|| BatchError::QueryError {
-                        alias: alias.to_string(),
-                        message: format!(
-                            "bind key '{}': cannot resolve filter value {:?}",
-                            key, fv
-                        ),
-                        code: None,
-                    })?;
-                    resolved_params.insert(key.clone(), v);
-                }
-            }
+            .with_params(self.params)
+            .with_producers(self.producers.clone());
+        let mut resolved_params: TMap<u64, QueryValue> = new_map();
+        for (slot, fv) in &sub.bind {
+            let label = slot.0;
+            let v = resolve_bound_value(alias, format_args!("bind key '{label}'"), fv, &bind_ctx)?;
+            resolved_params.insert(slot.0, v);
         }
 
         // Recurse into the sub-batch. When we're already inside an
@@ -122,9 +100,10 @@ impl<'a> QueryRunner<'a> {
         };
         let inner_results = match self.tx.as_deref_mut() {
             Some(tx) => {
-                let mut plan = plan_and_validate_batch(&sub.batch, self.resolver, self.scope)
-                    .await
-                    .map_err(wrap_sub_batch_err)?;
+                let mut plan =
+                    on_heap(|| plan_and_validate_batch(&sub.batch, self.resolver, self.scope))
+                        .await
+                        .map_err(wrap_sub_batch_err)?;
                 run_nested_body_in_outer_tx(
                     &sub.batch,
                     &mut plan,
@@ -136,7 +115,6 @@ impl<'a> QueryRunner<'a> {
                     tx,
                     self.depth + 1,
                     &resolved_params,
-                    self.result_encoding,
                     self.scope,
                 )
                 .await
@@ -177,7 +155,7 @@ impl<'a> QueryRunner<'a> {
                 if let Some(info) = response
                     .transaction
                     .as_ref()
-                    .filter(|info| info.status != "committed")
+                    .filter(|info| info.status != TransactionStatus::Committed)
                 {
                     if let Some(e) = transactional_body_outcome_error(alias, info, None) {
                         return Err(e);
@@ -196,29 +174,20 @@ impl<'a> QueryRunner<'a> {
         //   $query @sub[0].records[0].id  — NOT supported (records empty)
         //   $query @sub.alias_name[0].id  — walks value.alias_name[0].id
         //
-        // Direct conversion (F5): drive the existing `Serialize` impls of
-        // `TMap<String, QueryResult>` / `QueryRecord` / `InsertedRecord`
-        // into a `QueryValue` tree via `QueryValueSerializer` — same wire
-        // shape the old msgpack round-trip produced, without the encode +
-        // re-parse + re-allocate cost. See `query_value_serializer`.
+        // Direct conversion (F5): the typed child results are carried as they
+        // are, without an encode + re-parse.
         if self.scope.enforce_result_size() {
             self.scope.charge_bytes(
                 ResultSize::result(&QueryResult::default())
                     .saturating_add(ResultSize::assembled(&inner_results)),
             )?;
         }
-        let value =
-            crate::query::batch::query_value_serializer::to_query_value(&inner_results).ok();
+        // Move, don't clone: `inner_results` is owned and fully consumed
+        // here (the `ResultSize::assembled` borrow above has ended), so the
+        // `BTreeMap<OpSlot, QueryResult>` slot carrier is built by value.
+        let sub_batch: BTreeMap<OpSlot, QueryResult> = inner_results.into_iter().collect();
         Ok(QueryResult {
-            records: Vec::new(),
-            stats: None,
-            pagination: None,
-            value,
-            explain: None,
-            skipped: false,
-            versions: None,
-            corrupt_records: Vec::new(),
-            op_id: None,
+            value: Some(QueryResultValue::SubBatch(sub_batch)),
             ..QueryResult::default()
         })
     }
@@ -227,7 +196,7 @@ impl<'a> QueryRunner<'a> {
         &mut self,
         alias: &str,
         entry: &QueryEntry,
-        resolved_refs: &TMap<String, QueryResult>,
+        resolved_refs: &TMap<OpSlot, QueryResult>,
         _wait: Option<shamir_query_types::batch::VisibilityWait>,
     ) -> Result<QueryResult, BatchError> {
         let BatchOp::ForEach(_fe) = &entry.op else {
@@ -250,15 +219,14 @@ impl<'a> QueryRunner<'a> {
 
             // Resolve `over` against the CURRENT scope's resolved_refs and
             // params, exactly like `SubBatchOp.bind`'s resolution above:
-            // a scratch Interner is safe here because `over` (like `bind`
-            // values) may only reference $query aliases, $param, or
-            // literals — never a record FieldRef (see ADR's bug #651
-            // independence analysis).
+            // `over` reads no record (ADR bug #651 independence analysis); a
+            // referenced result is named by its producer's dictionary.
             let dummy_record = InnerValue::Null;
             let scratch = shamir_types::core::interner::Interner::new();
             let over_ctx = FilterContext::new(&scratch, resolved_refs)
                 .with_scalars(self.resolver.scalar_resolver())
-                .with_params(self.params);
+                .with_params(self.params)
+                .with_producers(self.producers.clone());
 
             // Column-ref form (`@alias[].field`) needs the "whole column"
             // resolver (`resolve_query_ref_column`), not the scalar
@@ -269,17 +237,13 @@ impl<'a> QueryRunner<'a> {
             // array, `$param`, nested `$cond`/`$expr`) resolves through the
             // normal scalar path and is expected to yield a
             // `QueryValue::List`.
-            let elements: Vec<QueryValue> = if let crate::query::filter::FilterValue::QueryRef {
-                alias: over_alias,
-                path,
+            let elements: Vec<QueryValue> = if let FilterValue::QueryRef {
+                reference: RefStep { op, steps },
             } = &fe.over
             {
-                if crate::query::filter::is_column_query_ref(&fe.over) {
-                    let key = over_alias.strip_prefix('@').unwrap_or(over_alias.as_str());
-                    match resolved_refs.get(key) {
-                        Some(qr) => {
-                            crate::query::filter::resolve_query_ref_column(qr, path.as_deref())
-                        }
+                if is_column_query_ref(&fe.over) {
+                    match resolved_refs.get(op) {
+                        Some(qr) => resolve_query_ref_column(qr, steps, over_ctx.ref_names(op)),
                         None => Vec::new(),
                     }
                 } else {
@@ -389,9 +353,10 @@ impl<'a> QueryRunner<'a> {
                     code: e.code().map(str::to_owned),
                 },
             };
-            let mut plan = plan_and_validate_batch(&fe.batch, self.resolver, self.scope)
-                .await
-                .map_err(wrap_for_each_body_err)?;
+            let mut plan =
+                on_heap(|| plan_and_validate_batch(&fe.batch, self.resolver, self.scope))
+                    .await
+                    .map_err(wrap_for_each_body_err)?;
 
             // KNOWN LIMIT (task #2007 5g): with the engine result meter ON, a cap
             // below the ForEach container shell (`ResultSize::SHELL` + empty result)
@@ -403,7 +368,8 @@ impl<'a> QueryRunner<'a> {
                     ResultSize::result(&QueryResult::default()).saturating_add(ResultSize::SHELL),
                 )?;
             }
-            let mut iterations: Vec<QueryValue> = Vec::with_capacity(elements.len());
+            let mut iterations: Vec<BTreeMap<OpSlot, QueryResult>> =
+                Vec::with_capacity(elements.len());
             for element in elements {
                 // #666 checkpoint: once per iteration, BEFORE recursing into
                 // the loop body — the canonical "many cheap iterations
@@ -414,8 +380,8 @@ impl<'a> QueryRunner<'a> {
                 // failure.
                 self.scope.check()?;
 
-                let mut resolved_params: TMap<String, QueryValue> = new_map();
-                resolved_params.insert(fe.bind_row.clone(), element);
+                let mut resolved_params: TMap<u64, QueryValue> = new_map();
+                resolved_params.insert(fe.bind_row.0, element);
 
                 // Recurse into the loop body — same seam as BatchOp::Batch,
                 // invoked in a loop instead of once (ADR Decision 1).
@@ -458,7 +424,6 @@ impl<'a> QueryRunner<'a> {
                         tx,
                         self.depth + 1,
                         &resolved_params,
-                        self.result_encoding,
                         self.scope,
                     )
                     .await
@@ -523,22 +488,23 @@ impl<'a> QueryRunner<'a> {
                 };
 
                 // Same per-iteration value shape a single sub-batch already
-                // produces (direct conversion via `QueryValueSerializer`,
-                // replacing the old msgpack round-trip — F5) — collected into
-                // a List, one entry per iteration (ADR Decision 2).
+                // produces — collected into a List, one entry per iteration
+                // (ADR Decision 2).
                 if self.scope.enforce_result_size() {
                     self.scope.charge_bytes(
                         ResultSize::ENTRY.saturating_add(ResultSize::assembled(&inner_results)),
                     )?;
                 }
-                let value =
-                    crate::query::batch::query_value_serializer::to_query_value(&inner_results)
-                        .ok()
-                        .unwrap_or(QueryValue::Null);
-                iterations.push(value);
+                // Move, don't clone (same rationale as the sub-batch carrier
+                // above): `inner_results` is owned and consumed per iteration.
+                iterations.push(
+                    inner_results
+                        .into_iter()
+                        .collect::<BTreeMap<OpSlot, QueryResult>>(),
+                );
             }
 
-            return Ok(QueryResult::with_value(QueryValue::List(iterations)));
+            return Ok(QueryResult::with_value(QueryResultValue::Loop(iterations)));
         }
         unreachable!("op was matched as ForEach above");
     }
@@ -603,8 +569,13 @@ impl<'a> QueryRunner<'a> {
         // keep the original zero-overhead `read` path.
         //
         // S-read: thread result_encoding into the read path so that
-        // Id-encoding requests return id-keyed IdBytes rows instead of
-        // de-interning on the server.
+        // Id-encoding requests return typed numeric rows (Full /
+        // Projection / Result, each carrying the source `RecordId`)
+        // instead of de-interning on the server. The table read path
+        // (`RowContract::Numeric`) emits those typed rows directly —
+        // never legacy `IdBytes` — so this bridge forwards them
+        // verbatim; aggregates and GROUP BY keep the
+        // `ResultEncoding::Name` typed path.
         let metrics = self.resolver.query_metrics(&table_ref.repo);
         let meter =
             crate::query::batch::exec_scope::ScopeRowMeter::new(self.scope, metrics.as_deref());
@@ -613,15 +584,10 @@ impl<'a> QueryRunner<'a> {
             .with_read_visibility_scope(self.scope);
         let result = match self.tx.as_deref() {
             Some(tx) => {
-                table
-                    .read_tx_with_encoding(query, &ctx, Some(tx), self.result_encoding)
+                on_heap(|| table.read_tx_with_encoding(query, &ctx, Some(tx), ResultEncoding::Id))
                     .await
             }
-            None => {
-                table
-                    .read_with_encoding(query, &ctx, self.result_encoding)
-                    .await
-            }
+            None => on_heap(|| table.read_with_encoding(query, &ctx, ResultEncoding::Id)).await,
         }
         .map_err(|e| {
             if crate::query::batch::exec_scope::is_request_cancelled(&e) {

@@ -26,19 +26,21 @@ use std::sync::Arc;
 use bench_scale_tool::Harness;
 use shamir_engine::query::batch::{
     execute_batch as execute_batch_raw, AccessGate, AdminExecutor, Authorized, BatchError, BatchOp,
-    BatchRequest, BatchResolver, BatchResponse, FunctionInvoker, QueryEntry, ResultEncoding,
-    TableResolver,
+    BatchRequest, BatchResolver, BatchResponse, FunctionInvoker, QueryEntry, TableResolver,
 };
+use shamir_engine::query::filter::{Filter, FilterValue};
 use shamir_engine::repo::{BoxRepo, RepoInstance};
 use shamir_engine::table::{TableConfig, TableManager};
-use shamir_query_types::write::InsertOp;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OpSlot};
+use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::write::ByteBuf;
+use shamir_query_types::write::{DVal, InsertOp, UpdateOp};
 use shamir_query_types::TableRef;
 use shamir_storage::error::DbResult;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
 use shamir_types::access::{AccessError, Action, Actor, ResourcePath};
 use shamir_types::core::interner::{InternerKey, TouchInd};
-use shamir_types::mpack;
 use shamir_types::types::common::{new_map, new_map_wc};
 
 /// Bench-only always-allow [`AccessGate`] (#1199): this bench measures
@@ -73,7 +75,15 @@ async fn execute_batch(
         .expect("BenchAllowAll never denies");
     execute_batch_raw(auth, resolver, admin, invoker).await
 }
-use shamir_types::types::value::{InnerValue, QueryValue};
+use shamir_types::types::value::InnerValue;
+
+fn id_dval_record(fields: impl IntoIterator<Item = (FieldId, DVal)>) -> ByteBuf {
+    let mut m = new_map();
+    for (field, value) in fields {
+        m.insert(field, value);
+    }
+    ByteBuf::from(wire_encode(&DVal::Map(m)).expect("literal DVal record always encodes"))
+}
 
 struct Resolver {
     repo: RepoInstance,
@@ -142,32 +152,43 @@ fn main() {
                 let tbl = instance.get_table("users").await.unwrap();
                 tbl.create_index("idx_email", &["email"]).await.unwrap();
                 tbl.create_unique_index("uniq_id", &["id"]).await.unwrap();
+                let id_field_id = key_id(&tbl, "id").await;
+                let email_id = key_id(&tbl, "email").await;
+                let name_id = key_id(&tbl, "name").await;
+                let score_id = key_id(&tbl, "score").await;
                 drop(tbl);
 
                 let resolver = Resolver {
                     repo: instance.clone(),
                 };
-                let insert_values: Vec<QueryValue> = (0..n)
+                let records_idmsgpack: Vec<ByteBuf> = (0..n)
                     .map(|i| {
-                        mpack!({
-                            "id": @(QueryValue::from(i as i64)),
-                            "email": @(QueryValue::from(format!("user_{i}@example.com"))),
-                            "name": @(QueryValue::from(format!("name_{i}"))),
-                            "score": @(QueryValue::from(i as i64)),
-                        })
+                        id_dval_record([
+                            (FieldId::new(id_field_id).unwrap(), DVal::Int(i as i64)),
+                            (
+                                FieldId::new(email_id).unwrap(),
+                                DVal::String(format!("user_{i}@example.com")),
+                            ),
+                            (
+                                FieldId::new(name_id).unwrap(),
+                                DVal::String(format!("name_{i}")),
+                            ),
+                            (FieldId::new(score_id).unwrap(), DVal::Int(i as i64)),
+                        ])
                     })
                     .collect();
 
                 // First, insert N rows (setup, not timed)
                 let mut insert_queries = new_map();
                 insert_queries.insert(
-                    "ins".to_string(),
+                    OpSlot(0),
                     QueryEntry {
                         op: BatchOp::Insert(InsertOp {
                             insert_into: TableRef::new("users"),
-                            values: insert_values,
-                            records_idmsgpack: Vec::new(),
+                            records_idmsgpack,
                             select: None,
+
+                            on_conflict: None,
                         }),
                         return_result: false,
                         abort_on_skip: false,
@@ -176,7 +197,7 @@ fn main() {
                     },
                 );
                 let insert_request = BatchRequest {
-                    id: QueryValue::Int(1),
+                    id: 1,
                     name: None,
                     transactional: false, // non-tx insert for fast setup
                     isolation: None,
@@ -188,25 +209,30 @@ fn main() {
                     return_only: None,
                     limits: Default::default(),
                     interner_epochs: Default::default(),
-                    result_encoding: ResultEncoding::default(),
+                    scopes: Vec::new(),
                 };
 
                 // Build the update request (timed)
                 // CRITICAL: Update "email" (INDEXED by idx_email), NOT "score" (unindexed)
                 // This actually exercises the O(N²) dedup loops this gate exists to bound
-                let update_values = mpack!({
-                    "email": @(QueryValue::from(format!("updated_{}@example.com", 999))),
-                });
+                let mut update_set = new_map();
+                update_set.insert(
+                    FieldId::new(email_id).unwrap(),
+                    DVal::String(format!("updated_{}@example.com", 999)),
+                );
+                let update_values = DVal::Map(update_set);
 
                 let mut update_queries = new_map();
                 update_queries.insert(
-                    "upd".to_string(),
+                    OpSlot(0),
                     QueryEntry {
-                        op: BatchOp::Update(shamir_query_types::write::UpdateOp {
+                        op: BatchOp::Update(UpdateOp {
                             update: TableRef::new("users"),
-                            where_clause: Some(shamir_engine::query::filter::Filter::Gte {
-                                field: vec!["id".to_string()],
-                                value: shamir_engine::query::filter::FilterValue::Int(0),
+                            where_clause: Some(Filter::Gte {
+                                field: FieldTarget::Source(
+                                    IdPath::new(vec![FieldId::new(id_field_id).unwrap()]).unwrap(),
+                                ),
+                                value: FilterValue::Int(0),
                             }),
                             set: update_values,
                             select: None,
@@ -219,7 +245,7 @@ fn main() {
                     },
                 );
                 let update_request = BatchRequest {
-                    id: QueryValue::Int(2),
+                    id: 2,
                     name: None,
                     transactional: true, // TRANSACTIONAL UPDATE (the measured path)
                     isolation: None,
@@ -231,7 +257,7 @@ fn main() {
                     return_only: None,
                     limits: Default::default(),
                     interner_epochs: Default::default(),
-                    result_encoding: ResultEncoding::default(),
+                    scopes: Vec::new(),
                 };
 
                 // Insert rows (setup, not timed)

@@ -16,13 +16,20 @@
 //! ASCII tree.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use zeroize::Zeroizing;
 
 use shamir_client::{Client, ConnectOptions};
+use shamir_collections::new_map;
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
+use shamir_query_types::read::receipts::{
+    AccessGroup, AccessPrincipal, AccessPrincipals, AccessTreeNode, AccessTreeReceipt,
+    TypedReplyDto,
+};
+use shamir_query_types::read::{OpSlot, QueryRecord};
 use shamir_sync::format_stamp::{inspect_gate, EpochPolicy};
 use shamir_types::types::value::QueryValue;
 
@@ -232,22 +239,150 @@ async fn fetch_online(args: &AccessTreeArgs, addr: &str) -> anyhow::Result<Query
         .try_build()
         .map_err(|e| anyhow!("build access_tree batch: {e}"))?;
 
-    let resp = client
-        .execute("default", batch)
-        .await
-        .map_err(|e| anyhow!("execute access_tree: {e}"))?;
+    let resp = client.execute("default", batch).await;
+    // One-shot command: a session left behind counts against the account's cap.
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.logout(false)).await;
+    let resp = resp.map_err(|e| anyhow!("execute access_tree: {e}"))?;
 
     let qr = resp
         .results
-        .get("tree")
+        .get(&OpSlot(0))
         .ok_or_else(|| anyhow!("server returned no 'tree' result"))?;
     let rec = qr
         .records
         .first()
         .ok_or_else(|| anyhow!("empty access_tree result"))?;
-    Ok(rec
-        .get_value_owned("access_tree")
-        .unwrap_or(QueryValue::Null))
+    let QueryRecord::TypedReply(reply) = rec else {
+        return Err(anyhow!(
+            "access_tree reply is not the typed access tree receipt"
+        ));
+    };
+    let TypedReplyDto::AccessTree(receipt) = &**reply else {
+        return Err(anyhow!(
+            "access_tree reply is not the typed access tree receipt"
+        ));
+    };
+    Ok(access_tree_value(receipt))
+}
+
+/// Convert a typed [`AccessTreeReceipt`] to the plain tree map shape the
+/// rendering consumes (`resources`, `functions`, `principals`).
+fn access_tree_value(receipt: &AccessTreeReceipt) -> QueryValue {
+    let mut fields = new_map();
+    fields.insert(String::from("resources"), node_value(&receipt.resources));
+    fields.insert(
+        String::from("functions"),
+        QueryValue::List(receipt.functions.iter().map(node_value).collect::<Vec<_>>()),
+    );
+    fields.insert(
+        String::from("principals"),
+        principals_value(&receipt.principals),
+    );
+    QueryValue::Map(fields)
+}
+
+/// Convert one typed tree node to the plain node map shape (including the
+/// `children` list and, on function nodes, the `builtin` flag; absent
+/// optional members stay absent).
+fn node_value(node: &AccessTreeNode) -> QueryValue {
+    let mut fields = new_map();
+    fields.insert(String::from("name"), QueryValue::Str(node.name.clone()));
+    fields.insert(String::from("kind"), QueryValue::Str(node.kind.clone()));
+    fields.insert(String::from("owner"), QueryValue::Int(node.owner as i64));
+    let owner_name = match &node.owner_name {
+        Some(Some(name)) => QueryValue::Str(name.clone()),
+        _ => QueryValue::Null,
+    };
+    fields.insert(String::from("owner_name"), owner_name);
+    let group = match node.group {
+        Some(Some(group)) => QueryValue::Int(group as i64),
+        _ => QueryValue::Null,
+    };
+    fields.insert(String::from("group"), group);
+    let group_name = match &node.group_name {
+        Some(Some(name)) => QueryValue::Str(name.clone()),
+        _ => QueryValue::Null,
+    };
+    fields.insert(String::from("group_name"), group_name);
+    fields.insert(String::from("mode"), QueryValue::Int(i64::from(node.mode)));
+    fields.insert(String::from("setuid"), QueryValue::Bool(node.setuid));
+    if let Some(children) = &node.children {
+        let value = match children {
+            Some(children) => QueryValue::List(children.iter().map(node_value).collect::<Vec<_>>()),
+            None => QueryValue::Null,
+        };
+        fields.insert(String::from("children"), value);
+    }
+    if let Some(builtin) = &node.builtin {
+        let value = match builtin {
+            Some(builtin) => QueryValue::Bool(*builtin),
+            None => QueryValue::Null,
+        };
+        fields.insert(String::from("builtin"), value);
+    }
+    QueryValue::Map(fields)
+}
+
+/// Convert the typed principals section to the plain map shape.
+fn principals_value(principals: &AccessPrincipals) -> QueryValue {
+    let mut fields = new_map();
+    fields.insert(
+        String::from("users"),
+        QueryValue::List(
+            principals
+                .users
+                .iter()
+                .map(principal_value)
+                .collect::<Vec<_>>(),
+        ),
+    );
+    fields.insert(
+        String::from("groups"),
+        QueryValue::List(
+            principals
+                .groups
+                .iter()
+                .map(group_value)
+                .collect::<Vec<_>>(),
+        ),
+    );
+    QueryValue::Map(fields)
+}
+
+/// Convert one typed principal to the plain `{id, name}` map shape.
+fn principal_value(principal: &AccessPrincipal) -> QueryValue {
+    let mut fields = new_map();
+    fields.insert(String::from("id"), QueryValue::Int(principal.id as i64));
+    fields.insert(
+        String::from("name"),
+        QueryValue::Str(principal.name.clone()),
+    );
+    QueryValue::Map(fields)
+}
+
+/// Convert one typed group (with its members) to the plain map shape; an
+/// unresolved member name stays `Null`.
+fn group_value(group: &AccessGroup) -> QueryValue {
+    let mut fields = new_map();
+    fields.insert(String::from("id"), QueryValue::Int(group.id as i64));
+    fields.insert(String::from("name"), QueryValue::Str(group.name.clone()));
+    let members = group
+        .members
+        .iter()
+        .map(|member| {
+            let mut member_fields = new_map();
+            member_fields.insert(String::from("id"), QueryValue::Int(member.id as i64));
+            let name = if member.name.is_empty() {
+                QueryValue::Null
+            } else {
+                QueryValue::Str(member.name.clone())
+            };
+            member_fields.insert(String::from("name"), name);
+            QueryValue::Map(member_fields)
+        })
+        .collect::<Vec<_>>();
+    fields.insert(String::from("members"), QueryValue::List(members));
+    QueryValue::Map(fields)
 }
 
 // ---------------------------------------------------------------------------

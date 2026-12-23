@@ -11,9 +11,11 @@
 //!   (one chunk per new key).
 //! * `old_full_blob` — direct emulation of the old "rewrite the whole
 //!   thing" persistence to give a wall-clock baseline. Uses the
-//!   same `Interner::all_entries()` + bincode serialize + single
-//!   `set()` write the legacy code did. NOT calling the manager —
-//!   the manager no longer offers this path.
+//!   same `Interner::all_entries()` + encode + single `set()` write the
+//!   legacy code did, encoded with the crate's CURRENT codec (the retired
+//!   generation's bytes are no longer producible, and this comparison is
+//!   about bytes written, not about the wire format). NOT calling the
+//!   manager — the manager no longer offers this path.
 //!
 //! Migrated to the fixed-iteration harness (`bench_scale_tool`): each
 //! `new_incremental` / `old_full_blob` workload builds a fresh store +
@@ -51,7 +53,7 @@ use shamir_engine::table::interner_manager::InternerManager;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
-use shamir_types::codecs::basic::bincode;
+use shamir_types::codecs::basic::postcard;
 use shamir_types::core::interner::Interner;
 
 /// Byte-counting Store wrapper — totals the bytes written through
@@ -124,7 +126,7 @@ async fn old_full_blob_persist(
     if entries.is_empty() {
         return Ok(());
     }
-    let bytes = bincode::to_bytes(&entries).unwrap();
+    let bytes = postcard::to_bytes(&entries).unwrap();
     store
         .set(MetaKey::Internals.as_record_id().to_bytes().into(), bytes)
         .await?;

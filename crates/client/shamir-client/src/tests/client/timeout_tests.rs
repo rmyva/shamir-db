@@ -3,8 +3,8 @@
 //! These prove that the two new [`crate::ConnectOptions`] knobs actually
 //! *fire* (not merely compile): a bounded `connect_timeout` gives up on an
 //! unresponsive endpoint, a bounded `request_timeout` gives up on a server
-//! that accepts the connection but never answers a request — and that in
-//! both cases `None` preserves the original *unbounded-wait* behaviour.
+//! that accepts the connection but never answers a request — that an unset
+//! option is the default deadline and zero is none.
 //!
 //! We exercise the exact timeout wrappers directly (`connect_tcp` and
 //! `await_pending_response`) so the tests are deterministic and independent
@@ -15,13 +15,18 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use shamir_query_builder::batch::Batch;
+use shamir_query_builder::{ddl, query::Query};
+use shamir_query_types::batch::BatchRequest;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::client::transport::connect_with_timeout;
 use crate::client::{await_pending_response, ConnectOptions, Lifecycle, LifecycleHooks};
 use crate::error::ClientError;
-use crate::Client;
+use crate::{
+    batch_deadline, effective_timeout, Client, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
+};
 
 fn make_state() -> Lifecycle {
     Lifecycle::new()
@@ -50,6 +55,47 @@ async fn connect_none_preserves_unbounded_wait() {
     assert!(raced.is_err());
 }
 
+// ─── the option rule ─────────────────────────────────────────────────────────
+
+#[test]
+fn a_timeout_option_is_the_default_when_unset_and_none_when_zero() {
+    let default = Some(DEFAULT_CONNECT_TIMEOUT);
+    assert_eq!(effective_timeout(None, default), default);
+    assert_eq!(effective_timeout(Some(Duration::ZERO), default), None);
+    let two = Duration::from_secs(2);
+    assert_eq!(effective_timeout(Some(two), default), Some(two));
+    assert_eq!(effective_timeout(None, None), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unset_request_timeout_is_the_default_deadline() {
+    // The peer half stays open and never answers.
+    let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(client_io);
+    let client = Client::for_test(reader, writer, LifecycleHooks::default());
+
+    let raced = tokio::time::timeout(Duration::from_secs(3600), client.ping()).await;
+    match raced.expect("an unanswered request must not wait forever") {
+        Err(ClientError::RequestTimeout(d, _)) => assert_eq!(d, DEFAULT_REQUEST_TIMEOUT),
+        other => panic!("expected RequestTimeout, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_zero_request_timeout_is_no_deadline() {
+    let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(client_io);
+    let client = Client::for_test_with_timeout(
+        reader,
+        writer,
+        LifecycleHooks::default(),
+        Some(Duration::ZERO),
+    );
+
+    let raced = tokio::time::timeout(Duration::from_secs(3600), client.ping()).await;
+    assert!(raced.is_err(), "zero disables the deadline, got {raced:?}");
+}
+
 // ─── request_timeout ─────────────────────────────────────────────────────────
 
 /// `request_timeout = Some(d)` must give up on a never-answered request with
@@ -72,7 +118,7 @@ async fn request_timeout_fires_and_cleans_pending() {
     let elapsed = start.elapsed();
 
     assert!(
-        matches!(res, Err(ClientError::RequestTimeout(d)) if d == budget),
+        matches!(res, Err(ClientError::RequestTimeout(d, _)) if d == budget),
         "expected RequestTimeout({budget:?}), got {res:?}"
     );
     assert!(
@@ -282,4 +328,30 @@ async fn rv_client_node_1cfb3796_request_deadline_bounds_lock_wait() {
         Err(e) => panic!("unexpected error: {e:?}"),
     }
     drop(guard);
+}
+
+// ─── long operations ─────────────────────────────────────────────────────────
+
+fn built(batch: Batch) -> BatchRequest {
+    batch.try_build().expect("batch")
+}
+
+#[test]
+fn a_long_operation_has_no_deadline_unless_the_caller_sets_one() {
+    let mut long = Batch::new();
+    long.op("rename", ddl::rename_table("a", "b").build());
+    let long = built(long);
+    let mut nested = Batch::new();
+    nested.sub_batch_no_bind("inner", long.clone());
+    let nested = built(nested);
+    let mut quick = Batch::new();
+    quick.query("read", Query::from("items").unwrap_build());
+    let quick = built(quick);
+
+    assert_eq!(batch_deadline(None, &long), None);
+    assert_eq!(batch_deadline(None, &nested), None);
+    assert_eq!(batch_deadline(None, &quick), Some(DEFAULT_REQUEST_TIMEOUT));
+    let five = Duration::from_secs(5);
+    assert_eq!(batch_deadline(Some(five), &long), Some(five));
+    assert_eq!(batch_deadline(Some(Duration::ZERO), &quick), None);
 }

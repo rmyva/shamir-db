@@ -178,6 +178,9 @@ pub(crate) fn set_remove_fail_for_test(on: bool) {
     REMOVE_FAIL_FOR_TEST.store(on, Ordering::Release);
 }
 
+#[cfg(test)]
+pub(crate) mod hostile_input;
+
 /// Best-effort removal of a segment's sidecar. A missing sidecar is fine; any
 /// other error is logged and swallowed rather than treated as fatal — the
 /// sidecar is only ever a cache (see the module doc's crash-safety contract),

@@ -1,6 +1,6 @@
 # PR1c migration note: typed protocol options
 
-The current client/server query protocol is v4. A server running this protocol rejects v3 requests; upgrade clients and servers together rather than relying on v3 fallback.
+The current client/server query protocol is v5. A server running this protocol accepts query version 5 only and rejects v4 and older requests; upgrade clients and servers together rather than relying on a fallback.
 
 - Durability is a typed option with only `buffered` and `synced` values.
 - Replace the former `async_index` durability option with `index_visibility: async`. The synchronous setting is `index_visibility: sync`. Do not use `async_index` as a current option.

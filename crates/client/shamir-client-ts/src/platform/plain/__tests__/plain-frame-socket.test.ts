@@ -75,6 +75,13 @@ describe('PlainFrameSocket', () => {
     expect(closes[0]).toBeInstanceOf(Error);
   });
 
+  it('reports an incomplete frame as an error on close', () => {
+    const { fake, closes } = setup();
+    fake.emit('data', Buffer.from([0, 0, 0, 20, 1]));
+    fake.emit('close');
+    expect(closes[0]).toBeInstanceOf(Error);
+  });
+
   it('destroys the socket silently on a zero-length frame', () => {
     const { fake, messages, closes } = setup();
     fake.emit('data', Buffer.alloc(4));

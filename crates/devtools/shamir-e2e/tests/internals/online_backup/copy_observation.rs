@@ -5,13 +5,12 @@
 //!
 //! Wire contract (`admin_port.rs`): stage names are the `Debug` names of
 //! `BackupStage` (`"Copying"`, `"Sealing"`, `"Verifying"`, `"Done"`);
-//! `progress` is a nested map whose `per_repo` is a list of `{repo,
-//! bytes_hashed, files_hashed}` maps. While the protocol runs the
-//! registry keeps `per_repo` EMPTY — it is filled only after the
+//! `progress` is a typed `BackupProgress` whose `per_repo` is a list of
+//! `{repo, bytes_hashed, files_hashed}` entries. While the protocol runs
+//! the registry keeps `per_repo` EMPTY — it is filled only after the
 //! protocol returns — so an empty list does NOT mean no live
-//! measurement was taken; the per-repo fields of a live record are not
-//! the actual live counters.
-//!
+//! measurement was taken; the live per-repo counters are the
+//! placeholder-zero until the protocol returns.
 //! Two selectors share one strictness contract:
 //! - [`active_copy`] — the live `Copying` stage (the protocol's
 //!   `begin_copy` hook publishes it once the capture barrier ends and
@@ -28,15 +27,16 @@
 //!   the churn test (whose churn write targets a repository the seal
 //!   hold does not touch).
 //!
-//! A malformed `per_repo` list on an active stage yields `None` — never
-//! treated as proof that no copy happened.
+//! The typed decode already refuses a malformed `per_repo` list, so an
+//! active stage always parses (an empty list to the zero progress) —
+//! never treated as proof that no copy happened.
 //!
 //! Kept separate from `stage_is_live` in `churn_tests.rs` (which stays
 //! unchanged); this module is the shared helper.
 
 use std::time::{Duration, Instant};
 
-use shamir_query_types::read::query_record::QueryRecord;
+use shamir_query_types::read::receipts::StatusBackupReceipt;
 
 /// Per-repo hashed counters summed over `progress.per_repo` of one
 /// `BackupStatus` record (the copy amount observed at poll time).
@@ -47,23 +47,19 @@ pub(super) struct CopyProgress {
 }
 
 impl CopyProgress {
-    /// Strictly parse `progress.per_repo`: `None` when `progress` or
-    /// `per_repo` is missing or not a list, or when ANY entry is malformed
-    /// (not a map, or its `bytes_hashed` / `files_hashed` is missing or not
-    /// an integer) — malformed wire shape is never reported as a zero
-    /// amount. A valid empty list parses to the zero progress (the registry
-    /// legitimately reports an empty list live; see the module doc).
-    pub(super) fn from_status(status: &QueryRecord) -> Option<Self> {
-        let per_repo = status.get_value("progress")?.get("per_repo")?.as_array()?;
+    /// Strictly parse `progress.per_repo`: the typed decode already
+    /// refused a malformed list, so a valid (possibly empty) list parses to
+    /// the summed progress — an empty list is the zero progress (the
+    /// registry legitimately reports an empty list live; see the module
+    /// doc).
+    pub(super) fn from_status(status: &StatusBackupReceipt) -> Option<Self> {
         let mut progress = CopyProgress {
             bytes_hashed: 0,
             files_hashed: 0,
         };
-        for entry in per_repo {
-            let bytes = entry.get("bytes_hashed")?.as_u64()?;
-            let files = entry.get("files_hashed")?.as_u64()?;
-            progress.bytes_hashed += bytes;
-            progress.files_hashed += files;
+        for entry in &status.progress.per_repo {
+            progress.bytes_hashed += entry.bytes_hashed;
+            progress.files_hashed += entry.files_hashed;
         }
         Some(progress)
     }
@@ -93,21 +89,20 @@ impl CopyProgress {
 
 /// Shared strictness contract of the two live selectors: same
 /// `backup_id`, `running == true`, top stage `== stage_name`, then the
-/// strictly parsed `progress.per_repo` amount (a malformed or missing
-/// list yields `None` — callers must not treat that as proof of no
-/// copy).
+/// strictly parsed `progress.per_repo` amount (an empty list is the
+/// zero placeholder — callers must not treat that as proof of no copy).
 fn active_live_copy(
-    status: &QueryRecord,
+    status: &StatusBackupReceipt,
     backup_id: &str,
     stage_name: &str,
 ) -> Option<CopyProgress> {
-    if status.get_value_str("backup_id") != Some(backup_id) {
+    if status.backup_id != backup_id {
         return None;
     }
-    if status.get_value_bool("running") != Some(true) {
+    if !status.running {
         return None;
     }
-    if status.get_value_str("stage") != Some(stage_name) {
+    if status.stage != stage_name {
         return None;
     }
     CopyProgress::from_status(status)
@@ -122,7 +117,7 @@ fn active_live_copy(
 /// stage, once all seals plus the residual pass have finished — the
 /// stage alone is decisive). Writers still
 /// commit during this stage, so it brackets acknowledged writes truthfully.
-pub(super) fn active_copy(status: &QueryRecord, backup_id: &str) -> Option<CopyProgress> {
+pub(super) fn active_copy(status: &StatusBackupReceipt, backup_id: &str) -> Option<CopyProgress> {
     active_live_copy(status, backup_id, "Copying")
 }
 
@@ -132,7 +127,10 @@ pub(super) fn active_copy(status: &QueryRecord, backup_id: &str) -> Option<CopyP
 /// `running == true`, top stage `== "Sealing"` (the adapter sets
 /// `Sealing` only immediately before each per-repo seal, never during
 /// final bookkeeping — the stage alone is decisive).
-pub(super) fn active_seal_copy(status: &QueryRecord, backup_id: &str) -> Option<CopyProgress> {
+pub(super) fn active_seal_copy(
+    status: &StatusBackupReceipt,
+    backup_id: &str,
+) -> Option<CopyProgress> {
     active_live_copy(status, backup_id, "Sealing")
 }
 
@@ -147,8 +145,8 @@ pub(super) const ACK_GAP_BOUND: Duration = Duration::from_secs(30);
 /// hold intentionally admits no new commits, so the tight write-overlap
 /// proof lives on the first live WAL/store pass). Status-placeholder
 /// note: while the protocol runs the registry keeps `per_repo` EMPTY
-/// (parses to the zero progress), and an active copy with a malformed
-/// list yields `None` from `active_copy` — neither is treated as proof
+/// (parses to the zero progress), so an active copy during the live
+/// protocol reports the zero amount — never treated as proof
 /// that no copy happened; the timestamps are kept regardless of the
 /// amount.
 pub(super) struct CopyObservation {

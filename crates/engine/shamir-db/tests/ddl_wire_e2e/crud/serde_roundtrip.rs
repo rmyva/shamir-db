@@ -1,28 +1,32 @@
-//! MessagePack round-trip tests for BatchOp and ListOp variants.
+//! Numeric wire round-trip tests for BatchOp and ListOp variants.
 //!
-//! Each test builds a `BatchOp` via the query builder, serialises it with
-//! `rmp_serde::to_vec_named`, deserialises with `rmp_serde::from_slice`, and
+//! Each test builds a `BatchOp` via the query builder, encodes it with the
+//! numeric wire codec (`wire_encode`), decodes with `wire_decode`, and
 //! asserts round-trip equality.  Where the original tests verified presence /
 //! absence of serialised fields (e.g. `if_not_exists`, `cascade`), the
-//! assertions now inspect the deserialized struct fields directly.
+//! assertions now inspect the deserialized struct fields directly. The named
+//! msgpack surface is removed (FK1 §15): `rmp_serde::to_vec_named` on a
+//! BatchOp is refused.
 
 use shamir_db::query::batch::BatchOp;
 use shamir_query_builder::batch::IntoBatchOp;
 use shamir_query_builder::ddl;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 
 // ═══════════════════════════════════════════════════════════════════════
-// 10. BatchOp msgpack round-trip for new variants
+// 10. BatchOp numeric wire round-trip for new variants
 // ═══════════════════════════════════════════════════════════════════════
 
 fn msgpack_roundtrip(op: BatchOp) -> BatchOp {
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    rmp_serde::from_slice::<BatchOp>(&bytes).unwrap()
+    let bytes = wire_encode(&op).expect("wire encode BatchOp");
+    wire_decode::<BatchOp>(&bytes).expect("wire decode BatchOp")
 }
 
 #[test]
 fn create_function_serde_roundtrip() {
+    // Wire-admitted shape: no `source`/`wasm` artifact fields (the wire
+    // refuses raw function source/module artifacts; see CreateFunctionOp).
     let op = ddl::create_function("my_fn")
-        .wasm("AAAA")
         .replace()
         .hmac("test")
         .build()
@@ -31,17 +35,32 @@ fn create_function_serde_roundtrip() {
     assert!(op.table_ref().is_none());
     let op2 = msgpack_roundtrip(op.clone());
     assert_eq!(op, op2);
+    if let BatchOp::CreateFunction(inner) = &op2 {
+        assert!(
+            inner.source.is_none() && inner.wasm.is_none(),
+            "wire-admitted shape carries no source/wasm artifact"
+        );
+    } else {
+        panic!("expected CreateFunction variant");
+    }
 }
 
 #[test]
 fn create_validator_serde_roundtrip() {
-    let op = ddl::create_validator("v_age")
-        .wasm("BBBB")
-        .build()
-        .expect("build op");
+    // Wire-admitted shape: no `source`/`wasm` artifact fields (see
+    // CreateValidatorOp in validator_ops.rs).
+    let op = ddl::create_validator("v_age").build().expect("build op");
     assert!(op.is_admin());
     let op2 = msgpack_roundtrip(op.clone());
     assert_eq!(op, op2);
+    if let BatchOp::CreateValidator(inner) = &op2 {
+        assert!(
+            inner.source.is_none() && inner.wasm.is_none(),
+            "wire-admitted shape carries no source/wasm artifact"
+        );
+    } else {
+        panic!("expected CreateValidator variant");
+    }
 }
 
 #[test]

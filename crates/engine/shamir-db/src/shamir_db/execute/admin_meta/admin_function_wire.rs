@@ -2,6 +2,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use shamir_types::core::own_frame::on_heap;
 
 use crate::query::batch::{BatchError, BatchOp};
 use crate::query::read::QueryResult;
@@ -10,10 +11,15 @@ use crate::shamir_db::FunctionState;
 use crate::types::value::QueryValue;
 use crate::DbError;
 use shamir_engine::function::{Tier, TierMode, UpgradeState};
+use shamir_query_types::read::receipts::{
+    DescribeFunctionReceipt, DescribeFunctionState, DescribeFunctionTier, FunctionTierKind,
+    FunctionTierMode as WireTierMode, FunctionUpgradeState, FunctionValidatorReceiptDto,
+    TypedReplyDto,
+};
 use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::helpers::admin_result;
+use super::helpers::{admin_result, admin_typed_result};
 
 /// Facade authorization failures arrive as `DbError::Function("access denied: ...")`;
 /// give them the structured `access_denied` code like the other admin handlers.
@@ -54,20 +60,28 @@ pub(super) fn parse_optimize(s: &str) -> Option<TierMode> {
     }
 }
 
-fn tier_name(tier: Tier) -> &'static str {
+fn tier_name(tier: Tier) -> FunctionTierKind {
     match tier {
-        Tier::Fast => "fast",
-        Tier::Optimized => "optimized",
+        Tier::Fast => FunctionTierKind::Fast,
+        Tier::Optimized => FunctionTierKind::Optimized,
     }
 }
 
-fn upgrade_state_name(state: UpgradeState) -> &'static str {
+fn wire_tier_mode(mode: TierMode) -> WireTierMode {
+    match mode {
+        TierMode::Auto => WireTierMode::Auto,
+        TierMode::Now => WireTierMode::Now,
+        TierMode::Never => WireTierMode::Never,
+    }
+}
+
+fn upgrade_state_name(state: UpgradeState) -> FunctionUpgradeState {
     match state {
-        UpgradeState::Idle => "idle",
-        UpgradeState::Scheduled => "scheduled",
-        UpgradeState::Failed => "failed",
-        UpgradeState::Done => "done",
-        UpgradeState::Exhausted => "exhausted",
+        UpgradeState::Idle => FunctionUpgradeState::Idle,
+        UpgradeState::Scheduled => FunctionUpgradeState::Scheduled,
+        UpgradeState::Failed => FunctionUpgradeState::Failed,
+        UpgradeState::Done => FunctionUpgradeState::Done,
+        UpgradeState::Exhausted => FunctionUpgradeState::Exhausted,
     }
 }
 
@@ -101,13 +115,6 @@ fn opt_str(v: Option<String>) -> QueryValue {
     }
 }
 
-fn opt_int(v: Option<i64>) -> QueryValue {
-    match v {
-        Some(i) => QueryValue::Int(i),
-        None => QueryValue::Null,
-    }
-}
-
 impl ShamirAdminExecutor {
     pub(super) async fn handle_describe_function(
         &self,
@@ -123,41 +130,35 @@ impl ShamirAdminExecutor {
             .await
             .map_err(facade_err)?;
 
-        let tier_qv = match &d.tier_report {
-            Some(t) => mpack!({
-                "tier": @(QueryValue::Str(tier_name(t.tier).to_string())),
-                "mode": @(QueryValue::Str(optimize_name(t.mode).to_string())),
-                "calls_observed": @(QueryValue::Int(t.calls_observed as i64)),
-                "upgrade_state": @(QueryValue::Str(upgrade_state_name(t.upgrade_state).to_string())),
-            }),
-            None => QueryValue::Null,
+        let tier = d.tier_report.as_ref().map(|t| DescribeFunctionTier {
+            tier: tier_name(t.tier),
+            mode: wire_tier_mode(t.mode),
+            calls_observed: t.calls_observed,
+            upgrade_state: upgrade_state_name(t.upgrade_state),
+        });
+        let state = match &d.state {
+            FunctionState::Loaded => DescribeFunctionState::Loaded,
+            FunctionState::Unloadable { reason } => DescribeFunctionState::Unloadable {
+                reason: reason.clone(),
+            },
+            FunctionState::Corrupt { expected, actual } => DescribeFunctionState::Corrupt {
+                expected: expected.clone(),
+                actual: actual.clone(),
+            },
         };
-        let state_qv = match &d.state {
-            FunctionState::Loaded => mpack!({
-                "kind": "loaded",
+        Ok(admin_typed_result(TypedReplyDto::FunctionValidatorReceipt(
+            FunctionValidatorReceiptDto::DescribeFunction(DescribeFunctionReceipt {
+                name: d.name.clone(),
+                lang: d.lang.clone(),
+                origin: d.origin_claim.clone().map(Some),
+                abi: d.abi_version.map(Some),
+                hash: d.hash.clone().map(Some),
+                size: d.byte_size.map(|v| Some(v as u64)),
+                optimize: wire_tier_mode(d.optimize),
+                tier: tier.map(Some),
+                state,
             }),
-            FunctionState::Unloadable { reason } => mpack!({
-                "kind": "unloadable",
-                "reason": @(QueryValue::Str(reason.clone())),
-            }),
-            FunctionState::Corrupt { expected, actual } => mpack!({
-                "kind": "corrupt",
-                "expected": @(QueryValue::Str(expected.clone())),
-                "actual": @(QueryValue::Str(actual.clone())),
-            }),
-        };
-
-        Ok(admin_result(mpack!({
-            "name": @(QueryValue::Str(d.name.clone())),
-            "lang": @(QueryValue::Str(d.lang.clone())),
-            "origin": @opt_str(d.origin_claim.clone()),
-            "abi": @opt_int(d.abi_version.map(|v| v as i64)),
-            "hash": @opt_str(d.hash.clone()),
-            "size": @opt_int(d.byte_size.map(|v| v as i64)),
-            "optimize": @(QueryValue::Str(optimize_name(d.optimize).to_string())),
-            "tier": @tier_qv,
-            "state": @state_qv,
-        })))
+        )))?
     }
 
     pub(super) async fn handle_export_function(
@@ -178,7 +179,7 @@ impl ShamirAdminExecutor {
             "wasm": @(QueryValue::Str(STANDARD.encode(&e.bytes))),
             "source": @opt_str(e.source),
             "hash": @(QueryValue::Str(e.hash)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_check_function(
@@ -224,10 +225,15 @@ impl ShamirAdminExecutor {
             let bytes = STANDARD
                 .decode(wasm_b64)
                 .map_err(|e| err(format!("invalid base64 wasm: {e}")))?;
-            self.shamir
-                .check_function_as(self.actor.clone(), FunctionSource::Wasm(&bytes), optimize)
-                .await
-                .map_err(facade_err)?
+            on_heap(|| {
+                self.shamir.check_function_as(
+                    self.actor.clone(),
+                    FunctionSource::Wasm(&bytes),
+                    optimize,
+                )
+            })
+            .await
+            .map_err(facade_err)?
         } else {
             // `spec.source` is Some: the exactly-one guard above proves it.
             let src = spec.source.as_deref().expect("source present");
@@ -239,10 +245,12 @@ impl ShamirAdminExecutor {
             } else {
                 FunctionSource::Source(src)
             };
-            self.shamir
-                .check_function_as(self.actor.clone(), source, optimize)
-                .await
-                .map_err(facade_err)?
+            on_heap(|| {
+                self.shamir
+                    .check_function_as(self.actor.clone(), source, optimize)
+            })
+            .await
+            .map_err(facade_err)?
         };
 
         Ok(admin_result(mpack!({
@@ -254,7 +262,7 @@ impl ShamirAdminExecutor {
             "functions": @(QueryValue::Int(report.function_count as i64)),
             "imports": @(QueryValue::Int(report.import_count as i64)),
             "exports": @(QueryValue::Int(report.export_count as i64)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_alter_function(
@@ -289,6 +297,6 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "altered_function": @(QueryValue::Str(op.alter_function.clone())),
             "optimize": @(QueryValue::Str(optimize_name(mode).to_string())),
-        })))
+        })))?
     }
 }

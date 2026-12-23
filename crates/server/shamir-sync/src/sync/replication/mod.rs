@@ -36,7 +36,7 @@ pub use follower_loop::{
 pub use prod_factory::build_prod_factory;
 // Public so the seed-recovery follower harness (external test crate) can
 // construct it; the transport module itself stays private.
-pub use source::ReplSource;
+pub use source::{PullClaim, ReplSource};
 pub use supervisor::{ReplSourceFactory, Subscription, SubscriptionSupervisor};
 pub use transport::replication_config::{ReplicationConfig, UpstreamPins};
 pub use transport::replicator_password::ReplicatorPassword;

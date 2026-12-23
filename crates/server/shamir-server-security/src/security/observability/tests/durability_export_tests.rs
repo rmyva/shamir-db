@@ -12,7 +12,7 @@ fn durability_export_uses_repo_labels_and_absolute_snapshots_without_double_coun
     let mut a = DurabilityMetricsSnapshot::default();
     a.counters[0] = 3;
     a.gauges[3] = 7;
-    a.journal = [4, 5, 6, 7, 8, 9];
+    a.journal = [4, 5, 6, 7, 8, 9, 10];
     let b = DurabilityMetricsSnapshot::default();
     metrics::with_local_recorder(&recorder, || {
         register_durability_metrics();
@@ -40,6 +40,7 @@ fn durability_export_uses_repo_labels_and_absolute_snapshots_without_double_coun
         ("shamir_journal_checkpoints_total", "db_a", "5"),
         ("shamir_journal_retention_gaps_total", "db_a", "8"),
         ("shamir_journal_channel_dropped_total", "db_a", "9"),
+        ("shamir_journal_holds_given_up_total", "db_a", "10"),
         ("shamir_journal_retention_overflow_total", "db_b", "0"),
     ] {
         let line = samples

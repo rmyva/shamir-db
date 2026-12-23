@@ -1,4 +1,7 @@
+use std::rc::Rc;
+
 use crate::table::tests::write::record_mutation::execution::shared::write_exec_tests::*;
+use crate::table::tests::write::support::dict_scope;
 use shamir_query_builder::filter;
 use shamir_query_builder::write::{self, doc, UpdateReturnMode};
 use shamir_types::types::common::new_map;
@@ -12,6 +15,7 @@ async fn test_insert_update_delete_pipeline() {
     let (table, repo) = setup_empty_table().await;
     let refs = new_map();
 
+    let scope = dict_scope(&table, &["name", "score"]).await;
     // 1. Insert
     let insert_op = write::insert("users")
         .row(
@@ -28,7 +32,8 @@ async fn test_insert_update_delete_pipeline() {
                 .set("score", 50_i64)
                 .unwrap(),
         )
-        .build();
+        .build(scope.as_ref())
+        .unwrap();
     let r = insert_via_tx(&repo, &table, &insert_op, true)
         .await
         .unwrap();
@@ -36,7 +41,8 @@ async fn test_insert_update_delete_pipeline() {
 
     // 2. Update: boost Bob's score
     let update_op = write::update("users")
-        .where_(filter::eq("name", "Bob"))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "name", "Bob").unwrap())
         .set(doc().set("score", 75_i64).unwrap())
         .returning(UpdateReturnMode::Changed)
         .build()
@@ -52,7 +58,7 @@ async fn test_insert_update_delete_pipeline() {
 
     // 3. Delete: remove low scorers
     let delete_op = write::delete("users")
-        .where_(filter::lt("score", 80_i64))
+        .where_(filter::lt(scope.as_ref(), "score", 80_i64).unwrap())
         .build()
         .unwrap();
     let r = delete_via_tx(&repo, &table, &delete_op, &refs)

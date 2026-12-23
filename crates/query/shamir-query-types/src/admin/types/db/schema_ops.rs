@@ -1,9 +1,11 @@
 //! Declarative schema DDL operations: set/add/remove/get table schema.
 
 use serde::{Deserialize, Serialize};
-use shamir_types::types::value::QueryValue;
 
 use crate::filter::FilterValue;
+use crate::ops::write::operand::DVal;
+use crate::read::IdPath;
+use crate::wire::codec::{serialize_indexed, WireCodec};
 
 use super::fk_action::FkAction;
 
@@ -18,8 +20,8 @@ fn default_repo() -> String {
 /// Mirrors [`shamir_engine::validator::schema::constraints::Num`] but
 /// lives in the DTO layer so `shamir-query-types` does not depend on
 /// `shamir-engine`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[wire_codec(crate = "crate")]
 pub enum NumDto {
     /// Integer bound.
     Int(i64),
@@ -29,18 +31,16 @@ pub enum NumDto {
 
 /// A single field-rule as it travels over the wire (DDL payload).
 ///
-/// `path` uses flat string names (de-interned on the client side).
-/// The server interns them before persisting to the catalogue.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "FieldRuleWire")]
+/// `path` is a strict numeric `IdPath` in the network DTO. The isolated
+/// canonical migration adapter retains the historical named semantic form.
+#[derive(Debug, Clone, PartialEq)]
 pub struct FieldRuleDto {
-    /// Field path segments (e.g. `["address", "zip"]`).
-    pub path: Vec<String>,
+    /// Field path segments as repository-published field IDs.
+    pub path: IdPath,
     /// Type tag: `"string"`, `"int"`, `"f64"`, `"dec"`, `"bool"`, `"bin"`,
     /// `"list"`, `"map"`, `"set"`, `"null"`, `"any"`.
     pub r#type: String,
     /// Optional constraints (flattened into the same JSON/msgpack object).
-    #[serde(flatten)]
     pub constraints: ConstraintsDto,
     /// Server-computed proof that this rule was bound while the table had
     /// zero rows — i.e. every row the table has ever held was validated
@@ -60,17 +60,13 @@ pub struct FieldRuleDto {
     /// persisted by code BEFORE this field existed load as NOT
     /// keyset-safe — the honest, conservative choice (those tables fall
     /// back to `PaginationMode::Offset` until their schema is re-declared).
-    #[serde(
-        default,
-        skip_serializing_if = "crate::admin::types::schema_ops::is_false"
-    )]
     pub keyset_safe: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FieldRuleWire {
-    path: Vec<String>,
+    path: IdPath,
     r#type: String,
     #[serde(default)]
     keyset_safe: bool,
@@ -82,7 +78,13 @@ struct FieldRuleWire {
     len: Option<u64>,
     max_len: Option<u64>,
     min_len: Option<u64>,
-    one_of: Option<Vec<QueryValue>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::ops::write::operand::serialize_literal_dvals",
+        deserialize_with = "crate::ops::write::operand::deserialize_literal_dvals"
+    )]
+    one_of: Option<Vec<DVal>>,
     default: Option<FilterValue>,
     array_of: Option<String>,
     scalar: Option<String>,
@@ -94,6 +96,86 @@ struct FieldRuleWire {
     auto_now: bool,
     #[serde(default)]
     auto_now_add: bool,
+}
+
+#[derive(Serialize)]
+struct FieldRuleWireRepr<'a> {
+    path: &'a IdPath,
+    r#type: &'a String,
+    #[serde(skip_serializing_if = "crate::admin::types::schema_ops::is_false")]
+    keyset_safe: &'a bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required: Option<&'a bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nullable: Option<&'a bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unsigned: Option<&'a bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min: Option<&'a NumDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max: Option<&'a NumDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    len: Option<&'a u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_len: Option<&'a u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_len: Option<&'a u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    one_of: Option<&'a Vec<DVal>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default: Option<&'a FilterValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    array_of: Option<&'a String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scalar: Option<&'a String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'a String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compare: Option<&'a CompareDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    foreign_key: Option<&'a ForeignKeyDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unique: Option<&'a bool>,
+    #[serde(skip_serializing_if = "crate::admin::types::schema_ops::is_false")]
+    auto_now: &'a bool,
+    #[serde(skip_serializing_if = "crate::admin::types::schema_ops::is_false")]
+    auto_now_add: &'a bool,
+}
+
+impl Serialize for FieldRuleDto {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let c = &self.constraints;
+        let wire = FieldRuleWireRepr {
+            path: &self.path,
+            r#type: &self.r#type,
+            keyset_safe: &self.keyset_safe,
+            required: c.required.as_ref(),
+            nullable: c.nullable.as_ref(),
+            unsigned: c.unsigned.as_ref(),
+            min: c.min.as_ref(),
+            max: c.max.as_ref(),
+            len: c.len.as_ref(),
+            max_len: c.max_len.as_ref(),
+            min_len: c.min_len.as_ref(),
+            one_of: c.one_of.as_ref(),
+            default: c.default.as_ref(),
+            array_of: c.array_of.as_ref(),
+            scalar: c.scalar.as_ref(),
+            format: c.format.as_ref(),
+            compare: c.compare.as_ref(),
+            foreign_key: c.foreign_key.as_ref(),
+            unique: c.unique.as_ref(),
+            auto_now: &c.auto_now,
+            auto_now_add: &c.auto_now_add,
+        };
+        serialize_indexed(&wire, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for FieldRuleDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        FieldRuleWire::deserialize(deserializer).map(Self::from)
+    }
 }
 
 impl From<FieldRuleWire> for FieldRuleDto {
@@ -130,6 +212,7 @@ impl From<FieldRuleWire> for FieldRuleDto {
 ///
 /// All fields are optional; absent = unconstrained.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConstraintsDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required: Option<bool>,
@@ -147,9 +230,14 @@ pub struct ConstraintsDto {
     pub max_len: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_len: Option<u64>,
-    /// Enum constraint: the value must be one of these.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub one_of: Option<Vec<QueryValue>>,
+    /// Enum constraint: the value must be one of these (literal DVal values).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::ops::write::operand::serialize_literal_dvals",
+        deserialize_with = "crate::ops::write::operand::deserialize_literal_dvals"
+    )]
+    pub one_of: Option<Vec<DVal>>,
     /// Default value (literal or expression) stamped on INSERT for an absent
     /// field (③.2c: extended from Phase ②.4b literal-only to expression).
     ///
@@ -225,14 +313,13 @@ pub fn is_false(v: &bool) -> bool {
 
 /// Foreign-key reference descriptor (wire form).
 ///
-/// `ref_table` and `ref_field` are flat (de-interned) names.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `ref_table` is text; `ref_field` is one repository-published field ID.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ForeignKeyDto {
     /// The parent table name (flat, same repo).
     pub ref_table: String,
-    /// The field in the parent table that must contain the referenced value.
-    pub ref_field: String,
+    /// The flat parent field as exactly one published field-ID segment.
+    pub ref_field: IdPath,
     /// Referential action on parent delete (Phase D).
     ///
     /// Serde default is [`FkAction::NoAction`] (so legacy schemas stored
@@ -241,7 +328,6 @@ pub struct ForeignKeyDto {
     /// `skip_serializing_if = "FkAction::is_no_action"`. The *builder* default
     /// for a new foreign key is `Restrict` (safe-by-default), set explicitly by
     /// the builder — not via this serde default.
-    #[serde(default, skip_serializing_if = "FkAction::is_no_action")]
     pub on_delete: FkAction,
     /// Referential action on parent update (Phase ②.2a — surface only;
     /// enforcement lands in ②.2b).
@@ -255,7 +341,6 @@ pub struct ForeignKeyDto {
     /// [`foreign_key_on_update`](shamir_query_builder::ddl::schema::FieldBuilder::foreign_key_on_update)
     /// or
     /// [`foreign_key_with_actions`](shamir_query_builder::ddl::schema::FieldBuilder::foreign_key_with_actions).
-    #[serde(default, skip_serializing_if = "FkAction::is_no_action")]
     pub on_update: FkAction,
 }
 
@@ -264,13 +349,100 @@ pub struct ForeignKeyDto {
 /// `other` is the path of the field to compare against; `op` is the
 /// comparison operator as a string (`"<"`, `"<="`, `"=="`, `"!="`,
 /// `">="`, `">"`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompareDto {
-    /// The other field path (flat string segments, NOT interned).
-    pub other: Vec<String>,
+    /// The other field path as numeric repository-published IDs.
+    pub other: IdPath,
     /// Comparison operator: `"<"` / `"<="` / `"=="` / `"!="` / `">="` / `">"`.
     pub op: String,
+}
+
+impl Serialize for ForeignKeyDto {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.ref_field.segments().len() != 1 {
+            return Err(serde::ser::Error::custom(
+                "foreign key reference path must contain exactly one segment",
+            ));
+        }
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            ref_table: &'a String,
+            ref_field: &'a IdPath,
+            #[serde(skip_serializing_if = "FkAction::is_no_action")]
+            on_delete: FkAction,
+            #[serde(skip_serializing_if = "FkAction::is_no_action")]
+            on_update: FkAction,
+        }
+        serialize_indexed(
+            &Wire {
+                ref_table: &self.ref_table,
+                ref_field: &self.ref_field,
+                on_delete: self.on_delete,
+                on_update: self.on_update,
+            },
+            serializer,
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for ForeignKeyDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            ref_table: String,
+            ref_field: IdPath,
+            #[serde(default)]
+            on_delete: FkAction,
+            #[serde(default)]
+            on_update: FkAction,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        if wire.ref_field.segments().len() != 1 {
+            return Err(serde::de::Error::custom(
+                "foreign key reference path must contain exactly one segment",
+            ));
+        }
+        Ok(Self {
+            ref_table: wire.ref_table,
+            ref_field: wire.ref_field,
+            on_delete: wire.on_delete,
+            on_update: wire.on_update,
+        })
+    }
+}
+
+impl Serialize for CompareDto {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            other: &'a IdPath,
+            op: &'a String,
+        }
+        serialize_indexed(
+            &Wire {
+                other: &self.other,
+                op: &self.op,
+            },
+            serializer,
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for CompareDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            other: IdPath,
+            op: String,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            other: wire.other,
+            op: wire.op,
+        })
+    }
 }
 
 // ── Ops ────────────────────────────────────────────────────────────────
@@ -326,7 +498,7 @@ pub struct RemoveSchemaRuleOp {
     pub remove_schema_rule: String,
     #[serde(default = "default_repo")]
     pub repo: String,
-    pub path: Vec<String>,
+    pub path: IdPath,
 }
 
 /// Read a table's declarative schema (introspection).

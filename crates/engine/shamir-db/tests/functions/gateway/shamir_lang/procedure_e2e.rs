@@ -14,13 +14,17 @@ use shamir_query_builder::doc;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::{delete, doc, insert, update};
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::value::QueryValue;
+
+use crate::row_util::ScopeFieldIds;
+use crate::scope_util::field_scope;
 
 async fn setup() -> ShamirDb {
     let shamir = ShamirDb::init_memory().await.unwrap();
     shamir.create_db("testdb").await.expect("create_db");
     let mut b = Batch::new();
-    b.id("setup");
+    b.id(0);
     b.create_repo(
         "repo",
         ddl::create_repo("main")
@@ -28,10 +32,7 @@ async fn setup() -> ShamirDb {
             .tables(["people"]),
     );
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     shamir
@@ -122,32 +123,45 @@ async fn typed_builder_batches_run_against_the_real_executor() {
 }
 
 async fn assert_people(db: &ShamirDb, expected: &[(i64, &str, &str)]) {
+    let scope = field_scope(db, "testdb", "main", &["id", "name", "cohort"]).await;
     let mut read = Batch::new();
-    read.id("verify_people");
-    read.query("rows", Query::from("people"));
+    read.id(1);
+    read.scopes([scope.scope.clone()]);
+    read.try_query(
+        "rows",
+        Query::from("people").with_scope(scope.resolver.clone()),
+    )
+    .unwrap();
     let response = db
-        .execute(
-            "testdb",
-            &read.to_request_via_msgpack().expect("people read request"),
-        )
+        .execute("testdb", &read.try_build().expect("people read request"))
         .await
         .expect("native builder read of persisted people");
-    let rows = &response.results["rows"].records;
+    let rows = &response.results[&OpSlot(0)].records;
     assert_eq!(rows.len(), expected.len(), "persisted row count");
     for (id, name, cohort) in expected {
         let row = rows
             .iter()
-            .find(|row| row.get_value_i64("id") == Some(*id))
+            .find(|row| crate::row_field_util::row_get_i64(row, scope.field_id("id")) == Some(*id))
             .unwrap_or_else(|| panic!("native read did not find id={id}"));
-        assert_eq!(row.get_value_str("name"), Some(*name), "id={id}");
-        assert_eq!(row.get_value_str("cohort"), Some(*cohort), "id={id}");
+        assert_eq!(
+            crate::row_util::row_get_str(row, scope.field_id("name")),
+            Some(*name),
+            "id={id}"
+        );
+        assert_eq!(
+            crate::row_util::row_get_str(row, scope.field_id("cohort")),
+            Some(*cohort),
+            "id={id}"
+        );
     }
 }
 
 async fn seed_update_delete_rows(db: &ShamirDb) {
+    let scope = field_scope(db, "testdb", "main", &["id", "name", "cohort"]).await;
     let mut seed = Batch::new();
-    seed.id("seed_update_delete");
-    seed.insert(
+    seed.id(2);
+    seed.scopes([scope.scope.clone()]);
+    seed.try_insert(
         "seed_people",
         insert("people").rows([
             doc! { "id" => 1, "name" => "old", "cohort" => "selected" },
@@ -157,13 +171,12 @@ async fn seed_update_delete_rows(db: &ShamirDb) {
             doc! { "id" => 5, "name" => "engine-old", "cohort" => "engine_selected" },
             doc! { "id" => 6, "name" => "updated", "cohort" => "engine_selected" },
         ]),
-    );
-    db.execute(
-        "testdb",
-        &seed.to_request_via_msgpack().expect("seed request"),
+        scope.resolver.as_ref(),
     )
-    .await
-    .expect("seed update/delete rows");
+    .unwrap();
+    db.execute("testdb", &seed.try_build().expect("seed request"))
+        .await
+        .expect("seed update/delete rows");
 }
 
 const UPDATE_SOURCE: &str = r#"@entry procedure p() -> i64 {
@@ -189,9 +202,11 @@ async fn engine_update_affected(db: &ShamirDb, cohort: &str) -> u64 {
         .get_table("testdb", "main", "people")
         .await
         .expect("people table");
+    let scope = field_scope(db, "testdb", "main", &["id", "name", "cohort"]).await;
     let interner_manager = repo.repo_interner().await.expect("repository interner");
     let op = update("people")
-        .where_(eq("cohort", cohort))
+        .scoped(scope.resolver.clone())
+        .where_(eq(scope.resolver.as_ref(), "cohort", cohort).unwrap())
         .set(doc().set("name", "updated").expect("update document"))
         .build()
         .expect("engine update operation");
@@ -214,6 +229,7 @@ async fn engine_update_affected(db: &ShamirDb, cohort: &str) -> u64 {
                         tx,
                         None,
                         &shamir_types::access::Actor::System,
+                        0,
                     )
                     .await
             })
@@ -231,9 +247,10 @@ async fn engine_delete_affected(db: &ShamirDb, cohort: &str) -> u64 {
         .get_table("testdb", "main", "people")
         .await
         .expect("people table");
+    let scope = field_scope(db, "testdb", "main", &["id", "name", "cohort"]).await;
     let interner_manager = repo.repo_interner().await.expect("repository interner");
     let op = delete("people")
-        .where_(eq("cohort", cohort))
+        .where_(eq(scope.resolver.as_ref(), "cohort", cohort).unwrap())
         .build()
         .expect("engine delete operation");
     let resolved_refs = shamir_types::types::common::new_map();
@@ -255,6 +272,7 @@ async fn engine_delete_affected(db: &ShamirDb, cohort: &str) -> u64 {
                         tx,
                         None,
                         &shamir_types::access::Actor::System,
+                        0,
                     )
                     .await
             })
@@ -298,25 +316,26 @@ async fn update_delete_procedures_report_real_changed_and_removed_rows() {
     );
 
     let mut native_update = Batch::new();
-    native_update.id("native_update_accounting");
+    native_update.id(3);
+    let scope = field_scope(&shamir, "testdb", "main", &["id", "name", "cohort"]).await;
+    native_update.scopes([scope.scope.clone()]);
     native_update
         .try_update(
             "native_update",
             update("people")
-                .where_(eq("cohort", "native_selected"))
+                .scoped(scope.resolver.clone())
+                .where_(eq(scope.resolver.as_ref(), "cohort", "native_selected").unwrap())
                 .set(doc().set("name", "updated").expect("update document")),
         )
         .expect("native update builder");
     let native_update_response = shamir
         .execute(
             "testdb",
-            &native_update
-                .to_request_via_msgpack()
-                .expect("native update request"),
+            &native_update.try_build().expect("native update request"),
         )
         .await
         .expect("native update execution");
-    let native_update_result = &native_update_response.results["native_update"];
+    let native_update_result = &native_update_response.results[&OpSlot(0)];
     assert!(native_update_result.records.is_empty());
     assert_eq!(
         native_update_result
@@ -354,23 +373,24 @@ async fn update_delete_procedures_report_real_changed_and_removed_rows() {
     );
 
     let mut native_delete = Batch::new();
-    native_delete.id("native_delete_accounting");
+    native_delete.id(4);
+    let scope = field_scope(&shamir, "testdb", "main", &["id", "name", "cohort"]).await;
+    native_delete.scopes([scope.scope.clone()]);
     native_delete
         .try_delete(
             "native_delete",
-            delete("people").where_(eq("cohort", "native_selected")),
+            delete("people")
+                .where_(eq(scope.resolver.as_ref(), "cohort", "native_selected").unwrap()),
         )
         .expect("native delete builder");
     let native_delete_response = shamir
         .execute(
             "testdb",
-            &native_delete
-                .to_request_via_msgpack()
-                .expect("native delete request"),
+            &native_delete.try_build().expect("native delete request"),
         )
         .await
         .expect("native delete execution");
-    let native_delete_result = &native_delete_response.results["native_delete"];
+    let native_delete_result = &native_delete_response.results[&OpSlot(0)];
     assert!(native_delete_result.records.is_empty());
     assert_eq!(
         native_delete_result

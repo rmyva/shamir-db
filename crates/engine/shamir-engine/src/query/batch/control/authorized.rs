@@ -119,6 +119,15 @@ pub(in crate::query::batch) fn table_unavailable() -> BatchError {
     BatchError::query_coded("", "unknown_table", "table is unavailable")
 }
 
+/// Refusal for a name that holds another table than the authorized one.
+pub fn registration_changed() -> BatchError {
+    BatchError::query_coded(
+        "",
+        "access_denied",
+        "the authorized table registration changed during the request",
+    )
+}
+
 impl<'a> Authorized<'a> {
     /// Run authorization and mint a token on success.
     ///
@@ -173,13 +182,13 @@ impl<'a> Authorized<'a> {
                 continue;
             };
             let table_read = *action == Action::Read && db == db_name;
-            if table_read
+            // A table the batch creates need not exist yet, but its name is
+            // still checked: `if_not_exists` may leave an existing table.
+            let created = table_read
                 && (created_tables.contains(&format!("{store}/{table}"))
-                    || created_repos.contains(store))
-            {
-                continue;
-            }
+                    || created_repos.contains(store));
             if table_read
+                && !created
                 && gate
                     .table_read_exists(db, store, table)
                     .await
@@ -321,6 +330,10 @@ impl<'a> Authorized<'a> {
         )
         .with_read_visibility_timeout(self.policy.read_visibility_timeout_ms)
         .with_root_metadata(self.metadata.clone())
+        // FK1 §B: the root request's repo scope table fences the whole
+        // execution; nested bodies inherit this scope via the shared
+        // `ExecScope` and must not re-declare their own.
+        .with_scopes(self.request.scopes.clone())
         .with_cancel_handle(self.cancel.clone());
         match self.deadline_cap {
             Some((deadline, cap)) => scope.with_deadline_cap(deadline, cap),

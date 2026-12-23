@@ -1,22 +1,24 @@
 //! Tests for TableManager::insert_tx (Stage 4.D.6.a) and
 //! execute_insert_tx (Stage 4.D.6.c.1).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-
+use crate::TableManager;
 use async_trait::async_trait;
-
+use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_query_builder::write::field_dictionary::{DictError, FieldResolver};
 use shamir_query_builder::{filter, write};
+use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::{BindingSlot, FieldId};
+use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::write::DVal;
+use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_tx::{IsolationLevel, TxContext, TxId};
-use shamir_types::mpack;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 struct FailSecondVectorPlan {
     descriptor: shamir_index::descriptor::IndexDescriptor,
@@ -256,11 +258,65 @@ async fn set_tx_acts_as_update_tx() {
     assert!(existed);
 }
 
+/// Test scope: resolves builder spellings through the table's own interner
+/// (lookup only — never interns).
+struct TblScope<'a> {
+    interner: &'a shamir_types::core::interner::Interner,
+}
+
+impl FieldResolver for TblScope<'_> {
+    fn field(&self, name: &str) -> Result<shamir_query_types::read::FieldId, DictError> {
+        self.interner
+            .get_ind(name)
+            .and_then(|key| shamir_query_types::read::FieldId::new(key.id()))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
+
+async fn scope_of(tbl: &TableManager) -> TblScope<'_> {
+    TblScope {
+        interner: tbl.interner().get().await.unwrap(),
+    }
+}
+
+/// Owned dictionary scope (`'static`) for builders that bind their scope as
+/// `Rc<dyn FieldResolver>`: snapshots the given spellings' ids from the
+/// table's interner (lookup only — never interns).
+struct OwnedScope(Vec<(String, u64)>);
+
+impl FieldResolver for OwnedScope {
+    fn field(&self, name: &str) -> Result<shamir_query_types::read::FieldId, DictError> {
+        self.0
+            .iter()
+            .find(|(spelling, _)| spelling == name)
+            .and_then(|(_, id)| shamir_query_types::read::FieldId::new(*id))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
+
+async fn owned_scope_of(tbl: &TableManager, names: &[&str]) -> std::rc::Rc<OwnedScope> {
+    let interner = tbl.interner().get().await.unwrap();
+    std::rc::Rc::new(OwnedScope(
+        names
+            .iter()
+            .filter_map(|n| interner.get_ind(*n).map(|k| ((*n).to_string(), k.id())))
+            .collect(),
+    ))
+}
+
 // ---- Stage 4.D.6.c.1: execute_insert_tx ----
 
 #[tokio::test]
 async fn execute_insert_tx_stages_all_records() {
     let tbl = make_table().await;
+    let scope = scope_of(&tbl).await;
+    tbl.interner()
+        .get()
+        .await
+        .unwrap()
+        .touch_ind("name")
+        .unwrap();
+    tbl.interner().persist().await.unwrap();
     let mut tx = TxContext::new(TxId::new(40), 0, u64::MAX, IsolationLevel::Snapshot);
 
     // W2d: execute_insert_tx now goes through the lens-driven path
@@ -268,11 +324,12 @@ async fn execute_insert_tx_stages_all_records() {
     // production shape); bare scalars are not valid top-level records.
     let op = write::insert("t")
         .rows([
-            mpack!({ "name": "v1" }),
-            mpack!({ "name": "v2" }),
-            mpack!({ "name": "v3" }),
+            write::doc().set("name", "v1").unwrap(),
+            write::doc().set("name", "v2").unwrap(),
+            write::doc().set("name", "v3").unwrap(),
         ])
-        .build();
+        .build(&scope)
+        .unwrap();
 
     let result = tbl
         .execute_insert_tx(
@@ -281,6 +338,7 @@ async fn execute_insert_tx_stages_all_records() {
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -298,9 +356,10 @@ async fn execute_insert_tx_stages_all_records() {
 #[tokio::test]
 async fn execute_insert_tx_empty_values() {
     let tbl = make_table().await;
+    let scope = scope_of(&tbl).await;
     let mut tx = TxContext::new(TxId::new(41), 0, u64::MAX, IsolationLevel::Snapshot);
 
-    let op = write::insert("t").build();
+    let op = write::insert("t").build(&scope).unwrap();
     let result = tbl
         .execute_insert_tx(
             &op,
@@ -308,6 +367,7 @@ async fn execute_insert_tx_empty_values() {
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -331,7 +391,8 @@ async fn execute_update_tx_stages_via_update_tx() {
     let mut tx = TxContext::new(TxId::new(50), 0, u64::MAX, IsolationLevel::Snapshot);
 
     let op = write::update("t")
-        .set(mpack!({ "name": "alice" }))
+        .set(write::doc().set("name", "alice").unwrap())
+        .scoped(owned_scope_of(&tbl, &["name"]).await)
         .build()
         .unwrap();
 
@@ -345,6 +406,7 @@ async fn execute_update_tx_stages_via_update_tx() {
             &mut tx,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -361,11 +423,21 @@ async fn execute_update_tx_stages_via_update_tx() {
 #[tokio::test]
 async fn execute_update_tx_no_match_zero_affected() {
     let tbl = make_table().await;
+    {
+        tbl.interner()
+            .get()
+            .await
+            .unwrap()
+            .touch_ind("name")
+            .unwrap();
+        tbl.interner().persist().await.unwrap();
+    }
 
     let mut tx = TxContext::new(TxId::new(51), 0, u64::MAX, IsolationLevel::Snapshot);
 
     let op = write::update("t")
-        .set(mpack!({ "name": "alice" }))
+        .set(write::doc().set("name", "alice").unwrap())
+        .scoped(owned_scope_of(&tbl, &["name"]).await)
         .build()
         .unwrap();
 
@@ -380,6 +452,7 @@ async fn execute_update_tx_no_match_zero_affected() {
             &mut tx,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -409,6 +482,7 @@ async fn execute_delete_tx_stages_via_delete_tx() {
             &mut tx,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -445,6 +519,7 @@ async fn execute_delete_tx_no_match_zero_affected() {
             &mut tx,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -454,16 +529,29 @@ async fn execute_delete_tx_no_match_zero_affected() {
 #[tokio::test]
 async fn execute_set_tx_insert_path() {
     let tbl = make_table().await;
+    {
+        let interner = tbl.interner().get().await.unwrap();
+        interner.touch_ind("email").unwrap();
+        interner.touch_ind("name").unwrap();
+        tbl.interner().persist().await.unwrap();
+    }
     let mut tx = TxContext::new(TxId::new(60), 0, u64::MAX, IsolationLevel::Snapshot);
 
     let op = write::upsert("t")
-        .key(mpack!({ "email": "a@b.c" }))
-        .value(mpack!({ "email": "a@b.c", "name": "alice" }))
+        .key(write::doc().set("email", "a@b.c").unwrap())
+        .value(
+            write::doc()
+                .set("email", "a@b.c")
+                .unwrap()
+                .set("name", "alice")
+                .unwrap(),
+        )
+        .scoped(owned_scope_of(&tbl, &["email", "name"]).await)
         .build()
         .unwrap();
 
     let result = tbl
-        .execute_set_tx(&op, &mut tx, None, &shamir_types::access::Actor::System)
+        .execute_set_tx(&op, &mut tx, None, &shamir_types::access::Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(result.affected, 1);
@@ -495,13 +583,14 @@ async fn execute_set_tx_update_path() {
     let mut tx = TxContext::new(TxId::new(61), 0, u64::MAX, IsolationLevel::Snapshot);
 
     let op = write::upsert("t")
-        .key(mpack!({ "email": "a@b.c" }))
-        .value(mpack!({ "name": "bob" }))
+        .key(write::doc().set("email", "a@b.c").unwrap())
+        .value(write::doc().set("name", "bob").unwrap())
+        .scoped(owned_scope_of(&tbl, &["email", "name"]).await)
         .build()
         .unwrap();
 
     let result = tbl
-        .execute_set_tx(&op, &mut tx, None, &shamir_types::access::Actor::System)
+        .execute_set_tx(&op, &mut tx, None, &shamir_types::access::Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(result.affected, 1);
@@ -654,5 +743,135 @@ async fn rv_funclib_5fa455f7_tx_batch_dup_canonical_key() {
     assert!(
         tx.write_set.contains_key(&tbl.table_token()),
         "successful NaN batch must stage both rows"
+    );
+}
+
+// ---- fklg (#2345): table-layer literal guard for records_idmsgpack ----
+
+/// Pre-encoded bytes are the documented serde-wire exception: a builder
+/// cannot express an executable operand value, so the hostile record BIN is
+/// hand-assembled and spliced into `records_idmsgpack` exactly the way a
+/// caller that bypasses the batch runner's template resolution would.
+fn executable_value_record_bytes(field_id: u64) -> Vec<u8> {
+    let mut map = shamir_types::types::common::TMap::default();
+    map.insert(
+        FieldId::new(field_id).unwrap(),
+        DVal::Executable(FilterValue::Param {
+            slot: BindingSlot(0),
+        }),
+    );
+    wire_encode(&DVal::Map(map)).unwrap()
+}
+
+fn top_level_executable_record_bytes() -> Vec<u8> {
+    wire_encode(&DVal::Executable(FilterValue::Param {
+        slot: BindingSlot(0),
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn execute_insert_tx_refuses_executable_value_in_preencoded_record() {
+    let tbl = make_table().await;
+    let scope = scope_of(&tbl).await;
+    tbl.interner()
+        .get()
+        .await
+        .unwrap()
+        .touch_ind("name")
+        .unwrap();
+    let name_id = scope.field("name").unwrap().get();
+
+    // RED-then-green: BEFORE the guard this op staged the EXT +1 payload
+    // verbatim (executable node stored as data). AFTER the guard the whole
+    // op is refused with a typed error naming the field id and the marker.
+    let mut hostile_op = write::insert("t")
+        .rows([write::doc().set("name", "literal").unwrap()])
+        .build(&scope)
+        .unwrap();
+    hostile_op
+        .records_idmsgpack
+        .push(serde_bytes::ByteBuf::from(executable_value_record_bytes(
+            name_id,
+        )));
+    let mut tx = TxContext::new(TxId::new(70), 0, u64::MAX, IsolationLevel::Snapshot);
+    let err = tbl
+        .execute_insert_tx(
+            &hostile_op,
+            &mut tx,
+            true,
+            None,
+            &shamir_types::access::Actor::System,
+            0,
+        )
+        .await
+        .unwrap_err();
+    let message = format!("{err:?}");
+    assert!(
+        matches!(err, DbError::Validation(ref m)
+            if m.contains("executable operand")
+                && m.contains("field id")
+                && m.contains(&name_id.to_string())),
+        "expected a typed executable-operand refusal naming field id {name_id}, got {message}"
+    );
+    // Fail-closed: nothing was staged.
+    assert!(
+        !tx.write_set.contains_key(&tbl.table_token()),
+        "a refused op must stage nothing"
+    );
+
+    // A plain literal record still inserts through the same path.
+    let literal_op = write::insert("t")
+        .rows([write::doc().set("name", "literal").unwrap()])
+        .build(&scope)
+        .unwrap();
+    let mut tx = TxContext::new(TxId::new(71), 0, u64::MAX, IsolationLevel::Snapshot);
+    let result = tbl
+        .execute_insert_tx(
+            &literal_op,
+            &mut tx,
+            true,
+            None,
+            &shamir_types::access::Actor::System,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.affected, 1);
+}
+
+#[tokio::test]
+async fn execute_insert_tx_refuses_top_level_executable_record() {
+    let tbl = make_table().await;
+    let scope = scope_of(&tbl).await;
+    tbl.interner()
+        .get()
+        .await
+        .unwrap()
+        .touch_ind("name")
+        .unwrap();
+    let mut op = write::insert("t")
+        .rows([write::doc().set("name", "literal").unwrap()])
+        .build(&scope)
+        .unwrap();
+    op.records_idmsgpack.push(serde_bytes::ByteBuf::from(
+        top_level_executable_record_bytes(),
+    ));
+    let mut tx = TxContext::new(TxId::new(72), 0, u64::MAX, IsolationLevel::Snapshot);
+    let err = tbl
+        .execute_insert_tx(
+            &op,
+            &mut tx,
+            true,
+            None,
+            &shamir_types::access::Actor::System,
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::Validation(ref m)
+            if m.contains("executable operand") && m.contains("record top level")),
+        "expected a typed top-level executable-operand refusal, got {err:?}"
     );
 }

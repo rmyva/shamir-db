@@ -2,6 +2,7 @@
   "name": "@shamir/client",
   "version": "0.1.0-alpha.1",
   "private": true,
+  "license": "MIT OR Apache-2.0",
   "description": "ShamirDB TypeScript client (WS + SCRAM-Argon2id + msgpack) — Node + Browser.",
   "type": "module",
   "main": "dist/index.js",
@@ -14,15 +15,24 @@
     "./browser": {
       "types": "./dist/browser.d.ts",
       "default": "./dist/browser.js"
+    },
+    "./numeric": {
+      "types": "./dist/numeric.d.ts",
+      "default": "./dist/numeric.js"
     }
   },
   "browser": {
+    "argon2-browser": "argon2-browser/dist/argon2-bundled.min.js",
     "./dist/index.js": "./dist/browser.js"
   },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p configs/tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --config configs/vitest.config.ts"
+    "test": "vitest run --config configs/vitest.config.ts",
+    "test:browser": "vitest run --config configs/vitest.browser.config.ts"
   },
   "dependencies": {
     "@msgpack/msgpack": "^3.0.0",
@@ -30,7 +40,7 @@
     "@noble/ed25519": "^2.1.0",
     "@noble/hashes": "^1.8.0",
     "argon2-browser": "^1.18.0",
-    "ws": "^8.0.0"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/argon2-browser": "^1.18.4",

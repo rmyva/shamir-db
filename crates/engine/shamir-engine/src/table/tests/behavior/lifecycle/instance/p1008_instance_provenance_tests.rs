@@ -30,6 +30,12 @@ use shamir_index::backend::{IndexQuery, IndexResult};
 use std::sync::Arc;
 
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
+
+/// One-segment `IdPath` over an interned field id (FK1).
+fn single_path(id: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(id).expect("nonzero id")]).expect("nonempty path")
+}
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::{InternerKey, TouchInd};
@@ -74,11 +80,11 @@ fn record_with_two_str(k1: u64, v1: &str, k2: u64, v2: &str) -> InnerValue {
 /// A functional `lower(<field>)` index create op — mirrors
 /// `index2_lifecycle_state_tests.rs::functional_lower_op` (the established
 /// idiom for constructing a `CreateIndexOp` for an index2 backend in tests).
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![single_path(field)],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -282,9 +288,13 @@ async fn drop_index2_before_commit_no_resurrected_posting() {
     let tbl = repo.get_table("t").await.unwrap();
     let name_key = key_id(&tbl, "name").await;
 
-    tbl.create_index_v2(&functional_lower_op("lower_name", "t", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "t",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
     let idx_name = key_id(&tbl, "lower_name").await;
 
     // Capture the backend's physical id + build the EXACT posting key the
@@ -684,13 +694,21 @@ async fn rollback_after_multiple_rotations_leaves_no_partial_state() {
     // Rotate the index2 registry TWICE before commit: create, drop, create
     // again under the same name — each mutation bumps the registry
     // generation, so the commit-time reconcile's ADD path will fire.
-    tbl.create_index_v2(&functional_lower_op("lower_name", "t", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "t",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
     tbl.drop_index2("lower_name", None).await.unwrap();
-    tbl.create_index_v2(&functional_lower_op("lower_name", "t", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "t",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
     let idx_name = key_id(&tbl, "lower_name").await;
 
     // Arm the fault: the pre-tx read that Phase 2.7's reconcile issues for
@@ -774,9 +792,13 @@ async fn insert_tx_many_index2_posting_survives_unrelated_concurrent_create() {
     let tbl = repo.get_table("t").await.unwrap();
     let name_key = key_id(&tbl, "name").await;
 
-    tbl.create_index_v2(&functional_lower_op("lower_name", "t", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "t",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
     let idx_name = key_id(&tbl, "lower_name").await;
 
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
@@ -787,9 +809,13 @@ async fn insert_tx_many_index2_posting_survives_unrelated_concurrent_create() {
     // Unrelated concurrent index2 DDL between stage and commit — bumps
     // `IndexRegistry::generation` and forces the commit-time reconcile's
     // rederive path to run, without touching `lower_name` at all.
-    tbl.create_index_v2(&functional_lower_op("lower_other", "t", "other"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_other",
+        "t",
+        key_id(&tbl, "other").await,
+    ))
+    .await
+    .unwrap();
 
     repo.commit_tx(tx).await.expect("commit must succeed");
 
@@ -819,9 +845,13 @@ async fn insert_tx_many_bytes_index2_posting_survives_unrelated_concurrent_creat
     let tbl = repo.get_table("t").await.unwrap();
     let name_key = key_id(&tbl, "name").await;
 
-    tbl.create_index_v2(&functional_lower_op("lower_name", "t", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "t",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
     let idx_name = key_id(&tbl, "lower_name").await;
 
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
@@ -832,9 +862,13 @@ async fn insert_tx_many_bytes_index2_posting_survives_unrelated_concurrent_creat
     let rid = ids[0];
 
     // Unrelated concurrent index2 DDL between stage and commit.
-    tbl.create_index_v2(&functional_lower_op("lower_other", "t", "other"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_other",
+        "t",
+        key_id(&tbl, "other").await,
+    ))
+    .await
+    .unwrap();
 
     repo.commit_tx(tx).await.expect("commit must succeed");
 

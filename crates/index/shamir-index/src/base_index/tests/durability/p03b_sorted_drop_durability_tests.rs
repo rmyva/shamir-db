@@ -24,6 +24,7 @@ use shamir_types::types::value::InnerValue;
 use crate::base_index::backfill_pause_hook::BackfillPauseHook;
 use crate::base_index::sorted_index_definition::{SortedIndexDefinition, SORTED_TAG};
 use crate::base_index::sorted_index_manager::SortedIndexManager;
+use crate::durable_family::{self, FAMILY_SORTED_DEFS, FAMILY_SORTED_DROP, MAX_TOMBSTONE_BYTES};
 
 // ============================================================================
 // Helpers
@@ -84,8 +85,8 @@ async fn sweep_postings_direct(info_store: &Arc<dyn Store>, name_interned: u64) 
 /// after `add_to_dropping_sorted` but before the sweep/persist completes.
 async fn seed_tombstone(info_store: &Arc<dyn Store>, names: &[u64]) {
     let key = RecordId::system("sidx_drop").to_bytes();
-    let bytes = bincode::serialize(names).unwrap();
-    info_store.set(key.into(), bytes.into()).await.unwrap();
+    let bytes = durable_family::seal(FAMILY_SORTED_DROP, &names.to_vec()).unwrap();
+    info_store.set(key.into(), bytes).await.unwrap();
 }
 
 /// Read back the persisted tombstone (empty vec if absent).
@@ -93,7 +94,13 @@ async fn load_tombstone(info_store: &Arc<dyn Store>) -> Vec<u64> {
     let key = RecordId::system("sidx_drop").to_bytes();
     match info_store.get(key.into()).await {
         Ok(bytes) if bytes.is_empty() => Vec::new(),
-        Ok(bytes) => bincode::deserialize(&bytes).unwrap(),
+        Ok(bytes) => durable_family::open::<Vec<u64>>(
+            FAMILY_SORTED_DROP,
+            "system:sidx_drop",
+            &bytes,
+            MAX_TOMBSTONE_BYTES,
+        )
+        .expect("current tombstone decodes"),
         Err(_) => Vec::new(),
     }
 }
@@ -233,8 +240,8 @@ async fn p03b_3c_crash_after_persist_before_tombstone_clear() {
     // Persist an EMPTY defs blob (the drop already finalized the removal).
     let empty_defs: Vec<SortedIndexDefinition> = Vec::new();
     let key = RecordId::system("sorted_indexes").to_bytes();
-    let bytes = bincode::serialize(&empty_defs).unwrap();
-    info_store.set(key.into(), bytes.into()).await.unwrap();
+    let bytes = durable_family::seal(FAMILY_SORTED_DEFS, &empty_defs).unwrap();
+    info_store.set(key.into(), bytes).await.unwrap();
     // Tombstone still present.
     seed_tombstone(&info_store, &[name_interned]).await;
 

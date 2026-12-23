@@ -1,7 +1,8 @@
 //! R1-c — error type for the follower replication pull-loop.
 //!
 //! Splits into two classes:
-//!   * **Terminal** (epoch regression, journal gap, or apply rejection)
+//!   * **Terminal** (epoch regression, journal gap, apply rejection or a
+//!     replaced source table)
 //!     — the loop MUST stop. A leader whose epoch regressed is a fencing
 //!     violation (REPLICATION §5.2); continuing would risk applying events
 //!     from a deposed leader. A journal gap means the follower is missing
@@ -76,6 +77,16 @@ pub enum ReplError {
         from_version: u64,
     },
 
+    #[error(
+        "replicated event at leader version {event_version} exceeds reported head {current_version}; stopping the follower loop"
+    )]
+    EventAboveHead {
+        /// The first event version exceeding the Pull reply's reported head.
+        event_version: u64,
+        /// The Pull reply's reported latest-state head.
+        current_version: u64,
+    },
+
     /// Permanent follower incompatibility. Stop without advancing the
     /// bookmark; the supervisor marks the subscription resync_required.
     #[error("replicated event at leader version {leader_version} rejected: {reason:?}")]
@@ -83,6 +94,14 @@ pub enum ReplError {
         leader_version: u64,
         reason: ApplyRejectReason,
     },
+
+    /// The source table behind a name changed while the one here did not.
+    /// Nothing of the new table is applied; the operator re-creates the table
+    /// here and resumes.
+    #[error(
+        "table '{table}' was replaced on the source at leader version {leader_version} (dropped and created again, or renamed), and the table here still holds the earlier one; nothing of the new table was applied. Drop and re-create '{table}' on this node, then resume the subscription. A source table renamed into this name has earlier rows that are not in the journal: rename the table here the same way, or reseed"
+    )]
+    TableReplaced { leader_version: u64, table: String },
 
     /// S5c-X PR7 — the universal leader-identity fence tripped: the leader's
     /// `(lineage, history_epoch)` differs from the identity recorded at this
@@ -108,8 +127,11 @@ pub enum ReplError {
         observed_epoch: u64,
     },
 
-    /// The authenticated upstream key is not approved; operator action is required.
-    #[error("upstream {upstream} key mismatch: observed {observed}, expected {expected}")]
+    /// The upstream presented a key that is not expected. A presented key
+    /// proves nothing, so this is retried like a lost connection.
+    #[error(
+        "upstream {upstream} key mismatch: presented {observed}, expected {expected}. Retrying. If the leader's key was really changed, confirm the new key out of band, set it in replication.upstream_pins and restart this node"
+    )]
     UpstreamKeyMismatch {
         /// Normalized upstream address.
         upstream: std::net::SocketAddr,
@@ -118,6 +140,11 @@ pub enum ReplError {
         /// Approved public key digests, hex encoded.
         expected: String,
     },
+
+    /// A request before the Hello that opens a session. The loop says Hello
+    /// next.
+    #[error("no session with the leader: a Hello opens one")]
+    NoSession,
 
     /// Transport-level failure (connection drop, decode error, wire error
     /// envelope). Transient — the loop backs off and retries.
@@ -171,8 +198,8 @@ pub enum ReplError {
     /// S5c-X PR6b-3 R7 — the destination repository's storage backend does
     /// does not support repository-wide atomic batches. **Terminal**: the
     /// receipt pipeline can never activate on it, so the loop stops instead of
-    /// retrying; use a raw in-memory or raw fjall destination.
-    #[error("destination repository {db}/{repo} does not support repository-wide atomic batches; use a raw in-memory or raw fjall repository")]
+    /// retrying; use an in_memory or fjall destination.
+    #[error("destination repository {db}/{repo} does not support repository-wide atomic batches; use an in_memory or fjall repository")]
     AtomicBatchUnsupported {
         /// Destination database name.
         db: String,

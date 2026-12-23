@@ -8,8 +8,8 @@
 
 HEAD: `be318f3` (после #100 client-side interner коммита).
 Worktree-isolated targets:
-- `D:/dev/rust/.cargo-target-bench` — store_raw (shamir-storage)
-- `D:/dev/rust/.cargo-target-bench-engine` — tx_pipeline (shamir-engine)
+- `$DEV/.cargo-target-bench` — store_raw (shamir-storage)
+- `$DEV/.cargo-target-bench-engine` — tx_pipeline (shamir-engine)
 
 ---
 
@@ -140,11 +140,11 @@ open-table / read-snapshot вне lifetime одной txn.
 ## 5. Команды воспроизведения
 
 ```sh
-CARGO_TARGET_DIR='D:/dev/rust/.cargo-target-bench' cargo bench \
+CARGO_TARGET_DIR='$DEV/.cargo-target-bench' cargo bench \
   -p shamir-storage --bench store_raw -- \
   '(sled|redb|in_memory)/(insert/single|set_many/batch/100)'
 
-CARGO_TARGET_DIR='D:/dev/rust/.cargo-target-bench-engine' cargo bench \
+CARGO_TARGET_DIR='$DEV/.cargo-target-bench-engine' cargo bench \
   -p shamir-engine --bench tx_pipeline -- \
   'tx_overhead/(single_insert|batch_pipeline)'
 ```

@@ -16,6 +16,7 @@
 //! `name_interned`, all entries share that prefix, so a prefix scan
 //! returns every record matching this index in **value order**.
 
+use crate::base_index::index_definition::PlannedIndex;
 use crate::state::IndexState;
 use serde::{Deserialize, Serialize};
 use shamir_tx::{IndexFamily, Provenance};
@@ -86,12 +87,12 @@ pub struct SortedIndexDefinition {
     /// on-disk definition — is `Ready` unless a CREATE explicitly marks it
     /// `Building`.
     ///
-    /// bincode forward-compat NOTE: `#[serde(default)]` on this NEW trailing
-    /// field does NOT by itself rescue a read of pre-`state` on-disk bytes
-    /// (see `shamir_index::state`'s module doc for the proven bincode
-    /// landmine) — `SortedIndexManager::load`'s three-tier decode (current →
-    /// `SortedIndexDefinitionNoState` → `SortedIndexDefinitionV1`) provides
-    /// the real fallback, mirroring `persistence::load_index2_metadata`.
+    /// Persistence NOTE: `#[serde(default)]` on this field is only the value a
+    /// freshly-built definition starts with. A pre-`state` record on disk is
+    /// NOT lifted to `Ready` any more: the durable framing
+    /// (`crate::durable_family`) identifies this crate's own bytes, and a
+    /// `bincode`-era definition blob is refused with a typed error instead of
+    /// being reinterpreted.
     #[serde(default)]
     pub state: IndexState,
 
@@ -107,11 +108,10 @@ pub struct SortedIndexDefinition {
     /// existing [`included_fields_interned`](Self::included_fields_interned)
     /// precedent immediately above: never persisted, only needs to survive
     /// within one process's uptime. `default = "next_instance_epoch"` mints
-    /// a FRESH value on every deserialize path too (derive-based
-    /// `Deserialize`, including the `SortedIndexDefinitionV1`/
-    /// `SortedIndexDefinitionNoState` legacy-shape `From` conversions
-    /// below), so a definition reloaded from disk on restart never collides
-    /// with a stale in-memory epoch from before the restart.
+    /// a FRESH value on every deserialize path too (the derive-based
+    /// `Deserialize` used by the durable codec), so a definition reloaded from
+    /// disk on restart never collides with a stale in-memory epoch from before
+    /// the restart.
     #[serde(skip, default = "next_instance_epoch")]
     pub instance_epoch: u64,
 }
@@ -189,6 +189,13 @@ impl SortedIndexDefinition {
         !self.included_fields_interned.is_empty()
     }
 
+    pub fn planned(&self) -> PlannedIndex {
+        PlannedIndex {
+            name_interned: self.name_interned,
+            instance_epoch: self.instance_epoch,
+        }
+    }
+
     /// R0-B (#1008): build the [`Provenance`] every `IndexWriteOp` planned
     /// against this definition must carry. Mirrors
     /// `IndexDefinition::provenance` (base_index regular/unique) — see that
@@ -218,65 +225,3 @@ impl PartialEq for SortedIndexDefinition {
 }
 
 impl Eq for SortedIndexDefinition {}
-
-/// Legacy on-disk layout without `included_fields`. Used only during
-/// backward-compatible load of pre-covering-index persisted data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct SortedIndexDefinitionV1 {
-    pub(crate) name_interned: u64,
-    pub(crate) field_path: Vec<u64>,
-}
-
-impl From<SortedIndexDefinitionV1> for SortedIndexDefinition {
-    fn from(v1: SortedIndexDefinitionV1) -> Self {
-        Self {
-            name_interned: v1.name_interned,
-            field_path: v1.field_path,
-            included_fields: Vec::new(),
-            included_fields_interned: Vec::new(),
-            // Pre-F-71 on-disk layout carries no epoch — decodes as the same
-            // safe-if-permissive `0` default `#[serde(default)]` gives the
-            // current V2 format when the field is absent.
-            ready_at_version: 0,
-            // Pre-F-72 on-disk layout predates the lifecycle state entirely —
-            // every such persisted index was, by definition, fully built.
-            state: IndexState::default(),
-            // R0-B (#1008): mint a fresh in-memory epoch — see
-            // `SortedIndexDefinition::instance_epoch`'s doc.
-            instance_epoch: next_instance_epoch(),
-        }
-    }
-}
-
-/// Pre-`state` on-disk shadow shape of `SortedIndexDefinition` (F-72, #899):
-/// the layout as it existed with `included_fields` + `ready_at_version` but
-/// BEFORE `state` was added. Used only by `SortedIndexManager::load`'s
-/// forward-compat fallback — mirrors `IndexDefinitionNoState`
-/// (`index_info.rs`) and `persistence::load_index2_metadata`'s pattern.
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct SortedIndexDefinitionNoState {
-    pub(crate) name_interned: u64,
-    pub(crate) field_path: Vec<u64>,
-    #[serde(default)]
-    pub(crate) included_fields: Vec<Vec<String>>,
-    #[serde(default)]
-    pub(crate) ready_at_version: u64,
-}
-
-impl From<SortedIndexDefinitionNoState> for SortedIndexDefinition {
-    fn from(legacy: SortedIndexDefinitionNoState) -> Self {
-        Self {
-            name_interned: legacy.name_interned,
-            field_path: legacy.field_path,
-            included_fields: legacy.included_fields,
-            included_fields_interned: Vec::new(),
-            ready_at_version: legacy.ready_at_version,
-            // Every pre-`state` persisted index was fully built; a `Building`
-            // index could not have been persisted before this field existed.
-            state: IndexState::default(),
-            // R0-B (#1008): mint a fresh in-memory epoch — see
-            // `SortedIndexDefinition::instance_epoch`'s doc.
-            instance_epoch: next_instance_epoch(),
-        }
-    }
-}

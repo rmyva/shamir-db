@@ -485,6 +485,12 @@ impl WalGroupCommit {
         self.sink.sealed_retained_bytes().await
     }
 
+    /// Bytes of reclaimable sealed WAL whose newest version is in
+    /// `from..=through`.
+    pub fn sealed_bytes_between(&self, from: u64, through: u64) -> u64 {
+        self.sink.sealed_bytes_between(from, through)
+    }
+
     /// `shamir_wal_segments` source: retained segment FILES (sealed + active).
     pub fn segment_count(&self) -> u64 {
         self.sink.segment_count()

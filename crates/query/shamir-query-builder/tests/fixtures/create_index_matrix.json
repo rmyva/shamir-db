@@ -1,10 +1,10 @@
 {
   "_comment": "Shared declarative CREATE INDEX fixture matrix (#998). Single source of truth for valid + invalid CreateIndex cases, consumed by BOTH the Rust test (create_index_matrix.rs → CreateIndex::try_build) and the TS test (create_index_matrix.test.ts → createIndex()). Supersedes the flat create_index_try_build_msgpack.json — the 6 original valid-shape hex strings are merged here (single source of truth).",
-  "_key_order_note": "rmp_serde::to_vec_named emits map keys in Rust STRUCT DECLARATION order: create_index, table, fields, unique, sorted, repo, then optional fields (index_type, fts_tokenizer, fts_language, functional_op, functional_args, vector_dim, vector_metric, vector_quantization, include, if_not_exists) in declaration order. The TS builder (ddl.ts createIndex) inserts keys in this same order so @msgpack/msgpack.encode (JS insertion order) produces byte-identical output for all field types involved (strings, bools, uint — no floats).",
+  "_key_order_note": "Numeric FK1 grammar: each frame is the one-entry msgpack map {15: CreateIndexOp payload} (15 = CreateIndex's declaration index in BatchOp). CreateIndexOp members are indexed by declaration order (create_index=0, table=1, fields=2, unique=3, sorted=4, repo=5, index_type=6, fts_tokenizer=7, fts_language=8, functional_op=9, functional_args=10, vector_dim=11, vector_metric=12, vector_quantization=13, include=14, if_not_exists=15); Option::None, empty include and false if_not_exists members are omitted. Field paths are arrays of u64 dictionary ids (the Rust test dictionary hashes spellings with FNV-1a, so ids are uint64).",
   "_check_order_note": "Rust (create_index.rs TryFrom<&CreateIndex> for IndexSpec) and TS (ddl.ts createIndex()) run their rejection checks in a DIFFERENT order: TS checks unique+sorted (UniqueAndSorted) FIRST, before its numbered checks (so it wins over e.g. EmptyFields on a multi-violation input), while Rust checks EmptyFields first (check 1) and UniqueAndSorted last (check 10, after the btree-family checks). No case in this matrix currently triggers two simultaneous violations, so no case exposes this divergence — but a future multi-violation case could get a different `reason_contains` winner in each language. Informational only; the check order is intentionally left unreconciled here.",
   "_value_notes": {
-    "discriminator": "BatchOp::CreateIndex(CreateIndexOp) serializes as a single-key map — the first struct field create_index: String is the discriminator, and BatchOp's custom Serialize forwards directly to CreateIndexOp::serialize. So the wire bytes for BatchOp::CreateIndex(op) and CreateIndexOp are identical.",
-    "bool_defaults": "unique=false → 0xc2 (msgpack false), NOT absent. CreateIndexOp uses #[serde(default)] for the bool fields, which means serde writes the default value (false) as msgpack false. Only if_not_exists uses skip_serializing_if=is_false (absent when false, 0xc3 when true).",
+    "discriminator": "BatchOp::CreateIndex(op) encodes under the numeric wire codec as the one-entry numeric map {15: payload}; the payload is CreateIndexOp with declaration-order integer member keys.",
+    "bool_defaults": "unique=false and sorted=false are always present as msgpack false (0xc2); only if_not_exists is skipped when false (0xc3 when true).",
     "vector_dim": "Values 128-65535 use uint16 (0xcd prefix). e.g. 384 = cd0180, 256 = cd0100.",
     "repo_default": "repo defaults to 'main' and is always present (#[serde(default = \"default_repo\")], no skip_serializing_if)."
   },
@@ -17,61 +17,61 @@
       "name": "regular",
       "input": { "name": "idx_regular", "table": "users", "fields": [["email"]] },
       "expect": "accept",
-      "wire_hex": "86ac6372656174655f696e646578ab6964785f726567756c6172a57461626c65a57573657273a66669656c64739191a5656d61696ca6756e69717565c2a6736f72746564c2a47265706fa46d61696e"
+      "wire_hex": "810f8600ab6964785f726567756c617201a57573657273029191cf123467b419acbc0703c204c205a46d61696e"
     },
     {
       "name": "unique",
       "input": { "name": "idx_unique", "table": "users", "fields": [["email"]], "unique": true },
       "expect": "accept",
-      "wire_hex": "86ac6372656174655f696e646578aa6964785f756e69717565a57461626c65a57573657273a66669656c64739191a5656d61696ca6756e69717565c3a6736f72746564c2a47265706fa46d61696e"
+      "wire_hex": "810f8600aa6964785f756e6971756501a57573657273029191cf123467b419acbc0703c304c205a46d61696e"
     },
     {
       "name": "sorted_include",
       "input": { "name": "idx_sorted_inc", "table": "users", "fields": [["age"]], "sorted": true, "include": [["email"]] },
       "expect": "accept",
-      "wire_hex": "87ac6372656174655f696e646578ae6964785f736f727465645f696e63a57461626c65a57573657273a66669656c64739191a3616765a6756e69717565c2a6736f72746564c3a47265706fa46d61696ea7696e636c7564659191a5656d61696c"
+      "wire_hex": "810f8700ae6964785f736f727465645f696e6301a57573657273029191cfe715b4190539215c03c204c305a46d61696e0e9191cf123467b419acbc07"
     },
     {
       "name": "fts",
       "input": { "name": "idx_fts", "table": "posts", "fields": [["body"]], "index_type": "fts", "fts_tokenizer": "whitespace" },
       "expect": "accept",
-      "wire_hex": "88ac6372656174655f696e646578a76964785f667473a57461626c65a5706f737473a66669656c64739191a4626f6479a6756e69717565c2a6736f72746564c2a47265706fa46d61696eaa696e6465785f74797065a3667473ad6674735f746f6b656e697a6572aa77686974657370616365"
+      "wire_hex": "810f8800a76964785f66747301a5706f737473029191cfcd4de79bc6c9329503c204c205a46d61696e06a366747307aa77686974657370616365"
     },
     {
       "name": "functional",
       "input": { "name": "idx_func", "table": "users", "fields": [["email"]], "index_type": "functional", "functional_op": "lower" },
       "expect": "accept",
-      "wire_hex": "88ac6372656174655f696e646578a86964785f66756e63a57461626c65a57573657273a66669656c64739191a5656d61696ca6756e69717565c2a6736f72746564c2a47265706fa46d61696eaa696e6465785f74797065aa66756e6374696f6e616cad66756e6374696f6e616c5f6f70a56c6f776572"
+      "wire_hex": "810f8800a86964785f66756e6301a57573657273029191cf123467b419acbc0703c204c205a46d61696e06aa66756e6374696f6e616c09a56c6f776572"
     },
     {
       "name": "vector",
       "input": { "name": "idx_vector", "table": "docs", "fields": [["embedding"]], "index_type": "vector", "vector_dim": 384, "vector_metric": "cosine" },
       "expect": "accept",
-      "wire_hex": "89ac6372656174655f696e646578aa6964785f766563746f72a57461626c65a4646f6373a66669656c64739191a9656d62656464696e67a6756e69717565c2a6736f72746564c2a47265706fa46d61696eaa696e6465785f74797065a6766563746f72aa766563746f725f64696dcd0180ad766563746f725f6d6574726963a6636f73696e65"
+      "wire_hex": "810f8900aa6964785f766563746f7201a4646f6373029191cf4a48353ad6107ed203c204c205a46d61696e06a6766563746f720bcd01800ca6636f73696e65"
     },
     {
       "name": "vector_sq8",
       "input": { "name": "idx_vec_sq8", "table": "docs", "fields": [["embedding"]], "index_type": "vector", "vector_dim": 256, "vector_metric": "cosine", "vector_quantization": "sq8" },
       "expect": "accept",
-      "wire_hex": "8aac6372656174655f696e646578ab6964785f7665635f737138a57461626c65a4646f6373a66669656c64739191a9656d62656464696e67a6756e69717565c2a6736f72746564c2a47265706fa46d61696eaa696e6465785f74797065a6766563746f72aa766563746f725f64696dcd0100ad766563746f725f6d6574726963a6636f73696e65b3766563746f725f7175616e74697a6174696f6ea3737138"
+      "wire_hex": "810f8a00ab6964785f7665635f73713801a4646f6373029191cf4a48353ad6107ed203c204c205a46d61696e06a6766563746f720bcd01000ca6636f73696e650da3737138"
     },
     {
       "name": "fts_with_language",
       "input": { "name": "idx_fts_lang", "table": "posts", "fields": [["body"]], "index_type": "fts", "fts_tokenizer": "unicode", "fts_language": "en" },
       "expect": "accept",
-      "wire_hex": "89ac6372656174655f696e646578ac6964785f6674735f6c616e67a57461626c65a5706f737473a66669656c64739191a4626f6479a6756e69717565c2a6736f72746564c2a47265706fa46d61696eaa696e6465785f74797065a3667473ad6674735f746f6b656e697a6572a7756e69636f6465ac6674735f6c616e6775616765a2656e"
+      "wire_hex": "810f8900ac6964785f6674735f6c616e6701a5706f737473029191cfcd4de79bc6c9329503c204c205a46d61696e06a366747307a7756e69636f646508a2656e"
     },
     {
       "name": "if_not_exists",
       "input": { "name": "idx_ine", "table": "users", "fields": [["email"]], "if_not_exists": true },
       "expect": "accept",
-      "wire_hex": "87ac6372656174655f696e646578a76964785f696e65a57461626c65a57573657273a66669656c64739191a5656d61696ca6756e69717565c2a6736f72746564c2a47265706fa46d61696ead69665f6e6f745f657869737473c3"
+      "wire_hex": "810f8700a76964785f696e6501a57573657273029191cf123467b419acbc0703c204c205a46d61696e0fc3"
     },
     {
       "name": "vector_dim_one_accepted",
       "input": { "name": "idx_vec_min", "table": "docs", "fields": [["embedding"]], "index_type": "vector", "vector_dim": 1 },
       "expect": "accept",
-      "wire_hex": "88ac6372656174655f696e646578ab6964785f7665635f6d696ea57461626c65a4646f6373a66669656c64739191a9656d62656464696e67a6756e69717565c2a6736f72746564c2a47265706fa46d61696eaa696e6465785f74797065a6766563746f72aa766563746f725f64696d01"
+      "wire_hex": "810f8800ab6964785f7665635f6d696e01a4646f6373029191cf4a48353ad6107ed203c204c205a46d61696e06a6766563746f720b01"
     },
     {
       "name": "unique_and_sorted_rejected",

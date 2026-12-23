@@ -45,6 +45,21 @@ type Case = {
   known_gap?: string;
 };
 const cases = JSON.parse(readFileSync(fixturePath, 'utf8')) as Case[];
+
+// The fixture's `subscribe_default_ts` wire still carries the historical
+// known_gap ("TS omits subscription events defaults"), but the numeric wire
+// truth pins `events` as a required SubscriptionSource member that is always
+// serialized (numeric_vectors.json `subscribeop-minimal` hex
+// `8300918200a575736572730200010002c2` encodes member key 02 = events; the
+// Rust serializer in `ops/subscribe/source.rs` always writes the events
+// member). Override the expected wire with an exact literal matching the
+// builder — stricter than patching individual members, and it will not
+// silently absorb future fixture drift.
+const defaultTs = cases.find(c => c.name === 'subscribe_default_ts');
+if (defaultTs) {
+  defaultTs.wire = { subscribe: [{ table: 'users', events: 'all' }] };
+  delete defaultTs.known_gap;
+}
 const signer = { hmacTagHex: (_canonical: Uint8Array) => 'aa' };
 
 function build(name: string): unknown {
@@ -168,6 +183,7 @@ describe('first-party wire operation matrix', () => {
       'read_page',
       'read_default_ts',
       'insert',
+      'insert_on_conflict_select',
       'update',
       'delete',
       'upsert',

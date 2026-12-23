@@ -9,14 +9,11 @@
 //! coverage in `planner_tests.rs`).
 
 use shamir_collections::{new_map, TMap};
-use shamir_types::types::value::QueryValue;
 
 use crate::batch::planner::BatchPlanner;
-use crate::batch::{
-    BatchError, BatchLimits, BatchOp, BatchRequest, ForEachOp, QueryEntry, ResultEncoding,
-};
+use crate::batch::{BatchError, BatchLimits, BatchOp, BatchRequest, ForEachOp, QueryEntry};
 use crate::filter::FilterValue;
-use crate::read::ReadQuery;
+use crate::read::{BindingSlot, FieldId, NavStep, OpSlot, ReadQuery};
 
 // -------------------------------------------------------------------------
 // Helpers (mirrors planner_tests.rs's conventions)
@@ -46,7 +43,7 @@ fn read_entry(table: &str) -> QueryEntry {
 
 fn empty_batch_request() -> BatchRequest {
     BatchRequest {
-        id: QueryValue::Int(1),
+        id: 1,
         name: None,
         transactional: false,
         isolation: None,
@@ -58,13 +55,13 @@ fn empty_batch_request() -> BatchRequest {
         return_only: None,
         limits: BatchLimits::default(),
         interner_epochs: TMap::default(),
-        result_encoding: ResultEncoding::default(),
+        scopes: Vec::new(),
     }
 }
 
-fn batch_request_with_queries(queries: TMap<String, QueryEntry>) -> BatchRequest {
+fn batch_request_with_queries(queries: TMap<OpSlot, QueryEntry>) -> BatchRequest {
     BatchRequest {
-        id: QueryValue::Int(1),
+        id: 1,
         name: None,
         transactional: false,
         isolation: None,
@@ -76,15 +73,15 @@ fn batch_request_with_queries(queries: TMap<String, QueryEntry>) -> BatchRequest
         return_only: None,
         limits: BatchLimits::default(),
         interner_epochs: TMap::default(),
-        result_encoding: ResultEncoding::default(),
+        scopes: Vec::new(),
     }
 }
 
-fn for_each_entry(over: FilterValue, bind_row: &str, batch: BatchRequest) -> QueryEntry {
+fn for_each_entry(over: FilterValue, batch: BatchRequest) -> QueryEntry {
     QueryEntry {
         op: BatchOp::ForEach(ForEachOp {
             over,
-            bind_row: bind_row.to_string(),
+            bind_row: BindingSlot(0),
             batch,
         }),
         return_result: true,
@@ -103,19 +100,18 @@ fn for_each_entry(over: FilterValue, bind_row: &str, batch: BatchRequest) -> Que
 fn for_each_over_query_ref_creates_dep() {
     // outer batch:
     //   a    -> ReadQuery (no deps)
-    //   loop -> ForEach { over: $query @a[].id, bind_row: "elem", batch: {} }
+    //   loop -> ForEach { over: $query @a[].id, bind_row: 0, batch: {} }
     // Expected: "a" is in an earlier stage than "loop";
     //           dependencies["loop"] contains "a".
-    let mut queries: TMap<String, QueryEntry> = new_map();
-    queries.insert("a".to_string(), read_entry("users"));
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
+    queries.insert(OpSlot(1), read_entry("users"));
     queries.insert(
-        "loop".to_string(),
+        OpSlot(2),
         for_each_entry(
-            FilterValue::QueryRef {
-                alias: "@a".to_string(),
-                path: Some("[].id".to_string()),
-            },
-            "elem",
+            FilterValue::query_ref_with_path(
+                OpSlot(1),
+                vec![NavStep::All, NavStep::Field(FieldId::new(1).unwrap())],
+            ),
             empty_batch_request(),
         ),
     );
@@ -125,10 +121,10 @@ fn for_each_over_query_ref_creates_dep() {
 
     let loop_deps = plan
         .dependencies
-        .get("loop")
+        .get(&OpSlot(2))
         .expect("loop must have deps entry");
     assert!(
-        loop_deps.contains("a"),
+        loop_deps.contains(&OpSlot(1)),
         "loop should depend on a via `over`, got {:?}",
         loop_deps
     );
@@ -136,12 +132,12 @@ fn for_each_over_query_ref_creates_dep() {
     let a_stage = plan
         .stages
         .iter()
-        .position(|s| s.contains(&"a".to_string()))
+        .position(|s| s.contains(&OpSlot(1)))
         .expect("a must be in some stage");
     let loop_stage = plan
         .stages
         .iter()
-        .position(|s| s.contains(&"loop".to_string()))
+        .position(|s| s.contains(&OpSlot(2)))
         .expect("loop must be in some stage");
     assert!(a_stage < loop_stage, "a must come before loop");
 }
@@ -150,12 +146,11 @@ fn for_each_over_query_ref_creates_dep() {
 fn for_each_literal_over_has_no_outer_dep() {
     // A ForEach whose `over` is a literal array has no outer deps -> can be
     // stage 0, mirroring `sub_batch_no_bind_no_dep`.
-    let mut queries: TMap<String, QueryEntry> = new_map();
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
     queries.insert(
-        "loop".to_string(),
+        OpSlot(2),
         for_each_entry(
             FilterValue::Array(vec![FilterValue::Int(1), FilterValue::Int(2)]),
-            "elem",
             empty_batch_request(),
         ),
     );
@@ -163,14 +158,14 @@ fn for_each_literal_over_has_no_outer_dep() {
     let limits = BatchLimits::default();
     let plan = BatchPlanner::plan(&queries, &limits).expect("plan should succeed");
 
-    let loop_deps = plan.dependencies.get("loop").expect("loop entry");
+    let loop_deps = plan.dependencies.get(&OpSlot(2)).expect("loop entry");
     assert!(
         loop_deps.is_empty(),
         "literal-array `over` must not create an outer dep, got {:?}",
         loop_deps
     );
     assert!(
-        plan.stages[0].contains(&"loop".to_string()),
+        plan.stages[0].contains(&OpSlot(2)),
         "loop with no deps should be in stage 0"
     );
 }
@@ -184,14 +179,14 @@ fn for_each_literal_over_has_no_outer_dep() {
 fn for_each_body_aliases_do_not_unfold_into_parent_dag() {
     // Inner body has its own alias "inner_read", which must NOT show up
     // anywhere in the OUTER plan's stages/dependencies -- only "loop" does.
-    let mut inner_queries: TMap<String, QueryEntry> = new_map();
-    inner_queries.insert("inner_read".to_string(), read_entry("orders"));
+    let mut inner_queries: TMap<OpSlot, QueryEntry> = new_map();
+    inner_queries.insert(OpSlot(3), read_entry("orders"));
     let inner_batch = batch_request_with_queries(inner_queries);
 
-    let mut queries: TMap<String, QueryEntry> = new_map();
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
     queries.insert(
-        "loop".to_string(),
-        for_each_entry(FilterValue::Array(vec![]), "elem", inner_batch),
+        OpSlot(2),
+        for_each_entry(FilterValue::Array(vec![]), inner_batch),
     );
 
     let limits = BatchLimits::default();
@@ -201,19 +196,19 @@ fn for_each_body_aliases_do_not_unfold_into_parent_dag() {
     // appears in dependencies or any stage.
     assert_eq!(
         plan.aliases,
-        vec!["loop".to_string()],
+        vec![OpSlot(2)],
         "the outer plan's aliases must be exactly the top-level entries, \
          not the ForEach body's inner aliases"
     );
     assert!(
-        !plan.dependencies.contains_key("inner_read"),
+        !plan.dependencies.contains_key(&OpSlot(3)),
         "the ForEach body's inner alias must not appear in the outer \
          plan's dependency map, got {:?}",
         plan.dependencies
     );
     for stage in &plan.stages {
         assert!(
-            !stage.contains(&"inner_read".to_string()),
+            !stage.contains(&OpSlot(3)),
             "the ForEach body's inner alias must not appear in any outer \
              stage, got stages={:?}",
             plan.stages
@@ -230,17 +225,16 @@ fn for_each_body_aliases_do_not_unfold_into_parent_dag() {
 fn for_each_static_dos_gate_under_budget_succeeds() {
     // N=2 iterations * M=2 body queries = 4 virtual units, well under the
     // default max_queries (50).
-    let mut inner_queries: TMap<String, QueryEntry> = new_map();
-    inner_queries.insert("q1".to_string(), read_entry("orders"));
-    inner_queries.insert("q2".to_string(), read_entry("orders"));
+    let mut inner_queries: TMap<OpSlot, QueryEntry> = new_map();
+    inner_queries.insert(OpSlot(4), read_entry("orders"));
+    inner_queries.insert(OpSlot(5), read_entry("orders"));
     let inner_batch = batch_request_with_queries(inner_queries);
 
-    let mut queries: TMap<String, QueryEntry> = new_map();
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
     queries.insert(
-        "loop".to_string(),
+        OpSlot(2),
         for_each_entry(
             FilterValue::Array(vec![FilterValue::Int(1), FilterValue::Int(2)]),
-            "elem",
             inner_batch,
         ),
     );
@@ -264,18 +258,18 @@ fn for_each_static_dos_gate_over_budget_errors() {
         ..BatchLimits::default()
     };
 
-    let mut inner_queries: TMap<String, QueryEntry> = new_map();
+    let mut inner_queries: TMap<OpSlot, QueryEntry> = new_map();
     for i in 0..10 {
-        inner_queries.insert(format!("q{i}"), read_entry("orders"));
+        inner_queries.insert(OpSlot(i as u64), read_entry("orders"));
     }
     let inner_batch = batch_request_with_queries(inner_queries);
 
     let over_items: Vec<FilterValue> = (0..10).map(FilterValue::Int).collect();
 
-    let mut queries: TMap<String, QueryEntry> = new_map();
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
     queries.insert(
-        "loop".to_string(),
-        for_each_entry(FilterValue::Array(over_items), "elem", inner_batch),
+        OpSlot(2),
+        for_each_entry(FilterValue::Array(over_items), inner_batch),
     );
 
     let result = BatchPlanner::plan(&queries, &limits);
@@ -312,9 +306,9 @@ fn for_each_nesting_depth_within_limit_ok() {
     // to reach 3 levels of nesting below the top-level ForEach.
     let mut inner = empty_batch_request();
     for _ in 0..3 {
-        let mut outer_queries: TMap<String, QueryEntry> = new_map();
+        let mut outer_queries: TMap<OpSlot, QueryEntry> = new_map();
         outer_queries.insert(
-            "inner".to_string(),
+            OpSlot(6),
             QueryEntry {
                 op: BatchOp::Batch(crate::batch::SubBatchOp {
                     batch: inner,
@@ -330,11 +324,8 @@ fn for_each_nesting_depth_within_limit_ok() {
     }
 
     // Top-level "deep" is a ForEach wrapping the 3-deep chain -> 4th level.
-    let mut queries: TMap<String, QueryEntry> = new_map();
-    queries.insert(
-        "deep".to_string(),
-        for_each_entry(FilterValue::Array(vec![]), "elem", inner),
-    );
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
+    queries.insert(OpSlot(7), for_each_entry(FilterValue::Array(vec![]), inner));
 
     let result = BatchPlanner::plan(&queries, &limits);
     assert!(
@@ -356,9 +347,9 @@ fn for_each_nesting_depth_exceeded_errors() {
     // gives depth 3 (> limit).
     let mut inner = empty_batch_request();
     for _ in 0..2 {
-        let mut outer_queries: TMap<String, QueryEntry> = new_map();
+        let mut outer_queries: TMap<OpSlot, QueryEntry> = new_map();
         outer_queries.insert(
-            "inner".to_string(),
+            OpSlot(6),
             QueryEntry {
                 op: BatchOp::Batch(crate::batch::SubBatchOp {
                     batch: inner,
@@ -373,11 +364,8 @@ fn for_each_nesting_depth_exceeded_errors() {
         inner = batch_request_with_queries(outer_queries);
     }
 
-    let mut queries: TMap<String, QueryEntry> = new_map();
-    queries.insert(
-        "deep".to_string(),
-        for_each_entry(FilterValue::Array(vec![]), "elem", inner),
-    );
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
+    queries.insert(OpSlot(7), for_each_entry(FilterValue::Array(vec![]), inner));
 
     let result = BatchPlanner::plan(&queries, &limits);
     assert!(
@@ -397,20 +385,19 @@ fn rv_query_types_959ae4be_sibling_for_each_products_accumulate() {
         ..BatchLimits::default()
     };
     let make_loop = || {
-        let mut inner: TMap<String, QueryEntry> = new_map();
+        let mut inner: TMap<OpSlot, QueryEntry> = new_map();
         for i in 0..10 {
-            inner.insert(format!("q{i}"), read_entry("orders"));
+            inner.insert(OpSlot(i as u64), read_entry("orders"));
         }
         for_each_entry(
             FilterValue::Array((0..3).map(FilterValue::Int).collect()),
-            "elem",
             batch_request_with_queries(inner),
         )
     };
 
-    let mut queries: TMap<String, QueryEntry> = new_map();
-    queries.insert("loop_a".to_string(), make_loop());
-    queries.insert("loop_b".to_string(), make_loop());
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
+    queries.insert(OpSlot(8), make_loop());
+    queries.insert(OpSlot(9), make_loop());
 
     let result = BatchPlanner::plan(&queries, &limits);
     assert!(
@@ -430,21 +417,20 @@ fn rv_query_types_959ae4be_plain_siblings_count_one_unit_each() {
         max_queries: 50,
         ..BatchLimits::default()
     };
-    let mut inner: TMap<String, QueryEntry> = new_map();
+    let mut inner: TMap<OpSlot, QueryEntry> = new_map();
     for i in 0..16 {
-        inner.insert(format!("q{i}"), read_entry("orders"));
+        inner.insert(OpSlot(i as u64), read_entry("orders"));
     }
-    let mut queries: TMap<String, QueryEntry> = new_map();
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
     queries.insert(
-        "loop".to_string(),
+        OpSlot(2),
         for_each_entry(
             FilterValue::Array((0..3).map(FilterValue::Int).collect()),
-            "elem",
             batch_request_with_queries(inner),
         ),
     );
-    for name in ["r0", "r1", "r2"] {
-        queries.insert(name.to_string(), read_entry("orders"));
+    for slot in [OpSlot(10), OpSlot(11), OpSlot(12)] {
+        queries.insert(slot, read_entry("orders"));
     }
 
     let result = BatchPlanner::plan(&queries, &limits);

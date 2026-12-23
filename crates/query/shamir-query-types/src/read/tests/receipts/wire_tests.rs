@@ -1,19 +1,13 @@
+use crate::wire::codec::{wire_decode, wire_encode};
 use serde::Serialize;
-use shamir_types::types::value::QueryValue;
 
-use crate::batch::{TransactionInfo, VisibilityPendingReason, VisibilityState};
+use crate::batch::{TransactionInfo, TransactionStatus, VisibilityPendingReason, VisibilityState};
 use crate::read::{QueryResult, VisibilityDependencyCode, VisibilityDependencyPending};
-
-/// Old-protocol fixture: a result as peers encoded it before the receipt field.
-#[derive(Serialize)]
-struct LegacyResult {
-    records: Vec<u8>,
-}
 
 #[derive(Serialize)]
 struct MalformedReceipt {
     tx_id: u64,
-    status: &'static str,
+    status: TransactionStatus,
     commit_version: u64,
     materialized: bool,
 }
@@ -24,9 +18,11 @@ struct MalformedResult {
     receipt: MalformedReceipt,
 }
 
-/// Wire-format tests intentionally inspect named fields, not query construction.
-fn named(value: &impl Serialize) -> QueryValue {
-    rmp_serde::from_slice(&rmp_serde::to_vec_named(value).unwrap()).unwrap()
+/// Numeric-wire tests inspect declaration-indexed DTO shapes.
+fn numeric(value: &impl Serialize) -> (Vec<u8>, rmpv::Value) {
+    let bytes = wire_encode(value).expect("numeric encode");
+    let value = rmpv::decode::read_value(&mut &bytes[..]).expect("numeric MessagePack");
+    (bytes, value)
 }
 
 #[test]
@@ -41,26 +37,38 @@ fn receipts_roundtrip_absence_visible_pending_and_durability_warning() {
     ] {
         let result = QueryResult {
             receipt: Some(
-                TransactionInfo::committed_with_error(7, 40, 43, true, "wal_durability")
-                    .with_visibility(visibility),
+                TransactionInfo::committed_with_error(
+                    7,
+                    40,
+                    43,
+                    true,
+                    crate::wire::WireFault::code(crate::wire::WireFaultCode::WalDurability),
+                )
+                .with_visibility(visibility),
             ),
             ..QueryResult::default()
         };
-        let bytes = rmp_serde::to_vec_named(&result).unwrap();
-        let decoded: QueryResult = rmp_serde::from_slice(&bytes).unwrap();
+        let (bytes, wire) = numeric(&result);
+        let rmpv::Value::Map(result_fields) = &wire else {
+            panic!("QueryResult must encode as a numeric map");
+        };
+        assert!(result_fields.iter().any(|(key, value)| {
+            key.as_u64() == Some(0) && matches!(value, rmpv::Value::Map(_))
+        }));
+        let decoded: QueryResult = wire_decode(&bytes).unwrap();
         assert_eq!(decoded, result);
-        let wire = named(&result);
-        assert_eq!(wire["receipt"]["status"].as_str(), Some("committed"));
-        assert_eq!(wire["receipt"]["error"].as_str(), Some("wal_durability"));
-        assert!(wire["receipt"].get("visibility").is_some());
+        assert_eq!(
+            decoded.receipt.as_ref().unwrap().status,
+            TransactionStatus::Committed
+        );
     }
-    let legacy = rmp_serde::to_vec_named(&LegacyResult {
-        records: Vec::new(),
-    })
-    .unwrap();
-    let result: QueryResult = rmp_serde::from_slice(&legacy).unwrap();
+    // Numeric QueryResult slot 1 is records; slot 0 (receipt) is absent.
+    let legacy = [0x81, 0x01, 0x90];
+    let result: QueryResult = wire_decode(&legacy).unwrap();
     assert!(result.receipt.is_none());
-    assert!(named(&result).get("receipt").is_none());
+    let (_, wire) = numeric(&result);
+    let map = wire.as_map().expect("QueryResult encodes as a map");
+    assert!(map.iter().all(|(key, _)| key.as_u64() != Some(0)));
 }
 
 #[test]
@@ -70,20 +78,23 @@ fn dependency_failure_has_stable_code_and_lossless_positions() {
         commit_version: u64::MAX,
         visible_through: u64::MAX - 2,
     };
-    let wire = named(&failure);
-    assert_eq!(wire["code"].as_str(), Some("visibility_dependency_pending"));
-    let bytes = rmp_serde::to_vec_named(&failure).unwrap();
-    let decoded: VisibilityDependencyPending = rmp_serde::from_slice(&bytes).unwrap();
+    let (_, wire) = numeric(&failure);
+    let fields = wire.as_map().expect("dependency encodes as a map");
+    assert!(fields
+        .iter()
+        .any(|(key, value)| { key.as_u64() == Some(0) && value.as_u64() == Some(0) }));
+    let bytes = wire_encode(&failure).unwrap();
+    let decoded: VisibilityDependencyPending = wire_decode(&bytes).unwrap();
     assert_eq!(decoded, failure);
-    let malformed = rmp_serde::to_vec_named(&MalformedResult {
+    let malformed = wire_encode(&MalformedResult {
         records: Vec::new(),
         receipt: MalformedReceipt {
             tx_id: 7,
-            status: "committed",
+            status: TransactionStatus::Committed,
             commit_version: 43,
             materialized: false,
         },
     })
     .unwrap();
-    assert!(rmp_serde::from_slice::<QueryResult>(&malformed).is_err());
+    assert!(wire_decode::<QueryResult>(&malformed).is_err());
 }

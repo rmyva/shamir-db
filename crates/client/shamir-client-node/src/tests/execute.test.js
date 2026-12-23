@@ -1,0 +1,693 @@
+'use strict';
+
+// `execute` over a fake native that speaks only the numeric wire: no server, no
+// native build. Request and reply bytes are shared with golden_wire.rs.
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const Module = require('node:module');
+const { pathToFileURL } = require('node:url');
+const { decode, encode } = require('@msgpack/msgpack');
+
+function golden(file) {
+  const lines = fs.readFileSync(path.join(__dirname, 'golden', file), 'utf8').split('\n');
+  return new Map(lines.filter(line => line !== '' && !line.startsWith('#')).map(line => {
+    const [name, hex] = line.trim().split(' ');
+    return [name, Buffer.from(hex, 'hex')];
+  }));
+}
+const requests = golden('requests.txt');
+const replies = golden('replies.txt');
+
+/** Refuses the named form: every map key is an integer or a binary field id. */
+function assertNumericKeys(bytes) {
+  decode(bytes, {
+    useBigInt64: true,
+    mapKeyConverter: key => {
+      if (typeof key === 'number' || typeof key === 'bigint') return String(key);
+      if (key instanceof Uint8Array && [1, 2, 4, 8].includes(key.length)) {
+        return `bin${Buffer.from(key).toString('hex')}`;
+      }
+      throw new Error(`non-integer map key in a numeric request: ${String(key)}`);
+    },
+  });
+}
+
+// `DbResponse::Error` with a bare code.
+const faultReply = code => Buffer.from([0x81, 0x0e, 0x81, 0x00, code]);
+
+let script = [];
+let sent = [];
+let restFailure;
+// Frames `nextPush` hands out, and the subscription calls made.
+let pushes = [];
+let subscriptionCalls = [];
+function replay(what) {
+  const next = script.shift();
+  assert.ok(next !== undefined, `unexpected native ${what}`);
+  if (next instanceof Error) throw next;
+  if (typeof next === 'function') return next();
+  return Buffer.from(typeof next === 'string' ? replies.get(next) : next);
+}
+class NativeClient {
+  static async connect() { return new NativeClient(); }
+  async reconnect() { return new NativeClient(); }
+  async openRestSession() {
+    return {
+      expiresAtNs: () => 1800000000000000000n,
+      execute: async (db, bytes) => {
+        if (restFailure) throw new Error(restFailure);
+        // The native method: `this` is wrapped, its `execute` takes objects.
+        return NativeClient.prototype.execute.call(this, db, bytes);
+      },
+      request: async bytes => NativeClient.prototype.request.call(this, bytes),
+    };
+  }
+  async execute(db, bytes) {
+    assertNumericKeys(bytes);
+    sent.push({ db, bytes });
+    return replay('execute');
+  }
+  async request(bytes) {
+    assertNumericKeys(bytes);
+    sent.push({ bytes });
+    return replay('request');
+  }
+  async cancelTx() { return replay('cancelTx'); }
+  recordIdBytes() { return Buffer.alloc(16, 9); }
+  authKeyEnrollmentTranscript(...args) { return args; }
+  hmacTagHex(canonical) { return canonical.toString('hex'); }
+  openSubscription(id) { subscriptionCalls.push(['open', id]); }
+  async nextPush() { return pushes.shift() ?? null; }
+  closeSubscription(id) { subscriptionCalls.push(['close', id]); }
+}
+
+const load = Module._load;
+let wrapper;
+try {
+  Module._load = function (request, parent, isMain) {
+    if (request === '../native/index.js') return { ShamirClient: NativeClient };
+    return load.call(this, request, parent, isMain);
+  };
+  wrapper = require('../../js/wrapper.js');
+} finally {
+  Module._load = load;
+}
+
+function start(...names) {
+  script = names;
+  sent = [];
+  pushes = [];
+  subscriptionCalls = [];
+  return new wrapper.ShamirClient();
+}
+
+const builders = () => import('@shamir/client');
+const hex = name => requests.get(name).toString('hex');
+const ID1 = '8C2kCzsB2fJy9MiZos1mS';
+const ID2 = 'FP4VQzjM4KcwHiS8cj2Xs';
+const MIN_I64 = -(1n << 63n);
+const MAX_U64 = (1n << 64n) - 1n;
+
+test('the fake native refuses a named batch', () => {
+  assert.throws(() => assertNumericKeys(encode({ id: 'q', queries: {} })), /non-integer map key/);
+});
+
+test('the documented quick start lowers to the committed request bytes', async () => {
+  const { Batch, ddl, write, Query, filter } = await builders();
+  const client = start('ack', 'ack', 'dump_empty', 'touch', 'ack', 'quickstart_row');
+
+  await client.execute('default', Batch.create('mk').add('mk', ddl.createDb('shop')).build());
+  await client.execute('shop', Batch.create('t')
+    .add('mr', ddl.createRepo('main'))
+    .add('tb', ddl.createTable('items', { repo: 'main' }))
+    .build());
+  await client.execute('shop', Batch.create('w')
+    .add('w', write.upsert('items', { id: 'a' }, { id: 'a', qty: 1 }))
+    .build());
+  const resp = await client.execute('shop', Batch.create('r')
+    .add('r', Query.from('items').where(filter.eq('id', 'a')))
+    .build());
+
+  assert.deepEqual(sent.map(s => s.db), ['default', 'shop', 'shop', 'shop', 'shop', 'shop']);
+  assert.deepEqual(
+    sent.map(s => s.bytes.toString('hex')),
+    ['mk', 't', 'dump', 'touch', 'w', 'r'].map(hex),
+  );
+  assert.equal(resp.id, 'r');
+  assert.deepStrictEqual(resp.results.r.records, [{ _id: ID1, id: 'a', qty: 1 }]);
+});
+
+test('replies come back with names: rows with ids, projection, grant', async () => {
+  const { Batch, Query } = await builders();
+  const client = start('dump_named', 'read');
+  const resp = await client.execute('shop', Batch.create('read')
+    .add('rows', Query.from('items'))
+    .add('pick', Query.from('items').select(['id', 'max']))
+    .subscribe('sub', { store: 'main', table: 'items' })
+    .build());
+
+  const [{ blob, ...row }] = resp.results.rows.records;
+  assert.deepStrictEqual(row, {
+    _id: ID1,
+    id: 'a',
+    min: MIN_I64,
+    max: MAX_U64,
+    odd: 9007199254740993n,
+    ratio: 1.5,
+    wide: 4294967296,
+  });
+  assert.ok(blob instanceof Uint8Array);
+  assert.deepStrictEqual(Array.from(blob), [1, 2, 3]);
+  assert.deepStrictEqual(resp.results.pick.records, [{ _id: ID2, id: 'a', max: MAX_U64 }]);
+  assert.deepStrictEqual(resp.results.sub.records, []);
+  assert.deepStrictEqual(resp.results.sub.value, {
+    subscriptionGrant: true,
+    sourcesCount: 1,
+    sub: 7,
+  });
+  assert.deepStrictEqual(resp.execution_plan, [['rows', 'pick', 'sub']]);
+  assert.equal(resp.execution_time_us, 5);
+});
+
+test('the documented TS builder example runs through the wrapper', async () => {
+  const example = require('../../node_modules/.builder-test/shamir-client-node/src/tests/builder-example.js');
+  // The rows come first: their field ids make the client ask for the dictionary.
+  const client = start('quickstart_row', 'dump_named');
+  const result = await example.builderExample(client);
+  assert.deepStrictEqual(result.results.rd.records, [{ _id: ID1, id: 'a', min: 1 }]);
+});
+
+test('a fault reply is thrown as the ShamirDbError of this package', async () => {
+  const { Batch, Query } = await builders();
+  const client = start('fault');
+  await assert.rejects(
+    () => client.execute('shop', Batch.create('f').add('r', Query.from('items')).build()),
+    error => error instanceof wrapper.ShamirDbError && error.code === 'validation' &&
+      error.detail === ' row=2' && !error.retryable,
+  );
+});
+
+test('a batch the lowering refuses is a validation ShamirDbError of this package', async () => {
+  const { Query, filter } = await builders();
+  const client = start('dump_named');
+  // Joined by hand: `Batch.build` would refuse this reference itself.
+  const where = filter.eq('id', filter.queryRef('gone', '[0].id'));
+  const batch = { id: 'bad-ref', queries: { r: Query.from('items').where(where).build() } };
+  await assert.rejects(
+    () => client.execute('shop', batch),
+    error => error instanceof wrapper.ShamirDbError && error.code === 'validation' &&
+      /unknown alias/.test(error.message),
+  );
+  assert.equal(sent.length, 1);
+});
+
+test('a refused stale dictionary is learned again and the batch sent once more', async () => {
+  const { Batch, Query, filter } = await builders();
+  const client = start('dump_named', faultReply(2), 'dump_named', 'quickstart_row');
+  const resp = await client.execute('shop', Batch.create('r')
+    .add('r', Query.from('items').where(filter.eq('id', 'a')))
+    .build());
+  assert.equal(sent.length, 4);
+  assert.equal(resp.results.r.records.length, 1);
+});
+
+test('a read of a never-written field needs no write access', async () => {
+  const { Batch, Query, filter } = await builders();
+  const client = start('dump_empty', faultReply(3), 'ack');
+  await client.execute('shop', Batch.create('r')
+    .add('r', Query.from('items').where(filter.eq('id', 'a')))
+    .build());
+  assert.equal(sent.length, 3);
+});
+
+test('each client instance has one dictionary cache; a reconnected one starts anew', async () => {
+  const { Batch, Query, filter } = await builders();
+  const batch = Batch.create('r')
+    .add('r', Query.from('items').where(filter.eq('id', 'a')))
+    .build();
+  const client = start('dump_named', 'quickstart_row', 'quickstart_row', 'dump_named', 'quickstart_row');
+  await client.execute('shop', batch);
+  await client.execute('shop', batch);
+  assert.equal(sent.length, 3);
+  const next = await client.reconnect({ host: 'h', port: 1, serverName: 's' });
+  await next.execute('shop', batch);
+  assert.equal(sent.length, 5);
+});
+
+test('a REST session takes the batches execute takes and types its failures', async () => {
+  const { Batch, Query, filter } = await builders();
+  const batch = Batch.create('r')
+    .add('r', Query.from('items').where(filter.eq('id', 'a')))
+    .build();
+  const client = start('dump_named', 'quickstart_row');
+  const rest = await client.openRestSession('localhost:8443');
+  const reply = await rest.execute('shop', batch);
+  assert.equal(sent.length, 2);
+  assert.deepStrictEqual(reply.results.r.records, [{ _id: ID1, id: 'a', min: 1 }]);
+
+  restFailure = 'rest_status:none:403';
+  await assert.rejects(rest.execute('shop', batch),
+    error => error instanceof wrapper.RestHttpError && error.status === 403);
+  restFailure = 'rest_unknown_outcome:unknown:reply lost';
+  await assert.rejects(rest.execute('shop', batch),
+    error => error instanceof wrapper.RestUnknownOutcomeError);
+  restFailure = undefined;
+});
+
+test('integers and binary are sent exactly, as they were at the call', async () => {
+  const { Batch, write } = await builders();
+  const client = start('dump_named', 'ack');
+  const blob = Buffer.from([1, 2, 3]);
+  const value = { id: 'a', min: MIN_I64, max: MAX_U64, blob, wide: 4294967296 };
+  const pending = client.execute('shop', Batch.create('w')
+    .add('w', write.upsert('items', { id: 'a' }, value))
+    .build());
+  blob.fill(9);
+  value.min = 0;
+  await pending;
+  const bytes = sent[1].bytes.toString('hex');
+  for (const expected of ['d38000000000000000', 'cfffffffffffffffff', 'c403010203', 'cf0000000100000000']) {
+    assert.ok(bytes.includes(expected), expected);
+  }
+});
+
+test('an object that is no plain value is refused, never sent as a map', async () => {
+  const { Batch, write } = await builders();
+  class Hidden { #cents = 5; }
+  const odd = [new Date(0), new Map([['a', 1]]), new Set([1]), new Float32Array(1), new Hidden(),
+    { toJSON: () => 'x' }];
+  for (const value of odd) {
+    // At most the dictionary is asked for: a write would not be in the script.
+    const client = start('dump_named');
+    const batch = Batch.create('w')
+      .add('w', write.upsert('items', { id: 'a' }, { id: value }))
+      .build();
+    await assert.rejects(() => client.execute('shop', batch),
+      error => error instanceof wrapper.ShamirDbError && error.code === 'validation' &&
+        /plain objects only/.test(error.message));
+    assert.ok(sent.length <= 1);
+  }
+});
+
+test('integers the wire cannot carry are refused before anything is sent', async () => {
+  const { Batch, write } = await builders();
+  for (const bad of [Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1, MIN_I64 - 1n, MAX_U64 + 1n]) {
+    const client = start();
+    const batch = Batch.create('w')
+      .add('w', write.upsert('items', { id: 'a' }, { nested: [bad] }))
+      .build();
+    await assert.rejects(() => client.execute('shop', batch), RangeError);
+    assert.equal(sent.length, 0);
+  }
+});
+
+test('the peer version is the version of the TypeScript package', () => {
+  assert.equal(
+    require('../../package.json').peerDependencies['@shamir/client'],
+    require('../../../shamir-client-ts/package.json').version,
+  );
+});
+
+test('without @shamir/client the package works and execute says what to install', async () => {
+  // A directory tree that holds only what the Node tarball brings.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shamir-no-peer-'));
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  };
+  try {
+    fs.cpSync(path.join(__dirname, '../../js'), path.join(root, 'js'), { recursive: true });
+    write('package.json', fs.readFileSync(path.join(__dirname, '../../package.json')));
+    write('native/index.js', 'exports.ShamirClient = class {\n  async ping() {}\n' +
+      "  async execute() { throw new Error('nothing may be sent'); }\n};\n");
+    write('node_modules/@msgpack/msgpack/index.js',
+      `module.exports = require(${JSON.stringify(require.resolve('@msgpack/msgpack'))});\n`);
+    const bare = require(path.join(root, 'js/wrapper.js'));
+    const client = new bare.ShamirClient();
+    await client.ping();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await assert.rejects(
+        () => client.execute('db', {}),
+        /optional peer dependency.*npm install @shamir\/client@0\.1\.0-alpha\.1/,
+      );
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Replies of the whole-request roots, written by the TypeScript codec from the
+// rows the Rust side committed.
+const dist = file => import(pathToFileURL(path.join(__dirname, '../../../shamir-client-ts/dist/core', file)).href);
+async function codec() {
+  const response = await dist('support/wire-dict/root/response.js');
+  const request = await dist('support/wire-dict/root/request.js');
+  const push = await dist('support/wire-dict/adapters/impl/c4k/subscription/data.js');
+  const row = response.decodeDbResponse(replies.get('quickstart_row')).response;
+  const [result] = Object.values(row.results);
+  return {
+    reply: value => Buffer.from(response.encodeDbResponse(value)),
+    decodeRequest: bytes => request.decodeDbRequest(bytes),
+    pushData: value => Buffer.from(push.encodeSubscriptionData(value)),
+    batch: row,
+    result,
+    record: result.records[0],
+  };
+}
+const ROW = { _id: ID1, id: 'a', min: 1 };
+const byId = async () => {
+  const { Query, filter } = await builders();
+  return Query.from('items').where(filter.eq('id', 'a'));
+};
+
+test('a transaction lowers its batches, names the rows and ends once', async () => {
+  const { Batch } = await builders();
+  const { reply, batch, decodeRequest } = await codec();
+  const client = start(
+    reply({ kind: 'tx_opened', tx_handle: 5n, snapshot_version: 9n, isolation: 'snapshot' }),
+    'dump_named',
+    reply({ kind: 'tx_batch', response: batch }),
+    reply({ kind: 'tx_rolled_back', tx_handle: 5n }),
+  );
+  const tx = await client.txBegin('shop', 'main', 'serializable');
+  assert.deepStrictEqual(tx, { tx_handle: 5, snapshot_version: 9, isolation: 'snapshot' });
+  const inside = await client.txExecute('shop', tx.tx_handle, Batch.create('r').add('r', await byId()).build());
+  assert.deepStrictEqual(inside.results.r.records, [ROW]);
+  await client.txRollback('shop', tx.tx_handle);
+  assert.deepEqual(sent.map(s => s.db), [undefined, 'shop', undefined, undefined]);
+  assert.deepEqual([0, 2, 3].map(at => decodeRequest(sent[at].bytes).op), ['tx_begin', 'tx_execute', 'tx_rollback']);
+  assert.deepEqual([sent[0], sent[2]].map(s => s.bytes.toString('hex')), ['tx_begin', 'tx_execute'].map(hex));
+});
+
+test('a cursor carries its scope fence and yields named rows page by page', async () => {
+  const { reply, result, decodeRequest } = await codec();
+  const page = more => reply({ kind: 'cursor_page', cursor_id: 3n, page: result, has_more: more });
+  const client = start('dump_named', page(true), page(false));
+  const rows = [];
+  for await (const row of await client.streamCursor('shop', await byId(), 1)) rows.push(row);
+  assert.deepStrictEqual(rows, [ROW, ROW]);
+  const create = decodeRequest(sent[1].bytes);
+  assert.deepEqual([create.op, create.page_size], ['create_cursor', 1]);
+  assert.equal(create.scopes[0].repo, 'main');
+  assert.equal(sent[1].bytes.toString('hex'), hex('create_cursor'));
+  assert.equal(decodeRequest(sent[2].bytes).op, 'fetch_next');
+});
+
+test('a point read declares its repo and returns a named row', async () => {
+  const { reply, record, decodeRequest } = await codec();
+  const client = start('dump_named', reply({ kind: 'record', record }));
+  assert.deepStrictEqual(await client.getRecord('shop', 'main', 'items', ID1), ROW);
+  const request = decodeRequest(sent[1].bytes);
+  assert.equal(request.op, 'get_record');
+  assert.deepEqual(Array.from(request.key), new Array(16).fill(9));
+  assert.equal(request.scopes[0].repo, 'main');
+  assert.equal(sent[1].bytes.toString('hex'), hex('get_record'));
+});
+
+test('pushes are named and say how many a slow reader lost', async () => {
+  const { subscribe } = await builders();
+  const { record, pushData } = await codec();
+  const client = start('dump_named');
+  const data = pushData({
+    variant: 'records', table: 'items', op: 'put', key: 'k', value: record.value, valuePresent: true,
+    commitVersion: 4n, sourceOrdinal: 0n,
+  });
+  const subscription = await client.subscription('shop', subscribe({ table: 'items' }), 7);
+  pushes = [
+    { kind: 'event', seq: 0n, data },
+    { kind: 'event', seq: 3n, data },
+    { kind: 'slow_consumer', seq: 4n },
+  ];
+  const seen = [];
+  for await (const push of subscription) seen.push(push);
+  assert.deepEqual(seen.map(p => [p.kind, p.seq, p.missed]), [['event', 0, 0], ['event', 3, 2], ['slow_consumer', 4, 0]]);
+  assert.deepStrictEqual(seen[0].data, {
+    variant: 'records', table: 'items', op: 'put', key: 'k', value: { id: 'a', min: 1 },
+    commitVersion: 4, sourceOrdinal: 0,
+  });
+  assert.deepEqual(subscriptionCalls, [['open', 7n], ['close', 7n]]);
+});
+
+test('a commit with no reply is an unknown outcome, never retryable', async () => {
+  const client = start(new Error('request_timeout:unknown:request timed out after 1s'));
+  await assert.rejects(() => client.txCommit('shop', 5), error =>
+    error instanceof wrapper.RequestTimeoutError && error.retryable === false &&
+    error.acknowledgement === 'unknown');
+});
+
+test('a lost reply leaves a write unknown and a read not', async () => {
+  const { Batch, Query, ddl } = await builders();
+  const lost = () => new Error('connection_closed:unknown:peer eof');
+  const read = Batch.create('r').add('r', Query.from('items')).build();
+  await assert.rejects(() => start(lost()).execute('shop', read), error =>
+    error instanceof wrapper.ConnectionClosedError && !wrapper.isOutcomeUnknown(error));
+  const write = Batch.create('mk').add('mk', ddl.createDb('shop')).build();
+  await assert.rejects(() => start(lost()).execute('default', write), error =>
+    error instanceof wrapper.ConnectionClosedError && wrapper.isOutcomeUnknown(error));
+});
+
+test('an aborted commit rejects with its reason and outcome', async () => {
+  const { reply } = await codec();
+  const client = start(reply({
+    kind: 'tx_committed',
+    transaction: { tx_id: 7n, status: 'aborted', reason: { code: 15 }, materialized: false },
+  }));
+  await assert.rejects(() => client.txCommit('shop', 5), error =>
+    error instanceof wrapper.ShamirDbError && error.code === 'tx_conflict' && error.retryable &&
+    error.transaction.status === 'aborted' && error.transaction.tx_id === 7);
+});
+
+test('a visibility timeout keeps its positions', async () => {
+  const { reply } = await codec();
+  const client = start(reply({
+    kind: 'as_of_visibility_timeout', fault: { code: 'as_of_visibility_timeout' },
+    requested: 12n, visible_through: 10n, blocking_version: 11n,
+  }));
+  await assert.rejects(() => client.txCommit('shop', 5), error =>
+    error instanceof wrapper.VisibilityError && error instanceof wrapper.ShamirDbError &&
+    error.code === 'as_of_visibility_timeout' && !error.retryable &&
+    error.requested === 12n && error.blocking_version === 11n);
+});
+
+test('operator reads are built by the builders and answered by name', async () => {
+  const { reply, decodeRequest } = await codec();
+  const client = start(
+    reply({ kind: 'activity_page', page: { rows: [], continuation: null } }),
+    reply({ kind: 'ddl_op_status', status: null }),
+    reply({ kind: 'auth_keys_listed', keys: [] }),
+  );
+  assert.deepStrictEqual(await client.listActivity('shop', { scope: 'own', kind: 'all' }), { rows: [] });
+  assert.equal(await client.getDdlOpStatus('shop', 'main', 'items', 'op-1'), null);
+  assert.deepStrictEqual((await client.listAuthKeys({ forUser: 'bob' })).keys, []);
+  assert.deepEqual(sent.map(s => decodeRequest(s.bytes).op), ['execute', 'get_ddl_op_status', 'list_auth_keys']);
+});
+
+test('an operator call answers with the outcome name', async () => {
+  const { reply } = await codec();
+  const client = start(reply({ kind: 'cancel_outcome', outcome: 'already_finished' }));
+  assert.equal(await client.cancelTx('shop', 7), 'already_finished');
+});
+
+test('signing and the enrollment transcript hand the native client exact bytes', () => {
+  const client = start();
+  assert.equal(client.hmacTagHex(Uint8Array.of(1, 2)), '0102');
+  const challenge = { challenge_id: 'c', nonce: new Uint8Array(32), expires_at_ns: 1800000000000000000n };
+  const args = client.authKeyEnrollmentTranscript(new Uint8Array(32), challenge);
+  assert.ok(Buffer.isBuffer(args[0]) && Buffer.isBuffer(args[2]));
+  assert.deepEqual([args[1], args[3], args[4]], ['c', 1800000000000000000n, undefined]);
+});
+
+/** A connected client, so that `db(name)` has the SDK loaded. */
+async function connected(...names) {
+  start(...names);
+  return wrapper.ShamirClient.connect({});
+}
+
+test('db(name) is the facade of the TypeScript client over this client', async () => {
+  const { Query, filter } = await builders();
+  const { reply, batch, decodeRequest } = await codec();
+  const opened = handle => reply({ kind: 'tx_opened', tx_handle: handle, snapshot_version: 9n, isolation: 'snapshot' });
+  const client = await connected(
+    'dump_named', 'quickstart_row',
+    opened(5n),
+    reply({ kind: 'tx_batch', response: batch }),
+    reply({
+      kind: 'tx_committed',
+      transaction: {
+        tx_id: 7n, status: 'committed', commit_version: 10n, snapshot_version: 9n,
+        materialized: true, visibility: 'visible',
+      },
+    }),
+    opened(6n),
+    reply({ kind: 'tx_rolled_back', tx_handle: 6n }),
+  );
+  const db = client.db('shop');
+  assert.deepStrictEqual(await db.query('items').where(filter.eq('id', 'a')).rows(), [ROW]);
+
+  const done = await db.tx(tx => tx.rows(Query.from('items').where(filter.eq('id', 'a'))));
+  assert.equal(done.status, 'committed');
+  assert.deepStrictEqual(done.value, [ROW]);
+  await assert.rejects(db.tx(async () => { throw new Error('changed my mind'); }), /changed my mind/);
+  assert.equal(decodeRequest(sent.at(-1).bytes).op, 'tx_rollback');
+});
+
+test('runLive hands out the handles of the TypeScript client', async () => {
+  const { record, pushData } = await codec();
+  const client = await connected('dump_named', 'read');
+  pushes = [{
+    kind: 'event',
+    seq: 0n,
+    data: pushData({
+      variant: 'records', table: 'items', op: 'put', key: 'k', value: record.value, valuePresent: true,
+      commitVersion: 4n, sourceOrdinal: 0n,
+    }),
+  }];
+  const db = client.db('shop');
+  const { Query } = await builders();
+  const { subs } = await db.runLive(db.batch('read')
+    .add('rows', Query.from('items'))
+    .add('pick', Query.from('items').select(['id', 'max']))
+    .subscribe('sub', { store: 'main', table: 'items' }));
+  const events = [];
+  for await (const event of subs.sub) events.push(event);
+  assert.deepEqual(events.map(event => event.kind), ['event']);
+  assert.deepStrictEqual((await subs.sub.nameData(events[0])).value, { id: 'a', min: 1 });
+  assert.deepEqual(subscriptionCalls[0], ['open', 7n]);
+});
+
+test('a signal ends a call as in TypeScript', async () => {
+  const { Batch, ddl } = await builders();
+  const write = () => Batch.create('mk').add('mk', ddl.createDb('shop')).build();
+  const early = new AbortController();
+  early.abort('too late');
+  const client = await connected(() => new Promise(() => {}));
+  const aborted = error => error instanceof wrapper.ShamirAbortError && error.name === 'AbortError';
+  await assert.rejects(client.execute('default', write(), undefined, { signal: early.signal }),
+    error => aborted(error) && error.reason === 'too late' && !error.unknownOutcome);
+  await assert.rejects(client.cancelTx('shop', 1, { signal: early.signal }), aborted);
+  assert.equal(sent.length, 0);
+
+  const late = new AbortController();
+  const pending = client.execute('default', write(), undefined, { signal: late.signal });
+  while (sent.length === 0) await new Promise(resolve => setImmediate(resolve));
+  late.abort();
+  await assert.rejects(pending, error => aborted(error) && wrapper.isOutcomeUnknown(error));
+});
+
+test('a REST session takes any stateless request and answers by name', async () => {
+  const { reply } = await codec();
+  const client = start(reply({ kind: 'pong' }));
+  const rest = await client.openRestSession('localhost:8443');
+  assert.deepStrictEqual(await rest.request({ op: 'ping' }), { kind: 'pong' });
+});
+
+test('receipts are reachable from this package', async () => {
+  const receipt = {
+    alias: 'w', repo: 'main', transaction: { commit_version: 3 },
+    visibility: { state: 'pending', reason: 'timeout', visible_through: 2n, blocking_version: 3n },
+  };
+  const observed = await wrapper.reconcileReceipts([receipt], async () => ({ state: 'visible' }));
+  assert.deepStrictEqual(observed, [{ repo: 'main', version: 3n, visibility: { state: 'visible' } }]);
+});
+
+test('changesSince and resolvePrincipal run through execute', async () => {
+  const client = start();
+  const batches = [];
+  const answers = [
+    { changes_since: { records: [{ changes_since: 4, events: [], gap_at: null, visible_through: 9 }] } },
+    { u: { records: [{ users: [{ name: 'bob', principal64: 7 }] }] } },
+    { u: { records: [{ users: [] }] } },
+  ];
+  client.execute = async (db, batch) => {
+    batches.push([db, batch]);
+    return { results: answers.shift() };
+  };
+  assert.deepStrictEqual(await client.changesSince('shop', 'main', 4, 10, true),
+    { changes_since: 4n, events: [], gap_at: null, visible_through: 9n });
+  assert.equal(await client.resolvePrincipal('bob'), 7n);
+  await assert.rejects(() => client.resolvePrincipal('nobody'), /no such user/);
+  assert.deepEqual(batches.map(([db]) => db), ['shop', 'default', 'default']);
+});
+
+test('the backup and export calls are one execute request each', async () => {
+  const { decodeRequest } = await codec();
+  const refused = faultReply(9);
+  const client = start(refused, refused, refused, refused, refused, refused);
+  const calls = [
+    () => client.startBackup('shop', 'to'), () => client.backupStatus('shop'),
+    () => client.cancelBackup('shop'), () => client.startExport('shop'),
+    () => client.exportStatus('shop'), () => client.cancelExport('shop'),
+  ];
+  for (const call of calls) {
+    await assert.rejects(call, error =>
+      error instanceof wrapper.ShamirDbError && error.code === 'unsupported_operation');
+  }
+  assert.deepEqual(sent.map(s => decodeRequest(s.bytes).op), new Array(6).fill('execute'));
+});
+
+test('signOp tags an operation with the key of this session', async () => {
+  const { ddl, canonicalBatchOp } = await builders();
+  await connected();
+  const client = start();
+  const op = ddl.dropTable({ hmacTagHex: () => 'other' }, 'shop', 'main', 'items');
+  const signed = client.signOp('shop', op);
+  assert.equal(signed.hmac, Buffer.from(canonicalBatchOp('shop', op)).toString('hex'));
+  assert.equal(op.hmac, 'other');
+});
+
+test('a raw cursor request, the dictionaries and the REST session facts', async () => {
+  const { reply } = await codec();
+  const { cancelCursor } = await builders();
+  const probing = start(reply({ kind: 'cursor_closed', cursor_id: 3n }));
+  assert.equal((await probing.probeCursorOp(cancelCursor(3n))).kind, 'cursor_closed');
+
+  const { Batch } = await builders();
+  const client = await connected('dump_named', 'quickstart_row');
+  await client.execute('shop', Batch.create('r').add('r', await byId()).build());
+  assert.deepStrictEqual(client.dictionaries.repos(), [['shop', 'main']]);
+
+  const rest = await client.openRestSession('localhost:8443');
+  assert.equal(rest.authority, 'localhost:8443');
+  assert.equal(rest.expiresAtNs, 1800000000000000000n);
+  await assert.rejects(() => client.openRestSession('localhost:8443', { requestTimeoutMs: -1 }), TypeError);
+});
+
+test('a subscription can be read by callback and counts what it lost', async () => {
+  const { subscribe } = await builders();
+  const { record, pushData } = await codec();
+  const client = start('dump_named');
+  const data = pushData({
+    variant: 'records', table: 'items', op: 'put', key: 'k', value: record.value, valuePresent: true,
+    commitVersion: 4n, sourceOrdinal: 0n,
+  });
+  const subscription = await client.subscription('shop', subscribe({ table: 'items' }), 7);
+  pushes = [{ kind: 'event', seq: 0n, data }, { kind: 'event', seq: 3n, data }];
+  const seen = await new Promise(resolve => {
+    const got = [];
+    subscription.on(push => {
+      if (got.push(push.seq) === 2) resolve(got);
+    });
+  });
+  assert.deepEqual(seen, [0, 3]);
+  assert.equal(subscription.dropped, 2);
+});
+
+test('a refused batch that applies operation by operation is unknown, not retryable', async () => {
+  const { Batch, ddl } = await builders();
+  const one = () => Batch.create('w').add('a', ddl.createDb('a')).build();
+  const two = () => Batch.create('w').add('a', ddl.createDb('a')).add('b', ddl.createDb('b')).build();
+  await assert.rejects(() => start(faultReply(15)).execute('default', two()), error =>
+    error instanceof wrapper.ShamirDbError && wrapper.isOutcomeUnknown(error) && !error.retryable);
+  await assert.rejects(() => start(faultReply(15)).execute('default', one()), error =>
+    !wrapper.isOutcomeUnknown(error) && error.retryable);
+});
+
+test('an operator write refused after it ran is unknown', async () => {
+  const client = start(faultReply(59));
+  await assert.rejects(() => client.startBackup('shop', 'to'), error =>
+    error instanceof wrapper.ShamirDbError && wrapper.isOutcomeUnknown(error) && !error.retryable);
+});

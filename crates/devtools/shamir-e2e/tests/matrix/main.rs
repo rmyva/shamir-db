@@ -1,12 +1,16 @@
 //! Client matrix over live servers. `session/`: session over the native
-//! WebSocket listener, ticket resume over WebSocket (also across TCP and
-//! WebSocket), session and resume over plain loopback TCP, and the refusal of
-//! a non-loopback plain address. `browser/` (T9-8a): session and resume over
+//! WebSocket listener, reconnect over WebSocket (also across TCP and
+//! WebSocket), session and reconnect over plain loopback TCP, and the refusal of
+//! a non-loopback plain address. `browser/` (T9-8a): session and reconnect over
 //! the browser-profile WebSocket listener (`tls_no_export`, binding mode
-//! 0x02, `Origin` required). `token/`: token REST (`TokenHttpClient`) over
-//! TLS and plain loopback HTTP listeners, token WebSocket and login.
+//! 0x02, `Origin` required), key login included. `ops/`: interactive
+//! transactions, superuser and HMAC-signed operations, logout and kick,
+//! revocations, the nesting limits, database REST, access settings carried by a
+//! logical export, and data replies (`ops/data/`: computed numbers, dictionary delivery, user
+//! dictionary, write refusals).
 
 mod browser;
 mod common;
+mod numeric;
+mod ops;
 mod session;
-mod token;

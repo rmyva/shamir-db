@@ -898,3 +898,19 @@ describe('Batch — switchCase (multi-branch conditional dispatch)', () => {
     ).not.toThrow();
   });
 });
+
+describe('Batch: one alias, one operation', () => {
+  const read = Query.from('t');
+
+  it('refuses the same alias twice, also with @, and names it', () => {
+    for (const second of ['a', '@a']) {
+      expect(() => Batch.create().add('a', read).add(second, read)).toThrow(/"a"/);
+    }
+    expect(() => Batch.create().add('a', read).subBatch('a', Batch.create())).toThrow(/"a"/);
+    expect(() => Batch.create().add('a', read).forEach('a', [1], 'r', Batch.create())).toThrow(/"a"/);
+  });
+
+  it('refuses __proto__, which the wire object would not keep', () => {
+    expect(() => Batch.create().add('__proto__', read)).toThrow(/__proto__/);
+  });
+});

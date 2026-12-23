@@ -7,9 +7,12 @@ use std::time::Instant;
 
 use futures::StreamExt;
 
+use super::read_planner::encode_dval_for_sort;
+use crate::read::dispatch::scan::KeysetSource;
 use bytes::Bytes;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::filter::{compile_filter_with_context, eval::FilterNode};
+use shamir_engine_query::query::read::order::{stored_order_items, stored_order_keys_from_bytes};
 use shamir_engine_query::query::read::{
     exec, At, OrderDirection, QueryRecord, QueryResult, QueryStats, ReadQuery,
 };
@@ -20,9 +23,13 @@ use shamir_tunables::store_defaults::FULL_SCAN_BATCH;
 use shamir_tx::{RequestCancelled, WaitState};
 use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
+
+use crate::read::numeric_row::RowContract;
 use shamir_types::types::value::{InnerValue, QueryValue};
 
-use crate::read::dispatch::explain::{apply_select_value_bytes, try_project_page_only_bytes};
+use crate::read::dispatch::explain::{
+    apply_select_value_bytes, finalize_qvs, try_project_page_only_bytes,
+};
 use crate::support::storage::record_cow::RecordCow;
 use crate::table_manager::TableManager;
 
@@ -53,6 +60,7 @@ impl TableManager {
         ctx: &FilterContext<'_>,
         interner: &Interner,
         at: At,
+        contract: RowContract,
         start: Instant,
     ) -> DbResult<QueryResult> {
         let mvcc = self.mvcc_store_ref().ok_or_else(|| {
@@ -175,6 +183,8 @@ impl TableManager {
         if let Some((idx_name, encoded_key, after_id, limit, direction)) =
             self.try_plan_keyset_seek_with_interner(query, interner, Some(ctx))
         {
+            let planned = idx_name;
+            let idx_name = planned.name_interned;
             if self.sorted_indexes().last_mutation_version(idx_name) <= version {
                 if let Some(result) = self
                     .read_as_of_keyset_seek(
@@ -187,15 +197,57 @@ impl TableManager {
                         limit,
                         direction,
                         version,
+                        contract,
                         start,
                     )
                     .await?
                 {
-                    return Ok(result);
+                    if self.sorted_indexes().is_current(planned) {
+                        return Ok(result);
+                    }
                 }
                 // `Ok(None)` — defence-in-depth fallback (concurrent_modified
                 // > 0 under a gate that should have declined). Fall through to
                 // the existing full-scan path below for this page.
+            }
+        }
+
+        if let Some((key, _)) = query.pagination.keyset() {
+            if query.r#where.is_some() {
+                return Err(DbError::Validation(
+                    "Pagination::After (keyset pagination) with WHERE is not supported on the AsOf full-scan read path"
+                        .to_string(),
+                ));
+            }
+            // The scan takes a complete scalar key over plain rows. An empty
+            // key starts from the top, and the other shapes are a cursor's to
+            // fall back from: the full scan below answers them.
+            let seekable = query
+                .order_by
+                .as_ref()
+                .is_some_and(|order| order.items.len() == key.len())
+                && !key.is_empty()
+                && key
+                    .iter()
+                    .all(|value| encode_dval_for_sort(value).is_some())
+                && query.group_by.is_none()
+                && !query.select.distinct
+                && !exec::has_aggregates(&query.select);
+            if seekable {
+                let mut result = self
+                    .read_keyset_scan(
+                        query,
+                        ctx,
+                        interner,
+                        KeysetSource::AsOf(version),
+                        contract,
+                        start,
+                    )
+                    .await?;
+                if let Some(stats) = result.stats.as_mut() {
+                    stats.index_used = Some("temporal_asof".to_string());
+                }
+                return Ok(result);
             }
         }
 
@@ -254,6 +306,16 @@ impl TableManager {
             && !query.select.distinct
             && !has_group_by
             && !has_agg;
+        let slot_keys = if use_topk {
+            Some(crate::read::dispatch::explain::select_slot_keys(
+                &query.select,
+                interner,
+                ctx.interner_overlay_reverse(),
+            )?)
+        } else {
+            None
+        };
+        let keep_ids = contract.is_numeric() && !query.select.distinct && !has_group_by && !has_agg;
         let mut topk_heap: Option<exec::TopKHeap<'_>> = if use_topk {
             #[expect(
                 clippy::unwrap_used,
@@ -265,11 +327,18 @@ impl TableManager {
                 reason = "guard: use_topk proves finite take is present"
             )]
             let take = take_resolved.unwrap() as usize;
-            Some(exec::TopKHeap::new(
+            Some(exec::TopKHeap::new_with_overlay(
                 order_by,
+                interner,
+                ctx.interner_overlay_reverse(),
+                slot_keys.as_ref().ok_or_else(|| {
+                    shamir_storage::error::DbError::Validation(
+                        "top-K output slot keys are unavailable".to_string(),
+                    )
+                })?,
                 skip_resolved as usize,
                 take,
-                false,
+                keep_ids,
             ))
         } else {
             None
@@ -284,6 +353,7 @@ impl TableManager {
         } else {
             None
         };
+        let stored_order = stored_order_items(query);
         let mut topk_total: u64 = 0;
         // Declared up here (not after the loop, as pre-F-53a) so the inline
         // top-K projection can report corrupt rows during the scan.
@@ -367,7 +437,9 @@ impl TableManager {
                                 }
                             },
                         };
-                        heap.push(qv, None);
+                        let stored =
+                            stored_order.map(|items| stored_order_keys_from_bytes(&bytes, items));
+                        heap.push_stored(qv, Some(id), stored);
                     } else {
                         matched.push((id, bytes));
                     }
@@ -383,11 +455,20 @@ impl TableManager {
         // `apply_order_by_qv` / `apply_pagination` tail below is skipped
         // entirely.
         if let Some(heap) = topk_heap {
-            let (qvs, _ids) = heap.into_sorted();
+            let (qvs, ids) = heap.into_sorted();
             let pagination =
                 exec::topk_pagination(&query.pagination, query.count_total, topk_total);
             let records_returned = qvs.len() as u64;
-            let records: Vec<QueryRecord> = qvs.into_iter().map(QueryRecord::Direct).collect();
+            let ids: &[RecordId] = if keep_ids { &ids } else { &[] };
+            let records: Vec<QueryRecord> = crate::read::numeric_row::records_from_qvs(
+                qvs,
+                contract,
+                &query.select,
+                query.group_by.as_ref(),
+                ids,
+                interner,
+                ctx,
+            )?;
             return Ok(QueryResult::with_stats(
                 records,
                 QueryStats {
@@ -406,9 +487,15 @@ impl TableManager {
         // (has_group_by / has_agg / corrupt were declared above, before the
         // scan loop, so the inline top-K path could use them.)
 
-        if let Some((paged, pagination)) =
-            try_project_page_only_bytes(query, &matched, interner, ctx, self.name(), &mut corrupt)?
-        {
+        if let Some((paged, pagination)) = try_project_page_only_bytes(
+            query,
+            &matched,
+            interner,
+            contract,
+            ctx,
+            self.name(),
+            &mut corrupt,
+        )? {
             let records_returned = paged.len() as u64;
             return Ok(QueryResult::with_stats(
                 paged,
@@ -423,7 +510,7 @@ impl TableManager {
             .with_corrupt_records(corrupt));
         }
 
-        let mut result_qv = if has_group_by {
+        let result_qv = if has_group_by {
             exec::validate_aggregate_select(&query.select)?;
             #[expect(
                 clippy::unwrap_used,
@@ -445,18 +532,19 @@ impl TableManager {
             )?
         };
 
-        if query.select.distinct {
-            result_qv = exec::apply_distinct_qv(result_qv);
-        }
-        if let Some(ref order_by) = query.order_by {
-            exec::apply_order_by_qv(&mut result_qv, order_by);
-        }
-
-        let (records_qv, pagination) =
-            exec::apply_pagination(result_qv, &query.pagination, query.count_total);
+        let (records_qv, row_ids, pagination) =
+            finalize_qvs(result_qv, &matched, keep_ids, query, interner, ctx)?;
 
         let records_returned = records_qv.len() as u64;
-        let records: Vec<QueryRecord> = records_qv.into_iter().map(QueryRecord::Direct).collect();
+        let records: Vec<QueryRecord> = crate::read::numeric_row::records_from_qvs(
+            records_qv,
+            contract,
+            &query.select,
+            query.group_by.as_ref(),
+            &row_ids,
+            interner,
+            ctx,
+        )?;
         Ok(QueryResult::with_stats(
             records,
             QueryStats {
@@ -495,6 +583,7 @@ impl TableManager {
         query: &ReadQuery,
         ctx: &FilterContext<'_>,
         interner: &Interner,
+        contract: RowContract,
         start: Instant,
     ) -> DbResult<QueryResult> {
         let mvcc = self.mvcc_store_ref().ok_or_else(|| {
@@ -608,11 +697,21 @@ impl TableManager {
         if let Some(n) = limit {
             rows.truncate(n as usize);
         }
+        // The query's own pagination then pages that timeline.
+        let (rows, pagination) = exec::apply_pagination(rows, &query.pagination, query.count_total);
 
         // ── 5. Project each version's value bytes via the RecordView lens
-        //     and attach `_version` and `_ts`.
+        //     and attach `_version` and `_ts` (numeric rows only when the
+        //     dictionary resolves the metadata spellings).
         let mut out_records: Vec<QueryRecord> = Vec::with_capacity(rows.len());
+        let mut out_versions: Vec<u64> = Vec::with_capacity(rows.len());
         let mut corrupt: Vec<shamir_engine_query::query::read::CorruptRecordRef> = Vec::new();
+        let numeric = contract.is_numeric();
+        // Under the numeric contract the injected timeline metadata is keyed
+        // by field id, so a spelling takes part only when the dictionary
+        // resolves it (the read path never interns).
+        let attach_version = !numeric || ctx.resolve_interner_id("_version").is_some();
+        let attach_ts = !numeric || ctx.resolve_interner_id("_ts").is_some();
         for (id, version, ts, value_bytes) in rows {
             // Project directly from the version's storage bytes via the
             // RecordView lens (no full InnerValue decode for the common
@@ -635,38 +734,55 @@ impl TableManager {
                 .unwrap_or(QueryValue::Map(shamir_types::types::common::new_map_wc(0)));
             // Attach the timeline metadata. If projection produced a
             // Map, insert directly; otherwise wrap so the metadata has
-            // a home.
+            // a home (numeric non-map rows stay Result rows).
             let final_qv = match row_qv {
                 QueryValue::Map(mut map) => {
-                    map.insert("_version".to_string(), QueryValue::Int(version as i64));
-                    map.insert(
-                        "_ts".to_string(),
-                        match ts {
-                            Some(t) => QueryValue::Int(t as i64),
-                            None => QueryValue::Null,
-                        },
-                    );
+                    if attach_version {
+                        map.insert("_version".to_string(), QueryValue::Int(version as i64));
+                    }
+                    if attach_ts {
+                        map.insert(
+                            "_ts".to_string(),
+                            match ts {
+                                Some(t) => QueryValue::Int(t as i64),
+                                None => QueryValue::Null,
+                            },
+                        );
+                    }
                     QueryValue::Map(map)
                 }
                 other => {
-                    let mut map = shamir_types::types::common::new_map_wc(3);
-                    map.insert("value".to_string(), other);
-                    map.insert("_version".to_string(), QueryValue::Int(version as i64));
-                    map.insert(
-                        "_ts".to_string(),
-                        match ts {
-                            Some(t) => QueryValue::Int(t as i64),
-                            None => QueryValue::Null,
-                        },
-                    );
-                    QueryValue::Map(map)
+                    if numeric {
+                        other
+                    } else {
+                        let mut map = shamir_types::types::common::new_map_wc(3);
+                        map.insert("value".to_string(), other);
+                        map.insert("_version".to_string(), QueryValue::Int(version as i64));
+                        map.insert(
+                            "_ts".to_string(),
+                            match ts {
+                                Some(t) => QueryValue::Int(t as i64),
+                                None => QueryValue::Null,
+                            },
+                        );
+                        QueryValue::Map(map)
+                    }
                 }
             };
-            out_records.push(QueryRecord::Direct(final_qv));
+            out_records.push(crate::read::numeric_row::numeric_history_row(
+                final_qv,
+                contract,
+                &query.select,
+                interner,
+                ctx,
+            )?);
+            if query.with_version {
+                out_versions.push(version);
+            }
         }
 
         let records_returned = out_records.len() as u64;
-        Ok(QueryResult::with_stats(
+        let result = QueryResult::with_stats(
             out_records,
             QueryStats {
                 index_used: Some("temporal_history".to_string()),
@@ -675,7 +791,13 @@ impl TableManager {
                 execution_time_us: start.elapsed().as_micros() as u64,
             },
         )
-        .with_corrupt_records(corrupt))
+        .with_pagination(pagination)
+        .with_corrupt_records(corrupt);
+        Ok(if query.with_version {
+            result.with_versions(Some(out_versions))
+        } else {
+            result
+        })
     }
 }
 

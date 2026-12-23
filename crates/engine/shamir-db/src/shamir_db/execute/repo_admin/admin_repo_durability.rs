@@ -2,23 +2,22 @@
 //! PR1b part 2). Lives OUTSIDE the over-limit `admin_db_repo.rs` per the
 //! folder-entry ratchet.
 
-use core::num::NonZeroU64;
-
 use crate::access::{Action, ResourcePath};
 use crate::engine::repo::durability_policy::{effective_wal_segment_bytes, resolve};
 use crate::engine::repo::DurabilityPolicy;
 use crate::query::batch::BatchError;
 use crate::query::read::QueryResult;
-use crate::shamir_db::repo_durability::{
-    durability_from_record, durability_to_record, merge_override,
-};
-use crate::types::value::QueryValue;
+use crate::shamir_db::repo_durability::{durability_from_record, merge_override};
 use shamir_query_types::admin::{AlterRepoOp, DescribeRepoOp};
-use shamir_query_types::durability::DurabilityOverride;
-use shamir_types::mpack;
+use shamir_query_types::durability::{DurabilityOverride, RetentionOverflow, WalCommitTier};
+use shamir_query_types::read::receipts::{
+    AlterRepoDurabilityReceipt, DescribeRepoReceipt, RepoDurability, RepoReceiptDto,
+    RepoReplicationServe, RepoRetentionOverflow, RepoWalCommit, TypedReplyDto,
+};
+use shamir_query_types::ReplicationServe;
 
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::helpers::{admin_result, validate_name_component};
+use super::helpers::{admin_typed_result, validate_name_component};
 
 fn err_code(code: &str, msg: impl Into<String>) -> BatchError {
     BatchError::QueryError {
@@ -36,17 +35,47 @@ fn err(msg: impl Into<String>) -> BatchError {
     }
 }
 
-/// Effective policy → response map (same key spellings as the stored
-/// override record; `wal_commit` is `effective_wal_commit()` — the tier
-/// that actually applies on this backend).
-fn effective_durability_record(policy: &DurabilityPolicy) -> QueryValue {
-    let over = DurabilityOverride {
-        wal_commit: Some(policy.effective_wal_commit()),
-        wal_retention_max_bytes: NonZeroU64::new(policy.wal_retention_max_bytes()),
-        on_wal_retention_exceeded: Some(policy.on_wal_retention_exceeded()),
-        replication_serve: Some(policy.replication_serve()),
-    };
-    durability_to_record(&over)
+fn repo_wal_commit(v: WalCommitTier) -> RepoWalCommit {
+    match v {
+        WalCommitTier::Buffered => RepoWalCommit::Buffered,
+        WalCommitTier::Synced => RepoWalCommit::Synced,
+    }
+}
+
+fn repo_retention(v: RetentionOverflow) -> RepoRetentionOverflow {
+    match v {
+        RetentionOverflow::RefuseWrites => RepoRetentionOverflow::RefuseWrites,
+        RetentionOverflow::DeclareGap => RepoRetentionOverflow::DeclareGap,
+    }
+}
+
+fn repo_replication_serve(v: ReplicationServe) -> RepoReplicationServe {
+    match v {
+        ReplicationServe::Durable => RepoReplicationServe::Durable,
+        ReplicationServe::CompletedReseed => RepoReplicationServe::CompletedReseed,
+    }
+}
+
+fn repo_durability_from_override(over: &DurabilityOverride) -> RepoDurability {
+    RepoDurability {
+        wal_commit: over.wal_commit.map(|v| Some(repo_wal_commit(v))),
+        wal_retention_max_bytes: over.wal_retention_max_bytes.map(|nz| Some(nz.get())),
+        on_wal_retention_exceeded: over
+            .on_wal_retention_exceeded
+            .map(|v| Some(repo_retention(v))),
+        replication_serve: over
+            .replication_serve
+            .map(|v| Some(repo_replication_serve(v))),
+    }
+}
+
+fn repo_durability_from_policy(policy: &DurabilityPolicy) -> RepoDurability {
+    RepoDurability {
+        wal_commit: Some(Some(repo_wal_commit(policy.effective_wal_commit()))),
+        wal_retention_max_bytes: Some(Some(policy.wal_retention_max_bytes())),
+        on_wal_retention_exceeded: Some(Some(repo_retention(policy.on_wal_retention_exceeded()))),
+        replication_serve: Some(Some(repo_replication_serve(policy.replication_serve()))),
+    }
 }
 
 impl ShamirAdminExecutor {
@@ -169,11 +198,13 @@ impl ShamirAdminExecutor {
         if let Some(observer) = &self.repo_admin_observer {
             observer.repository_durability_changed(&self.db_name, &op.alter_repo, &effective);
         }
-        Ok(admin_result(mpack!({
-            "altered_repo": @(QueryValue::Str(op.alter_repo.clone())),
-            "altered": @(QueryValue::Bool(true)),
-            "durability": @(effective_durability_record(&effective)),
-        })))
+        admin_typed_result(TypedReplyDto::RepoReceipt(
+            RepoReceiptDto::AlterRepoDurability(AlterRepoDurabilityReceipt {
+                altered_repo: op.alter_repo.clone(),
+                altered: true,
+                durability: repo_durability_from_policy(&effective),
+            }),
+        ))
     }
 
     /// DESCRIBE REPO — full form: engine, path, EFFECTIVE durability policy
@@ -224,19 +255,21 @@ impl ShamirAdminExecutor {
             .and_then(|v| v.as_str())
             .unwrap_or("in_memory")
             .to_string();
-        let path_qv = record.get("path").cloned().unwrap_or(QueryValue::Null);
+        let path = record
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|s| Some(s.to_string()));
         let stored_override = durability_from_record(&record)
             .map_err(|e| err(e.to_string()))?
-            .map(|over| durability_to_record(&over))
-            .unwrap_or(QueryValue::Null);
+            .map(|over| Some(repo_durability_from_override(&over)));
 
         // Describe live state without initializing recovery or transaction
         // machinery; a repo that has already initialized its fail-stop gate
         // may be described, but an ALTER refuses that state before writes.
-        let effective_qv = match db.get_repo(&op.describe_repo) {
+        let durability = match db.get_repo(&op.describe_repo) {
             Some(repo) => {
                 let policy = repo.durability_policy();
-                effective_durability_record(&policy)
+                repo_durability_from_policy(&policy)
             }
             None => {
                 let over = durability_from_record(&record)
@@ -248,34 +281,36 @@ impl ShamirAdminExecutor {
                     effective_wal_segment_bytes(),
                 )
                 .map_err(|e| err(e.to_string()))?;
-                effective_durability_record(&policy)
+                repo_durability_from_policy(&policy)
             }
         };
 
         // S5c-X PR8: expose the live repo's leader identity so operators can
         // correlate follower fence refusals (recorded vs observed lineage/
-        // epoch) with the source. Absent (Null) when the repo is not open.
+        // epoch) with the source. Absent when the repo is not open.
         let (lineage_id, history_epoch) = match db.get_repo(&op.describe_repo) {
             Some(repo) => {
                 let identity = repo.repo_identity().await.map_err(|e| err(e.to_string()))?;
                 (
-                    QueryValue::Str(hex_lineage(&identity.lineage_id)),
-                    QueryValue::from(identity.history_epoch),
+                    Some(Some(hex_lineage(&identity.lineage_id))),
+                    Some(Some(identity.history_epoch)),
                 )
             }
-            None => (QueryValue::Null, QueryValue::Null),
+            None => (None, None),
         };
 
-        Ok(admin_result(mpack!({
-            "describe_repo": @(QueryValue::Str(op.describe_repo.clone())),
-            "repo": @(QueryValue::Str(self.db_name.clone())),
-            "engine": @(QueryValue::Str(engine)),
-            "path": @(path_qv),
-            "durability": @(effective_qv),
-            "durability_override": @(stored_override),
-            "lineage_id": @(lineage_id),
-            "history_epoch": @(history_epoch),
-        })))
+        admin_typed_result(TypedReplyDto::RepoReceipt(RepoReceiptDto::DescribeRepo(
+            DescribeRepoReceipt {
+                describe_repo: op.describe_repo.clone(),
+                repo: self.db_name.clone(),
+                engine,
+                path,
+                durability,
+                durability_override: stored_override,
+                lineage_id,
+                history_epoch,
+            },
+        )))
     }
 }
 

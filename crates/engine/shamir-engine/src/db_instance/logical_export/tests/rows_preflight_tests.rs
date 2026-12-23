@@ -57,15 +57,15 @@ fn map_member_limit_rejects_65_537_entries() {
 #[test]
 fn duplicate_interned_keys_fail_preflight_before_decoder_overwrites() {
     // Two map members with the same binary-encoded interned key, but different
-    // values. The storage decoder collapses these to the last value.
+    // values. The persisted decoder is STRICT: a duplicate map member is a
+    // typed decode refusal, never silently collapsed to the last value — so
+    // this case asserts the strict refusal AND that preflight still reports
+    // its OWN typed duplicate-key error before any decode could overwrite.
     let bytes = [0x82, 0xc4, 0x01, 0x01, 0xc0, 0xc4, 0x01, 0x01, 0x01];
-    let decoded = InnerValue::from_bytes(bytes).expect("storage decoder accepts duplicate keys");
-    let InnerValue::Map(fields) = decoded else {
-        panic!("expected decoded map");
-    };
-    assert_eq!(fields.len(), 1);
-    assert!(matches!(fields.values().next(), Some(InnerValue::Int(1))));
-
+    assert!(
+        InnerValue::from_bytes(bytes).is_err(),
+        "strict persisted decoder must refuse duplicate interned map keys"
+    );
     assert!(matches!(
         preflight(&bytes),
         Err(DbError::Codec(message)) if message == "duplicate interned record map key"

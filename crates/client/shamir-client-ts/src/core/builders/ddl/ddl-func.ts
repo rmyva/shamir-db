@@ -24,8 +24,10 @@ import type {
   CreateFunctionFolderOp,
   RenameFunctionFolderOp,
   ListOp,
+  HmacSigner,
 } from '../../types/schema/ddl.js';
 import { repoOrDefault } from './ddl-schema.js';
+import { canonicalBatchOp } from '../../protocol/hmac.js';
 
 
 /** Create (or replace) a stored function. */
@@ -49,6 +51,8 @@ export function createFunction(
     net_grants?: string[];
     /** Hex HMAC tag; required when definer, grants, or replace is set. */
     hmac?: string;
+    /** The connected client: it tags the op when `hmac` is absent. */
+    signer?: HmacSigner;
   },
 ): CreateFunctionOp {
   const op: CreateFunctionOp = {
@@ -64,21 +68,23 @@ export function createFunction(
   if (opts?.secret_grants !== undefined && opts.secret_grants.length > 0) op.secret_grants = opts.secret_grants;
   if (opts?.net_grants !== undefined) op.net_grants = opts.net_grants;
   if (opts?.hmac !== undefined) op.hmac = opts.hmac;
-  if ((opts?.security === 'definer' || (opts?.secret_grants?.length ?? 0) > 0 || opts?.replace === true) && !opts?.hmac) {
+  else if (opts?.signer !== undefined) op.hmac = opts.signer.hmacTagHex(canonicalBatchOp('', op));
+  if ((opts?.security === 'definer' || (opts?.secret_grants?.length ?? 0) > 0 || opts?.replace === true) && !op.hmac) {
     throw new TypeError('HMAC required for gated function creation');
   }
   return op;
 }
 
-/** Drop a stored function (HMAC-gated); caller supplies the signed tag. */
+/** Drop a stored function (HMAC-gated): pass the client as `signer`, or a tag. */
 export function dropFunction(
   name: string,
-  opts?: { if_exists?: boolean; hmac?: string },
+  opts?: { if_exists?: boolean; hmac?: string; signer?: HmacSigner },
 ): DropFunctionOp {
   const op: DropFunctionOp = { drop_function: name };
-  if (opts?.hmac !== undefined) op.hmac = opts.hmac;
   if (opts?.if_exists) op.if_exists = true;
-  if (!opts?.hmac) throw new TypeError('HMAC required for drop_function');
+  if (opts?.hmac !== undefined) op.hmac = opts.hmac;
+  else if (opts?.signer !== undefined) op.hmac = opts.signer.hmacTagHex(canonicalBatchOp('', op));
+  if (!op.hmac) throw new TypeError('HMAC required for drop_function');
   return op;
 }
 
@@ -138,6 +144,8 @@ export function createValidator(
     wasm?: string;
     replace?: boolean;
     hmac?: string;
+    /** The connected client: it tags the op when `hmac` is absent. */
+    signer?: HmacSigner;
   },
 ): CreateValidatorOp {
   const op: CreateValidatorOp = {
@@ -147,19 +155,21 @@ export function createValidator(
   if (opts?.source !== undefined) op.source = opts.source;
   if (opts?.wasm !== undefined) op.wasm = opts.wasm;
   if (opts?.hmac !== undefined) op.hmac = opts.hmac;
-  if (opts?.replace && !opts.hmac) throw new TypeError('HMAC required for validator replacement');
+  else if (opts?.signer !== undefined) op.hmac = opts.signer.hmacTagHex(canonicalBatchOp('', op));
+  if (opts?.replace && !op.hmac) throw new TypeError('HMAC required for validator replacement');
   return op;
 }
 
-/** Drop a validator (HMAC-gated); caller supplies the signed tag. */
+/** Drop a validator (HMAC-gated): pass the client as `signer`, or a tag. */
 export function dropValidator(
   name: string,
-  opts?: { if_exists?: boolean; hmac?: string },
+  opts?: { if_exists?: boolean; hmac?: string; signer?: HmacSigner },
 ): DropValidatorOp {
   const op: DropValidatorOp = { drop_validator: name };
-  if (opts?.hmac !== undefined) op.hmac = opts.hmac;
   if (opts?.if_exists) op.if_exists = true;
-  if (!opts?.hmac) throw new TypeError('HMAC required for drop_validator');
+  if (opts?.hmac !== undefined) op.hmac = opts.hmac;
+  else if (opts?.signer !== undefined) op.hmac = opts.signer.hmacTagHex(canonicalBatchOp('', op));
+  if (!op.hmac) throw new TypeError('HMAC required for drop_validator');
   return op;
 }
 

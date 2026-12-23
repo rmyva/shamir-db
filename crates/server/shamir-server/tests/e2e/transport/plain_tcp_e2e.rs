@@ -6,7 +6,7 @@
 //! combination" branch), so `ServerHandle::bound_addrs` held `None` for
 //! them and no client could ever connect. This test boots a server with a
 //! SINGLE `profile: plain` listener, connects with a bare `TcpStream` (no
-//! TLS handshake at all), runs the full SCRAM-Argon2id handshake with
+//! TLS handshake at all), runs a full v2 SCRAM-Argon2id handshake with
 //! `binding_mode = 0x00` / zeroed channel binding, and executes one batch
 //! against the database — proving the whole plain-transport path works,
 //! not just that the socket accepts.
@@ -18,18 +18,20 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tokio::io::split;
+use tokio::io::{split, AsyncReadExt};
 use tokio::net::TcpStream;
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
 use shamir_connect::common::crypto::sha256;
-use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::envelope::ResponseEnvelope;
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
+
+use shamir_scram_test_support::{decode_auth_ok, Activation, Binding, HeldSession};
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 
+use shamir_query_types::read::OpSlot;
 use shamir_server::db_handler::{DbRequest, DbResponse};
 
 // Wire-frame mirrors of the auth_init / challenge / client_proof / auth_ok
@@ -45,49 +47,14 @@ struct WireAuthInit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WireChallenge {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
 struct WireClientProof {
     #[serde(with = "serde_bytes")]
     client_proof: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct WireAuthOk {
-    #[serde(with = "serde_bytes")]
-    server_signature: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    server_pub_key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    identity_sig: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    session_id: Vec<u8>,
-    expires_at_ns: u64,
-    #[serde(default, with = "serde_bytes")]
-    resumption_ticket: Vec<u8>,
-    #[serde(default)]
-    resumption_expires_at_ns: u64,
-    #[serde(default)]
-    server_query_version: u8,
-    #[serde(default)]
-    _rotation_in_progress: Option<shamir_connect::common::wire::RotationInProgressWire>,
-    #[serde(default)]
-    _kdf_upgrade_required: Option<bool>,
-}
-
 async fn roundtrip<R, W>(
     req: &DbRequest,
-    sid: [u8; 32],
+    sid: HeldSession,
     next_rid: &mut u32,
     w: &mut W,
     r: &mut R,
@@ -96,12 +63,12 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let bytes = rmp_serde::to_vec_named(req).expect("encode req");
+    let bytes = shamir_query_types::wire::codec::wire_encode(req).expect("encode req");
     let rid = *next_rid;
     *next_rid += 1;
-    let envelope = RequestEnvelope::new(sid, Some(rid), bytes);
-    let envelope_bytes = envelope.to_msgpack().expect("envelope encode");
-    write_frame(w, &envelope_bytes).await.expect("send request");
+    write_frame(w, &sid.request(rid, bytes))
+        .await
+        .expect("send request");
     let resp_bytes = tokio::time::timeout(
         Duration::from_secs(10),
         read_frame(r, MAX_FRAME_SIZE_DEFAULT),
@@ -111,7 +78,7 @@ where
     .expect("read response");
     let resp_envelope = ResponseEnvelope::from_msgpack(&resp_bytes).expect("response envelope");
     assert_eq!(resp_envelope.request_id, Some(rid), "request_id echoed");
-    rmp_serde::from_slice(&resp_envelope.res).expect("decode DbResponse")
+    shamir_query_types::wire::codec::wire_decode(&resp_envelope.res).expect("decode DbResponse")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -123,6 +90,34 @@ async fn plain_tcp_accept_loop_scram_batch() {
     let server_addr = handle
         .first_tls_exporter_addr()
         .expect("the single plain listener must be bound (regression: was skipped pre-fix)");
+
+    // -----------------------------------------------------------------
+    // Raw v1 refusal oracle against the real ServerLauncher listener.
+    // -----------------------------------------------------------------
+    let mut raw_v1 = TcpStream::connect(server_addr)
+        .await
+        .expect("connect raw v1");
+    let raw_init = WireAuthInit {
+        user: "admin".to_owned(),
+        client_nonce: vec![0x21; 32],
+        binding_mode: BindingMode::None.as_u8(),
+        version: 1,
+    };
+    write_frame(&mut raw_v1, &rmp_serde::to_vec(&raw_init).unwrap())
+        .await
+        .expect("send raw v1 auth_init");
+    let mut raw_response = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        raw_v1.read_to_end(&mut raw_response),
+    )
+    .await
+    .expect("v1 connection must close")
+    .expect("read to v1 EOF");
+    assert!(
+        raw_response.is_empty(),
+        "v1 refusal must close without an application payload"
+    );
 
     // -----------------------------------------------------------------
     // Client side: bare TCP, no TLS handshake at all.
@@ -141,7 +136,7 @@ async fn plain_tcp_accept_loop_scram_batch() {
         .build()
         .expect("handshake builder");
 
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -155,25 +150,11 @@ async fn plain_tcp_accept_loop_scram_batch() {
     let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT)
         .await
         .expect("read challenge");
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = common::decode_signed_challenge(&ch_bytes, &hs);
 
     let mut password_buf = password.clone();
     let (proof, derived, am) = hs
-        .process_challenge(&challenge, &mut password_buf)
+        .process_challenge_version(&challenge, &mut password_buf, ProtocolVersion(2))
         .expect("process challenge");
 
     let proof_wire = WireClientProof {
@@ -186,7 +167,7 @@ async fn plain_tcp_accept_loop_scram_batch() {
     let ok_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT)
         .await
         .expect("read auth_ok");
-    let ok_wire: WireAuthOk = rmp_serde::from_slice(&ok_bytes).unwrap();
+    let ok_wire = decode_auth_ok(&ok_bytes).unwrap();
 
     let mut sig32 = [0u8; 32];
     sig32.copy_from_slice(&ok_wire.server_signature);
@@ -198,8 +179,8 @@ async fn plain_tcp_accept_loop_scram_batch() {
     session_id.copy_from_slice(&ok_wire.session_id);
 
     assert!(
-        !ok_wire.resumption_ticket.is_empty(),
-        "server must issue a resumption ticket in auth_ok even on the plain transport",
+        ok_wire.resumption_ticket.is_empty(),
+        "auth_ok must not carry a resumption ticket on the plain transport",
     );
 
     let auth_ok = ServerAuthOk {
@@ -208,8 +189,8 @@ async fn plain_tcp_accept_loop_scram_batch() {
         identity_sig: id_sig,
         session_id,
         expires_at_ns: ok_wire.expires_at_ns,
-        resumption_ticket: Some(ok_wire.resumption_ticket.clone()),
-        resumption_expires_at_ns: Some(ok_wire.resumption_expires_at_ns),
+        resumption_ticket: None,
+        resumption_expires_at_ns: None,
         rotation_in_progress: None,
         kdf_upgrade_required: None,
     };
@@ -226,20 +207,32 @@ async fn plain_tcp_accept_loop_scram_batch() {
     // -----------------------------------------------------------------
     // Post-handshake: one real batch round-trip over the plain socket.
     // -----------------------------------------------------------------
+    let session = Activation::new(
+        &derived.client_key,
+        &am,
+        session_id,
+        Binding {
+            transport: TransportKind::Tcp,
+            mode: BindingMode::None,
+            exporter: [0; 32],
+        },
+    )
+    .run(&mut r, &mut w)
+    .await;
     let mut next_rid: u32 = 1;
     let mut mk_batch = shamir_query_builder::batch::Batch::new();
-    mk_batch.id("mk-db");
+    mk_batch.id(1);
     mk_batch.create_db("mk", shamir_query_builder::ddl::create_db("prod"));
     let req = DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
         db: "default".into(),
         batch: mk_batch.build(),
     };
-    let resp = roundtrip(&req, session_id, &mut next_rid, &mut w, &mut r).await;
+    let resp = roundtrip(&req, session, &mut next_rid, &mut w, &mut r).await;
     match resp {
         DbResponse::Batch { response } => {
             assert!(
-                response.results.contains_key("mk"),
+                response.results.contains_key(&OpSlot(0)),
                 "create_db ok over plain TCP"
             );
         }

@@ -23,7 +23,7 @@ shamir-server bin'е. При полном бенч-rollout'е поймали д�
 **OOM crash** на `duplex_throughput/duplex_cap32/32` (32 concurrent
 TCP + tokio multi-thread + cross-thread free): sefer возвращал null на
 640 байт. Запротоколировали в `docs/dev-artifacts/perf/sefer-alloc-0.2.0-oom-bug-2026-06-30.md`.
-User закоммитил локальный fix → переключил `path = "D:/dev/rust/sefer-alloc"`,
+User закоммитил локальный fix → переключил `path = "$DEV/sefer-alloc"`,
 cargo подтянул **0.2.1**, crash полностью исчез.
 
 **Блок 3 — расширение покрытия sefer-alloc + stack-overflow fix.**
@@ -48,8 +48,8 @@ mimalloc.** Через sh-агента полностью удалён sled back
 db_handler_rps» был на opt-0, нерелевантен.
 
 **Инфраструктура:** установлен **sccache 0.16.0** как rustc-wrapper в
-`D:/dev/rust/.cargo/config.toml` — shared compilation cache между всеми
-проектами в `D:/dev/rust`. Server на 127.0.0.1:4226. Создан
+`$DEV/.cargo/config.toml` — shared compilation cache между всеми
+проектами в `$DEV`. Server на 127.0.0.1:4226. Создан
 `scripts/ts` — perl-based timestamp-prefix wrapper для логов (формат
 `[HH:MM:SS +Δs] line`), снимает Windows pipe-buffering trap для
 длительных bench / test прогонов.
@@ -101,7 +101,7 @@ none
   superseded sled (тот же LSM API, активно поддерживается). Reject:
   оставить sled "на всякий случай" — устаревший крейт, никто не
   использует на проде.
-- **sccache как глобальный wrapper для D:/dev/rust.** При 47 GB
+- **sccache как глобальный wrapper для $DEV.** При 47 GB
   target-каталоге на один проект окупается сразу. Caveat: incremental
   + sccache несовместимы, hit rate упадёт. Принято — incremental
   оставлен, sccache принесёт пользу на ad-hoc / cross-project builds.
@@ -144,6 +144,6 @@ c0bfaaa0 deps(bench): sefer-alloc 0.2.1 во всех бенчах + opt-level 0
 
 master на **18 коммитов впереди origin** — push не делал, жду явной просьбы.
 
-Untracked dirs: `D:/dev/rust/.cargo-target-bench/` (внешняя bench-cache
+Untracked dirs: `$DEV/.cargo-target-bench/` (внешняя bench-cache
 директория, не в дереве). sccache server на 127.0.0.1:4226 — живёт
 вне репозитория.

@@ -12,7 +12,7 @@ flowchart LR
     end
     
     subgraph "Browser"
-        SPA["Admin UI SPA<br/>+ argon2-browser WASM<br/>+ noble-ed25519"]
+        SPA["Browser client<br/>+ argon2-browser WASM<br/>+ noble-ed25519"]
     end
     
     subgraph "Server: ShamirDB"
@@ -20,7 +20,6 @@ flowchart LR
         L2[":7332 WSS native<br/>profile=tls<br/>endpoint=/shamir/v1<br/>binding_mode=0x01"]
         L3[":7333 WSS browser<br/>profile=tls_browser<br/>endpoint=/shamir/v1/browser<br/>binding_mode=0x02"]
         L4[":7334 TCP plain<br/>profile=plain<br/>binding_mode=0x00<br/>LOOPBACK ONLY"]
-        AdminUI[":7335 HTTPS admin UI<br/>static + Bearer REST"]
         
         AuthEngine["Auth Engine<br/>SCRAM + Ed25519<br/>+ HKDF anti-enum<br/>+ constant-time discipline"]
         
@@ -29,7 +28,6 @@ flowchart LR
         L3 --> AuthEngine
         L4 --> AuthEngine
         
-        AdminUI -->|serves bundle| SPA
     end
     
     CLI -->|out-of-band pin| L1
@@ -54,8 +52,8 @@ flowchart TB
     
     subgraph "Session Layer"
         Sessions["sessions: DashMap<sid, Session><br/>per-request validity check (§7.5)"]
-        Resume["Resume Handler<br/>(per-family counter +<br/>anti-downgrade)"]
-        AdminCmds["Admin Commands<br/>updateUser / kickSession /<br/>rotateServerIdentity / etc"]
+        Resume["Reconnect Handler<br/>(одно поколение —<br/>одно переподключение)"]
+        AdminCmds["Admin Commands<br/>updateUser /<br/>rotateServerIdentity / etc"]
     end
     
     subgraph "Defence Layer"
@@ -73,7 +71,7 @@ flowchart TB
     
     subgraph "SystemStore (persistent)"
         Users["__system__/users/{id}"]
-        Meta["__system__/server_meta<br/>(secrets + ed25519 keys +<br/>ticket_key + audit_chain_key)"]
+        Meta["__system__/server_meta<br/>(secrets + ed25519 keys +<br/>audit_chain_key)"]
         AuditDB["__system__/audit_log"]
     end
     
@@ -115,7 +113,7 @@ flowchart LR
     end
     
     subgraph "Trusted: Server Process"
-        SecretsRAM["RAM secrets<br/>server_secret, lockout_secret,<br/>ed25519_priv, ticket_key,<br/>audit_chain_key"]
+        SecretsRAM["RAM secrets<br/>server_secret, lockout_secret,<br/>ed25519_priv,<br/>audit_chain_key"]
         AuthLogic["Auth + Session logic"]
     end
     
@@ -128,7 +126,7 @@ flowchart LR
         Backup["Backup secure storage"]
     end
     
-    InetClients -- "passwords / tickets / proofs" --> TLS
+    InetClients -- "passwords / proofs" --> TLS
     TLS -- "verified channel" --> AuthLogic
     AuthLogic -- "stored_keys / server_keys / etc" --> DB
     AuthLogic -.lives in.- SecretsRAM

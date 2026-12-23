@@ -34,7 +34,7 @@ R1 вызвал её же с версией из реплицированног�
 1. **Baseline-бенч ДО любых правок.** Бенч: `tx_pipeline` в крейте
    `shamir-engine`. Команда (release, quick-mode, изолированный target):
    ```
-   CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench -p shamir-engine --bench tx_pipeline
+   CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench -p shamir-engine --bench tx_pipeline
    ```
    Также сними `tx_concurrent` (многопоточный путь — group_commit) той же
    командой с `--bench tx_concurrent`. Запиши mean/throughput ТЕКСТОМ.
@@ -60,7 +60,7 @@ R1 вызвал её же с версией из реплицированног�
 
 ### Кэш-изоляция (КРИТИЧНО)
 
-Бенчи ТОЛЬКО с `CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench`. Тесты
+Бенчи ТОЛЬКО с `CARGO_TARGET_DIR=$DEV/.cargo-target-bench`. Тесты
 (`./scripts/test.sh`) пишут в обычный `target/` — не смешивай, иначе full
 rebuild между baseline и after съест время. Гейт (fmt/clippy) — ОДИН раз в
 конце цикла, не между baseline и after.

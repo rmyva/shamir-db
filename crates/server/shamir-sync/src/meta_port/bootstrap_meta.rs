@@ -64,6 +64,35 @@ pub struct BootstrapTokenSnapshot {
     pub expired: bool,
 }
 
+/// What the outstanding bootstrap token means for one password login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenLogin {
+    /// Not a login by the token.
+    No,
+    /// The token's account, whose password is still the token.
+    Yes,
+    /// The same past the token's TTL: the login is refused.
+    Expired,
+}
+
+impl BootstrapTokenSnapshot {
+    /// Judges a proven password login of `username`. `password_chosen` is
+    /// asked only when the token names that account: once it has a password of
+    /// its own, a left-over token row means nothing.
+    pub(crate) fn token_login(
+        &self,
+        username: &str,
+        password_chosen: impl FnOnce() -> bool,
+    ) -> TokenLogin {
+        let named = self.active && self.username.as_deref() == Some(username);
+        match named && !password_chosen() {
+            false => TokenLogin::No,
+            true if self.expired => TokenLogin::Expired,
+            true => TokenLogin::Yes,
+        }
+    }
+}
+
 /// Bootstrap metadata operations needed by sync handshakes.
 pub trait BootstrapMeta: Send + Sync {
     fn now_unix_nanos(&self) -> Result<u64, EnvironmentError> {

@@ -43,14 +43,17 @@ jobs:
       - name: Build the server binary
         run: cargo build -p shamir-server --release
 
-      - name: Build the reference_fixture helper
-        run: cargo build -p shamir-e2e --release --example reference_fixture
+      - name: Build the reference_fixture helpers
+        run: >
+          cargo build -p shamir-e2e --release
+          --example reference_fixture --example reference_fixture_install
 
       - name: Generate the reference data directory
         run: |
           python -I scripts/runners/make_reference_datadir.py \
             --server-binary target/release/shamir-server \
             --fixture-helper target/release/examples/reference_fixture \
+            --install-helper target/release/examples/reference_fixture_install \
             --out reference_epoch_1
 
       - name: Upload the fixture artifact

@@ -211,7 +211,7 @@ impl<'a> LogicalExport<'a> {
 
     /// Portable catalogue families only: never expose retired users/roles or
     /// replication configuration. Settings are further restricted in the cursor
-    /// to root_meta/fn_namespace_meta; counters and secret settings stay private.
+    /// to the access entries; counters and secret settings stay private.
     /// Rows retain schemas, FunctionMeta, version/call_signature, wasm_b64,
     /// validator/folder definitions, groups and embedded ResourceMeta verbatim.
     fn catalogue(&self, family: &str) -> DbResult<TableManager> {
@@ -351,7 +351,7 @@ async fn pin(
 // The initialized manager's interner hydrates via Store reads and its buffer
 // config is a Store::get; neither path re-enters the repo write domain.
 fn initialized(repo: &RepoInstance, name: &str) -> DbResult<TableManager> {
-    repo.core.catalog.initialized_table(name).ok_or_else(|| {
+    repo.core.catalog().initialized_table(name).ok_or_else(|| {
         DbError::Validation(format!(
             "table '{name}' must be opened before logical export"
         ))

@@ -2,6 +2,7 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod repl_codec_factory_e2e;
 mod repl_convergence_e2e;
 mod repl_pull_e2e;
 mod repl_supervisor_boot;

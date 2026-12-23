@@ -1,0 +1,57 @@
+name: macos
+
+# The whole workspace on macOS: lint, library and integration tests, and the
+# recursion proof of the `shamir` language in the release profile. Nothing else
+# runs it: the pull request gate has no macOS leg.
+#
+# One job at a time. GitHub gives this account one or two macOS machines and
+# cancels a job that waited about 20 minutes for one, so jobs queued together
+# lose each other. A job waits here only while no other of this run holds a
+# machine.
+on:
+  schedule:
+    - cron: '17 20 * * 0'
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  macos:
+    name: macos ${{ matrix.name }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - name: clippy
+            run: cargo clippy --locked --workspace --all-targets -- -D warnings
+          - name: lib tests
+            run: ./scripts/test.sh --locked --no-tests=fail
+          - name: integration tests
+            run: ./scripts/test.sh --full --locked -E 'kind(test)' --no-tests=fail
+          - name: recursion, release
+            run: ./scripts/test.sh -p shamir-wasm-host --release --locked -E 'test(/recurs|stack/)' --no-tests=fail
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b  # v2.89.0
+        with:
+          tool: nextest@0.9.137
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
+      - uses: ./.github/actions/enable-sccache
+      - name: ${{ matrix.name }}
+        shell: bash
+        run: ${{ matrix.run }}

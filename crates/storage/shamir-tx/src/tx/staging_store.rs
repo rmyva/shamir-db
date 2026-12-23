@@ -87,6 +87,8 @@ pub struct StagingStore {
     probe_built: std::sync::atomic::AtomicBool,
     /// Indices written by the most recent set or set_many call.
     last_set: Vec<usize>,
+    /// Staged sets and removes so far, overwrites included.
+    mutations: u64,
 }
 
 impl StagingStore {
@@ -98,6 +100,7 @@ impl StagingStore {
             overwritten: Vec::new(),
             probe_built: std::sync::atomic::AtomicBool::new(false),
             last_set: Vec::new(),
+            mutations: 0,
         }
     }
 
@@ -166,6 +169,7 @@ impl StagingStore {
     /// Unmarked writes require the A8 decode fallback, independently per key.
     pub fn set(&mut self, k: RecordKey, v: Bytes) {
         self.last_set.clear();
+        self.mutations += 1;
         let (i, old) = self
             .writes
             .insert_full(k, StagedOp::Set(StagedRow(v, false)));
@@ -182,6 +186,7 @@ impl StagingStore {
     pub fn set_many(&mut self, items: impl IntoIterator<Item = (RecordKey, Bytes)>) {
         self.last_set.clear();
         for (k, v) in items {
+            self.mutations += 1;
             let (i, old) = self
                 .writes
                 .insert_full(k, StagedOp::Set(StagedRow(v, false)));
@@ -195,6 +200,7 @@ impl StagingStore {
     /// Stage a remove.
     pub fn remove(&mut self, k: RecordKey) {
         self.last_set.clear();
+        self.mutations += 1;
         let (i, old) = self.writes.insert_full(k, StagedOp::Remove);
         if old.is_some() && *self.probe_built.get_mut() {
             self.overwritten.push(i);
@@ -323,6 +329,11 @@ impl StagingStore {
             StagedOp::Set(row) => acc.saturating_add(k.len()).saturating_add(row.len_bytes()),
             StagedOp::Remove => acc.saturating_add(k.len()),
         })
+    }
+
+    /// Staging calls so far; grows even when a key is overwritten.
+    pub fn mutations(&self) -> u64 {
+        self.mutations
     }
 
     /// Number of unique keys with staged writes.

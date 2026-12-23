@@ -7,8 +7,8 @@
 //!   Bumped when the SCRAM-Argon2id wire shape changes (new fields in
 //!   `auth_init`/`challenge`/`auth_ok`, new binding-mode tag, etc.). The
 //!   client refuses to talk to a server that does not support its requested
-//!   version, and the server rejects unknown versions before doing any
-//!   Argon2id work.
+//!   version, and the server rejects non-v2 versions before user lookup or
+//!   any Argon2id work.
 //!
 //! - **Query language version** (`u32`) — carried as `query_version` in
 //!   `DbRequest::Execute`. Bumped when the [`shamir_db::query::batch`]
@@ -22,27 +22,18 @@
 
 use thiserror::Error;
 
-/// Hardcoded list of handshake protocol versions this server understands.
-///
-/// Order is informational: the server accepts any version present in this
-/// slice. To support multiple in parallel (during a transition), include
-/// both — the per-version branching is the responsibility of the
-/// connection orchestration code that consumes `init.version`.
-pub const SUPPORTED_HANDSHAKE_PROTO_VERSIONS: &[u8] = &[
-    // v1: current version, matches `shamir_connect::common::types::ProtocolVersion::V1`.
-    1,
-];
-
-/// The handshake protocol version the server prefers to negotiate.
-/// (Today: identical to the only entry of [`SUPPORTED_HANDSHAKE_PROTO_VERSIONS`].)
-pub const CURRENT_HANDSHAKE_PROTO_VERSION: u8 = 1;
+/// The current server supports only handshake protocol v2.
+/// A new version is added here only when its wire format is implemented.
+pub const SUPPORTED_HANDSHAKE_PROTO_VERSIONS: &[u8] = &[2];
+/// The only handshake protocol version this server accepts.
+pub const CURRENT_HANDSHAKE_PROTO_VERSION: u8 = 2;
 
 /// Hardcoded list of query-language versions this server understands.
 ///
 /// `u32` rather than `u8` because the query-language version is much more
 /// likely to evolve than the wire-level handshake — easier to bump for a
 /// long time without overflowing.
-pub const SUPPORTED_QUERY_LANG_VERSIONS: &[u32] = &[4];
+pub const SUPPORTED_QUERY_LANG_VERSIONS: &[u32] = &[5];
 
 /// The query-language version the server prefers to advertise.
 pub const CURRENT_QUERY_LANG_VERSION: u32 = shamir_query_types::wire::CURRENT_QUERY_LANG_VERSION;
@@ -60,10 +51,10 @@ pub enum VersionError {
         supported: &'static [u8],
     },
     /// Client asked for a query-language version this server does not
-    /// implement. As of query-language v4 the server gate is `&[4]` only:
-    /// v3 and older are REJECTED (v4 introduced typed request options and
-    /// `deny_unknown_fields` on `BatchRequest`, so older versions cannot be
-    /// interpreted safely).
+    /// implement. As of query-language v5 (field-ID wire) the server gate is
+    /// `&[5]` only: v4 and older are REJECTED (the named grammar is retired —
+    /// `BatchRequest` now carries a mandatory `scopes` fence and no
+    /// `result_encoding`, so older versions cannot be interpreted safely).
     #[error("query_lang_version: client requested {requested}, server supports {supported:?}")]
     UnsupportedQueryLang {
         requested: u32,

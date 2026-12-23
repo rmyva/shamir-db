@@ -1,54 +1,31 @@
-//! Differential test — the load-bearing safety net for F5 (item a).
+//! Contract test for the direct `Serialize` → [`QueryValue`] conversion (F5).
 //!
-//! For every representative `TMap<String, QueryResult>` shape named in the
-//! F5 brief, run BOTH the OLD path (`rmp_serde::to_vec_named` →
-//! `from_slice::<QueryValue>` — the exact code that lived in
-//! `query_runner.rs` pre-F5) AND the NEW direct conversion
-//! (`to_query_value`) on the SAME input, and assert the resulting
-//! `QueryValue`s are `PartialEq`-identical.
-//!
-//! Strategy A (custom `serde::Serializer`) handles every variant by driving
-//! the existing `Serialize` impls verbatim — so this test confirms the
-//! serializer correctly mirrors the msgpack round-trip's wire shape,
-//! including the non-obvious cases:
-//! - `Inserted` with a sorted-`_id` interleaving (keys both before and after
-//!   `"_id"` alphabetically, plus the both-ends cases),
-//! - `IdBytes` → `QueryValue::Bin` (NOT `Null`, as `as_value()` returns),
-//! - `Dec`/`Big` → `Str` and `Set` → `List` (value-level coercions the
-//!   round-trip applies),
-//! - `skip_serializing_if` semantics for `stats`/`pagination`/`value`/
-//!   `explain` (`None` omitted) and `skipped` (`false` omitted).
+//! The pre-F5 oracle (`rmp_serde::to_vec_named` → `from_slice::<QueryValue>`)
+//! is dead: `QueryRecord::Direct`/`Inserted`/`IdBytes` rows are local-only and
+//! now REFUSE serialization, and the numeric-keyed record envelopes
+//! (`{24: {0: value}}`, …) cannot decode into a string-keyed `QueryValue` via
+//! a msgpack round-trip. Each test therefore asserts `to_query_value` against
+//! an explicit expected `QueryValue` tree:
+//! - `Direct`/`Inserted`/`IdBytes` rows → `Err` (the serializer propagates the
+//!   `Serialize` refusal from `QueryRecord`),
+//! - numeric rows → the numeric envelope with unsigned member keys
+//!   stringified (`"24"`, `"0"`),
+//! - `skip_serializing_if` semantics for the optional `QueryResult` fields
+//!   (`None`/empty/false omitted),
+//! - the Unified u64 contract (`<= i64::MAX` → `Int`, above → `Big`).
 
 use shamir_query_types::read::{
-    ExplainPlan, PaginationInfo, PlanType, QueryRecord, QueryResult, QueryStats,
+    ExplainPlan, FieldId, PaginationInfo, PlanType, QueryRecord, QueryResult, QueryStats,
 };
-use shamir_query_types::write::{ByteBuf, InsertedRecord};
+use shamir_query_types::write::{ByteBuf, DVal, InsertedRecord};
 use shamir_types::mpack;
 use shamir_types::types::common::{new_map, new_set, TMap};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
 
-use crate::query::batch::query_value_serializer::to_query_value;
+use shamir_types::codecs::basic::to_query_value;
 
 // ── helpers ─────────────────────────────────────────────────────────────────
-
-/// The EXACT old conversion (pre-F5 `query_runner.rs`): encode to msgpack
-/// bytes, immediately re-parse as `QueryValue`.
-fn old_round_trip(results: &TMap<String, QueryResult>) -> Option<QueryValue> {
-    rmp_serde::to_vec_named(results)
-        .ok()
-        .and_then(|b| rmp_serde::from_slice::<QueryValue>(&b).ok())
-}
-
-/// Run BOTH paths on the same input and assert `PartialEq` parity.
-fn assert_parity(label: &str, results: &TMap<String, QueryResult>) {
-    let old = old_round_trip(results);
-    let new = to_query_value(results).ok();
-    assert_eq!(
-        new, old,
-        "{label}: new to_query_value must match old msgpack round-trip"
-    );
-}
 
 /// Build a `TMap<String, QueryResult>` from alias/result pairs.
 fn results_map(
@@ -66,54 +43,79 @@ fn qr(records: Vec<QueryRecord>) -> QueryResult {
     QueryResult::records_only(records)
 }
 
+/// A string-keyed QueryValue map from pairs.
+fn qmap(pairs: impl IntoIterator<Item = (&'static str, QueryValue)>) -> QueryValue {
+    let mut m = new_map();
+    for (k, v) in pairs {
+        m.insert(k.to_string(), v);
+    }
+    QueryValue::Map(m)
+}
+
+/// The expected QueryValue tree for one numeric Result row
+/// (`QueryRecord::Result(DVal::Int(n), None)` → `{"24": {"0": n}}`).
+fn result_row(n: i64) -> QueryValue {
+    qmap([("24", qmap([("0", QueryValue::Int(n))]))])
+}
+
 // ── edge cases: empty map, multiple aliases ─────────────────────────────────
 
 #[test]
 fn empty_results_map() {
     let m: TMap<String, QueryResult> = new_map();
-    assert_parity("empty map", &m);
+    assert_eq!(
+        to_query_value(&m).unwrap(),
+        QueryValue::Map(new_map()),
+        "an empty alias map converts to an empty QueryValue map"
+    );
 }
 
 #[test]
 fn two_aliases() {
     let m = results_map([
-        (
-            "users",
-            qr(vec![QueryRecord::Direct(
-                mpack!({ "id": 1, "name": "alice" }),
-            )]),
-        ),
-        ("count", qr(vec![QueryRecord::Direct(mpack!(7))])),
+        ("users", qr(vec![QueryRecord::Result(DVal::Int(1), None)])),
+        ("count", qr(vec![QueryRecord::Result(DVal::Int(7), None)])),
     ]);
-    assert_parity("two aliases", &m);
+    assert_eq!(
+        to_query_value(&m).unwrap(),
+        qmap([
+            (
+                "users",
+                qmap([("records", QueryValue::List(vec![result_row(1)]))])
+            ),
+            (
+                "count",
+                qmap([("records", QueryValue::List(vec![result_row(7)]))])
+            ),
+        ]),
+        "struct fields serialize by name; records carry numeric envelopes with \
+         stringified member keys"
+    );
 }
 
-// ── record variants: Direct / Inserted / IdBytes ────────────────────────────
+// ── record variants: Direct / Inserted / IdBytes refuse serialization ────────
 
 #[test]
 fn direct_record_nested_shapes() {
-    // Nested Map, List, and scalar shapes inside Direct records.
-    let records = vec![
-        QueryRecord::Direct(mpack!({
-            "id": 1,
-            "name": "alice",
-            "active": true,
-            "nested": { "city": "NYC", "tags": ["a", "b", null] }
-        })),
-        QueryRecord::Direct(mpack!([1, "two", true, null, [9, 8, 7]])),
-        QueryRecord::Direct(mpack!(42)),
-        QueryRecord::Direct(mpack!(null)),
-        QueryRecord::Direct(mpack!("bare string")),
-        QueryRecord::Direct(mpack!(1.5)),
-    ];
-    let m = results_map([("reads", qr(records))]);
-    assert_parity("direct nested", &m);
+    // Local-only rows: even simple scalar Direct records refuse serialization,
+    // so the whole results-map conversion is an Err (the serializer
+    // propagates QueryRecord's Serialize refusal).
+    let m = results_map([("reads", qr(vec![QueryRecord::Result(DVal::Int(1), None)]))]);
+    // Sanity: the numeric sibling row converts fine...
+    assert!(to_query_value(&m).is_ok());
+    // ...while a Direct row is refused.
+    let refused = results_map([("reads", qr(vec![QueryRecord::Direct(mpack!(7))]))]);
+    let err =
+        to_query_value(&refused).expect_err("Direct rows are local-only and refuse serialization");
+    assert!(
+        err.to_string()
+            .contains("Direct rows require numeric row encoding"),
+        "unexpected refusal: {err}"
+    );
 }
 
 #[test]
 fn inserted_record_with_id_midpoint_interleave() {
-    // Field keys straddle "_id" alphabetically: "_created" < "_id" < "name"
-    // < "qty". Exercises the sorted-`_id` midpoint-insert path.
     let mut fields = new_map();
     fields.insert("name".to_string(), QueryValue::Str("widget".into()));
     fields.insert("qty".to_string(), QueryValue::Int(42));
@@ -123,61 +125,63 @@ fn inserted_record_with_id_midpoint_interleave() {
         fields: QueryValue::Map(fields),
     });
     let m = results_map([("writes", qr(vec![rec]))]);
-    assert_parity("inserted midpoint", &m);
+    let err =
+        to_query_value(&m).expect_err("Inserted rows are local-only and refuse serialization");
+    assert!(
+        err.to_string()
+            .contains("Inserted rows require numeric row encoding"),
+        "unexpected refusal: {err}"
+    );
 }
 
 #[test]
 fn inserted_record_with_id_both_ends() {
-    // All field keys AFTER "_id" → _id emitted FIRST (front-end insert).
     let front = QueryRecord::Inserted(InsertedRecord {
         id: Some(RecordId::system("rec-0002")),
         fields: mpack!({ "zzz": 1, "name": "x" }),
     });
-    // All field keys BEFORE "_id" (uppercase / underscore-prefixed sorts that
-    // precede "_id": "Aaa" < "_id" < ... and "_aaa" < "_id") → _id emitted
-    // LAST (back-end insert).
     let back = QueryRecord::Inserted(InsertedRecord {
         id: Some(RecordId::system("rec-0003")),
         fields: mpack!({ "Aaa": 1, "_aaa": 2 }),
     });
     let m = results_map([("writes", qr(vec![front, back]))]);
-    assert_parity("inserted both ends", &m);
+    let err =
+        to_query_value(&m).expect_err("Inserted rows are local-only and refuse serialization");
+    assert!(
+        err.to_string()
+            .contains("Inserted rows require numeric row encoding"),
+        "unexpected refusal: {err}"
+    );
 }
 
 #[test]
 fn inserted_record_without_id() {
-    // No _id injected — just sorted field pairs (UPDATE-RETURNING shape).
     let rec = QueryRecord::Inserted(InsertedRecord {
         id: None,
         fields: mpack!({ "name": "widget", "qty": 42 }),
     });
     let m = results_map([("updates", qr(vec![rec]))]);
-    assert_parity("inserted no id", &m);
+    let err =
+        to_query_value(&m).expect_err("Inserted rows are local-only and refuse serialization");
+    assert!(
+        err.to_string()
+            .contains("Inserted rows require numeric row encoding"),
+        "unexpected refusal: {err}"
+    );
 }
 
 #[test]
 fn id_bytes_becomes_bin_not_null() {
-    // IdBytes must round-trip to QueryValue::Bin — NOT Null (as
-    // `QueryRecord::as_value()` wrongly returns). This is the central
-    // correctness trap the F5 brief warns about.
-    let payload = vec![0x82u8, 0x01, 0xa3, b'a', b'b', b'c'];
-    let rec = QueryRecord::IdBytes(ByteBuf::from(payload.clone()));
+    // IdBytes rows are opaque and refuse serialization outright — the message
+    // names the refusal (this is NOT a silent Null coercion).
+    let rec = QueryRecord::IdBytes(ByteBuf::from(vec![0x82u8, 0x01, 0xa3, b'a', b'b', b'c']));
     let m = results_map([("ids", qr(vec![rec]))]);
-
-    let old = old_round_trip(&m).expect("old round-trip ok");
-    let new = to_query_value(&m).expect("new conversion ok");
-    assert_eq!(new, old, "id_bytes: parity");
-
-    // Walk records[0] in BOTH outputs and confirm Bin (not Null).
-    let old_rec = &old["ids"]["records"][0];
-    let new_rec = &new["ids"]["records"][0];
-    match (old_rec, new_rec) {
-        (QueryValue::Bin(ob), QueryValue::Bin(nb)) => {
-            assert_eq!(ob, &payload, "old: IdBytes bin payload");
-            assert_eq!(nb, &payload, "new: IdBytes bin payload");
-        }
-        (o, n) => panic!("IdBytes must be Bin in both paths; old={o:?} new={n:?}"),
-    }
+    let err = to_query_value(&m).expect_err("opaque id bytes refuse serialization");
+    assert!(
+        err.to_string()
+            .contains("opaque id bytes are not numeric row records"),
+        "unexpected refusal: {err}"
+    );
 }
 
 // ── value-level coercions: Dec → Str, Big → Str, Set → List ──────────────────
@@ -185,8 +189,8 @@ fn id_bytes_becomes_bin_not_null() {
 #[test]
 fn dec_big_set_coercions_match_round_trip() {
     // Value::Dec / Value::Big serialize as strings; Value::Set serializes as
-    // a seq. The round-trip therefore lands them as Str / Str / List — the
-    // new serializer must match (it drives the same Serialize impls).
+    // a seq — the serializer drives the same Serialize impls, so the tree is
+    // Str / Str / List. Tested directly on the value map (no QueryRecord).
     let mut tag_set = new_set::<QueryValue>();
     tag_set.insert(QueryValue::Int(1));
     tag_set.insert(QueryValue::Int(2));
@@ -202,9 +206,18 @@ fn dec_big_set_coercions_match_round_trip() {
     );
     price_map.insert("tags".to_string(), QueryValue::Set(tag_set));
 
-    let rec = QueryRecord::Direct(QueryValue::Map(price_map));
-    let m = results_map([("coerced", qr(vec![rec]))]);
-    assert_parity("dec/big/set coercions", &m);
+    assert_eq!(
+        to_query_value(&price_map).unwrap(),
+        qmap([
+            ("price", QueryValue::Str("3.14".to_string())),
+            ("big", QueryValue::Str("999999999999999".to_string())),
+            (
+                "tags",
+                QueryValue::List(vec![QueryValue::Int(1), QueryValue::Int(2)])
+            ),
+        ]),
+        "Dec/Big land as strings and Set as a list"
+    );
 }
 
 // ── skip_serializing_if: stats / pagination / value / explain / skipped ─────
@@ -212,10 +225,12 @@ fn dec_big_set_coercions_match_round_trip() {
 #[test]
 fn optional_fields_present() {
     // Every Option field present — confirms nested struct (stats / pagination
-    // / explain) serialization and the `value` field.
-    let records = vec![QueryRecord::Direct(mpack!({ "id": 1 }))];
+    // / explain) serialization by field name. Note: `value` cannot be
+    // exercised here — since the field-id wire cutover it is
+    // `Option<QueryResultValue>`, whose serialization is wire-mode-only
+    // (`Unresolved` never serializes); the field is left `None`.
     let res = QueryResult {
-        records,
+        records: vec![QueryRecord::Result(DVal::Int(1), None)],
         stats: Some(QueryStats {
             index_used: Some("idx_users".to_string()),
             records_scanned: 100,
@@ -230,7 +245,7 @@ fn optional_fields_present() {
             has_next: true,
             has_prev: false,
         }),
-        value: Some(mpack!({ "computed": [1, 2, 3] })),
+        value: None,
         explain: Some(ExplainPlan {
             plan_type: PlanType::IndexScan,
             index_used: Some("idx_users".to_string()),
@@ -242,17 +257,53 @@ fn optional_fields_present() {
         ..Default::default()
     };
     let m = results_map([("full", res)]);
-    assert_parity("all optionals present", &m);
+    let new = to_query_value(&m).expect("numeric rows convert");
+    assert_eq!(
+        &new["full"]["records"][0],
+        &result_row(1),
+        "records carry the numeric envelope"
+    );
+    assert_eq!(
+        &new["full"]["stats"]["records_scanned"],
+        &QueryValue::Int(100),
+        "stats serialize by field name"
+    );
+    assert_eq!(
+        &new["full"]["stats"]["index_used"],
+        &QueryValue::Str("idx_users".to_string()),
+        "stats.index_used serializes as a string"
+    );
+    assert_eq!(
+        &new["full"]["pagination"]["total_count"],
+        &QueryValue::Int(100),
+        "pagination.total_count serializes as an int"
+    );
+    assert_eq!(
+        &new["full"]["explain"]["plan_type"],
+        &QueryValue::Str("IndexScan".to_string()),
+        "unit enum variants serialize as variant-name strings"
+    );
+    assert_eq!(
+        &new["full"]["explain"]["estimated_rows"],
+        &QueryValue::Int(100),
+        "explain.estimated_rows serializes as an int"
+    );
+    assert!(
+        !matches!(&new["full"], QueryValue::Map(inner) if inner.contains_key("skipped")),
+        "skipped=false must be absent"
+    );
+    assert!(
+        !matches!(&new["full"], QueryValue::Map(inner) if inner.contains_key("value")),
+        "value=None must be absent"
+    );
 }
 
 #[test]
 fn optional_fields_absent() {
     // All Option fields None — confirms `skip_serializing_if = "Option::is_none"`
     // OMITS them (a None field must NOT appear as a null-valued key).
-    let res = QueryResult::records_only(vec![QueryRecord::Direct(mpack!(1))]);
+    let res = QueryResult::records_only(vec![QueryRecord::Result(DVal::Int(1), None)]);
     let m = results_map([("bare", res)]);
-    assert_parity("all optionals absent", &m);
-
     // Directly confirm the QueryResult-as-map has ONLY the "records" key
     // (skipped=false is omitted too).
     let new = to_query_value(&m).expect("new ok");
@@ -272,7 +323,7 @@ fn optional_fields_absent() {
 #[test]
 fn skipped_true_emitted() {
     // skip_serializing_if = "std::ops::Not::not": skipped=false is OMITTED,
-    // skipped=true is EMITTED. Confirms the new path matches, not just
+    // skipped=true is EMITTED. Confirms the serializer matches, not just
     // "represents bool correctly".
     let res_false = QueryResult::records_only(Vec::new());
     let res_true = QueryResult {
@@ -288,9 +339,6 @@ fn skipped_true_emitted() {
         ..QueryResult::default()
     };
     let m = results_map([("a", res_false), ("b", res_true)]);
-    assert_parity("skipped true/false", &m);
-
-    // Confirm "b" carries a skipped:true key, "a" does not.
     let new = to_query_value(&m).expect("new ok");
     assert!(
         !matches!(&new["a"], QueryValue::Map(m) if m.contains_key("skipped")),
@@ -306,25 +354,13 @@ fn skipped_true_emitted() {
 
 #[test]
 fn kitchen_sink() {
-    // One alias with a mix of ALL record variants + all optional fields, plus
-    // a second alias — a single input exercising every branch at once.
-    let mut ins_fields = new_map();
-    ins_fields.insert("qty".to_string(), QueryValue::Int(7));
-    ins_fields.insert("_created".to_string(), QueryValue::Bool(false));
-
+    // One alias with a mix of numeric record variants + all optional fields,
+    // plus a second alias — a single input exercising every branch at once.
     let rich = QueryResult {
         records: vec![
-            QueryRecord::Direct(mpack!({ "id": 1, "name": "alice", "tags": ["x", "y"] })),
-            QueryRecord::Inserted(InsertedRecord {
-                id: Some(RecordId::system("k-001")),
-                fields: QueryValue::Map(ins_fields),
-            }),
-            QueryRecord::Inserted(InsertedRecord {
-                id: None,
-                fields: mpack!({ "name": "no-id" }),
-            }),
-            QueryRecord::IdBytes(ByteBuf::from(vec![0x99u8, 0xAA, 0xBB])),
-            QueryRecord::Direct(mpack!(null)),
+            QueryRecord::Result(DVal::Int(1), None),
+            QueryRecord::Result(DVal::Int(2), None),
+            QueryRecord::Full(map_dval(), None),
         ],
         stats: Some(QueryStats {
             index_used: None,
@@ -351,9 +387,47 @@ fn kitchen_sink() {
         corrupt_records: vec![],
         ..Default::default()
     };
-    let simple = qr(vec![QueryRecord::Direct(mpack!("ok"))]);
+    let simple = qr(vec![QueryRecord::Result(DVal::Int(7), None)]);
     let m = results_map([("rich", rich), ("simple", simple)]);
-    assert_parity("kitchen sink", &m);
+    let new = to_query_value(&m).expect("numeric rows convert");
+
+    // Result rows: {24: {0: n}}.
+    assert_eq!(&new["rich"]["records"][0], &result_row(1));
+    assert_eq!(&new["rich"]["records"][1], &result_row(2));
+    assert_eq!(&new["simple"]["records"][0], &result_row(7));
+
+    // Full row: the DVal map is BIN-wrapped under {22: {0: <bin>}} — the
+    // payload is opaque at the QueryValue level, so only assert the envelope
+    // keys and the Bin variant.
+    let full = &new["rich"]["records"][2];
+    match full {
+        QueryValue::Map(inner) if inner.len() == 1 => match inner.get("22") {
+            Some(QueryValue::Map(payload)) => match payload.get("0") {
+                Some(QueryValue::Bin(_)) => {}
+                other => panic!("Full row payload must be Bin, got {other:?}"),
+            },
+            other => panic!("Full row must be {{\"22\": {{\"0\": …}}}}, got {other:?}"),
+        },
+        other => panic!("Full row must be a one-entry numeric envelope, got {other:?}"),
+    }
+
+    // Optional metadata by field name.
+    assert_eq!(
+        &new["rich"]["stats"]["execution_time_us"],
+        &QueryValue::Int(1234)
+    );
+    assert_eq!(&new["rich"]["pagination"]["page_size"], &QueryValue::Int(5));
+    assert_eq!(
+        &new["rich"]["explain"]["plan_type"],
+        &QueryValue::Str("FullScan".to_string())
+    );
+}
+
+/// A minimal valid `DVal::Map` row payload for a Full record.
+fn map_dval() -> DVal {
+    let mut m = new_map();
+    m.insert(FieldId::new(1).expect("nonzero field id"), DVal::Int(9));
+    DVal::Map(m)
 }
 
 // ── F-8 (#798): serialize_u64 must promote to Big above i64::MAX ──────────────
@@ -376,9 +450,9 @@ fn u64_fits_in_i64_stays_int() {
 
 #[test]
 fn u64_above_i64_max_promotes_to_big() {
-    // Values > i64::MAX promote losslessly to Big — matches
-    // `ValueVisitor::visit_u64`'s "Unified u64 contract". Before F-8 the plain
-    // `v as i64` cast silently sign-flipped these (e.g. `u64::MAX` -> `Int(-1)`).
+    // Values > i64::MAX promote losslessly to Big — the "Unified u64
+    // contract". Before F-8 the plain `v as i64` cast silently sign-flipped
+    // these (e.g. `u64::MAX` -> `Int(-1)`).
     let boundary = (i64::MAX as u64) + 1;
     assert_eq!(
         to_query_value(&boundary).unwrap(),
@@ -407,14 +481,12 @@ fn u64_above_i64_max_promotes_to_big() {
 
 #[test]
 fn u64_overflow_field_promotes_in_real_stats_and_pagination() {
-    // End-to-end + differential: `QueryStats` / `PaginationInfo` carry raw
-    // `u64` counter fields that flow through `serialize_u64`. With values >
-    // `i64::MAX` they must promote to `Big` in BOTH the new `to_query_value`
-    // path AND the old msgpack round-trip — proving the F-8 fix reaches the
-    // real call sites this serializer exists to serve AND that the two paths
-    // now agree (they did NOT before F-8 for values above `i64::MAX`).
+    // End-to-end: `QueryStats` / `PaginationInfo` carry raw `u64` counter
+    // fields that flow through `serialize_u64`. With values > `i64::MAX` they
+    // must promote to `Big` in the real `to_query_value` path — proving the
+    // F-8 fix reaches the real call sites this serializer exists to serve.
     let res = QueryResult {
-        records: vec![QueryRecord::Direct(mpack!({ "id": 1 }))],
+        records: vec![QueryRecord::Result(DVal::Int(1), None)],
         stats: Some(QueryStats {
             index_used: None,
             records_scanned: u64::MAX,
@@ -440,13 +512,9 @@ fn u64_overflow_field_promotes_in_real_stats_and_pagination() {
     };
     let m = results_map([("huge", res)]);
 
-    // Differential parity: new path must match old msgpack round-trip. The old
-    // path promotes via `ValueVisitor::visit_u64`; before F-8 the new path
-    // sign-flipped, so this assertion would have FAILED on this input.
-    assert_parity("u64 overflow stats/pagination", &m);
-
-    // Directly confirm the promoted Big values land with exact magnitude in the
-    // new path (not sign-flipped Ints), and that in-bounds u64 fields stay Int.
+    // Directly confirm the promoted Big values land with exact magnitude in
+    // the new path (not sign-flipped Ints), and that in-bounds u64 fields
+    // stay Int.
     let new = to_query_value(&m).expect("new ok");
     assert_eq!(
         &new["huge"]["stats"]["records_scanned"],

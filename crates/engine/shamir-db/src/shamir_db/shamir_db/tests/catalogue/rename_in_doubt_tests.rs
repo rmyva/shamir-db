@@ -44,9 +44,7 @@ async fn wire_rename_table_reports_in_doubt_conflict_code_and_message() {
         let mut batch = Batch::new();
         batch.id(1);
         batch.rename_table("rename", ddl::rename_table("a", "b").repo("main"));
-        let request = batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding");
+        let request = batch.try_build().expect("batch request encoding");
         let error = db
             .execute_as(Actor::System, "wire-in-doubt", &request)
             .await
@@ -82,7 +80,7 @@ async fn wire_if_exists_ddl_cannot_bypass_in_doubt_rename_fence() {
                 "create",
                 ddl::create_table(name).repo("main").if_not_exists(),
             );
-            let create_request = create.to_request_via_msgpack().unwrap();
+            let create_request = create.try_build().unwrap();
             let create_error = db
                 .execute_as(Actor::System, "wire-fence-bypass", &create_request)
                 .await
@@ -107,7 +105,7 @@ async fn wire_if_exists_ddl_cannot_bypass_in_doubt_rename_fence() {
                     .build()
                     .unwrap(),
             );
-            let drop_request = drop.to_request_via_msgpack().unwrap();
+            let drop_request = drop.try_build().unwrap();
             let drop_error = db
                 .execute_as(Actor::System, "wire-fence-bypass", &drop_request)
                 .await

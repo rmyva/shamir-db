@@ -10,7 +10,7 @@ use futures_util::stream::Stream;
 use shamir_db::engine::meta::repl::bookmark_v3::{
     decode_bookmark_v3, load_bookmark_v3, save_bookmark_v3, BookmarkV3,
 };
-use shamir_db::engine::meta::{MetaEnvelope, MetaKey};
+use shamir_db::engine::meta::MetaKey;
 use shamir_db::engine::tx::apply_replicated::apply_replicated_batch;
 use shamir_db::engine::tx::{ApplyOutcome, ApplyPolicy, ReplicatedEvent};
 use shamir_db::storage::error::{DbError, DbResult, FollowerRefusalReason};
@@ -24,6 +24,7 @@ use shamir_db::ShamirDb;
 use tokio_util::sync::CancellationToken;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::pull_body_events;
 use crate::replication::follower_loop::{
     run_follower_loop_with_identity_store, FollowerLoopConfig, IdentityStoreOverride,
 };
@@ -328,7 +329,7 @@ async fn adoption_retry(park: bool, reflush: bool) {
     let ReplResponse::Pull { events, .. } = pull else {
         panic!("expected pull");
     };
-    let events: Vec<ReplicatedEvent> = rmp_serde::from_slice(&events).unwrap();
+    let events: Vec<ReplicatedEvent> = pull_body_events(&events);
     assert_eq!(events.len(), 2);
     let outcome = apply_replicated_batch(repo(&follower).core(), &events, 0, ApplyPolicy::Trusted)
         .await
@@ -391,8 +392,8 @@ async fn adoption_lands_v3_record_preserving_bookmark_j_and_receipt() {
         ))
         .await
         .unwrap();
-    let (version, _): (u16, BookmarkV3) = MetaEnvelope::open(&bytes).unwrap();
-    assert_eq!(version, 3, "adoption must land a v3 record");
+    // `decode_bookmark_v3` refuses any other generation, so a successful
+    // decode is the "adoption landed a current-generation record" pin.
     let record = decode_bookmark_v3(&bytes).unwrap();
     let fence = record.fence.expect("adoption records the fence");
     assert_eq!(record.bookmark, 7, "bookmark preserved across adoption");

@@ -88,7 +88,7 @@ claim empirically, not assume it.
    genuinely overlap in time under load, that's a SECOND acquirer beyond
    the single leader, and worth a targeted concurrent bench scenario
    (append + truncation racing) in addition to the append-only sweep.
-3. **Run the new bench** (`CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench
+3. **Run the new bench** (`CARGO_TARGET_DIR=$DEV/.cargo-target-bench
    cargo bench -p shamir-wal --bench segment_set_lock`, per this repo's
    established bench-cache-isolation convention) and record the real
    numbers: does per-op latency rise with concurrency, or does it stay flat

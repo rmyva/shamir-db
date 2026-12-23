@@ -195,7 +195,7 @@ rebuild automatically:
 - `target/release/shamir-server.exe` — via `cargo build --release
   -p shamir-server` **but this repo has a GLOBAL `CARGO_TARGET_DIR` env var
   set** (verify with `echo $CARGO_TARGET_DIR` yourself — this session found
-  it pointed at `D:\dev\rust\.cargo-target`, NOT the repo's own `target/`).
+  it pointed at `$DEV\.cargo-target`, NOT the repo's own `target/`).
   If that's still the case for you, a plain `cargo build --release
   -p shamir-server` will NOT update `target/release/shamir-server.exe` (the
   path `tests/e2e/helpers/server.js` hardcodes) — it updates

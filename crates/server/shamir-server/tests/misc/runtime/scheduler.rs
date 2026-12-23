@@ -1,64 +1,40 @@
 //! Integration tests for the background-task scheduler.
 //!
 //! Coverage:
-//! - Smoke: spawn 6 tasks then `shutdown` joins them cleanly.
-//! - Counter GC: a stub `ConsumedCounterStore` records calls; spawn with a
-//!   short interval, observe `gc()` was invoked at least once.
+//! - Smoke: spawn all tasks then `shutdown` joins them cleanly.
 //! - Lockout GC: same pattern with a stub `LockoutStore`.
 //! - Audit checkpoint: a `MockAuditAppender` counts `checkpoint(...)` calls.
 
-use shamir_connect::common::types::limits;
+use shamir_connect::common::credential::HolderSigner;
+use shamir_connect::common::transcript::SessionBindingProfile;
+use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::audit_chain::{AuditAppender, AuditChain, AuditEntry};
+use shamir_connect::server::family::snapshot::NewFamily;
+use shamir_connect::server::family::store::SessionFamilyStore;
 use shamir_connect::server::lockout::{
     FailureOutcome, InMemoryLockoutStore, LockoutStore, PairKey, PairStatus,
 };
 use shamir_connect::server::rate_limit::{InMemoryRateLimiter, RateDecision, RateLimiter};
-use shamir_connect::server::resume::{
-    AdvanceOutcome, ConsumedCounterStore, InMemoryConsumedCounters,
-};
 use shamir_connect::server::rotation::ServerIdentityState;
 use shamir_connect::server::session::SessionStore;
 use shamir_server::scheduler::{Scheduler, SchedulerConfig, SchedulerInputs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------------------
 // Mocks
 // ---------------------------------------------------------------------------
 
-/// Counter store stub that records every `gc()` invocation.
+/// Lockout store stub that counts `gc()` calls.
 #[derive(Default)]
-struct CountingCounterStore {
+struct CountingLockoutStore {
     gc_calls: AtomicUsize,
     /// D3-card: when set to 1, the next `gc()` panics once (and clears the
     /// flag) — used to prove a panicking tick does not kill the scheduler
     /// task (`safe_run` catch_unwind), so later ticks still run.
     panic_once: AtomicUsize,
-}
-
-impl ConsumedCounterStore for CountingCounterStore {
-    fn try_advance(
-        &self,
-        _user_id: &[u8; 16],
-        _family_id: &[u8; limits::TICKET_FAMILY_ID_BYTES],
-        _new_counter: u64,
-    ) -> AdvanceOutcome {
-        AdvanceOutcome::Accepted
-    }
-
-    fn gc(&self, _now_ns: u64) {
-        if self.panic_once.swap(0, Ordering::SeqCst) == 1 {
-            panic!("intentional first scheduler tick panic");
-        }
-        self.gc_calls.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-/// Lockout store stub that counts `gc()` calls.
-#[derive(Default)]
-struct CountingLockoutStore {
-    gc_calls: AtomicUsize,
 }
 
 impl LockoutStore for CountingLockoutStore {
@@ -81,6 +57,9 @@ impl LockoutStore for CountingLockoutStore {
     }
     fn admin_unlock_user(&self, _username_hash: [u8; 16]) {}
     fn gc(&self, _now_ns: u64) {
+        if self.panic_once.swap(0, Ordering::SeqCst) == 1 {
+            panic!("intentional first scheduler tick panic");
+        }
         self.gc_calls.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -128,7 +107,6 @@ impl AuditAppender for MockAuditAppender {
 
 fn fast_config() -> SchedulerConfig {
     SchedulerConfig {
-        counter_gc_period: Duration::from_millis(50),
         lockout_gc_period: Duration::from_millis(50),
         rate_limit_gc_period: Duration::from_millis(50),
         session_gc_period: Duration::from_millis(50),
@@ -138,16 +116,15 @@ fn fast_config() -> SchedulerConfig {
 }
 
 fn build_inputs(
-    counters: Arc<dyn ConsumedCounterStore>,
     lockout: Arc<dyn LockoutStore>,
     rate_limit: Arc<dyn RateLimiter>,
     audit_appender: Arc<dyn AuditAppender>,
 ) -> SchedulerInputs {
     SchedulerInputs {
-        counters,
         lockout,
         rate_limit,
         session_store: Arc::new(SessionStore::new()),
+        family_store: Arc::new(SessionFamilyStore::new()),
         session_max_age_ns: 24 * 60 * 60 * 1_000_000_000,
         session_idle_ttl_ns: 30 * 60 * 1_000_000_000,
         audit_chain: Arc::new(AuditChain::new([0u8; 32])),
@@ -162,50 +139,25 @@ fn build_inputs(
 
 #[tokio::test]
 async fn spawn_creates_tasks_then_shutdown_joins_them() {
-    let counters: Arc<dyn ConsumedCounterStore> = Arc::new(InMemoryConsumedCounters::new());
     let lockout: Arc<dyn LockoutStore> = Arc::new(InMemoryLockoutStore::new());
     let rate_limit: Arc<dyn RateLimiter> = Arc::new(InMemoryRateLimiter::new(0));
     let appender: Arc<dyn AuditAppender> = Arc::new(MockAuditAppender::default());
 
-    let inputs = build_inputs(counters, lockout, rate_limit, appender);
+    let inputs = build_inputs(lockout, rate_limit, appender);
     let scheduler = Scheduler::spawn(inputs, SchedulerConfig::default_for_production());
 
-    // Immediate shutdown — should not panic, all 6 handles must complete.
+    // Immediate shutdown — should not panic, all 5 handles must complete.
     scheduler.shutdown().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn counter_gc_runs_at_interval() {
-    let counters_concrete: Arc<CountingCounterStore> = Arc::new(CountingCounterStore::default());
-    let counters: Arc<dyn ConsumedCounterStore> = counters_concrete.clone();
-    let lockout: Arc<dyn LockoutStore> = Arc::new(InMemoryLockoutStore::new());
-    let rate_limit: Arc<dyn RateLimiter> = Arc::new(InMemoryRateLimiter::new(0));
-    let appender: Arc<dyn AuditAppender> = Arc::new(MockAuditAppender::default());
-
-    let inputs = build_inputs(counters, lockout, rate_limit, appender);
-    let scheduler = Scheduler::spawn(inputs, fast_config());
-
-    // 50ms period × ≥4 ticks = 200ms gives us at least 2-3 invocations.
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    scheduler.shutdown().await;
-
-    let calls = counters_concrete.gc_calls.load(Ordering::SeqCst);
-    assert!(
-        calls >= 1,
-        "counter_gc should have been called at least once; got {} calls",
-        calls
-    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn lockout_gc_runs_at_interval() {
-    let counters: Arc<dyn ConsumedCounterStore> = Arc::new(InMemoryConsumedCounters::new());
     let lockout_concrete: Arc<CountingLockoutStore> = Arc::new(CountingLockoutStore::default());
     let lockout: Arc<dyn LockoutStore> = lockout_concrete.clone();
     let rate_limit: Arc<dyn RateLimiter> = Arc::new(InMemoryRateLimiter::new(0));
     let appender: Arc<dyn AuditAppender> = Arc::new(MockAuditAppender::default());
 
-    let inputs = build_inputs(counters, lockout, rate_limit, appender);
+    let inputs = build_inputs(lockout, rate_limit, appender);
     let scheduler = Scheduler::spawn(inputs, fast_config());
 
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -221,13 +173,12 @@ async fn lockout_gc_runs_at_interval() {
 
 #[tokio::test(start_paused = true)]
 async fn audit_checkpoint_runs_at_interval() {
-    let counters: Arc<dyn ConsumedCounterStore> = Arc::new(InMemoryConsumedCounters::new());
     let lockout: Arc<dyn LockoutStore> = Arc::new(InMemoryLockoutStore::new());
     let rate_limit: Arc<dyn RateLimiter> = Arc::new(InMemoryRateLimiter::new(0));
     let appender_concrete: Arc<MockAuditAppender> = Arc::new(MockAuditAppender::default());
     let appender: Arc<dyn AuditAppender> = appender_concrete.clone();
 
-    let inputs = build_inputs(counters, lockout, rate_limit, appender);
+    let inputs = build_inputs(lockout, rate_limit, appender);
     let scheduler = Scheduler::spawn(inputs, fast_config());
 
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -242,14 +193,49 @@ async fn audit_checkpoint_runs_at_interval() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn session_gc_drops_expired_families() {
+    let families = Arc::new(SessionFamilyStore::new());
+    families
+        .open_family(
+            NewFamily {
+                user_id: [7; 16],
+                credential_id: String::new(),
+                credential_epoch: 0,
+                audience: "shamir-db".to_owned(),
+                origin: None,
+                binding: SessionBindingProfile::new(
+                    "tcp".to_owned(),
+                    TransportKind::Tcp,
+                    BindingMode::None,
+                    [0; 32],
+                ),
+                holder: HolderSigner::Mac(Zeroizing::new([9; 32])).verifying(),
+            },
+            1,
+        )
+        .expect("open family");
+    let mut inputs = build_inputs(
+        Arc::new(InMemoryLockoutStore::new()),
+        Arc::new(InMemoryRateLimiter::new(0)),
+        Arc::new(MockAuditAppender::default()),
+    );
+    inputs.family_store = families.clone();
+    let scheduler = Scheduler::spawn(inputs, fast_config());
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    scheduler.shutdown().await;
+
+    assert_eq!(families.family_count(), 0, "expired family is collected");
+}
+
+#[tokio::test(start_paused = true)]
 async fn rate_limit_gc_runs_at_interval() {
-    let counters: Arc<dyn ConsumedCounterStore> = Arc::new(InMemoryConsumedCounters::new());
     let lockout: Arc<dyn LockoutStore> = Arc::new(InMemoryLockoutStore::new());
     let rate_concrete: Arc<CountingRateLimiter> = Arc::new(CountingRateLimiter::default());
     let rate_limit: Arc<dyn RateLimiter> = rate_concrete.clone();
     let appender: Arc<dyn AuditAppender> = Arc::new(MockAuditAppender::default());
 
-    let inputs = build_inputs(counters, lockout, rate_limit, appender);
+    let inputs = build_inputs(lockout, rate_limit, appender);
     let scheduler = Scheduler::spawn(inputs, fast_config());
 
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -271,14 +257,13 @@ async fn rate_limit_gc_runs_at_interval() {
 /// and `gc_calls` stays 0.
 #[tokio::test(start_paused = true)]
 async fn rv_server_024b9bc4_panicking_tick_does_not_kill_scheduler() {
-    let counters_concrete: Arc<CountingCounterStore> = Arc::new(CountingCounterStore::default());
-    counters_concrete.panic_once.store(1, Ordering::SeqCst);
-    let counters: Arc<dyn ConsumedCounterStore> = counters_concrete.clone();
-    let lockout: Arc<dyn LockoutStore> = Arc::new(InMemoryLockoutStore::new());
+    let lockout_concrete: Arc<CountingLockoutStore> = Arc::new(CountingLockoutStore::default());
+    lockout_concrete.panic_once.store(1, Ordering::SeqCst);
+    let lockout: Arc<dyn LockoutStore> = lockout_concrete.clone();
     let rate_limit: Arc<dyn RateLimiter> = Arc::new(InMemoryRateLimiter::new(0));
     let appender: Arc<dyn AuditAppender> = Arc::new(MockAuditAppender::default());
 
-    let inputs = build_inputs(counters, lockout, rate_limit, appender);
+    let inputs = build_inputs(lockout, rate_limit, appender);
     let scheduler = Scheduler::spawn(inputs, fast_config());
 
     // First 50ms tick: gc() panics; `safe_run` swallows it. `sleep` under the
@@ -287,7 +272,7 @@ async fn rv_server_024b9bc4_panicking_tick_does_not_kill_scheduler() {
     tokio::time::sleep(Duration::from_millis(250)).await;
     scheduler.shutdown().await;
 
-    let calls = counters_concrete.gc_calls.load(Ordering::SeqCst);
+    let calls = lockout_concrete.gc_calls.load(Ordering::SeqCst);
     assert!(
         calls >= 1,
         "scheduler must survive a panicking tick; got {calls} later gc() calls"

@@ -1,10 +1,8 @@
 //! TLS-terminating relay e2e (REAL production client): a man-in-the-middle
 //! terminates TLS on both legs, but the application-layer SCRAM identity
 //! proof is bound to each leg's TLS exporter — so a relayed proof must be
-//! rejected at the origin, and the resumption ticket must never be disclosed
-//! through the relay.
-//! Byte-level ticket non-disclosure is NOT proven by this e2e — the wire-level
-//! zero-byte oracle lives in shamir-client's resume_wire_tests.rs.
+//! rejected at the origin, and a live session must not be reconnected through
+//! the relay either.
 
 use std::time::Duration;
 
@@ -14,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zeroize::Zeroizing;
 
-use shamir_client::{Client, ClientError, ConnectOptions, ResumeOptions};
+use shamir_client::{Client, ClientError, ConnectOptions, ReconnectOptions};
 use shamir_server::config::{
     Config, ConnectionSecurity, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig,
     ProfileKind, SecurityConfig, TlsConfig,
@@ -39,7 +37,7 @@ fn relay_config(temp: &TempDir) -> Config {
     Config {
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -56,7 +54,7 @@ fn relay_config(temp: &TempDir) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -72,9 +70,9 @@ fn relay_config(temp: &TempDir) -> Config {
             tx: Default::default(),
             cursors: Default::default(),
             auth_init_rate_per_second: 1000,
-            login_enumeration_hardening: true,
             enable_experimental_migration_api: false,
             export_root: None,
+            rest_listener: None,
         },
         audit: Default::default(),
         observability: shamir_server::config::ObservabilityConfig {
@@ -168,11 +166,6 @@ async fn rv_transport_tcp_1257db79_tls_terminating_relay_rejects_relayed_proof()
     .expect("control connect must not hang")
     .expect("direct connect to origin must succeed");
     let pin = client.server_pub_key_pin();
-    let ticket = client
-        .resumption_ticket()
-        .map(|t| t.to_vec())
-        .expect("ticket issued");
-    drop(client);
 
     // ---- RELAYED CONNECT: the two TLS legs have different exporters, so the
     // exporter-bound SCRAM authentication message differs between client and
@@ -208,36 +201,43 @@ async fn rv_transport_tcp_1257db79_tls_terminating_relay_rejects_relayed_proof()
         "relay rejection must be an AUTHENTICATION failure, not a timeout: {err:?}"
     );
     assert!(
-        matches!(err, ClientError::Transport { .. } | ClientError::Handshake { .. }),
-        "relayed connect must fail on the rejected SCRAM proof (Transport: origin rejects the proof and closes without auth_ok; Handshake: typed auth rejection), got {err:?}"
+        matches!(
+            err,
+            ClientError::Transport { .. }
+                | ClientError::Handshake { .. }
+                | ClientError::ServerIdentityChanged(_)
+        ),
+        "relayed connect must be refused (ServerIdentityChanged: the challenge signature covers another exporter; Transport: origin closes without auth_ok; Handshake: typed auth rejection), got {err:?}"
     );
 
-    // ---- RELAYED RESUME: the client verifies the origin's exporter-bound
-    // resume proof BEFORE writing the bearer ticket, so the resume fails on
-    // the relayed leg — the control leg's ticket is not accepted through the
-    // relay. BYTE-LEVEL ticket non-disclosure is NOT proven by this test (see
-    // file header); the non-disclosure property is covered at wire level by
-    // crates/client/shamir-client/src/tests/client/resume_wire_tests.rs (zero-byte
-    // oracle).
-    let resumed = tokio::time::timeout(
+    // ---- RELAYED RECONNECT: the reconnect request and challenge carry the
+    // TLS exporter of their own leg, so the origin refuses the relayed one.
+    let relayed_reconnect = tokio::time::timeout(
         Duration::from_secs(30),
-        Client::resume(ResumeOptions {
+        client.reconnect(ReconnectOptions {
             addr: relay_addr,
             server_name: "localhost".into(),
-            ticket,
-            pinned_hash: pin,
+            connect_timeout: Some(Duration::from_secs(5)),
+            handshake_timeout: Some(Duration::from_secs(20)),
+            request_timeout: Some(Duration::from_secs(10)),
         }),
     )
     .await
-    .expect("relayed resume must not hang");
-    let resume_err = match resumed {
-        Ok(_) => panic!("relayed resume must be rejected"),
+    .expect("relayed reconnect must not hang");
+    let reconnect_err = match relayed_reconnect {
+        Ok(_) => panic!("relayed reconnect must be rejected"),
         Err(e) => e,
     };
     assert!(
-        !format!("{resume_err:?}").contains("Timeout"),
-        "resume rejection must not be a timeout: {resume_err:?}"
+        !format!("{reconnect_err:?}").contains("Timeout"),
+        "reconnect rejection must not be a timeout: {reconnect_err:?}"
     );
+    // The refused relay attempt leaves the direct session usable.
+    client
+        .ping()
+        .await
+        .expect("the direct session must survive the relayed attempt");
+    client.close().await;
 
     relay_task.abort();
     handle.shutdown().await;

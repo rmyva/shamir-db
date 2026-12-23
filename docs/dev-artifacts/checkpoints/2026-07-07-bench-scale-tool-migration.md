@@ -4,7 +4,7 @@
 
 This session had two phases. **Phase 1** (earlier, mostly complete and committed): closed out the "/babygoal" panel-review vector campaign — CRIT-1 through CRIT-6 (#435-#440) were each fixed, reviewed by `@sh`, and committed individually (commits `c0281096`..`70ac1c55`). All six are marked `completed` in the TaskList. CRIT-7/8 (#441-442), the HIGH-severity clusters (#443-447), CLEANUP (#448), COMPLIANCE (#449-451), and PERF-RADICAL (#452-457) remain `pending` — untouched this session.
 
-**Phase 2** (the bulk of this session, still in flight): the user asked to measure "how long does one pass of all quick benches take", which spiraled into building a completely new benchmarking tool. Criterion's time-adaptive model (constant sweep wall-time regardless of code speed, can't pin iteration counts) was identified as fundamentally wrong for the user's goal. Built **`bench-scale-tool`** — a NEW, separate cross-repo crate at `D:\dev\rust\bench-scale-tool` (own git repo, own commits, path-dependency from shamir-db exactly like the existing `captrack` pattern) — a fixed-iteration bench harness: calibrate a workload's iteration count once against a wall-time target (`--calibrate <secs>`), pin it in a manifest (`bench-iters.txt` at the shamir-db repo root), then always run exactly that count with no time cap, so wall-time becomes a real, comparable speed signal.
+**Phase 2** (the bulk of this session, still in flight): the user asked to measure "how long does one pass of all quick benches take", which spiraled into building a completely new benchmarking tool. Criterion's time-adaptive model (constant sweep wall-time regardless of code speed, can't pin iteration counts) was identified as fundamentally wrong for the user's goal. Built **`bench-scale-tool`** — a NEW, separate cross-repo crate at `$DEV\bench-scale-tool` (own git repo, own commits, path-dependency from shamir-db exactly like the existing `captrack` pattern) — a fixed-iteration bench harness: calibrate a workload's iteration count once against a wall-time target (`--calibrate <secs>`), pin it in a manifest (`bench-iters.txt` at the shamir-db repo root), then always run exactly that count with no time cap, so wall-time becomes a real, comparable speed signal.
 
 Migrated **all 47 `[[bench]]` targets** across the shamir-db workspace off Criterion onto `bench_scale_tool::Harness`, using 7 parallel `@sl` sub-agents (one per crate/crate-group) plus my own manual migration of `shamir-types`'s 3 benches (done first, as the reference examples other agents read). **Criterion was then removed entirely** from the workspace (all `criterion` dev-deps deleted; `shamir-bench-utils` gutted down to just its `vector_data`/`peak_mem` helper modules, its old SMOKE/QUICK/FULL tune-tier API deleted since bench-scale-tool replaces it). `[profile.bench]` in the root `Cargo.toml` is pinned at `opt-level = 1` (cleaned up a stale/contradictory comment that used to say `opt-level = 0`).
 
@@ -59,7 +59,7 @@ None (no `/goal` Stop hook armed this session). The original `/babygoal` from Ph
 
 ## Repo state
 
-### D:\dev\rust\shamir-db
+### $REPO
 ```
  M Cargo.lock
  M Cargo.toml
@@ -106,7 +106,7 @@ c3f773f2 fix(server): enforce per-table read-ACL on Subscribe (#439)
 a31223e0 docs(prompts): brief for CRIT-5 subscribe bypasses per-table read-ACL
 ```
 
-### D:\dev\rust\bench-scale-tool
+### $DEV\bench-scale-tool
 ```
 ?? scripts/
 ?? src/bin/

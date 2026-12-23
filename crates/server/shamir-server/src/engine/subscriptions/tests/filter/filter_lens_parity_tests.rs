@@ -21,13 +21,57 @@ use crate::subscriptions::filter_eval::{filter_matches_bytes, filter_matches_inn
 // helpers
 // ---------------------------------------------------------------------------
 
-/// Build a record from flat `(field_name, value)` pairs.
-/// Returns `(bytes, InnerValue, Arc<InternerReadView>)`.
-fn make_record(fields: &[(&str, InnerValue)]) -> (Vec<u8>, InnerValue, Arc<InternerReadView>) {
+// Build a record from flat `(field_name, value)` pairs.
+// Returns `(bytes, InnerValue, Arc<InternerReadView>)`.
+// Deterministic test-local field-id space: within one test (one thread) the
+// same name always maps to the same numeric id, shared by the filter
+// targets and the record keys.
+thread_local! {
+    static FIELD_IDS: std::cell::RefCell<shamir_collections::TMap<String, u64>> =
+        std::cell::RefCell::new(shamir_collections::TMap::default());
+}
+
+fn field_id(name: &str) -> u64 {
+    FIELD_IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        if let Some(id) = ids.get(name) {
+            return *id;
+        }
+        let id = ids.len() as u64 + 1;
+        ids.insert(name.to_string(), id);
+        id
+    })
+}
+
+/// Build a `FieldTarget::Source` id path from textual test names.
+fn target(path: &[&str]) -> shamir_query_types::read::FieldTarget {
+    let segments = path
+        .iter()
+        .map(|name| shamir_query_types::read::FieldId::new(field_id(name)).expect("nonzero id"))
+        .collect();
+    shamir_query_types::read::FieldTarget::Source(
+        shamir_query_types::read::IdPath::new(segments).expect("nonempty path"),
+    )
+}
+
+/// A record interner whose ids mirror the test-local field-id space: names
+/// are touched in ascending field-id order.
+fn record_interner(names_in_id_order: &[&str]) -> Interner {
     let interner = Interner::new();
+    for name in names_in_id_order {
+        interner.touch_ind(name).expect("intern field");
+    }
+    interner
+}
+
+fn make_record(fields: &[(&str, InnerValue)]) -> (Vec<u8>, InnerValue, Arc<InternerReadView>) {
+    let mut order: Vec<(u64, &str)> = fields.iter().map(|(f, _)| (field_id(f), *f)).collect();
+    order.sort_by_key(|(id, _)| *id);
+    let names: Vec<&str> = order.iter().map(|(_, n)| *n).collect();
+    let interner = record_interner(&names);
     let mut map: TMap<_, InnerValue> = TMap::default();
     for (field, val) in fields {
-        let key = interner.touch_ind(*field).expect("intern field").into_key();
+        let key = shamir_db::core::interner::InternerKey::new(field_id(field));
         map.insert(key, val.clone());
     }
     let inner = InnerValue::Map(map);
@@ -42,9 +86,9 @@ fn make_nested_record(
     inner_field: &str,
     inner_val: InnerValue,
 ) -> (Vec<u8>, InnerValue, Arc<InternerReadView>) {
-    let interner = Interner::new();
-    let inner_key = interner.touch_ind(inner_field).unwrap().into_key();
-    let outer_key = interner.touch_ind(outer).unwrap().into_key();
+    let interner = record_interner(&[inner_field, outer]); // ids ascending
+    let inner_key = shamir_db::core::interner::InternerKey::new(field_id(inner_field));
+    let outer_key = shamir_db::core::interner::InternerKey::new(field_id(outer));
     let mut inner_map: TMap<_, InnerValue> = TMap::default();
     inner_map.insert(inner_key, inner_val);
     let mut root: TMap<_, InnerValue> = TMap::default();
@@ -79,7 +123,7 @@ fn assert_parity(
 #[test]
 fn parity_eq_string_match() {
     let filter = Filter::Eq {
-        field: vec!["name".into()],
+        field: target(&["name"]),
         value: FilterValue::String("alice".into()),
     };
     let (b, iv, c) = make_record(&[("name", InnerValue::Str("alice".into()))]);
@@ -89,7 +133,7 @@ fn parity_eq_string_match() {
 #[test]
 fn parity_eq_string_mismatch() {
     let filter = Filter::Eq {
-        field: vec!["name".into()],
+        field: target(&["name"]),
         value: FilterValue::String("alice".into()),
     };
     let (b, iv, c) = make_record(&[("name", InnerValue::Str("bob".into()))]);
@@ -99,7 +143,7 @@ fn parity_eq_string_mismatch() {
 #[test]
 fn parity_ne_int() {
     let filter = Filter::Ne {
-        field: vec!["age".into()],
+        field: target(&["age"]),
         value: FilterValue::Int(30),
     };
     let (b, iv, c) = make_record(&[("age", InnerValue::Int(25))]);
@@ -113,7 +157,7 @@ fn parity_ne_int() {
 #[test]
 fn parity_gt_int() {
     let filter = Filter::Gt {
-        field: vec!["score".into()],
+        field: target(&["score"]),
         value: FilterValue::Int(50),
     };
     let (b1, iv1, c1) = make_record(&[("score", InnerValue::Int(75))]);
@@ -127,7 +171,7 @@ fn parity_gt_int() {
 #[test]
 fn parity_gte_float() {
     let filter = Filter::Gte {
-        field: vec!["temp".into()],
+        field: target(&["temp"]),
         value: FilterValue::Float(36.6),
     };
     let (b1, iv1, c1) = make_record(&[("temp", InnerValue::F64(36.6))]);
@@ -139,11 +183,11 @@ fn parity_gte_float() {
 #[test]
 fn parity_lt_lte_string() {
     let filter_lt = Filter::Lt {
-        field: vec!["name".into()],
+        field: target(&["name"]),
         value: FilterValue::String("m".into()),
     };
     let filter_lte = Filter::Lte {
-        field: vec!["name".into()],
+        field: target(&["name"]),
         value: FilterValue::String("m".into()),
     };
     let (b, iv, c) = make_record(&[("name", InnerValue::Str("alice".into()))]);
@@ -161,14 +205,14 @@ fn parity_lt_lte_string() {
 #[test]
 fn parity_cross_int_float() {
     let filter = Filter::Eq {
-        field: vec!["x".into()],
+        field: target(&["x"]),
         value: FilterValue::Float(42.0),
     };
     let (b, iv, c) = make_record(&[("x", InnerValue::Int(42))]);
     assert_parity("int_vs_float_eq", &filter, &b, &iv, &c);
 
     let filter2 = Filter::Gt {
-        field: vec!["y".into()],
+        field: target(&["y"]),
         value: FilterValue::Int(10),
     };
     let (b2, iv2, c2) = make_record(&[("y", InnerValue::F64(10.5))]);
@@ -182,7 +226,7 @@ fn parity_cross_int_float() {
 #[test]
 fn parity_in_set() {
     let filter = Filter::In {
-        field: vec!["status".into()],
+        field: target(&["status"]),
         values: vec![
             FilterValue::String("active".into()),
             FilterValue::String("pending".into()),
@@ -197,7 +241,7 @@ fn parity_in_set() {
 #[test]
 fn parity_not_in() {
     let filter = Filter::NotIn {
-        field: vec!["code".into()],
+        field: target(&["code"]),
         values: vec![
             FilterValue::Int(1),
             FilterValue::Int(2),
@@ -217,16 +261,16 @@ fn parity_not_in() {
 #[test]
 fn parity_null_checks() {
     let is_null = Filter::IsNull {
-        field: vec!["x".into()],
+        field: target(&["x"]),
     };
     let is_not_null = Filter::IsNotNull {
-        field: vec!["x".into()],
+        field: target(&["x"]),
     };
     let exists = Filter::Exists {
-        field: vec!["x".into()],
+        field: target(&["x"]),
     };
     let not_exists = Filter::NotExists {
-        field: vec!["x".into()],
+        field: target(&["x"]),
     };
 
     // Field is Null
@@ -255,7 +299,7 @@ fn parity_null_checks() {
 #[test]
 fn parity_nested_eq() {
     let filter = Filter::Eq {
-        field: vec!["address".into(), "city".into()],
+        field: target(&["address", "city"]),
         value: FilterValue::String("Jerusalem".into()),
     };
     let (b1, iv1, c1) = make_nested_record("address", "city", InnerValue::Str("Jerusalem".into()));
@@ -273,11 +317,11 @@ fn parity_and_or_not() {
     let and_filter = Filter::And {
         filters: vec![
             Filter::Eq {
-                field: vec!["a".into()],
+                field: target(&["a"]),
                 value: FilterValue::Int(1),
             },
             Filter::Eq {
-                field: vec!["b".into()],
+                field: target(&["b"]),
                 value: FilterValue::Int(2),
             },
         ],
@@ -285,18 +329,18 @@ fn parity_and_or_not() {
     let or_filter = Filter::Or {
         filters: vec![
             Filter::Eq {
-                field: vec!["a".into()],
+                field: target(&["a"]),
                 value: FilterValue::Int(1),
             },
             Filter::Eq {
-                field: vec!["b".into()],
+                field: target(&["b"]),
                 value: FilterValue::Int(999),
             },
         ],
     };
     let not_filter = Filter::Not {
         filter: Box::new(Filter::Eq {
-            field: vec!["a".into()],
+            field: target(&["a"]),
             value: FilterValue::Int(1),
         }),
     };
@@ -318,7 +362,7 @@ fn parity_and_or_not() {
 #[test]
 fn parity_bin_eq() {
     let filter = Filter::Eq {
-        field: vec!["data".into()],
+        field: target(&["data"]),
         value: FilterValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]),
     };
     let (b1, iv1, c1) = make_record(&[("data", InnerValue::Bin(vec![0xDE, 0xAD, 0xBE, 0xEF]))]);
@@ -334,7 +378,7 @@ fn parity_bin_eq() {
 #[test]
 fn parity_bool() {
     let filter = Filter::Eq {
-        field: vec!["active".into()],
+        field: target(&["active"]),
         value: FilterValue::Bool(true),
     };
     let (b1, iv1, c1) = make_record(&[("active", InnerValue::Bool(true))]);
@@ -350,7 +394,7 @@ fn parity_bool() {
 #[test]
 fn parity_contains_string() {
     let filter = Filter::Contains {
-        field: vec!["desc".into()],
+        field: target(&["desc"]),
         value: FilterValue::String("world".into()),
     };
     let (b1, iv1, c1) = make_record(&[("desc", InnerValue::Str("hello world".into()))]);
@@ -362,7 +406,7 @@ fn parity_contains_string() {
 #[test]
 fn parity_contains_list() {
     let filter = Filter::Contains {
-        field: vec!["tags".into()],
+        field: target(&["tags"]),
         value: FilterValue::String("rust".into()),
     };
     let (b1, iv1, c1) = make_record(&[(
@@ -385,7 +429,7 @@ fn parity_contains_list() {
 #[test]
 fn parity_contains_any() {
     let filter = Filter::ContainsAny {
-        field: vec!["tags".into()],
+        field: target(&["tags"]),
         values: vec![
             FilterValue::String("rust".into()),
             FilterValue::String("python".into()),
@@ -407,7 +451,7 @@ fn parity_contains_any() {
 #[test]
 fn parity_contains_all() {
     let filter = Filter::ContainsAll {
-        field: vec!["tags".into()],
+        field: target(&["tags"]),
         values: vec![
             FilterValue::String("rust".into()),
             FilterValue::String("db".into()),
@@ -436,7 +480,7 @@ fn parity_contains_all() {
 #[test]
 fn parity_between() {
     let filter = Filter::Between {
-        field: vec!["score".into()],
+        field: target(&["score"]),
         from: FilterValue::Int(10),
         to: FilterValue::Int(20),
     };
@@ -459,7 +503,7 @@ fn parity_between() {
 #[test]
 fn parity_contains_set() {
     let filter = Filter::Contains {
-        field: vec!["roles".into()],
+        field: target(&["roles"]),
         value: FilterValue::String("admin".into()),
     };
     let (b1, iv1, c1) = make_record(&[(
@@ -491,7 +535,7 @@ fn parity_bare_scalar_filter_fail_closed() {
     // filter_matches_bytes falls back to InnerValue.
     // The filter references a field path, which won't resolve on a non-map.
     let filter = Filter::Eq {
-        field: vec!["name".into()],
+        field: target(&["name"]),
         value: FilterValue::String("alice".into()),
     };
     let inner = InnerValue::Int(42);
@@ -517,15 +561,15 @@ fn parity_multi_field_mixed_types() {
     let filter = Filter::And {
         filters: vec![
             Filter::Eq {
-                field: vec!["name".into()],
+                field: target(&["name"]),
                 value: FilterValue::String("test".into()),
             },
             Filter::Gt {
-                field: vec!["count".into()],
+                field: target(&["count"]),
                 value: FilterValue::Int(0),
             },
             Filter::Eq {
-                field: vec!["active".into()],
+                field: target(&["active"]),
                 value: FilterValue::Bool(true),
             },
         ],

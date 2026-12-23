@@ -9,7 +9,8 @@
 //! This module is a codec only — no production path writes or reads
 //! receipts in this PR; PR6b-2 activates the writer/reader.
 
-use crate::meta::{MetaEnvelope, MetaKey, ENVELOPE_MAGIC, ENVELOPE_VERSION};
+use crate::meta::MetaKey;
+use crate::record_blob::{self, RecordBlobError};
 use rustc_hash::FxHasher;
 use serde::{Deserialize, Serialize};
 use shamir_storage::error::{DbError, DbResult};
@@ -18,14 +19,25 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// Structural cap on `mapping`, `downstream_events` and `timestamps`:
-/// at most this many events per receipt batch.
+/// at most this many events per receipt batch. The apply path also cuts
+/// batches at this many list entries in total; one event may exceed that.
 pub const MAX_RECEIPT_EVENTS: usize = 4096;
-/// Structural cap on translated operations per receipt.
-pub const MAX_RECEIPT_OPS: usize = 65536;
-/// Approximate encoded-size cap. NOT enforced by this codec: the storage
-/// layer enforces it; this codec enforces only the structural bounds above
-/// (plus the combined-event bound checked in `validate`).
-pub const MAX_RECEIPT_BYTES: usize = 8 * 1024 * 1024;
+/// Structural cap on translated operations per receipt: above what one
+/// 16 MiB journal event can carry (a change takes at least 24 bytes there).
+pub const MAX_RECEIPT_OPS: usize = 1 << 20;
+/// Size the apply path aims at when it cuts a batch into receipts. One event
+/// is never split, so a receipt of a single event may be larger.
+pub const TARGET_RECEIPT_BYTES: usize = 8 * 1024 * 1024;
+/// Hard cap on one stored receipt record. Enforced BEFORE any decoding, so an
+/// oversize blob never reaches the payload decoder (the structural bounds
+/// above are re-checked after a decode that stayed inside this cap). Fits any
+/// single event a source can serve: at most 16 MiB in its journal, up to three
+/// times that once field ids are translated, and held twice (`ops` and
+/// `downstream_events`).
+pub const MAX_RECEIPT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Name every receipt-codec refusal carries.
+const RECEIPT_RECORD: &str = "replication receipt";
 
 /// Where the batch is in the apply pipeline. Advances strictly
 /// `Prepared` → `Materialized` → `Checkpointed`; each advance is a full
@@ -152,16 +164,6 @@ fn validate(receipt: &ReplicationReceipt) -> DbResult<()> {
             "replication receipt exceeds structural size bounds".into(),
         ));
     }
-    let combined = receipt.mapping.len()
-        + receipt.ops.len()
-        + receipt.downstream_events.len()
-        + receipt.timestamps.len()
-        + receipt.counters.len();
-    if combined > MAX_RECEIPT_EVENTS {
-        return Err(DbError::Storage(
-            "replication receipt exceeds combined event bound".into(),
-        ));
-    }
     if receipt.upstream_end < receipt.upstream_start {
         return Err(DbError::Storage("invalid upstream range".into()));
     }
@@ -184,63 +186,39 @@ fn validate(receipt: &ReplicationReceipt) -> DbResult<()> {
     Ok(())
 }
 
-/// Encode a receipt under tuple version 2 after validation. Version 1 never
-/// shipped (no production writer existed before the format stabilized), so
-/// the tuple version jumps straight to 2: bincode is not self-describing,
-/// and a strict bump guarantees the same binary that writes a receipt can
-/// always recover it.
+/// Encode a receipt after validation: one versioned Postcard payload
+/// (crate::record_blob) inside the metadata envelope. The payload's own
+/// generation byte is what tells a postcard-era record from a pre-migration
+/// one, so the same binary that writes a receipt can always recover it. A
+/// record above [`MAX_RECEIPT_BYTES`] is refused here: once stored it could
+/// never be read back.
 pub fn encode_receipt(receipt: &ReplicationReceipt) -> DbResult<Vec<u8>> {
     validate(receipt)?;
-    MetaEnvelope::new((2u16, receipt.clone()))
-        .encode()
-        .map_err(|e| DbError::Storage(format!("replication receipt codec: {e}")))
+    encode_within(receipt, MAX_RECEIPT_BYTES)
 }
 
-/// Decode and fully verify a receipt: unknown tuple versions fail closed,
-/// structural bounds and range sanity are re-checked, and the decoded
-/// bytes must hash to `id` (identity binding).
+/// [`encode_receipt`]'s size gate with an explicit cap.
+pub(crate) fn encode_within(receipt: &ReplicationReceipt, max_bytes: usize) -> DbResult<Vec<u8>> {
+    let bytes = record_blob::encode(receipt)
+        .map_err(|error| record_blob::storage_error(RECEIPT_RECORD, error))?;
+    if bytes.len() > max_bytes {
+        let error = RecordBlobError::TooLarge {
+            len: bytes.len(),
+            max_bytes,
+        };
+        return Err(record_blob::storage_error(RECEIPT_RECORD, error));
+    }
+    Ok(bytes)
+}
+
+/// Decode and fully verify a receipt: the record must be a postcard-era
+/// payload of exactly one value (the [`MAX_RECEIPT_BYTES`] budget is
+/// checked before anything is decoded), the structural bounds and range
+/// sanity are re-checked, and the decoded bytes must hash to `id` (identity
+/// binding).
 pub fn decode_receipt(id: &[u8; 16], bytes: &[u8]) -> DbResult<ReplicationReceipt> {
-    // bincode trusts Vec lengths, so deserialization of arbitrary garbage
-    // could request an enormous allocation before the envelope's own magic
-    // check runs. Reject a bad magic up front, allocation-free.
-    if bytes.len() < ENVELOPE_MAGIC.len() || bytes[..ENVELOPE_MAGIC.len()] != ENVELOPE_MAGIC[..] {
-        return Err(DbError::Storage(
-            "replication receipt codec: bad envelope magic".into(),
-        ));
-    }
-    let envelope: MetaEnvelope<(u16, ReplicationReceipt)> = bincode::deserialize(bytes)
-        .map_err(|e| DbError::Storage(format!("replication receipt codec: {e}")))?;
-    if envelope.magic != ENVELOPE_MAGIC {
-        return Err(DbError::Storage(
-            "replication receipt codec: bad envelope magic".into(),
-        ));
-    }
-    if envelope.version != ENVELOPE_VERSION {
-        return Err(DbError::Storage(format!(
-            "replication receipt codec: bad envelope version {}",
-            envelope.version
-        )));
-    }
-    // bincode::deserialize allows trailing bytes (bincode 1.3 default
-    // options); re-encoding the decoded envelope is deterministic, so it
-    // reproduces the input length IFF nothing trailed. This rejects torn /
-    // appended records.
-    if envelope
-        .encode()
-        .map_err(|e| DbError::Storage(format!("replication receipt codec: {e}")))?
-        .len()
-        != bytes.len()
-    {
-        return Err(DbError::Storage(
-            "replication receipt codec: trailing bytes after envelope".into(),
-        ));
-    }
-    let (version, receipt) = envelope.payload;
-    if version != 2 {
-        return Err(DbError::Storage(format!(
-            "replication receipt codec: unsupported version {version}"
-        )));
-    }
+    let receipt: ReplicationReceipt = record_blob::decode(bytes, MAX_RECEIPT_BYTES)
+        .map_err(|error| record_blob::storage_error(RECEIPT_RECORD, error))?;
     validate(&receipt)?;
     if receipt_id(&receipt) != *id {
         return Err(DbError::Storage(

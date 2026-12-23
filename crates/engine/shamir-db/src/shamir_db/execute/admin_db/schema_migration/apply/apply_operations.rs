@@ -16,13 +16,15 @@ use crate::query::batch::{BatchError, BatchOp};
 use crate::query::read::QueryResult;
 use crate::shamir_db::shamir_db::ValidatorRenameMigration;
 use crate::shamir_db::system_store::{
-    DatabaseIdentity, JournalEventKind, SchemaMigrationContext, SchemaMigrationStep,
+    split_carried, DatabaseIdentity, JournalEventKind, SchemaMigrationContext, SchemaMigrationStep,
 };
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationBody, SchemaMigrationMetadata, SchemaMigrationOp, SchemaMigrationSubmission,
 };
+use shamir_types::core::own_frame::on_heap;
 
 use super::super::super::admin_dispatch::ShamirAdminExecutor;
+use super::super::super::rule_admission::with_journaled_rules;
 use super::super::fence::SchemaMigrationGateGuard;
 use super::super::function_family::{admission, execution, reconcile};
 use super::super::plan::{coded, map_store_error};
@@ -31,10 +33,15 @@ use super::apply_journal::{
     record_postcondition_failure, JournalRef,
 };
 
-#[path = "ddl_postconditions.rs"]
-mod ddl_postconditions;
-
-use self::ddl_postconditions::{index_exists, stored_rules, table_exists};
+use super::effects::ddl_postconditions::{
+    self, index_exists, same_rule, same_rules, stored_rules, table_exists,
+};
+use super::effects::refusal;
+use super::effects::stop::{
+    access_denied, carry_operation, preserve_family_denial, refused_before_running,
+    refused_or_in_doubt, Stop,
+};
+use super::effects::verify::verify_postcondition;
 
 /// Parameter bundle for one fenced run: the runner takes this single struct
 /// instead of a long argument list (rust-guard: no new `#[allow]`).
@@ -55,31 +62,42 @@ pub(super) struct FencedRun<'a> {
     /// whole run and threaded through `JournalRef` as the
     /// `RenameValidator` gate-ownership proof.
     pub(super) rename: Option<ValidatorRenameMigration<'a>>,
+    /// The pre-states of the leading operations a refused run of this ordinal
+    /// already applied: recorded, not run again.
+    pub(super) carried: &'a [Option<String>],
 }
 
 /// The fenced run: converts the reserved in-process gate into the live gate
 /// for the whole run and into an in-doubt marker on error or cancellation.
-/// Only a successful durable fence release clears the live gate.
+/// Only a durable fence release, of an applied or of a cleanly refused run,
+/// clears the live gate.
 pub(super) async fn run_operations(
     run: FencedRun<'_>,
     mut gate: SchemaMigrationGateGuard<'_>,
 ) -> Result<QueryResult, BatchError> {
     gate.hold(run.generation);
-    let result = Box::pin(run_operations_fenced(run)).await;
-    if result.is_ok() {
-        gate.mark_succeeded();
+    match with_journaled_rules(run.resume, on_heap(|| run_operations_fenced(run))).await {
+        Ok(result) => {
+            gate.mark_succeeded();
+            Ok(result)
+        }
+        Err(Stop::Released(error)) => {
+            gate.mark_succeeded();
+            Err(error)
+        }
+        Err(Stop::Fenced(error)) => Err(error),
     }
-    result
 }
 
 /// The fenced run body, called with the in-process gate already held: per
 /// operation persist intent → execute one bounded DDL → verify the exact
 /// postcondition → persist completion; then end-state verification, durable
-/// `applied`, and fence release. On any mid-flight failure the journal is
-/// left resumable (intent without completion, or an in-doubt event) and the
-/// failure is reported with the stable §5.3 code — never `applied` from
-/// in-memory state.
-async fn run_operations_fenced(run: FencedRun<'_>) -> Result<QueryResult, BatchError> {
+/// `applied`, and fence release. A step refused and proven to have changed
+/// nothing ends the run with its own code; on any other mid-flight failure the
+/// journal is left resumable (intent without completion, or an in-doubt event)
+/// and the failure is reported with the stable §5.3 code — never `applied`
+/// from in-memory state.
+async fn run_operations_fenced(run: FencedRun<'_>) -> Result<QueryResult, Stop> {
     let FencedRun {
         executor,
         serving,
@@ -91,6 +109,7 @@ async fn run_operations_fenced(run: FencedRun<'_>) -> Result<QueryResult, BatchE
         resume,
         context,
         rename,
+        carried,
     } = run;
     let store = executor.shamir.system_store();
     let metadata = &submission.metadata;
@@ -111,17 +130,20 @@ async fn run_operations_fenced(run: FencedRun<'_>) -> Result<QueryResult, BatchE
     // durable journal rows BEFORE running anything new. The classify pass
     // is its own function, not part of the per-operation future.
     let mut states = if resume {
-        Box::pin(classify_resume(
-            executor,
-            serving,
-            metadata,
-            checksum,
-            body.operations.len(),
-        ))
-        .await?
+        on_heap(|| classify_resume(executor, serving, metadata, checksum, body.operations.len()))
+            .await?
     } else {
         vec![OperationProgress::default(); body.operations.len()]
     };
+    // Where the operations a resumed run had finished end; the one after them
+    // may have taken effect too.
+    let finished = states
+        .iter()
+        .take_while(|state| matches!(state.state, JournalOpState::Completed))
+        .count();
+    let interrupted = states
+        .get(finished)
+        .is_some_and(|state| matches!(state.state, JournalOpState::IntentPending));
 
     for (position, (operation, progress)) in body.operations.iter().zip(&mut states).enumerate() {
         let index = u32::try_from(position).map_err(|_| {
@@ -131,62 +153,94 @@ async fn run_operations_fenced(run: FencedRun<'_>) -> Result<QueryResult, BatchE
             )
         })?;
 
-        // Check/reconcile existing journal work before executing a new effect.
-        // Box each step for Windows debug stacks.
-        if !matches!(progress.state, JournalOpState::NotStarted) {
+        let step = (index, body.operations.len());
+        // A carried operation is never executed, and is judged with the
+        // carried operations after it, wherever the journal stopped.
+        let to_carry = carried
+            .get(position)
+            .filter(|_| !matches!(progress.state, JournalOpState::Completed));
+        if let Some(recorded) = to_carry {
+            let later = body.operations.get(position + 1..carried.len());
+            let announce = matches!(progress.state, JournalOpState::NotStarted);
+            let carry = (
+                recorded.as_deref(),
+                later.unwrap_or_default(),
+                announce.then_some(carried.len()),
+            );
             intents_durable = true;
+            let (intent, completion) =
+                on_heap(|| carry_operation(executor, db, &journal, operation, step, carry)).await?;
+            progress.intent = intent;
+            progress.completion = Some(completion);
+        } else if !matches!(progress.state, JournalOpState::NotStarted) {
+            // Check/reconcile existing journal work before executing a new effect.
+            intents_durable = true;
+            let after = position + 1;
+            // Carried operations are in effect whether or not journaled yet.
+            let ran = body.operations.get(after..finished.max(carried.len()));
+            let with_interrupted = body
+                .operations
+                .get(after..=finished)
+                .filter(|_| interrupted && finished >= carried.len());
+            let later = (ran.unwrap_or_default(), with_interrupted);
             progress.completion = Some(
-                Box::pin(resume_operation(
-                    executor, db, &journal, operation, index, progress,
-                ))
+                on_heap(|| {
+                    resume_operation(executor, db, &journal, operation, step, progress, later)
+                })
                 .await?,
             );
         } else {
-            let (intent, completion) = Box::pin(run_operation(
-                executor,
-                db,
-                &journal,
-                operation,
-                index,
-                &mut intents_durable,
-            ))
+            let (intent, completion) = on_heap(|| {
+                run_operation(
+                    executor,
+                    db,
+                    &journal,
+                    operation,
+                    step,
+                    &mut intents_durable,
+                )
+            })
             .await?;
             progress.intent = intent;
             progress.completion = Some(completion);
         }
     }
 
-    // Predicates are independent: a later drop, rename, or alter that
-    // supersedes an earlier predicate can make this conservative check fail.
-    for (operation, progress) in body.operations.iter().zip(&states) {
-        Box::pin(verify_completed(executor, db, operation, progress)).await?;
+    // Each effect is looked for where the operations after it left it.
+    for (position, (operation, progress)) in body.operations.iter().zip(&states).enumerate() {
+        let later = body.operations.get(position + 1..).unwrap_or_default();
+        on_heap(|| verify_completed(executor, db, operation, progress, later)).await?;
     }
 
     // Durable `applied` — only after all completions and final checks.
-    let applied_event = Box::pin(append_step(
-        executor,
-        &journal,
-        SchemaMigrationStep {
-            kind: JournalEventKind::Applied,
-            operation_index: None,
-            evidence: Some(format!(
-                "operations={}; end-state verified",
-                body.operations.len()
-            )),
-        },
-    ))
+    let applied_event = on_heap(|| {
+        append_step(
+            executor,
+            &journal,
+            SchemaMigrationStep {
+                kind: JournalEventKind::Applied,
+                operation_index: None,
+                evidence: Some(format!(
+                    "operations={}; end-state verified",
+                    body.operations.len()
+                )),
+            },
+        )
+    })
     .await
     .map_err(|error| durability_error(error, intents_durable))?;
 
     // Release the durable fence through the step-2a API (it appends the
     // FenceReleased event and CASes the control record to `released`).
-    Box::pin(store.release_schema_migration_fence(
-        serving,
-        generation,
-        metadata.clone(),
-        checksum,
-        context,
-    ))
+    on_heap(|| {
+        store.release_schema_migration_fence(
+            serving,
+            generation,
+            metadata.clone(),
+            checksum,
+            context,
+        )
+    })
     .await
     .map_err(|error| durability_error(error, intents_durable))?;
 
@@ -206,14 +260,18 @@ async fn verify_completed(
     db: &str,
     operation: &SchemaMigrationOp,
     progress: &OperationProgress,
+    later: &[SchemaMigrationOp],
 ) -> Result<String, BatchError> {
-    let observed = Box::pin(verify_postcondition(
-        executor,
-        db,
-        operation,
-        true,
-        progress.intent.as_deref(),
-    ))
+    let observed = on_heap(|| {
+        verify_postcondition(
+            executor,
+            db,
+            operation,
+            true,
+            progress.intent.as_deref(),
+            later,
+        )
+    })
     .await?;
     if admission::is_function_family(operation)
         && progress.completion.as_deref() != Some(observed.as_str())
@@ -227,93 +285,106 @@ async fn verify_completed(
 }
 
 /// Resume reconcile of ONE operation index (design 4.2 restart cases).
+/// `later` are the operations that ran after it, without and with the one the
+/// run was interrupted in.
 async fn resume_operation(
     executor: &ShamirAdminExecutor,
     db: &str,
     journal: &JournalRef<'_>,
     operation: &SchemaMigrationOp,
-    index: u32,
+    step: (u32, usize),
     progress: &OperationProgress,
-) -> Result<String, BatchError> {
+    later: (&[SchemaMigrationOp], Option<&[SchemaMigrationOp]>),
+) -> Result<String, Stop> {
+    let (index, _) = step;
     let intent_evidence = progress.intent.as_deref();
     match progress.state {
-        JournalOpState::Completed => Box::pin(verify_completed(executor, db, operation, progress))
-            .await
-            .map_err(|error| {
+        JournalOpState::Completed => {
+            let (ran, with_interrupted) = later;
+            let mut verified =
+                on_heap(|| verify_completed(executor, db, operation, progress, ran)).await;
+            if let (true, Some(later)) = (verified.is_err(), with_interrupted) {
+                verified =
+                    on_heap(|| verify_completed(executor, db, operation, progress, later)).await;
+            }
+            Ok(verified.map_err(|error| {
                 if admission::is_function_family(operation) && access_denied(&error) {
                     return error;
                 }
                 coded(
                     "schema_migration_postcondition_failed",
-                    format!("operation {index} is durably completed but its postcondition no longer holds: {error}"),
+                    format!(
+                        "operation {index} is durably completed but its postcondition \
+                             no longer holds: {error}"
+                    ),
                 )
-            }),
+            })?)
+        }
         JournalOpState::IntentPending => {
-            let evidence = match Box::pin(reconcile_pending(
-                executor,
-                db,
-                journal,
-                operation,
-                index,
-                intent_evidence,
-            ))
-            .await?
-            {
+            let outcome = on_heap(|| {
+                reconcile_pending(executor, db, journal, operation, index, intent_evidence)
+            })
+            .await?;
+            let evidence = match outcome {
                 ReconcileOutcome::AlreadyApplied(evidence) => evidence,
                 ReconcileOutcome::ExecuteOnce(created_from_absent) => {
+                    let before = on_heap(|| refusal::capture(executor, operation)).await;
                     if let Err(error) =
-                        Box::pin(execute_operation(executor, journal.rename, operation)).await
+                        on_heap(|| execute_operation(executor, journal.rename, operation)).await
                     {
-                        let in_doubt = Box::pin(record_in_doubt(
-                            executor,
-                            journal,
-                            index,
-                            format!(
-                                "operation {index} failed while finishing a resume execution: {error}"
-                            ),
-                        ))
-                        .await;
-                        return Err(preserve_family_denial(operation, error, in_doubt));
-                    }
-                    match Box::pin(verify_postcondition(
-                        executor,
-                        db,
-                        operation,
-                        created_from_absent,
-                        intent_evidence,
-                    ))
-                    .await
-                    {
-                        Ok(evidence) => evidence,
-                        Err(error) => {
-                            let failure = Box::pin(record_postcondition_failure(
+                        let what = "failed while finishing a resume execution";
+                        let before = before.ok().flatten();
+                        return Err(on_heap(|| {
+                            refused_or_in_doubt(
                                 executor,
                                 journal,
-                                index,
-                                format!(
-                                    "operation {index} postcondition failed during resume: {error}"
-                                ),
-                            ))
+                                operation,
+                                step,
+                                (before.as_ref(), what),
+                                error,
+                            )
+                        })
+                        .await);
+                    }
+                    let verified = on_heap(|| {
+                        verify_postcondition(
+                            executor,
+                            db,
+                            operation,
+                            created_from_absent,
+                            intent_evidence,
+                            &[],
+                        )
+                    })
+                    .await;
+                    match verified {
+                        Ok(evidence) => evidence,
+                        Err(error) => {
+                            let evidence = format!(
+                                "operation {index} postcondition failed during resume: {error}"
+                            );
+                            let failure = on_heap(|| {
+                                record_postcondition_failure(executor, journal, index, evidence)
+                            })
                             .await;
-                            return Err(preserve_family_denial(operation, error, failure));
+                            return Err(preserve_family_denial(operation, error, failure).into());
                         }
                     }
                 }
             };
-            Box::pin(append_step(
-                executor,
-                journal,
-                SchemaMigrationStep {
-                    kind: JournalEventKind::OperationComplete,
-                    operation_index: Some(index),
-                    evidence: Some(evidence.clone()),
-                },
-            ))
-            .await
-            .map_err(|error| durability_error(error, true))?;
+            let completion = SchemaMigrationStep {
+                kind: JournalEventKind::OperationComplete,
+                operation_index: Some(index),
+                evidence: Some(evidence.clone()),
+            };
+            on_heap(|| append_step(executor, journal, completion))
+                .await
+                .map_err(|error| durability_error(error, true))?;
             Ok(evidence)
         }
-        JournalOpState::NotStarted => Err(plain("cannot resume an unstarted operation".to_string())),
+        JournalOpState::NotStarted => {
+            Err(plain("cannot resume an unstarted operation".to_string()).into())
+        }
     }
 }
 
@@ -324,17 +395,21 @@ async fn run_operation(
     db: &str,
     journal: &JournalRef<'_>,
     operation: &SchemaMigrationOp,
-    index: u32,
+    step: (u32, usize),
     intents_durable: &mut bool,
-) -> Result<(Option<String>, String), BatchError> {
+) -> Result<(Option<String>, String), Stop> {
+    let (index, _) = step;
     let ordered_check = matches!(operation, SchemaMigrationOp::CheckFunction(_));
     if ordered_check {
-        // A single `execute_operation` call site below; the no-effect check runs
-        // through the function-family dispatcher so this frame holds one big
-        // temporary, not two (debug-build test threads have small stacks).
+        // Runs through the function-family dispatcher, before its intent.
         let check = admission::family_batch_op(operation)
             .ok_or_else(|| plain("unsupported migration operation".to_string()))?;
-        Box::pin(execution::execute(executor, &check)).await?;
+        if let Err(error) = on_heap(|| execution::execute(executor, &check)).await {
+            return Err(on_heap(|| {
+                refused_before_running(executor, journal, operation, step, error)
+            })
+            .await);
+        }
     }
     // Create postconditions need the pre-image: a pre-existing object is a
     // conflict (4.2), never an `if_not_exists` success. The pre-image is
@@ -345,31 +420,35 @@ async fn run_operation(
             !table_exists(&executor.shamir, db, &op.repo, &op.create_table)
         }
         SchemaMigrationOp::CreateIndex(op) => {
-            !Box::pin(index_exists(
-                executor,
-                &op.repo,
-                &op.table,
-                &op.create_index,
-            ))
-            .await
+            !on_heap(|| index_exists(executor, &op.repo, &op.table, &op.create_index)).await?
         }
         _ => true,
     };
-    let intent_evidence =
-        Box::pin(intent_evidence(executor, operation, created_from_absent)).await?;
+    let captured = on_heap(|| intent_evidence(executor, operation, created_from_absent)).await;
+    let intent_evidence = match captured {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            return Err(on_heap(|| {
+                refused_before_running(executor, journal, operation, step, error)
+            })
+            .await);
+        }
+    };
 
     // Persist + sync the operation intent BEFORE any effect (4.1). After the
     // first durable intent a later journal failure means an effect may
     // already have occurred: in doubt, never plain unavailability.
-    Box::pin(append_step(
-        executor,
-        journal,
-        SchemaMigrationStep {
-            kind: JournalEventKind::OperationIntent,
-            operation_index: Some(index),
-            evidence: intent_evidence.clone(),
-        },
-    ))
+    on_heap(|| {
+        append_step(
+            executor,
+            journal,
+            SchemaMigrationStep {
+                kind: JournalEventKind::OperationIntent,
+                operation_index: Some(index),
+                evidence: intent_evidence.clone(),
+            },
+        )
+    })
     .await
     .map_err(|error| durability_error(error, *intents_durable))?;
     *intents_durable = true;
@@ -377,56 +456,69 @@ async fn run_operation(
     // Execute exactly one bounded DDL operation through the EXISTING handler
     // paths: existing validation, per-target authorization and HMAC gates
     // apply unchanged.
+    let before = on_heap(|| refusal::capture(executor, operation)).await;
     let execution = if ordered_check {
         Ok(())
     } else {
-        Box::pin(execute_operation(executor, journal.rename, operation)).await
+        on_heap(|| execute_operation(executor, journal.rename, operation)).await
     };
     if let Err(error) = execution {
-        let in_doubt = Box::pin(record_in_doubt(
-            executor,
-            journal,
-            index,
-            format!("operation {index} failed before its postcondition: {error}"),
-        ))
-        .await;
-        return Err(preserve_family_denial(operation, error, in_doubt));
+        let what = "failed before its postcondition";
+        let before = before.ok().flatten();
+        return Err(on_heap(|| {
+            refused_or_in_doubt(
+                executor,
+                journal,
+                operation,
+                step,
+                (before.as_ref(), what),
+                error,
+            )
+        })
+        .await);
     }
 
     // Verify the exact postcondition; a failure records no completion.
-    let evidence = match Box::pin(verify_postcondition(
-        executor,
-        db,
-        operation,
-        created_from_absent,
-        intent_evidence.as_deref(),
-    ))
+    let evidence = match on_heap(|| {
+        verify_postcondition(
+            executor,
+            db,
+            operation,
+            created_from_absent,
+            intent_evidence.as_deref(),
+            &[],
+        )
+    })
     .await
     {
         Ok(evidence) => evidence,
         Err(error) => {
-            let failure = Box::pin(record_postcondition_failure(
-                executor,
-                journal,
-                index,
-                format!("operation {index} postcondition failed: {error}"),
-            ))
+            let failure = on_heap(|| {
+                record_postcondition_failure(
+                    executor,
+                    journal,
+                    index,
+                    format!("operation {index} postcondition failed: {error}"),
+                )
+            })
             .await;
-            return Err(preserve_family_denial(operation, error, failure));
+            return Err(preserve_family_denial(operation, error, failure).into());
         }
     };
 
     // Persist + sync the operation completion only after the observed
     // postcondition (never record complete before it is observed).
-    Box::pin(append_step(
-        executor,
-        journal,
-        SchemaMigrationStep {
-            kind: JournalEventKind::OperationComplete,
-            operation_index: Some(index),
-            evidence: Some(evidence.clone()),
-        },
-    ))
+    on_heap(|| {
+        append_step(
+            executor,
+            journal,
+            SchemaMigrationStep {
+                kind: JournalEventKind::OperationComplete,
+                operation_index: Some(index),
+                evidence: Some(evidence.clone()),
+            },
+        )
+    })
     .await
     .map_err(|error| durability_error(error, *intents_durable))?;
     Ok((intent_evidence, evidence))
@@ -449,30 +541,15 @@ async fn intent_evidence(
             })
         }
         _ if admission::is_function_family(operation) => {
-            Some(Box::pin(reconcile::capture_intent(executor, operation)).await?)
+            Some(on_heap(|| reconcile::capture_intent(executor, operation)).await?)
         }
         _ => None,
     })
 }
 
-fn access_denied(error: &BatchError) -> bool {
-    matches!(error, BatchError::QueryError { code: Some(code), .. } if code == "access_denied")
-}
-
-fn preserve_family_denial(
-    operation: &SchemaMigrationOp,
-    error: BatchError,
-    fallback: BatchError,
-) -> BatchError {
-    if admission::is_function_family(operation) && access_denied(&error) {
-        error
-    } else {
-        fallback
-    }
-}
-
 /// Execute exactly one bounded DDL operation by delegating to the existing
-/// admin DDL handler — no DDL is reimplemented here.
+/// admin DDL handler — no DDL is reimplemented here. Each handler future is
+/// built by `on_heap`, so this poll frame never holds it.
 async fn execute_operation(
     executor: &ShamirAdminExecutor,
     rename: Option<&ValidatorRenameMigration<'_>>,
@@ -481,41 +558,39 @@ async fn execute_operation(
     match operation {
         SchemaMigrationOp::CreateTable(op) => {
             let op: &CreateTableOp = op;
-            executor.handle_create_table(op).await?;
+            on_heap(|| executor.handle_create_table(op)).await?;
         }
         SchemaMigrationOp::DropTable(op) => {
             let op: &DropTableOp = op;
-            executor.handle_drop_table(op).await?;
+            on_heap(|| executor.handle_drop_table(op)).await?;
         }
         SchemaMigrationOp::RenameTable(op) => {
-            executor
-                .handle_rename_table(&BatchOp::RenameTable((**op).clone()))
-                .await?;
+            let op = BatchOp::RenameTable((**op).clone());
+            on_heap(|| executor.handle_rename_table(&op)).await?;
         }
         SchemaMigrationOp::CreateIndex(op) => {
             let op: &CreateIndexOp = op;
-            executor.handle_create_index(op).await?;
+            on_heap(|| executor.handle_create_index(op)).await?;
         }
         SchemaMigrationOp::DropIndex(op) => {
             let op: &DropIndexOp = op;
-            executor.handle_drop_index(op).await?;
+            on_heap(|| executor.handle_drop_index(op)).await?;
         }
         SchemaMigrationOp::RenameIndex(op) => {
-            executor
-                .handle_rename_index(&BatchOp::RenameIndex((**op).clone()))
-                .await?;
+            let op = BatchOp::RenameIndex((**op).clone());
+            on_heap(|| executor.handle_rename_index(&op)).await?;
         }
         SchemaMigrationOp::SetTableSchema(op) => {
             let op: &SetTableSchemaOp = op;
-            executor.handle_set_table_schema(op).await?;
+            on_heap(|| executor.handle_set_table_schema(op)).await?;
         }
         SchemaMigrationOp::AddSchemaRule(op) => {
             let op: &AddSchemaRuleOp = op;
-            executor.handle_add_schema_rule(op).await?;
+            on_heap(|| executor.handle_add_schema_rule(op)).await?;
         }
         SchemaMigrationOp::RemoveSchemaRule(op) => {
             let op: &RemoveSchemaRuleOp = op;
-            executor.handle_remove_schema_rule(op).await?;
+            on_heap(|| executor.handle_remove_schema_rule(op)).await?;
         }
         _ => {
             // Admission also rejects bind. Keep replay fail-closed even if an
@@ -524,10 +599,10 @@ async fn execute_operation(
             admission::defer_bind(operation)?;
             // A replay is still an execution and must check the actual
             // source ACL, not the destination authorization used for proof.
-            Box::pin(admission::authorize_family_operation(executor, operation)).await?;
+            on_heap(|| admission::authorize_family_operation(executor, operation)).await?;
             let op = admission::family_batch_op(operation)
                 .ok_or_else(|| plain("unsupported migration operation".to_string()))?;
-            Box::pin(execution::execute_with_rename(executor, &op, rename)).await?;
+            on_heap(|| execution::execute_with_rename(executor, &op, rename)).await?;
         }
     }
     Ok(())
@@ -576,14 +651,13 @@ async fn classify_resume(
     checksum: [u8; 32],
     operation_count: usize,
 ) -> Result<Vec<OperationProgress>, BatchError> {
-    let history = executor
-        .shamir
-        .system_store()
-        .read_schema_migration_history(serving)
+    let store = executor.shamir.system_store();
+    let history = on_heap(|| store.read_schema_migration_history(serving))
         .await
         .map_err(map_store_error)?;
     let mut states = vec![OperationProgress::default(); operation_count];
-    for event in &history.events {
+    // This run only: a refused one of the same body recorded the same indexes.
+    for event in history.current_run() {
         if event.migration.id != metadata.id || event.checksum != checksum {
             continue;
         }
@@ -605,7 +679,8 @@ async fn classify_resume(
         match event.kind {
             JournalEventKind::OperationIntent => {
                 state.state = JournalOpState::IntentPending;
-                state.intent.clone_from(&event.evidence);
+                let (_, pre_state) = split_carried(event.evidence.as_deref());
+                state.intent = pre_state.map(str::to_owned);
                 state.completion = None;
             }
             JournalEventKind::OperationComplete => {
@@ -658,12 +733,8 @@ async fn reconcile_pending(
     intent_evidence: Option<&str>,
 ) -> Result<ReconcileOutcome, BatchError> {
     let doubt = |reason: String| {
-        record_in_doubt(
-            executor,
-            journal,
-            index,
-            format!("operation {index} is unresolved after restart: {reason}"),
-        )
+        let evidence = format!("operation {index} is unresolved after restart: {reason}");
+        on_heap(|| record_in_doubt(executor, journal, index, evidence))
     };
     match operation {
         SchemaMigrationOp::CreateTable(op) => match intent_evidence {
@@ -672,7 +743,19 @@ async fn reconcile_pending(
                     // Absent at intent, and the maintenance fence blocked every
                     // other writer since: the table is this operation's effect.
                     // The same postcondition as a normal completion decides.
-                    return match Box::pin(ddl_postconditions::verify_postcondition(executor, db, operation, true))
+                    let rules = op.schema.as_deref().unwrap_or_default();
+                    on_heap(|| {
+                        ddl_postconditions::restore_map_members(
+                            executor,
+                            &op.repo,
+                            &op.create_table,
+                            rules,
+                        )
+                    })
+                    .await?;
+                    return match on_heap(|| {
+                        ddl_postconditions::verify_postcondition(executor, db, operation, true, &[])
+                    })
                         .await
                     {
                         Ok(evidence) => Ok(ReconcileOutcome::AlreadyApplied(evidence)),
@@ -705,18 +788,14 @@ async fn reconcile_pending(
         },
         SchemaMigrationOp::CreateIndex(op) => match intent_evidence {
             Some("pre_state=absent") => {
-                if Box::pin(index_exists(
-                    executor,
-                    &op.repo,
-                    &op.table,
-                    &op.create_index,
-                ))
-                .await
+                if on_heap(|| index_exists(executor, &op.repo, &op.table, &op.create_index)).await?
                 {
                     // Absent at intent, writers fenced since: the index is this
                     // operation's effect. The same postcondition as a normal
                     // completion decides.
-                    return match Box::pin(ddl_postconditions::verify_postcondition(executor, db, operation, true))
+                    return match on_heap(|| {
+                        ddl_postconditions::verify_postcondition(executor, db, operation, true, &[])
+                    })
                         .await
                     {
                         Ok(evidence) => Ok(ReconcileOutcome::AlreadyApplied(evidence)),
@@ -730,13 +809,7 @@ async fn reconcile_pending(
                 Ok(ReconcileOutcome::ExecuteOnce(true))
             }
             Some("pre_state=present") => {
-                if Box::pin(index_exists(
-                    executor,
-                    &op.repo,
-                    &op.table,
-                    &op.create_index,
-                ))
-                .await
+                if on_heap(|| index_exists(executor, &op.repo, &op.table, &op.create_index)).await?
                 {
                     return Err(doubt(format!(
                         "create index '{}' on '{}/{}': the pre-state recorded a \
@@ -765,7 +838,7 @@ async fn reconcile_pending(
             }
         }
         SchemaMigrationOp::DropIndex(op) => {
-            if !Box::pin(index_exists(executor, &op.repo, &op.table, &op.drop_index)).await {
+            if !on_heap(|| index_exists(executor, &op.repo, &op.table, &op.drop_index)).await? {
                 Ok(ReconcileOutcome::AlreadyApplied(format!(
                     "dropped index '{}' on '{}/{}'",
                     op.drop_index, op.repo, op.table
@@ -792,14 +865,11 @@ async fn reconcile_pending(
             }
         }
         SchemaMigrationOp::RenameIndex(op) => {
-            let source = Box::pin(index_exists(
-                executor,
-                &op.repo,
-                &op.table,
-                &op.rename_index,
-            ))
-            .await;
-            let destination = Box::pin(index_exists(executor, &op.repo, &op.table, &op.to)).await;
+            let source = op.rename_index != op.to
+                && on_heap(|| index_exists(executor, &op.repo, &op.table, &op.rename_index))
+                    .await?;
+            let destination =
+                on_heap(|| index_exists(executor, &op.repo, &op.table, &op.to)).await?;
             match (source, destination) {
                 (false, true) => Ok(ReconcileOutcome::AlreadyApplied(format!(
                     "renamed index '{}' → '{}' on '{}/{}'",
@@ -815,8 +885,13 @@ async fn reconcile_pending(
             }
         }
         SchemaMigrationOp::SetTableSchema(op) => {
-            let rules = stored_rules(executor, &op.repo, &op.set_table_schema).await?;
-            if rules == op.schema {
+            let table = &op.set_table_schema;
+            on_heap(|| {
+                ddl_postconditions::restore_map_members(executor, &op.repo, table, &op.schema)
+            })
+            .await?;
+            let rules = stored_rules(executor, &op.repo, table).await?;
+            if same_rules(&rules, &op.schema) {
                 Ok(ReconcileOutcome::AlreadyApplied(format!(
                     "set schema of table '{}/{}' ({} rules)",
                     op.repo,
@@ -831,7 +906,7 @@ async fn reconcile_pending(
         }
         SchemaMigrationOp::AddSchemaRule(op) => {
             let rules = stored_rules(executor, &op.repo, &op.add_schema_rule).await?;
-            if rules.iter().any(|rule| rule == &op.rule) {
+            if rules.iter().any(|rule| same_rule(rule, &op.rule)) {
                 Ok(ReconcileOutcome::AlreadyApplied(format!(
                     "added schema rule to table '{}/{}'",
                     op.repo, op.add_schema_rule
@@ -851,39 +926,20 @@ async fn reconcile_pending(
                 Ok(ReconcileOutcome::ExecuteOnce(false))
             }
         }
-        _ => match Box::pin(reconcile::reconcile(executor, operation, intent_evidence)).await {
-            Ok(Some(evidence)) => Ok(ReconcileOutcome::AlreadyApplied(evidence)),
-            Ok(None) => Ok(ReconcileOutcome::ExecuteOnce(true)),
-            Err(error) => {
-                let in_doubt = Box::pin(doubt(error.to_string())).await;
-                Err(if access_denied(&error) {
-                    error
-                } else {
-                    in_doubt
-                })
+        _ => {
+            match on_heap(|| reconcile::reconcile(executor, operation, intent_evidence, &[])).await
+            {
+                Ok(Some(evidence)) => Ok(ReconcileOutcome::AlreadyApplied(evidence)),
+                Ok(None) => Ok(ReconcileOutcome::ExecuteOnce(true)),
+                Err(error) => {
+                    let in_doubt = doubt(error.to_string()).await;
+                    Err(if access_denied(&error) {
+                        error
+                    } else {
+                        in_doubt
+                    })
+                }
             }
-        },
-    }
-}
-
-/// Family verification uses the original intent (not a new catalogue read
-/// of the pre-state). In particular a rename needs the original fingerprint.
-async fn verify_postcondition(
-    executor: &ShamirAdminExecutor,
-    db: &str,
-    operation: &SchemaMigrationOp,
-    created_from_absent: bool,
-    intent: Option<&str>,
-) -> Result<String, BatchError> {
-    if admission::is_function_family(operation) {
-        Box::pin(reconcile::verify(executor, operation, intent)).await
-    } else {
-        Box::pin(ddl_postconditions::verify_postcondition(
-            executor,
-            db,
-            operation,
-            created_from_absent,
-        ))
-        .await
+        }
     }
 }

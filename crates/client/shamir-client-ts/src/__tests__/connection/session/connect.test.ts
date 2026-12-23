@@ -16,7 +16,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { connect } from '../../../index.js';
 import type { ShamirClient } from '../../../index.js';
-import { FailureRecorder, withFailureDiagnostics } from '../token/support/failure-diagnostics.js';
+import { FailureRecorder, withFailureDiagnostics } from '../support/failure-diagnostics.js';
 
 // ─── server binary path ───────────────────────────────────────────────────────
 
@@ -210,6 +210,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
         password: ADMIN_PASSWORD,
         tls: { rejectUnauthorized: false },
         origin: ORIGIN,
+        acceptNewHost: true,
       }));
     }, 60_000);
 

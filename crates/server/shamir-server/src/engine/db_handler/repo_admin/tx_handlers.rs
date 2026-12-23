@@ -2,6 +2,7 @@ use shamir_connect::server::session::Session;
 use shamir_db::query::batch::{BatchError, BatchOp, BatchRequest};
 use shamir_query_types::batch::{BatchTreeVisitor, IsolationLevel, VisibilityWait};
 use shamir_types::access::{Action, ResourcePath};
+use shamir_types::core::own_frame::on_heap;
 use std::sync::Arc;
 
 use crate::tx_registry::{InteractiveTx, TxAbortRelease, TxRegistryError};
@@ -9,8 +10,10 @@ use crate::tx_registry::{InteractiveTx, TxAbortRelease, TxRegistryError};
 use super::activity::server_busy_response;
 use super::admin::{check_destructive_hmacs, is_coarse_admin_gate_exempt};
 use super::handler::{
-    DbResponse, ParkedCommitCleanup, ShamirDbHandler, INTERACTIVE_TX_MAX_LIFETIME,
+    abandon_with_session, DbResponse, DisconnectCancel, ParkedCommitCleanup, ShamirDbHandler,
+    INTERACTIVE_TX_MAX_LIFETIME,
 };
+use super::scope_fence;
 
 use crate::db_handler::config::NodeMode;
 
@@ -28,15 +31,15 @@ fn read_only_tx_write_gate(node_mode: NodeMode, batch: &BatchRequest) -> Option<
     }
     for visit in BatchTreeVisitor::new(&batch.queries).filter(|visit| visit.body_depth().is_none())
     {
-        let (alias, entry) = (visit.alias, visit.entry);
+        let (alias, entry) = (visit.op.0.to_string(), visit.entry);
         if entry.op.is_write() {
-            return Some(DbResponse::Error {
-                code: "read_only_replica".into(),
-                message: format!(
+            return Some(crate::db_handler::db_error_response(
+                "read_only_replica",
+                format!(
                     "query '{}' is a write; this node is a read-only replica",
                     alias
                 ),
-            });
+            ));
         }
     }
     None
@@ -54,7 +57,7 @@ impl ShamirDbHandler {
             .db
             .get_db(db_name)
             .and_then(|db| db.get_repo(repo_name));
-        super::activity::tx_abort_release(repo)
+        super::activity::tx_abort_release(repo, Arc::clone(&self.background_jobs))
     }
 
     /// Phase B BEGIN — open an interactive tx, park it in the registry bound
@@ -76,10 +79,10 @@ impl ShamirDbHandler {
         client_rid: Option<u32>,
     ) -> DbResponse {
         if let Err(e) = crate::version::check_query_lang(query_version) {
-            return DbResponse::Error {
-                code: "unsupported_query_version".into(),
-                message: e.to_string(),
-            };
+            return crate::db_handler::db_error_response(
+                "unsupported_query_version",
+                e.to_string(),
+            );
         }
         // R4b-1 — in-flight registration, one insert + one RAII removal
         // (the guard owns the entry AND the per-session request slot).
@@ -129,54 +132,28 @@ impl ShamirDbHandler {
             .await
         {
             let err = BatchError::query_coded("", "access_denied", e.to_string());
-            return DbResponse::Error {
-                code: super::handler::error_code(&err).to_string(),
-                message: err.to_string(),
-            };
+            return crate::db_handler::db_error_response(
+                super::handler::error_code(&err).to_string(),
+                err.to_string(),
+            );
         }
-        let pre = self
-            .db
-            .get_db(db_name)
-            .and_then(|db| db.get_repo(repo_name));
-        let pre_gate = match &pre {
-            Some(repo) => repo.tx_gate().await.ok(),
-            None => None,
-        };
-        #[cfg(test)]
-        self.begin_pause.pause().await;
-        // `ShamirDb::tx_begin_as` still speaks the wire-string vocabulary;
         // `IsolationLevel::as_str` is exactly that vocabulary (v4 enum).
         let begin = self
             .db
             .tx_begin_as(actor, db_name, repo_name, iso.as_str())
             .await;
-        let (tx, guard) = match begin {
+        #[cfg(test)]
+        self.begin_pause.pause().await;
+        let (tx, guard, repo) = match begin {
             Ok(pair) => pair,
             Err(e) => {
-                return DbResponse::Error {
-                    code: super::handler::error_code(&e).to_string(),
-                    message: e.to_string(),
-                }
+                return crate::db_handler::db_error_response(
+                    super::handler::error_code(&e).to_string(),
+                    e.to_string(),
+                )
             }
         };
 
-        let post_repo = self
-            .db
-            .get_db(db_name)
-            .and_then(|db| db.get_repo(repo_name));
-        let post_gate = match &post_repo {
-            Some(repo) => repo.tx_gate().await.ok(),
-            None => None,
-        };
-        let bound = match (&pre_gate, &post_gate) {
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => post_repo,
-            _ => None,
-        };
-        if bound.is_none() {
-            drop(tx);
-            drop(guard);
-            return server_busy_response();
-        }
         let handle = tx.tx_id.0;
         let snapshot_version = tx.snapshot_version;
         let it = InteractiveTx::new(
@@ -187,13 +164,12 @@ impl ShamirDbHandler {
             db_name.to_string(),
             repo_name.to_string(),
             INTERACTIVE_TX_MAX_LIFETIME,
-            super::activity::tx_abort_release(bound.clone()),
-        );
-        let it = if let Some(inst) = bound {
-            it.with_bound_repo(inst)
-        } else {
-            it
-        };
+            super::activity::tx_abort_release(
+                Some(repo.clone()),
+                Arc::clone(&self.background_jobs),
+            ),
+        )
+        .with_bound_repo(repo);
         // The release-tail owner is bound by the registry at registration
         // (`TxRegistry::register_activity`), never by the caller.
         match self.tx_registry.register_activity(
@@ -203,21 +179,24 @@ impl ShamirDbHandler {
             Arc::from(session.username.as_str()),
         ) {
             // On reject the just-opened tx (`it`) drops = RAII rollback.
-            Err(TxRegistryError::TxAlreadyOpen) => DbResponse::Error {
-                code: "tx_already_open".into(),
-                message: "session already has an open transaction".into(),
-            },
+            Err(TxRegistryError::TxAlreadyOpen) => crate::db_handler::db_error_response(
+                "tx_already_open",
+                "session already has an open transaction",
+            ),
             // R4b-1: tx ids are minted per repo; a collision with a tx from
             // another repo fails closed (the just-opened tx drops = rollback).
-            Err(TxRegistryError::TxHandleCollision) => DbResponse::Error {
-                code: "tx_handle_conflict".into(),
-                message: "transaction handle already in use; retry (per-repo tx id collision)"
-                    .into(),
-            },
-            Err(_) => DbResponse::Error {
-                code: "tx_error".into(),
-                message: "could not register transaction".into(),
-            },
+            Err(TxRegistryError::TxHandleCollision) => crate::db_handler::db_error_response(
+                "tx_handle_conflict",
+                "transaction handle already in use; retry (per-repo tx id collision)",
+            ),
+            Err(_) => {
+                crate::db_handler::db_error_response("tx_error", "could not register transaction")
+            }
+            // The session ended while the transaction was opening.
+            Ok(_) if session.is_ended() => {
+                drop(self.tx_registry.remove_for_session(&session.session_id));
+                crate::db_handler::db_error_response("access_denied", "the session ended")
+            }
             Ok(_) => DbResponse::TxOpened {
                 tx_handle: handle,
                 snapshot_version,
@@ -268,13 +247,38 @@ impl ShamirDbHandler {
         db_name: &str,
         tx_handle: u64,
         batch: BatchRequest,
+        ctx: &super::execute::ExecuteCtx<'_>,
+    ) -> DbResponse {
+        on_heap(|| {
+            self.tx_execute_inner(
+                session,
+                query_version,
+                db_name,
+                tx_handle,
+                batch,
+                ctx.client_rid(),
+            )
+        })
+        .await
+    }
+
+    /// The tx-execute body, parameterized directly: the rid-carrying entry
+    /// (above) reads the transport request id from the dispatch ctx, the
+    /// legacy test entry passes none.
+    async fn tx_execute_inner(
+        &self,
+        session: &Session,
+        query_version: u32,
+        db_name: &str,
+        tx_handle: u64,
+        batch: BatchRequest,
         client_rid: Option<u32>,
     ) -> DbResponse {
         if let Err(e) = crate::version::check_query_lang(query_version) {
-            return DbResponse::Error {
-                code: "unsupported_query_version".into(),
-                message: e.to_string(),
-            };
+            return crate::db_handler::db_error_response(
+                "unsupported_query_version",
+                e.to_string(),
+            );
         }
 
         // R3-2b — an online-export operation is NEVER valid inside an
@@ -294,12 +298,11 @@ impl ShamirDbHandler {
             if let Some(refusal) = super::export_gate::scram_superuser_refusal(session) {
                 return refusal;
             }
-            return DbResponse::Error {
-                code: "online_export_invalid_form".into(),
-                message: "online export operations require a standalone, \
-                          nontransactional, top-level single-operation batch"
-                    .into(),
-            };
+            return crate::db_handler::db_error_response(
+                "online_export_invalid_form",
+                "online export operations require a standalone, \
+                          nontransactional, top-level single-operation batch",
+            );
         }
 
         if let Some(resp) = read_only_tx_write_gate(self.node_mode, &batch) {
@@ -335,10 +338,10 @@ impl ShamirDbHandler {
                 _ => None,
             };
             if let Some(op) = control_op {
-                return DbResponse::Error {
-                    code: "invalid_request".into(),
-                    message: format!("{op} is not allowed inside a transactional batch"),
-                };
+                return crate::db_handler::db_error_response(
+                    "invalid_request",
+                    format!("{op} is not allowed inside a transactional batch"),
+                );
             }
             let name = visit.entry.op.activity_name();
             match seen_op {
@@ -362,10 +365,10 @@ impl ShamirDbHandler {
             _ => "write",
         };
         if batch.visibility_wait.is_some() || nested_visibility_wait {
-            return DbResponse::Error {
-                code: "validation".into(),
-                message: "visibility_wait is commit-only; use TxCommit".into(),
-            };
+            return crate::db_handler::db_error_response(
+                "validation",
+                "visibility_wait is commit-only; use TxCommit",
+            );
         }
 
         // Admin / auth gate. An explicit 4-op allowlist (`List`,
@@ -377,32 +380,42 @@ impl ShamirDbHandler {
             for visit in
                 BatchTreeVisitor::new(&batch.queries).filter(|visit| visit.body_depth().is_none())
             {
-                let (alias, entry) = (visit.alias, visit.entry);
+                let (alias, entry) = (visit.op.0.to_string(), visit.entry);
                 if entry.op.is_admin() && !is_coarse_admin_gate_exempt(&entry.op) {
-                    return DbResponse::Error {
-                        code: "permission_denied".into(),
-                        message: format!("query '{}' requires superuser (admin/auth op)", alias),
-                    };
+                    return crate::db_handler::db_error_response(
+                        "permission_denied",
+                        format!("query '{}' requires superuser (admin/auth op)", alias),
+                    );
                 }
             }
         }
 
         // Destructive-op HMAC gate (same "did you mean it" guard as `execute`).
         if let Err((alias, code, message)) = check_destructive_hmacs(session, db_name, &batch) {
-            return DbResponse::Error {
-                code: code.into(),
-                message: format!("query '{}': {}", alias, message),
-            };
+            return crate::db_handler::db_error_response(
+                code,
+                format!("query '{}': {}", alias, message),
+            );
         }
+
+        // Missing scopes are refused before any admission.
+        let actor = super::handler::session_actor(session);
+        if let Some(refusal) = scope_fence::preflight(&self.db, db_name, &actor, &batch).await {
+            return refusal;
+        }
+        let batch = scope_fence::with_control_fences(&batch, None).unwrap_or(batch);
 
         // Take admission after preflight and before acquiring the tx context.
         // Share the leaf classification with stateless Execute, not its
         // backup-control exemption: TxExecute previously enrolled CancelBackup.
         // Commit takes its own admission when staged writes land.
-        let maintenance = if BatchTreeVisitor::new(&batch.queries)
-            .any(|visit| super::execute::op_needs_maintenance_admission(&visit.entry.op))
-        {
-            self.maintenance_admission().await
+        let writes = BatchTreeVisitor::new(&batch.queries)
+            .any(|visit| super::execute::op_needs_maintenance_admission(&visit.entry.op));
+        let admission = if writes {
+            match self.admit_write().await {
+                Ok(admission) => Some(admission),
+                Err(()) => return server_busy_response(),
+            }
         } else {
             None
         };
@@ -437,60 +450,69 @@ impl ShamirDbHandler {
         {
             Ok(acquired) => acquired,
             Err(TxRegistryError::TxNotFound) => {
-                return DbResponse::Error {
-                    code: "tx_not_found".into(),
-                    message: format!("no open transaction for handle {}", tx_handle),
-                }
+                return crate::db_handler::db_error_response(
+                    "tx_not_found",
+                    format!("no open transaction for handle {}", tx_handle),
+                );
             }
             Err(_) => {
-                return DbResponse::Error {
-                    code: "tx_forbidden".into(),
-                    message: "transaction handle does not belong to this session".into(),
-                }
+                return crate::db_handler::db_error_response(
+                    "tx_forbidden",
+                    "transaction handle does not belong to this session",
+                )
             }
         };
 
         if it.remaining_lifetime().is_zero() {
             self.tx_registry.remove_owned(tx_handle, &it);
             drop(it);
-            return DbResponse::Error {
-                code: "tx_expired".into(),
-                message: "interactive transaction exceeded its absolute lifetime".into(),
-            };
+            return crate::db_handler::db_error_response(
+                "tx_expired",
+                "interactive transaction exceeded its absolute lifetime",
+            );
         }
         // Preserve wire limits: the exact remaining lifetime is passed below,
         // after acquiring the context lock, so lock contention cannot renew it.
 
         // The handle is pinned to one (db, repo); every TxExecute must match.
         if it.db() != db_name {
-            return DbResponse::Error {
-                code: "tx_wrong_db".into(),
-                message: format!("handle pinned to db '{}', got '{}'", it.db(), db_name),
-            };
+            return crate::db_handler::db_error_response(
+                "tx_wrong_db",
+                format!("handle pinned to db '{}', got '{}'", it.db(), db_name),
+            );
         }
-        for r in shamir_query_types::batch::distinct_repos(&batch.queries) {
-            if r != it.repo() {
-                return DbResponse::Error {
-                    code: "tx_wrong_repo".into(),
-                    message: format!(
-                        "TxExecute targets repo '{}' but the handle is pinned to '{}'",
-                        r,
-                        it.repo()
-                    ),
-                };
+        // Before the binding check: a client holding the replaced repository's
+        // dictionary must learn that it is stale.
+        if let Some((refusal, repo_gone)) = scope_fence::stale_tx_scope(
+            &self.db,
+            db_name,
+            it.repo(),
+            &batch.scopes,
+            it.bound_repo(),
+        ) {
+            if repo_gone {
+                self.tx_registry.remove_owned(tx_handle, &it);
             }
+            drop(it);
+            return refusal;
+        }
+        if let Some(reason) = super::tx_binding::tx_execute_binding_refusal(
+            &self.db,
+            db_name,
+            it.repo(),
+            shamir_query_types::batch::distinct_repos(&batch.queries),
+            it.bound_repo(),
+        )
+        .await
+        {
+            self.tx_registry.remove_owned(tx_handle, &it);
+            drop(it);
+            return crate::db_handler::db_error_response("tx_wrong_repo", reason);
         }
 
-        let slot = if maintenance.is_some() {
-            match self.try_owned_mutation_slot() {
-                Ok(slot) => Some(slot),
-                Err(()) => return server_busy_response(),
-            }
-        } else {
-            None
-        };
-        let spawn_owned = slot.is_some();
-        let actor = super::handler::session_actor(session);
+        let cancel = Arc::clone(_in_flight.cancel_handle());
+        abandon_with_session(&cancel, self.session_store.as_ref(), session);
+        let engine_cancel = Arc::clone(&cancel);
         let repo_observer = self
             .audit
             .as_ref()
@@ -500,30 +522,34 @@ impl ShamirDbHandler {
         let policy = self.execution_policy();
         let max_tx_bytes = self.tx_limits.max_tx_bytes;
         let execute = async move {
-            let (_slot, _maintenance, _in_flight, _lease) = (slot, maintenance, _in_flight, _lease);
+            let (_admission, _in_flight, _lease) = (admission, _in_flight, _lease);
             let exec = {
                 let mut guard = it.ctx().lock().await;
                 match guard.as_mut() {
                     Some(tx) => {
-                        let r = db
-                            .tx_execute_with_policy_and_budget_and_repo_observer(
+                        let r = on_heap(|| {
+                            db.tx_execute_with_options(
                                 actor,
                                 it.db(),
                                 &batch,
                                 tx,
-                                policy,
-                                Some(it.remaining_lifetime()),
-                                repo_observer,
+                                shamir_db::TxExecOptions {
+                                    policy,
+                                    deadline_cap: Some(it.remaining_lifetime()),
+                                    repo_admin_observer: repo_observer,
+                                    cancel: Some(engine_cancel),
+                                },
                             )
-                            .await;
+                        })
+                        .await;
                         // Measure staged size INSIDE the same lock as the engine call.
                         r.map(|resp| (resp, guard.as_ref().map_or(0, |tx| tx.staged_bytes())))
                     }
                     None => {
-                        return DbResponse::Error {
-                            code: "tx_not_found".into(),
-                            message: format!("no open transaction for handle {}", tx_handle),
-                        }
+                        return crate::db_handler::db_error_response(
+                            "tx_not_found",
+                            format!("no open transaction for handle {}", tx_handle),
+                        );
                     }
                 }
             };
@@ -535,20 +561,24 @@ impl ShamirDbHandler {
                         // client.
                         tx_registry.remove_owned(tx_handle, &it);
                         drop(it);
-                        return DbResponse::Error {
-                            code: "tx_too_large".into(),
-                            message: format!(
+                        return crate::db_handler::db_error_response(
+                            "tx_too_large",
+                            format!(
                                 "interactive transaction exceeded max_tx_bytes ({} > {})",
                                 staged_bytes, max_tx_bytes
                             ),
-                        };
+                        );
                     }
                     DbResponse::TxBatch { response }
                 }
                 Err(e) => {
+                    // Cancelled: the caller is gone, and a half-staged batch
+                    // must not be committed by a resumed connection.
                     if matches!(
                         &e,
-                        BatchError::ExecutionTimedOut { .. } | BatchError::LimitExceeded { .. }
+                        BatchError::ExecutionTimedOut { .. }
+                            | BatchError::LimitExceeded { .. }
+                            | BatchError::Cancelled
                     ) {
                         tx_registry.remove_owned(tx_handle, &it);
                         drop(it);
@@ -558,15 +588,24 @@ impl ShamirDbHandler {
             }
         };
 
-        if spawn_owned {
-            // Admin can write directly, not just stage changes. The task owns
-            // admission and the bounded slot through execution and cleanup.
-            // fire-and-forget: detached by design if the reply waiter is dropped.
+        if writes {
+            // A write runs on a task shutdown waits for: the connection's
+            // request task is aborted. Admin writes directly, not just stages.
+            // The task owns admission through execution.
+            // fire-and-forget: detached by design if the reply waiter is dropped,
+            // which asks it to start no further operation.
             match self.owned_mutation_tasks().spawn(execute) {
-                Some(worker) => worker.await.unwrap_or_else(|_| DbResponse::Error {
-                    code: "internal_error".into(),
-                    message: "cannot complete database request".into(),
-                }),
+                Some(worker) => {
+                    let disconnect_cancel = DisconnectCancel::new(cancel);
+                    let joined = worker.await;
+                    disconnect_cancel.disarm();
+                    joined.unwrap_or_else(|_| {
+                        crate::db_handler::db_error_response(
+                            "internal_error",
+                            "cannot complete database request",
+                        )
+                    })
+                }
                 // Shutdown closed worker admission; refuse instead of starting
                 // work the flush cannot wait for.
                 None => server_busy_response(),
@@ -612,40 +651,48 @@ impl ShamirDbHandler {
         let it = match self.tx_registry.get_owned(tx_handle, &session.session_id) {
             Ok(it) => it,
             Err(TxRegistryError::TxNotFound) => {
-                return DbResponse::Error {
-                    code: "tx_not_found".into(),
-                    message: format!("no open transaction for handle {}", tx_handle),
-                }
+                return crate::db_handler::db_error_response(
+                    "tx_not_found",
+                    format!("no open transaction for handle {}", tx_handle),
+                );
             }
             Err(_) => {
-                return DbResponse::Error {
-                    code: "tx_forbidden".into(),
-                    message: "transaction handle does not belong to this session".into(),
-                }
+                return crate::db_handler::db_error_response(
+                    "tx_forbidden",
+                    "transaction handle does not belong to this session",
+                )
             }
         };
         if it.db() != db_name {
-            return DbResponse::Error {
-                code: "tx_wrong_db".into(),
-                message: format!("handle pinned to db '{}', got '{}'", it.db(), db_name),
-            };
+            return crate::db_handler::db_error_response(
+                "tx_wrong_db",
+                format!("handle pinned to db '{}', got '{}'", it.db(), db_name),
+            );
         }
 
         // RV-SERVER-C73466A7: a read-only node must never land staged
         // writes. The commit is refused ONLY when the tx actually staged a
         // write; a read-only (snapshot) tx commits normally.
-        let staged_bytes = {
+        let (staged_bytes, rollback_only) = {
             let guard = it.ctx().lock().await;
-            guard.as_ref().map_or(0, |tx| tx.staged_bytes())
+            guard
+                .as_ref()
+                .map_or((0, false), |tx| (tx.staged_bytes(), tx.is_rollback_only()))
         };
+        // Refused while still parked, so the client can roll the handle back.
+        if rollback_only {
+            return super::cursor_handlers::error_response(
+                &shamir_db::query::batch::rollback_only_error(),
+            );
+        }
         if self.node_mode == NodeMode::ReadOnly && staged_bytes > 0 {
-            return DbResponse::Error {
-                code: "read_only_replica".into(),
-                message: format!(
+            return crate::db_handler::db_error_response(
+                "read_only_replica",
+                format!(
                     "transaction has staged writes ({} bytes); this node is a read-only replica",
                     staged_bytes
                 ),
-            };
+            );
         }
 
         // Commit observation guard (R4b-1): the handle leaves `open` here —
@@ -658,10 +705,10 @@ impl ShamirDbHandler {
         let _commit_guard = match self.tx_registry.begin_commit(tx_handle, &it) {
             Some(guard) => guard,
             None => {
-                return DbResponse::Error {
-                    code: "tx_not_found".into(),
-                    message: format!("no open transaction for handle {}", tx_handle),
-                }
+                return crate::db_handler::db_error_response(
+                    "tx_not_found",
+                    format!("no open transaction for handle {}", tx_handle),
+                );
             }
         };
 
@@ -671,10 +718,10 @@ impl ShamirDbHandler {
             Ok(wait) => wait,
             Err(e) => {
                 drop(it);
-                return DbResponse::Error {
-                    code: "visibility_wait_invalid".into(),
-                    message: e.to_string(),
-                };
+                return crate::db_handler::db_error_response(
+                    "visibility_wait_invalid",
+                    e.to_string(),
+                );
             }
         };
         let actor = super::handler::session_actor(session);
@@ -695,10 +742,10 @@ impl ShamirDbHandler {
         {
             let err = BatchError::query_coded("", "access_denied", e.to_string());
             cleanup.release_now().await;
-            return DbResponse::Error {
-                code: super::handler::error_code(&err).to_string(),
-                message: err.to_string(),
-            };
+            return crate::db_handler::db_error_response(
+                super::handler::error_code(&err).to_string(),
+                err.to_string(),
+            );
         }
         let release = Arc::clone(&cleanup.release);
         let commit = match cleanup.disarm() {
@@ -726,10 +773,10 @@ impl ShamirDbHandler {
         drop(it);
         match commit {
             Ok(transaction) => DbResponse::TxCommitted { transaction },
-            Err(e) => DbResponse::Error {
-                code: super::handler::error_code(&e).to_string(),
-                message: e.to_string(),
-            },
+            Err(e) => crate::db_handler::db_error_response(
+                super::handler::error_code(&e).to_string(),
+                e.to_string(),
+            ),
         }
     }
 
@@ -744,23 +791,23 @@ impl ShamirDbHandler {
         let it = match self.tx_registry.get_owned(tx_handle, &session.session_id) {
             Ok(it) => it,
             Err(TxRegistryError::TxNotFound) => {
-                return DbResponse::Error {
-                    code: "tx_not_found".into(),
-                    message: format!("no open transaction for handle {}", tx_handle),
-                }
+                return crate::db_handler::db_error_response(
+                    "tx_not_found",
+                    format!("no open transaction for handle {}", tx_handle),
+                );
             }
             Err(_) => {
-                return DbResponse::Error {
-                    code: "tx_forbidden".into(),
-                    message: "transaction handle does not belong to this session".into(),
-                }
+                return crate::db_handler::db_error_response(
+                    "tx_forbidden",
+                    "transaction handle does not belong to this session",
+                )
             }
         };
         if it.db() != db_name {
-            return DbResponse::Error {
-                code: "tx_wrong_db".into(),
-                message: format!("handle pinned to db '{}', got '{}'", it.db(), db_name),
-            };
+            return crate::db_handler::db_error_response(
+                "tx_wrong_db",
+                format!("handle pinned to db '{}', got '{}'", it.db(), db_name),
+            );
         }
         // Identity-checked removal (R4b-1): if the reaper already took the
         // tx and another one was re-registered under the same per-repo id,
@@ -789,7 +836,7 @@ impl ShamirDbHandler {
         tx_handle: u64,
         batch: BatchRequest,
     ) -> DbResponse {
-        self.tx_execute_with_rid(session, query_version, db_name, tx_handle, batch, None)
+        self.tx_execute_inner(session, query_version, db_name, tx_handle, batch, None)
             .await
     }
 }

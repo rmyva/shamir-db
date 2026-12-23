@@ -37,11 +37,10 @@
 //! `QueryValue::Null` (`visit_none` / `visit_unit`), so no fix is needed.
 
 use shamir_connect::server::session::Session;
-use shamir_connect::server::SessionOrigin;
 use shamir_db::query::batch::{BatchOp, BatchRequest};
 use shamir_query_types::admin::StartExportOp;
 use shamir_query_types::batch::BatchTreeVisitor;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::{QueryRecord, TypedReplyDto};
 
 use crate::db_handler::handler::DbResponse;
 
@@ -97,25 +96,20 @@ pub(crate) fn export_dispatch<'a>(
     Ok(Some(dispatch))
 }
 
-/// SCRAM + session-superuser gate for the export surface.
+/// Session-superuser gate for the export surface (every session is
+/// SCRAM-authenticated).
 ///
-/// `Some(refusal)` when the session is not SCRAM-authenticated or does
-/// not carry the superuser flag; the message is fixed and names neither
-/// the user, the origin, nor any other session detail. `ExportStatus` is
+/// `Some(refusal)` when the session does not carry the superuser flag; the
+/// message is fixed and names neither the user nor any other session
+/// detail. `ExportStatus` is
 /// gated identically to `StartExport` / `CancelExport` — the visibility
 /// of job state is privileged even though the operation is read-only.
 pub(crate) fn scram_superuser_refusal(session: &Session) -> Option<DbResponse> {
-    if !matches!(session.origin, SessionOrigin::Scram) {
-        return Some(DbResponse::Error {
-            code: "permission_denied".into(),
-            message: "online export operations require a SCRAM session".into(),
-        });
-    }
     if !session.permissions.is_superuser {
-        return Some(DbResponse::Error {
-            code: "permission_denied".into(),
-            message: "online export operations require superuser".into(),
-        });
+        return Some(crate::db_handler::db_error_response(
+            "permission_denied",
+            "online export operations require superuser",
+        ));
     }
     None
 }
@@ -178,44 +172,24 @@ fn export_dispatch_form<'a>(
 /// The single atomic form refusal. Fixed code and message; no alias, no
 /// database name, no path, no peer text.
 fn form_refusal() -> Box<DbResponse> {
-    Box::new(DbResponse::Error {
-        code: "online_export_invalid_form".into(),
-        message: "online export operations require a standalone, \
-                  nontransactional, top-level single-operation batch"
-            .into(),
-    })
+    Box::new(crate::db_handler::db_error_response(
+        "online_export_invalid_form",
+        "online export operations require a standalone, \
+                  nontransactional, top-level single-operation batch",
+    ))
 }
 
 /// Typed "export root not configured" refusal — the stable
 /// `online_export_not_configured` code, shared by start / status / cancel.
 pub(crate) fn not_configured_refusal() -> DbResponse {
-    DbResponse::Error {
-        code: "online_export_not_configured".into(),
-        message: "online export is not configured on this server".into(),
-    }
+    crate::db_handler::db_error_response(
+        "online_export_not_configured",
+        "online export is not configured on this server",
+    )
 }
 
-/// Encode a typed export receipt DTO (`ExportStartReceipt`,
-/// `ExportStatusReceipt`, `ExportCancelReceipt`) into a [`QueryValue`]
-/// via the wire msgpack codec (`to_vec_named` → `from_slice`), the same
-/// round-trip the admin dispatch surface uses for DTO-valued admin
-/// results.
-///
-/// Errors are internal encoding failures only (the DTOs are plain maps of
-/// scalars); they surface as the fixed `internal_error` code with a
-/// static message. See the module docs for the checked null behavior.
-pub(crate) fn receipt_value(
-    receipt: &impl serde::Serialize,
-) -> Result<QueryValue, Box<DbResponse>> {
-    let bytes = rmp_serde::to_vec_named(receipt).map_err(|_| internal_refusal())?;
-    rmp_serde::from_slice::<QueryValue>(&bytes).map_err(|_| internal_refusal())
-}
-
-/// The fixed internal-error response used only for impossible codec
-/// failures; it carries no detail.
-fn internal_refusal() -> Box<DbResponse> {
-    Box::new(DbResponse::Error {
-        code: "internal_error".into(),
-        message: "failed to encode the online export response".into(),
-    })
+/// Encode typed export results once as a typed record value; it serializes as
+/// the numeric `{reply_type_id: payload}` envelope.
+pub(crate) fn typed_receipt(record: TypedReplyDto) -> QueryRecord {
+    QueryRecord::TypedReply(Box::new(record))
 }

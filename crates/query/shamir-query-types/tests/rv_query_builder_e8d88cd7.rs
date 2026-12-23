@@ -11,13 +11,13 @@
 
 use shamir_collections::new_map;
 use shamir_query_types::batch::{BatchLimits, BatchPlanner, EdgeKind, QueryEntry};
-use shamir_query_types::filter::{Filter, FilterValue};
-use shamir_query_types::read::{GroupBy, ReadQuery};
+use shamir_query_types::filter::{FieldId, Filter, FilterValue, IdPath};
+use shamir_query_types::read::{GroupBy, NavStep, OpSlot, ReadQuery};
 use shamir_query_types::ResultEncoding;
 
 #[test]
 fn result_encoding_is_exported_at_crate_root() {
-    assert_eq!(ResultEncoding::default(), ResultEncoding::Name);
+    assert_eq!(ResultEncoding::default(), ResultEncoding::Id);
 }
 
 /// A read whose only reference to producer alias `a` sits inside a HAVING
@@ -31,35 +31,39 @@ fn result_encoding_is_exported_at_crate_root() {
 #[test]
 fn rv_query_builder_e8d88cd7_having_only_query_ref_plans_dataflow_edge() {
     let producer = ReadQuery::new("events");
-    let consumer = ReadQuery::new("orders").group_by(GroupBy::new(["uid"]).having(Filter::Eq {
-        field: vec!["total".to_string()],
-        value: FilterValue::QueryRef {
-            alias: "producer".to_string(),
-            path: Some("[].sum".to_string()),
-        },
-    }));
+    let consumer = ReadQuery::new("orders").group_by(
+        GroupBy::new([IdPath::new(vec![FieldId::new(2).unwrap()]).unwrap()]).having(Filter::Eq {
+            field: shamir_query_types::read::FieldTarget::Source(
+                IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap(),
+            ),
+            value: FilterValue::query_ref_with_path(
+                OpSlot(0),
+                vec![NavStep::All, NavStep::Field(FieldId::new(1).unwrap())],
+            ),
+        }),
+    );
 
     let mut queries = new_map();
-    queries.insert("producer".to_string(), QueryEntry::from(producer));
-    queries.insert("consumer".to_string(), QueryEntry::from(consumer));
+    queries.insert(OpSlot(0), QueryEntry::from(producer));
+    queries.insert(OpSlot(1), QueryEntry::from(consumer));
 
     let plan = BatchPlanner::plan(&queries, &BatchLimits::default())
         .expect("HAVING-only `$query` reference to a known alias must plan");
 
     let deps = plan
         .dependencies
-        .get("consumer")
+        .get(&OpSlot(1))
         .expect("consumer entry present in plan");
     assert!(
-        deps.contains("producer"),
+        deps.contains(&OpSlot(0)),
         "HAVING-only reference must create a dependency on `producer`, got {:?}",
         deps
     );
 
     let provenance = plan
         .edge_provenance
-        .get("consumer")
-        .and_then(|p| p.get("producer"))
+        .get(&OpSlot(1))
+        .and_then(|p| p.get(&OpSlot(0)))
         .copied()
         .expect("producer edge must carry provenance");
     assert_eq!(

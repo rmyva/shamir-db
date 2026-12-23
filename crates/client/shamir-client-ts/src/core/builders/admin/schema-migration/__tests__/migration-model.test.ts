@@ -29,7 +29,9 @@
 import { describe, it, expect } from 'vitest';
 
 import { migrationDdl, schemaMigration } from '../model/index.js';
+import { schemaMigrationSubmission } from '../wire.js';
 import { ApplicationMigrationSet, MigrationError } from '../index.js';
+import { MigrationDictionaries, PinnedFieldDictionary } from '../canonical/dictionary.js';
 import type {
   SchemaMigrationOp,
   SchemaMigrationBody,
@@ -40,6 +42,25 @@ import type {
 } from '../../../../types/schema/migration-body.js';
 
 // ── local helpers (pure, no client, no fixture) ─────────────────────
+
+/** Hash-based deterministic field id — mirrors the Rust test's `ddl_fid`. */
+function ddlFid(name: string): bigint {
+  let hash = 0xcbf2_9ce4_8422_2325n;
+  for (const byte of new TextEncoder().encode(name)) {
+    hash ^= BigInt(byte);
+    hash = (hash * 0x0000_0100_0000_01b3n) & 0xffff_ffff_ffff_ffffn;
+  }
+  return hash;
+}
+
+/** Pin the given DDL path spellings for repo "main" so field-path-bearing
+ * bodies canonicalize (FK1 §11 fail-closed mirror). */
+function pinnedDicts(...spellings: string[]): MigrationDictionaries {
+  return new MigrationDictionaries().pin(
+    'main',
+    PinnedFieldDictionary.fromPairs(spellings.map((s) => [ddlFid(s), s] as const)),
+  );
+}
 
 /** Narrow a union op to its `create_index` payload without casts. */
 function createIndexPayload(op: SchemaMigrationOp): MigrationCreateIndexPayload {
@@ -432,7 +453,7 @@ describe('follow-up — own __proto__ map anywhere in the body is refused', () =
     );
   });
 
-  it('a marker-free plain map in one_of passes both boundaries (positive control)', () => {
+  it('a marker-free plain map in one_of passes the model boundary but the canonical boundary refuses (Rust oracle: ddl.rs refuses one_of)', () => {
     const rule: MigrationFieldRuleDto = {
       path: ['col'],
       type: 'int',
@@ -441,11 +462,14 @@ describe('follow-up — own __proto__ map anywhere in the body is refused', () =
     expect(() =>
       schemaMigration('pos', 1n, 'clean map', [migrationDdl.setTableSchema('t', [rule])]),
     ).not.toThrow();
-    expect(() =>
-      new ApplicationMigrationSet([
-        schemaMigration('pos', 1n, 'clean map', [migrationDdl.setTableSchema('t', [rule])]),
-      ]),
-    ).not.toThrow();
+    // A set may hold it as applied history; it is refused as a new migration.
+    const set = new ApplicationMigrationSet(
+      [schemaMigration('pos', 1n, 'clean map', [migrationDdl.setTableSchema('t', [rule])])],
+      pinnedDicts('col'),
+    );
+    expect(() => set.requireApplicable(1n)).toThrow(
+      /one_of is not admitted in the canonical encoding/,
+    );
   });
 });
 
@@ -453,12 +477,12 @@ describe('follow-up — own __proto__ map anywhere in the body is refused', () =
 
 describe('positive flow — cloned bodies / set entry copies accepted, checksum unchanged', () => {
   it('a set entry body copy is accepted by another set with an identical checksum', () => {
-    const first = new ApplicationMigrationSet([lowerBody('a', 1), lowerBody('b', 2)]);
+    const first = new ApplicationMigrationSet([lowerBody('a', 1), lowerBody('b', 2)], pinnedDicts('col'));
     const entries = first.entries;
     expect(entries.map((e) => e.ordinal)).toEqual([1n, 2n]);
 
     // The set hands out defensive copies; those copies feed a SECOND set.
-    const second = new ApplicationMigrationSet(entries.map((e) => e.body));
+    const second = new ApplicationMigrationSet(entries.map((e) => e.body), pinnedDicts('col'));
     expect(second.length).toBe(2);
 
     const secondEntries = second.entries;
@@ -472,8 +496,84 @@ describe('positive flow — cloned bodies / set entry copies accepted, checksum 
     const body = schemaMigration('solo', 7n, 'solo', [
       migrationDdl.createIndex('idx', 't', [['col']], { index_type: 'functional', functional_op: 'lower' }),
     ]);
-    const direct = new ApplicationMigrationSet([{ ...body, metadata: { ...body.metadata, ordinal: 1n } }]);
-    const viaClone = new ApplicationMigrationSet([schemaMigration('solo', 1n, 'solo', body.operations)]);
+    const direct = new ApplicationMigrationSet(
+      [{ ...body, metadata: { ...body.metadata, ordinal: 1n } }],
+      pinnedDicts('col'),
+    );
+    const viaClone = new ApplicationMigrationSet(
+      [schemaMigration('solo', 1n, 'solo', body.operations)],
+      pinnedDicts('col'),
+    );
     expect(Array.from(viaClone.entries[0].checksum)).toEqual(Array.from(direct.entries[0].checksum));
+  });
+});
+
+// ── numeric wire lowering: set_table_schema / add_schema_rule rule paths ──
+
+describe('numeric wire lowering — set_table_schema / add_schema_rule rule paths (fkts31)', () => {
+  /** Narrow the submission ops to { operation, payload } without casts inline. */
+  function wireOps(
+    submission: ReturnType<typeof schemaMigrationSubmission>,
+  ): readonly { operation: string; payload: Record<string, unknown> }[] {
+    return submission.operations as unknown as readonly {
+      operation: string;
+      payload: Record<string, unknown>;
+    }[];
+  }
+
+  it('set_table_schema schema[].path and add_schema_rule rule.path lower to FieldIds', () => {
+    const rule: MigrationFieldRuleDto = { path: ['col'], type: 'int' };
+    const body = rawBody([
+      migrationDdl.setTableSchema('t', [rule]),
+      migrationDdl.addSchemaRule('t', rule),
+    ]);
+    const submission = schemaMigrationSubmission(body, new Uint8Array(32), pinnedDicts('col'));
+    const ops = wireOps(submission);
+
+    const setTable = ops.find((op) => op.operation === 'set_table_schema');
+    expect(setTable).toBeDefined();
+    const schema = setTable!.payload['schema'] as Record<string, unknown>[];
+    expect(schema).toHaveLength(1);
+    expect(schema[0]!['path']).toEqual([ddlFid('col')]);
+
+    const addRule = ops.find((op) => op.operation === 'add_schema_rule');
+    expect(addRule).toBeDefined();
+    const ruleOut = addRule!.payload['rule'] as Record<string, unknown>;
+    expect(ruleOut['path']).toEqual([ddlFid('col')]);
+  });
+
+  it('a two-segment rule path lowers every segment through the pin', () => {
+    const rule: MigrationFieldRuleDto = { path: ['col', 'col2'], type: 'int' };
+    const body = rawBody([
+      migrationDdl.setTableSchema('t', [rule]),
+      migrationDdl.addSchemaRule('t', rule),
+    ]);
+    const submission = schemaMigrationSubmission(
+      body,
+      new Uint8Array(32),
+      pinnedDicts('col', 'col2'),
+    );
+    const addRule = wireOps(submission).find((op) => op.operation === 'add_schema_rule');
+    expect((addRule!.payload['rule'] as Record<string, unknown>)['path']).toEqual([
+      ddlFid('col'),
+      ddlFid('col2'),
+    ]);
+  });
+
+  it('an unpinned spelling fails closed with the not-pinned diagnostic', () => {
+    const rule: MigrationFieldRuleDto = { path: ['col'], type: 'int' };
+    const body = rawBody([migrationDdl.setTableSchema('t', [rule])]);
+    expect(() =>
+      schemaMigrationSubmission(body, new Uint8Array(32), pinnedDicts('other')),
+    ).toThrow(/not pinned/);
+  });
+
+  it('the create_index arm still lowers (regression pin)', () => {
+    const body = rawBody([migrationDdl.createIndex('idx', 't', [['col']])]);
+    const submission = schemaMigrationSubmission(body, new Uint8Array(32), pinnedDicts('col'));
+    const createIndex = wireOps(submission).find((op) => op.operation === 'create_index');
+    expect(createIndex).toBeDefined();
+    const fields = createIndex!.payload['fields'] as readonly (readonly (number | bigint)[])[];
+    expect(fields[0]).toEqual([ddlFid('col')]);
   });
 });

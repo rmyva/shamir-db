@@ -13,13 +13,15 @@
 
 use std::sync::Arc;
 
+use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::{filter, write};
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath, OpSlot};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
 use shamir_types::access::Actor;
 use shamir_types::core::interner::InternerKey;
-use shamir_types::mpack;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::InnerValue;
 
@@ -43,11 +45,37 @@ async fn key_id(tbl: &TableManager, name: &str) -> u64 {
     }
 }
 
-fn fts_index_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+/// Builder scope over the fixture dictionary (`title`, `body`), resolved
+/// from the table's actual interner ids (FK1).
+async fn docs_scope(tbl: &TableManager) -> std::rc::Rc<dyn FieldResolver> {
+    let title = key_id(tbl, "title").await;
+    let body = key_id(tbl, "body").await;
+    // key_id may introduce brand-new interner entries (`TouchInd::New`);
+    // persist the actual interner so the ids survive publication.
+    tbl.interner().persist().await.unwrap();
+    let pairs = [
+        (
+            "title",
+            FieldId::new(title).expect("nonzero fixture field id"),
+        ),
+        (
+            "body",
+            FieldId::new(body).expect("nonzero fixture field id"),
+        ),
+    ];
+    std::rc::Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
+
+/// One-segment `IdPath` over an interned field id (FK1).
+fn single_path(id: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(id).expect("nonzero id")]).expect("nonempty path")
+}
+
+fn fts_index_op(name: &str, table: &str, field: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![single_path(field)],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -90,12 +118,20 @@ async fn two_fts_indexes_different_fields_one_insert_doc_count_and_sum_doc_len_c
 
     // Create TWO FTS indexes on DIFFERENT fields — both exist BEFORE any tx stages.
     // Field lengths differ: "quick" = 1 word, "the quick brown fox" = 4 words.
-    tbl.create_index_v2(&fts_index_op("title_fts", "docs", "title"))
-        .await
-        .unwrap();
-    tbl.create_index_v2(&fts_index_op("body_fts", "docs", "body"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&fts_index_op(
+        "title_fts",
+        "docs",
+        key_id(&tbl, "title").await,
+    ))
+    .await
+    .unwrap();
+    tbl.create_index_v2(&fts_index_op(
+        "body_fts",
+        "docs",
+        key_id(&tbl, "body").await,
+    ))
+    .await
+    .unwrap();
 
     // Snapshot both backends' stats BEFORE the tx (backfill found nothing).
     let backend1 = tbl
@@ -123,14 +159,17 @@ async fn two_fts_indexes_different_fields_one_insert_doc_count_and_sum_doc_len_c
 
     // Insert ONE document with BOTH fields populated, different lengths.
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let scope = docs_scope(&tbl).await;
     let op = write::insert("docs")
-        .rows([mpack!({
-            "title": "quick",           // 1 token, doc_len = 1
-            "body": "the quick brown fox", // 4 tokens, doc_len = 4
-        })])
-        .build();
+        .rows([doc()
+            .set("title", "quick")
+            .unwrap()
+            .set("body", "the quick brown fox")
+            .unwrap()])
+        .build(scope.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(result.affected, 1);
@@ -195,23 +234,34 @@ async fn two_fts_indexes_update_one_field_only_owner_stats_change() {
     let _body_key = key_id(&tbl, "body").await;
 
     // Create TWO FTS indexes on DIFFERENT fields.
-    tbl.create_index_v2(&fts_index_op("title_fts", "docs", "title"))
-        .await
-        .unwrap();
-    tbl.create_index_v2(&fts_index_op("body_fts", "docs", "body"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&fts_index_op(
+        "title_fts",
+        "docs",
+        key_id(&tbl, "title").await,
+    ))
+    .await
+    .unwrap();
+    tbl.create_index_v2(&fts_index_op(
+        "body_fts",
+        "docs",
+        key_id(&tbl, "body").await,
+    ))
+    .await
+    .unwrap();
 
     // Insert ONE document with BOTH fields populated, different lengths.
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let scope = docs_scope(&tbl).await;
     let op = write::insert("docs")
-        .rows([mpack!({
-            "title": "quick",           // 1 token, doc_len = 1
-            "body": "the quick brown fox", // 4 tokens, doc_len = 4
-        })])
-        .build();
+        .rows([doc()
+            .set("title", "quick")
+            .unwrap()
+            .set("body", "the quick brown fox")
+            .unwrap()])
+        .build(scope.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(result.affected, 1);
@@ -243,17 +293,20 @@ async fn two_fts_indexes_update_one_field_only_owner_stats_change() {
 
     // Stage a NEW tx, update ONLY the `title` field to different text.
     let interner = tbl.interner().get().await.unwrap();
-    let refs = new_map();
+    let refs: shamir_types::types::common::TMap<OpSlot, shamir_query_types::read::QueryResult> =
+        new_map();
     let ctx = FilterContext::new(interner, &refs);
 
     let (mut tx2, _guard2) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let scope = docs_scope(&tbl).await;
     let op2 = write::update("docs")
-        .set(mpack!({ "title": "hello world" })) // 2 tokens, doc_len = 2
+        .set(doc().set("title", "hello world").unwrap()) // 2 tokens, doc_len = 2
+        .scoped(scope)
         .build()
-        .unwrap();
+        .expect("update lowers through scope");
 
     let result2 = tbl
-        .execute_update_tx(&op2, &ctx, &mut tx2, None, &Actor::System)
+        .execute_update_tx(&op2, &ctx, &mut tx2, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(result2.affected, 1);
@@ -306,9 +359,13 @@ async fn stale_bump_from_dropped_and_recreated_fts_index_not_applied_to_new_inst
     let title_key = key_id(&tbl, "title").await;
 
     // Instance A: title_fts on "title"
-    tbl.create_index_v2(&fts_index_op("title_fts", "docs", "title"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&fts_index_op(
+        "title_fts",
+        "docs",
+        key_id(&tbl, "title").await,
+    ))
+    .await
+    .unwrap();
 
     // Stage an insert against instance A.
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
@@ -319,9 +376,13 @@ async fn stale_bump_from_dropped_and_recreated_fts_index_not_applied_to_new_inst
 
     // ABA: DROP instance A, CREATE a NEW instance B under the SAME name.
     tbl.drop_index2("title_fts", None).await.unwrap();
-    tbl.create_index_v2(&fts_index_op("title_fts", "docs", "title"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&fts_index_op(
+        "title_fts",
+        "docs",
+        key_id(&tbl, "title").await,
+    ))
+    .await
+    .unwrap();
 
     repo.commit_tx(tx).await.expect("commit must succeed");
 
@@ -370,23 +431,34 @@ async fn two_fts_indexes_delete_row_correct_backend_only_decremented() {
     let _body_key = key_id(&tbl, "body").await;
 
     // Create TWO FTS indexes on DIFFERENT fields.
-    tbl.create_index_v2(&fts_index_op("title_fts", "docs", "title"))
-        .await
-        .unwrap();
-    tbl.create_index_v2(&fts_index_op("body_fts", "docs", "body"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&fts_index_op(
+        "title_fts",
+        "docs",
+        key_id(&tbl, "title").await,
+    ))
+    .await
+    .unwrap();
+    tbl.create_index_v2(&fts_index_op(
+        "body_fts",
+        "docs",
+        key_id(&tbl, "body").await,
+    ))
+    .await
+    .unwrap();
 
     // Insert ONE document with BOTH fields populated, different lengths.
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let scope = docs_scope(&tbl).await;
     let op = write::insert("docs")
-        .rows([mpack!({
-            "title": "quick",           // 1 token, doc_len = 1
-            "body": "the quick brown fox", // 4 tokens, doc_len = 4
-        })])
-        .build();
+        .rows([doc()
+            .set("title", "quick")
+            .unwrap()
+            .set("body", "the quick brown fox")
+            .unwrap()])
+        .build(scope.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(result.affected, 1);
@@ -418,7 +490,8 @@ async fn two_fts_indexes_delete_row_correct_backend_only_decremented() {
 
     // Stage a NEW tx, delete the row.
     let interner = tbl.interner().get().await.unwrap();
-    let refs = new_map();
+    let refs: shamir_types::types::common::TMap<OpSlot, shamir_query_types::read::QueryResult> =
+        new_map();
     let ctx = FilterContext::new(interner, &refs);
 
     let (mut tx2, _guard2) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
@@ -428,7 +501,7 @@ async fn two_fts_indexes_delete_row_correct_backend_only_decremented() {
         .unwrap();
 
     let result2 = tbl
-        .execute_delete_tx(&op2, &ctx, &mut tx2, None, &Actor::System)
+        .execute_delete_tx(&op2, &ctx, &mut tx2, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(result2.affected, 1);
@@ -491,12 +564,20 @@ async fn two_fts_indexes_abort_staged_tx_neither_backend_stats_change() {
     let _body_key = key_id(&tbl, "body").await;
 
     // Create two FTS indexes.
-    tbl.create_index_v2(&fts_index_op("title_fts", "docs", "title"))
-        .await
-        .unwrap();
-    tbl.create_index_v2(&fts_index_op("body_fts", "docs", "body"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&fts_index_op(
+        "title_fts",
+        "docs",
+        key_id(&tbl, "title").await,
+    ))
+    .await
+    .unwrap();
+    tbl.create_index_v2(&fts_index_op(
+        "body_fts",
+        "docs",
+        key_id(&tbl, "body").await,
+    ))
+    .await
+    .unwrap();
 
     let backend1 = tbl
         .index2_registry()
@@ -519,14 +600,17 @@ async fn two_fts_indexes_abort_staged_tx_neither_backend_stats_change() {
 
     // Stage an insert, then ABORT it.
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let scope = docs_scope(&tbl).await;
     let op = write::insert("docs")
-        .rows([mpack!({
-            "title": "quick",           // 1 token
-            "body": "the quick brown fox", // 4 tokens
-        })])
-        .build();
+        .rows([doc()
+            .set("title", "quick")
+            .unwrap()
+            .set("body", "the quick brown fox")
+            .unwrap()])
+        .build(scope.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
-        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System)
+        .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
         .await
         .unwrap();
     assert_eq!(result.affected, 1);

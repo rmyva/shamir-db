@@ -42,3 +42,84 @@ fn wal_requires_reopen_keeps_its_own_wire_code() {
         Some("wal_requires_reopen"),
     );
 }
+
+/// Strict durability oracle: a commit that PUBLISHED but failed its synced
+/// WAL flush must surface the stable `wal_durability` wire code (the
+/// version is live; only the durability handshake failed). The mapping
+/// must never collapse durability into the generic storage vocabulary.
+#[test]
+fn wal_durability_maps_to_its_own_wire_code() {
+    assert_eq!(
+        receipt_error_code(&CommitError::WalDurability {
+            commit_version: 7,
+            materialization: crate::tx::tx_outcome::MaterializationState::Complete,
+            visibility: shamir_query_types::batch::VisibilityState::Visible,
+        }),
+        Some("wal_durability"),
+    );
+}
+
+/// Strict tx-conflict code oracles: SSI read-set, phantom and wound-wait
+/// aborts are retryable `tx_conflict` (client retry vocabulary), while a
+/// commit-time CAS failure is `version_conflict` (NOT `tx_conflict`) so
+/// both CAS failure timings map to one retry path. None may surface as
+/// the generic `Internal`.
+#[test]
+fn tx_conflicts_map_to_their_stable_wire_codes() {
+    assert_eq!(
+        receipt_error_code(&CommitError::SsiConflict { key: "k".into() }),
+        Some("tx_conflict"),
+    );
+    assert_eq!(
+        receipt_error_code(&CommitError::PhantomConflict { dep: "p".into() }),
+        Some("tx_conflict"),
+    );
+    assert_eq!(
+        receipt_error_code(&CommitError::Wounded { tx_version: 3 }),
+        Some("tx_conflict"),
+    );
+    assert_eq!(
+        receipt_error_code(&CommitError::CasConflict {
+            key: "k".into(),
+            expected: 4,
+            found: 5,
+        }),
+        Some("version_conflict"),
+    );
+}
+
+#[test]
+fn storage_disk_failure_maps_to_wal_durability_code() {
+    assert_eq!(
+        receipt_error_code(&CommitError::Storage(DbError::Storage(
+            "disk write failed".into()
+        ))),
+        Some("wal_durability"),
+    );
+    assert_eq!(
+        receipt_error_code(&CommitError::Storage(
+            DbError::ValidatorRejected(Vec::new())
+        )),
+        Some("validation"),
+    );
+    assert_eq!(
+        receipt_error_code(&CommitError::Storage(DbError::RepoRequiresReopen(
+            "reopen".into()
+        ))),
+        Some("wal_requires_reopen"),
+    );
+}
+
+#[test]
+fn storage_not_found_and_atomic_batch_unsupported_keep_m1_codes() {
+    assert_eq!(
+        receipt_error_code(&CommitError::Storage(DbError::NotFound("missing".into()))),
+        Some("not_found"),
+    );
+    assert_eq!(
+        receipt_error_code(&CommitError::Storage(DbError::AtomicBatchUnsupported(
+            "backend".into()
+        ))),
+        Some("atomic_batch_unsupported"),
+    );
+}

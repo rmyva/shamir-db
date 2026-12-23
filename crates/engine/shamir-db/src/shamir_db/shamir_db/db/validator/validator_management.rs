@@ -1,4 +1,5 @@
 use base64::Engine;
+use shamir_types::core::own_frame::on_heap;
 use std::sync::Arc;
 
 use crate::access::{Action, Actor, ResourceMeta, ResourcePath};
@@ -303,12 +304,10 @@ impl ShamirDb {
         actor: Actor,
         admission: ValidatorTargetAdmission,
     ) -> Result<RecordId, ValidatorRegistrationError> {
-        let prepared = self
-            .prepare_validator_registration(name, source, actor, replace)
-            .await?;
+        let prepared =
+            on_heap(|| self.prepare_validator_registration(name, source, actor, replace)).await?;
         let control = self.lock_replication_control().await;
-        self.commit_validator_registration_locked(prepared, &admission, &control)
-            .await
+        on_heap(|| self.commit_validator_registration_locked(prepared, &admission, &control)).await
     }
 
     /// Compile/validate the candidate without any exclusion held.
@@ -420,8 +419,7 @@ impl ShamirDb {
         admission: ValidatorTargetAdmission,
     ) -> Result<RecordId, ValidatorRegistrationError> {
         let control = self.lock_replication_control().await;
-        self.commit_validator_registration_locked(prepared, &admission, &control)
-            .await
+        on_heap(|| self.commit_validator_registration_locked(prepared, &admission, &control)).await
     }
 
     /// Locked commit: authoritative replacement snapshot, target admission
@@ -753,11 +751,33 @@ impl ShamirDb {
         // exclusion domain with the replace/rename locked commit, so a
         // concurrent registration commit can never snapshot a half-landed
         // binding.
-        let _control = self.lock_replication_control().await;
+        let control = self.lock_replication_control().await;
+        self.bind_validator_locked(
+            (db_name, repo_name, table_name),
+            validator_name,
+            ops,
+            priority,
+            &control,
+        )
+        .await
+    }
+
+    /// [`bind_validator_as`](Self::bind_validator_as) for a caller that
+    /// already holds the control lock across its own checks.
+    pub(crate) async fn bind_validator_locked(
+        &self,
+        (db_name, repo_name, table_name): (&str, &str, &str),
+        validator_name: &str,
+        ops: Vec<WriteOp>,
+        priority: u16,
+        _control: &crate::shamir_db::shamir_db::ReplicationControlGuard<'_>,
+    ) -> DbResult<()> {
         // Namespace gate (brief 84): a NEW bind must refuse while a
         // validator-rename migration is in progress (it would add a holder
         // the preflight never reserved); direct binds check it too — a
         // conservative conflict. Unbind deliberately does not.
+        // The binding is in the table, the `bound_in` record in the catalogue.
+        let _change = self.hold_off_backup("bind validator")?;
         self.refuse_concurrent_validator_namespace_mutation("bind")?;
         // 1. Resolve name → id.
         let validator_id = self.validators.id_for_name(validator_name).ok_or_else(|| {
@@ -832,7 +852,22 @@ impl ShamirDb {
     ) -> DbResult<bool> {
         // Review finding 3: see bind_validator_as — one exclusion domain for
         // binding removals and registration commits.
-        let _control = self.lock_replication_control().await;
+        let control = self.lock_replication_control().await;
+        self.unbind_validator_locked(db_name, repo_name, table_name, validator_name, &control)
+            .await
+    }
+
+    /// [`unbind_validator_as`](Self::unbind_validator_as) for a caller that
+    /// already holds the control lock across its own checks.
+    pub(crate) async fn unbind_validator_locked(
+        &self,
+        db_name: &str,
+        repo_name: &str,
+        table_name: &str,
+        validator_name: &str,
+        _control: &crate::shamir_db::shamir_db::ReplicationControlGuard<'_>,
+    ) -> DbResult<bool> {
+        let _change = self.hold_off_backup("unbind validator")?;
         let validator_id = self.validators.id_for_name(validator_name).ok_or_else(|| {
             DbError::Validation(format!("validator '{}' not found", validator_name))
         })?;
@@ -868,8 +903,7 @@ impl ShamirDb {
     /// (the live registry is the source of truth; the catalogue is
     /// durability insurance for `init` reload).
     /// Scoped to the moved `db` module tree: only the bind/unbind paths
-    /// here and `drop_table_cleaning_validators_locked` in
-    /// `table_management.rs` call it.
+    /// here and the table and repository drops call it.
     pub(in crate::shamir_db::shamir_db::db) async fn persist_validator_bound_in(
         &self,
         name: &str,

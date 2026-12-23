@@ -871,6 +871,20 @@ fn f28fafbf_golden_big_beyond_i64_is_msgpack_str() {
     );
 }
 
+/// The one form of a `u64` above `i64::MAX`, whichever encoder wrote it.
+#[test]
+fn a_big_that_fits_u64_only_is_msgpack_uint64() {
+    let interner = Interner::new();
+    for n in [i64::MAX as u64 + 1, u64::MAX] {
+        let v = InnerValue::Big(BigInt::from(n));
+        let mut expected = vec![0xcf];
+        expected.extend_from_slice(&n.to_be_bytes());
+        assert_eq!(inner_to_msgpack(&interner, &v).unwrap(), expected);
+        assert_eq!(v.to_bytes().unwrap(), expected);
+        assert_eq!(msgpack_to_inner(&interner, &expected).unwrap(), v);
+    }
+}
+
 #[test]
 fn f28fafbf_golden_big_negative_is_msgpack_str() {
     let interner = Interner::new();

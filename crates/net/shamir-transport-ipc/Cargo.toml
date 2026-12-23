@@ -5,7 +5,7 @@ publish = false
 edition = "2021"
 description = "ShamirDB local-IPC transport binding — Unix domain sockets (POSIX) / Windows Named Pipes behind one platform-agnostic API."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/PHPCraftdream/shamir-db"
+repository = "https://github.com/shamir-db/shamir-db"
 
 [dependencies]
 # Async runtime — `net` covers both `tokio::net::UnixListener` (unix) and

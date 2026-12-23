@@ -1,5 +1,6 @@
 //! Persistent owner fixtures shared by the function-family migration tests.
 
+use shamir_query_types::read::OpSlot;
 use std::{future::Future, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -11,7 +12,7 @@ use shamir_query_types::admin::types::schema_migration::{
 use shamir_query_types::batch::BatchOp;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
 
-use super::super::helpers::{checksum, persistent_db};
+use super::super::helpers::{checksum, persistent_db, reply_value};
 use crate::engine::repo::{repo_types::BoxRepoFactory, RepoConfig};
 use crate::query::batch::{BatchError, BatchResponse};
 use crate::shamir_db::system_store::{DatabaseIdentity, MigrationHistory, SystemStoreConfig};
@@ -24,10 +25,10 @@ pub(super) const REPO: &str = "main";
 
 /// Bound each step on the test's current-thread runtime. Boxing keeps the
 /// engine futures out of the enclosing test future's stack storage.
-pub(super) async fn bounded<T>(step: impl Future<Output = T>) -> T {
+pub(super) async fn bounded<T>(label: &'static str, step: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), Box::pin(step))
         .await
-        .expect("function-family fixture step timed out")
+        .unwrap_or_else(|_| panic!("function-family fixture step timed out: {label}"))
 }
 
 /// Reopen the persistent system store. A just-dropped engine can keep its
@@ -37,9 +38,10 @@ pub(super) async fn bounded<T>(step: impl Future<Output = T>) -> T {
 pub(super) async fn init_waiting_for_locks(system_path: std::path::PathBuf) -> ShamirDb {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
-        match bounded(ShamirDb::init(SystemStoreConfig::Fjall(
-            system_path.clone(),
-        )))
+        match bounded(
+            "open system store",
+            ShamirDb::init(SystemStoreConfig::Fjall(system_path.clone())),
+        )
         .await
         {
             Ok(db) => return db,
@@ -55,12 +57,15 @@ pub(super) async fn init_waiting_for_locks(system_path: std::path::PathBuf) -> S
 }
 
 pub(super) async fn persistent_owner_db() -> (tempfile::TempDir, ShamirDb) {
-    let (dir, db) = bounded(persistent_db()).await;
-    bounded(db.create_db(DB)).await.unwrap();
+    let (dir, db) = bounded("create persistent owner database", persistent_db()).await;
+    bounded("create database", db.create_db(DB)).await.unwrap();
     let repo_path = dir.path().join(REPO);
-    bounded(db.add_repo(DB, RepoConfig::new(REPO, BoxRepoFactory::fjall(&repo_path))))
-        .await
-        .unwrap();
+    bounded(
+        "add persistent repository",
+        db.add_repo(DB, RepoConfig::new(REPO, BoxRepoFactory::fjall(&repo_path))),
+    )
+    .await
+    .unwrap();
     let meta = ResourceMeta {
         owner: OWNER,
         group: None,
@@ -72,7 +77,9 @@ pub(super) async fn persistent_owner_db() -> (tempfile::TempDir, ShamirDb) {
         ResourcePath::FunctionNamespace,
         ResourcePath::WasmCompiler,
     ] {
-        bounded(db.set_resource_meta(&path, &meta)).await.unwrap();
+        bounded("set resource metadata", db.set_resource_meta(&path, &meta))
+            .await
+            .unwrap();
     }
     (dir, db)
 }
@@ -112,15 +119,21 @@ pub(super) fn body(
 }
 
 pub(super) async fn identity(db: &ShamirDb) -> DatabaseIdentity {
-    bounded(db.system_store().schema_migration_identity(DB))
-        .await
-        .unwrap()
+    bounded(
+        "read database identity",
+        db.system_store().schema_migration_identity(DB),
+    )
+    .await
+    .unwrap()
 }
 
 pub(super) async fn history(db: &ShamirDb, target: DatabaseIdentity) -> MigrationHistory {
-    bounded(db.system_store().read_schema_migration_history(target))
-        .await
-        .unwrap()
+    bounded(
+        "read migration history",
+        db.system_store().read_schema_migration_history(target),
+    )
+    .await
+    .unwrap()
 }
 
 pub(super) fn apply_request(
@@ -149,15 +162,19 @@ fn predecessor(prior: Option<&SchemaMigrationBody>) -> SchemaMigrationPredecesso
 }
 
 pub(super) async fn run_batch(db: &ShamirDb, batch: Batch) -> Result<BatchResponse, BatchError> {
-    let request = batch.to_request_via_msgpack().unwrap();
-    bounded(db.execute_as(OWNER, DB, &request)).await
+    let request = batch.try_build().unwrap();
+    bounded(
+        "execute migration batch",
+        db.execute_as(OWNER, DB, &request),
+    )
+    .await
 }
 
 pub(super) async fn run_op(db: &ShamirDb, op: BatchOp) -> Result<QueryValue, BatchError> {
     let mut batch = Batch::new();
     batch.op("op", op);
     let response = run_batch(db, batch).await?;
-    Ok(response.results["op"].records[0].as_value().into_owned())
+    Ok(reply_value(&response.results[&OpSlot(0)].records[0]))
 }
 
 pub(super) async fn run_apply(

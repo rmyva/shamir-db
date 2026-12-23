@@ -5,18 +5,37 @@
  * Wraps a registration in the SubscriptionRouter and exposes events as an
  * AsyncIterableIterator.
  *
+ * Bounds and terminal semantics (report 451 §3): the live queue keeps a
+ * cap of 256 events — drop NEW, observable via `dropped` / the
+ * `onOverflow` hook. A terminal (`closed`) event must not erase already
+ * queued events: the stream is marked done, the queued items drain in
+ * FIFO order, waiting `next()` callers are resolved from the queue
+ * before the done result, and the router route is removed exactly once.
+ * Detach from the router (`clear()` or replacement) marks the stream
+ * done and wakes every waiter — no hanging iteration.
+ *
  * PLATFORM-AGNOSTIC.
  */
 
 import type { SubscriptionRouter, SubscriptionEvent } from './subscription-router.js';
 import type { ShamirClient } from './client.js';
+import type { SubId } from '../types/stream/subscribe.js';
+import { normalizeSubId } from '../support/wire-dict/adapters/impl/c4k/subscription/ids.js';
+import {
+  decodeSubscriptionData,
+  type SubscriptionData,
+} from '../support/wire-dict/adapters/impl/c4k/subscription/data.js';
 import { Batch } from '../builders/write/batch.js';
 import { unsubscribeOp } from '../builders/stream/subscribe.js';
 
 /** Queued resolve callback for the next() promise. */
 interface Waiter {
   resolve: (value: IteratorResult<SubscriptionEvent>) => void;
+  reject: (error: Error) => void;
 }
+
+/** Live queue cap (drop NEW, observable). */
+const LIVE_QUEUE_CAP = 256;
 
 /**
  * A live subscription handle. Implements AsyncIterableIterator so it can
@@ -27,14 +46,51 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   private readonly queue: SubscriptionEvent[] = [];
   private readonly waiters: Waiter[] = [];
   private done = false;
+  /** The loss that ended the stream, until one `next()` has reported it. */
+  private failure: Error | undefined;
+  private droppedCount = 0;
+
+  /**
+   * Optional overflow observer: called with (totalDropped) when the live
+   * queue cap drops an event (drop-new is observable, report 451 §3).
+   */
+  onOverflow?: (totalDropped: number) => void;
+
+  /** Events dropped by the live queue cap so far (observability). */
+  get dropped(): number {
+    return this.droppedCount;
+  }
 
   constructor(
-    readonly subId: number,
+    readonly subId: SubId,
     private readonly router: SubscriptionRouter,
     private readonly client?: ShamirClient,
     private readonly db?: string,
+    private readonly namer?: (data: Uint8Array) => Promise<Record<string, unknown>>,
   ) {
-    this.router.register(subId, (ev) => this.push(ev));
+    this.router.register(subId, {
+      onEvent: (ev) => this.push(ev),
+      onDetached: (error) => this.close(error),
+    });
+  }
+
+  /**
+   * Typed inner-data decoder over a push's raw `data` bin (additive —
+   * the raw `Uint8Array` stays on the event for existing callers).
+   * Returns `undefined` for events that carry no data bin.
+   */
+  decodeData(ev: SubscriptionEvent): SubscriptionData | undefined {
+    if (ev.data === undefined) return undefined;
+    return decodeSubscriptionData(ev.data);
+  }
+
+  /**
+   * The push's data with field names, as the Rust and Node clients deliver it.
+   * `undefined` for an event without data, or a handle built without a namer.
+   */
+  async nameData(ev: SubscriptionEvent): Promise<Record<string, unknown> | undefined> {
+    if (ev.data === undefined || this.namer === undefined) return undefined;
+    return this.namer(ev.data);
   }
 
   private push(ev: SubscriptionEvent): void {
@@ -46,36 +102,64 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
     const waiter = this.waiters.shift();
     if (waiter) {
       waiter.resolve({ value: ev, done: false });
-    } else {
+    } else if (this.queue.length < LIVE_QUEUE_CAP) {
       this.queue.push(ev);
+    } else {
+      // Bounded live queue: drop NEW, observable (report 451 §3).
+      this.droppedCount += 1;
+      this.onOverflow?.(this.droppedCount);
     }
   }
 
-  private close(): void {
+  /**
+   * Terminal close. The route is removed exactly once, the stream is
+   * marked done, but ALREADY QUEUED events are not erased: waiters are
+   * resolved from the queue in FIFO order first, then with the done
+   * result. A lost connection rejects one `next()` with `error` instead.
+   */
+  private close(error?: Error): void {
+    if (this.done) return;
     this.done = true;
-    this.router.unregister(this.subId);
-    for (const w of this.waiters) {
-      w.resolve({ value: undefined as unknown as SubscriptionEvent, done: true });
+    this.failure = error;
+    this.router.unregister(normalizeSubId(this.subId));
+    for (const w of [...this.waiters]) {
+      const queued = this.queue.shift();
+      if (queued !== undefined) {
+        w.resolve({ value: queued, done: false });
+      } else if (this.failure !== undefined) {
+        w.reject(this.takeFailure()!);
+      } else {
+        w.resolve({ value: undefined as unknown as SubscriptionEvent, done: true });
+      }
     }
     this.waiters.length = 0;
   }
 
+  private takeFailure(): Error | undefined {
+    const failure = this.failure;
+    this.failure = undefined;
+    return failure;
+  }
+
   next(): Promise<IteratorResult<SubscriptionEvent>> {
     const queued = this.queue.shift();
-    if (queued) {
+    if (queued !== undefined) {
       return Promise.resolve({ value: queued, done: false });
     }
+    const failure = this.takeFailure();
+    if (failure !== undefined) return Promise.reject(failure);
     if (this.done) {
       return Promise.resolve({ value: undefined as unknown as SubscriptionEvent, done: true });
     }
-    return new Promise((resolve) => {
-      this.waiters.push({ resolve });
+    return new Promise((resolve, reject) => {
+      this.waiters.push({ resolve, reject });
     });
   }
 
   /**
    * Send an unsubscribe op to the server and close the stream.
    * Requires the handle to have been created with client+db context.
+   * The id keeps its exact u64 width end to end.
    */
   async unsubscribe(): Promise<void> {
     if (this.done) return;
@@ -90,20 +174,31 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   /** Callback-style listener as an alternative to async iteration. */
   on(handler: (ev: SubscriptionEvent) => void): () => void {
     const loop = async () => {
-      for await (const ev of this) {
-        handler(ev);
+      for (;;) {
+        // A lost connection ends the callbacks; the calls report it themselves.
+        const step = await this.next().catch(() => undefined);
+        if (step === undefined || step.done) return;
+        try {
+          handler(step.value);
+        } catch (error) {
+          this.close();
+          throw error;
+        }
       }
     };
+    // What the handler throws stays unhandled, as any callback's error.
     void loop();
     return () => this.close();
   }
 
   return(): Promise<IteratorResult<SubscriptionEvent>> {
+    this.failure = undefined;
     this.close();
     return Promise.resolve({ value: undefined as unknown as SubscriptionEvent, done: true });
   }
 
   throw(): Promise<IteratorResult<SubscriptionEvent>> {
+    this.failure = undefined;
     this.close();
     return Promise.resolve({ value: undefined as unknown as SubscriptionEvent, done: true });
   }

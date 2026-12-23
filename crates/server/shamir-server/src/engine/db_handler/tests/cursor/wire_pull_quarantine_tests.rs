@@ -9,6 +9,7 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::wire::repl::{ReplRequest, ReplResponse};
+use shamir_query_types::wire::WireFaultCode;
 use tokio::sync::Notify;
 
 use crate::db_handler::handler::ShamirDbHandler;
@@ -66,21 +67,19 @@ async fn pending_wire_long_poll_refuses_after_quarantine_flip() {
             "prof_retry",
         ),
     );
-    db.execute(
-        "app",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("app", &batch.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
     db.mark_subscription_resync_required("sub_retry", 100, 42)
         .await
         .unwrap();
     hook.release.notify_one();
     assert!(matches!(
         pending.await.unwrap(),
-        ReplResponse::Error { code, .. } if code == "downstream_resync_required"
+        ReplResponse::Error {
+            fault_code: WireFaultCode::Validation,
+            ..
+        }
     ));
 }
 

@@ -6,7 +6,8 @@ mod scope;
 mod staging;
 
 pub use api::{replay_to, ReplayReport, ReplayToError, ReplayToOpCounters};
-pub use scope::{ReplayScope, ReplayScopeError};
+pub(crate) use scope::retired_names;
+pub use scope::{DroppedTable, ReplayScope, ReplayScopeError};
 
 #[cfg(test)]
 mod tests;

@@ -7,8 +7,9 @@ use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::InnerValue;
 
+use crate::query::read::tests::query_results::select_order_page::helpers::field_path;
 use crate::query::read::tests::query_results::select_order_page::qv_select_tests::intern;
-use crate::query::read::{aggregate::AggAccum, AggFunc, AggregateField};
+use crate::query::read::{aggregation::accumulator::AggAccum, AggFunc, AggregateField};
 
 // ============================================================================
 // Sum integer-overflow regression (the "Sum accumulator unchecked i64
@@ -43,8 +44,8 @@ fn aggregate_sum_int_overflow_lifts_to_exact_big() {
         make_int_record(&interner, half),
         make_int_record(&interner, half),
     ];
-    let field = AggregateField::Field(vec!["v".into()]);
-    let mut acc = AggAccum::new(AggFunc::Sum, &field, &interner);
+    let field = AggregateField::Field(field_path(&interner, &["v"]));
+    let mut acc = AggAccum::new(AggFunc::Sum, &field);
     for rec in &records {
         acc.step(rec);
     }
@@ -78,13 +79,13 @@ fn aggregate_sum_int_overflow_exact_not_f64_collapsed() {
         make_int_record(&interner, i64::MAX),
         make_int_record(&interner, i64::MAX - 1),
     ];
-    let field = AggregateField::Field(vec!["v".into()]);
+    let field = AggregateField::Field(field_path(&interner, &["v"]));
 
-    let mut acc_a = AggAccum::new(AggFunc::Sum, &field, &interner);
+    let mut acc_a = AggAccum::new(AggFunc::Sum, &field);
     for rec in &records_a {
         acc_a.step(rec);
     }
-    let mut acc_b = AggAccum::new(AggFunc::Sum, &field, &interner);
+    let mut acc_b = AggAccum::new(AggFunc::Sum, &field);
     for rec in &records_b {
         acc_b.step(rec);
     }
@@ -133,8 +134,8 @@ fn aggregate_sum_big_then_float_transitions_to_float_lane() {
         InnerValue::Map(map_c),
     ];
 
-    let field = AggregateField::Field(vec!["v".into()]);
-    let mut acc = AggAccum::new(AggFunc::Sum, &field, &interner);
+    let field = AggregateField::Field(field_path(&interner, &["v"]));
+    let mut acc = AggAccum::new(AggFunc::Sum, &field);
     for rec in &records {
         acc.step(rec);
     }
@@ -158,8 +159,8 @@ fn aggregate_sum_int_no_overflow_stays_int() {
         make_int_record(&interner, 2),
         make_int_record(&interner, 3),
     ];
-    let field = AggregateField::Field(vec!["v".into()]);
-    let mut acc = AggAccum::new(AggFunc::Sum, &field, &interner);
+    let field = AggregateField::Field(field_path(&interner, &["v"]));
+    let mut acc = AggAccum::new(AggFunc::Sum, &field);
     for rec in &records {
         acc.step(rec);
     }

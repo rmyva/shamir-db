@@ -320,6 +320,21 @@ impl CursorRegistry {
         self.remove_matching(cursor_id, Some(expected), None)
     }
 
+    /// Look up the cursor associated with the activity snapshot used by an
+    /// operator cancellation decision. Identity is checked against the mirror.
+    pub(in crate::engine) fn get_activity_cursor_identity(
+        &self,
+        cursor_id: u64,
+        expected: &Arc<CursorActivity>,
+    ) -> Option<Arc<Cursor>> {
+        self.open.get(&cursor_id).and_then(|entry| {
+            self.activity
+                .peek_with(&cursor_id, |_, current| Arc::ptr_eq(current, expected))
+                .filter(|matches| *matches)
+                .map(|_| Arc::clone(entry.value()))
+        })
+    }
+
     /// Remove only the cursor whose activity row was used for the caller's
     /// authorization decision. The open-entry shard guard serializes this
     /// identity check with removal/re-registration of a reused id.
@@ -363,8 +378,9 @@ impl CursorRegistry {
         Some(cursor)
     }
 
-    /// Remove all cursors owned by a disconnecting session. The O(N) scan is
-    /// deliberate and confined to teardown, keeping hot registration O(1).
+    /// Remove all cursors owned by an ending session. The O(N) scan is
+    /// deliberate, confined to teardown and skipped for a session without
+    /// cursors, keeping hot registration O(1).
     pub(crate) fn remove_all_for_session(&self, sid: &[u8; 32]) -> Vec<Arc<Cursor>> {
         self.remove_all_for_session_selected(sid, |_, _| {})
     }
@@ -383,6 +399,11 @@ impl CursorRegistry {
         sid: &[u8; 32],
         mut after_selection: impl FnMut(u64, &Arc<Cursor>),
     ) -> Vec<Arc<Cursor>> {
+        // No counted cursor, nothing to scan for: ending many sessions stays
+        // cheap.
+        if !self.by_session.contains_key(sid) {
+            return Vec::new();
+        }
         let ids: Vec<u64> = self
             .open
             .iter()

@@ -443,3 +443,32 @@ async fn rv_connect_2a423d73_handler_err_collapses_to_application_error() {
     }
     assert_eq!(store.post_auth_rejected_total(), 0);
 }
+
+/// A stale session is marked before its row goes: a request already running on
+/// it must not leave a transaction or cursor behind.
+#[tokio::test]
+async fn a_stale_session_is_marked_ended_before_it_is_removed() {
+    let store = SessionStore::new();
+    let sid = [0x31u8; 32];
+    let created = UnixNanos::now().as_u64();
+    store.insert(sid, make_session([1u8; 16], created));
+    let held = store.lookup(&sid).expect("session inserted");
+
+    let env = RequestEnvelope::new(sid, Some(3), b"x".to_vec());
+    let wire = env.to_msgpack().unwrap();
+    let view = RequestEnvelopeView::from_msgpack(&wire).unwrap();
+    let conn = ConnectionServices::without_push(0);
+    let out = Box::pin(dispatch_request_view(
+        &view,
+        &store,
+        |_| created,
+        &Echo,
+        &conn,
+    ))
+    .await
+    .unwrap();
+
+    assert!(matches!(out, DispatchOutcome::Error(e) if e.error == "session_invalidated"));
+    assert!(store.lookup(&sid).is_none());
+    assert!(held.is_ended());
+}

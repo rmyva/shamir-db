@@ -63,8 +63,8 @@ pub enum ResourcePath {
     /// Global singleton gating the "compile Rust source into WASM"
     /// capability (task #607) — separate from `FunctionNamespace`'s
     /// bare Create right. Mode-bearing, POSIX-style ("x" bit = may
-    /// trigger host compilation), default `0o755` (mirrors `Root`'s
-    /// default — see `resource_meta`'s `ResourcePath::Root` arm).
+    /// trigger host compilation), default System-owned `0o700`: superuser
+    /// only until an administrator opens it.
     WasmCompiler,
     /// Global singleton gating the operator activity view (`ListActivity`
     /// with `scope: All`, release-1 R4b) — the `WasmCompiler` precedent:

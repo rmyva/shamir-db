@@ -17,9 +17,14 @@
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
+use crate::record_names::record_field_names;
+use crate::record_util::record_doc;
+use crate::scope_util::field_scope;
 use shamir_query_builder::ddl;
 use shamir_query_builder::write::insert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::OpSlot;
 use shamir_types::mpack;
 use shamir_types::types::value::QueryValue;
 
@@ -57,23 +62,28 @@ async fn exec_set_schema(
     table: &str,
     rules: Vec<ddl::FieldBuilder>,
     expected_version: Option<u64>,
-) -> Result<QueryValue, String> {
-    let rules: Vec<_> = rules.into_iter().map(|b| b.build()).collect();
+    rule_fields: &[&str],
+) -> Result<crate::record_names::SchemaMutationReceipt, String> {
+    let scope = field_scope(db, db_name, "main", rule_fields).await;
+    let rules: Vec<_> = rules
+        .into_iter()
+        .map(|b| b.build(scope.resolver.as_ref()).expect("build field rule"))
+        .collect();
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     let mut builder = ddl::set_table_schema(table).rules(rules);
     if let Some(v) = expected_version {
         builder = builder.expected_version(v);
     }
     b.set_table_schema(alias, builder);
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string())?;
-    Ok(resp.results[alias].records[0].as_value().as_ref().clone())
+    Ok(crate::record_names::schema_mutation_receipt(
+        &resp.results[&OpSlot(0)].records[0],
+    ))
 }
 
 /// Insert a record on the **autocommit** (non-transactional) batch path.
@@ -85,34 +95,38 @@ async fn try_insert_autocommit(
 ) -> Result<(), String> {
     let mut b = Batch::new();
     b.id(1);
-    b.insert("ins", insert(table).row(record));
-    db.execute(
-        db_name,
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+    let ins_scope = field_scope(db, db_name, "main", &record_field_names(&record)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
+        "ins",
+        insert(table).row(record_doc(&record, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .unwrap();
+    db.execute(db_name, &b.try_build().expect("batch request encoding"))
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// Read all rows from a table.
-async fn read_all(db: &ShamirDb, db_name: &str, table: &str) -> Vec<QueryValue> {
+/// Read all rows from a table (numeric read rows; compare fields through
+/// `crate::record_names::row_field` with a resolver-issued field id).
+async fn read_all(
+    db: &ShamirDb,
+    db_name: &str,
+    table: &str,
+) -> Vec<shamir_query_types::read::QueryRecord> {
     let mut b = Batch::new();
     b.id(1);
-    b.query("all", Query::from(table));
+    let rd_scope = field_scope(db, db_name, "main", &[]).await;
+    b.scopes([rd_scope.scope.clone()]);
+    b.query("all", Query::from(table).unwrap_build());
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string())
         .unwrap();
-    resp.results["all"]
-        .records
-        .iter()
-        .map(|r| r.as_value().into_owned())
-        .collect()
+    resp.results[&OpSlot(0)].records.clone()
 }
 
 /// Helper: set up db + repo with a `users` table (no index needed for default).
@@ -122,12 +136,9 @@ async fn setup() -> ShamirDb {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
     db
 }
 
@@ -150,6 +161,7 @@ async fn default_stamps_absent_field_on_insert() {
             ddl::field(["status"]).string().default(mpack!("active")),
         ],
         None,
+        &["name", "status"],
     )
     .await;
     assert!(
@@ -172,10 +184,13 @@ async fn default_stamps_absent_field_on_insert() {
 
     let rows = read_all(&db, "testdb", "users").await;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].get("name"), Some(&mpack!("Alice")));
+    let rs = field_scope(&db, "testdb", "main", &["name", "status"]).await;
+    let id = |n: &str| rs.resolver.field(n).unwrap();
+    use crate::record_names::row_field;
+    assert_eq!(row_field(&rows[0], id("name")), Some(mpack!("Alice")));
     assert_eq!(
-        rows[0].get("status"),
-        Some(&mpack!("active")),
+        row_field(&rows[0], id("status")),
+        Some(mpack!("active")),
         "absent field should be stamped with default 'active'"
     );
 }
@@ -198,6 +213,7 @@ async fn default_does_not_override_explicit_value() {
             ddl::field(["status"]).string().default(mpack!("active")),
         ],
         None,
+        &["name", "status"],
     )
     .await;
     assert!(result.is_ok());
@@ -217,9 +233,11 @@ async fn default_does_not_override_explicit_value() {
 
     let rows = read_all(&db, "testdb", "users").await;
     assert_eq!(rows.len(), 1);
+    let rs = field_scope(&db, "testdb", "main", &["status"]).await;
+    use crate::record_names::row_field;
     assert_eq!(
-        rows[0].get("status"),
-        Some(&mpack!("pending")),
+        row_field(&rows[0], rs.resolver.field("status").unwrap()),
+        Some(mpack!("pending")),
         "explicit value must NOT be overridden by default"
     );
 }
@@ -246,6 +264,7 @@ async fn default_does_not_override_explicit_null() {
                 .default(mpack!("active")),
         ],
         None,
+        &["name", "status"],
     )
     .await;
     assert!(result.is_ok());
@@ -269,9 +288,11 @@ async fn default_does_not_override_explicit_null() {
 
     let rows = read_all(&db, "testdb", "users").await;
     assert_eq!(rows.len(), 1);
+    let rs = field_scope(&db, "testdb", "main", &["status"]).await;
+    use crate::record_names::row_field;
     assert_eq!(
-        rows[0].get("status"),
-        Some(&QueryValue::Null),
+        row_field(&rows[0], rs.resolver.field("status").unwrap()),
+        Some(QueryValue::Null),
         "explicit NULL must NOT be overridden by default (keystone invariant)"
     );
 }
@@ -299,6 +320,7 @@ async fn required_plus_default_passes_on_absent_field() {
                 .default(mpack!("user")),
         ],
         None,
+        &["name", "role"],
     )
     .await;
     assert!(result.is_ok());
@@ -322,9 +344,11 @@ async fn required_plus_default_passes_on_absent_field() {
 
     let rows = read_all(&db, "testdb", "users").await;
     assert_eq!(rows.len(), 1);
+    let rs = field_scope(&db, "testdb", "main", &["role"]).await;
+    use crate::record_names::row_field;
     assert_eq!(
-        rows[0].get("role"),
-        Some(&mpack!("user")),
+        row_field(&rows[0], rs.resolver.field("role").unwrap()),
+        Some(mpack!("user")),
         "required+default absent field should be stamped with default"
     );
 }
@@ -347,12 +371,9 @@ async fn default_stamp_survives_durable_reopen() {
         let mut b = Batch::new();
         b.id(1);
         b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
-        db.execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
-        .await
-        .unwrap();
+        db.execute("testdb", &b.try_build().expect("batch request encoding"))
+            .await
+            .unwrap();
 
         let result = exec_set_schema(
             &db,
@@ -364,6 +385,7 @@ async fn default_stamp_survives_durable_reopen() {
                 ddl::field(["status"]).string().default(mpack!("active")),
             ],
             None,
+            &["name", "status"],
         )
         .await;
         assert!(result.is_ok());
@@ -381,7 +403,12 @@ async fn default_stamp_survives_durable_reopen() {
 
         // Verify stamp fired in session 1.
         let rows = read_all(&db, "testdb", "users").await;
-        assert_eq!(rows[0].get("status"), Some(&mpack!("active")));
+        let rs1 = field_scope(&db, "testdb", "main", &["status"]).await;
+        use crate::record_names::row_field;
+        assert_eq!(
+            row_field(&rows[0], rs1.resolver.field("status").unwrap()),
+            Some(mpack!("active"))
+        );
     }
     // ShamirDb dropped — fjall store flushes to disk.
 
@@ -390,12 +417,15 @@ async fn default_stamp_survives_durable_reopen() {
 
     let rows = read_all(&db, "testdb", "users").await;
     assert_eq!(rows.len(), 1);
+    let rs = field_scope(&db, "testdb", "main", &["name", "status"]).await;
+    let id = |n: &str| rs.resolver.field(n).unwrap();
+    use crate::record_names::row_field;
     assert_eq!(
-        rows[0].get("status"),
-        Some(&mpack!("active")),
+        row_field(&rows[0], id("status")),
+        Some(mpack!("active")),
         "stamped default must survive durable reopen (replay-safe)"
     );
-    assert_eq!(rows[0].get("name"), Some(&mpack!("Eve")));
+    assert_eq!(row_field(&rows[0], id("name")), Some(mpack!("Eve")));
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -417,6 +447,7 @@ async fn no_default_behaves_as_before() {
             ddl::field(["status"]).string().required(),
         ],
         None,
+        &["name", "status"],
     )
     .await;
     assert!(result.is_ok());
@@ -436,10 +467,7 @@ async fn no_default_behaves_as_before() {
         "required field without default must still reject absence"
     );
     let err = bad.unwrap_err();
-    assert!(
-        err.contains("missing_required"),
-        "error should contain missing_required, got: {err}"
-    );
+    crate::record_names::assert_validator_fault(&err, 86);
 
     // Verify nothing was persisted.
     let rows = read_all(&db, "testdb", "users").await;

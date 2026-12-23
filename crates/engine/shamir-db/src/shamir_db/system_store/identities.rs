@@ -4,7 +4,9 @@ use shamir_types::types::value::QueryValue;
 
 use crate::{DbError, DbResult};
 
-use super::store::{qv_map1, TABLE_FUNCTIONS, TABLE_GROUPS, TABLE_USERS};
+use super::store::{
+    dval_from_qv, dval_map1, record_idmsgpack, TABLE_FUNCTIONS, TABLE_GROUPS, TABLE_USERS,
+};
 use super::SystemStore;
 
 impl SystemStore {
@@ -29,20 +31,31 @@ impl SystemStore {
     ) -> DbResult<()> {
         self.catalogue_write_fault_gate()?;
         let table = self.table(TABLE_FUNCTIONS).await?;
-        let delete = crate::query::write::DeleteOp {
-            delete_from: crate::query::TableRef::new(TABLE_FUNCTIONS),
-            where_clause: crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
-                value: crate::query::filter::FilterValue::String(name.to_string()),
-            },
-            select: None,
-            expected_version: None,
+        // First-ever save: no prior row exists (and `name` is un-interned),
+        // so the replace's DELETE half is skipped entirely.
+        let delete = if table
+            .info_store_read_view()
+            .interned_field_id("name")
+            .await?
+            .is_none()
+        {
+            None
+        } else {
+            Some(crate::query::write::DeleteOp {
+                delete_from: crate::query::TableRef::new(TABLE_FUNCTIONS),
+                where_clause: crate::query::filter::Filter::Eq {
+                    field: SystemStore::field_target(&table, "name").await?,
+                    value: crate::query::filter::FilterValue::String(name.to_string()),
+                },
+                select: None,
+                expected_version: None,
+            })
         };
         let insert = crate::query::write::InsertOp {
             insert_into: crate::query::TableRef::new(TABLE_FUNCTIONS),
-            values: vec![record.clone()],
-            records_idmsgpack: Vec::new(),
+            records_idmsgpack: vec![record_idmsgpack(self, &table, record).await?],
             select: None,
+            on_conflict: None,
         };
         let repo = self.system_repo()?;
         let owned_table = table.clone();
@@ -53,11 +66,13 @@ impl SystemStore {
                     .info_store_read_view()
                     .filter_context(&refs)
                     .await?;
+                if let Some(delete) = &delete {
+                    owned_table
+                        .execute_delete_tx(delete, &ctx, tx, None, &Actor::System, 0)
+                        .await?;
+                }
                 owned_table
-                    .execute_delete_tx(&delete, &ctx, tx, None, &Actor::System)
-                    .await?;
-                owned_table
-                    .execute_insert_tx(&insert, tx, false, None, &Actor::System)
+                    .execute_insert_tx(&insert, tx, false, None, &Actor::System, 0)
                     .await
             })
         })
@@ -72,10 +87,19 @@ impl SystemStore {
     pub async fn remove_function(&self, name: &str) -> DbResult<()> {
         self.catalogue_write_fault_gate()?;
         let table = self.table(TABLE_FUNCTIONS).await?;
+        // Never-written catalogue: nothing matches — absent, not an error.
+        if table
+            .info_store_read_view()
+            .interned_field_id("name")
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
         let op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new(TABLE_FUNCTIONS),
             where_clause: crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
+                field: SystemStore::field_target(&table, "name").await?,
                 value: crate::query::filter::FilterValue::String(name.to_string()),
             },
             select: None,
@@ -129,11 +153,20 @@ impl SystemStore {
         #[cfg(test)]
         self.count_function_catalogue_read();
         let table = self.table(TABLE_FUNCTIONS).await?;
+        // Never-written catalogue: nothing matches — absent, not an error.
+        if table
+            .info_store_read_view()
+            .interned_field_id("name")
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
         let refs = crate::types::common::new_map();
         let ctx = table.info_store_read_view().filter_context(&refs).await?;
         let query = crate::query::read::ReadQuery::new(TABLE_FUNCTIONS).filter(
             crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
+                field: SystemStore::field_target(&table, "name").await?,
                 value: crate::query::filter::FilterValue::String(name.to_string()),
             },
         );
@@ -186,8 +219,8 @@ impl SystemStore {
         let table = self.table(TABLE_GROUPS).await?;
         let op = crate::query::write::SetOp {
             set: crate::query::TableRef::new(TABLE_GROUPS),
-            key: qv_map1("group_id", QueryValue::Int(group_id as i64)),
-            value: record,
+            key: dval_map1(self, &table, "group_id", QueryValue::Int(group_id as i64)).await?,
+            value: dval_from_qv(self, &table, &record).await?,
         };
         self.set_via_implicit_tx(&table, &op).await?;
         self.persist_table_interner(&table, None).await?;
@@ -225,11 +258,20 @@ impl SystemStore {
     /// Load a single group record by id.
     pub async fn load_group(&self, group_id: u64) -> DbResult<Option<QueryValue>> {
         let table = self.table(TABLE_GROUPS).await?;
+        // Never-written catalogue: nothing matches — absent, not an error.
+        if table
+            .info_store_read_view()
+            .interned_field_id("group_id")
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
         let refs = crate::types::common::new_map();
         let ctx = table.info_store_read_view().filter_context(&refs).await?;
         let query = crate::query::read::ReadQuery::new(TABLE_GROUPS).filter(
             crate::query::filter::Filter::Eq {
-                field: vec!["group_id".to_string()],
+                field: SystemStore::field_target(&table, "group_id").await?,
                 value: crate::query::filter::FilterValue::Int(group_id as i64),
             },
         );
@@ -325,10 +367,19 @@ impl SystemStore {
         self.group_names.store(None);
         self.catalogue_write_fault_gate()?;
         let table = self.table(TABLE_GROUPS).await?;
+        // Never-written catalogue: nothing matches — absent, not an error.
+        if table
+            .info_store_read_view()
+            .interned_field_id("group_id")
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
         let op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new(TABLE_GROUPS),
             where_clause: crate::query::filter::Filter::Eq {
-                field: vec!["group_id".to_string()],
+                field: SystemStore::field_target(&table, "group_id").await?,
                 value: crate::query::filter::FilterValue::Int(group_id as i64),
             },
             select: None,

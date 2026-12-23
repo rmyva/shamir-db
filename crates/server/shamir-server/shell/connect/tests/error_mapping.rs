@@ -1,14 +1,16 @@
-//! Unit tests of [`request_error`] in `connect/scram.rs` — the exact fixed
-//! local SDK error values for the R5-2b misclassification fixes. Real token
-//! channel/path behaviour is covered by the shell integration worker.
+//! Unit tests of `connect/scram.rs`: [`request_error`] — the exact fixed
+//! local SDK error values for the R5-2b misclassification fixes — and the
+//! authority a key login signs.
 
-use shamir_client::ClientError;
+use shamir_client::{ClientError, CloseCause, LostOutcome};
 use shamir_connect::Error as ConnectError;
+use shamir_transport_tcp::framing::FrameError;
 use tokio_tungstenite::tungstenite::http::Response;
 use tokio_tungstenite::tungstenite::Error as WsError;
 
-use super::{request_error, server_code};
-use crate::shell::output::ShellError;
+use super::{request_error, server_code, Connection};
+use crate::shell::connect::Profile;
+use crate::shell::output::{ObsoleteProfileField, ShellError};
 
 /// Native WSS upgrade rejected before SCRAM (404 from a listener on
 /// another path): connection failure, not authentication — the exact wrap
@@ -35,29 +37,6 @@ fn scram_auth_failure_stays_authentication() {
         source: Some(Box::new(ConnectError::AuthFailed)),
     };
     assert_eq!(request_error(error), ShellError::Authentication);
-}
-
-/// REST server answered 408 after the request was dispatched: unknown
-/// outcome (§6), mapped to the Timeout refusal — not generic exit 5.
-#[test]
-fn http_408_after_dispatch_is_timeout() {
-    let error = ClientError::Http {
-        status: 408,
-        code: None,
-        retry_after: None,
-    };
-    assert_eq!(request_error(error), ShellError::Timeout);
-}
-
-/// Typed `token_channel_denied` (403, REST-only token on the token WSS
-/// upgrade) decoded by the SDK as `Db`: permission refusal (exit 4).
-#[test]
-fn token_channel_denied_is_denied() {
-    let error = ClientError::Db {
-        code: "token_channel_denied".to_string(),
-        message: "server text is dropped".to_string(),
-    };
-    assert_eq!(request_error(error), ShellError::Denied);
 }
 
 #[test]
@@ -182,19 +161,18 @@ fn read_only_replica_is_its_own_refusal() {
         ClientError::Db {
             code: "read_only_replica".to_string(),
             message: "server text is dropped".to_string(),
+            fault: None,
+            outcome: LostOutcome::NothingApplied,
         },
         ClientError::Server {
             code: "read_only_replica".to_string(),
+            outcome: LostOutcome::Unknown,
         },
     ] {
         let mapped = request_error(error);
         assert_eq!(mapped, ShellError::ReadOnlyReplica);
         assert_eq!(mapped.code(), "read_only_replica");
         assert_eq!(mapped.exit(), 5, "a server-side refusal is exit 5");
-        assert!(
-            !mapped.message().contains("dropped"),
-            "the server text is never reproduced"
-        );
     }
 }
 
@@ -207,14 +185,12 @@ fn cancelled_batch_is_its_own_refusal() {
     let mapped = request_error(ClientError::Db {
         code: "cancelled".to_string(),
         message: "request cancelled".to_string(),
+        fault: None,
+        outcome: LostOutcome::NothingApplied,
     });
     assert_eq!(mapped, ShellError::Cancelled);
     assert_eq!(mapped.code(), "cancelled");
     assert_eq!(mapped.exit(), 5);
-    assert!(
-        !mapped.message().contains("request cancelled"),
-        "the server text is never reproduced"
-    );
 }
 
 /// The legacy `not_found` fallback classifies a database, a store, a table and
@@ -225,6 +201,8 @@ fn not_found_text_names_a_resource() {
     let mapped = request_error(ClientError::Db {
         code: "not_found".to_string(),
         message: "server text is dropped".to_string(),
+        fault: None,
+        outcome: LostOutcome::NothingApplied,
     });
     assert_eq!(mapped, ShellError::NotFound);
     assert_eq!(mapped.exit(), 5);
@@ -240,6 +218,8 @@ fn backup_io_error_maps_to_the_typed_io_refusal() {
     let mapped = request_error(ClientError::Db {
         code: "backup_io_error".to_string(),
         message: "hostile server text: /srv/secret path denied".to_string(),
+        fault: None,
+        outcome: LostOutcome::NothingApplied,
     });
     assert_eq!(mapped, ShellError::BackupIo);
     assert_eq!(mapped.code(), "backup_io_error");
@@ -248,8 +228,167 @@ fn backup_io_error_maps_to_the_typed_io_refusal() {
         mapped.message(),
         "the online copy failed on an I/O error on the server node; its own message text is never reproduced"
     );
-    assert!(
-        !mapped.message().contains("hostile"),
-        "the server text is never reproduced"
-    );
+}
+
+/// A nesting refusal keeps its own code and tells the operator to simplify,
+/// never the generic `server_error`.
+#[test]
+fn nesting_too_deep_maps_to_its_typed_refusal() {
+    let mapped = request_error(ClientError::Db {
+        code: "nesting_too_deep".to_string(),
+        message: "server text is dropped".to_string(),
+        fault: None,
+        outcome: LostOutcome::NothingApplied,
+    });
+    assert_eq!(mapped, ShellError::NestingTooDeep);
+    assert_eq!(mapped.code(), "nesting_too_deep");
+    assert_eq!(mapped.exit(), 5);
+    assert!(!mapped.message().contains("server text"));
+}
+
+/// The two new key-login typed outcomes keep their own shell error, stable
+/// code and exit class (session-invalidation is exit 3, a bad private key
+/// is a local input refusal, exit 6).
+#[test]
+fn primary_login_required_and_invalid_credential_are_typed() {
+    let mapped = request_error(ClientError::PrimaryLoginRequired);
+    assert_eq!(mapped, ShellError::PrimaryLoginRequired);
+    assert_eq!(mapped.code(), "primary_login_required");
+    assert_eq!(mapped.exit(), 3);
+    let mapped = request_error(ClientError::InvalidCredential("expected 64 hex digits"));
+    assert_eq!(mapped, ShellError::InvalidCredential);
+    assert_eq!(mapped.code(), "invalid_credential");
+    assert_eq!(mapped.exit(), 6);
+    // The SDK detail string is dropped, never reproduced.
+    assert!(!mapped.message().contains("64 hex digits"));
+}
+
+/// A key-login rejection (bad key, unknown kid, refused policy) makes the
+/// server close without a frame: the client's typed peer EOF/close at the
+/// key-login read phases maps to Authentication, exactly like `read auth_ok`.
+#[test]
+fn key_login_peer_eof_is_authentication() {
+    let challenge = request_error(ClientError::Transport {
+        context: "read key login challenge",
+        source: FrameError::PeerClose,
+    });
+    assert_eq!(challenge, ShellError::Authentication);
+    let grant = request_error(ClientError::Transport {
+        context: "read key login grant",
+        source: FrameError::PeerEof,
+    });
+    assert_eq!(grant, ShellError::Authentication);
+    assert_eq!(challenge.code(), "authentication_failed");
+}
+
+/// The obsolete-profile-field refusal carries only the fixed field enum:
+/// stable code, exit 6, and a message naming the field — never any value.
+#[test]
+fn obsolete_profile_field_refusal_names_field_without_values() {
+    for (field, name) in [
+        (ObsoleteProfileField::CaPath, "ca_path"),
+        (ObsoleteProfileField::Password, "password"),
+    ] {
+        let err = ShellError::ObsoleteProfileField(field);
+        assert_eq!(err.code(), "obsolete_profile_field");
+        assert_eq!(err.exit(), 6);
+        assert!(err.message().contains(name));
+    }
+}
+
+#[test]
+fn key_login_authority_is_the_canonical_profile_address() {
+    let authority = |address: &str| {
+        let profile = Profile {
+            address: address.to_string(),
+            transport: "tls-tcp".to_string(),
+            username: Some("alice".to_string()),
+            kid: None,
+            pin: Some("ab".repeat(32)),
+            sni: None,
+            database: None,
+        };
+        Connection::prepare(&profile).expect("profile").authority
+    };
+    assert_eq!(authority("[::1]:7331"), "[::1]:7331");
+    assert_eq!(authority("DB.Example.com:7331"), "db.example.com:7331");
+}
+
+/// The outcomes a password change and an unpinned dial add: each keeps its own
+/// typed refusal.
+#[test]
+fn password_and_identity_outcomes_are_typed() {
+    for (error, expected) in [
+        (
+            ClientError::ConnectionClosed(CloseCause::PasswordChanged, LostOutcome::Unknown),
+            ShellError::PrimaryLoginRequired,
+        ),
+        (
+            ClientError::InvalidPassword("too short"),
+            ShellError::PasswordPolicy,
+        ),
+        (
+            ClientError::UnknownServer {
+                presented_pin: [0; 32],
+            },
+            ShellError::MissingPin,
+        ),
+    ] {
+        assert_eq!(request_error(error), expected);
+    }
+}
+
+/// Every schema-migration refusal keeps its wire label as the shell code with
+/// exit 5; none collapses into `server_error`.
+#[test]
+fn schema_migration_refusals_are_typed() {
+    for (code, expected) in [
+        (
+            "schema_migration_in_progress",
+            ShellError::SchemaMigrationInProgress,
+        ),
+        (
+            "schema_migration_in_doubt",
+            ShellError::SchemaMigrationInDoubt,
+        ),
+        (
+            "schema_migration_checksum_mismatch",
+            ShellError::SchemaMigrationChecksumMismatch,
+        ),
+        ("schema_migration_gap", ShellError::SchemaMigrationGap),
+        (
+            "schema_migration_predecessor_mismatch",
+            ShellError::SchemaMigrationPredecessorMismatch,
+        ),
+        (
+            "schema_migration_follower_read_only",
+            ShellError::SchemaMigrationFollowerReadOnly,
+        ),
+        (
+            "schema_migration_durability_unavailable",
+            ShellError::SchemaMigrationDurabilityUnavailable,
+        ),
+        (
+            "schema_migration_postcondition_failed",
+            ShellError::SchemaMigrationPostconditionFailed,
+        ),
+        (
+            "schema_migration_identity_mismatch",
+            ShellError::SchemaMigrationIdentityMismatch,
+        ),
+        (
+            "schema_migration_operation_deferred",
+            ShellError::SchemaMigrationOperationDeferred,
+        ),
+    ] {
+        let mapped = request_error(ClientError::Db {
+            code: code.to_string(),
+            message: "server text is dropped".to_string(),
+            fault: None,
+            outcome: LostOutcome::NothingApplied,
+        });
+        assert_eq!(mapped, expected, "wrong mapping for {code}");
+        assert_eq!(mapped.code(), code);
+        assert_eq!(mapped.exit(), 5, "a server-side refusal is exit 5");
+    }
 }

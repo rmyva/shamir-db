@@ -191,11 +191,13 @@ That "explicitly out of scope" is precisely what this RFC now scopes in.
 lines 1-81) runs `create_index` concurrently with 64 writers and reports the
 build duration and writer p50/p95/p99 at three scales:
 
-| scale | build duration | writer p50/p95/p99 |
-|---|---|---|
+| Scale | Build duration | Writer p50/p95/p99 |
+|---|---|---|---|
 | 5k rows | 147–168 ms | ≈135–160 ms (≈ build duration) |
 | 100k rows | ~140–160 s | ≈140–160 s (≈ build duration) |
-| 1M rows | not run (extrapolated: hours — superlinear scan) | — |
+| 1M rows | not run | — |
+
+
 
 The bench's own doc explains why writer latency tracks build duration
 exactly: "all 64 writers queue on `unique_write_lock` for ~(build duration)
@@ -224,10 +226,6 @@ writer-blocked time — is ~UNCHANGED by F-78's memory-only fix." Batch size is
 orthogonal to barrier *scope*. The barrier is held across every batch, not per
 batch, so shrinking batches shrinks nothing about writer-stall duration. The
 fix has to change *when* the barrier is held, not how the scan is chunked.
-
----
-
-## 2. Design
 
 ### 2.1 Overview — four phases, only the last one barriered
 

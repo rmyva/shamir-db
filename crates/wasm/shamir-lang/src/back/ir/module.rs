@@ -1,7 +1,10 @@
+use std::collections::BTreeSet;
+
 use crate::api::Span;
 use crate::back::ir::ids::BlockId;
 use crate::back::ir::ids::InstId;
 use crate::back::ir::ops::BlockKind;
+use crate::back::ir::ops::GuestOp;
 use crate::back::ir::ops::InstKind;
 use crate::back::ir::ops::Terminator;
 use crate::back::ir::ops::ValueKind;
@@ -124,6 +127,8 @@ pub struct IrModule {
     pub entry: u32,
     /// True iff the entry is a validator entry (the wrapper emits the validator contract).
     pub entry_is_validator: bool,
+    /// Parallel to `functions`: true for functions in a recursive component.
+    pub recursive_functions: Vec<bool>,
     /// The finished static image; u32 static ids are byte offsets into it.
     pub static_bytes: Vec<u8>,
     /// Shape index space for `StructEq`.
@@ -163,6 +168,23 @@ impl IrModule {
         found.sort();
         found
     }
+
+    /// Distinct guest helpers the module calls, in `GuestOp` order. Indexing a
+    /// string is a one-code-point slice, so it needs that helper too.
+    pub(crate) fn guest_ops(&self) -> Vec<GuestOp> {
+        let mut found = BTreeSet::new();
+        for function in &self.functions {
+            for inst in &function.insts {
+                if let InstKind::GuestOp { op, .. } = &inst.kind {
+                    found.insert(*op);
+                    if *op == GuestOp::CharAt {
+                        found.insert(GuestOp::Slice);
+                    }
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
 }
 
 /// Which typed-builder helpers a module needs; all false for modules without
@@ -171,11 +193,25 @@ impl IrModule {
 pub(crate) struct BatchUses {
     pub append: bool,
     pub checked_call: bool,
+    pub scalar_call: bool,
     pub execute: bool,
     pub response_rows: bool,
     pub response_affected: bool,
     pub guarded: bool,
     pub transactional: bool,
+    pub field_id: bool,
+    pub query_slot: bool,
+    pub batch_id: bool,
+    pub normalize_doc: bool,
+    pub encode_doc: bool,
+    pub filter_value: bool,
+}
+
+impl BatchUses {
+    /// True when any instruction reads or publishes the guest dictionary.
+    pub(crate) fn needs_dictionary(&self) -> bool {
+        self.field_id || self.normalize_doc || self.encode_doc || self.response_rows
+    }
 }
 
 impl IrModule {
@@ -190,6 +226,13 @@ impl IrModule {
                     InstKind::ResponseGet { .. } => uses.response_rows = true,
                     InstKind::ResponseAffected { .. } => uses.response_affected = true,
                     InstKind::CallChecked { .. } => uses.checked_call = true,
+                    InstKind::ScalarCall { .. } => uses.scalar_call = true,
+                    InstKind::FieldIdOf { .. } => uses.field_id = true,
+                    InstKind::QuerySlot { .. } => uses.query_slot = true,
+                    InstKind::BatchId { .. } => uses.batch_id = true,
+                    InstKind::NormalizeDocument { .. } => uses.normalize_doc = true,
+                    InstKind::EncodeDocument { .. } => uses.encode_doc = true,
+                    InstKind::ToFilterValue { .. } => uses.filter_value = true,
                     _ => {}
                 }
             }

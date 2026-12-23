@@ -212,6 +212,7 @@ const ALL_META_KEY_TAGS: &[(&str, bool)] = &[
     ("internals", true),      // MetaKey::Internals
     ("count", false),         // MetaKey::Count — derived from row data
     ("buffer_config", true),  // MetaKey::BufferConfig
+    ("_m.ret", true),         // MetaKey::Retention
     ("sorted_indexes", true), // MetaKey::SortedIndexes
     ("indexes", true),        // MetaKey::BaseIndexIndexes
     ("indexes_unique", true), // MetaKey::BaseIndexIndexesUnique

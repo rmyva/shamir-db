@@ -14,7 +14,6 @@ import {
   TRANSPORT_KIND_UNIX,
   BINDING_MODE_TLS_NO_EXPORT,
   BINDING_MODE_NONE,
-  SUPPORTED_VERSION,
 } from '../../scram.js';
 import { browserWsBinding, ipcBinding, tcpPlainBinding } from '../binding.js';
 
@@ -60,7 +59,14 @@ interface AuthInit {
 /** Decode the first sent frame (length prefix stripped) as auth_init. */
 function readAuthInit(socket: FakeSocket): AuthInit {
   const frame = socket.sent[0];
-  return decode(frame.subarray(4)) as AuthInit;
+  // auth_init is a positional 4-element array: [user, nonce, binding_mode, version].
+  const arr = decode(frame.subarray(4)) as unknown[];
+  return {
+    user: arr[0] as string,
+    client_nonce: arr[1] as Uint8Array,
+    binding_mode: arr[2] as number,
+    version: arr[3] as number,
+  };
 }
 
 /** Run a handshake just far enough to capture auth_init, then abort it. */
@@ -131,7 +137,7 @@ describe('runHandshake auth_init per binding profile', () => {
     expect(init.binding_mode).toBe(BINDING_MODE_TLS_NO_EXPORT);
     expect(init.binding_mode).toBe(0x02);
     expect(init.user).toBe('alice');
-    expect(init.version).toBe(SUPPORTED_VERSION);
+    expect(init.version).toBe(2);
     expect(init.client_nonce.length).toBe(32);
   });
 
@@ -142,7 +148,7 @@ describe('runHandshake auth_init per binding profile', () => {
     expect(init.binding_mode).toBe(BINDING_MODE_NONE);
     expect(init.binding_mode).toBe(0x00);
     expect(init.user).toBe('alice');
-    expect(init.version).toBe(SUPPORTED_VERSION);
+    expect(init.version).toBe(2);
     expect(init.client_nonce.length).toBe(32);
   });
 
@@ -153,7 +159,7 @@ describe('runHandshake auth_init per binding profile', () => {
     expect(init.binding_mode).toBe(BINDING_MODE_NONE);
     expect(init.binding_mode).toBe(0x00);
     expect(init.user).toBe('alice');
-    expect(init.version).toBe(SUPPORTED_VERSION);
+    expect(init.version).toBe(2);
     expect(init.client_nonce.length).toBe(32);
   });
 
@@ -170,7 +176,7 @@ describe('runHandshake auth_init per binding profile', () => {
     );
     expect(init.binding_mode).toBe(0);
     expect(init.user).toBe('alice');
-    expect(init.version).toBe(SUPPORTED_VERSION);
+    expect(init.version).toBe(2);
     expect(init.client_nonce.length).toBe(32);
   });
 });

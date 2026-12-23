@@ -17,9 +17,31 @@ export {
   endpointFromOptions,
   dialEndpoint,
   buildIdentityInput,
-  resolveTrustedPin,
   verifyAuthOkIdentity,
   IDENTITY_V1,
 } from './open.js';
-export type { EndpointOptions } from './open.js';
-export { resumeSession, resumeLocalSession } from './resume.js';
+export type {
+  EndpointOptions,
+  SessionOpenPolicy,
+} from './open.js';
+export {
+  openKeyLoginSession,
+  openKeyLoginConnect,
+  canonicalAuthorityFor,
+} from './key-login.js';
+export type {
+  KeyLoginOpenOptions,
+  KeyLoginConnectOptions,
+  KeyLoginLocalOptions,
+} from './key-login.js';
+export {
+  openReconnectSession,
+  openReconnectConnect,
+  openReconnectLocal,
+} from './open.js';
+export type {
+  ReconnectState,
+  ReconnectSessionOptions,
+  ReconnectOptions,
+  ReconnectLocalOptions,
+} from './open.js';

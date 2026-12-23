@@ -88,6 +88,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use shamir_query_types::read::OrderDirection;
 use shamir_types::core::interner::Interner;
+use shamir_types::core::sort_codec;
 use shamir_types::types::record_id::RecordId;
 
 use shamir_engine_query::query::filter::eval_context::FilterContext;
@@ -97,6 +98,9 @@ use shamir_storage::error::{DbError, DbResult};
 
 use crate::read::dispatch::explain::apply_select_value_bytes;
 use crate::table_manager::TableManager;
+
+use super::read_planner::nulls_come_first;
+use crate::read::dispatch::scan::KeysetSource;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // F-58 (#884): test-only pause seam — parks `read_as_of_keyset_seek` AFTER
@@ -189,6 +193,7 @@ impl TableManager {
         limit: usize,
         direction: OrderDirection,
         pinned_version: u64,
+        contract: crate::read::numeric_row::RowContract,
         start: Instant,
     ) -> DbResult<Option<QueryResult>> {
         let mvcc = self.mvcc_store_ref().ok_or_else(|| {
@@ -198,6 +203,36 @@ impl TableManager {
         })?;
 
         let forward = matches!(direction, OrderDirection::Asc);
+        // Where the index cannot give a scan's rows, scan the snapshot: the
+        // full-scan tail of `read_as_of` would ignore the key.
+        let scan = || {
+            self.read_keyset_scan(
+                query,
+                ctx,
+                interner,
+                KeysetSource::AsOf(pinned_version),
+                contract,
+                start,
+            )
+        };
+        let bytes_held = match self.sorted_indexes().holds_bytes(index_name).await {
+            // Drain window — the caller's full scan.
+            Err(DbError::IndexDrainInProgress(_)) => return Ok(None),
+            held => held?,
+        };
+        if sort_codec::is_null(encoded_key) || bytes_held {
+            return scan().await.map(Some);
+        }
+
+        let nulls_first = query
+            .order_by
+            .as_ref()
+            .and_then(|order| order.items.first())
+            .is_some_and(nulls_come_first);
+        // A short page needs the proof; count before the walk, not after it.
+        if !nulls_first && self.sorted_indexes().row_proof_open(index_name) {
+            self.prove_sorted_index_rows(index_name).await?;
+        }
 
         // F-58 (#884): test seam — park AFTER the entry gate passed (the
         // caller already checked `last_mutation_version() <= pinned`) but
@@ -223,11 +258,11 @@ impl TableManager {
             // P0-3a (#1037): if the sorted index is being dropped, fall back to full scan.
             let (id_vec, cursor) = match self
                 .sorted_indexes()
-                .lookup_range_first_k_page(
+                .lookup_page_in_scan_order(
                     index_name,
-                    encoded_key,
-                    after_key.as_deref(),
+                    Some(encoded_key),
                     after_id,
+                    after_key.as_deref(),
                     need,
                     forward,
                 )
@@ -319,6 +354,15 @@ impl TableManager {
             return Ok(None);
         }
 
+        if matched.len() < limit
+            && !nulls_first
+            && !self
+                .sorted_indexes()
+                .holds_every_row_since(index_name, pinned_version)
+        {
+            return scan().await.map(Some);
+        }
+
         // Project to QueryValue in value order — no sort, no exclusion filter
         // (both are handled by the ordered early-stop walk + the version
         // classifier above). Mirrors `read_keyset_seek`'s tail.
@@ -335,22 +379,36 @@ impl TableManager {
         let records_scanned = candidates_examined;
         let records_returned = result_qv.len() as u64;
 
-        // Task #537: surface each row's stable identity so a client can echo
-        // it back as the `after_id` tie-breaker on the next page request
-        // (same wire pattern as `read_keyset_seek`). This is additive: the
-        // `_id` key appears in the row map alongside the projected fields;
-        // clients that ignore it are unaffected.
-        let records: Vec<QueryRecord> = matched
-            .iter()
-            .map(|(id, _)| *id)
-            .zip(result_qv)
-            .map(|(id, fields)| {
-                QueryRecord::Inserted(shamir_query_types::write::InsertedRecord {
-                    id: Some(id),
-                    fields,
+        let records: Vec<QueryRecord> = match contract {
+            // Local keyset rows keep the historical `InsertedRecord` shape
+            // (name-keyed fields + the record id in the carrier), mirroring
+            // `read_keyset_seek`.
+            crate::read::numeric_row::RowContract::LocalDirect => matched
+                .iter()
+                .map(|(id, _)| *id)
+                .zip(result_qv)
+                .map(|(id, fields)| {
+                    QueryRecord::Inserted(shamir_query_types::write::InsertedRecord {
+                        id: Some(id),
+                        fields,
+                    })
                 })
-            })
-            .collect();
+                .collect(),
+            // Numeric rows are the typed field-id / slot-keyed read rows with
+            // the record id in the carrier.
+            crate::read::numeric_row::RowContract::Numeric(_) => {
+                let ids: Vec<RecordId> = matched.iter().map(|(id, _)| *id).collect();
+                crate::read::numeric_row::records_from_qvs(
+                    result_qv,
+                    contract,
+                    &query.select,
+                    query.group_by.as_ref(),
+                    &ids,
+                    interner,
+                    ctx,
+                )?
+            }
+        };
 
         Ok(Some(
             QueryResult::with_stats(

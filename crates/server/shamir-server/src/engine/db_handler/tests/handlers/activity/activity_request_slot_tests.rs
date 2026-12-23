@@ -33,6 +33,7 @@ use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::session::{Session, SessionPermissions, SessionStore};
 
+use crate::db_handler::execute::ExecuteCtx;
 use crate::engine::db_handler::activity::InFlightRequest;
 
 use shamir_db::access::{principal64, Actor};
@@ -41,12 +42,15 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
 
 use crate::db_handler::config::QueryLimitsCap;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
+use shamir_query_types::read::{FieldId, OpSlot};
+
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
 /// Small nonzero cap so the saturation is reachable with a handful of
@@ -140,18 +144,60 @@ async fn write_fixture() -> (ShamirDbHandler, Arc<Session>, Arc<SessionStore>) {
     (handler, alice, store)
 }
 
-fn insert_batch() -> shamir_query_builder::BatchRequest {
+/// Resolver + wire scope fence for `app.main`, built the public way (see
+/// `cursor/handler/common.rs::repo_scope`): touch the fixture fields in the
+/// repo interner and mint the write-admission dictionary incarnation.
+async fn repo_scope(
+    shamir: &ShamirDb,
+    fields: &[&str],
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    let db = shamir.get_db("app").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (std::rc::Rc::new(dict), scope)
+}
+
+async fn insert_batch(handler: &ShamirDbHandler) -> shamir_query_builder::BatchRequest {
+    let (resolver, scope) = repo_scope(handler.db(), &["id", "v"]).await;
     let mut b = Batch::new();
-    b.insert(
+    b.scopes([scope]);
+    b.try_insert(
         "i1",
         insert("items").row(doc! { "id" => "k1", "v" => 1_i64 }),
-    );
+        resolver.as_ref(),
+    )
+    .expect("op registers");
     b.build()
 }
 
-fn read_batch() -> shamir_query_builder::BatchRequest {
+async fn read_batch(handler: &ShamirDbHandler) -> shamir_query_builder::BatchRequest {
+    let (resolver, scope) = repo_scope(handler.db(), &[]).await;
     let mut b = Batch::new();
-    b.query("r1", Query::from("items"));
+    b.scopes([scope]);
+    b.try_query("r1", Query::from("items").with_scope(resolver))
+        .expect("query registers");
     b.build()
 }
 
@@ -405,18 +451,17 @@ fn real_write_is_refused_before_side_effect_when_session_is_saturated() {
         // The real write is refused BEFORE execution (the slot gate sits
         // ahead of the budget wait and the engine call).
         let refused = handler
-            .execute(
-                &alice,
+            .execute_with_rid(
+                &ExecuteCtx::new(&alice, &conn, None),
                 CURRENT_QUERY_LANG_VERSION,
                 "app",
-                insert_batch(),
-                &conn,
+                insert_batch(&handler).await,
             )
             .await;
         match refused {
-            DbResponse::Error { code, message } => {
+            DbResponse::Error { fault } => {
+                let (code, _message) = crate::db_handler::db_fault_parts(&fault);
                 assert_eq!(code, "server_busy", "expected the fixed busy code");
-                assert_eq!(message, "server_busy", "expected the fixed busy text");
             }
             _ => panic!("a saturated session's write must be refused"),
         }
@@ -434,18 +479,17 @@ fn real_write_is_refused_before_side_effect_when_session_is_saturated() {
         // overwrite could otherwise mask an earlier side effect).
         drop(held);
         let empty = handler
-            .execute(
-                &alice,
+            .execute_with_rid(
+                &ExecuteCtx::new(&alice, &conn, None),
                 CURRENT_QUERY_LANG_VERSION,
                 "app",
-                read_batch(),
-                &conn,
+                read_batch(&handler).await,
             )
             .await;
         match empty {
             DbResponse::Batch { response } => {
                 assert_eq!(
-                    response.results["r1"].records.len(),
+                    response.results[&OpSlot(0)].records.len(),
                     0,
                     "the refused write must not have landed any row"
                 );
@@ -455,12 +499,11 @@ fn real_write_is_refused_before_side_effect_when_session_is_saturated() {
 
         // The same write is now admitted and lands EXACTLY ONE row.
         let admitted = handler
-            .execute(
-                &alice,
+            .execute_with_rid(
+                &ExecuteCtx::new(&alice, &conn, None),
                 CURRENT_QUERY_LANG_VERSION,
                 "app",
-                insert_batch(),
-                &conn,
+                insert_batch(&handler).await,
             )
             .await;
         assert!(
@@ -468,18 +511,17 @@ fn real_write_is_refused_before_side_effect_when_session_is_saturated() {
             "the write must be admitted once the slot is free"
         );
         let counted = handler
-            .execute(
-                &alice,
+            .execute_with_rid(
+                &ExecuteCtx::new(&alice, &conn, None),
                 CURRENT_QUERY_LANG_VERSION,
                 "app",
-                read_batch(),
-                &conn,
+                read_batch(&handler).await,
             )
             .await;
         match counted {
             DbResponse::Batch { response } => {
                 assert_eq!(
-                    response.results["r1"].records.len(),
+                    response.results[&OpSlot(0)].records.len(),
                     1,
                     "the refused write must not have staged any row"
                 );

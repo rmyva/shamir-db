@@ -120,7 +120,7 @@ thousands of rows, not a handful).
   CLAUDE.md: the workspace migrated off Criterion; copy an existing bench
   file, e.g. `crates/shamir-engine/benches/tx_pipeline.rs`, as the
   template).
-- Run with `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench` so the
+- Run with `CARGO_TARGET_DIR=$DEV\.cargo-target-bench` so the
   test/clippy incremental cache is not invalidated (per CLAUDE.md's bench
   cache isolation rule).
 - Report the before/after numbers explicitly in the commit message —

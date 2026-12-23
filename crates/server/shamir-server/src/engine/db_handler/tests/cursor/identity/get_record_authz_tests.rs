@@ -38,22 +38,26 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
+use std::rc::Rc;
+
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{create_table, drop_table};
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::doc;
-use shamir_query_builder::query::Query;
 use shamir_query_builder::wire::admin::get_record;
 use shamir_query_builder::write::insert;
 use shamir_query_types::admin::{DropTableOp, ResourceRef};
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::hmac::{canonical_batch_op, compute_tag_hex};
-use shamir_query_types::read::{QueryRecord, ReadQuery};
-use shamir_query_types::wire::{DbRequest, DbResponse};
+use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, ScopeTable};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
+use shamir_query_types::write::DVal;
 
 use shamir_types::types::record_id::RecordId;
 
 use crate::byte_budget::ByteBudget;
-use crate::db_handler::config::{CursorLimitsCap, QueryLimitsCap};
+use crate::db_handler::config::QueryLimitsCap;
 use crate::db_handler::handler::ShamirDbHandler;
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
@@ -69,12 +73,6 @@ const PARKED_RESULT_CAP: usize = 1024;
 const SEEDED_V: i64 = 42;
 /// Payload value of the row seeded in the REPLACEMENT table.
 const REPLACEMENT_V: i64 = 99;
-/// The fixed-text refusal of a table whose authorized registration changed while
-/// the read was parked; asserted exactly, so a payload can never satisfy it.
-const REGISTRATION_CHANGED: &str = "the authorized table registration changed during the request";
-/// The fixed-text refusal for a table that is not configured in the
-/// repository (`unknown_table_response`, `operator_state.rs:149-154`).
-const UNKNOWN_TABLE_MESSAGE: &str = "table is unavailable";
 
 fn alice_session() -> Session {
     let mut s = Session::new(
@@ -93,7 +91,7 @@ fn alice_session() -> Session {
 /// Superuser-class alice: `session_actor` maps `is_superuser` to
 /// `Actor::Admin`, which short-circuits `authorize_access` — used ONLY
 /// where the test's subject is name RESOLUTION, not ACL.
-fn superuser_alice_session() -> Session {
+pub(super) fn superuser_alice_session() -> Session {
     let mut s = Session::new(
         [0xAB; 16],
         "alice".into(),
@@ -118,7 +116,7 @@ fn parked_limits() -> QueryLimitsCap {
 /// Handler over an in-memory `ShamirDb` with `app.main.items` owned by alice
 /// (principal `[0xAB; 16]`), plus one seeded row. Returns the handler and the
 /// seeded row's storage `RecordId`.
-async fn build_handler(
+pub(super) async fn build_handler(
     byte_budget: ByteBudget,
     query_limits: QueryLimitsCap,
 ) -> (ShamirDbHandler, RecordId) {
@@ -150,11 +148,75 @@ async fn build_handler(
 /// Insert the control row through the ENGINE's real `execute_as` path and
 /// return its STORAGE `RecordId` (never a payload field). The insert stays
 /// below the fixture's budget/caps: it does not go through the handler.
+///
+/// Resolver + wire scope fence for `app.main`, built the public way (see
+/// `handler/common.rs::repo_scope`).
+async fn repo_scope(shamir: &ShamirDb, fields: &[&str]) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let db = shamir.get_db("app").expect("db exists");
+    let instance = db.get_repo("main").expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (Rc::new(dict), scope)
+}
+
+/// The 16-byte dictionary-incarnation fence for `app.main`.
+async fn main_inc(handler: &ShamirDbHandler) -> [u8; 16] {
+    let (_, scope) = repo_scope(handler.db(), &[]).await;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&scope.incarnation[..16]);
+    out
+}
+
+/// Read the i64 `v` value from an ID-keyed `Full` row body. Rows are
+/// field-ID maps now; the name-keyed `get_value_*` accessors only see
+/// `Direct`/`Inserted` rows and correctly return `None` here.
+async fn full_v(handler: &ShamirDbHandler, record: &QueryRecord) -> Option<i64> {
+    let v = repo_scope(handler.db(), &["v"])
+        .await
+        .0
+        .field("v")
+        .expect("v interned");
+    match record {
+        QueryRecord::Full(DVal::Map(map), _) => match map.get(&v) {
+            Some(DVal::Int(value)) => Some(*value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 async fn seed_row(handler: &ShamirDbHandler) -> RecordId {
+    let (resolver, scope) = repo_scope(handler.db(), &["id", "v"]).await;
     let mut b = Batch::new();
+    b.scopes([scope]);
     b.insert(
         "seed",
-        insert("items").row(doc! { "id" => "k000", "v" => SEEDED_V }),
+        insert("items")
+            .row(doc! { "id" => "k000", "v" => SEEDED_V })
+            .build(resolver.as_ref())
+            .expect("build insert"),
     );
     let response = tokio::time::timeout(
         CALL_TIMEOUT,
@@ -163,19 +225,24 @@ async fn seed_row(handler: &ShamirDbHandler) -> RecordId {
     .await
     .expect("engine insert must complete within the 120s bound")
     .expect("engine insert must succeed");
-    let result = response.results.get("seed").expect("insert alias returned");
+    let result = response
+        .results
+        .get(&OpSlot(0))
+        .expect("insert op slot returned");
     match result.records.first() {
-        Some(QueryRecord::Inserted(record)) => {
-            record.id.expect("insert must carry the storage RecordId")
-        }
-        other => panic!("expected an Inserted write-result row, got {other:?}"),
+        Some(QueryRecord::Full(_, id)) => id.expect("insert must carry the storage RecordId"),
+        other => panic!("expected an id-keyed write-result row, got {other:?}"),
     }
 }
 
 /// Send a wire request through the REAL `RequestHandler::handle`, bounded by
 /// `CALL_TIMEOUT`.
-async fn send(handler: &ShamirDbHandler, session: &Session, req: DbRequest) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(&req).expect("encode request");
+pub(super) async fn send(
+    handler: &ShamirDbHandler,
+    session: &Session,
+    req: DbRequest,
+) -> DbResponse {
+    let bytes = wire_encode(&req).expect("encode request");
     let conn = ConnectionServices::without_push(0);
     let resp_bytes = tokio::time::timeout(
         CALL_TIMEOUT,
@@ -184,27 +251,19 @@ async fn send(handler: &ShamirDbHandler, session: &Session, req: DbRequest) -> D
     .await
     .expect("handle must complete within the 120s bound")
     .expect("handle must not error at the protocol level");
-    rmp_serde::from_slice(&resp_bytes).expect("decode response")
+    wire_decode(&resp_bytes).expect("decode response")
 }
 
-fn get_record_req(key: RecordId) -> DbRequest {
-    get_record("app", "main", "items", key)
+async fn get_record_req(handler: &ShamirDbHandler, key: RecordId) -> DbRequest {
+    get_record("app", "main", "items", key, main_inc(handler).await)
 }
 
-fn expect_error(resp: DbResponse, code: &str, context: &str) {
-    match resp {
-        DbResponse::Error { code: got, .. } => assert_eq!(got, code, "{context}"),
-        other => panic!("{context}: expected error code '{code}', got {other:?}"),
-    }
-}
-
-/// Assert the typed ABSENCE refusal: the `unknown_table` code and the fixed text
-/// from `unknown_table_response` (`operator_state.rs:149-154`); no payload passes.
+/// Assert the typed ABSENCE refusal: production's `unknown_table` arm maps
+/// onto the numeric `UnknownTable` fault (FK1 §15: no message member).
 fn expect_unknown_table(resp: DbResponse, context: &str) {
     match resp {
-        DbResponse::Error { code, message } => {
-            assert_eq!(code, "unknown_table", "{context}");
-            assert_eq!(message, UNKNOWN_TABLE_MESSAGE, "{context}");
+        DbResponse::Error { fault } => {
+            assert_eq!(fault.code, WireFaultCode::UnknownTable, "{context}");
         }
         other => panic!("{context}: expected the fixed unknown_table refusal, got {other:?}"),
     }
@@ -239,6 +298,7 @@ async fn drive_to_capture<F: Future<Output = DbResponse>>(
                 polls <= 100_000,
                 "the point read never reached the budget park"
             );
+            tokio::task::yield_now().await;
         } else {
             return;
         }
@@ -365,11 +425,13 @@ async fn replace_items_table(
     };
     // `handle_drop_table` renders success as
     // `{"dropped_table": <name>, "existed": <removed>}` (see
-    // `shamir-db` `admin_table_index.rs`), so the real leaf is `existed`.
-    assert_eq!(
-        drop_response.results["destroy"].records[0].get_value_bool("existed"),
-        Some(true),
-        "the destroy alias must report that the table existed"
+    // `shamir-db` `admin_table_index.rs`), and `admin_result` converts that
+    // admin payload into a numeric row preserving insertion order, so the
+    // `existed` leaf is at index 1.
+    let record = &drop_response.results[&OpSlot(0)].records[0];
+    assert!(
+        matches!(record, QueryRecord::Result(DVal::Array(values), _) if values.get(1) == Some(&DVal::Bool(true))),
+        "the destroy alias must report that the table existed: {record:?}"
     );
 
     let create_resp = tokio::time::timeout(
@@ -392,11 +454,15 @@ async fn replace_items_table(
     };
     // `handle_create_table` renders success as
     // `{"created_table": <name>, "repo": <repo>, "created": true,
-    // "existed": false}`, so the real leaf is `created`.
-    assert_eq!(
-        create_response.results["recreate"].records[0].get_value_bool("created"),
-        Some(true),
-        "the recreate alias must report that the table was created"
+    // "existed": false}`; `admin_result` converts that payload into a
+    // nameless numeric row preserving insertion order, so the `created`
+    // leaf is at index 2 (name-keyed `get_value_*` accessors only see
+    // Direct/Inserted rows — hence the index-based drop assertion above).
+    let record = &create_response.results[&OpSlot(0)].records[0];
+    assert!(
+        matches!(record, QueryRecord::Result(DVal::Array(values), _)
+            if values.get(2) == Some(&DVal::Bool(true))),
+        "the recreate alias must report that the table was created: {record:?}"
     );
 
     let (post_create_store_id, has_table) = items_registration(handler);
@@ -413,10 +479,15 @@ async fn replace_items_table(
     // Seed one row in the REPLACEMENT table with a UNIQUE payload: the
     // caller's control read returns THIS row, so it can only pass when a
     // NON-admin alice really holds the ACL to read the replacement.
+    let (resolver, scope) = repo_scope(handler.db(), &["id", "v"]).await;
     let mut seed_batch = Batch::new();
+    seed_batch.scopes([scope]);
     seed_batch.insert(
         "replacement",
-        insert("items").row(doc! { "id" => "replacement", "v" => REPLACEMENT_V }),
+        insert("items")
+            .row(doc! { "id" => "replacement", "v" => REPLACEMENT_V })
+            .build(resolver.as_ref())
+            .expect("build insert"),
     );
     let seeded = tokio::time::timeout(
         CALL_TIMEOUT,
@@ -429,15 +500,13 @@ async fn replace_items_table(
     .expect("the replacement insert must succeed");
     let inserted_id = match seeded
         .results
-        .get("replacement")
-        .expect("insert alias returned")
+        .get(&OpSlot(0))
+        .expect("insert op slot returned")
         .records
         .first()
     {
-        Some(QueryRecord::Inserted(record)) => {
-            record.id.expect("insert must carry the storage RecordId")
-        }
-        other => panic!("expected an Inserted write-result row, got {other:?}"),
+        Some(QueryRecord::Full(_, id)) => id.expect("insert must carry the storage RecordId"),
+        other => panic!("expected an id-keyed write-result row, got {other:?}"),
     };
 
     // The parked read is built BEFORE this replacement, so its key must be
@@ -526,11 +595,13 @@ async fn drop_items_table(handler: &ShamirDbHandler) -> ShamirDbHandler {
     };
     // `handle_drop_table` renders success as
     // `{"dropped_table": <name>, "existed": <removed>}` (see
-    // `shamir-db` `admin_table_index.rs`), so the real leaf is `existed`.
-    assert_eq!(
-        drop_response.results["destroy"].records[0].get_value_bool("existed"),
-        Some(true),
-        "the destroy alias must report that the table existed"
+    // `shamir-db` `admin_table_index.rs`), and `admin_result` converts that
+    // admin payload into a numeric row preserving insertion order, so the
+    // `existed` leaf is at index 1.
+    let record = &drop_response.results[&OpSlot(0)].records[0];
+    assert!(
+        matches!(record, QueryRecord::Result(DVal::Array(values), _) if values.get(1) == Some(&DVal::Bool(true))),
+        "the destroy alias must report that the table existed: {record:?}"
     );
 
     let repo = ddl_handler
@@ -596,7 +667,11 @@ async fn get_record_refuses_when_table_read_is_revoked_while_parked_on_budget() 
     let held = tokio::time::timeout(CALL_TIMEOUT, budget.acquire(SMALL_BUDGET))
         .await
         .expect("the test must reserve the byte budget within the 120s bound");
-    let mut read = Box::pin(send(&handler, &session, get_record_req(seeded)));
+    let mut read = Box::pin(send(
+        &handler,
+        &session,
+        get_record_req(&handler, seeded).await,
+    ));
     tokio::time::timeout(CALL_TIMEOUT, drive_to_capture(&mut read, &session))
         .await
         .expect("the read must reach the budget park within the 120s bound");
@@ -610,11 +685,7 @@ async fn get_record_refuses_when_table_read_is_revoked_while_parked_on_budget() 
     let resp = tokio::time::timeout(CALL_TIMEOUT, read)
         .await
         .expect("the released read must complete within the 120s bound");
-    expect_error(
-        resp,
-        "unknown_table",
-        "table Read revoked while parked on the budget",
-    );
+    expect_unknown_table(resp, "table Read revoked while parked on the budget");
 }
 
 /// The read passes the early ACL and parks on the held budget; the table is
@@ -644,7 +715,11 @@ async fn get_record_refuses_when_the_authorized_table_is_replaced_while_parked()
     let held = tokio::time::timeout(CALL_TIMEOUT, budget.acquire(SMALL_BUDGET))
         .await
         .expect("the test must reserve the byte budget within the 120s bound");
-    let mut read = Box::pin(send(&handler, &session, get_record_req(replacement_id)));
+    let mut read = Box::pin(send(
+        &handler,
+        &session,
+        get_record_req(&handler, replacement_id).await,
+    ));
     tokio::time::timeout(CALL_TIMEOUT, drive_to_capture(&mut read, &session))
         .await
         .expect("the read must reach the budget park within the 120s bound");
@@ -665,14 +740,14 @@ async fn get_record_refuses_when_the_authorized_table_is_replaced_while_parked()
         send(
             &ddl_handler,
             &alice_session(),
-            get_record_req(replacement_id),
+            get_record_req(&handler, replacement_id).await,
         ),
     )
     .await
     .expect("the control read must complete within the 120s bound");
     match control {
         DbResponse::Record { record } => assert_eq!(
-            record.get_value_i64("v"),
+            full_v(&handler, &record).await,
             Some(REPLACEMENT_V),
             "the control must return the replacement's row"
         ),
@@ -685,22 +760,16 @@ async fn get_record_refuses_when_the_authorized_table_is_replaced_while_parked()
         .await
         .expect("the released read must complete within the 120s bound");
     match resp {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
             assert_eq!(
-                code, "access_denied",
+                fault.code,
+                WireFaultCode::AccessDenied,
                 "authorized table registration replaced while parked"
             );
             assert_ne!(
-                code, "unknown_table",
+                fault.code,
+                WireFaultCode::InvalidRequest,
                 "a REPLACEMENT is a changed registration, not an absent table"
-            );
-            assert_eq!(
-                message, REGISTRATION_CHANGED,
-                "the parked refusal must be the fixed registration text, never a payload"
-            );
-            assert_ne!(
-                message, UNKNOWN_TABLE_MESSAGE,
-                "the two absence arms must stay distinguishable by text too"
             );
         }
         other => panic!("expected the fixed access_denied refusal, got {other:?}"),
@@ -748,7 +817,7 @@ async fn get_record_refuses_when_a_legacy_table_is_replaced_by_a_legacy_registra
     let mut read = Box::pin(send(
         &handler,
         &session,
-        get_record_req(RecordId([0x42; 16])),
+        get_record_req(&handler, RecordId([0x42; 16])).await,
     ));
     tokio::time::timeout(CALL_TIMEOUT, drive_to_capture(&mut read, &session))
         .await
@@ -775,14 +844,11 @@ async fn get_record_refuses_when_a_legacy_table_is_replaced_by_a_legacy_registra
         .await
         .expect("the released read must complete within the 120s bound");
     match resp {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
             assert_eq!(
-                code, "access_denied",
+                fault.code,
+                WireFaultCode::AccessDenied,
                 "legacy registration replaced while parked"
-            );
-            assert_eq!(
-                message, REGISTRATION_CHANGED,
-                "the legacy replacement must use the fixed registration text"
             );
         }
         other => panic!("expected the fixed access_denied refusal, got {other:?}"),
@@ -804,7 +870,11 @@ async fn get_record_granted_control_returns_the_seeded_row_after_parking() {
     let held = tokio::time::timeout(CALL_TIMEOUT, budget.acquire(SMALL_BUDGET))
         .await
         .expect("the test must reserve the byte budget within the 120s bound");
-    let mut read = Box::pin(send(&handler, &session, get_record_req(seeded)));
+    let mut read = Box::pin(send(
+        &handler,
+        &session,
+        get_record_req(&handler, seeded).await,
+    ));
     tokio::time::timeout(CALL_TIMEOUT, drive_to_capture(&mut read, &session))
         .await
         .expect("the read must reach the budget park within the 120s bound");
@@ -816,7 +886,7 @@ async fn get_record_granted_control_returns_the_seeded_row_after_parking() {
     match resp {
         DbResponse::Record { record } => {
             assert_eq!(
-                record.get_value_i64("v"),
+                full_v(&handler, &record).await,
                 Some(SEEDED_V),
                 "the seeded row's payload must come back"
             );
@@ -852,7 +922,13 @@ async fn missing_table_names_do_not_grow_the_catalogue_cells() {
         let resp = send(
             &handler,
             &session,
-            get_record("app", "main", name.as_str(), RecordId([9u8; 16])),
+            get_record(
+                "app",
+                "main",
+                name.as_str(),
+                RecordId([9u8; 16]),
+                main_inc(&handler).await,
+            ),
         )
         .await;
         // Extends the original code-only check: the STEP-5 absence arm must
@@ -898,7 +974,11 @@ async fn get_record_reports_unknown_table_when_the_table_is_dropped_while_parked
     let held = tokio::time::timeout(CALL_TIMEOUT, budget.acquire(SMALL_BUDGET))
         .await
         .expect("the test must reserve the byte budget within the 120s bound");
-    let mut read = Box::pin(send(&handler, &session, get_record_req(seeded)));
+    let mut read = Box::pin(send(
+        &handler,
+        &session,
+        get_record_req(&handler, seeded).await,
+    ));
     tokio::time::timeout(CALL_TIMEOUT, drive_to_capture(&mut read, &session))
         .await
         .expect("the read must reach the budget park within the 120s bound");
@@ -912,80 +992,6 @@ async fn get_record_reports_unknown_table_when_the_table_is_dropped_while_parked
         .await
         .expect("the released read must complete within the 120s bound");
     expect_unknown_table(resp, "table removed between the two re-probes");
-}
-
-// ---------------------------------------------------------------------------
-// P2#3 — bound every caller-supplied name before it can be echoed/resolved.
-// ---------------------------------------------------------------------------
-
-fn expect_invalid_name(resp: DbResponse, context: &str) {
-    match resp {
-        DbResponse::Error { code, message } => {
-            assert_eq!(code, "invalid_request", "{context}");
-            assert_eq!(
-                message, "db, repo and table names must be 1..=255 UTF-8 bytes",
-                "{context}"
-            );
-            assert!(
-                !message.contains("aaaa"),
-                "{context}: the refusal must not echo the caller's name"
-            );
-        }
-        other => panic!("{context}: expected the fixed invalid_request refusal, got {other:?}"),
-    }
-}
-
-/// A 256-byte `db`, `repo` or `table` name is the fixed `invalid_request`
-/// refusal that never echoes the input; a 255-byte table name passes the bound
-/// (it then fails later with `unknown_table`, proving the boundary). WITHOUT
-/// the fix the over-long name is echoed back in a resolution error and reaches
-/// the catalogue/resolver instead of being refused up front.
-#[tokio::test]
-async fn get_record_refuses_over_long_names_without_echoing_them() {
-    let (handler, _seeded) =
-        build_handler(ByteBudget::unbounded(), QueryLimitsCap::UNLIMITED).await;
-    let session = superuser_alice_session();
-    let key = RecordId([9u8; 16]);
-
-    let over_long = "a".repeat(256);
-    let resp = send(
-        &handler,
-        &session,
-        get_record(over_long.as_str(), "main", "items", key),
-    )
-    .await;
-    expect_invalid_name(resp, "256-byte db name");
-
-    let resp = send(
-        &handler,
-        &session,
-        get_record("app", over_long.as_str(), "items", key),
-    )
-    .await;
-    expect_invalid_name(resp, "256-byte repo name");
-
-    let resp = send(
-        &handler,
-        &session,
-        get_record("app", "main", over_long.as_str(), key),
-    )
-    .await;
-    expect_invalid_name(resp, "256-byte table name");
-
-    // Boundary: 255 bytes is accepted by the name bound and then refused by
-    // the configured-table check.
-    let at_limit = "a".repeat(255);
-    let resp = send(
-        &handler,
-        &session,
-        get_record("app", "main", at_limit.as_str(), key),
-    )
-    .await;
-    expect_error(
-        resp,
-        "unknown_table",
-        "255-byte table name passes the bound",
-    );
 }
 
 // Cell-retention and slot-saturation tests of the point read live in a child

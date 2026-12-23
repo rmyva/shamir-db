@@ -1,17 +1,22 @@
 use crate::back::ir::{
-    cell_tag, ArithOp, CastOp, CmpOp, FloatOp, InstId, InstKind, IrError, ValueKind,
+    cell_tag, ArithOp, CastOp, CmpOp, FloatOp, GuestOp, InstId, InstKind, IrError, ValueKind,
 };
 use crate::front::{BinaryOp, ExprId, ExprKind, UnaryOp};
 use crate::sem::{BuiltinId, ResolvedTarget, TypeData, TypeId};
 
 use super::ctx::LowerCtx;
 use super::expressions::record::lower_record;
+use super::expressions::scalar::lower_scalar_call;
+use super::expressions::sequence::{
+    is_combinator, is_sequence_builtin, lower_char_at, lower_combinator, lower_concat,
+    lower_sequence_builtin,
+};
 use super::stmt::{lower_conditional, opens_blocks, reload, short_circuit, spill};
 use super::types::{convert, eq_shape_for, is_scalar, to_slot, value_kind};
 
-/// Magnitude of 2^63: the `negative_min_candidate` literal for i64::MIN.
+/// Magnitude of 2^63, spelled only as `-9223372036854775808`.
 const MAGNITUDE_I64_MIN: u64 = 9_223_372_036_854_775_808;
-/// Magnitude of 2^31: the `negative_min_candidate` literal for i32::MIN.
+/// Magnitude of 2^31, the digits of i32::MIN.
 const MAGNITUDE_I32_MIN: u64 = 2_147_483_648;
 
 /// Lowers one expression into the current block; returns the value inst.
@@ -23,11 +28,7 @@ pub(crate) fn lower_expr(ctx: &mut LowerCtx, id: ExprId) -> Result<InstId, IrErr
     let span = node.span;
     match &node.kind {
         ExprKind::Identifier(_) => lower_identifier(ctx, id, span),
-        ExprKind::Integer {
-            magnitude,
-            negative_min_candidate,
-            ..
-        } => lower_integer(ctx, id, *magnitude, *negative_min_candidate, span),
+        ExprKind::Integer { magnitude, .. } => lower_integer(ctx, id, *magnitude, span),
         ExprKind::Float(value) => ctx
             .builder
             .append(InstKind::ConstF64(value.to_bits()), span),
@@ -48,7 +49,7 @@ pub(crate) fn lower_expr(ctx: &mut LowerCtx, id: ExprId) -> Result<InstId, IrErr
         ExprKind::List(items) => lower_list(ctx, id, items, span),
         ExprKind::Record(fields) => lower_record(ctx, id, fields, span),
         ExprKind::Unary { op, operand } => lower_unary(ctx, *op, *operand, span),
-        ExprKind::Binary { op, left, right } => lower_binary(ctx, id, *op, *left, *right, span),
+        ExprKind::Binary { op, left, right } => lower_binary(ctx, *op, *left, *right, span),
         ExprKind::Conditional {
             condition,
             then_value,
@@ -61,6 +62,8 @@ pub(crate) fn lower_expr(ctx: &mut LowerCtx, id: ExprId) -> Result<InstId, IrErr
             field_value(ctx, base, ty, name, span)
         }
         ExprKind::Index { target, index } => lower_index(ctx, *target, *index, span),
+        ExprKind::Qualified { .. } => Err(IrError::Internal("lower: builtin name is not a value")),
+        ExprKind::Lambda { .. } => Err(IrError::Internal("lower: a lambda is not a value")),
     }
 }
 
@@ -71,6 +74,7 @@ fn lower_identifier(
 ) -> Result<InstId, IrError> {
     match ctx.typed.resolved.get(id.0 as usize).copied().flatten() {
         Some(ResolvedTarget::Parameter(slot)) | Some(ResolvedTarget::Local(slot)) => {
+            let slot = ctx.local_slot(slot);
             ctx.builder.append(InstKind::LocalGet(slot), span)
         }
         // Bare function/builtin names are only legal as call targets.
@@ -82,16 +86,10 @@ fn lower_integer(
     ctx: &mut LowerCtx,
     id: ExprId,
     magnitude: u64,
-    negative_min_candidate: bool,
     span: crate::api::Span,
 ) -> Result<InstId, IrError> {
-    // The parser guarantees magnitude <= i64::MAX (2^63 for the MIN
-    // candidate), so `as i64` is lossless and wrapping_neg of 2^63 is MIN.
-    let wide = if negative_min_candidate {
-        (magnitude as i64).wrapping_neg()
-    } else {
-        magnitude as i64
-    };
+    // The two minima are folded by `lower_negate`, so this is in i64 range.
+    let wide = magnitude as i64;
     match ctx.type_data(ctx.expr_type(id)?)? {
         TypeData::I64 => ctx.builder.append(InstKind::ConstI64(wide), span),
         TypeData::I32 => {
@@ -205,19 +203,25 @@ fn lower_negate(
     operand: ExprId,
     span: crate::api::Span,
 ) -> Result<InstId, IrError> {
-    let value = lower_expr(ctx, operand)?;
     let data = ctx.type_data(ctx.expr_type(operand)?)?;
-    // -MIN literal: constant-fold, the runtime negation would trap.
-    let magnitude = ctx.module.expression(operand).and_then(min_candidate);
-    match (data, magnitude) {
+    // -MIN literal: constant-fold without lowering the operand, whose
+    // magnitude does not fit the type (and negating it would trap).
+    match (
+        data,
+        ctx.module.expression(operand).and_then(literal_magnitude),
+    ) {
         (TypeData::I64, Some(MAGNITUDE_I64_MIN)) => {
-            ctx.builder.append(InstKind::ConstI64(i64::MIN), span)
+            return ctx.builder.append(InstKind::ConstI64(i64::MIN), span);
         }
         (TypeData::I32, Some(MAGNITUDE_I32_MIN)) => {
-            ctx.builder.append(InstKind::ConstI32(i32::MIN), span)
+            return ctx.builder.append(InstKind::ConstI32(i32::MIN), span);
         }
-        (TypeData::F64, _) => ctx.builder.append(InstKind::FloatNeg(value), span),
-        (TypeData::I32, _) => {
+        _ => {}
+    }
+    let value = lower_expr(ctx, operand)?;
+    match data {
+        TypeData::F64 => ctx.builder.append(InstKind::FloatNeg(value), span),
+        TypeData::I32 => {
             let zero = ctx.builder.append(InstKind::ConstI32(0), span)?;
             ctx.builder.append(
                 InstKind::CheckedArith {
@@ -229,7 +233,7 @@ fn lower_negate(
                 span,
             )
         }
-        (TypeData::I64, _) => {
+        TypeData::I64 => {
             let zero = ctx.builder.append(InstKind::ConstI64(0), span)?;
             ctx.builder.append(
                 InstKind::CheckedArith {
@@ -245,20 +249,15 @@ fn lower_negate(
     }
 }
 
-fn min_candidate(node: &crate::front::Expr) -> Option<u64> {
+fn literal_magnitude(node: &crate::front::Expr) -> Option<u64> {
     match &node.kind {
-        ExprKind::Integer {
-            magnitude,
-            negative_min_candidate: true,
-            ..
-        } => Some(*magnitude),
+        ExprKind::Integer { magnitude, .. } => Some(*magnitude),
         _ => None,
     }
 }
 
 fn lower_binary(
     ctx: &mut LowerCtx,
-    id: ExprId,
     op: BinaryOp,
     left: ExprId,
     right: ExprId,
@@ -273,7 +272,7 @@ fn lower_binary(
         BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => {
             lower_order(ctx, op, left, right, span)
         }
-        BinaryOp::Equal | BinaryOp::NotEqual => lower_equality(ctx, op, id, left, right, span),
+        BinaryOp::Equal | BinaryOp::NotEqual => lower_equality(ctx, op, left, right, span),
         BinaryOp::And => short_circuit(ctx, true, left, right, span),
         BinaryOp::Or => short_circuit(ctx, false, left, right, span),
     }
@@ -310,6 +309,9 @@ fn lower_arith(
         return Err(IrError::Internal("lower: mixed arithmetic operand types"));
     }
     match (data, op) {
+        (TypeData::String | TypeData::Bytes | TypeData::List(_), BinaryOp::Add) => {
+            lower_concat(ctx, data, left_inst, right_inst, span)
+        }
         (TypeData::I32, _) => {
             let arith = arith_op(op)?;
             ctx.builder.append(
@@ -382,58 +384,74 @@ fn cmp_op(op: BinaryOp) -> Result<CmpOp, IrError> {
     }
 }
 
+/// Lowers `==`/`!=`. Both operands always run, left first.
 fn lower_equality(
     ctx: &mut LowerCtx,
     op: BinaryOp,
-    _id: ExprId,
     left: ExprId,
     right: ExprId,
     span: crate::api::Span,
 ) -> Result<InstId, IrError> {
     let cmp = cmp_op(op)?;
-    let left_data = ctx.type_data(ctx.expr_type(left)?)?;
-    let right_data = ctx.type_data(ctx.expr_type(right)?)?;
-    if left_data == TypeData::Null && right_data == TypeData::Null {
-        // Null == Null is a compile-time truth.
-        let value = if cmp == CmpOp::Eq { 1 } else { 0 };
-        return ctx.builder.append(InstKind::ConstI32(value), span);
-    }
-    // Null vs Optional(T): equality means the non-null side is null.
-    if left_data == TypeData::Null || right_data == TypeData::Null {
-        let side = if left_data == TypeData::Null {
-            right
-        } else {
-            left
-        };
-        let value = lower_expr(ctx, side)?;
-        let is_null = ctx.builder.append(InstKind::CellIsNull(value), span)?;
-        // CellIsNull is 1 when equal (null), so flip Eq/Ne.
-        return compare_against_zero(ctx, cmp, is_null, span, true);
-    }
-    if ctx.expr_type(left)? != ctx.expr_type(right)? {
+    let left_ty = ctx.expr_type(left)?;
+    let right_ty = ctx.expr_type(right)?;
+    let left_null = ctx.type_data(left_ty)? == TypeData::Null;
+    let right_null = ctx.type_data(right_ty)? == TypeData::Null;
+    // The type both operands are compared as; `T` beside `T?` is compared
+    // as `T?`, so a null is unequal to every value.
+    let operand_ty = if left_null || ctx.type_data(right_ty)? == TypeData::Optional(left_ty) {
+        right_ty
+    } else if right_null
+        || left_ty == right_ty
+        || ctx.type_data(left_ty)? == TypeData::Optional(right_ty)
+    {
+        left_ty
+    } else {
         return Err(IrError::Internal(
             "lower: equality between mismatched types",
         ));
+    };
+    let optional = matches!(ctx.type_data(operand_ty)?, TypeData::Optional(_));
+
+    let mut left_inst = lower_expr(ctx, left)?;
+    if optional {
+        left_inst = to_slot(ctx, left_ty, left_inst, ctx.expr_span(left))?;
     }
-    let left_inst = lower_expr(ctx, left)?;
     // The right operand may open new blocks; spill the left value so both
     // operands of the consuming comparison share its block.
     let left_slot = if opens_blocks(ctx, right) {
+        let held = if optional { operand_ty } else { left_ty };
         Some(spill(
             ctx,
             left_inst,
-            value_kind(left_data),
+            value_kind(ctx.type_data(held)?),
             ctx.expr_span(left),
         )?)
     } else {
         None
     };
-    let right_inst = lower_expr(ctx, right)?;
-    let left_inst = match left_slot {
-        Some(slot) => reload(ctx, slot, span)?,
-        None => left_inst,
-    };
-    match left_data {
+    let mut right_inst = lower_expr(ctx, right)?;
+    if optional {
+        right_inst = to_slot(ctx, right_ty, right_inst, ctx.expr_span(right))?;
+    }
+    if left_null && right_null {
+        // Null == Null is a compile-time truth.
+        let value = if cmp == CmpOp::Eq { 1 } else { 0 };
+        return ctx.builder.append(InstKind::ConstI32(value), span);
+    }
+    if left_null {
+        let is_null = ctx.builder.append(InstKind::CellIsNull(right_inst), span)?;
+        // CellIsNull is 1 when equal (null), so flip Eq/Ne.
+        return compare_against_zero(ctx, cmp, is_null, span, true);
+    }
+    if let Some(slot) = left_slot {
+        left_inst = reload(ctx, slot, span)?;
+    }
+    if right_null {
+        let is_null = ctx.builder.append(InstKind::CellIsNull(left_inst), span)?;
+        return compare_against_zero(ctx, cmp, is_null, span, true);
+    }
+    match ctx.type_data(operand_ty)? {
         TypeData::I32 | TypeData::Bool => ctx.builder.append(
             InstKind::Compare {
                 op: cmp,
@@ -473,7 +491,7 @@ fn lower_equality(
             compare_against_zero(ctx, cmp, order, span, false)
         }
         TypeData::Optional(_) | TypeData::List(_) | TypeData::Record(_) => {
-            let shape = eq_shape_for(ctx, ctx.expr_type(left)?, 0)?;
+            let shape = eq_shape_for(ctx, operand_ty, 0)?;
             let equal = ctx.builder.append(
                 InstKind::StructEq {
                     shape,
@@ -662,12 +680,22 @@ fn lower_call(
                 )?;
                 args.push(converted);
             }
-            ctx.builder.append(InstKind::Call { callee, args }, span)
+            let returns_null = ctx.type_data(function.return_type)? == TypeData::Null;
+            let call = ctx.builder.append(InstKind::Call { callee, args }, span)?;
+            if !returns_null {
+                return Ok(call);
+            }
+            // a void function leaves no value: the expression is the null cell
+            let offset = ctx.builder.null_cell()?;
+            ctx.builder.append(InstKind::StaticCell(offset), span)
         }
         crate::sem::Callee::Builtin(BuiltinId::CallChecked) => {
             super::call::lower_checked_call(ctx, id, arguments, span)
         }
         crate::sem::Callee::Builtin(builtin) => lower_builtin(ctx, id, builtin, arguments, span),
+        crate::sem::Callee::Scalar(signature) => {
+            lower_scalar_call(ctx, id, signature, arguments, span)
+        }
         _ => Err(IrError::Internal("lower: unresolved callee")),
     }
 }
@@ -679,6 +707,12 @@ fn lower_builtin(
     arguments: &[ExprId],
     span: crate::api::Span,
 ) -> Result<InstId, IrError> {
+    if is_combinator(builtin) {
+        return lower_combinator(ctx, builtin, arguments, span);
+    }
+    if is_sequence_builtin(builtin) {
+        return lower_sequence_builtin(ctx, builtin, arguments, span);
+    }
     if crate::back::batch::is_batch_builtin(builtin) {
         return crate::back::batch::lower_batch_builtin(ctx, id, builtin, arguments, span);
     }
@@ -726,7 +760,16 @@ fn lower_builtin(
         return load_element(ctx, unwrapped, inner, span);
     }
     let kind = match builtin {
-        BuiltinId::Len => InstKind::CellLen(value),
+        BuiltinId::Len => {
+            if ctx.type_data(ctx.expr_type(argument)?)? == TypeData::String {
+                InstKind::GuestOp {
+                    op: GuestOp::CharLen,
+                    args: vec![value],
+                }
+            } else {
+                InstKind::CellLen(value)
+            }
+        }
         BuiltinId::IsNull => InstKind::CellIsNull(value),
         BuiltinId::ToI64 => InstKind::Cast {
             op: CastOp::ToI64FromI32,
@@ -849,6 +892,9 @@ fn lower_index(
     index: ExprId,
     span: crate::api::Span,
 ) -> Result<InstId, IrError> {
+    if ctx.type_data(ctx.expr_type(target)?)? == TypeData::String {
+        return lower_char_at(ctx, target, index, span);
+    }
     let mut base = lower_expr(ctx, target)?;
     let mut ty = ctx.expr_type(target)?;
     let elem_ty = loop {

@@ -2,7 +2,7 @@
 
 use shamir_wal::{WalEntryV2, WalOpV2};
 
-use crate::changefeed::{ChangeOp, ChangelogEvent, RecordChange};
+use crate::changefeed::{written_incarnations, ChangeOp, ChangelogEvent, RecordChange};
 
 /// Derive the journal event of a committed transaction from its WAL
 /// entry. This is THE derivation (S5c-X I1): the live commit path calls
@@ -36,6 +36,8 @@ use crate::changefeed::{ChangeOp, ChangelogEvent, RecordChange};
 ///   in per-table staging order.
 /// - Table names resolve from `header.table_names`; a token absent there
 ///   falls back to `token:{t}` - the same fallback `project_event` uses.
+/// - `table_incarnations` come from the entry's `TableIncarnation` ops, for
+///   the tables `changes` writes.
 ///
 /// # Eventless commits
 ///
@@ -129,6 +131,17 @@ pub fn event_from_wal_entry(entry: &WalEntryV2) -> Option<ChangelogEvent> {
         }
     }
 
+    let table_incarnations = written_incarnations(
+        &changes,
+        entry.ops.iter().filter_map(|op| match op {
+            WalOpV2::TableIncarnation {
+                table_id_interned,
+                incarnation,
+            } => Some((table_name(header, *table_id_interned), incarnation.0)),
+            _ => None,
+        }),
+    );
+
     Some(ChangelogEvent {
         repo: header.repo.clone(),
         commit_version: entry.commit_version,
@@ -136,6 +149,7 @@ pub fn event_from_wal_entry(entry: &WalEntryV2) -> Option<ChangelogEvent> {
         actor: header.actor.clone(),
         timestamp_ns: header.timestamp_ns,
         changes,
+        table_incarnations,
     })
 }
 

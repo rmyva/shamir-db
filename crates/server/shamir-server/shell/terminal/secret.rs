@@ -37,7 +37,6 @@ use super::windows;
 /// allow-listed to exactly the auth-matched fixed variable; the parser
 /// validates the name upstream and only this constant reaches this module).
 const SECRET_ENV_VAR: &str = "SHAMIR_SHELL_PASSWORD";
-const TOKEN_ENV_VAR: &str = "SHAMIR_SHELL_TOKEN";
 
 /// Hard cap from design §3.2 (`BSTDIN` precedent): a longer input is a typed
 /// error, never a truncated secret.
@@ -62,8 +61,6 @@ pub(crate) enum SecretSource {
     Fd(i32),
     /// Fixed variable [`SECRET_ENV_VAR`].
     Env,
-    /// Fixed token variable [`TOKEN_ENV_VAR`].
-    EnvToken,
 }
 
 /// Platform no-echo session seam (test seam, design §8: the terminal layer
@@ -113,7 +110,6 @@ pub(crate) fn read_secret_with_writer(
         SecretSource::Stdin => read_stdin_secret(),
         SecretSource::Fd(fd) => read_fd_secret(fd),
         SecretSource::Env => read_env_secret(SECRET_ENV_VAR),
-        SecretSource::EnvToken => read_env_secret(TOKEN_ENV_VAR),
     }
 }
 
@@ -150,11 +146,17 @@ fn prompt_secret(
     terminal: &dyn Terminal,
     stderr: &mut dyn Write,
 ) -> Result<Zeroizing<Vec<u8>>, ShellError> {
+    prompt_secret_labeled(terminal, stderr, b"password: ")
+}
+
+fn prompt_secret_labeled(
+    terminal: &dyn Terminal,
+    stderr: &mut dyn Write,
+    prompt: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, ShellError> {
     // Echo is off before any prompt byte is written or flushed.
     let mut session = terminal.begin_hidden_read()?;
-    let prompt_result = stderr
-        .write_all(b"password: ")
-        .and_then(|()| stderr.flush());
+    let prompt_result = stderr.write_all(prompt).and_then(|()| stderr.flush());
     if prompt_result.is_err() {
         // Prompt failure after disable: restore, then report — restore
         // failure outranks the prompt failure (same precedence rule as
@@ -187,6 +189,24 @@ fn read_stdin_secret() -> Result<Zeroizing<Vec<u8>>, ShellError> {
         return Err(ShellError::InsecureSecret);
     }
     read_line_bounded(read_stdin_byte)
+}
+
+/// Hidden-TTY read of one password of a password change, under its own label.
+pub(crate) fn read_password_prompt_with_writer(
+    terminal: &dyn Terminal,
+    stderr: &mut dyn Write,
+    label: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, ShellError> {
+    prompt_secret_labeled(terminal, stderr, label)
+}
+
+/// Hidden-TTY read for a private key (same orchestration as the password
+/// prompt).
+pub(crate) fn read_key_prompt_with_writer(
+    terminal: &dyn Terminal,
+    stderr: &mut dyn Write,
+) -> Result<Zeroizing<Vec<u8>>, ShellError> {
+    prompt_secret_labeled(terminal, stderr, b"private key: ")
 }
 
 /// One unbuffered byte from fd 0 through the bounded reader (no `BufReader`
@@ -339,6 +359,17 @@ fn read_env_secret(name: &'static str) -> Result<Zeroizing<Vec<u8>>, ShellError>
     })
 }
 
+/// Consumes bytes up to and including the next LF (or EOF/error), so an
+/// over-long line's refusal leaves the stream positioned at the start of
+/// the next line; no allocation.
+fn drain_to_lf(mut next_byte: impl FnMut() -> Result<Option<u8>, ShellError>) {
+    while let Ok(Some(byte)) = next_byte() {
+        if byte == b'\n' {
+            return;
+        }
+    }
+}
+
 /// The one bounded reader every source uses: 4096-byte cap (overflow is a
 /// typed error, never a truncated secret), the buffer is allocated once at
 /// `SECRET_MAX_BYTES + 1` capacity (a growing secret never reallocates and
@@ -349,7 +380,9 @@ fn read_env_secret(name: &'static str) -> Result<Zeroizing<Vec<u8>>, ShellError>
 /// strips EXACTLY ONE LF or CRLF line terminator and nothing else: a bare
 /// CR at EOF is content and is kept, and in CRCRLF only the second CR (the
 /// one paired with the LF) is popped — the first CR stays. Interior CR/LF
-/// bytes are never touched.
+/// bytes are never touched. A `SecretTooLong` refusal drains the rest of
+/// the over-long line to its LF (or EOF/error), so the caller's next read
+/// starts exactly on the following line.
 /// Validation borrows
 /// the accumulated bytes (`str::from_utf8`) — no unzeroized clone or temp
 /// `String` is created. The accumulator is zeroized on every path, including
@@ -376,6 +409,10 @@ pub(crate) fn read_line_bounded(
         // The check runs BEFORE the push, so rejection never allocates,
         // while an exact-cap CR is still accepted (its LF pops it).
         if bytes.len() > SECRET_MAX_BYTES || (bytes.len() == SECRET_MAX_BYTES && byte != b'\r') {
+            // The overflowing byte is already consumed; drain the rest of
+            // the over-long line (to its LF or EOF, parser/input.rs
+            // convention) so the next call reads exactly the next line.
+            drain_to_lf(&mut next_byte);
             return Err(ShellError::SecretTooLong);
         }
         bytes.push(byte);
@@ -418,3 +455,6 @@ pub(super) fn finish_session(bytes: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<
         Err(_) => Err(ShellError::InvalidSecret),
     }
 }
+
+#[cfg(test)]
+mod hostile_input_tests;

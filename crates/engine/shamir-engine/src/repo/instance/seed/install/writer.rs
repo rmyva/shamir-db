@@ -16,23 +16,29 @@ use crate::repo::RepoInstance;
 use super::inventory::SeedTable;
 use crate::repo::seed::install::translate_row;
 use crate::repo::seed::install::{SeedInstallState, SeedReceipt};
+use crate::tx::apply_replicated::record_seeded_sources;
 
 /// Offline, exclusively owned UNPUBLISHED destination. The server must verify
 /// the artifact/trusted digest, hold maintenance ownership and create a new
 /// staging repository before begin. Never put this repo in a serving registry.
-/// No row-level resume: any error/cancellation poisons this attempt; abandon it.
+/// Any error/cancellation poisons this writer; a new one continues the image
+/// through [`SeedImageWriter::resume`], which checks every row already there.
 #[must_use = "finish the seed image or preserve it as abandoned staging"]
 pub struct SeedImageWriter {
-    repo: RepoInstance,
+    pub(super) repo: RepoInstance,
     receipt: SeedReceipt,
-    tables: Vec<SeedTable>,
-    counts: Vec<u64>,
+    pub(super) tables: Vec<SeedTable>,
+    pub(super) counts: Vec<u64>,
     last_keys: Vec<Option<Bytes>>,
     remap: TFxMap<u64, u64>,
     names: TFxMap<String, u64>,
     binding_bytes: usize,
+    /// Source table incarnations the artifact names, for the follower.
+    source_tables: Vec<(String, [u8; 16])>,
     guard: Option<VersionGuard>,
     poisoned: bool,
+    /// Continuing an image whose baseline an earlier writer allocated.
+    resumed: bool,
     #[cfg(test)]
     pub(super) fail_at: Option<usize>,
     #[cfg(test)]
@@ -43,7 +49,7 @@ pub struct SeedImageWriter {
 
 impl SeedImageWriter {
     /// cancel-safe: NO — Installing, floors and table creation may persist.
-    /// Cancellation leaves an unservable staging image, never a resumed writer.
+    /// Cancellation leaves an unservable staging image.
     pub async fn begin(
         repo: RepoInstance,
         receipt: SeedReceipt,
@@ -69,6 +75,8 @@ impl SeedImageWriter {
             if table.name.is_empty()
                 || table.name.len() > 4096
                 || table.name.starts_with("__")
+                || matches!(table.name.as_str(), "." | "..")
+                || table.name.contains(['/', '\\', '\0'])
                 || table_names.insert(table.name.clone(), ()).is_some()
                 || inventory_bytes > 64 * 1024 * 1024
             {
@@ -77,7 +85,7 @@ impl SeedImageWriter {
         }
         if repo
             .core
-            .repo
+            .repo()
             .stores_list()
             .await?
             .iter()
@@ -114,7 +122,7 @@ impl SeedImageWriter {
             ));
         }
         let journal = crate::repo::changelog_store::StoreChangelog::new(
-            repo.core.repo.store_get("__changelog__").await?,
+            repo.core.repo().store_get("__changelog__").await?,
         );
         if journal.load_clean_horizon().await? != 0
             || journal.load_gap_marker().await? != (None, false)
@@ -160,7 +168,17 @@ impl SeedImageWriter {
         // incomplete seed attempt that recovery can reject before table load.
         SeedTable::save_inventory(&info, &tables).await?;
         SeedTable::save_local_ids(&info, &tables, &configs).await?;
-        Ok(Self {
+        Ok(Self::assemble(repo, receipt, tables, Some(guard)))
+    }
+
+    /// A writer with no rows consumed; without a `guard` it resumes an image.
+    pub(super) fn assemble(
+        repo: RepoInstance,
+        receipt: SeedReceipt,
+        tables: Vec<SeedTable>,
+        guard: Option<VersionGuard>,
+    ) -> Self {
+        Self {
             counts: vec![0; tables.len()],
             last_keys: vec![None; tables.len()],
             repo,
@@ -169,7 +187,9 @@ impl SeedImageWriter {
             remap: TFxMap::default(),
             names: TFxMap::default(),
             binding_bytes: 0,
-            guard: Some(guard),
+            source_tables: Vec::new(),
+            resumed: guard.is_none(),
+            guard,
             poisoned: false,
             #[cfg(test)]
             fail_at: None,
@@ -177,7 +197,13 @@ impl SeedImageWriter {
             boundaries: Vec::new(),
             #[cfg(test)]
             bookmark_store: None,
-        })
+        }
+    }
+
+    /// The source table incarnations of the artifact; [`Self::finish`] records
+    /// that each table here follows that one. Unnamed tables stay unrecorded.
+    pub fn follows(&mut self, source_tables: Vec<(String, [u8; 16])>) {
+        self.source_tables = source_tables;
     }
 
     fn enter(&mut self) -> DbResult<()> {
@@ -262,8 +288,14 @@ impl SeedImageWriter {
         let mvcc = manager
             .mvcc_store()
             .ok_or_else(|| DbError::Storage("seed table has no MVCC history".into()))?;
-        mvcc.write_committed_to_history(&[KvOp::Set(key.clone().into(), translated)], 1)
-            .await?;
+        // A row an earlier attempt left is trusted only when it reads back
+        // identical; unreadable or different ones are written again.
+        let present = self.resumed
+            && matches!(mvcc.get_at(&key, 1).await, Ok(Some(stored)) if stored == translated);
+        if !present {
+            mvcc.write_committed_to_history(&[KvOp::Set(key.clone().into(), translated)], 1)
+                .await?;
+        }
         self.counts[table] = self.counts[table]
             .checked_add(1)
             .ok_or_else(|| DbError::Codec("seed row count overflow".into()))?;
@@ -315,17 +347,28 @@ impl SeedImageWriter {
             })
             .collect::<DbResult<Vec<_>>>()?;
         SeedTable::save_local_ids(&info, &self.tables, &configs).await?;
+        // Durable before Complete: an install that resumes records them again.
+        record_seeded_sources(&info, &self.source_tables, |table| {
+            self.repo
+                .table_config(table)
+                .and_then(|config| config.store_id)
+                .map(|id| id.0)
+        })
+        .await?;
         save_next_tx_id_snapshot(&info, 1).await?;
         save_last_committed_flushed(&info, 1).await?;
         let gate = self.repo.tx_gate().await?;
-        let guard = self
-            .guard
-            .take()
-            .ok_or_else(|| DbError::Internal("seed version guard missing".into()))?;
+        let guard = self.guard.take();
+        if guard.is_none() && !self.resumed {
+            return Err(DbError::Internal("seed version guard missing".into()));
+        }
         gate.mark_durable(1);
-        guard.commit();
+        if let Some(guard) = guard {
+            guard.commit();
+        }
         let feed = self.repo.changefeed().await?.feed;
         feed.record_recovery_gap(1, 1).await?;
+        feed.notify_tail_waiters();
         feed.record_clean_horizon(1).await?;
         self.boundary(4)?;
         // This helper does BOTH set and explicit metadata flush (not just set).

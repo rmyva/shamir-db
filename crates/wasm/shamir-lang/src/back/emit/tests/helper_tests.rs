@@ -1,5 +1,5 @@
-use super::super::helpers::HelperOrderError;
-use super::super::helpers::{emit_helper_order, HelperGraph};
+use super::super::core::helpers::HelperOrderError;
+use super::super::core::helpers::{emit_helper_order, HelperGraph};
 
 #[test]
 fn helper_order_is_stable_and_dependency_first() {

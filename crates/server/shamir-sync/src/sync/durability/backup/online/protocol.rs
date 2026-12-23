@@ -27,7 +27,7 @@ use super::manifest::{self, ConsistencySection, WalDirEntry, WalSection, WalSegm
 use super::progress::{BackupProgress, BackupStage, CancelFlag};
 use super::snapshot_name;
 use super::wal_capture::{CapturedPoint, OnlineBackupPort, PortError, RepoSource};
-use crate::sync::durability::backup::ManifestFileEntry;
+use crate::sync::durability::backup::{create_private_dir, ManifestFileEntry};
 
 /// One in-process backup permit (design 4.4 / D9): a second concurrent
 /// online backup is refused.
@@ -261,6 +261,10 @@ fn stage_word(stage: BackupStage) -> &'static str {
 /// OS message or a path.
 fn failure_token(failure: &OnlineBackupFailure) -> String {
     match failure {
+        OnlineBackupFailure::Port(PortError::ChangesRunning { .. }) => {
+            "changes-running".to_string()
+        }
+        OnlineBackupFailure::Port(PortError::RenameUnfinished) => "rename-unfinished".to_string(),
         OnlineBackupFailure::Port(_) => "port-failed".to_string(),
         OnlineBackupFailure::Manifest(_) => "manifest-failed".to_string(),
         OnlineBackupFailure::Verify(_) => "verify-failed".to_string(),
@@ -552,7 +556,7 @@ pub fn run_online_backup(
     // publishes a bare `Preparing` without a failed stage. A failure here
     // is a DESTINATION failure: the snapshot child is the protocol's own
     // output, never the source.
-    if let Err(error) = fs::create_dir(&dir) {
+    if let Err(error) = create_private_dir(&dir) {
         let error = dest_failed(BackupStage::Preparing, error);
         progress.record_failure(error.stage(), &error);
         return Err(error);
@@ -608,9 +612,17 @@ fn run_steps(
             cleanup: None,
         });
     }
-    let repos = port
-        .catalogue()
-        .map_err(|error| failed(BackupStage::Preparing, error))?;
+    // A cancel may end the wait of the catalogue step: that is a cancellation.
+    let repos = port.catalogue().map_err(|error| {
+        if cancel.is_cancelled() {
+            OnlineBackupError::Cancelled {
+                stage: BackupStage::Preparing,
+                cleanup: None,
+            }
+        } else {
+            failed(BackupStage::Preparing, error)
+        }
+    })?;
     // WAL dirs are copied by their own passes (before stores); the store
     // pass must not copy them again, or later bytes would overwrite them.
     let wal_dirs: Vec<PathBuf> = repos

@@ -44,23 +44,23 @@
 //!    THE load-bearing negative test. Simulates an `IndexSeek`-mode
 //!    cursor's `FetchNext` sequence across a MID-LIFETIME concurrent write
 //!    that trips the F-53b Step 2 gate (`last_mutation_version() >
-//!    pinned`). Proves that a naive "just always send `Pagination::After`"
-//!    implementation would silently return the SAME page forever once the
-//!    gate declines (the exact hazard the brief warns `Pagination::
-//!    resolve()` creates for every NON-seek path), and that detecting
-//!    `stats.index_used` no longer ending in `_asof_keyset` after a
-//!    `FetchNext` is a reliable, cheap per-call signal to trigger the
-//!    CR-D1-precedented one-time `IndexSeek -> Offset` fallback — proving
-//!    the fallback (not a naive always-`After` scheme) is what must ship.
+//!    pinned`). A declined read honours the key (task #2479; before, it
+//!    repeated page 1 forever), and `stats.index_used` no longer ending in
+//!    `_asof_keyset` stays the cheap per-call signal for the cursor's
+//!    one-time `IndexSeek -> Offset` fallback.
 //!
 //! No production code is touched. `try_plan_keyset_seek`'s `where.is_some()`
 //! guard is used, never modified. See the settled design memo:
 //! `docs/dev-artifacts/research/f53b-step3-cursor-pagination-after-spike.md`.
 
-use std::sync::Arc;
-
+use crate::support::test_seams::test_support::filter_field_target::field_target;
+use crate::TableManager;
+use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_engine_query::query::read::QueryRecord;
 use shamir_query_types::read::select::Select;
-use shamir_query_types::read::{At, OrderBy, Pagination, ReadQuery, Temporal};
+use shamir_query_types::read::FieldTarget;
+use shamir_query_types::read::{At, OrderBy, OutputSlot, Pagination, ReadQuery, Temporal};
+use shamir_query_types::write::DVal;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
@@ -68,11 +68,7 @@ use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::filter::resolve::intern_field_path;
-use shamir_engine_query::query::read::QueryRecord;
+use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Harness — identical shape to f53b_asof_seek_tests.rs / the Step 1 spike.
@@ -126,16 +122,27 @@ fn pinned_at(gate: &RepoTxGate) -> u64 {
 }
 
 fn baseline_scores(result: &shamir_engine_query::query::read::QueryResult) -> Vec<i64> {
-    result
-        .records
-        .iter()
-        .filter_map(|r| r.get_value_i64("score"))
-        .collect()
+    result.records.iter().filter_map(row_score).collect()
+}
+
+/// `score` (i64) from a numeric slot-keyed `Projection` row (single select
+/// item ⇒ slot 0), a numeric `Full` field-id row, or a legacy `Direct` row.
+fn row_score(record: &QueryRecord) -> Option<i64> {
+    match record {
+        QueryRecord::Projection(slots, _) => match slots.get(&OutputSlot(0)) {
+            Some(DVal::Int(v)) => Some(*v),
+            _ => None,
+        },
+        QueryRecord::Inserted(rec) => rec.fields.get("score").and_then(QueryValue::as_i64),
+        QueryRecord::Direct(value) => value.get("score").and_then(QueryValue::as_i64),
+        _ => None,
+    }
 }
 
 fn row_id(record: &QueryRecord) -> Option<RecordId> {
     match record {
         QueryRecord::Inserted(rec) => rec.id,
+        QueryRecord::Full(_, id) | QueryRecord::Projection(_, id) => *id,
         _ => None,
     }
 }
@@ -173,7 +180,7 @@ fn row_id(record: &QueryRecord) -> Option<RecordId> {
 fn probe_index_seek_eligible(
     table: &TableManager,
     query: &ReadQuery,
-    interner: &Interner,
+    _interner: &Interner,
 ) -> Option<u64> {
     if query.r#where.is_some() {
         return None;
@@ -183,10 +190,13 @@ fn probe_index_seek_eligible(
         return None;
     }
     let item = &order_by.items[0];
-    if item.field.len() != 1 {
+    let FieldTarget::Source(path) = &item.field else {
+        return None;
+    };
+    if path.segments().len() != 1 {
         return None;
     }
-    let field_path = intern_field_path(&item.field, interner)?;
+    let field_path: Vec<u64> = path.segments().iter().map(|id| id.get()).collect();
     let def = table.sorted_indexes().find_by_field(&field_path)?;
     Some(def.name_interned)
 }
@@ -206,8 +216,8 @@ async fn probe_1_eligibility_probe_uses_only_public_api() {
 
     // Eligible: no WHERE, single indexed ORDER BY column.
     let q_eligible = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"));
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")));
     assert!(
         probe_index_seek_eligible(&tbl, &q_eligible, interner).is_some(),
         "a plain ORDER BY over an indexed column must be probe-eligible"
@@ -216,7 +226,7 @@ async fn probe_1_eligibility_probe_uses_only_public_api() {
     // Ineligible: ANY WHERE clause, even on an unrelated field.
     let mut q_where = q_eligible.clone();
     q_where.r#where = Some(shamir_query_types::filter::Filter::Gte {
-        field: shamir_query_types::filter::FieldPath::from(vec!["score".to_string()]),
+        field: field_target(interner, "score"),
         value: shamir_query_types::filter::FilterValue::Int(0),
     });
     assert!(
@@ -227,8 +237,8 @@ async fn probe_1_eligibility_probe_uses_only_public_api() {
 
     // Ineligible: ORDER BY on a column with no sorted index.
     let q_unindexed = ReadQuery::new("t")
-        .select(Select::fields(["label"]))
-        .order_by(OrderBy::asc("label"));
+        .select(Select::fields([field_target(interner, "label")]))
+        .order_by(OrderBy::asc(field_target(interner, "label")));
     assert!(
         probe_index_seek_eligible(&tbl, &q_unindexed, interner).is_none(),
         "ORDER BY on an unindexed column must not be probe-eligible"
@@ -239,12 +249,12 @@ async fn probe_1_eligibility_probe_uses_only_public_api() {
     q_multi.order_by = Some(shamir_query_types::read::OrderBy {
         items: vec![
             shamir_query_types::read::OrderByItem {
-                field: vec!["score".to_string()],
+                field: field_target(interner, "score"),
                 direction: shamir_query_types::read::OrderDirection::Asc,
                 nulls: None,
             },
             shamir_query_types::read::OrderByItem {
-                field: vec!["label".to_string()],
+                field: field_target(interner, "label"),
                 direction: shamir_query_types::read::OrderDirection::Asc,
                 nulls: None,
             },
@@ -281,10 +291,10 @@ async fn probe_2_seek_arm_attaches_real_record_id() {
     let ctx = FilterContext::new(interner, &refs);
 
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"))
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")))
         .pagination(Pagination::after_with_id(
-            vec![QueryValue::Int(i64::MIN)],
+            vec![DVal::Int(i64::MIN)],
             Some(100),
             None,
         ));
@@ -330,6 +340,7 @@ async fn probe_2_seek_arm_attaches_real_record_id() {
 /// unconditionally.
 async fn naive_after_fetch(
     tbl: &TableManager,
+    interner: &Interner,
     ctx: &FilterContext<'_>,
     pinned: u64,
     seek_val: i64,
@@ -337,10 +348,10 @@ async fn naive_after_fetch(
     limit: u64,
 ) -> shamir_engine_query::query::read::QueryResult {
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"))
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")))
         .pagination(Pagination::after_with_id(
-            vec![QueryValue::Int(seek_val)],
+            vec![DVal::Int(seek_val)],
             Some(limit),
             after_id,
         ));
@@ -370,36 +381,11 @@ fn q_ref(q: &mut ReadQuery) -> &ReadQuery {
 ///    a. `index_used` no longer ends in `_asof_keyset` (the gate declined —
 ///       `last_mutation_version() > pinned`), so `read_as_of` fell through
 ///       to its full-scan tail.
-///    b. Critically: this does NOT silently repeat page 1 forever. Unlike
-///       the non-seek paths the brief warns about (where `Pagination::
-///       resolve()` maps `After` to `(skip=0, take=limit)` UNCONDITIONALLY,
-///       so a fallback path with NO seek-key filter in `where` would
-///       re-return the FIRST `limit` rows of the WHOLE table every time),
-///       `read_as_of`'s full-scan tail still consults `query.order_by` +
-///       `Pagination::resolve()`'s `(skip=0, take=limit)` over the res of
-///       ALL matched rows with NO boundary filter — i.e. the fallback also
-///       has no seek-key filter, so it ALSO reproduces page 1
-///       (`[0..90]`) rather than page 2. This is the load-bearing finding:
-///       a bare mode-agnostic "just resend After" scheme is NOT safe by
-///       itself even for `IndexSeek` — it silently duplicates page 1
-///       instead of erroring or advancing, precisely because `query.r#where`
-///       carries no boundary once the seek arm declines.
-/// 4. The FIX (mirroring CR-D1's `StuckAtCeiling -> Offset` precedent):
-///    `cursor_handlers.rs` must inspect `stats.index_used` after EVERY
-///    `IndexSeek`-mode `FetchNext` and, the FIRST time it doesn't end in
-///    `_asof_keyset`, permanently flip `CursorState.mode` to
-///    `PaginationMode::Offset` for the rest of the cursor's lifetime AND
-///    retry THIS call via the offset bookmark (`state.offset` — already
-///    known to be `30` after page 1, from `page.records.len()` summed) so
-///    the CALLER gets a correct page 2, not a duplicate page 1. This test
-///    proves that recovery: the SAME offset-bookmark fetch (`LimitOffset {
-///    offset: 10, limit: 10 }` at the SAME pinned version) returns exactly
-///    `[100..190]` (score 100..190 — RECALL the update moved score 30->35,
-///    which is invisible to a `score` ORDER BY read using ORIGINAL row
-///    values elsewhere in the table; this test's data has 30 real distinct
-///    scores, so the offset fallback still returns the correct NEXT 10 rows
-///    by the pinned-snapshot's stable enumeration order) with NO
-///    duplication of page 1's rows and NO silent repeat.
+///    b. The full-scan read honours the key and returns page 2.
+/// 4. The cursor's own recovery: the first time `index_used` does not end in
+///    `_asof_keyset`, `cursor_handlers` flips to `PaginationMode::Offset` and
+///    retries through `state.offset`; the same offset fetch at the same
+///    pinned version returns the next page with no duplicate.
 #[tokio::test]
 async fn negative_gate_failure_mid_lifetime_must_not_page_one_forever() {
     let (tbl, mvcc, gate) = make_mvcc_score_table().await;
@@ -422,7 +408,7 @@ async fn negative_gate_failure_mid_lifetime_must_not_page_one_forever() {
     let page_size = 10u64;
 
     // ── Page 1: the fast arm fires. ──────────────────────────────────────
-    let p1 = naive_after_fetch(&tbl, &ctx, pinned, i64::MIN, None, page_size).await;
+    let p1 = naive_after_fetch(&tbl, interner, &ctx, pinned, i64::MIN, None, page_size).await;
     let label1 = p1
         .stats
         .as_ref()
@@ -437,7 +423,7 @@ async fn negative_gate_failure_mid_lifetime_must_not_page_one_forever() {
         baseline_scores(&p1),
         (0..10).map(|i| i * 10).collect::<Vec<_>>()
     );
-    let last_score_1 = p1.records.last().unwrap().get_value_i64("score").unwrap();
+    let last_score_1 = row_score(p1.records.last().unwrap()).unwrap();
     let last_id_1 = row_id(p1.records.last().unwrap());
 
     // ── Intervening write: UPDATE the indexed field on an UNRELATED row
@@ -466,7 +452,16 @@ async fn negative_gate_failure_mid_lifetime_must_not_page_one_forever() {
 
     // ── Page 2, naive always-After fetch: the SAME kind of call a
     //    fetch_next that unconditionally sends Pagination::After would make.
-    let p2_naive = naive_after_fetch(&tbl, &ctx, pinned, last_score_1, last_id_1, page_size).await;
+    let p2_naive = naive_after_fetch(
+        &tbl,
+        interner,
+        &ctx,
+        pinned,
+        last_score_1,
+        last_id_1,
+        page_size,
+    )
+    .await;
     let label2 = p2_naive
         .stats
         .as_ref()
@@ -479,20 +474,13 @@ async fn negative_gate_failure_mid_lifetime_must_not_page_one_forever() {
         "page 2 must have declined the seek arm after the concurrent write; \
          got index_used = {label2:?}"
     );
-    // (b) THE HAZARD: a bare always-After scheme silently reproduces page 1,
-    //     not page 2 — no error, no advance. This is exactly the
-    //     "returns PAGE ONE FOREVER" shape the brief's Pagination::resolve()
-    //     analysis warns about, now demonstrated concretely for the
-    //     IndexSeek-mode gate-failure case specifically (not merely the
-    //     no-order-by/no-index case the brief already knew about).
+    // (b) The declined read scans the pinned snapshot and honours the key
+    //     (task #2479). It used to ignore the key and repeat page 1; the
+    //     cursor's offset fallback below still works.
     assert_eq!(
         baseline_scores(&p2_naive),
-        (0..10).map(|i| i * 10).collect::<Vec<_>>(),
-        "HAZARD CONFIRMED: without a mode fallback, a gate-declined \
-         Pagination::After re-fetch silently duplicates page 1 — no error, \
-         no progress, no data loss signal. This is why cursor_handlers.rs \
-         MUST detect this per-call and flip to the CR-D1-precedented \
-         permanent Offset fallback rather than ever relying on `After` alone."
+        (10..20).map(|i| i * 10).collect::<Vec<_>>(),
+        "a gate-declined Pagination::After read must return the next page"
     );
 
     // ── THE FIX, prototyped: detect (b) via index_used, then recover via
@@ -501,8 +489,8 @@ async fn negative_gate_failure_mid_lifetime_must_not_page_one_forever() {
     //    already tracked in parallel the same way CR-D1 requires.
     let offset_after_page1 = p1.records.len() as u64;
     let mut fallback_query = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"));
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")));
     fallback_query.pagination = Pagination::LimitOffset {
         limit: Some(page_size + 1), // +1 peek, mirrors fetch_offset_page.
         offset: offset_after_page1,

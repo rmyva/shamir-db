@@ -37,7 +37,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -49,7 +49,7 @@ use axum::{
     routing::get,
     Router,
 };
-use metrics_exporter_prometheus::PrometheusHandle;
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use metrics_process::Collector;
 use serde::Serialize;
 use tokio::net::TcpListener;
@@ -63,7 +63,6 @@ mod durability_export;
 mod export;
 #[path = "logging/lifecycle/mod.rs"]
 mod lifecycle;
-mod login_histogram;
 mod visibility_export;
 
 #[cfg(test)]
@@ -286,6 +285,11 @@ pub enum ObservabilityError {
     NonLoopbackBindRejected(SocketAddr),
 }
 
+/// Handle of the recorder this module installed for the process, if any.
+/// First-touch only; every later `install_recorder = true` spawn reuses it
+/// (the global recorder behind it is process-wide anyway).
+static INSTALLED_PROM_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+
 /// Spawn the observability HTTP server.
 ///
 /// `addr` is the bind address (typically `127.0.0.1:9090`).
@@ -379,14 +383,24 @@ pub async fn spawn_with_byte_budget(
 
     // 1. Set up the Prometheus recorder (if we're allowed to install one).
     //    `install_recorder()` builds a recorder and `set_global_recorder`s
-    //    it in one shot; succeeds at most once per process. Tests that
-    //    spawn multiple servers in the same process pass
-    //    `install_recorder = false` for the second+ instance.
+    //    it in one shot; succeeds at most once per process, so a later
+    //    `install_recorder = true` spawn REUSES the handle recorded in
+    //    `INSTALLED_PROM_HANDLE` instead of failing and degrading to
+    //    `prom = None` (a permanent 503 on `/metrics`) — e.g. a launcher
+    //    retry after a lost port race. Tests spawning multiple servers in
+    //    one process pass `install_recorder = false` for the second+ one.
     let prom_handle = if install_recorder {
-        let builder = login_histogram::builder_with_login_buckets()?;
-        match builder.install_recorder() {
-            Ok(h) => Some(h),
-            Err(e) => return Err(ObservabilityError::RecorderInstall(e.to_string())),
+        if let Some(existing) = INSTALLED_PROM_HANDLE.get() {
+            Some(existing.clone())
+        } else {
+            let builder = PrometheusBuilder::new();
+            match builder.install_recorder() {
+                Ok(h) => {
+                    let _ = INSTALLED_PROM_HANDLE.set(h.clone());
+                    Some(h)
+                }
+                Err(e) => return Err(ObservabilityError::RecorderInstall(e.to_string())),
+            }
         }
     } else {
         None
@@ -734,6 +748,7 @@ async fn metrics_handler(State(s): State<AppState>) -> Response {
             }
             record_functions_metrics();
             record_replication_metrics();
+            export::record_process_budget_metrics();
             // ONE snapshot per scrape for the whole backup family: the
             // counters/active/bytes go through the shared recorder, while the
             // four LAST-VALUE gauges are rendered from this same snapshot

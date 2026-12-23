@@ -38,20 +38,34 @@
 
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
+use crate::scope_util::field_scope;
 use shamir_query_builder::ddl;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::OpSlot;
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
-fn r_int(v: &QueryValue, k: &str) -> Option<i64> {
-    v.get(k).and_then(|x| x.as_i64())
+/// Version of a typed Get receipt (`read_schema` output).
+fn r_get_int(receipt: &crate::record_names::SchemaGetReceipt) -> i64 {
+    receipt.schema_version as i64
 }
 
-fn path_has(r: &QueryValue, name: &str) -> bool {
-    r.get("path")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().any(|p| p.as_str() == Some(name)))
-        .unwrap_or(false)
+fn r_int(receipt: &crate::record_names::SchemaMutationReceipt) -> i64 {
+    receipt.schema_version as i64
+}
+
+/// Whether the typed schema carries a rule for the named field (resolved
+/// to its repository field id through the fixture scope).
+fn path_has(
+    receipt: &crate::record_names::SchemaGetReceipt,
+    scope: &crate::scope_util::RepoScope,
+    name: &str,
+) -> bool {
+    let id = scope.resolver.field(name).expect("fixture scope field id");
+    receipt
+        .schema
+        .iter()
+        .any(|r| r.path.segments().contains(&id))
 }
 
 /// Execute a `set_table_schema` DDL op, returning the response result map.
@@ -62,38 +76,42 @@ async fn exec_set_schema(
     table: &str,
     rules: Vec<ddl::FieldBuilder>,
     expected_version: Option<u64>,
-) -> QueryValue {
-    let rules: Vec<_> = rules.into_iter().map(|b| b.build()).collect();
+    rule_fields: &[&str],
+) -> crate::record_names::SchemaMutationReceipt {
+    let scope = field_scope(db, db_name, "main", rule_fields).await;
+    let rules: Vec<_> = rules
+        .into_iter()
+        .map(|b| b.build(scope.resolver.as_ref()).expect("build field rule"))
+        .collect();
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     let mut builder = ddl::set_table_schema(table).rules(rules);
     if let Some(v) = expected_version {
         builder = builder.expected_version(v);
     }
     b.set_table_schema(alias, builder);
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .expect("set_table_schema should succeed");
-    resp.results[alias].records[0].as_value().as_ref().clone()
+    crate::record_names::schema_mutation_receipt(&resp.results[&OpSlot(0)].records[0])
 }
 
 /// Read back the catalogue schema + version via GetTableSchema.
-async fn read_schema(db: &ShamirDb, db_name: &str, table: &str) -> QueryValue {
+async fn read_schema(
+    db: &ShamirDb,
+    db_name: &str,
+    table: &str,
+) -> crate::record_names::SchemaGetReceipt {
     let mut b = Batch::new();
     b.id(1);
     b.get_table_schema("gs", ddl::get_table_schema(table));
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .expect("get_table_schema should succeed");
-    resp.results["gs"].records[0].as_value().as_ref().clone()
+    crate::record_names::schema_get_receipt(&resp.results[&OpSlot(0)].records[0])
 }
 
 async fn setup(db: &ShamirDb) {
@@ -101,12 +119,9 @@ async fn setup(db: &ShamirDb) {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -126,26 +141,28 @@ async fn bad_type_tag_set_table_schema_leaves_catalogue_unchanged() {
         "users",
         vec![ddl::field(["email"]).string().required()],
         None,
+        &["email"],
     )
     .await;
-    assert_eq!(r_int(&r1, "schema_version"), Some(1));
+    assert_eq!(r_int(&r1), 1);
 
     // Attempt to replace with a schema containing an unparseable type tag.
     // The earlier validations do not inspect the type string, so this reaches
     // the precompile gate (parse_schema), which must reject it BEFORE the
     // catalogue is written (F-4 reorder).
+    let scope = field_scope(&db, "testdb", "main", &["age"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema(
         "ss_bad",
-        ddl::set_table_schema("users")
-            .rules(vec![ddl::field(["age"]).type_tag("bogus_type").build()]),
+        ddl::set_table_schema("users").rules(vec![ddl::field(["age"])
+            .type_tag("bogus_type")
+            .build(scope.resolver.as_ref())
+            .expect("build field rule")]),
     );
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await;
     assert!(resp.is_err(), "bad type tag should error");
     let err = resp.unwrap_err().to_string();
@@ -157,17 +174,17 @@ async fn bad_type_tag_set_table_schema_leaves_catalogue_unchanged() {
     // Core regression: the catalogue must still hold the ORIGINAL schema.
     let result = read_schema(&db, "testdb", "users").await;
     assert_eq!(
-        r_int(&result, "schema_version"),
-        Some(1),
+        r_get_int(&result),
+        1,
         "catalogue version must be unchanged after failed DDL"
     );
-    let schema = result.get("schema").and_then(|v| v.as_array()).unwrap();
+    let scope = field_scope(&db, "testdb", "main", &["email", "age"]).await;
     assert!(
-        schema.iter().any(|r| path_has(r, "email")),
+        path_has(&result, &scope, "email"),
         "email rule must still be present"
     );
     assert!(
-        !schema.iter().any(|r| path_has(r, "age")),
+        !path_has(&result, &scope, "age"),
         "bad age rule must NOT have been persisted"
     );
 }
@@ -189,23 +206,24 @@ async fn bad_type_tag_add_schema_rule_leaves_catalogue_unchanged() {
         "users",
         vec![ddl::field(["email"]).string().required()],
         None,
+        &["email"],
     )
     .await;
-    assert_eq!(r_int(&r1, "schema_version"), Some(1));
+    assert_eq!(r_int(&r1), 1);
 
     // Attempt to add a rule with an unparseable type tag.
+    let scope = field_scope(&db, "testdb", "main", &["age"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.try_add_schema_rule(
         "ar_bad",
         ddl::add_schema_rule("users").rule(ddl::field(["age"]).type_tag("bogus_type")),
+        scope.resolver.as_ref(),
     )
     .unwrap();
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await;
     assert!(resp.is_err(), "bad type tag should error");
     let err = resp.unwrap_err().to_string();
@@ -217,14 +235,16 @@ async fn bad_type_tag_add_schema_rule_leaves_catalogue_unchanged() {
     // Catalogue must be unchanged: still version 1, only the email rule.
     let result = read_schema(&db, "testdb", "users").await;
     assert_eq!(
-        r_int(&result, "schema_version"),
-        Some(1),
+        r_get_int(&result),
+        1,
         "catalogue version must be unchanged after failed add_schema_rule"
     );
-    let schema = result.get("schema").and_then(|v| v.as_array()).unwrap();
-    assert!(schema.iter().any(|r| path_has(r, "email")));
+    // Typed rule projection: the email rule must survive, the bad age
+    // rule must not.
+    let scope = field_scope(&db, "testdb", "main", &["email", "age"]).await;
+    assert!(path_has(&result, &scope, "email"));
     assert!(
-        !schema.iter().any(|r| path_has(r, "age")),
+        !path_has(&result, &scope, "age"),
         "bad age rule must NOT have been persisted"
     );
 }
@@ -253,25 +273,26 @@ async fn garbled_array_of_surfaces_as_ddl_error_and_leaves_catalogue_unchanged()
         "users",
         vec![ddl::field(["tags"]).list().array_of("string")],
         None,
+        &["tags"],
     )
     .await;
-    assert_eq!(r_int(&r1, "schema_version"), Some(1));
+    assert_eq!(r_int(&r1), 1);
 
     // Replace with a schema whose array_of is a bogus type tag.
+    let scope = field_scope(&db, "testdb", "main", &["tags"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema(
         "ss_bad",
         ddl::set_table_schema("users").rules(vec![ddl::field(["tags"])
             .list()
             .array_of("bogus_type")
-            .build()]),
+            .build(scope.resolver.as_ref())
+            .expect("build field rule")]),
     );
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await;
     assert!(resp.is_err(), "garbled array_of should error");
     let err = resp.unwrap_err().to_string();
@@ -280,9 +301,26 @@ async fn garbled_array_of_surfaces_as_ddl_error_and_leaves_catalogue_unchanged()
         "error should mention bad_schema/array_of, got: {err}"
     );
 
-    // Catalogue unchanged: still version 1, tags rule still list-of-string.
+    // Catalogue unchanged: still version 1, and the bad tags rule (with the
+    // garbled array_of) must not have replaced the good one.
     let result = read_schema(&db, "testdb", "users").await;
-    assert_eq!(r_int(&result, "schema_version"), Some(1));
+    assert_eq!(r_get_int(&result), 1);
+    let scope = field_scope(&db, "testdb", "main", &["tags"]).await;
+    assert!(path_has(&result, &scope, "tags"));
+    assert_eq!(
+        result
+            .schema
+            .iter()
+            .find(|r| r.path.segments().contains(
+                &scope
+                    .resolver
+                    .field("tags")
+                    .expect("fixture scope field id")
+            ))
+            .and_then(|r| r.constraints.array_of.clone()),
+        Some("string".to_string()),
+        "garbled array_of must NOT have been persisted"
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -306,13 +344,14 @@ async fn valid_schema_still_succeeds_after_reorder() {
             ddl::field(["tags"]).list().array_of("string"),
         ],
         None,
+        &["email", "tags"],
     )
     .await;
-    assert_eq!(r_int(&r, "schema_version"), Some(1));
+    assert_eq!(r_int(&r), 1);
 
     let result = read_schema(&db, "testdb", "users").await;
-    assert_eq!(r_int(&result, "schema_version"), Some(1));
-    let schema = result.get("schema").and_then(|v| v.as_array()).unwrap();
-    assert!(schema.iter().any(|r| path_has(r, "email")));
-    assert!(schema.iter().any(|r| path_has(r, "tags")));
+    assert_eq!(r_get_int(&result), 1);
+    let scope = field_scope(&db, "testdb", "main", &["email", "tags"]).await;
+    assert!(path_has(&result, &scope, "email"));
+    assert!(path_has(&result, &scope, "tags"));
 }

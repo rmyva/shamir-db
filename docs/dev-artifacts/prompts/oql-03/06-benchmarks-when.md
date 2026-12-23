@@ -39,7 +39,7 @@ batch_stage_parallelism.rs`/`cond_expr_eval.rs` как образцы.
 ## Прогон и вывод
 
 ```
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine --bench when_skip_eval
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-engine --bench when_skip_eval
 ```
 
 Получи реальные числа, задокументируй в докстринге бенч-файла.

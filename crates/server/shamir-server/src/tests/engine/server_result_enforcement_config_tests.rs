@@ -1,5 +1,7 @@
 //! W4b: serde compatibility and shipped operator policy contracts.
 
+use crate::tests::boot::config::ktav_edit::{edit_value, insert_value};
+
 use std::path::PathBuf;
 
 use crate::config::{Config, QueryLimitsConfig};
@@ -14,7 +16,7 @@ fn server_result_enforcement_defaults_true_and_explicit_false_round_trips() {
     assert!(QueryLimitsCap::from(&legacy).policy().enforce_result_size);
 
     for enabled in [false, true] {
-        let source = format!("enforce_result_size: {enabled}");
+        let source = insert_value("", "enforce_result_size", &ktav::Value::Bool(enabled));
         let parsed: QueryLimitsConfig = ktav::from_str(&source).expect("explicit flag");
         assert_eq!(parsed.enforce_result_size, enabled);
         assert_eq!(
@@ -23,7 +25,11 @@ fn server_result_enforcement_defaults_true_and_explicit_false_round_trips() {
         );
         // The config is Deserialize-only: round-trip the operator-visible bool,
         // without adding a serialization API to the production config type.
-        let encoded = format!("enforce_result_size: {}", parsed.enforce_result_size);
+        let encoded = edit_value(
+            &source,
+            "enforce_result_size",
+            &ktav::Value::Bool(parsed.enforce_result_size),
+        );
         let decoded: QueryLimitsConfig = ktav::from_str(&encoded).expect("flag round-trip");
         assert_eq!(decoded.enforce_result_size, enabled);
     }

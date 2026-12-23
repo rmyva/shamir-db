@@ -3,12 +3,13 @@ use crate::front::ExprId;
 use crate::sem::effects::{builtin_name, BuiltinCategory, BuiltinId};
 use crate::sem::types::TypeId;
 
-use super::super::super::entry::{
+use super::super::super::pass::entry::{
     error_type, expr_span, intern_optional, primitive_type, report, Checker, PlanFact,
     PlanOperation,
 };
-use super::super::super::expression::{assignable, check_expression, report_mismatch};
-use super::super::super::statement::FunctionFrame;
+use super::super::super::pass::expression::{assignable, check_expression, report_mismatch};
+use super::super::super::pass::statement::FunctionFrame;
+use super::super::literal::{literal_string, require_literal};
 
 pub(in crate::sem::check::builtins) fn check_response_affected(
     c: &mut Checker,
@@ -54,38 +55,37 @@ pub(in crate::sem::check::builtins) fn check_response_affected(
             expr_span(c, args[1]),
             "argument",
         );
-    }
-    match response_fact(c, frame, args[0]) {
-        Some(PlanFact::Response {
-            operations,
-            unknown_alias: false,
-        }) => match literal_string(c, args[1]) {
-            Some(alias) => match operations
-                .iter()
-                .find(|(candidate, _)| candidate == &alias)
-                .map(|(_, kind)| kind)
-            {
-                Some(PlanOperation::Update | PlanOperation::Delete) | None => {}
-                Some(PlanOperation::Read | PlanOperation::Insert) => report(
+    } else if !c.types.is_error(alias_ty) {
+        match literal_string(c, args[1]) {
+            Some(alias) => match response_fact(c, frame, args[0]) {
+                Some(PlanFact::Response {
+                    operations,
+                    unknown_alias: false,
+                }) => match operations
+                    .iter()
+                    .find(|(candidate, _)| candidate == &alias)
+                    .map(|(_, kind)| kind)
+                {
+                    Some(PlanOperation::Update | PlanOperation::Delete) | None => {}
+                    Some(PlanOperation::Read | PlanOperation::Insert) => report(
+                        c,
+                        "T001",
+                        format!("builtin {name} requires an update or delete alias"),
+                        expr_span(c, args[1]),
+                    ),
+                },
+                _ => report(
                     c,
-                    "T001",
-                    format!("builtin {name} requires an update or delete alias"),
+                    "T010",
+                    format!("builtin {name} cannot prove the alias is a mutation result"),
                     expr_span(c, args[1]),
                 ),
             },
-            None => report(
-                c,
-                "T010",
-                format!("builtin {name} cannot prove the mutation alias"),
-                expr_span(c, args[1]),
-            ),
-        },
-        _ => report(
-            c,
-            "T010",
-            format!("builtin {name} cannot prove the alias is a mutation result"),
-            expr_span(c, args[1]),
-        ),
+            None => {
+                let message = format!("builtin {name} requires a literal alias");
+                require_literal(c, args[1], message);
+            }
+        }
     }
     if let Some(effects) = c.own_effects.get_mut(frame.fid.0 as usize) {
         effects.record(BuiltinCategory::Stage2);
@@ -166,14 +166,6 @@ fn response_fact(c: &Checker, frame: &FunctionFrame, expr: ExprId) -> Option<Pla
         Some(crate::front::ExprKind::Call { .. }) => {
             c.plan_facts.get(expr.0 as usize).and_then(Clone::clone)
         }
-        _ => None,
-    }
-}
-
-fn literal_string(c: &Checker, expr: ExprId) -> Option<String> {
-    match c.module.expression(expr).map(|node| node.kind.clone()) {
-        Some(crate::front::ExprKind::String(value)) => Some(value),
-        Some(crate::front::ExprKind::Group(inner)) => literal_string(c, inner),
         _ => None,
     }
 }

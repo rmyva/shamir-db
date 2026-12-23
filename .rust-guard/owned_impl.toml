@@ -45,15 +45,15 @@ module = "crate::table_manager::migration::coordinator"
 
 [[owned_impl]]
 # owner: <engine-layering-R2c1b> — the tx-layer aggregate; every inherent
-# impl must live in tx/commit/core (or a descendant module of it).
+# impl must live in commit/core of shamir-engine-tx (or a descendant of it).
 type = "RepoCore"
-module = "crate::tx::commit::core"
+module = "crate::commit::core"
 
 [[owned_impl]]
 # owner: <engine-layering-R2c1b> — the tx-horizon bundle; every inherent
-# impl must live in tx/commit/core (or a descendant module of it).
+# impl must live in commit/core of shamir-engine-tx (or a descendant of it).
 type = "TxHorizon"
-module = "crate::tx::commit::core"
+module = "crate::commit::core"
 
 [[owned_impl]]
 # owner: <FILE-HEADROOM-b> — impls span admin and ops in query types, plus

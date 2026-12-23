@@ -2,7 +2,11 @@
 
 use crate::adapter::VectorAdapter;
 use crate::hnsw_adapter::{await_fitted, HnswAdapter, HnswConfig};
-use crate::snapshot::codec::{chunk_key, manifest_key, sidecar_key, ChunkHeader};
+use crate::snapshot::codec::{
+    chunk_key, decode_chunk_record, decode_quant_meta, encode_chunk_record, encode_manifest,
+    encode_quant_meta, encode_sidecar, manifest_key, sidecar_key,
+};
+use crate::snapshot::legacy::{decode_manifest, decode_sidecar};
 use crate::snapshot::manifest::{integrity_bytes, integrity_key};
 use crate::snapshot::{
     dump_snapshot_with_gen, flip_generation, load_snapshot, read_manifest, OldGenerationChunks,
@@ -12,11 +16,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::Stream;
 use shamir_index_core::kind::{VectorMetric, VectorQuantization};
-use shamir_index_core::meta_envelope::MetaEnvelope;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
 use shamir_types::types::record_id::RecordId;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -72,8 +76,8 @@ impl Store for PublicationStore {
             let (Some(manifest), Some(integrity)) = (manifest, integrity) else {
                 return Err(DbError::Storage("metadata not published together".into()));
             };
-            let decoded: SnapshotManifest = MetaEnvelope::open(manifest)
-                .map_err(|error| DbError::Storage(error.to_string()))?;
+            let decoded: SnapshotManifest =
+                decode_manifest(manifest).map_err(|error| DbError::Storage(error.to_string()))?;
             let sk = sidecar_key(KS, decoded.gen);
             let in_batch = ops.iter().find_map(|op| match op {
                 KvOp::Set(key, value) if *key == sk => Some(value.clone()),
@@ -125,9 +129,9 @@ async fn fixture(quantized: bool) -> (Arc<dyn Store>, HnswAdapter) {
 
 async fn metadata(store: &Arc<dyn Store>) -> (SnapshotManifest, SnapshotSidecar) {
     let manifest = store.get(manifest_key(KS)).await.unwrap();
-    let manifest: SnapshotManifest = MetaEnvelope::open(&manifest).unwrap();
+    let manifest: SnapshotManifest = decode_manifest(&manifest).unwrap();
     let sidecar = store.get(sidecar_key(KS, manifest.gen)).await.unwrap();
-    (manifest, MetaEnvelope::open(&sidecar).unwrap())
+    (manifest, decode_sidecar(&sidecar).unwrap())
 }
 
 async fn publish_metadata(
@@ -136,8 +140,8 @@ async fn publish_metadata(
     sidecar: &SnapshotSidecar,
     checked: bool,
 ) {
-    let manifest_bytes = MetaEnvelope::new(manifest.clone()).encode().unwrap();
-    let sidecar_bytes = MetaEnvelope::new(sidecar.clone()).encode().unwrap();
+    let manifest_bytes = encode_manifest(manifest).unwrap();
+    let sidecar_bytes = encode_sidecar(sidecar).unwrap();
     store
         .set(manifest_key(KS), manifest_bytes.clone().into())
         .await
@@ -173,6 +177,68 @@ async fn assert_semantic_rejection(
             Ok(_) => panic!("{case}, checked={checked}: corrupt snapshot accepted"),
         }
     }
+}
+
+fn vector_bodies(adapter: &HnswAdapter) -> BTreeMap<usize, Vec<f32>> {
+    let mut bodies = BTreeMap::new();
+    adapter.for_each_vector(|internal, vector| {
+        bodies.insert(internal, vector.to_vec());
+    });
+    bodies
+}
+
+#[tokio::test]
+async fn writer_snapshot_load_rejects_nonfinite_vector_bodies_and_accepts_finite_bodies() {
+    let (store, _) = fixture(false).await;
+    let (manifest, original) = metadata(&store).await;
+    let original_contents: BTreeMap<_, _> = original
+        .vectors
+        .iter()
+        .map(|(internal, vector)| (*internal, vector.clone()))
+        .collect();
+    assert_eq!(
+        vector_bodies(&load_snapshot(&store, KS).await.unwrap()),
+        original_contents
+    );
+    assert!(original_contents
+        .values()
+        .flatten()
+        .any(|coordinate| *coordinate == 0.0));
+    assert!(original_contents
+        .values()
+        .flatten()
+        .any(|coordinate| coordinate.is_finite() && *coordinate != 0.0));
+
+    for (label, coordinate) in [
+        ("nan", f32::NAN),
+        ("positive infinity", f32::INFINITY),
+        ("negative infinity", f32::NEG_INFINITY),
+    ] {
+        let mut sidecar = original.clone();
+        sidecar.vectors[1].1[0] = coordinate;
+        publish_metadata(&store, &manifest, &sidecar, true).await;
+        match load_snapshot(&store, KS).await {
+            Err(SnapshotError::Corrupt(message)) => {
+                assert_eq!(message, "non-finite vector body", "{label}");
+            }
+            Err(error) => panic!("{label}: unexpected error {error:?}"),
+            Ok(_) => panic!("{label}: non-finite vector body accepted"),
+        }
+        assert_eq!(read_manifest(&store, KS).await.unwrap().gen, manifest.gen);
+    }
+
+    publish_metadata(&store, &manifest, &original, true).await;
+    assert_eq!(
+        vector_bodies(&load_snapshot(&store, KS).await.unwrap()),
+        original_contents
+    );
+
+    let mut with_zero = original.clone();
+    with_zero.vectors[1].1[0] = 0.0;
+    publish_metadata(&store, &manifest, &with_zero, true).await;
+    let reopened = load_snapshot(&store, KS).await.unwrap();
+    let expected: BTreeMap<_, _> = with_zero.vectors.into_iter().collect();
+    assert_eq!(vector_bodies(&reopened), expected);
 }
 
 #[tokio::test]
@@ -228,8 +294,8 @@ async fn semantic_sidecar_and_build_parameters_fail_with_or_without_companion() 
 async fn quantizer_semantics_fail_with_or_without_companion_zero_scale_loads() {
     let (store, _) = fixture(true).await;
     let (manifest, original) = metadata(&store).await;
-    let original_meta: QuantMeta =
-        bincode::deserialize(original.quantization.as_ref().unwrap()).unwrap();
+    let original_meta: QuantMeta = decode_quant_meta(original.quantization.as_ref().unwrap())
+        .expect("writer quantizer metadata decodes");
     let mut cases = Vec::new();
     let mut bad = original_meta.clone();
     bad.method = "unknown".into();
@@ -263,13 +329,13 @@ async fn quantizer_semantics_fail_with_or_without_companion_zero_scale_loads() {
     }
     for (case, meta) in cases {
         let mut sidecar = original.clone();
-        sidecar.quantization = Some(bincode::serialize(&meta).unwrap());
+        sidecar.quantization = Some(encode_quant_meta(&meta).unwrap());
         assert_semantic_rejection(&store, &manifest, &sidecar, case).await;
     }
     let mut zero = original_meta;
     zero.scales.fill(0.0);
     let mut sidecar = original;
-    sidecar.quantization = Some(bincode::serialize(&zero).unwrap());
+    sidecar.quantization = Some(encode_quant_meta(&zero).unwrap());
     for checked in [false, true] {
         publish_metadata(&store, &manifest, &sidecar, checked).await;
         assert!(
@@ -339,7 +405,7 @@ async fn changed_metadata_and_invalid_companion_fail_closed() {
     store
         .set(
             manifest_key(KS),
-            MetaEnvelope::new(changed_manifest).encode().unwrap().into(),
+            encode_manifest(&changed_manifest).unwrap().into(),
         )
         .await
         .unwrap();
@@ -357,7 +423,7 @@ async fn changed_metadata_and_invalid_companion_fail_closed() {
     store
         .set(
             sidecar_key(KS, original.gen),
-            MetaEnvelope::new(changed_sidecar).encode().unwrap().into(),
+            encode_sidecar(&changed_sidecar).unwrap().into(),
         )
         .await
         .unwrap();
@@ -403,7 +469,7 @@ async fn section(
             .get(chunk_key(KS, manifest.gen, name, i as usize))
             .await
             .unwrap();
-        let chunk: ChunkHeader = bincode::deserialize(&bytes).unwrap();
+        let chunk = decode_chunk_record(&bytes).unwrap();
         data.extend_from_slice(&chunk.bytes);
     }
     data
@@ -417,7 +483,7 @@ async fn parser_panics_in_both_graph_branches_are_corrupt_after_all_crcs_pass() 
         let name = if quantized { "qgraph" } else { "graph" };
         let key = chunk_key(KS, manifest.gen, name, 0);
         let encoded = store.get(key.clone()).await.unwrap();
-        let mut chunk: ChunkHeader = bincode::deserialize(&encoded).unwrap();
+        let mut chunk = decode_chunk_record(&encoded).unwrap();
         // v4 description: magic, mode, m, level scale, layers, three usize
         // fields, then usize distance-name length. Invalid UTF-8 panics in
         // load_description before any graph point or data record is parsed.
@@ -430,7 +496,7 @@ async fn parser_panics_in_both_graph_branches_are_corrupt_after_all_crcs_pass() 
         chunk.bytes[offset] = 0xff;
         chunk.crc32 = crc32fast::hash(&chunk.bytes);
         store
-            .set(key, bincode::serialize(&chunk).unwrap().into())
+            .set(key, encode_chunk_record(&chunk).unwrap())
             .await
             .unwrap();
         let mut crc = crc32fast::Hasher::new();
@@ -495,7 +561,7 @@ async fn dump_and_flip_publish_companion_before_bounded_prune() {
     .await
     .expect_err("prune failure must be reported after metadata commit");
     let manifest_bytes = store.get(manifest_key(KS)).await.unwrap();
-    let manifest: SnapshotManifest = MetaEnvelope::open(&manifest_bytes).unwrap();
+    let manifest: SnapshotManifest = decode_manifest(&manifest_bytes).unwrap();
     let sidecar_bytes = store.get(sidecar_key(KS, manifest.gen)).await.unwrap();
     assert_eq!(manifest.gen, next_gen);
     assert_eq!(manifest.delta_applied_upto, 7);

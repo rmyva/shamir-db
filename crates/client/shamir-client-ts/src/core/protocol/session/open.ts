@@ -5,12 +5,13 @@
  * PLATFORM-AGNOSTIC.
  */
 
-import type { Platform } from '../../support/platform.js';
+import type { Platform, Socket } from '../../support/platform.js';
 import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha512';
 import { WsFramer } from '../framing.js';
 import { runHandshake } from '../protocol.js';
-import { withConnectTimeout } from '../../client/client-internals.js';
+import { normalizeUsername } from '../scram.js';
+import { withConnectTimeout, withHandshakeTimeout } from '../../client/api/internals.js';
 import { DEFAULT_CONNECT_TIMEOUT_MS } from '../../types/connection.js';
 import type {
   ConnectOptions as ScramConnectOptions,
@@ -20,7 +21,38 @@ import type {
 import { browserWsBinding, ipcBinding } from './binding.js';
 import type { ChannelBinding } from './binding.js';
 import { BINDING_MODE_TLS_EXPORTER } from '../scram.js';
-import { ServerIdentityChangedError } from '../../support/errors.js';
+import {
+  ReconnectRequiredError,
+  ServerIdentityChangedError,
+  SessionAuthError,
+  ShamirDbError,
+  type PendingRotation,
+} from '../../support/errors.js';
+import {
+  SESSION_AUDIENCE,
+  bindingProfileFor,
+} from '../../../session-wire/transcript.js';
+import {
+  createMacHolderSigner,
+  type HolderSigner,
+} from '../../../session-wire/credential.js';
+import {
+  decodeActivationChallengeFrame,
+  decodeActivationGrantFrame,
+  confirmActivation,
+  encodeActivationConfirmFrame,
+} from '../../../session-wire/activation.js';
+import { DictionaryCache } from '../../support/dictionary/dictionary-cache.js';
+import {
+  type ReconnectChallenge,
+  createReconnectProof,
+  decodeReconnectChallengeFrame,
+  decodeReconnectGrantFrame,
+  encodeReconnectProofFrame,
+  encodeReconnectRequest,
+  verifyReconnectChallenge,
+} from '../../../session-wire/reconnect.js';
+import type { SessionHandle } from '../../../session-wire/proof.js';
 import type {
   SessionEndpoint,
   SessionLink,
@@ -88,26 +120,23 @@ export function buildIdentityInput(
   return out;
 }
 
-/**
- * Resolve the caller's pin policy BEFORE any network I/O (mirrors the Rust
- * reference's `HandshakeBuilder::build`, which refuses a connect that has
- * neither a pin nor trust-on-first-use). `acceptNewHost` defaults to `true`,
- * which keeps the historical behaviour: the first server is accepted and its
- * pin captured for persistence. Throws when `trustedPin` is unset and
- * `acceptNewHost` is explicitly `false`.
- */
-export function resolveTrustedPin(opts: {
-  trustedPin?: Uint8Array;
-  acceptNewHost?: boolean;
-}): { trustedPin: Uint8Array | undefined } {
-  const trustedPin = opts.trustedPin;
-  const acceptNewHost = opts.acceptNewHost ?? true;
-  if (trustedPin === undefined && !acceptNewHost) {
-    throw new Error(
-      'no trustedPin AND acceptNewHost not set: refusing first contact with an unpinned server',
+/** Key login and reconnect have no trust-on-first-use: refuse before any I/O. */
+export function requireServerPin(trustedPin: Uint8Array | undefined, call: string): Uint8Array {
+  if (trustedPin?.length !== 32) {
+    throw new ShamirDbError(
+      'invalid_request',
+      `${call} requires trustedPin, the 32-byte SHA256 of the server public key`,
     );
   }
-  return { trustedPin };
+  return trustedPin;
+}
+
+/**
+ * The server is verified: lift the IPC reader's pre-login 4 KiB frame limit
+ * (TRANSPORT_UNIX.md §2) before the grant; other sockets have no such limit.
+ */
+export function raiseFrameLimit(socket: Socket): void {
+  (socket as unknown as { markAuthenticated?: () => void }).markAuthenticated?.();
 }
 
 /** Everything needed to verify the server's auth_ok identity. Steps 2-4 of
@@ -120,8 +149,10 @@ export interface AuthIdentityInputs {
   expiresAtNs: bigint;
   authMessage: Uint8Array;
   binding: ChannelBinding;
-  /** Resolved pin (`resolveTrustedPin`); `undefined` = trust-on-first-use. */
+  /** `undefined` = trust-on-first-use (the caller asked for `acceptNewHost`). */
   trustedPin?: Uint8Array;
+  /** The verified rotation from `trustedPin`, reported with a pin mismatch. */
+  rotation?: PendingRotation;
 }
 
 /**
@@ -154,13 +185,14 @@ export function verifyAuthOkIdentity(
   if (sessionId.length !== 32) {
     throw new Error('auth_ok.session_id must be 32 bytes');
   }
-  // (2) Pin check — mismatch is fatal.
-  const receivedPin = platform.sha256(serverPubKey);
-  if (
-    inputs.trustedPin !== undefined &&
-    !platform.timingSafeEqual(inputs.trustedPin, receivedPin)
-  ) {
-    throw new ServerIdentityChangedError('pin_mismatch');
+  const serverPin = platform.sha256(serverPubKey);
+  if (inputs.trustedPin !== undefined && !platform.timingSafeEqual(inputs.trustedPin, serverPin)) {
+    throw new ServerIdentityChangedError(
+      'pin_mismatch',
+      inputs.rotation === undefined ? undefined : 'server identity rotation pending',
+      serverPin,
+      inputs.rotation,
+    );
   }
   // (3) Ed25519 strict verify of identity_sig.
   const identityInput = buildIdentityInput(platform, {
@@ -188,22 +220,41 @@ export function verifyAuthOkIdentity(
     throw new ServerIdentityChangedError('identity_sig_invalid');
   }
   // (4) First contact (TOFU): all checks passed — offer the pin.
-  return receivedPin;
+  return serverPin;
+}
+
+/**
+ * Open-policy for a session: pin, session audience, and transcript origin.
+ * `audience` defaults to SESSION_AUDIENCE ('shamir-db'); it must match the
+ * server's `SessionSettings.audience`. `origin` is the web origin bound into
+ * the activation transcript (ws-browser only).
+ */
+export interface SessionOpenPolicy {
+  trustedPin?: Uint8Array;
+  /** Accept the server's key when `trustedPin` is absent (default `false`). */
+  acceptNewHost?: boolean;
+  audience?: string;
+  origin?: string;
 }
 
 /**
  * Run the SCRAM handshake over an already-open link, verify the server's
- * identity (pin + `identity_sig`), and return the plain result. Closes the
- * framer and rethrows on any failure.
+ * identity (pin + `identity_sig`), run the MANDATORY activation exchange
+ * (challenge → confirm → grant) and return the plain result. The server never
+ * enters the request loop before activation. Closes the framer and rethrows on
+ * any failure; error messages never include handle/nonce/proof/client-key
+ * bytes.
  */
 export async function openSession(
   platform: Platform,
   link: SessionLink,
   username: string,
   password: string,
-  policy: { trustedPin?: Uint8Array } = {},
+  policy: SessionOpenPolicy = {},
 ): Promise<SessionOpened> {
   const framer = new WsFramer(link.socket);
+  // Secrets of this login, wiped on every exit path.
+  const secrets: Uint8Array[] = [];
 
   try {
     const {
@@ -211,11 +262,17 @@ export async function openSession(
       serverPubKey,
       identitySig,
       expiresAtNs,
-      resumptionTicket,
-      resumptionExpiresAtNs,
       serverQueryVersion,
       authMessage,
-    } = await runHandshake(platform, framer, username, password, link.binding);
+      clientKey,
+      challengeRotation,
+      rotationInProgress,
+      kdfUpgradeRequired,
+    } = await runHandshake(
+      platform, framer, username, password, link.binding, undefined, policy.trustedPin,
+      policy.acceptNewHost !== true,
+    );
+    secrets.push(clientKey);
     const trustedPin = verifyAuthOkIdentity(platform, {
       serverPubKey,
       identitySig,
@@ -224,22 +281,67 @@ export async function openSession(
       authMessage,
       binding: link.binding,
       trustedPin: policy.trustedPin,
+      rotation: policy.trustedPin === undefined || challengeRotation === undefined ? undefined : {
+        previousPin: policy.trustedPin,
+        newPin: platform.sha256(serverPubKey),
+        transitionUntilNs: challengeRotation.transitionUntilNs,
+      },
     });
+    // The grant carries the dictionaries.
+    raiseFrameLimit(link.socket);
+
+    // --- mandatory activation exchange (before the request loop) ---
+    const challengeFrame = decodeActivationChallengeFrame(await framer.recvLoginReply('after the proof'));
+    if (!platform.timingSafeEqual(challengeFrame.sessionIdentity, sessionId)) {
+      throw new SessionAuthError('activation_mismatch', 'activation session identity does not match auth_ok');
+    }
+    const nowNs = BigInt(Date.now()) * 1_000_000n;
+    if (nowNs > challengeFrame.challenge.expiresAtNs) {
+      throw new SessionAuthError('challenge_expired', 'activation challenge expired');
+    }
+    const audience = policy.audience ?? SESSION_AUDIENCE;
+    const profile = bindingProfileFor(link.binding);
+    const { holderKey, mac } = confirmActivation(
+      platform, clientKey, authMessage, challengeFrame.challenge.challenge,
+      sessionId, audience, policy.origin, profile,
+    );
+    secrets.push(holderKey);
+    framer.send(encodeActivationConfirmFrame({ challenge: challengeFrame.challenge.challenge, mac }));
+    // The grant names the session family, not the signed auth_ok session id.
+    const grantFrame = decodeActivationGrantFrame(await framer.recvLoginReply('at session admission'));
+    // MacHolderSigner copies the key.
+    const holder = createMacHolderSigner(platform, holderKey);
+    const dictionaries = new DictionaryCache();
+    dictionaries.applySnapshots(grantFrame.session.dictionaries);
+    const sessionQueryVersion = grantFrame.session.serverQueryVersion !== 0
+      ? grantFrame.session.serverQueryVersion
+      : serverQueryVersion;
+
     return {
       framer,
-      sessionId,
+      handle: grantFrame.session.handle,
+      generation: grantFrame.session.generation,
+      generationNonce: grantFrame.session.generationNonce,
+      connectionNonce: grantFrame.session.connectionNonce,
+      holder,
+      internalIdentity: grantFrame.session.internalIdentity,
       serverPubKey,
-      expiresAtNs,
-      resumptionTicket,
-      resumptionExpiresAtNs,
-      serverQueryVersion,
-      normalizedUser: username.normalize('NFC'),
+      expiresAtNs: grantFrame.session.expiresAtNs,
+      serverQueryVersion: sessionQueryVersion,
+      normalizedUser: normalizeUsername(username),
       binding: link.binding,
       trustedPin,
+      dictionaries,
+      audience,
+      kdfUpgradeRequired,
+      ...(rotationInProgress === undefined ? {} : { rotationInProgress }),
+      ...(policy.origin === undefined ? {} : { origin: policy.origin }),
     };
   } catch (e) {
     await framer.close();
     throw e;
+  } finally {
+    for (const secret of secrets) secret.fill(0);
   }
 }
 
@@ -323,6 +425,12 @@ function parseIpv6(s: string): number[] | null {
   return [...head, ...new Array<number>(fill).fill(0), ...rest, ...tail];
 }
 
+/** Origin of the current page in a browser; `undefined` elsewhere. */
+function pageOrigin(): string | undefined {
+  const origin = (globalThis as { location?: { origin?: unknown } }).location?.origin;
+  return typeof origin === 'string' ? origin : undefined;
+}
+
 /** Map connect/resume options to a transport endpoint. */
 export function endpointFromOptions(opts: EndpointOptions): SessionEndpoint {
   const transport = opts.transport;
@@ -332,8 +440,8 @@ export function endpointFromOptions(opts: EndpointOptions): SessionEndpoint {
     }
     return {
       kind: 'ws-browser',
-      url: `wss://${opts.host}:${opts.port}/shamir/v1/browser`,
-      origin: opts.origin ?? `https://${opts.host}`,
+      url: `wss://${hostForUrl(opts.host)}:${opts.port}/shamir/v1/browser`,
+      origin: opts.origin ?? pageOrigin() ?? `https://${hostForUrl(opts.host)}`,
       tls: { rejectUnauthorized: opts.tls?.rejectUnauthorized ?? true },
     };
   }
@@ -404,13 +512,24 @@ export async function openScramSession(
   platform: Platform,
   opts: ScramConnectOptions,
 ): Promise<SessionOpened> {
-  const policy = resolveTrustedPin(opts);
-  const link = await dialEndpoint(
-    platform,
-    endpointFromOptions(opts),
-    opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
-  );
-  return openSession(platform, link, opts.username, opts.password, policy);
+  const endpoint = endpointFromOptions(opts);
+  return withHandshakeTimeout(opts.handshakeTimeoutMs, async (dialed) => {
+    const link = await dialEndpoint(
+      platform,
+      endpoint,
+      opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+    );
+    dialed(link.socket);
+    // Activation transcript origin: a web origin, ws-browser only. `opts.origin`
+    // is ignored for native transports (see ConnectOptions.origin docs).
+    const origin = endpoint.kind === 'ws-browser' ? endpoint.origin : undefined;
+    return openSession(platform, link, opts.username, opts.password, {
+      trustedPin: opts.trustedPin,
+      acceptNewHost: opts.acceptNewHost,
+      audience: opts.audience,
+      origin,
+    });
+  });
 }
 
 /**
@@ -428,22 +547,278 @@ export async function openLocalSession(
   platform: Platform,
   opts: ConnectLocalOptions,
 ): Promise<SessionOpened> {
-  const policy = resolveTrustedPin(opts);
   if (!platform.openIpcSocket) {
     throw new Error(
       'connectLocal: this Platform does not implement openIpcSocket ' +
         '(local IPC has no browser equivalent — Node only)',
     );
   }
-  const socket = await withConnectTimeout(
-    platform.openIpcSocket(opts.addr),
-    opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
-  );
-  return openSession(
-    platform,
-    { socket, binding: ipcBinding() },
-    opts.username,
-    opts.password,
-    policy,
-  );
+  const openIpcSocket = platform.openIpcSocket.bind(platform);
+  return withHandshakeTimeout(opts.handshakeTimeoutMs, async (dialed) => {
+    const socket = await withConnectTimeout(
+      openIpcSocket(opts.addr),
+      opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+    );
+    dialed(socket);
+    return openSession(
+      platform,
+      { socket, binding: ipcBinding() },
+      opts.username,
+      opts.password,
+      {
+        trustedPin: opts.trustedPin,
+        acceptNewHost: opts.acceptNewHost,
+        audience: opts.audience,
+        origin: undefined,
+      },
+    );
+  });
+}
+
+// ── reconnect (in-memory handle + fresh challenge/proof) ────────────────────
+
+/**
+ * What a later reconnect needs (`ShamirClient.reconnectState()`): the session
+ * secrets together with the pin of the server that issued them. In memory only.
+ */
+export interface ReconnectState {
+  /** In-memory session handle from the session being resumed. */
+  handle: SessionHandle;
+  /** In-memory holder signer from the session being resumed. */
+  holder: HolderSigner;
+  /** `SHA256(server_pub_key)`; checked before the client proves anything. */
+  trustedPin: Uint8Array;
+  /** The session's request deadline; a reconnect keeps it. */
+  requestTimeoutMs?: number;
+  /** Identity of the session being resumed; the grant must name the same one. */
+  internalIdentity: Uint8Array;
+  /** Normalized username of the original login, carried over a reconnect. */
+  normalizedUser?: string;
+}
+
+/** Reconnect over an already-open link. */
+export interface ReconnectSessionOptions extends ReconnectState {
+  /** Session audience; defaults to SESSION_AUDIENCE ('shamir-db'). */
+  audience?: string;
+  /** Transcript origin (web origin; ws-browser only). */
+  origin?: string;
+  /** Raw server public key, checked in addition to `trustedPin`. */
+  expectedServerIdentityKey?: Uint8Array;
+  expectedBindingMode?: number;
+  expectedServerIdentityVersion?: bigint;
+  /** Override the wall-clock now (ns) used for expiry checks. */
+  nowNs?: bigint;
+}
+
+/** Dial + reconnect options (see {@link ReconnectSessionOptions}). */
+export interface ReconnectOptions extends ReconnectSessionOptions {
+  host: string;
+  port: number;
+  transport?: SessionTransport;
+  tls?: { rejectUnauthorized?: boolean; ca?: string | Uint8Array };
+  /**
+   * Origin header / transcript origin. For ws-browser it defaults to the
+   * endpoint origin (page origin in a browser, else `https://${host}`);
+   * ignored for native transports.
+   */
+  origin?: string;
+  connectTimeoutMs?: number;
+  handshakeTimeoutMs?: number;
+  requestTimeoutMs?: number;
+}
+
+/** Local-IPC reconnect options (see {@link ReconnectSessionOptions}). */
+export interface ReconnectLocalOptions extends ReconnectSessionOptions {
+  /** Raw platform IPC endpoint; see ConnectLocalOptions.addr. */
+  addr: string;
+  connectTimeoutMs?: number;
+  handshakeTimeoutMs?: number;
+  requestTimeoutMs?: number;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+/**
+ * Map an inner failure to a safe reconnect outcome: security failures
+ * (`ServerIdentityChangedError`) propagate unchanged (they still mean primary
+ * login is required); everything else becomes `ReconnectRequiredError` with a
+ * generic, secret-free detail keyed off the error code.
+ */
+function reconnectFailure(e: unknown): Error {
+  if (e instanceof ServerIdentityChangedError) return e;
+  if (e instanceof ReconnectRequiredError) return e;
+  if (e instanceof ShamirDbError) return e;
+  if (e instanceof SessionAuthError) {
+    const safe: Record<string, string> = {
+      challenge_expired: 'reconnect challenge expired',
+      reconnect_rejected: 'reconnect rejected by server policy',
+      grant_mismatch: 'reconnect grant did not match the challenge',
+      invalid_frame: 'reconnect server sent an invalid frame',
+      signing_failed: 'reconnect proof signing failed',
+    };
+    const detail = safe[e.code] ?? 'reconnect failed; primary login required';
+    return new ReconnectRequiredError(detail);
+  }
+  return new ReconnectRequiredError('reconnect failed; primary login required');
+}
+
+/**
+ * Run the reconnect exchange over an already-open link. Challenge
+ * verification (signature, pin/expected key, expiry, audience, binding mode,
+ * identity version) plus echo/binding checks happen BEFORE any signing. On
+ * failure the framer is closed and the error is mapped by
+ * {@link reconnectFailure}; no handle/nonce/proof bytes reach any message.
+ */
+export async function openReconnectSession(
+  platform: Platform,
+  link: SessionLink,
+  options: ReconnectSessionOptions,
+): Promise<SessionOpened> {
+  const framer = new WsFramer(link.socket);
+  try {
+    const trustedPin = requireServerPin(options.trustedPin, 'reconnect');
+    const profile = bindingProfileFor(link.binding);
+    const audience = options.audience ?? SESSION_AUDIENCE;
+    const clientNonce = platform.randomBytes(32);
+    const serverIdentityVersion = options.expectedServerIdentityVersion ?? 0n;
+
+    framer.send(encodeReconnectRequest({
+      handle: options.handle,
+      clientNonce,
+      audience,
+      origin: options.origin,
+      listenerProfile: profile.listenerProfile,
+      transportKind: profile.transportKind,
+      bindingMode: profile.bindingMode,
+      tlsExporterOrZeros: profile.tlsExporterOrZeros,
+      serverIdentityVersion,
+    }));
+    const challenge: ReconnectChallenge = decodeReconnectChallengeFrame(await framer.recv());
+
+    // Verify BEFORE any signing.
+    verifyReconnectChallenge(platform, challenge, {
+      trustedPin,
+      expectedServerIdentityKey: options.expectedServerIdentityKey,
+      expectedAudience: audience,
+      expectedBindingMode: link.binding.bindingMode,
+      expectedServerIdentityVersion: options.expectedServerIdentityVersion,
+      nowNs: options.nowNs,
+    });
+    const mismatch = (detail: string): SessionAuthError =>
+      new SessionAuthError('reconnect_rejected', detail);
+    if (!platform.timingSafeEqual(challenge.handleDigest, options.handle.digest(platform))) {
+      throw mismatch('reconnect challenge handle digest mismatch');
+    }
+    if (!platform.timingSafeEqual(challenge.clientNonce, clientNonce)) {
+      throw mismatch('reconnect challenge client nonce mismatch');
+    }
+    if (challenge.listenerProfile !== profile.listenerProfile) {
+      throw mismatch('reconnect challenge listener profile mismatch');
+    }
+    if (challenge.transportKind !== profile.transportKind) {
+      throw mismatch('reconnect challenge transport kind mismatch');
+    }
+    if (challenge.bindingMode !== profile.bindingMode) {
+      throw mismatch('reconnect challenge binding mode mismatch');
+    }
+    if (!platform.timingSafeEqual(challenge.tlsExporterOrZeros, profile.tlsExporterOrZeros)) {
+      throw mismatch('reconnect challenge tls exporter mismatch');
+    }
+    if (challenge.origin !== options.origin) {
+      throw mismatch('reconnect challenge origin mismatch');
+    }
+
+    // The server is verified; the grant carries the dictionaries.
+    raiseFrameLimit(link.socket);
+    // Only now sign.
+    const { proof } = await createReconnectProof(platform, challenge, options.holder);
+    framer.send(encodeReconnectProofFrame({ proof }));
+
+    const grantFrame = decodeReconnectGrantFrame(await framer.recv());
+    const session = grantFrame.session;
+    if (session.generation !== challenge.generation + 1n) {
+      throw new SessionAuthError('grant_mismatch', 'reconnect grant generation does not follow the challenge');
+    }
+    if (!platform.timingSafeEqual(session.connectionNonce, challenge.newConnectionNonce)) {
+      throw new SessionAuthError('grant_mismatch', 'reconnect grant connection nonce does not match the challenge');
+    }
+    if (!platform.timingSafeEqual(session.internalIdentity, options.internalIdentity)) {
+      throw new SessionAuthError('grant_mismatch', 'reconnect grant names a different session identity');
+    }
+    const newHandleBytes = session.handle.bytes();
+    const oldHandleBytes = options.handle.bytes();
+    if (bytesEqual(newHandleBytes, oldHandleBytes)) {
+      throw new SessionAuthError('grant_mismatch', 'reconnect grant must rotate the session handle');
+    }
+    const dictionaries = new DictionaryCache();
+    dictionaries.applySnapshots(session.dictionaries);
+    return {
+      framer,
+      handle: session.handle,
+      generation: session.generation,
+      generationNonce: session.generationNonce,
+      connectionNonce: session.connectionNonce,
+      holder: options.holder,
+      internalIdentity: session.internalIdentity,
+      serverPubKey: challenge.serverIdentityKey,
+      expiresAtNs: session.expiresAtNs,
+      serverQueryVersion: session.serverQueryVersion,
+      normalizedUser: options.normalizedUser,
+      binding: link.binding,
+      trustedPin: platform.sha256(challenge.serverIdentityKey),
+      dictionaries,
+      audience,
+      ...(challenge.origin === undefined ? {} : { origin: challenge.origin }),
+      serverIdentityVersion: challenge.serverIdentityVersion,
+    };
+  } catch (e) {
+    await framer.close();
+    throw reconnectFailure(e);
+  }
+}
+
+/** Dial the selected transport and run the reconnect exchange. */
+export async function openReconnectConnect(
+  platform: Platform,
+  opts: ReconnectOptions,
+): Promise<SessionOpened> {
+  requireServerPin(opts.trustedPin, 'reconnect');
+  const endpoint = endpointFromOptions(opts);
+  return withHandshakeTimeout(opts.handshakeTimeoutMs, async (dialed) => {
+    const link = await dialEndpoint(platform, endpoint, opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
+    dialed(link.socket);
+    // Transcript origin is a web origin: ws-browser only (server
+    // SessionSettings.origin is web-origin-only); native transports get undefined.
+    const origin = endpoint.kind === 'ws-browser' ? (opts.origin ?? endpoint.origin) : undefined;
+    return openReconnectSession(platform, link, { ...opts, origin });
+  });
+}
+
+/**
+ * Reconnect over the local-IPC transport (Unix socket / Windows Named Pipe).
+ * Node-only — throws before any network I/O if the platform lacks
+ * `openIpcSocket`.
+ */
+export async function openReconnectLocal(
+  platform: Platform,
+  opts: ReconnectLocalOptions,
+): Promise<SessionOpened> {
+  requireServerPin(opts.trustedPin, 'reconnect');
+  if (!platform.openIpcSocket) {
+    throw new Error(
+      'connectLocal: this Platform does not implement openIpcSocket ' +
+        '(local IPC has no browser equivalent — Node only)',
+    );
+  }
+  const openIpcSocket = platform.openIpcSocket.bind(platform);
+  return withHandshakeTimeout(opts.handshakeTimeoutMs, async (dialed) => {
+    const socket = await withConnectTimeout(
+      openIpcSocket(opts.addr),
+      opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+    );
+    dialed(socket);
+    return openReconnectSession(platform, { socket, binding: ipcBinding() }, { ...opts, origin: undefined });
+  });
 }

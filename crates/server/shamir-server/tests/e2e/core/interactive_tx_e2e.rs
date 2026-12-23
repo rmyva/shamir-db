@@ -4,8 +4,6 @@
 
 use std::sync::Arc;
 
-use shamir_types::mpack;
-
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::RequestHandler;
@@ -20,6 +18,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::upsert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::OpSlot;
 use shamir_server::db_handler::{DbRequest, DbResponse, ShamirDbHandler};
 
 // ---------- fixtures (mirror tests/db_handler.rs) ----------
@@ -43,6 +42,51 @@ fn user_session_a() -> Session {
 }
 fn user_session_b() -> Session {
     make_session_with_sid([0x22; 32], vec!["read_write".into()])
+}
+
+/// FK1 live dictionary resolver + scope fence for `(db, repo)` (the public
+/// `write_domain().admit()` path, mirroring the cursor handler fixtures).
+async fn repo_scope(
+    shamir: &ShamirDb,
+    db: &str,
+    repo: &str,
+    fields: &[&str],
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::{FieldId, ScopeTable};
+
+    let db_handle = shamir.get_db(db).expect("db exists");
+    let repo_handle = db_handle.get_repo(repo).expect("repo exists");
+    let permit = repo_handle
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = repo_handle
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo_handle.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    (
+        std::rc::Rc::new(dict),
+        ScopeTable {
+            repo: repo.to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
 }
 
 async fn make_db_with_table(db: &str, repo: &str, table: &str) -> Arc<ShamirDb> {
@@ -74,10 +118,10 @@ async fn make_db_with_table(db: &str, repo: &str, table: &str) -> Arc<ShamirDb> 
 }
 
 fn encode(req: &DbRequest) -> Vec<u8> {
-    rmp_serde::to_vec_named(req).expect("encode req")
+    shamir_query_types::wire::codec::wire_encode(req).expect("encode req")
 }
 fn decode(bytes: &[u8]) -> DbResponse {
-    rmp_serde::from_slice(bytes).expect("decode response")
+    shamir_query_types::wire::codec::wire_decode(bytes).expect("decode response")
 }
 fn tx_begin(db: &str, repo: &str) -> DbRequest {
     DbRequest::TxBegin {
@@ -110,6 +154,7 @@ fn execute_built(db: &str, batch: BatchRequest) -> DbRequest {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interactive_tx_happy_path_wire() {
     let shamir = make_db_with_table("app", "main", "items").await;
+    let (dict, scope) = repo_scope(&shamir, "app", "main", &["id", "qty"]).await;
     let handler = ShamirDbHandler::new(shamir);
     let s = user_session_a();
 
@@ -138,19 +183,22 @@ async fn interactive_tx_happy_path_wire() {
 
     // EXECUTE(write) — two rows via `set`.
     let mut wb = Batch::new();
-    wb.id("w");
+    wb.id(1);
+    wb.scopes([scope.clone()]);
     wb.return_only(std::iter::empty::<String>());
     wb.try_upsert(
         "s1",
         upsert("items")
-            .key(mpack!({"id": "a"}))
+            .scoped(dict.clone())
+            .key(doc! { "id" => "a" })
             .value(doc! { "id" => "a", "qty" => 3 }),
     )
     .unwrap();
     wb.try_upsert(
         "s2",
         upsert("items")
-            .key(mpack!({"id": "b"}))
+            .scoped(dict.clone())
+            .key(doc! { "id" => "b" })
             .value(doc! { "id" => "b", "qty" => 5 }),
     )
     .unwrap();
@@ -179,8 +227,16 @@ async fn interactive_tx_happy_path_wire() {
     // SAME open tx. This flips the old C8 "KNOWN LIMITATION" pin — see
     // `stream_tx_tests.rs`'s `list_stream_tx_sees_staged_insert`.
     let mut rb = Batch::new();
-    rb.id("r");
-    rb.query("top", Query::from("items").order_by_desc("qty"));
+    rb.id(2);
+    rb.scopes([scope.clone()]);
+    rb.query(
+        "top",
+        Query::from("items")
+            .with_scope(dict.clone())
+            .order_by_desc("qty")
+            .build()
+            .expect("query build"),
+    );
     let rres = decode(
         &handler
             .handle(
@@ -195,7 +251,7 @@ async fn interactive_tx_happy_path_wire() {
         DbResponse::TxBatch { response } => response,
         other => panic!("expected TxBatch on read, got {:?}", other),
     };
-    let rows = &rresp.results.get("top").expect("top result").records;
+    let rows = &rresp.results.get(&OpSlot(0)).expect("top result").records;
     assert_eq!(
         rows.len(),
         2,
@@ -228,8 +284,9 @@ async fn interactive_tx_happy_path_wire() {
 
     // FRESH non-tx Execute — committed rows must be visible.
     let mut vb = Batch::new();
-    vb.id("v");
-    vb.query("all", Query::from("items"));
+    vb.id(3);
+    vb.scopes([scope.clone()]);
+    vb.query("all", Query::from("items").build().expect("query build"));
     let vres = decode(
         &handler
             .handle(
@@ -244,7 +301,7 @@ async fn interactive_tx_happy_path_wire() {
         DbResponse::Batch { response } => response,
         other => panic!("expected Batch from fresh Execute, got {:?}", other),
     };
-    let all = &vresp.results.get("all").expect("all result").records;
+    let all = &vresp.results.get(&OpSlot(0)).expect("all result").records;
     assert_eq!(all.len(), 2, "committed rows visible from non-tx Execute");
 }
 
@@ -253,6 +310,7 @@ async fn interactive_tx_happy_path_wire() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interactive_tx_rollback_discards_writes() {
     let shamir = make_db_with_table("app", "main", "items").await;
+    let (dict, scope) = repo_scope(&shamir, "app", "main", &["id", "qty"]).await;
     let handler = ShamirDbHandler::new(shamir);
     let s = user_session_a();
 
@@ -271,12 +329,14 @@ async fn interactive_tx_rollback_discards_writes() {
     };
 
     let mut wb = Batch::new();
-    wb.id("w");
+    wb.id(1);
+    wb.scopes([scope.clone()]);
     wb.return_only(std::iter::empty::<String>());
     wb.try_upsert(
         "s1",
         upsert("items")
-            .key(mpack!({"id": "x"}))
+            .scoped(dict.clone())
+            .key(doc! { "id" => "x" })
             .value(doc! { "id" => "x", "qty" => 9 }),
     )
     .unwrap();
@@ -308,8 +368,9 @@ async fn interactive_tx_rollback_discards_writes() {
     }
 
     let mut vb = Batch::new();
-    vb.id("v");
-    vb.query("all", Query::from("items"));
+    vb.id(3);
+    vb.scopes([scope.clone()]);
+    vb.query("all", Query::from("items").build().expect("query build"));
     let vres = decode(
         &handler
             .handle(
@@ -323,7 +384,7 @@ async fn interactive_tx_rollback_discards_writes() {
     match vres {
         DbResponse::Batch { response } => {
             assert_eq!(
-                response.results.get("all").unwrap().records.len(),
+                response.results.get(&OpSlot(0)).unwrap().records.len(),
                 0,
                 "rollback discarded"
             );
@@ -337,6 +398,7 @@ async fn interactive_tx_rollback_discards_writes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interactive_tx_foreign_session_rejected_wire() {
     let shamir = make_db_with_table("app", "main", "items").await;
+    let (dict, scope) = repo_scope(&shamir, "app", "main", &["id", "qty"]).await;
     let handler = ShamirDbHandler::new(shamir);
     let sa = user_session_a();
     let sb = user_session_b();
@@ -358,12 +420,14 @@ async fn interactive_tx_foreign_session_rejected_wire() {
 
     // Session B attempts TxExecute on A's handle → tx_forbidden.
     let mut wb = Batch::new();
-    wb.id("w");
+    wb.id(1);
+    wb.scopes([scope.clone()]);
     wb.return_only(std::iter::empty::<String>());
     wb.try_upsert(
         "s",
         upsert("items")
-            .key(mpack!({"id": "a"}))
+            .scoped(dict.clone())
+            .key(doc! { "id" => "a" })
             .value(doc! { "id" => "a", "qty" => 1 }),
     )
     .unwrap();
@@ -378,7 +442,10 @@ async fn interactive_tx_foreign_session_rejected_wire() {
             .unwrap(),
     );
     match res {
-        DbResponse::Error { code, .. } => assert_eq!(code, "tx_forbidden"),
+        DbResponse::Error { fault } => {
+            let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "access_denied")
+        }
         other => panic!("expected tx_forbidden Error, got {:?}", other),
     }
 
@@ -399,14 +466,18 @@ async fn interactive_tx_foreign_session_rejected_wire() {
             .unwrap(),
     );
     match res2 {
-        DbResponse::Error { code, .. } => assert_eq!(code, "tx_forbidden"),
+        DbResponse::Error { fault } => {
+            let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "access_denied")
+        }
         other => panic!("expected tx_forbidden on TxCommit, got {:?}", other),
     }
 
     // Unknown handle from A → tx_not_found.
     let mut xb = Batch::new();
-    xb.id("x");
-    xb.query("q", Query::from("items"));
+    xb.id(2);
+    xb.scopes([scope.clone()]);
+    xb.query("q", Query::from("items").build().expect("query build"));
     let res3 = decode(
         &handler
             .handle(
@@ -418,7 +489,10 @@ async fn interactive_tx_foreign_session_rejected_wire() {
             .unwrap(),
     );
     match res3 {
-        DbResponse::Error { code, .. } => assert_eq!(code, "tx_not_found"),
+        DbResponse::Error { fault } => {
+            let (code, _) = shamir_server::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "tx_not_found")
+        }
         other => panic!("expected tx_not_found, got {:?}", other),
     }
 

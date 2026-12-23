@@ -1,7 +1,8 @@
 //! RI-11: full restore-CLI flow — manifest verify, atomic swap,
-//! `.pre_restore_backup_*` rollback path, ticket invalidation.
+//! `.pre_restore_backup_*` rollback path, ticket invalidation. The legacy
+//! ticket-resume wire is retired: the final assertion checks that a legacy
+//! `ResumeInit` frame is refused, after the restore's quarantine release.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -10,11 +11,9 @@ use tokio::io::split;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use zeroize::Zeroizing;
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
-use shamir_connect::common::username::NormalizedUsername;
+use shamir_connect::common::types::BindingMode;
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 use shamir_transport_tcp::tls::{
@@ -26,12 +25,12 @@ use shamir_server::db_handler::DbResponse;
 use shamir_server::restore;
 
 use super::common::{
-    create_table_req, launch, login, read_req, roundtrip, write_req, WireAuthInit, WireAuthOk,
-    WireChallenge, WireClientProof,
+    create_table_req, fast_kdf, launch, login, read_req, roundtrip, row_i64, row_str, write_row,
+    FixtureRow,
 };
 
-/// Client → server first frame for session resume (mirrors
-/// `tests/resume_fast_path.rs`'s wire shape).
+/// Client → server first frame for the retired session-resume path
+/// (mirrors `tests/connection/resume_fast_path.rs`'s wire shape).
 #[derive(Serialize, Deserialize)]
 struct WireResumeInit {
     #[serde(with = "serde_bytes")]
@@ -41,119 +40,12 @@ struct WireResumeInit {
     binding_mode: u8,
 }
 
-/// Server → client response for successful resume.
+/// Server → client response for successful resume (never expected here).
 #[derive(Serialize, Deserialize)]
 struct WireResumeOk {
     #[serde(with = "serde_bytes")]
     session_id: Vec<u8>,
     expires_at_ns: u64,
-    #[serde(default, with = "serde_bytes")]
-    resumption_ticket: Vec<u8>,
-    #[serde(default)]
-    resumption_expires_at_ns: u64,
-    #[serde(default)]
-    server_query_version: u8,
-}
-
-/// Same handshake as `login`, but also returns the raw resumption ticket
-/// bytes from `AuthOk` so the caller can attempt to resume with it later.
-async fn login_capture_ticket(
-    addr: std::net::SocketAddr,
-    password: &[u8],
-) -> (
-    tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>,
-    tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
-    [u8; 32],
-    Vec<u8>,
-) {
-    let username = NormalizedUsername::from_raw("admin").unwrap();
-    let connector = TlsConnector::from(
-        make_client_config_app_authenticated(AppLayerServerAuth::exporter_bound()).unwrap(),
-    );
-    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let tls = connector.connect(server_name, tcp).await.unwrap();
-    let exporter = extract_tls_exporter(&tls).unwrap();
-    let (mut r, mut w) = split(tls);
-
-    let hs = HandshakeBuilder::new(username, TransportKind::Tcp, BindingMode::TlsExporter)
-        .tls_exporter(exporter)
-        .accept_new_host(true)
-        .build()
-        .unwrap();
-    let init = hs.auth_init();
-    let init_wire = WireAuthInit {
-        user: init.user,
-        client_nonce: init.client_nonce.to_vec(),
-        binding_mode: init.binding_mode,
-        version: init.version,
-    };
-    write_frame(&mut w, &rmp_serde::to_vec(&init_wire).unwrap())
-        .await
-        .unwrap();
-
-    let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.unwrap();
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
-
-    let mut password_buf = password.to_vec();
-    let (proof, derived, am) = hs.process_challenge(&challenge, &mut password_buf).unwrap();
-    write_frame(
-        &mut w,
-        &rmp_serde::to_vec(&WireClientProof {
-            client_proof: proof.to_vec(),
-        })
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-
-    let ok_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.unwrap();
-    let ok_wire: WireAuthOk = rmp_serde::from_slice(&ok_bytes).unwrap();
-    let mut sig = [0u8; 32];
-    sig.copy_from_slice(&ok_wire.server_signature);
-    let mut pub32 = [0u8; 32];
-    pub32.copy_from_slice(&ok_wire.server_pub_key);
-    let mut id_sig = [0u8; 64];
-    id_sig.copy_from_slice(&ok_wire.identity_sig);
-    let mut session_id = [0u8; 32];
-    session_id.copy_from_slice(&ok_wire.session_id);
-    let auth_ok = ServerAuthOk {
-        server_signature: sig,
-        server_pub_key: pub32,
-        identity_sig: id_sig,
-        session_id,
-        expires_at_ns: ok_wire.expires_at_ns,
-        resumption_ticket: Some(ok_wire.resumption_ticket.clone()),
-        resumption_expires_at_ns: Some(ok_wire.resumption_expires_at_ns),
-        rotation_in_progress: None,
-        kdf_upgrade_required: None,
-    };
-    let pinned: Arc<std::sync::Mutex<Option<[u8; 32]>>> = Arc::new(std::sync::Mutex::new(None));
-    let pinned2 = pinned.clone();
-    hs.process_auth_ok(&auth_ok, &derived, &am, |p| {
-        *pinned2.lock().unwrap() = Some(*p);
-    })
-    .unwrap();
-
-    assert!(
-        !ok_wire.resumption_ticket.is_empty(),
-        "server must issue a resumption ticket on full auth"
-    );
-    (r, w, session_id, ok_wire.resumption_ticket)
 }
 
 /// Attempt to resume a session with `ticket` on a fresh connection. Returns
@@ -198,12 +90,14 @@ async fn attempt_resume(addr: std::net::SocketAddr, ticket: Vec<u8>) -> bool {
 }
 
 /// Full brief-described flow (RI-11 Part 4):
-///   boot #1 → write data → obtain a resumption ticket → shutdown →
+///   boot #1 → write data → shutdown →
 ///   `backup::backup` → boot #2 → write MORE data → shutdown →
-///   `restore::restore` (pointing at the boot #1 snapshot) → boot #3 →
+///   `restore::restore` (pointing at the boot #1 snapshot) → release the
+///   restore quarantine → boot #3 →
 ///   assert the boot #2 writes are GONE (rolled back to the snapshot) →
-///   assert the OLD ticket (from boot #1) is now REJECTED → assert a
-///   `.pre_restore_backup_*` sibling directory exists.
+///   assert a legacy `ResumeInit` frame is REFUSED (the ticket-resume wire
+///   is retired) → assert a `.pre_restore_backup_*` sibling directory
+///   exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restore_cli_rolls_back_data_and_invalidates_tickets() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -212,17 +106,29 @@ async fn restore_cli_rolls_back_data_and_invalidates_tickets() {
     let data_temp = TempDir::new().unwrap();
     let data_dir = data_temp.path().to_path_buf();
 
-    // ---- Boot #1: create table, write ONE row, capture a resumption ticket ----
-    let (port, old_ticket) = {
+    // ---- Boot #1: create table, write ONE row ----
+    let port = {
         let handle = launch(data_dir.clone(), 0, password).await;
         let addr = handle.first_tls_exporter_addr().unwrap();
         let port = addr.port();
 
-        let (mut r, mut w, sid, ticket) = login_capture_ticket(addr, password).await;
+        let (mut r, mut w, sid, dicts) = login(addr, password).await;
 
         let res = roundtrip(&create_table_req("ri11_items"), sid, 1, &mut w, &mut r).await;
         assert!(matches!(res, DbResponse::Batch { .. }), "create_table");
-        let res = roundtrip(&write_req("ri11_items", "PRE", 1), sid, 2, &mut w, &mut r).await;
+        let res = write_row(
+            &dicts,
+            FixtureRow {
+                table: "ri11_items",
+                sku: "PRE",
+                qty: 1,
+            },
+            sid,
+            2,
+            &mut w,
+            &mut r,
+        )
+        .await;
         assert!(matches!(res, DbResponse::Batch { .. }), "pre-backup write");
 
         let _ = w.shutdown().await;
@@ -230,7 +136,7 @@ async fn restore_cli_rolls_back_data_and_invalidates_tickets() {
         let _ = r.read(&mut tmp).await;
         handle.shutdown().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        (port, ticket)
+        port
     };
 
     // ---- Backup: snapshot the state as of boot #1 ----
@@ -249,9 +155,21 @@ async fn restore_cli_rolls_back_data_and_invalidates_tickets() {
     {
         let handle = launch(data_dir.clone(), port, password).await;
         let addr = handle.first_tls_exporter_addr().unwrap();
-        let (mut r, mut w, sid) = login(addr, password).await;
+        let (mut r, mut w, sid, post_dicts) = login(addr, password).await;
 
-        let res = roundtrip(&write_req("ri11_items", "POST", 2), sid, 1, &mut w, &mut r).await;
+        let res = write_row(
+            &post_dicts,
+            FixtureRow {
+                table: "ri11_items",
+                sku: "POST",
+                qty: 2,
+            },
+            sid,
+            1,
+            &mut w,
+            &mut r,
+        )
+        .await;
         assert!(matches!(res, DbResponse::Batch { .. }), "post-backup write");
 
         let _ = w.shutdown().await;
@@ -298,18 +216,35 @@ async fn restore_cli_rolls_back_data_and_invalidates_tickets() {
         parent.display()
     );
 
+    // The restore quarantined every restored credential; release the
+    // bootstrap admin account (offline path) before booting #3.
+    let release = shamir_server::quarantine_release::run(
+        &data_dir,
+        &shamir_server::quarantine_release::QuarantineReleaseArgs {
+            user: "admin".to_string(),
+            actor: "test-operator".to_string(),
+        },
+        &fast_kdf(),
+        || Ok(Zeroizing::new(password.to_vec())),
+    )
+    .expect("release restored credential quarantine");
+    assert!(
+        release.released,
+        "the restore must have quarantined the account"
+    );
+
     // ---- Boot #3: against the now-restored data_dir ----
     let handle = launch(data_dir.clone(), port, password).await;
     let addr = handle.first_tls_exporter_addr().unwrap();
     assert_eq!(addr.port(), port, "third boot reuses same port");
 
-    let (mut r, mut w, sid) = login(addr, password).await;
-    let res = roundtrip(&read_req("ri11_items"), sid, 1, &mut w, &mut r).await;
+    let (mut r, mut w, sid, dicts) = login(addr, password).await;
+    let res = roundtrip(&read_req("ri11_items", &dicts), sid, 1, &mut w, &mut r).await;
     match res {
         DbResponse::Batch { response } => {
             let rd = response
                 .results
-                .get("rd")
+                .get(&shamir_query_types::read::OpSlot(0))
                 .expect("rd alias must exist after restore");
             assert_eq!(
                 rd.records.len(),
@@ -317,22 +252,23 @@ async fn restore_cli_rolls_back_data_and_invalidates_tickets() {
                 "only the PRE-backup row must survive restore — the POST-backup \
                  write must be rolled back"
             );
-            assert_eq!(rd.records[0].get_value_str("sku"), Some("PRE"));
-            assert_eq!(rd.records[0].get_value_i64("qty"), Some(1));
+            assert_eq!(row_str(&rd.records[0], &dicts, "sku"), Some("PRE"));
+            assert_eq!(row_i64(&rd.records[0], &dicts, "qty"), Some(1));
         }
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = shamir_server::db_handler::db_fault_parts(&fault);
             panic!("expected restored data, got error {{ code: {code:?}, message: {message:?} }}");
         }
         other => panic!("expected Batch, got {:?}", other),
     }
 
-    // ---- The OLD ticket (captured before backup / before restore) must
-    // now be REJECTED — invalidate_all_tickets ran during restore. ----
-    let resumed = attempt_resume(addr, old_ticket).await;
+    // ---- A legacy `ResumeInit` frame must now be REFUSED — the ticket
+    // resume path was retired; the restore also invalidated all tickets. ----
+    let resumed = attempt_resume(addr, vec![0xAB; 64]).await;
     assert!(
         !resumed,
-        "a resumption ticket issued before the restore point must be rejected \
-         after restore invalidates all tickets"
+        "a legacy ticket resume must be refused after the ticket resume path \
+         was retired"
     );
 
     let _ = w.shutdown().await;

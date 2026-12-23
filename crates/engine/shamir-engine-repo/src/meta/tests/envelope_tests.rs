@@ -29,7 +29,7 @@ fn bad_magic_rejected() {
         b: "x".into(),
     });
     env.magic = *b"XXXX";
-    let bytes = bincode::serialize(&env).unwrap();
+    let bytes = env.encode().unwrap();
     let err = MetaEnvelope::<Sample>::open(&bytes).unwrap_err();
     assert!(matches!(err, MetaError::BadMagic { .. }));
 }
@@ -41,7 +41,7 @@ fn version_mismatch_rejected() {
         b: "x".into(),
     });
     env.version = 999;
-    let bytes = bincode::serialize(&env).unwrap();
+    let bytes = env.encode().unwrap();
     let err = MetaEnvelope::<Sample>::open(&bytes).unwrap_err();
     assert!(matches!(err, MetaError::UnsupportedVersion(999)));
 }

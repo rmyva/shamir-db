@@ -10,7 +10,7 @@
 //! I/O error.
 //!
 //! Budget arithmetic (CI observed 554,143,135 bytes on Ubuntu source):
-//! total budget = 8 stores × 64 MiB journals + 16 exact pad + 32 WAL
+//! total budget = 7 stores × 64 MiB journals + 16 exact pad + 32 WAL
 //! allowance + 16 overhead MiB. Fjall 3.1.13 preallocates EVERY new
 //! journal at 64 MiB (`set_len`, Drop syncs without shrinking, rotation
 //! only past a 64,000,000 writer position); the 32 MiB WAL term is a
@@ -24,13 +24,12 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// The eight store roots: `server_meta`, `users`, `counters`,
-/// `audit_checkpoint` (launch.rs:147–172, audit_appender.rs:38–43),
-/// `api_tokens` (launch.rs:537, tokens/store.rs:56–66), the catalogue
-/// `shamir_db_meta.redb` and the boot default repo
+/// The seven store roots: `server_meta`, `users`, `counters`,
+/// `audit_checkpoint` (launch.rs:147–172, audit_appender.rs:38–43), the
+/// catalogue `shamir_db_meta.redb` and the boot default repo
 /// `shamir_db_default_main.redb` (launch.rs:407/408), and the
 /// fixture-created workload repo `backup_load/main`
-/// (BoxRepoFactory::fjall_raw → root.join(db).join(repo), no extension).
+/// (BoxRepoFactory::fjall → root.join(db).join(repo), no extension).
 /// Classification is component-wise `Path::starts_with`, so exactly the
 /// `backup_load/main` subtree matches — never all of `backup_load`; the
 /// flat `audit.log` file falls under `other`.
@@ -39,15 +38,14 @@ const STORE_ROOTS: &[&str] = &[
     "users",
     "counters",
     "audit_checkpoint",
-    "api_tokens",
     "shamir_db_meta.redb",
     "shamir_db_default_main.redb",
     "backup_load/main",
 ];
 
-/// Total budget in MiB: 8 stores × 64 MiB journals + 16 exact pad + 32
+/// Total budget in MiB: 7 stores × 64 MiB journals + 16 exact pad + 32
 /// WAL allowance + 16 overhead (see the module header for provenance).
-const TOTAL_BUDGET_MIB: u64 = 8 * 64 + 16 + 32 + 16;
+const TOTAL_BUDGET_MIB: u64 = 7 * 64 + 16 + 32 + 16;
 const DATA_DIR_TOTAL_BUDGET: u64 = TOTAL_BUDGET_MIB * 1024 * 1024;
 /// WAL budget: an aggregate allowance for two repo WAL dirs, not a
 /// segment contract.
@@ -91,7 +89,7 @@ fn is_wal_dir_name(name: &OsStr) -> bool {
 }
 
 /// Component-wise native classification of the relative path as one of
-/// the eight store roots.
+/// the seven store roots.
 fn is_store_root(relative: &Path) -> bool {
     STORE_ROOTS
         .iter()

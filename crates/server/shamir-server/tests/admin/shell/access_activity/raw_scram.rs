@@ -2,11 +2,11 @@ use tokio::io::{split, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
-use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
+use shamir_connect::common::envelope::ResponseEnvelope;
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
+use shamir_scram_test_support::{Activation, Binding, HeldSession};
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 use shamir_transport_tcp::tls::{
     extract_tls_exporter, make_client_config_app_authenticated, AppLayerServerAuth,
@@ -82,7 +82,6 @@ pub(super) fn shell_own_handle(
     let run = run_secret_process_timeout_scanned(
         fixture,
         Some(fixture.canary.clone()),
-        false,
         None,
         &["activity", "sessions", "--all"],
         cap,
@@ -131,18 +130,6 @@ pub(super) fn shell_own_handle(
 }
 
 #[derive(serde::Deserialize)]
-struct ChallengeWire {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
-}
-
-#[derive(serde::Deserialize)]
 struct AuthOkWire {
     #[serde(with = "serde_bytes")]
     server_signature: Vec<u8>,
@@ -154,9 +141,9 @@ struct AuthOkWire {
     session_id: Vec<u8>,
     expires_at_ns: u64,
     #[serde(default, with = "serde_bytes")]
-    resumption_ticket: Vec<u8>,
+    _resumption_ticket: Vec<u8>,
     #[serde(default)]
-    resumption_expires_at_ns: u64,
+    _resumption_expires_at_ns: u64,
     // The wire frame is a positional array: the trailing fields must be
     // declared even when unused, or the decode fails with `LengthMismatch`.
     #[serde(default)]
@@ -165,6 +152,8 @@ struct AuthOkWire {
     _rotation_in_progress: Option<shamir_connect::common::wire::RotationInProgressWire>,
     #[serde(default)]
     _kdf_upgrade_required: Option<bool>,
+    #[serde(default)]
+    _dictionaries: Vec<shamir_connect::common::wire::RepoDictionarySnapshot>,
 }
 
 #[derive(serde::Serialize)]
@@ -219,7 +208,6 @@ pub(super) fn checked_shell_timeout(
     let run = run_secret_process_timeout_scanned(
         fixture,
         Some(fixture.canary.clone()),
-        false,
         None,
         args,
         timeout,
@@ -264,7 +252,7 @@ pub(super) async fn login(
     password: &[u8],
     trusted_pin: [u8; 32],
 ) -> (
-    [u8; 32],
+    HeldSession,
     ReadHalf<TlsStream<TcpStream>>,
     WriteHalf<TlsStream<TcpStream>>,
     u32,
@@ -288,7 +276,8 @@ pub(super) async fn login(
             .expect("pinned handshake builder");
     let (mut read, mut write) = split(tls);
 
-    let init = handshake.auth_init();
+    let init = handshake.auth_init_version(ProtocolVersion(2));
+    assert_eq!(init.version, ProtocolVersion(2).as_u8());
     let wire = AuthInitWire {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -304,24 +293,10 @@ pub(super) async fn login(
     let bytes = read_frame(&mut read, MAX_FRAME_SIZE_DEFAULT)
         .await
         .expect("read challenge");
-    let wire: ChallengeWire = rmp_serde::from_slice(&bytes).expect("decode challenge");
-    let mut salt = [0; 16];
-    salt.copy_from_slice(&wire.salt);
-    let mut server_nonce = [0; 32];
-    server_nonce.copy_from_slice(&wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: wire.memory_kb,
-            time: wire.time,
-            parallelism: wire.parallelism,
-            argon2_version: wire.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = crate::common::decode_signed_challenge(&bytes, &handshake);
     let mut password = password.to_vec();
     let (proof, derived, auth_message) = handshake
-        .process_challenge(&challenge, &mut password)
+        .process_challenge_version(&challenge, &mut password, ProtocolVersion(2))
         .expect("process challenge");
     let proof = ClientProofWire {
         client_proof: proof.to_vec(),
@@ -351,20 +326,32 @@ pub(super) async fn login(
         identity_sig,
         session_id,
         expires_at_ns: wire.expires_at_ns,
-        resumption_ticket: Some(wire.resumption_ticket),
-        resumption_expires_at_ns: Some(wire.resumption_expires_at_ns),
+        resumption_ticket: None,
+        resumption_expires_at_ns: None,
         rotation_in_progress: None,
         kdf_upgrade_required: None,
     };
     handshake
         .process_auth_ok(&auth_ok, &derived, &auth_message, |_| {})
         .expect("verify SCRAM signature, fixture pin, and server identity signature");
-    (session_id, read, write, 1)
+    let session = Activation::new(
+        &derived.client_key,
+        &auth_message,
+        session_id,
+        Binding {
+            transport: TransportKind::Tcp,
+            mode: BindingMode::TlsExporter,
+            exporter,
+        },
+    )
+    .run(&mut read, &mut write)
+    .await;
+    (session, read, write, 1)
 }
 
 pub(super) async fn roundtrip<R, W>(
     request: &DbRequest,
-    session_id: [u8; 32],
+    session: HeldSession,
     next_request_id: &mut u32,
     write: &mut W,
     read: &mut R,
@@ -373,12 +360,12 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    roundtrip_inner(request, session_id, next_request_id, write, read).await
+    roundtrip_inner(request, session, next_request_id, write, read).await
 }
 
 async fn roundtrip_inner<R, W>(
     request: &DbRequest,
-    session_id: [u8; 32],
+    session: HeldSession,
     next_request_id: &mut u32,
     write: &mut W,
     read: &mut R,
@@ -389,15 +376,15 @@ where
 {
     let request_id = *next_request_id;
     *next_request_id += 1;
-    let payload = rmp_serde::to_vec_named(request).expect("encode request");
-    let envelope = RequestEnvelope::new(session_id, Some(request_id), payload)
-        .to_msgpack()
-        .expect("encode request envelope");
-    write_frame(write, &envelope).await.expect("send request");
+    let payload = shamir_query_types::wire::codec::wire_encode(request).expect("encode request");
+    write_frame(write, &session.request(request_id, payload))
+        .await
+        .expect("send request");
     let bytes = read_frame(read, MAX_FRAME_SIZE_DEFAULT)
         .await
         .expect("read response");
     let envelope = ResponseEnvelope::from_msgpack(&bytes).expect("decode response envelope");
     assert_eq!(envelope.request_id, Some(request_id), "request id echoed");
-    rmp_serde::from_slice(&envelope.res).expect("decode response")
+    shamir_query_types::wire::codec::wire_decode::<DbResponse>(&envelope.res)
+        .expect("decode response")
 }

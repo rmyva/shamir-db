@@ -6,7 +6,7 @@
 //! `Map`/`List` structure on EVERY record — even though `path` (an
 //! `Option<String>`) is static per query and the resolved target is invariant
 //! across every row of one scan (`ctx.resolved_refs` is a fixed
-//! `&'a TMap<String, QueryResult>` reference for the whole scan).
+//! `&'a TMap<OpSlot, QueryResult>` reference for the whole scan).
 //!
 //! This is the same family of redundancy F1 (`FieldPathCache`) and #643
 //! (`CondCache`) already removed for `FieldRef`/`Cond`, BUT the mechanism is
@@ -28,9 +28,11 @@ use shamir_types::types::common::TMap;
 use shamir_types::types::value::QueryValue;
 
 use crate::query::filter::{Filter, FilterValue};
+use shamir_query_types::write::DVal;
 
 /// Content-keyed cache mapping a `QueryRef` node (by its full `Debug`
-/// representation, i.e. its `alias`/`path`, via `query_ref_key`) to a
+/// representation, i.e. its typed `RefStep` (op slot + navigation steps),
+/// via `query_ref_key`) to a
 /// lazily-populated cell holding the resolved `Option<QueryValue>` for the
 /// CURRENT scan.
 ///
@@ -57,17 +59,16 @@ use crate::query::filter::{Filter, FilterValue};
 /// # What this caches (and what it does NOT)
 ///
 /// On every row after the first, per `QueryRef` node, this cache removes:
-/// the `alias.strip_prefix` + `resolved_refs.get` map lookup (cheap already),
-/// the STRING PATH PARSING (`find`/`usize::parse`/prefix strips, one pass per
-/// segment), and the multi-step `Map`/`List` navigation walk to locate the
-/// target value.
+/// the `resolved_refs` slot lookup (cheap already) and the multi-step typed
+/// `NavStep` navigation walk over the referenced result to locate the target
+/// value.
 ///
 /// It does NOT remove the final `QueryValue::clone` of the resolved target —
 /// `resolve_filter_query`'s public contract returns `Option<QueryValue>`
 /// (owned) everywhere, and changing that to `Option<Cow<QueryValue>>` would
 /// ripple through `FnCall`/`Expr`/`Cond`/`Array` resolution — a much larger,
 /// riskier refactor explicitly out of scope for F2. Only the unavoidable
-/// final `QueryValue::clone` remains; the per-row parsing + navigation is
+/// final `QueryValue::clone` remains; the per-row typed navigation walk is
 /// gone.
 ///
 /// # Why content, not raw address (Defect 2 / group 13 fix)
@@ -77,9 +78,9 @@ use crate::query::filter::{Filter, FilterValue};
 /// as the cache never outlives the exact allocation it was built from — an
 /// invariant the type system never enforced. See `cond_cache.rs`'s doc
 /// comment for the full address-reuse hazard this class of bug shares. The
-/// key is now [`format!("{:?}", fv)`] (its `alias`/`path`): two `QueryRef`
-/// nodes collide in this map if and only if they reference the same
-/// alias/path, regardless of memory address.
+/// key is now [`format!("{:?}", fv)`] (its typed `RefStep`): two `QueryRef`
+/// nodes collide in this map if and only if they reference the same op slot
+/// and navigation, regardless of memory address.
 ///
 /// # Per-scan freshness
 ///
@@ -128,17 +129,29 @@ pub fn prescan_query_ref_cache(fv: &FilterValue, cache: &mut QueryRefCache) {
         | FilterValue::String(_)
         | FilterValue::Binary(_)
         | FilterValue::FieldRef { .. }
-        | FilterValue::Param { .. } => {}
+        | FilterValue::Param { .. }
+        // Reactive built-ins (wire tag 16) are event-scope fields, never
+        // evaluated on this path: typed refusal, nothing to reserve.
+        | FilterValue::Reactive { .. } => {}
         FilterValue::QueryRef { .. } => {
             // Reserve a slot — an EMPTY `OnceLock`, no value yet. The value
             // is filled lazily on the first row via `get_or_init` (see
             // `resolve.rs`'s `QueryRef` arm). The key is the enclosing
-            // node's CONTENT (its `alias`/`path`, via `query_ref_key`), not
+            // node's CONTENT (its typed `RefStep`, via `query_ref_key`), not
             // its address — see this module's doc comment. `or_default()`
             // constructs an empty `OnceLock` (its `Default` impl) —
             // zero-cost.
             cache.entry(query_ref_key(fv)).or_default();
         }
+        // Row-10 reflection leaves: `LiteralKey` is a bare `FieldId` and
+        // `Navigation` is a list of `NavStep`s — neither can embed a
+        // `FilterValue`, hence no nested `QueryRef` is possible.
+        FilterValue::LiteralKey { .. } | FilterValue::Navigation { .. } => {}
+        // The only `DVal` shape that can carry a `QueryRef` is
+        // `DVal::Executable(FilterValue)`; `prescan_dval` recurses only
+        // through the container/executable variants and leaf-ignores the
+        // literal ones.
+        FilterValue::LiteralDocument { value } => prescan_dval(value, cache),
         FilterValue::Array(items) => {
             for item in items {
                 prescan_query_ref_cache(item, cache);
@@ -162,6 +175,35 @@ pub fn prescan_query_ref_cache(fv: &FilterValue, cache: &mut QueryRefCache) {
             prescan_query_ref_cache(&cond.then, cache);
             prescan_query_ref_cache(&cond.or_else, cache);
         }
+    }
+}
+
+/// Walk a `DVal` operand tree reserving slots for nested `QueryRef`s. Only
+/// `DVal::Executable` can contain a `FilterValue` (and therefore a
+/// `QueryRef`); `Array`/`Map` are containers; every literal variant is a
+/// leaf.
+fn prescan_dval(dval: &DVal, cache: &mut QueryRefCache) {
+    match dval {
+        DVal::Executable(fv) => prescan_query_ref_cache(fv, cache),
+        DVal::Array(items) => {
+            for item in items {
+                prescan_dval(item, cache);
+            }
+        }
+        DVal::Map(entries) => {
+            for value in entries.values() {
+                prescan_dval(value, cache);
+            }
+        }
+        DVal::Null
+        | DVal::Bool(_)
+        | DVal::Int(_)
+        // Canonical unsigned literal (> i64::MAX): a leaf, no nested refs.
+        | DVal::Uint(_)
+        | DVal::Float(_)
+        | DVal::Binary(_)
+        | DVal::String(_)
+        | DVal::ReflectiveKey { .. } => {}
     }
 }
 

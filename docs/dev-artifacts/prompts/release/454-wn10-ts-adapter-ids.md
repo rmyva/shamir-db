@@ -1,0 +1,45 @@
+# 454 - TypeScript QueryRecord adapter: typed readers and writers for the remaining reply IDs 0, 1, 2, 4 and 8 (tasks #2030 #2072 #2073)
+
+Strategy: ONE executor, do the work yourself (no sub-agents, wait on nothing). Own worktree and branch `wn10-ts-adapter-ids-2210`, based on `wn9-ts-readers-2210` (which sits on `batch-m-2210`: TypeScript C4m adapter lane wn7, the Rust migration family wn8, the public readers wn9) merged with `s8a-replstatus-2210` (the Rust reader side of the real replication status as typed reply ID 8, with its vectors). The orchestrator gates, commits and pushes. Nothing may be built or tested.
+
+## What and why
+
+Today `crates/client/shamir-client-ts/src/core/support/wire-dict/adapters/impl/c4k/query-record.ts` (call it `TWD/c4k/query-record.ts`; read its module doc first) decodes and encodes the typed reply records with IDs 5, 6, 7 (schema migration) and refuses the others with a "no TS payload reader" error: IDs 0, 1, 2 (the three export replies), 4 (changes-since) and the new 8 (the real replication status, Rust side in `crates/query/shamir-query-types/src/admin/types/repl/seed_subscription/**` and `.../read/receipts/typed_reply_*.rs` on your base; ID 3 is RESERVED/FORBIDDEN and must stay refused; any other unknown ID stays `invalid-identifier`). The wn9 public readers already accept the typed envelope `{ typedReply: <id>, ...members }` that the adapter produces for 5-7; the changes-since reader (`core/receipts/changes-since.ts`) accepts `{ typedReply: 4 }` but the adapter cannot produce it yet. Your job is the missing adapter legs, so every typed reply the Rust server can emit is decodable (and re-encodable canonically) in TypeScript, byte-exact against the shared Rust vectors.
+
+Do, in this order, one reply family at a time (each family = field table derived from the Rust struct, never from this text):
+
+1. **Field tables from the Rust structs.** For each of IDs 0, 1, 2, 4, 8 read the Rust DTO and its serde attributes in `crates/query/shamir-query-types/src/read/receipts/typed_reply_dto.rs`, `typed_reply_dto_decode.rs`, `typed_reply_id.rs` and the structs they name: the wire key of a field is its DECLARATION INDEX; `skip_serializing_if` fields leave holes; a numeric map's header equals the number of WRITTEN entries; bare enums are their declaration index; `[u8; 32]` is an array of 32 ints in numeric form; nested rows (ChangesSinceEvent, ChangesSinceRecordChange, the replication-status rows of ID 8 with their numeric row tag 0 = repository row, 1 = catalogue row) follow the same rules. The wn8 lane already made this mistake once (a counted-by-hand key table); decode every golden vector hex with a throwaway standard-library `python -I` script before trusting a table.
+2. **Vectors.** The shared vectors are `queryrecord-typed-*` rows in `crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json` (accept and reject rows; read them at runtime in tests, never copy bytes; the TS test inventories count them, keep the counts consistent after your additions: other tests pin the totals; if a total changes because your lane adds NO vectors, none must change). For each ID the accept rows must decode to the expected JS shape AND re-encode byte-exact; the reject rows must fail with the right typed error kind.
+3. **Adapter shape contract (do not change it for 5-7).** Decode returns `{ typedReply: id, ...members }` with enums as wire names, `Uint8Array` checksums, absent optionals as `null`, skipped empty vectors as `[]` exactly as the 5-7 code does; follow the same conventions for the new IDs so the public readers need no new special cases. Strictness as for 5-7: unknown key, duplicate key, missing required key, wrong type, wrong enum id, trailing bytes, id 3, signed/negative ids, an envelope with a second entry all fail with the existing error kinds (`invalid-identifier`, `decode`, `multiple-entries`, ...).
+4. **Consumer check.** The changes-since public reader (wn9) must work end to end on the typed bytes of ID 4 through the adapter: add the test that feeds the shared ID 4 vectors through the adapter and then through `core/receipts/changes-since.ts`, asserting the same public result as the named projection. Do not change the reader's behavior unless a real defect shows.
+
+## Write set
+
+`TWD/c4k/query-record.ts` and any NEW sibling files you need (split by reply family, one primary export per file; the file is already about 580 lines: keep every file under 1000), their tests under `TWD/__tests__/` (extend the c4k/c4l round tests and the vector inventories that currently list "no TS reader" for these IDs; update those inventories to the new truth), the one consumer test above. Do NOT edit any Rust file, the JSON vectors, the snapshot, the generated tables (`ids.gen.ts`, `nested.gen.ts`: if you believe a generated table must change, STOP and report; the generators are compared byte-for-byte in CI), the public migration readers (wn9), the package manifest.
+
+## Hard constraints
+
+- No build, no test, no npm/tsc/vitest/node run of tests. Local checks: reading, `python -I scripts/ci/check_layout.py`, throwaway standard-library `python -I` decoding. Re-read every changed file for strict-TS errors the compiler would catch (indexed access, exhaustive switches, readonly arrays, ESM `.js` import suffixes as the neighbours use them, no `any`).
+- Layout: at most 1000 lines per file, at most 7 entries per folder (count yourself, untracked included), one primary export per file.
+- No dependency or version change, no manifest edit. Public API: additive only.
+- Hand-derived byte literals fail in CI: every expected byte string comes from the shared JSON or from a Rust literal read by the test at runtime, never typed by you.
+
+## Report (at most fifteen lines)
+
+What changed (files, line counts); per ID the key table you derived (so the orchestrator can cross-check it against the Rust struct) and which vector rows decode/re-encode; every discrepancy found between the Rust struct, the vectors and any existing TS table; the layout exit code; what is NOT done and why.
+
+## Rules (verbatim from the repository policy, binding)
+
+**Compile / build / test policy.** Compilation, builds and tests run on GitHub CI, not on this machine. NEVER run `cargo test`, `cargo nextest`, `./scripts/test.sh`, `cargo t` / `cargo tl`, `cargo build`, `cargo run`, `cargo bench`, `cargo doc`, any `npm` / `tsc` / `vitest` build or test, WASM builds, e2e or integration harnesses, python unit tests of the CI helpers. A worker that ran a build or a test had its result rejected. Allowed locally, scoped to the crates you touched: `cargo check -p <crate> --all-targets`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo fmt -p <crate>` and `cargo fmt -p <crate> -- --check`, `python -I scripts/ci/check_layout.py`. In THIS lane do NOT run any cargo command at all: the orchestrator runs every gate through the machine-wide cargo FIFO after you finish and sends you the findings. Every child you start carries this policy verbatim.
+
+⛔ NEVER run `git reset` / `checkout` / `clean` / `stash` / `restore` / `rm`, or any git command that mutates the working tree or index. Only edit files; the orchestrator commits.
+
+HARD RULES: NEVER run `rm`, `rmdir`, `del`, `mv` or any command that deletes or moves files, in the worktree or anywhere else; NEVER write, create or delete anything outside the worktree. If a file must disappear, overwrite it with the corrected content or name it in the report. A Python or shell edit run in a background command can fail silently: verify each edit by reading the file afterwards.
+
+At most 1000 lines per source file, at most 7 entries per folder (count the direct entries of every folder you touch yourself, untracked new files included), one primary item per `.rs` file, `mod.rs` re-exports only, no inline `#[cfg(test)] mod`, no local `use`, no new `#[allow]`, no visibility widening of an existing item. Queries in tests and code are built with the query builder, never hand-assembled JSON (serde round-trip tests of the wire shape are the documented exception). No machine path, drive letter, user name or temp folder in any repository file. Format single files with `rustfmt --edition 2021 <file>` after your LAST edit (TypeScript: keep the surrounding style; prettier is not run).
+
+A RED ORACLE is a test named `red_*` with the doc comment `RED ORACLE (suspected production defect, kept red on purpose)`. When your production fix makes it pass, rename it to a plain descriptive name (drop `red_` and the RED ORACLE doc line, keep the assertion strict and unchanged in meaning). Never weaken an oracle to make it pass; if you conclude an oracle itself is wrong, keep it and explain with the code line.
+
+## Report (fifteen lines at most)
+
+What changed (files and lines), the tests and what each proves (renamed oracles named old -> new, any oracle still red and why), the real `rustfmt` and `check_layout.py` exit codes after your last edit, the crates the orchestrator must gate, and what is NOT done and why.

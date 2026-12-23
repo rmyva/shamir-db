@@ -3,7 +3,7 @@
 # sefer-alloc rollout — functional verification (2026-06-30)
 
 **Версии:** `sefer-alloc 0.2.0` (crates.io) → **`sefer-alloc 0.2.1`** (local path
-`D:/dev/rust/sefer-alloc`, user-applied fix для OOM).
+`$DEV/sefer-alloc`, user-applied fix для OOM).
 **features:** `["production"]` (= `alloc-global + alloc-xthread + alloc-decommit`).
 **Host:** Windows 10 Pro x86-64, rustc 1.93.0.
 **Profile:** `cargo bench` запускается под `bench profile [unoptimized]` —
@@ -175,7 +175,7 @@ single-thread бенчи (`db_handler_rps`) баг **не** воспроизво
 сугубо concurrent-specific.
 
 User закоммитил локальный fix, переключил `shamir-server/Cargo.toml` на
-`path = "D:/dev/rust/sefer-alloc"`, cargo подтянул 0.2.1. Полная reverification:
+`path = "$DEV/sefer-alloc"`, cargo подтянул 0.2.1. Полная reverification:
 - `duplex_cap32/32`: **stable OK**, 15.51 ms, 2.06 Kelem/s
 - все остальные бенчи где работали до — продолжают работать
 - никаких новых crash'ей из-за allocator'а на других путях
@@ -189,7 +189,7 @@ User закоммитил локальный fix, переключил `shamir-s
 
 ```
 M Cargo.lock                                       (auto-bump 0.2.0 → 0.2.1)
-M crates/shamir-server/Cargo.toml                  (path = "D:/dev/rust/sefer-alloc", user-applied)
+M crates/shamir-server/Cargo.toml                  (path = "$DEV/sefer-alloc", user-applied)
 M crates/shamir-db/Cargo.toml                      (+ sefer-alloc dev-dep)
 M crates/shamir-db/benches/engine_perf.rs          (+ #[global_allocator])
 M crates/shamir-db/benches/authorize_gate.rs       (+ #[global_allocator])

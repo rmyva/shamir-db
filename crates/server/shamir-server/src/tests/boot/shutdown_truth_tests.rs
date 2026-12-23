@@ -9,7 +9,6 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig, RepoInstance};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::engine::tx::IsolationLevel;
 use shamir_db::{ShamirDb, ShutdownReport};
-use shamir_query_builder::write::doc;
 use tracing::Level;
 
 use crate::runtime::finish_shutdown;
@@ -147,8 +146,14 @@ fn clean_report_writes_j_and_hard_reopen_certifies_nothing() {
         let gate = repo.tx_gate().await.unwrap();
         let table = repo.get_table("items").await.unwrap();
         let interner = table.interner_for_test().get().await.unwrap();
+        let mut record = shamir_types::types::common::new_map();
+        record.insert(
+            "name".to_string(),
+            shamir_db::types::value::QueryValue::Str("durable".into()),
+        );
         let value =
-            query_value_to_inner(&doc().set("name", "durable").unwrap().build(), interner).unwrap();
+            query_value_to_inner(&shamir_db::types::value::QueryValue::Map(record), interner)
+                .unwrap();
         let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
         table.insert_tx(&value, Some(&mut tx)).await.unwrap();
         repo.commit_tx(tx).await.unwrap();
@@ -244,5 +249,45 @@ fn assert_shutdown_error_and_metric(report: &ShutdownReport, error: &str) {
     assert!(
         captured.contains("next start will certify a conservative replication gap"),
         "{captured}",
+    );
+}
+
+use crate::boot::runtime::exits_through_bounded_shutdown;
+
+// SHUTDOWN-OWNER R2: the bounded runtime shutdown (one 5 s bound, the same at
+// all three sites) is entered when the boot failed OR the shutdown report is
+// abnormal; a clean report and a missing report never enter it.
+#[test]
+fn bounded_runtime_shutdown_decision_follows_boot_failure_and_report_abnormality() {
+    // A failed boot leaves through the bound, with or without a report.
+    assert!(exits_through_bounded_shutdown(true, None));
+    assert!(exits_through_bounded_shutdown(true, Some(false)));
+    assert!(exits_through_bounded_shutdown(true, Some(true)));
+    // A clean report and a missing report never do.
+    assert!(!exits_through_bounded_shutdown(false, None));
+    assert!(!exits_through_bounded_shutdown(false, Some(false)));
+    // An abnormal report (exit code 70, e.g. an expired owner wait) does —
+    // this is the path a wedged blocking job could otherwise hold forever.
+    assert!(exits_through_bounded_shutdown(false, Some(true)));
+    // The values that actually occur in the binary:
+    let mut report = ShutdownReport::pending(Vec::new());
+    assert!(!exits_through_bounded_shutdown(
+        false,
+        Some(!report.is_clean())
+    ));
+    report.add_error("shutdown owner wait expired (release tail drain: ...)".to_owned());
+    assert!(exits_through_bounded_shutdown(
+        false,
+        Some(!report.is_clean())
+    ));
+}
+
+#[test]
+fn the_bounded_exit_bound_is_the_single_named_five_second_constant() {
+    assert_eq!(
+        crate::boot::runtime::EXIT_RUNTIME_SHUTDOWN_TIMEOUT,
+        Duration::from_secs(5),
+        "the bounded runtime shutdown keeps its existing 5 s value; a second value would \
+         mean two different wedged-exit behaviours"
     );
 }

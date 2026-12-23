@@ -24,6 +24,28 @@ fn fast_kdf() -> KdfParams {
     }
 }
 
+/// A restored server boots with its admin still quarantined.
+#[test]
+fn quarantined_admin_still_counts_as_existing() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let ensure = || {
+        ensure_superuser(
+            &user_dir,
+            dir.path(),
+            DEFAULT_BOOTSTRAP_NAME,
+            BootstrapPolicy::Password(b"hunter2"),
+            &fast_kdf(),
+        )
+    };
+    ensure().expect("create");
+    user_dir
+        .quarantine_all_credentials("restore", 1)
+        .expect("quarantine");
+    assert!(user_dir.lookup_by_name(DEFAULT_BOOTSTRAP_NAME).is_none());
+    assert!(matches!(ensure(), Ok(BootstrapOutcome::AlreadyExists)));
+}
+
 #[test]
 fn creates_then_idempotent() {
     let dir = TempDir::new().unwrap();
@@ -317,4 +339,68 @@ async fn f3_rotation_failure_leaves_token_active_then_retry_consumes() {
         !token_path.exists(),
         "F-3: token file must be DELETED after successful rotation"
     );
+}
+
+/// The rotation must not end the session that just logged in with the token.
+#[tokio::test]
+async fn rotation_keeps_the_token_session_valid() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let kdf = fast_kdf();
+    ensure_superuser(
+        &user_dir,
+        dir.path(),
+        DEFAULT_BOOTSTRAP_NAME,
+        BootstrapPolicy::Password(b"the-bootstrap-token"),
+        &kdf,
+    )
+    .unwrap();
+    let user_id = user_dir.user_id(DEFAULT_BOOTSTRAP_NAME).unwrap();
+    let before = user_dir.state_by_user_id(&user_id).unwrap();
+
+    rotate_bootstrap_credential_to_random(
+        &user_dir,
+        DEFAULT_BOOTSTRAP_NAME,
+        kdf,
+        UnixNanos::now().as_u64(),
+    )
+    .await
+    .expect("rotation must succeed");
+
+    let after = user_dir.state_by_user_id(&user_id).unwrap();
+    assert_eq!(after.credential_epoch, before.credential_epoch);
+    assert_eq!(
+        after.tickets_invalid_before_ns,
+        before.tickets_invalid_before_ns
+    );
+}
+
+/// A start under another name must not add a second superuser, whatever the
+/// existing one's login state.
+#[test]
+fn a_directory_with_a_superuser_gets_no_second_one() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let ensure = |name: &str, policy: BootstrapPolicy<'_>| {
+        ensure_superuser(&user_dir, dir.path(), name, policy, &fast_kdf()).expect("ensure")
+    };
+    ensure("alice", BootstrapPolicy::Password(b"alice-password"));
+    user_dir
+        .quarantine_all_credentials("restore", 1)
+        .expect("quarantine");
+
+    for policy in [
+        BootstrapPolicy::Password(b"other-password"),
+        BootstrapPolicy::RandomToken(None),
+    ] {
+        match ensure(DEFAULT_BOOTSTRAP_NAME, policy) {
+            BootstrapOutcome::SuperuserExists { names } => assert_eq!(names, ["alice"]),
+            other => panic!("expected SuperuserExists, got {other:?}"),
+        }
+    }
+    assert!(user_dir.user_id(DEFAULT_BOOTSTRAP_NAME).is_none());
+    assert!(!dir
+        .path()
+        .join(crate::bootstrap::BOOTSTRAP_TOKEN_FILE)
+        .exists());
 }

@@ -4,6 +4,7 @@ use serde::Serialize;
 
 use crate::admin::types::repl_ops::SeedRepositoryStatus;
 use crate::admin::{CreatePublicationOp, CreateSubscriptionOp, ReplScope};
+use crate::wire::codec::{wire_decode, wire_encode};
 use crate::wire::repl::{ReplRepoInfo, ReplResponse};
 
 /// Old-protocol fixtures: the shapes peers sent before the additive fields.
@@ -15,13 +16,11 @@ struct LegacyRepo {
     journal_floor: u64,
 }
 
+/// Payload of the old `Hello` reply, numeric variant id 0.
 #[derive(Serialize)]
-#[serde(tag = "repl_kind", rename_all = "snake_case")]
-enum LegacyResponse {
-    Hello {
-        leader_epoch: u64,
-        repos: Vec<LegacyRepo>,
-    },
+struct LegacyHello {
+    leader_epoch: u64,
+    repos: Vec<LegacyRepo>,
 }
 
 #[derive(Serialize)]
@@ -34,32 +33,32 @@ struct LegacySubscription {
 
 #[test]
 fn future_publication_fields_are_ignored_in_replication_response() {
-    let response = serde_json::json!({
-        "repl_kind": "hello",
-        "leader_epoch": 1,
-        "repos": [
-            {
-                "db": "app",
-                "repo": "main",
-                "current_version": 10,
-                "journal_floor": 0,
-                "publications": [
-                    {
-                        "create_publication": "pub",
-                        "scopes": [
-                            {
-                                "db": "app",
-                                "future_scope_field": true
-                            }
-                        ],
-                        "future_publication_field": true
-                    }
-                ]
-            }
-        ]
-    });
-    let bytes = rmp_serde::to_vec_named(&response).unwrap();
-    let decoded: ReplResponse = rmp_serde::from_slice(&bytes).unwrap();
+    // Numeric frame {0: Hello{0: epoch, 1: [repo{.., 10: [publication]}]}}; member 99 is a
+    // future member of the publication and of its scope.
+    let map = |members: Vec<(u64, rmpv::Value)>| {
+        rmpv::Value::Map(
+            members
+                .into_iter()
+                .map(|(id, value)| (rmpv::Value::from(id), value))
+                .collect(),
+        )
+    };
+    let scope = map(vec![(0, "app".into()), (99, true.into())]);
+    let publication = map(vec![
+        (0, "pub".into()),
+        (1, rmpv::Value::Array(vec![scope])),
+        (99, true.into()),
+    ]);
+    let repo = map(vec![
+        (0, "app".into()),
+        (1, "main".into()),
+        (2, 10_u64.into()),
+        (3, 0_u64.into()),
+        (10, rmpv::Value::Array(vec![publication])),
+    ]);
+    let hello = map(vec![(0, 1_u64.into()), (1, rmpv::Value::Array(vec![repo]))]);
+    let bytes = rmp_serde::to_vec(&map(vec![(0, hello)])).unwrap();
+    let decoded: ReplResponse = wire_decode(&bytes).unwrap();
     let ReplResponse::Hello { repos, .. } = decoded else {
         panic!("Hello");
     };
@@ -70,17 +69,19 @@ fn future_publication_fields_are_ignored_in_replication_response() {
 /// Serde round-trip test: the subject is the wire format itself.
 #[test]
 fn legacy_hello_and_subscription_decode_defaults_and_new_metadata_roundtrips() {
-    let legacy = LegacyResponse::Hello {
-        leader_epoch: 1,
-        repos: vec![LegacyRepo {
-            db: "app",
-            repo: "main",
-            current_version: 10,
-            journal_floor: 0,
-        }],
-    };
-    let old: ReplResponse =
-        rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy).unwrap()).unwrap();
+    let legacy = BTreeMap::from([(
+        0_u64,
+        LegacyHello {
+            leader_epoch: 1,
+            repos: vec![LegacyRepo {
+                db: "app",
+                repo: "main",
+                current_version: 10,
+                journal_floor: 0,
+            }],
+        },
+    )]);
+    let old: ReplResponse = wire_decode(&wire_encode(&legacy).unwrap()).unwrap();
     let ReplResponse::Hello { repos, .. } = old else {
         panic!("Hello");
     };
@@ -106,6 +107,7 @@ fn legacy_hello_and_subscription_decode_defaults_and_new_metadata_roundtrips() {
         paused
     );
     let info = ReplRepoInfo {
+        tables: Vec::new(),
         db: "app".into(),
         repo: "main".into(),
         current_version: 10,
@@ -144,4 +146,33 @@ fn legacy_hello_and_subscription_decode_defaults_and_new_metadata_roundtrips() {
     );
     let bytes = rmp_serde::to_vec_named(&info).unwrap();
     assert_eq!(rmp_serde::from_slice::<ReplRepoInfo>(&bytes).unwrap(), info);
+}
+
+/// Named-only classification proof for the legacy DTO (S8 graduation): in
+/// WIRE mode the derived encoding round-trips through the strict reader,
+/// but a reply-record ID 8 body NEVER decodes as this type — the legacy
+/// DTO is unreachable from the live roots including the live ID 8 slot
+/// (`SeedSubscriptionLiveStatus` is its payload). This is the codec-call
+/// evidence of the plain-struct drift proof in the ledger.
+#[test]
+fn legacy_status_dto_round_trips_in_wire_mode_and_never_the_id8_slot() {
+    let status = SeedRepositoryStatus {
+        upstream_bookmark: Some(73),
+        next_pull_version: Some(74),
+        local_baseline_version: Some(1),
+        local_consistent_version: Some(2),
+        subscription_state: Some("paused".into()),
+        ..SeedRepositoryStatus::default()
+    };
+    let bytes = wire_encode(&status).expect("wire encode");
+    let decoded: SeedRepositoryStatus = wire_decode(&bytes).expect("wire decode");
+    assert_eq!(decoded, status, "the derived wire form round-trips");
+
+    // The empty ID 8 envelope (`8108810090`, shared vector
+    // typed-reply-seed-status-empty-envelope) is not a legacy DTO body.
+    let slot = [0x81, 0x08, 0x81, 0x00, 0x90];
+    assert!(
+        wire_decode::<SeedRepositoryStatus>(&slot).is_err(),
+        "a reply-record ID 8 body never decodes as the legacy DTO"
+    );
 }

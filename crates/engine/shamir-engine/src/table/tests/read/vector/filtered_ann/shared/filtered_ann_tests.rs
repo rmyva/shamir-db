@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use shamir_query_builder::filter as qf;
 use shamir_query_types::admin::CreateIndexOp;
-use shamir_query_types::read::ReadQuery;
+use shamir_query_types::read::{FieldId, IdPath, ReadQuery};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_types::core::interner::{InternerKey, TouchInd};
 use shamir_types::types::common::{new_map, new_map_wc};
@@ -42,11 +42,13 @@ pub(crate) fn make_repo() -> RepoInstance {
     RepoInstance::new("test".into(), BoxRepo::InMemory(repo), Vec::new())
 }
 
-pub(crate) fn vector_index_op(dim: u32) -> CreateIndexOp {
+pub(crate) async fn vector_index_op(tbl: &TableManager, dim: u32) -> CreateIndexOp {
     CreateIndexOp {
         create_index: "vec_idx".into(),
         table: "vecs".into(),
-        fields: vec![vec!["embedding".into()]],
+        fields: vec![
+            IdPath::new(vec![FieldId::new(field_id(tbl, "embedding").await).unwrap()]).unwrap(),
+        ],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -128,7 +130,8 @@ pub(crate) async fn bare_vector_similarity_still_works() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op(2)).await.unwrap();
+    let op = vector_index_op(&tbl, 2).await;
+    tbl.create_index_v2(&op).await.unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
     let tag_id = field_id(&tbl, "tag").await;
@@ -147,9 +150,10 @@ pub(crate) async fn bare_vector_similarity_still_works() {
     let interner = tbl.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = super::scope::rows_scope(&tbl, &["embedding", "tag"]).await;
 
-    let query =
-        ReadQuery::new("vecs").filter(qf::vector_similarity("embedding", vec![1.0, 0.0], 2));
+    let query = ReadQuery::new("vecs")
+        .filter(qf::vector_similarity(&*scope, "embedding", vec![1.0, 0.0], 2).unwrap());
 
     let result = tbl.read(&query, &ctx).await.unwrap();
     assert_eq!(result.records.len(), 2, "must return top-2");
@@ -173,7 +177,8 @@ pub(crate) async fn setup_two_cluster(n_per_cluster: usize) -> (RepoInstance, Ta
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let tbl = repo.get_table("vecs").await.unwrap();
-    tbl.create_index_v2(&vector_index_op(8)).await.unwrap();
+    let op = vector_index_op(&tbl, 8).await;
+    tbl.create_index_v2(&op).await.unwrap();
 
     let emb_id = field_id(&tbl, "embedding").await;
     let tag_id = field_id(&tbl, "tag").await;

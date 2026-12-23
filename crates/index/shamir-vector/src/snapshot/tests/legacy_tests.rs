@@ -1,238 +1,220 @@
-use super::{decode_manifest, decode_sidecar, ManifestV1, SidecarV1};
-use crate::adapter::{SearchOpts, VectorAdapter};
+//! Removed-format refusal and inner-layout dispatch for the snapshot metadata.
+//!
+//! Owner decision (`docs/dev-artifacts/design/bincode-to-postcard.md` section
+//! 3.1): every bincode durable decoder is removed, including the snapshot v1/v2
+//! layouts. Alpha has no in-place upgrade path, so an old record must be
+//! REFUSED with a typed error — never mis-decoded — and the operator is told to
+//! export from the previous release and import into this one.
+//!
+//! The old fixtures below are the OLD FRAMING, not hand-typed whole payloads:
+//! every pre-postcard snapshot record began with the bincode `MetaEnvelope`
+//! header `[magic "SDB2"][version u16 LE][written_at_nanos u64 LE]`, and every
+//! pre-postcard chunk record with
+//! `[idx u32 LE][crc32 u32 LE][body_len u64 LE][body]`. The refusal is decided
+//! by that framing, before any payload byte is interpreted, so the payload
+//! bytes after it are irrelevant by construction.
+
+use super::{decode_manifest, decode_sidecar};
+use crate::adapter::VectorAdapter;
 use crate::hnsw_adapter::{HnswAdapter, HnswConfig};
-use crate::snapshot::codec::{manifest_key, sidecar_key};
+use crate::snapshot::codec::{
+    decode_chunk_record, decode_quant_meta, encode_chunk_record, RecordKind,
+    CHUNK_RECORD_MAX_BYTES, RECORD_FORMAT_GENERATION,
+};
+use crate::snapshot::load::decode_delta_chunk_for_test;
 use crate::snapshot::manifest::{integrity_bytes, integrity_key};
 use crate::snapshot::SnapshotError;
-use crate::snapshot::{dump_snapshot, load_snapshot, SnapshotManifest, SnapshotSidecar};
+use crate::snapshot::{dump_snapshot, load_snapshot, SnapshotManifest};
 use shamir_index_core::kind::VectorMetric;
-use shamir_index_core::meta_envelope::MetaEnvelope;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::types::record_id::RecordId;
 use std::sync::Arc;
 
-// Schema-derived fixed-int little-endian bytes, NOT captured release artifacts.
-// Field order: 3ed3069b^:crates/index/shamir-index/src/vector/snapshot.rs.
-// Envelope timestamp is zero. Distinct values expose misplaced v2 fields.
-const MANIFEST_V1: &[u8] = b"SDB2\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x07\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00old\x09\x00\x00\x00\x00\x00\x00\x00";
-const SIDECAR_V1: &[u8] = b"SDB2\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x04\x00\x00\x00\x00\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x05\x06\x00\x00\x00\x00\x00\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x000.3.5\x00xV4\x12\x15\x00\x00\x00\x00\x00\x00\x00\x16\x00\x00\x00\x00\x00\x00\x00";
+/// The removed bincode `MetaEnvelope` header: `[magic "SDB2"][version 1 u16
+/// LE][written_at_nanos u64 LE]`, the first 14 bytes of every pre-postcard
+/// snapshot record.
+const LEGACY_ENVELOPE_HEADER: &[u8] = b"SDB2\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00";
 
-#[test]
-fn schema_derived_v1_layout_bytes_decode() {
-    let m = decode_manifest(MANIFEST_V1).unwrap();
-    assert_eq!(
-        (m.format_version, m.gen, m.graph_chunks, m.data_chunks),
-        (1, 7, 2, 3)
-    );
-    assert_eq!((m.basename.as_str(), m.delta_applied_upto), ("old", 9));
-    assert_eq!(
-        (m.qgraph_chunks, m.qdata_chunks, m.qbasename.as_str()),
-        (0, 0, "")
-    );
-    let s = decode_sidecar(SIDECAR_V1).unwrap();
-    assert_eq!(
-        (s.format_version, s.dim, s.metric, s.ef_search),
-        (1, 4, VectorMetric::L2, 11)
-    );
-    assert_eq!(
-        (s.m, s.max_layer, s.ef_construction, s.next_id),
-        (5, 6, 13, 17)
-    );
-    assert!(s.rid_map.is_empty() && s.rid_to_internal.is_empty());
-    assert!(s.tombstones.is_empty() && s.vectors.is_empty() && s.vectors_u8.is_empty());
-    assert_eq!(s.hnsw_rs_version, "0.3.5");
-    assert!(s.quantization.is_none());
-    assert_eq!(
-        (s.sections_crc32, s.graph_len, s.data_len),
-        (0x12345678, 21, 22)
-    );
+/// A record in the removed framing: the real old header plus a fixed
+/// bincode-shaped body (the v2 manifest's fixint prefix). The header alone
+/// decides the refusal.
+fn legacy_envelope() -> Vec<u8> {
+    let mut record = LEGACY_ENVELOPE_HEADER.to_vec();
+    // format_version u16 LE = 2, gen u32 LE = 0, graph/data/qgraph/qdata u32 LE.
+    record.extend_from_slice(&[2, 0]);
+    record.extend_from_slice(&[0u8; 16]);
+    record.extend_from_slice(b"shamir\x00\x00\x00\x00\x00\x00\x00\x00");
+    record
 }
 
-// The metadata below is schema-derived; the graph
-// is produced by the currently pinned hnsw_rs, not captured historical bytes.
+/// A record in the removed bincode chunk framing, crc-consistent so the
+/// classifier recognizes it as an old chunk rather than as garbage.
+fn legacy_chunk_record(idx: u32, body: &[u8]) -> Vec<u8> {
+    let mut record = idx.to_le_bytes().to_vec();
+    record.extend_from_slice(&crc32fast::hash(body).to_le_bytes());
+    record.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    record.extend_from_slice(body);
+    record
+}
+
+#[test]
+fn legacy_manifest_and_sidecar_are_refused_as_old_format() {
+    let record = legacy_envelope();
+    for (label, outcome) in [
+        ("manifest", decode_manifest(&record).err()),
+        ("sidecar", decode_sidecar(&record).err()),
+    ] {
+        match outcome {
+            Some(SnapshotError::UnsupportedOldFormat(message)) => assert!(
+                message.contains("SDB2"),
+                "{label}: the refusal must name the removed bincode magic, got {message}"
+            ),
+            other => panic!("{label}: expected UnsupportedOldFormat, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn legacy_chunk_and_quantizer_records_are_refused_as_old_format() {
+    let body = b"graph-or-quantizer-body";
+    let chunk = legacy_chunk_record(0, body);
+    match decode_chunk_record(&chunk) {
+        Err(SnapshotError::UnsupportedOldFormat(message)) => assert!(
+            message.contains("bincode"),
+            "chunk: the refusal must name the removed framing, got {message}"
+        ),
+        Err(other) => panic!("chunk: expected UnsupportedOldFormat, got {other:?}"),
+        Ok(_) => panic!("chunk: an old bincode chunk record was ACCEPTED"),
+    }
+    for (label, outcome) in [
+        ("quantizer", decode_quant_meta(&legacy_envelope()).err()),
+        (
+            "delta",
+            decode_delta_chunk_for_test(&legacy_envelope()).err(),
+        ),
+    ] {
+        match outcome {
+            Some(SnapshotError::UnsupportedOldFormat(_)) => {}
+            other => panic!("{label}: expected UnsupportedOldFormat, got {other:?}"),
+        }
+    }
+}
+
+/// A legacy-framed record must NOT be mistaken for a corrupt new one, and a
+/// new-format record must still decode: the two directions of the same check.
+#[test]
+fn new_format_records_still_decode_next_to_legacy_refusals() {
+    let header = crate::snapshot::codec::ChunkHeader {
+        idx: 0,
+        crc32: crc32fast::hash(&[]),
+        bytes: Vec::new(),
+    };
+    let current = encode_chunk_record(&header).expect("chunk record encodes");
+    assert_eq!(decode_chunk_record(&current).unwrap().idx, 0);
+    assert!(matches!(
+        decode_chunk_record(&legacy_chunk_record(0, &[])),
+        Err(SnapshotError::UnsupportedOldFormat(_))
+    ));
+    // The decode budget is enforced before any payload byte is decoded.
+    let oversize = vec![0u8; CHUNK_RECORD_MAX_BYTES + 1];
+    assert!(matches!(
+        decode_chunk_record(&oversize),
+        Err(SnapshotError::Corrupt(_))
+    ));
+}
+
+/// End to end: a keyspace holding a legacy snapshot is refused by the loader
+/// with the typed old-format error (the backend then rebuilds from the data
+/// store), and nothing is decoded out of the old bytes.
 #[tokio::test]
-async fn schema_derived_v1_layout_metadata_loads_supported_graph() {
+async fn legacy_snapshot_in_the_store_is_refused_by_the_loader() {
     let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-    let keyspace = "legacy.layout";
+    let keyspace = "legacy.refusal";
     let adapter = HnswAdapter::new(2, VectorMetric::L2, HnswConfig::default());
-    let a = RecordId([1; 16]);
-    let b = RecordId([2; 16]);
-    let c = RecordId([3; 16]);
-    adapter.upsert(a, &[1.0, 0.0]).await.unwrap();
-    adapter.upsert(b, &[0.0, 2.0]).await.unwrap();
-    adapter.upsert(c, &[3.0, 4.0]).await.unwrap();
-    adapter.delete(b).await.unwrap();
+    adapter
+        .upsert(RecordId([1; 16]), &[1.0, 0.0])
+        .await
+        .unwrap();
     dump_snapshot(&adapter, &store, keyspace).await.unwrap();
 
-    let mk = manifest_key(keyspace);
-    let manifest: SnapshotManifest =
-        MetaEnvelope::open(&store.get(mk.clone()).await.unwrap()).unwrap();
-    let sk = sidecar_key(keyspace, manifest.gen);
-    let sidecar: SnapshotSidecar =
-        MetaEnvelope::open(&store.get(sk.clone()).await.unwrap()).unwrap();
-    assert!(sidecar.rid_map.len() >= 3);
-    assert_eq!(sidecar.rid_to_internal.len(), 2);
-    assert!(!sidecar.tombstones.is_empty());
-    assert_eq!(sidecar.vectors.len(), 2);
-    let old_manifest = ManifestV1 {
-        format_version: 1,
-        gen: manifest.gen,
-        graph_chunks: manifest.graph_chunks,
-        data_chunks: manifest.data_chunks,
-        basename: manifest.basename,
-        delta_applied_upto: manifest.delta_applied_upto,
-    };
-    let old_sidecar = SidecarV1 {
-        format_version: 1,
-        dim: sidecar.dim,
-        metric: sidecar.metric,
-        ef_search: sidecar.ef_search,
-        m: sidecar.m,
-        max_layer: sidecar.max_layer,
-        ef_construction: sidecar.ef_construction,
-        next_id: sidecar.next_id,
-        rid_map: sidecar.rid_map,
-        rid_to_internal: sidecar.rid_to_internal,
-        tombstones: sidecar.tombstones,
-        vectors: sidecar.vectors,
-        hnsw_rs_version: sidecar.hnsw_rs_version,
-        quantization: None,
-        sections_crc32: sidecar.sections_crc32,
-        graph_len: sidecar.graph_len,
-        data_len: sidecar.data_len,
-    };
-    let bytes = MetaEnvelope::new(old_sidecar).encode().unwrap();
-    let decoded = decode_sidecar(&bytes).unwrap();
-    assert!(decoded.rid_map.iter().any(|(_, rid)| *rid == b));
-    assert!(decoded.rid_to_internal.iter().any(|(rid, _)| *rid == a));
-    assert!(decoded.rid_to_internal.iter().any(|(rid, _)| *rid == c));
-    assert!(decoded.vectors.iter().any(|(_, v)| v == &[1.0, 0.0]));
-    assert!(decoded.vectors.iter().any(|(_, v)| v == &[3.0, 4.0]));
-    store.set(sk.clone(), bytes.into()).await.unwrap();
+    let manifest_key = crate::snapshot::codec::manifest_key(keyspace);
+    let current_manifest = store.get(manifest_key.clone()).await.unwrap();
+    let legacy = legacy_envelope();
+    store
+        .set(manifest_key, bytes::Bytes::from(legacy.clone()))
+        .await
+        .unwrap();
+    // The record is the old framing, byte for byte, so the mutation provably
+    // changed the MANIFEST and nothing else.
+    let decoded_new = crate::snapshot::legacy::decode_manifest(&current_manifest).unwrap();
+    let sidecar_key = crate::snapshot::codec::sidecar_key(keyspace, decoded_new.gen);
+    store
+        .set(sidecar_key, bytes::Bytes::from(legacy_envelope()))
+        .await
+        .unwrap();
     store
         .set(
-            mk.clone(),
-            MetaEnvelope::new(old_manifest).encode().unwrap().into(),
+            integrity_key(keyspace),
+            integrity_bytes(&legacy, &legacy_envelope()),
         )
         .await
         .unwrap();
-    store.remove(integrity_key(keyspace)).await.unwrap();
-    let loaded = load_snapshot(&store, keyspace).await.unwrap();
-    assert!(!loaded.is_quantized());
-    assert_eq!(loaded.len(), 2);
-    let results = loaded
-        .search(&[1.0, 0.0], 3, SearchOpts::default(), None)
-        .await
-        .unwrap();
-    assert_eq!(results.len(), 2);
-    assert_eq!(results[0].0, a);
-    assert_eq!(results[1].0, c);
 
-    // Decode and re-encode the actual v1 schema, not a v2 payload with a v1 tag.
-    // The graph is from the currently pinned library, as in the baseline above.
-    let manifest_bytes = store.get(mk).await.unwrap();
-    let baseline_bytes = store.get(sk.clone()).await.unwrap();
-    for case in [
-        "dim",
-        "vector width",
-        "m",
-        "layer zero",
-        "layer large",
-        "ef",
-        "graph mismatch",
-    ] {
-        let mut bad: SidecarV1 = MetaEnvelope::open(&baseline_bytes).unwrap();
-        match case {
-            "dim" => bad.dim = 0,
-            "vector width" => {
-                bad.vectors[0].1.pop();
-            }
-            "m" => bad.m = 0,
-            "layer zero" => bad.max_layer = 0,
-            "layer large" => bad.max_layer = 17,
-            "ef" => bad.ef_construction = 0,
-            "graph mismatch" => bad.ef_construction += 1,
-            _ => unreachable!(),
-        }
-        let bad_bytes = MetaEnvelope::new(bad).encode().unwrap();
-        store
-            .set(sk.clone(), bad_bytes.clone().into())
-            .await
-            .unwrap();
-        for checked in [false, true] {
-            if checked {
-                store
-                    .set(
-                        integrity_key(keyspace),
-                        integrity_bytes(&manifest_bytes, &bad_bytes),
-                    )
-                    .await
-                    .unwrap();
-            } else {
-                store.remove(integrity_key(keyspace)).await.unwrap();
-            }
-            match load_snapshot(&store, keyspace).await {
-                Err(SnapshotError::Corrupt(_)) => {}
-                Err(error) => panic!("v1 {case}, checked={checked}: {error:?}"),
-                Ok(_) => panic!("v1 {case}, checked={checked} accepted"),
-            }
-        }
-    }
-}
-
-#[test]
-fn v2_quantized_fields_survive_dispatch() {
-    let mut m = decode_manifest(MANIFEST_V1).unwrap();
-    m.format_version = 2;
-    m.qgraph_chunks = 4;
-    m.qdata_chunks = 5;
-    m.qbasename = "quant".into();
-    let decoded = decode_manifest(&MetaEnvelope::new(m).encode().unwrap()).unwrap();
-    assert_eq!(
+    for (label, error) in [
         (
-            decoded.qgraph_chunks,
-            decoded.qdata_chunks,
-            decoded.qbasename.as_str()
+            "read_manifest",
+            crate::snapshot::read_manifest(&store, keyspace).await.err(),
         ),
-        (4, 5, "quant")
+        ("load_snapshot", load_snapshot(&store, keyspace).await.err()),
+    ] {
+        match error {
+            Some(SnapshotError::UnsupportedOldFormat(_)) => {}
+            other => panic!("{label}: expected UnsupportedOldFormat, got {other:?}"),
+        }
+    }
+    // A dump over the legacy metadata replaces it (old vector snapshots are
+    // rebuilt rather than preserved): the writer must not refuse to publish.
+    dump_snapshot(&adapter, &store, keyspace).await.unwrap();
+    let manifest: SnapshotManifest = crate::snapshot::read_manifest(&store, keyspace)
+        .await
+        .expect("the replacement manifest reads back");
+    assert_eq!(
+        manifest.format_version,
+        crate::snapshot::SNAPSHOT_FORMAT_VERSION
     );
-    let mut s = decode_sidecar(SIDECAR_V1).unwrap();
-    s.format_version = 2;
-    s.quantization = Some(vec![1, 2]);
-    s.vectors_u8 = vec![(3, vec![4, 5])];
-    let decoded = decode_sidecar(&MetaEnvelope::new(s).encode().unwrap()).unwrap();
-    assert_eq!(decoded.quantization, Some(vec![1, 2]));
-    assert_eq!(decoded.vectors_u8, vec![(3, vec![4, 5])]);
+    assert_eq!(manifest.gen, 0);
 }
 
+/// The frame generation is a separate version from the payload layout: the
+/// generation byte is refused as a VERSION problem, a mutated kind byte and a
+/// mutated magic prefix as corruption.
 #[test]
-fn rejects_unknown_and_truncated_envelopes() {
-    for fixture in [MANIFEST_V1, SIDECAR_V1] {
-        let mut inner = fixture.to_vec();
-        inner[14] = 99;
-        assert!(matches!(
-            decode_manifest(&inner),
-            Err(SnapshotError::VersionMismatch(_))
-        ));
-        assert!(matches!(
-            decode_sidecar(&inner),
-            Err(SnapshotError::VersionMismatch(_))
-        ));
-        let mut outer = fixture.to_vec();
-        outer[4] = 99;
-        assert!(matches!(
-            decode_manifest(&outer),
-            Err(SnapshotError::VersionMismatch(_))
-        ));
-        assert!(matches!(
-            decode_sidecar(&outer),
-            Err(SnapshotError::VersionMismatch(_))
-        ));
-    }
-    assert!(decode_manifest(&MANIFEST_V1[..MANIFEST_V1.len() - 1]).is_err());
-    assert!(decode_sidecar(&SIDECAR_V1[..SIDECAR_V1.len() - 1]).is_err());
-    let mut bad_magic = MANIFEST_V1.to_vec();
-    bad_magic[0] = 0;
-    assert!(decode_manifest(&bad_magic).is_err());
+fn frame_generation_is_refused_separately_from_a_corrupt_magic() {
+    let record = legacy_envelope();
+    assert!(matches!(
+        decode_manifest(&record[..3]),
+        Err(SnapshotError::Corrupt(_))
+    ));
+    // A current record whose generation byte moved forward is a version
+    // problem, not corruption.
+    let manifest = SnapshotManifest {
+        format_version: crate::snapshot::SNAPSHOT_FORMAT_VERSION,
+        gen: 0,
+        graph_chunks: 1,
+        data_chunks: 1,
+        qgraph_chunks: 0,
+        qdata_chunks: 0,
+        basename: "shamir".to_string(),
+        qbasename: String::new(),
+        delta_applied_upto: 0,
+    };
+    let mut current = crate::snapshot::codec::encode(RecordKind::MANIFEST, &manifest)
+        .expect("manifest record encodes")
+        .to_vec();
+    current[3] = RECORD_FORMAT_GENERATION + 1;
+    assert!(matches!(
+        decode_manifest(&current),
+        Err(SnapshotError::VersionMismatch(_))
+    ));
 }

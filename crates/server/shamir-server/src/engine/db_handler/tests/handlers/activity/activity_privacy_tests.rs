@@ -35,12 +35,15 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::{ShamirDb, SystemStoreConfig};
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::query::Query;
 use shamir_query_types::admin::activity::{
     ActivityKind, ActivityRequestState, ActivityRow, ActivityScope, CancelOutcome, ListActivityReq,
 };
 use shamir_query_types::admin::shape_stats::ListShapeStatsReq;
 use shamir_query_types::batch::BatchLimits;
+use shamir_query_types::read::FieldId;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 
 use crate::byte_budget::ByteBudget;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
@@ -146,16 +149,23 @@ async fn fixture(root: &Path) -> (ShamirDbHandler, Arc<Session>, Arc<SessionStor
     (handler, session, store, budget)
 }
 
-fn canary_insert(limits: BatchLimits) -> shamir_query_types::batch::BatchRequest {
+async fn canary_insert(
+    handler: &ShamirDbHandler,
+    limits: BatchLimits,
+) -> shamir_query_types::batch::BatchRequest {
     let mut b = Batch::new();
     b.limits(limits);
-    b.insert(
+    let (resolver, scope) = repo_scope(handler.db()).await;
+    b.scopes([scope]);
+    b.try_insert(
         "i",
         shamir_query_builder::write::insert("items").rows([shamir_query_builder::doc! {
             "n" => 1,
             "note" => CANARY,
         }]),
-    );
+        resolver.as_ref(),
+    )
+    .expect("canary insert builder");
     b.build()
 }
 
@@ -206,9 +216,11 @@ fn shape_list_req() -> DbRequest {
 /// R4b step 4 — the distinctive shape traffic: an insert that interns the
 /// two field names on [`SHAPE_TABLE`], then one read carrying the literal
 /// and one carrying the `$param` name. Returns `(seed, literal, param)`.
-fn shape_traffic() -> (DbRequest, DbRequest, DbRequest) {
+async fn shape_traffic(handler: &ShamirDbHandler) -> (DbRequest, DbRequest, DbRequest) {
     let mut seed = Batch::new();
-    seed.insert(
+    let (resolver, scope) = repo_scope(handler.db()).await;
+    seed.scopes([scope.clone()]);
+    seed.try_insert(
         "shape_seed",
         shamir_query_builder::write::insert(SHAPE_TABLE).row(
             shamir_query_builder::write::doc()
@@ -217,19 +229,28 @@ fn shape_traffic() -> (DbRequest, DbRequest, DbRequest) {
                 .set(SHAPE_FIELD_ALT, "seed")
                 .expect("shape field alt"),
         ),
-    );
+        resolver.as_ref(),
+    )
+    .expect("shape seed insert builder");
     let mut literal = Batch::new();
+    literal.scopes([scope.clone()]);
     literal.query(
         "shape_literal",
-        Query::from(SHAPE_TABLE).where_eq(SHAPE_FIELD, SHAPE_LITERAL),
+        Query::from(SHAPE_TABLE)
+            .with_scope(resolver.clone())
+            .where_eq(SHAPE_FIELD, SHAPE_LITERAL)
+            .build()
+            .expect("shape literal query"),
     );
     let mut param = Batch::new();
+    param.scopes([scope]);
     param.query(
         "shape_param",
-        Query::from(SHAPE_TABLE).where_eq(
-            SHAPE_FIELD_ALT,
-            shamir_query_builder::val::param(SHAPE_PARAM),
-        ),
+        Query::from(SHAPE_TABLE)
+            .with_scope(resolver.clone())
+            .where_eq(SHAPE_FIELD_ALT, shamir_query_builder::val::param(0))
+            .build()
+            .expect("shape param query"),
     );
     (
         DbRequest::Execute {
@@ -257,13 +278,13 @@ fn call_raw<'a>(
     session: &'a Session,
     req: &DbRequest,
 ) -> Pin<Box<dyn Future<Output = (DbResponse, Vec<u8>)> + 'a>> {
-    let bytes = rmp_serde::to_vec_named(req).expect("encode req");
+    let bytes = wire_encode(req).expect("encode req");
     Box::pin(async move {
         let raw = handler
             .handle(session, &bytes, &ConnectionServices::without_push(0))
             .await
             .expect("handle request");
-        let decoded: DbResponse = rmp_serde::from_slice(&raw).expect("decode DbResponse");
+        let decoded: DbResponse = wire_decode(&raw).expect("decode DbResponse");
         (decoded, raw)
     })
 }
@@ -331,12 +352,16 @@ fn activity_privacy_no_literals_or_credentials() {
         let write_req = DbRequest::Execute {
             query_version: CURRENT_QUERY_LANG_VERSION,
             db: "app".into(),
-            batch: canary_insert(BatchLimits {
-                max_result_size: 4096,
-                ..BatchLimits::default()
-            }),
+            batch: canary_insert(
+                &handler,
+                BatchLimits {
+                    max_result_size: 4096,
+                    ..BatchLimits::default()
+                },
+            )
+            .await,
         };
-        let write_bytes = rmp_serde::to_vec_named(&write_req).expect("encode write");
+        let write_bytes = wire_encode(&write_req).expect("encode write");
         // Contrast control, taken BEFORE the bytes move into the future:
         // the WRITE REQUEST bytes do carry the canary — the scans below
         // are sensitive to exactly this sequence.
@@ -357,7 +382,8 @@ fn activity_privacy_no_literals_or_credentials() {
                 )
                 .await
                 .expect("handle write");
-            let decoded: DbResponse = rmp_serde::from_slice(&raw).expect("decode write response");
+            let decoded: DbResponse =
+                shamir_query_types::wire::codec::wire_decode(&raw).expect("decode write response");
             decoded
         });
         // One explicit poll proves the write is parked (held), not done.
@@ -454,17 +480,14 @@ fn activity_privacy_no_literals_or_credentials() {
         // The serialized REQUESTS must carry them (the control below), while
         // the serialized `ShapeStatsPage` — which renders hash + counters
         // only — must carry none of them, nor either session's bearer sid.
-        let (shape_seed, shape_literal, shape_param) = shape_traffic();
-        let mut control = rmp_serde::to_vec_named(&shape_seed).expect("encode shape seed");
-        control.extend(rmp_serde::to_vec_named(&shape_literal).expect("encode shape literal read"));
-        control.extend(rmp_serde::to_vec_named(&shape_param).expect("encode shape param read"));
-        for needle in [
-            SHAPE_TABLE,
-            SHAPE_FIELD,
-            SHAPE_FIELD_ALT,
-            SHAPE_LITERAL,
-            SHAPE_PARAM,
-        ] {
+        let (shape_seed, shape_literal, shape_param) = shape_traffic(&handler).await;
+        let mut control = wire_encode(&shape_seed).expect("encode shape seed");
+        control.extend(wire_encode(&shape_literal).expect("encode shape literal read"));
+        control.extend(wire_encode(&shape_param).expect("encode shape param read"));
+        // The numeric wire lowers field spellings to dictionary IDs, so the
+        // request bytes carry the table name and the literal value; the
+        // spellings are registered in the repo dictionary instead.
+        for needle in [SHAPE_TABLE, SHAPE_LITERAL] {
             assert!(
                 control
                     .windows(needle.len())
@@ -563,10 +586,14 @@ fn budget_parked_target_keeps_cancelled_error_at_tiny_result_cap() {
         let target_req = DbRequest::Execute {
             query_version: CURRENT_QUERY_LANG_VERSION,
             db: "app".into(),
-            batch: canary_insert(BatchLimits {
-                max_result_size: 1,
-                ..BatchLimits::default()
-            }),
+            batch: canary_insert(
+                &handler,
+                BatchLimits {
+                    max_result_size: 1,
+                    ..BatchLimits::default()
+                },
+            )
+            .await,
         };
         let mut target = call_raw(&handler, &session, &target_req);
         poll_fn(|cx| {
@@ -623,8 +650,7 @@ fn budget_parked_target_keeps_cancelled_error_at_tiny_result_cap() {
         ));
         assert!(matches!(
             reply,
-            DbResponse::Error { code, message }
-                if code == "cancelled" && message == "request cancelled"
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::Cancelled
         ));
         assert!(
             raw.len() > 1,
@@ -633,4 +659,38 @@ fn budget_parked_target_keeps_cancelled_error_at_tiny_result_cap() {
         assert_eq!(handler.activity_requests.in_flight(), 0);
         drop(hog);
     });
+}
+
+/// Live dictionary resolver and scope fence for `app/main`, built the
+/// public write-admission way; touches every fixture field spelling the
+/// tests lower through it.
+async fn repo_scope(
+    db: &ShamirDb,
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    let database = db.get_db("app").expect("db exists");
+    let repo = database.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in ["n", "note", SHAPE_FIELD, SHAPE_FIELD_ALT] {
+        let key = interner
+            .touch_ind(field)
+            .expect("interner touch")
+            .into_key();
+        let id = FieldId::new(key.id()).expect("nonzero field id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (std::rc::Rc::new(dict), scope)
 }

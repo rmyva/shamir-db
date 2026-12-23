@@ -23,17 +23,16 @@
 //!
 //! argon2_concurrent_max: 64
 //!
+//! # Memory of all read caches together; 0 turns read caching off.
+//! read_cache: {
+//!     max_bytes: 536870912
+//! }
+//!
 //! listeners: [
 //!     {
 //!         kind: tcp
 //!         addr: 0.0.0.0:7331
 //!         profile: tls_exporter
-//!     }
-//!     {
-//!         kind: http
-//!         addr: 127.0.0.1:7340
-//!         tls: false
-//!         max_request_body_bytes: 16777216
 //!     }
 //!     {
 //!         kind: ws
@@ -55,8 +54,7 @@
 //! # Validation rules (per spec §3.7.2, §8, §9, TRANSPORT_TCP §2.2)
 //!
 //! - Listener `addr` must parse as a valid `SocketAddr`.
-//! - `kind: http` requires flat HTTP keys including an explicit `tls`; `tls` is forbidden for tcp/ws/unix.
-//! - HTTP plaintext policy, deadlines, body caps, and trusted proxy CIDRs are checked before startup.
+//! - `kind: http` was removed with the API-token surface and is rejected at parse time.
 //! - `kind: ws` requires `path` starting with `/`.
 //! - `profile: plain` may only bind loopback (127.0.0.0/8 or ::1).
 //! - `kind: ws` + `profile: tls_no_export` (browser binding_mode = 0x02)
@@ -80,7 +78,7 @@ pub use shamir_sync::config_error::ConfigError;
 
 pub use crate::durability::DurabilityConfig;
 pub use crate::transactions_config::TransactionsConfig;
-pub use shamir_server_security::config::{LoggingConfig, TokensConfig};
+pub use shamir_server_security::config::LoggingConfig;
 
 #[path = "config/diagnostics/backup_online/schedule/config.rs"]
 mod backup_schedule;
@@ -88,11 +86,7 @@ mod backup_schedule;
 #[path = "config/tests/backup_schedule_tests.rs"]
 mod backup_schedule_tests;
 pub mod diagnostics;
-mod http_listener;
-mod http_mapping;
-mod http_validation;
 mod limits;
-mod login_listener;
 #[cfg(test)]
 mod tests;
 
@@ -100,11 +94,7 @@ pub use backup_schedule::{
     BackupRetentionConfig, BackupScheduleConfig, DailyWindow, ResolvedSchedule,
 };
 
-pub use http_listener::HttpListenerSettings;
-pub use http_mapping::to_http_server_config;
-pub use login_listener::LoginListenerSettings;
-
-pub use limits::{CursorLimitsConfig, QueryLimitsConfig, TxLimitsConfig};
+pub use limits::{CursorLimitsConfig, QueryLimitsConfig, ReadCacheConfig, TxLimitsConfig};
 
 /// Top-level configuration as loaded from the `.ktav` file.
 ///
@@ -120,9 +110,9 @@ pub struct Config {
     pub durability: DurabilityConfig,
     #[serde(default)]
     pub transactions: TransactionsConfig,
-    /// API-token lifetime and session caps.
+    /// Ceiling on the memory of all read caches together.
     #[serde(default)]
-    pub tokens: TokensConfig,
+    pub read_cache: ReadCacheConfig,
     /// Tracing / logging configuration.
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -189,10 +179,6 @@ impl Default for ObservabilityConfig {
     }
 }
 
-fn default_login_enumeration_hardening() -> bool {
-    true
-}
-
 fn default_observability_addr() -> String {
     "127.0.0.1:9090".to_string()
 }
@@ -228,6 +214,7 @@ fn default_audit_retention_days() -> u32 {
 
 /// Connection-level security limits — apply to every listener.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
     /// Slow-loris defence: max wall-clock time to wait for the client's
     /// `auth_init` after the TLS handshake completes. Real clients send
@@ -251,9 +238,6 @@ pub struct SecurityConfig {
     /// second. Default 10. Must be in `1..=100_000`.
     #[serde(default = "default_auth_init_rate_per_second")]
     pub auth_init_rate_per_second: u32,
-    /// Enables KDF tuple equality for HTTP login enumeration hardening.
-    #[serde(default = "default_login_enumeration_hardening")]
-    pub login_enumeration_hardening: bool,
     /// Opt into the experimental online storage-migration API
     /// (`StartMigration`/`CommitMigration`/`RollbackMigration`/
     /// `MigrationStatus`). DISABLED BY DEFAULT — this feature has several
@@ -274,6 +258,37 @@ pub struct SecurityConfig {
     /// with a typed "not configured" error.
     #[serde(default)]
     pub export_root: Option<PathBuf>,
+    /// Optional session-authenticated HTTPS REST listener. Disabled by
+    /// default; TLS is mandatory (the listener always serves the shared
+    /// `tls` material over TLS 1.3 with no plaintext mode and no login route).
+    #[serde(default)]
+    pub rest_listener: Option<RestListenerConfig>,
+}
+
+/// Optional session-authenticated HTTPS REST listener. Disabled by
+/// default; TLS is mandatory (the listener always serves the shared
+/// `tls` material over TLS 1.3 with no plaintext mode and no login route).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RestListenerConfig {
+    /// Whether the REST listener is started. Default `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Bind socket address (`host:port`); required when `enabled`.
+    #[serde(default)]
+    pub addr: String,
+    /// Canonical lowercase external authority (`host[:port]`) bound into
+    /// the REST session audience `rest:<authority>`; required when `enabled`.
+    /// A port of `0` stands for the bound port.
+    #[serde(default)]
+    pub authority: String,
+    /// Lifetime of a one-use REST nonce, `1..=30000` ms. Default `30000`.
+    #[serde(default = "default_rest_nonce_ttl_ms")]
+    pub nonce_ttl_ms: u32,
+}
+
+fn default_rest_nonce_ttl_ms() -> u32 {
+    30_000
 }
 
 impl Default for SecurityConfig {
@@ -285,8 +300,8 @@ impl Default for SecurityConfig {
             cursors: Default::default(),
             auth_init_rate_per_second: default_auth_init_rate_per_second(),
             enable_experimental_migration_api: false,
-            login_enumeration_hardening: default_login_enumeration_hardening(),
             export_root: None,
+            rest_listener: None,
         }
     }
 }
@@ -355,10 +370,11 @@ pub struct KdfConfig {
     pub argon2_version: u8,
 }
 
-/// One listener (TCP, WebSocket, HTTP, or local IPC) the server should expose.
+/// One listener (TCP, WebSocket, or local IPC) the server should expose.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListenerConfig {
-    /// Wire protocol: native TCP, WebSocket, HTTP, or local IPC.
+    /// Wire protocol: native TCP, WebSocket, or local IPC.
     pub kind: ListenerKind,
     /// Socket address, e.g. `0.0.0.0:7331` or `127.0.0.1:7334`. Validated
     /// at [`Config::validate`] time, not at deserialization.
@@ -366,9 +382,6 @@ pub struct ListenerConfig {
     /// TLS is configured by the HTTP policy; TCP/WebSocket use the profile.
     #[serde(default)]
     pub profile: Option<ProfileKind>,
-    /// HTTP/HTTPS listener policy, parsed from flat listener keys.
-    #[serde(flatten)]
-    pub http: HttpListenerSettings,
     /// HTTP path for `ws` listeners. Required for `ws`, ignored for `tcp`.
     #[serde(default)]
     pub path: Option<String>,
@@ -380,6 +393,31 @@ pub struct ListenerConfig {
     /// `tls_no_export`); ignored otherwise.
     #[serde(default)]
     pub browser_origin_allowlist: Vec<String>,
+    /// Canonical lowercase `host:port` that clients dial, bound into key
+    /// login. Unset: a loopback listener answers to its address and to
+    /// `localhost` with the same port, local IPC to `addr`; elsewhere key
+    /// login is refused.
+    #[serde(default)]
+    pub authority: Option<String>,
+}
+
+impl ListenerConfig {
+    /// The authorities key login accepts on this listener; empty refuses it.
+    /// `bound` is the address the socket got (`None` for local IPC).
+    pub fn key_login_authorities(&self, bound: Option<SocketAddr>) -> Vec<String> {
+        if let Some(authority) = &self.authority {
+            return vec![authority.clone()];
+        }
+        if self.kind == ListenerKind::Unix {
+            return vec![self.addr.clone()];
+        }
+        match bound {
+            Some(addr) if addr.ip().to_canonical().is_loopback() => {
+                vec![addr.to_string(), format!("localhost:{}", addr.port())]
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Listener wire protocol.
@@ -390,8 +428,6 @@ pub enum ListenerKind {
     Tcp,
     /// WebSocket-over-TLS (`wss://`).
     Ws,
-    /// HTTP/HTTPS bearer-token listener.
-    Http,
     /// Local IPC — Unix domain socket (POSIX) or Windows Named Pipe,
     /// behind `shamir-transport-ipc`'s unified `IpcListener` (spec
     /// TRANSPORT_UNIX.md). `addr` is a filesystem path (Unix) or pipe name
@@ -459,8 +495,8 @@ impl Config {
         ktav::from_file::<Self, _>(path).map_err(|e| ConfigError::Parse(e.to_string()))
     }
 
-    /// [`Self::validate`] plus the launch-time filesystem preflight of the
-    /// backup destination (privacy and lexical disjointness from `data_dir`,
+    /// [`Self::validate`] plus what only a server start refuses: the
+    /// launch-time filesystem preflight of the backup destination (privacy and lexical disjointness from `data_dir`,
     /// [`BackupScheduleConfig::check_launch`]). Only the server launch calls
     /// it, before it creates any directory, so an invalid schedule refuses the
     /// launch with the same error as before the preflight moved out of
@@ -469,7 +505,8 @@ impl Config {
         if let Some(backup) = &self.backup {
             backup.check_launch(&self.data_dir)?;
         }
-        self.validate()
+        self.validate()?;
+        Ok(())
     }
 
     /// Sanity-check a parsed [`Config`]. Returns
@@ -486,9 +523,6 @@ impl Config {
         }
         self.durability.resolve_policy()?;
         self.transactions.validate()?;
-        self.tokens
-            .validate()
-            .map_err(|message| ConfigError::Validation(format!("tokens: {message}")))?;
         // KDF: defaults first, then any per-listener override.
         validate_kdf(&self.kdf_defaults)
             .map_err(|m| ConfigError::Validation(format!("kdf_defaults: {m}")))?;
@@ -630,24 +664,8 @@ impl Config {
             ));
         }
 
-        let mut listener_ids = Vec::new();
         for (idx, l) in self.listeners.iter().enumerate() {
-            validate_listener(idx, l, self.security.connection.auth_init_timeout_ms)?;
-            if l.kind == ListenerKind::Http && l.http.login.enabled {
-                if let Some(id) = &l.http.login.listener_id {
-                    let decoded = login_listener::parse_listener_id(id).map_err(|message| {
-                        ConfigError::Validation(format!(
-                            "listeners[{idx}].login.listener_id: {message}"
-                        ))
-                    })?;
-                    if listener_ids.contains(&decoded) {
-                        return Err(ConfigError::Validation(format!(
-                            "listeners[{idx}].login.listener_id duplicates another enabled listener"
-                        )));
-                    }
-                    listener_ids.push(decoded);
-                }
-            }
+            validate_listener(idx, l)?;
             if let Some(kdf) = &l.kdf_override {
                 validate_kdf(kdf).map_err(|m| {
                     ConfigError::Validation(format!("listeners[{idx}].kdf_override: {m}"))
@@ -655,17 +673,24 @@ impl Config {
             }
         }
 
+        if let Some(rest) = &self.security.rest_listener {
+            validate_rest_listener(rest)?;
+        }
+
         Ok(())
     }
 }
 
 /// Validate a single [`ListenerConfig`] against its listener-kind invariants.
-fn validate_listener(
-    idx: usize,
-    l: &ListenerConfig,
-    auth_init_timeout_ms: u64,
-) -> Result<(), ConfigError> {
-    http_validation::validate_listener_http_fields(idx, &l.http, l)?;
+fn validate_listener(idx: usize, l: &ListenerConfig) -> Result<(), ConfigError> {
+    // The same canonical form as the REST listener's authority.
+    if let Some(authority) = &l.authority {
+        if shamir_transport_http::RestServerConfig::new(authority.clone()).is_err() {
+            return Err(ConfigError::Validation(format!(
+                "listeners[{idx}].authority must be a canonical lowercase authority (no uppercase, no scheme or path)"
+            )));
+        }
+    }
     if l.kind == ListenerKind::Unix {
         if l.addr.trim().is_empty() {
             return Err(ConfigError::Validation(format!(
@@ -692,10 +717,6 @@ fn validate_listener(
         ))
     })?;
 
-    if l.kind == ListenerKind::Http {
-        http_validation::validate_http_settings(idx, &l.http, l, auth_init_timeout_ms)?;
-        return Ok(());
-    }
     let Some(profile) = l.profile else {
         return Err(ConfigError::Validation(format!(
             "listeners[{idx}] kind={:?} requires profile",
@@ -703,7 +724,6 @@ fn validate_listener(
         )));
     };
     match l.kind {
-        ListenerKind::Http => unreachable!("HTTP settings validated above"),
         ListenerKind::Ws => {
             let path = l.path.as_deref().ok_or_else(|| {
                 ConfigError::Validation(format!(
@@ -746,6 +766,38 @@ fn validate_listener(
             l.browser_origin_allowlist.iter().cloned(),
         )
         .map_err(ConfigError::Validation)?;
+    }
+    Ok(())
+}
+
+/// Validate the optional REST listener section. A disabled section
+/// imposes nothing.
+fn validate_rest_listener(rest: &RestListenerConfig) -> Result<(), ConfigError> {
+    if !rest.enabled {
+        return Ok(());
+    }
+    if rest.addr.trim().is_empty() {
+        return Err(ConfigError::Validation(
+            "security.rest_listener.enabled requires a non-empty `addr`".into(),
+        ));
+    }
+    if let Err(e) = rest.addr.parse::<SocketAddr>() {
+        return Err(ConfigError::Validation(format!(
+            "security.rest_listener.addr `{}` is not a valid socket address: {e}",
+            rest.addr
+        )));
+    }
+    if shamir_transport_http::RestServerConfig::new(rest.authority.clone()).is_err() {
+        return Err(ConfigError::Validation(
+            "security.rest_listener.authority must be a canonical lowercase authority (no uppercase, no scheme or path)"
+                .into(),
+        ));
+    }
+    if !(1..=30_000).contains(&rest.nonce_ttl_ms) {
+        return Err(ConfigError::Validation(format!(
+            "security.rest_listener.nonce_ttl_ms must be in 1..=30000 (got {})",
+            rest.nonce_ttl_ms
+        )));
     }
     Ok(())
 }

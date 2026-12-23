@@ -2,8 +2,9 @@
 //! correct wire output after the QueryValue migration.
 //!
 //! Each test constructs a `Direct(QueryValue::Map)` row (the new canonical
-//! shape) and verifies that the msgpack serialization round-trips to the
-//! expected logical values.
+//! shape) and verifies that the row's `QueryValue` payload round-trips
+//! through named msgpack to the expected logical values (Direct rows are
+//! local-only and not wire-serializable).
 
 use shamir_query_types::read::QueryRecord;
 use shamir_types::types::common::new_map_wc;
@@ -11,11 +12,13 @@ use shamir_types::types::value::QueryValue;
 
 // ── helpers ─────────────────────────────────────────────────────────────
 
-/// Assert that a `Direct` row round-trips through msgpack with the expected
-/// field value. Deserialises using `rmp_serde::from_slice` to a `QueryValue`
-/// map and checks the specific field.
+/// Assert that a `Direct` row's `QueryValue` payload round-trips through
+/// named msgpack with the expected field value. Deserialises using
+/// `rmp_serde::from_slice` to a `QueryValue` map and checks the specific
+/// field.
 fn assert_msgpack_field(row: &QueryRecord, field: &str, expected: QueryValue) {
-    let bytes = rmp_serde::to_vec_named(row).expect("msgpack ser");
+    let value = row.as_value();
+    let bytes = rmp_serde::to_vec_named(value.as_ref()).expect("msgpack ser");
     let got: QueryValue = rmp_serde::from_slice(&bytes).expect("msgpack de");
     assert_eq!(
         got[field], expected,
@@ -125,7 +128,8 @@ fn temporal_version_metadata_wire_identical() {
     obj.insert("_ts".to_string(), QueryValue::Int(ts));
     let row = QueryRecord::Direct(QueryValue::Map(obj));
 
-    let bytes = rmp_serde::to_vec_named(&row).expect("msgpack ser");
+    let value = row.as_value();
+    let bytes = rmp_serde::to_vec_named(value.as_ref()).expect("msgpack ser");
     let got: QueryValue = rmp_serde::from_slice(&bytes).expect("msgpack de");
     assert_eq!(got["name"], QueryValue::Str("alice".to_string()));
     assert_eq!(got["_version"], QueryValue::Int(version));
@@ -141,7 +145,8 @@ fn temporal_version_null_ts_wire_identical() {
     obj.insert("_ts".to_string(), QueryValue::Null);
     let row = QueryRecord::Direct(QueryValue::Map(obj));
 
-    let bytes = rmp_serde::to_vec_named(&row).expect("msgpack ser");
+    let value = row.as_value();
+    let bytes = rmp_serde::to_vec_named(value.as_ref()).expect("msgpack ser");
     let got: QueryValue = rmp_serde::from_slice(&bytes).expect("msgpack de");
     assert_eq!(got["_version"], QueryValue::Int(version));
     assert!(got["_ts"].is_null());

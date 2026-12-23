@@ -1,29 +1,24 @@
 //! Serde round-trip tests for `Temporal` and `At` — every variant
 //! and the partial-fields case for `History`.
 
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
-
 use crate::read::{At, OrderDirection, Temporal};
 
-fn to_qv<T: serde::Serialize>(v: &T) -> QueryValue {
-    let bytes = rmp_serde::to_vec_named(v).unwrap();
-    rmp_serde::from_slice(&bytes).unwrap()
+fn wire_bytes<T: serde::Serialize>(v: &T) -> Vec<u8> {
+    crate::wire::codec::wire_encode(v).expect("numeric serialize")
 }
 
-fn from_qv<T: serde::de::DeserializeOwned>(qv: QueryValue) -> T {
-    let bytes = rmp_serde::to_vec_named(&qv).unwrap();
-    rmp_serde::from_slice(&bytes).unwrap()
+fn from_wire<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> T {
+    crate::wire::codec::wire_decode(bytes).expect("numeric deserialize")
 }
 
 /// `At::Version` round-trips with the expected wire shape.
 #[test]
 fn at_version_round_trip() {
     let at = At::Version(42);
-    let qv = to_qv(&at);
-    assert_eq!(qv, mpack!({ "version": 42_i64 }));
+    let bytes = wire_bytes(&at);
+    assert_eq!(bytes, b"\x81\x00\x2a");
 
-    let back: At = from_qv(qv);
+    let back: At = from_wire(&bytes);
     assert_eq!(back, at);
 }
 
@@ -31,13 +26,10 @@ fn at_version_round_trip() {
 #[test]
 fn at_timestamp_round_trip() {
     let at = At::Timestamp(1_700_000_000_000);
-    let qv = to_qv(&at);
-    assert_eq!(
-        qv,
-        mpack!({ "timestamp": @ QueryValue::Int(1_700_000_000_000_i64) })
-    );
+    let bytes = wire_bytes(&at);
+    assert_eq!(bytes, b"\x81\x01\xcf\x00\x00\x01\x8b\xcf\xe5\x68\x00");
 
-    let back: At = from_qv(qv);
+    let back: At = from_wire(&bytes);
     assert_eq!(back, at);
 }
 
@@ -55,10 +47,10 @@ fn temporal_as_of_round_trip() {
     let t = Temporal::AsOf {
         at: At::Version(99),
     };
-    let qv = to_qv(&t);
-    assert_eq!(qv, mpack!({ "kind": "as_of", "at": { "version": 99_i64 } }));
+    let bytes = wire_bytes(&t);
+    assert_eq!(bytes, b"\x81\x01\x81\x00\x81\x00\x63");
 
-    let back: Temporal = from_qv(qv);
+    let back: Temporal = from_wire(&bytes);
     assert_eq!(back, t);
     assert!(!back.is_latest());
 }
@@ -72,19 +64,13 @@ fn temporal_history_full_round_trip() {
         limit: Some(100),
         order: OrderDirection::Desc,
     };
-    let qv = to_qv(&t);
+    let bytes = wire_bytes(&t);
     assert_eq!(
-        qv,
-        mpack!({
-            "kind": "history",
-            "from": { "version": 1_i64 },
-            "to": { "timestamp": 2000_i64 },
-            "limit": 100_i64,
-            "order": "desc"
-        })
+        bytes,
+        b"\x81\x02\x84\x00\x81\x00\x01\x01\x81\x01\xcd\x07\xd0\x02\x64\x03\x01"
     );
 
-    let back: Temporal = from_qv(qv);
+    let back: Temporal = from_wire(&bytes);
     assert_eq!(back, t);
 }
 
@@ -98,18 +84,11 @@ fn temporal_history_partial_from_only() {
         limit: None,
         order: OrderDirection::Asc,
     };
-    let qv = to_qv(&t);
-    // `to`, `limit` absent; `order` present because it's not skip-serialized.
-    assert_eq!(
-        qv,
-        mpack!({
-            "kind": "history",
-            "from": { "version": 5_i64 },
-            "order": "asc"
-        })
-    );
+    let bytes = wire_bytes(&t);
+    // `to`, `limit` absent; `order` present at slot 3 (0 = asc).
+    assert_eq!(bytes, b"\x81\x02\x82\x00\x81\x00\x05\x03\x00");
 
-    let back: Temporal = from_qv(qv);
+    let back: Temporal = from_wire(&bytes);
     assert_eq!(back, t);
 }
 
@@ -122,17 +101,10 @@ fn temporal_history_partial_limit_only() {
         limit: Some(50),
         order: OrderDirection::Asc,
     };
-    let qv = to_qv(&t);
-    assert_eq!(
-        qv,
-        mpack!({
-            "kind": "history",
-            "limit": 50_i64,
-            "order": "asc"
-        })
-    );
+    let bytes = wire_bytes(&t);
+    assert_eq!(bytes, b"\x81\x02\x82\x02\x32\x03\x00");
 
-    let back: Temporal = from_qv(qv);
+    let back: Temporal = from_wire(&bytes);
     assert_eq!(back, t);
 }
 
@@ -140,11 +112,10 @@ fn temporal_history_partial_limit_only() {
 /// defaults to `Asc`.
 #[test]
 fn temporal_history_order_defaults_to_asc() {
-    let qv = mpack!({
-        "kind": "history",
-        "from": { "timestamp": 100_i64 }
-    });
-    let t: Temporal = from_qv(qv);
+    // Numeric History with only `from` = At::Timestamp(100); the omitted
+    // `order` slot defaults to Asc (0).
+    let bytes = b"\x81\x02\x81\x00\x81\x01\x64";
+    let t: Temporal = from_wire(bytes);
     match t {
         Temporal::History {
             from,

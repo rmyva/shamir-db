@@ -66,40 +66,31 @@ async fn restart_restores_epoch_from_persisted_ready_at_version() {
 }
 
 /// A definition persisted by a genuinely pre-F-71 build (no `ready_at_version`
-/// field on disk) decodes with the `#[serde(default)]` value `0` — the OLD,
-/// merely-permissive default. Confirms backward-compat decode does not panic
-/// and the fallback floor is exactly `0` (not something worse).
+/// field on disk) is a blob written before the family frame existed: the
+/// loader refuses it with a typed error naming the unsupported old format
+/// instead of inventing an epoch floor for it (design §3.1 — the alpha has no
+/// in-place upgrade).
 #[tokio::test]
-async fn restart_with_legacy_v1_defs_floors_epoch_at_zero() {
+async fn old_format_v1_defs_are_refused() {
     let info_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-    // Persist using the OLD V1 on-disk shape directly (no `included_fields`,
-    // no `ready_at_version` — mirrors data written before both fields
-    // existed).
-    #[derive(serde::Serialize)]
-    struct V1 {
-        name_interned: u64,
-        field_path: Vec<u64>,
-    }
-    let v1s = vec![V1 {
-        name_interned: 202,
-        field_path: vec![9],
-    }];
-    let bytes = bincode::serialize(&v1s).unwrap();
+    // No family frame — the `SDBI` header is what dispatch keys on, and its
+    // absence is the one fact every pre-migration record carries. The payload
+    // comes from the real encoder.
+    let v1s = vec![SortedIndexDefinition::new(202, vec![9])];
+    let bytes = postcard::to_allocvec(&v1s).unwrap();
     let sys_id = RecordId::system("sorted_indexes");
     info_store
         .set(sys_id.to_bytes().into(), bytes::Bytes::from(bytes))
         .await
         .unwrap();
 
-    let mgr = SortedIndexManager::new(Arc::clone(&info_store))
+    let err = SortedIndexManager::new(Arc::clone(&info_store))
         .await
-        .unwrap();
-    assert!(mgr.find_by_name_interned(202).is_some());
-    assert_eq!(
-        mgr.last_mutation_version(202),
-        0,
-        "legacy V1 defs (no ready_at_version) floor at 0, matching pre-fix behavior \
-         (not a regression — the gate is still safe, just not improved for old data)"
+        .err()
+        .expect("the loader must refuse the old-format defs blob");
+    assert!(
+        err.to_string().contains("unsupported old format"),
+        "refusal must name the unsupported old format, got {err}"
     );
 }
 

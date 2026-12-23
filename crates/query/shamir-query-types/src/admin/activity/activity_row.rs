@@ -4,11 +4,12 @@
 //! only — never filter values, literals, row data, message bodies, the
 //! bearer token or its prefix.
 
+use crate::wire::codec::WireCodec;
 use serde::{Deserialize, Serialize};
 
-/// One rendered activity-view row; tagged by `kind` on the wire.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+/// One rendered activity-view row; a numeric variant id on the wire.
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[wire_codec(crate = "crate")]
 pub enum ActivityRow {
     /// A live client session (identity is the minted numeric handle, D3).
     Session {

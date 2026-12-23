@@ -5,7 +5,10 @@
 //! subscribing actor's identity; those re-queries must be bounded by the
 //! actor's configured limits. We prove this by driving the reactive wrapper
 //! with a restrictive limit (`max_queries = 0`) and asserting the resulting
-//! payload carries an execution error — whereas default limits succeed.
+//! payload is the tagged reactive FAILURE root — whereas default limits
+//! succeed. (The named body codec is removed on the field-id wire, so the
+//! payload no longer carries error prose; the tagged numeric root is the
+//! observable contract.)
 
 use std::sync::Arc;
 
@@ -14,6 +17,7 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::query::Query;
 use shamir_query_types::batch::{BatchLimits, SubBatchOp};
+use shamir_query_types::subscription_wire::{decode_subscription_data, SubscriptionData};
 use shamir_tx::changefeed::RecordChange;
 use shamir_tx::ChangeOp;
 
@@ -29,7 +33,9 @@ fn dummy_change() -> RecordChange {
 }
 
 fn sub_batch() -> SubBatchOp {
-    let query = Query::with_repo("main", "users").build();
+    let query = Query::with_repo("main", "users")
+        .build()
+        .expect("query builder");
     let mut b = Batch::new();
     b.query("_q", query);
     b.return_all();
@@ -39,16 +45,6 @@ fn sub_batch() -> SubBatchOp {
     }
 }
 
-/// The reactive output is a msgpack blob; helper to check whether it mentions
-/// an execution error (limit rejection) anywhere in the encoded bytes.
-fn payload_mentions_error(bytes: &[u8], needle: &str) -> bool {
-    // The reactive wrapper serialises `BatchResponse`; a per-query failure
-    // surfaces as an error entry. Scan the raw utf8-ish bytes for the marker
-    // rather than fully decoding the nested response shape.
-    let text = String::from_utf8_lossy(bytes);
-    text.contains(needle)
-}
-
 #[tokio::test]
 async fn reactive_batch_honours_restrictive_query_limits() {
     let db = Arc::new(ShamirDb::init_memory().await.unwrap());
@@ -56,6 +52,20 @@ async fn reactive_batch_honours_restrictive_query_limits() {
     // `execute_as` reaches the planner (where the query-limit check lives)
     // rather than failing early on "database not found".
     db.create_db("test_db").await.expect("create_db");
+    // The reactive wrapper references repo "main"/"users"; create them so
+    // the default-limits run reaches the planner and succeeds instead of
+    // failing early on the missing repo (which would also surface as a
+    // failure payload and mask the limit assertion).
+    db.add_repo(
+        "test_db",
+        shamir_db::engine::repo::RepoConfig::new(
+            "main",
+            shamir_db::engine::repo::BoxRepoFactory::in_memory(),
+        )
+        .add_table(shamir_db::engine::table::TableConfig::new("users")),
+    )
+    .await
+    .expect("add repo");
     let change = dummy_change();
     let sb = sub_batch();
 
@@ -68,38 +78,47 @@ async fn reactive_batch_honours_restrictive_query_limits() {
     let out_restrictive = execute_reactive_batch(
         &db,
         "test_db",
+        "main",
         &Actor::System,
         &sb,
         &change,
         1,
         &restrictive,
     )
-    .await;
+    .await
+    .expect("restrictive reactive batch encode");
 
     // Default (permissive) limit: the same wrapper must NOT be rejected on
     // the query-count limit.
     let out_default = execute_reactive_batch(
         &db,
         "test_db",
+        "main",
         &Actor::System,
         &sb,
         &change,
         1,
         &BatchLimits::default(),
     )
-    .await;
+    .await
+    .expect("default reactive batch encode");
 
-    // "Too many queries" is the exact `BatchError::TooManyQueries` Display
-    // text — it appears ONLY on the max_queries-limit rejection path, so it
-    // cleanly distinguishes a limit rejection from any unrelated per-query
-    // error (e.g. a missing table).
+    // The tagged reactive root cleanly distinguishes a limit rejection
+    // (failure payload) from success — no error prose rides the numeric
+    // payload, so the variant IS the observable.
     assert!(
-        payload_mentions_error(&out_restrictive, "Too many queries"),
+        matches!(
+            decode_subscription_data(&out_restrictive).expect("decode restrictive payload"),
+            SubscriptionData::ReactiveError(_)
+        ),
         "restrictive max_queries=0 limit must reject the reactive batch \
          (was BatchLimits::default() being used instead of query_limits?)"
     );
     assert!(
-        !payload_mentions_error(&out_default, "Too many queries"),
+        matches!(
+            decode_subscription_data(&out_default).expect("decode default payload"),
+            SubscriptionData::ReactiveSuccess(_)
+        ),
         "default limits must not trigger a query-count rejection"
     );
 }

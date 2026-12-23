@@ -2,7 +2,7 @@
 
 # V-lockfree — session pending_changepw_challenge: Mutex → ArcSwapOption (#417)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #417
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #417
 > (единственная замена из mutex-аудита): убрать
 > `parking_lot::Mutex<Option<PendingChangePwChallenge>>` из
 > `crates/shamir-connect/src/server/session.rs:131` в пользу lock-free

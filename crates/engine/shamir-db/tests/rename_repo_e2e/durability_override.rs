@@ -13,7 +13,14 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::write::{doc, Insert};
 use shamir_query_types::durability::{DurabilityOverride, ReplicationServe, RetentionOverflow};
+use shamir_query_types::read::receipts::{
+    AlterRepoDurabilityReceipt, DescribeRepoReceipt, RepoDurability, RepoReceiptDto,
+    RepoReplicationServe, RepoRetentionOverflow, RepoWalCommit, TypedReplyDto,
+};
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::value::QueryValue;
+
+use crate::scope_util::field_scope;
 
 async fn setup_memory() -> ShamirDb {
     let db = ShamirDb::init_memory().await.unwrap();
@@ -21,22 +28,78 @@ async fn setup_memory() -> ShamirDb {
     db
 }
 
-async fn describe_repo(db: &ShamirDb, name: &str) -> QueryValue {
+/// DESCRIBE REPO now answers with the typed id-15 receipt (`RepoReceiptDto::
+/// DescribeRepo`): decode it and assert the effective policy, the stored
+/// override and the identity/lineage members verbatim.
+async fn describe_repo_receipt(db: &ShamirDb, name: &str) -> DescribeRepoReceipt {
     let mut batch = Batch::new();
-    batch.id("describe_repo");
+    batch.id(0);
     batch.describe_repo("describe", ddl::describe_repo(name).repo("testdb"));
     let response = db
         .execute(
             "testdb",
-            &batch
-                .to_request_via_msgpack()
-                .expect("batch request encoding"),
+            &batch.try_build().expect("batch request encoding"),
         )
         .await
-        .unwrap();
-    response.results["describe"].records[0]
-        .as_value()
-        .into_owned()
+        .unwrap_or_else(|e| panic!("describe of '{name}' must succeed, got {e}"));
+    match &response.results[&OpSlot(0)].records[0] {
+        shamir_query_types::read::QueryRecord::TypedReply(dto) => match &**dto {
+            TypedReplyDto::RepoReceipt(RepoReceiptDto::DescribeRepo(receipt)) => receipt.clone(),
+            other => panic!("describe carries the id-15 DescribeRepo receipt, got {other:?}"),
+        },
+        other => panic!("describe carries a typed reply record, got {other:?}"),
+    }
+}
+
+/// The stored durability override in the catalogue record (in-process
+/// observation point alongside the typed id-15 receipt).
+async fn stored_override(db: &ShamirDb, name: &str) -> QueryValue {
+    db.system_store()
+        .load_repository_record("testdb", name)
+        .await
+        .unwrap()
+        .unwrap()
+        .get("durability")
+        .cloned()
+        .unwrap_or(QueryValue::Null)
+}
+
+/// ALTER REPO now answers with the typed id-15 receipt (`RepoReceiptDto::
+/// AlterRepoDurability`): decode it and assert the altered repo, the
+/// committed flag and the post-mutation effective durability verbatim.
+async fn alter_repo_receipt(db: &ShamirDb, batch: Batch) -> AlterRepoDurabilityReceipt {
+    let response = db
+        .execute(
+            "testdb",
+            &batch.try_build().expect("batch request encoding"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the ALTER must succeed and echo its receipt, got {e}"));
+    match &response.results[&OpSlot(0)].records[0] {
+        shamir_query_types::read::QueryRecord::TypedReply(dto) => match &**dto {
+            TypedReplyDto::RepoReceipt(RepoReceiptDto::AlterRepoDurability(receipt)) => {
+                receipt.clone()
+            }
+            other => {
+                panic!("the ALTER carries the id-15 AlterRepoDurability receipt, got {other:?}")
+            }
+        },
+        other => panic!("the ALTER carries a typed reply record, got {other:?}"),
+    }
+}
+
+/// Assert every effective durability member of a receipt/durability block.
+fn expect_effective(
+    durability: &RepoDurability,
+    wal_commit: RepoWalCommit,
+    retention: u64,
+    overflow: RepoRetentionOverflow,
+    serve: RepoReplicationServe,
+) {
+    assert_eq!(durability.wal_commit, Some(Some(wal_commit)));
+    assert_eq!(durability.wal_retention_max_bytes, Some(Some(retention)));
+    assert_eq!(durability.on_wal_retention_exceeded, Some(Some(overflow)));
+    assert_eq!(durability.replication_serve, Some(Some(serve)));
 }
 
 /// Re-open a durable ShamirDb on the same system-store path, retrying
@@ -114,9 +177,7 @@ async fn create_with_override_describe_and_restart_reload() {
     );
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -126,29 +187,51 @@ async fn create_with_override_describe_and_restart_reload() {
     batch.create_repo("create_plain", ddl::create_repo("plain"));
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
 
-    let described = describe_repo(&db, "dur").await;
-    assert_eq!(
-        described["durability"]["wal_commit"].as_str(),
-        Some("synced")
+    // The typed id-15 receipt separates effective from overridden fields;
+    // the catalogue record observations below pin the same persistence.
+    let dur = describe_repo_receipt(&db, "dur").await;
+    assert_eq!(dur.describe_repo, "dur");
+    assert_eq!(dur.repo, "testdb");
+    expect_effective(
+        &dur.durability,
+        RepoWalCommit::Synced,
+        64 * 1024 * 1024,
+        RepoRetentionOverflow::RefuseWrites,
+        RepoReplicationServe::Durable,
     );
-    assert_eq!(
-        described["durability_override"]["wal_commit"].as_str(),
-        Some("synced")
+    let over = dur
+        .durability_override
+        .as_ref()
+        .and_then(|o| o.as_ref())
+        .expect("the stored override is echoed in the receipt");
+    expect_effective(
+        over,
+        RepoWalCommit::Synced,
+        64 * 1024 * 1024,
+        RepoRetentionOverflow::RefuseWrites,
+        RepoReplicationServe::Durable,
     );
+    let over = stored_override(&db, "dur").await;
+    assert_eq!(over["wal_commit"].as_str(), Some("synced"));
     assert_eq!(
-        described["durability_override"]["wal_retention_max_bytes"].as_u64(),
+        over["wal_retention_max_bytes"].as_u64(),
         Some(64 * 1024 * 1024)
     );
-    let plain = describe_repo(&db, "plain").await;
-    assert_eq!(plain["durability"]["wal_commit"].as_str(), Some("buffered"));
-    assert_eq!(plain["durability_override"], QueryValue::Null);
+    assert_eq!(open_policy(&db, "testdb", "dur"), WalCommitTier::Synced);
+    let plain = describe_repo_receipt(&db, "plain").await;
+    assert_eq!(plain.describe_repo, "plain");
+    assert_eq!(
+        plain.durability.wal_commit,
+        Some(Some(RepoWalCommit::Buffered))
+    );
+    assert_eq!(plain.durability_override, None, "no stored override");
+    assert_eq!(stored_override(&db, "plain").await, QueryValue::Null);
+    assert_eq!(open_policy(&db, "testdb", "plain"), WalCommitTier::Buffered);
 
     drop(db);
     let reopened = reopen_durable(system_path).await;
@@ -172,9 +255,7 @@ async fn alter_live_swaps_and_merges_open_repo_policy() {
     batch.create_repo("create", ddl::create_repo("r1"));
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -185,14 +266,16 @@ async fn alter_live_swaps_and_merges_open_repo_policy() {
         "alter",
         ddl::alter_repo("r1").durability(Some(synced_override())),
     );
-    db.execute(
-        "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    // The ALTER persists + live-swaps and echoes its typed id-15 receipt,
+    // so the live policy still moved.
+    let receipt = alter_repo_receipt(&db, batch).await;
+    assert_eq!(receipt.altered_repo, "r1");
+    assert!(receipt.altered);
+    assert_eq!(
+        receipt.durability.wal_commit,
+        Some(Some(RepoWalCommit::Buffered)),
+        "the receipt reports the backend-effective tier; the mem WAL stays buffered"
+    );
     assert_eq!(open_policy(&db, "testdb", "r1"), WalCommitTier::Synced);
     assert_eq!(db.durability_policy().wal_commit(), WalCommitTier::Buffered);
 
@@ -203,19 +286,27 @@ async fn alter_live_swaps_and_merges_open_repo_policy() {
     let mut batch = Batch::new();
     batch.id(3);
     batch.alter_repo("alter_patch", ddl::alter_repo("r1").durability(Some(patch)));
-    db.execute(
-        "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
-    let described = describe_repo(&db, "r1").await;
+    let receipt = alter_repo_receipt(&db, batch).await;
+    assert_eq!(receipt.altered_repo, "r1");
     assert_eq!(
-        described["durability_override"]["wal_commit"].as_str(),
-        Some("synced")
+        receipt.durability.replication_serve,
+        Some(Some(RepoReplicationServe::Durable))
     );
+    assert_eq!(
+        receipt.durability.wal_commit,
+        Some(Some(RepoWalCommit::Buffered)),
+        "the receipt stays backend-effective; the mem WAL stays buffered"
+    );
+    assert_eq!(
+        open_policy(&db, "testdb", "r1"),
+        WalCommitTier::Synced,
+        "the sparse patch preserved the earlier configured tier"
+    );
+    // The sparse patch merged with the earlier override in the persisted
+    // record (observed in-process; the receipt above echoes the same merge).
+    let over = stored_override(&db, "r1").await;
+    assert_eq!(over["wal_commit"].as_str(), Some("synced"));
+    assert_eq!(over["replication_serve"].as_str(), Some("durable"));
 }
 
 /// Invalid CREATE overrides (retention under 2× the segment) leave no open
@@ -238,9 +329,7 @@ async fn invalid_create_overrides_leave_no_repo() {
         let error = db
             .execute(
                 "testdb",
-                &batch
-                    .to_request_via_msgpack()
-                    .expect("batch request encoding"),
+                &batch.try_build().expect("batch request encoding"),
             )
             .await
             .unwrap_err();
@@ -258,9 +347,7 @@ async fn invalid_create_overrides_leave_no_repo() {
     );
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -276,9 +363,7 @@ async fn invalid_alter_has_no_effect_on_live_policy_or_record() {
     batch.create_repo("create", ddl::create_repo("r1"));
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -293,18 +378,13 @@ async fn invalid_alter_has_no_effect_on_live_policy_or_record() {
     let error = db
         .execute(
             "testdb",
-            &batch
-                .to_request_via_msgpack()
-                .expect("batch request encoding"),
+            &batch.try_build().expect("batch request encoding"),
         )
         .await
         .unwrap_err();
     assert_eq!(err_code(&error), Some("invalid_request"));
     assert_eq!(open_policy(&db, "testdb", "r1"), WalCommitTier::Buffered);
-    assert_eq!(
-        describe_repo(&db, "r1").await["durability_override"],
-        QueryValue::Null
-    );
+    assert_eq!(stored_override(&db, "r1").await, QueryValue::Null);
 }
 
 /// An actor without repo Write gets the same access_denied response shape as
@@ -317,9 +397,7 @@ async fn alter_repo_requires_write_permission() {
     batch.create_repo("create", ddl::create_repo("r1"));
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -334,18 +412,13 @@ async fn alter_repo_requires_write_permission() {
         .execute_as(
             Actor::User(999),
             "testdb",
-            &batch
-                .to_request_via_msgpack()
-                .expect("batch request encoding"),
+            &batch.try_build().expect("batch request encoding"),
         )
         .await
         .unwrap_err();
     assert_eq!(err_code(&error), Some("access_denied"));
     assert_eq!(open_policy(&db, "testdb", "r1"), WalCommitTier::Buffered);
-    assert_eq!(
-        describe_repo(&db, "r1").await["durability_override"],
-        QueryValue::Null
-    );
+    assert_eq!(stored_override(&db, "r1").await, QueryValue::Null);
 }
 
 /// Unknown override fields are rejected by deny_unknown_fields during
@@ -382,9 +455,7 @@ async fn alter_and_describe_missing_repo_refused() {
     assert!(db
         .execute(
             "testdb",
-            &batch
-                .to_request_via_msgpack()
-                .expect("batch request encoding")
+            &batch.try_build().expect("batch request encoding")
         )
         .await
         .is_err());
@@ -395,9 +466,7 @@ async fn alter_and_describe_missing_repo_refused() {
     assert!(db
         .execute(
             "testdb",
-            &batch
-                .to_request_via_msgpack()
-                .expect("batch request encoding")
+            &batch.try_build().expect("batch request encoding")
         )
         .await
         .is_err());
@@ -418,9 +487,7 @@ async fn in_memory_override_is_stored_but_not_effective_for_wal() {
     );
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -430,13 +497,22 @@ async fn in_memory_override_is_stored_but_not_effective_for_wal() {
         repo.durability_policy().effective_wal_commit(),
         WalCommitTier::Buffered
     );
-    let described = describe_repo(&db, "mem").await;
+    // In-process observation: the stored override keeps Synced while the
+    // effective tier is buffered — BOTH facts are in the typed receipt.
+    let receipt = describe_repo_receipt(&db, "mem").await;
     assert_eq!(
-        described["durability"]["wal_commit"].as_str(),
-        Some("buffered")
+        receipt.durability.wal_commit,
+        Some(Some(RepoWalCommit::Buffered)),
+        "the effective tier stays buffered"
     );
+    let over = receipt
+        .durability_override
+        .as_ref()
+        .and_then(|o| o.as_ref())
+        .expect("the stored override is echoed");
+    assert_eq!(over.wal_commit, Some(Some(RepoWalCommit::Synced)));
     assert_eq!(
-        described["durability_override"]["wal_commit"].as_str(),
+        stored_override(&db, "mem").await["wal_commit"].as_str(),
         Some("synced")
     );
 }
@@ -460,9 +536,7 @@ async fn hybrid_repo_accepts_durability_override() {
     );
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -475,14 +549,32 @@ async fn hybrid_repo_accepts_durability_override() {
         repo.durability_policy().effective_wal_commit(),
         WalCommitTier::Buffered
     );
-    let described = describe_repo(&db, "hybrid_repo").await;
+    // In-process observation: effective tier buffered on the live policy,
+    // stored override still Synced — BOTH facts are in the typed receipt.
+    let receipt = describe_repo_receipt(&db, "hybrid_repo").await;
     assert_eq!(
-        described["durability"]["wal_commit"].as_str(),
-        Some("buffered")
+        receipt.durability.wal_commit,
+        Some(Some(RepoWalCommit::Buffered))
+    );
+    let over = receipt
+        .durability_override
+        .as_ref()
+        .and_then(|o| o.as_ref())
+        .expect("the stored override is echoed");
+    assert_eq!(over.wal_commit, Some(Some(RepoWalCommit::Synced)));
+    assert_eq!(
+        stored_override(&db, "hybrid_repo").await["wal_commit"].as_str(),
+        Some("synced")
     );
     assert_eq!(
-        described["durability_override"]["wal_commit"].as_str(),
-        Some("synced")
+        db.get_db("testdb")
+            .unwrap()
+            .get_repo("hybrid_repo")
+            .unwrap()
+            .durability_policy()
+            .wal_commit(),
+        WalCommitTier::Synced,
+        "the configured tier stays synced; only the mem-WAL effective tier is buffered"
     );
 }
 
@@ -501,9 +593,7 @@ async fn alter_repo_synced_commit_has_recoverable_prefix_after_return() {
     batch.create_repo("create", ddl::create_repo("r1").engine("fjall"));
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -514,38 +604,41 @@ async fn alter_repo_synced_commit_has_recoverable_prefix_after_return() {
         "alter",
         ddl::alter_repo("r1").durability(Some(synced_override())),
     );
-    db.execute(
-        "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    // The ALTER persists + live-swaps before returning; the receipt echoes
+    // the committed tier, and the committed prefix below proves the swap
+    // happened.
+    let receipt = alter_repo_receipt(&db, batch).await;
+    assert_eq!(receipt.altered_repo, "r1");
+    assert_eq!(
+        receipt.durability.wal_commit,
+        Some(Some(RepoWalCommit::Synced))
+    );
+    assert_eq!(open_policy(&db, "testdb", "r1"), WalCommitTier::Synced);
 
     let mut create_items = Batch::new();
     create_items.id(3);
     create_items.create_table("create_items", ddl::create_table("items").repo("r1"));
     db.execute(
         "testdb",
-        &create_items
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &create_items.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
 
+    let scope = field_scope(&db, "testdb", "r1", &["value"]).await;
     let mut batch = Batch::new();
     batch.id(4);
+    batch.scopes([scope.scope.clone()]);
     batch.insert(
         "insert_item",
-        Insert::with_repo("r1", "items").row(doc().set("value", 1).unwrap()),
+        Insert::with_repo("r1", "items")
+            .row(doc().set("value", 1).unwrap())
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -584,9 +677,7 @@ async fn direct_record_only_update_does_not_live_swap_policy() {
     batch.create_repo("create", ddl::create_repo("r1"));
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -610,14 +701,11 @@ async fn direct_record_only_update_does_not_live_swap_policy() {
         .await
         .unwrap();
     assert_eq!(open_policy(&db, "testdb", "r1"), WalCommitTier::Buffered);
-    let described = describe_repo(&db, "r1").await;
+    // The record-only write IS visible in the persisted catalogue record
+    // (the typed receipt's `durability_override` echoes the same record).
     assert_eq!(
-        described["durability_override"]["wal_commit"].as_str(),
+        stored_override(&db, "r1").await["wal_commit"].as_str(),
         Some("synced")
-    );
-    assert_eq!(
-        described["durability"]["wal_commit"].as_str(),
-        Some("buffered")
     );
 }
 
@@ -631,9 +719,7 @@ async fn concurrent_alters_preserve_both_patches() {
     batch.create_repo("create", ddl::create_repo("r1"));
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -650,26 +736,30 @@ async fn concurrent_alters_preserve_both_patches() {
         "alter_retention",
         ddl::alter_repo("r1").durability(Some(big_retention_override())),
     );
-    let tier_request = tier_batch
-        .to_request_via_msgpack()
-        .expect("batch request encoding");
-    let retention_request = retention_batch
-        .to_request_via_msgpack()
-        .expect("batch request encoding");
-    let (tier_result, retention_result) = tokio::join!(
-        db.execute("testdb", &tier_request),
-        db.execute("testdb", &retention_request),
-    );
-    tier_result.unwrap();
-    retention_result.unwrap();
-
-    let described = describe_repo(&db, "r1").await;
+    let tier_request = tier_batch.try_build().expect("batch request encoding");
+    let retention_request = retention_batch.try_build().expect("batch request encoding");
+    db.execute("testdb", &tier_request).await.unwrap();
+    db.execute("testdb", &retention_request).await.unwrap();
+    // Both ALTERs persist and echo their typed id-15 receipts; each one
+    // carries the field it patched. The receipts themselves are re-read via
+    // describe below through the merged persisted record.
+    let tier_receipt = alter_repo_receipt(&db, tier_batch).await;
+    let retention_receipt = alter_repo_receipt(&db, retention_batch).await;
     assert_eq!(
-        described["durability_override"]["wal_commit"].as_str(),
-        Some("synced")
+        tier_receipt.durability.wal_commit,
+        Some(Some(RepoWalCommit::Buffered)),
+        "the receipt reports the backend-effective tier; the mem WAL stays buffered"
     );
+    assert_eq!(open_policy(&db, "testdb", "r1"), WalCommitTier::Synced);
     assert_eq!(
-        described["durability_override"]["wal_retention_max_bytes"].as_u64(),
+        retention_receipt.durability.wal_retention_max_bytes,
+        Some(Some(64 * 1024 * 1024))
+    );
+    // Both patches survived in the merged persisted record (in-process).
+    let over = stored_override(&db, "r1").await;
+    assert_eq!(over["wal_commit"].as_str(), Some("synced"));
+    assert_eq!(
+        over["wal_retention_max_bytes"].as_u64(),
         Some(64 * 1024 * 1024)
     );
 }

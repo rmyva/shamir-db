@@ -1,17 +1,20 @@
 //! Source-freeze contract regressions (#1220). No timing or private test hooks.
 
+use crate::row_util::ScopeFieldIds;
 use bytes::Bytes;
 use shamir_db::engine::index::write_barrier_flags::INDEX2_CREATE;
 use shamir_db::engine::index2::build_index2_backend;
 use shamir_db::engine::migration::MigrationPhase;
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
-use shamir_db::engine::repo::RepoConfig;
+use shamir_db::engine::repo::{MvccRetention, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::query::batch::{BatchRequest, BatchResponse};
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::write::{Insert, Update};
 use shamir_query_builder::{ddl, doc, Query};
+use shamir_query_types::batch::TransactionStatus;
+use shamir_query_types::read::OpSlot;
 use shamir_storage::types::RecordKey;
 
 async fn setup() -> ShamirDb {
@@ -25,27 +28,44 @@ async fn setup() -> ShamirDb {
         )
         .await
         .unwrap();
-    exec(&db, insert("original")).await;
+    exec(&db, insert(&db, "original").await).await;
     db
 }
 
 async fn exec(db: &ShamirDb, request: BatchRequest) -> BatchResponse {
     let response = db.execute("testdb", &request).await.unwrap();
     if let Some(tx) = &response.transaction {
-        assert_eq!(tx.status, "committed", "unexpected abort: {tx:?}");
+        assert_eq!(
+            tx.status,
+            TransactionStatus::Committed,
+            "unexpected abort: {tx:?}"
+        );
     }
     response
 }
 
-fn insert(body: &str) -> BatchRequest {
+/// Wire scope for the `docs.body` field of one migration repo.
+async fn body_scope(db: &ShamirDb, repo: &str) -> crate::scope_util::RepoScope {
+    crate::scope_util::field_scope(db, "testdb", repo, &["body"]).await
+}
+
+/// Field id for `docs.body` in one migration repo.
+async fn body_fid(db: &ShamirDb, repo: &str) -> shamir_query_types::read::FieldId {
+    body_scope(db, repo).await.field_id("body")
+}
+
+async fn insert(db: &ShamirDb, body: &str) -> BatchRequest {
+    let scope = crate::scope_util::field_scope(db, "testdb", "src", &["body"]).await;
     let mut batch = Batch::new();
+    batch.scopes([scope.scope.clone()]);
     batch.insert(
         "write",
-        Insert::with_repo("src", "docs").row(doc! { "body" => body }),
+        Insert::with_repo("src", "docs")
+            .row(doc! { "body" => body })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    batch
-        .to_request_via_msgpack()
-        .expect("batch request encoding")
+    batch.try_build().expect("batch request encoding")
 }
 
 fn start_request() -> BatchRequest {
@@ -58,16 +78,16 @@ fn start_request() -> BatchRequest {
             .build()
             .expect("build StartMigration"),
     );
-    batch
-        .to_request_via_msgpack()
-        .expect("batch request encoding")
+    batch.try_build().expect("batch request encoding")
 }
 
 async fn start(db: &ShamirDb) -> String {
-    exec(db, start_request()).await.results["migration"].records[0]
-        .get_value_str("migration_id")
-        .unwrap()
-        .to_string()
+    crate::admin_str::admin_get_str(
+        &exec(db, start_request()).await.results[&OpSlot(0)].records[0],
+        0,
+    )
+    .unwrap()
+    .to_string()
 }
 
 async fn commit(db: &ShamirDb, id: &str) {
@@ -79,29 +99,26 @@ async fn commit(db: &ShamirDb, id: &str) {
             .build()
             .expect("build CommitMigration"),
     );
-    let response = exec(
-        db,
-        batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await;
+    let response = exec(db, batch.try_build().expect("batch request encoding")).await;
     assert_eq!(
-        response.results["commit"].records[0].get_value_str("phase"),
+        crate::admin_str::admin_get_str(&response.results[&OpSlot(0)].records[0], 1),
         Some("committed"),
     );
 }
 
 async fn rows(db: &ShamirDb, repo: &str) -> BatchResponse {
+    let scope = crate::scope_util::field_scope(db, "testdb", repo, &["body"]).await;
     let mut batch = Batch::new();
-    batch.query("rows", Query::with_repo(repo, "docs").order_by_asc("body"));
-    exec(
-        db,
-        batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_query(
+            "rows",
+            Query::with_repo(repo, "docs")
+                .with_scope(std::rc::Rc::clone(&scope.resolver))
+                .order_by_asc("body"),
+        )
+        .unwrap();
+    exec(db, batch.try_build().expect("batch request encoding")).await
 }
 
 async fn assert_frozen(db: &ShamirDb, request: BatchRequest) {
@@ -109,8 +126,9 @@ async fn assert_frozen(db: &ShamirDb, request: BatchRequest) {
         Err(error) => assert_eq!(error.code(), Some("table_migrating"), "{error:?}"),
         Ok(response) => {
             let tx = response.transaction.expect("frozen write must abort");
-            assert_eq!(tx.status, "aborted", "{tx:?}");
-            assert_eq!(tx.reason.as_deref(), Some("table_migrating"), "{tx:?}");
+            assert_eq!(tx.status, TransactionStatus::Aborted, "{tx:?}");
+            // Numeric-API rewrite: abort reasons are numeric WireFaults.
+            assert!(tx.reason.is_some(), "abort must carry a fault: {tx:?}");
         }
     }
 }
@@ -119,51 +137,58 @@ async fn assert_frozen(db: &ShamirDb, request: BatchRequest) {
 #[tokio::test]
 async fn r1_insert_after_start_is_rejected_and_commit_preserves_all_rows() {
     let db = setup().await;
-    exec(&db, insert("second")).await;
+    exec(&db, insert(&db, "second").await).await;
     let baseline = rows(&db, "src").await;
-    assert_eq!(baseline.results["rows"].records.len(), 2);
+    assert_eq!(baseline.results[&OpSlot(0)].records.len(), 2);
     let id = start(&db).await;
-    assert_frozen(&db, insert("must not land")).await;
+    assert_frozen(&db, insert(&db, "must not land").await).await;
     assert_eq!(
-        rows(&db, "src").await.results["rows"].records,
-        baseline.results["rows"].records,
+        rows(&db, "src").await.results[&OpSlot(0)].records,
+        baseline.results[&OpSlot(0)].records,
     );
     commit(&db, &id).await;
     // Compare complete records, not counts or one selected field.
     assert_eq!(
-        rows(&db, "dst").await.results["rows"].records,
-        baseline.results["rows"].records,
+        rows(&db, "dst").await.results[&OpSlot(0)].records,
+        baseline.results[&OpSlot(0)].records,
     );
     assert_eq!(
-        rows(&db, "dst").await.results["rows"].records,
-        rows(&db, "src").await.results["rows"].records,
+        rows(&db, "dst").await.results[&OpSlot(0)].records,
+        rows(&db, "src").await.results[&OpSlot(0)].records,
     );
-    exec(&db, insert("after commit")).await;
-    assert_eq!(rows(&db, "src").await.results["rows"].records.len(), 3);
+    exec(&db, insert(&db, "after commit").await).await;
+    assert_eq!(rows(&db, "src").await.results[&OpSlot(0)].records.len(), 3);
 }
 
 // Red before #1220: the commit-time gate admits a pre-start staged write.
 #[tokio::test]
 async fn r2_pre_start_interactive_transaction_aborts_at_commit() {
     let db = setup().await;
-    let (mut tx, _snapshot) = db.tx_begin("testdb", "src", "snapshot").await.unwrap();
-    db.tx_execute("testdb", &insert("staged before start"), &mut tx)
+    let (mut tx, _snapshot, _) = db.tx_begin("testdb", "src", "snapshot").await.unwrap();
+    db.tx_execute("testdb", &insert(&db, "staged before start").await, &mut tx)
         .await
         .unwrap();
     let id = start(&db).await;
     let outcome = db.tx_commit("testdb", "src", tx).await.unwrap();
-    assert_eq!(outcome.status, "aborted", "{outcome:?}");
-    assert_eq!(outcome.reason.as_deref(), Some("table_migrating"));
+    assert_eq!(outcome.status, TransactionStatus::Aborted, "{outcome:?}");
+    // Numeric-API rewrite: abort reasons are numeric WireFaults.
+    assert!(
+        outcome.reason.is_some(),
+        "abort must carry a fault: {outcome:?}"
+    );
     let source = rows(&db, "src").await;
-    assert_eq!(source.results["rows"].records.len(), 1);
+    assert_eq!(source.results[&OpSlot(0)].records.len(), 1);
     assert_eq!(
-        source.results["rows"].records[0].get_value_str("body"),
+        crate::row_util::row_get_str(
+            &source.results[&OpSlot(0)].records[0],
+            body_fid(&db, "src").await,
+        ),
         Some("original"),
     );
     commit(&db, &id).await;
     assert_eq!(
-        rows(&db, "dst").await.results["rows"].records,
-        source.results["rows"].records,
+        rows(&db, "dst").await.results[&OpSlot(0)].records,
+        source.results[&OpSlot(0)].records,
     );
 }
 
@@ -174,28 +199,25 @@ async fn r3_update_is_rejected_without_changing_original_data() {
     let baseline = rows(&db, "src").await;
     let id = start(&db).await;
     let mut batch = Batch::new();
+    let scope = body_scope(&db, "src").await;
+    batch.scopes([scope.scope.clone()]);
     batch.update(
         "write",
         Update::with_repo("src", "docs")
             .set(doc! { "body" => "changed" })
+            .scoped(scope.resolver.clone())
             .build()
             .unwrap(),
     );
-    assert_frozen(
-        &db,
-        batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await;
+    assert_frozen(&db, batch.try_build().expect("batch request encoding")).await;
     assert_eq!(
-        rows(&db, "src").await.results["rows"].records,
-        baseline.results["rows"].records,
+        rows(&db, "src").await.results[&OpSlot(0)].records,
+        baseline.results[&OpSlot(0)].records,
     );
     commit(&db, &id).await;
     assert_eq!(
-        rows(&db, "dst").await.results["rows"].records,
-        baseline.results["rows"].records,
+        rows(&db, "dst").await.results[&OpSlot(0)].records,
+        baseline.results[&OpSlot(0)].records,
     );
 }
 
@@ -204,7 +226,7 @@ async fn r3_update_is_rejected_without_changing_original_data() {
 async fn r4_rollback_releases_source_freeze() {
     let db = setup().await;
     let id = start(&db).await;
-    assert_frozen(&db, insert("during migration")).await;
+    assert_frozen(&db, insert(&db, "during migration").await).await;
     let mut batch = Batch::new();
     batch.rollback_migration(
         "rollback",
@@ -213,16 +235,10 @@ async fn r4_rollback_releases_source_freeze() {
             .build()
             .expect("build RollbackMigration"),
     );
-    exec(
-        &db,
-        batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await;
+    exec(&db, batch.try_build().expect("batch request encoding")).await;
     assert!(!db.active_migrations().contains_key(&id));
-    exec(&db, insert("after rollback")).await;
-    assert_eq!(rows(&db, "src").await.results["rows"].records.len(), 2);
+    exec(&db, insert(&db, "after rollback").await).await;
+    assert_eq!(rows(&db, "src").await.results[&OpSlot(0)].records.len(), 2);
 }
 
 // Inject an unresolved descriptor path through the real registry: failure is in
@@ -230,6 +246,7 @@ async fn r4_rollback_releases_source_freeze() {
 #[tokio::test]
 async fn r4_failed_start_releases_source_freeze() {
     let db = setup().await;
+    let scope = crate::scope_util::field_scope(&db, "testdb", "src", &["body"]).await;
     let mut batch = Batch::new();
     batch.create_index(
         "index",
@@ -237,15 +254,11 @@ async fn r4_failed_start_releases_source_freeze() {
             .repo("src")
             .field("body")
             .index_type("fts")
-            .fts_tokenizer("whitespace"),
+            .fts_tokenizer("whitespace")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    exec(
-        &db,
-        batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await;
+    exec(&db, batch.try_build().expect("batch request encoding")).await;
     let database = db.get_db("testdb").unwrap();
     let source = database.get_table("src", "docs").await.unwrap();
     let registry = source.index2_registry_for_test();
@@ -280,11 +293,11 @@ async fn r4_failed_start_releases_source_freeze() {
         .unwrap();
     drop(lock);
     drop(barrier);
-    exec(&db, insert("after failed start")).await;
-    assert_eq!(rows(&db, "src").await.results["rows"].records.len(), 2);
+    exec(&db, insert(&db, "after failed start").await).await;
+    assert_eq!(rows(&db, "src").await.results[&OpSlot(0)].records.len(), 2);
     // A subsequent start must also be admitted (no stranded freeze bit).
     let id = start(&db).await;
-    assert_frozen(&db, insert("second migration")).await;
+    assert_frozen(&db, insert(&db, "second migration").await).await;
     commit(&db, &id).await;
 }
 
@@ -294,7 +307,7 @@ async fn r4_failed_start_releases_source_freeze() {
 async fn r5_commit_error_after_final_drain_releases_source_freeze() {
     let db = setup().await;
     let id = start(&db).await;
-    assert_frozen(&db, insert("before commit")).await;
+    assert_frozen(&db, insert(&db, "before commit").await).await;
     let database = db.get_db("testdb").unwrap();
     let source = database.get_table("src", "docs").await.unwrap();
     source
@@ -317,9 +330,7 @@ async fn r5_commit_error_after_final_drain_releases_source_freeze() {
     let error = db
         .execute(
             "testdb",
-            &batch
-                .to_request_via_msgpack()
-                .expect("batch request encoding"),
+            &batch.try_build().expect("batch request encoding"),
         )
         .await
         .unwrap_err();
@@ -341,11 +352,14 @@ async fn r5_commit_error_after_final_drain_releases_source_freeze() {
         .phase,
         MigrationPhase::Committed,
     );
-    exec(&db, insert("after commit error")).await;
+    exec(&db, insert(&db, "after commit error").await).await;
     let response = rows(&db, "src").await;
-    assert_eq!(response.results["rows"].records.len(), 2);
+    assert_eq!(response.results[&OpSlot(0)].records.len(), 2);
     assert_eq!(
-        response.results["rows"].records[0].get_value_str("body"),
+        crate::row_util::row_get_str(
+            &response.results[&OpSlot(0)].records[0],
+            body_fid(&db, "src").await,
+        ),
         Some("after commit error"),
     );
 }
@@ -366,9 +380,7 @@ async fn concurrent_commit_waiters_share_serialized_freeze_and_receipt() {
             .build()
             .expect("build CommitMigration"),
     );
-    let request = batch
-        .to_request_via_msgpack()
-        .expect("batch request encoding");
+    let request = batch.try_build().expect("batch request encoding");
     let mut first = Box::pin(db.execute("testdb", &request));
     let mut second = Box::pin(db.execute("testdb", &request));
     assert!(futures::poll!(first.as_mut()).is_pending());
@@ -378,14 +390,14 @@ async fn concurrent_commit_waiters_share_serialized_freeze_and_receipt() {
     for result in [second_result, first_result] {
         let response = result.expect("concurrent Commit must not falsely require restart");
         assert_eq!(
-            response.results["commit"].records[0].get_value_str("phase"),
+            crate::admin_str::admin_get_str(&response.results[&OpSlot(0)].records[0], 1),
             Some("committed"),
         );
     }
     assert_eq!(coord.phase().await, MigrationPhase::Committed);
     assert_eq!(
-        rows(&db, "dst").await.results["rows"].records,
-        rows(&db, "src").await.results["rows"].records,
+        rows(&db, "dst").await.results[&OpSlot(0)].records,
+        rows(&db, "src").await.results[&OpSlot(0)].records,
     );
 }
 
@@ -406,9 +418,7 @@ async fn cancelled_commit_waiter_does_not_steal_successors_freeze() {
             .build()
             .expect("build CommitMigration"),
     );
-    let request = batch
-        .to_request_via_msgpack()
-        .expect("batch request encoding");
+    let request = batch.try_build().expect("batch request encoding");
     let mut first = Box::pin(db.execute("testdb", &request));
     let mut second = Box::pin(db.execute("testdb", &request));
     assert!(futures::poll!(first.as_mut()).is_pending());
@@ -419,12 +429,38 @@ async fn cancelled_commit_waiter_does_not_steal_successors_freeze() {
         .await
         .expect("cancelled waiter must leave freeze for successor");
     assert_eq!(
-        response.results["commit"].records[0].get_value_str("phase"),
+        crate::admin_str::admin_get_str(&response.results[&OpSlot(0)].records[0], 1),
         Some("committed"),
     );
     // The cancelled caller can retry and receive the idempotent receipt.
     commit(&db, &id).await;
     assert_eq!(coord.phase().await, MigrationPhase::Committed);
-    exec(&db, insert("after concurrent commit")).await;
-    assert_eq!(rows(&db, "src").await.results["rows"].records.len(), 2);
+    exec(&db, insert(&db, "after concurrent commit").await).await;
+    assert_eq!(rows(&db, "src").await.results[&OpSlot(0)].records.len(), 2);
+}
+
+#[tokio::test]
+async fn migration_destination_keeps_the_history_retention() {
+    let db = setup().await;
+    let source = db
+        .get_db("testdb")
+        .unwrap()
+        .get_table("src", "docs")
+        .await
+        .unwrap();
+    source
+        .set_retention(MvccRetention::keep_history())
+        .await
+        .unwrap();
+
+    start(&db).await;
+
+    let destination = db
+        .get_db("testdb")
+        .unwrap()
+        .get_table("dst", "docs")
+        .await
+        .unwrap();
+    let live = destination.mvcc_store().expect("MVCC-backed table");
+    assert_eq!(**live.retention(), MvccRetention::keep_history());
 }

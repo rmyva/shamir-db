@@ -1,21 +1,29 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use shamir_collections::TFxSet;
 use shamir_engine_query::query::filter::read_budget::{QueryMetrics, QueryOp};
-use shamir_query_types::batch::{ResultEncoding, VisibilityWait};
+#[cfg(test)]
+use shamir_query_types::batch::ResultEncoding;
+use shamir_query_types::batch::VisibilityWait;
 use shamir_query_types::filter::Filter;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::subscription_wire::{SubscriptionResultValue, UnsubscribeGrant};
 use shamir_storage::error::DbError;
-use shamir_tx::CancelState;
 use shamir_types::access::{Actor, ResourcePath};
 use shamir_types::core::interner::Interner;
-use shamir_types::types::common::{new_map, TMap};
+use shamir_types::core::own_frame::on_heap;
+use shamir_types::types::common::TMap;
 use shamir_types::types::value::QueryValue;
 
 use crate::query::batch::authorized::table_unavailable;
 use crate::query::batch::exec_scope::ExecScope;
-use crate::query::batch::executor_traits::{AdminExecutor, BatchResolver, FunctionInvoker};
-use crate::query::batch::{BatchError, BatchOp, QueryEntry};
-use crate::query::filter::FilterContext;
+use crate::query::batch::executor_traits::{
+    AdminExecutor, BatchResolver, CommitClaim, FunctionInvoker,
+};
+use crate::query::batch::{BatchError, BatchOp, CallInputs, QueryEntry};
+use crate::query::filter::{FilterContext, Producers};
 use crate::query::read::QueryResult;
 use crate::query::shapes::ShapeKey;
 use crate::query::TableRef;
@@ -45,16 +53,15 @@ pub struct QueryRunner<'a> {
     pub db_name: &'a str,
     /// Current nesting depth (0 at the public entry).
     pub depth: usize,
-    /// Injected `$param` bindings for this execution scope.
-    pub params: &'a TMap<String, QueryValue>,
-    /// Result row encoding requested by the client. `Name` (default) =
-    /// server de-interns to name-keyed `QueryValue`; `Id` = server
-    /// returns raw id-keyed storage msgpack (client de-interns).
-    pub result_encoding: ResultEncoding,
+    /// Injected `$param` bindings for this execution scope, keyed by
+    /// binding slot.
+    pub params: &'a TMap<u64, QueryValue>,
     /// Shared execution budget, consulted at the existing cooperative
     /// checkpoints and borrowed by every nested `Batch`/`ForEach` body.
     /// The borrow is bounded by this runner's execution lifetime.
     pub scope: &'a ExecScope,
+    /// Dictionaries of the repositories behind this op's `resolved_refs`.
+    pub producers: Option<Arc<Producers>>,
     /// Canonical shape of the data op this runner executes, recorded once
     /// the table and interner are resolved. Never cleared: both call sites
     /// (`run` and `execute_plan`) construct one runner per op, so exactly one
@@ -156,12 +163,11 @@ impl<'a> QueryRunner<'a> {
     /// Independent effects cannot be rolled back by the outer batch. Claim
     /// the same state as the commit driver and keep it for the whole request.
     fn protect_independent_effects(&self) -> Result<(), BatchError> {
-        if let Some(handle) = self.scope.cancel_handle() {
-            if !handle.try_commit() && handle.state() != CancelState::Committing {
-                return Err(BatchError::Cancelled);
-            }
-        }
-        Ok(())
+        self.commit_claim().claim()
+    }
+
+    fn commit_claim(&self) -> CommitClaim {
+        CommitClaim::new(self.scope.cancel_handle().cloned())
     }
 
     /// Execute a single query entry.
@@ -184,7 +190,7 @@ impl<'a> QueryRunner<'a> {
         &mut self,
         alias: &str,
         entry: &QueryEntry,
-        resolved_refs: &TMap<String, QueryResult>,
+        resolved_refs: &TMap<OpSlot, QueryResult>,
         wait: Option<shamir_query_types::batch::VisibilityWait>,
     ) -> Result<QueryResult, BatchError> {
         if let Some(position) = crate::query::batch::receipts::required(entry) {
@@ -194,9 +200,8 @@ impl<'a> QueryRunner<'a> {
         let entry = inherited.as_ref();
         // Sub-batch — recurse rather than delegating to AdminExecutor.
         if let BatchOp::Batch(_) = &entry.op {
-            return self
-                .run_sub_batch_arm(alias, entry, resolved_refs, wait)
-                .await;
+            // Heap-pinned: debug-build future size (nested-batch recursion).
+            return on_heap(|| self.run_sub_batch_arm(alias, entry, resolved_refs, wait)).await;
         }
 
         // ForEach loop (Epic04/B, #653) — recursive K-times execution,
@@ -204,20 +209,19 @@ impl<'a> QueryRunner<'a> {
         // invoked in a loop instead of once. See
         // `docs/dev-artifacts/design/oql-04-loops-foreach-adr.md`.
         if let BatchOp::ForEach(_) = &entry.op {
-            return self
-                .run_for_each_arm(alias, entry, resolved_refs, wait)
-                .await;
+            // Heap-pinned: debug-build future size (ForEach re-executes sub-batches).
+            return on_heap(|| self.run_for_each_arm(alias, entry, resolved_refs, wait)).await;
         }
 
         // Admin ops — delegate to AdminExecutor (no tx).
         if entry.op.is_admin() {
             return match self.admin {
-                Some(executor) => {
-                    if entry.op.is_write() {
-                        self.protect_independent_effects()?;
-                    }
-                    executor.execute_admin(&entry.op).await
+                Some(executor) if entry.op.is_write() => {
+                    executor
+                        .execute_admin_claiming(&entry.op, self.commit_claim())
+                        .await
                 }
+                Some(executor) => executor.execute_admin(&entry.op).await,
                 None => Err(BatchError::QueryError {
                     alias: alias.to_string(),
                     message: "Admin operations not supported in this context".to_string(),
@@ -248,7 +252,14 @@ impl<'a> QueryRunner<'a> {
             return match self.invoker {
                 Some(inv) => {
                     self.protect_independent_effects()?;
-                    inv.invoke_call(call_op, &self.actor, resolved_refs).await
+                    let inputs = CallInputs::new(
+                        alias,
+                        resolved_refs,
+                        self.params,
+                        self.resolver.scalar_resolver(),
+                    )
+                    .with_producers(self.producers.clone());
+                    inv.invoke_call(call_op, &self.actor, &inputs).await
                 }
                 None => Err(BatchError::QueryError {
                     alias: alias.to_string(),
@@ -265,21 +276,29 @@ impl<'a> QueryRunner<'a> {
         // constructed. Real activation happens in the server handler.
         if let BatchOp::Subscribe(op) = &entry.op {
             for src in &op.subscribe {
-                if let Err(error) = self.resolver.resolve(&src.table).await {
+                let table = match self.resolver.resolve(&src.table).await {
+                    Ok(table) => table,
                     // One unavailable source refuses the whole op BEFORE the
                     // grant map / subscription id below. Preserve missing
                     // parent errors; a missing table within an existing repo
                     // uses the canonical table refusal.
-                    if matches!(&error, DbError::NotFound(_))
-                        && self.resolver.resolve_repo(&src.table.repo).await.is_ok()
-                    {
-                        return Err(table_unavailable());
+                    Err(error) => {
+                        if matches!(&error, DbError::NotFound(_))
+                            && self.resolver.resolve_repo(&src.table.repo).await.is_ok()
+                        {
+                            return Err(table_unavailable());
+                        }
+                        return Err(BatchError::QueryError {
+                            alias: alias.to_string(),
+                            message: format!("table not found: {}", src.table),
+                            code: Some("table_not_found".to_string()),
+                        });
                     }
-                    return Err(BatchError::QueryError {
-                        alias: alias.to_string(),
-                        message: format!("table not found: {}", src.table),
-                        code: Some("table_not_found".to_string()),
-                    });
+                };
+                if !self.resolver.name_still_authorized(&src.table, &table) {
+                    self.resolver
+                        .authorize_moved_name(&src.table, &table)
+                        .await?;
                 }
             }
 
@@ -307,21 +326,24 @@ impl<'a> QueryRunner<'a> {
                 }
             }
 
-            let mut grant_map = new_map();
-            grant_map.insert("subscription_grant".to_string(), QueryValue::Bool(true));
-            grant_map.insert(
-                "sources_count".to_string(),
-                QueryValue::Int(op.subscribe.len() as i64),
-            );
-            return Ok(QueryResult::with_value(QueryValue::Map(grant_map)));
+            // No valid pre-activation representation exists in the current
+            // wire DTO: `SubscribeGrant` requires exactly one of `sub` or
+            // `error`, and both constructors promise an activation/refusal
+            // decision that only the server-side activation handler may
+            // make. Refuse explicitly instead of emitting a nonconforming
+            // grant that would fail serialization.
+            return Err(BatchError::query_coded(
+                alias,
+                "unsupported_operation",
+                "subscription grant must be produced by the activation handler",
+            ));
         }
 
-        // Unsubscribe — return a grant marker; real deactivation is server-side.
+        // Unsubscribe — return a typed grant; real deactivation is server-side.
         if let BatchOp::Unsubscribe(op) = &entry.op {
-            let mut grant_map = new_map();
-            grant_map.insert("unsubscribe_grant".to_string(), QueryValue::Bool(true));
-            grant_map.insert("sub_id".to_string(), QueryValue::Int(op.unsubscribe as i64));
-            return Ok(QueryResult::with_value(QueryValue::Map(grant_map)));
+            return Ok(QueryResult::with_value(QueryResultValue::Grant(
+                SubscriptionResultValue::Unsubscribe(UnsubscribeGrant::new(op.unsubscribe)),
+            )));
         }
 
         let Some(table_ref) = entry.op.table_ref() else {
@@ -355,20 +377,28 @@ impl<'a> QueryRunner<'a> {
             }
         };
 
-        let interner = table
-            .interner()
-            .get()
-            .await
-            .map_err(|e| BatchError::QueryError {
-                alias: alias.to_string(),
-                message: e.to_string(),
-                code: None,
-            })?;
+        // The name was authorized before it resolved: a table that took it in
+        // between was authorized by nobody.
+        if !self.resolver.name_still_authorized(table_ref, &table) {
+            self.resolver
+                .authorize_moved_name(table_ref, &table)
+                .await?;
+        }
+
+        let interner =
+            on_heap(|| table.interner().get())
+                .await
+                .map_err(|e| BatchError::QueryError {
+                    alias: alias.to_string(),
+                    message: e.to_string(),
+                    code: None,
+                })?;
 
         let mut ctx = FilterContext::new(interner, resolved_refs)
             .with_max_accumulator_bytes(self.scope.limits().max_result_size)
             .with_scalars(self.resolver.scalar_resolver())
-            .with_params(self.params);
+            .with_params(self.params)
+            .with_producers(self.producers.clone());
         if let (BatchOp::Read(_), Some(tx)) = (&entry.op, self.tx.as_deref()) {
             if !tx.implicit && !tx.interner_overlay.is_empty() {
                 ctx = ctx.with_read_overlay(&tx.interner_overlay);
@@ -402,11 +432,11 @@ impl<'a> QueryRunner<'a> {
             wait,
         };
         match &entry.op {
-            BatchOp::Read(_) => self.run_read_arm(arm).await,
-            BatchOp::Insert(_) => self.run_insert_arm(arm).await,
-            BatchOp::Update(_) => self.run_update_arm(arm).await,
-            BatchOp::Delete(_) => self.run_delete_arm(arm).await,
-            BatchOp::Set(_) => self.run_set_arm(arm).await,
+            BatchOp::Read(_) => on_heap(|| self.run_read_arm(arm)).await,
+            BatchOp::Insert(_) => on_heap(|| self.run_insert_arm(arm)).await,
+            BatchOp::Update(_) => on_heap(|| self.run_update_arm(arm)).await,
+            BatchOp::Delete(_) => on_heap(|| self.run_delete_arm(arm)).await,
+            BatchOp::Set(_) => on_heap(|| self.run_set_arm(arm)).await,
 
             // Admin ops are handled before this match via is_admin() check
             _ => unreachable!("Admin ops should have been handled earlier"),
@@ -425,12 +455,12 @@ pub(in crate::query::batch) async fn execute_single_impl(
     resolver: &dyn BatchResolver,
     admin: Option<&dyn AdminExecutor>,
     invoker: Option<&dyn FunctionInvoker>,
-    resolved_refs: &TMap<String, QueryResult>,
+    resolved_refs: &TMap<OpSlot, QueryResult>,
     actor: &Actor,
     db_name: &str,
     depth: usize,
-    params: &TMap<String, QueryValue>,
-    result_encoding: ResultEncoding,
+    params: &TMap<u64, QueryValue>,
+    _result_encoding: ResultEncoding,
     scope: &ExecScope,
 ) -> Result<QueryResult, BatchError> {
     let mut runner = QueryRunner {
@@ -442,8 +472,8 @@ pub(in crate::query::batch) async fn execute_single_impl(
         db_name,
         depth,
         params,
-        result_encoding,
         scope,
+        producers: None,
         pending_shape: None,
     };
     runner.run(alias, entry, resolved_refs).await

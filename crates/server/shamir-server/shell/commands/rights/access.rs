@@ -34,7 +34,11 @@ use serde_json::{json, Value};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{access_tree, list_users};
 use shamir_query_types::batch::BatchResponse;
-use shamir_query_types::read::{QueryRecord, QueryResult};
+use shamir_query_types::read::receipts::{
+    AccessGroup, AccessPrincipal, AccessTreeNode, AccessTreeReceipt, ListDirectoryReceipt,
+    TypedReplyDto, UserDirectoryEntry,
+};
+use shamir_query_types::read::{OpSlot, QueryRecord, QueryResult};
 use shamir_types::types::value::QueryValue;
 
 use self::mutate::Mutation;
@@ -131,7 +135,10 @@ impl AccessCommand {
             AccessCommand::Users
             | AccessCommand::GroupTree { .. }
             | AccessCommand::GroupMembers => Ok(()),
-            AccessCommand::RightsShow { path } => parse_selector(path).map(|_| ()),
+            AccessCommand::RightsShow { path } => match parse_selector(path)? {
+                Selector::Compiler => Err(ShellError::Usage),
+                _ => Ok(()),
+            },
             AccessCommand::Chmod { path, mode } => {
                 mutate::validate(&Mutation::Chmod { path, mode })
             }
@@ -171,7 +178,8 @@ impl AccessCommand {
             AccessCommand::GroupTree { db: filter } => {
                 async {
                     let result = run_tree(client, db, filter.as_deref()).await?;
-                    let qv = tree_value(single_direct_value(&result)?)?;
+                    let value = single_direct_value(&result)?;
+                    let qv = tree_value(&value)?;
                     project_tree(qv, filter.as_deref())
                 }
                 .await
@@ -179,7 +187,8 @@ impl AccessCommand {
             AccessCommand::GroupMembers => {
                 async {
                     let result = run_tree(client, db, None).await?;
-                    let qv = tree_value(single_direct_value(&result)?)?;
+                    let value = single_direct_value(&result)?;
+                    let qv = tree_value(&value)?;
                     project_members(qv)
                 }
                 .await
@@ -188,7 +197,8 @@ impl AccessCommand {
                 async {
                     let selector = parse_selector(path)?;
                     let result = run_tree(client, db, None).await?;
-                    let qv = tree_value(single_direct_value(&result)?)?;
+                    let value = single_direct_value(&result)?;
+                    let qv = tree_value(&value)?;
                     project_rights(qv, &selector)
                 }
                 .await
@@ -212,11 +222,11 @@ impl AccessCommand {
 /// Send the one-op `user list` batch on `db`.
 async fn run_users(client: &SessionClient, db: &str) -> Result<QueryResult, ShellError> {
     let mut batch = Batch::new();
-    batch.op(USER_ALIAS, list_users());
+    let handle = batch.op(USER_ALIAS, list_users());
     // Client-side validation failure is a local usage problem.
     let request = batch.try_build().map_err(|_| ShellError::Usage)?;
     let response = client.execute(db, request).await.map_err(request_error)?;
-    take_result(response, USER_ALIAS)
+    take_result(response, handle.slot())
 }
 
 /// Send the one-op `AccessTree` batch on `db`, restricted to `filter` when
@@ -231,33 +241,152 @@ async fn run_tree(
         op = op.db(database.to_string());
     }
     let mut batch = Batch::new();
-    batch.op(TREE_ALIAS, op);
+    let handle = batch.op(TREE_ALIAS, op);
     let request = batch.try_build().map_err(|_| ShellError::Usage)?;
     let response = client.execute(db, request).await.map_err(request_error)?;
-    take_result(response, TREE_ALIAS)
+    take_result(response, handle.slot())
 }
 
-/// Extract the one-alias batch result as an owned, unprojected
-/// [`QueryResult`]. A missing or skipped alias is a protocol mismatch,
+/// Extract the one-op batch result as an owned, unprojected
+/// [`QueryResult`]. A missing or skipped op slot is a protocol mismatch,
 /// reported as `Server` without echoing peer-supplied detail.
-fn take_result(response: BatchResponse, alias: &str) -> Result<QueryResult, ShellError> {
+fn take_result(response: BatchResponse, slot: u64) -> Result<QueryResult, ShellError> {
     let mut results = response.results;
-    let result = results.get_mut(alias).ok_or(ShellError::Server)?;
+    let result = results.get_mut(&OpSlot(slot)).ok_or(ShellError::Server)?;
     if result.skipped {
         return Err(ShellError::Server);
     }
     Ok(std::mem::take(result))
 }
 
-/// The single direct record of a one-alias batch, as a typed `QueryValue`.
-fn single_direct_value(result: &QueryResult) -> Result<&QueryValue, ShellError> {
+/// The single record of a one-alias batch as a named `QueryValue`: the
+/// legacy direct map, or the numeric typed receipts (`ListDirectory::Users`
+/// and `AccessTree`) converted to the same named shape.
+fn single_direct_value(result: &QueryResult) -> Result<QueryValue, ShellError> {
     let [record] = result.records.as_slice() else {
         return Err(ShellError::Server);
     };
     match record {
-        QueryRecord::Direct(qv) => Ok(qv),
+        QueryRecord::Direct(qv) => Ok(qv.clone()),
+        QueryRecord::TypedReply(reply) => match reply.as_ref() {
+            TypedReplyDto::ListDirectory(ListDirectoryReceipt::Users(entries)) => {
+                users_payload(entries)
+            }
+            TypedReplyDto::AccessTree(receipt) => access_tree_payload(receipt),
+            _ => Err(ShellError::Server),
+        },
         _ => Err(ShellError::Server),
     }
+}
+
+fn u64_int(value: u64) -> Result<QueryValue, ShellError> {
+    i64::try_from(value)
+        .map(QueryValue::Int)
+        .map_err(|_| ShellError::Server)
+}
+
+fn users_payload(entries: &[UserDirectoryEntry]) -> Result<QueryValue, ShellError> {
+    let mut users = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let database = match &entry.database {
+            Some(Some(name)) => QueryValue::Str(name.clone()),
+            _ => QueryValue::Null,
+        };
+        let mut item = shamir_collections::new_map();
+        item.insert("name".to_string(), QueryValue::Str(entry.name.clone()));
+        item.insert("principal64".to_string(), u64_int(entry.principal64)?);
+        item.insert("superuser".to_string(), QueryValue::Bool(entry.superuser));
+        item.insert("database".to_string(), database);
+        users.push(QueryValue::Map(item));
+    }
+    let mut fields = shamir_collections::new_map();
+    fields.insert("users".to_string(), QueryValue::List(users));
+    Ok(QueryValue::Map(fields))
+}
+
+fn principal_value(principal: &AccessPrincipal) -> Result<QueryValue, ShellError> {
+    let mut fields = shamir_collections::new_map();
+    fields.insert("id".to_string(), u64_int(principal.id)?);
+    fields.insert("name".to_string(), QueryValue::Str(principal.name.clone()));
+    Ok(QueryValue::Map(fields))
+}
+
+fn group_value(group: &AccessGroup) -> Result<QueryValue, ShellError> {
+    let mut members = Vec::with_capacity(group.members.len());
+    for member in &group.members {
+        let mut value = principal_value(member)?;
+        // The producer coerces an unresolved member name to an empty string;
+        // the projection documents it as `Null`.
+        if member.name.is_empty() {
+            if let QueryValue::Map(fields) = &mut value {
+                fields.insert("name".to_string(), QueryValue::Null);
+            }
+        }
+        members.push(value);
+    }
+    let mut fields = shamir_collections::new_map();
+    fields.insert("id".to_string(), u64_int(group.id)?);
+    fields.insert("name".to_string(), QueryValue::Str(group.name.clone()));
+    fields.insert("members".to_string(), QueryValue::List(members));
+    Ok(QueryValue::Map(fields))
+}
+
+fn node_value(node: &AccessTreeNode) -> Result<QueryValue, ShellError> {
+    let owner_name = match &node.owner_name {
+        Some(Some(name)) => QueryValue::Str(name.clone()),
+        _ => QueryValue::Null,
+    };
+    let group = match node.group {
+        Some(Some(id)) => u64_int(id)?,
+        _ => QueryValue::Null,
+    };
+    let group_name = match &node.group_name {
+        Some(Some(name)) => QueryValue::Str(name.clone()),
+        _ => QueryValue::Null,
+    };
+    let mut fields = shamir_collections::new_map();
+    fields.insert("name".to_string(), QueryValue::Str(node.name.clone()));
+    fields.insert("kind".to_string(), QueryValue::Str(node.kind.clone()));
+    fields.insert("owner".to_string(), u64_int(node.owner)?);
+    fields.insert("owner_name".to_string(), owner_name);
+    fields.insert("group".to_string(), group);
+    fields.insert("group_name".to_string(), group_name);
+    fields.insert("mode".to_string(), QueryValue::Int(i64::from(node.mode)));
+    fields.insert("setuid".to_string(), QueryValue::Bool(node.setuid));
+    if let Some(Some(children)) = &node.children {
+        let mut items = Vec::with_capacity(children.len());
+        for child in children {
+            items.push(node_value(child)?);
+        }
+        fields.insert("children".to_string(), QueryValue::List(items));
+    }
+    if let Some(Some(builtin)) = node.builtin {
+        fields.insert("builtin".to_string(), QueryValue::Bool(builtin));
+    }
+    Ok(QueryValue::Map(fields))
+}
+
+fn access_tree_payload(receipt: &AccessTreeReceipt) -> Result<QueryValue, ShellError> {
+    let mut users = Vec::with_capacity(receipt.principals.users.len());
+    for user in &receipt.principals.users {
+        users.push(principal_value(user)?);
+    }
+    let mut groups = Vec::with_capacity(receipt.principals.groups.len());
+    for group in &receipt.principals.groups {
+        groups.push(group_value(group)?);
+    }
+    let mut principals = shamir_collections::new_map();
+    principals.insert("users".to_string(), QueryValue::List(users));
+    principals.insert("groups".to_string(), QueryValue::List(groups));
+    let mut functions = Vec::with_capacity(receipt.functions.len());
+    for function in &receipt.functions {
+        functions.push(node_value(function)?);
+    }
+    let mut fields = shamir_collections::new_map();
+    fields.insert("resources".to_string(), node_value(&receipt.resources)?);
+    fields.insert("functions".to_string(), QueryValue::List(functions));
+    fields.insert("principals".to_string(), QueryValue::Map(principals));
+    Ok(QueryValue::Map(fields))
 }
 
 /// Project one non-negative id / counter leaf (`Int` at or above zero) as a
@@ -300,7 +429,7 @@ fn optional_decimal(item: &QueryValue) -> Result<Value, ShellError> {
 /// `{"name":<sanitized>,"principal64":<decimal>,"superuser":<bool>,"database":<sanitized|null>}`.
 fn project_users(result: &QueryResult) -> Result<Value, ShellError> {
     let qv = single_direct_value(result)?;
-    let QueryValue::Map(fields) = qv else {
+    let QueryValue::Map(fields) = &qv else {
         return Err(ShellError::Server);
     };
     if fields.len() != 1 {
@@ -633,6 +762,8 @@ fn select_node<'a>(qv: &'a QueryValue, selector: &Selector) -> Result<&'a QueryV
                 .find(|entry| raw_name(entry) == Some(name.as_str()))
                 .ok_or(ShellError::NotFound)
         }
+        // Refused by `validate`: the tree has no compiler node.
+        Selector::Compiler => Err(ShellError::Usage),
         Selector::Resource(segments) => {
             let mut current = match resources {
                 QueryValue::Map(_) => resources,

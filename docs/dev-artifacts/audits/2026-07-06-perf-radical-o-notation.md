@@ -11,7 +11,7 @@ _Агент: @fm, 2026-07-06. Дополнение к `2026-07-06-perf-hot-paths
 ## 1. ОБЯЗАНЫ УЛУЧШИТЬ (per-op перф-баги)
 
 **1.1 [HIGH] FjallStore: memcpy всего значения на каждое чтение — при том что fjall отдаёт Arc-backed slice**
-`D:\dev\rust\shamir-db\crates\shamir-storage\src\storage_fjall.rs:163` (`get`), `:293` (`get_many`), `:353` (`iter_stream` — ключ И значение), `:212-215` и `:428-431` (range/prefix-сканы): каждое чтение делает `Bytes::copy_from_slice(&slice)`. fjall 3.x `Slice` — это refcounted-байты; крейт имеет фичу `bytes`, при которой `Slice` == `bytes::Bytes` и конверсия **zero-copy** (`Bytes::from(slice)` без memcpy). Мы фичу не включаем (`crates/shamir-storage/Cargo.toml:32` — `fjall = { version = "3.0.1", optional = true }` без features).
+`$REPO\crates\shamir-storage\src\storage_fjall.rs:163` (`get`), `:293` (`get_many`), `:353` (`iter_stream` — ключ И значение), `:212-215` и `:428-431` (range/prefix-сканы): каждое чтение делает `Bytes::copy_from_slice(&slice)`. fjall 3.x `Slice` — это refcounted-байты; крейт имеет фичу `bytes`, при которой `Slice` == `bytes::Bytes` и конверсия **zero-copy** (`Bytes::from(slice)` без memcpy). Мы фичу не включаем (`crates/shamir-storage/Cargo.toml:32` — `fjall = { version = "3.0.1", optional = true }` без features).
 Платим: +1 alloc + memcpy(размер записи) на каждый point-read; на сканах — ×2 (ключ+значение) на каждую строку. Для full-scan таблицы в 1 GB это гигабайт лишнего memcpy.
 Как ускорить: включить `features = ["bytes"]` у fjall и заменить `copy_from_slice` на zero-copy конверсию.
 Выигрыш: **×1.2–2 на disk-read-heavy пути**, минус alloc/op. Сложность: низкая (фича + точечные замены).
@@ -22,7 +22,7 @@ _Агент: @fm, 2026-07-06. Дополнение к `2026-07-06-perf-hot-paths
 Выигрыш: **до ×2 на point-write** в fjall-бэкенде. Сложность: низкая.
 
 **1.3 [HIGH] CachedStore: «стримы» жадно материализуют весь кэш/префикс до первого элемента**
-`D:\dev\rust\shamir-db\crates\shamir-storage\src\storage_cached.rs:279-295` (`iter_stream`) и `:304-311` (`scan_prefix_stream`): ПЕРЕД созданием стрима собирается `Vec<(RecordKey, Bytes)>` со **всеми** записями (clone ключа + Bytes на каждую), и только потом нарезается на батчи. Потребитель с `LIMIT 10` всё равно оплачивает O(N) клонов + O(N) alloc. `TreeIndex::range` умеет резюмироваться по последнему ключу — тот же курсорный приём, что `storage_fjall.rs::iter_stream` уже делает.
+`$REPO\crates\shamir-storage\src\storage_cached.rs:279-295` (`iter_stream`) и `:304-311` (`scan_prefix_stream`): ПЕРЕД созданием стрима собирается `Vec<(RecordKey, Bytes)>` со **всеми** записями (clone ключа + Bytes на каждую), и только потом нарезается на батчи. Потребитель с `LIMIT 10` всё равно оплачивает O(N) клонов + O(N) alloc. `TreeIndex::range` умеет резюмироваться по последнему ключу — тот же курсорный приём, что `storage_fjall.rs::iter_stream` уже делает.
 Платим: O(N) alloc+clone на каждый скан, независимо от того, сколько реально прочитали; пиковая память = вся таблица.
 Как ускорить: батч под epoch-guard `range(last_key..)` → yield → следующий батч (снапшотная согласованность TreeIndex это позволяет).
 Выигрыш: скан с ранним выходом **O(N) → O(прочитанного)**; память O(batch). Сложность: низкая-средняя.
@@ -33,12 +33,12 @@ _Агент: @fm, 2026-07-06. Дополнение к `2026-07-06-perf-hot-paths
 Выигрыш: read-after-write из RAM вместо диска — **×10–100 на такое чтение**. Сложность: низкая.
 
 **1.5 [MED] IndexManager: hit в posting-кэше глубоко клонирует весь BTreeSet на каждый lookup**
-`D:\dev\rust\shamir-db\crates\shamir-index\src\legacy\index_manager.rs:634-636`: `return Ok((**cached).clone())` — полный клон `BTreeSet<RecordId>` (node-by-node alloc) на **каждый** equality-lookup; miss-путь дополнительно клонирует при заполнении кэша (`:669`). Для низкокардинального индекса (`status = 'active'`, 100k постингов) каждый запрос платит 100k аллокаций узлов дерева — кэш «ускоряет» скан диска, но сам стоит O(|postings|).
+`$REPO\crates\shamir-index\src\legacy\index_manager.rs:634-636`: `return Ok((**cached).clone())` — полный клон `BTreeSet<RecordId>` (node-by-node alloc) на **каждый** equality-lookup; miss-путь дополнительно клонирует при заполнении кэша (`:669`). Для низкокардинального индекса (`status = 'active'`, 100k постингов) каждый запрос платит 100k аллокаций узлов дерева — кэш «ускоряет» скан диска, но сам стоит O(|postings|).
 Как ускорить: сменить возвращаемый тип на `Arc<BTreeSet<RecordId>>` (вызывающие в `read_exec` только итерируют/пересекают), или на `Arc<[RecordId]>` (см. 3.2).
 Выигрыш: lookup по горячему значению **O(|postings|) → O(1)**. Сложность: низкая-средняя (правка сигнатуры по цепочке).
 
 **1.6 [MED] funclib: `distinct` — O(N²) с полным `PartialEq`-сравнением на элемент**
-`D:\dev\rust\shamir-db\crates\shamir-funclib\src\arrays.rs:145-161`: `if !out.iter().any(|kept| kept == e)` внутри цикла — квадратичное сравнение `QueryValue` (для строк/вложенных структур каждое сравнение само O(len)). Массив в 10k элементов = 50M сравнений значений в одном вызове скалярной функции.
+`$REPO\crates\shamir-funclib\src\arrays.rs:145-161`: `if !out.iter().any(|kept| kept == e)` внутри цикла — квадратичное сравнение `QueryValue` (для строк/вложенных структур каждое сравнение само O(len)). Массив в 10k элементов = 50M сравнений значений в одном вызове скалярной функции.
 Как ускорить: hash-based dedup (ключ — канонический хэш `QueryValue`; для не-хэшируемых (F64) — фолбэк через сортировку/тотальный порядок).
 Выигрыш: **O(N²) → O(N)**; на 10k элементов — порядка ×1000. Сложность: низкая.
 
@@ -47,7 +47,7 @@ _Агент: @fm, 2026-07-06. Дополнение к `2026-07-06-perf-hot-paths
 ## 2. ДЕГРАДАЦИИ ПОД НАГРУЗКОЙ / НА СТАРТЕ
 
 **2.1 [MED-HIGH] SegmentSet::open: полный replay каждого sealed-сегмента ради одного числа**
-`D:\dev\rust\shamir-db\crates\shamir-wal\src\segment_set.rs:131-141`: для каждого sealed-сегмента при открытии выполняется `seg.replay().await` (полное чтение + декод **всех** записей) только чтобы вычислить `max_version`. Startup-стоимость = O(суммарного объёма WAL на диске); при большом хвосте недотранкейченных сегментов (например, после долгого downtime) открытие БД читает и декодирует гигабайты, чтобы выбросить всё, кроме max.
+`$REPO\crates\shamir-wal\src\segment_set.rs:131-141`: для каждого sealed-сегмента при открытии выполняется `seg.replay().await` (полное чтение + декод **всех** записей) только чтобы вычислить `max_version`. Startup-стоимость = O(суммарного объёма WAL на диске); при большом хвосте недотранкейченных сегментов (например, после долгого downtime) открытие БД читает и декодирует гигабайты, чтобы выбросить всё, кроме max.
 Как ускорить: писать `max_version` в footer сегмента при seal (один 8-байтовый append перед fsync в `seal_and_rotate`, `:212`), либо sidecar-файл `NNNNNNNN.meta`; replay — только как фолбэк для сегментов без footer.
 Выигрыш: open **O(WAL bytes) → O(#сегментов)**. Сложность: средняя (формат + backward-compat фолбэк).
 
@@ -57,7 +57,7 @@ _Агент: @fm, 2026-07-06. Дополнение к `2026-07-06-perf-hot-paths
 Выигрыш: recovery-память **O(WAL) → O(1 batch)**. Сложность: средняя.
 
 **2.3 [MED] Interner: клон всего reverse-вектора на каждый новый ключ**
-`D:\dev\rust\shamir-db\crates\shamir-types\src\core\interner\interner.rs:129-141` (и `:308-332` в `touch_with_id`): CAS-loop `let mut new_rev = (*cur).clone()` — O(N slots) копия вектора на **каждую** первую встречу нового имени поля. Op B уже свёл стоимость слота к refcount-bump, но сам Vec копируется целиком: холодный старт/bulk-load со schema-rich данными (10k+ уникальных полей — вложенные JSON-документы) = O(N²) слот-копий, а конкурентные вставки умножают это ретраями CAS.
+`$REPO\crates\shamir-types\src\core\interner\interner.rs:129-141` (и `:308-332` в `touch_with_id`): CAS-loop `let mut new_rev = (*cur).clone()` — O(N slots) копия вектора на **каждую** первую встречу нового имени поля. Op B уже свёл стоимость слота к refcount-bump, но сам Vec копируется целиком: холодный старт/bulk-load со schema-rich данными (10k+ уникальных полей — вложенные JSON-документы) = O(N²) слот-копий, а конкурентные вставки умножают это ретраями CAS.
 Как ускорить: сегментированный spine — `ArcSwap<Vec<Arc<[OnceLock<Arc<str>>; 1024]>>>`: рост добавляет чанк (O(#чанков) клон указателей), заполнение слота — запись в OnceLock без копии вектора. Читатель: два индекса вместо одного.
 Выигрыш: N первых касаний **O(N²) → O(N)**; исчезают CAS-ретраи под конкуренцией. Сложность: средняя.
 
@@ -74,7 +74,7 @@ _Агент: @fm, 2026-07-06. Дополнение к `2026-07-06-perf-hot-paths
 ## 3. СТРУКТУРНЫЕ / АРХИТЕКТУРНЫЕ УСКОРЕНИЯ
 
 **3.1 [HIGH, структурное] `RecordKey = Bytes` — heap-аллокация и косвенность на каждый 16-байтовый ключ во всём конвейере**
-`D:\dev\rust\shamir-db\crates\shamir-storage\src\types.rs:8`: ключ записи — `bytes::Bytes`, при том что фактический ключ данных — всегда `RecordId([u8;16])`. Каждый переход RecordId→RecordKey (`RecordKey::copy_from_slice(id.as_bytes())` — `storage_fjall.rs:102` и десятки мест в engine/tx) = heap alloc + refcount; каждое сравнение/хэширование — через указатель. Оверлейная находка 1.4 прошлого аудита (`versioned_overlay.rs`) — частный случай этой же болезни; общий источник — тип ключа Store-API.
+`$REPO\crates\shamir-storage\src\types.rs:8`: ключ записи — `bytes::Bytes`, при том что фактический ключ данных — всегда `RecordId([u8;16])`. Каждый переход RecordId→RecordKey (`RecordKey::copy_from_slice(id.as_bytes())` — `storage_fjall.rs:102` и десятки мест в engine/tx) = heap alloc + refcount; каждое сравнение/хэширование — через указатель. Оверлейная находка 1.4 прошлого аудита (`versioned_overlay.rs`) — частный случай этой же болезни; общий источник — тип ключа Store-API.
 Как ускорить (радикально): ввести `#[repr(transparent)] struct Key128(u128)` (или enum `RecordKey { Id(u128), Raw(Bytes) }` для системных ключей переменной длины) на Store/MVCC/overlay-уровне: инлайн-копия, регистровое сравнение, Fx-хэш по u128, ноль аллокаций.
 Выигрыш: минус миллионы мелких alloc на любом bulk-пути; point-op структуры (TreeIndex/scc-map по ключу) быстрее на ×1.3–2 за счёт инлайн-компаратора. Сложность: **высокая** (сквозной тип), но локализуется трейтом `Store<K>`.
 
@@ -89,7 +89,7 @@ _Агент: @fm, 2026-07-06. Дополнение к `2026-07-06-perf-hot-paths
 Выигрыш: point-op latency floor −1–5 µs; throughput mixed-нагрузки +10–30%. Сложность: средняя-высокая.
 
 **3.4 [LOW-MED] TCP-фрейминг: memcpy всего ответа в scratch ради одной TLS-записи**
-`D:\dev\rust\shamir-db\crates\shamir-transport-tcp\src\framing.rs:199-203` (`write_frame_into`): длина+payload склеиваются в scratch → +1 memcpy(размер ответа) на каждый ответ. Для больших SELECT-ответов (мегабайты) это заметно. Альтернатива без второй TLS-записи: сериализовать ответ в буфер с зарезервированными 4 байтами под длину (`buf.extend_from_slice(&[0;4])` до msgpack-кодирования, потом патч длины) — тогда `write_all(&buf)` без копии.
+`$REPO\crates\shamir-transport-tcp\src\framing.rs:199-203` (`write_frame_into`): длина+payload склеиваются в scratch → +1 memcpy(размер ответа) на каждый ответ. Для больших SELECT-ответов (мегабайты) это заметно. Альтернатива без второй TLS-записи: сериализовать ответ в буфер с зарезервированными 4 байтами под длину (`buf.extend_from_slice(&[0;4])` до msgpack-кодирования, потом патч длины) — тогда `write_all(&buf)` без копии.
 Выигрыш: −1 memcpy(ответ) на каждый response. Сложность: низкая (правка формирования ответа в request_loop).
 
 ---

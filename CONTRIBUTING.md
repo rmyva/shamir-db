@@ -98,10 +98,10 @@ whole point.
   `clippy --all-targets` *compiles* benches (catches bitrot) but never runs
   them. Run benches manually: `cargo bench`.
 - The Node.js napi e2e suite under `tests/e2e/` and the TS client e2e suite
-  (`crates/client/shamir-client-ts/src/__tests__/**/e2e-*.test.ts`) are not wired into
-  per-PR CI (both need a release `shamir-server` build; the napi one also
-  needs the MSVC-only `shamir-client-node` binding). They run on the
-  scheduled nightly workflow `.github/workflows/ts-e2e-nightly.yml` (cron +
-  `workflow_dispatch`); run them manually per `tests/e2e/README.md`. The
-  pure-TS unit tests for `shamir-client-ts` ARE gated per-PR (`ts-unit` job
-  in `ci.yml`).
+  (`crates/client/shamir-client-ts/src/__tests__/**/e2e-*.test.ts`) need a
+  release `shamir-server`, so draft PRs do not run them. The full tier does
+  when a change reaches a client, the wire, the engine or the server
+  (`ts-e2e` / `node-e2e` jobs in `ci.yml`, part of the merge gate), and
+  `.github/workflows/ts-e2e-nightly.yml` runs them every night. Run them
+  manually per `tests/e2e/README.md`. The pure-TS unit tests for
+  `shamir-client-ts` are gated per-PR by the `ts-unit` job.

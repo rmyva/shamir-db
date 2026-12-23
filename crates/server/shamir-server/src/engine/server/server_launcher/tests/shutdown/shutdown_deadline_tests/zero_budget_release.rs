@@ -114,20 +114,29 @@ fn zero_budget_store_release_reports_unknown_without_claiming_a_probe_ran() {
                         },
                     );
 
-                // Park the ONLY blocking thread: whatever the release stage
-                // decides, its probe can never run — the UNKNOWN verdict must
-                // come from the zero-budget branch, not from a starved probe.
-                let occupant = BlockingPoolOccupant::park();
-                occupant.await_started();
-                guard.mark("blocking pool occupied");
-
                 let mut shutdown =
                     tokio::spawn(crate::runtime::drain_server(handle, Duration::from_secs(120)));
+                guard.mark("shutdown task spawned; waiting for the join-entry acknowledgement");
                 timeout(BOUND, mint_rx)
                     .await
                     .expect("the shutdown must acknowledge its deadlines are minted")
                     .expect("join-entry probe channel");
                 guard.mark("shutdown deadlines minted (join stage entered)");
+
+                // Park the ONLY blocking thread: whatever the release stage
+                // decides, its probe can never run — the UNKNOWN verdict must
+                // come from the zero-budget branch, not from a starved probe.
+                // Parked only AFTER the join-entry acknowledgement: a teardown
+                // stage before it may await a blocking job under a deadline on
+                // the PAUSED clock, and this test advances the clock only after
+                // the acknowledgement. A pool parked earlier leaves such a job
+                // queued behind the parked job whenever the launch is slow
+                // enough for it to still be pending, and the shutdown then waits
+                // for a clock the test has not yet advanced. No await separates
+                // the acknowledgement from the advance below.
+                let occupant = BlockingPoolOccupant::park();
+                occupant.await_started();
+                guard.mark("blocking pool occupied after the join-entry acknowledgement");
                 // Exhaust every stage deadline at once. The stage that runs
                 // when the shutdown future next polls observes `now` far past
                 // the absolute outer deadline.
@@ -136,11 +145,13 @@ fn zero_budget_store_release_reports_unknown_without_claiming_a_probe_ran() {
                 // THE rendezvous: the zero-budget branch RAN (the outer
                 // `timeout_at` expired with the same advance, so an abandoned
                 // teardown could not have produced the verdict line below).
+                guard.mark("waiting for the zero-budget branch");
                 timeout(BOUND, zero_rx)
                     .await
                     .expect("the zero-budget branch must be entered (bounded)")
                     .expect("zero-budget probe channel");
                 guard.mark("zero-budget branch entered");
+                guard.mark("waiting for the shutdown report");
                 let report = timeout(BOUND, &mut shutdown)
                     .await
                     .expect("the bounded drain must return with every deadline exhausted")

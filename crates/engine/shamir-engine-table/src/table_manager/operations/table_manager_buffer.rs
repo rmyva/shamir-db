@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use shamir_engine_repo::RepoWritePermit;
 use shamir_storage::error::DbResult;
 use shamir_storage::storage_membuffer::MemBufferConfig;
+use shamir_storage::types::Store;
 
 use crate::buffer_config;
 use crate::table_manager::TableManager;
@@ -13,6 +16,28 @@ impl TableManager {
         buffer_config::load(&self.info_store).await
     }
 
+    /// The store holding the records: the version log of an MVCC table.
+    fn records_store(&self) -> &Arc<dyn Store> {
+        match &self.mvcc_store {
+            Some(mvcc) => mvcc.history_store(),
+            None => self.table.data_store(),
+        }
+    }
+
+    /// Whether a buffer configuration has anything to act on for the records.
+    pub fn records_are_buffered(&self) -> bool {
+        self.records_store().accepts_buffer_config()
+    }
+
+    /// Hot-apply `cfg` to the records store and `__info__`.
+    pub(crate) async fn apply_buffer_config_to_stores(
+        &self,
+        cfg: &MemBufferConfig,
+    ) -> DbResult<()> {
+        self.records_store().apply_buffer_config(cfg).await?;
+        self.info_store.apply_buffer_config(cfg).await
+    }
+
     /// Persist a buffer config and hot-apply it to both stores.
     /// Idempotent — replays cleanly across restarts because the
     /// persisted value is reloaded on `TableManager::create`.
@@ -21,7 +46,7 @@ impl TableManager {
     /// pays repository admission like every other DDL/registry write
     /// (closing the last table-layer bypass).
     ///
-    /// cancel-safe: NO — persist → apply on data store → apply on
+    /// cancel-safe: NO — persist → apply on records store → apply on
     /// info store. Cancellation between persist and apply leaves
     /// the live store config out of sync with the persisted value
     /// until the next restart (idempotent reload converges). Do NOT
@@ -41,9 +66,7 @@ impl TableManager {
         self.write_domain.debug_check_permit(permit);
         self.ensure_attached()?;
         buffer_config::save(&self.info_store, cfg).await?;
-        self.table.data_store().apply_buffer_config(cfg).await?;
-        self.info_store.apply_buffer_config(cfg).await?;
-        Ok(())
+        self.apply_buffer_config_to_stores(cfg).await
     }
 
     /// Partial-update flavour: read the current persisted config

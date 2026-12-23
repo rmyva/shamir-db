@@ -13,7 +13,12 @@ pub use clause::group_by;
 pub use clause::limit;
 pub use clause::order_by;
 pub use clause::temporal;
+pub use core::field_path::{
+    BindingSlot, FieldId, FieldTarget, IdPath, LabelSlot, OpSlot, OutputSlot, ScopeTable,
+    RESERVED_ABSENT_FIELD_ID_FLOOR,
+};
 pub use core::query_record;
+pub use core::query_ref::{NavStep, RefStep};
 pub use core::query_result;
 pub use core::read_query;
 pub use core::select;
@@ -27,7 +32,11 @@ pub use order_by::{NullsOrder, OrderBy, OrderByItem, OrderDirection};
 pub use query_record::QueryRecord;
 pub use query_result::{CorruptRecordRef, ExplainPlan, PlanType, QueryResult, QueryStats};
 pub use read_query::ReadQuery;
-pub use receipts::{VisibilityDependencyCode, VisibilityDependencyPending};
+pub use receipts::{
+    admin_reply_key, admin_reply_members, is_admin_reply, ReplyTypeId, TypedReplyDto,
+    VisibilityDependencyCode, VisibilityDependencyPending, ADMIN_REPLY_MEMBERS,
+    JOURNAL_HOLD_MEMBERS,
+};
 pub use select::{Select, SelectItem};
 pub use select_expr::{SelectExpr, SelectExprValue};
 pub use temporal::{At, Temporal};

@@ -37,7 +37,7 @@ Criterion-дефолты займут минуты на вариант.
 ### 2. Прогон и решение
 
 ```
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine --bench batch_stage_parallelism
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-engine --bench batch_stage_parallelism
 ```
 
 (QUICK-режим по умолчанию — sample_size=10, measurement=1s, warm_up=1s.

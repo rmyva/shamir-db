@@ -7,12 +7,24 @@
 //! (CLAUDE.md: tests live in `tests/`, not inline `mod tests` in impl files).
 
 use shamir_query_types::filter::{Filter, FilterValue};
+use shamir_types::core::interner::Interner;
+
+use crate::support::test_seams::test_support::filter_field_target::field_target;
 
 use crate::read::vector::filtered_vector::{resolve_oversample, try_extract_filtered_vector_query};
 
+fn test_interner() -> Interner {
+    let interner = Interner::new();
+    for name in ["embedding", "city", "zip"] {
+        interner.touch_ind(name).unwrap();
+    }
+    interner
+}
+
 fn vec_sim() -> Filter {
+    let interner = test_interner();
     Filter::VectorSimilarity {
-        field: vec!["embedding".into()],
+        field: field_target(&interner, "embedding"),
         query: vec![1.0, 0.0],
         k: 10,
         ef_search: None,
@@ -21,8 +33,9 @@ fn vec_sim() -> Filter {
 }
 
 fn eq(field: &str, val: &str) -> Filter {
+    let interner = test_interner();
     Filter::Eq {
-        field: vec![field.into()],
+        field: field_target(&interner, field),
         value: FilterValue::String(val.into()),
     }
 }

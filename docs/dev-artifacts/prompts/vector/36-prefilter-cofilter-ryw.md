@@ -2,7 +2,7 @@
 
 # VR-5 — read-your-own-writes на pre/co-filter путях filtered ANN (Б-5) (#427)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #427 —
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #427 —
 > MEDIUM находка ревью кампании. Область: `crates/shamir-engine/src/table/
 > read_exec.rs` (~:1290-1410, filtered vector query planning) +
 > `crates/shamir-index/src/vector/hnsw_adapter.rs` (`search_prefilter`,

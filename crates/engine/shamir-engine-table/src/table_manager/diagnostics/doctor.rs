@@ -9,10 +9,10 @@
 //!   index entries vs actual. Returns a `VerifyReport`. Never
 //!   modifies anything.
 //!
-//! - **`repair()`** — drops every index, recounts the counter,
-//!   recreates every index from scratch by replaying
-//!   `on_record_created` for every record in the data store. Slow
-//!   but always correct.
+//! - **`repair()`** — rebuilds the postings of every index from the data
+//!   store under its live definition, and recounts the counter. An index
+//!   being rebuilt is `Building`, so reads scan instead. Slow but always
+//!   correct.
 
 use std::time::Instant;
 
@@ -24,7 +24,6 @@ use shamir_tunables::store_defaults::FULL_SCAN_BATCH;
 use shamir_types::record_view::{RecordRef, RecordView};
 use shamir_types::types::value::InnerValue;
 
-use crate::index_metrics::{observe_build, IndexMetricKind};
 use crate::record_cow::RecordCow;
 use shamir_engine_repo::RepoWritePermit;
 use shamir_index::base_index::index_definition::IndexDefinition;
@@ -39,6 +38,9 @@ pub struct VerifyReport {
     pub records_in_data: u64,
     pub counter_value: u64,
     pub counter_consistent: bool,
+    /// False: `counter_value` is not vouched for (an unclean stop, or a
+    /// directory written by an earlier release); `count` counts the table once.
+    pub counter_exact: bool,
     pub regular_indexes: Vec<IndexHealth>,
     pub unique_indexes: Vec<IndexHealth>,
     pub sorted_indexes: Vec<IndexHealth>,
@@ -89,7 +91,7 @@ pub struct VerifyReport {
 
 impl VerifyReport {
     pub fn is_healthy(&self) -> bool {
-        self.counter_consistent
+        (self.counter_consistent || !self.counter_exact)
             && self.all_indexes_healthy()
             && self.index2_registry_consistency.is_empty()
             && self.cross_family_name_collisions.is_empty()
@@ -199,7 +201,9 @@ impl TableManager {
 
         let start = Instant::now();
 
-        let counter_value = self.count().await? as u64;
+        self.ensure_repo_readable()?;
+        let counter_value = self.counter().get().await?;
+        let counter_exact = self.counter().is_exact().await?;
         let regular_defs: Vec<IndexDefinition> = self.index_manager_ref().iter_indexes().collect();
         let unique_defs: Vec<IndexDefinition> =
             self.index_manager_ref().iter_unique_indexes().collect();
@@ -405,6 +409,7 @@ impl TableManager {
             records_in_data,
             counter_value,
             counter_consistent: counter_value == records_in_data,
+            counter_exact,
             regular_indexes,
             unique_indexes,
             sorted_indexes,
@@ -556,11 +561,10 @@ impl TableManager {
     /// Repair every derived state from `data_store`.
     ///
     /// Strategy:
-    /// 1. Snapshot the index definitions (the *shapes*).
-    /// 2. Drop every index — removes the on-disk posting entries.
-    /// 3. Recreate each index — the existing create_index path
-    ///    scans data and re-adds entries.
-    /// 4. Recount the counter from the data store.
+    /// 1. Snapshot the index definitions.
+    /// 2. Rebuild each index without removing its definition.
+    /// 3. Recount the counter from the data store.
+    /// 4. Heal stuck index2 backends.
     pub async fn repair(&self) -> DbResult<RepairReport> {
         let permit = self.admit().await?;
         self.repair_admitted(&permit).await
@@ -577,33 +581,13 @@ impl TableManager {
             self.index_manager_ref().iter_unique_indexes().collect();
         let sorted_defs: Vec<SortedIndexDefinition> = self.sorted_indexes().iter_indexes();
 
-        let counter_before = self.count().await? as u64;
+        self.ensure_repo_readable()?;
+        let counter_before = self.counter().get().await?;
 
-        // F-3 (#1030): hold `ddl_admission` (via `begin_write_barrier`) for
-        // the WHOLE drop -> recreate self-heal sequence below. Pre-fix, these
-        // direct manager-level primitives (`index_manager_ref().drop_index`/
-        // `drop_unique_index`, `sorted_indexes().drop_index`,
-        // `sorted_indexes().register`) bypassed the barrier the
-        // `TableManager` wrapper methods (`drop_index`/`drop_unique_index`/
-        // `drop_sorted_index`) take — violating the precondition
-        // `IndexRegistry::insert`'s doc comment states every
-        // registry-mutating DDL op must uphold (see
-        // `crates/index/shamir-index/src/registry.rs`, "# Precondition"): a
-        // concurrent `CREATE INDEX` could race this self-heal's direct
-        // drops/registers to the same next generation-counter value,
-        // un-serialized. One `begin_write_barrier` acquisition covering the
-        // entire block (not one per call, which would only serialize against
-        // itself) restores that guarantee. Bit choice: `REGULAR_INDEX_CREATE`
-        // — the same single `ddl_admission` mutex backs every bit
-        // (`begin_write_barrier`'s Step 0), so any one existing bit is
-        // sufficient for the admission serialization this fix needs; `repair()`
-        // is an existing, accepted maintenance operation, so no new bit is
-        // minted. The raw manager primitives called below do NOT themselves
-        // acquire `ddl_admission`/`unique_write_lock` (confirmed by reading
-        // `TableManager::drop_index`/`drop_unique_index`/`drop_sorted_index`,
-        // which call these exact primitives AFTER already taking the
-        // barrier) — so acquiring it here once cannot re-enter the
-        // non-reentrant `tokio::sync::Mutex`.
+        // Writers stay out until the end: the rebuild, the recount and the
+        // index2 healing all read the table as the truth. The same barrier
+        // serialises `repair` with other DDL (F-3, #1030); any one bit does.
+        // The index managers called under it do not take it again.
         let (_barrier, _uwl_guard) = self
             .begin_write_barrier_admitted(
                 shamir_index::base_index::write_barrier_flags::REGULAR_INDEX_CREATE,
@@ -611,130 +595,8 @@ impl TableManager {
             )
             .await;
 
-        for def in &regular_defs {
-            let _ = self
-                .index_manager_ref()
-                .drop_index(def.name_interned, None, None)
-                .await?;
-        }
-        for def in &unique_defs {
-            let _ = self
-                .index_manager_ref()
-                .drop_unique_index(def.name_interned, None, None)
-                .await?;
-        }
-        for def in &sorted_defs {
-            let _ = self
-                .sorted_indexes()
-                .drop_index(def.name_interned, None, None)
-                .await?;
-        }
-
-        // Regular indexes: rebuild via the STREAMING path — one `list_stream`
-        // pass per index definition instead of materializing the whole table
-        // once into `all_records` and cloning it per def (up to D+1 full-table
-        // copies in RAM simultaneously for D regular index defs). Mirrors
-        // `create_index`'s own streaming backfill
-        // (`table_manager_index_mgmt.rs`'s `create_index_from_stream` call):
-        // Phase 1 there registers at `Building` and activates the live write
-        // hook BEFORE the scan starts, and the write barrier held across this
-        // whole `repair()` already serializes concurrent writers — so
-        // streaming introduces no new lost-write window versus the old
-        // clone-based rebuild.
-        for def in regular_defs.iter() {
-            let rebuild_start = Instant::now();
-            let stream = self.list_stream(FULL_SCAN_BATCH).map(|batch| {
-                batch.and_then(|rows| {
-                    rows.into_iter()
-                        .map(|(id, cow)| cow.into_inner().map(|v| (id, v)))
-                        .collect()
-                })
-            });
-            self.index_manager_ref()
-                .create_index_from_stream(def.clone(), stream)
-                .await?;
-            // Metrics: one rebuild observation per recreated definition.
-            observe_build(
-                self.index_build_observer().as_ref(),
-                IndexMetricKind::Regular,
-                true,
-                rebuild_start,
-            );
-        }
-
-        // Unique indexes share one decoded snapshot under the repair barrier;
-        // duplicate validation still considers the entire table for each definition.
-        let all_records: Vec<(
-            shamir_types::types::record_id::RecordId,
-            shamir_types::types::value::InnerValue,
-        )> = self.collect_all_current_records().await?;
-        for def in unique_defs.iter() {
-            let rebuild_start = Instant::now();
-            self.index_manager_ref()
-                .create_unique_index_from_records_borrowed(def.clone(), &all_records)
-                .await?;
-            // Metrics: one rebuild observation per recreated definition.
-            observe_build(
-                self.index_build_observer().as_ref(),
-                IndexMetricKind::Regular,
-                true,
-                rebuild_start,
-            );
-        }
-        // Sorted indexes don't have a create+backfill helper —
-        // register the def, then replay on_record_created for
-        // every record.
-        for def in sorted_defs.iter() {
-            self.sorted_indexes().register(def.clone()).await?;
-        }
-        let sorted_rebuild_start = Instant::now();
-        if !sorted_defs.is_empty() {
-            let stream = self.list_stream(FULL_SCAN_BATCH);
-            futures::pin_mut!(stream);
-            while let Some(batch) = stream.next().await {
-                for (id, cow) in batch? {
-                    match &cow {
-                        RecordCow::Borrowed(bytes) => match RecordView::new(bytes) {
-                            Ok(view) => {
-                                self.sorted_indexes()
-                                    .on_record_created(&id, &view, 0)
-                                    .await?;
-                            }
-                            Err(_) => {
-                                // Non-map record — fall back to full decode.
-                                let value =
-                                    InnerValue::from_bytes(bytes.as_ref()).map_err(|e| {
-                                        shamir_storage::error::DbError::Codec(format!(
-                                            "doctor repair: failed to decode record: {e}"
-                                        ))
-                                    })?;
-                                self.sorted_indexes()
-                                    .on_record_created(&id, &value, 0)
-                                    .await?;
-                            }
-                        },
-                        RecordCow::Owned(value) => {
-                            self.sorted_indexes()
-                                .on_record_created(&id, value, 0)
-                                .await?;
-                        }
-                    }
-                }
-            }
-        }
-        // Metrics: the sorted replay is one shared pass over the table; each
-        // recreated definition gets one rebuild observation with that pass's
-        // duration.
-        for _def in sorted_defs.iter() {
-            observe_build(
-                self.index_build_observer().as_ref(),
-                IndexMetricKind::Sorted,
-                true,
-                sorted_rebuild_start,
-            );
-        }
-        drop(_barrier);
-        drop(_uwl_guard);
+        self.rebuild_indexes_for_repair(&regular_defs, &unique_defs, &sorted_defs)
+            .await?;
 
         // Recount counter from the data store.
         let mut counter_after: u64 = 0;

@@ -1,61 +1,145 @@
 use shamir_collections::{new_map, TMap};
 use shamir_db::access::Actor;
-use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
 use shamir_query_types::batch::{
-    BatchLimits, BatchOp, BatchRequest, QueryEntry, ResultEncoding, SubBatchOp,
+    bind_event_call, bind_event_sub_batch, BatchLimits, BatchOp, BatchRequest, BatchResponse,
+    EventValues, QueryEntry, SubBatchOp,
 };
-use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::{OpSlot, ScopeTable};
+use shamir_query_types::subscription_wire::{
+    encode_subscription_data, SubscriptionData, SubscriptionWireError,
+};
+use shamir_tx::changefeed::RecordChange;
 use shamir_tx::ChangeOp;
 
-use crate::subscriptions::payload::hex_encode;
+use crate::subscriptions::payload::make_reactive_error_data;
 
-/// Inject `$event.*` bindings into a cloned bind map.
-fn inject_event_bindings(
-    bind: &mut TMap<String, FilterValue>,
-    change: &shamir_tx::changefeed::RecordChange,
-    commit_version: u64,
-) {
-    let op_str = match change.op {
-        ChangeOp::Put => "put",
-        ChangeOp::Delete => "delete",
-    };
-    bind.insert(
-        "$event.table".into(),
-        FilterValue::String(change.table.clone()),
-    );
-    bind.insert("$event.op".into(), FilterValue::String(op_str.into()));
-    bind.insert(
-        "$event.key".into(),
-        FilterValue::String(hex_encode(&change.key)),
-    );
-    bind.insert(
-        "$event.commit_version".into(),
-        FilterValue::Int(commit_version as i64),
-    );
+/// The repo's live dictionary-incarnation scope fence, built the public way
+/// (`shamir-db/tests/rename_repo_e2e/scope_util.rs`): write admission, then
+/// the dictionary fence. `None` means the repo is unknown in this db — the
+/// caller delivers without a fence and the engine refuses the op (never
+/// invent an incarnation here).
+pub(crate) async fn live_scope_fence(
+    db: &ShamirDb,
+    db_name: &str,
+    repo: &str,
+) -> Option<ScopeTable> {
+    let instance = db.get_db(db_name)?;
+    let repo_instance = instance.get_repo(repo)?;
+    let permit = repo_instance.write_domain().admit().await.ok()?;
+    let fence = repo_instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .ok()?;
+    Some(ScopeTable {
+        repo: repo.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    })
 }
 
-/// Build a wrapper `BatchRequest` that wraps a sub-batch with merged bindings,
-/// execute it, and return the msgpack-encoded response (or error bytes).
+fn encode_reactive_success(response: BatchResponse) -> Result<Vec<u8>, SubscriptionWireError> {
+    encode_subscription_data(&SubscriptionData::ReactiveSuccess(Box::new(response)))
+}
+
+fn reactive_failure() -> Result<Vec<u8>, SubscriptionWireError> {
+    make_reactive_error_data()
+}
+
+/// The values of one change's event; `key` is the hex of its raw key.
+fn event_values<'a>(
+    change: &'a RecordChange,
+    key: &'a str,
+    commit_version: u64,
+) -> EventValues<'a> {
+    EventValues {
+        table: &change.table,
+        op: match change.op {
+            ChangeOp::Put => "put",
+            ChangeOp::Delete => "delete",
+        },
+        key,
+        commit_version: commit_version as i64,
+    }
+}
+
+/// Unwrap the numeric wrapper result into the child `BatchResponse`,
+/// preserving every child slot key verbatim.
+pub(crate) fn unwrap_reactive_wrapper(
+    wrapper: BatchResponse,
+) -> Result<BatchResponse, &'static str> {
+    if wrapper.results.len() != 1 {
+        return Err("reactive wrapper must return exactly one result");
+    }
+    let Some(result) = wrapper.results.get(&OpSlot(0)) else {
+        return Err("reactive wrapper result missing at slot 0");
+    };
+    if result.skipped {
+        return Err("reactive wrapper result was skipped");
+    }
+    let Some(QueryResultValue::SubBatch(children)) = result.value.as_ref() else {
+        return Err("reactive wrapper result was not a sub-batch");
+    };
+    let mut results = new_map();
+    for (slot, child) in children {
+        results.insert(*slot, child.clone());
+    }
+    Ok(BatchResponse {
+        id: wrapper.id,
+        results,
+        execution_plan: wrapper.execution_plan,
+        edge_provenance: wrapper.edge_provenance,
+        execution_time_us: wrapper.execution_time_us,
+        transaction: wrapper.transaction,
+        interner_delta: Default::default(),
+    })
+}
+
+/// Execute a reactive sub-batch under the subscribing actor and return its
+/// encoded `SubscriptionData::ReactiveSuccess` response (or reactive error).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_reactive_batch(
     db: &ShamirDb,
     db_name: &str,
+    repo: &str,
     actor: &Actor,
     sub_batch: &SubBatchOp,
-    change: &shamir_tx::changefeed::RecordChange,
+    change: &RecordChange,
     commit_version: u64,
     query_limits: &BatchLimits,
-) -> Vec<u8> {
-    let mut merged_bind = sub_batch.bind.clone();
-    inject_event_bindings(&mut merged_bind, change, commit_version);
-
-    let mut queries: TMap<String, QueryEntry> = new_map();
+) -> Result<Vec<u8>, SubscriptionWireError> {
+    // Every delivery binds its own copy: nothing of one event reaches another.
+    let mut sub_batch = sub_batch.clone();
+    let key = hex::encode(&change.key);
+    let event = event_values(change, &key, commit_version);
+    if bind_event_sub_batch(&mut sub_batch, &event).is_err() {
+        return reactive_failure();
+    }
+    let scope_fence = live_scope_fence(db, db_name, repo)
+        .await
+        .map(|s| vec![s])
+        .unwrap_or_default();
+    if sub_batch.bind.is_empty() {
+        let mut child = sub_batch.batch;
+        child.scopes = scope_fence;
+        child.limits = query_limits.clone();
+        return match db.execute_as(actor.clone(), db_name, &child).await {
+            Ok(response) => encode_reactive_success(response),
+            Err(_) => reactive_failure(),
+        };
+    }
+    let id = sub_batch.batch.id;
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
     queries.insert(
-        "_sub".into(),
+        OpSlot(0),
         QueryEntry {
             op: BatchOp::Batch(SubBatchOp {
-                batch: sub_batch.batch.clone(),
-                bind: merged_bind,
+                batch: {
+                    let mut batch = sub_batch.batch;
+                    batch.limits = query_limits.clone();
+                    batch
+                },
+                bind: sub_batch.bind,
             }),
             return_result: true,
             after: Vec::new(),
@@ -63,9 +147,8 @@ pub(crate) async fn execute_reactive_batch(
             abort_on_skip: false,
         },
     );
-
     let wrapper = BatchRequest {
-        id: QueryValue::Null,
+        id,
         name: None,
         transactional: false,
         isolation: None,
@@ -75,106 +158,77 @@ pub(crate) async fn execute_reactive_batch(
         queries,
         return_all: true,
         return_only: None,
-        // Finding 2b-ii: honour the operator-configured limits, not the
-        // hardcoded `BatchLimits::default()` — reactive re-queries run under
-        // the subscribing actor and must obey that actor's configured caps.
         limits: query_limits.clone(),
         interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+        scopes: scope_fence,
     };
-
     match db.execute_as(actor.clone(), db_name, &wrapper).await {
-        Ok(response) => rmp_serde::to_vec_named(&response).unwrap_or_default(),
-        Err(e) => {
-            let mut m = TMap::default();
-            m.insert("error".to_string(), QueryValue::Str(e.to_string()));
-            rmp_serde::to_vec_named(&QueryValue::Map(m)).unwrap_or_default()
-        }
+        Ok(wrapper_response) => match unwrap_reactive_wrapper(wrapper_response) {
+            Ok(inner) => encode_reactive_success(inner),
+            Err(_) => reactive_failure(),
+        },
+        Err(_) => reactive_failure(),
     }
 }
 
-/// Build a wrapper `BatchRequest` that wraps a Call op with `$event.*`
-/// bindings, execute it, and return the msgpack-encoded response.
+/// Execute a reactive Call directly under the subscribing actor and return its
+/// encoded `SubscriptionData::ReactiveSuccess` response (or reactive error).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_reactive_call(
     db: &ShamirDb,
     db_name: &str,
+    repo: &str,
     actor: &Actor,
     call_op: &shamir_query_types::call::CallOp,
-    change: &shamir_tx::changefeed::RecordChange,
+    change: &RecordChange,
     commit_version: u64,
     query_limits: &BatchLimits,
-) -> Vec<u8> {
-    // Wrap the call inside a sub-batch so $event.* params are available
-    // to the function via the bind map → FilterContext.params resolution.
-    let mut bind: TMap<String, FilterValue> = new_map();
-    inject_event_bindings(&mut bind, change, commit_version);
-
-    // Inner batch with a single Call op.
-    let mut inner_queries: TMap<String, QueryEntry> = new_map();
-    inner_queries.insert(
-        "_call".into(),
+) -> Result<Vec<u8>, SubscriptionWireError> {
+    let mut call_op = call_op.clone();
+    let key = hex::encode(&change.key);
+    bind_event_call(&mut call_op, &event_values(change, &key, commit_version));
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
+    queries.insert(
+        OpSlot(0),
         QueryEntry {
-            op: BatchOp::Call(call_op.clone()),
+            op: BatchOp::Call(call_op),
             return_result: true,
             after: Vec::new(),
             when: None,
             abort_on_skip: false,
         },
     );
-    let inner_batch = BatchRequest {
-        id: QueryValue::Null,
+    let batch = BatchRequest {
+        id: 0,
         name: None,
         transactional: false,
         isolation: None,
         visibility_wait: None,
         durability: None,
         index_visibility: None,
-        queries: inner_queries,
+        queries,
         return_all: true,
         return_only: None,
-        // Finding 2b-ii: operator limits, not the hardcoded default.
         limits: query_limits.clone(),
         interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
+        scopes: live_scope_fence(db, db_name, repo)
+            .await
+            .map(|scope| vec![scope])
+            .unwrap_or_default(),
     };
-
-    let mut outer_queries: TMap<String, QueryEntry> = new_map();
-    outer_queries.insert(
-        "_sub".into(),
-        QueryEntry {
-            op: BatchOp::Batch(SubBatchOp {
-                batch: inner_batch,
-                bind,
-            }),
-            return_result: true,
-            after: Vec::new(),
-            when: None,
-            abort_on_skip: false,
-        },
-    );
-    let wrapper = BatchRequest {
-        id: QueryValue::Null,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: outer_queries,
-        return_all: true,
-        return_only: None,
-        // Finding 2b-ii: operator limits, not the hardcoded default.
-        limits: query_limits.clone(),
-        interner_epochs: Default::default(),
-        result_encoding: ResultEncoding::default(),
-    };
-
-    match db.execute_as(actor.clone(), db_name, &wrapper).await {
-        Ok(response) => rmp_serde::to_vec_named(&response).unwrap_or_default(),
-        Err(e) => {
-            let mut m = TMap::default();
-            m.insert("error".to_string(), QueryValue::Str(e.to_string()));
-            rmp_serde::to_vec_named(&QueryValue::Map(m)).unwrap_or_default()
+    match db.execute_as(actor.clone(), db_name, &batch).await {
+        Ok(response) => {
+            if response.results.len() == 1
+                && response
+                    .results
+                    .get(&OpSlot(0))
+                    .is_some_and(|result| !result.skipped)
+            {
+                encode_reactive_success(response)
+            } else {
+                reactive_failure()
+            }
         }
+        Err(_) => reactive_failure(),
     }
 }

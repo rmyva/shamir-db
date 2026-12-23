@@ -87,7 +87,8 @@ pub enum UnknownApplyResolution {
     /// local ordinal of the SAME set the body came from — at ANY ordinal.
     /// It is safe to call `apply_next` again (the identical-body resume
     /// re-checks the persisted checksum before any effect). No send beyond
-    /// the status query was made.
+    /// the status query was made. A run the server ended at a refused step
+    /// resolves so too: applying the unchanged body is refused again.
     ReadyToApply,
     /// The journal moved past the attempt WITHOUT proving it: the head has
     /// overtaken the attempt's ordinal with a DIFFERENT id or checksum, or

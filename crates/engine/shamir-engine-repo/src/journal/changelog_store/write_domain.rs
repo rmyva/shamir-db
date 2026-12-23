@@ -10,8 +10,12 @@
 //! unique-write-lock barrier sequence, and the terminal `bindings_lock` /
 //! counter `persist_lock`. The leader commit path acquires NOTHING here.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use crate::meta::repo_identity::RepoIdentity;
+use rand::TryRngCore;
+use shamir_storage::error::{DbError, DbResult};
 
 #[cfg(any(test, feature = "test-util"))]
 use tokio::sync::Notify;
@@ -43,8 +47,25 @@ pub struct RepoWriteDomain {
     /// [`RepoWriteDomain::admit_with_reservation`], and already-held permits
     /// proceed. 0 = no reservation.
     reserved_token: AtomicU64,
+    dictionary_incarnation: arc_swap::ArcSwapOption<DictionaryIncarnation>,
+    /// Signalled when this instance stops being the one under its name; the
+    /// value says whether another instance took the name.
+    replaced: tokio::sync::watch::Sender<bool>,
+    /// Signalled when a table leaves its name in this instance.
+    tables_removed: tokio::sync::watch::Sender<()>,
+    /// Stamp a stored table count must carry to be trusted. Unset: a domain
+    /// outside a repository open, which trusts whatever is stored.
+    count_epoch: OnceLock<[u8; 16]>,
+    /// Set once recovery replayed everything: an empty table may then be
+    /// taken to count zero.
+    count_probe: AtomicBool,
     #[cfg(any(test, feature = "test-util"))]
     contended_admission: arc_swap::ArcSwapOption<Notify>,
+}
+
+struct DictionaryIncarnation {
+    identity: RepoIdentity,
+    token: [u8; 16],
 }
 
 /// Opaque capability issued by [`RepoWriteDomain::admit`].
@@ -118,8 +139,46 @@ impl RepoWriteDomain {
             repo_name: repo_name.into(),
             mutex: Arc::new(tokio::sync::Mutex::new(())),
             reserved_token: AtomicU64::new(0),
+            dictionary_incarnation: arc_swap::ArcSwapOption::empty(),
+            replaced: tokio::sync::watch::Sender::new(false),
+            tables_removed: tokio::sync::watch::Sender::new(()),
+            count_epoch: OnceLock::new(),
+            count_probe: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             contended_admission: arc_swap::ArcSwapOption::empty(),
+        })
+    }
+
+    /// Set the stamp of this open; the first one stays.
+    pub fn set_count_epoch(&self, epoch: [u8; 16]) {
+        let _ = self.count_epoch.set(epoch);
+    }
+
+    pub fn count_epoch(&self) -> Option<[u8; 16]> {
+        self.count_epoch.get().copied()
+    }
+
+    pub fn allow_count_probe(&self) {
+        self.count_probe.store(true, Ordering::Release);
+    }
+
+    pub fn count_probe_allowed(&self) -> bool {
+        self.count_probe.load(Ordering::Acquire)
+    }
+
+    /// Admission only if nobody holds or has reserved the domain.
+    pub fn try_admit(self: &Arc<Self>) -> Option<RepoWritePermit> {
+        let permit = self.try_admit_for_close()?;
+        (self.reserved_token.load(Ordering::Acquire) == 0).then_some(permit)
+    }
+
+    /// [`admit_for_close`](Self::admit_for_close) that never waits: `None`
+    /// while somebody holds the domain.
+    pub fn try_admit_for_close(self: &Arc<Self>) -> Option<RepoWritePermit> {
+        let guard = self.mutex.clone().try_lock_owned().ok()?;
+        Some(RepoWritePermit {
+            domain_token: self.repo_token,
+            _guard: guard,
         })
     }
 
@@ -127,6 +186,63 @@ impl RepoWriteDomain {
     #[cfg(any(test, feature = "test-util"))]
     pub fn install_contended_admission_for_test(&self, notification: Arc<Notify>) {
         self.contended_admission.store(Some(notification));
+    }
+
+    /// Return this live domain's random dictionary token for the durable identity.
+    /// Callers hold a write admission permit, so identity changes are serialized.
+    pub fn dictionary_incarnation(&self, identity: RepoIdentity) -> DbResult<[u8; 16]> {
+        if let Some(current) = self.dictionary_incarnation.load_full() {
+            if current.identity == identity {
+                return Ok(current.token);
+            }
+        }
+        let mut token = [0; 16];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut token)
+            .map_err(|error| {
+                DbError::Storage(format!("dictionary incarnation entropy: {error}"))
+            })?;
+        self.dictionary_incarnation
+            .store(Some(Arc::new(DictionaryIncarnation { identity, token })));
+        Ok(token)
+    }
+
+    /// The live dictionary token, from memory. `None`: no caller can hold a
+    /// valid token for this instance.
+    pub fn current_dictionary_incarnation(&self) -> Option<[u8; 16]> {
+        let current = self.dictionary_incarnation.load();
+        current.as_ref().map(|current| current.token)
+    }
+
+    /// Retire the token after the durable repository identity changed.
+    pub fn forget_dictionary_incarnation(&self) {
+        self.dictionary_incarnation.store(None);
+    }
+
+    /// The registry put another instance under this name.
+    pub fn announce_replaced(&self) {
+        self.replaced.send_replace(true);
+    }
+
+    /// The registry dropped or renamed this instance: the name leads nowhere.
+    pub fn announce_removed(&self) {
+        self.replaced.send_replace(false);
+    }
+
+    /// Changes once the instance is announced as removed (`false`) or replaced
+    /// (`true`).
+    pub fn replacement_watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.replaced.subscribe()
+    }
+
+    /// A table was dropped or renamed away; the catalogue no longer has it.
+    pub fn announce_table_removed(&self) {
+        self.tables_removed.send_replace(());
+    }
+
+    /// Changes each time a table is announced as removed.
+    pub fn table_removal_watch(&self) -> tokio::sync::watch::Receiver<()> {
+        self.tables_removed.subscribe()
     }
 
     /// Admit an ordinary repository write.

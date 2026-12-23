@@ -27,7 +27,7 @@ fn application_schema_status_round_trips_via_msgpack_batch() {
     b.op("status", application_schema_status(request.clone()));
 
     let via_build = b.build();
-    let via_msgpack = b.to_request_via_msgpack().expect("batch encodes");
+    let via_msgpack = b.try_build().expect("batch encodes");
     assert_eq!(via_build, via_msgpack, "round trip preserves the batch");
 
     let entry = via_msgpack

@@ -19,7 +19,7 @@ step is to build the release server and get a REAL run of this test suite
 the bug fixed.
 
 ```
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target cargo build --release -p shamir-server
+CARGO_TARGET_DIR=$DEV/.cargo-target cargo build --release -p shamir-server
 ```
 
 (Forward slashes only — a known Git-Bash backslash-escaping bug creates a
@@ -30,7 +30,7 @@ around 25-30 minutes — expect it, don't treat it as a hang.)
 Then run:
 
 ```
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target npx vitest run src/__tests__/e2e-principal.test.ts
+CARGO_TARGET_DIR=$DEV/.cargo-target npx vitest run src/__tests__/e2e-principal.test.ts
 ```
 
 (from `crates/shamir-client-ts/`) and capture the REAL error message. If it

@@ -18,7 +18,7 @@ fixed HNSW index.
 ## How to reproduce
 
 ```bash
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench \
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench \
   cargo bench -p shamir-engine --bench filtered_vector_search
 ```
 

@@ -1,82 +1,122 @@
-use crate::budget::BodyBudget;
-use bytes::Bytes;
-use rustls::ServerConfig;
-use std::sync::Arc;
+//! REST server configuration and per-connection limits.
+
 use std::time::Duration;
 
-/// HTTP endpoint type presented to the authentication gate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Endpoint {
-    /// REST request endpoint.
-    Rest,
-    /// Reserved WebSocket endpoint.
-    Ws,
-}
+use shamir_connect::server::rest_nonce::audience::rest_audience_for_authority;
 
-/// Routes enabled by this listener.
-#[derive(Clone, Copy, Debug)]
-pub struct EndpointSet {
-    /// Whether REST routes are enabled.
-    pub rest: bool,
-    /// Whether the WebSocket route is enabled.
-    pub ws: bool,
-}
+/// Default maximum request head size in bytes.
+pub const DEFAULT_MAX_HEAD_BYTES: usize = 8 * 1024;
 
-/// Transport resource and deadline limits.
-#[derive(Clone, Debug)]
-pub struct HttpLimits {
-    /// Maximum request-head size in bytes.
+/// Default maximum number of request headers.
+pub const DEFAULT_MAX_HEADERS: usize = 64;
+
+/// Default maximum request body size in bytes.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default TLS handshake timeout.
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default request head read timeout.
+pub const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default request body read timeout.
+pub const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default response write timeout.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default timeout for draining in-flight connections after shutdown.
+pub const DEFAULT_CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Per-connection resource limits and timeouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestLimits {
+    /// Maximum request head size in bytes; larger heads fail with `431`.
     pub max_head_bytes: usize,
-    /// Maximum number of request headers.
+    /// Maximum number of request headers; more headers fail with `431`.
     pub max_headers: usize,
-    /// Maximum request-body size in bytes.
+    /// Maximum request body size in bytes; larger bodies fail with `413`.
     pub max_body_bytes: usize,
-    /// Deadline for receiving the request head.
+    /// Timeout for completing the TLS handshake.
+    pub tls_handshake_timeout: Duration,
+    /// Timeout for reading the complete request head.
     pub head_timeout: Duration,
-    /// Deadline for receiving the complete request body.
+    /// Timeout for reading the request body.
     pub body_timeout: Duration,
-    /// Deadline for processing the complete request.
-    pub request_timeout: Duration,
-    /// Deadline for draining connection tasks after listener shutdown. The server launcher
-    /// selects five seconds, below its outer listener shutdown budget. `None` preserves
-    /// the legacy behavior by using `request_timeout` as the drain deadline.
-    pub connection_drain_timeout: Option<Duration>,
-    /// Shared budget for admitted request-body bytes.
-    pub body_budget: Arc<BodyBudget>,
-    /// Per-response write deadline, normally equal to request_timeout.
+    /// Timeout for writing the response.
     pub write_timeout: Duration,
+    /// Timeout for draining in-flight connections after shutdown.
+    pub connection_drain_timeout: Duration,
 }
 
-impl HttpLimits {
-    /// Limits using protocol time defaults and a caller-supplied body cap/budget.
-    pub fn new(max_body_bytes: usize, body_budget: Arc<BodyBudget>) -> Self {
+impl Default for RestLimits {
+    fn default() -> Self {
         Self {
-            max_head_bytes: 8192,
-            max_headers: 64,
-            max_body_bytes,
-            head_timeout: Duration::from_secs(5),
-            body_timeout: Duration::from_secs(30),
-            request_timeout: Duration::from_secs(120),
-            connection_drain_timeout: None,
-            body_budget,
-            write_timeout: Duration::from_secs(120),
+            max_head_bytes: DEFAULT_MAX_HEAD_BYTES,
+            max_headers: DEFAULT_MAX_HEADERS,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            tls_handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            head_timeout: DEFAULT_HEAD_TIMEOUT,
+            body_timeout: DEFAULT_BODY_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            connection_drain_timeout: DEFAULT_CONNECTION_DRAIN_TIMEOUT,
         }
     }
 }
 
-/// Complete generic HTTP listener configuration.
-#[derive(Clone)]
-pub struct HttpServerConfig {
-    /// Resource and deadline limits.
-    pub limits: HttpLimits,
-    /// Enabled listener endpoints.
-    pub endpoints: EndpointSet,
-    /// Optional server TLS configuration.
-    pub tls: Option<Arc<ServerConfig>>,
-    /// Whether to add HSTS on TLS responses.
-    pub hsts: bool,
-    /// Fixed caller-defined body for gate denials carrying an application code.
-    pub forbidden_body: Arc<dyn Fn(&str) -> Bytes + Send + Sync>,
-    /// MessagePack Ping request passed to the REST executor.
-    pub ping_body: Bytes,
+/// REST server configuration.
+///
+/// The canonical lowercase `authority` is required to derive the REST
+/// session audience; construction fails for non-canonical authorities.
+#[derive(Debug, Clone)]
+pub struct RestServerConfig {
+    authority: String,
+    audience: String,
+    limits: RestLimits,
+}
+
+impl RestServerConfig {
+    /// Build a configuration for a canonical lowercase `authority`.
+    ///
+    /// Returns [`RestConfigError::InvalidAuthority`] when the authority is
+    /// not canonical.
+    pub fn new(authority: impl Into<String>) -> Result<Self, RestConfigError> {
+        let authority = authority.into();
+        let audience =
+            rest_audience_for_authority(&authority).ok_or(RestConfigError::InvalidAuthority)?;
+        Ok(Self {
+            authority,
+            audience,
+            limits: RestLimits::default(),
+        })
+    }
+
+    /// Override the per-connection limits.
+    pub fn with_limits(mut self, limits: RestLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Canonical lowercase authority this server answers for.
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    /// REST session audience derived from the authority.
+    pub fn audience(&self) -> &str {
+        &self.audience
+    }
+
+    /// Per-connection limits and timeouts.
+    pub fn limits(&self) -> &RestLimits {
+        &self.limits
+    }
+}
+
+/// Configuration rejection reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RestConfigError {
+    /// The authority was not canonical lowercase.
+    #[error("REST authority is not canonical lowercase")]
+    InvalidAuthority,
 }

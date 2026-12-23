@@ -320,6 +320,10 @@ impl Store for MemBufferStore {
         self.inner.apply_buffer_config(config).await
     }
 
+    fn accepts_buffer_config(&self) -> bool {
+        true
+    }
+
     async fn raw_backend(&self) -> Option<Arc<dyn Store>> {
         Some(Arc::clone(&self.inner))
     }
@@ -356,6 +360,17 @@ impl Store for MemBufferStore {
     /// (#904).
     fn supports_atomic_transact(&self) -> bool {
         self.inner.supports_atomic_transact()
+    }
+
+    /// Must NOT report native range scanning: this layer's `iter_range_stream`
+    /// builds its overlay contribution by snapshotting/filtering the FULL
+    /// dirty map (a full-map scan, not a seek to the range bounds), so the
+    /// composed scan is not truly ranged and callers that rely on this
+    /// capability (e.g. bounded chunk scans) must not assume bound-seek
+    /// behavior from the composed stack. Capabilities are otherwise
+    /// unchanged (task #2200 continuation 3, D).
+    fn supports_native_range_scan(&self) -> bool {
+        false
     }
 
     async fn insert_many(&self, values: Vec<Bytes>) -> DbResult<Vec<RecordKey>> {

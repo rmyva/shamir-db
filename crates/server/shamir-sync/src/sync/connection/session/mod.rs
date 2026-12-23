@@ -8,7 +8,7 @@ pub(crate) mod scram;
 pub mod wire;
 pub(crate) mod writer_task;
 
-pub(crate) use scram::{auth_ok_hints, resume};
+pub(crate) use scram::{auth_ok_hints, dict};
 
 pub use conn_tasks::ConnTasks;
-pub use connection_context::ConnectionContext;
+pub use connection_context::{ConnectionContext, SessionSettings};

@@ -4,7 +4,16 @@ use shamir_query_types::call::CallOp;
 use shamir_query_types::read::ReadQuery;
 use shamir_query_types::write::{DeleteOp, InsertOp, SetOp, UpdateOp};
 
-/// Anything convertible into a [`BatchOp`].
+/// Anything convertible into a [`BatchOp`] **without a dictionary scope and
+/// without any fallible builder step**.
+///
+/// Scope-bearing builders ([`crate::query::Query`], [`crate::write::Insert`])
+/// deliberately have NO impl: their textual field spellings must be lowered
+/// through an explicit [`crate::dict::FieldResolver`] scope, and an unknown
+/// spelling is a typed refusal — never an implicit conversion that could
+/// bypass (or panic on) the refusal. Use [`crate::batch::Batch::try_query`]
+/// / [`crate::batch::Batch::try_insert`] (or build the wire DTO yourself and
+/// register the pre-built op) instead.
 pub trait IntoBatchOp {
     /// Convert into a batch operation.
     fn into_batch_op(self) -> BatchOp;
@@ -22,21 +31,9 @@ impl IntoBatchOp for ReadQuery {
     }
 }
 
-impl IntoBatchOp for crate::query::Query {
-    fn into_batch_op(self) -> BatchOp {
-        BatchOp::Read(self.build())
-    }
-}
-
 impl IntoBatchOp for InsertOp {
     fn into_batch_op(self) -> BatchOp {
         BatchOp::Insert(self)
-    }
-}
-
-impl IntoBatchOp for crate::write::Insert {
-    fn into_batch_op(self) -> BatchOp {
-        BatchOp::Insert(self.build())
     }
 }
 

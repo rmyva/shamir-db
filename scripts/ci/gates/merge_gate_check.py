@@ -10,6 +10,15 @@ an authorization. Tree-equality skips are a separate, push-only proof from
 
 ``--draft true`` means the fast tier was selected (not merely that the PR is
 a draft); the planner passes false for a draft whose head carries ``[ci full]``.
+
+``--live-evidence`` is the second, independent contract in this file: the
+release and nightly live lanes prove only that a job *ran*, so the same
+aggregate logic fails them closed on a wrong candidate SHA, a missing or
+unhashed server binary, a missing required fixture, zero executed tests, a
+failed test, or a test reported skipped without a declared allowance. It reads
+no network and no artifact of another run: only the lane's own machine-readable
+output and the candidate tree in front of it.
+
 Python 3 standard library only; ``python3 -I`` compatible.
 """
 
@@ -17,9 +26,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from typing import Any
+
+# ``-I`` keeps the script directory off sys.path.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "compiled"))
+
+from semver_check import PUBLIC_API_CRATES  # noqa: E402
 
 REQUIRED_JOBS = [
     "plan",
@@ -41,8 +56,20 @@ REQUIRED_JOBS = [
     "engine-features",
     "test-discovery",
     "node-binding",
+    "semver",
+    "ts-e2e",
+    "node-e2e",
+    "recursion-release",
     "matrix-self-check",
 ]
+
+# Checks a job reports by an output: its success alone does not show they ran.
+REQUIRED_OUTPUTS = {"ts-e2e": ("offline_account_switch", "passed")}
+
+# Jobs of the weekly and manual runs only: skipped by design on every other
+# event, and never excused on these, not even by the matrix.
+SCHEDULED_ONLY_JOBS = frozenset({"recursion-release"})
+SCHEDULED_EVENTS = frozenset(("schedule", "workflow_dispatch"))
 
 # Only these explicitly named jobs may be skipped for push-tree equality.
 # Keep this aligned with workflow-level `if:` guards; source-integrity,
@@ -57,11 +84,13 @@ TREE_SKIP_JOBS = frozenset(
         "test-discovery",
         "rust-guard-selftest",
         "node-binding",
+        "ts-e2e",
+        "node-e2e",
     }
 )
 
 MATRIX_FLAGS = frozenset(
-    {"engine", "ts", "node", "wasm32", "deny", "pipeline", "docs_only"}
+    {"engine", "ts", "node", "live", "wasm32", "deny", "pipeline", "docs_only"}
 )
 CRATE_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 VALID_RESULTS = frozenset(("success", "failure", "cancelled", "skipped"))
@@ -84,6 +113,9 @@ FULL_TIER_ONLY_JOBS = frozenset(
         "rustdoc",
         "engine-features",
         "node-binding",
+        "semver",
+        "ts-e2e",
+        "node-e2e",
     }
 )
 
@@ -205,6 +237,8 @@ def _matrix_skip_reason(job: str, matrix: dict[str, Any]) -> str | None:
         return None
     if job == "clippy":
         return "matrix selected no crate rows" if not crates else None
+    if job == "semver" and not any(row["name"] in PUBLIC_API_CRATES for row in crates):
+        return "matrix selected no public API crate"
     has_lib = any(row["lib"] for row in crates)
     if job == "wasm32-guest-check" and not flags["wasm32"]:
         return "matrix wasm32 flag is false"
@@ -222,6 +256,8 @@ def _matrix_skip_reason(job: str, matrix: dict[str, Any]) -> str | None:
         return "matrix ts flag is false"
     if job == "node-binding" and not flags["node"]:
         return "matrix node flag is false"
+    if job in {"ts-e2e", "node-e2e"} and not flags["live"]:
+        return "matrix live flag is false"
     if job == "deny" and not flags["deny"]:
         return "matrix deny flag is false"
     return None
@@ -272,12 +308,22 @@ def evaluate(
         elif result in ("failure", "cancelled"):
             # Failed/cancelled jobs are never excused by tier, matrix, or tree.
             reasons.append("job %s: %s" % (job, result))
+        elif result == "success" and job in REQUIRED_OUTPUTS:
+            name, expected = REQUIRED_OUTPUTS[job]
+            outputs = info.get("outputs")
+            if not isinstance(outputs, dict) or outputs.get(name) != expected:
+                reasons.append("job %s: %s did not run" % (job, name))
         elif result == "skipped":
             if job == "matrix-self-check" and event != "pull_request":
                 if notices is not None:
                     notices.append(
                         "matrix-self-check skipped: event %s is not pull_request" % event
                     )
+                continue
+
+            if job in SCHEDULED_ONLY_JOBS:
+                if event in SCHEDULED_EVENTS:
+                    reasons.append("job %s unexpectedly skipped" % job)
                 continue
 
             # The fast tier is explicitly not merge-ready. Only full-tier jobs
@@ -325,22 +371,209 @@ def evaluate(
     return reasons
 
 
+LIVE_COUNT_KINDS = ("node-runner-log", "vitest-json")
+SKIPPED_STATUSES = frozenset({"skipped", "pending", "todo", "disabled"})
+SHA1_RE = re.compile(r"[0-9a-f]{40}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+NODE_SUMMARY_LINES = {
+    "passed": re.compile(r"^\s*passed:\s*(\d+)\s*$"),
+    "failed": re.compile(r"^\s*failed:\s*(\d+)\s*$"),
+    "skipped": re.compile(r"^\s*skipped:\s*(\d+)\s*$"),
+}
+# The Node runner prints one bullet per registered skip. The bullet glyph
+# itself is matched as "any non-space rune" so a console encoding that mangles
+# it cannot hide a skipped test from this gate.
+NODE_SKIP_LINE = re.compile(r"^\s*\S\s+(?P<name>.+?)\s+skipped\s*$")
+
+
+def parse_live_counts(text: str, kind: str) -> dict[str, Any]:
+    """Extract executed/failed/skipped from one lane's machine-readable output.
+
+    Raises ``ValueError`` on anything it cannot read exactly: a missing count,
+    a repeated summary line, or a skip count that disagrees with the named
+    skips. The caller turns that into a closed-gate failure.
+    """
+    if kind == "vitest-json":
+        try:
+            report = json.loads(text)
+        except ValueError as exc:
+            raise ValueError("vitest json report is not valid JSON (%s)" % exc) from exc
+        if not isinstance(report, dict):
+            raise ValueError("vitest json report must be an object")
+        numbers: dict[str, int] = {}
+        for key in ("numTotalTests", "numPendingTests", "numFailedTests"):
+            value = report.get(key)
+            if type(value) is not int or value < 0:
+                raise ValueError("vitest json report lacks a non-negative integer %s" % key)
+            numbers[key] = value
+        skipped: list[str] = []
+        for suite in report.get("testResults") or ():
+            for case in (suite or {}).get("assertionResults") or ():
+                if case.get("status") in SKIPPED_STATUSES:
+                    skipped.append(str(case.get("fullName") or case.get("title") or "<unnamed>"))
+        return {"executed": numbers["numTotalTests"] - numbers["numPendingTests"],
+                "failed": numbers["numFailedTests"], "skipped": skipped}
+    if kind == "node-runner-log":
+        counts: dict[str, int] = {}
+        skipped = []
+        for line in text.splitlines():
+            for key, pattern in NODE_SUMMARY_LINES.items():
+                match = pattern.match(line)
+                if match:
+                    if key in counts:
+                        raise ValueError("node e2e log repeats the %s summary line" % key)
+                    counts[key] = int(match.group(1))
+                    break
+            else:
+                skip = NODE_SKIP_LINE.match(line)
+                if skip:
+                    skipped.append(skip.group("name"))
+        missing = sorted(set(NODE_SUMMARY_LINES) - set(counts))
+        if missing:
+            raise ValueError("node e2e log has no %s summary line" % ", ".join(missing))
+        if counts["skipped"] != len(skipped):
+            raise ValueError("node e2e log reports %d skipped test(s) but names %d"
+                             % (counts["skipped"], len(skipped)))
+        return {"executed": counts["passed"] + counts["failed"],
+                "failed": counts["failed"], "skipped": skipped}
+    raise ValueError("unknown live count kind %r (expected one of %s)"
+                     % (kind, ", ".join(LIVE_COUNT_KINDS)))
+
+
+def evaluate_live_evidence(
+    *,
+    expected_sha: str,
+    actual_sha: str,
+    server_binary: str,
+    server_sha256: str,
+    server_binary_present: bool,
+    fixtures: list[tuple[str, bool]],
+    counts: dict[str, Any] | None,
+    counts_error: str | None = None,
+    allowed_skips: list[str] | tuple[str, ...] = (),
+    notices: list[str] | None = None,
+) -> list[str]:
+    """Pure live-lane contract: return failure reasons (empty means proven)."""
+    reasons: list[str] = []
+    if not SHA1_RE.fullmatch(expected_sha or ""):
+        reasons.append("expected candidate SHA is missing or not a lowercase 40-hex commit id: %r"
+                       % (expected_sha,))
+    elif not SHA1_RE.fullmatch(actual_sha or ""):
+        reasons.append("checked-out SHA is missing or not a lowercase 40-hex commit id: %r"
+                       % (actual_sha,))
+    elif actual_sha != expected_sha:
+        reasons.append("checked-out commit %s is not the candidate %s" % (actual_sha, expected_sha))
+
+    if not server_binary:
+        reasons.append("no server binary path declared")
+    elif not server_binary_present:
+        reasons.append("server binary %s is missing" % server_binary)
+    if not SHA256_RE.fullmatch(server_sha256 or ""):
+        reasons.append("server binary digest is not a lowercase 64-hex sha256: %r"
+                       % (server_sha256,))
+
+    if not fixtures:
+        reasons.append("no required fixture declared")
+    for path, present in fixtures:
+        if not path:
+            reasons.append("declared required fixture path is empty")
+        elif not present:
+            reasons.append("required fixture %s is missing" % path)
+
+    if counts is None:
+        reasons.append(counts_error or "no test counts reported")
+        return reasons
+    if counts["executed"] < 1:
+        reasons.append("no tests executed (0 reported): the lane would pass vacuously")
+    if counts["failed"]:
+        reasons.append("%d test(s) failed" % counts["failed"])
+    allowed = list(allowed_skips)
+    for name in counts["skipped"]:
+        if name not in allowed:
+            reasons.append("required test reported skipped: %s" % name)
+    for name in allowed:
+        if name not in counts["skipped"] and notices is not None:
+            notices.append("declared skip allowance %r no longer skips; retire it" % name)
+    return reasons
+
+
+def _present(path: str, root: str) -> bool:
+    return bool(path) and os.path.isfile(path if os.path.isabs(path) else os.path.join(root, path))
+
+
+def _live_evidence(args: argparse.Namespace) -> int:
+    counts: dict[str, Any] | None = None
+    counts_error: str | None = None
+    if not args.counts or not args.counts_kind:
+        counts_error = "no --counts/--counts-kind given for the live lane"
+    else:
+        try:
+            with open(args.counts, encoding="utf-8", errors="replace") as stream:
+                counts = parse_live_counts(stream.read(), args.counts_kind)
+        except (OSError, ValueError) as exc:
+            counts = None
+            counts_error = "live test counts unreadable: %s" % exc
+    fixtures = [(path, _present(path, args.root)) for path in args.fixture]
+    notices: list[str] = []
+    reasons = evaluate_live_evidence(
+        expected_sha=args.expected_sha or "",
+        actual_sha=args.actual_sha or "",
+        server_binary=args.server_binary or "",
+        server_sha256=args.server_sha256 or "",
+        server_binary_present=_present(args.server_binary or "", args.root),
+        fixtures=fixtures,
+        counts=counts,
+        counts_error=counts_error,
+        allowed_skips=args.allow_skip,
+        notices=notices,
+    )
+    for notice in notices:
+        print("::notice::%s" % notice)
+    if reasons:
+        for reason in reasons:
+            print("live evidence FAILED: %s" % reason, file=sys.stderr)
+        return 1
+    print("live evidence PASSED: candidate %s, %d test(s) executed, %d fixture(s) present"
+          % (args.actual_sha, counts["executed"], len(fixtures)))
+    return 0
+
+
 def main(argv: list[str] | None = None, *, needs_text: str | None = None) -> int:
     """Entry point; ``needs_text`` injects stdin for unit tests."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--event",
-        required=True,
         choices=["pull_request", "push", "workflow_dispatch", "schedule"],
-        help="github.event_name",
+        help="github.event_name (with --draft; default mode)",
     )
     parser.add_argument(
         "--draft",
-        required=True,
         choices=["true", "false"],
-        help="whether the fast draft tier was selected",
+        help="whether the fast draft tier was selected (with --event; default mode)",
     )
+    parser.add_argument(
+        "--live-evidence",
+        action="store_true",
+        help="validate one live lane's evidence instead of a needs map",
+    )
+    parser.add_argument("--expected-sha", help="candidate commit the lane must have checked out")
+    parser.add_argument("--actual-sha", help="commit the lane actually checked out")
+    parser.add_argument("--server-binary", help="server binary the lane drove")
+    parser.add_argument("--server-sha256", help="sha256 recorded for that exact binary")
+    parser.add_argument("--fixture", action="append", default=[], help="required fixture path (repeatable)")
+    parser.add_argument("--allow-skip", action="append", default=[],
+                        help="exact name of a test allowed to report skipped (repeatable)")
+    parser.add_argument("--counts", help="file holding the lane's machine-readable test output")
+    parser.add_argument("--counts-kind", choices=list(LIVE_COUNT_KINDS))
+    parser.add_argument("--root", default=".", help="directory relative fixture/binary paths resolve against")
     args = parser.parse_args(argv)
+
+    if args.live_evidence:
+        return _live_evidence(args)
+    if not args.event or not args.draft:
+        print("merge_gate_check.py: --event and --draft are required unless --live-evidence is set",
+              file=sys.stderr)
+        return 1
 
     try:
         if needs_text is None:

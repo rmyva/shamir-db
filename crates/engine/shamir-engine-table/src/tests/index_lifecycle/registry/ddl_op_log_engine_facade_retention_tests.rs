@@ -55,9 +55,7 @@ fn build_op_ids(count: u32) -> Vec<RecordId> {
 fn terminal_status(op_id: RecordId, seq: u32) -> DdlOpStatus {
     DdlOpStatus {
         op_id,
-        kind: DdlOpKind::Other {
-            description: format!("test op {seq}"),
-        },
+        kind: DdlOpKind::Other,
         state: DdlOpState::Succeeded {
             completed_at: seq as u64,
         },

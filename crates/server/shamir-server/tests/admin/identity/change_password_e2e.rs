@@ -14,6 +14,8 @@
 //! - Failure (wrong old-password proof): rejected `auth_failed`, changes
 //!   nothing — old credentials still verify, all sessions of the user
 //!   (including the one that made the bad attempt) stay alive.
+//! - A request without the key choice, or with an unknown one, and a storage
+//!   failure: nothing changes, neither the password nor the keys.
 //!
 //! Login itself is exercised at the SCRAM-primitive level
 //! (`verify_client_proof` against `auth_message`) rather than a full
@@ -25,6 +27,7 @@
 use std::sync::Arc;
 
 use shamir_connect::common::auth_message::{AuthMessage, AuthMessageInputs};
+use shamir_connect::common::crypto::Ed25519Keypair;
 use shamir_connect::common::envelope::{RequestEnvelope, RequestEnvelopeView};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::scram::{build_client_proof, verify_client_proof, DerivedKeys};
@@ -37,7 +40,10 @@ use shamir_connect::server::session::{Session, SessionPermissions, SessionStore}
 
 use shamir_db::ShamirDb;
 
-use shamir_query_types::wire::{ChangePasswordSecrets, DbRequest, DbResponse};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_types::wire::{
+    ActiveKeysChoice, AuthKeyAlgorithm, ChangePasswordSecrets, DbRequest, DbResponse,
+};
 
 use shamir_server::db_handler::{AdminGlue, ShamirDbHandler};
 use shamir_server::user_directory::FjallUserDirectory;
@@ -138,7 +144,19 @@ async fn dispatch(
     req: &DbRequest,
     tickets_invalid_before_ns: u64,
 ) -> DbResponse {
-    let envelope = RequestEnvelope::new(*sid, Some(1), rmp_serde::to_vec_named(req).unwrap());
+    let body = wire_encode(req).unwrap();
+    dispatch_body(handler, store, sid, body, tickets_invalid_before_ns).await
+}
+
+/// [`dispatch`] over a request body as it arrives on the wire.
+async fn dispatch_body(
+    handler: &ShamirDbHandler,
+    store: &SessionStore,
+    sid: &[u8; limits::SESSION_ID_BYTES],
+    body: Vec<u8>,
+    tickets_invalid_before_ns: u64,
+) -> DbResponse {
+    let envelope = RequestEnvelope::new(*sid, Some(1), body);
     let bytes = envelope.to_msgpack().unwrap();
     let view = RequestEnvelopeView::from_msgpack(&bytes).unwrap();
     let conn = ConnectionServices::without_push(0);
@@ -154,7 +172,9 @@ async fn dispatch(
     .expect("dispatch_request_view protocol-level ok");
 
     match outcome {
-        DispatchOutcome::Response(resp) => rmp_serde::from_slice(&resp.res).expect("decode resp"),
+        DispatchOutcome::Response(resp) => {
+            wire_decode::<DbResponse>(&resp.res).expect("decode resp")
+        }
         DispatchOutcome::Error(err) => panic!("expected Response, got dispatch error: {:?}", err),
     }
 }
@@ -184,7 +204,7 @@ fn login_would_succeed(
         transport_kind: TransportKind::Tcp,
         binding_mode: BindingMode::None,
         tls_exporter_or_zeros: &zeros,
-        supported_version: ProtocolVersion::V1,
+        supported_version: ProtocolVersion(2),
     })
     .expect("auth_message");
     let proof = build_client_proof(&derived.client_key, &derived.stored_key, &auth_message);
@@ -293,6 +313,7 @@ async fn change_password_success_persists_revokes_and_kills_other_sessions() {
             new_salt: new_salt.to_vec(),
             new_stored_key: new_derived.stored_key.0.to_vec(),
             new_server_key: new_derived.server_key.to_vec(),
+            active_keys: ActiveKeysChoice::KeepActive,
         }),
         0,
     )
@@ -428,12 +449,16 @@ async fn change_password_wrong_old_proof_rejected_and_changes_nothing() {
             new_salt: new_salt.to_vec(),
             new_stored_key: new_derived.stored_key.0.to_vec(),
             new_server_key: new_derived.server_key.to_vec(),
+            active_keys: ActiveKeysChoice::RevokeAll,
         }),
         0,
     )
     .await;
     match verify_resp {
-        DbResponse::Error { code, .. } => assert_eq!(code, "auth_failed"),
+        DbResponse::Error { fault } => {
+            let (code, _) = shamir_server::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "access_denied")
+        }
         other => panic!("expected auth_failed error, got {:?}", other),
     }
 
@@ -467,4 +492,169 @@ async fn change_password_wrong_old_proof_rejected_and_changes_nothing() {
         store.lookup(&sid_b).is_some(),
         "sid_b must survive a rejected changePassword"
     );
+}
+
+/// Run the challenge step and build a verify request the server accepts: a
+/// valid proof of `old_password`, new material under the salt `[0xBB; 16]`.
+async fn proven_change(
+    handler: &ShamirDbHandler,
+    store: &SessionStore,
+    sid: &[u8; limits::SESSION_ID_BYTES],
+    old_password: &[u8],
+    salt: [u8; 16],
+    active_keys: ActiveKeysChoice,
+) -> DbRequest {
+    let kdf = fast_kdf();
+    let client_nonce_cp = [0x33u8; 32];
+    let challenge = DbRequest::ChangePasswordChallenge {
+        client_nonce_cp: client_nonce_cp.to_vec(),
+    };
+    let DbResponse::ChangePasswordChallenge {
+        server_nonce_cp, ..
+    } = dispatch(handler, store, sid, &challenge, 0).await
+    else {
+        panic!("expected ChangePasswordChallenge");
+    };
+    let server_nonce_cp: [u8; 32] = server_nonce_cp.try_into().unwrap();
+    let old = DerivedKeys::derive(old_password, &salt, &kdf).expect("derive old");
+    let auth_message_cp = shamir_connect::common::changepw::build_auth_message_cp(
+        shamir_connect::common::changepw::ChangePwAuthMessageInputs {
+            username: &NormalizedUsername::from_normalized_unchecked("alice".to_string()),
+            session_id: sid,
+            client_nonce_cp: &client_nonce_cp,
+            server_nonce_cp: &server_nonce_cp,
+            salt: &salt,
+            kdf_params: kdf,
+            transport_kind: TransportKind::Tcp,
+            binding_mode: BindingMode::TlsExporter,
+            channel_binding_at_auth: &[0u8; 32],
+        },
+    )
+    .expect("auth_message_cp");
+    let signature =
+        shamir_connect::common::crypto::hmac_sha256(&old.stored_key.0, &auth_message_cp);
+    let proof: Vec<u8> = old
+        .client_key
+        .iter()
+        .zip(signature)
+        .map(|(key, signature)| key ^ signature)
+        .collect();
+    let new =
+        DerivedKeys::derive(b"donkey stapler paperclip", &[0xBB; 16], &kdf).expect("derive new");
+    DbRequest::ChangePasswordVerify(ChangePasswordSecrets {
+        client_proof_old: proof,
+        new_salt: vec![0xBB; 16],
+        new_stored_key: new.stored_key.0.to_vec(),
+        new_server_key: new.server_key.to_vec(),
+        active_keys,
+    })
+}
+
+fn enroll_key(user_dir: &FjallUserDirectory, username: &str) {
+    let public_key = Ed25519Keypair::from_seed(&[7; 32]).public_bytes();
+    user_dir
+        .enroll_auth_key(
+            username,
+            AuthKeyAlgorithm::Ed25519,
+            &public_key,
+            "laptop",
+            "test",
+            1,
+        )
+        .expect("enroll key");
+}
+
+/// The password, the account epoch and the one enrolled key are as before.
+fn assert_account_untouched(user_dir: &FjallUserDirectory, password: &[u8], salt: [u8; 16]) {
+    let record = user_dir.lookup_by_name("alice").expect("alice");
+    assert_eq!(record.salt, salt, "salt unchanged");
+    assert!(login_would_succeed(
+        "alice",
+        password,
+        record.salt,
+        record.kdf_params,
+        &record.stored_key
+    ));
+    let metadata = user_dir
+        .auth_credential_metadata("alice")
+        .expect("metadata")
+        .expect("alice");
+    assert_eq!(metadata.credential_epoch, 0);
+    let keys = user_dir.list_auth_keys("alice").expect("list keys");
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].is_active(), "the key must stay active");
+    assert_eq!(keys[0].credential_version, 0);
+    let audit = user_dir.list_auth_key_audit_records().expect("audit");
+    assert_eq!(audit.len(), 1, "only the enrollment is audited");
+}
+
+/// The proof is good, so only the key choice can get the request refused: the
+/// same body with the member added back succeeds on the same challenge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_password_without_the_key_choice_is_refused_and_changes_nothing() {
+    let (handler, store, user_dir) = build_handler_and_store().await;
+    let salt: [u8; 16] = [0xAA; 16];
+    let password = b"correct horse battery staple";
+    let user_id = register_user(&user_dir, "alice", password, salt, fast_kdf());
+    enroll_key(&user_dir, "alice");
+    let sid = insert_session(&store, user_id, "alice", 0xA1);
+
+    let request = proven_change(
+        &handler,
+        &store,
+        &sid,
+        password,
+        salt,
+        ActiveKeysChoice::KeepActive,
+    )
+    .await;
+    let valid = wire_encode(&request).unwrap();
+    // `{10: {0..3: bytes, 4: choice}}`: drop member 4, then give it value 2.
+    assert_eq!(valid[2], 0x85);
+    assert_eq!(valid[valid.len() - 2..], [0x04, 0x00]);
+    let mut missing = valid[..valid.len() - 2].to_vec();
+    missing[2] = 0x84;
+    let mut unknown = valid[..valid.len() - 1].to_vec();
+    unknown.push(0x02);
+
+    for body in [missing, unknown] {
+        let DbResponse::Error { fault } = dispatch_body(&handler, &store, &sid, body, 0).await
+        else {
+            panic!("a request without a key choice must be refused");
+        };
+        let (code, _) = shamir_server::db_handler::db_fault_parts(&fault);
+        assert_eq!(code, "invalid_request");
+        assert_account_untouched(&user_dir, password, salt);
+        assert!(store.lookup(&sid).is_some(), "the session survives");
+    }
+
+    let accepted = dispatch_body(&handler, &store, &sid, valid, 0).await;
+    assert!(
+        matches!(accepted, DbResponse::ChangePasswordOk),
+        "got {accepted:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_password_storage_failure_changes_neither_password_nor_keys() {
+    let (handler, store, user_dir) = build_handler_and_store().await;
+    let salt: [u8; 16] = [0xAA; 16];
+    let password = b"correct horse battery staple";
+    let user_id = register_user(&user_dir, "alice", password, salt, fast_kdf());
+    enroll_key(&user_dir, "alice");
+    let sid = insert_session(&store, user_id, "alice", 0xA1);
+
+    for active_keys in [ActiveKeysChoice::KeepActive, ActiveKeysChoice::RevokeAll] {
+        let request = proven_change(&handler, &store, &sid, password, salt, active_keys).await;
+        user_dir.inject_commit_fault(true);
+        let response = dispatch(&handler, &store, &sid, &request, 0).await;
+        user_dir.inject_commit_fault(false);
+
+        assert!(
+            matches!(response, DbResponse::Error { .. }),
+            "got {response:?}"
+        );
+        assert_account_untouched(&user_dir, password, salt);
+        assert!(store.lookup(&sid).is_some(), "the session survives");
+    }
 }

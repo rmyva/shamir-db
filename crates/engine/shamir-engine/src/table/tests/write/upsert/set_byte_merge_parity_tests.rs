@@ -26,6 +26,7 @@
 //!    - SET UPDATES a UNIQUE-indexed field (catalog path stays
 //!      byte/op-identical — system_store relies on this).
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -36,7 +37,6 @@ use shamir_tx::{IsolationLevel, TxContext, TxId};
 use shamir_types::access::Actor;
 use shamir_types::codecs::interned::merge_storage_bytes;
 use shamir_types::core::interner::InternerKey;
-use shamir_types::mpack;
 use shamir_types::record_view::RecordView;
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::record_id::RecordId;
@@ -47,9 +47,11 @@ use crate::repo::RepoInstance;
 use crate::table::tests::write::record_mutation::execution::shared::write_exec_tests::{
     insert_via_tx, setup_empty_table,
 };
+use crate::table::tests::write::support::{dict_scope, touch_id};
 use crate::table::TableManager;
 use crate::validator::schema::{rule, SchemaValidator};
 use crate::validator::{RecordValidator, ValidatorBinding, ValidatorRegistry, WriteOp};
+use shamir_query_types::read::FieldId;
 
 // ============================================================================
 // Helpers
@@ -144,7 +146,13 @@ async fn set_via_implicit_tx(
     repo.run_implicit_batch_tx(Actor::System, "test_set", move |tx| {
         Box::pin(async move {
             owned_table
-                .execute_set_tx(&owned_op, tx, None, &shamir_types::access::Actor::System)
+                .execute_set_tx(
+                    &owned_op,
+                    tx,
+                    None,
+                    &shamir_types::access::Actor::System,
+                    0u64,
+                )
                 .await
         })
     })
@@ -158,9 +166,15 @@ async fn set_into_tx(
     op: &shamir_engine_query::query::write::SetOp,
 ) -> TxContext {
     let mut tx = TxContext::new(TxId::new(99), 0, u64::MAX, IsolationLevel::Snapshot);
-    tbl.execute_set_tx(op, &mut tx, None, &shamir_types::access::Actor::System)
-        .await
-        .unwrap();
+    tbl.execute_set_tx(
+        op,
+        &mut tx,
+        None,
+        &shamir_types::access::Actor::System,
+        0u64,
+    )
+    .await
+    .unwrap();
     tx
 }
 
@@ -382,6 +396,7 @@ async fn set_update_indexed_field_reflected_in_index() {
     table.create_index("city_idx", &["city"]).await.unwrap();
 
     // Seed a record with city=NYC.
+    let scope = dict_scope(&table, &["email", "city", "flag"]).await;
     let insert_op = write::insert("users")
         .row(
             doc()
@@ -390,13 +405,15 @@ async fn set_update_indexed_field_reflected_in_index() {
                 .set("city", "NYC")
                 .unwrap(),
         )
-        .build();
+        .build(scope.as_ref())
+        .unwrap();
     insert_via_tx(&repo, &table, &insert_op, false)
         .await
         .unwrap();
 
     // Upsert by email — UPDATE branch — changing the indexed `city` field.
     let set_op = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "a@b.c").unwrap())
         .value(
             doc()
@@ -424,6 +441,7 @@ async fn set_update_indexed_field_reflected_in_index() {
     // city=LA must find it (UPDATE branch → _created=false); city=NYC must NOT
     // find it (INSERT branch → _created=true).
     let find_la = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("city", "LA").unwrap())
         .value(doc().set("city", "LA").unwrap().set("flag", true).unwrap())
         .build()
@@ -435,6 +453,7 @@ async fn set_update_indexed_field_reflected_in_index() {
     );
 
     let find_nyc = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("city", "NYC").unwrap())
         .value(doc().set("city", "NYC").unwrap().set("flag", true).unwrap())
         .build()
@@ -452,7 +471,9 @@ async fn set_update_indexed_field_reflected_in_index() {
 async fn set_insert_new_record_counter_delta() {
     let tbl = make_table().await;
 
+    let scope = dict_scope(&tbl, &["email", "name"]).await;
     let op = write::upsert("t")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "a@b.c").unwrap())
         .value(
             doc()
@@ -482,6 +503,7 @@ async fn set_update_introduces_new_field() {
     let (table, repo) = setup_empty_table().await;
 
     // Seed { email, name }.
+    let scope = dict_scope(&table, &["email", "name", "score"]).await;
     let insert_op = write::insert("users")
         .row(
             doc()
@@ -490,13 +512,15 @@ async fn set_update_introduces_new_field() {
                 .set("name", "alice")
                 .unwrap(),
         )
-        .build();
+        .build(scope.as_ref())
+        .unwrap();
     insert_via_tx(&repo, &table, &insert_op, false)
         .await
         .unwrap();
 
     // Upsert by email — introduce a brand-new field `score`.
     let set_op = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "a@b.c").unwrap())
         .value(doc().set("score", 100_i64).unwrap())
         .build()
@@ -532,6 +556,7 @@ async fn set_update_unique_indexed_field() {
         .unwrap();
 
     // Seed two records with distinct unique emails.
+    let scope = dict_scope(&table, &["email", "name"]).await;
     let insert_op = write::insert("users")
         .row(
             doc()
@@ -547,7 +572,8 @@ async fn set_update_unique_indexed_field() {
                 .set("name", "bob")
                 .unwrap(),
         )
-        .build();
+        .build(scope.as_ref())
+        .unwrap();
     insert_via_tx(&repo, &table, &insert_op, false)
         .await
         .unwrap();
@@ -555,6 +581,7 @@ async fn set_update_unique_indexed_field() {
     // Upsert alice's record by email — UPDATE branch — keep the same email.
     // The unique planner must see owner==self and not flag a self-conflict.
     let set_op = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "a@b.c").unwrap())
         .value(
             doc()
@@ -579,6 +606,7 @@ async fn set_update_unique_indexed_field() {
 
     // A second upsert keyed on a NEW email that does not exist → INSERT branch.
     let set_new = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "c@d.e").unwrap())
         .value(
             doc()
@@ -622,9 +650,11 @@ async fn set_tx_update_path_counter_delta_zero() {
     .await;
     tbl.insert(&tree).await.unwrap();
 
+    let scope = dict_scope(&tbl, &["email", "name"]).await;
     let op = write::upsert("t")
-        .key(mpack!({ "email": "a@b.c" }))
-        .value(mpack!({ "name": "bob" }))
+        .scoped(Rc::clone(&scope))
+        .key(doc().set("email", "a@b.c").unwrap())
+        .value(doc().set("name", "bob").unwrap())
         .build()
         .unwrap();
     let tx = set_into_tx(&tbl, &op).await;
@@ -652,9 +682,11 @@ async fn set_tx_noop_skips_staging() {
     .await;
     tbl.insert(&tree).await.unwrap();
 
+    let scope = dict_scope(&tbl, &["email", "name"]).await;
     let op = write::upsert("t")
-        .key(mpack!({ "email": "a@b.c" }))
-        .value(mpack!({ "name": "alice" }))
+        .scoped(Rc::clone(&scope))
+        .key(doc().set("email", "a@b.c").unwrap())
+        .value(doc().set("name", "alice").unwrap())
         .build()
         .unwrap();
     let tx = set_into_tx(&tbl, &op).await;
@@ -696,9 +728,18 @@ async fn set_tx_noop_skips_staging() {
 /// `updated_at` (AutoNow) to `table`, scoped to `WriteOp::Upsert`. This is
 /// the schema shape that exposes the created_at-merge bug.
 async fn bind_timestamp_schema(table: &mut crate::table::TableManager) {
+    let created_at_id = touch_id(table, "created_at")
+        .await
+        .expect("fixture interner touch");
+    let updated_at_id = touch_id(table, "updated_at")
+        .await
+        .expect("fixture interner touch");
+    table.interner().persist().await.unwrap();
+    let created_at_fid = FieldId::new(created_at_id).expect("nonzero fixture field id");
+    let updated_at_fid = FieldId::new(updated_at_id).expect("nonzero fixture field id");
     let rules = vec![
-        rule(["created_at"]).int().auto_now_add().build(),
-        rule(["updated_at"]).int().auto_now().build(),
+        rule([created_at_fid]).int().auto_now_add().build(),
+        rule([updated_at_fid]).int().auto_now().build(),
     ];
     let sv = SchemaValidator::new(rules);
     let val_id = RecordId::system("ts_schema");
@@ -736,8 +777,10 @@ async fn set_merge_omitting_created_at_preserves_original() {
     let (mut table, repo) = setup_empty_table().await;
     bind_timestamp_schema(&mut table).await;
 
+    let scope = dict_scope(&table, &["email", "name"]).await;
     // INSERT branch: created_at stamped by AutoNowAdd.
     let op_ins = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "a@b.c").unwrap())
         .value(
             doc()
@@ -762,6 +805,7 @@ async fn set_merge_omitting_created_at_preserves_original() {
 
     // MERGE branch: same key, created_at OMITTED.
     let op_merge = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "a@b.c").unwrap())
         .value(doc().set("name", "ALICE").unwrap())
         .build()
@@ -791,7 +835,9 @@ async fn set_insert_new_key_still_stamps_created_at() {
     let (mut table, repo) = setup_empty_table().await;
     bind_timestamp_schema(&mut table).await;
 
+    let scope = dict_scope(&table, &["email", "name"]).await;
     let op = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "new@b.c").unwrap())
         .value(
             doc()
@@ -828,7 +874,9 @@ async fn set_merge_explicit_created_at_is_used() {
     bind_timestamp_schema(&mut table).await;
 
     // Seed a row first.
+    let scope = dict_scope(&table, &["email", "name", "created_at"]).await;
     let op_ins = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "a@b.c").unwrap())
         .value(
             doc()
@@ -844,6 +892,7 @@ async fn set_merge_explicit_created_at_is_used() {
     // MERGE with an explicit created_at — must override the original.
     let explicit_ts: i64 = 1_234_567_890;
     let op_merge = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "a@b.c").unwrap())
         .value(doc().set("created_at", explicit_ts).unwrap())
         .build()

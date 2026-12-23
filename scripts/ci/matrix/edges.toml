@@ -15,6 +15,55 @@ propagate = "prod"
 reason = "wasm-host's guest build workspace includes the sibling SDK macro crate by path"
 
 [[edge]]
+paths = ["docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"]
+crates = ["shamir-query-types", "shamir-client-node"]
+propagate = "tests"
+flags = ["ts", "live"]
+reason = "Rust query-types tests and TypeScript wire-dictionary tests read the shared protocol dictionary; the Node binding's error_wire target pins the same wire bytes, so a dictionary change must run it too; it is the wire itself, so the live client lanes run as well"
+
+[[edge]]
+paths = ["docs/guide-docs/client-server-protocol-spec/CLIENT_BROWSER.md"]
+crates = []
+propagate = "tests"
+flags = ["ts"]
+reason = "the TypeScript browser-docs test compares the guide's example with the page of the live browser test; a change to the guide must run ts-unit"
+
+[[edge]]
+paths = ["crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json"]
+crates = []
+propagate = "tests"
+flags = ["ts"]
+reason = "TypeScript wire-dictionary suites compare their codec bytes against the numeric vectors produced by the Rust oracle; a vectors-only change must run ts-unit"
+
+[[edge]]
+paths = ["crates/query/shamir-query-types/src/ops/batch/ops/op_kind.rs"]
+crates = []
+propagate = "tests"
+flags = ["ts"]
+reason = "the TypeScript numeric-dial test pins its BatchOp discriminator table against the Rust op_kind list; an op_kind-only change must run ts-unit"
+
+[[edge]]
+paths = [
+  "crates/query/shamir-query-types/src/wire/scalars/wire_fault.rs",
+  "crates/client/shamir-client-node/js/wrapper.js",
+  "crates/client/shamir-client-node/src/lib.rs",
+]
+crates = []
+propagate = "tests"
+flags = ["ts"]
+reason = "the TypeScript fault-code test pins the shared WireFaultCode table against the Rust enum source, the Node wrapper's table and the Node addon's table; a change to any of them must run ts-unit"
+
+[[edge]]
+paths = [
+  "crates/client/shamir-client-node/js/wrapper.d.ts",
+  "crates/client/shamir-client-node/js/facade/options.d.ts",
+]
+crates = []
+propagate = "tests"
+flags = ["ts"]
+reason = "the TypeScript surface test compares these Node declarations with the TypeScript client's public surface"
+
+[[edge]]
 paths = ["crates/query/shamir-query-builder/tests/fixtures/wire_ops_matrix.json"]
 crates = []
 propagate = "tests"
@@ -56,6 +105,12 @@ flags = ["ts"]
 reason = "TypeScript login tests read shared shamir-connect vectors"
 
 [[edge]]
+paths = ["docs/guide-docs/guide/05-functions.md"]
+crates = ["shamir-lang"]
+propagate = "tests"
+reason = "the shamir-lang stack-bound test compiles the language examples of this guide"
+
+[[edge]]
 paths = ["deploy/**"]
 crates = ["shamir-server"]
 propagate = "tests"
@@ -88,7 +143,95 @@ propagate = "tests"
 reason = "shamir-sync owns the logical dump codec and verifier; shamir-db owns the logical source/load contract exercised by export and import round-trips. Changes to the online export service, gate and boot wiring, the offline driver and projection, live publication staging, or the client mux export API also run shamir-db tests: reverse dependency selection reaches server and e2e, but not db"
 
 [[edge]]
+paths = ["packaging/licenses/**", "crates/client/shamir-client-node/package.json", "crates/client/shamir-client-node/package-lock.json"]
+crates = []
+propagate = "tests"
+flags = ["node", "ts"]
+reason = "third-party license collector, evidence, and package metadata changes require binding and TS packaging checks"
+
+[[edge]]
+paths = [".github/workflows/package-artifacts.yml", ".github/workflows/release.yml", "deploy/Dockerfile"]
+crates = []
+propagate = "tests"
+flags = ["node", "ts"]
+reason = "release packaging recipe changes require Node and TS acceptance checks"
+
+[[edge]]
 paths = ["Cargo.lock"]
 crates = ["shamir-storage"]
 propagate = "tests"
 reason = "shamir-storage unit test reads the root Cargo.lock directly"
+
+# --- one numeric wire: producer -> live-reader edges (brief 478, lane A4) ----
+#
+# Every producer/consumer pair of the numeric client/server exchange has at
+# least one owner Cargo cannot see: the TypeScript or addon reader that pins
+# the produced bytes. Each edge below names the reader that must re-run when
+# the producer changes. Deleting one of them does not break compilation; it
+# silently drops a live cell from the PR that broke the pair, which is why the
+# selection tests assert both the presence of every reader and the failure
+# when an edge is removed (scripts/ci/tests/matrix/test_matrix_selection.py).
+
+[[edge]]
+paths = ["crates/client/shamir-client-ts/src/core/support/wire-dict/ids/**"]
+crates = ["shamir-query-types"]
+propagate = "tests"
+flags = ["ts"]
+reason = "the generated TypeScript wire-id tables are derived from the Rust dictionary and its scanner; a generated-only change must re-run both the Rust oracle and the TS drift suite that compares the tables against it"
+
+[[edge]]
+paths = ["crates/query/shamir-query-types/src/wire/tests/wire_dictionary/**"]
+crates = ["shamir-client-node"]
+propagate = "tests"
+flags = ["ts"]
+reason = "the shared numeric corpus, conversion ledger and refusal/fixture register under wire_dictionary (including lane A1's register file, whichever path it lands under) are read by the TS wire-dictionary suites and by the Node binding's error_wire target, which pins the legacy named bodies this program refuses"
+
+[[edge]]
+paths = ["crates/engine/shamir-db/src/shamir_db/execute/**", "crates/query/shamir-query-types/src/read/receipts/**"]
+crates = []
+propagate = "tests"
+flags = ["ts"]
+reason = "engine reply projections (typed receipt ids 0-8, admin_result wrappers, nested batch results, per-op result maps) are what the TypeScript typed readers project; a projection-only change keeps the Rust selection unchanged but must run ts-unit"
+
+[[edge]]
+paths = ["crates/net/shamir-connect/src/common/messages/**"]
+crates = []
+propagate = "tests"
+flags = ["ts"]
+reason = "session envelope producers are decoded by the TypeScript session codecs; that producer crate is not shamir-query-types, so the ts flag never came from the crate closure"
+
+[[edge]]
+paths = ["crates/query/shamir-query-types/src/ops/subscription_wire/**", "crates/server/shamir-server/src/engine/subscriptions/**", "crates/server/shamir-server/src/engine/db_handler/handlers/subscribe_handler.rs"]
+crates = []
+propagate = "tests"
+flags = ["ts"]
+reason = "subscription grant/data/push bytes are read by the TypeScript grant and push readers, which live in a different language and never appear in the Cargo closure of the producing server crate"
+
+[[edge]]
+paths = ["crates/devtools/shamir-e2e/examples/reference_fixture.rs", "crates/devtools/shamir-e2e/examples/reference_fixture_install.rs", "scripts/runners/make_reference_datadir.py", "crates/server/shamir-server/tests/misc/fixtures/reference_epoch_1/**"]
+crates = ["shamir-server"]
+propagate = "tests"
+reason = "the reference data-directory fixture helper and its Python generator produce and re-read the committed fixture that shamir-server's fresh-vs-committed integration test compares; the generator sits under scripts/, which the selector otherwise classifies as no-test, and examples/ only selects a check"
+
+[[edge]]
+paths = ["crates/client/shamir-client-ts/src/core/builders/**"]
+crates = []
+propagate = "tests"
+flags = ["node"]
+reason = "the Node binding's builder example, wrapper test and tests/e2e drive the addon with the TypeScript builders through @shamir/client; a builder change must run the binding checks"
+
+[[edge]]
+paths = [
+  "crates/client/shamir-client-ts/src/numeric.ts",
+  "crates/client/shamir-client-ts/src/core/support/dictionary/**",
+  "crates/client/shamir-client-ts/src/core/support/wire-dict/adapters/**",
+  "crates/client/shamir-client-ts/src/core/support/wire-dict/primitives/**",
+  "crates/client/shamir-client-ts/src/core/support/wire-dict/root/**",
+  "crates/client/shamir-client-ts/src/core/support/errors.ts",
+  "crates/client/shamir-client-ts/src/core/visibility/**",
+  "crates/client/shamir-client-ts/package.json",
+]
+crates = []
+propagate = "tests"
+flags = ["node"]
+reason = "the Node wrapper's execute is the lowering of the TypeScript package (@shamir/client/numeric), pinned by the binding's golden requests"

@@ -1,35 +1,85 @@
 //! Tests for the `write` module — Doc, Insert, Update, Upsert, Delete.
 //!
-//! Each builder is verified against the expected `QueryValue` structure and
-//! round-tripped through msgpack (`rmp_serde::to_vec_named` /
-//! `rmp_serde::from_slice`).
+//! FK1 migration: records lower to id-keyed `DVal` maps (`K(F)` BIN keys)
+//! encoded as id-keyed storage MessagePack; each builder's DTO is verified
+//! structurally and round-tripped through this crate's numeric wire codec.
 //!
-//! Multi-field `Doc` assertions check individual keys rather than full
+//! Multi-field record assertions check individual field IDs rather than full
 //! structural equality because insertion order is preserved but we do not
 //! rely on a specific key ordering for the assertions.
 
-use crate::filter::FilterExt;
-use shamir_query_types::write::{DeleteOp, InsertOp, SetOp, UpdateOp};
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
+use std::rc::Rc;
 
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath};
+use shamir_query_types::write::{DVal, InsertOp};
+
+use crate::dict::{DictError, FieldResolver};
 use crate::filter;
-use crate::val::*;
+use crate::val;
 use crate::write::*;
 
-// ── helpers ─────────────────────────────────────────────────────────
+// ── dictionary scope ────────────────────────────────────────────────
 
-/// Serialize a DTO to msgpack, assert structural equality via `QueryValue`,
-/// then round-trip back and compare.
-fn assert_dto_wire<T>(dto: &T, expected: &QueryValue)
+/// Deterministic test dictionary: every spelling maps to a stable nonzero
+/// `FieldId` (FNV-1a), mirroring a repo-published dump without network I/O.
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+fn path(segments: &[&str]) -> IdPath {
+    IdPath::new(segments.iter().map(|s| fid(s)).collect()).expect("nonempty path")
+}
+
+fn src(segments: &[&str]) -> FieldTarget {
+    FieldTarget::Source(path(segments))
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn scope() -> Rc<dyn FieldResolver> {
+    Rc::new(TestDict)
+}
+
+fn sc() -> &'static dyn FieldResolver {
+    &TestDict
+}
+
+/// Scoped leaf equality (returns the built `Filter`).
+fn feq(
+    field: &str,
+    value: impl Into<shamir_query_types::filter::FilterValue>,
+) -> shamir_query_types::filter::Filter {
+    filter::eq(sc(), field, value).expect("field resolved")
+}
+
+/// Encode a record through the numeric wire codec and decode it back to a
+/// `DVal` (the same lowering the batch validator performs).
+fn decode_row(op: &InsertOp, index: usize) -> DVal {
+    shamir_query_types::wire::codec::wire_decode(op.records_idmsgpack[index].as_ref())
+        .expect("record decodes as DVal")
+}
+
+/// Round-trip a DTO through the numeric wire codec.
+fn wire_round_trip<T>(dto: &T) -> T
 where
     T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
 {
-    let bytes = rmp_serde::to_vec_named(dto).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(got, *expected, "wire msgpack mismatch");
-    let back: T = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = shamir_query_types::wire::codec::wire_encode(dto).expect("wire encode");
+    let back: T = shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
     assert_eq!(back, *dto, "round-trip mismatch");
+    back
 }
 
 // ============================================================================
@@ -38,8 +88,11 @@ where
 
 #[test]
 fn doc_empty() {
-    let d = doc().build();
-    assert_eq!(d, mpack!({}));
+    let d = doc().build(sc()).unwrap();
+    match d {
+        DVal::Map(m) => assert!(m.is_empty()),
+        other => panic!("expected empty map, got {other:?}"),
+    }
 }
 
 #[test]
@@ -49,56 +102,110 @@ fn doc_literal_fields() {
         .unwrap()
         .set("age", 30)
         .unwrap()
-        .build();
-    assert_eq!(d["name"], QueryValue::Str("Alice".to_string()));
-    assert_eq!(d["age"], QueryValue::Int(30));
+        .build(sc())
+        .unwrap();
+    match d {
+        DVal::Map(m) => {
+            assert_eq!(m.get(&fid("name")), Some(&DVal::String("Alice".into())));
+            assert_eq!(m.get(&fid("age")), Some(&DVal::Int(30)));
+        }
+        other => panic!("expected map, got {other:?}"),
+    }
 }
 
 #[test]
 fn doc_nested_literal() {
+    let address = DVal::Map({
+        let mut m = shamir_collections::new_map();
+        m.insert(fid("city"), DVal::String("NY".into()));
+        m.insert(fid("zip"), DVal::String("10001".into()));
+        m
+    });
     let d = doc()
-        .set_value("address", mpack!({"city": "NY", "zip": "10001"}))
-        .build();
-    assert_eq!(d["address"]["city"], QueryValue::Str("NY".to_string()));
-    assert_eq!(d["address"]["zip"], QueryValue::Str("10001".to_string()));
+        .set_dval("address", address.clone())
+        .build(sc())
+        .unwrap();
+    match d {
+        DVal::Map(m) => assert_eq!(m.get(&fid("address")), Some(&address)),
+        other => panic!("expected map, got {other:?}"),
+    }
 }
 
 #[test]
 fn doc_set_expr_fn_call() {
+    let email = val::col(sc(), "email").expect("field resolved");
     let d = doc()
-        .set("email_norm", func("strings/lower", [col("email")]))
+        .set("email_norm", val::func("strings/lower", [email]))
         .unwrap()
-        .build();
-    assert_eq!(
-        d["email_norm"],
-        mpack!({
-            "$fn": {
-                "name": "strings/lower",
-                "args": [{"$ref": ["email"]}]
+        .build(sc())
+        .unwrap();
+    match d {
+        DVal::Map(m) => match m.get(&fid("email_norm")) {
+            Some(DVal::Executable(shamir_query_types::filter::FilterValue::FnCall { call })) => {
+                let shamir_query_types::filter::FnCall::Complex { name, args } = call else {
+                    panic!("expected complex fn call, got {call:?}");
+                };
+                assert_eq!(name, "strings/lower");
+                assert_eq!(
+                    args,
+                    &[shamir_query_types::filter::FilterValue::FieldRef {
+                        path: src(&["email"]),
+                    }][..]
+                );
             }
-        })
-    );
+            other => panic!("expected executable fn call, got {other:?}"),
+        },
+        other => panic!("expected map, got {other:?}"),
+    }
 }
 
 #[test]
 fn doc_set_expr_field_ref() {
-    let d = doc().set("copy", col("source")).unwrap().build();
-    assert_eq!(d["copy"], mpack!({"$ref": ["source"]}));
+    let source = val::col(sc(), "source").expect("field resolved");
+    let d = doc().set("copy", source).unwrap().build(sc()).unwrap();
+    match d {
+        DVal::Map(m) => match m.get(&fid("copy")) {
+            Some(DVal::Executable(shamir_query_types::filter::FilterValue::FieldRef { path })) => {
+                assert_eq!(path, &src(&["source"]));
+            }
+            other => panic!("expected executable field ref, got {other:?}"),
+        },
+        other => panic!("expected map, got {other:?}"),
+    }
 }
 
 #[test]
 fn doc_set_expr_query_ref() {
-    let d = doc()
-        .set("user_id", qref("users", "[0].id"))
-        .unwrap()
-        .build();
-    assert_eq!(d["user_id"], mpack!({"$query": "@users", "path": "[0].id"}));
-}
-
-#[test]
-fn doc_into_value() {
-    let v: QueryValue = doc().set("x", 1).unwrap().into();
-    assert_eq!(v["x"], QueryValue::Int(1));
+    // Cross-query ref: numeric op slot 2 with a [0].id navigation tail.
+    let r = val::qref(
+        2,
+        sc(),
+        [
+            val::NavStepInput::Index(0),
+            val::NavStepInput::Key("id".to_string()),
+        ],
+    )
+    .expect("field resolved");
+    let d = doc().set("user_id", r).unwrap().build(sc()).unwrap();
+    match d {
+        DVal::Map(m) => match m.get(&fid("user_id")) {
+            Some(DVal::Executable(shamir_query_types::filter::FilterValue::QueryRef {
+                reference,
+            })) => {
+                use shamir_query_types::read::OpSlot;
+                assert_eq!(reference.op, OpSlot(2));
+                assert_eq!(
+                    reference.steps,
+                    vec![
+                        shamir_query_types::read::NavStep::Index(0),
+                        shamir_query_types::read::NavStep::Field(fid("id")),
+                    ],
+                );
+            }
+            other => panic!("expected executable query ref, got {other:?}"),
+        },
+        other => panic!("expected map, got {other:?}"),
+    }
 }
 
 // ============================================================================
@@ -107,118 +214,158 @@ fn doc_into_value() {
 
 #[test]
 fn insert_single_row_literal() {
-    let op = insert("users").row(mpack!({"name": "Alice"})).build();
-    let expected = mpack!({
-        "insert_into": "users",
-        "values": [{"name": "Alice"}]
-    });
-    assert_dto_wire(&op, &expected);
+    let op = insert("users")
+        .row(doc().set("name", "Alice").unwrap())
+        .build(sc())
+        .unwrap();
+    assert_eq!(op.insert_into.table, "users");
+    assert_eq!(op.records_idmsgpack.len(), 1);
+    match decode_row(&op, 0) {
+        DVal::Map(m) => {
+            assert_eq!(m.get(&fid("name")), Some(&DVal::String("Alice".into())));
+        }
+        other => panic!("expected record map, got {other:?}"),
+    }
+    wire_round_trip(&op);
 }
 
 #[test]
 fn insert_with_doc() {
     let op = insert("users")
         .row(doc().set("name", "Alice").unwrap().set("age", 25).unwrap())
-        .build();
-    // Check structure per-field.
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(got["insert_into"], QueryValue::Str("users".to_string()));
-    let row = &got["values"][0];
-    assert_eq!(row["name"], QueryValue::Str("Alice".to_string()));
-    assert_eq!(row["age"], QueryValue::Int(25));
-    // Round-trip the DTO.
-    let back: InsertOp = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(back, op);
+        .build(sc())
+        .unwrap();
+    assert_eq!(op.records_idmsgpack.len(), 1);
+    match decode_row(&op, 0) {
+        DVal::Map(m) => {
+            assert_eq!(m.get(&fid("name")), Some(&DVal::String("Alice".into())));
+            assert_eq!(m.get(&fid("age")), Some(&DVal::Int(25)));
+        }
+        other => panic!("expected record map, got {other:?}"),
+    }
+    wire_round_trip(&op);
 }
 
-/// The key test from the task spec: computed write value with `$fn`.
+/// The key test from the task spec: computed write value with a `$fn`.
 #[test]
 fn insert_computed_fn_value() {
+    let email = val::col(sc(), "email").expect("field resolved");
     let op = insert("users")
         .row(
             doc()
                 .set("email", "A@X.COM")
                 .unwrap()
-                .set("email_norm", func("strings/lower", [col("email")]))
+                .set("email_norm", val::func("strings/lower", [email]))
                 .unwrap(),
         )
-        .build();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(got["insert_into"], QueryValue::Str("users".to_string()));
-    let row = &got["values"][0];
-    assert_eq!(row["email"], QueryValue::Str("A@X.COM".to_string()));
-    assert_eq!(
-        row["email_norm"],
-        mpack!({
-            "$fn": {
-                "name": "strings/lower",
-                "args": [{"$ref": ["email"]}]
+        .build(sc())
+        .unwrap();
+    // The literal field travels as data; the computed field survives as an
+    // executable template inside the encoded record.
+    match decode_row(&op, 0) {
+        DVal::Map(m) => {
+            assert_eq!(m.get(&fid("email")), Some(&DVal::String("A@X.COM".into())));
+            match m.get(&fid("email_norm")) {
+                Some(DVal::Executable(shamir_query_types::filter::FilterValue::FnCall {
+                    call,
+                })) => {
+                    let shamir_query_types::filter::FnCall::Complex { name, .. } = call else {
+                        panic!("expected complex fn call, got {call:?}");
+                    };
+                    assert_eq!(name, "strings/lower");
+                }
+                other => panic!("expected executable fn call, got {other:?}"),
             }
-        })
-    );
-    // Round-trip.
-    let back: InsertOp = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(back, op);
+        }
+        other => panic!("expected record map, got {other:?}"),
+    }
+    wire_round_trip(&op);
 }
 
 #[test]
 fn insert_multiple_rows() {
     let op = insert("items")
-        .rows(vec![mpack!({"a": 1}), mpack!({"a": 2})])
-        .build();
-    assert_eq!(op.values.len(), 2);
-    let expected = mpack!({
-        "insert_into": "items",
-        "values": [{"a": 1}, {"a": 2}]
-    });
-    assert_dto_wire(&op, &expected);
+        .rows(vec![doc().set("a", 1).unwrap(), doc().set("a", 2).unwrap()])
+        .build(sc())
+        .unwrap();
+    assert_eq!(op.records_idmsgpack.len(), 2);
+    for (i, expected) in [1i64, 2].into_iter().enumerate() {
+        match decode_row(&op, i) {
+            DVal::Map(m) => assert_eq!(m.get(&fid("a")), Some(&DVal::Int(expected))),
+            other => panic!("expected record map, got {other:?}"),
+        }
+    }
+    wire_round_trip(&op);
 }
 
 #[test]
 fn insert_with_repo() {
     let op = Insert::with_repo("hot", "sessions")
-        .row(mpack!({"token": "abc"}))
-        .build();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(got["insert_into"], mpack!(["hot", "sessions"]));
+        .row(doc().set("token", "abc").unwrap())
+        .build(sc())
+        .unwrap();
+    assert_eq!(op.insert_into.repo, "hot");
+    assert_eq!(op.insert_into.table, "sessions");
 }
 
 /// `row_idmsgpack` carries id-keyed bytes through build() and the wire,
 /// coexisting with literal `row()` records.
 #[test]
 fn insert_row_idmsgpack_wire() {
-    let raw: Vec<u8> = vec![0x82, 0x01, 0xa5, 0x61, 0x6c, 0x69, 0x63, 0x65];
+    // One id-keyed record encoding {"name": "alice"} with K(F) BIN keys.
+    let raw = shamir_query_types::wire::codec::wire_encode(&{
+        let mut m = shamir_collections::new_map::<FieldId, DVal>();
+        m.insert(fid("name"), DVal::String("alice".into()));
+        DVal::Map(m)
+    })
+    .unwrap();
     let op = insert("users")
-        .row(mpack!({ "id": 1 }))
+        .row(doc().set("id", 1).unwrap())
         .row_idmsgpack(raw.clone())
-        .build();
-    assert_eq!(op.values.len(), 1);
-    assert_eq!(op.records_idmsgpack.len(), 1);
-    assert_eq!(op.records_idmsgpack[0].as_ref(), raw.as_slice());
+        .build(sc())
+        .unwrap();
+    assert_eq!(op.records_idmsgpack.len(), 2);
+    // Declaration order: textual rows first, then the pass-through record.
+    assert_eq!(op.records_idmsgpack[1].as_ref(), raw.as_slice());
 
     // Serializes as msgpack bin (0xc4), not seq-of-u8; round-trips equal.
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
+    // FK1: InsertOp travels only under the numeric wire codec.
+    let bytes = shamir_query_types::wire::codec::wire_encode(&op).unwrap();
     assert!(
         bytes.contains(&0xc4),
         "idmsgpack must serialize as bin8: {bytes:x?}"
     );
-    let back: InsertOp = rmp_serde::from_slice(&bytes).unwrap();
+    let back: InsertOp = shamir_query_types::wire::codec::wire_decode(&bytes).unwrap();
     assert_eq!(op, back);
 }
 
 /// Absent records_idmsgpack omitted from wire (skip_serializing_if).
 #[test]
 fn insert_no_idmsgpack_absent_in_wire() {
-    let op = insert("users").row(mpack!({ "id": 1 })).build();
+    // `build` always produces at least one record per row; the "absent"
+    // scenario is the raw DTO with no rows at all.
+    let op = InsertOp {
+        insert_into: shamir_query_types::TableRef::new("users"),
+        records_idmsgpack: Vec::new(),
+        select: None,
+        on_conflict: None,
+    };
     assert!(op.records_idmsgpack.is_empty());
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let j: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert!(
-        j.get("records_idmsgpack").is_none(),
-        "must be absent when empty"
+    // FK1: absence travels as a skipped key under the numeric wire codec;
+    // a nil placeholder would decode to Some(..) or fail strict decode.
+    let bytes = shamir_query_types::wire::codec::wire_encode(&op).unwrap();
+    let back: InsertOp = shamir_query_types::wire::codec::wire_decode(&bytes).unwrap();
+    assert!(back.records_idmsgpack.is_empty(), "must decode as absent");
+    let mut with_row = op.clone();
+    // A valid numeric record: map(1) with canonical BIN key field id 1
+    // (`K(F)` = 0xc4 0x01 0x01) and value 2.
+    with_row.records_idmsgpack = vec![shamir_query_types::write::ByteBuf::from(vec![
+        0x81, 0xc4, 0x01, 0x01, 0x02,
+    ])];
+    let with_row_bytes = shamir_query_types::wire::codec::wire_encode(&with_row).unwrap();
+    assert_ne!(
+        bytes, with_row_bytes,
+        "an empty record list must not encode identically to a populated one"
     );
 }
 
@@ -229,73 +376,69 @@ fn insert_no_idmsgpack_absent_in_wire() {
 #[test]
 fn update_basic() {
     let op = update("users")
-        .where_(filter::eq("id", 1_i64))
+        .where_(feq("id", 1_i64))
         .set(doc().set("name", "Bob").unwrap())
+        .scoped(scope())
         .build()
         .unwrap();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(got["update"], QueryValue::Str("users".to_string()));
-    assert!(matches!(got["where"], QueryValue::Map(_)));
-    assert_eq!(got["set"]["name"], QueryValue::Str("Bob".to_string()));
-    // No select key when not set.
-    if let QueryValue::Map(ref m) = got {
-        assert!(!m.contains_key("select"));
+    assert_eq!(op.update.table, "users");
+    assert!(op.where_clause.is_some());
+    match &op.set {
+        DVal::Map(m) => {
+            assert_eq!(m.get(&fid("name")), Some(&DVal::String("Bob".into())));
+        }
+        other => panic!("expected set map, got {other:?}"),
     }
-    // Round-trip.
-    let back: UpdateOp = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(back, op);
+    assert!(op.select.is_none());
+    wire_round_trip(&op);
 }
 
 #[test]
 fn update_with_returning_all() {
     let op = update("users")
-        .where_(filter::eq("id", 1_i64))
+        .where_(feq("id", 1_i64))
         .set(doc().set("active", false).unwrap())
         .returning(UpdateReturnMode::All)
+        .scoped(scope())
         .build()
         .unwrap();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(
-        got["select"]["return_mode"],
-        QueryValue::Str("all".to_string())
-    );
-    if let QueryValue::Map(ref m) = got["select"] {
-        assert!(!m.contains_key("fields"));
-    }
-    let back: UpdateOp = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(back, op);
+    let select = op.select.clone().expect("select present");
+    assert_eq!(select.return_mode, UpdateReturnMode::All);
+    assert!(select.fields.is_none());
+    wire_round_trip(&op);
 }
 
 #[test]
 fn update_with_returning_fields() {
     let op = update("users")
-        .where_(filter::eq("id", 1_i64))
+        .where_(feq("id", 1_i64))
         .set(doc().set("name", "X").unwrap())
-        .returning_fields(UpdateReturnMode::Changed, ["id", "name"])
+        .returning_fields(UpdateReturnMode::Changed, sc(), ["id", "name"])
+        .unwrap()
+        .scoped(scope())
         .build()
         .unwrap();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
+    let select = op.select.clone().expect("select present");
+    assert_eq!(select.return_mode, UpdateReturnMode::Changed);
     assert_eq!(
-        got["select"]["return_mode"],
-        QueryValue::Str("changed".to_string())
+        select.fields,
+        Some(vec![
+            FieldTarget::Source(path(&["id"])),
+            FieldTarget::Source(path(&["name"])),
+        ])
     );
-    assert_eq!(got["select"]["fields"], mpack!(["id", "name"]));
-    let back: UpdateOp = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(back, op);
+    wire_round_trip(&op);
 }
 
 #[test]
 fn update_with_repo() {
     let op = Update::with_repo("hot", "sessions")
-        .set(mpack!({"renewed": true}))
+        .set(doc().set("renewed", true).unwrap())
+        .scoped(scope())
         .build()
         .unwrap();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(got["update"], mpack!(["hot", "sessions"]));
+    assert_eq!(op.update.repo, "hot");
+    assert_eq!(op.update.table, "sessions");
 }
 
 #[test]
@@ -303,13 +446,10 @@ fn update_no_where() {
     // An update without where is valid (updates all records).
     let op = update("users")
         .set(doc().set("active", false).unwrap())
+        .scoped(scope())
         .build()
         .unwrap();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    if let QueryValue::Map(ref m) = got {
-        assert!(!m.contains_key("where"));
-    }
+    assert!(op.where_clause.is_none());
 }
 
 // ============================================================================
@@ -319,46 +459,61 @@ fn update_no_where() {
 #[test]
 fn upsert_basic() {
     let op = upsert("cache")
-        .key(mpack!("session:abc"))
+        .key_scalar("session:abc")
         .value(doc().set("data", "payload").unwrap())
+        .scoped(scope())
         .build()
         .unwrap();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(got["set"], QueryValue::Str("cache".to_string()));
-    assert_eq!(got["key"], QueryValue::Str("session:abc".to_string()));
-    assert_eq!(got["value"]["data"], QueryValue::Str("payload".to_string()));
-    let back: SetOp = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(back, op);
+    assert_eq!(op.set.table, "cache");
+    assert_eq!(op.key, DVal::String("session:abc".into()));
+    match &op.value {
+        DVal::Map(m) => {
+            assert_eq!(m.get(&fid("data")), Some(&DVal::String("payload".into())));
+        }
+        other => panic!("expected value map, got {other:?}"),
+    }
+    wire_round_trip(&op);
 }
 
 #[test]
 fn upsert_with_repo() {
     let op = Upsert::with_repo("hot", "kv")
-        .key(mpack!("k1"))
-        .value(mpack!(42))
+        .key_scalar("k1")
+        .value(doc().set("v", 42).unwrap())
+        .scoped(scope())
         .build()
         .unwrap();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(got["set"], mpack!(["hot", "kv"]));
-    assert_eq!(got["key"], QueryValue::Str("k1".to_string()));
-    assert_eq!(got["value"], QueryValue::Int(42));
-    let back: SetOp = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(back, op);
+    assert_eq!(op.set.repo, "hot");
+    assert_eq!(op.key, DVal::String("k1".into()));
+    match &op.value {
+        DVal::Map(m) => assert_eq!(m.get(&fid("v")), Some(&DVal::Int(42))),
+        other => panic!("expected value map, got {other:?}"),
+    }
+    wire_round_trip(&op);
 }
 
 #[test]
 fn upsert_with_doc_value() {
+    // Document key: lowered through the dictionary scope to an id-keyed map.
     let op = upsert("users")
-        .key(mpack!({"email": "a@x.com"}))
+        .key(doc().set("email", "a@x.com").unwrap())
         .value(doc().set("name", "Alice").unwrap().set("age", 30).unwrap())
+        .scoped(scope())
         .build()
         .unwrap();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(got["value"]["name"], QueryValue::Str("Alice".to_string()));
-    assert_eq!(got["value"]["age"], QueryValue::Int(30));
+    match &op.key {
+        DVal::Map(m) => {
+            assert_eq!(m.get(&fid("email")), Some(&DVal::String("a@x.com".into())));
+        }
+        other => panic!("expected key map, got {other:?}"),
+    }
+    match &op.value {
+        DVal::Map(m) => {
+            assert_eq!(m.get(&fid("name")), Some(&DVal::String("Alice".into())));
+            assert_eq!(m.get(&fid("age")), Some(&DVal::Int(30)));
+        }
+        other => panic!("expected value map, got {other:?}"),
+    }
 }
 
 // ============================================================================
@@ -368,42 +523,41 @@ fn upsert_with_doc_value() {
 #[test]
 fn delete_basic() {
     let op = delete("sessions")
-        .where_(filter::eq("expired", true))
+        .where_(feq("expired", true))
         .build()
         .unwrap();
-    let expected = mpack!({
-        "delete_from": "sessions",
-        "where": {
-            "op": "eq",
-            "field": ["expired"],
-            "value": true
-        }
-    });
-    assert_dto_wire(&op, &expected);
+    assert_eq!(op.delete_from.table, "sessions");
+    let shamir_query_types::filter::Filter::Eq { field, value } = &op.where_clause else {
+        panic!("expected Eq filter");
+    };
+    assert_eq!(field, &FieldTarget::Source(path(&["expired"])));
+    assert_eq!(value, &shamir_query_types::filter::FilterValue::Bool(true));
+    wire_round_trip(&op);
 }
 
 #[test]
 fn delete_with_repo() {
     let op = Delete::with_repo("hot", "sessions")
-        .where_(filter::eq("expired", true))
+        .where_(feq("expired", true))
         .build()
         .unwrap();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(got["delete_from"], mpack!(["hot", "sessions"]));
+    assert_eq!(op.delete_from.repo, "hot");
+    assert_eq!(op.delete_from.table, "sessions");
 }
 
 #[test]
 fn delete_complex_where() {
-    let f = filter::eq("status", "inactive").and(filter::lt("last_seen", 1000_i64));
+    let inactive = feq("status", "inactive");
+    let last_seen = filter::lt(sc(), "last_seen", 1000_i64).expect("field resolved");
+    let f = crate::filter::and(vec![inactive, last_seen]);
     let op = delete("users").where_(f).build().unwrap();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(got["delete_from"], QueryValue::Str("users".to_string()));
+    assert_eq!(op.delete_from.table, "users");
     // The where clause is an And with two children.
-    assert_eq!(got["where"]["op"], QueryValue::Str("and".to_string()));
-    let back: DeleteOp = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(back, op);
+    let shamir_query_types::filter::Filter::And { filters } = &op.where_clause else {
+        panic!("expected And filter");
+    };
+    assert_eq!(filters.len(), 2);
+    wire_round_trip(&op);
 }
 
 #[test]
@@ -421,35 +575,66 @@ fn update_without_set_returns_err() {
 
 #[test]
 fn update_set_null_still_builds() {
-    // Regression for the representation fix: a deliberate .set(QueryValue::Null)
-    // must build successfully — absence is tracked explicitly, not via the Null
-    // sentinel, so a real Null value is distinguishable from "never called".
-    let op = update("users").set(QueryValue::Null).build().unwrap();
-    assert_eq!(op.set, QueryValue::Null);
+    // Regression for the representation fix: a deliberate Null field value
+    // must build successfully — absence is tracked explicitly (`.set` never
+    // called ⇒ `MissingSetValue`), so a real Null value is distinguishable
+    // from "never called".
+    let op = update("users")
+        .set(
+            doc()
+                .set("flag", shamir_query_types::filter::FilterValue::Null)
+                .unwrap(),
+        )
+        .scoped(scope())
+        .build()
+        .unwrap();
+    match &op.set {
+        DVal::Map(m) => assert_eq!(m.get(&fid("flag")), Some(&DVal::Null)),
+        other => panic!("expected set map, got {other:?}"),
+    }
 }
 
 #[test]
 fn upsert_without_key_returns_err() {
-    let err = upsert("cache").value(mpack!({"v": 1})).build().unwrap_err();
+    let err = upsert("cache")
+        .value(doc().set("v", 1).unwrap())
+        .build()
+        .unwrap_err();
     assert_eq!(err, BuilderError::MissingKey);
 }
 
 #[test]
 fn upsert_without_value_returns_err() {
-    let err = upsert("cache").key(mpack!("k")).build().unwrap_err();
+    let err = upsert("cache").key_scalar("k").build().unwrap_err();
     assert_eq!(err, BuilderError::MissingValue);
 }
 
 #[test]
 fn upsert_key_null_value_null_still_builds() {
-    // Both set deliberately to Null — must build Ok (representation fix).
+    // Deliberate Null values on both sides — must build Ok (representation
+    // fix: absence is tracked by never calling `.key`/`.value`, not by a
+    // Null sentinel).
     let op = upsert("cache")
-        .key(QueryValue::Null)
-        .value(QueryValue::Null)
+        .key(
+            doc()
+                .set("k", shamir_query_types::filter::FilterValue::Null)
+                .unwrap(),
+        )
+        .value(
+            doc()
+                .set("v", shamir_query_types::filter::FilterValue::Null)
+                .unwrap(),
+        )
+        .scoped(scope())
         .build()
         .unwrap();
-    assert_eq!(op.key, QueryValue::Null);
-    assert_eq!(op.value, QueryValue::Null);
+    match (&op.key, &op.value) {
+        (DVal::Map(k), DVal::Map(v)) => {
+            assert_eq!(k.get(&fid("k")), Some(&DVal::Null));
+            assert_eq!(v.get(&fid("v")), Some(&DVal::Null));
+        }
+        other => panic!("expected id-keyed maps, got {other:?}"),
+    }
 }
 
 // ============================================================================
@@ -458,53 +643,74 @@ fn upsert_key_null_value_null_still_builds() {
 
 #[test]
 fn insert_with_query_ref_value() {
+    let r = val::qref(
+        0,
+        sc(),
+        [
+            val::NavStepInput::Index(0),
+            val::NavStepInput::Key("id".to_string()),
+        ],
+    )
+    .expect("field resolved");
     let op = insert("orders")
-        .row(
-            doc()
-                .set("total", 100)
-                .unwrap()
-                .set("user_id", qref("users", "[0].id"))
-                .unwrap(),
-        )
-        .build();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    let row = &got["values"][0];
-    assert_eq!(row["total"], QueryValue::Int(100));
-    assert_eq!(
-        row["user_id"],
-        mpack!({"$query": "@users", "path": "[0].id"})
-    );
-    let back: InsertOp = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(back, op);
+        .row(doc().set("total", 100).unwrap().set("user_id", r).unwrap())
+        .build(sc())
+        .unwrap();
+    match decode_row(&op, 0) {
+        DVal::Map(m) => {
+            assert_eq!(m.get(&fid("total")), Some(&DVal::Int(100)));
+            match m.get(&fid("user_id")) {
+                Some(DVal::Executable(shamir_query_types::filter::FilterValue::QueryRef {
+                    reference,
+                })) => {
+                    use shamir_query_types::read::OpSlot;
+                    assert_eq!(reference.op, OpSlot(0));
+                    assert_eq!(
+                        reference.steps,
+                        vec![
+                            shamir_query_types::read::NavStep::Index(0),
+                            shamir_query_types::read::NavStep::Field(fid("id")),
+                        ],
+                    );
+                }
+                other => panic!("expected executable query ref, got {other:?}"),
+            }
+        }
+        other => panic!("expected record map, got {other:?}"),
+    }
+    wire_round_trip(&op);
 }
 
 #[test]
 fn upsert_with_computed_value() {
+    let raw_name = val::col(sc(), "raw_name").expect("field resolved");
     let op = upsert("profiles")
-        .key(mpack!("user:1"))
+        .key_scalar("user:1")
         .value(
             doc()
                 .set("raw_name", "ALICE")
                 .unwrap()
-                .set("name", func("strings/lower", [col("raw_name")]))
+                .set("name", val::func("strings/lower", [raw_name]))
                 .unwrap(),
         )
+        .scoped(scope())
         .build()
         .unwrap();
-    let bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let got: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(
-        got["value"]["raw_name"],
-        QueryValue::Str("ALICE".to_string())
-    );
-    assert_eq!(
-        got["value"]["name"],
-        mpack!({
-            "$fn": {
-                "name": "strings/lower",
-                "args": [{"$ref": ["raw_name"]}]
+    match &op.value {
+        DVal::Map(m) => {
+            assert_eq!(m.get(&fid("raw_name")), Some(&DVal::String("ALICE".into())));
+            match m.get(&fid("name")) {
+                Some(DVal::Executable(shamir_query_types::filter::FilterValue::FnCall {
+                    call,
+                })) => {
+                    let shamir_query_types::filter::FnCall::Complex { name, .. } = call else {
+                        panic!("expected complex fn call, got {call:?}");
+                    };
+                    assert_eq!(name, "strings/lower");
+                }
+                other => panic!("expected executable fn call, got {other:?}"),
             }
-        })
-    );
+        }
+        other => panic!("expected value map, got {other:?}"),
+    }
 }

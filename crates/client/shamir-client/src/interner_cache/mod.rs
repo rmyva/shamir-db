@@ -1,11 +1,12 @@
-//! Client-side registered-numeric field-map cache (Stage 5 minimal).
+//! Client-side field dictionaries: the cache, requests written by name
+//! (`named`) and reply naming (`naming`).
 //!
 //! The server interns field names to monotonic `u64` ids per repo. Ids are
 //! append-only and NEVER reused or deleted (see
 //! `shamir-types::core::interner`), so the client can mirror a repo's
 //! `(name ↔ id)` mapping without invalidation logic — only fill-missing.
 //!
-//! This module owns two lock-free types:
+//! The cache is two lock-free types:
 //!
 //! * [`FieldMap`] — one per `(db, repo)`. Two `scc::HashMap`s (forward +
 //!   reverse) plus an `AtomicU64` epoch. A `tokio::sync::OnceCell<()>`
@@ -21,6 +22,12 @@
 //! exception: "Guard across `.await`, bounded contention → tokio::sync").
 
 mod cache;
+mod dictionary_cache;
+mod named;
+pub(crate) mod naming;
 pub mod ops;
 
 pub use cache::{FieldMap, InternerCacheRegistry};
+pub use dictionary_cache::DictionaryCache;
+pub use named::{NameScopes, NamedBatch, NamedBuildError, NamedReply};
+pub use naming::{NamedChange, NamedPush, NamedPushData, NamedSubscription};

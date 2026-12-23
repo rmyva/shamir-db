@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use crate::front::ExprId;
+
 /// Interned semantic type address; identity is type equality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TypeId(pub u32);
@@ -9,6 +11,8 @@ pub struct TypeId(pub u32);
 pub struct RecordShape {
     /// Field names with their field types, sorted by name.
     pub fields: Vec<(String, TypeId)>,
+    /// Constant-literal defaults keyed by field name.
+    defaults: BTreeMap<String, ExprId>,
 }
 
 impl RecordShape {
@@ -19,6 +23,11 @@ impl RecordShape {
             .ok()
             .and_then(|index| self.fields.get(index))
             .map(|(_, ty)| *ty)
+    }
+
+    /// Looks up one field's default expression by name.
+    pub fn field_default(&self, name: &str) -> Option<ExprId> {
+        self.defaults.get(name).copied()
     }
 }
 
@@ -91,10 +100,24 @@ impl TypeInterner {
         let shape_index = self.records.len() as u32;
         self.records.push(RecordShape {
             fields: fields.clone(),
+            defaults: BTreeMap::new(),
         });
         let type_id = self.intern(TypeData::Record(shape_index));
         self.record_index.insert(fields, type_id);
         type_id
+    }
+
+    /// Records field defaults on an existing record shape; first wins.
+    pub fn set_record_defaults(&mut self, type_id: TypeId, defaults: Vec<(String, ExprId)>) {
+        let index = match self.data(type_id) {
+            Some(TypeData::Record(index)) => index,
+            _ => return,
+        };
+        if let Some(shape) = self.records.get_mut(index as usize) {
+            for (name, expr) in defaults {
+                shape.defaults.entry(name).or_insert(expr);
+            }
+        }
     }
 
     /// Copies out the content of one interned type.
@@ -178,6 +201,7 @@ impl TypeInterner {
                 | TypeData::Bool
                 | TypeData::String
                 | TypeData::Bytes
+                | TypeData::Null
                 | TypeData::Error,
             ) => true,
             Some(TypeData::Optional(inner)) | Some(TypeData::List(inner)) => {

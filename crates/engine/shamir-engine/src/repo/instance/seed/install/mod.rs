@@ -1,4 +1,5 @@
 mod inventory;
+mod resume;
 mod writer;
 
 pub use inventory::SeedTable;

@@ -18,7 +18,7 @@ import type {
  * `shamir_query_builder::ddl::field()` API.
  *
  * ```ts
- * field(["email"]).string().max(255).required()
+ * field(["email"]).string().maxLen(255).required()
  * field(["age"]).int().min(0).max(150)
  * ```
  */
@@ -35,6 +35,7 @@ export class FieldBuilder {
   string(): this { this._type = 'string'; return this; }
   int(): this { this._type = 'int'; return this; }
   f64(): this { this._type = 'f64'; return this; }
+  /** The server refuses `dec` (and `set`) in a new rule: a record holds neither. */
   dec(): this { this._type = 'dec'; return this; }
   bool(): this { this._type = 'bool'; return this; }
   bin(): this { this._type = 'bin'; return this; }

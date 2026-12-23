@@ -59,19 +59,20 @@ What it does:
 1. Creates a tempdir + a minimal `server.ktav` config (TCP+TLS, fast Argon2id).
 2. Spawns `shamir-server` with `--bootstrap-password admin` against the tempdir.
 3. Waits for the listener to bind (parses tracing log line).
-4. Connects via `ShamirClient.connect(...)` — full SCRAM handshake,
-   TOFU pin capture.
-5. Exercises: `ping` → `create_db` → `create_repo` + `create_table` →
-   `set` + `from` (single batch).
-6. Closes the client, kills the server, cleans the tempdir.
+4. Runs every `tests/*.test.js` in its own process, each with its own
+   `ShamirClient.connect(...)` — full SCRAM handshake, TOFU pin capture.
+   A file that ends its process or hangs counts as a failure; the files
+   after it still run and the summary is printed.
+5. Kills the server, cleans the tempdir.
 
 ## What this proves
 
 - The native binding loads on the host platform.
 - The Rust SDK's TLS+SCRAM handshake interoperates with a real server
   binary (not just an in-process `ServerLauncher` test).
-- BatchRequest/BatchResponse round-trip cleanly across the napi/JS
-  boundary (MessagePack encoding).
+- Batches round-trip across the napi/JS boundary as numeric wire bytes;
+  the wrapper turns field names into ids and back with
+  `@shamir/client/numeric`.
 - The release-mode server is functional end-to-end.
 
 For pure-Rust integration tests (in-process `ServerLauncher`, no
@@ -80,21 +81,20 @@ subprocess) see `crates/server/shamir-server/tests/mvp_e2e.rs` and
 
 ## Connection matrix (`tests/21-connection-matrix.test.js`)
 
-Starts its own second `shamir-server` (`helpers/matrix-server.js`) with six
-listeners on fixed loopback ports, chosen from a base (default `14200`;
-override with `SHAMIR_E2E_MATRIX_PORT_BASE`):
+Starts its own second `shamir-server` (`helpers/matrix-server.js`) with five
+listeners on ephemeral loopback ports (`addr: 127.0.0.1:0`):
 
-| Port | Listener |
-|---|---|
-| base+0 | `tcp`, `tls_exporter` |
-| base+1 | `ws`, `tls_exporter`, path `/shamir/v1` |
-| base+2 | `tcp`, `plain` (loopback only) |
-| base+3 | `http`, TLS, password login enabled |
-| base+4 | `http`, plaintext, password login enabled |
-| — | `unix`, `plain` (Named Pipe on Windows, socket file in the tempdir elsewhere) |
+- `tcp`, `tls_exporter`
+- `ws`, `tls_exporter`, path `/shamir/v1`
+- `ws`, `tls_no_export`, path `/shamir/v1/browser`, with an Origin allowlist
+- `tcp`, `plain` (loopback only)
+- `unix`, `plain` (Named Pipe on Windows, socket file in the tempdir elsewhere)
 
-It proves every connection variant of the napi binding: `connectWs`,
-`connectPlain` (and its non-loopback refusal), `connectLocal`, `resume` /
-`resumeWs`, API tokens through `ShamirTokenHttpClient` and `connectTokenWs`
-(including the refusal of admin calls on token sessions), and password
-`login`. The server is started by the first test and stopped by the last one.
+It proves every surviving connection variant of the napi binding:
+`connectWs`, `connectPlain` (and its non-loopback refusal), `connectLocal`,
+`connectWsBrowser` (and its Origin refusals), and the reconnect family
+`reconnect` / `reconnectWs` / `reconnectPlain` / `reconnectLocal` (including
+the refusal of a different channel binding). It also checks that
+the retired token exports (`ShamirTokenHttpClient`, `login`,
+`connectTokenWs`, `createApiToken`) are not exposed. The server is started
+by the first test and stopped by the last one.

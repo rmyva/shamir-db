@@ -3,6 +3,8 @@
 //! All batch requests are built with `shamir_query_builder` and round-tripped
 //! through MessagePack to mirror the real wire path.
 
+use std::rc::Rc;
+
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
 use shamir_db::engine::repo::RepoConfig;
 use shamir_db::engine::table::TableConfig;
@@ -13,6 +15,7 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::OpSlot;
 
 async fn setup_shamir() -> ShamirDb {
     let shamir = ShamirDb::init_memory().await.unwrap();
@@ -29,6 +32,14 @@ async fn exec_built(shamir: &ShamirDb, req: BatchRequest) -> BatchResponse {
     shamir.execute("testdb", &req).await.unwrap()
 }
 
+use crate::row_util::{self, ScopeFieldIds};
+use crate::scope_util::{self, field_scope};
+
+/// Resolver + wire scope for the fixture repo (FK1 numeric wire).
+async fn repo_scope(shamir: &ShamirDb) -> scope_util::RepoScope {
+    field_scope(shamir, "testdb", "main", &["name", "email", "price"]).await
+}
+
 // ============================================================================
 // List operations
 // ============================================================================
@@ -41,16 +52,13 @@ async fn test_list_databases() {
     b.id(1);
     b.list_databases("dbs", ddl::list_databases());
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 
-    let rec_val = resp.results["dbs"].records[0].as_value().into_owned();
-    let dbs = rec_val["databases"].as_array().unwrap();
-    assert!(dbs.iter().any(|v| v == "testdb"));
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let dbs = row_util::admin_get_str_list(rec, 0).expect("databases list");
+    assert!(dbs.contains(&"testdb"));
 }
 
 #[tokio::test]
@@ -61,16 +69,13 @@ async fn test_list_repos() {
     b.id(1);
     b.list_repos("repos", ddl::list_repos());
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 
-    let rec_val = resp.results["repos"].records[0].as_value().into_owned();
-    let repos = rec_val["repos"].as_array().unwrap();
-    assert!(repos.iter().any(|v| v == "main"));
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let repos = row_util::admin_get_str_list(rec, 0).expect("repos list");
+    assert!(repos.contains(&"main"));
 }
 
 #[tokio::test]
@@ -81,16 +86,13 @@ async fn test_list_tables() {
     b.id(1);
     b.list_tables("tables", ddl::list_tables().repo("main"));
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 
-    let rec_val = resp.results["tables"].records[0].as_value().into_owned();
-    let tables = rec_val["tables"].as_array().unwrap();
-    assert!(tables.iter().any(|v| v == "users"));
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let tables = row_util::admin_get_str_list(rec, 0).expect("tables list");
+    assert!(tables.contains(&"users"));
 }
 
 // ============================================================================
@@ -110,14 +112,11 @@ async fn test_create_repo() {
             .tables(["sessions", "tokens"]),
     );
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     assert_eq!(
-        resp.results["create"].records[0].get_value_str("created_repo"),
+        crate::row_util::admin_get_str(&resp.results[&OpSlot(0)].records[0], 0),
         Some("hot_cache")
     );
 
@@ -126,15 +125,12 @@ async fn test_create_repo() {
     b.id(2);
     b.list_repos("repos", ddl::list_repos());
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    let rec_val = resp.results["repos"].records[0].as_value().into_owned();
-    let repos = rec_val["repos"].as_array().unwrap();
-    assert!(repos.iter().any(|v| v == "hot_cache"));
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let repos = row_util::admin_get_str_list(rec, 0).expect("repos list");
+    assert!(repos.contains(&"hot_cache"));
 }
 
 #[tokio::test]
@@ -153,14 +149,11 @@ async fn test_drop_repo() {
             .expect("build DropRepo"),
     );
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     assert_eq!(
-        resp.results["drop"].records[0].get_value_bool("existed"),
+        crate::row_util::admin_get_bool(&resp.results[&OpSlot(1)].records[0], 1),
         Some(true)
     );
 }
@@ -172,63 +165,64 @@ async fn test_drop_repo() {
 #[tokio::test]
 async fn test_create_index_via_query() {
     let shamir = setup_shamir().await;
+    let scope = repo_scope(&shamir).await;
 
     // Insert data first
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "seed",
-        insert("users").rows([
-            doc! { "name" => "Alice", "email" => "alice@test.com" },
-            doc! { "name" => "Bob", "email" => "bob@test.com" },
-        ]),
+        insert("users")
+            .rows([
+                doc! { "name" => "Alice", "email" => "alice@test.com" },
+                doc! { "name" => "Bob", "email" => "bob@test.com" },
+            ])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
 
     // Create index
     let mut b = Batch::new();
     b.id(2);
-    b.create_index(
+    b.scopes([scope.scope.clone()]);
+    b.op(
         "idx",
         ddl::create_index("email_idx", "users")
             .fields(vec![vec!["email".to_owned()]])
-            .unique(),
+            .unique()
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     assert_eq!(
-        resp.results["idx"].records[0].get_value_str("created_index"),
+        crate::row_util::admin_get_str(&resp.results[&OpSlot(0)].records[0], 0),
         Some("email_idx")
     );
     assert_eq!(
-        resp.results["idx"].records[0].get_value_bool("unique"),
+        crate::row_util::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 2),
         Some(true)
     );
 
     // Now query using the index
     let mut b = Batch::new();
     b.id(3);
-    b.query(
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
         "find",
-        Query::from("users").where_eq("email", "alice@test.com"),
-    );
-    let resp = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+        Query::from("users")
+            .with_scope(Rc::clone(&scope.resolver))
+            .where_eq("email", "alice@test.com"),
     )
-    .await;
-    assert_eq!(resp.results["find"].records.len(), 1);
+    .unwrap();
+    let resp = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
     assert_eq!(
-        resp.results["find"].records[0].get_value_str("name"),
+        row_util::row_get_str(&resp.results[&OpSlot(0)].records[0], scope.field_id("name")),
         Some("Alice")
     );
 }
@@ -236,13 +230,18 @@ async fn test_create_index_via_query() {
 #[tokio::test]
 async fn test_drop_index_via_query() {
     let shamir = setup_shamir().await;
+    let scope = repo_scope(&shamir).await;
 
     // Create then drop index
     let mut b = Batch::new();
     b.id(1);
-    b.create_index(
+    b.scopes([scope.scope.clone()]);
+    b.op(
         "create",
-        ddl::create_index("name_idx", "users").fields(vec![vec!["name".to_owned()]]),
+        ddl::create_index("name_idx", "users")
+            .fields(vec![vec!["name".to_owned()]])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     b.drop_index(
         "drop",
@@ -252,14 +251,11 @@ async fn test_drop_index_via_query() {
             .expect("build DropIndex"),
     );
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     assert_eq!(
-        resp.results["drop"].records[0].get_value_bool("existed"),
+        crate::row_util::admin_get_bool(&resp.results[&OpSlot(1)].records[0], 1),
         Some(true)
     );
 }
@@ -275,7 +271,7 @@ async fn test_ddl_then_dml_pipeline() {
 
     // Step 1: Create repo with tables
     let mut b = Batch::new();
-    b.id("setup");
+    b.id(1);
     b.create_repo(
         "repo",
         ddl::create_repo("main")
@@ -283,51 +279,57 @@ async fn test_ddl_then_dml_pipeline() {
             .tables(["products", "orders"]),
     );
     shamir
-        .execute(
-            "app",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("app", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 
     // Step 2: Insert data + create index (mixed admin + write)
+    let scope = field_scope(&shamir, "app", "main", &["name", "price"]).await;
     let mut b = Batch::new();
-    b.id("populate");
+    b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "products",
-        insert("products").rows([
-            doc! { "name" => "Widget", "price" => 10 },
-            doc! { "name" => "Gadget", "price" => 25 },
-            doc! { "name" => "Widget Pro", "price" => 50 },
-        ]),
+        insert("products")
+            .rows([
+                doc! { "name" => "Widget", "price" => 10 },
+                doc! { "name" => "Gadget", "price" => 25 },
+                doc! { "name" => "Widget Pro", "price" => 50 },
+            ])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    b.create_index(
+    b.op(
         "idx",
-        ddl::create_index("price_idx", "products").fields(vec![vec!["price".to_owned()]]),
+        ddl::create_index("price_idx", "products")
+            .fields(vec![vec!["price".to_owned()]])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     let resp = shamir
-        .execute(
-            "app",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("app", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    assert_eq!(resp.results["products"].records.len(), 3);
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 3);
 
     // Step 3: Query using index
     let mut b = Batch::new();
-    b.id("query");
-    b.query("cheap", Query::from("products").where_eq("price", 10));
+    b.id(3);
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "cheap",
+        Query::from("products")
+            .with_scope(Rc::clone(&scope.resolver))
+            .where_eq("price", 10),
+    )
+    .unwrap();
     let resp = shamir
-        .execute(
-            "app",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("app", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    assert_eq!(resp.results["cheap"].records.len(), 1);
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
     assert_eq!(
-        resp.results["cheap"].records[0].get_value_str("name"),
+        row_util::row_get_str(&resp.results[&OpSlot(0)].records[0], scope.field_id("name")),
         Some("Widget")
     );
 }
@@ -339,29 +341,36 @@ async fn test_ddl_then_dml_pipeline() {
 #[tokio::test]
 async fn test_list_indexes() {
     let shamir = setup_shamir().await;
+    let scope = repo_scope(&shamir).await;
 
     // Seed + create indexes (mixed admin + write)
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "seed",
-        insert("users").rows([doc! { "name" => "Alice", "email" => "a@test.com" }]),
+        insert("users")
+            .rows([doc! { "name" => "Alice", "email" => "a@test.com" }])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    b.create_index(
+    b.op(
         "idx1",
-        ddl::create_index("name_idx", "users").fields(vec![vec!["name".to_owned()]]),
+        ddl::create_index("name_idx", "users")
+            .fields(vec![vec!["name".to_owned()]])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    b.create_index(
+    b.op(
         "idx2",
         ddl::create_index("email_idx", "users")
             .fields(vec![vec!["email".to_owned()]])
-            .unique(),
+            .unique()
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 
@@ -370,30 +379,32 @@ async fn test_list_indexes() {
     b.id(2);
     b.list_indexes("idxs", ddl::list_indexes("users"));
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 
-    let rec = resp.results["idxs"].records[0].as_value().into_owned();
-    let indexes = rec["indexes"].as_array().unwrap();
-    assert_eq!(indexes.len(), 2);
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let receipt = row_util::typed_list_indexes(rec).expect("ListIndexes typed reply");
+    assert_eq!(receipt.indexes.len(), 2);
 
     // Check we have both regular and unique
-    let names: Vec<&str> = indexes
-        .iter()
-        .map(|i| i["name"].as_str().unwrap())
-        .collect();
+    let names: Vec<&str> = receipt.indexes.iter().map(|i| i.name.as_str()).collect();
     assert!(names.contains(&"name_idx"));
     assert!(names.contains(&"email_idx"));
 
     // Check unique flags
-    let email_idx = indexes.iter().find(|i| i["name"] == "email_idx").unwrap();
-    assert_eq!(email_idx["unique"], true);
-    let name_idx = indexes.iter().find(|i| i["name"] == "name_idx").unwrap();
-    assert_eq!(name_idx["unique"], false);
+    let email_idx = receipt
+        .indexes
+        .iter()
+        .find(|i| i.name == "email_idx")
+        .unwrap();
+    assert!(email_idx.unique);
+    let name_idx = receipt
+        .indexes
+        .iter()
+        .find(|i| i.name == "name_idx")
+        .unwrap();
+    assert!(!name_idx.unique);
 }
 
 // ============================================================================
@@ -403,20 +414,18 @@ async fn test_list_indexes() {
 #[tokio::test]
 async fn test_create_table_then_use_it() {
     let shamir = setup_shamir().await;
+    let scope = repo_scope(&shamir).await;
 
     // Create a new table via DDL
     let mut b = Batch::new();
     b.id(1);
     b.create_table("ct", ddl::create_table("products").repo("main"));
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     assert_eq!(
-        resp.results["ct"].records[0].get_value_str("created_table"),
+        crate::row_util::admin_get_str(&resp.results[&OpSlot(0)].records[0], 0),
         Some("products")
     );
 
@@ -425,48 +434,43 @@ async fn test_create_table_then_use_it() {
     b.id(2);
     b.list_tables("tables", ddl::list_tables().repo("main"));
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    let rec = resp.results["tables"].records[0].as_value().into_owned();
-    let tables = rec["tables"].as_array().unwrap();
-    assert!(tables.iter().any(|v| v == "products"));
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let tables = row_util::admin_get_str_list(rec, 0).expect("tables list");
+    assert!(tables.contains(&"products"));
 
     // Actually insert data into the new table
     let mut b = Batch::new();
     b.id(3);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "ins",
-        insert("products").rows([
-            doc! { "name" => "Widget", "price" => 10 },
-            doc! { "name" => "Gadget", "price" => 25 },
-        ]),
+        insert("products")
+            .rows([
+                doc! { "name" => "Widget", "price" => 10 },
+                doc! { "name" => "Gadget", "price" => 25 },
+            ])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    let resp = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
-    assert_eq!(resp.results["ins"].records.len(), 2);
+    let resp = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 2);
 
     // Read back
     let mut b = Batch::new();
     b.id(4);
-    b.query("all", Query::from("products"));
-    let resp = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
-    assert_eq!(resp.results["all"].records.len(), 2);
+    b.scopes([scope.scope.clone()]);
+    b.try_query("all", Query::from("products")).unwrap();
+    let resp = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 2);
 }
 
 #[tokio::test]
 async fn test_drop_table() {
     let shamir = setup_shamir().await;
+    let scope = repo_scope(&shamir).await;
 
     // Drop existing table
     let mut b = Batch::new();
@@ -480,26 +484,27 @@ async fn test_drop_table() {
             .expect("build DropTable"),
     );
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     assert_eq!(
-        resp.results["dt"].records[0].get_value_bool("existed"),
+        crate::row_util::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1),
         Some(true)
     );
 
     // Verify it's gone -- insert should fail with table not found
     let mut b = Batch::new();
     b.id(2);
-    b.insert("ins", insert("users").row(doc! { "name" => "Alice" }));
+    b.scopes([scope.scope.clone()]);
+    b.insert(
+        "ins",
+        insert("users")
+            .row(doc! { "name" => "Alice" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
     let err = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -523,14 +528,11 @@ async fn test_drop_nonexistent_table() {
             .expect("build DropTable"),
     );
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     assert_eq!(
-        resp.results["dt"].records[0].get_value_bool("existed"),
+        crate::row_util::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1),
         Some(false)
     );
 }
@@ -547,10 +549,7 @@ async fn test_admin_unknown_repo_error() {
     b.id(1);
     b.list_tables("tables", ddl::list_tables().repo("nonexistent"));
     let err = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap_err();
     assert!(matches!(

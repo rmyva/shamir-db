@@ -40,8 +40,8 @@ async fn hello_records_actual_bookmark_value_before_any_pull() {
         ))
         .await
         .unwrap();
-    let (version, _): (u16, BookmarkV3) = MetaEnvelope::open(&bytes).unwrap();
-    assert_eq!(version, 3);
+    // `decode_bookmark_v3` is the record's only reader: it refuses anything
+    // but the current generation, so a successful decode is the version pin.
     let record = decode_bookmark_v3(&bytes).unwrap();
     assert_eq!(record.bookmark, 0);
     let fence = record.fence.expect("first Hello records a fence");

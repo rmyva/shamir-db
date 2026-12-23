@@ -2,7 +2,7 @@
 
 # CRIT-3 — drain_to_history метит repo-глобальную версию durable (#437)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #437 —
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #437 —
 > CRITICAL находка панельного ревью (`docs/dev-artifacts/audits/2026-07-06-durability-storage-wal-tx.md`
 > §1.4 + `docs/dev-artifacts/audits/2026-07-06-concurrency-engine.md` A5, найдено НЕЗАВИСИМО
 > двумя разными агентами-ревьюерами — высокая достоверность). Область:

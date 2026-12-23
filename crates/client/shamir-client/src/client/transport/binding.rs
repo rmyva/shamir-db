@@ -1,7 +1,7 @@
 use shamir_connect::common::types::{BindingMode, TransportKind};
 
 /// The link between the transport and the handshake axes: what the transport
-/// guarantees about the channel, as fed to the SCRAM / resume exchange.
+/// guarantees about the channel, as fed to the SCRAM / key-login exchange.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ChannelBinding {
     pub(in crate::client) transport: TransportKind,

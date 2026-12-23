@@ -10,7 +10,9 @@ use crate::access::Actor;
 use crate::engine::repo::RenamePersistOutcome;
 use crate::engine::table::record_cow::RecordCow;
 
-use super::super::store::{qv_map1, qv_map2, TABLE_DATABASES, TABLE_REPOSITORIES, TABLE_TABLES};
+use super::super::store::{
+    dval_from_qv, dval_map1, dval_map2, TABLE_DATABASES, TABLE_REPOSITORIES, TABLE_TABLES,
+};
 use super::super::SystemStore;
 use super::rename_key::TableRenameKey;
 
@@ -46,8 +48,8 @@ impl SystemStore {
         let table = self.table(TABLE_DATABASES).await?;
         let op = crate::query::write::SetOp {
             set: crate::query::TableRef::new(TABLE_DATABASES),
-            key: qv_map1("name", QueryValue::Str(name.to_string())),
-            value: rec.clone(),
+            key: dval_map1(self, &table, "name", QueryValue::Str(name.to_string())).await?,
+            value: dval_from_qv(self, &table, &rec).await?,
         };
         self.set_via_implicit_tx(&table, &op).await?;
         self.persist_table_interner(&table, Some(&rec)).await?;
@@ -63,7 +65,7 @@ impl SystemStore {
         let op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new(TABLE_DATABASES),
             where_clause: crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
+                field: SystemStore::field_target(&table, "name").await?,
                 value: crate::query::filter::FilterValue::String(name.to_string()),
             },
             select: None,
@@ -130,7 +132,7 @@ impl SystemStore {
     }
 
     /// Repository record with its `path` in catalogue form.
-    fn catalogue_repo_record(&self, record: QueryValue) -> QueryValue {
+    pub(in crate::shamir_db) fn catalogue_repo_record(&self, record: QueryValue) -> QueryValue {
         self.map_repo_path(record, |store, path| store.catalogue_repo_path(path))
     }
 
@@ -180,13 +182,16 @@ impl SystemStore {
         let table = self.table(TABLE_REPOSITORIES).await?;
         let op = crate::query::write::SetOp {
             set: crate::query::TableRef::new(TABLE_REPOSITORIES),
-            key: qv_map2(
+            key: dval_map2(
+                self,
+                &table,
                 "db_name",
                 QueryValue::Str(db_name.to_string()),
                 "repo_name",
                 QueryValue::Str(repo_name.to_string()),
-            ),
-            value: record,
+            )
+            .await?,
+            value: dval_from_qv(self, &table, &record).await?,
         };
         self.set_via_implicit_tx(&table, &op).await?;
         self.persist_table_interner(&table, None).await?;
@@ -203,11 +208,11 @@ impl SystemStore {
             where_clause: crate::query::filter::Filter::And {
                 filters: vec![
                     crate::query::filter::Filter::Eq {
-                        field: vec!["db_name".to_string()],
+                        field: SystemStore::field_target(&table, "db_name").await?,
                         value: crate::query::filter::FilterValue::String(db_name.to_string()),
                     },
                     crate::query::filter::Filter::Eq {
-                        field: vec!["repo_name".to_string()],
+                        field: SystemStore::field_target(&table, "repo_name").await?,
                         value: crate::query::filter::FilterValue::String(repo_name.to_string()),
                     },
                 ],
@@ -222,7 +227,7 @@ impl SystemStore {
 
     /// Load all raw repository records, with `path` in catalogue form
     /// (as persisted, before any runtime resolution).
-    pub(super) async fn load_raw_repositories(&self) -> DbResult<Vec<QueryValue>> {
+    pub(in crate::shamir_db) async fn load_raw_repositories(&self) -> DbResult<Vec<QueryValue>> {
         #[cfg(test)]
         self.count_full_catalogue_load();
         let table = self.table(TABLE_REPOSITORIES).await?;
@@ -309,13 +314,26 @@ impl SystemStore {
         store_id: Option<&shamir_types::types::record_id::RecordId>,
         meta: &ResourceMeta,
     ) -> DbResult<()> {
-        self.catalogue_write_fault_gate()?;
-        if let Some(store_id) = store_id {
-            store_id
-                .to_string()
-                .parse::<shamir_types::types::record_id::RecordId>()
-                .map_err(|error| DbError::Internal(format!("invalid table store_id: {error}")))?;
-        }
+        let record = Self::table_record(
+            db_name,
+            repo_name,
+            table_name,
+            enable_indexes,
+            store_id,
+            meta,
+        );
+        self.save_table_meta(&record).await
+    }
+
+    /// The catalogue row of a table, before any further fields are added.
+    pub(in crate::shamir_db) fn table_record(
+        db_name: &str,
+        repo_name: &str,
+        table_name: &str,
+        enable_indexes: bool,
+        store_id: Option<&shamir_types::types::record_id::RecordId>,
+        meta: &ResourceMeta,
+    ) -> QueryValue {
         let mut m = new_map();
         m.insert("db_name".to_string(), QueryValue::Str(db_name.to_string()));
         m.insert(
@@ -338,26 +356,7 @@ impl SystemStore {
         }
         let mut record = QueryValue::Map(m);
         meta.inject_into(&mut record);
-        let table = self.table(TABLE_TABLES).await?;
-        let mut key_m = new_map();
-        key_m.insert("db_name".to_string(), QueryValue::Str(db_name.to_string()));
-        key_m.insert(
-            "repo_name".to_string(),
-            QueryValue::Str(repo_name.to_string()),
-        );
-        key_m.insert(
-            "table_name".to_string(),
-            QueryValue::Str(table_name.to_string()),
-        );
-        let op = crate::query::write::SetOp {
-            set: crate::query::TableRef::new(TABLE_TABLES),
-            key: QueryValue::Map(key_m),
-            value: record,
-        };
-        self.set_via_implicit_tx(&table, &op).await?;
-        self.persist_table_interner(&table, None).await?;
-        self.flush_system_repo_durable(&table).await?;
-        Ok(())
+        record
     }
 
     #[cfg(test)]
@@ -468,25 +467,42 @@ impl SystemStore {
         } else {
             fields.shift_remove("rename_from_store_id");
         }
+        let destination_doc = QueryValue::Map(fields);
+        let (key_dval, value_dval) = match (
+            dval_from_qv(self, &table, &table_catalogue_key(db_name, repo_name, to)).await,
+            dval_from_qv(self, &table, &destination_doc).await,
+        ) {
+            (Ok(key), Ok(value)) => (key, value),
+            (Err(error), _) | (_, Err(error)) => return RenamePersistOutcome::NotCommitted(error),
+        };
         let destination_op = crate::query::write::SetOp {
             set: crate::query::TableRef::new(TABLE_TABLES),
-            key: table_catalogue_key(db_name, repo_name, to),
-            value: QueryValue::Map(fields),
+            key: key_dval,
+            value: value_dval,
         };
         let source_op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new(TABLE_TABLES),
             where_clause: crate::query::filter::Filter::And {
                 filters: vec![
                     crate::query::filter::Filter::Eq {
-                        field: vec!["db_name".into()],
+                        field: match SystemStore::field_target(&table, "db_name").await {
+                            Ok(field) => field,
+                            Err(error) => return RenamePersistOutcome::NotCommitted(error),
+                        },
                         value: crate::query::filter::FilterValue::String(db_name.into()),
                     },
                     crate::query::filter::Filter::Eq {
-                        field: vec!["repo_name".into()],
+                        field: match SystemStore::field_target(&table, "repo_name").await {
+                            Ok(field) => field,
+                            Err(error) => return RenamePersistOutcome::NotCommitted(error),
+                        },
                         value: crate::query::filter::FilterValue::String(repo_name.into()),
                     },
                     crate::query::filter::Filter::Eq {
-                        field: vec!["table_name".into()],
+                        field: match SystemStore::field_target(&table, "table_name").await {
+                            Ok(field) => field,
+                            Err(error) => return RenamePersistOutcome::NotCommitted(error),
+                        },
                         value: crate::query::filter::FilterValue::String(from.into()),
                     },
                 ],
@@ -495,7 +511,7 @@ impl SystemStore {
             expected_version: None,
         };
         if let Err(error) = self
-            .persist_table_interner(&table, Some(&destination_op.value))
+            .persist_table_interner(&table, Some(&destination_doc))
             .await
         {
             return RenamePersistOutcome::NotCommitted(error);
@@ -514,12 +530,12 @@ impl SystemStore {
                 let source_op = owned_source_op.clone();
                 Box::pin(async move {
                     table
-                        .execute_set_tx(&destination_op, tx, None, &Actor::System)
+                        .execute_set_tx(&destination_op, tx, None, &Actor::System, 0)
                         .await?;
                     let refs = crate::types::common::new_map();
                     let ctx = table.info_store_read_view().filter_context(&refs).await?;
                     table
-                        .execute_delete_tx(&source_op, &ctx, tx, None, &Actor::System)
+                        .execute_delete_tx(&source_op, &ctx, tx, None, &Actor::System, 0)
                         .await?;
                     Ok(crate::query::write::WriteResult {
                         affected: 1,
@@ -557,15 +573,15 @@ impl SystemStore {
             where_clause: crate::query::filter::Filter::And {
                 filters: vec![
                     crate::query::filter::Filter::Eq {
-                        field: vec!["db_name".to_string()],
+                        field: SystemStore::field_target(&table, "db_name").await?,
                         value: crate::query::filter::FilterValue::String(db_name.to_string()),
                     },
                     crate::query::filter::Filter::Eq {
-                        field: vec!["repo_name".to_string()],
+                        field: SystemStore::field_target(&table, "repo_name").await?,
                         value: crate::query::filter::FilterValue::String(repo_name.to_string()),
                     },
                     crate::query::filter::Filter::Eq {
-                        field: vec!["table_name".to_string()],
+                        field: SystemStore::field_target(&table, "table_name").await?,
                         value: crate::query::filter::FilterValue::String(table_name.to_string()),
                     },
                 ],
@@ -622,12 +638,15 @@ impl SystemStore {
         let ctx = table.info_store_read_view().filter_context(&refs).await?;
         let mut query = crate::query::read::ReadQuery::new(TABLE_DATABASES).filter(
             crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
+                field: SystemStore::field_target(&table, "name").await?,
                 value: crate::query::filter::FilterValue::String(name.to_string()),
             },
         );
         query.with_version = true;
-        query.select = crate::query::read::Select::fields(["name", "identity"]);
+        query.select = crate::query::read::Select::fields([
+            SystemStore::field_target(&table, "name").await?,
+            SystemStore::field_target(&table, "identity").await?,
+        ]);
         let result = table.read(&query, &ctx).await?;
         if !result.corrupt_records.is_empty() || result.records.len() > 1 {
             return Err(DbError::Internal(format!(
@@ -703,7 +722,7 @@ impl SystemStore {
         let ctx = table.info_store_read_view().filter_context(&refs).await?;
         let query = crate::query::read::ReadQuery::new(TABLE_DATABASES).filter(
             crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
+                field: SystemStore::field_target(&table, "name").await?,
                 value: crate::query::filter::FilterValue::String(name.to_string()),
             },
         );
@@ -734,11 +753,11 @@ impl SystemStore {
             crate::query::filter::Filter::And {
                 filters: vec![
                     crate::query::filter::Filter::Eq {
-                        field: vec!["db_name".to_string()],
+                        field: SystemStore::field_target(&table, "db_name").await?,
                         value: crate::query::filter::FilterValue::String(db_name.to_string()),
                     },
                     crate::query::filter::Filter::Eq {
-                        field: vec!["repo_name".to_string()],
+                        field: SystemStore::field_target(&table, "repo_name").await?,
                         value: crate::query::filter::FilterValue::String(repo_name.to_string()),
                     },
                 ],
@@ -774,15 +793,15 @@ impl SystemStore {
             crate::query::filter::Filter::And {
                 filters: vec![
                     crate::query::filter::Filter::Eq {
-                        field: vec!["db_name".to_string()],
+                        field: SystemStore::field_target(&table, "db_name").await?,
                         value: crate::query::filter::FilterValue::String(db_name.to_string()),
                     },
                     crate::query::filter::Filter::Eq {
-                        field: vec!["repo_name".to_string()],
+                        field: SystemStore::field_target(&table, "repo_name").await?,
                         value: crate::query::filter::FilterValue::String(repo_name.to_string()),
                     },
                     crate::query::filter::Filter::Eq {
-                        field: vec!["table_name".to_string()],
+                        field: SystemStore::field_target(&table, "table_name").await?,
                         value: crate::query::filter::FilterValue::String(table_name.to_string()),
                     },
                 ],
@@ -808,8 +827,8 @@ impl SystemStore {
         let table = self.table(TABLE_DATABASES).await?;
         let op = crate::query::write::SetOp {
             set: crate::query::TableRef::new(TABLE_DATABASES),
-            key: qv_map1("name", QueryValue::Str(name.to_string())),
-            value: record.clone(),
+            key: dval_map1(self, &table, "name", QueryValue::Str(name.to_string())).await?,
+            value: dval_from_qv(self, &table, record).await?,
         };
         self.set_via_implicit_tx(&table, &op).await?;
         self.persist_table_interner(&table, Some(record)).await?;
@@ -834,13 +853,16 @@ impl SystemStore {
         let table = self.table(TABLE_REPOSITORIES).await?;
         let op = crate::query::write::SetOp {
             set: crate::query::TableRef::new(TABLE_REPOSITORIES),
-            key: qv_map2(
+            key: dval_map2(
+                self,
+                &table,
                 "db_name",
                 QueryValue::Str(db_name),
                 "repo_name",
                 QueryValue::Str(repo_name),
-            ),
-            value: record.clone(),
+            )
+            .await?,
+            value: dval_from_qv(self, &table, record).await?,
         };
         self.set_via_implicit_tx(&table, &op).await?;
         self.persist_table_interner(&table, None).await?;
@@ -880,8 +902,8 @@ impl SystemStore {
         key_m.insert("table_name".to_string(), QueryValue::Str(table_name));
         let op = crate::query::write::SetOp {
             set: crate::query::TableRef::new(TABLE_TABLES),
-            key: QueryValue::Map(key_m),
-            value: record.clone(),
+            key: dval_from_qv(self, &table, &QueryValue::Map(key_m)).await?,
+            value: dval_from_qv(self, &table, record).await?,
         };
         self.set_via_implicit_tx(&table, &op).await?;
         self.persist_table_interner(&table, None).await?;

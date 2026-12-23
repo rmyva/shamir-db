@@ -5,18 +5,16 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use metrics_exporter_prometheus::PrometheusBuilder;
-use shamir_db::types::value::QueryValue;
 use shamir_db::SeedRefusal;
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::ddl::{
-    repl_scope, replication_profile, replication_status, subscription,
-};
-use shamir_query_types::admin::{ReplDirection, ReplMode};
+use shamir_query_builder::ddl::{repl_scope, replication_profile, subscription};
+use shamir_query_types::admin::{ReplDirection, ReplMode, SeedStatusRow};
 use shamir_query_types::wire::repl::ReplResponse;
 use tokio_util::sync::CancellationToken;
 
 use super::identity_fence_tests::{build_memory, repo, write_rows};
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::status_rows;
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use crate::replication::identity_fence::{checks::hex_lineage, recorded};
 use crate::replication::in_process::InProcessReplSource;
@@ -224,7 +222,7 @@ async fn supervisor_persists_identity_reason_despite_stale_leader_epoch() {
         subscription("sub_order", "tcp://leader:9000", "pub", "prof_order"),
     );
     let created = follower.execute("app", &batch.build()).await.unwrap();
-    assert!(!created.results.contains_key("__error"), "{created:?}");
+    assert!(!created.results.is_empty(), "{created:?}");
     let shared = source.clone();
     let factory: ReplSourceFactory = Arc::new(move |_| shared.clone());
     let supervisor = SubscriptionSupervisor::new(follower.clone(), factory, "probe")
@@ -232,26 +230,26 @@ async fn supervisor_persists_identity_reason_despite_stale_leader_epoch() {
         .with_max_iterations(1);
     supervisor.reconcile().await;
     supervisor.wait_for_subscription("sub_order").await;
-    let mut batch = Batch::new();
-    batch.op("status", replication_status());
-    let status = follower.execute("app", &batch.build()).await.unwrap();
-    let value = status.results["status"].records[0].as_value();
-    let QueryValue::List(entries) = &value["subscriptions"] else {
-        panic!("expected subscription list: {value:?}");
+    let rows = status_rows(&follower, "app").await;
+    assert_eq!(rows.len(), 1);
+    let SeedStatusRow::Repository(row) = &rows[0] else {
+        panic!("expected a repository status row: {:?}", rows[0]);
     };
-    assert_eq!(entries.len(), 1);
-    let row = &entries[0];
     assert_eq!(
-        row["state"].as_str(),
-        Some("resync_required"),
+        row.state, "resync_required",
         "a fenced subscription is quarantined as resync_required; the typed
          reason stays in the status message"
     );
-    assert_ne!(
-        row["recorded_identity"]["lineage_id"],
-        row["observed_identity"]["lineage_id"]
-    );
-    let message = row["status_message"].as_str().unwrap();
+    let recorded_identity = row
+        .recorded_identity
+        .as_ref()
+        .expect("recorded identity in status row");
+    let observed_row = row
+        .observed_identity
+        .as_ref()
+        .expect("observed identity in status row");
+    assert_ne!(recorded_identity.lineage_id, observed_row.lineage_id);
+    let message = row.status_message.as_deref().unwrap();
     assert!(
         message.contains(&hex_lineage(&expected.lineage_id)),
         "{message}"

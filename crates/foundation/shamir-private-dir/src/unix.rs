@@ -1,6 +1,6 @@
 //! Unix implementation: mode-`0700` real directory owned by the euid.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
@@ -63,6 +63,24 @@ pub fn verify_private_dir(path: &Path) -> io::Result<()> {
         return Err(denied("directory is group or other accessible"));
     }
     Ok(())
+}
+
+/// `None` when only the owner (the current euid or root) can read or change
+/// the regular file `file`; otherwise the command that repairs `path`. Other
+/// file types (a pipe from process substitution) are not judged.
+pub fn private_file_repair(file: &File, path: &Path) -> io::Result<Option<String>> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let quoted = format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
+    let uid = rustix::process::geteuid().as_raw();
+    if metadata.uid() != uid && metadata.uid() != 0 {
+        return Ok(Some(format!(
+            "sudo chown \"$(id -u)\" {quoted} && chmod 600 {quoted}"
+        )));
+    }
+    Ok((metadata.mode() & 0o077 != 0).then(|| format!("chmod 600 {quoted}")))
 }
 
 fn denied(message: &str) -> io::Error {

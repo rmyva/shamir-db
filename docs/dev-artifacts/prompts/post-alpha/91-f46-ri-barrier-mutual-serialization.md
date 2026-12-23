@@ -193,7 +193,7 @@ say so precisely instead of leaving the overclaim in place.
 - `cargo fmt -p shamir-engine -p shamir-tx -- --check` and
   `cargo clippy -p shamir-engine -p shamir-tx --all-targets -- -D warnings`
   must be clean.
-- Benches: `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine --bench <name>`
+- Benches: `CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-engine --bench <name>`
   if you add/run one — isolated target dir per this repo's convention.
 
 ## Verification the orchestrator will run

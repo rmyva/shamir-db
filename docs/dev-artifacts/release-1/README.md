@@ -121,7 +121,24 @@ R1a идёт первым, потому что форматы копии (R2) и
 4. **Откат версии.** По умолчанию: откат формата на месте не поддерживается,
    откат выполняется восстановлением копии, снятой перед обновлением.
 
-## 7. Состояние на 2026-11-26
+## Release archives and support boundaries
+
+The release reference for installation, recovery, and limits is English; the existing Russian user guides remain available. The release workflow builds archive targets `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc` (`.github/workflows/release.yml:427–460`). These are archive build targets, not a runtime compatibility floor. State a runtime floor only after ABI inspection and execution on the claimed floor. Report measured workloads and conditions, not an SLA, a hardware minimum, or a maximum row count; do not extrapolate a measured limit from unrun scenarios.
+
+Before any release decision, rehearse packaging and recovery on the candidate without publishing it. The rehearsal is evidence for acceptance, not authorization to tag, set a version, or publish. Setting any version, publishing an RC or release, and acquiring/versioning a CI comparison tool remain owner decisions.
+
+The macOS leg of the package check (`.github/workflows/package-artifacts.yml`, target `aarch64-apple-darwin`) is not built on pull requests (owner decision 2026-12-14) — run it before a release by dispatching that workflow, or as part of the release rehearsal; both build all three archive targets without publishing.
+
+The SCRAM protocol document records the current order: `client_proof` is sent before `auth_ok` and its `identity_sig` arrives (`crates/client/shamir-client/src/client/handshake/scram.rs:125–138`). The release end state requires verifying server identity before releasing the proof. Do not silently change the current handshake or start the held rollout; any protocol-version change remains an owner decision.
+
+Release acceptance retains third-party license texts for shipped contents; an SBOM does not replace those texts. It also requires hostile-input coverage using existing facilities, crash/isolation evidence, and a final independent review. The full candidate CI run is the release evidence; strict serial landing remains in force. These are acceptance requirements, not claims that the evidence is already complete.
+
+The release scope does not add a shutdown-wide work registry or durable source-history retention. A seed is a point-in-time artifact, not a history pin; if a follower cannot catch up to the source, the operator must reseed using the documented recovery procedure (`docs/guide-docs/guide/09-seed-recovery.md:5–15,55–65`). Conflict-select remains a typed-builder API (`crates/query/shamir-query-builder/src/write/ops/insert.rs:84–98`); macro sugar is deferred.
+
+Wire-dictionary policy: retain named compatibility until Rust/TypeScript parity, actual consumer rollout, and the legacy probe are green. Do not keep a permanent second codec or flip unconditionally on current evidence. Typed replies stay in result slots with pinned IDs; preserve `in_doubt_reason`, reserve the unimplemented seed reply ID, and keep string-valued DSL exceptions narrow. A complete HTTP body selects its own codec; only bodyless requests use the request selector. Operand IDs use fixed snapshot-tracked allocation, per-slot grammar, and literal-only id-keyed rows; preserve unrelated user keys. Keep generated TypeScript tables in source with drift checks and explicit push roots. TypeScript accepts safe integral numbers up to `Number.MAX_SAFE_INTEGER` exactly and requires `bigint` for larger u64 inputs. Detailed implementation and status remain with #416.
+
+
+## 8. Status on 2026-11-26
 
 Прогресс меряется воротами раздела 5, а не числом закрытых задач. Реализация
 всех направлений релиза посажена в `master`; открыта приёмка ворот (REL-GATE).
@@ -141,8 +158,7 @@ R1a идёт первым, потому что форматы копии (R2) и
 | R6 | посажено (#537, PROC-ATOMIC) |
 | R7 | посажено (#320, #536) |
 
-Нарезка движка на крейты (ENGINE-LAYERING) не входит в ворота релиза: слои
-repo (#580) и table (#591) посажены, вынос слоя транзакций в работе.
+The engine split is outside the release gate, but the decision is to finish it; measure its CI impact separately as #1924 and handle #2038/#2040 after the cut. These are sequencing decisions, not a new product vote. Protocol-version changes and new dependency edges still require an owner decision.
 
 **Осталось до релиза (REL-GATE).**
 
@@ -153,7 +169,7 @@ repo (#580) и table (#591) посажены, вынос слоя транзак
 2. Прогон CI по всему workspace (`scope=workspace`) после посадки выноса слоя
    транзакций.
 3. Сверка руководства эксплуатации с кодом по шести воротам раздела 5.
-4. Теги и выпуск — только по слову владельца.
+4. Теги, установка версии и публикация — только по слову владельца.
 
 Решения владельца от 2026-11-17:
 

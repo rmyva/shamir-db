@@ -80,8 +80,9 @@ without a directory-sync guarantee; power-loss durability remains limited.
 * All regular/unique/hash, sorted, full-text, functional and vector index
   descriptors refuse. No index data/definition is silently dropped.
 * Group identities, membership, group ACLs and richer grants remain follow-up.
-* In-memory/hybrid repositories, nondefault durability overrides and nondefault
-  buffer sizing/flusher options refuse. Unknown selected catalogue fields refuse.
+* In-memory/hybrid repositories and nondefault durability overrides refuse.
+  Unknown selected catalogue fields refuse. A table's stored buffer
+  configuration is carried whole (`buffer_ttl_ms` plus `buffer_settings`).
 * `--include-artifacts` always returns an explicit unsupported error. It is never
   accepted and ignored. `--schema-only` legitimately omits data, but still checks
   every selected definition and all the conservative global restrictions above.

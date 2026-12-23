@@ -8,12 +8,12 @@ use shamir_db::access::{principal64, Actor};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
-use shamir_query_types::read::{OrderBy, ReadQuery};
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
-use shamir_query_types::wire::{DbRequest, DbResponse};
+use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
+use shamir_types::types::value::QueryValue;
 
 use crate::cursor_registry::PaginationMode;
 use crate::db_handler::config::CursorLimitsCap;
@@ -55,12 +55,16 @@ async fn build_handler_with_sorted_index_scores(
         .expect("create sorted index");
 
     if !scores.is_empty() {
+        let (resolver, scope) = repo_scope(&shamir, &["seq", "score"]).await;
         let mut b = Batch::new();
+        b.scopes([scope]);
         for (i, score) in scores.iter().enumerate() {
-            b.insert(
+            b.try_insert(
                 format!("i{i}"),
                 insert("items").row(doc! { "seq" => i as i64, "score" => *score }),
-            );
+                resolver.as_ref(),
+            )
+            .expect("seed insert builder");
         }
         let batch = b.build();
         shamir
@@ -86,8 +90,13 @@ async fn create_cursor_pins_index_seek_for_eligible_query_not_for_ineligible() {
     let session = alice_session();
 
     // Eligible: no WHERE, single indexed ORDER BY column.
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, &["score"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -109,12 +118,18 @@ async fn create_cursor_pins_index_seek_for_eligible_query_not_for_ineligible() {
     // Ineligible: a WHERE clause on the same indexed column disqualifies
     // IndexSeek entirely (try_plan_keyset_seek's shared where.is_some()
     // guard) -- falls through to the existing Keyset chain instead.
-    let mut query_where = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    query_where.r#where = Some(shamir_query_types::filter::Filter::Gte {
-        field: shamir_query_types::filter::FieldPath::from(vec!["score".to_string()]),
-        value: shamir_query_types::filter::FilterValue::Int(0),
-    });
-    let resp = send(&handler, &session, create_cursor_req(query_where, 2)).await;
+    let (where_resolver, _where_scope) = repo_scope(handler.db(), &["score"]).await;
+    let mut query_where = ordered_query(&handler, &["score"]).await;
+    query_where.r#where = Some(
+        shamir_query_builder::filter::gte(where_resolver.as_ref(), "score", 0i64)
+            .expect("build filter"),
+    );
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query_where, 2).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage { cursor_id, .. } => cursor_id,
         other => panic!("expected CursorPage, got {other:?}"),
@@ -127,8 +142,13 @@ async fn create_cursor_pins_index_seek_for_eligible_query_not_for_ineligible() {
     send(&handler, &session, DbRequest::CancelCursor { cursor_id }).await;
 
     // Ineligible: ORDER BY on a column with no sorted index.
-    let query_unindexed = ReadQuery::new("items").order_by(OrderBy::asc("seq"));
-    let resp = send(&handler, &session, create_cursor_req(query_unindexed, 2)).await;
+    let query_unindexed = ordered_query(&handler, &["seq"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query_unindexed, 2).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage { cursor_id, .. } => cursor_id,
         other => panic!("expected CursorPage, got {other:?}"),
@@ -141,22 +161,32 @@ async fn create_cursor_pins_index_seek_for_eligible_query_not_for_ineligible() {
     send(&handler, &session, DbRequest::CancelCursor { cursor_id }).await;
 
     // Ineligible: multi-column ORDER BY (no composite seek primitive).
-    let mut query_multi = ReadQuery::new("items").order_by(OrderBy::asc("score"));
+    let (multi_resolver, _multi_scope) = repo_scope(handler.db(), &["score", "seq"]).await;
+    let target = |name| {
+        shamir_query_builder::dict::field_target(multi_resolver.as_ref(), name)
+            .expect("field target")
+    };
+    let mut query_multi = ordered_query(&handler, &["score"]).await;
     query_multi.order_by = Some(shamir_query_types::read::OrderBy {
         items: vec![
             shamir_query_types::read::OrderByItem {
-                field: vec!["score".to_string()],
+                field: target("score"),
                 direction: shamir_query_types::read::OrderDirection::Asc,
                 nulls: None,
             },
             shamir_query_types::read::OrderByItem {
-                field: vec!["seq".to_string()],
+                field: target("seq"),
                 direction: shamir_query_types::read::OrderDirection::Asc,
                 nulls: None,
             },
         ],
     });
-    let resp = send(&handler, &session, create_cursor_req(query_multi, 2)).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query_multi, 2).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage { cursor_id, .. } => cursor_id,
         other => panic!("expected CursorPage, got {other:?}"),
@@ -184,10 +214,16 @@ async fn index_seek_falls_back_to_offset_on_concurrent_write_and_stays_there() {
     // auto-close on the final exhausted page (page 4), instead of racing it.
     let scores: Vec<i64> = (0..40).map(|i| i * 10).collect();
     let handler = build_handler_with_sorted_index_scores(&scores, CursorLimitsCap::UNLIMITED).await;
+    let score = field_ids(&handler, &["score"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 10)).await;
+    let query = ordered_query(&handler, &["score"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 10).await,
+    )
+    .await;
     let (cursor_id, page1_scores) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -198,7 +234,7 @@ async fn index_seek_falls_back_to_offset_on_concurrent_write_and_stays_there() {
             let vals: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("score").expect("score present"))
+                .map(|r| record_i64(r, score).expect("score present"))
                 .collect();
             (cursor_id, vals)
         }
@@ -223,7 +259,7 @@ async fn index_seek_falls_back_to_offset_on_concurrent_write_and_stays_there() {
             assert!(has_more, "20 of 40 consumed -> more pages remain");
             page.records
                 .iter()
-                .map(|r| r.get_value_i64("score").expect("score present"))
+                .map(|r| record_i64(r, score).expect("score present"))
                 .collect::<Vec<_>>()
         }
         other => panic!("expected CursorPage, got {other:?}"),
@@ -244,12 +280,18 @@ async fn index_seek_falls_back_to_offset_on_concurrent_write_and_stays_there() {
     // the next one -- trips the F-53b Step 2 last_mutation_version gate for
     // the WHOLE index (a one-way ratchet), same scenario the spike proved.
     let owner = Actor::User(principal64([0xAB; 16]));
+    let (resolver, scope) = repo_scope(handler.db(), &["seq", "score"]).await;
     let mut update_batch = Batch::new();
+    update_batch.scopes([scope]);
     update_batch
         .try_update(
             "mv",
             shamir_query_builder::write::update("items")
-                .where_(shamir_query_builder::filter::eq("seq", 30i64))
+                .scoped(resolver.clone())
+                .where_(
+                    shamir_query_builder::filter::eq(resolver.as_ref(), "seq", 30i64)
+                        .expect("build filter"),
+                )
                 .set(shamir_query_builder::doc! { "score" => 305i64 }),
         )
         .unwrap();
@@ -270,7 +312,7 @@ async fn index_seek_falls_back_to_offset_on_concurrent_write_and_stays_there() {
             assert!(has_more, "30 of 40 consumed -> one more page remains");
             page.records
                 .iter()
-                .map(|r| r.get_value_i64("score").expect("score present"))
+                .map(|r| record_i64(r, score).expect("score present"))
                 .collect::<Vec<_>>()
         }
         other => panic!("expected CursorPage, got {other:?}"),
@@ -302,7 +344,7 @@ async fn index_seek_falls_back_to_offset_on_concurrent_write_and_stays_there() {
             );
             page.records
                 .iter()
-                .map(|r| r.get_value_i64("score").expect("score present"))
+                .map(|r| record_i64(r, score).expect("score present"))
                 .collect::<Vec<_>>()
         }
         other => panic!("expected CursorPage, got {other:?}"),
@@ -334,10 +376,16 @@ async fn index_seek_offset_fallback_holds_permanently_across_page_3() {
     // still observe the (not-yet-auto-closed) cursor.
     let scores: Vec<i64> = (0..25).map(|i| i * 10).collect();
     let handler = build_handler_with_sorted_index_scores(&scores, CursorLimitsCap::UNLIMITED).await;
+    let score = field_ids(&handler, &["score"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 5)).await;
+    let query = ordered_query(&handler, &["score"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 5).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -364,12 +412,18 @@ async fn index_seek_offset_fallback_holds_permanently_across_page_3() {
 
     // Concurrent write trips the gate.
     let owner = Actor::User(principal64([0xAB; 16]));
+    let (resolver, scope) = repo_scope(handler.db(), &["seq", "score"]).await;
     let mut update_batch = Batch::new();
+    update_batch.scopes([scope]);
     update_batch
         .try_update(
             "mv",
             shamir_query_builder::write::update("items")
-                .where_(shamir_query_builder::filter::eq("seq", 20i64))
+                .scoped(resolver.clone())
+                .where_(
+                    shamir_query_builder::filter::eq(resolver.as_ref(), "seq", 20i64)
+                        .expect("build filter"),
+                )
                 .set(shamir_query_builder::doc! { "score" => 205i64 }),
         )
         .unwrap();
@@ -387,7 +441,7 @@ async fn index_seek_offset_fallback_holds_permanently_across_page_3() {
             assert!(has_more, "15 of 25 consumed -> more pages remain");
             page.records
                 .iter()
-                .map(|r| r.get_value_i64("score").expect("score present"))
+                .map(|r| record_i64(r, score).expect("score present"))
                 .collect()
         }
         other => panic!("expected CursorPage, got {other:?}"),
@@ -411,7 +465,7 @@ async fn index_seek_offset_fallback_holds_permanently_across_page_3() {
             assert!(has_more, "20 of 25 consumed -> one more page remains");
             page.records
                 .iter()
-                .map(|r| r.get_value_i64("score").expect("score present"))
+                .map(|r| record_i64(r, score).expect("score present"))
                 .collect()
         }
         other => panic!("expected CursorPage, got {other:?}"),
@@ -432,7 +486,7 @@ async fn index_seek_offset_fallback_holds_permanently_across_page_3() {
             assert!(!has_more, "all 25 rows consumed across 5 pages");
             page.records
                 .iter()
-                .map(|r| r.get_value_i64("score").expect("score present"))
+                .map(|r| record_i64(r, score).expect("score present"))
                 .collect()
         }
         other => panic!("expected CursorPage, got {other:?}"),
@@ -454,10 +508,16 @@ async fn index_seek_desc_direction_parity() {
     // 20 rows: scores 0,10,...,190.
     let scores: Vec<i64> = (0..20).map(|i| i * 10).collect();
     let handler = build_handler_with_sorted_index_scores(&scores, CursorLimitsCap::UNLIMITED).await;
+    let score = field_ids(&handler, &["score"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::desc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 5)).await;
+    let query = ordered_query_desc(&handler, "score").await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 5).await,
+    )
+    .await;
     let (cursor_id, page1_scores) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -468,7 +528,7 @@ async fn index_seek_desc_direction_parity() {
             let vals: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("score").expect("score present"))
+                .map(|r| record_i64(r, score).expect("score present"))
                 .collect();
             (cursor_id, vals)
         }
@@ -491,7 +551,7 @@ async fn index_seek_desc_direction_parity() {
         match resp {
             DbResponse::CursorPage { page, has_more, .. } => {
                 for r in &page.records {
-                    all_scores.push(r.get_value_i64("score").expect("score present"));
+                    all_scores.push(record_i64(r, score).expect("score present"));
                 }
                 if !has_more {
                     // The final, exhausted page auto-closes the cursor
@@ -515,4 +575,147 @@ async fn index_seek_desc_direction_parity() {
         (0..20).rev().map(|i| i * 10).collect::<Vec<_>>(),
         "every row exactly once, in strict descending order, across the whole cursor lifetime"
     );
+}
+
+/// Pages of one over tied scores: the index seek and a scan cursor (a `WHERE`
+/// rules the seek out) give the same rows in the same order.
+#[tokio::test]
+async fn index_seek_and_scan_cursors_page_ties_alike() {
+    let handler =
+        build_handler_with_sorted_index_scores(&[20, 10, 20, 20, 30], CursorLimitsCap::UNLIMITED)
+            .await;
+    let session = alice_session();
+    let (resolver, _scope) = repo_scope(handler.db(), &["score"]).await;
+    for desc in [false, true] {
+        let indexed = if desc {
+            ordered_query_desc(&handler, "score").await
+        } else {
+            ordered_query(&handler, &["score"]).await
+        };
+        let mut scanned = indexed.clone();
+        scanned.r#where = Some(
+            shamir_query_builder::filter::gte(resolver.as_ref(), "score", 0i64)
+                .expect("build filter"),
+        );
+        let mut answers = Vec::new();
+        for query in [indexed, scanned] {
+            let resp = send(
+                &handler,
+                &session,
+                create_cursor_req(&handler, query, 1).await,
+            )
+            .await;
+            let DbResponse::CursorPage {
+                cursor_id,
+                page,
+                has_more,
+            } = resp
+            else {
+                panic!("expected CursorPage, got {resp:?}");
+            };
+            assert!(has_more);
+            let seq = field_ids(&handler, &["seq"]).await.remove(0);
+            let mut seqs: Vec<i64> = page
+                .records
+                .iter()
+                .map(|r| record_i64(r, seq).expect("seq present"))
+                .collect();
+            drain_seqs(&handler, &session, cursor_id, 1, &mut seqs).await;
+            answers.push(seqs);
+        }
+        assert_eq!(answers[0].len(), 5, "desc {desc}");
+        assert_eq!(answers[0], answers[1], "desc {desc}");
+    }
+}
+
+/// A DISTINCT read has no row to seek from: over a sorted index, too, the
+/// cursor pages by offset, and every row comes once.
+#[tokio::test]
+async fn distinct_cursor_over_an_indexed_order_pages_by_offset() {
+    let handler =
+        build_handler_with_sorted_index_scores(&[20, 10, 20, 20, 30], CursorLimitsCap::UNLIMITED)
+            .await;
+    let session = alice_session();
+    let mut query = ordered_query(&handler, &["score"]).await;
+    query.select.distinct = true;
+    let request = create_cursor_req(&handler, query, 1).await;
+    let (cursor_id, page) = match send(&handler, &session, request).await {
+        DbResponse::CursorPage {
+            cursor_id, page, ..
+        } => (cursor_id, page),
+        other => panic!("expected CursorPage, got {other:?}"),
+    };
+    assert_eq!(
+        pinned_mode(&handler, cursor_id, &ALICE_SID),
+        PaginationMode::Offset
+    );
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
+    let mut seen: Vec<i64> = page
+        .records
+        .iter()
+        .map(|record| record_i64(record, seq).expect("seq"))
+        .collect();
+    drain_seqs(&handler, &session, cursor_id, 1, &mut seen).await;
+    assert_eq!(seen[0], 1, "the lowest score first");
+    assert_eq!(seen[4], 4, "the highest score last");
+    seen.sort_unstable();
+    assert_eq!(seen, [0, 1, 2, 3, 4]);
+}
+
+/// List values have no index posting and no seek key: the cursor leaves the
+/// key out and pages by offset, and every row comes once.
+#[tokio::test]
+async fn index_seek_cursor_over_unindexable_values_falls_back_to_offset() {
+    let handler = build_handler_with_sorted_index_scores(&[], CursorLimitsCap::UNLIMITED).await;
+    let session = alice_session();
+    let (resolver, scope) = repo_scope(handler.db(), &["seq", "score"]).await;
+    let mut b = Batch::new();
+    b.scopes([scope]);
+    for i in 0..5i64 {
+        let list = QueryValue::List(vec![QueryValue::Int(i)]);
+        b.try_insert(
+            format!("i{i}"),
+            insert("items").row(doc! { "seq" => i }.set_literal("score", list)),
+            resolver.as_ref(),
+        )
+        .expect("seed insert builder");
+    }
+    handler
+        .db()
+        .execute_as(Actor::User(principal64([0xAB; 16])), "app", &b.build())
+        .await
+        .expect("seed rows");
+
+    let query = ordered_query(&handler, &["score"]).await;
+    let request = create_cursor_req(&handler, query, 2).await;
+    let (cursor_id, page) = match send(&handler, &session, request).await {
+        DbResponse::CursorPage {
+            cursor_id, page, ..
+        } => (cursor_id, page),
+        other => panic!("expected CursorPage, got {other:?}"),
+    };
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
+    let mut seen: Vec<i64> = page
+        .records
+        .iter()
+        .map(|record| record_i64(record, seq).expect("seq"))
+        .collect();
+    drain_seqs(&handler, &session, cursor_id, 2, &mut seen).await;
+    seen.sort_unstable();
+    assert_eq!(seen, [0, 1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn create_cursor_refuses_explain() {
+    let handler = build_handler_with_sorted_index_scores(&[1], CursorLimitsCap::UNLIMITED).await;
+    let session = alice_session();
+    let mut query = ordered_query(&handler, &["score"]).await;
+    query.explain = true;
+    let request = create_cursor_req(&handler, query, 2).await;
+    match send(&handler, &session, request).await {
+        DbResponse::Error { fault } => {
+            assert_eq!(fault.code, WireFaultCode::Validation, "{fault:?}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
 }

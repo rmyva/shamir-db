@@ -5,10 +5,19 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Result};
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::replication_seed::{
-    AclItem, IdentityItem, IdentityKind, LogicalValue, ResourceRef,
+    AclItem, IdentityItem, IdentityKind, LogicalValue, ResourceRef, SettingItem, SettingKey,
 };
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
+
+/// What a dump never carries; every export reports it.
+pub(super) const LEFT_OUT: &str = "not exported by design: credentials, roles and superuser \
+    flags (owners travel as disabled identities, other accounts not at all), replication \
+    profiles/publications/subscriptions, record history, database creation time and identity, \
+    the group id counter";
+
+/// Offline only: the live job refuses such a database instead.
+pub(super) const LEFT_OUT_JOURNAL: &str = "not exported: the schema migration journal";
 
 /// Allowlisted projections only. Never serialize catalogue rows or credentials.
 pub(super) struct Projection {
@@ -36,6 +45,39 @@ impl Projection {
             identities: BTreeMap::new(),
             acls: BTreeMap::new(),
         }
+    }
+
+    /// One allowlisted ACL setting row as its portable item; identity ids
+    /// become logical names.
+    pub(super) fn setting(
+        &mut self,
+        db: &str,
+        key: &str,
+        kind: SettingKey,
+        row: &QueryValue,
+    ) -> Result<SettingItem> {
+        fields(row, &["key", "value"], "setting")?;
+        let value = row
+            .get("value")
+            .ok_or_else(|| anyhow!("missing setting value"))?;
+        // `chmod`/`chown`/`chgrp` store the entry with its own `key` member.
+        fields(value, &["key", "owner", "group", "mode"], "setting ACL")?;
+        if value
+            .get("key")
+            .is_some_and(|own| own.as_str() != Some(key))
+        {
+            bail!("logical-export setting ACL '{key}' names another key");
+        }
+        let (owner, group, mode) = self.meta(value, resource(db, None, None, Some(key)))?;
+        let logical = |name: Option<String>| name.map_or(LogicalValue::Null, LogicalValue::Str);
+        Ok(SettingItem {
+            key: kind,
+            value: LogicalValue::Map(vec![
+                ("owner".into(), logical(owner)),
+                ("group".into(), logical(group)),
+                ("mode".into(), LogicalValue::Int(i64::from(mode))),
+            ]),
+        })
     }
 
     pub(super) fn meta(
@@ -78,7 +120,8 @@ impl Projection {
         }
         let mode = match row.get("mode") {
             None => 0o777,
-            Some(QueryValue::Int(mode)) if (0..=0o777).contains(mode) => u16::try_from(*mode)?,
+            // Up to 7777, as the shell's `chmod` accepts.
+            Some(QueryValue::Int(mode)) if (0..=0o7777).contains(mode) => u16::try_from(*mode)?,
             _ => bail!("logical-export malformed ACL mode"),
         };
         let key = vec![
@@ -182,8 +225,9 @@ pub(super) fn resource(
     }
 }
 
-/// Stored-shape fidelity. Persisted Dec/Big are flattened to strings and
-/// persisted Set to lists, so the export emits what is stored: a stored string
+/// Stored-shape fidelity. An integer above `i64::MAX` is stored as a uint64
+/// and exported as `big`. Persisted Dec and any other Big are flattened to
+/// strings and persisted Set to lists, so the export emits what is stored: a stored string
 /// as `str`, a stored list as `list`, recursively inside nested maps and lists.
 /// The artifact round-trips the stored bytes exactly; the import accepts every
 /// envelope tag, so a future exporter tagging dec/big/set needs no import
@@ -243,6 +287,9 @@ fn convert_record(value: &QueryValue) -> Result<LogicalValue> {
                 .map(convert_record)
                 .collect::<Result<Vec<_>>>()?,
         ),
+        QueryValue::Big(v) if u64::try_from(v).is_ok_and(|n| n > i64::MAX as u64) => {
+            LogicalValue::Big(v.to_string())
+        }
         QueryValue::Dec(_) | QueryValue::Big(_) => bail!(
             "logical-export cannot prove Dec/Big fidelity from persisted storage; they are flattened to strings"
         ),

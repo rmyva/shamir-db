@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+use super::rejected_fault::{RejectedFault, Summary};
 use shamir_types::codecs::CodecError;
 use shamir_types::core::interner::{InternerError, InternerQuotaKind};
 
@@ -97,16 +98,20 @@ pub enum DbError {
     Function(String),
 
     /// One or more validators rejected the write with structured,
-    /// field-bound errors (S3). The inner string is a semicolon-separated
-    /// list of `"field.path: code"` entries (record-level errors omit the
-    /// field path). Example: `"_prev_hash: stale; : required"`.
-    #[error("Validator rejected: {0}")]
-    ValidatorRejected(String),
+    /// field-bound faults (S3).
+    #[error("Validator rejected: {}", Summary(.0))]
+    ValidatorRejected(Vec<RejectedFault>),
 
     /// A validator could not be invoked (missing from registry, WASM
     /// trap, undecodable return). Fail-closed: operator/deploy fault.
     #[error("Validator invalid: {0}")]
     ValidatorInvalid(String),
+
+    /// An implicit SET lookup found a committed target row that is absent from
+    /// the transaction snapshot. The engine may retry this narrowly-scoped
+    /// stale-snapshot upsert race from a fresh implicit transaction.
+    #[error("implicit SET target row is outside the transaction snapshot")]
+    ImplicitSetSnapshotRace,
 
     /// A transactional conflict aborted the operation. Carries a
     /// human-readable description of the conflict (e.g. wound-wait abort,
@@ -174,9 +179,10 @@ pub enum DbError {
     /// S5c-X PR8b-2 round 5 (B4): a destination lifecycle op (DROP/RENAME of
     /// a database or repo, DROP DATABASE … CASCADE) hit a destination that is
     /// referenced by a durable subscription binding — including a destination
-    /// whose quarantine key was only PREPUBLISHED in the quarantine cache.
-    /// The detail names the operation, the destination and EVERY blocking
-    /// subscription with its binding generation.
+    /// whose quarantine key was only PREPUBLISHED in the quarantine cache —
+    /// or named by a publication or replication profile.
+    /// The detail names the operation, the target and EVERY blocking
+    /// subscription (with its binding generation), publication and profile.
     #[error("{detail}")]
     ReplicationDestinationBound { detail: String },
 
@@ -189,10 +195,10 @@ pub enum DbError {
     ReplicationDestinationQuarantined { detail: String },
 
     /// RU8 (P1-FIX-PLAN G10): a metered interner touch exceeded the per-repo
-    /// admission quota. Non-retryable at the same size; the operator raises
-    /// `SHAMIR_INTERNER_MAX_NAMES` / `SHAMIR_INTERNER_MAX_NAME_BYTES`.
+    /// admission quota. Non-retryable; the operator raises per-repo `SHAMIR_INTERNER_MAX_NAMES` / `SHAMIR_INTERNER_MAX_NAME_BYTES`
+    /// or the process-wide `SHAMIR_INTERNER_PROCESS_MAX_NAMES` / `SHAMIR_INTERNER_PROCESS_MAX_NAME_BYTES`.
     /// Wire code: `interner_quota_exceeded` (via [`DbError::code`]).
-    #[error("interner quota exceeded for repo {repo}: {kind:?} limit {limit} — raise SHAMIR_INTERNER_MAX_NAMES / SHAMIR_INTERNER_MAX_NAME_BYTES")]
+    #[error("interner quota exceeded for repo {repo}: {kind:?} limit {limit} — raise SHAMIR_INTERNER_MAX_NAMES / SHAMIR_INTERNER_MAX_NAME_BYTES (per repository) or SHAMIR_INTERNER_PROCESS_MAX_NAMES / SHAMIR_INTERNER_PROCESS_MAX_NAME_BYTES (process-wide)")]
     InternerQuotaExceeded {
         repo: String,
         kind: InternerQuotaKind,
@@ -213,6 +219,10 @@ pub enum DbError {
     /// still surface it to operators.
     #[error("[schema_migration_durability_unavailable] schema migration journal unreadable: {0}")]
     SchemaMigrationJournalUnreadable(String),
+
+    /// A record is nested past its decode bound. Wire code `nesting_too_deep`.
+    #[error("record nesting exceeds the nesting limit {limit}")]
+    NestingTooDeep { limit: u64 },
 }
 
 /// Heap payload of [`DbError::SubscriptionCatalogue`].
@@ -312,6 +322,8 @@ impl DbError {
             DbError::AsOfFutureVersion { .. } => Some("as_of_future_version"),
             DbError::AsOfReopenRequired { .. } => Some("as_of_reopen_required"),
             DbError::MigrationFrozen { .. } => Some("table_migrating"),
+            DbError::Validation(_) => Some("validation"),
+            DbError::DuplicateKey(_) => Some("unique_violation"),
             DbError::VersionConflict(_) => Some("version_conflict"),
             DbError::Conflict(_) => Some("tx_conflict"),
             DbError::IndexDrainInProgress(_) => Some("index_drain_in_progress"),
@@ -325,6 +337,7 @@ impl DbError {
             DbError::SchemaMigrationJournalUnreadable(_) => {
                 Some("schema_migration_durability_unavailable")
             }
+            DbError::NestingTooDeep { .. } => Some("nesting_too_deep"),
             _ => None,
         }
     }

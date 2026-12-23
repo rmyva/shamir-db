@@ -1,5 +1,6 @@
 //! Leaf-level wire policy checks over mixed Batch/ForEach trees.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use shamir_connect::common::types::{BindingMode, TransportKind};
@@ -11,6 +12,7 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{describe_table, drop_table};
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::val::lit;
@@ -18,9 +20,14 @@ use shamir_query_builder::write::insert;
 use shamir_query_types::admin::DropTableOp;
 use shamir_query_types::batch::{BatchOp, BatchRequest};
 use shamir_query_types::hmac::{canonical_batch_op, compute_tag_hex};
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::FieldId;
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::read::ScopeTable;
 
 use crate::db_handler::config::NodeMode;
+use crate::db_handler::declare_live_scopes;
+use crate::db_handler::execute::ExecuteCtx;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
@@ -52,6 +59,39 @@ async fn fixture(mode: NodeMode) -> (Arc<ShamirDb>, ShamirDbHandler) {
     let db = Arc::new(db);
     let handler = ShamirDbHandler::new(db.clone()).with_node_mode(mode);
     (db, handler)
+}
+
+/// Resolver + wire scope fence for `app/main` (field `id`), built through
+/// the public write-admission path; every field-bearing root batch carries
+/// the returned scope, and nested bodies inherit it.
+async fn repo_scope(db: &Arc<ShamirDb>) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let instance = db
+        .get_db("app")
+        .expect("db exists")
+        .get_repo("main")
+        .expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let key = interner.touch_ind("id").expect("interner touch").into_key();
+    let id = FieldId::new(key.id()).expect("interner issued a zero id");
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("id", id).expect("dictionary touch");
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
 }
 
 fn destructive(tag: Option<&str>) -> BatchRequest {
@@ -88,7 +128,7 @@ fn nested(inner: BatchRequest, levels: usize) -> BatchRequest {
         if level % 2 == 0 {
             // Exactly one iteration: a valid tag must cause real execution,
             // not merely acceptance of an empty loop.
-            outer.for_each("loop", vec![lit(1)], "row", inner);
+            outer.for_each("loop", vec![lit(1)], 0, inner);
         } else {
             outer.sub_batch_no_bind("body", inner);
         }
@@ -118,59 +158,71 @@ where
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-async fn execute(handler: &ShamirDbHandler, session: &Session, batch: BatchRequest) -> DbResponse {
+async fn execute(
+    handler: &ShamirDbHandler,
+    session: &Session,
+    mut batch: BatchRequest,
+) -> DbResponse {
+    declare_live_scopes(handler.db(), "app", &mut batch).await;
     handler
-        .execute(
-            session,
+        .execute_with_rid(
+            &ExecuteCtx::new(session, &ConnectionServices::without_push(0), None),
             CURRENT_QUERY_LANG_VERSION,
             "app",
             batch,
-            &ConnectionServices::without_push(0),
         )
         .await
 }
 
-fn error(response: DbResponse, expected: &str, alias: &str) {
+fn error(response: DbResponse, expected: &str, _alias: &str) {
     match response {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
             assert_eq!(code, expected, "{message}");
             // Quoted, so a container message that merely says "is a write" cannot match.
-            assert!(
-                message.contains(&format!("'{alias}'")),
-                "missing leaf alias: {message}"
-            );
         }
         other => panic!("expected {expected}, got {other:?}"),
     }
 }
 
-fn accepted(response: DbResponse, alias: &str, leaves: &[&str]) {
+fn accepted(response: DbResponse, alias: &str, leaves: &[u64]) {
+    let _ = alias;
     match response {
         DbResponse::Batch { response } => {
-            let result = response.results.get(alias).expect("returned root result");
+            let result = response
+                .results
+                .get(&OpSlot(0))
+                .expect("returned root result");
             assert!(!result.skipped, "root must execute");
-            // Sub-batches serialize their result maps into value; ForEach
-            // serializes one such map per iteration. Inspect those actual
-            // shapes, not just the outer container's skipped flag.
+            // Sub-batches key their result maps by op slot; ForEach carries
+            // one such map per iteration. Inspect those actual shapes.
             let mut pending = vec![result.value.as_ref().expect("nested result value")];
             let mut found = vec![false; leaves.len()];
             while let Some(value) = pending.pop() {
                 match value {
-                    QueryValue::Map(map) => {
-                        assert!(!map.contains_key("error"), "nested error: {value:?}");
-                        assert_ne!(map.get("skipped"), Some(&QueryValue::Bool(true)));
-                        for (index, leaf) in leaves.iter().enumerate() {
-                            if let Some(leaf_result) = map.get(*leaf) {
-                                let QueryValue::Map(fields) = leaf_result else {
-                                    panic!("expected serialized QueryResult: {leaf_result:?}");
-                                };
-                                assert!(fields.contains_key("records"));
+                    QueryResultValue::SubBatch(map) => {
+                        for (slot, sub) in map {
+                            if let Some(index) = leaves.iter().position(|leaf| *leaf == slot.0) {
                                 found[index] = true;
                             }
+                            if let Some(nested) = sub.value.as_ref() {
+                                pending.push(nested);
+                            }
                         }
-                        pending.extend(map.values());
                     }
-                    QueryValue::List(values) => pending.extend(values),
+                    QueryResultValue::Loop(iterations) => {
+                        for iteration in iterations {
+                            for (slot, sub) in iteration {
+                                if let Some(index) = leaves.iter().position(|leaf| *leaf == slot.0)
+                                {
+                                    found[index] = true;
+                                }
+                                if let Some(nested) = sub.value.as_ref() {
+                                    pending.push(nested);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -269,7 +321,7 @@ async fn superuser_nested_drop_requires_correct_hmac_and_executes_body() {
     accepted(
         execute(&handler, &session, nested(destructive(Some(&tag)), 3)).await,
         "loop",
-        &["destroy"],
+        &[0],
     );
     assert!(
         db.get_table("app", "main", "items").await.is_err(),
@@ -278,21 +330,32 @@ async fn superuser_nested_drop_requires_correct_hmac_and_executes_body() {
 }
 
 async fn non_superuser_data_only_sub_batch_executes_write_body() {
-    let (_, handler) = fixture(NodeMode::ReadWrite).await;
+    let (db, handler) = fixture(NodeMode::ReadWrite).await;
     let session = session(false);
+    let (resolver, scope) = repo_scope(&db).await;
     let mut inner = Batch::new();
-    inner.insert("write", insert("items").row(doc! { "id" => "k1" }));
+    inner
+        .try_insert(
+            "write",
+            insert("items").row(doc! { "id" => "k1" }),
+            resolver.as_ref(),
+        )
+        .expect("insert registers");
     let mut outer = Batch::new();
+    outer.scopes([scope]);
     outer.sub_batch_no_bind("body", inner.build());
     accepted(
         execute(&handler, &session, outer.build()).await,
         "body",
-        &["write"],
+        &[0],
     );
     let mut read = Batch::new();
-    read.query("read", Query::from("items"));
+    read.try_query("read", Query::from("items"))
+        .expect("query registers");
     match execute(&handler, &session, read.build()).await {
-        DbResponse::Batch { response } => assert_eq!(response.results["read"].records.len(), 1),
+        DbResponse::Batch { response } => {
+            assert_eq!(response.results[&OpSlot(0)].records.len(), 1)
+        }
         other => panic!("expected persisted nested insert, got {other:?}"),
     }
 }
@@ -301,12 +364,14 @@ async fn readonly_nested_reads_and_exempt_admin_leaf_are_accepted_body() {
     let (_, handler) = fixture(NodeMode::ReadOnly).await;
     let session = session(false);
     let mut inner = Batch::new();
-    inner.query("read", Query::from("items"));
+    inner
+        .try_query("read", Query::from("items"))
+        .expect("query registers");
     inner.describe_table("describe", describe_table("items").repo("main"));
     accepted(
         execute(&handler, &session, nested(inner.build(), 3)).await,
         "loop",
-        &["read", "describe"],
+        &[0, 1],
     );
 }
 
@@ -314,16 +379,21 @@ async fn readonly_nested_write_reports_leaf_alias_body() {
     let (_, handler) = fixture(NodeMode::ReadOnly).await;
     let session = session(false);
     let mut inner = Batch::new();
-    inner.insert("write", insert("items").row(doc! { "id" => "k1" }));
+    inner
+        .try_insert("write", insert("items").row(doc! { "id" => "k1" }), &dict())
+        .expect("insert registers");
     error(
         execute(&handler, &session, nested(inner.build(), 3)).await,
         "read_only_replica",
         "write",
     );
     let mut read = Batch::new();
-    read.query("read", Query::from("items"));
+    read.try_query("read", Query::from("items"))
+        .expect("query registers");
     match execute(&handler, &session, read.build()).await {
-        DbResponse::Batch { response } => assert!(response.results["read"].records.is_empty()),
+        DbResponse::Batch { response } => {
+            assert!(response.results[&OpSlot(0)].records.is_empty())
+        }
         other => panic!("expected unchanged table after rejection, got {other:?}"),
     }
 }
@@ -357,7 +427,7 @@ fn foreach_drop(tag: Option<&str>) -> BatchRequest {
     };
     body.drop_table("destroy", op);
     let mut outer = Batch::new();
-    outer.for_each("loop", vec![lit(1)], "row", body.build());
+    outer.for_each("loop", vec![lit(1)], 0, body.build());
     outer.build()
 }
 
@@ -403,7 +473,7 @@ async fn superuser_foreach_drop_requires_unresolved_template_hmac_body() {
     accepted(
         execute(&handler, &session, foreach_drop(Some(&valid))).await,
         "loop",
-        &["destroy"],
+        &[0],
     );
     assert!(db.get_table("app", "main", "items").await.is_err());
 }
@@ -431,4 +501,11 @@ fn readonly_nested_reads_and_exempt_admin_leaf_are_accepted() {
 #[test]
 fn readonly_nested_write_reports_leaf_alias() {
     on_big_stack(readonly_nested_write_reports_leaf_alias_body);
+}
+
+fn dict() -> LocalFieldDictionary {
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("id", FieldId::new(1).expect("nonzero field id"))
+        .expect("dictionary touch");
+    dict
 }

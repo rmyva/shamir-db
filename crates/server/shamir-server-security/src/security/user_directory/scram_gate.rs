@@ -16,6 +16,8 @@ use shamir_connect::server::argon2_semaphore::{Argon2PermitBudget, Argon2Semapho
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::background::BackgroundJobs;
+
 /// Fixed bounded permit budget measured from admission (brief: fixed deadline,
 /// no new configuration key).
 const BUSY_DEADLINE_NS: u64 = 3 * ns::SECOND;
@@ -45,6 +47,8 @@ pub struct ScramDerivationGate {
     /// permit. Numeric-only capacity enforcement needs no synchronization with
     /// other state.
     admitted: AtomicU32,
+    /// Counts each submitted derivation until its blocking job ends.
+    pub(super) jobs: Arc<BackgroundJobs>,
     /// Derivation closures entered. Test-only witness: availability proves no
     /// permit leaked, not that the KDF never ran.
     #[cfg(test)]
@@ -73,9 +77,16 @@ impl ScramDerivationGate {
             semaphore,
             busy_refusals: AtomicU64::new(0),
             admitted: AtomicU32::new(0),
+            jobs: Arc::default(),
             #[cfg(test)]
             kdf_runs: AtomicU64::new(0),
         }
+    }
+
+    /// Count this gate's derivations in `jobs`, the registry shutdown waits on.
+    pub fn with_background_jobs(mut self, jobs: Arc<BackgroundJobs>) -> Self {
+        self.jobs = jobs;
+        self
     }
 
     /// Semaphore handle for the metrics scrape (`capacity` / `available`

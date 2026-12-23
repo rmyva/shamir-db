@@ -1,12 +1,12 @@
 //! Shared fixtures, helpers and the counting relay for the R5 PR3
-//! state/data shell tests (the sibling `goldens`, `token_subset` and
+//! state/data shell tests (the sibling `goldens`,
 //! `subscriptions` modules). One primary item per file is kept there;
 //! THIS file owns the shared helpers only.
 //!
 //! Every network operation uses a real fixture over pinned TLS/IPC/WSS and
-//! bounded handshakes; wire writes use the typed query builders. Insert
-//! responses decode as `QueryRecord::Direct` maps; the storage ID is read from
-//! the `_id` field.
+//! bounded handshakes; wire writes use the typed query builders lowered
+//! against the live repo dictionary. Insert responses decode as numeric
+//! `QueryRecord::Full` rows carrying the server-minted record id.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::Value;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::QueryRecord;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -27,16 +27,11 @@ use super::harness::{profile_text, ShellFixture, ShellRun, DB_NAME, PLAIN_TABLE,
 pub(super) const BOUND: Duration = Duration::from_secs(120);
 
 /// Wall-clock lifetime of ONE counting relay. It must outlive every SERIAL
-/// child it fronts — the token-refusal probes run seven commands, each with its
+/// child it fronts — the pre-dial refusal probes run each command with its
 /// own [`BOUND`] — while [`BOUND`] still bounds each individual step. A relay
 /// that shared a single [`BOUND`] would fail its own join on a slow runner
 /// even though every child stayed inside its bound.
 pub(super) const RELAY_LIFETIME: Duration = Duration::from_secs(900);
-
-/// The fixed token-subset refusal message (§3.3; identical to the PR2
-/// `refusals` suite — the message is fixed, not per-command).
-pub(super) const TOKEN_SUBSET: &str =
-    "token sessions expose only the read-only shell subset; log in with SCRAM for this command";
 
 /// Top-level fields of the `status` payload (`data` object of
 /// `shell/commands/state.rs::project_status`) — the §4.2 contract.
@@ -71,7 +66,13 @@ pub(super) const STAMP_OUTCOMES: &[&str] = &[
 /// nonempty command id whose lowercase form contains `command_part`, and
 /// `kind: result`.
 pub(super) fn data(run: &ShellRun, command_part: &str) -> Value {
-    assert_eq!(run.exit_code, 0, "shell command failed (exit code only)");
+    assert_eq!(
+        run.exit_code,
+        0,
+        "shell command failed: exit {}, stderr: {}",
+        run.exit_code,
+        String::from_utf8_lossy(&run.stderr)
+    );
     let line = run
         .stdout
         .strip_suffix(b"\n")
@@ -150,6 +151,31 @@ pub(super) fn mentions_lag(run: &ShellRun) -> bool {
 
 // ── Seeding helpers ──────────────────────────────────────────────────
 
+/// The live repo dictionary incarnation as 32 lowercase hex digits: the
+/// caller-supplied `--scope` fence a `data get` command presents.
+pub(super) fn dictionary_incarnation(fixture: &ShellFixture) -> String {
+    fixture.guard.mark("seed: dictionary incarnation");
+    let addr = fixture.tls_addr;
+    let pin = fixture.pin;
+    let password = Zeroizing::new(fixture.canary.as_bytes().to_vec());
+    let incarnation = fixture.rt.run(async move {
+        let client = timeout(
+            BOUND,
+            super::harness::connect_tls_owned(addr, pin, password),
+        )
+        .await
+        .expect("dictionary connect hang bound")
+        .expect("dictionary verified TLS connect");
+        let scope =
+            super::seed_wasm::dictionary_scope(&client, DB_NAME, REPO_NAME, &["n", "tag"]).await;
+        timeout(BOUND, client.close())
+            .await
+            .expect("dictionary close hang bound");
+        scope.tables[0].incarnation.clone()
+    });
+    hex::encode(&incarnation)
+}
+
 /// Insert `rows` real records into the fixture's plain table over the REAL
 /// pinned wire (builder-only), returning the server-minted base58
 /// `RecordId` strings in insertion order. Field `n` carries the row index.
@@ -166,35 +192,35 @@ pub(super) fn insert_rows(fixture: &ShellFixture, rows: usize) -> Vec<String> {
         .await
         .expect("seed connect hang bound")
         .expect("seed verified TLS connect");
+        let scope =
+            super::seed_wasm::dictionary_scope(&client, DB_NAME, REPO_NAME, &["n", "tag"]).await;
         let mut batch = Batch::new();
-        batch.id("state_data_seed");
-        batch.insert(
-            "ins",
-            shamir_query_builder::write::Insert::with_repo(REPO_NAME, PLAIN_TABLE).rows(
-                (0..rows).map(|n| {
-                    doc! { "n" => i64::try_from(n).unwrap_or(0), "tag" => "state_data_probe" }
-                }),
-            ),
-        );
+        batch
+            .try_insert(
+                "ins",
+                shamir_query_builder::write::Insert::with_repo(REPO_NAME, PLAIN_TABLE).rows(
+                    (0..rows).map(|n| {
+                        doc! { "n" => i64::try_from(n).unwrap_or(0), "tag" => "state_data_probe" }
+                    }),
+                ),
+                &scope.dict,
+            )
+            .expect("seed insert registers");
+        batch.scopes(scope.tables.clone());
         let response = timeout(BOUND, client.execute(DB_NAME, batch.build()))
             .await
             .expect("seed insert hang bound")
             .expect("seed insert executes");
         let result = response
             .results
-            .get("ins")
+            .get(&shamir_query_types::read::OpSlot(0))
             .expect("insert result alias present");
-        // ORACLE: the server serialises a write-result row as a msgpack map
-        // carrying the storage id under `_id` (Base58 string), and the client
-        // always decodes a map as `QueryRecord::Direct` (query_record.rs).
         let ids: Vec<String> = result
             .records
             .iter()
-            .map(|record| {
-                record
-                    .get_value_str("_id")
-                    .expect("server-minted `_id` on inserted row")
-                    .to_owned()
+            .map(|record| match record {
+                QueryRecord::Full(_, Some(id)) => id.to_string(),
+                other => panic!("insert result is not a numeric full row: {other:?}"),
             })
             .collect();
         assert_eq!(ids.len(), rows, "insert echoes one id per row");
@@ -223,34 +249,34 @@ pub(super) fn insert_distinct_pair(fixture: &ShellFixture) -> (String, String) {
         .await
         .expect("distinct-pair connect hang bound")
         .expect("distinct-pair verified TLS connect");
+        let scope =
+            super::seed_wasm::dictionary_scope(&client, DB_NAME, REPO_NAME, &["n", "tag"]).await;
         let mut batch = Batch::new();
-        batch.id("state_data_distinct_pair");
-        batch.insert(
-            "ins",
-            shamir_query_builder::write::Insert::with_repo(REPO_NAME, PLAIN_TABLE).rows([
-                doc! { "n" => 101_i64, "tag" => "state_data_first" },
-                doc! { "n" => 202_i64, "tag" => "state_data_second" },
-            ]),
-        );
+        batch
+            .try_insert(
+                "ins",
+                shamir_query_builder::write::Insert::with_repo(REPO_NAME, PLAIN_TABLE).rows([
+                    doc! { "n" => 101_i64, "tag" => "state_data_first" },
+                    doc! { "n" => 202_i64, "tag" => "state_data_second" },
+                ]),
+                &scope.dict,
+            )
+            .expect("seed insert registers");
+        batch.scopes(scope.tables.clone());
         let response = timeout(BOUND, client.execute(DB_NAME, batch.build()))
             .await
             .expect("distinct-pair insert hang bound")
             .expect("distinct-pair insert executes");
         let result = response
             .results
-            .get("ins")
+            .get(&shamir_query_types::read::OpSlot(0))
             .expect("insert result alias present");
-        // ORACLE: same decode path as `insert_rows` — the server serialises
-        // a write-result row as a msgpack map carrying the storage id under
-        // `_id` (Base58 string).
         let ids: Vec<String> = result
             .records
             .iter()
-            .map(|record| {
-                record
-                    .get_value_str("_id")
-                    .expect("server-minted `_id` on inserted row")
-                    .to_owned()
+            .map(|record| match record {
+                QueryRecord::Full(_, Some(id)) => id.to_string(),
+                other => panic!("insert result is not a numeric full row: {other:?}"),
             })
             .collect();
         assert_eq!(ids.len(), 2, "insert echoes one id per inserted row");
@@ -282,31 +308,36 @@ pub(super) fn insert_doc(fixture: &ShellFixture, field: &str, value: &str) -> St
         .await
         .expect("hostile-doc connect hang bound")
         .expect("hostile-doc verified TLS connect");
-        let mut fields = shamir_collections::new_map();
-        fields.insert(String::from("n"), QueryValue::Int(0));
-        fields.insert(field, QueryValue::Str(value.to_string()));
+        let fields = ["n", field.as_str()];
+        let scope = super::seed_wasm::dictionary_scope(&client, DB_NAME, REPO_NAME, &fields).await;
         let mut batch = Batch::new();
-        batch.id("state_data_hostile_doc");
-        batch.insert(
-            "ins",
-            shamir_query_builder::write::Insert::with_repo(REPO_NAME, PLAIN_TABLE)
-                .rows([QueryValue::Map(fields)]),
-        );
+        batch
+            .try_insert(
+                "ins",
+                shamir_query_builder::write::Insert::with_repo(REPO_NAME, PLAIN_TABLE).row(
+                    doc! { "n" => 0_i64 }
+                        .set(field, value.as_str())
+                        .expect("hostile doc field"),
+                ),
+                &scope.dict,
+            )
+            .expect("hostile doc insert registers");
+        batch.scopes(scope.tables.clone());
         let response = timeout(BOUND, client.execute(DB_NAME, batch.build()))
             .await
             .expect("hostile-doc insert hang bound")
             .expect("hostile-doc insert executes");
         let result = response
             .results
-            .get("ins")
+            .get(&shamir_query_types::read::OpSlot(0))
             .expect("insert result alias present");
         let [record] = result.records.as_slice() else {
             panic!("hostile-doc insert did not echo one inserted row");
         };
-        let id = record
-            .get_value_str("_id")
-            .expect("server-minted `_id` on inserted row")
-            .to_owned();
+        let QueryRecord::Full(_, Some(id)) = record else {
+            panic!("hostile-doc insert result is not a numeric full row: {record:?}");
+        };
+        let id = id.to_string();
         timeout(BOUND, client.close())
             .await
             .expect("hostile-doc close hang bound");
@@ -318,8 +349,11 @@ pub(super) fn insert_doc(fixture: &ShellFixture, field: &str, value: &str) -> St
 /// verified pin filled in.
 pub(super) fn scram_profile(fixture: &ShellFixture, transport: &str, address: &str) -> String {
     let sni = (transport != "ipc").then_some("localhost");
-    profile_text(transport, address, sni, Some(DB_NAME))
-        .replace("pin: <PIN>\n", &format!("pin: {}\n", fixture.pin_hex()))
+    super::ktav_edit::set_string(
+        &profile_text(transport, address, sni, Some(DB_NAME)),
+        "pin",
+        &fixture.pin_hex(),
+    )
 }
 
 /// One subprocess owns a fresh counting relay: it counts the FIRST

@@ -33,7 +33,13 @@
 
 #[path = "seed_subscription/mod.rs"]
 mod seed_subscription;
+pub use seed_subscription::SeedCatalogueLiveStatus;
+pub use seed_subscription::SeedInstallationState;
+pub use seed_subscription::SeedLineageIdentity;
+pub use seed_subscription::SeedRepositoryLiveStatus;
 pub use seed_subscription::SeedRepositoryStatus;
+pub use seed_subscription::SeedStatusRow;
+pub use seed_subscription::SeedSubscriptionLiveStatus;
 
 use crate::admin::types::db_ops::is_false;
 use serde::{Deserialize, Serialize};

@@ -12,6 +12,7 @@ use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
 use crate::base_index::sorted_index_manager::{SortedIndexDefinition, SortedIndexManager};
+use crate::state::IndexState;
 
 use super::helpers::{enc_i64, enc_str, fresh_mgr, record_with_int, record_with_str};
 
@@ -776,4 +777,112 @@ async fn rv_index_8f977bf5_sorted_snapshot_shares_arc_without_cloning_defs() {
     assert_eq!(snap.len(), 2);
     let names: Vec<u64> = snap.iter().map(|d| d.name_interned).collect();
     assert!(names.contains(&101) && names.contains(&102));
+}
+
+// ============================================================================
+// #2205 — same-name direct-create race: `register` is add-if-ABSENT
+// ============================================================================
+//
+// Pre-fix defect: `register` was last-write-wins on `name_interned` (the doc
+// explicitly preserved the historical `DashMap::insert` replacement), and
+// `mark_ready_at` flips by NAME. Two concurrent same-name registers could
+// therefore let the second silently overwrite the first's (possibly still
+// `Building`) definition, and the first build's publication flip could
+// prematurely mark the FOREIGN definition `Ready`. `SortedIndexManager` is
+// directly reachable (`TableManager::sorted_indexes()`), so the guard must
+// live HERE, not only in TableManager's `RepoWritePermit`-serialized create.
+
+#[tokio::test]
+async fn same_name_sorted_register_rejected_until_first_build_publishes() {
+    let (_, mgr) = fresh_mgr().await;
+
+    // Register build A in the Building state (planner-invisible while its
+    // backfill is in flight).
+    let mut def_a = SortedIndexDefinition::new(9201, vec![301]);
+    def_a.state = IndexState::Building;
+    let epoch_a = def_a.instance_epoch;
+    mgr.register(def_a)
+        .await
+        .expect("first register must succeed");
+
+    // Same name, different shape: the direct loser. Pre-fix this returned
+    // Ok and replaced build A's definition in place.
+    let outcome = mgr
+        .register(SortedIndexDefinition::new(9201, vec![302]))
+        .await;
+    assert!(
+        matches!(&outcome, Err(shamir_storage::error::DbError::KeyExists(_))),
+        "the same-name register must be rejected with DbError::KeyExists, got: {outcome:?}"
+    );
+
+    // Publish build A by NAME (mark_ready_at is name-keyed): only build A's
+    // definition exists under this name, so only A's epoch/path may become
+    // Ready — a foreign definition must never be published by A's flip.
+    mgr.mark_ready_at(9201, 42)
+        .await
+        .expect("mark_ready_at must succeed");
+
+    let registered = mgr
+        .find_by_name_interned(9201)
+        .expect("definition 9201 must remain registered");
+    assert_eq!(
+        registered.state,
+        IndexState::Ready,
+        "build A's definition must be Ready after mark_ready_at"
+    );
+    assert_eq!(
+        registered.instance_epoch, epoch_a,
+        "the Ready definition must still be build A's instance"
+    );
+    assert_eq!(
+        registered.field_path,
+        vec![301],
+        "the Ready definition must still be build A's shape"
+    );
+}
+
+/// Same-name duplicate over an existing READY definition: `register` must
+/// reject with `DbError::KeyExists` and leave the incumbent untouched —
+/// fields, `instance_epoch`, and `Ready` state all unchanged.
+#[tokio::test]
+async fn same_name_sorted_register_rejected_over_existing_ready_def() {
+    let (_, mgr) = fresh_mgr().await;
+
+    // Register build A at its default state (Ready — see `IndexState`'s
+    // `#[default]`), i.e. a fully published, queryable index.
+    let def_a = SortedIndexDefinition::new(9202, vec![311]);
+    let epoch_a = def_a.instance_epoch;
+    mgr.register(def_a)
+        .await
+        .expect("first (Ready) register must succeed");
+
+    // Same name, different shape: the duplicate attempt. Pre-fix this
+    // returned Ok and replaced build A's definition in place.
+    let outcome = mgr
+        .register(SortedIndexDefinition::new(9202, vec![312]))
+        .await;
+    assert!(
+        matches!(&outcome, Err(shamir_storage::error::DbError::KeyExists(_))),
+        "the same-name duplicate over a Ready index must be rejected with \
+         DbError::KeyExists, got: {outcome:?}"
+    );
+
+    // The incumbent is untouched: same shape, same epoch, still Ready.
+    let registered = mgr
+        .find_by_name_interned(9202)
+        .expect("definition 9202 must remain registered");
+    assert_eq!(
+        registered.field_path,
+        vec![311],
+        "the incumbent's shape must be unchanged"
+    );
+    assert_eq!(
+        registered.instance_epoch, epoch_a,
+        "the incumbent's instance_epoch must be unchanged"
+    );
+    assert_eq!(
+        registered.state,
+        IndexState::Ready,
+        "the incumbent must remain Ready"
+    );
 }

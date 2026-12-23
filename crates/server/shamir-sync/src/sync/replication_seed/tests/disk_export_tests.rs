@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,7 +12,6 @@ use shamir_db::storage::types::RecordKey;
 use shamir_db::{ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{repl_scope, replication_profile, subscription};
-use shamir_query_builder::doc;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_tx::{event_from_wal_entry, ChangeOp, ChangelogEvent};
 use shamir_types::codecs::interned::query_value_to_inner;
@@ -52,7 +52,13 @@ async fn fixture(root: &Path, clean: bool) -> (u64, Vec<(Vec<u8>, Vec<u8>)>, Cha
     let repo = source.get_db("app").unwrap().get_repo("main").unwrap();
     let table = repo.get_table("rows").await.unwrap();
     let interner = table.interner_for_test().get().await.unwrap();
-    let value = query_value_to_inner(&doc! { "name" => "committed" }.into(), interner).unwrap();
+    let mut row_map = shamir_db::types::common::new_map();
+    row_map.insert(
+        "name".to_string(),
+        shamir_db::types::value::QueryValue::from("committed"),
+    );
+    let value =
+        query_value_to_inner(&shamir_db::types::value::QueryValue::Map(row_map), interner).unwrap();
     let payload = value.to_bytes().unwrap();
     let mvcc = table.mvcc_store_for_test().unwrap();
     let put_version = mvcc
@@ -67,8 +73,16 @@ async fn fixture(root: &Path, clean: bool) -> (u64, Vec<(Vec<u8>, Vec<u8>)>, Cha
     let delete_version = mvcc.delete_versioned_no_wait(deleted).await.unwrap();
     assert_eq!((put_version, delete_put_version, delete_version), (1, 2, 3));
     // Stage a genuine transaction and abort by the documented RAII contract.
-    let aborted_value =
-        query_value_to_inner(&doc! { "name" => "aborted" }.into(), interner).unwrap();
+    let mut aborted_map = shamir_db::types::common::new_map();
+    aborted_map.insert(
+        "name".to_string(),
+        shamir_db::types::value::QueryValue::from("aborted"),
+    );
+    let aborted_value = query_value_to_inner(
+        &shamir_db::types::value::QueryValue::Map(aborted_map),
+        interner,
+    )
+    .unwrap();
     let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let aborted_id = table
         .insert_tx(&aborted_value, Some(&mut tx))
@@ -228,10 +242,12 @@ fn exercise(clean: bool) {
         let out = dir.path().join(format!("seed-{attempt}"));
         let rt = runtime();
         let hash = rt
-            .block_on(export(dir.path(), "app", "main", &out))
+            .block_on(export(dir.path(), "app", "main", &out, 0))
             .unwrap();
         drop(rt);
         assert_artifact(&out, &hash, version, before.0, &expected);
+        let mode = fs::metadata(&out).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "the artifact holds the data: {mode:o}");
         let after = certificate(dir.path());
         assert_eq!(after.0, expected_gap);
         assert_eq!(after.1, version);
@@ -314,10 +330,7 @@ fn disk_export_refuses_resync_quarantined_repo() {
             subscription("sub_seed", "tcp://peer:9000", "pub", "prof_seed"),
         );
         source
-            .execute(
-                "app",
-                &b.to_request_via_msgpack().expect("batch request encoding"),
-            )
+            .execute("app", &b.try_build().expect("batch request encoding"))
             .await
             .unwrap();
         source

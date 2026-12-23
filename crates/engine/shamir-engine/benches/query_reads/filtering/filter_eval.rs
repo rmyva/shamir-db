@@ -23,6 +23,7 @@ use bench_scale_tool::Harness;
 use shamir_engine::query::filter::Filter;
 use shamir_engine::query::filter::{compile_filter, FilterContext, FilterNode};
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, NavStep, OpSlot, RefStep};
 use shamir_query_types::read::{QueryRecord, QueryResult};
 
 use shamir_types::core::interner::{Interner, TouchInd};
@@ -32,6 +33,17 @@ use shamir_types::types::value::{InnerValue, Value};
 
 fn intern(i: &Interner, s: &str) {
     let _ = i.touch_ind(s);
+}
+
+fn fid(interner: &Interner, name: &str) -> FieldId {
+    FieldId::new(interner.touch_ind(name).unwrap().into_key().id())
+        .expect("interner ids are nonzero")
+}
+
+fn field(interner: &Interner, names: &[&str]) -> FieldTarget {
+    FieldTarget::Source(
+        IdPath::new(names.iter().map(|n| fid(interner, n)).collect()).expect("paths are nonempty"),
+    )
 }
 
 fn make_record(interner: &Interner, idx: u32) -> InnerValue {
@@ -99,13 +111,13 @@ fn main() {
     let records: &'static Vec<InnerValue> = Box::leak(Box::new(
         (0..1000).map(|i| make_record(interner, i)).collect(),
     ));
-    let empty_refs: &'static TMap<String, QueryResult> = Box::leak(Box::new(new_map_wc(0)));
+    let empty_refs: &'static TMap<OpSlot, QueryResult> = Box::leak(Box::new(new_map_wc(0)));
     let ctx: &'static FilterContext<'static> =
         Box::leak(Box::new(FilterContext::new(interner, empty_refs)));
 
     let eq_age: &'static FilterNode = Box::leak(Box::new(compile_filter(
         &Filter::Eq {
-            field: vec!["age".to_string()],
+            field: field(interner, &["age"]),
             value: FilterValue::Int(50),
         },
         interner,
@@ -120,7 +132,7 @@ fn main() {
 
     let eq_nested: &'static FilterNode = Box::leak(Box::new(compile_filter(
         &Filter::Eq {
-            field: vec!["address".to_string(), "city".to_string()],
+            field: field(interner, &["address", "city"]),
             value: FilterValue::String("Jerusalem".to_string()),
         },
         interner,
@@ -138,11 +150,11 @@ fn main() {
         &Filter::And {
             filters: vec![
                 Filter::Gt {
-                    field: vec!["age".to_string()],
+                    field: field(interner, &["age"]),
                     value: FilterValue::Int(20),
                 },
                 Filter::Eq {
-                    field: vec!["active".to_string()],
+                    field: field(interner, &["active"]),
                     value: FilterValue::Bool(true),
                 },
             ],
@@ -162,15 +174,15 @@ fn main() {
         &Filter::And {
             filters: vec![
                 Filter::Gt {
-                    field: vec!["age".to_string()],
+                    field: field(interner, &["age"]),
                     value: FilterValue::Int(20),
                 },
                 Filter::Eq {
-                    field: vec!["active".to_string()],
+                    field: field(interner, &["active"]),
                     value: FilterValue::Bool(true),
                 },
                 Filter::Lt {
-                    field: vec!["score".to_string()],
+                    field: field(interner, &["score"]),
                     value: FilterValue::Float(500.0),
                 },
             ],
@@ -190,11 +202,11 @@ fn main() {
         &Filter::Or {
             filters: vec![
                 Filter::Eq {
-                    field: vec!["age".to_string()],
+                    field: field(interner, &["age"]),
                     value: FilterValue::Int(50),
                 },
                 Filter::Eq {
-                    field: vec!["age".to_string()],
+                    field: field(interner, &["age"]),
                     value: FilterValue::Int(30),
                 },
             ],
@@ -212,7 +224,7 @@ fn main() {
     // ── Regex match on name ────────────────────────────────────
     let regex_filter: &'static FilterNode = Box::leak(Box::new(compile_filter(
         &Filter::Regex {
-            field: vec!["name".to_string()],
+            field: field(interner, &["name"]),
             pattern: "user-[0-9]{2}$".to_string(),
         },
         interner,
@@ -228,7 +240,7 @@ fn main() {
     // ── FTS brute-force AND: 2 tokens on 1000 text records ──────
     let fts_and: &'static FilterNode = Box::leak(Box::new(compile_filter(
         &Filter::Fts {
-            field: vec!["name".to_string()],
+            field: field(interner, &["name"]),
             query: "user alpha".to_string(),
             mode: "and".to_string(),
             limit: None,
@@ -246,7 +258,7 @@ fn main() {
     // ── FTS brute-force OR: 2 tokens on 1000 text records ────
     let fts_or: &'static FilterNode = Box::leak(Box::new(compile_filter(
         &Filter::Fts {
-            field: vec!["name".to_string()],
+            field: field(interner, &["name"]),
             query: "user alpha".to_string(),
             mode: "or".to_string(),
             limit: None,
@@ -264,7 +276,7 @@ fn main() {
     // ── IN list: int membership over a medium-sized list ─────
     let in_int_32: &'static FilterNode = Box::leak(Box::new(compile_filter(
         &Filter::In {
-            field: vec!["age".to_string()],
+            field: field(interner, &["age"]),
             values: (0i64..32).map(FilterValue::Int).collect(),
         },
         interner,
@@ -280,7 +292,7 @@ fn main() {
     // ── IN list: string membership over a medium-sized list ─────
     let in_str_32: &'static FilterNode = Box::leak(Box::new(compile_filter(
         &Filter::In {
-            field: vec!["name".to_string()],
+            field: field(interner, &["name"]),
             values: (0..32)
                 .map(|i| FilterValue::String(format!("user-{}", i * 7)))
                 .collect(),
@@ -299,7 +311,7 @@ fn main() {
     let computed_lower: &'static FilterNode = Box::leak(Box::new(compile_filter(
         &Filter::Computed {
             expr_op: "lower".to_string(),
-            field: vec!["name".to_string()],
+            field: field(interner, &["name"]),
             expr_args: None,
             cmp: "eq".to_string(),
             value: FilterValue::String("user-50".to_string()),
@@ -341,18 +353,20 @@ fn main() {
     let ref_records: Vec<QueryRecord> = (0..REF_ROWS)
         .map(|i| QueryRecord::Direct(mpack!({"val": @ Value::Int(i as i64)})))
         .collect();
-    let mut refs: TMap<String, QueryResult> = new_map_wc(1);
-    refs.insert("ref".to_string(), QueryResult::records_only(ref_records));
-    let refs: &'static TMap<String, QueryResult> = Box::leak(Box::new(refs));
+    let mut refs: TMap<OpSlot, QueryResult> = new_map_wc(1);
+    refs.insert(OpSlot(0), QueryResult::records_only(ref_records));
+    let refs: &'static TMap<OpSlot, QueryResult> = Box::leak(Box::new(refs));
     let ctx2: &'static FilterContext<'static> =
         Box::leak(Box::new(FilterContext::new(interner2, refs)));
 
     let in_ref: &'static FilterNode = Box::leak(Box::new(compile_filter(
         &Filter::In {
-            field: vec!["age".to_string()],
+            field: field(interner2, &["age"]),
             values: vec![FilterValue::QueryRef {
-                alias: "ref".to_string(),
-                path: Some("[].val".to_string()),
+                reference: RefStep {
+                    op: OpSlot(0),
+                    steps: vec![NavStep::All, NavStep::Field(fid(interner2, "val"))],
+                },
             }],
         },
         interner2,

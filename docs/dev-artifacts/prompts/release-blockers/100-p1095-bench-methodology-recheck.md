@@ -103,7 +103,7 @@ redundant once the new one exists.
 cargo fmt -p shamir-wal -- --check
 cargo clippy -p shamir-wal --all-targets -- -D warnings
 ./scripts/test.sh -p shamir-wal --full
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-wal --bench segment_set_lock
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-wal --bench segment_set_lock
 ```
 
 All must pass clean. Report: what did the corrected methodology (or the

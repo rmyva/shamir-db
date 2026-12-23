@@ -1,4 +1,5 @@
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::OpSlot;
 
 use crate::batch::Batch;
 use crate::ddl;
@@ -10,9 +11,12 @@ fn repo_admin_batch_methods_build_typed_ops() {
     batch.describe_repo("describe", ddl::describe_repo("main"));
 
     let request = batch.build();
-    assert!(matches!(request.queries["alter"].op, BatchOp::AlterRepo(_)));
     assert!(matches!(
-        request.queries["describe"].op,
+        request.queries[&OpSlot(0)].op,
+        BatchOp::AlterRepo(_)
+    ));
+    assert!(matches!(
+        request.queries[&OpSlot(1)].op,
         BatchOp::DescribeRepo(_)
     ));
 }

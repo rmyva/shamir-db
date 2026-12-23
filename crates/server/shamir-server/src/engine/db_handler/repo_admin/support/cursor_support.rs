@@ -8,8 +8,10 @@
 
 use shamir_db::engine::repo::RepoInstance;
 use shamir_db::query::batch::BatchError;
+use shamir_query_types::read::ScopeTable;
 
 use super::operator_state::table_unavailable_error;
+use super::scope_fence::dictionary_mismatch;
 
 /// Resolve `(db_name, query.from.repo)` down to a `RepoInstance`, mirroring
 /// `tx_begin_as`'s `db.get_db(...)`/`db.get_repo(...)` idiom exactly
@@ -106,4 +108,35 @@ pub(super) async fn authorize_cursor_read(
     .map_err(|_| table_unavailable_error())?;
 
     Ok(())
+}
+
+/// FK1 §B.6 — validate the mandatory scope fence of a single-repo root
+/// (`CreateCursor` / `GetRecord`): exactly one declared scope, naming THIS
+/// request's target repo, whose dictionary incarnation is the live one
+/// (`dictionary_mismatch` otherwise). Returns that incarnation.
+pub(super) fn validate_scope_fence(
+    repo: &RepoInstance,
+    repo_name: &str,
+    scopes: &[ScopeTable],
+) -> Result<[u8; 16], BatchError> {
+    let deny = |msg: String| BatchError::QueryError {
+        alias: String::new(),
+        message: msg,
+        code: Some("invalid_request".to_string()),
+    };
+    if scopes.len() != 1 {
+        return Err(deny(format!(
+            "scope fence must declare exactly the target repo '{repo_name}'"
+        )));
+    }
+    if scopes[0].repo != repo_name {
+        return Err(deny(format!(
+            "scope fence names repo '{}' but the request targets '{repo_name}'",
+            scopes[0].repo
+        )));
+    }
+    repo.write_domain()
+        .current_dictionary_incarnation()
+        .filter(|live| live.as_slice() == scopes[0].incarnation.as_slice())
+        .ok_or_else(|| dictionary_mismatch(repo_name))
 }

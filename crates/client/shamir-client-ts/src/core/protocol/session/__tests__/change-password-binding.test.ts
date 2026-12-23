@@ -1,12 +1,13 @@
 /**
- * Unit tests for changePassword() channel-binding handling. Fakes only: no
- * network, no real sockets, cheap deterministic argon2id.
+ * Unit tests for changePassword(): channel-binding handling and the mandatory
+ * key choice. Fakes only: no network, no real sockets, cheap deterministic
+ * argon2id.
  */
 
 import { describe, it, expect } from 'vitest';
 import { createHash, createHmac } from 'node:crypto';
 import type { Platform } from '../../../support/platform.js';
-import { changePassword } from '../../../client/client-internals.js';
+import { changePassword } from '../../../client/api/internals.js';
 import {
   TRANSPORT_KIND_WS,
   TRANSPORT_KIND_UNIX,
@@ -18,6 +19,7 @@ import {
 import type { KdfParams } from '../../scram.js';
 import { browserWsBinding, ipcBinding } from '../binding.js';
 import type { ChannelBinding } from '../binding.js';
+import type { ActiveKeysChoice } from '../../../builders/admin/auth-key/model.js';
 
 const OLD_PW = 'old-password';
 const NEW_PW = 'new-password';
@@ -89,7 +91,7 @@ async function runAndCaptureProof(
 ): Promise<Uint8Array> {
   const platform = makePlatform();
   const { requests, send } = makeSend();
-  await changePassword(OLD_PW, NEW_PW, platform, SESSION_ID, USER, binding, send);
+  await changePassword(OLD_PW, NEW_PW, 'keep_active', platform, SESSION_ID, USER, binding, send);
   expect(requests).toHaveLength(2);
   expect(requests[0].op).toBe('change_password_challenge');
   expect(requests[1].op).toBe('change_password_verify');
@@ -142,6 +144,7 @@ describe('changePassword channel binding', () => {
       changePassword(
         OLD_PW,
         NEW_PW,
+        'keep_active',
         makePlatform(),
         SESSION_ID,
         USER,
@@ -158,6 +161,7 @@ describe('changePassword channel binding', () => {
       changePassword(
         OLD_PW,
         NEW_PW,
+        'keep_active',
         makePlatform(),
         SESSION_ID,
         undefined,
@@ -167,4 +171,57 @@ describe('changePassword channel binding', () => {
     ).rejects.toThrow('requires a full connect() session');
     expect(requests).toHaveLength(0);
   });
+});
+
+describe('changePassword key choice', () => {
+  const run = (activeKeys: unknown, send: ReturnType<typeof makeSend>['send']) =>
+    changePassword(
+      OLD_PW,
+      NEW_PW,
+      activeKeys as ActiveKeysChoice,
+      makePlatform(),
+      SESSION_ID,
+      USER,
+      browserWsBinding(),
+      send,
+    );
+
+  it.each(['keep_active', 'revoke_all'] as const)('sends %s with the verify request', async (choice) => {
+    const { requests, send } = makeSend();
+    await run(choice, send);
+    expect(requests[1].active_keys).toBe(choice);
+  });
+
+  it.each([undefined, null, '', 'keep', 'KEEP_ACTIVE', true, 0])(
+    'rejects %s before anything is sent',
+    async (choice) => {
+      const { requests, send } = makeSend();
+      const failed = run(choice, send);
+      await expect(failed).rejects.toThrow(TypeError);
+      await expect(failed).rejects.toThrow(/keep_active.*revoke_all/);
+      expect(requests).toHaveLength(0);
+    },
+  );
+});
+
+describe('changePassword new password policy', () => {
+  it.each(['short', ' '.repeat(12), 'a'.repeat(12), 'ab'.repeat(513)])(
+    'rejects %j before anything is sent',
+    async (newPassword) => {
+      const { requests, send } = makeSend();
+      await expect(
+        changePassword(
+          OLD_PW,
+          newPassword,
+          'keep_active',
+          makePlatform(),
+          SESSION_ID,
+          USER,
+          browserWsBinding(),
+          send,
+        ),
+      ).rejects.toThrow(/new password refused/);
+      expect(requests).toHaveLength(0);
+    },
+  );
 });

@@ -557,6 +557,48 @@ async fn backfill_aborts_on_malformed_key_instead_of_skipping() {
 }
 
 #[tokio::test]
+async fn backfill_aborts_on_trailing_bytes_after_valid_msgpack() {
+    // Trailing-bytes lane #2203: a stored record whose value is a valid
+    // `InnerValue` encoding followed by ONE trailing byte must fail
+    // `create_unique_index` with a typed `DbError::Codec` — the unique
+    // backfill must not report success over a torn write.
+    let (data_store, _info_store, manager) = create_manager();
+
+    let good_value = create_test_value(&[(1, InnerValue::Str("Alice".to_string()))]);
+    let mut torn = good_value.to_bytes().unwrap().to_vec();
+    torn.push(0xAB); // exactly one trailing byte after a valid encoding
+    data_store
+        .set(RecordId::new().to_bytes().into(), Bytes::from(torn))
+        .await
+        .unwrap();
+
+    let index_def = IndexDefinition::new(1003, vec![IndexInfoItem::new(vec![1])]);
+    let result = manager.create_unique_index(index_def).await;
+
+    assert!(
+        result.is_err(),
+        "trailing byte after a valid MessagePack record must abort the unique backfill, got \
+         {result:?}"
+    );
+    assert!(
+        matches!(
+            result.unwrap_err(),
+            shamir_storage::error::DbError::Codec(_)
+        ),
+        "expected a typed Codec error for the trailing-byte record"
+    );
+    assert!(
+        !manager.unique_index_exists(1003),
+        "an aborted backfill must not leave a live (necessarily incomplete) unique index"
+    );
+    assert!(manager
+        .lookup_by_unique_index(1003, &[InnerValue::Str("Alice".to_string())])
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn backfill_aborts_on_undecodable_value_instead_of_skipping() {
     let (data_store, _info_store, manager) = create_manager();
 

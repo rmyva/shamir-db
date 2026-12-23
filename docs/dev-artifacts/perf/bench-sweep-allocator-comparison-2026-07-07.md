@@ -33,7 +33,7 @@ variants) but not to production release-binary throughput claims.
 | Allocator | Source | Run 1 | Run 2 | Failed |
 |---|---|---|---|---|
 | sefer-alloc 0.2.1 | crates.io | 71.2s | 69.5s | 0/47 |
-| sefer-alloc 0.3.0 | local path `D:/dev/rust/sefer-alloc` | 82.1s | 82.2s | 0/47 |
+| sefer-alloc 0.3.0 | local path `$DEV/sefer-alloc` | 82.1s | 82.2s | 0/47 |
 | mimalloc | crates.io (`mimalloc` crate) | 74.3s | 73.1s | 0/47 |
 | system default | Windows HeapAlloc (no `#[global_allocator]`) | 63.6s | 67.5s | 0/47 |
 
@@ -148,9 +148,9 @@ shamir-server's 4 benches used sefer-alloc, since it was still
 hardcoded then).
 
 ```bash
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench \
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench \
   cargo bench-tool calibrate-to-budget 60 --force   # first run, recalibrates + sweeps
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench \
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench \
   cargo bench-tool sweep                            # subsequent runs, reuse bench-iters.txt
 ```
 
@@ -163,14 +163,14 @@ Edited `crates/shamir-db/Cargo.toml` and
 # before
 sefer-alloc = { version = "0.2.1", features = ["production"] }
 # after
-sefer-alloc = { path = "D:/dev/rust/sefer-alloc", features = ["production"] }
+sefer-alloc = { path = "$DEV/sefer-alloc", features = ["production"] }
 ```
 
 ```bash
 cargo check -p shamir-server                        # confirm it resolves + builds
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench \
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench \
   cargo bench-tool sweep                            # run 1
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench \
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench \
   cargo bench-tool sweep                            # run 2
 ```
 
@@ -180,8 +180,8 @@ CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench \
 git checkout 6daacdce~1 -- crates/shamir-db/Cargo.toml \
   crates/shamir-server/Cargo.toml Cargo.lock
 cargo check -p shamir-server
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench-tool sweep   # run 1
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench-tool sweep   # run 2
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench-tool sweep   # run 1
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench-tool sweep   # run 2
 ```
 
 ### 4. Centralize the allocator switch in shamir-server
@@ -216,8 +216,8 @@ default = ["bench-mimalloc"]                   # added
 
 ```bash
 cargo check -p shamir-server -p shamir-db --benches
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench-tool sweep   # run 1
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench-tool sweep   # run 2
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench-tool sweep   # run 1
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench-tool sweep   # run 2
 ```
 
 ### 6. system default, 2 runs
@@ -234,14 +234,14 @@ default = ["all-backends"]
 ```
 
 ```bash
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench-tool sweep   # run 1
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench-tool sweep   # run 2
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench-tool sweep   # run 1
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench-tool sweep   # run 2
 ```
 
 ### 7. Final state (this commit)
 
 Reverted `sefer-alloc` back to the crates.io `0.2.1` release in both
-`shamir-db` and `shamir-server` (the local `D:/dev/rust/sefer-alloc`
+`shamir-db` and `shamir-server` (the local `$DEV/sefer-alloc`
 checkout is not yet published — a path dependency would break the
 build for anyone without that exact local checkout). The new
 centralized allocator-switch infrastructure in `shamir-server`
@@ -262,7 +262,7 @@ cargo clippy -p shamir-server -p shamir-db --benches -- -D warnings
 ## Follow-up: testing sefer-alloc's actual claimed strengths
 
 This sweep does not test large allocations or multi-thread contention.
-`sefer-alloc`'s own repo (`D:/dev/rust/sefer-alloc`) ships dedicated
+`sefer-alloc`'s own repo (`$DEV/sefer-alloc`) ships dedicated
 Criterion benches for exactly that:
 
 | Bench | What it measures | Command |

@@ -1,12 +1,14 @@
 # ShamirDB Protocol Diagrams
 
-Visual reference for ShamirDB Auth Protocol v1. Diagrams в Mermaid syntax — рендерятся inline на GitHub, могут быть экспортированы в SVG/PNG через `mermaid-cli`.
+Visual reference for ShamirDB Protocol diagrams. The full SCRAM diagram documents
+handshake v2, the pre-Argon2id identity check, and v1 hello refusal. Diagrams use
+Mermaid syntax and render inline on GitHub.
 
 ## Navigation
 
 ### Auth flows (sequence diagrams)
 - [01 — Initial Auth (full SCRAM)](01-initial-auth.md) — основной auth flow с channel binding и Ed25519 identity verify
-- [02 — Resumption](02-resumption.md) — fast reconnect через ticket с anti-downgrade и family counter
+- [02 — Активация и переподключение](02-resumption.md) — открытие сессии и её продолжение на новом соединении
 - [03 — Bootstrap](03-bootstrap.md) — создание первого admin (out-of-band pin mandatory)
 - [05 — Identity Rotation](05-identity-rotation.md) — broadcast active sessions + orphan recovery
 - [06 — Update User](06-update-user.md) — admin command с persist barrier и per-request validity

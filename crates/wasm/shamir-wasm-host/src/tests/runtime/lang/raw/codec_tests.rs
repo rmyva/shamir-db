@@ -8,7 +8,9 @@
 //! marker. Each call gets a fresh instance: a second call on one instance is
 //! the guard's subject (`second_call_on_one_instance_raises_reentry`).
 use super::harness::{hex, raw_call, raw_module};
-use shamir_lang::testsupport::{codec_vectors, runtime_module, VectorExpectation};
+use shamir_lang::testsupport::{
+    codec_vectors, runtime_module, runtime_module_with_context, KeyContext, VectorExpectation,
+};
 
 /// Codec rejections surface as raise kind 3.
 const KIND_CODEC: i32 = 3;
@@ -17,12 +19,13 @@ const KIND_REENTRY: i32 = 4;
 
 #[tokio::test]
 async fn every_accepted_vector_round_trips_to_canonical_bytes_in_the_guest() {
-    let wasm = runtime_module();
     let mut executed = 0usize;
+    let mut contexts_seen = [false; 3];
     for vector in codec_vectors() {
         let VectorExpectation::Accepted(canonical) = &vector.expectation else {
             continue;
         };
+        let wasm = runtime_module_with_context(vector.context);
         let mut module = raw_module(&wasm).await;
         let output = raw_call(&mut module, &vector.input)
             .await
@@ -35,19 +38,25 @@ async fn every_accepted_vector_round_trips_to_canonical_bytes_in_the_guest() {
             });
         assert_eq!(&output, canonical, "vector {}", vector.name);
         assert_eq!(module.raised(), None, "vector {} raised", vector.name);
+        contexts_seen[context_index(vector.context)] = true;
         executed += 1;
     }
     assert!(executed >= 14, "only {executed} accepted vectors executed");
+    assert!(
+        contexts_seen.iter().all(|seen| *seen),
+        "every key context needs at least one accepted vector"
+    );
 }
 
 #[tokio::test]
 async fn every_rejected_vector_raises_its_class_marker_in_the_guest() {
-    let wasm = runtime_module();
     let mut executed = 0usize;
+    let mut contexts_seen = [false; 3];
     for vector in codec_vectors() {
         let VectorExpectation::Rejected(marker) = &vector.expectation else {
             continue;
         };
+        let wasm = runtime_module_with_context(vector.context);
         let mut module = raw_module(&wasm).await;
         let result = raw_call(&mut module, &vector.input).await;
         assert!(result.is_err(), "vector {} must be rejected", vector.name);
@@ -57,9 +66,23 @@ async fn every_rejected_vector_raises_its_class_marker_in_the_guest() {
             "vector {}",
             vector.name
         );
+        contexts_seen[context_index(vector.context)] = true;
         executed += 1;
     }
     assert!(executed >= 17, "only {executed} rejected vectors executed");
+    assert!(
+        contexts_seen.iter().all(|seen| *seen),
+        "every key context needs at least one rejected vector"
+    );
+}
+
+/// Map context enum to the context header slot values 0/1/2.
+fn context_index(context: KeyContext) -> usize {
+    match context {
+        KeyContext::Record => 0,
+        KeyContext::Protocol => 1,
+        KeyContext::Document => 2,
+    }
 }
 
 /// Shortest-width canonical bytes per value (`derivation:` the encoder's

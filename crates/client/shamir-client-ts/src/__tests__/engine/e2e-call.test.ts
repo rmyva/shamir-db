@@ -8,7 +8,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
 import type { ShamirClient } from '../../index.js';
-import { Batch, ddl, call } from '../../index.js';
+import { Batch, ddl, call, write } from '../../index.js';
 import {
   SERVER_AVAILABLE,
   HOST,
@@ -48,6 +48,11 @@ describe.skipIf(!SERVER_AVAILABLE)(
         throw e;
       }
       db = await setupDb(client, 'callfn', ['t']);
+      // A returned map may carry only registered field names; the echo returns
+      // the params map: one key per position, plus `args`.
+      br(await Batch.create('names')
+        .add('n', write.insert('t', [{ '0': 0, '1': 0, '2': 0, args: 0 }]))
+        .execute(client, db));
     }, 60_000);
 
     afterAll(async () => {

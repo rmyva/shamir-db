@@ -1,6 +1,7 @@
 //! Admin handlers: CreateValidator, DropValidator, RenameValidator, BindValidator, UnbindValidator, ListValidators.
 
 use base64::Engine;
+use shamir_types::core::own_frame::on_heap;
 
 use crate::access::{Action, ResourcePath};
 use crate::query::batch::{BatchError, BatchOp};
@@ -9,10 +10,15 @@ use crate::shamir_db::shamir_db::{
     FunctionSource, ValidatorRegistrationError, ValidatorRenameMigration, ValidatorTargetAdmission,
 };
 use crate::types::value::QueryValue;
+use crate::DbError;
 use shamir_types::mpack;
 
 use super::admin_dispatch::{explicit_migration_target, ShamirAdminExecutor};
-use super::helpers::admin_result;
+use super::helpers::{admin_result, admin_typed_result};
+use super::scope_pin::NameHeld;
+use shamir_query_types::read::receipts::{
+    FunctionValidatorReceiptDto, ListValidatorsReceipt, TypedReplyDto, ValidatorBindingRow,
+};
 
 impl ShamirAdminExecutor {
     /// Migration-owned entry (review finding 3): the apply runner already
@@ -25,7 +31,7 @@ impl ShamirAdminExecutor {
         batch_op: &BatchOp,
     ) -> Result<QueryResult, BatchError> {
         let exempt = self.shamir.database_identity_for_fence(&self.db_name);
-        self.create_validator(batch_op, ValidatorTargetAdmission::FenceExcept(exempt))
+        on_heap(|| self.create_validator(batch_op, ValidatorTargetAdmission::FenceExcept(exempt)))
             .await
     }
 
@@ -68,30 +74,32 @@ impl ShamirAdminExecutor {
         // per-target ACL is invented; the registration ACL above precedes
         // admission.
         let id = if let Some(ref source) = op.source {
-            self.shamir
-                .create_validator_admitted(
+            on_heap(|| {
+                self.shamir.create_validator_admitted(
                     &op.create_validator,
                     FunctionSource::Source(source),
                     op.replace,
                     self.actor.clone(),
                     admission,
                 )
-                .await
-                .map_err(|e| e.into_batch_error(|e| err(e.to_string())))?
+            })
+            .await
+            .map_err(|e| e.into_batch_error(|e| err(e.to_string())))?
         } else if let Some(ref wasm_b64) = op.wasm {
             let wasm_bytes = base64::engine::general_purpose::STANDARD
                 .decode(wasm_b64)
                 .map_err(|e| err(format!("invalid base64 wasm: {}", e)))?;
-            self.shamir
-                .create_validator_admitted(
+            on_heap(|| {
+                self.shamir.create_validator_admitted(
                     &op.create_validator,
                     FunctionSource::Wasm(&wasm_bytes),
                     op.replace,
                     self.actor.clone(),
                     admission,
                 )
-                .await
-                .map_err(|e| e.into_batch_error(|e| err(e.to_string())))?
+            })
+            .await
+            .map_err(|e| e.into_batch_error(|e| err(e.to_string())))?
         } else {
             return Err(err(
                 "create_validator requires either 'source' or 'wasm'".to_string()
@@ -100,7 +108,7 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "created_validator": @(QueryValue::Str(op.create_validator.clone())),
             "id": @(QueryValue::Str(id.to_string())),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_drop_validator(
@@ -150,26 +158,26 @@ impl ShamirAdminExecutor {
             return Ok(admin_result(mpack!({
                 "dropped_validator": @(QueryValue::Str(op.drop_validator.clone())),
                 "existed": false,
-            })));
+            })))?;
         }
 
         // Ordinary wire drop: Fence admission reserves the binding
         // holders first, so a fenced holder surfaces its exact stable
         // refusal code; an unfenced bound validator still refuses with the
         // previous still-bound message (mapped as a plain Db error here).
-        let existed = self
-            .shamir
-            .drop_validator_admitted(
+        let existed = on_heap(|| {
+            self.shamir.drop_validator_admitted(
                 &op.drop_validator,
                 self.actor.clone(),
                 ValidatorTargetAdmission::Fence,
             )
-            .await
-            .map_err(|e| e.into_batch_error(|e| err(e.to_string())))?;
+        })
+        .await
+        .map_err(|e| e.into_batch_error(|e| err(e.to_string())))?;
         Ok(admin_result(mpack!({
             "dropped_validator": @(QueryValue::Str(op.drop_validator.clone())),
             "existed": @(QueryValue::Bool(existed)),
-        })))
+        })))?
     }
 
     /// Ordinary wire rename dispatch: Fence admission (every binding
@@ -199,18 +207,19 @@ impl ShamirAdminExecutor {
         // the ID the bound tables invoke, so bound databases are consulted
         // the same way as for replace — under the same single exclusion
         // domain inside the admitted commit.
-        self.shamir
-            .rename_validator_admitted(
+        on_heap(|| {
+            self.shamir.rename_validator_admitted(
                 &op.rename_validator,
                 &op.to,
                 ValidatorTargetAdmission::Fence,
             )
-            .await
-            .map_err(|e: ValidatorRegistrationError| e.into_batch_error(|e| err(e.to_string())))?;
+        })
+        .await
+        .map_err(|e: ValidatorRegistrationError| e.into_batch_error(|e| err(e.to_string())))?;
         Ok(admin_result(mpack!({
             "renamed_validator": @(QueryValue::Str(op.rename_validator.clone())),
             "to": @(QueryValue::Str(op.to.clone())),
-        })))
+        })))?
     }
 
     /// Migration-owned entry (brief 84 item 3): the apply runner hands the
@@ -253,14 +262,16 @@ impl ShamirAdminExecutor {
             .map_err(err_access)?;
         // The proof verifies every CURRENT binding-holder identity against
         // its retained reservations inside ShamirDb before the re-key.
-        self.shamir
-            .rename_validator_for_migration(&op.rename_validator, &op.to, proof)
-            .await
-            .map_err(|e: ValidatorRegistrationError| e.into_batch_error(|e| err(e.to_string())))?;
+        on_heap(|| {
+            self.shamir
+                .rename_validator_for_migration(&op.rename_validator, &op.to, proof)
+        })
+        .await
+        .map_err(|e: ValidatorRegistrationError| e.into_batch_error(|e| err(e.to_string())))?;
         Ok(admin_result(mpack!({
             "renamed_validator": @(QueryValue::Str(op.rename_validator.clone())),
             "to": @(QueryValue::Str(op.to.clone())),
-        })))
+        })))?
     }
 
     /// Ordinary dispatch reserves the target after ACL. Migration apply calls
@@ -270,8 +281,8 @@ impl ShamirAdminExecutor {
         op: &BatchOp,
     ) -> Result<QueryResult, BatchError> {
         match op {
-            BatchOp::BindValidator(_) => self.bind_validator(op, true).await,
-            BatchOp::UnbindValidator(_) => self.unbind_validator(op, true).await,
+            BatchOp::BindValidator(_) => on_heap(|| self.bind_validator(op, true)).await,
+            BatchOp::UnbindValidator(_) => on_heap(|| self.unbind_validator(op, true)).await,
             _ => unreachable!("dispatch_validator_binding called with a non-binding op"),
         }
     }
@@ -280,7 +291,7 @@ impl ShamirAdminExecutor {
         &self,
         batch_op: &BatchOp,
     ) -> Result<QueryResult, BatchError> {
-        self.bind_validator(batch_op, false).await
+        on_heap(|| self.bind_validator(batch_op, false)).await
     }
 
     async fn bind_validator(
@@ -298,6 +309,12 @@ impl ShamirAdminExecutor {
             code: None,
         };
         let path = ResourcePath::table(&op.db, &op.repo, &op.table);
+        let repo_of = || {
+            self.shamir
+                .get_db(&op.db)
+                .and_then(|db| db.get_repo(&op.repo))
+        };
+        let held = NameHeld::observe(&self.actor, repo_of(), &op.table);
         let _reservation = if reserve_target {
             self.authorize_admin_binding_target_write(
                 explicit_migration_target(batch_op),
@@ -313,29 +330,34 @@ impl ShamirAdminExecutor {
                 .map_err(|error| BatchError::query_coded("", "access_denied", error.to_string()))?;
             None
         };
-        self.shamir
-            .bind_validator_as(
-                &op.db,
-                &op.repo,
-                &op.table,
+        // The write below is by name: it must still be the authorized table.
+        let control = self.shamir.lock_replication_control().await;
+        held.require(repo_of(), &op.table)?;
+        on_heap(|| {
+            self.shamir.bind_validator_locked(
+                (op.db.as_str(), op.repo.as_str(), op.table.as_str()),
                 &op.bind_validator,
                 op.ops.clone(),
                 op.priority,
-                self.actor.clone(),
+                &control,
             )
-            .await
-            .map_err(|e| err(e.to_string()))?;
+        })
+        .await
+        .map_err(|e| match e {
+            DbError::Conflict(_) => BatchError::query_coded("", "tx_conflict", e.to_string()),
+            _ => err(e.to_string()),
+        })?;
         Ok(admin_result(mpack!({
             "bound_validator": @(QueryValue::Str(op.bind_validator.clone())),
             "table": @(QueryValue::Str(op.table.clone())),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_unbind_validator(
         &self,
         batch_op: &BatchOp,
     ) -> Result<QueryResult, BatchError> {
-        self.unbind_validator(batch_op, false).await
+        on_heap(|| self.unbind_validator(batch_op, false)).await
     }
 
     async fn unbind_validator(
@@ -353,6 +375,12 @@ impl ShamirAdminExecutor {
             code: None,
         };
         let path = ResourcePath::table(&op.db, &op.repo, &op.table);
+        let repo_of = || {
+            self.shamir
+                .get_db(&op.db)
+                .and_then(|db| db.get_repo(&op.repo))
+        };
+        let held = NameHeld::observe(&self.actor, repo_of(), &op.table);
         let _reservation = if reserve_target {
             self.authorize_admin_binding_target_write(
                 explicit_migration_target(batch_op),
@@ -368,22 +396,27 @@ impl ShamirAdminExecutor {
                 .map_err(|error| BatchError::query_coded("", "access_denied", error.to_string()))?;
             None
         };
-        let removed = self
-            .shamir
-            .unbind_validator_as(
+        let control = self.shamir.lock_replication_control().await;
+        held.require(repo_of(), &op.table)?;
+        let removed = on_heap(|| {
+            self.shamir.unbind_validator_locked(
                 &op.db,
                 &op.repo,
                 &op.table,
                 &op.unbind_validator,
-                self.actor.clone(),
+                &control,
             )
-            .await
-            .map_err(|e| err(e.to_string()))?;
+        })
+        .await
+        .map_err(|e| match e {
+            DbError::Conflict(_) => BatchError::query_coded("", "tx_conflict", e.to_string()),
+            _ => err(e.to_string()),
+        })?;
         Ok(admin_result(mpack!({
             "unbound_validator": @(QueryValue::Str(op.unbind_validator.clone())),
             "table": @(QueryValue::Str(op.table.clone())),
             "existed": @(QueryValue::Bool(removed)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_list_validators(
@@ -408,6 +441,12 @@ impl ShamirAdminExecutor {
             |e: shamir_types::access::AccessError| err_code("access_denied", e.to_string());
 
         // Auth: Read on the target Table.
+        let repo_of = || {
+            self.shamir
+                .get_db(&op.db)
+                .and_then(|db| db.get_repo(&op.repo))
+        };
+        let held = NameHeld::observe(&self.actor, repo_of(), &op.list_validators);
         self.shamir
             .authorize_access(
                 &self.actor,
@@ -425,18 +464,19 @@ impl ShamirAdminExecutor {
             .list_validator_bindings(&op.db, &op.repo, &op.list_validators)
             .await
             .map_err(|e| err(e.to_string()))?;
-        let bindings_qv: Vec<QueryValue> = bindings
+        held.require(repo_of(), &op.list_validators)?;
+        let validators = bindings
             .iter()
-            .map(|b| {
-                mpack!({
-                    "validator_id": @(QueryValue::Str(b.validator_id.to_string())),
-                    "priority": @(QueryValue::Int(b.priority as i64)),
-                })
+            .map(|b| ValidatorBindingRow {
+                validator_id: b.validator_id.to_string(),
+                priority: b.priority,
             })
             .collect();
-        Ok(admin_result(mpack!({
-            "validators": @(QueryValue::List(bindings_qv)),
-            "table": @(QueryValue::Str(op.list_validators.clone())),
-        })))
+        admin_typed_result(TypedReplyDto::FunctionValidatorReceipt(
+            FunctionValidatorReceiptDto::ListValidators(ListValidatorsReceipt {
+                validators,
+                table: op.list_validators.clone(),
+            }),
+        ))
     }
 }

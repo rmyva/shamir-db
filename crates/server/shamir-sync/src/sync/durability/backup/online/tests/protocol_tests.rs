@@ -20,6 +20,8 @@ use shamir_db::shamir_db::system_store::{SystemStore, SystemStoreConfig};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -218,6 +220,12 @@ fn full_run_produces_a_verifiable_snapshot() {
     let meta = fs::read_to_string(report.dest_dir.join("backup.meta.json")).expect("meta");
     assert!(meta.contains("\"encryption\": \"none\""));
     verify_manifest(&report.dest_dir).expect("snapshot must self-verify");
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&report.dest_dir).expect("snapshot").mode() & 0o077,
+        0,
+        "a snapshot holds the server's secrets"
+    );
     assert_eq!(port.pins_held.load(Ordering::SeqCst), 1);
     assert_eq!(port.pins_released.load(Ordering::SeqCst), 1);
     let _ = fs::remove_dir_all(&source);

@@ -50,9 +50,7 @@ fn fresh_store() -> Arc<dyn Store> {
 fn succeeded_status() -> DdlOpStatus {
     DdlOpStatus {
         op_id: RecordId::new(),
-        kind: DdlOpKind::Other {
-            description: "#1068 test op".to_string(),
-        },
+        kind: DdlOpKind::Other,
         state: DdlOpState::Succeeded { completed_at: 0 },
     }
 }
@@ -60,9 +58,7 @@ fn succeeded_status() -> DdlOpStatus {
 fn in_progress_status() -> DdlOpStatus {
     DdlOpStatus {
         op_id: RecordId::new(),
-        kind: DdlOpKind::Other {
-            description: "#1068 test op (in progress)".to_string(),
-        },
+        kind: DdlOpKind::Other,
         state: DdlOpState::InProgress,
     }
 }

@@ -13,7 +13,9 @@
 //! `VectorSimilarity` in one `And` is NOT a filtered-ANN query and returns
 //! `None` (falls through to the legacy full-scan path).
 
-use shamir_query_types::filter::{FieldPath, Filter};
+use shamir_query_types::filter::Filter;
+use shamir_query_types::read::FieldTarget;
+use shamir_storage::error::DbError;
 
 /// Internal planning form for `And([VectorSimilarity, ...residual])`.
 ///
@@ -23,7 +25,9 @@ use shamir_query_types::filter::{FieldPath, Filter};
 /// the residual predicates are captured by clone (the filter tree is `Clone`).
 #[derive(Debug, Clone)]
 pub(crate) struct FilteredVectorQuery {
-    pub field: FieldPath,
+    /// The vector predicate's field target: only `Source(IdPath)` leases a
+    /// backend; output-slot/record-identity targets never match an index.
+    pub field: FieldTarget,
     pub query: Vec<f32>,
     pub k: u32,
     pub ef_search: Option<u32>,
@@ -118,6 +122,15 @@ pub(crate) fn snapshot_vector_query(filter: &Filter) -> Option<FilteredVectorQue
         });
     }
     try_extract_filtered_vector_query(filter)
+}
+
+/// The refusal of a vector predicate that no index can answer.
+pub(crate) fn no_vector_index() -> DbError {
+    DbError::Validation(
+        "vector similarity needs a ready vector index on the field: there is none, or it is \
+         still building"
+            .to_string(),
+    )
 }
 
 /// Build the residual predicate from the non-vector conjuncts.

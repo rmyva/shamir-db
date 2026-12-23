@@ -17,6 +17,7 @@ pub struct RetentionGate {
     retention_overflow_events_total: AtomicU64,
     checkpoint_failures_total: AtomicU64,
     checkpoints_total: AtomicU64,
+    holds_given_up_total: AtomicU64,
 }
 
 impl RetentionGate {
@@ -43,6 +44,16 @@ impl RetentionGate {
 
     pub fn record_declare_gap(&self) {
         self.declare_gaps_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Journal holds given up for keeping more WAL than their byte limit.
+    pub fn record_holds_given_up(&self, count: u64) {
+        self.holds_given_up_total
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub fn holds_given_up_total(&self) -> u64 {
+        self.holds_given_up_total.load(Ordering::Relaxed)
     }
 
     pub fn record_checkpoint_success(&self) {

@@ -7,6 +7,9 @@ use syn::Token;
 
 struct MacroInput<T> {
     root: proc_macro2::TokenStream,
+    /// Dictionary scope expression (FK1): textual field spellings in the
+    /// macro body lower through this scope. Grammar: `root; scope; value`.
+    scope: proc_macro2::TokenStream,
     value: T,
 }
 
@@ -17,8 +20,14 @@ impl<T: Parse> Parse for MacroInput<T> {
             root.extend(std::iter::once(input.parse::<proc_macro2::TokenTree>()?));
         }
         input.parse::<Token![;]>()?;
+        let mut scope = proc_macro2::TokenStream::new();
+        while !input.is_empty() && !input.peek(Token![;]) {
+            scope.extend(std::iter::once(input.parse::<proc_macro2::TokenTree>()?));
+        }
+        input.parse::<Token![;]>()?;
         Ok(Self {
             root,
+            scope,
             value: input.parse()?,
         })
     }

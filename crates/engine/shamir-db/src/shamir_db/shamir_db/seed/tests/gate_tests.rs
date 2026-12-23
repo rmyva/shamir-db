@@ -10,7 +10,6 @@ use shamir_engine::repo::{
 };
 use shamir_engine::table::table_manager::table_token_for;
 use shamir_engine::tx::{apply_replicated_batch, ApplyOutcome, ApplyPolicy, ReplicatedEvent};
-use shamir_query_builder::doc;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{Repo, Store};
 use shamir_tx::{project_event, IsolationLevel, TxContext, TxId};
@@ -90,7 +89,9 @@ fn normal_boot_refuses_missing_and_installing_receipts_before_registry() {
                 .await
                 .unwrap();
             let metadata = ResourceMeta::owned_enforced(Actor::System);
-            let record: QueryValue = doc! { "name" => "app" }.into();
+            let mut record_fields = shamir_types::types::common::new_map();
+            record_fields.insert("name".into(), QueryValue::Str("app".into()));
+            let record: QueryValue = QueryValue::Map(record_fields);
             home.system_store
                 .save_database("app", &record, &metadata)
                 .await

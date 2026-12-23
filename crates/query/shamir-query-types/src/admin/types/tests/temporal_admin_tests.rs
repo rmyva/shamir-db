@@ -6,6 +6,8 @@ use shamir_types::types::value::QueryValue;
 
 use crate::admin::{ChangesSinceOp, PurgeHistoryOp, PurgeScope, Retention};
 use crate::batch::BatchOp;
+use crate::write::InsertOp;
+use crate::TableRef;
 
 fn to_qv<T: serde::Serialize>(v: &T) -> QueryValue {
     let bytes = rmp_serde::to_vec_named(v).unwrap();
@@ -242,6 +244,7 @@ fn purge_history_op_repo_defaults_to_main() {
 #[test]
 fn changes_since_op_round_trip() {
     let op = ChangesSinceOp {
+        incarnations: false,
         changes_since: 42,
         repo: "main".to_string(),
         limit: Some(500),
@@ -264,6 +267,7 @@ fn changes_since_op_round_trip() {
 #[test]
 fn changes_since_op_defaults_repo_and_omits_limit() {
     let op = ChangesSinceOp {
+        incarnations: false,
         changes_since: 7,
         repo: "main".to_string(),
         limit: None,
@@ -288,12 +292,13 @@ fn changes_since_op_defaults_repo_and_omits_limit() {
 /// A payload with a `changes_since` key deserializes to `BatchOp::ChangesSince`.
 #[test]
 fn batch_op_dispatch_changes_since() {
-    let j = mpack!({
-        "changes_since": 10_i64,
-        "repo": "main",
-        "limit": 100_i64
+    // Typed request DTO; numeric round-trip (the named surface is removed).
+    let op = BatchOp::ChangesSince(ChangesSinceOp {
+        incarnations: false,
+        changes_since: 10,
+        repo: "main".to_string(),
+        limit: Some(100),
     });
-    let op: BatchOp = from_qv(j);
     match &op {
         BatchOp::ChangesSince(cs) => {
             assert_eq!(cs.changes_since, 10);
@@ -305,25 +310,29 @@ fn batch_op_dispatch_changes_since() {
     assert!(op.is_admin(), "ChangesSince is an admin op");
     assert!(op.table_ref().is_none(), "ChangesSince has no table_ref");
 
-    // Round-trip back through serialize.
-    let back_qv = to_qv(&op);
-    let op2: BatchOp = from_qv(back_qv);
+    // Round-trip through the numeric codec.
+    let bytes = crate::wire::codec::wire_encode(&op).unwrap();
+    let op2: BatchOp = crate::wire::codec::wire_decode(&bytes).unwrap();
     assert_eq!(op, op2);
 }
 
-/// The new `changes_since` discriminator does not disturb existing BatchOp
-/// parsing — an `insert_into` payload still parses to `BatchOp::Insert`, and
-/// a `purge_history` payload still parses to `BatchOp::PurgeHistory`.
+/// `ChangesSinceOp` does not disturb existing BatchOp parsing — typed inserts
+/// and `purge_history` payloads still produce their expected variants.
 #[test]
 fn changes_since_does_not_break_existing_batch_op_parsing() {
-    let ins = mpack!({ "insert_into": "users", "values": [] });
-    let ins_op: BatchOp = from_qv(ins);
-    assert!(matches!(ins_op, BatchOp::Insert(_)));
-
-    let ph = mpack!({
-        "purge_history": "events",
-        "scope": { "older_than_age": { "age_secs": 60_i64 } }
+    let ins_op = BatchOp::Insert(InsertOp {
+        insert_into: TableRef::new("users"),
+        records_idmsgpack: vec![],
+        select: None,
+        on_conflict: None,
     });
-    let ph_op: BatchOp = from_qv(ph);
+    assert_eq!(ins_op.table_ref(), Some(&TableRef::new("users")));
+
+    let ph_op = BatchOp::PurgeHistory(PurgeHistoryOp {
+        purge_history: "events".to_string(),
+        repo: "main".to_string(),
+        scope: PurgeScope::OlderThanAge { age_secs: 60 },
+        hmac: None,
+    });
     assert!(matches!(ph_op, BatchOp::PurgeHistory(_)));
 }

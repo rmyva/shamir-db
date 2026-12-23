@@ -9,6 +9,7 @@ use shamir_db::{ResumeProbe, SeedRefusal, ShamirDb};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::repl::ReplResponse;
 
 use super::follower;
@@ -19,7 +20,7 @@ use super::wire;
 pub async fn create_subscription(home: &ShamirDb, upstream: &str, paused: bool) {
     let scope = ddl::repl_scope(wire::DB).repo(wire::REPO).build();
     let mut batch = Batch::new();
-    batch.id("admin");
+    batch.id(1);
     batch.op(
         "profile",
         ddl::replication_profile("seedprof").stream(scope, ReplDirection::Pull, ReplMode::ReadOnly),
@@ -37,7 +38,7 @@ pub async fn create_subscription(home: &ShamirDb, upstream: &str, paused: bool) 
         .await
         .expect("admin ops");
     assert!(
-        !response.results.contains_key("__error"),
+        response.results.contains_key(&OpSlot(0)),
         "subscription creation failed: {response:?}",
     );
 }
@@ -45,7 +46,7 @@ pub async fn create_subscription(home: &ShamirDb, upstream: &str, paused: bool) 
 /// The operator's explicit, validated Resume of `sub`.
 pub async fn resume(home: &ShamirDb) -> Result<(), String> {
     let mut batch = Batch::new();
-    batch.id("resume");
+    batch.id(2);
     batch
         .try_op("resume", ddl::alter_subscription("sub").resume())
         .expect("resume op builds");
@@ -53,7 +54,7 @@ pub async fn resume(home: &ShamirDb) -> Result<(), String> {
     match Box::pin(home.execute(wire::DB, &batch.build())).await {
         Ok(response) => {
             assert!(
-                !response.results.contains_key("__error"),
+                response.results.contains_key(&OpSlot(0)),
                 "resume batch error: {response:?}",
             );
             Ok(())

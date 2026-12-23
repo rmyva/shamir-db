@@ -119,6 +119,11 @@ path = "benches/engine_perf/wasm_db_calls.rs"
 harness = false
 
 [[bench]]
+name = "get_or_create"
+path = "benches/engine_perf/get_or_create/main.rs"
+harness = false
+
+[[bench]]
 name = "authorize_gate"
 harness = false
 

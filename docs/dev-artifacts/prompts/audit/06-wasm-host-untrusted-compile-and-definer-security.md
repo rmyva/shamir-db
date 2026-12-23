@@ -2,7 +2,7 @@
 
 # CRIT-6 — WASM-хост: небезопасная компиляция + Security::Definer/Invoker не применяется (#440)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #440 —
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #440 —
 > связка из ДВУХ CRITICAL находок панельного ревью
 > (`docs/dev-artifacts/audits/2026-07-06-security-network-surface.md`, Топ-5 #2 и #3).
 > Область: `crates/shamir-wasm-host/src/compile.rs`,

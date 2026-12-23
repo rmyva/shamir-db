@@ -1,16 +1,16 @@
-//! V5.3 (#412) — quantization metadata for the snapshot v2 sidecar.
+//! V5.3 (#412) — quantization metadata for the snapshot sidecar.
 //!
-//! One primary export: [`QuantMeta`] — the bincode-serialisable envelope
-//! that carries the frozen SQ8 quantizer parameters (per-dimension
-//! `mins`/`scales` + dimensionality + method tag) from the dump path to
-//! the load path. Stored inside [`SnapshotSidecar::quantization`] as
-//! `Some(bincode(QuantMeta))`.
+//! One primary export: [`QuantMeta`] — the serde payload that carries the
+//! frozen SQ8 quantizer parameters (per-dimension `mins`/`scales` +
+//! dimensionality + method tag) from the dump path to the load path. Stored
+//! inside [`SnapshotSidecar::quantization`] as a `SVQ1`-framed postcard record
+//! (`crate::snapshot::codec::encode_quant_meta`).
 //!
 //! This module is deliberately tiny and dependency-free: it MUST NOT depend
-//! on the graph type or the snapshot codec (it lives in the sidecar, which
-//! is a plain bincode blob). The [`Sq8Quantizer`](crate::sq8::Sq8Quantizer)
-//! round-trip is: `QuantMeta::from_quantizer` at dump time,
-//! `QuantMeta::try_to_quantizer` validates persisted parameters at load time.
+//! on the graph type or the snapshot codec (it lives in the sidecar as an
+//! opaque blob). The [`Sq8Quantizer`](crate::sq8::Sq8Quantizer) round-trip is:
+//! `QuantMeta::from_quantizer` at dump time, `QuantMeta::try_to_quantizer`
+//! validates persisted parameters at load time.
 
 use crate::sq8::Sq8Quantizer;
 use serde::{Deserialize, Serialize};

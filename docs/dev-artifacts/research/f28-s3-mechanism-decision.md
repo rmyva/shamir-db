@@ -360,7 +360,7 @@ Reasons:
 
 ```
 # From the repo root (or this worktree's root):
-cd D:\dev\rust\shamir-db\.claude\worktrees\agent-a80117412c1bff614
+cd $REPO\.claude\worktrees\agent-a80117412c1bff614
 
 # Compile check (fast signal):
 cargo check -p shamir-engine --tests

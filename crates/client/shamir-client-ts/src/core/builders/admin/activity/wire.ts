@@ -2,6 +2,14 @@ import { CURRENT_QUERY_LANG_VERSION } from '../../../protocol/scram.js';
 import type { BatchRequest } from '../../../types/write/batch.js';
 import { Batch } from '../../write/batch.js';
 import type { ListActivityOp, ListActivityRequest } from './model.js';
+import type {
+  CancelCursorAdminOp,
+  CancelRequestOp,
+  CancelTxOp,
+  ListShapeStatsOp,
+  ResetShapeStatsOp,
+  ShapeStatsRequest,
+} from '../../../types/access/operator.js';
 
 export function listActivity(request: ListActivityRequest): ListActivityOp {
   if (request === null || typeof request !== 'object' || Array.isArray(request)) {
@@ -40,4 +48,33 @@ export function activityRequest(db: string, request: ListActivityRequest): {
     db,
     batch: Batch.create().add('list_activity', listActivity(request)).build(),
   };
+}
+
+// Each op below is the sole operation of a standalone nontransactional batch.
+
+/** Cancel an in-flight batch by the request id the activity view shows. */
+export function cancelRequest(requestId: number | bigint): CancelRequestOp {
+  return { cancel_request: requestId };
+}
+
+/** Cancel an open interactive transaction by its activity-view handle. */
+export function cancelTx(txHandle: number | bigint): CancelTxOp {
+  return { cancel_tx: txHandle };
+}
+
+/** Cancel another session's result cursor. */
+export function cancelCursorAdmin(cursorId: number | bigint): CancelCursorAdminOp {
+  return { cancel_cursor_admin: cursorId };
+}
+
+/** Per-shape execution statistics of one repository. */
+export function listShapeStats(request: ShapeStatsRequest): ListShapeStatsOp {
+  const op: ListShapeStatsOp = { list_shape_stats: true, repo: request.repo };
+  if (request.limit !== undefined) op.limit = request.limit;
+  return op;
+}
+
+/** Wipe the shape statistics of one repository. */
+export function resetShapeStats(repo: string): ResetShapeStatsOp {
+  return { reset_shape_stats: true, repo };
 }

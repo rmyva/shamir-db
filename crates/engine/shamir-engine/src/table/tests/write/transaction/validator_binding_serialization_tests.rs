@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use crate::table::tests::write::record_mutation::execution::shared::write_exec_tests::{
     insert_via_tx, setup_empty_table,
 };
+use crate::table::tests::write::support::dict_scope;
 use crate::table::TableManager;
 use crate::validator::persistence::load_validators_metadata;
 use crate::validator::{
@@ -170,7 +171,8 @@ async fn concurrent_bind_bind_preserves_both_and_invokes_both() {
     assert_binding_sets(&table, &[id_a, id_b]).await;
     let op = write::insert("users")
         .row(doc().set("name", "Alice").unwrap())
-        .build();
+        .build(dict_scope(&table, &["name"]).await.as_ref())
+        .unwrap();
     let result = insert_via_tx(&repo, &table.clone(), &op, false)
         .await
         .unwrap();
@@ -189,7 +191,8 @@ async fn concurrent_bind_unbind_preserves_add_and_removal_effects() {
     table.add_validator_binding(binding(id_b)).await.unwrap();
     let before = write::insert("users")
         .row(doc().set("name", "Before").unwrap())
-        .build();
+        .build(dict_scope(&table, &["name"]).await.as_ref())
+        .unwrap();
     let result = insert_via_tx(&repo, &table, &before, false).await.unwrap();
     assert_eq!(result.affected, 1);
     assert_eq!(count_a.load(Ordering::Relaxed), 0);
@@ -214,7 +217,8 @@ async fn concurrent_bind_unbind_preserves_add_and_removal_effects() {
     assert_binding_sets(&table, &[id_a]).await;
     let after = write::insert("users")
         .row(doc().set("name", "After").unwrap())
-        .build();
+        .build(dict_scope(&table, &["name"]).await.as_ref())
+        .unwrap();
     let result = insert_via_tx(&repo, &table.clone(), &after, false)
         .await
         .unwrap();

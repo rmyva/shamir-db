@@ -1,126 +1,71 @@
-use crate::back::ir::{cell_tag, IrBuilder, IrError};
+//! Runtime reference guards for `batch_read` / `batch_insert` value slots.
+//!
+//! Each `ReferenceMarker` becomes `type_of(qref) == "kind"` plus, for i32
+//! references, the signed-32-bit range checks; atoms combine into a single
+//! `Filter::ValueCompare` or `Filter::And` filter cell.
+
+use crate::api::Span;
+use crate::back::batch::numeric::{
+    and_filter, filter_int_value, filter_string_value, fn_call_value, i64_cell_of, query_ref_value,
+    static_str_cell, value_compare_filter,
+};
+use crate::back::ir::{InstId, InstKind, IrError};
+use crate::back::lower::LowerCtx;
 use crate::sem::{ReferenceKind, ReferenceMarker};
 
-/// Bakes the static `$query` reference marker record and returns its cell address.
-pub(crate) fn marker_cell(
-    builder: &mut IrBuilder,
-    alias: &str,
-    path: &str,
-) -> Result<u32, IrError> {
-    let marker = marker_tuple(builder, alias, path)?;
-    builder.static_cell(marker.0, marker.1, marker.2)
-}
-
-/// Bakes a static guard filter and returns its cell address.
+/// Builds the guard filter cell of `markers` against `batch` in the current
+/// block; `batch` must be a cell pointer yielded earlier in the same block.
 pub(crate) fn guard_cell(
-    builder: &mut IrBuilder,
+    ctx: &mut LowerCtx,
+    batch: InstId,
     markers: &[ReferenceMarker],
-) -> Result<u32, IrError> {
+    span: Span,
+) -> Result<InstId, IrError> {
     if markers.is_empty() {
         return Err(IrError::Internal("lower: empty scalar reference guard"));
     }
-    let mut atoms = Vec::with_capacity(markers.len().saturating_mul(3));
-    for reference in markers {
-        let kind = match reference.kind {
+    let mut atoms = Vec::new();
+    for marker in markers {
+        let (index, field) = parse_path(&marker.path)?;
+        let kind = match marker.kind {
             ReferenceKind::String => "string",
             ReferenceKind::Bool => "bool",
             ReferenceKind::Bytes => "bytes",
             ReferenceKind::F64 => "f64",
             ReferenceKind::I32 | ReferenceKind::I64 => "int",
         };
-        let is_i32 = matches!(reference.kind, ReferenceKind::I32);
-        let marker = marker_tuple(builder, &reference.alias, &reference.path)?;
-        let type_of = fn_value(builder, "value_nav/type_of", &[marker])?;
-        let expected = string_value(builder, kind)?;
-        atoms.push(value_compare(builder, type_of, "eq", expected)?);
-        if is_i32 {
-            atoms.push(value_compare(
-                builder,
-                marker,
-                "gte",
-                (cell_tag::I64, 0, (-2_147_483_648_i64) as u64),
-            )?);
-            atoms.push(value_compare(
-                builder,
-                marker,
-                "lte",
-                (cell_tag::I64, 0, 2_147_483_647_i64 as u64),
-            )?);
+        // the sem layer normalizes aliases with a leading '@'; the batch
+        // alias registry stores the bare language alias
+        let alias_cell = static_str_cell(ctx, span, marker.alias.trim_start_matches('@'))?;
+        let index_value = ctx.builder.append(InstKind::ConstI64(index), span)?;
+        let index_cell = i64_cell_of(ctx, span, index_value)?;
+        let field_cell = static_str_cell(ctx, span, field)?;
+        let qref = query_ref_value(ctx, span, batch, alias_cell, index_cell, field_cell)?;
+        let type_of = fn_call_value(ctx, span, "value_nav/type_of", &[qref])?;
+        let expected = filter_string_value(ctx, span, kind)?;
+        atoms.push(value_compare_filter(ctx, span, type_of, 0, expected)?);
+        if matches!(marker.kind, ReferenceKind::I32) {
+            let lower = filter_int_value(ctx, span, i32::MIN as i64)?;
+            atoms.push(value_compare_filter(ctx, span, qref, 3, lower)?);
+            let upper = filter_int_value(ctx, span, i32::MAX as i64)?;
+            atoms.push(value_compare_filter(ctx, span, qref, 5, upper)?);
         }
     }
-    let guard = match atoms.as_slice() {
-        [single] => *single,
-        _ => {
-            let filters = list_value(builder, &atoms)?;
-            let op = string_value(builder, "and")?;
-            record_value(builder, &["op", "filters"], &[op, filters])?
-        }
-    };
-    builder.static_cell(guard.0, guard.1, guard.2)
+    match atoms.as_slice() {
+        [single] => Ok(*single),
+        _ => and_filter(ctx, span, &atoms),
+    }
 }
 
-fn marker_tuple(
-    builder: &mut IrBuilder,
-    alias: &str,
-    path: &str,
-) -> Result<(u32, u32, u64), IrError> {
-    let normalized_alias = format!("@{}", alias.trim_start_matches('@'));
-    let alias = string_value(builder, &normalized_alias)?;
-    let path = string_value(builder, path)?;
-    record_value(builder, &["$query", "path"], &[alias, path])
-}
-
-fn string_value(builder: &mut IrBuilder, value: &str) -> Result<(u32, u32, u64), IrError> {
-    let (length, address) = builder.static_text(value.as_bytes())?;
-    Ok((cell_tag::STRING, length, address))
-}
-
-fn record_value(
-    builder: &mut IrBuilder,
-    names: &[&str],
-    fields: &[(u32, u32, u64)],
-) -> Result<(u32, u32, u64), IrError> {
-    let region = builder.static_region(fields)?;
-    let field_count = u32::try_from(fields.len())
-        .map_err(|_| IrError::Internal("lower: reference record field count overflow"))?;
-    let names: Vec<String> = names.iter().map(|name| (*name).to_string()).collect();
-    let descriptor = builder.record_descriptor(&names)?;
-    let payload = (u64::from(descriptor) << 32) | u64::from(region);
-    Ok((cell_tag::RECORD, field_count, payload))
-}
-
-fn list_value(
-    builder: &mut IrBuilder,
-    items: &[(u32, u32, u64)],
-) -> Result<(u32, u32, u64), IrError> {
-    let region = builder.static_region(items)?;
-    let count = u32::try_from(items.len())
-        .map_err(|_| IrError::Internal("lower: reference guard atom count overflow"))?;
-    Ok((cell_tag::LIST, count, u64::from(region)))
-}
-
-fn fn_value(
-    builder: &mut IrBuilder,
-    name: &str,
-    args: &[(u32, u32, u64)],
-) -> Result<(u32, u32, u64), IrError> {
-    let name = string_value(builder, name)?;
-    let args = list_value(builder, args)?;
-    let call = record_value(builder, &["name", "args"], &[name, args])?;
-    record_value(builder, &["$fn"], &[call])
-}
-
-fn value_compare(
-    builder: &mut IrBuilder,
-    left: (u32, u32, u64),
-    cmp: &str,
-    right: (u32, u32, u64),
-) -> Result<(u32, u32, u64), IrError> {
-    let op = string_value(builder, "value_compare")?;
-    let cmp = string_value(builder, cmp)?;
-    record_value(
-        builder,
-        &["op", "left", "cmp", "right"],
-        &[op, left, cmp, right],
-    )
+/// Parses `"[{index}].{field}"`; malformed paths are an internal invariant.
+fn parse_path(path: &str) -> Result<(i64, &str), IrError> {
+    let rest = path
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("]."))
+        .ok_or(IrError::Internal("lower: malformed reference path"))?;
+    let index = rest
+        .0
+        .parse::<i64>()
+        .map_err(|_| IrError::Internal("lower: malformed reference index"))?;
+    Ok((index, rest.1))
 }

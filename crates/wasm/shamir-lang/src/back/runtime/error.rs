@@ -2,7 +2,7 @@ use wasm_encoder::{BlockType, Function, Instruction, ValType};
 
 use thiserror::Error;
 
-use super::layout::LayoutError;
+use super::mem::layout::LayoutError;
 use crate::back::emit::HelperOrderError;
 
 /// Errors raised while assembling the M1 runtime module.
@@ -25,6 +25,20 @@ pub enum RuntimeError {
     Layout(#[from] LayoutError),
     #[error("helper dependency order rejected")]
     HelperOrder(#[from] HelperOrderError),
+}
+
+/// Raises kind 2 with the static message at `message`, then traps.
+pub(in crate::back::runtime) fn emit_raise(
+    function: &mut Function,
+    raise_index: u32,
+    message: u32,
+    message_len: u32,
+) {
+    function.instruction(&Instruction::I32Const(2));
+    function.instruction(&Instruction::I32Const(message as i32));
+    function.instruction(&Instruction::I32Const(message_len as i32));
+    function.instruction(&Instruction::Call(raise_index));
+    function.instruction(&Instruction::Unreachable);
 }
 
 /// `(kind:i32,ptr:i32,len:i32) -> ()`; validates the full pointer range against

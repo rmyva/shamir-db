@@ -53,7 +53,7 @@ condition сравнивающая вычисленное значение)` и�
 - TS e2e: из `crates/shamir-client-ts` — если release `shamir-server`
   бинарник уже свежий (проверь mtime, возможно уже собран из Epic01/D) —
   просто `npm test`; если stale — собери
-  `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target cargo build --release -p
+  `CARGO_TARGET_DIR=$DEV\.cargo-target cargo build --release -p
   shamir-server` сначала (может занять несколько минут, это ожидаемо).
 - `cargo fmt`/`cargo clippy -- -D warnings` на затронутых Rust-крейтах.
 - `npx tsc --noEmit` на TS.

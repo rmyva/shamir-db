@@ -17,12 +17,13 @@ use shamir_transport_tcp::framing::MAX_FRAME_SIZE_DEFAULT;
 use shamir_transport_tcp::tls::{
     extract_tls_exporter, make_client_config_app_authenticated, AppLayerServerAuth,
 };
+use shamir_types::core::own_frame::on_heap;
 
 use super::binding::ChannelBinding;
 use super::dial::{connect_tcp, mark_phase, Dialed};
-use super::token::{build_connector, parse_server_name, TokenTrust};
 use super::write_sink::WriteSink;
 use super::ws_stream::WsByteStream;
+use super::{build_connector, parse_server_name, WssTrust};
 use crate::client::session::entry::{PHASE_TCP, PHASE_TLS};
 use crate::error::ClientError;
 
@@ -83,7 +84,7 @@ pub(crate) async fn dial_ws_native(
         .map_err(|e| ClientError::tls("server name", e))?;
     let tcp = connect_tcp(addr, connect_timeout).await?;
     mark_phase(phase, PHASE_TLS);
-    let tls = connector.connect(tls_name, tcp).await?;
+    let tls = on_heap(|| connector.connect(tls_name, tcp)).await?;
     let exporter =
         extract_tls_exporter(&tls).map_err(|e| ClientError::tls("TLS exporter unavailable", e))?;
 
@@ -92,7 +93,7 @@ pub(crate) async fn dial_ws_native(
     let config = WebSocketConfig::default()
         .max_message_size(Some(wire_ceiling))
         .max_frame_size(Some(wire_ceiling));
-    let (ws, _response) = client_async_with_config(request, tls, Some(config))
+    let (ws, _response) = on_heap(|| client_async_with_config(request, tls, Some(config)))
         .await
         .map_err(upgrade_error)?;
 
@@ -104,8 +105,8 @@ pub(crate) async fn dial_ws_native(
     })
 }
 
-/// TCP connect → TLS (ordinary certificate check against `trust` — the same
-/// WebPKI/PEM trust plumbing as the token transports) → WebSocket upgrade
+/// TCP connect → TLS (ordinary certificate check against `trust` — the
+/// same WebPKI/PEM trust plumbing as the browser session WSS) → WebSocket upgrade
 /// (`GET /shamir/v1/browser`, subprotocol `shamir-v1`, `Origin` header) →
 /// byte-stream adapter → split. The browser profile has no TLS exporter: the
 /// channel binding is (WebSocket, TlsNoExport, zeros), and the exporter is
@@ -116,7 +117,7 @@ pub(crate) async fn dial_ws_browser(
     addr: SocketAddr,
     server_name: &str,
     origin: &str,
-    trust: &TokenTrust,
+    trust: &WssTrust,
     connect_timeout: Option<std::time::Duration>,
     phase: Option<&AtomicU8>,
 ) -> Result<Dialed<ReadHalf<WsByteStream<TlsStream<TcpStream>>>>, ClientError> {
@@ -125,8 +126,7 @@ pub(crate) async fn dial_ws_browser(
     let tls_name = parse_server_name(server_name)?;
     let tcp = connect_tcp(addr, connect_timeout).await?;
     mark_phase(phase, PHASE_TLS);
-    let tls = connector
-        .connect(tls_name, tcp)
+    let tls = on_heap(|| connector.connect(tls_name, tcp))
         .await
         .map_err(|e| ClientError::tls("browser ws connect", e))?;
 
@@ -135,7 +135,7 @@ pub(crate) async fn dial_ws_browser(
     let config = WebSocketConfig::default()
         .max_message_size(Some(wire_ceiling))
         .max_frame_size(Some(wire_ceiling));
-    let (ws, _response) = client_async_with_config(request, tls, Some(config))
+    let (ws, _response) = on_heap(|| client_async_with_config(request, tls, Some(config)))
         .await
         .map_err(upgrade_error)?;
 

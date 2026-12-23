@@ -145,7 +145,6 @@ not duplicate them in application rules. See [§10 of the operations guide](../d
 
 ## See also
 
-* [Token API operator guide](../docs/guide-docs/guide/token-api.md) — listener setup and token administration.
 * `docs/dev-artifacts/ops/CAPACITY_PLANNING.md` — sizing reference: per-unit RAM,
   CPU costs, disk growth rates, recommended VM sizes.
 * `docs/dev-artifacts/roadmap/PRODUCTION_HARDENING_ROADMAP.md` — what's still

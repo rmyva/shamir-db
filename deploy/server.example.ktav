@@ -69,17 +69,22 @@ listeners: [
     {
         kind: tcp
         addr: 0.0.0.0:7331
+        ## Key login signs the name clients dial; without it key login is
+        ## refused on this address.
+        ## authority: db.example.com:7331
         profile: tls_exporter
     }
     {
         kind: ws
         addr: 0.0.0.0:7332
+        ## authority: db.example.com:7332
         profile: tls_exporter
         path: /shamir/v1
     }
     {
         kind: ws
         addr: 0.0.0.0:7333
+        ## authority: db.example.com:7333
         profile: tls_no_export
         path: /shamir/v1/browser
         ## Browser endpoints MUST list the allowed Origin headers.
@@ -88,65 +93,6 @@ listeners: [
             https://app.example.com
         ]
     }
-    ## HTTP listener exposes REST plus /shamir/v1/ws and /shamir/v1/ws/browser.
-    ## Browser route requires Origin; empty Host allowlist rejects browser requests (400),
-    ## so the browser route is disabled until explicit canonical authorities are configured.
-    ## Authorities must be lowercase and omit scheme-default ports (80 ws, 443 wss).
-    ## Wildcard Origin entries (for example https://*.example.com) never match on kind: http;
-    ## Origin checks here use exact matching. Origin policy does not affect REST routes.
-    ## Browser ws:// is available only on loopback plaintext listeners.
-    ## HTTP REST listener. Password login is disabled unless login.enabled is true.
-    ## Login is loopback plaintext or direct TLS; external_tls describes a trusted
-    ## TLS-terminating proxy with a loopback backend and HTTPS-only Origins.
-    ## {
-    ##     kind: http
-    ##     addr: 127.0.0.1:7340
-    ##     tls: false
-    ##     ## Plaintext is loopback-only by default; remote exposure requires explicit opt-in.
-    ##     ## Remote plaintext writes additionally require allow_plaintext_write: true.
-    ##     allow_plaintext_remote: false
-    ##     allow_plaintext_write: false
-    ##     allow_self_signed: false
-    ##     ## Each request body is limited to max_request_body_bytes; shared budget is 16× the largest HTTP cap (default 256 MiB).
-    ##     ## browser_origin_allowlist is required for external_tls login; WebSocket also uses it.
-    ##     max_request_body_bytes: 16777216
-    ##     head_timeout_ms: 5000
-    ##     body_timeout_ms: 30000
-    ##     request_timeout_ms: 120000
-    ##     trusted_proxies: []
-    ##     browser_origin_allowlist: [https://app.example.com]
-    ##     host_authority_allowlist: [app.example.com]
-    ##     external_tls: false
-    ##     login: {
-    ##         enabled: false
-    ##         authority_allowlist: []
-    ##     }
-    ##     ## To enable login, select TLS or the constrained external_tls profile and set explicit policy.
-    ##     ## Each enabled HTTP listener gets its persisted listener identity from server_meta unless listener_id is supplied.
-    ##     ## Startup publishes a count-only KDF-ineligible account gauge and WARN; it never logs account identifiers.
-    ##     ## Pending challenges are volatile and discarded on restart.
-    ##     ## Login drain timing: the 5s connection drain precedes the 7s worker wait plus 2s audit allowance; the outer 10s deadline may cut it short.
-    ##     ## Late audit events are best-effort and are not guaranteed to drain.
-    ## }
-    ## Loopback direct TLS with HTTP password login; provide the top-level TLS cert/key below.
-    ## {
-    ##     kind: http
-    ##     addr: 127.0.0.1:7341
-    ##     tls: true
-    ##     allow_self_signed: false
-    ##     ## Each request body is limited to max_request_body_bytes; shared budget is 16× the largest HTTP cap (default 256 MiB).
-    ##     max_request_body_bytes: 16777216
-    ##     head_timeout_ms: 5000
-    ##     body_timeout_ms: 30000
-    ##     request_timeout_ms: 120000
-    ##     trusted_proxies: []
-    ##     browser_origin_allowlist: [https://app.example.com]
-    ##     host_authority_allowlist: [app.example.com]
-    ##     login: {
-    ##         enabled: true
-    ##         authority_allowlist: [localhost:7341]
-    ##     }
-    ## }
 ]
 
 tls: {
@@ -154,23 +100,7 @@ tls: {
     key_path:  /var/lib/shamir-db/key.pem
 }
 
-tokens: {
-    ## Login token lifetime is seconds (1..=86400); read-write login tokens are opt-in.
-    login_ttl: 86400
-    login_allow_read_write: false
-    ## Optional policy overrides; uncomment individual keys as needed.
-    ## default_ttl_days: 30
-    ## max_ttl_days: 365
-    ## max_per_user: 20
-    ## allow_self_service: true
-    ## session_max_age_hours: 24
-    ## max_sockets_per_token: 8
-    ## max_sockets_per_owner: 32
-}
-
 security: {
-    ## HTTP login hardening requires the stored KDF tuple to equal kdf_defaults.
-    login_enumeration_hardening: true
     connection: {
         ## Slow-loris timeout for `auth_init`. Real clients send within
         ## ~50 ms; 5000 ms is comfortably above network jitter.
@@ -195,6 +125,13 @@ security: {
         ## inflight / max_result — see docs/guide-docs/guide/07-operations.md).
         max_inflight_response_bytes: 268435456
     }
+    ## Optional HTTPS REST for logged-in sessions; off by default. It serves
+    ## the `tls` certificate; `authority` is the host:port clients dial.
+    ## rest_listener: {
+    ##     enabled: true
+    ##     addr: 0.0.0.0:7443
+    ##     authority: db.example.com:7443
+    ## }
 }
 
 audit: {
@@ -222,4 +159,10 @@ transactions: {
     max_visibility_wait_ms: 30000
     allow_strict_visibility_wait: true
     read_visibility_timeout_ms: 5000
+}
+
+## Memory of all read caches together; a table's buffer limits apply under it.
+## Default 536870912 (512 MiB); 0 turns read caching off.
+read_cache: {
+    max_bytes: 536870912
 }

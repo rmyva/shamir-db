@@ -11,25 +11,25 @@ _Агент: @fxx (max effort), 2026-07-06. Часть панели из 5 аг�
 ## 1. ОБЯЗАНЫ УЛУЧШИТЬ (перф-баги на per-op пути)
 
 **1.1 [CRITICAL] FTS/index2-запрос с пустым результатом проваливается в полный скан**
-`D:\dev\rust\shamir-db\crates\shamir-engine\src\table\read_exec.rs:344` — `if !rids_vec.is_empty() { …return }`: пустой ответ индекса (частый случай для поисковых запросов «ничего не найдено») не возвращается, а падает сквозь весь каскад планировщика в full scan, где `FilterNode::FtsMatch` брутфорсит **каждую строку** (токенизация + `to_lowercase()`-аллокации на строку, `filter_node.rs:604`). Для `VectorSimilarity` хуже: он компилируется в `FilterNode::True` (`compile.rs:123`) — пустой индекс отдаст *все* строки.
+`$REPO\crates\shamir-engine\src\table\read_exec.rs:344` — `if !rids_vec.is_empty() { …return }`: пустой ответ индекса (частый случай для поисковых запросов «ничего не найдено») не возвращается, а падает сквозь весь каскад планировщика в full scan, где `FilterNode::FtsMatch` брутфорсит **каждую строку** (токенизация + `to_lowercase()`-аллокации на строку, `filter_node.rs:604`). Для `VectorSimilarity` хуже: он компилируется в `FilterNode::True` (`compile.rs:123`) — пустой индекс отдаст *все* строки.
 Платим: O(N × tokenize) на каждый miss-запрос. **Это уже видно в собственном бенче**: `crates/shamir-engine/benches/fts_indexed.rs:200-227` — `indexed_and` (0 hits) ≈ `brute_and` (~22 ms на N=10k); комментарий бенча ошибочно утверждает «indexed avoids get_many entirely (empty rid set → early-return)» — такого early-return в коде **нет**.
 Как ускорить: различать «индекс авторитетно ответил: пусто» (→ вернуть пустой `QueryResult`) и «индекса нет» (→ fallback). Проверить, что build при CREATE INDEX синхронен (build_backend.rs) — тогда пустой ответ авторитетен.
 Выигрыш: **~400× на miss** при N=10k (22 ms → ~50 µs), растёт с N.
 
 **1.2 [HIGH] Keyset-seek (`Pagination::After`) фетчит всю полуплоскость**
-`D:\dev\rust\shamir-db\crates\shamir-engine\src\table\read_index_scan.rs:443-531`: `lookup_range(seek_key, +∞)` возвращает `BTreeSet<RecordId>` **всех** записей за ключом (`crates/shamir-index/src/legacy/sorted_index_manager.rs:546-569` — стрим собирается в set, теряя value-порядок), затем `get_many_bytes` на всё, проекция всего, полная сортировка `apply_order_by_qv`, и только потом `truncate(limit)`.
+`$REPO\crates\shamir-engine\src\table\read_index_scan.rs:443-531`: `lookup_range(seek_key, +∞)` возвращает `BTreeSet<RecordId>` **всех** записей за ключом (`crates/shamir-index/src/legacy/sorted_index_manager.rs:546-569` — стрим собирается в set, теряя value-порядок), затем `get_many_bytes` на всё, проекция всего, полная сортировка `apply_order_by_qv`, и только потом `truncate(limit)`.
 Платим: O(остаток таблицы) fetch+decode+project+sort на страницу; полная прокрутка пагинацией — O(N²). Keyset-пагинация существует ровно чтобы этого не было.
 Как ускорить: `lookup_range_first_k(name, lo, hi, k, direction)` — индекс уже упорядочен по значению; идти по стриму, отбрасывать равные seek-ключу, остановиться на limit. Убирает и сортировку, и полный фетч.
 Выигрыш: **до N/limit× на страницу** (1M строк, limit=100 → ~10 000× на ранних страницах). Бенча на keyset-seek нет вообще (см. «покрытие»).
 
 **1.3 [HIGH] UPDATE: полная де-интернизация old/new на каждую изменённую строку даже без валидаторов**
-`D:\dev\rust\shamir-db\crates\shamir-engine\src\table\write_exec.rs:521-560`: для каждой изменённой строки безусловно строятся `old_qv` (полный `record_view_to_query_value` — String-аллокация на каждый ключ + owned-значения), затем `old_qv.clone()` (глубокий клон) + оверлей — и всё это лишь чтобы вызвать `run_validators_qv`, который при нуле валидаторов мгновенно выходит (`table_manager_validators.rs:150`). DELETE-путь уже гейтится (`has_delete_validators`, строка 630), UPDATE — нет. Вдобавок при `wants_records && changed` те же байты де-интернируются **второй раз** (строки 533-538 и 580-585).
+`$REPO\crates\shamir-engine\src\table\write_exec.rs:521-560`: для каждой изменённой строки безусловно строятся `old_qv` (полный `record_view_to_query_value` — String-аллокация на каждый ключ + owned-значения), затем `old_qv.clone()` (глубокий клон) + оверлей — и всё это лишь чтобы вызвать `run_validators_qv`, который при нуле валидаторов мгновенно выходит (`table_manager_validators.rs:150`). DELETE-путь уже гейтится (`has_delete_validators`, строка 630), UPDATE — нет. Вдобавок при `wants_records && changed` те же байты де-интернируются **второй раз** (строки 533-538 и 580-585).
 Платим: 2-3 полных материализации записи на строку впустую.
 Как ускорить: hoisted `has_update_validators` (как в delete); при RETURNING переиспользовать уже построенный `old_qv`.
 Выигрыш: массовый UPDATE без валидаторов/RETURNING **~1.5-2×**; с RETURNING — минус одна материализация на строку. То же в `execute_set_tx` MERGE-ветке (строки 942-969).
 
 **1.4 [MED] Оверлейный probe аллоцирует копию ключа на каждое точечное чтение**
-`D:\dev\rust\shamir-db\crates\shamir-tx\src\versioned_overlay.rs:286-288` (`peek`), `:127-128` (`newest_visible` — две копии), `:101` (`remove`): `Bytes::copy_from_slice(key)` для сборки composite-ключа `(Bytes, u64)`. Probe стоит **перед** history на каждом `get_current_bytes`/`resolve_read`/`get_current_many`-ключе — т.е. на каждом MVCC point-read. Ирония: III.2 (`mvcc_store/mod.rs:1086-1095`) убрал ровно такую же аллокацию для `cells`, а оверлей её вернул.
+`$REPO\crates\shamir-tx\src\versioned_overlay.rs:286-288` (`peek`), `:127-128` (`newest_visible` — две копии), `:101` (`remove`): `Bytes::copy_from_slice(key)` для сборки composite-ключа `(Bytes, u64)`. Probe стоит **перед** history на каждом `get_current_bytes`/`resolve_read`/`get_current_many`-ключе — т.е. на каждом MVCC point-read. Ирония: III.2 (`mvcc_store/mod.rs:1086-1095`) убрал ровно такую же аллокацию для `cells`, а оверлей её вернул.
 Платим: +1..2 alloc + memcpy(16B) на каждое чтение.
 Как ускорить: ключ оверлея — фикс-массив `([u8;16], u64)` / `(u64,u64)` из RecordId (без heap).
 Выигрыш: −1..2 alloc/op, ~3-5% на point-read (виден в `read_path_matrix`).
@@ -50,7 +50,7 @@ _Агент: @fxx (max effort), 2026-07-06. Часть панели из 5 аг�
 ## 2. ГДЕ ОСТОРОЖНОСТЬ УПУСКАЕТ ПЕРФ (деградации под нагрузкой)
 
 **2.1 [HIGH] `MvccStore.ts_index` растёт неограниченно**
-`D:\dev\rust\shamir-db\crates\shamir-tx\src\mvcc_store\mod.rs:163` — in-memory `TreeIndex<(Reverse<ts>, Reverse<version>), ()>`; вставка на **каждую** закоммиченную версию (`:627, :726, :824, :885`, `mvcc_history.rs:320,506`), удаления **нет нигде** (grep подтверждает: только insert/query/rebuild). Vacuum/purge чистят history, а этот индекс — нет.
+`$REPO\crates\shamir-tx\src\mvcc_store\mod.rs:163` — in-memory `TreeIndex<(Reverse<ts>, Reverse<version>), ()>`; вставка на **каждую** закоммиченную версию (`:627, :726, :824, :885`, `mvcc_history.rs:320,506`), удаления **нет нигде** (grep подтверждает: только insert/query/rebuild). Vacuum/purge чистят history, а этот индекс — нет.
 Платим: ~50-64B на версию навсегда; при 5k writes/s — гигабайты в месяц, плюс деградация O(log N) по мёртвому N.
 Как ускорить: прунить в `gc_overlay_to`/vacuum/purge (range-remove по ts ≤ purge-watермark; ключи уже реверсные — диапазон хвостовой), либо периодический rebuild.
 
@@ -59,7 +59,7 @@ _Агент: @fxx (max effort), 2026-07-06. Часть панели из 5 аг�
 Как ускорить: снимать cell при vacuum tombstone-версии (когда version ≤ durable и нет снапшотов) — cold-start-путь (`seek_latest_version`) корректно обработает отсутствие cell.
 
 **2.3 [HIGH] MemBuffer: любой скан принудительно дренирует dirty на диск**
-`D:\dev\rust\shamir-db\crates\shamir-storage\src\storage_membuffer.rs:521-605`: `iter_stream`/`scan_prefix_stream`/`iter_range_stream*` сначала крутят `drain_once` до пустоты, затем читают **inner** (мимо moka). Так как `BoxRepo::MemBuffer` оборачивает *все* сторы (`crates/shamir-engine/src/repo/repo_types.rs:57-60`), под смешанной нагрузкой каждый full-scan запрос, каждый FTS-token prefix-scan (2.4) и каждый sorted-index range-scan = форс-флаш записи (read-triggered write amplification) + потеря батчинга fsync (500ms-интервал обесценивается).
+`$REPO\crates\shamir-storage\src\storage_membuffer.rs:521-605`: `iter_stream`/`scan_prefix_stream`/`iter_range_stream*` сначала крутят `drain_once` до пустоты, затем читают **inner** (мимо moka). Так как `BoxRepo::MemBuffer` оборачивает *все* сторы (`crates/shamir-engine/src/repo/repo_types.rs:57-60`), под смешанной нагрузкой каждый full-scan запрос, каждый FTS-token prefix-scan (2.4) и каждый sorted-index range-scan = форс-флаш записи (read-triggered write amplification) + потеря батчинга fsync (500ms-интервал обесценивается).
 Как ускорить: не дренировать, а мерджить снапшот dirty (маленькая сторона) поверх inner-стрима — тот же приём, что `current_stream` уже делает с overlay (`mvcc_store/mod.rs:1030-1046`).
 Выигрыш: стабильный p99 сканов под записью; меньше fsync-ов. Бенча на scan-under-writes нет (`membuffer_pump` меряет insert/get).
 

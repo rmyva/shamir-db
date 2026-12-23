@@ -1,12 +1,15 @@
 /**
- * End-to-end test for `ShamirClient.resume()` — the session-resume fast-path.
+ * End-to-end test for `ShamirClient.reconnect()` — the in-memory
+ * handle + holder reconnect fast-path (no tickets exist).
  *
- * Connects to a live shamir-server (full SCRAM handshake), obtains a
- * resumption ticket, then exercises `resume()` against the SAME server to
- * verify the real wire round-trip works end-to-end. This is the test that
- * would have caught CRIT-9 (the resume_ok response is a POSITIONAL msgpack
- * ARRAY, not a named map): any future wire-shape drift on resume_ok will
- * fail here against a real server, not just a mock.
+ * Connects to a live shamir-server (full SCRAM handshake) as the admin
+ * primary login, then reconnects against the SAME server with
+ * `reconnectState()` to verify the real wire round-trip
+ * end-to-end: the reconnect challenge/proof exchange, the generation
+ * increment, the preserved internal identity, and the fresh handle. A
+ * STALE handle (already consumed by a later reconnect) and a bogus handle
+ * must both fail with `ReconnectRequiredError` — primary login required,
+ * never a silent fallback.
  *
  * Skipped automatically when no release server binary is present
  * (SERVER_AVAILABLE from the harness).
@@ -15,7 +18,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
 import type { ShamirClient } from '../../../index.js';
-import { resume } from '../../../index.js';
+import { reconnect, ReconnectRequiredError, SessionHandle } from '../../../index.js';
 import {
   SERVER_BIN,
   SERVER_AVAILABLE,
@@ -27,14 +30,18 @@ import {
 import type { ServerHandle } from '../../e2e-harness.js';
 
 describe.skipIf(!SERVER_AVAILABLE)(
-  'e2e resume() (requires release binary)',
+  'e2e reconnect() (requires release binary)',
   () => {
     let server: ServerHandle | null = null;
     let primary: ShamirClient | null = null;
+    let staleState: ReturnType<ShamirClient['reconnectState']> | null = null;
 
     beforeAll(async () => {
       server = await startServer();
       primary = await connectAdmin(HOST, server.port);
+      // Capture BEFORE the live reconnect: after the reconnect succeeds the
+      // server invalidates this handle, which is exactly the stale case.
+      staleState = primary.reconnectState();
     }, 60_000);
 
     afterAll(async () => {
@@ -48,62 +55,61 @@ describe.skipIf(!SERVER_AVAILABLE)(
       }
     });
 
-    it('resumes a session via a real ticket against the live server', async () => {
-      // Sanity: the full-handshake connection must have yielded a ticket.
-      const ticket = primary!.resumptionTicket();
-      expect(ticket).toBeInstanceOf(Uint8Array);
-      expect(ticket!.length).toBeGreaterThan(0);
+    it('SERVER_BIN resolves to an existing release binary when the suite runs', () => {
+      expect(SERVER_BIN).toBeDefined();
+    });
 
-      // Resume using the ticket + the pinned server public key. This exercises
-      // the resume_ok positional-array decode against the real server binary.
-      const resumed = await resume({
+    it('reconnects with the in-memory reconnect state over the same listener', async () => {
+      const handle = primary!.sessionHandle();
+      const generationBefore = primary!.generation();
+      const identityBefore = primary!.sessionId();
+
+      const reconnected = await reconnect({
         host: HOST,
         port: server!.port,
-        ticket: ticket!,
-        serverPubKey: primary!.serverPubKeyPin(),
+        ...primary!.reconnectState(),
         tls: { rejectUnauthorized: false },
         origin: ORIGIN,
       });
-
       try {
-        // The resumed session must be usable: a ping round-trips through the
-        // real request loop, proving the session_id decoded from resume_ok is
-        // valid and accepted by the server.
-        const pong = await resumed.ping();
-        expect(pong).toBeDefined();
-
-        // The resumed session_id is a fresh 32-byte id issued by the server.
-        expect(resumed.sessionId()).toBeInstanceOf(Uint8Array);
-        expect(resumed.sessionId().length).toBe(32);
-
-        // server_query_version must be propagated (a v2 server advertises >= 2).
-        expect(resumed.serverQueryVersion()).toBeGreaterThanOrEqual(2);
+        // The session actually works: a real round-trip over the new socket.
+        expect(await reconnected.ping()).toBeDefined();
+        // Generation incremented exactly once by the reconnect grant.
+        expect(reconnected.generation()).toBe(generationBefore + 1n);
+        // The internal identity (activation identity) is preserved — it keys
+        // the admin HMAC and is DISTINCT from the session handle.
+        expect(Buffer.from(reconnected.sessionId()).equals(Buffer.from(identityBefore))).toBe(true);
+        // The fresh handle differs from the consumed one.
+        expect(reconnected.sessionHandle().toWireString()).not.toBe(handle.toWireString());
       } finally {
-        try { await resumed.close(); } catch { /* ok */ }
+        try { await reconnected.close(); } catch { /* ok */ }
       }
     }, 30_000);
 
-    it('resume() rejects a bogus ticket (server shuts the connection down)', async () => {
-      // A ticket that is not valid AES-256-GCM ciphertext for this server's
-      // ticket key cannot be resumed. The server shuts the socket down on
-      // resume failure (handshake.rs:602-606) rather than sending an error
-      // frame, so the client observes a transport-level rejection.
+    it('reconnect with the STALE (already consumed) handle requires primary login', async () => {
       await expect(
-        resume({
+        reconnect({
           host: HOST,
           port: server!.port,
-          ticket: new Uint8Array(96).fill(0xde), // plausible length, wrong bytes
-          serverPubKey: primary!.serverPubKeyPin(),
+          ...staleState!,
           tls: { rejectUnauthorized: false },
           origin: ORIGIN,
         }),
-      ).rejects.toThrow();
+      ).rejects.toBeInstanceOf(ReconnectRequiredError);
     }, 30_000);
 
-    // Reference the binary path so the skip reason is self-documenting when
-    // SERVER_AVAILABLE is false.
-    it.skipIf(!SERVER_AVAILABLE)('binary path sanity', () => {
-      expect(SERVER_BIN).toBeTruthy();
-    });
+    it('reconnect with a bogus/unknown handle requires primary login', async () => {
+      const bogus = SessionHandle.fromBytes(new Uint8Array(32).fill(0xde));
+      await expect(
+        reconnect({
+          host: HOST,
+          port: server!.port,
+          ...primary!.reconnectState(),
+          handle: bogus,
+          tls: { rejectUnauthorized: false },
+          origin: ORIGIN,
+        }),
+      ).rejects.toBeInstanceOf(ReconnectRequiredError);
+    }, 30_000);
   },
 );

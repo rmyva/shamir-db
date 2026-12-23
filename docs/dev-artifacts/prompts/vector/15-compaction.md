@@ -2,7 +2,7 @@
 
 # V4.2 — фоновая компакция tombstone (double-write + backfill + ArcSwap swap)
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 4.2 (#408, фаза P4). ДИЗАЙН УЖЕ НАПИСАН И УТВЕРЖДЁН:
 > `docs/dev-artifacts/design/vector-compaction.md` — прочитай его ЦЕЛИКОМ и следуй ему
 > буквально. Ниже — только акценты и требования к гейту. При расхождении

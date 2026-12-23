@@ -1,5 +1,6 @@
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier};
+use std::time::Duration;
 
 use shamir_test_diag::FlakeGuard;
 
@@ -8,6 +9,24 @@ use crate::repo::instance::support::metrics::EngineMetrics;
 use super::super::{
     ShapeCounters, ShapeRegistry, ShapeStatsSnapshot, SHAPE_ROWS_CAP, SHAPE_ROWS_LOW_WATER,
 };
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+
+impl ReleaseOnDrop {
+    fn release(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 fn key_of(tag: u64, index: u64) -> [u8; 16] {
     let mut key = [0u8; 16];
@@ -27,8 +46,7 @@ fn counted(snapshot: &ShapeStatsSnapshot) -> u64 {
 
 /// Fails unless `snapshot` is *entirely* the settled pre-reset generation
 /// described by `(old_rows, old_total, old_tracked)` or *entirely* the empty
-/// generation published by `reset`. A snapshot that mixes rows from one
-/// generation with the mirror of another fails here.
+/// generation published by `reset`. A snapshot that mixes generations fails.
 fn assert_single_generation(
     snapshot: &ShapeStatsSnapshot,
     old_rows: usize,
@@ -40,8 +58,9 @@ fn assert_single_generation(
         "row count {} exceeds the cap",
         snapshot.rows.len()
     );
-    assert!(
-        snapshot.rows.len() as u64 <= snapshot.tracked,
+    assert_eq!(
+        snapshot.rows.len() as u64,
+        snapshot.tracked,
         "rows {} exceed the tracked mirror {}",
         snapshot.rows.len(),
         snapshot.tracked
@@ -163,26 +182,69 @@ fn concurrent_records_at_cap_keep_accounting_invariant() {
 }
 
 #[test]
-fn reset_during_reserved_insert_keeps_the_cap() {
-    let registry = ShapeRegistry::new();
+fn snapshot_excludes_a_reserved_row_until_it_is_copied() {
+    let registry = Arc::new(ShapeRegistry::new());
     let (ready_tx, ready_rx) = mpsc::channel::<()>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
-    let parked_registry = &registry;
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(move || {
-            // Parked *after* the slot reservation, *before* the map insert.
-            parked_registry.record_paused(key_of(u64::MAX, 0), 1, false, || {
-                ready_tx.send(()).expect("handshake: recorder parked");
-                go_rx.recv().expect("handshake: recorder released");
-            });
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let parked_registry = Arc::clone(&registry);
+    let mut release = ReleaseOnDrop(Some(go_tx));
+    let worker = std::thread::spawn(move || {
+        parked_registry.record_paused(key_of(20, 0), 1, false, || {
+            ready_tx.send(()).expect("handshake: recorder parked");
+            go_rx
+                .recv_timeout(HANDSHAKE_TIMEOUT)
+                .expect("handshake: recorder released");
         });
-        ready_rx
-            .recv()
-            .expect("recorder reached the reserve-insert window");
-        registry.reset();
-        go_tx.send(()).expect("release the parked recorder");
-        worker.join().expect("parked recorder");
+        done_tx.send(()).expect("handshake: recorder completed");
     });
+    ready_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("recorder reached the reserve-insert window");
+
+    let parked = registry.snapshot();
+    assert!(parked.rows.is_empty());
+    assert_eq!(parked.tracked, 0);
+    assert_eq!(registry.tracked(), 1);
+
+    release.release();
+    done_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("recorder completed after release");
+    drop(worker);
+
+    let inserted = registry.snapshot();
+    assert_eq!(inserted.rows.len(), 1);
+    assert_eq!(inserted.tracked, 1);
+}
+
+#[test]
+fn reset_during_reserved_insert_keeps_the_cap() {
+    let registry = Arc::new(ShapeRegistry::new());
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let parked_registry = Arc::clone(&registry);
+    let mut release = ReleaseOnDrop(Some(go_tx));
+    let worker = std::thread::spawn(move || {
+        // Parked *after* the slot reservation, *before* the map insert.
+        parked_registry.record_paused(key_of(u64::MAX, 0), 1, false, || {
+            ready_tx.send(()).expect("handshake: recorder parked");
+            go_rx
+                .recv_timeout(HANDSHAKE_TIMEOUT)
+                .expect("handshake: recorder released");
+        });
+        done_tx.send(()).expect("handshake: recorder completed");
+    });
+    ready_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("recorder reached the reserve-insert window");
+    registry.reset();
+    release.release();
+    done_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("recorder completed after release");
+    drop(worker);
 
     // The stray insert landed in the discarded state, so the live state is
     // free to take a full cap of brand-new keys.
@@ -201,12 +263,12 @@ fn reset_during_reserved_insert_keeps_the_cap() {
 /// mutant: a snapshot that re-loads the state after the pause, or one that
 /// reads `other` from the live generation, would mix generations. The
 /// snapshot is parked — via [`ShapeRegistry::snapshot_paused`] — after its row
-/// copy and before its `(other)`/mirror reads, the reset publishes a fresh
+/// copy and before its `(other)` reads, the reset publishes a fresh
 /// state in that window, and the returned snapshot must still be *exactly*
 /// the pinned old generation.
 #[test]
 fn snapshot_during_reset_is_internally_consistent() {
-    let registry = ShapeRegistry::new();
+    let registry = Arc::new(ShapeRegistry::new());
     registry.record(key_of(5, 0), 3, false);
     registry.record(key_of(5, 1), 4, false);
 
@@ -218,29 +280,37 @@ fn snapshot_during_reset_is_internally_consistent() {
 
     let (ready_tx, ready_rx) = mpsc::channel::<()>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
-    let parked_registry = &registry;
-    let parked = std::thread::scope(|scope| {
-        let worker = scope.spawn(move || {
-            parked_registry.snapshot_paused(|| {
-                ready_tx.send(()).expect("handshake: snapshot parked");
-                go_rx.recv().expect("handshake: snapshot released");
-            })
+    let (done_tx, done_rx) = mpsc::channel::<ShapeStatsSnapshot>();
+    let parked_registry = Arc::clone(&registry);
+    let mut release = ReleaseOnDrop(Some(go_tx));
+    let worker = std::thread::spawn(move || {
+        let snapshot = parked_registry.snapshot_paused(|| {
+            ready_tx.send(()).expect("handshake: snapshot parked");
+            go_rx
+                .recv_timeout(HANDSHAKE_TIMEOUT)
+                .expect("handshake: snapshot released");
         });
-        ready_rx
-            .recv()
-            .expect("snapshot reached the post-copy window");
-
-        // The snapshot has already copied its rows and nothing has moved
-        // yet: the live generation still holds exactly the two settled rows.
-        let before = registry.snapshot();
-        assert_eq!(before.rows.len(), 2);
-        assert_eq!(counted(&before), 2);
-        assert_eq!(before.tracked, 2);
-
-        registry.reset();
-        go_tx.send(()).expect("release the parked snapshot");
-        worker.join().expect("parked snapshot")
+        done_tx
+            .send(snapshot)
+            .expect("handshake: snapshot completed");
     });
+    ready_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("snapshot reached the post-copy window");
+
+    // The snapshot has already copied its rows and nothing has moved
+    // yet: the live generation still holds exactly the two settled rows.
+    let before = registry.snapshot();
+    assert_eq!(before.rows.len(), 2);
+    assert_eq!(counted(&before), 2);
+    assert_eq!(before.tracked, 2);
+
+    registry.reset();
+    release.release();
+    let parked = done_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("parked snapshot completed after release");
+    drop(worker);
 
     // Not a mix: the parked snapshot pinned the old generation before the
     // reset, so every part of it is the old generation.
@@ -256,17 +326,12 @@ fn snapshot_during_reset_is_internally_consistent() {
     assert_eq!(after.tracked, 0);
 }
 
-/// mutant: `ShapeState::snapshot_with` copying the rows and then reading
-/// `(other)` without taking the cold-path guard (delete `acquire_exclusive`,
-/// or force it to return `true`): the trim then runs inside the parked window,
-/// evicts rows behind the copy's back and folds them into `(other)`, so
-/// `counted` exceeds the records and the parked copy no longer holds a full
-/// cap of rows. The seam and the guard land together, so the parent of this
-/// change cannot compile this test; the guard-free variant of it fails here.
+/// Reservation hook: the trim pauses after its first eviction while holding
+/// the exclusive guard, permitting a snapshot of the partially evicted rows.
 #[test]
-fn snapshot_during_trim_counts_each_execution_once() {
-    let guard = FlakeGuard::new("snapshot_during_trim_counts_each_execution_once");
-    let registry = ShapeRegistry::new();
+fn snapshot_during_real_trim_has_exact_row_count() {
+    let guard = FlakeGuard::new("snapshot_during_real_trim_has_exact_row_count");
+    let registry = Arc::new(ShapeRegistry::new());
     for index in 0..SHAPE_ROWS_CAP as u64 {
         registry.record(key_of(u64::MAX, index), 7, false);
     }
@@ -278,83 +343,149 @@ fn snapshot_during_trim_counts_each_execution_once() {
 
     let (ready_tx, ready_rx) = mpsc::channel::<()>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
-    let parked_registry = &registry;
-    let parked = std::thread::scope(|scope| {
-        let worker = scope.spawn(move || {
-            // Parked *after* the row copy, *before* the `(other)` read.
-            parked_registry.snapshot_paused(|| {
-                ready_tx.send(()).expect("handshake: snapshot parked");
-                go_rx.recv().expect("handshake: snapshot released");
-            })
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let parked_registry = Arc::clone(&registry);
+    let mut release = ReleaseOnDrop(Some(go_tx));
+    let worker = std::thread::spawn(move || {
+        parked_registry.trim_paused(move || {
+            ready_tx
+                .send(())
+                .expect("handshake: trim parked mid-eviction");
+            go_rx
+                .recv_timeout(HANDSHAKE_TIMEOUT)
+                .expect("handshake: trim released");
         });
-        ready_rx
-            .recv()
-            .expect("snapshot reached the post-copy window");
-
-        // At the cap this folds into `(other)` and asks for a trim. The
-        // snapshot holds the guard, so the trim is suppressed and nothing
-        // is evicted behind the parked copy's back.
-        registry.record(key_of(1, 0), 11, false);
-
-        go_tx.send(()).expect("release the parked snapshot");
-        worker.join().expect("parked snapshot")
+        done_tx.send(()).expect("handshake: trim completed");
     });
+    ready_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("trim reached its first eviction");
 
-    guard.mark("parked snapshot joined");
-    // Each execution counted exactly once, and the suppressed trim left every
-    // row in place.
-    assert_eq!(counted(&parked), SHAPE_ROWS_CAP as u64 + 1);
-    assert_eq!(parked.rows.len(), SHAPE_ROWS_CAP);
-    assert!(
-        parked.rows.len() as u64 <= parked.tracked,
-        "rows {} exceed the tracked mirror {}",
-        parked.rows.len(),
-        parked.tracked
-    );
-    guard.note("parked rows", parked.rows.len().to_string());
-    guard.note(
-        "parked other executions",
-        parked.other.executions.to_string(),
-    );
+    // The real trim has removed and folded one row, and is paused BEFORE it
+    // releases that row's reservation while still holding the exclusion
+    // guard: the reservation mirror still reads the full cap, the copied
+    // rows are one fewer. Rows plus `(other)` still cover the full cap and
+    // `tracked` is the copied row count, not the reservation mirror.
+    let during_trim = registry.snapshot();
+    assert_eq!(registry.tracked(), SHAPE_ROWS_CAP);
+    assert_eq!(during_trim.rows.len() as u64, during_trim.tracked);
+    assert_eq!(counted(&during_trim), SHAPE_ROWS_CAP as u64);
+    assert_eq!(during_trim.rows.len(), SHAPE_ROWS_CAP - 1);
 
-    // Guard released: the deferred trim runs and shrinks the map.
-    registry.record(key_of(1, 1), 13, false);
+    release.release();
+    done_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("trim completed after release");
+    drop(worker);
+
     let snapshot = registry.snapshot();
-    guard.mark("deferred trim observed");
-    assert_eq!(counted(&snapshot), SHAPE_ROWS_CAP as u64 + 2);
+    guard.mark("trim completed");
+    assert_eq!(counted(&snapshot), SHAPE_ROWS_CAP as u64);
+    assert_eq!(snapshot.rows.len() as u64, snapshot.tracked);
     assert!(snapshot.rows.len() <= SHAPE_ROWS_CAP);
     assert!(snapshot.rows.len() <= SHAPE_ROWS_LOW_WATER);
-    assert!(
-        snapshot.rows.len() as u64 <= snapshot.tracked,
-        "rows {} exceed the tracked mirror {}",
-        snapshot.rows.len(),
-        snapshot.tracked
-    );
     guard.mark("count-once and deferred-trim assertions held");
     guard.note("rows after trim", snapshot.rows.len().to_string());
     guard.note("other executions", snapshot.other.executions.to_string());
 }
 
 #[test]
-fn reset_discards_a_pinned_reservation_not_the_live_slot() {
-    let registry = ShapeRegistry::new();
+fn snapshot_during_trim_counts_each_execution_once() {
+    let guard = FlakeGuard::new("snapshot_during_trim_counts_each_execution_once");
+    let registry = Arc::new(ShapeRegistry::new());
+    for index in 0..SHAPE_ROWS_CAP as u64 {
+        registry.record(key_of(u64::MAX, index), 7, false);
+    }
+    let at_cap = registry.snapshot();
+    assert_eq!(at_cap.rows.len(), SHAPE_ROWS_CAP);
+    assert_eq!(counted(&at_cap), SHAPE_ROWS_CAP as u64);
+    guard.mark("registry filled to the cap, no trim yet");
+    guard.note("rows at cap", at_cap.rows.len().to_string());
+
     let (ready_tx, ready_rx) = mpsc::channel::<()>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
-    let parked_registry = &registry;
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(move || {
-            parked_registry.record_paused(key_of(u64::MAX, 2), 1, false, || {
-                ready_tx.send(()).expect("handshake: recorder parked");
-                go_rx.recv().expect("handshake: recorder released");
-            });
+    let (done_tx, done_rx) = mpsc::channel::<ShapeStatsSnapshot>();
+    let parked_registry = Arc::clone(&registry);
+    let mut release = ReleaseOnDrop(Some(go_tx));
+    let worker = std::thread::spawn(move || {
+        let snapshot = parked_registry.snapshot_paused(|| {
+            ready_tx
+                .send(())
+                .expect("handshake: snapshot parked after row copy");
+            go_rx
+                .recv_timeout(HANDSHAKE_TIMEOUT)
+                .expect("handshake: snapshot released");
         });
-        ready_rx
-            .recv()
-            .expect("recorder reached the reserve-insert window");
-        registry.reset();
-        go_tx.send(()).expect("release the parked recorder");
-        worker.join().expect("parked recorder");
+        done_tx
+            .send(snapshot)
+            .expect("handshake: snapshot completed");
     });
+    ready_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("snapshot reached the post-copy window");
+    guard.mark("snapshot parked after copying the capped rows");
+
+    registry.record(key_of(u64::MAX, SHAPE_ROWS_CAP as u64), 7, false);
+    guard.mark("one overflow execution recorded while snapshot held the guard");
+    release.release();
+    let parked = done_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("parked snapshot completed after release");
+    drop(worker);
+
+    assert_eq!(counted(&parked), SHAPE_ROWS_CAP as u64 + 1);
+    assert_eq!(parked.rows.len(), SHAPE_ROWS_CAP);
+    assert_eq!(parked.rows.len() as u64, parked.tracked);
+    guard.mark("parked snapshot counted the overflow execution exactly once");
+    guard.note("parked rows", parked.rows.len().to_string());
+    guard.note("parked tracked", parked.tracked.to_string());
+
+    registry.record(key_of(u64::MAX, SHAPE_ROWS_CAP as u64 + 1), 7, false);
+    let after_deferred_trim = registry.snapshot();
+    assert_eq!(counted(&after_deferred_trim), SHAPE_ROWS_CAP as u64 + 2);
+    assert!(after_deferred_trim.rows.len() <= SHAPE_ROWS_CAP);
+    assert!(after_deferred_trim.rows.len() <= SHAPE_ROWS_LOW_WATER);
+    assert_eq!(
+        after_deferred_trim.rows.len() as u64,
+        after_deferred_trim.tracked
+    );
+    guard.mark("deferred trim completed and both overflow executions were counted once");
+    guard.note(
+        "rows after deferred trim",
+        after_deferred_trim.rows.len().to_string(),
+    );
+    guard.note(
+        "other executions after deferred trim",
+        after_deferred_trim.other.executions.to_string(),
+    );
+}
+
+#[test]
+fn reset_discards_a_pinned_reservation_not_the_live_slot() {
+    let registry = Arc::new(ShapeRegistry::new());
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let parked_registry = Arc::clone(&registry);
+    let mut release = ReleaseOnDrop(Some(go_tx));
+    let worker = std::thread::spawn(move || {
+        parked_registry.record_paused(key_of(u64::MAX, 2), 1, false, || {
+            ready_tx.send(()).expect("handshake: recorder parked");
+            go_rx
+                .recv_timeout(HANDSHAKE_TIMEOUT)
+                .expect("handshake: recorder released");
+        });
+        done_tx.send(()).expect("handshake: recorder completed");
+    });
+    ready_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("recorder reached the reserve-insert window");
+    registry.reset();
+    release.release();
+    done_rx
+        .recv_timeout(HANDSHAKE_TIMEOUT)
+        .expect("recorder completed after release");
+    drop(worker);
 
     for index in 0..3u64 {
         registry.record(key_of(6, index), 1, false);
@@ -412,7 +543,8 @@ fn panic_in_the_snapshot_seam_releases_the_guard() {
     guard.note("other executions", snapshot.other.executions.to_string());
 }
 
-/// mutant: a gauge that counts the `(other)` fold as an extra row (or `tracked() + 1`) — the folded executions are non-zero here, so the equality fails.
+/// The reservation gauge excludes the `(other)` fold, even when it is non-zero.
+/// The engine snapshot gauge must source that reservation/capacity mirror.
 #[test]
 fn shapes_tracked_gauge_excludes_the_other_fold() {
     let guard = FlakeGuard::new("shapes_tracked_gauge_excludes_the_other_fold");
@@ -428,12 +560,13 @@ fn shapes_tracked_gauge_excludes_the_other_fold() {
         snapshot.other.executions > 0,
         "the (other) fold is empty, so this test is vacuous"
     );
-    assert_eq!(metrics.shape_stats().tracked(), snapshot.rows.len());
-    assert_eq!(
-        metrics.snapshot().shapes_tracked,
-        snapshot.rows.len() as u64
-    );
-    guard.mark("the shapes_tracked gauge equals the live row count");
+    assert_eq!(snapshot.rows.len() as u64, snapshot.tracked);
+    assert!(snapshot.rows.len() <= SHAPE_ROWS_CAP);
+    let reservations = metrics.shape_stats().tracked();
+    assert!(reservations <= SHAPE_ROWS_CAP);
+    assert_eq!(reservations, snapshot.rows.len());
+    assert_eq!(metrics.snapshot().shapes_tracked, reservations as u64);
+    guard.mark("the shapes_tracked gauge equals the reservation count");
     guard.note("rows", snapshot.rows.len().to_string());
     guard.note("other executions", snapshot.other.executions.to_string());
 }

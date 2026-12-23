@@ -2,7 +2,7 @@
 
 # V4.3 — бенчи bulk-load и компакции + отчёт
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 4.3 (#409, фаза P4, последний). Бенчи + отчёт для двух
 > возможностей P4: батчевый bulk-load (`upsert_batch`, #395) и фоновая
 > компакция (#408). НЕ трогай прод-код — только новый бенч + отчёт + Cargo.toml.
@@ -52,11 +52,11 @@
 
 ## Прогон (изоляция кэша — ОБЯЗАТЕЛЬНО)
 ```
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench \
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench \
   cargo bench -p shamir-engine --bench vector_bulk_compaction
 ```
 QUICK-default, НЕ BENCH_FULL. Убедись что отрабатывает за секунды; приложи вывод.
-ВНИМАНИЕ: путь CARGO_TARGET_DIR пиши через forward-slash (`D:/dev/...`) — в
+ВНИМАНИЕ: путь CARGO_TARGET_DIR пиши через forward-slash (`X:/...`) — в
 bash backslashes съедаются и ломают сборку.
 
 ## Дисциплина + гейт

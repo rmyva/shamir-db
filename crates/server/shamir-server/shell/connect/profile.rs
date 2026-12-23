@@ -51,12 +51,12 @@ pub(in crate::shell) struct Profile {
     pub(in crate::shell) transport: String,
     /// Required for SCRAM only; printable and separator-free when present.
     pub(in crate::shell) username: Option<String>,
+    /// Optional auth-key id for key login; 1..=64 ASCII alnum/`-`/`_`.
+    pub(in crate::shell) kid: Option<String>,
     /// Captured `SHA256(server_pub_key)` hex pin, required for SCRAM.
     pub(in crate::shell) pin: Option<String>,
     /// Optional TLS SNI override, hostname form.
     pub(in crate::shell) sni: Option<String>,
-    /// Optional CA PEM path, used only for token transports.
-    pub(in crate::shell) ca_path: Option<PathBuf>,
     /// Optional routing database: plain, separator-free name — never a
     /// URL and never a header secret.
     pub(in crate::shell) database: Option<String>,
@@ -67,7 +67,6 @@ const PROFILE_SUFFIX: &str = ".ktav";
 const MAX_NAME_LEN: usize = 64;
 const MAX_ADDRESS_LEN: usize = 255;
 const MAX_HOST_LEN: usize = 255;
-const MAX_PATH_LEN: usize = 1024;
 const MAX_PROFILE_BYTES: usize = 16 * 1024;
 
 /// Loads a profile by name from the verified default directory.
@@ -206,9 +205,8 @@ fn validate_fields(profile: &Profile) -> Result<(), ShellError> {
     if let Some(sni) = profile.sni.as_deref() {
         validate_hostname(sni)?;
     }
-    if let Some(ca_path) = profile.ca_path.as_deref() {
-        let path = ca_path.to_string_lossy();
-        validate_scalar(&path, MAX_PATH_LEN)?;
+    if let Some(kid) = profile.kid.as_deref() {
+        fields::validate_kid(kid)?;
     }
     if let Some(database) = profile.database.as_deref() {
         validate_database(database)?;
@@ -222,8 +220,6 @@ pub(in crate::shell::connect) enum Transport {
     TlsTcp,
     Ipc,
     NativeWss,
-    TokenRest,
-    TokenWss,
     Plaintext,
 }
 
@@ -240,8 +236,6 @@ impl Profile {
             "tls" | "tls-tcp" | "tcp-tls" => Ok(Transport::TlsTcp),
             "ipc" | "local" | "unix" | "pipe" => Ok(Transport::Ipc),
             "wss" | "native-wss" => Ok(Transport::NativeWss),
-            "https" | "rest" | "token-rest" => Ok(Transport::TokenRest),
-            "token-wss" => Ok(Transport::TokenWss),
             _ => Err(ShellError::Unsupported),
         }
     }
@@ -273,6 +267,9 @@ impl Profile {
 /// Parse verified bytes, collapsing parser failures without exposing input.
 fn parse_profile(bytes: Zeroizing<Vec<u8>>) -> Result<Profile, ShellError> {
     let text = std::str::from_utf8(&bytes).map_err(|_| ShellError::InvalidProfile)?;
+    if let Some(field) = fields::obsolete_field(text) {
+        return Err(ShellError::ObsoleteProfileField(field));
+    }
     let profile: Profile = ktav::from_str(text).map_err(|_| ShellError::InvalidProfile)?;
     validate_fields(&profile)?;
     Ok(profile)
@@ -375,12 +372,10 @@ fn open_verified_dir(root: &Path) -> Result<std::os::fd::OwnedFd, ShellError> {
     // NOTE: `Mode` bitflag `BitOr` is not `const`, so the mask is built
     // in an ordinary expression instead of a `const` item.
     let dir_mode = Mode::RUSR | Mode::WUSR | Mode::XUSR;
-
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let euid = geteuid().as_raw();
     let components = unix_components(root)?;
     let last = components.len() - 1;
-
     let mut fd = openat(rustix::fs::CWD, "/", dir_flags, Mode::empty())
         .map_err(|_| ShellError::InsecureProfile)?;
     for (index, component) in components.iter().enumerate() {
@@ -998,3 +993,7 @@ fn verified_dir_names(root: &Path) -> Result<Vec<String>, ShellError> {
     drop(handles);
     Ok(names)
 }
+mod fields;
+
+#[cfg(test)]
+mod hostile_tests;

@@ -32,4 +32,4 @@ pub use version_entry::VersionEntry;
 #[cfg(test)]
 pub(crate) use store::decode_ts_key;
 pub(crate) use store::ts_key;
-use store::RecordCell;
+use write_receipt::record_cell::RecordCell;

@@ -6,7 +6,7 @@ use crate::base_index::sorted_index_definition::SORTED_TAG;
 use shamir_storage::error::DbResult;
 use shamir_types::core::interner::InternerKey;
 use shamir_types::core::sort_codec;
-use shamir_types::record_view::{RecordRef, ScalarRef};
+use shamir_types::record_view::{Kind, RecordRef, ScalarRef};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
 
@@ -129,6 +129,11 @@ pub fn decode_covering_projection(value: &[u8]) -> Option<(u64, Vec<(String, Inn
         return None;
     }
     let version = u64::from_le_bytes(value[..8].try_into().ok()?);
+    let body_len = value.len() - 8;
+    let scanned_len = crate::msgpack_scan::scan_first_value(&value[8..]).ok()?;
+    if scanned_len != body_len {
+        return None;
+    }
     let projection: Vec<(String, InnerValue)> = rmp_serde::from_slice(&value[8..]).ok()?;
     Some((version, projection))
 }
@@ -141,9 +146,8 @@ pub fn decode_covering_projection(value: &[u8]) -> Option<(u64, Vec<(String, Inn
 /// Reads the scalar via `RecordRef::scalar_at` and dispatches to the
 /// SAME `sort_codec::encode_*` primitives the base_index `&InnerValue` path
 /// used. `scalar_at` yields exactly {Null, Bool, Int, F64, Str, Bin} for
-/// comparable scalars and `None` for Dec/Big/containers/absent —
-/// byte-identical to the previous `resolve_path_ref` + InnerValue match,
-/// including all the skip cases.
+/// comparable scalars and `None` for Dec/Big/containers/absent. A big
+/// integer within `u64` is encoded as the number it is.
 pub(super) fn extract_and_encode(
     rec: &(impl RecordRef + ?Sized),
     field_path: &[u64],
@@ -151,7 +155,7 @@ pub(super) fn extract_and_encode(
     let ipath: SmallVec<[InternerKey; 4]> =
         field_path.iter().map(|&id| InternerKey::new(id)).collect();
     let Some(sr) = rec.scalar_at(&ipath) else {
-        return Ok(None);
+        return Ok(encode_big(rec, &ipath));
     };
     let mut buf = Vec::with_capacity(16);
     match sr {
@@ -167,6 +171,23 @@ pub(super) fn extract_and_encode(
         ScalarRef::Bin(b) => sort_codec::encode_bytes(&mut buf, b),
     }
     Ok(Some(buf))
+}
+
+/// The sort key of an integer no `ScalarRef` carries, as seek keys encode it.
+fn encode_big(rec: &(impl RecordRef + ?Sized), path: &[InternerKey]) -> Option<Vec<u8>> {
+    if rec.present_kind_at(path) != Some(Kind::NonComparable) {
+        return None;
+    }
+    let InnerValue::Big(big) = rec.materialize_at(path)? else {
+        return None;
+    };
+    let mut buf = Vec::with_capacity(16);
+    if let Ok(int) = i64::try_from(&big) {
+        sort_codec::encode_i64(&mut buf, int);
+    } else {
+        sort_codec::encode_u64(&mut buf, u64::try_from(&big).ok()?);
+    }
+    Some(buf)
 }
 
 /// The encoded-value slice of a sorted-index physical key

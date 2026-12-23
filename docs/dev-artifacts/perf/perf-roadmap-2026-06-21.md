@@ -162,7 +162,7 @@ benchmark scaffolding the larger campaigns (drainer cursor, single-pass FieldInd
   prefix. (2) Rewrite the cursor loop. (3) Confirm fjall `keyspace.range` yields lexicographic
   (LSM) order — resolve the `storage_fjall.rs:390` "order not guaranteed" comment (the comment
   refers to `iter`, range is sorted; verify). (4) Bench: add a 50k-row shared-prefix case to
-  `store_raw.rs`; `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-storage --bench store_raw --features fjall`.
+  `store_raw.rs`; `CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-storage --bench store_raw --features fjall`.
 - **Gate:** `./scripts/test.sh -p shamir-storage --full`.
 
 ### Op B — Interner reverse-spine de-clone *(ROI 70)*

@@ -14,9 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shamir_client::Client;
-use shamir_db::engine::tx::ReplicatedEvent;
 use shamir_db::ShamirDb;
+use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::repl::{ReplRequest, ReplResponse};
+use shamir_query_types::wire::replicated::ReplicatedEvent as WireReplicatedEvent;
 use shamir_server::replication_seed::Manifest;
 
 use super::super::harness::child;
@@ -247,8 +248,8 @@ async fn seed_e2e_b_second_crash_reseeds_and_equal_horizon_continues_body() {
     };
     assert_eq!(gap_at, None);
     assert_eq!(current_version, horizon);
-    let events: Vec<ReplicatedEvent> =
-        rmp_serde::from_slice(&events).expect("decode empty Pull event bytes");
+    let events: Vec<WireReplicatedEvent> =
+        wire_decode(&events).expect("decode empty Pull event bytes as numeric frames");
     assert!(events.is_empty(), "no events exist beyond equal horizon");
     assert_eq!(follower::bookmark(&home2).await, horizon);
 

@@ -21,6 +21,7 @@ fn sample_event(commit_version: u64) -> ChangesSinceEvent {
         actor: shamir_types::access::Actor::User(42),
         timestamp_ns: BIG,
         changes: vec![ChangesSinceRecordChange {
+            incarnation: None,
             table: "items".into(),
             key: vec![0u8, 1, 2, 3],
             op: ChangeOpKind::Put,
@@ -151,9 +152,8 @@ fn dto_serialization_matches_the_server_adapters_exactly() {
 
 #[test]
 fn from_query_value_accepts_decimal_string_positions_above_i64_max() {
-    // QueryValue promotes integers above i64::MAX to `Big`, which
-    // serializes as a decimal string. `from_query_value` must parse that
-    // form back into exact u64s.
+    // QueryValue promotes integers above i64::MAX to `Big`.
+    // `from_query_value` must read it back into exact u64s.
     let high = 9_223_372_036_854_775_809u64; // i64::MAX + 2
     let mut payload = shamir_types::types::common::TMap::default();
     payload.insert(

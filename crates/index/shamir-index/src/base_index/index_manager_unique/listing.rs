@@ -1,6 +1,7 @@
 use crate::base_index::index_definition::IndexDefinition;
 use crate::base_index::index_keys::{build_index_key, build_index_key_from_record};
 use crate::base_index::index_manager::IndexManager;
+use crate::model::identity::identity_bytes::INLINE_MAX;
 use bytes::Bytes;
 use shamir_storage::error::DbResult;
 use shamir_types::record_view::RecordRef;
@@ -31,6 +32,73 @@ impl IndexManager {
             }
         }
         keys
+    }
+
+    /// Probe the committed unique posting for one named unique index and one
+    /// encoded record, returning the durable owner (if any) together with the
+    /// exact posting-key bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Err(DbError::NotFound)` — no unique index definition exists under
+    ///   `name_interned`.
+    /// - `Ok(None)` — the record does not populate this index's paths (or its
+    ///   indexed value has no canonical identity, e.g. NaN): no key can be
+    ///   derived, so there is nothing to probe and nothing to guard. This is
+    ///   distinct from `Ok(Some(..))` below.
+    /// - `Ok(Some((owner, key)))` — the posting key `key` for this
+    ///   definition was derived from the record; `owner` is `Some(record_id)`
+    ///   when a committed posting exists under that key, `None` when the key
+    ///   is free. `key` is byte-for-byte the same key the write path uses and
+    ///   the same key shape recorded in `TxContext::unique_guards`, so a
+    ///   caller can stage a guard with exactly these bytes and re-validate
+    ///   them at commit time.
+    ///
+    /// The digest/inline split (`INLINE_MAX`) is decided by
+    /// `build_index_key_from_record` and verified fail-closed by
+    /// `check_unique_key`; this method never hand-rolls key
+    /// or posting bytes.
+    ///
+    /// # TRIPWIRE — production callers MUST be lock-coordinated
+    ///
+    /// This method reaches the store through `check_unique_key`, whose doc
+    /// (and the tripwire above on `check_unique_constraint` /
+    /// `lookup_by_unique_index`) establishes that every PRODUCTION caller of
+    /// the unique-family read path must already hold the relevant per-table
+    /// `unique_write_lock` (and DDL-safe admission, i.e. be serialized
+    /// against DROP UNIQUE via `begin_write_barrier`) so a DROP UNIQUE cannot
+    /// physically overlap the probe. A new production caller that is NOT
+    /// already inside such a critical section MUST acquire its own
+    /// `ReaderDrainGate`-style protection at that call site — do NOT rely on
+    /// the unique-family lock serialization holding for free. Test-only
+    /// callers are exempt.
+    pub async fn probe_unique_posting(
+        &self,
+        name_interned: u64,
+        value: &(impl RecordRef + ?Sized),
+    ) -> DbResult<Option<(Option<RecordId>, Bytes)>> {
+        let Some(def) = self.get_unique_index_definition(name_interned) else {
+            return Err(shamir_storage::error::DbError::NotFound(format!(
+                "unique index '{}' not found",
+                name_interned
+            )));
+        };
+        let Some((irk, canonical)) =
+            build_index_key_from_record(true, def.name_interned, value, &def.paths)
+        else {
+            // Indexed field absent (or no canonical identity): distinct from
+            // "key exists, owner absent".
+            return Ok(None);
+        };
+        let index_key = irk.to_bytes();
+        // Same predicate as `validate.rs`'s `unique_probe`: an INLINE posting
+        // (`|C| <= INLINE_MAX`) has the canonical bytes AS the key, so no tail
+        // probe is needed; a DIGEST key is only a locator and the posting's
+        // tail must equal `C` (verified fail-closed in `check_unique_key`).
+        let probe_canonical: Option<&[u8]> =
+            (canonical.len() > INLINE_MAX).then_some(canonical.as_slice());
+        let owner = self.check_unique_key(&index_key, probe_canonical).await?;
+        Ok(Some((owner, index_key)))
     }
 
     /// Проверяет, существует ли запись с данным значением в уникальном индексе.

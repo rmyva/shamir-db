@@ -43,6 +43,9 @@ pub enum TlsConfigError {
     /// PEM parse failure (cert or key slice was not valid PEM).
     #[error("pem parse: {0}")]
     Pem(#[from] rustls_pki_types::pem::Error),
+    /// PEM sections were not complete, correctly delimited credential sections.
+    #[error("invalid PEM structure")]
+    InvalidPemStructure,
     /// The key PEM contained no PKCS8 key.
     #[error("no PKCS8 key in PEM")]
     NoKeyInPem,
@@ -88,12 +91,27 @@ pub fn make_server_config_from_pem(
     cert_pem: &str,
     key_pem: &str,
 ) -> Result<Arc<ServerConfig>, TlsConfigError> {
+    if !has_complete_pem_sections(cert_pem, "CERTIFICATE") {
+        return Err(TlsConfigError::InvalidPemStructure);
+    }
     let certs =
         CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>()?;
+    if certs.is_empty() {
+        return Err(TlsConfigError::InvalidPemStructure);
+    }
     let key_pem_bytes = Zeroizing::new(key_pem.as_bytes().to_vec());
-    let key = PrivatePkcs8KeyDer::pem_slice_iter(key_pem_bytes.as_slice())
-        .next()
-        .ok_or(TlsConfigError::NoKeyInPem)??;
+    let mut keys = PrivatePkcs8KeyDer::pem_slice_iter(key_pem_bytes.as_slice());
+    let key = match keys.next() {
+        Some(Ok(key)) => key,
+        Some(Err(_)) => return Err(TlsConfigError::InvalidPemStructure),
+        None => return Err(TlsConfigError::NoKeyInPem),
+    };
+    if !has_complete_pem_sections(key_pem, "PRIVATE KEY") {
+        return Err(TlsConfigError::InvalidPemStructure);
+    }
+    for result in keys {
+        result.map_err(|_| TlsConfigError::InvalidPemStructure)?;
+    }
     let key = PrivateKeyDer::Pkcs8(key);
 
     // TLS 1.3 ONLY (TRANSPORT_TCP §3.1 NORMATIVE). Explicit provider: never
@@ -104,6 +122,31 @@ pub fn make_server_config_from_pem(
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     Ok(Arc::new(cfg))
+}
+
+fn has_complete_pem_sections(pem: &str, expected_label: &str) -> bool {
+    let begin = format!("-----BEGIN {expected_label}-----");
+    let end = format!("-----END {expected_label}-----");
+    let mut inside_section = false;
+
+    for line in pem.split(['\n', '\r']) {
+        if inside_section {
+            if line == end {
+                inside_section = false;
+            } else if line.starts_with("-----BEGIN ") || line.starts_with("-----END ") {
+                return false;
+            }
+        } else if line.starts_with("-----BEGIN ") {
+            if line != begin {
+                return false;
+            }
+            inside_section = true;
+        } else if line.starts_with("-----END ") {
+            return false;
+        }
+    }
+
+    !inside_section
 }
 
 /// Build a TLS 1.3 client config that **accepts any cert chain and hostname** —

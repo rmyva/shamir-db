@@ -21,7 +21,9 @@ use crate::table::TableConfig;
 use crate::table::TableManager;
 use shamir_engine_repo::repo_types::BoxRepo;
 use shamir_index::base_index::backfill_pause_hook::BackfillPauseHook;
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::Query;
+use shamir_query_types::read::{FieldId, OpSlot};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 
 fn make_repo() -> RepoInstance {
@@ -51,9 +53,27 @@ fn record_with_status(status_key: u64, status: &str, id_key: u64, id: i64) -> In
 
 async fn read_eq_status(tbl: &TableManager, value: &str) -> crate::query::read::QueryResult {
     let interner = tbl.interner().get().await.unwrap();
-    let refs = new_map();
+    let refs: shamir_types::types::common::TMap<OpSlot, shamir_query_types::read::QueryResult> =
+        new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let query: ReadQuery = Query::from("people").where_eq("status", value).build();
+    // Builder scope over the fixture dictionary (`status`, `id`), resolved
+    // from the table's actual interner ids (FK1).
+    let status_id = key_id(tbl, "status").await;
+    let id_id = key_id(tbl, "id").await;
+    let pairs: Vec<(&str, FieldId)> = vec![
+        (
+            "status",
+            FieldId::new(status_id).expect("nonzero fixture field id"),
+        ),
+        ("id", FieldId::new(id_id).expect("nonzero fixture field id")),
+    ];
+    let scope: std::rc::Rc<dyn FieldResolver> =
+        std::rc::Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap());
+    let query: ReadQuery = Query::from("people")
+        .with_scope(scope)
+        .where_eq("status", value)
+        .build()
+        .expect("query lowers through scope");
     tbl.read(&query, &ctx).await.unwrap()
 }
 

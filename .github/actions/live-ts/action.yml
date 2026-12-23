@@ -1,0 +1,110 @@
+name: 'Live TypeScript client lane'
+description: >
+  The single definition of the pure-TypeScript client lane against a real
+  `shamir-server`, shared by the pull request gate (ci.yml `ts-e2e`), the
+  nightly (ts-e2e-nightly.yml) and the release (release.yml). Builds the
+  release-profile server once, runs typecheck and the whole vitest suite
+  (`src/__tests__/**/e2e-*.test.ts` stop self-skipping because the server
+  binary exists) and then the browser entry in the runner's headless Chrome
+  (`npm run test:browser`), each under the fail-closed live-evidence
+  contract: a run that executes no test or skips one is a failure. The caller
+  checks out the candidate first and chooses the runner (ubuntu). A caller may
+  cheapen the build through job-level `CARGO_PROFILE_RELEASE_*` variables.
+
+runs:
+  using: composite
+  steps:
+    - name: Verify the checked-out candidate commit
+      shell: bash
+      run: |
+        set -euo pipefail
+        actual="$(git rev-parse HEAD)"
+        if [ "$actual" != "$GITHUB_SHA" ]; then
+          echo "::error::checked out $actual, expected the candidate $GITHUB_SHA"
+          exit 1
+        fi
+    - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
+    - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+    - name: Build shamir-server release binary
+      shell: bash
+      run: cargo build --release --locked -p shamir-server
+    # Export an explicit, verified release-binary path: the TS suites self-skip
+    # when the server is missing, so a successful build must never silently
+    # turn this lane into a skip-only run. The sha256 of that exact file is the
+    # identity the live-evidence contract checks below.
+    - name: Verify shamir-server release binary
+      shell: bash
+      run: |
+        set -euo pipefail
+        bin="$GITHUB_WORKSPACE/target/release/shamir-server"
+        test -x "$bin"
+        {
+          echo "SHAMIR_SERVER_BIN=$bin"
+          echo "SHAMIR_SERVER_SHA256=$(sha256sum < "$bin" | cut -d' ' -f1)"
+        } >> "$GITHUB_ENV"
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      with:
+        node-version: '22'
+        cache: npm
+        cache-dependency-path: crates/client/shamir-client-ts/package-lock.json
+    - name: Install TypeScript client dependencies
+      shell: bash
+      run: npm ci
+      working-directory: crates/client/shamir-client-ts
+    - name: TS client typecheck
+      shell: bash
+      run: npm run typecheck
+      working-directory: crates/client/shamir-client-ts
+    # A non-zero exit (any failed test) fails the job. The JSON reporter
+    # (`--outputFile.json`, the documented two-reporter form) feeds the
+    # live-evidence contract: the default reporter keeps the log readable.
+    - name: TS client e2e (vitest)
+      shell: bash
+      working-directory: crates/client/shamir-client-ts
+      run: |
+        set -euo pipefail
+        npm test -- --reporter=default --reporter=json \
+          --outputFile.json="$RUNNER_TEMP/ts-e2e.json" 2>&1 | tee "$RUNNER_TEMP/ts-e2e.log"
+    # Fail closed: a wrong candidate SHA, a missing/unhashed server binary, a
+    # missing refusal fixture, zero executed tests or any test reported
+    # skipped (no declared allowance in this lane) fails the run even when the
+    # test step above passed. Runs on failure too, so a green run always has
+    # its evidence checked and a red one names the reason twice.
+    - name: Live-evidence contract (fail closed)
+      if: always()
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -I scripts/ci/gates/merge_gate_check.py --live-evidence \
+          --expected-sha "$GITHUB_SHA" \
+          --actual-sha "$(git rev-parse HEAD)" \
+          --server-binary "${SHAMIR_SERVER_BIN:-}" \
+          --server-sha256 "${SHAMIR_SERVER_SHA256:-}" \
+          --fixture crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json \
+          --fixture crates/devtools/shamir-e2e/tests/matrix/legacy/fixtures/captured_named_ping_body.bin \
+          --counts "$RUNNER_TEMP/ts-e2e.json" \
+          --counts-kind vitest-json
+    # The browser entry in a real Chrome over WSS against the same binary; its
+    # own counts, so a browser run that skipped everything cannot hide in the
+    # suite above. Runs even when that suite failed.
+    - name: TS client in a real browser (vitest)
+      if: ${{ !cancelled() }}
+      shell: bash
+      working-directory: crates/client/shamir-client-ts
+      run: |
+        set -euo pipefail
+        npm run test:browser -- --reporter=default --reporter=json \
+          --outputFile.json="$RUNNER_TEMP/ts-browser.json" 2>&1 | tee "$RUNNER_TEMP/ts-browser.log"
+    - name: Browser live-evidence contract (fail closed)
+      if: always()
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -I scripts/ci/gates/merge_gate_check.py --live-evidence \
+          --expected-sha "$GITHUB_SHA" \
+          --actual-sha "$(git rev-parse HEAD)" \
+          --server-binary "${SHAMIR_SERVER_BIN:-}" \
+          --server-sha256 "${SHAMIR_SERVER_SHA256:-}" \
+          --fixture crates/client/shamir-client-ts/src/platform/__tests__/live-browser/page/example.js \
+          --counts "$RUNNER_TEMP/ts-browser.json" \
+          --counts-kind vitest-json

@@ -1,14 +1,21 @@
-use bytes::Bytes;
-
 use crate::read::vector::filtered_vector::try_extract_filtered_vector_query;
 use crate::table_manager::TableManager;
-use shamir_engine_query::query::filter::eval::intern_field_path;
+use bytes::Bytes;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::read::{
-    exec, CorruptRecordRef, ExplainPlan, PaginationInfo, PlanType, ReadQuery, SelectItem,
+use shamir_engine_query::query::read::order::{
+    apply_order_by_qv_stored, stored_order_items, stored_order_keys_from_bytes,
 };
+use shamir_engine_query::query::read::{
+    exec, AggregateField, CorruptRecordRef, ExplainPlan, PaginationInfo, PlanType, ReadQuery,
+    Select, SelectItem,
+};
+use shamir_query_types::read::{FieldTarget, IdPath};
 
-use shamir_storage::error::DbResult;
+use crate::read::numeric_row::RowContract;
+use shamir_types::core::interner::InternerKey;
+use shamir_types::types::common::TMap;
+
+use shamir_storage::error::{DbError, DbResult};
 use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
@@ -45,14 +52,13 @@ impl TableManager {
                 ..
             } = &query.select.items[0]
             {
-                if let Some(fp) = intern_field_path(path, interner) {
-                    if let Some(def) = self.sorted_indexes().find_by_field_ready(&fp) {
-                        return ExplainPlan {
-                            plan_type: PlanType::MinMaxIndex,
-                            index_used: Some(format!("sorted_idx_{}_min", def.name_interned)),
-                            estimated_rows: Some(1),
-                        };
-                    }
+                let fp: Vec<u64> = path.segments().iter().map(|id| id.get()).collect();
+                if let Some(def) = self.sorted_indexes().find_by_field_ready(&fp) {
+                    return ExplainPlan {
+                        plan_type: PlanType::MinMaxIndex,
+                        index_used: Some(format!("sorted_idx_{}_min", def.name_interned)),
+                        estimated_rows: Some(1),
+                    };
                 }
             }
         }
@@ -95,7 +101,7 @@ impl TableManager {
             {
                 return ExplainPlan {
                     plan_type: PlanType::IndexScan,
-                    index_used: Some(format!("idx_{idx_name}")),
+                    index_used: Some(format!("idx_{}", idx_name.name_interned)),
                     estimated_rows: None,
                 };
             }
@@ -117,14 +123,13 @@ impl TableManager {
                 ..
             } = &query.select.items[0]
             {
-                if let Some(fp) = intern_field_path(path, interner) {
-                    if let Some(def) = self.sorted_indexes().find_by_field_ready(&fp) {
-                        return ExplainPlan {
-                            plan_type: PlanType::MinMaxIndex,
-                            index_used: Some(format!("sorted_idx_{}_max", def.name_interned)),
-                            estimated_rows: Some(1),
-                        };
-                    }
+                let fp: Vec<u64> = path.segments().iter().map(|id| id.get()).collect();
+                if let Some(def) = self.sorted_indexes().find_by_field_ready(&fp) {
+                    return ExplainPlan {
+                        plan_type: PlanType::MinMaxIndex,
+                        index_used: Some(format!("sorted_idx_{}_max", def.name_interned)),
+                        estimated_rows: Some(1),
+                    };
                 }
             }
         }
@@ -135,7 +140,7 @@ impl TableManager {
         {
             return ExplainPlan {
                 plan_type: PlanType::KeysetSeek,
-                index_used: Some(format!("sorted_idx_{idx_name}")),
+                index_used: Some(format!("sorted_idx_{}", idx_name.name_interned)),
                 estimated_rows: None,
             };
         }
@@ -146,7 +151,7 @@ impl TableManager {
         {
             return ExplainPlan {
                 plan_type: PlanType::OrderLimitFast,
-                index_used: Some(format!("sorted_idx_{idx_name}")),
+                index_used: Some(format!("sorted_idx_{}", idx_name.name_interned)),
                 estimated_rows: Some((skip + take) as u64),
             };
         }
@@ -158,7 +163,7 @@ impl TableManager {
             {
                 return ExplainPlan {
                     plan_type: PlanType::SortedIndexScan,
-                    index_used: Some(format!("sorted_idx_{idx_name}")),
+                    index_used: Some(format!("sorted_idx_{}", idx_name.name_interned)),
                     estimated_rows: None,
                 };
             }
@@ -171,7 +176,7 @@ impl TableManager {
             {
                 return ExplainPlan {
                     plan_type: PlanType::AndRangeIndexScan,
-                    index_used: Some(format!("sorted_idx_{idx_name}")),
+                    index_used: Some(format!("sorted_idx_{}", idx_name.name_interned)),
                     estimated_rows: None,
                 };
             }
@@ -204,6 +209,7 @@ pub(in crate::read) fn try_project_page_only(
     matched: &[(RecordId, InnerValue)],
     interner: &Interner,
     ctx: &FilterContext<'_>,
+    contract: RowContract,
 ) -> DbResult<
     Option<(
         Vec<shamir_engine_query::query::read::QueryRecord>,
@@ -217,6 +223,12 @@ pub(in crate::read) fn try_project_page_only(
         || exec::has_aggregates(&query.select)
     {
         return Ok(None);
+    }
+    if query.pagination.keyset().is_some() {
+        return Err(DbError::Validation(
+            "Pagination::After (keyset pagination) is not supported on the limit-pushdown read path"
+                .to_string(),
+        ));
     }
 
     // Need pagination or count_total — otherwise the original path is
@@ -250,13 +262,20 @@ pub(in crate::read) fn try_project_page_only(
         ctx.scalars.clone(),
         Some(ctx),
     )?;
-    let mut paged: Vec<shamir_engine_query::query::read::QueryRecord> =
-        Vec::with_capacity(page_slice.len());
+    let mut qvs: Vec<QueryValue> = Vec::with_capacity(page_slice.len());
     for (_, record) in page_slice {
-        paged.push(shamir_engine_query::query::read::QueryRecord::Direct(
-            proj.project_value(record, interner)?,
-        ));
+        qvs.push(proj.project_value(record, interner)?);
     }
+    let ids: Vec<RecordId> = page_slice.iter().map(|(id, _)| *id).collect();
+    let paged = crate::read::numeric_row::records_from_qvs(
+        qvs,
+        contract,
+        &query.select,
+        query.group_by.as_ref(),
+        &ids,
+        interner,
+        ctx,
+    )?;
 
     // Pagination metadata mirrors `apply_pagination`'s semantics: when
     // count_total is set, `total_count` is the full match count
@@ -298,6 +317,7 @@ pub(in crate::read) fn try_project_page_only_bytes(
     query: &ReadQuery,
     matched: &[(RecordId, Bytes)],
     interner: &Interner,
+    contract: RowContract,
     ctx: &FilterContext<'_>,
     table: &str,
     corrupt: &mut Vec<CorruptRecordRef>,
@@ -314,6 +334,12 @@ pub(in crate::read) fn try_project_page_only_bytes(
         || exec::has_aggregates(&query.select)
     {
         return Ok(None);
+    }
+    if query.pagination.keyset().is_some() {
+        return Err(DbError::Validation(
+            "Pagination::After (keyset pagination) is not supported on the limit-pushdown read path"
+                .to_string(),
+        ));
     }
     if query.pagination.is_none() && !query.count_total {
         return Ok(None);
@@ -338,8 +364,7 @@ pub(in crate::read) fn try_project_page_only_bytes(
         ctx.scalars.clone(),
         Some(ctx),
     )?;
-    let mut paged: Vec<shamir_engine_query::query::read::QueryRecord> =
-        Vec::with_capacity(page_slice.len());
+    let mut qvs: Vec<QueryValue> = Vec::with_capacity(page_slice.len());
     for (rid, bytes) in page_slice {
         let qv = match shamir_types::record_view::RecordView::new(bytes) {
             Ok(view) => proj.project_value(&view, interner)?,
@@ -354,8 +379,18 @@ pub(in crate::read) fn try_project_page_only_bytes(
                 }
             },
         };
-        paged.push(shamir_engine_query::query::read::QueryRecord::Direct(qv));
+        qvs.push(qv);
     }
+    let ids: Vec<RecordId> = page_slice.iter().map(|(id, _)| *id).collect();
+    let paged = crate::read::numeric_row::records_from_qvs(
+        qvs,
+        contract,
+        &query.select,
+        query.group_by.as_ref(),
+        &ids,
+        interner,
+        ctx,
+    )?;
 
     let pagination = if query.pagination.is_none() && query.count_total {
         Some(PaginationInfo {
@@ -435,4 +470,242 @@ pub(in crate::read) fn contains_vector_similarity(
         }
         _ => false,
     }
+}
+
+/// Registered spelling of one field id (overlay ids through the snapshot).
+fn spelling(
+    interner: &Interner,
+    overlay: Option<&shamir_collections::TFxMap<u64, String>>,
+    id: u64,
+) -> DbResult<String> {
+    if id >= shamir_tx::OVERLAY_ID_BASE {
+        return overlay
+            .and_then(|o| o.get(&id).cloned())
+            .ok_or_else(|| DbError::Validation("field_not_registered".into()));
+    }
+    interner
+        .get_str(&InternerKey::new(id))
+        .map(|spelling| spelling.to_string())
+        .ok_or_else(|| DbError::Validation("field_not_registered".into()))
+}
+
+/// Registered spelling of the last segment of a path.
+fn last_spelling(
+    interner: &Interner,
+    overlay: Option<&shamir_collections::TFxMap<u64, String>>,
+    path: &IdPath,
+) -> DbResult<String> {
+    path.segments()
+        .last()
+        .map(|&id| spelling(interner, overlay, id.get()))
+        .unwrap_or_else(|| Err(DbError::Validation("field_not_registered".into())))
+}
+
+/// Derived output labels for every select item keyed by its output slot
+/// (`OutputSlot::get()`). Local twin of the grouped executor's label
+/// derivation: it resolves each default label through the repo dictionary
+/// (last path segment, dotted path for aggregates, function/expression
+/// names) so ORDER BY / HAVING can resolve a visible output slot against
+/// de-interned rows. Transaction-overlay ids (`>= OVERLAY_ID_BASE`) resolve
+/// through the caller's overlay snapshot, never through the base interner.
+/// Pure lookup — a missing spelling is a validation error, never an invented
+/// name.
+pub(crate) fn select_slot_keys(
+    select: &Select,
+    interner: &Interner,
+    overlay: Option<&shamir_collections::TFxMap<u64, String>>,
+) -> DbResult<TMap<u64, String>> {
+    fn path_spelling(
+        interner: &Interner,
+        overlay: Option<&shamir_collections::TFxMap<u64, String>>,
+        path: &IdPath,
+    ) -> DbResult<String> {
+        let mut out = String::new();
+        for (index, &id) in path.segments().iter().enumerate() {
+            if index > 0 {
+                out.push('.');
+            }
+            out.push_str(&spelling(interner, overlay, id.get())?);
+        }
+        Ok(out)
+    }
+
+    fn item_label(
+        item: &SelectItem,
+        interner: &Interner,
+        overlay: Option<&shamir_collections::TFxMap<u64, String>>,
+    ) -> DbResult<Option<(u64, String)>> {
+        let slot = match item {
+            SelectItem::Field { alias, .. }
+            | SelectItem::Aggregate { alias, .. }
+            | SelectItem::CountAll { alias }
+            | SelectItem::AggregateFn { alias, .. }
+            | SelectItem::Function { alias, .. }
+            | SelectItem::Expression { alias, .. } => *alias,
+            // `All` has no output slot and no label.
+            SelectItem::All => {
+                return Ok(None);
+            }
+        };
+        let label = match item {
+            SelectItem::CountAll { .. } => "count".to_string(),
+            SelectItem::Aggregate { func, field, .. } => match field {
+                AggregateField::Field(f) => {
+                    format!("{:?}_{}", func, path_spelling(interner, overlay, f)?).to_lowercase()
+                }
+                AggregateField::All => format!("{:?}", func).to_lowercase(),
+            },
+            SelectItem::Field {
+                path: FieldTarget::Source(id_path),
+                ..
+            } => last_spelling(interner, overlay, id_path)?,
+            // Output-slot / record-identity projections keep no label.
+            SelectItem::Field { .. } => {
+                return Ok(None);
+            }
+            SelectItem::AggregateFn { name, field, .. } => match field {
+                AggregateField::Field(f) => {
+                    format!("{}_{}", name, path_spelling(interner, overlay, f)?)
+                }
+                AggregateField::All => name.clone(),
+            },
+            SelectItem::Function { name, .. } => name.clone(),
+            SelectItem::Expression { .. } => "expr".to_string(),
+            SelectItem::All => {
+                return Ok(None);
+            }
+        };
+        Ok(Some((slot.0, label)))
+    }
+
+    let mut keys: TMap<u64, String> = shamir_types::types::common::new_map_wc(select.items.len());
+    for item in &select.items {
+        if let Some((slot, label)) = item_label(item, interner, overlay)? {
+            keys.insert(slot, label);
+        }
+    }
+    Ok(keys)
+}
+
+/// Output labels an ORDER BY can address: the select items plus, for a grouped
+/// query, the grouping fields that only GROUP BY declares (grouped rows carry
+/// every key). Two slots under one label would make the sort ambiguous, so
+/// ordering by such a grouping slot is refused.
+pub(crate) fn order_slot_keys(
+    query: &ReadQuery,
+    interner: &Interner,
+    overlay: Option<&shamir_collections::TFxMap<u64, String>>,
+) -> DbResult<TMap<u64, String>> {
+    let mut keys = select_slot_keys(&query.select, interner, overlay)?;
+    let (Some(group_by), Some(order_by)) = (&query.group_by, &query.order_by) else {
+        return Ok(keys);
+    };
+    for (slot, field) in group_by.output_slots.iter().zip(&group_by.fields) {
+        let ordered = order_by
+            .items
+            .iter()
+            .any(|item| item.field == FieldTarget::Output(*slot));
+        if !ordered || keys.contains_key(&slot.0) {
+            continue;
+        }
+        let label = last_spelling(interner, overlay, field)?;
+        if keys.values().any(|existing| *existing == label) {
+            return Err(DbError::Validation(format!(
+                "ORDER BY output slot {} repeats the selected output {label:?}; order by the \
+                 selected slot",
+                slot.0
+            )));
+        }
+        keys.insert(slot.0, label);
+    }
+    Ok(keys)
+}
+
+/// Paginate projected QueryValues, optionally slicing row ids in lockstep.
+pub(in crate::read) fn paginate_ids(
+    result_qv: Vec<QueryValue>,
+    ids: impl IntoIterator<Item = RecordId>,
+    keep_ids: bool,
+    query: &ReadQuery,
+) -> (Vec<QueryValue>, Vec<RecordId>, Option<PaginationInfo>) {
+    if keep_ids {
+        let paired: Vec<(QueryValue, RecordId)> = result_qv.into_iter().zip(ids).collect();
+        let (sliced, pagination) =
+            exec::apply_pagination(paired, &query.pagination, query.count_total);
+        let (qvs, ids) = sliced.into_iter().unzip();
+        (qvs, ids, pagination)
+    } else {
+        let (qvs, pagination) =
+            exec::apply_pagination(result_qv, &query.pagination, query.count_total);
+        (qvs, Vec::new(), pagination)
+    }
+}
+
+/// Apply DISTINCT, ORDER BY and pagination, keeping row ids aligned when
+/// `keep_ids`. `stored` holds the source rows of a plain projection, in the
+/// same order as `result_qv`.
+pub(in crate::read) fn finalize_qvs(
+    mut result_qv: Vec<QueryValue>,
+    stored: &[(RecordId, Bytes)],
+    keep_ids: bool,
+    query: &ReadQuery,
+    interner: &Interner,
+    ctx: &FilterContext<'_>,
+) -> DbResult<(Vec<QueryValue>, Vec<RecordId>, Option<PaginationInfo>)> {
+    // ORDER BY breaks ties of plain rows by record id.
+    let sort_by_id = query.order_by.is_some()
+        && query.group_by.is_none()
+        && !exec::has_aggregates(&query.select);
+    let collect_ids = keep_ids || sort_by_id;
+    let mut row_ids: Vec<RecordId> = if collect_ids {
+        stored.iter().map(|(id, _)| *id).collect()
+    } else {
+        Vec::new()
+    };
+    // An ORDER BY on an unselected field sorts before DISTINCT collapses rows.
+    let by_stored = stored_order_items(query).map(|items| {
+        stored
+            .iter()
+            .map(|(_, bytes)| stored_order_keys_from_bytes(bytes, items))
+            .collect::<Vec<_>>()
+    });
+    if query.select.distinct && !sort_by_id {
+        result_qv = exec::apply_distinct_qv(result_qv);
+    }
+    if let Some(ref order_by) = query.order_by {
+        let overlay = ctx.interner_overlay_reverse();
+        let slot_keys = order_slot_keys(query, interner, overlay)?;
+        if let Some(stored_keys) = &by_stored {
+            apply_order_by_qv_stored(
+                &mut result_qv,
+                collect_ids.then_some(&mut row_ids),
+                stored_keys,
+                order_by,
+                interner,
+                overlay,
+                &slot_keys,
+            );
+        } else if collect_ids {
+            shamir_engine_query::query::read::order::apply_order_by_qv_with_ids_with_overlay(
+                &mut result_qv,
+                &mut row_ids,
+                order_by,
+                interner,
+                overlay,
+                &slot_keys,
+            );
+        } else {
+            shamir_engine_query::query::read::order::apply_order_by_qv_with_overlay(
+                &mut result_qv,
+                order_by,
+                interner,
+                overlay,
+                &slot_keys,
+            );
+        }
+    }
+    if query.select.distinct && sort_by_id {
+        result_qv = exec::apply_distinct_qv(result_qv);
+    }
+    Ok(paginate_ids(result_qv, row_ids, keep_ids, query))
 }

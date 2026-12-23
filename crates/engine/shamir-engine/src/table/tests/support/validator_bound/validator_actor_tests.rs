@@ -22,8 +22,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use shamir_types::access::Actor;
-use shamir_types::types::common::new_map;
-use shamir_types::types::value::QueryValue;
 
 use crate::repo::{RepoConfig, RepoInstance};
 use crate::table::{TableConfig, TableManager};
@@ -32,7 +30,8 @@ use shamir_engine_validator::validator::{
     encode::Validation, record_fields::RecordFields, record_validator::RecordValidator,
     record_validator::ValidatorCtx, ValidatorBinding, ValidatorRegistry, WriteOp,
 };
-use shamir_query_types::TableRef;
+
+use super::validator_db_tests::dict_for;
 
 // ── Validator under test ───────────────────────────────────────────────────
 
@@ -59,7 +58,7 @@ impl RecordValidator for CallerActorValidator {
             Validation::accept()
         } else {
             // Reject + stop: a mismatched actor must abort the write.
-            let mut v = Validation::reject("actor_mismatch");
+            let mut v = Validation::reject();
             v.stop = true;
             v
         }
@@ -109,15 +108,18 @@ async fn setup(expected: Actor) -> (RepoInstance, TableManager) {
     (repo, table)
 }
 
-fn items_op() -> crate::query::write::InsertOp {
-    let mut row = new_map();
-    row.insert("name".to_string(), QueryValue::Str("widget".into()));
-    crate::query::write::InsertOp {
-        insert_into: TableRef::new("items"),
-        values: vec![QueryValue::Map(row)],
-        records_idmsgpack: Vec::new(),
-        select: None,
-    }
+/// One `items` row (`name = "widget"`), lowered through the table's repo
+/// interner into an ID-keyed wire [`crate::query::write::InsertOp`].
+async fn items_op(table: &TableManager) -> crate::query::write::InsertOp {
+    let scope = dict_for(table, &["name"]).await;
+    shamir_query_builder::write::insert("items")
+        .row(
+            shamir_query_builder::write::doc()
+                .set("name", "widget")
+                .unwrap(),
+        )
+        .build(&scope)
+        .unwrap()
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -131,7 +133,7 @@ fn items_op() -> crate::query::write::InsertOp {
 #[tokio::test]
 async fn validator_sees_caller_actor_not_system() {
     let (repo, table) = setup(Actor::User(42)).await;
-    let op = items_op();
+    let op = items_op(&table).await;
 
     let (mut tx, _guard) = repo
         .begin_tx(shamir_tx::IsolationLevel::Snapshot)
@@ -140,7 +142,7 @@ async fn validator_sees_caller_actor_not_system() {
     tx.set_implicit(true);
 
     let result = table
-        .execute_insert_tx(&op, &mut tx, false, None, &Actor::User(42))
+        .execute_insert_tx(&op, &mut tx, false, None, &Actor::User(42), 0u64)
         .await;
     assert!(
         result.is_ok(),
@@ -160,7 +162,7 @@ async fn validator_sees_caller_actor_not_system() {
 #[tokio::test]
 async fn validator_rejects_when_caller_actor_differs() {
     let (repo, table) = setup(Actor::User(42)).await;
-    let op = items_op();
+    let op = items_op(&table).await;
 
     let (mut tx, _guard) = repo
         .begin_tx(shamir_tx::IsolationLevel::Snapshot)
@@ -169,7 +171,7 @@ async fn validator_rejects_when_caller_actor_differs() {
     tx.set_implicit(true);
 
     let result = table
-        .execute_insert_tx(&op, &mut tx, false, None, &Actor::User(7))
+        .execute_insert_tx(&op, &mut tx, false, None, &Actor::User(7), 0u64)
         .await;
     assert!(
         result.is_err(),

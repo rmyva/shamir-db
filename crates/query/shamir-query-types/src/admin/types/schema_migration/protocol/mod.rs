@@ -9,8 +9,8 @@ pub use admin_op::SchemaMigrationAdminOp;
 pub use apply::{SchemaMigrationApplyRequest, SchemaMigrationApplyResult};
 pub use error::SchemaMigrationErrorCode;
 pub use plan::{
-    SchemaMigrationPlanRequest, SchemaMigrationPlanResult, SchemaMigrationPlannedOperation,
-    SchemaMigrationWarning,
+    SchemaMigrationOperationKind, SchemaMigrationPlanRequest, SchemaMigrationPlanResult,
+    SchemaMigrationPlannedOperation, SchemaMigrationRecoveryAdvice, SchemaMigrationWarning,
 };
 pub use request::{SchemaMigrationPredecessor, SchemaMigrationSubmission, SchemaMigrationTarget};
 pub use status::{

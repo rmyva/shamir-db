@@ -250,6 +250,26 @@
       "tag_hex": "4bf3a50a084cb7e8efaf8d35bf5fda1f5c91ce10e1d7d55ce826829bdabf6ada"
     },
     {
+      "op_tag": "0024",
+      "op": "kick_sessions",
+      "fields": {"user":"alice","session":"9007199254740993"},
+      "fields_hex": "00000005616c696365010020000000000001",
+      "canonical_hex": "7368616d69722d646220686d61632063616e6f6e6963616c20763200002400000005616c696365010020000000000001",
+      "tag_hex": "207426d0d98f250d34cbaac09e10d3a669b13d714d08b8519a77dc88b195dbe8"
+    }
+  ],
+  "resource_vectors": [
+    {
+      "op_tag": "000b",
+      "op": "chmod",
+      "fields": {"resource_kind":"compiler","resource":[],"mode":493},
+      "fields_hex": "0601ed",
+      "canonical_hex": "7368616d69722d646220686d61632063616e6f6e6963616c20763200000b0601ed",
+      "tag_hex": "007874e3277301e3025336dd91b2ff32819b2c95096d1e5814d745023dff4fc2"
+    }
+  ],
+  "retired_vectors": [
+    {
       "op_tag": "0020",
       "op": "create_api_token",
       "fields": {"label":"caf\u00e9-token","ttl_secs":"9007199254740993","mode":"read_write","channels":"both","databases":["caf\u00e9-db","db"],"for_user":"bob"},

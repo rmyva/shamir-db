@@ -1,6 +1,6 @@
 # Phase D.1 — RESTRICT (reverse-FK gate) — implementation brief
 
-IMPLEMENTATION TASK (TDD, Rust engine — the hard one). Repo: D:\dev\rust\shamir-db.
+IMPLEMENTATION TASK (TDD, Rust engine — the hard one). Repo: $REPO.
 
 ⛔ ABSOLUTELY FORBIDDEN: `git reset` / `checkout` / `clean` / `stash` / `restore`
 / `rm`, or ANY git command that mutates the working tree or index. Only edit

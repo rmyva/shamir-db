@@ -1,13 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::api::CompileLimits;
 use crate::back::ir::{IrBuilder, IrError, IrLimits, IrModule, ParamProjection, TypeNode};
+use crate::back::stack::check_stack;
 use crate::front::budget::CompileBudget;
 use crate::front::EntryKind;
-use crate::front::Module;
+use crate::front::{FunctionId, Module};
 use crate::sem::{TypeData, TypedFunction, TypedModule};
 
 use super::ctx::LowerCtx;
+use super::expressions::sequence::lower_lambda;
 use super::stmt::lower_stmt;
 use super::types::{node_for, value_kind};
 
@@ -54,17 +56,55 @@ pub(crate) fn lower(
         error_cap_cell: None,
         type_nodes: Vec::new(),
         batch_statics: None,
+        source: FunctionId(0),
+        slot_map: BTreeMap::new(),
+        pending_lambdas: VecDeque::new(),
+        next_lambda: u32::try_from(typed.call_order.len())
+            .map_err(|_| IrError::Internal("lower: function index overflow"))?,
+        lambda_recursive: Vec::new(),
+        lambda_sources: Vec::new(),
     };
     for fid in &typed.call_order {
         let function = typed
             .function(*fid)
             .ok_or(IrError::Internal("lower: missing typed function"))?;
+        ctx.source = *fid;
         lower_function(&mut ctx, function)?;
+    }
+    // lambdas follow the source functions; a nested one joins the queue
+    while let Some(pending) = ctx.pending_lambdas.pop_front() {
+        lower_lambda(&mut ctx, pending)?;
     }
     let mut ir = ctx.builder.finish()?;
     // Validator entries share the scalar emission path; the wrapper selects
     // the validator contract when this flag is set.
     ir.entry_is_validator = typed.entry_kind == EntryKind::Validator;
+    ir.recursive_functions = typed
+        .call_order
+        .iter()
+        .map(|fid| {
+            typed
+                .recursive
+                .get(fid.0 as usize)
+                .copied()
+                .unwrap_or(false)
+        })
+        .chain(ctx.lambda_recursive.iter().copied())
+        .collect();
+    let mut labels = Vec::with_capacity(ir.functions.len());
+    for fid in &typed.call_order {
+        let function = typed
+            .function(*fid)
+            .ok_or(IrError::Internal("lower: missing typed function"))?;
+        labels.push((function.name.clone(), function.span));
+    }
+    for source in &ctx.lambda_sources {
+        let function = typed
+            .function(*source)
+            .ok_or(IrError::Internal("lower: missing typed function"))?;
+        labels.push((format!("{} (lambda)", function.name), function.span));
+    }
+    check_stack(&ir, &labels, limits)?;
     for (index, function) in ir.functions.iter_mut().enumerate() {
         if let Some((params, result)) = ctx.projections.get(index) {
             function.param_projections = params.clone();

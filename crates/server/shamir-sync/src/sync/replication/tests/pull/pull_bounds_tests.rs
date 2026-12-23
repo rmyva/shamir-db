@@ -4,8 +4,11 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::wire::repl::ReplResponse;
+use shamir_query_types::wire::WireFaultCode;
 
-use crate::replication::in_process::{InProcessReplSource, PullRetryHook, PULL_RETRY_HOOK};
+use crate::replication::in_process::{
+    InProcessReplSource, PullRetryHook, FAIL_PULL_HEAD_READ, PULL_RETRY_HOOK,
+};
 use crate::replication::source::ReplSource;
 
 async fn quarantined_source() -> (ShamirDb, InProcessReplSource) {
@@ -36,14 +39,9 @@ async fn quarantined_source() -> (ShamirDb, InProcessReplSource) {
             "prof_retry",
         ),
     );
-    db.execute(
-        "app",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("app", &batch.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
     (db, source)
 }
 
@@ -59,7 +57,34 @@ async fn in_process_hello_refuses_quarantined_subscription_before_advertising_re
     flip_quarantine(&db).await;
     assert!(matches!(
         source.hello("follower").await.unwrap(),
-        ReplResponse::Error { code, .. } if code == "downstream_resync_required"
+        ReplResponse::Error { fault_code, .. } if fault_code == WireFaultCode::Validation
+    ));
+}
+
+#[tokio::test]
+async fn in_process_pull_returns_read_error_when_head_read_fails() {
+    let db = ShamirDb::init_memory().await.unwrap();
+    let owner = Actor::User(principal64([0xAB; 16]));
+    db.create_db_as("app", owner.clone())
+        .await
+        .expect("create_db");
+    db.add_repo_as(
+        "app",
+        RepoConfig::new("main", BoxRepoFactory::in_memory()),
+        owner,
+    )
+    .await
+    .unwrap();
+    let source = InProcessReplSource::new(db);
+    let response = FAIL_PULL_HEAD_READ
+        .scope(true, async {
+            source.pull("app", "main", 0, 10, None).await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        response,
+        ReplResponse::Error { fault_code, .. } if fault_code == WireFaultCode::Internal
     ));
 }
 
@@ -108,6 +133,6 @@ async fn pending_in_process_long_poll_refuses_after_quarantine_flip() {
     hook.release.notify_one();
     assert!(matches!(
         pending.await.unwrap().unwrap(),
-        ReplResponse::Error { code, .. } if code == "downstream_resync_required"
+        ReplResponse::Error { fault_code, .. } if fault_code == WireFaultCode::Validation
     ));
 }

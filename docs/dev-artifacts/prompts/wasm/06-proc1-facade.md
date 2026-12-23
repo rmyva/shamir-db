@@ -19,7 +19,7 @@ WASM builds, e2e harnesses, any command whose purpose is to build the project or
 Allowed locally, scoped to the touched crates only: `cargo check -p <crate> --all-targets`,
 `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo fmt -p <crate>` and `-- --check`,
 `python -I scripts/ci/check_layout.py` (reads tracked files only; new files are invisible to it until
-staged: say so, do not work around it). Use `CARGO_TARGET_DIR=D:/system_artefact/target-proc1c`
+staged: say so, do not work around it). Use `CARGO_TARGET_DIR=$ARTIFACTS/target-proc1c`
 (outside the repository) and never pipe check/clippy through head/tail. If you believe you need a build
 or test run, say so in the final message. Crates touched: `shamir-wasm-host`, `shamir-engine` (only if it
 re-exports what you change), `shamir-db`; run check/clippy/fmt for each and for dependents whose public

@@ -5,11 +5,13 @@ use std::sync::Arc;
 use crate::query::filter::eval::resolve_filter_query;
 use crate::query::filter::{
     prescan_cond_cache, prescan_field_path_cache, prescan_query_ref_cache, CondCache,
-    FieldPathCache, FilterContext, FilterValue, FnCall, QueryRefCache,
+    FieldPathCache, FilterContext, FilterValue, FnCall, Producers, QueryRefCache,
 };
-use crate::query::read::{QueryResult, Select, SelectItem};
+use crate::query::read::aggregation::group_projection::path_spellings;
+use crate::query::read::{AggregateField, QueryResult, Select, SelectItem};
 use shamir_funclib::scalar_resolver::ScalarResolver;
-use shamir_storage::error::DbResult;
+use shamir_query_types::read::{FieldTarget, OpSlot, OutputSlot};
+use shamir_storage::error::{DbError, DbResult};
 use shamir_types::codecs::interned::inner_value_to_query_value;
 use shamir_types::codecs::CodecError;
 use shamir_types::core::interner::{Interner, InternerKey};
@@ -29,14 +31,24 @@ pub struct SelectProjection {
     /// as `InternerKey` (not raw `u64`) so `project_value` can pass the path
     /// straight to `RecordRef::materialize_at` without re-wrapping each
     /// segment per record.
-    pub(in crate::query::read) fields: Vec<(Option<Vec<InternerKey>>, String)>,
-    /// Scalar-function projections: (output key, FnCall-shaped FilterValue).
+    pub(in crate::query::read) fields: Vec<(Option<Vec<InternerKey>>, OutputSlot, String)>,
+    /// Scalar-function projections: (output slot, output key, FnCall-shaped
+    /// FilterValue).
     /// Evaluated per record via `resolve_filter_value`, reusing the filter
     /// value model (`$ref` / literals / nested `$fn`).
-    pub(in crate::query::read) funcs: Vec<(String, FilterValue)>,
-    /// Execution-local resolved references and parameter bindings.
-    pub(in crate::query::read) resolved_refs: TMap<String, QueryResult>,
-    pub(in crate::query::read) params: TMap<String, QueryValue>,
+    pub(in crate::query::read) funcs: Vec<(OutputSlot, String, FilterValue)>,
+    /// Execution-local resolved references and parameter bindings, keyed by
+    /// the typed operation/binding slots.
+    pub(in crate::query::read) resolved_refs: TMap<OpSlot, QueryResult>,
+    pub(in crate::query::read) params: TMap<u64, QueryValue>,
+    /// Dictionaries of the referenced results.
+    pub(in crate::query::read) producers: Option<Arc<Producers>>,
+    /// Derived output-column labels keyed by output slot (item ordinals) so
+    /// ORDER BY / HAVING can resolve a visible `{0:Cₒ}` target against the
+    /// projected rows. Labels are the existing defaults (last path segment
+    /// spelling, `count`, function name, `expr`) — slot numbers are never
+    /// invented as labels.
+    pub(in crate::query::read) output_keys: TMap<u64, String>,
     /// Pre-compiled `$cond` condition cache (#643) — populated once in
     /// `new()` by pre-scanning every `FilterValue` in `funcs` for nested
     /// `Cond` nodes. `project_value` threads this into the per-record
@@ -126,38 +138,57 @@ impl SelectProjection {
 
         let interner_overlay = ctx.and_then(|ctx| ctx.interner_overlay.clone());
         let interner_overlay_ids = ctx.and_then(|ctx| ctx.interner_overlay_ids.clone());
-        let (fields, funcs) = if is_all {
-            (Vec::new(), Vec::new())
+        let (fields, funcs, output_keys) = if is_all {
+            (Vec::new(), Vec::new(), new_map_wc(0))
         } else {
             let mut fields = Vec::new();
             let mut funcs = Vec::new();
+            let mut output_keys: TMap<u64, String> = new_map_wc(select.items.len());
             for item in &select.items {
                 match item {
-                    SelectItem::Field { path, alias } => {
+                    SelectItem::Field {
+                        path,
+                        alias: alias_slot,
+                    } => {
                         // F10: convert raw `u64` IDs to `InternerKey` ONCE at
                         // projection-build time so `project_value` avoids
                         // re-wrapping every segment per record.
-                        let interned = path
-                            .iter()
-                            .map(|part| {
-                                ctx.and_then(|ctx| ctx.resolve_interner_id(part))
-                                    .or_else(|| interner.get_ind(part).map(|key| key.id()))
-                            })
-                            .collect::<Option<Vec<_>>>()
-                            .map(|ids| ids.iter().map(|&id| InternerKey::new(id)).collect());
-                        let key = alias
-                            .clone()
-                            .unwrap_or_else(|| path.last().cloned().unwrap_or_default());
-                        fields.push((interned, key));
+                        // ID-native: source paths map straight onto lens
+                        // keys; output labels derive from the registered
+                        // spelling of the last path segment (never the slot
+                        // number). Output-slot and record-identity targets
+                        // are not addressable as a plain field source.
+                        let interned = match path {
+                            FieldTarget::Source(path) => Some(
+                                path.segments()
+                                    .iter()
+                                    .map(|&id| InternerKey::new(id.get()))
+                                    .collect::<Vec<_>>(),
+                            ),
+                            _ => None,
+                        };
+                        let key = field_source_label(interner, interner_overlay.as_deref(), path)?;
+                        fields.push((interned, *alias_slot, key.clone()));
+                        // `alias` is a required `OutputSlot` (item ordinal on
+                        // the wire); the derived label is presentation-only.
+                        output_keys.insert(alias_slot.0, key.clone());
                     }
-                    SelectItem::Function { name, args, alias } => {
-                        let key = alias.clone().unwrap_or_else(|| name.clone());
+                    SelectItem::Function {
+                        name,
+                        args,
+                        alias: alias_slot,
+                    } => {
+                        let key = name.clone();
                         let fv = FilterValue::FnCall {
                             call: FnCall::complex(name.clone(), args.clone()),
                         };
-                        funcs.push((key, fv));
+                        output_keys.insert(alias_slot.0, key.clone());
+                        funcs.push((*alias_slot, key, fv));
                     }
-                    SelectItem::Expression { expr, alias } => {
+                    SelectItem::Expression {
+                        expr,
+                        alias: alias_slot,
+                    } => {
                         // #1024: computed SELECT expressions are translated
                         // into the equivalent `FilterValue::Expr` tree
                         // (`SelectExpr::to_filter_value`) and pushed into the
@@ -170,40 +201,73 @@ impl SelectProjection {
                         // key is the literal `"expr"` — mirrors the wire
                         // item's own `#[serde(rename = "expr")]` tag
                         // (`SelectItem::Expression`, `read/select.rs`).
-                        let key = alias.clone().unwrap_or_else(|| "expr".to_string());
-                        funcs.push((key, expr.to_filter_value()));
+                        let key = "expr".to_string();
+                        output_keys.insert(alias_slot.0, key.clone());
+                        funcs.push((*alias_slot, key, expr.to_filter_value()));
+                    }
+                    // Aggregate / count items never project per record (the
+                    // aggregate fold builds their values), but their derived
+                    // output labels belong in the slot→label map so the
+                    // numeric row contract (§6/§14) and ORDER BY / HAVING
+                    // slot resolution see them like any other select item.
+                    SelectItem::CountAll { alias: alias_slot } => {
+                        output_keys.insert(alias_slot.0, "count".to_string());
+                    }
+                    SelectItem::Aggregate {
+                        func,
+                        field,
+                        alias: alias_slot,
+                        ..
+                    } => {
+                        let key = match field {
+                            AggregateField::Field(f) => format!(
+                                "{:?}_{}",
+                                func,
+                                path_spellings(interner, interner_overlay.as_deref(), f)?
+                            )
+                            .to_lowercase(),
+                            AggregateField::All => format!("{:?}", func).to_lowercase(),
+                        };
+                        output_keys.insert(alias_slot.0, key);
+                    }
+                    SelectItem::AggregateFn {
+                        name,
+                        field,
+                        alias: alias_slot,
+                        ..
+                    } => {
+                        let key = match field {
+                            AggregateField::Field(f) => format!(
+                                "{}_{}",
+                                name,
+                                path_spellings(interner, interner_overlay.as_deref(), f)?
+                            ),
+                            AggregateField::All => name.clone(),
+                        };
+                        output_keys.insert(alias_slot.0, key);
                     }
                     _ => {}
                 }
             }
 
-            // #1069 Defect 2: every unaliased `SelectItem::Expression`
-            // defaulted to the SAME literal key `"expr"` (and any two items
-            // — aliased or not, field/function/expression — could collide on
-            // an explicit or defaulted key), so `obj.insert` in
-            // `project_value` silently last-write-wins over the earlier
-            // column. Validate output-key uniqueness across `fields` + `funcs`
-            // combined, up front, once per query compile — not per record.
-            let mut seen_keys: shamir_types::types::common::TSet<&str> =
+            // Output identity is the numeric slot, not the derived label:
+            // two items (e.g. two unaliased expressions) may share the default
+            // label text while occupying distinct slots, and both must
+            // project. Only a genuinely duplicated slot is a plan error.
+            let mut seen_slots =
                 shamir_types::types::common::new_set_wc(fields.len() + funcs.len());
-            for (_, key) in &fields {
-                if !seen_keys.insert(key.as_str()) {
+            let field_slots = fields.iter().map(|(_, slot, _)| slot);
+            let func_slots = funcs.iter().map(|(slot, _, _)| slot);
+            for slot in field_slots.chain(func_slots) {
+                if !seen_slots.insert(slot.0) {
                     return Err(shamir_storage::error::DbError::Validation(format!(
-                        "SELECT projection has a duplicate output column name '{key}' — \
-                         add an explicit alias (AS <name>) to disambiguate."
-                    )));
-                }
-            }
-            for (key, _) in &funcs {
-                if !seen_keys.insert(key.as_str()) {
-                    return Err(shamir_storage::error::DbError::Validation(format!(
-                        "SELECT projection has a duplicate output column name '{key}' — \
-                         add an explicit alias (AS <name>) to disambiguate."
+                        "SELECT projection declares output slot {} more than once",
+                        slot.0
                     )));
                 }
             }
 
-            (fields, funcs)
+            (fields, funcs, output_keys)
         };
 
         // #643 / F1 / F2: pre-scan every projected FilterValue once (at
@@ -218,7 +282,7 @@ impl SelectProjection {
         let mut funcs_cond_cache = CondCache::new();
         let funcs_field_path_cache: FieldPathCache = if interner_overlay.is_none() {
             let mut cache = shamir_types::types::common::new_map();
-            for (_, fv) in &funcs {
+            for (_, _, fv) in &funcs {
                 prescan_field_path_cache(fv, interner, &mut cache);
             }
             cache
@@ -226,7 +290,7 @@ impl SelectProjection {
             shamir_types::types::common::new_map()
         };
         let mut funcs_query_ref_cache: QueryRefCache = shamir_types::types::common::new_map();
-        for (_, fv) in &funcs {
+        for (_, _, fv) in &funcs {
             prescan_cond_cache(fv, interner, &mut funcs_cond_cache);
             prescan_query_ref_cache(fv, &mut funcs_query_ref_cache);
         }
@@ -237,6 +301,8 @@ impl SelectProjection {
             funcs,
             resolved_refs: new_map_wc(0),
             params: new_map_wc(0),
+            producers: None,
+            output_keys,
             funcs_cond_cache,
             funcs_field_path_cache,
             funcs_query_ref_cache,
@@ -247,6 +313,7 @@ impl SelectProjection {
         if let Some(ctx) = ctx {
             projection.resolved_refs = ctx.resolved_refs.clone();
             projection.params = ctx.params.clone();
+            projection.producers = ctx.producers.clone();
             projection.scalars = ctx.scalars.clone();
             for cell in projection.funcs_query_ref_cache.values_mut() {
                 *cell = std::sync::OnceLock::new();
@@ -260,7 +327,13 @@ impl SelectProjection {
     pub(crate) fn with_context(mut self, ctx: &FilterContext<'_>) -> Self {
         self.resolved_refs = ctx.resolved_refs.clone();
         self.params = ctx.params.clone();
+        self.producers = ctx.producers.clone();
         self.scalars = ctx.scalars.clone();
+        // Output-slot labels are PROJECTION-OWNED (derived once in `new` from
+        // this projection's declared items). Rebinding to an execution
+        // context must not replace them with the context's (possibly empty)
+        // label map — a default SELECT context carries no labels and would
+        // silently produce an empty-label projection.
         self.interner_overlay = ctx.interner_overlay.clone();
         self.interner_overlay_ids = ctx.interner_overlay_ids.clone();
         for cell in self.funcs_query_ref_cache.values_mut() {
@@ -286,10 +359,33 @@ impl SelectProjection {
             .map(|name| name.to_string())
     }
 
+    /// Derived output-slot labels for ORDER BY / HAVING slot resolution.
+    pub fn output_keys(&self) -> &TMap<u64, String> {
+        &self.output_keys
+    }
+
+    /// Resolve a visible output slot to its derived label (presentation).
+    pub fn output_label(&self, slot: OutputSlot) -> Option<&String> {
+        self.output_keys.get(&slot.0)
+    }
+
     pub fn project_value(
         &self,
         record: &(impl RecordRef + ?Sized),
         interner: &Interner,
+    ) -> Result<QueryValue, CodecError> {
+        self.project_value_with_producer(record, interner, None)
+    }
+
+    /// [`Self::project_value`] with the PRODUCER repo's dictionary for `$query`
+    /// document resolution: document refs inside SELECT functions resolve
+    /// their `FieldId` keys through the producer interner (§C) instead of the
+    /// consumer one. `None` means producer == consumer.
+    pub fn project_value_with_producer(
+        &self,
+        record: &(impl RecordRef + ?Sized),
+        interner: &Interner,
+        producer_interner: Option<&Interner>,
     ) -> Result<QueryValue, CodecError> {
         if self.is_all {
             if let Some(overlay) = &self.interner_overlay {
@@ -315,8 +411,61 @@ impl SelectProjection {
         if self.fields.is_empty() && self.funcs.is_empty() {
             return Ok(QueryValue::Map(shamir_types::types::common::new_map_wc(0)));
         }
-        let mut obj = shamir_types::types::common::new_map_wc(self.fields.len() + self.funcs.len());
-        for (interned_path, key) in &self.fields {
+        let slots = self.project_slots_with_producer(record, interner, producer_interner)?;
+        // The string map is derived from the slot-keyed projection: if two
+        // output slots share a derived label (e.g. two unaliased `expr`
+        // items), the label-keyed `QueryValue::Map` cannot represent both —
+        // silently collapsing them would lose an output value and let ORDER
+        // BY / HAVING sort both by one. Refuse with a typed error instead;
+        // slot-native consumers use `project_slots`.
+        for (slot, key) in &self.output_keys {
+            for (other_slot, other_key) in &self.output_keys {
+                if other_slot < slot && other_key == key {
+                    return Err(CodecError::Encode(format!(
+                        "SELECT projection output slots {} and {} share the derived label {:?}; \
+                         the string-keyed output cannot represent both — use distinct aliases",
+                        other_slot, slot, key
+                    )));
+                }
+            }
+        }
+        let mut obj = shamir_types::types::common::new_map_wc(slots.len());
+        for (slot, key) in &self.output_keys {
+            if let Some(val) = slots.get(slot) {
+                obj.insert(key.clone(), val.clone());
+            }
+        }
+        Ok(QueryValue::Map(obj))
+    }
+
+    /// Slot-native projection: evaluate every declared output slot for one
+    /// record, keyed by its numeric `OutputSlot` (never by label text).
+    ///
+    /// This is the slot-preserving representation the label-keyed
+    /// `project_value` row is derived from: two slots that share a derived
+    /// default label (e.g. two unaliased expressions) both keep their own
+    /// value here, and ORDER BY / HAVING slot resolution consumes slot keys
+    /// directly rather than searching row labels.
+    #[cfg(test)]
+    pub(in crate::query::read) fn project_slots(
+        &self,
+        record: &(impl RecordRef + ?Sized),
+        interner: &Interner,
+    ) -> Result<TMap<u64, QueryValue>, CodecError> {
+        self.project_slots_with_producer(record, interner, None)
+    }
+
+    /// `project_slots` with a producer dictionary (see
+    /// [`Self::project_value_with_producer`]).
+    pub(in crate::query::read) fn project_slots_with_producer(
+        &self,
+        record: &(impl RecordRef + ?Sized),
+        interner: &Interner,
+        producer_interner: Option<&Interner>,
+    ) -> Result<TMap<u64, QueryValue>, CodecError> {
+        let mut slots: TMap<u64, QueryValue> =
+            shamir_types::types::common::new_map_wc(self.fields.len() + self.funcs.len());
+        for (interned_path, slot, _) in &self.fields {
             // F10: `interned_path` is already `&Vec<InternerKey>` — pass
             // directly to `materialize_at` (no per-row `SmallVec` rebuild).
             let val = match interned_path
@@ -335,18 +484,21 @@ impl SelectProjection {
                 }
                 None => QueryValue::Null,
             };
-            obj.insert(key.clone(), val);
+            slots.insert(slot.0, val);
         }
         if !self.funcs.is_empty() {
             let ctx = FilterContext::new(interner, &self.resolved_refs)
                 .with_params(&self.params)
+                .with_output_keys(&self.output_keys)
                 .with_scalars(self.scalars.clone())
+                .with_producer_interner(producer_interner)
+                .with_producers(self.producers.clone())
                 .with_overlay_snapshot(self.interner_overlay.clone())
                 .with_overlay_ids_snapshot(self.interner_overlay_ids.clone())
                 .with_cond_cache(&self.funcs_cond_cache)
                 .with_field_path_cache(&self.funcs_field_path_cache)
                 .with_query_ref_cache(&self.funcs_query_ref_cache);
-            for (key, fv) in &self.funcs {
+            for (slot, _, fv) in &self.funcs {
                 // #1069 Defect 3 — DOCUMENTED, DELIBERATE alpha-scope
                 // decision (not an accidental fallthrough): `resolve_filter_query`
                 // returns `Option<QueryValue>` by design, and folds EVERY
@@ -373,9 +525,38 @@ impl SelectProjection {
                 // indistinguishable `Null` in the output today, by design,
                 // not by accident.
                 let val = resolve_filter_query(fv, record, &ctx).unwrap_or(QueryValue::Null);
-                obj.insert(key.clone(), val);
+                slots.insert(slot.0, val);
             }
         }
-        Ok(QueryValue::Map(obj))
+        Ok(slots)
+    }
+}
+
+/// Derive a plain field select item's display label: the registered spelling
+/// of the last path segment. Overlay-only (transaction-local, unpublished)
+/// field ids (`>= OVERLAY_ID_BASE`) resolve through the transaction overlay
+/// snapshot, never through the base interner and never by publishing a new
+/// base-interner entry. Output-slot and record-identity targets are not
+/// addressable as a plain field source and are refused here.
+fn field_source_label(
+    interner: &Interner,
+    overlay: Option<&shamir_collections::TFxMap<u64, String>>,
+    target: &FieldTarget,
+) -> DbResult<String> {
+    match target {
+        FieldTarget::Source(path) => path
+            .segments()
+            .last()
+            .and_then(|&id| {
+                if id.get() >= shamir_tx::OVERLAY_ID_BASE {
+                    overlay.and_then(|o| o.get(&id.get()).cloned())
+                } else {
+                    interner
+                        .get_str(&InternerKey::new(id.get()))
+                        .map(|spelling| spelling.to_string())
+                }
+            })
+            .ok_or_else(|| DbError::Validation("field_not_registered".into())),
+        _ => Err(DbError::Validation("field_target_not_addressable".into())),
     }
 }

@@ -5,6 +5,7 @@ use shamir_types::types::common::TMap;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{QueryValue, Value};
 
+use crate::wire::codec::wire_encode;
 use crate::write::InsertedRecord;
 
 fn make_direct() -> InsertedRecord {
@@ -18,18 +19,16 @@ fn make_direct() -> InsertedRecord {
     }
 }
 
-/// Wire-byte round-trip: a `Direct` record serialized to msgpack must
-/// deserialize back to an equivalent `InsertedRecord`.
+/// Typed serde is refused: neither a plain serializer nor the numeric wire
+/// accepts `InsertedRecord`; field data is inspected directly.
 #[test]
-fn inserted_record_msgpack_round_trip() {
+fn inserted_record_wire_forms_are_refused() {
     let direct = make_direct();
-    let bytes = rmp_serde::to_vec_named(&direct).expect("serialize");
-    let back: InsertedRecord = rmp_serde::from_slice(&bytes).expect("deserialize");
-    // After round-trip, _id is stored in fields (the deserializer has no
-    // special _id extraction; it lands in the QueryValue::Map). Verify
-    // the data fields are present.
-    let name = back.fields.get("name").and_then(QueryValue::as_str);
-    let qty = back.fields.get("qty").and_then(QueryValue::as_i64);
+    assert!(rmp_serde::to_vec_named(&direct).is_err());
+    assert!(wire_encode(&direct).is_err());
+    assert!(rmp_serde::from_slice::<InsertedRecord>(&[0x80]).is_err());
+    let name = direct.fields.get("name").and_then(QueryValue::as_str);
+    let qty = direct.fields.get("qty").and_then(QueryValue::as_i64);
     assert_eq!(name, Some("widget"));
     assert_eq!(qty, Some(42));
 }
@@ -49,25 +48,22 @@ fn inserted_record_get_value_owned_field() {
     assert_eq!(qty, Some(QueryValue::Int(42)));
 }
 
-/// Serialization must emit sorted keys (deterministic wire order).
+/// Serialization is refused for every record shape; shape checks stay.
 #[test]
-fn inserted_record_sorted_key_order() {
+fn inserted_record_serialization_is_refused() {
     let direct = make_direct();
-    let bytes = rmp_serde::to_vec_named(&direct).expect("serialize");
-    // Build the expected value via mpack! and serialize it.
-    // Expected sorted order for fields {name, qty} + _id: _id, name, qty.
-    let id_str = direct.id.as_ref().unwrap().to_string();
-    let expected =
-        mpack!({ "_id": @ QueryValue::Str(id_str.clone()), "name": "widget", "qty": 42_i64 });
-    let expected_bytes = rmp_serde::to_vec_named(&expected).expect("expected serialize");
+    assert!(rmp_serde::to_vec_named(&direct).is_err());
+    assert!(wire_encode(&direct).is_err());
+    assert!(rmp_serde::from_slice::<InsertedRecord>(&[0x80]).is_err());
+    assert!(direct.id.is_some());
     assert_eq!(
-        bytes, expected_bytes,
-        "wire bytes must be sorted-key-order identical"
+        direct.fields.get("name").and_then(QueryValue::as_str),
+        Some("widget")
     );
 }
 
 #[test]
-fn idless_non_map_values_round_trip() {
+fn idless_non_map_values_refuse_serialization() {
     for fields in [
         QueryValue::Null,
         QueryValue::Int(42),
@@ -75,20 +71,19 @@ fn idless_non_map_values_round_trip() {
         QueryValue::List(vec![QueryValue::Int(1), QueryValue::Bool(true)]),
     ] {
         let original = InsertedRecord { id: None, fields };
-        let bytes = rmp_serde::to_vec_named(&original).unwrap();
-        let decoded: InsertedRecord = rmp_serde::from_slice(&bytes).unwrap();
-        assert_eq!(decoded, original);
+        assert!(rmp_serde::to_vec_named(&original).is_err());
+        assert!(wire_encode(&original).is_err());
+        assert!(rmp_serde::from_slice::<InsertedRecord>(&[0x80]).is_err());
     }
 }
 
 #[test]
-fn inserted_record_no_id_serialization() {
+fn inserted_record_no_id_refuses_serialization() {
     let rec = InsertedRecord {
         id: None,
         fields: mpack!({ "name": "widget", "qty": 42_i64 }),
     };
-    let bytes = rmp_serde::to_vec_named(&rec).expect("serialize");
-    let expected = mpack!({ "name": "widget", "qty": 42_i64 });
-    let expected_bytes = rmp_serde::to_vec_named(&expected).expect("expected serialize");
-    assert_eq!(bytes, expected_bytes);
+    assert!(rmp_serde::to_vec_named(&rec).is_err());
+    assert!(wire_encode(&rec).is_err());
+    assert!(rmp_serde::from_slice::<InsertedRecord>(&[0x80]).is_err());
 }

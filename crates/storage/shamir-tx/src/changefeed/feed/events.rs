@@ -56,6 +56,48 @@ pub struct ChangelogEvent {
     pub timestamp_ns: u64,
     /// Per-record changes carried by this commit.
     pub changes: Vec<RecordChange>,
+    /// Incarnation of each written table that has one, sorted by table name.
+    /// Empty in events journaled before incarnations were recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_incarnations: Vec<(String, [u8; 16])>,
+}
+
+impl ChangelogEvent {
+    /// The incarnation of the `table` this commit wrote, if it recorded one.
+    pub fn incarnation_of(&self, table: &str) -> Option<[u8; 16]> {
+        self.table_incarnations
+            .binary_search_by(|(name, _)| name.as_str().cmp(table))
+            .ok()
+            .map(|at| self.table_incarnations[at].1)
+    }
+
+    /// Whether `stored` is this commit as journaled; an event journaled before
+    /// incarnations were recorded carries none.
+    pub fn matches_stored(&self, stored: &ChangelogEvent) -> bool {
+        if !stored.table_incarnations.is_empty() {
+            return stored == self;
+        }
+        stored.repo == self.repo
+            && stored.commit_version == self.commit_version
+            && stored.tx_id == self.tx_id
+            && stored.actor == self.actor
+            && stored.timestamp_ns == self.timestamp_ns
+            && stored.changes == self.changes
+    }
+}
+
+/// The incarnations of the tables `changes` writes, in the order an event
+/// carries them: by table name.
+pub(crate) fn written_incarnations(
+    changes: &[RecordChange],
+    recorded: impl Iterator<Item = (String, [u8; 16])>,
+) -> Vec<(String, [u8; 16])> {
+    let mut written: Vec<(String, [u8; 16])> = recorded
+        .filter(|(table, _)| changes.iter().any(|change| &change.table == table))
+        .collect();
+    written.sort_unstable();
+    written.dedup();
+    written
 }
 
 /// `bytes::Bytes` <-> serde adapter (serialises as a byte sequence).
@@ -219,6 +261,15 @@ pub fn project_event(
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
 
+    let table_incarnations = written_incarnations(
+        &changes,
+        tx.table_incarnations.iter().filter_map(|(token, id)| {
+            tx.table_tokens
+                .get(token)
+                .map(|table| (table.clone(), id.0))
+        }),
+    );
+
     Some(ChangelogEvent {
         repo: repo.to_string(),
         commit_version,
@@ -229,6 +280,7 @@ pub fn project_event(
         actor: tx.actor.clone(),
         timestamp_ns,
         changes,
+        table_incarnations,
     })
 }
 
@@ -269,5 +321,6 @@ pub fn nontx_event(
         actor,
         timestamp_ns,
         changes,
+        table_incarnations: Vec::new(),
     })
 }

@@ -201,6 +201,21 @@ pub async fn accept_browser_ws<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    accept_browser_ws_with_origin(stream, path, policy)
+        .await
+        .map(|(ws, _origin)| ws)
+}
+
+/// [`accept_browser_ws`] that also returns the accepted `Origin` value, so
+/// the caller can bind the session to the page that opened it.
+pub async fn accept_browser_ws_with_origin<S>(
+    stream: S,
+    path: &str,
+    policy: &BrowserOriginPolicy,
+) -> Result<(WebSocketStream<S>, String), WsAcceptError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // We need to validate Origin *during* the handshake, BEFORE returning
     // 101 Switching Protocols. Tungstenite gives us a callback hook for
     // exactly this.
@@ -210,6 +225,8 @@ where
     // single awaiting task are the only users.
     let actual_path: Arc<Mutex<Option<String>>> = Arc::default();
     let origin_rej: Arc<Mutex<Option<OriginRejected>>> = Arc::default();
+    let accepted: Arc<Mutex<Option<String>>> = Arc::default();
+    let cb_accepted = accepted.clone();
     let cb_path = path.clone();
     let cb_actual_path = actual_path.clone();
     let cb_origin_rej = origin_rej.clone();
@@ -227,7 +244,10 @@ where
             let result = match req.headers().get(http::header::ORIGIN) {
                 None => validate_origin(policy, None),
                 Some(value) => match value.to_str() {
-                    Ok(origin) => validate_origin(policy, Some(origin)),
+                    Ok(origin) => validate_origin(policy, Some(origin)).map(|()| {
+                        *cb_accepted.lock().expect("origin capture poisoned") =
+                            Some(origin.to_owned());
+                    }),
                     Err(_) => Err(OriginRejected::NotAllowed("<invalid header>".into())),
                 },
             };
@@ -284,5 +304,10 @@ where
         }
         other => other.into(),
     })?;
-    Ok(ws)
+    let origin = accepted
+        .lock()
+        .expect("origin capture poisoned")
+        .take()
+        .ok_or(OriginRejected::Missing)?;
+    Ok((ws, origin))
 }

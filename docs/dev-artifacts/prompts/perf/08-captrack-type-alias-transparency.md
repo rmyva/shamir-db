@@ -67,7 +67,7 @@ struct-field, передача в bare-API). Внутри функции — о�
 
 ### Шаг 1. captrack: симметрия типов в обеих ветках
 
-Файл `D:\dev\rust\captrack\src\lib.rs`:
+Файл `$DEV\captrack\src\lib.rs`:
 - УДАЛИ полностью `pub trait IntoVec<T>` и оба его impl'а (вторая итерация
   фикса; больше не нужны).
 - Если `pub mod tracked` сейчас под `#[cfg(feature = "telemetry")]` — раздели:
@@ -209,7 +209,7 @@ impl<'a, T> IntoIterator for &'a TrackedVec<T> {
 
 **captrack:**
 ```
-cd D:\dev\rust\captrack
+cd $DEV\captrack
 cargo build
 cargo build --features telemetry
 cargo test
@@ -221,7 +221,7 @@ cargo fmt -- --check
 
 **shamir-engine:**
 ```
-cd D:\dev\rust\shamir-db
+cd $REPO
 cargo build -p shamir-engine --benches
 cargo build -p shamir-engine --benches --features captrack/telemetry
 cargo clippy -p shamir-engine --all-targets -- -D warnings

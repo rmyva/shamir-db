@@ -200,7 +200,7 @@ precedent: for EACH finding you fix, report exact baseline vs. after
 numbers with speedup ratios, honestly — if a fix doesn't show the
 expected improvement, report that too with a root-cause explanation
 rather than fabricating a clean win. Use
-`CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p <crate>
+`CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p <crate>
 --bench <name>` per this repo's bench cache isolation rule.
 
 ## Report format

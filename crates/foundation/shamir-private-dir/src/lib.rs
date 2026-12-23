@@ -1,6 +1,10 @@
 //! Owner-private directory primitive shared by the wasm compile cache and
 //! the Named-Pipe IPC transport (DEC-3 Q5-c).
 //!
+//! [`private_file_repair`] judges a secret file (the shell's login key): no
+//! other account may read or change it. Windows additionally tolerates
+//! SYSTEM and Administrators, as OpenSSH does.
+//!
 //! [`create_private_dir`] creates a directory that only the current OS
 //! account can access; [`verify_private_dir`] re-checks an existing path at
 //! every open: it must be a real directory (never a symlink / reparse
@@ -25,10 +29,12 @@ mod unix;
 mod windows;
 
 #[cfg(unix)]
-pub use unix::{create_exclusive_private_dir, create_private_dir, verify_private_dir};
+pub use unix::{
+    create_exclusive_private_dir, create_private_dir, private_file_repair, verify_private_dir,
+};
 #[cfg(windows)]
 pub use windows::{
-    create_exclusive_private_dir, create_private_dir, verify_private_dir,
+    create_exclusive_private_dir, create_private_dir, private_file_repair, verify_private_dir,
     OwnerOnlySecurityDescriptor,
 };
 

@@ -6,12 +6,16 @@ use crate::query::batch::BatchError;
 use crate::query::read::QueryResult;
 use crate::shamir_db::shamir_db::schema_management::{SCHEMA_FIELD, SCHEMA_VERSION_FIELD};
 use crate::types::value::QueryValue;
+use shamir_query_types::admin::Retention;
+use shamir_query_types::read::receipts::{
+    DescribeTableReceipt, SchemaIndexEntry, TypedReplyDto, ValidatorBindingDto,
+};
 use shamir_types::core::interner::InternerKey;
-use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::helpers::{admin_result, dto_from_storage, index2_kind, to_qv};
-use super::schema_codec::{dto_list_from_catalogue, serialise_rules_flat};
+use super::helpers::{admin_typed_result, dto_from_storage, index2_kind};
+use super::schema_codec::dto_list_from_catalogue;
+use super::scope_pin::NameHeld;
 
 fn err_code(code: &str, msg: impl Into<String>) -> BatchError {
     BatchError::QueryError {
@@ -46,6 +50,7 @@ impl ShamirAdminExecutor {
         let db = &self.db_name;
 
         // Authz: Action::Read on the table (introspection).
+        let held = NameHeld::observe(&self.actor, self.live_repo(repo), table);
         self.shamir
             .authorize_access(
                 &self.actor,
@@ -84,7 +89,6 @@ impl ShamirAdminExecutor {
             .get(SCHEMA_VERSION_FIELD)
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let schema_qv = serialise_rules_flat(&schema_dto);
 
         // ── 2. Indexes ───────────────────────────────────────────────
         let db_inst = self
@@ -96,39 +100,52 @@ impl ShamirAdminExecutor {
             .await
             .map_err(|e| err(e.to_string()))?;
 
-        let mut indexes: Vec<QueryValue> = Vec::new();
+        let mut indexes: Vec<SchemaIndexEntry> = Vec::new();
         for def in tm.index_definitions() {
             let name = interner
                 .get_str(&InternerKey::new(def.name_interned))
                 .map(|arc| arc.to_string())
                 .unwrap_or_else(|| def.name_interned.to_string());
-            indexes.push(mpack!({"name": @(QueryValue::Str(name)), "unique": false}));
+            indexes.push(SchemaIndexEntry {
+                name,
+                unique: false,
+                // Legacy btree entries carry no kind member.
+                kind: None,
+            });
         }
         for def in tm.unique_index_definitions() {
             let name = interner
                 .get_str(&InternerKey::new(def.name_interned))
                 .map(|arc| arc.to_string())
                 .unwrap_or_else(|| def.name_interned.to_string());
-            indexes.push(mpack!({"name": @(QueryValue::Str(name)), "unique": true}));
+            indexes.push(SchemaIndexEntry {
+                name,
+                unique: true,
+                kind: None,
+            });
         }
         for def in tm.sorted_index_definitions() {
             let name = interner
                 .get_str(&InternerKey::new(def.name_interned))
                 .map(|arc| arc.to_string())
                 .unwrap_or_else(|| def.name_interned.to_string());
-            indexes.push(mpack!({
-                "name": @(QueryValue::Str(name)),
-                "unique": false,
-                "kind": @(QueryValue::Str("sorted".to_owned())),
-            }));
+            indexes.push(SchemaIndexEntry {
+                name,
+                unique: false,
+                kind: Some("sorted".to_owned()),
+            });
         }
         for desc in tm.index2_descriptors().await {
             let (kind, unique) = index2_kind(&desc.kind);
-            indexes.push(mpack!({
-                "name": @(QueryValue::Str(desc.name)),
-                "unique": @(QueryValue::Bool(unique)),
-                "kind": @(kind),
-            }));
+            let kind = match kind {
+                QueryValue::Str(label) => Some(label),
+                _ => None,
+            };
+            indexes.push(SchemaIndexEntry {
+                name: desc.name,
+                unique,
+                kind,
+            });
         }
 
         // ── 3. Validators ────────────────────────────────────────────
@@ -137,18 +154,16 @@ impl ShamirAdminExecutor {
             .list_validator_bindings(db, repo, table)
             .await
             .map_err(|e| err(e.to_string()))?;
-        let validators_qv: Vec<QueryValue> = bindings
+        let validators: Vec<ValidatorBindingDto> = bindings
             .iter()
-            .map(|b| {
-                mpack!({
-                    "validator_id": @(QueryValue::Str(b.validator_id.to_string())),
-                    "priority": @(QueryValue::Int(b.priority as i64)),
-                })
+            .map(|b| ValidatorBindingDto {
+                validator_id: b.validator_id.to_string(),
+                priority: b.priority,
             })
             .collect();
 
         // ── 4. Retention ─────────────────────────────────────────────
-        let retention_qv = {
+        let retention = {
             let repo_instance = db_inst.get_repo(repo);
             let token = crate::engine::table::table_token_for(table);
             match repo_instance.and_then(|r| {
@@ -158,35 +173,24 @@ impl ShamirAdminExecutor {
             }) {
                 Some(mvcc) => {
                     let r = mvcc.retention();
-                    // DESCRIBE response: admin-introspection reference-form,
-                    // documented exception from builder-only rule.
-                    let mut m = shamir_collections::new_map();
-                    match r.max_age_secs {
-                        Some(v) => m.insert("max_age_secs".to_string(), QueryValue::Int(v as i64)),
-                        None => m.insert("max_age_secs".to_string(), QueryValue::Null),
-                    };
-                    match r.max_count {
-                        Some(v) => m.insert("max_count".to_string(), QueryValue::Int(v as i64)),
-                        None => m.insert("max_count".to_string(), QueryValue::Null),
-                    };
-                    match r.min_count {
-                        Some(v) => m.insert("min_count".to_string(), QueryValue::Int(v as i64)),
-                        None => m.insert("min_count".to_string(), QueryValue::Null),
-                    };
-                    QueryValue::Map(m)
+                    Some(Some(Retention {
+                        max_age_secs: r.max_age_secs,
+                        max_count: r.max_count,
+                        min_count: r.min_count,
+                    }))
                 }
-                None => QueryValue::Null,
+                None => Some(None),
             }
         };
 
         // ── 5. Buffer config ─────────────────────────────────────────
-        let buffer_qv = match tm
+        let buffer = match tm
             .get_buffer_config()
             .await
             .map_err(|e| err(e.to_string()))?
         {
-            Some(c) => to_qv(&dto_from_storage(&c))?,
-            None => QueryValue::Null,
+            Some(c) => Some(Some(dto_from_storage(&c))),
+            None => Some(None),
         };
 
         // ── 6. Access meta (owner / mode / group) ────────────────────
@@ -199,8 +203,8 @@ impl ShamirAdminExecutor {
             ))
             .await
             .map_err(|e| err(e.to_string()))?;
-        let owner_qv = match &meta.owner {
-            crate::access::Actor::System => QueryValue::Str("System".to_string()),
+        let owner = match &meta.owner {
+            crate::access::Actor::System => Some(Some("System".to_string())),
             // `Admin` and `User` both carry a real principal64 owner id
             // (`Admin` is real ownership, not the anonymous System id); they
             // render identically here. In practice `meta.owner` comes from
@@ -208,28 +212,34 @@ impl ShamirAdminExecutor {
             // (admin-ness is a live session property, never persisted) — the
             // arm exists only for exhaustiveness.
             crate::access::Actor::Admin(id) | crate::access::Actor::User(id) => {
-                QueryValue::Int(*id as i64)
+                Some(Some(id.to_string()))
             }
         };
-        let group_qv = match meta.group {
-            Some(g) => QueryValue::Int(g as i64),
-            None => QueryValue::Null,
+        let group = match meta.group {
+            Some(g) => Some(Some(g.to_string())),
+            None => Some(None),
         };
-        let mode_qv = QueryValue::Int(meta.mode as i64);
+        let mode = Some(Some(meta.mode as u32));
+
+        // Everything above was read by name.
+        held.require(self.live_repo(repo), table)?;
+        // Names above came from the live repo: it must be the declared one.
+        self.pinned
+            .require_live(self.shamir.get_db(db).as_ref(), repo)?;
 
         // ── Compose final response ───────────────────────────────────
-        Ok(admin_result(mpack!({
-            "describe_table": @(QueryValue::Str(table.clone())),
-            "repo": @(QueryValue::Str(repo.clone())),
-            "schema": @schema_qv,
-            "schema_version": @QueryValue::Int(schema_version),
-            "indexes": @(QueryValue::List(indexes)),
-            "validators": @(QueryValue::List(validators_qv)),
-            "retention": @retention_qv,
-            "buffer": @buffer_qv,
-            "owner": @owner_qv,
-            "group": @group_qv,
-            "mode": @mode_qv,
-        })))
+        admin_typed_result(TypedReplyDto::DescribeTable(DescribeTableReceipt {
+            table: table.clone(),
+            repo: repo.clone(),
+            schema: schema_dto,
+            schema_version: schema_version as u64,
+            indexes,
+            validators,
+            retention,
+            buffer,
+            owner,
+            group,
+            mode,
+        }))
     }
 }

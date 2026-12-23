@@ -15,6 +15,10 @@
 use crate::error::{Error, Result};
 use crate::host_imports;
 use crate::Value;
+#[cfg(feature = "query-builder")]
+use shamir_query_builder::shamir_query_types as sqt;
+#[cfg(feature = "query-builder")]
+use shamir_query_builder::{BatchRequest, BatchResponse};
 #[cfg(all(test, feature = "query-builder"))]
 use std::cell::Cell;
 
@@ -127,6 +131,15 @@ impl Table {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// Dump the implicit repo's field dictionary and build the matching wire
+    /// scope (feature `query-builder`, FKD1 lane 6). Every builder batch this
+    /// guest sends must carry [`FieldScope::scope`] and lower its field
+    /// spellings through [`FieldScope::dict`].
+    #[cfg(feature = "query-builder")]
+    pub fn field_scope(&self, repo: &str) -> Result<crate::dictionary::FieldScope> {
+        crate::dictionary::FieldScope::load(repo)
+    }
 }
 
 #[cfg(all(test, feature = "query-builder"))]
@@ -162,10 +175,16 @@ impl Db {
     ///
     /// ```ignore
     /// let mut b = Batch::new();
-    /// b.id("q");
-    /// b.query("rows", Query::from("items").where_gte("n", 2_i64));
+    /// b.id(0);
+    /// b.scopes([scope.scope.clone()]);
+    /// b.try_query(
+    ///     "rows",
+    ///     Query::from("items")
+    ///         .with_scope(Rc::new(scope.dict.clone()))
+    ///         .where_gte("n", 2_i64),
+    /// )?;
     /// let resp = ctx.db().execute(&b)?;
-    /// let n = resp.results.get("rows").map(|r| r.records.len()).unwrap_or(0);
+    /// let n = resp.results.get(&OpSlot(0)).map(|r| r.records.len()).unwrap_or(0);
     /// ```
     pub fn execute(
         &self,
@@ -191,22 +210,19 @@ impl Db {
     }
 
     #[cfg(feature = "query-builder")]
-    fn execute_request(
-        &self,
-        req: shamir_query_builder::BatchRequest,
-    ) -> crate::Result<shamir_query_builder::BatchResponse> {
+    fn execute_request(&self, req: BatchRequest) -> crate::Result<BatchResponse> {
         let bytes = map_execute_encoding(execute_encoding_result(&req))?;
         let resp_bytes = crate::host_imports::db_execute(&bytes);
         if resp_bytes.is_empty() {
             return Err(crate::Error::host("execute: host returned empty response"));
         }
-        decode_execute_response(&resp_bytes)
+        crate::api::dictionary::decode_execute_reply(&resp_bytes)
     }
 }
 
 #[cfg(feature = "query-builder")]
-fn execute_encoding_result<T: serde::Serialize>(
-    value: &T,
+fn execute_encoding_result(
+    value: &BatchRequest,
 ) -> std::result::Result<Vec<u8>, rmp_serde::encode::Error> {
     #[cfg(test)]
     if EXECUTE_ENCODING_ERROR.with(|flag| flag.replace(false)) {
@@ -214,7 +230,9 @@ fn execute_encoding_result<T: serde::Serialize>(
             "injected execute serialization failure".into(),
         ));
     }
-    rmp_serde::to_vec_named(value)
+    // Numeric wire mode (FK1): indexed numeric member keys — the numeric
+    // `BatchRequest` decoder refuses the named DTO shape outright.
+    sqt::wire::codec::wire_encode(value)
 }
 
 #[cfg(feature = "query-builder")]
@@ -224,19 +242,13 @@ fn map_execute_encoding(
     result.map_err(|e| crate::Error::codec_with_source(format!("execute: encode batch: {e}"), e))
 }
 
-#[cfg(feature = "query-builder")]
-fn decode_execute_response(bytes: &[u8]) -> crate::Result<shamir_query_builder::BatchResponse> {
-    rmp_serde::from_slice(bytes)
-        .map_err(|e| crate::Error::codec_with_source(format!("execute: decode response: {e}"), e))
-}
-
 /// [`BuildError`] into the SDK's [`Error`] — the testable seam of
 /// [`Db::execute`]'s request-construction step (the host call itself is
 /// guest-only and cannot run in unit tests).
 #[cfg(feature = "query-builder")]
 pub(crate) fn batch_request(
     batch: &shamir_query_builder::batch::Batch,
-) -> crate::Result<shamir_query_builder::BatchRequest> {
+) -> crate::Result<BatchRequest> {
     batch
         .try_build()
         .map_err(|e| crate::Error::user(format!("execute: invalid batch: {e}")))

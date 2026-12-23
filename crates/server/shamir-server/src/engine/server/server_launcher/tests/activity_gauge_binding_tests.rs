@@ -65,6 +65,8 @@ use shamir_query_types::admin::activity::{
     ActivityKind, ActivityRequestState, ActivityRow, ActivityScope, CancelOutcome, ListActivityReq,
 };
 use shamir_query_types::batch::{BatchLimits, BatchRequest, BatchResponse};
+use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::wire::preflight::decode_db_response;
 use shamir_query_types::wire::{CursorId, DbRequest};
 use shamir_test_diag::{try_install_global_tracing_ring, FlakeGuard};
 
@@ -125,7 +127,7 @@ fn boot_config(data_dir: std::path::PathBuf) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: KdfConfig {
             memory_kb: 19_456,
             time: 2,
@@ -134,16 +136,13 @@ fn boot_config(data_dir: std::path::PathBuf) -> Config {
         },
         argon2_concurrent_max: 4,
         listeners: vec![ListenerConfig {
-            kind: ListenerKind::Http,
+            kind: ListenerKind::Tcp,
             addr: "127.0.0.1:0".into(),
-            profile: None,
-            http: crate::boot::config::HttpListenerSettings {
-                tls: Some(false),
-                ..Default::default()
-            },
+            profile: Some(ProfileKind::TlsExporter),
             path: None,
             kdf_override: None,
             browser_origin_allowlist: Vec::new(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -327,24 +326,29 @@ async fn run() {
     // over the REAL public wire path — `RequestHandler::handle`, the same
     // future shape the parked writes below use — not a private method.
     let seed = async {
+        let (resolver, scope) =
+            super::default_database_tests::repo_scope(db.as_ref(), "app", &["id", "v"]).await;
         let mut b = Batch::new();
+        b.scopes([scope]);
         for i in 0..4 {
-            b.insert(
+            b.try_insert(
                 format!("seed{i}"),
                 insert("items").row(doc! { "id" => format!("k{i}"), "v" => i }),
-            );
+                resolver.as_ref(),
+            )
+            .expect("insert builder");
         }
         let req = DbRequest::Execute {
             query_version: CURRENT_QUERY_LANG_VERSION,
             db: "app".into(),
             batch: b.build(),
         };
-        let bytes = rmp_serde::to_vec_named(&req).expect("encode seed insert");
+        let bytes = wire_encode(&req).expect("encode seed insert");
         let raw = handler
             .handle(&alice_arc, &bytes, &ConnectionServices::without_push(0))
             .await
             .expect("seed insert handle");
-        rmp_serde::from_slice::<DbResponse>(&raw).expect("decode seed insert response")
+        decode_db_response(&raw).expect("decode seed insert response")
     };
     let seeded = tokio::time::timeout(CALL_TIMEOUT, seed)
         .await
@@ -358,7 +362,7 @@ async fn run() {
     // One real interactive transaction, parked in the ACTUAL tx
     // registry of the production handler (opened directly on the boot
     // DB, registered the same way the wire tx path does).
-    let (tx, snapshot) = db
+    let (tx, snapshot, _) = db
         .tx_begin_as(owner, "app", "main", "snapshot")
         .await
         .expect("begin real transaction");
@@ -383,15 +387,20 @@ async fn run() {
 
     // Two real UN-DRAINED cursors through the actual wire
     // `CreateCursor` path (first page returned, never fetched again).
+    // The server's dictionary fence refuses an empty scope list: present
+    // the live dictionary incarnation for the boot DB.
+    let (_, cursor_scope) =
+        super::default_database_tests::repo_scope(db.as_ref(), "app", &["id", "v"]).await;
     let mut cursor_ids = Vec::new();
     for i in 0..2 {
         let req = DbRequest::CreateCursor {
+            scopes: vec![cursor_scope.clone()],
             query_version: CURRENT_QUERY_LANG_VERSION,
             db: "app".into(),
-            query: Query::from("items").build(),
+            query: Query::from("items").build().expect("cursor query"),
             page_size: 2,
         };
-        let bytes = rmp_serde::to_vec_named(&req).expect("encode CreateCursor");
+        let bytes = wire_encode(&req).expect("encode CreateCursor");
         let open_cursor = async {
             handler
                 .handle(&alice_arc, &bytes, &ConnectionServices::without_push(0))
@@ -401,7 +410,7 @@ async fn run() {
             .await
             .expect("bounded CreateCursor")
             .expect("CreateCursor must succeed");
-        let decoded: DbResponse = rmp_serde::from_slice(&raw).expect("decode CursorPage");
+        let decoded = decode_db_response(&raw).expect("decode CursorPage");
         let DbResponse::CursorPage {
             cursor_id,
             has_more,
@@ -433,25 +442,31 @@ async fn run() {
     // alive without further polls.
     let mut parked: Vec<Pin<Box<dyn Future<Output = DbResponse> + '_>>> = Vec::new();
     for i in 0..4 {
+        let (resolver, scope) =
+            super::default_database_tests::repo_scope(db.as_ref(), "app", &["id", "v", "note"])
+                .await;
         let mut b = Batch::new();
         b.limits(BatchLimits {
             max_result_size: 4096,
             ..BatchLimits::default()
         });
-        b.insert(
+        b.scopes([scope]);
+        b.try_insert(
             format!("held{i}"),
             insert("items").row(doc! {
                 "id" => format!("held-{i}"),
                 "v" => i,
                 "note" => CANARY,
             }),
-        );
+            resolver.as_ref(),
+        )
+        .expect("insert builder");
         let req = DbRequest::Execute {
             query_version: CURRENT_QUERY_LANG_VERSION,
             db: "app".into(),
             batch: b.build(),
         };
-        let bytes = rmp_serde::to_vec_named(&req).expect("encode held write");
+        let bytes = wire_encode(&req).expect("encode held write");
         let handler_ref = &handler;
         let session_ref = &alice_arc;
         let mut fut = Box::pin(async move {
@@ -459,7 +474,7 @@ async fn run() {
                 .handle(session_ref, &bytes, &ConnectionServices::without_push(0))
                 .await
                 .expect("held write handle");
-            rmp_serde::from_slice::<DbResponse>(&raw).expect("decode held write response")
+            decode_db_response(&raw).expect("decode held write response")
         });
         poll_fn(|cx| {
             assert!(
@@ -591,7 +606,6 @@ async fn run_live_cancel() {
     let listener = &mut config.listeners[0];
     listener.kind = ListenerKind::Tcp;
     listener.profile = Some(ProfileKind::TlsExporter);
-    listener.http = Default::default();
     let launcher = ServerLauncher {
         config,
         bootstrap: BootstrapMode::Password {
@@ -620,24 +634,38 @@ async fn run_live_cancel() {
         .activity_test_seam
         .as_ref()
         .expect("boot activity seam");
+    let (resolver, scope) =
+        super::default_database_tests::repo_scope(seam.handler.db(), CANCEL_DB, &["id"]).await;
     let mut write = Batch::new();
     write.limits(BatchLimits {
         max_result_size: 4096,
         ..BatchLimits::default()
     });
-    write.insert(
-        "blocked_insert",
-        Insert::with_repo("main", "items").row(doc! { "id" => "must-not-publish" }),
-    );
+    write.scopes([scope.clone()]);
+    write
+        .try_insert(
+            "blocked_insert",
+            Insert::with_repo("main", "items").row(doc! { "id" => "must-not-publish" }),
+            resolver.as_ref(),
+        )
+        .expect("insert builder");
     let reply = cancel_budget_parked(seam, &writer, &control, write.build(), "write", &guard).await;
 
     let mut scan = Batch::new();
-    scan.query("scan", Query::with_repo("main", "items").build());
+    scan.query(
+        "scan",
+        Query::with_repo("main", "items")
+            .build()
+            .expect("scan query"),
+    );
     let response = tokio::time::timeout(CALL_TIMEOUT, writer.execute(CANCEL_DB, scan.build()))
         .await
         .expect("post-cancel scan deadline")
         .expect("target connection still usable after cancellation");
-    let result = response.results.get("scan").expect("scan result");
+    let result = response
+        .results
+        .get(&shamir_query_types::read::OpSlot(0))
+        .expect("scan result");
     assert!(!result.skipped);
     assert!(
         result.records.is_empty(),
@@ -818,7 +846,6 @@ async fn run_refusal_shutdown() {
     let listener = &mut config.listeners[0];
     listener.kind = ListenerKind::Tcp;
     listener.profile = Some(ProfileKind::TlsExporter);
-    listener.http = Default::default();
     let launcher = ServerLauncher {
         config,
         bootstrap: BootstrapMode::Password {

@@ -71,7 +71,6 @@ const KEY_TIMES: &str = "times";
 /// auth bookkeeping persisted across restarts so an attacker cannot reset
 /// brute-force lockout by inducing a restart).
 const KEY_LOCKOUT_SNAPSHOT: &str = "lockout_snapshot";
-const KEY_TOKEN_KEY: &str = "token_key";
 /// Periodic dump of `InMemoryRateLimiter` token buckets.
 const KEY_RATELIMIT_SNAPSHOT: &str = "ratelimit_snapshot";
 const KEY_BACKUP_OWNER_ID: &str = "backup_owner_id_v1";
@@ -85,7 +84,6 @@ const KEY_BACKUP_LAST_SUCCESS_UNIX_SECS: &str = "backup_last_success_unix_secs_v
 /// when a schedule is configured, removed when none is, so restarts before the
 /// first interval tick keep the original staleness age. A scrape never writes it.
 const KEY_BACKUP_ARMED_AT_UNIX_SECS: &str = "backup_armed_at_unix_secs_v1";
-const LOGIN_LISTENER_ID_PREFIX: &str = "http_login_listener_id:";
 
 // ---------------------------------------------------------------------------
 // Persisted blobs (one per logical chunk)
@@ -191,22 +189,6 @@ struct PersistedTimes {
     last_started_at_ns: u64,
 }
 
-/// Secret token MAC key, zeroized when dropped and redacted from Debug.
-pub struct TokenKey(Zeroizing<[u8; 32]>);
-
-impl TokenKey {
-    /// Borrow the key bytes without making another copy.
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-impl core::fmt::Debug for TokenKey {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("TokenKey(<REDACTED>)")
-    }
-}
-
 // ---------------------------------------------------------------------------
 // ServerMetaStore
 // ---------------------------------------------------------------------------
@@ -229,7 +211,6 @@ impl core::fmt::Debug for ServerMetaStore {
             .field("db", &"<fjall::Database>")
             .field("server_secret", &"<REDACTED>")
             .field("lockout_secret", &"<REDACTED>")
-            .field("token_key", &"<REDACTED>")
             .field("audit_chain_key", &"<REDACTED>")
             .field("ticket_key", &"<REDACTED>")
             .field("ed25519_seed", &"<REDACTED>")
@@ -259,7 +240,8 @@ impl ServerMetaStore {
         if needs_init {
             store.write_initial_state()?;
         } else {
-            store.ensure_token_key()?;
+            // Legacy `token_key` rows from API-token servers are IGNORED
+            // silently: the row stays on disk but is never opened or read.
             store.touch_last_started_at()?;
         }
 
@@ -280,8 +262,6 @@ impl ServerMetaStore {
         try_random_bytes(&mut ticket_key)?;
         let mut ed25519_seed = [0u8; 32];
         try_random_bytes(&mut ed25519_seed)?;
-        let mut token_key = Zeroizing::new([0u8; 32]);
-        try_random_bytes(&mut *token_key)?;
 
         let secrets = PersistedSecrets {
             server_secret: Zeroizing::new(server_secret.to_vec()),
@@ -324,24 +304,6 @@ impl ServerMetaStore {
         self.put(KEY_IDENTITY, &identity)?;
         self.put(KEY_BOOTSTRAP, &bootstrap)?;
         self.put(KEY_TIMES, &times)?;
-        self.meta
-            .insert(KEY_TOKEN_KEY.as_bytes(), token_key.as_slice())?;
-        self.persist()
-    }
-
-    fn ensure_token_key(&self) -> Result<(), MetaError> {
-        let _guard = self.write_lock.lock();
-        if let Some(existing) = self.meta.get(KEY_TOKEN_KEY.as_bytes())? {
-            if existing.len() != 32 {
-                return Err(MetaError::Encoding(
-                    "token_key must contain exactly 32 bytes".into(),
-                ));
-            }
-            return Ok(());
-        }
-        let mut key = Zeroizing::new([0u8; 32]);
-        try_random_bytes(&mut *key)?;
-        self.meta.insert(KEY_TOKEN_KEY.as_bytes(), key.as_slice())?;
         self.persist()
     }
 
@@ -371,17 +333,17 @@ impl ServerMetaStore {
         Ok(())
     }
 
-    fn get<T>(&self, key: &str) -> Result<Option<T>, MetaError>
-    where
-        T: for<'de> Deserialize<'de>,
-    {
-        let entry = match self.meta.get(key.as_bytes())? {
-            Some(e) => e,
-            None => return Ok(None),
+    fn get<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>, MetaError> {
+        let Some(entry) = self.meta.get(key.as_bytes())? else {
+            return Ok(None);
         };
-        let v: T = rmp_serde::from_slice(&entry)
-            .map_err(|e| MetaError::Encoding(format!("rmp decode {key}: {e}")))?;
-        Ok(Some(v))
+        let mut de = rmp_serde::Deserializer::from_read_ref(&entry[..]);
+        let v = T::deserialize(&mut de).map_err(|e| MetaError::Encoding(format!("{key}: {e}")))?;
+        let at_eof = matches!(serde::de::IgnoredAny::deserialize(&mut de), Err(rmp_serde::decode::Error::InvalidMarkerRead(ref e))
+            if e.kind() == std::io::ErrorKind::UnexpectedEof);
+        at_eof
+            .then_some(Some(v))
+            .ok_or_else(|| MetaError::Encoding(format!("{key}: trailing bytes")))
     }
 
     fn persist(&self) -> Result<(), MetaError> {
@@ -400,8 +362,7 @@ impl ServerMetaStore {
     // Getters (lock-free reads)
     // -----------------------------------------------------------------
     // Raw metadata-row fixtures for the migration and strict-length regression tests:
-    // `blob_for_test` returns one value; set/remove the token-key row (removal recreates
-    // a legacy store); set the listener-ID row for `addr`; set any `key` row (undecodable).
+    // `blob_for_test` returns one value; set any `key` row (undecodable).
     #[cfg(test)]
     pub(crate) fn blob_for_test(&self, key: &str) -> Option<Vec<u8>> {
         self.meta
@@ -409,25 +370,6 @@ impl ServerMetaStore {
             .ok()
             .flatten()
             .map(|value| value.to_vec())
-    }
-    #[cfg(test)]
-    pub(crate) fn set_token_key_for_test(&self, bytes: &[u8]) {
-        self.meta
-            .insert(KEY_TOKEN_KEY.as_bytes(), bytes)
-            .expect("set token_key test fixture");
-    }
-    #[cfg(test)]
-    pub(crate) fn remove_token_key_for_test(&self) {
-        self.meta
-            .remove(KEY_TOKEN_KEY.as_bytes())
-            .expect("remove token_key test fixture");
-    }
-    #[cfg(test)]
-    pub(crate) fn set_http_login_listener_id_for_test(&self, addr: &str, bytes: &[u8]) {
-        let key = format!("{LOGIN_LISTENER_ID_PREFIX}{addr}");
-        self.meta
-            .insert(key.as_bytes(), bytes)
-            .expect("set listener ID test fixture");
     }
     /// Set an arbitrary metadata row so a test can seed an undecodable value.
     #[cfg(test)]
@@ -465,45 +407,6 @@ impl ServerMetaStore {
     /// (`None` = never armed, never zero). Epoch SECONDS.
     pub(crate) fn backup_armed_at_unix_secs(&self) -> Result<Option<u64>, MetaError> {
         self.get(KEY_BACKUP_ARMED_AT_UNIX_SECS)
-    }
-
-    /// Get or durably create the random identity for one configured HTTP login listener.
-    pub fn http_login_listener_id(&self, addr: &str) -> Result<[u8; 16], MetaError> {
-        let _guard = self.write_lock.lock();
-        let key = format!("{LOGIN_LISTENER_ID_PREFIX}{addr}");
-        if let Some(value) = self.meta.get(key.as_bytes())? {
-            if value.len() != 16 {
-                return Err(MetaError::Encoding(format!(
-                    "{key} must contain exactly 16 bytes"
-                )));
-            }
-            let mut id = [0u8; 16];
-            id.copy_from_slice(&value);
-            return Ok(id);
-        }
-        let mut id = [0u8; 16];
-        try_random_bytes(&mut id)?;
-        self.meta.insert(key.as_bytes(), id.as_slice())?;
-        self.persist()?;
-        Ok(id)
-    }
-
-    /// Return the persistent v1 API-token MAC key as a zeroizing copy.
-    ///
-    /// A malformed persisted key length is rejected rather than truncated or padded.
-    pub fn token_key(&self) -> Result<TokenKey, MetaError> {
-        let entry = self
-            .meta
-            .get(KEY_TOKEN_KEY.as_bytes())?
-            .ok_or(MetaError::NotInitialised(KEY_TOKEN_KEY))?;
-        if entry.len() != 32 {
-            return Err(MetaError::Encoding(
-                "token_key must contain exactly 32 bytes".into(),
-            ));
-        }
-        let mut key = Zeroizing::new([0u8; 32]);
-        key.copy_from_slice(&entry);
-        Ok(TokenKey(key))
     }
 
     /// Return the current `(server_secret, lockout_secret)` as a clonable

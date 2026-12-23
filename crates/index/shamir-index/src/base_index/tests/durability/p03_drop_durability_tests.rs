@@ -15,6 +15,7 @@ use crate::base_index::index_info_item::IndexInfoItem;
 use crate::base_index::index_keys::{build_index_key_from_record, build_posting_key};
 use crate::base_index::index_manager::IndexManager;
 use crate::base_index::index_record_key::IndexRecordKey;
+use crate::durable_family::{self, FAMILY_HASH_DROP, MAX_TOMBSTONE_BYTES};
 use bytes::Bytes;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
@@ -56,8 +57,8 @@ async fn seed_regular_index(
     let def = IndexDefinition::new(name_interned, vec![IndexInfoItem::new(vec![field_key])]);
     let info = IndexInfo::from_definitions(vec![def]);
     let key = RecordId::system("indexes").to_bytes();
-    let bytes = bincode::serialize(&info).unwrap();
-    info_store.set(key.into(), bytes.into()).await.unwrap();
+    let bytes = info.encode_bytes().unwrap();
+    info_store.set(key.into(), bytes).await.unwrap();
 
     // Write posting entries under the index's prefix.
     let mut entries: Vec<(RecordKey, Bytes)> = Vec::new();
@@ -93,8 +94,8 @@ async fn seed_unique_index(
     let def = IndexDefinition::new(name_interned, vec![IndexInfoItem::new(vec![field_key])]);
     let info = IndexInfo::from_definitions(vec![def]);
     let key = RecordId::system("indexes_unique").to_bytes();
-    let bytes = bincode::serialize(&info).unwrap();
-    info_store.set(key.into(), bytes.into()).await.unwrap();
+    let bytes = info.encode_bytes().unwrap();
+    info_store.set(key.into(), bytes).await.unwrap();
 
     // Write unique posting entries (index_key → record_id bytes).
     let mut entries: Vec<(RecordKey, Bytes)> = Vec::new();
@@ -125,8 +126,30 @@ async fn seed_unique_index(
 async fn seed_tombstone(info_store: &Arc<dyn Store>, is_unique: bool, names: &[u64]) {
     let key_str = if is_unique { "uidx_drop" } else { "idx_drop" };
     let key = RecordId::system(key_str).to_bytes();
-    let bytes = bincode::serialize(names).unwrap();
-    info_store.set(key.into(), bytes.into()).await.unwrap();
+    let snapshot: Vec<(u64, Option<String>)> = names.iter().map(|&id| (id, None)).collect();
+    let bytes = durable_family::seal(FAMILY_HASH_DROP, &snapshot).unwrap();
+    info_store.set(key.into(), bytes).await.unwrap();
+}
+
+/// Reads the current framed tombstone list back through the production loader's
+/// own codec (an absent or empty record means "no in-progress drops").
+async fn load_tombstone(
+    info_store: &Arc<dyn Store>,
+    is_unique: bool,
+) -> Vec<(u64, Option<String>)> {
+    let key_str = if is_unique { "uidx_drop" } else { "idx_drop" };
+    let key = RecordId::system(key_str).to_bytes();
+    match info_store.get(key.into()).await {
+        Ok(bytes) if bytes.is_empty() => Vec::new(),
+        Ok(bytes) => durable_family::open::<Vec<(u64, Option<String>)>>(
+            FAMILY_HASH_DROP,
+            &format!("system:{key_str}"),
+            &bytes,
+            MAX_TOMBSTONE_BYTES,
+        )
+        .expect("current tombstones decode"),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Count how many posting keys exist under a given index prefix.
@@ -215,8 +238,12 @@ async fn p03_3c_regular_crash_after_sweep_does_not_resurrect() {
     // Tombstone must be cleared.
     let tomb_key = RecordId::system("idx_drop").to_bytes();
     let tomb_bytes = info_store.get(tomb_key.into()).await.unwrap();
-    // #1051: tombstone entries are now (id, Option<op_id>) tuples.
-    let tomb: Vec<(u64, Option<String>)> = bincode::deserialize(&tomb_bytes).unwrap();
+    // #1051: tombstone entries are (id, Option<op_id>) tuples.
+    assert!(
+        !tomb_bytes.is_empty(),
+        "recovery writes an explicit empty list"
+    );
+    let tomb = load_tombstone(&info_store, false).await;
     assert!(
         tomb.is_empty(),
         "3c FAIL: tombstone should be cleared after recovery"
@@ -317,8 +344,12 @@ async fn p03_3c_idempotent_resume_double_restart() {
     // Tombstone must be empty (cleared by first recovery, absent for second).
     let tomb_key = RecordId::system("idx_drop").to_bytes();
     let tomb_bytes = info_store.get(tomb_key.into()).await.unwrap();
-    // #1051: tombstone entries are now (id, Option<op_id>) tuples.
-    let tomb: Vec<(u64, Option<String>)> = bincode::deserialize(&tomb_bytes).unwrap();
+    // #1051: tombstone entries are (id, Option<op_id>) tuples.
+    assert!(
+        !tomb_bytes.is_empty(),
+        "recovery writes an explicit empty list"
+    );
+    let tomb = load_tombstone(&info_store, false).await;
     assert!(
         tomb.is_empty(),
         "3c idempotent: tombstone empty after second restart"
@@ -381,11 +412,8 @@ async fn p03_3c_regular_crash_after_persist_before_tombstone_clear() {
     // - Tombstone still present
     let empty_info = IndexInfo::new();
     let indexes_key = RecordId::system("indexes").to_bytes();
-    let bytes = bincode::serialize(&empty_info).unwrap();
-    info_store
-        .set(indexes_key.into(), bytes.into())
-        .await
-        .unwrap();
+    let bytes = empty_info.encode_bytes().unwrap();
+    info_store.set(indexes_key.into(), bytes).await.unwrap();
     seed_tombstone(&info_store, false, &[name_interned]).await;
 
     let manager = IndexManager::new(Arc::clone(&data_store), Arc::clone(&info_store))
@@ -400,8 +428,12 @@ async fn p03_3c_regular_crash_after_persist_before_tombstone_clear() {
     // Tombstone must be cleared by recovery.
     let tomb_key = RecordId::system("idx_drop").to_bytes();
     let tomb_bytes = info_store.get(tomb_key.into()).await.unwrap();
-    // #1051: tombstone entries are now (id, Option<op_id>) tuples.
-    let tomb: Vec<(u64, Option<String>)> = bincode::deserialize(&tomb_bytes).unwrap();
+    // #1051: tombstone entries are (id, Option<op_id>) tuples.
+    assert!(
+        !tomb_bytes.is_empty(),
+        "recovery writes an explicit empty list"
+    );
+    let tomb = load_tombstone(&info_store, false).await;
     assert!(
         tomb.is_empty(),
         "3c: stale tombstone cleared after recovery"
@@ -645,8 +677,15 @@ async fn p03_normal_drop_regular_still_works() {
     let tomb_key = RecordId::system("idx_drop").to_bytes();
     match info_store.get(tomb_key.into()).await {
         Ok(bytes) => {
-            // #1051: tombstone entries are now (id, Option<op_id>) tuples.
-            let tomb: Vec<(u64, Option<String>)> = bincode::deserialize(&bytes).unwrap();
+            // #1051: tombstone entries are (id, Option<op_id>) tuples.
+            let tomb: Vec<(u64, Option<String>)> =
+                durable_family::open::<Vec<(u64, Option<String>)>>(
+                    FAMILY_HASH_DROP,
+                    "system:idx_drop",
+                    &bytes,
+                    MAX_TOMBSTONE_BYTES,
+                )
+                .expect("current tombstone decodes");
             assert!(
                 !tomb.iter().any(|(id, _)| *id == name_interned),
                 "tombstone must not contain the dropped name after normal drop"
@@ -715,8 +754,8 @@ async fn p03_3c_recovery_does_not_affect_surviving_indexes() {
         IndexDefinition::new(surviving_name, vec![IndexInfoItem::new(vec![2])]),
     ]);
     let key = RecordId::system("indexes").to_bytes();
-    let bytes = bincode::serialize(&info).unwrap();
-    info_store.set(key.into(), bytes.into()).await.unwrap();
+    let bytes = info.encode_bytes().unwrap();
+    info_store.set(key.into(), bytes).await.unwrap();
 
     // Tombstone only the dropped one.
     seed_tombstone(&info_store, false, &[dropped_name]).await;
@@ -748,44 +787,64 @@ async fn p03_3c_recovery_does_not_affect_surviving_indexes() {
 }
 
 // ============================================================================
-// #1051: hash DROP tombstone backward compatibility
+// #1051: hash DROP tombstone format dispatch
 // ============================================================================
 
-/// #1051: a pre-#1051 tombstone (bare `Vec<u64>`, no op_id field) must still
-/// load correctly, with every entry's op_id treated as `None`.
+/// A pre-#1051 tombstone (bare `Vec<u64>`, no op_id field) and the post-#1051
+/// bare `Vec<(u64, Option<String>)>` shape are both UNSUPPORTED OLD FORMATS:
+/// each is refused with a typed `DbError::Codec` naming the old format, instead
+/// of being decoded with `op_id: None` (design §3.1 — the alpha has no
+/// in-place upgrade, so a stale tombstone must fail closed rather than
+/// silently un-guard a name).
 ///
-/// `seed_tombstone` already serializes the OLD shape (`Vec<u64>` via
-/// `bincode::serialize(names)`), making it a ready-made pre-#1051 fixture.
+/// Both fixtures are fixed byte arrays: a fixed-width `u64` element count
+/// followed by fixed-width little-endian entries, `Option` as a one-byte tag
+/// — the layout the retired encoder wrote. It is pinned because nothing in the
+/// tree can produce it any more.
+const LEGACY_DROP_VEC_U64: [u8; 24] = [
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // count = 2
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 1
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 2
+];
+
+const LEGACY_DROP_BARE_PAIRS: [u8; 26] = [
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // count = 2
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // (1, None)
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // (2, None)
+];
+
 #[tokio::test]
-async fn p1051_old_format_hash_drop_tombstone_decodes_with_none_op_id() {
+async fn p1051_old_bincode_tombstones_are_refused() {
     let (data_store, info_store) = make_stores();
 
     let manager = IndexManager::new(Arc::clone(&data_store), Arc::clone(&info_store))
         .await
         .unwrap();
 
-    seed_tombstone(&info_store, false, &[1, 2]).await;
-    let regular = manager.load_dropping_set(false).await.unwrap();
-    assert_eq!(
-        regular,
-        vec![(1, None), (2, None)],
-        "old-format Vec<u64> tombstone must decode with op_id: None per entry"
-    );
-
-    seed_tombstone(&info_store, true, &[3]).await;
-    let unique = manager.load_dropping_set(true).await.unwrap();
-    assert_eq!(
-        unique,
-        vec![(3, None)],
-        "old-format Vec<u64> unique tombstone must decode with op_id: None"
-    );
+    for is_unique in [false, true] {
+        let key_str = if is_unique { "uidx_drop" } else { "idx_drop" };
+        let key = RecordId::system(key_str).to_bytes();
+        for fixture in [&LEGACY_DROP_VEC_U64[..], &LEGACY_DROP_BARE_PAIRS[..]] {
+            info_store
+                .set(key.clone().into(), Bytes::from(fixture.to_vec()))
+                .await
+                .unwrap();
+            let err = manager
+                .load_dropping_set(is_unique)
+                .await
+                .expect_err("an old-format tombstone must be refused");
+            assert!(
+                err.to_string().contains("unsupported old format"),
+                "system:{key_str}: refusal must name the old format, got {err}"
+            );
+        }
+    }
 }
 
-/// #1051: a NEW-format tombstone (`Vec<(u64, Option<String>)>`, carrying a
-/// real op_id) must round-trip through save/load unchanged — the companion
-/// case to the backward-compat test above.
+/// The current framed tombstone (`Vec<(u64, Option<String>)>` carrying a real
+/// op_id) round-trips through save/load unchanged.
 #[tokio::test]
-async fn p1051_new_format_hash_drop_tombstone_round_trips_op_id() {
+async fn p1051_current_format_hash_drop_tombstone_round_trips_op_id() {
     let (data_store, info_store) = make_stores();
 
     let manager = IndexManager::new(Arc::clone(&data_store), Arc::clone(&info_store))
@@ -793,14 +852,15 @@ async fn p1051_new_format_hash_drop_tombstone_round_trips_op_id() {
         .unwrap();
 
     let op_id = RecordId::new();
-    let new_format: Vec<(u64, Option<String>)> = vec![(7, Some(op_id.to_string())), (8, None)];
+    let current: Vec<(u64, Option<String>)> = vec![(7, Some(op_id.to_string())), (8, None)];
     let key = RecordId::system("idx_drop").to_bytes();
-    let bytes = bincode::serialize(&new_format).unwrap();
-    info_store.set(key.into(), bytes.into()).await.unwrap();
+    let bytes =
+        durable_family::seal(FAMILY_HASH_DROP, &current).expect("current tombstone encodes");
+    info_store.set(key.into(), bytes).await.unwrap();
 
     let loaded = manager.load_dropping_set(false).await.unwrap();
     assert_eq!(
-        loaded, new_format,
-        "new-format tombstone must round-trip exactly, op_id included"
+        loaded, current,
+        "current tombstone must round-trip exactly, op_id included; actual {loaded:?},          expected {current:?}"
     );
 }

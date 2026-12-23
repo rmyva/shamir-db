@@ -44,6 +44,8 @@ pub use wasm_function::WasmFunction;
 /// [`wasmtime::Linker::iter`].
 #[cfg(test)]
 pub(crate) use wasm_function::test_linker_and_store;
+#[cfg(test)]
+pub(crate) use wasm_function::test_linker_and_store_with_db;
 
 /// Test-only re-export: lets `tests::wasm::fuel::*` attach and read the
 /// per-invocation fuel-lease observer (including its `lease_raii_probe`

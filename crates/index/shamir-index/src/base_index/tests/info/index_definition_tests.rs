@@ -1,6 +1,6 @@
 use crate::base_index::index_definition::IndexDefinition;
 use crate::base_index::index_info_item::IndexInfoItem;
-use shamir_types::codecs::basic::bincode;
+use shamir_types::codecs::basic::postcard;
 
 #[test]
 fn test_index_definition_creation() {
@@ -10,10 +10,10 @@ fn test_index_definition_creation() {
 }
 
 #[test]
-fn test_index_definition_bincode() {
+fn test_index_definition_postcard() {
     let def = IndexDefinition::new(1002, vec![IndexInfoItem::new(vec![1, 2])]);
-    let serialized = bincode::to_bytes(&def).unwrap();
-    let deserialized: IndexDefinition = bincode::from_bytes(&serialized).unwrap();
+    let serialized = postcard::to_bytes(&def).unwrap();
+    let deserialized: IndexDefinition = postcard::from_bytes(&serialized, 4096).unwrap();
     assert_eq!(def, deserialized);
 }
 
@@ -27,8 +27,8 @@ fn test_index_definition_roundtrip() {
         ],
     );
 
-    let bytes = bincode::to_bytes(&def).unwrap();
-    let deserialized: IndexDefinition = bincode::from_bytes(&bytes).unwrap();
+    let bytes = postcard::to_bytes(&def).unwrap();
+    let deserialized: IndexDefinition = postcard::from_bytes(&bytes, 4096).unwrap();
     assert_eq!(def, deserialized);
 }
 
@@ -36,8 +36,8 @@ fn test_index_definition_roundtrip() {
 fn test_index_definition_zero_copy() {
     let def = IndexDefinition::new(1004, vec![IndexInfoItem::new(vec![10, 20, 30])]);
 
-    let bytes = bincode::to_bytes(&def).unwrap();
-    let def2 = bincode::from_bytes::<IndexDefinition>(&bytes).unwrap();
+    let bytes = postcard::to_bytes(&def).unwrap();
+    let def2 = postcard::from_bytes::<IndexDefinition>(&bytes, 4096).unwrap();
     assert_eq!(def2.name_interned, 1004);
     assert_eq!(def2.paths.len(), 1);
     assert_eq!(&def2.paths[0].path[..], &[10, 20, 30]);

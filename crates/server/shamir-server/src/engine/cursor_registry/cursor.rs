@@ -30,10 +30,13 @@
 //! `[u8; 32] → Arc<AtomicUsize>`, a live open-count per session that
 //! `register` increments (rejecting over-cap) and `remove` decrements.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use shamir_db::engine::table::TableRegistration;
 use shamir_query_types::read::ReadQuery;
 use shamir_tx::SnapshotGuard;
 use shamir_types::types::record_id::RecordId;
@@ -273,6 +276,14 @@ pub(crate) struct CursorActivitySnapshot {
     pub meta: Arc<CursorActivity>,
 }
 
+/// Which table a cursor was opened on.
+enum CursorTable {
+    /// The table's store id, new with every create and rename.
+    Stamped(RecordId),
+    /// A table without one: only its catalogue cell tells it apart.
+    Unstamped(TableRegistration),
+}
+
 /// A live server-side result cursor parked between `FetchNext` round-trips.
 pub struct Cursor {
     /// Mutable pagination bookmark. `tokio::sync::Mutex` because
@@ -307,12 +318,30 @@ pub struct Cursor {
     /// by [`FetchLease`]'s `Drop`. See that method's doc comment for the
     /// ordering argument this whole mechanism rests on.
     in_flight: AtomicU32,
+    /// Serializes page publication with close claims. A close claims under
+    /// this gate, releases it, then waits for `state`; page publication holds
+    /// it through the terminal check, stash and bookmark update while holding state.
+    terminal_arbitration: tokio::sync::Mutex<()>,
+    /// Set by the winning terminal transition before it waits for `state`;
+    /// fetches check this flag after acquiring the state lock.
+    terminal: AtomicBool,
+    /// Number of explicit cleanup attempts that reached registry removal.
+    #[cfg(test)]
+    terminal_cleanup_count: AtomicUsize,
+    /// Calls that reached this cursor after another close already claimed it.
+    #[cfg(test)]
+    terminal_close_losers: AtomicUsize,
     /// R4b-1: safe activity metadata (see [`CursorActivity`]) stamped by the
     /// `CreateCursor` handler via [`Cursor::with_activity`]. `None` on
     /// cursors built without it (existing constructor callers, most tests) —
     /// the registry mirrors it only when present, so existing call sites
     /// keep compiling and simply produce no activity row.
     activity: Option<CursorActivity>,
+    /// The repository dictionary the client declared at creation; rows are
+    /// served only while it is the live one.
+    dictionary: Option<[u8; 16]>,
+    /// The table the cursor was opened on.
+    table: Option<CursorTable>,
 }
 
 impl Cursor {
@@ -350,7 +379,15 @@ impl Cursor {
             created_at: Instant::now(),
             last_activity_nanos: AtomicU64::new(0),
             in_flight: AtomicU32::new(0),
+            terminal_arbitration: tokio::sync::Mutex::new(()),
+            terminal: AtomicBool::new(false),
+            #[cfg(test)]
+            terminal_cleanup_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            terminal_close_losers: AtomicUsize::new(0),
             activity: None,
+            dictionary: None,
+            table: None,
         }
     }
 
@@ -368,6 +405,46 @@ impl Cursor {
         self
     }
 
+    /// Bind the cursor to the dictionary incarnation it was created under.
+    #[must_use]
+    pub(crate) fn with_dictionary(mut self, incarnation: [u8; 16]) -> Self {
+        self.dictionary = Some(incarnation);
+        self
+    }
+
+    /// Bind the cursor to the table it was opened on.
+    #[must_use]
+    pub(crate) fn with_table(
+        mut self,
+        store_id: Option<RecordId>,
+        registration: TableRegistration,
+    ) -> Self {
+        self.table = Some(match store_id {
+            Some(id) => CursorTable::Stamped(id),
+            None => CursorTable::Unstamped(registration),
+        });
+        self
+    }
+
+    /// Whether `store_id` and `registration`, read now under the cursor's table
+    /// name, are of the table it was opened on.
+    pub(crate) fn is_on_table(
+        &self,
+        store_id: Option<RecordId>,
+        registration: &TableRegistration,
+    ) -> bool {
+        match &self.table {
+            Some(CursorTable::Stamped(opened)) => store_id.as_ref() == Some(opened),
+            Some(CursorTable::Unstamped(opened)) => opened.same_registration(registration),
+            None => true,
+        }
+    }
+
+    /// The bound dictionary incarnation, if any.
+    pub(crate) fn dictionary(&self) -> Option<&[u8; 16]> {
+        self.dictionary.as_ref()
+    }
+
     /// The attached activity metadata, if any (read by the registry's
     /// mirror-population step inside `register`).
     pub(crate) fn activity(&self) -> Option<&CursorActivity> {
@@ -377,6 +454,44 @@ impl Cursor {
     /// The mutable pagination bookmark — lock it to run a `FetchNext`.
     pub fn state(&self) -> &tokio::sync::Mutex<CursorState> {
         &self.state
+    }
+
+    /// The terminal/page-publication arbitration gate.
+    pub(crate) fn terminal_arbitration(&self) -> &tokio::sync::Mutex<()> {
+        &self.terminal_arbitration
+    }
+
+    /// Whether a terminal close has won for this cursor.
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.terminal.load(Ordering::Acquire)
+    }
+
+    /// Claim the one terminal-close transition for this cursor.
+    pub(crate) fn begin_terminal_close(&self) -> bool {
+        let claimed = self
+            .terminal
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        #[cfg(test)]
+        if !claimed {
+            self.terminal_close_losers.fetch_add(1, Ordering::Relaxed);
+        }
+        claimed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_cleanup_count(&self) -> usize {
+        self.terminal_cleanup_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_close_losers(&self) -> usize {
+        self.terminal_close_losers.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_terminal_cleanup_attempt(&self) {
+        self.terminal_cleanup_count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The MVCC version every `FetchNext` reads at.

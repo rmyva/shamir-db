@@ -1,11 +1,36 @@
 import { describe, it, expect, vi } from 'vitest';
 import { fixture } from '../../visibility/__tests__/fixture.js';
 import { insert } from '../../builders/index.js';
+import { decodeChangesSince } from '../changes-since.js';
 import { reconcileReceipts } from '../reconcile.js';
+import { encodeDbResponse } from '../../support/wire-dict/root/response.js';
 import type { AliasReceipt } from '../types.js';
+import type { DictionarySnapshot } from '../../support/dictionary/dictionary-cache.js';
+import { CURRENT_QUERY_LANG_VERSION } from '../../protocol/scram.js';
 
 const BIG = 9007199254740993n; // 2^53 + 1 — first unsafe-integer u64
 const MAX_U64 = 18446744073709551615n;
+
+/**
+ * FK1-D §4: INSERT rows lower to id-keyed msgpack through the dictionary
+ * delivered at authorization. The resume fixture's fake server has no
+ * delivery channel (a resume NEVER redelivers — resume.ts), so the fixture
+ * seeds exactly the snapshots a real auth_ok would have carried for the
+ * repos these batches write ('main' and 'hot', spelling `id` = FieldId 1).
+ */
+async function fixtureWithDictionaries(requestTimeoutMs?: number) {
+  const f = await fixture(requestTimeoutMs);
+  const inc = new Uint8Array([
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+    0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+  ]);
+  const snapshot = (repo: string): DictionarySnapshot => ({
+    database: 'db', repo, incarnation: inc, watermark: 1n, complete: true,
+    entries: [[1n, 'id']],
+  });
+  f.client.dictionaries.applySnapshots([snapshot('main'), snapshot('hot')]);
+  return f;
+}
 
 function pendingReceipt(alias: string, repo: string | null, version: bigint): AliasReceipt {
   return {
@@ -36,7 +61,7 @@ function pendingReceipt(alias: string, repo: string | null, version: bigint): Al
 // to the write alias's own repository; pending never resends.
 describe('implicit batch receipts (VIS-5b)', () => {
   it('extracts one visible and one pending receipt with their own repos', async () => {
-    const f = await fixture();
+    const f = await fixtureWithDictionaries();
     try {
       const batch = f.client
         .db('db')
@@ -48,26 +73,27 @@ describe('implicit batch receipts (VIS-5b)', () => {
       const request = await f.nextRequest();
       expect(request).toMatchObject({
         op: 'execute',
-        batch: { visibility_wait: { mode: 'bounded', timeout_ms: 0n } },
+        batch: { visibility_wait: { variant: 'bounded', timeout_ms: 0 } },
       });
       // Implicit path: the batch is NOT flipped transactional.
       expect((request.batch as Record<string, unknown>).transactional).toBeFalsy();
-      f.respond({
+      f.respondNumeric({
         kind: 'batch',
         response: {
           id: 1,
           execution_plan: [],
           execution_time_us: 0,
           results: {
-            w1: {
+            // Numeric wire: top-level results are keyed by op slot.
+            0: {
               records: [],
               receipt: { tx_id: 7, status: 'committed', commit_version: 43, materialized: true,
-                visibility: { state: 'visible' } },
+                visibility: 'visible' },
             },
-            w2: {
+            1: {
               records: [],
               receipt: { tx_id: 8, status: 'committed', commit_version: BIG, materialized: true,
-                visibility: { state: 'pending', visible_through: BIG - 1n, blocking_version: BIG, reason: 'timeout' } },
+                visibility: { variant: 'pending', visible_through: BIG - 1n, blocking_version: BIG, reason: 'timeout' } },
             },
           },
         },
@@ -86,7 +112,7 @@ describe('implicit batch receipts (VIS-5b)', () => {
   });
 
   it('a suppressed write alias still yields its row-less receipt', async () => {
-    const f = await fixture();
+    const f = await fixtureWithDictionaries();
     try {
       const batch = f.client
         .db('db')
@@ -95,17 +121,17 @@ describe('implicit batch receipts (VIS-5b)', () => {
         .build();
       const run = f.client.executeWithReceipts('db', batch);
       await f.nextRequest();
-      f.respond({
+      f.respondNumeric({
         kind: 'batch',
         response: {
           id: 1,
           execution_plan: [],
           execution_time_us: 0,
           results: {
-            w1: {
+            0: {
               records: [],
               receipt: { tx_id: 7, status: 'committed', commit_version: 4, materialized: true,
-                visibility: { state: 'pending', visible_through: 3, blocking_version: 4, reason: 'reopen_required' } },
+                visibility: { variant: 'pending', visible_through: 3, blocking_version: 4, reason: 'reopen_required' } },
             },
           },
         },
@@ -118,19 +144,23 @@ describe('implicit batch receipts (VIS-5b)', () => {
   });
 
   it.each([
-    { status: 'committed', visibility: { state: 'pending', visible_through: 3, blocking_version: 5, reason: 'timeout' } },
+    { status: 'committed', visibility: { variant: 'pending', visible_through: 3, blocking_version: 5, reason: 'timeout' } },
     { status: 'committed', visibility: undefined },
-    { status: 'aborted', reason: 'tx_conflict', visibility: undefined },
+    // Numeric WireFault: a TransactionInfo reason is the flat numeric fault
+    // map (grant.ts GrantWireFault: numeric code, closed space 0..=59) —
+    // 15 = tx_conflict. The reason's PRESENCE on a committed/aborted
+    // receipt is still the malformed-metadata refusal.
+    { status: 'aborted', reason: { code: 15 }, visibility: undefined },
   ])('rejects malformed receipt metadata %#', async (receipt) => {
-    const f = await fixture();
+    const f = await fixtureWithDictionaries();
     try {
       const batch = f.client.db('db').batch().add('w1', insert('items', [{ id: 1 }])).build();
       const run = f.client.executeWithReceipts('db', batch);
       await f.nextRequest();
-      f.respond({
+      f.respondNumeric({
         kind: 'batch',
         response: { id: 1, execution_plan: [], execution_time_us: 0,
-          results: { w1: { records: [], receipt: { tx_id: 7, ...receipt, materialized: true } } } },
+          results: { 0: { records: [], receipt: { tx_id: 7, ...receipt, materialized: true } } } },
       });
       await expect(run).rejects.toThrow(/malformed (receipt|transaction visibility) metadata/);
       expect(f.requests).toHaveLength(1);
@@ -139,7 +169,7 @@ describe('implicit batch receipts (VIS-5b)', () => {
 
   it('transport timeout does not trigger a second request', async () => {
     vi.useFakeTimers();
-    const f = await fixture(50);
+    const f = await fixtureWithDictionaries(50);
     try {
       const batch = f.client.db('db').batch().add('w1', insert('items', [{ id: 1 }])).build();
       const run = f.client.executeWithReceipts('db', batch);
@@ -158,7 +188,7 @@ describe('implicit batch receipts (VIS-5b)', () => {
   });
 
   it('surfaces nested sub-batch and for-each receipts with path aliases and no repo', async () => {
-    const f = await fixture();
+    const f = await fixtureWithDictionaries();
     try {
       const batch = f.client
         .db('db')
@@ -171,7 +201,7 @@ describe('implicit batch receipts (VIS-5b)', () => {
         .build();
       const run = f.client.executeWithReceipts('db', batch);
       await f.nextRequest();
-      f.respond({
+      f.respondNumeric({
         kind: 'batch',
         response: {
           id: 1,
@@ -179,22 +209,29 @@ describe('implicit batch receipts (VIS-5b)', () => {
           execution_time_us: 0,
           results: {
             // Real server shape (query_runner.rs): sub-batch container has
-            // NO own receipt; its `value` is a MAP alias -> QueryResult.
-            outer: {
+            // NO own receipt; its `value` is a MAP op slot -> QueryResult.
+            // Top-level BatchResponse results keys are decimal op slots.
+            0: {
               records: [],
               value: {
-                inner: {
+                // Numeric wire: the nested value map is keyed by the child
+                // batch's op slot.
+                0: {
                   records: [],
+                  // Nested receipts travel INSIDE `value` — the data
+                  // position — so they keep the QueryValue named form: the
+                  // `state` tag and decimal-string `Big` positions (the
+                  // strict named-form shapes `extract.ts` reads).
                   receipt: { tx_id: 3, status: 'committed', commit_version: 2, materialized: true,
                     visibility: { state: 'visible' } },
                 },
               },
             },
             // for-each container: `value` is a LIST of iteration maps.
-            loop: {
+            1: {
               records: [],
               value: [
-                { w: { records: [], receipt: { tx_id: 4, status: 'committed', commit_version: 5,
+                { 0: { records: [], receipt: { tx_id: 4, status: 'committed', commit_version: 5,
                   materialized: true, visibility: { state: 'visible' } } } },
               ],
             },
@@ -212,23 +249,23 @@ describe('implicit batch receipts (VIS-5b)', () => {
   });
 
   it('u64::MAX receipt positions survive the wire losslessly', async () => {
-    const f = await fixture();
+    const f = await fixtureWithDictionaries();
     try {
       const batch = f.client.db('db').batch().add('w1', insert('items', [{ id: 1 }])).build();
       const run = f.client.executeWithReceipts('db', batch);
       await f.nextRequest();
-      f.respond({
+      f.respondNumeric({
         kind: 'batch',
         response: {
           id: 1,
           execution_plan: [],
           execution_time_us: 0,
           results: {
-            w1: {
+            0: {
               records: [],
               receipt: { tx_id: 7, status: 'committed', commit_version: MAX_U64, snapshot_version: 1,
                 materialized: true,
-                visibility: { state: 'pending', visible_through: MAX_U64 - 1n, blocking_version: MAX_U64,
+                visibility: { variant: 'pending', visible_through: MAX_U64 - 1n, blocking_version: MAX_U64,
                   reason: 'timeout' } },
             },
           },
@@ -243,14 +280,16 @@ describe('implicit batch receipts (VIS-5b)', () => {
   });
 
   it('maps the fail-closed Bounded rejection to its typed error without retrying', async () => {
-    const f = await fixture();
+    const f = await fixtureWithDictionaries();
     try {
       const batch = f.client.db('db').batch().add('w1', insert('items', [{ id: 1 }])).build();
       const run = f.client.executeWithReceipts('db', batch);
       await f.nextRequest();
       // Real server code for receipt-less Call/admin writes under Bounded
-      // (engine/.../receipts/policy.rs): code "validation".
-      f.respond({ kind: 'error', code: 'validation', message: 'bounded visibility is unsupported' });
+      // (engine/.../receipts/policy.rs): code "validation" (numeric fault
+      // code 6). The numeric wire carries NO message member — the prose is
+      // the client's local code→text rendering.
+      f.respondNumeric({ kind: 'error', code: 'validation' });
       await expect(run).rejects.toMatchObject({ code: 'validation', retryable: false });
       expect(f.requests.map((r) => r.op)).toEqual(['execute']);
     } finally { await f.client.close(); }
@@ -281,11 +320,13 @@ describe('implicit batch receipts (VIS-5b)', () => {
           // resolves would deadlock: the response IS what resolves it.)
           return f.nextRequest().then((request) => {
             expect(request).toMatchObject({
-              op: 'wait_for_visibility', query_version: 4, db: 'db', repo, version,
-              visibility_wait: { mode: 'bounded', timeout_ms: 0n },
+              // the numeric decoder yields a number for a safe integer and a bigint above it
+              op: 'wait_for_visibility', query_version: CURRENT_QUERY_LANG_VERSION, db: 'db', repo,
+              version: version <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(version) : version,
+              visibility_wait: { variant: 'bounded', timeout_ms: 0 },
             });
             observed.push({ repo, version });
-            f.respond({ kind: 'visibility_observed', version, visibility: { state: 'visible' } });
+            f.respondNumeric({ kind: 'visibility_observed', version, visibility: 'visible' });
             return requestDone.then((state) => {
               expect(state).toEqual({ state: 'visible' });
               return state;
@@ -301,8 +342,8 @@ describe('implicit batch receipts (VIS-5b)', () => {
     } finally { await f.client.close(); }
   });
 
-  it('nested receipts accept decimal-string positions above 2^53 and i64::MAX', async () => {
-    const f = await fixture();
+  it('nested receipts accept positions above 2^53 and i64::MAX losslessly', async () => {
+    const f = await fixtureWithDictionaries();
     try {
       const batch = f.client
         .db('db')
@@ -311,19 +352,20 @@ describe('implicit batch receipts (VIS-5b)', () => {
         .build();
       const run = f.client.executeWithReceipts('db', batch);
       await f.nextRequest();
-      f.respond({
+      f.respondNumeric({
         kind: 'batch',
         response: {
           id: 1,
           execution_plan: [],
           execution_time_us: 0,
           results: {
-            outer: {
+            0: {
               records: [],
               value: {
-                w: {
+                0: {
                   records: [],
-                  // Big positions travel as DECIMAL STRINGS on the wire.
+                  // Nested receipts are QueryValue data: Big positions travel
+                  // as DECIMAL STRINGS (a data Int carries at most i64::MAX).
                   receipt: { tx_id: 7, status: 'committed',
                     commit_version: '18446744073709551615', snapshot_version: '9007199254740993',
                     materialized: true,
@@ -352,14 +394,14 @@ describe('implicit batch receipts (VIS-5b)', () => {
       const batch = f.client.db('db').batch().add('w1', f.client.db('db').query('items')).build();
       const run = f.client.executeWithReceipts('db', batch);
       await f.nextRequest();
-      f.respond({
+      f.respondNumeric({
         kind: 'batch',
         response: {
           id: 1,
           execution_plan: [],
           execution_time_us: 0,
           results: {
-            w1: {
+            0: {
               records: [],
               // Application data shaped like the old walker's target: a
               // value MAP whose MEMBER carries its own valid-looking
@@ -391,17 +433,21 @@ describe('typed changesSince (VIS-5b)', () => {
       const run = f.client.changesSince('db', 'archive', cursor, 7);
       expect(await f.nextRequest()).toMatchObject({
         op: 'execute',
-        batch: { queries: { changes_since: { changes_since: cursor, repo: 'archive', limit: 7 } } },
+        batch: { queries: { 0: {
+          op: { variant: 'changes_since', changes_since: cursor, repo: 'archive', limit: 7 },
+          return_result: true, after: [], abort_on_skip: false,
+        } } },
       });
-      f.respond({
+      f.respondNumeric(encodeDbResponse({
         kind: 'batch',
         response: {
           id: 1,
           execution_plan: [],
           execution_time_us: 0,
           results: {
-            changes_since: {
+            0: {
               records: [{
+                typedReply: 4,
                 changes_since: cursor,
                 gap_at: null,
                 visible_through: MAX_U64,
@@ -413,14 +459,14 @@ describe('typed changesSince (VIS-5b)', () => {
                     { table: 'items', key: new Uint8Array([1, 2]), op: 'Put', value: new Uint8Array([9]) },
                     // array-of-byte-integers wire form (the optional value
                     // adapter of the server emits a fixarray, NOT bin).
-                    { table: 'logs', key: [3, 4], op: 'Delete', value: null },
+                    { table: 'logs', key: new Uint8Array([3, 4]), op: 'Delete', value: null },
                   ],
                 }],
               }],
             },
           },
         },
-      });
+      }));
       const result = await run;
       expect(result.changes_since).toBe(cursor);
       expect(result.gap_at).toBeNull();
@@ -436,6 +482,7 @@ describe('typed changesSince (VIS-5b)', () => {
       expect(result.events[0].changes[0].value).toEqual(new Uint8Array([9]));
       expect(result.events[0].changes[1].key).toEqual(new Uint8Array([3, 4]));
       expect(result.events[0].changes[1].value).toBeNull();
+      expect(f.requests).toHaveLength(1);
     } finally { await f.client.close(); }
   });
 
@@ -444,17 +491,20 @@ describe('typed changesSince (VIS-5b)', () => {
     try {
       const run = f.client.changesSince('db', 'main', 41);
       await f.nextRequest();
-      f.respond({
+      f.respondNumeric(encodeDbResponse({
         kind: 'batch',
         response: {
           id: 1,
           execution_plan: [],
           execution_time_us: 0,
           results: {
-            changes_since: { records: [{ changes_since: 41, gap_at: 38, events: [] }] },
+            // The numeric wire knows only the typed reply envelope (the
+            // QueryRecord unsigned-tag rule): the pre-VIS-4c payload rides
+            // reply ID 4; the absent optionals still decode to null.
+            0: { records: [{ typedReply: 4, changes_since: 41, gap_at: 38, events: [] }] },
           },
         },
-      });
+      }));
       const result = await run;
       expect(result).toEqual({ changes_since: 41n, events: [], gap_at: 38n, visible_through: null });
     } finally { await f.client.close(); }
@@ -465,12 +515,98 @@ describe('typed changesSince (VIS-5b)', () => {
     try {
       const run = f.client.changesSince('db', 'main', 41);
       await f.nextRequest();
-      f.respond({
+      f.respondNumeric(encodeDbResponse({
         kind: 'batch',
         response: { id: 1, execution_plan: [], execution_time_us: 0,
-          results: { changes_since: { records: [{ changes_since: 41, events: [] }] } } },
-      });
+          results: { 0: { records: [{ typedReply: 4, changes_since: 41, events: [] }] } } },
+      }));
       expect((await run).changes_since).toBe(41n);
     } finally { await f.client.close(); }
+  });
+});
+
+// ── typed changes_since reply record (reply ID 4, brief G consumer matrix)
+
+// The typed changes_since record is the projected envelope
+// `{typedReply: 4, ...wire members}` — the wire-dict adapter now DECODES
+// ID 4 into exactly this shape (`c4k/changes-since-reply.ts`, task #454);
+// the reader-level contract is pinned here.
+// It must decode to EXACTLY the result the legacy named record produces.
+describe('typed changes_since reply record (ID 4)', () => {
+  const NAMED = {
+    changes_since: 41,
+    gap_at: 38,
+    visible_through: 5,
+    events: [
+      {
+        repo: 'archive',
+        commit_version: 41,
+        tx_id: 7,
+        actor: { User: 42 },
+        timestamp_ns: 41,
+        changes: [
+          // key as msgpack bin (framing Uint8Array), value absent (nil).
+          { table: 'items', key: new Uint8Array([1, 2]), op: 'Put', value: null },
+          // the optional value arrives as the byte-integer array form.
+          { table: 'logs', key: [3, 4], op: 'Delete', value: [9, 0, 8] },
+        ],
+      },
+    ],
+  };
+
+  it('decodes the typed envelope to the same result as the named record', () => {
+    const typed = { typedReply: 4, ...NAMED };
+    const fromNamed = decodeChangesSince(NAMED);
+    const fromTyped = decodeChangesSince(typed);
+    expect(fromTyped).toEqual(fromNamed);
+    expect(fromTyped).toEqual({
+      changes_since: 41n,
+      events: [
+        {
+          repo: 'archive',
+          commit_version: 41n,
+          tx_id: 7n,
+          actor: { User: 42 },
+          timestamp_ns: 41n,
+          changes: [
+            { table: 'items', key: new Uint8Array([1, 2]), op: 'Put', value: null },
+            { table: 'logs', key: new Uint8Array([3, 4]), op: 'Delete', value: new Uint8Array([9, 0, 8]) },
+          ],
+        },
+      ],
+      gap_at: 38n,
+      visible_through: 5n,
+    });
+    // Present-nil vs missing: an omitted optional and an explicit nil both
+    // decode to `null` on both forms.
+    const omitted = decodeChangesSince({ changes_since: 41, events: [] });
+    const typedNil = decodeChangesSince({
+      typedReply: 4,
+      changes_since: 41,
+      events: [],
+      gap_at: null,
+      visible_through: null,
+    });
+    expect(typedNil).toEqual(omitted);
+    expect(omitted.gap_at).toBeNull();
+    expect(omitted.visible_through).toBeNull();
+  });
+
+  it('a WRONG reply kind and a Direct numeric-slot substitute fail malformed', () => {
+    // A migration status record (typedReply 7) offered to this reader.
+    expect(() => decodeChangesSince({ typedReply: 7, changes_since: 41, events: [] })).toThrow(
+      'malformed changes_since payload',
+    );
+    // requireTyped: the legacy named record without the envelope fails.
+    expect(() => decodeChangesSince(NAMED, { requireTyped: true })).toThrow(
+      'malformed changes_since payload',
+    );
+    // The typed envelope itself passes strict mode.
+    expect(decodeChangesSince({ typedReply: 4, ...NAMED }, { requireTyped: true })).toEqual(
+      decodeChangesSince(NAMED),
+    );
+    // A missing payload record fails too.
+    expect(() => decodeChangesSince(undefined)).toThrow('malformed changes_since payload');
+    expect(() => decodeChangesSince(null)).toThrow('malformed changes_since payload');
   });
 });

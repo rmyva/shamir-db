@@ -2,7 +2,10 @@
 
 use serde_json::json;
 use shamir_query_builder::batch::Batch;
-use shamir_query_types::read::QueryRecord;
+use shamir_query_types::admin::types::schema_migration::{
+    SchemaMigrationChecksumValidation, SchemaMigrationErrorCode, SchemaMigrationStatusResult,
+};
+use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
 
@@ -27,16 +30,16 @@ pub(in crate::shell) fn database_id(text: &str) -> Result<RecordId, ShellError> 
         .map_err(|_| ShellError::InvalidRecordId)
 }
 
-/// Send one application-schema status op and project its single direct
-/// result record.
+/// Send one application-schema status op and project its single direct or
+/// typed status result record.
 pub(in crate::shell) async fn query(
     client: &SessionClient,
     db: &str,
     id: RecordId,
 ) -> Result<serde_json::Value, ShellError> {
-    let request = {
+    let (slot, request) = {
         let mut batch = Batch::new();
-        batch.insert(
+        let handle = batch.insert(
             RESULT_ALIAS,
             shamir_query_builder::application_schema_status(
                 shamir_query_types::admin::types::schema_migration::SchemaMigrationStatusRequest {
@@ -48,7 +51,9 @@ pub(in crate::shell) async fn query(
                 },
             ),
         );
-        batch.try_build().map_err(|_| ShellError::Usage)?
+        let slot = handle.slot();
+        let request = batch.try_build().map_err(|_| ShellError::Usage)?;
+        (slot, request)
     };
     let mut response = client
         .execute(db, request)
@@ -56,7 +61,7 @@ pub(in crate::shell) async fn query(
         .map_err(crate::shell::connect::request_error)?;
     let result = response
         .results
-        .get_mut(RESULT_ALIAS)
+        .get_mut(&OpSlot(slot))
         .ok_or(ShellError::Server)?;
     if result.skipped {
         return Err(ShellError::Server);
@@ -64,11 +69,96 @@ pub(in crate::shell) async fn query(
     let [record] = result.records.as_slice() else {
         return Err(ShellError::Server);
     };
-    let value = match record {
-        QueryRecord::Direct(value) => value,
-        _ => return Err(ShellError::Server),
-    };
-    project(value)
+    match record {
+        QueryRecord::Direct(value) => project(value),
+        QueryRecord::TypedReply(boxed) => {
+            let TypedReplyDto::SchemaMigrationStatusResult(status) = &**boxed else {
+                return Err(ShellError::Server);
+            };
+            project_status(status)
+        }
+        _ => Err(ShellError::Server),
+    }
+}
+
+/// Typed projection of the status reply: same allowlisted fields and
+/// sanitization as the direct-record projection.
+fn project_status(status: &SchemaMigrationStatusResult) -> Result<serde_json::Value, ShellError> {
+    let database_identity = output::sanitize(&status.target.database_identity.to_string());
+    let last_applied_id = status.last_applied_id.as_deref().map(output::sanitize);
+    let last_applied_checksum = status.last_applied_checksum.map(hex::encode);
+    let in_flight = status.in_flight.as_ref().map(|flight| {
+        json!({
+            "migration_id": output::sanitize(&flight.migration_id),
+            "ordinal": flight.ordinal.to_string(),
+            "operation_index": flight.operation_index.map(|index| index.to_string()),
+            "fence_generation": flight.fence_generation.to_string(),
+            "status": output::sanitize(&flight.status),
+            "in_doubt_reason": flight.in_doubt_reason.is_some(),
+        })
+    });
+    let error = status.error.map(migration_error_code);
+    let applied: Vec<serde_json::Value> = status
+        .applied
+        .iter()
+        .map(|entry| {
+            json!({
+                "id": output::sanitize(&entry.id),
+                "ordinal": entry.ordinal.to_string(),
+                "checksum": hex::encode(entry.checksum),
+            })
+        })
+        .collect();
+    let applied_count = applied.len().to_string();
+    Ok(json!({
+        "database_identity": database_identity,
+        "protocol_version": status.protocol_version.to_string(),
+        "last_applied_id": last_applied_id,
+        "last_applied_ordinal": status.last_applied_ordinal.to_string(),
+        "last_applied_checksum": last_applied_checksum,
+        "checksum_validation": checksum_validation(status.checksum_validation),
+        "error": error,
+        "fence_generation": status.fence_generation.to_string(),
+        "in_flight": in_flight,
+        "applied_count": applied_count,
+        "applied": applied,
+    }))
+}
+
+fn checksum_validation(value: SchemaMigrationChecksumValidation) -> &'static str {
+    match value {
+        SchemaMigrationChecksumValidation::Valid => "valid",
+        SchemaMigrationChecksumValidation::MissingBody => "missing_body",
+        SchemaMigrationChecksumValidation::Mismatch => "mismatch",
+        SchemaMigrationChecksumValidation::UnknownVersion => "unknown_version",
+        SchemaMigrationChecksumValidation::NotChecked => "not_checked",
+    }
+}
+
+fn migration_error_code(code: SchemaMigrationErrorCode) -> &'static str {
+    match code {
+        SchemaMigrationErrorCode::SchemaMigrationInProgress => "schema_migration_in_progress",
+        SchemaMigrationErrorCode::SchemaMigrationInDoubt => "schema_migration_in_doubt",
+        SchemaMigrationErrorCode::SchemaMigrationChecksumMismatch => {
+            "schema_migration_checksum_mismatch"
+        }
+        SchemaMigrationErrorCode::SchemaMigrationGap => "schema_migration_gap",
+        SchemaMigrationErrorCode::SchemaMigrationPredecessorMismatch => {
+            "schema_migration_predecessor_mismatch"
+        }
+        SchemaMigrationErrorCode::SchemaMigrationFollowerReadOnly => {
+            "schema_migration_follower_read_only"
+        }
+        SchemaMigrationErrorCode::SchemaMigrationDurabilityUnavailable => {
+            "schema_migration_durability_unavailable"
+        }
+        SchemaMigrationErrorCode::SchemaMigrationPostconditionFailed => {
+            "schema_migration_postcondition_failed"
+        }
+        SchemaMigrationErrorCode::SchemaMigrationIdentityMismatch => {
+            "schema_migration_identity_mismatch"
+        }
+    }
 }
 
 /// Strict allowlist projection of the status payload; counters are decimal

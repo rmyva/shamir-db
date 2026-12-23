@@ -88,17 +88,14 @@ pub(crate) async fn invoke_in_db_as(
 
 pub(crate) async fn setup_secrets_table(db: &ShamirDb, table_owner: Actor) {
     let mut create = Batch::new();
-    create.id("create-secrets");
+    create.id(0);
     create.create_repo(
         "repo",
         ddl::create_repo("main").engine("in_memory").tables([TABLE]),
     );
-    db.execute(
-        DB_NAME,
-        &create.to_request_via_msgpack().expect("create request"),
-    )
-    .await
-    .expect("create repository and table");
+    db.execute(DB_NAME, &create.try_build().expect("create request"))
+        .await
+        .expect("create repository and table");
 
     let open = ResourceMeta::open();
     db.set_resource_meta(
@@ -114,20 +111,24 @@ pub(crate) async fn setup_secrets_table(db: &ShamirDb, table_owner: Actor) {
     .await
     .expect("open store ancestor");
 
+    let scope = crate::scope_util::field_scope(db, DB_NAME, "main", &["id", "value"]).await;
     let mut seed = Batch::new();
-    seed.id("seed-secret");
+    seed.id(1);
+    seed.scopes([scope.scope.clone()]);
     let secret_row = doc()
         .set("id", 1_i64)
         .expect("secret row id")
         .set("value", "secret")
         .expect("secret row value");
-    seed.insert("insert", insert(TABLE).row(secret_row));
-    db.execute(
-        DB_NAME,
-        &seed.to_request_via_msgpack().expect("seed request"),
+    seed.try_insert(
+        "insert",
+        insert(TABLE).row(secret_row),
+        scope.resolver.as_ref(),
     )
-    .await
-    .expect("seed secret row");
+    .unwrap();
+    db.execute(DB_NAME, &seed.try_build().expect("seed request"))
+        .await
+        .expect("seed secret row");
 
     db.set_resource_meta(
         &shamir_types::access::ResourcePath::table(DB_NAME, "main", TABLE),

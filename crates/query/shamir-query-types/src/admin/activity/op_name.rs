@@ -131,6 +131,8 @@ impl BatchOp {
             BatchOp::CancelExport(_) => "admin:cancel_export",
             BatchOp::ListShapeStats(_) => "admin:list_shape_stats",
             BatchOp::ResetShapeStats(_) => "admin:reset_shape_stats",
+            BatchOp::ListJournalHolds(_) => "admin:list_journal_holds",
+            BatchOp::CancelJournalHold(_) => "admin:cancel_journal_hold",
             BatchOp::CancelRequest(_) => "admin:cancel_request",
             BatchOp::CancelTx(_) => "admin:cancel_tx",
             BatchOp::CancelCursorAdmin(_) => "admin:cancel_cursor_admin",

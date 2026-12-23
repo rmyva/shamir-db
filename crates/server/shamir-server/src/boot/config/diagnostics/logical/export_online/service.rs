@@ -930,6 +930,7 @@ struct RunObserver {
 impl ExportObserver for RunObserver {
     fn on_export_progress(&self, event: ExportProgress) {
         match event {
+            ExportProgress::LeftOut(what) => tracing::warn!("logical-export {what}"),
             ExportProgress::ItemWritten { bytes } => {
                 self.items.fetch_add(1, Ordering::Relaxed);
                 let total = self.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;

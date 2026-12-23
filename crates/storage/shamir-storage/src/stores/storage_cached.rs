@@ -972,6 +972,10 @@ impl Store for CachedStore {
         self.inner.apply_buffer_config(config).await
     }
 
+    fn accepts_buffer_config(&self) -> bool {
+        self.inner.accepts_buffer_config()
+    }
+
     async fn raw_backend(&self) -> Option<Arc<dyn Store>> {
         Some(Arc::clone(&self.inner))
     }

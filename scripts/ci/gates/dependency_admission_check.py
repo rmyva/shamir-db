@@ -11,16 +11,17 @@ is a resolution, not an authorisation.
 A too-young version is admitted only through an entry in
 cooldown-exceptions.toml that names the exact package, source, version and
 checksum, the registry publication time, the RUSTSEC advisories it fixes (or the
-primary entry it is a lockstep companion of), the approver and an expiry equal
-to the maturity date (publication + the configured minimum age). Exceptions waive publication age only.
+primary entry it is a lockstep companion of), or an explicitly allowlisted
+first-party package, the approver and an expiry equal to the maturity date
+(publication + the configured minimum age). Exceptions waive publication age only.
 
 Stdlib only (Python 3.11+, tomllib). Usage:
 
     dependency_admission_check.py --base-ref <sha> --advisory-db <dir>
     dependency_admission_check.py --expiry-only
     dependency_admission_check.py --base-ref <sha> --suggest \
-        --primary NAME=RUSTSEC-A+RUSTSEC-B ... --reason TEXT \
-        --approved-by WHO --approved-on YYYY-MM-DD
+        --primary NAME=RUSTSEC-A+RUSTSEC-B ... --first-party NAME ... \
+        --reason TEXT --approved-by WHO --approved-on YYYY-MM-DD
 """
 
 import argparse
@@ -193,7 +194,11 @@ class Registry:
         return self._cache[key]
 
 
-def load_exceptions(text):
+def first_party_packages(config_text):
+    return set(tomllib.loads(config_text).get("first-party", {}).get("packages", []))
+
+
+def load_exceptions(text, allowed_first_party=()):
     """Parse cooldown-exceptions.toml -> (entries, errors)."""
     if not text:
         return [], []
@@ -209,12 +214,22 @@ def load_exceptions(text):
         for field in ("package", "version", "source", "checksum"):
             if "*" in str(entry.get(field, "")):
                 errors.append(f"{label}: wildcard in `{field}` is not an exception")
-        if entry.get("kind") != "security":
-            errors.append(f"{label}: `kind` must be \"security\"")
+        kind = entry.get("kind")
+        if kind not in ("security", "first_party"):
+            errors.append(f"{label}: `kind` must be \"security\" or \"first_party\"")
         has_adv = "advisories" in entry
         has_comp = "companion_of" in entry
-        if has_adv == has_comp:
-            errors.append(f"{label}: exactly one of `advisories` / `companion_of` is required")
+        is_first_party = entry.get("first_party") is True
+        if "first_party" in entry and not is_first_party:
+            errors.append(f"{label}: `first_party` must be true when present")
+        if kind == "first_party" and not is_first_party:
+            errors.append(f"{label}: `kind = \"first_party\"` requires `first_party = true`")
+        if is_first_party and kind != "first_party":
+            errors.append(f"{label}: `first_party = true` requires `kind = \"first_party\"")
+        if is_first_party and entry.get("package") not in allowed_first_party:
+            errors.append(f"{label}: first-party package is not in cooldown.toml [first-party].packages")
+        if int(has_adv) + int(has_comp) + int(is_first_party) != 1:
+            errors.append(f"{label}: exactly one of `advisories`, `companion_of`, or `first_party = true` is required")
         if has_adv:
             advisories = entry["advisories"]
             if not isinstance(advisories, list) or not advisories:
@@ -242,7 +257,7 @@ def check(base_locks, head_locks, exceptions_text, config_text, today, registry,
     errors = []
     warnings = []
     min_age = parse_min_age_days(config_text)
-    entries, schema_errors = load_exceptions(exceptions_text)
+    entries, schema_errors = load_exceptions(exceptions_text, first_party_packages(config_text))
     errors.extend(schema_errors)
 
     head_packages = [p for text in head_locks.values() for p in parse_lock(text)]
@@ -315,7 +330,7 @@ def check(base_locks, head_locks, exceptions_text, config_text, today, registry,
 
 
 def suggest(base_locks, head_locks, config_text, today, registry, primaries,
-            reason, approved_by, approved_on, existing_text=""):
+            reason, approved_by, approved_on, existing_text="", first_party=()):
     """Render exception entries for admitted too-young versions that lack one."""
     min_age = parse_min_age_days(config_text)
     entries, _ = load_exceptions(existing_text)
@@ -344,9 +359,11 @@ def suggest(base_locks, head_locks, config_text, today, registry, primaries,
             f'checksum = "{checksum}"',
             f'published = "{published.strftime("%Y-%m-%dT%H:%M:%SZ")}"',
             f'expires = "{expires.isoformat()}"',
-            'kind = "security"',
+            'kind = "first_party"' if name in first_party else 'kind = "security"',
         ]
-        if name in primaries:
+        if name in first_party:
+            lines.append("first_party = true")
+        elif name in primaries:
             advisories = ", ".join(f'"{a}"' for a in primaries[name])
             lines.append(f"advisories = [{advisories}]")
         else:
@@ -383,6 +400,7 @@ def main(argv=None):
     parser.add_argument("--expiry-only", action="store_true", help="check exception expiry only (scheduled run)")
     parser.add_argument("--suggest", action="store_true", help="print entries for admitted too-young versions")
     parser.add_argument("--primary", action="append", default=[], help="NAME=RUSTSEC-A+RUSTSEC-B (with --suggest)")
+    parser.add_argument("--first-party", action="append", default=[], help="allowlisted package name (with --suggest)")
     parser.add_argument("--reason", default="security fix")
     parser.add_argument("--approved-by", default="")
     parser.add_argument("--approved-on", default="")
@@ -403,7 +421,8 @@ def main(argv=None):
             name, _, advisories = item.partition("=")
             primaries[name] = advisories.split("+")
         print(suggest(base_locks, head_locks, config_text, today, registry, primaries,
-                      args.reason, args.approved_by, args.approved_on, exceptions_text))
+                      args.reason, args.approved_by, args.approved_on, exceptions_text,
+                      args.first_party))
         return 0
 
     if args.expiry_only:

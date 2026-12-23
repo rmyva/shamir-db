@@ -25,13 +25,13 @@ use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{repl_scope, replication_profile, subscription};
-use shamir_query_builder::query::Query;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::wire::repl::ReplResponse;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
@@ -69,12 +69,7 @@ async fn create_subscription_row(follower: &ShamirDb, name: &str) {
         subscription(name, "tcp://leader:9000", "pub", "stall_profile"),
     );
     follower
-        .execute(
-            "app",
-            &batch
-                .to_request_via_msgpack()
-                .expect("batch request encoding"),
-        )
+        .execute("app", &batch.try_build().expect("batch request encoding"))
         .await
         .expect("create profile and subscription");
 }
@@ -85,7 +80,7 @@ async fn read_subscription_row(follower: &ShamirDb) -> (Option<String>, Option<S
     let interner = table.interner_for_test().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let query = Query::from("subscriptions").build();
+    let query = shamir_db::query::read::ReadQuery::new("subscriptions");
     let rows = table.read(&query, &ctx).await.unwrap();
     let row = rows.records[0].as_value();
     (
@@ -119,7 +114,7 @@ async fn read_whole_subscription_row(follower: &ShamirDb) -> QueryValue {
     let interner = table.interner_for_test().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let query = Query::from("subscriptions").build();
+    let query = shamir_db::query::read::ReadQuery::new("subscriptions");
     let rows = table.read(&query, &ctx).await.unwrap();
     rows.records[0].as_value().into_owned()
 }
@@ -363,15 +358,20 @@ async fn progress_overwrites_stall_message_and_counter_restarts() {
     use shamir_query_builder::doc;
     use shamir_query_builder::write::insert;
     let mut batch = B::named("ins");
-    batch.id("ins");
+    batch.id(1);
     batch.transactional();
-    batch.insert(
-        "i",
-        insert("items").rows([doc! {
-            "id" => "k0",
-            "v" => 0_i64,
-        }]),
-    );
+    let (resolver, scope) = field_scope(&leader, "app", "main", &["id", "v"]).await;
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "i",
+            insert("items").row(doc! {
+                "id" => "k0",
+                "v" => 0_i64,
+            }),
+            resolver.as_ref(),
+        )
+        .expect("fixture insert lowers through the dictionary scope");
     leader
         .execute_as(owner, "app", &batch.build())
         .await
@@ -517,15 +517,20 @@ async fn progress_resets_counter_and_normal_convergence_is_never_blocked() {
     use shamir_query_builder::doc;
     use shamir_query_builder::write::insert;
     let mut batch = B::named("ins");
-    batch.id("ins");
+    batch.id(1);
     batch.transactional();
-    batch.insert(
-        "i",
-        insert("items").rows([doc! {
-            "id" => "k0",
-            "v" => 0_i64,
-        }]),
-    );
+    let (resolver, scope) = field_scope(&leader, "app", "main", &["id", "v"]).await;
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "i",
+            insert("items").row(doc! {
+                "id" => "k0",
+                "v" => 0_i64,
+            }),
+            resolver.as_ref(),
+        )
+        .expect("fixture insert lowers through the dictionary scope");
     leader
         .execute_as(owner, "app", &batch.build())
         .await
@@ -589,7 +594,7 @@ async fn subscription_row_generation(follower: &ShamirDb) -> u64 {
     let interner = table.interner_for_test().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let query = Query::from("subscriptions").build();
+    let query = shamir_db::query::read::ReadQuery::new("subscriptions");
     let rows = table.read(&query, &ctx).await.unwrap();
     rows.records[0]
         .as_value()
@@ -723,15 +728,20 @@ async fn guarded_stall_persistence_does_not_deadlock_against_write_gate() {
     use shamir_query_builder::doc;
     use shamir_query_builder::write::insert;
     let mut batch = B::named("ins");
-    batch.id("ins");
+    batch.id(1);
     batch.transactional();
-    batch.insert(
-        "i",
-        insert("items").rows([doc! {
-            "id" => "k0",
-            "v" => 0_i64,
-        }]),
-    );
+    let (resolver, scope) = field_scope(&leader, "app", "main", &["id", "v"]).await;
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "i",
+            insert("items").row(doc! {
+                "id" => "k0",
+                "v" => 0_i64,
+            }),
+            resolver.as_ref(),
+        )
+        .expect("fixture insert lowers through the dictionary scope");
     leader
         .execute_as(owner, "app", &batch.build())
         .await

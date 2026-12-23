@@ -165,46 +165,34 @@ fn eventless_footprints_yield_no_event() {
 }
 
 /// NEGATIVE CONTROL (S5c-X I1): deriving from an entry WITHOUT the header
-/// cannot reproduce the event. The unprotected path is the pre-S5c entry
-/// format itself (version 2 wire bytes: no `event` field) - exercised
-/// through encode/decode, not by editing code.
+/// cannot reproduce the event. The premise is exercised on the CURRENT format
+/// — an entry with data ops and `event: None` goes through encode/decode, so
+/// the same committed changes survive the round trip while the derivation
+/// still yields nothing. (The pre-S5c version-2 wire shape this test used to
+/// build with bincode is refused by version now, so the negative control runs
+/// on the property, not on a dead format.)
 #[test]
 fn entry_without_header_cannot_reproduce_the_event() {
     let tx = tx_with(9, vec![kv_set(rid(5).as_bytes().to_vec(), b"v")]);
-    let protected = event_from_wal_entry(&entry_from(&tx, 4));
+    let protected = entry_from(&tx, 4);
     assert!(
-        protected.is_some(),
+        event_from_wal_entry(&protected).is_some(),
         "with the header the event is derivable"
     );
 
-    // The same tx, written as a v2-format entry (no header field).
-    #[derive(serde::Serialize)]
-    struct V2Shape {
-        txn_id: u64,
-        repo_id_interned: u64,
-        started_at_ns: u64,
-        commit_version: u64,
-        ops: Vec<WalOpV2>,
-        interner_delta: Vec<(u64, String, u64)>,
-    }
-    let body = V2Shape {
-        txn_id: 77,
-        repo_id_interned: 0,
-        started_at_ns: 0,
-        commit_version: 4,
-        ops: vec![WalOpV2::Put {
-            table_id_interned: 9,
-            rid: rid(5),
-            body: Bytes::from_static(b"v"),
-        }],
-        interner_delta: vec![],
-    };
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&shamir_wal::WAL_V2_MAGIC);
-    bytes.push(2); // pre-event format version
-    bincode::serialize_into(&mut bytes, &body).unwrap();
-    let headerless = WalEntryV2::decode(&bytes).unwrap();
-
+    // The same tx with the header stripped: the ops and the commit version
+    // still encode and decode, but nothing in the entry names the event.
+    let mut stripped = protected.clone();
+    stripped.event = None;
+    let headerless = WalEntryV2::decode(&stripped.encode().unwrap()).unwrap();
+    assert_eq!(
+        headerless.commit_version, 4,
+        "the round-tripped entry keeps its commit version"
+    );
+    assert_eq!(
+        headerless.ops, protected.ops,
+        "the round-tripped entry keeps its data ops"
+    );
     assert!(
         event_from_wal_entry(&headerless).is_none(),
         "without the header the SAME committed changes yield NO event - \

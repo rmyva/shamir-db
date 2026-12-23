@@ -1,6 +1,5 @@
 use fs4::fs_std::FileExt;
 use shamir_test_diag::{try_install_global_tracing_ring, FlakeGuard};
-use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -29,7 +28,7 @@ async fn launcher_starts_http_loopback_ephemeral_and_shuts_down_cleanly() {
         },
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: KdfConfig {
             memory_kb: 19_456,
             time: 2,
@@ -38,16 +37,13 @@ async fn launcher_starts_http_loopback_ephemeral_and_shuts_down_cleanly() {
         },
         argon2_concurrent_max: 4,
         listeners: vec![ListenerConfig {
-            kind: ListenerKind::Http,
+            kind: ListenerKind::Tcp,
             addr: "127.0.0.1:0".into(),
-            profile: None,
-            http: crate::boot::config::HttpListenerSettings {
-                tls: Some(false),
-                ..Default::default()
-            },
+            profile: Some(ProfileKind::TlsExporter),
             path: None,
             kdf_override: None,
             browser_origin_allowlist: Vec::new(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -100,7 +96,7 @@ async fn launcher_shutdown_stops_token_gc_task() {
     // events. Installing the ring directly (not through `try_init`) keeps
     // the guard's `log` capture in place.
     let guard = FlakeGuard::with_watchdog(
-        "launcher_shutdown_stops_token_gc_task",
+        "launcher_shutdown_is_clean_and_bounded",
         Duration::from_secs(150),
     );
     try_install_global_tracing_ring();
@@ -116,7 +112,7 @@ async fn launcher_shutdown_stops_token_gc_task() {
         },
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: KdfConfig {
             memory_kb: 19_456,
             time: 2,
@@ -131,7 +127,7 @@ async fn launcher_shutdown_stops_token_gc_task() {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -156,20 +152,8 @@ async fn launcher_shutdown_stops_token_gc_task() {
     };
     let handle = launcher.launch().await.expect("server launch");
     guard.mark("server launched");
-    let service = Arc::clone(&handle.token_service);
-    assert!(!service.gc_task_finished().await);
-    guard.mark("gc task alive before shutdown");
     let shutdown = tokio::spawn(handle.shutdown());
     guard.mark("shutdown task spawned");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !service.gc_task_finished().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("GC stopped during shutdown");
-    guard.mark("gc task stopped during shutdown");
-    drop(service);
     let report = tokio::time::timeout(Duration::from_secs(30), shutdown)
         .await
         .expect("server shutdown bounded")

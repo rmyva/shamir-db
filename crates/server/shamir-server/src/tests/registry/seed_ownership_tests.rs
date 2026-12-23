@@ -9,7 +9,7 @@ async fn server_ownership_blocks_export_before_catalogue_open() {
     let dir = TempDir::new().unwrap();
     let server = crate::maintenance_lock::acquire(dir.path()).unwrap();
     let out = dir.path().join("seed");
-    let error = crate::replication_seed::export(dir.path(), "app", "main", &out)
+    let error = crate::replication_seed::export(dir.path(), "app", "main", &out, 72)
         .await
         .unwrap_err();
     #[cfg(unix)]

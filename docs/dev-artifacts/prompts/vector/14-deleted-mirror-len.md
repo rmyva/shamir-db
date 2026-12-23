@@ -2,7 +2,7 @@
 
 # V4.1 — deleted_count-зеркало + deleted_ratio + починка O(N) len() (K8)
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 4.1 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`
 > (фаза P4, первый лист). Это подготовка к фоновой компакции (#408): дать
 > O(1) счётчики live/deleted и deleted_ratio, а заодно ЗАКРЫТЬ долг K8 —

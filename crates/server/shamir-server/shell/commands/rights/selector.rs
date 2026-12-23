@@ -11,6 +11,8 @@
 //! - `function:NAME` — a stored function by exact name. `NAME` may contain
 //!   `/` because a stored function name is a folder path (`math/abs` is ONE
 //!   function, not a folder entity);
+//! - `compiler://` — the source compiler; the access tree has no node for it,
+//!   so only the mutations take it;
 //! - `DATABASE[/STORE[/TABLE]]` — one to three resource components.
 //!
 //! The name rules are MIRRORS of engine rules the shell cannot call without
@@ -80,6 +82,8 @@ pub(in crate::shell) enum Selector {
     Database(String),
     /// One entry of the `functions` list, selected by exact name.
     Function(String),
+    /// The source compiler (`compiler://`).
+    Compiler,
     /// One `database` / `store` / `table` path of one, two or three segments.
     Resource(Vec<String>),
 }
@@ -122,7 +126,8 @@ fn parse_function_name(name: &str) -> Result<(), ShellError> {
 
 /// Parse the `rights show` / mutation path selector. `root` and `/` name the
 /// resource root; `db:NAME` names a database explicitly; `function:NAME` names
-/// a stored function by exact name; otherwise the path is split on `/` into
+/// a stored function by exact name; `compiler://` names the source compiler;
+/// otherwise the path is split on `/` into
 /// exactly one, two or three non-empty segments selecting a `database`,
 /// `store` or `table` node. A component the mirrored engine rule rejects — or
 /// a segment count the selector does not support — is `ShellError::Usage`
@@ -130,6 +135,9 @@ fn parse_function_name(name: &str) -> Result<(), ShellError> {
 pub(in crate::shell) fn parse_selector(path: &str) -> Result<Selector, ShellError> {
     if path == "root" || path == "/" {
         return Ok(Selector::Root);
+    }
+    if path == "compiler://" {
+        return Ok(Selector::Compiler);
     }
     if let Some(name) = path.strip_prefix("db:") {
         if !valid_name_component(name) {
@@ -170,6 +178,7 @@ pub(in crate::shell) fn normalized_path(selector: &Selector) -> String {
         Selector::Root => "/".to_string(),
         Selector::Database(name) => format!("db:{name}"),
         Selector::Function(name) => format!("function:{name}"),
+        Selector::Compiler => "compiler://".to_string(),
         Selector::Resource(segments) => segments.join("/"),
     }
 }
@@ -177,3 +186,7 @@ pub(in crate::shell) fn normalized_path(selector: &Selector) -> String {
 #[cfg(test)]
 #[path = "../../tests/commands/selector_tests.rs"]
 mod selector_tests;
+
+#[cfg(test)]
+#[path = "../../tests/commands/selector_hostile_input_tests.rs"]
+mod hostile_input_tests;

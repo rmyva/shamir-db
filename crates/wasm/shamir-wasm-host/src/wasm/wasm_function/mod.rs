@@ -86,4 +86,6 @@ pub(in crate::wasm) use guest_io::{read_guest_mem, write_bytes_to_guest, write_v
 pub(crate) use linker::build_linker;
 #[cfg(test)]
 pub(crate) use state::test_linker_and_store;
+#[cfg(test)]
+pub(crate) use state::test_linker_and_store_with_db;
 pub(crate) use state::HostState;

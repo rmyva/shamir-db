@@ -10,10 +10,11 @@ use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationApplyRequest, SchemaMigrationBody, SchemaMigrationPredecessor,
     SchemaMigrationStatusRequest, SchemaMigrationSubmission, SchemaMigrationTarget,
 };
+use shamir_query_types::read::OpSlot;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
 use std::time::Duration;
 
-use super::super::helpers::{body, checksum, rows};
+use super::super::helpers::{body, checksum, checksum_with, rows};
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
 use crate::query::batch::BatchError;
@@ -131,6 +132,25 @@ pub(super) fn submission(body: &SchemaMigrationBody) -> SchemaMigrationSubmissio
     SchemaMigrationSubmission::new(body, checksum(body))
 }
 
+/// [`submission`] for a body carrying id-addressed field paths: pre-registers
+/// `fields` (resolved through the fixture's scope dictionary) in the pinned
+/// dictionary of `repo` before hashing (see
+/// `super::super::helpers::dictionaries_with_fields`).
+pub(super) fn submission_with_fields(
+    body: &SchemaMigrationBody,
+    repo: &str,
+    resolver: &dyn shamir_query_builder::dict::FieldResolver,
+    fields: &[&str],
+) -> SchemaMigrationSubmission {
+    SchemaMigrationSubmission::new(
+        body,
+        checksum_with(
+            body,
+            &super::super::helpers::dictionaries_with_fields(body, repo, resolver, fields),
+        ),
+    )
+}
+
 pub(super) fn predecessor(
     id: Option<&str>,
     ordinal: u64,
@@ -174,9 +194,11 @@ pub(super) async fn run_apply(
         "apply",
         shamir_query_builder::apply_application_schema_migration(request),
     );
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     let response = db.execute_as(OWNER, "testdb", &request).await?;
-    Ok(response.results["apply"].records[0].as_value().into_owned())
+    Ok(super::super::helpers::reply_value(
+        &response.results[&OpSlot(0)].records[0],
+    ))
 }
 
 /// The durable migration journal table (for no-write snapshots).
@@ -281,11 +303,9 @@ pub(super) async fn run_status(
             },
         }),
     );
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     let response = db.execute_as(OWNER, "testdb", &request).await.unwrap();
-    response.results["status"].records[0]
-        .as_value()
-        .into_owned()
+    super::super::helpers::reply_value(&response.results[&OpSlot(0)].records[0])
 }
 
 /// Leave the journal exactly as a crash after the given steps would: the
@@ -309,6 +329,7 @@ pub(super) async fn journal_prefix(
             0,
             metadata.clone(),
             migration.clone(),
+            super::super::helpers::checksum(migration),
             false,
             &context,
         )

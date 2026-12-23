@@ -10,6 +10,7 @@ import type {
   NativeSessionEndpoint,
   SessionLink,
 } from '../protocol/session/endpoint.js';
+import type { RestFetch } from '../protocol/rest/client.js';
 
 /**
  * A binary WebSocket abstraction. The platform adapter wraps `ws` (Node) or
@@ -89,4 +90,9 @@ export interface Platform {
     endpoint: NativeSessionEndpoint,
     opts: { connectTimeoutMs: number },
   ): Promise<SessionLink>;
+  /**
+   * A `fetch` that talks TLS only to the certificate with this SHA-256.
+   * OPTIONAL — Node only; a browser trusts its own certificate store.
+   */
+  restFetch?(certificateSha256: Uint8Array): RestFetch;
 }

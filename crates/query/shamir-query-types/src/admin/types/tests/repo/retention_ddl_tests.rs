@@ -147,15 +147,19 @@ fn set_retention_op_repo_defaults_to_main() {
 // BatchOp dispatch — `set_retention` discriminator key
 // ---------------------------------------------------------------------------
 
-/// A payload with a `set_retention` key deserializes to `BatchOp::SetRetention`.
+/// A typed `SetRetention` op round-trips through the numeric wire codec
+/// (the named dispatch surface is removed).
 #[test]
 fn batch_op_dispatch_set_retention() {
-    let j = mpack!({
-        "set_retention": "users",
-        "repo": "main",
-        "retention": { "max_count": 5_i64 }
+    let op = BatchOp::SetRetention(SetRetentionOp {
+        set_retention: "users".to_string(),
+        repo: "main".to_string(),
+        retention: Retention {
+            max_count: Some(5),
+            ..Default::default()
+        },
+        hmac: None,
     });
-    let op: BatchOp = from_qv(j);
     match &op {
         BatchOp::SetRetention(sr) => {
             assert_eq!(sr.set_retention, "users");
@@ -166,9 +170,9 @@ fn batch_op_dispatch_set_retention() {
     assert!(op.is_admin());
     assert!(op.table_ref().is_none());
 
-    // Round-trip back through serialize.
-    let back_qv = to_qv(&op);
-    let op2: BatchOp = from_qv(back_qv);
+    // Round-trip through the numeric codec.
+    let bytes = crate::wire::codec::wire_encode(&op).unwrap();
+    let op2: BatchOp = crate::wire::codec::wire_decode(&bytes).unwrap();
     assert_eq!(op, op2);
 }
 
@@ -177,12 +181,17 @@ fn batch_op_dispatch_set_retention() {
 /// the BatchOp level).
 #[test]
 fn batch_op_dispatch_create_table_without_retention() {
-    let j = mpack!({
-        "create_table": "products",
-        "repo": "main"
+    // Typed request DTO; numeric round-trip keeps `retention: None`.
+    let op = BatchOp::CreateTable(CreateTableOp {
+        create_table: "products".to_string(),
+        repo: "main".to_string(),
+        if_not_exists: false,
+        retention: None,
+        schema: None,
     });
-    let op: BatchOp = from_qv(j);
-    match &op {
+    let bytes = crate::wire::codec::wire_encode(&op).unwrap();
+    let back: BatchOp = crate::wire::codec::wire_decode(&bytes).unwrap();
+    match &back {
         BatchOp::CreateTable(ct) => {
             assert_eq!(ct.create_table, "products");
             assert_eq!(ct.retention, None);

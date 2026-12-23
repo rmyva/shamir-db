@@ -45,7 +45,6 @@ use tokio::sync::mpsc::{
 use tokio::time::timeout;
 
 use shamir_collections::new_map;
-use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::conn_services::{ConnectionServices, PushRejected, PushSink};
 use shamir_connect::server::dispatch::RequestHandler;
@@ -62,10 +61,19 @@ use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_builder::Query;
 
-use shamir_query_types::batch::{BatchRequest, SubBatchOp};
-use shamir_query_types::TableRef;
+use std::rc::Rc;
 
-use shamir_types::types::value::QueryValue;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
+use shamir_query_types::batch::{BatchRequest, SubBatchOp};
+use shamir_query_types::read::query_result::{QueryResultValue, QueryResultValueKind};
+use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
+use shamir_query_types::subscription_wire::{
+    decode_push, decode_subscription_data, PushKind, SubscriptionData, SubscriptionDataOp,
+    SubscriptionResultValue,
+};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_types::write::DVal;
+use shamir_query_types::TableRef;
 
 use shamir_server::db_handler::{DbRequest, DbResponse, ShamirDbHandler};
 use shamir_server::subscriptions::SubscriptionRegistry;
@@ -104,7 +112,7 @@ struct BoundedRejectPush {
 
 impl PushSink for BoundedRejectPush {
     fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
-        let env: PushEnvelope = rmp_serde::from_slice(&frame).expect("valid push envelope");
+        let env = decode_push(&frame).expect("valid push envelope");
         let seq = usize::try_from(env.seq).expect("small snapshot sequence");
         assert!(seq < RETRY_FRAMES, "unexpected frame: {env:?}");
         let attempt = self.attempts[seq].fetch_add(1, Ordering::Relaxed);
@@ -155,10 +163,21 @@ fn conn_with(push: Arc<dyn PushSink>, registry: Arc<SubscriptionRegistry>) -> Co
 }
 
 fn encode(req: &DbRequest) -> Vec<u8> {
-    rmp_serde::to_vec_named(req).expect("encode")
+    wire_encode(req).expect("encode")
 }
 fn decode(bytes: &[u8]) -> DbResponse {
-    rmp_serde::from_slice(bytes).expect("decode")
+    let mut response: DbResponse = wire_decode(bytes).expect("decode");
+    if let DbResponse::Batch {
+        response: batch_response,
+    } = &mut response
+    {
+        if let Some(result) = batch_response.results.get_mut(&OpSlot(0)) {
+            result
+                .resolve_value(QueryResultValueKind::Grant)
+                .expect("grant slot resolves");
+        }
+    }
+    response
 }
 fn execute_built(db: &str, batch: BatchRequest) -> DbRequest {
     DbRequest::Execute {
@@ -221,15 +240,14 @@ async fn subscribe_and_get_id(
         DbResponse::Batch { response } => {
             let v = response
                 .results
-                .get("m")
+                .get(&OpSlot(0))
                 .and_then(|qr| qr.value.as_ref())
                 .expect("subscribe result has no value");
             match v {
-                QueryValue::Map(m) => match m.get("sub") {
-                    Some(QueryValue::Int(id)) => *id as u64,
-                    other => panic!("sub field not Int: {:?}", other),
-                },
-                other => panic!("value not Map: {:?}", other),
+                QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant)) => {
+                    grant.sub.expect("subscription not activated")
+                }
+                other => panic!("expected subscribe grant: {other:?}"),
             }
         }
         other => panic!("expected Batch response, got {:?}", other),
@@ -256,11 +274,11 @@ async fn drain_events_for(
             break;
         };
         let Some(frame) = frame else { break };
-        let env: PushEnvelope = match rmp_serde::from_slice(&frame) {
+        let env = match decode_push(&frame) {
             Ok(e) => e,
             Err(_) => continue,
         };
-        if env.sub == sub_id && env.push == PushKind::Event {
+        if env.sub == sub_id && env.kind == PushKind::Event {
             got += 1;
         }
     }
@@ -289,14 +307,14 @@ async fn drain_snapshot(
             break;
         };
         let Some(frame) = frame else { break };
-        let env: PushEnvelope = match rmp_serde::from_slice(&frame) {
+        let env = match decode_push(&frame) {
             Ok(e) => e,
             Err(_) => continue,
         };
         if env.sub != sub_id {
             continue;
         }
-        match env.push {
+        match env.kind {
             PushKind::Event => got += 1,
             PushKind::Ready => ready = true,
             _ => {}
@@ -316,20 +334,24 @@ async fn seed_table(
     db: &str,
     table: &str,
     n: usize,
+    dicts: &(Rc<dyn FieldResolver>, ScopeTable),
 ) {
+    let (resolver, scope) = (&dicts.0, &dicts.1);
     for i in 0..n {
         let mut wb = Batch::new();
         wb.id((i as u64) + 1);
-        wb.insert(
-            "ins",
-            insert(table).row(
+        wb.scopes([scope.clone()]);
+        let op = insert(table)
+            .row(
                 doc! { "_id" => format!("k{i}") }
                     .set("thread_id", (i as i64) % 16)
                     .unwrap()
                     .set("body", format!("seed-{i}"))
                     .unwrap(),
-            ),
-        );
+            )
+            .build(resolver.as_ref())
+            .expect("insert builder");
+        wb.insert("ins", op);
         let _ = handler
             .handle(session, &encode(&execute_built(db, wb.build())), conn)
             .await
@@ -428,6 +450,8 @@ const REACTIVE_N: usize = 1;
 
 struct ReactiveIterState {
     handler: ShamirDbHandler,
+    resolver: Rc<dyn FieldResolver>,
+    scope: ScopeTable,
     session: Session,
     conn: ConnectionServices,
     rx: UnboundedReceiver<Vec<u8>>,
@@ -438,6 +462,7 @@ async fn reactive_setup() -> ReactiveIterState {
     // Fresh DB + registry per iter — keeps subscription ids and
     // changefeed watermarks from accumulating.
     let shamir = make_db_two_tables("app", "main", "messages", "threads").await;
+    let (resolver, scope) = live_scope(&shamir, &["_id", "thread_id", "body", "title"]).await;
     let handler = ShamirDbHandler::new(shamir);
     let s = fixture_session();
 
@@ -449,14 +474,16 @@ async fn reactive_setup() -> ReactiveIterState {
     for i in 0..8 {
         let mut wb = Batch::new();
         wb.id((i as u64) + 1);
-        wb.insert(
-            "ins",
-            insert("threads").row(
+        wb.scopes([scope.clone()]);
+        let op = insert("threads")
+            .row(
                 doc! { "_id" => format!("t{i}") }
                     .set("title", format!("thread-{i}"))
                     .unwrap(),
-            ),
-        );
+            )
+            .build(resolver.as_ref())
+            .expect("insert builder");
+        wb.insert("ins", op);
         let _ = handler
             .handle(&s, &encode(&execute_built("app", wb.build())), &conn_seed)
             .await
@@ -471,7 +498,9 @@ async fn reactive_setup() -> ReactiveIterState {
     // on every event.
     let mut inner = Batch::new();
     inner.id(0);
-    inner.query("threads", Query::with_repo("main", "threads"));
+    inner
+        .try_query("threads", Query::with_repo("main", "threads"))
+        .expect("query registers");
     inner.return_all();
     let sub_batch = SubBatchOp {
         batch: inner.build(),
@@ -492,6 +521,8 @@ async fn reactive_setup() -> ReactiveIterState {
         conn,
         rx,
         sub_id,
+        resolver,
+        scope,
     }
 }
 
@@ -499,16 +530,18 @@ async fn reactive_routine(mut state: ReactiveIterState) {
     for i in 0..REACTIVE_N {
         let mut wb = Batch::new();
         wb.id((i as u64) + 1000);
-        wb.insert(
-            "ins",
-            insert("messages").row(
+        wb.scopes([state.scope.clone()]);
+        let op = insert("messages")
+            .row(
                 doc! { "_id" => format!("m{i}") }
                     .set("thread_id", (i as i64) % 8)
                     .unwrap()
                     .set("body", format!("reactive-{i}"))
                     .unwrap(),
-            ),
-        );
+            )
+            .build(state.resolver.as_ref())
+            .expect("insert builder");
+        wb.insert("ins", op);
         let _ = state
             .handler
             .handle(
@@ -561,13 +594,20 @@ fn main() {
     for &n in snapshot_ns {
         // One-shot seed shared across all iterations of this variant.
         let shamir = setup_block_on(make_db_one_repo("app", "main", "messages"));
+        let (resolver, scope) = setup_block_on(live_scope(&shamir, &["_id", "thread_id", "body"]));
         let handler = Arc::new(ShamirDbHandler::new(shamir));
         let seed_sess = fixture_session();
         let (push_seed, _rx_seed) = capture();
         let registry_seed = Arc::new(SubscriptionRegistry::new());
         let conn_seed = conn_with(push_seed, registry_seed);
         setup_block_on(seed_table(
-            &handler, &seed_sess, &conn_seed, "app", "messages", n,
+            &handler,
+            &seed_sess,
+            &conn_seed,
+            "app",
+            "messages",
+            n,
+            &(resolver, scope),
         ));
 
         let shared = Arc::new(SnapshotShared {
@@ -590,6 +630,9 @@ fn main() {
     // this frozen workload is intentionally UNSUPPORTED there (must fail,
     // never patch old production delivery to manufacture an A/B result).
     let shamir = setup_block_on(make_db_one_repo("app", "main", "messages"));
+    let (resolver, scope) = setup_block_on(live_scope(&shamir, &["_id", "thread_id", "body"]));
+    let body_id = resolver.field("body").expect("body field");
+    let thread_id_id = resolver.field("thread_id").expect("thread_id field");
     let handler = Arc::new(ShamirDbHandler::new(shamir));
     let seed_session = fixture_session();
     let (seed_push, _seed_rx) = capture();
@@ -601,6 +644,7 @@ fn main() {
         "app",
         "messages",
         RETRY_ROWS,
+        &(resolver, scope),
     ));
     h.bench_batched_async(
         "subscription_bounded_retry/subscribe_drain_unsubscribe/n_2/k_2",
@@ -635,34 +679,40 @@ fn main() {
                     } else {
                         retained = Some(frame.clone());
                     }
-                    let env: PushEnvelope = rmp_serde::from_slice(&frame).unwrap();
+                    let env = decode_push(&frame).unwrap();
                     assert_eq!(env.sub, sub_id);
                     assert_eq!(env.seq, seq as u64);
                     assert_eq!(env.gap_at, None);
                     if seq == RETRY_ROWS {
-                        assert_eq!(env.push, PushKind::Ready);
+                        assert_eq!(env.kind, PushKind::Ready);
                         assert_eq!(env.data, None);
                     } else {
-                        assert_eq!(env.push, PushKind::Event);
-                        let payload: QueryValue =
-                            rmp_serde::from_slice(env.data.as_ref().expect("Event payload"))
-                                .unwrap();
-                        assert_eq!(
-                            payload.get("table").and_then(QueryValue::as_str),
-                            Some("messages"),
-                        );
-                        assert_eq!(payload.get("op").and_then(QueryValue::as_str), Some("put"));
-                        let value = payload.get("value").expect("snapshot row");
-                        let body = value.get("body").and_then(QueryValue::as_str).unwrap();
+                        assert_eq!(env.kind, PushKind::Event);
+                        let record = match decode_subscription_data(
+                            env.data.as_ref().expect("Event payload"),
+                        )
+                        .unwrap()
+                        {
+                            SubscriptionData::Records(record) => record,
+                            other => panic!("expected numeric Records snapshot payload: {other:?}"),
+                        };
+                        assert_eq!(record.table, "messages");
+                        assert_eq!(record.op, SubscriptionDataOp::Put);
+                        let value = record.value.expect("snapshot row");
+                        let fields = match value {
+                            DVal::Map(fields) => fields,
+                            other => panic!("snapshot row must be a record map: {other:?}"),
+                        };
+                        let body = match fields.get(&body_id) {
+                            Some(DVal::String(body)) => body.as_str(),
+                            other => panic!("unexpected snapshot body: {other:?}"),
+                        };
                         let row = match body {
                             "seed-0" => 0,
                             "seed-1" => 1,
                             other => panic!("unexpected snapshot body: {other}"),
                         };
-                        assert_eq!(
-                            value.get("thread_id").and_then(QueryValue::as_i64),
-                            Some(row as i64),
-                        );
+                        assert_eq!(fields.get(&thread_id_id), Some(&DVal::Int(row as i64)));
                         if accepted {
                             assert!(!seen[row], "duplicate snapshot row");
                             seen[row] = true;
@@ -692,4 +742,34 @@ fn main() {
     );
 
     h.run();
+}
+
+/// The live dictionary resolver and scope fence for `app/main`, built the
+/// public way (`shamir-db/tests/rename_repo_e2e/scope_util.rs`).
+async fn live_scope(shamir: &ShamirDb, fields: &[&str]) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let db = shamir.get_db("app").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
 }

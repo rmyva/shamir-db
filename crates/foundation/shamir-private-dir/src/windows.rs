@@ -50,6 +50,10 @@ const DIRECTORY_SDDL: &str = "D:P(A;OICI;FA;;;<sid>)";
 /// `GA` (Generic All) to the current user SID.
 const PIPE_SDDL: &str = "D:P(A;;GA;;;<sid>)";
 
+mod file;
+
+pub use file::private_file_repair;
+
 // ── Public safe API ───────────────────────────────────────────────────
 
 /// Creates `path` (one level; the parent must exist) that only the current
@@ -255,7 +259,11 @@ fn verify_dacl(dacl: *mut ACL, current_sid: &[u8]) -> io::Result<()> {
     if unsafe { GetAce(dacl, 0, &mut ace as *mut _ as *mut *mut c_void) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    // The SID runs past the struct: its address is taken from the raw pointer,
+    // which keeps the provenance of the whole ACL.
     // SAFETY: `ace` points at a valid `ACCESS_ALLOWED_ACE` inside the ACL.
+    let sid = unsafe { ptr::addr_of!((*ace).SidStart) } as PSID;
+    // SAFETY: as above.
     let ace = unsafe { &*ace };
     if ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE {
         return Err(denied("directory DACL ACE is not an allow ACE"));
@@ -270,16 +278,10 @@ fn verify_dacl(dacl: *mut ACL, current_sid: &[u8]) -> io::Result<()> {
     if ace.Mask != FILE_ALL_ACCESS {
         return Err(denied("directory DACL ACE is not full access"));
     }
-    // SAFETY: `ace.SidStart` marks the first byte of the ACE's trailing
-    // SID (valid per the ACE layout inside the ACL buffer) and
-    // `current_sid` is a valid SID buffer; `EqualSid` only reads.
-    if unsafe {
-        EqualSid(
-            &ace.SidStart as *const u32 as PSID,
-            current_sid.as_ptr() as PSID,
-        )
-    } == 0
-    {
+    // SAFETY: `sid` is the ACE's trailing SID (valid per the ACE layout
+    // inside the ACL buffer) and `current_sid` is a valid SID buffer;
+    // `EqualSid` only reads.
+    if unsafe { EqualSid(sid, current_sid.as_ptr() as PSID) } == 0 {
         return Err(denied("directory DACL ACE grants another account"));
     }
     Ok(())
@@ -463,35 +465,35 @@ fn current_user_sid() -> io::Result<Vec<u8>> {
 /// Windows account this process runs as. Used as the sole principal in
 /// every SDDL built here.
 fn current_user_sid_string() -> io::Result<String> {
-    with_process_token_user(|_buffer, token_user| {
-        let sid = token_user.User.Sid;
-        let mut sid_str_ptr: *mut u16 = ptr::null_mut();
-        // SAFETY: `sid` is the valid PSID obtained from the token. On
-        // success the OS allocates the string via `LocalAlloc`, freed just
-        // below.
-        let ok = unsafe { ConvertSidToStringSidW(sid, &mut sid_str_ptr) };
-        if ok == 0 || sid_str_ptr.is_null() {
-            return Err(io::Error::last_os_error());
+    with_process_token_user(|_buffer, token_user| sid_to_string(token_user.User.Sid))
+}
+
+/// String form of a valid `sid`.
+fn sid_to_string(sid: PSID) -> io::Result<String> {
+    let mut sid_str_ptr: *mut u16 = ptr::null_mut();
+    // SAFETY: the caller passes a valid PSID. On success the OS allocates
+    // the string via `LocalAlloc`, freed just below.
+    let ok = unsafe { ConvertSidToStringSidW(sid, &mut sid_str_ptr) };
+    if ok == 0 || sid_str_ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `sid_str_ptr` is a valid null-terminated UTF-16 string
+    // freshly returned by `ConvertSidToStringSidW`; the length scan and the
+    // slice both stay inside it.
+    let len = unsafe {
+        let mut n = 0isize;
+        while *sid_str_ptr.offset(n) != 0 {
+            n += 1;
         }
-        // SAFETY: `sid_str_ptr` is a valid null-terminated UTF-16 string
-        // freshly returned by `ConvertSidToStringSidW`; the length scan
-        // and the slice both stay inside it.
-        let len = unsafe {
-            let mut n = 0isize;
-            while *sid_str_ptr.offset(n) != 0 {
-                n += 1;
-            }
-            n as usize
-        };
-        let slice = unsafe { std::slice::from_raw_parts(sid_str_ptr, len) };
-        let sid_string = String::from_utf16_lossy(slice);
-        // SAFETY: freeing the same `LocalAlloc`-backed buffer exactly
-        // once.
-        unsafe {
-            LocalFree(sid_str_ptr as *mut c_void);
-        }
-        Ok(sid_string)
-    })
+        n as usize
+    };
+    let slice = unsafe { std::slice::from_raw_parts(sid_str_ptr, len) };
+    let sid_string = String::from_utf16_lossy(slice);
+    // SAFETY: freeing the same `LocalAlloc`-backed buffer exactly once.
+    unsafe {
+        LocalFree(sid_str_ptr as *mut c_void);
+    }
+    Ok(sid_string)
 }
 
 /// Opens the current process token, reads its `TOKEN_USER` and runs

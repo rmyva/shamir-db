@@ -481,18 +481,12 @@ async fn restore_on_open_version_mismatch_warns_and_rebuilds() {
     // and returns VersionMismatch. We rewrite the sidecar with a version
     // this build will never accept (u16::MAX), mirroring what a real
     // format bump does.
-    let manifest_key = format!("{}.manifest", keyspace);
-    let manifest: snapshot::SnapshotManifest =
-        shamir_index_core::meta_envelope::MetaEnvelope::open(
-            &info_store
-                .get(bytes::Bytes::from(manifest_key).into())
-                .await
-                .unwrap(),
-        )
+    let manifest: snapshot::SnapshotManifest = snapshot::read_manifest(&info_store, &keyspace)
+        .await
         .unwrap();
     let gen = manifest.gen;
     let sidecar_key = format!("{}.g{}.sidecar", keyspace, gen);
-    let sidecar: snapshot::SnapshotSidecar = shamir_index_core::meta_envelope::MetaEnvelope::open(
+    let sidecar: snapshot::SnapshotSidecar = snapshot::sidecar_from_record_for_test(
         &info_store
             .get(bytes::Bytes::from(sidecar_key.clone()).into())
             .await
@@ -501,13 +495,11 @@ async fn restore_on_open_version_mismatch_warns_and_rebuilds() {
     .unwrap();
     let mut tampered = sidecar;
     tampered.format_version = u16::MAX;
-    let tampered_bytes = shamir_index_core::meta_envelope::MetaEnvelope::new(tampered)
-        .encode()
-        .unwrap();
+    let tampered_bytes = snapshot::sidecar_record_for_test(&tampered);
     info_store
         .set(
             bytes::Bytes::from(sidecar_key).into(),
-            tampered_bytes.into(),
+            bytes::Bytes::from(tampered_bytes),
         )
         .await
         .unwrap();

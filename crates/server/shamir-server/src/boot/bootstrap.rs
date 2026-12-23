@@ -4,7 +4,8 @@
 //! On clean install the user directory is empty, so no client can log in.
 //! [`ensure_superuser`] writes a single SCRAM record (Argon2id-derived
 //! `stored_key` + `server_key` from the supplied password, with the role
-//! `superuser`) iff the directory currently holds no entry for that name.
+//! `superuser`) iff the directory currently holds no entry for that name and
+//! no superuser at all.
 //!
 //! Idempotent: a subsequent boot with the same password is a no-op. A
 //! subsequent boot with a *different* password does **not** rotate the
@@ -45,7 +46,7 @@ use shamir_connect::server::admin::UserDirectory;
 use shamir_connect::server::user_record::UserRecord;
 use zeroize::Zeroizing;
 
-use crate::db_handler::derive_scram_record;
+use crate::db_handler::derive_scram_record_in;
 use crate::user_directory::FjallUserDirectory;
 
 /// Default name of the auto-created superuser.
@@ -79,6 +80,12 @@ pub enum BootstrapOutcome {
     /// The directory already contained an entry for `name`; nothing was
     /// touched.
     AlreadyExists,
+    /// There is no `name`, but the directory already has these superusers;
+    /// nothing was touched. The bootstrap path only creates the first one.
+    SuperuserExists {
+        /// Names of the existing superuser accounts.
+        names: Vec<String>,
+    },
     /// A new entry was created. For [`BootstrapPolicy::RandomToken`] mode
     /// the token was also written to disk; the path is returned.
     Created {
@@ -102,7 +109,7 @@ pub enum BootstrapError {
     Io(#[from] std::io::Error),
 }
 
-/// Make sure a superuser exists in `dir`. See module docs for semantics.
+/// Make sure `dir` has a first superuser. See module docs for semantics.
 ///
 /// `data_dir` is only used in `RandomToken` mode (to place the token
 /// file). The `kdf` params control the Argon2id cost — pass the same
@@ -115,8 +122,14 @@ pub fn ensure_superuser(
     policy: BootstrapPolicy<'_>,
     kdf: &KdfParams,
 ) -> Result<BootstrapOutcome, BootstrapError> {
-    if dir.lookup_by_name(name).is_some() {
+    // Existence, not password login: an account that is quarantined or uses
+    // keys only is hidden from `lookup_by_name`.
+    if dir.user_id(name).is_some() {
         return Ok(BootstrapOutcome::AlreadyExists);
+    }
+    let names = dir.superuser_names()?;
+    if !names.is_empty() {
+        return Ok(BootstrapOutcome::SuperuserExists { names });
     }
 
     // Materialise the password — either supplied or generated.
@@ -137,20 +150,7 @@ pub fn ensure_superuser(
         }
     };
 
-    // Derive SCRAM keys.
-    let salt: [u8; 16] = try_random_array().map_err(ConnectError::from)?;
-    let derived = DerivedKeys::derive(&password_buf, &salt, kdf)?;
-
-    let mut server_key_z: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-    server_key_z.copy_from_slice(&derived.server_key[..]);
-
-    let record = UserRecord {
-        salt,
-        stored_key: derived.stored_key,
-        server_key: server_key_z,
-        kdf_params: *kdf,
-        tickets_invalid_before_ns: 0,
-    };
+    let record = password_verifier(&password_buf, kdf)?;
 
     insert_superuser(dir, name, record)?;
 
@@ -181,6 +181,24 @@ pub fn ensure_superuser(
     })
 }
 
+/// SCRAM verifier of `password` under a fresh salt. Runs Argon2id on the
+/// calling thread: boot and offline commands only.
+pub(crate) fn password_verifier(password: &[u8], kdf: &KdfParams) -> ConnectResult<UserRecord> {
+    let salt: [u8; 16] = try_random_array().map_err(ConnectError::from)?;
+    let derived = DerivedKeys::derive(password, &salt, kdf)?;
+
+    let mut server_key_z: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+    server_key_z.copy_from_slice(&derived.server_key[..]);
+
+    Ok(UserRecord {
+        salt,
+        stored_key: derived.stored_key,
+        server_key: server_key_z,
+        kdf_params: *kdf,
+        tickets_invalid_before_ns: 0,
+    })
+}
+
 /// Insert a fresh user and grant it superuser status. The superuser flag
 /// can't be set in a single transaction via the [`UserDirectory`] trait
 /// (see comment in [`FjallUserDirectory::insert`]), so this helper does
@@ -208,10 +226,14 @@ fn insert_superuser(dir: &FjallUserDirectory, name: &str, record: UserRecord) ->
 /// event fires, rather than continuing to function as a permanent
 /// credential (the bug this fixes).
 ///
-/// The random "password" fed into [`derive_scram_record`] is generated,
+/// The random "password" fed into [`derive_scram_record_in`] is generated,
 /// used once, and dropped immediately — it is never logged, returned, or
 /// persisted anywhere; only the derived `stored_key`/`server_key` reach the
 /// directory.
+///
+/// Only the verifier changes: neither the credential epoch nor the ticket
+/// floor moves, so the session opened by the token login stays usable: through
+/// it the administrator enrolls a key or creates a permanent superuser.
 ///
 /// Best-effort and non-fatal by design, exactly like the token-file-delete
 /// and `consume_bootstrap_token()` calls it sits next to at both call
@@ -230,7 +252,7 @@ pub(crate) async fn rotate_bootstrap_credential_to_random(
     user_dir: &FjallUserDirectory,
     username: &str,
     kdf: KdfParams,
-    now_ns: u64,
+    _now_ns: u64,
 ) -> Result<(), String> {
     // 32 random bytes -> ~43 char base64-url-no-pad, same shape as the
     // original token — length doesn't matter here since Argon2id hashes it
@@ -238,16 +260,8 @@ pub(crate) async fn rotate_bootstrap_credential_to_random(
     // parallel to the token-generation code above.
     let raw: [u8; 32] = try_random_array().map_err(|e| e.to_string())?;
     let random_password = URL_SAFE_NO_PAD.encode(raw);
-    let record = derive_scram_record(random_password, kdf).await?;
+    let record = derive_scram_record_in(user_dir.background_jobs(), random_password, kdf).await?;
     user_dir
-        .update_credentials(
-            username,
-            record.salt,
-            record.stored_key,
-            *record.server_key,
-            kdf,
-            now_ns,
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        .replace_verifier(username, &record)
+        .map_err(|e| e.to_string())
 }

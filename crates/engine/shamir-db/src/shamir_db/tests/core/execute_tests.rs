@@ -1,9 +1,31 @@
 //! End-to-end tests for `ShamirDb::execute`.
 
+use std::rc::Rc;
+
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::FieldResolver;
 use shamir_query_builder::filter::eq;
-use shamir_query_builder::write::{delete, doc, insert, update, UpdateReturnMode};
+use shamir_query_builder::val::NavStepInput;
+use shamir_query_builder::write::{delete, doc, insert, update, Doc, UpdateReturnMode};
 use shamir_query_builder::Query;
+use shamir_query_types::read::{OpSlot, OutputSlot, QueryRecord};
+use shamir_query_types::write::DVal;
+
+#[path = "../ddl_contracts/schema_migrations/function_family/migration_execute_tests.rs"]
+mod migration_execute_tests;
+
+use crate::shamir_db::dict_scope::{field_scope, RepoScope};
+
+/// Resolver + wire scope for the fixture repo (FK1 numeric wire).
+async fn repo_scope(shamir: &ShamirDb) -> RepoScope {
+    field_scope(
+        shamir,
+        "testdb",
+        "main",
+        &["name", "age", "status", "tier", "user", "amount", "city"],
+    )
+    .await
+}
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
@@ -11,12 +33,61 @@ use crate::engine::table::TableConfig;
 use crate::ShamirDb;
 
 /// Two-field test row (keeps seed batches under the layout line budget).
-fn doc2<A, B>(k1: &str, v1: A, k2: &str, v2: B) -> shamir_types::types::value::QueryValue
+fn doc2<A, B>(k1: &str, v1: A, k2: &str, v2: B) -> Doc
 where
     A: Into<shamir_query_types::filter::FilterValue>,
     B: Into<shamir_query_types::filter::FilterValue>,
 {
-    doc().set(k1, v1).unwrap().set(k2, v2).unwrap().build()
+    doc().set(k1, v1).unwrap().set(k2, v2).unwrap()
+}
+
+/// Admin/DDL success replies are now `QueryRecord::Result(DVal::Array(values
+/// in declaration order), None)` — keys are dropped on the numeric wire.
+fn admin_dvals(rec: &QueryRecord) -> &[DVal] {
+    match rec {
+        QueryRecord::Result(DVal::Array(values), None) => values,
+        other => panic!("expected admin result array, got {other:?}"),
+    }
+}
+
+fn admin_bool(vals: &[DVal], idx: usize) -> Option<bool> {
+    match vals.get(idx) {
+        Some(DVal::Bool(b)) => Some(*b),
+        other => panic!("expected bool at slot {idx}, got {other:?}"),
+    }
+}
+
+fn admin_str(vals: &[DVal], idx: usize) -> Option<&str> {
+    match vals.get(idx) {
+        Some(DVal::String(s)) => Some(s),
+        other => panic!("expected string at slot {idx}, got {other:?}"),
+    }
+}
+
+fn dval_str(value: &DVal) -> Option<&str> {
+    match value {
+        DVal::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// Read a string field off a numeric row carrier: DML output rows are
+/// ID-keyed `Full` DVal maps, projections are output-column-slot maps keyed
+/// by the projected column order.
+fn row_str<'a>(
+    rec: &'a QueryRecord,
+    resolver: &dyn FieldResolver,
+    name: &str,
+    slot: u64,
+) -> Option<&'a str> {
+    match rec {
+        QueryRecord::Full(DVal::Map(fields), _) => {
+            let id = resolver.field(name).ok()?;
+            fields.get(&id).and_then(dval_str)
+        }
+        QueryRecord::Projection(values, _) => values.get(&OutputSlot(slot)).and_then(dval_str),
+        _ => None,
+    }
 }
 
 async fn setup_shamir() -> ShamirDb {
@@ -36,44 +107,55 @@ async fn setup_shamir() -> ShamirDb {
 #[tokio::test]
 async fn test_execute_single_insert() {
     let shamir = setup_shamir().await;
+    let scope = repo_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "ins",
         insert("users")
             .row(doc().set("name", "Alice").unwrap().set("age", 30).unwrap())
-            .row(doc().set("name", "Bob").unwrap().set("age", 25).unwrap()),
+            .row(doc().set("name", "Bob").unwrap().set("age", 25).unwrap())
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    let req = b.to_request_via_msgpack().unwrap();
+    let req = b.try_build().unwrap();
 
     let resp = shamir.execute("testdb", &req).await.unwrap();
-    assert_eq!(resp.results["ins"].records.len(), 2);
+
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 2);
 }
 #[tokio::test]
 async fn test_execute_single_read() {
     let shamir = setup_shamir().await;
+    let scope = repo_scope(&shamir).await;
 
     // Seed
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.op_silent(
         "s",
         insert("users")
             .row(doc().set("name", "Alice").unwrap())
-            .row(doc().set("name", "Bob").unwrap()),
+            .row(doc().set("name", "Bob").unwrap())
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    let seed = b.to_request_via_msgpack().unwrap();
+    let seed = b.try_build().unwrap();
     shamir.execute("testdb", &seed).await.unwrap();
 
     // Read
     let mut b = Batch::new();
     b.id(1);
-    b.query("users", Query::from("users"));
-    let req = b.to_request_via_msgpack().unwrap();
+    b.scopes([scope.scope.clone()]);
+    b.try_query("users", Query::from("users"))
+        .expect("query build");
+    let req = b.try_build().unwrap();
     let resp = shamir.execute("testdb", &req).await.unwrap();
 
-    assert_eq!(resp.results["users"].records.len(), 2);
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 2);
 }
 // ============================================================================
 // Full CRUD pipeline in one batch
@@ -81,49 +163,65 @@ async fn test_execute_single_read() {
 #[tokio::test]
 async fn test_execute_crud_pipeline() {
     let shamir = setup_shamir().await;
+    let scope = repo_scope(&shamir).await;
 
     // 1. Insert users
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.op_silent(
         "ins",
         insert("users")
             .row(doc2("name", "Alice", "status", "active"))
             .row(doc2("name", "Bob", "status", "inactive"))
-            .row(doc2("name", "Carol", "status", "active")),
+            .row(doc2("name", "Carol", "status", "active"))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    let q1 = b.to_request_via_msgpack().unwrap();
+    let q1 = b.try_build().unwrap();
     shamir.execute("testdb", &q1).await.unwrap();
 
     // 2. Update: activate Bob
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.try_update(
         "upd",
         update("users")
-            .where_(eq("name", "Bob"))
+            .scoped(Rc::clone(&scope.resolver))
+            .where_(eq(scope.resolver.as_ref(), "name", "Bob").unwrap())
             .set(doc().set("status", "active").unwrap())
             .returning(UpdateReturnMode::Changed),
     )
     .unwrap();
-    let q2 = b.to_request_via_msgpack().unwrap();
+    let q2 = b.try_build().unwrap();
     let resp = shamir.execute("testdb", &q2).await.unwrap();
-    assert_eq!(resp.results["upd"].records.len(), 1);
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
     assert_eq!(
-        resp.results["upd"].records[0].get_value_str("status"),
+        row_str(
+            &resp.results[&OpSlot(0)].records[0],
+            scope.resolver.as_ref(),
+            "status",
+            0,
+        ),
         Some("active")
     );
 
     // 3. Delete Carol + read remaining
     let mut b = Batch::new();
     b.id(1);
-    b.try_delete("del", delete("users").where_(eq("name", "Carol")))
-        .unwrap();
-    b.query("remaining", Query::from("users"));
-    let q3 = b.to_request_via_msgpack().unwrap();
+    b.scopes([scope.scope.clone()]);
+    b.try_delete(
+        "del",
+        delete("users").where_(eq(scope.resolver.as_ref(), "name", "Carol").unwrap()),
+    )
+    .unwrap();
+    b.try_query("remaining", Query::from("users"))
+        .expect("query build");
+    let q3 = b.try_build().unwrap();
     let resp = shamir.execute("testdb", &q3).await.unwrap();
 
-    assert_eq!(resp.results["remaining"].records.len(), 2);
+    assert_eq!(resp.results[&OpSlot(1)].records.len(), 2);
 }
 // ============================================================================
 // RETURNING-симметрия (Phase E.5 #245): DELETE с returning возвращает
@@ -132,51 +230,60 @@ async fn test_execute_crud_pipeline() {
 #[tokio::test]
 async fn test_execute_delete_returning_returns_deleted_rows() {
     let shamir = setup_shamir().await;
+    let scope = repo_scope(&shamir).await;
 
     // Seed three users.
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.op_silent(
         "ins",
         insert("users")
             .row(doc2("name", "Alice", "status", "active"))
             .row(doc2("name", "Bob", "status", "active"))
-            .row(doc2("name", "Carol", "status", "inactive")),
+            .row(doc2("name", "Carol", "status", "inactive"))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    let q1 = b.to_request_via_msgpack().unwrap();
+    let q1 = b.try_build().unwrap();
     shamir.execute("testdb", &q1).await.unwrap();
 
     // Delete active users with RETURNING — wire-roundtrip through the batch
     // executor, msgpack codec, and QueryRecord::Inserted deserialiser.
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.try_delete(
         "del",
-        delete("users").where_(eq("status", "active")).returning(),
+        delete("users")
+            .where_(eq(scope.resolver.as_ref(), "status", "active").unwrap())
+            .returning(),
     )
     .unwrap();
-    let q2 = b.to_request_via_msgpack().unwrap();
+    let q2 = b.try_build().unwrap();
     let resp = shamir.execute("testdb", &q2).await.unwrap();
 
     // `QueryResult` does not surface `affected` (that's a WriteResult-only
     // field); the wire-roundtrip result is observable through records.
-    assert_eq!(resp.results["del"].records.len(), 2);
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 2);
 
     // Each returned row carries the deleted record's fields.
-    let names: Vec<&str> = resp.results["del"]
+    let names: Vec<Option<&str>> = resp.results[&OpSlot(0)]
         .records
         .iter()
-        .filter_map(|r| r.get_value_str("name"))
+        .map(|r| row_str(r, scope.resolver.as_ref(), "name", 0))
         .collect();
-    assert!(names.contains(&"Alice"), "names={:?}", names);
-    assert!(names.contains(&"Bob"), "names={:?}", names);
+    assert!(names.contains(&Some("Alice")), "names={:?}", names);
+    assert!(names.contains(&Some("Bob")), "names={:?}", names);
 }
 #[tokio::test]
 async fn test_execute_insert_returning_fields_projects() {
     let shamir = setup_shamir().await;
+    let scope = repo_scope(&shamir).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "ins",
         insert("users")
@@ -189,18 +296,30 @@ async fn test_execute_insert_returning_fields_projects() {
                     .set("city", "NYC")
                     .unwrap(),
             )
-            .returning_fields(["name", "city"]),
+            .returning_fields(scope.resolver.as_ref(), ["name", "city"])
+            .unwrap()
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    let req = b.to_request_via_msgpack().unwrap();
+    let req = b.try_build().unwrap();
     let resp = shamir.execute("testdb", &req).await.unwrap();
 
-    assert_eq!(resp.results["ins"].records.len(), 1);
-    let rec = &resp.results["ins"].records[0];
-    // Projection kept name + city.
-    assert_eq!(rec.get_value_str("name"), Some("Alice"));
-    assert_eq!(rec.get_value_str("city"), Some("NYC"));
-    // Projection dropped age.
-    assert!(rec.get_value_str("age").is_none());
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    // Projection kept name + city in output-column order (slot 0, slot 1);
+    // the age column is dropped.
+    assert_eq!(
+        row_str(rec, scope.resolver.as_ref(), "name", 0),
+        Some("Alice")
+    );
+    assert_eq!(
+        row_str(rec, scope.resolver.as_ref(), "city", 1),
+        Some("NYC")
+    );
+    assert!(
+        row_str(rec, scope.resolver.as_ref(), "age", 2).is_none(),
+        "projection dropped age"
+    );
 }
 // ============================================================================
 // Multi-table batch with $query dependency
@@ -208,42 +327,67 @@ async fn test_execute_insert_returning_fields_projects() {
 #[tokio::test]
 async fn test_execute_multi_table_with_dependency() {
     let shamir = setup_shamir().await;
+    let scope = repo_scope(&shamir).await;
 
     // Seed users and orders
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.op_silent(
         "s1",
         insert("users")
             .row(doc2("name", "Alice", "tier", "vip"))
-            .row(doc2("name", "Bob", "tier", "basic")),
+            .row(doc2("name", "Bob", "tier", "basic"))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     b.op_silent(
         "s2",
         insert("orders")
             .row(doc2("user", "Alice", "amount", 100))
             .row(doc().set("user", "Bob").unwrap().set("amount", 50).unwrap())
-            .row(doc2("user", "Alice", "amount", 200)),
+            .row(doc2("user", "Alice", "amount", 200))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    let seed = b.to_request_via_msgpack().unwrap();
+    let seed = b.try_build().unwrap();
     shamir.execute("testdb", &seed).await.unwrap();
 
     // Query: find VIP users, then find their orders
     let mut b = Batch::new();
     b.id(1);
-    let vips = b.query("vips", Query::from("users").where_eq("tier", "vip"));
-    b.query(
+    b.scopes([scope.scope.clone()]);
+    let vips = b
+        .try_query(
+            "vips",
+            Query::from("users")
+                .with_scope(Rc::clone(&scope.resolver))
+                .where_eq("tier", "vip"),
+        )
+        .expect("query build");
+    b.try_query(
         "vip_orders",
-        Query::from("orders").where_eq("user", vips.first().field("name")),
-    );
-    let req = b.to_request_via_msgpack().unwrap();
+        Query::from("orders")
+            .with_scope(Rc::clone(&scope.resolver))
+            .where_eq(
+                "user",
+                vips.first()
+                    .field(
+                        scope.resolver.as_ref(),
+                        [NavStepInput::Key("name".to_string())],
+                    )
+                    .unwrap(),
+            ),
+    )
+    .expect("query build");
+    let req = b.try_build().unwrap();
 
     let resp = shamir.execute("testdb", &req).await.unwrap();
 
     // Stage 1: vips -> Alice
-    assert_eq!(resp.results["vips"].records.len(), 1);
+    assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
     // Stage 2: vip_orders -> Alice's orders (2)
-    assert_eq!(resp.results["vip_orders"].records.len(), 2);
+    assert_eq!(resp.results[&OpSlot(1)].records.len(), 2);
     assert_eq!(resp.execution_plan.len(), 2);
 }
 // ============================================================================
@@ -255,313 +399,20 @@ async fn test_execute_unknown_db() {
 
     let mut b = Batch::new();
     b.id(1);
-    b.query("r", Query::from("users"));
-    let req = b.to_request_via_msgpack().unwrap();
+    b.try_query("r", Query::from("users")).expect("query build");
+    let req = b.try_build().unwrap();
 
     let err = shamir.execute("nonexistent", &req).await.unwrap_err();
-    assert!(matches!(
-        err,
-        crate::query::batch::BatchError::QueryError { .. }
-    ));
-}
-// ============================================================================
-// Migration ops -- Phase A stubs return "not yet implemented"
-// ============================================================================
-#[tokio::test]
-async fn concurrent_migration_start_rejects_duplicate_source() {
-    let shamir = setup_shamir().await;
-    shamir.enable_experimental_migration_api();
-    let make_request = |destination| {
-        let mut batch = Batch::new();
-        batch.id(1);
-        batch
-            .try_op(
-                "mig",
-                shamir_query_builder::ddl::start_migration("users", destination, "in_memory")
-                    .hmac("x"),
-            )
-            .unwrap();
-        batch.to_request_via_msgpack().unwrap()
-    };
-    let a = make_request("cold_a");
-    let b = make_request("cold_b");
-    let (first, second) = tokio::join!(shamir.execute("testdb", &a), shamir.execute("testdb", &b));
-    assert_ne!(first.is_ok(), second.is_ok());
-}
-
-#[tokio::test]
-async fn migration_identity_is_database_scoped() {
-    let shamir = setup_shamir().await;
-    shamir.enable_experimental_migration_api();
-    let second = shamir.create_db("otherdb").await.unwrap();
-    second
-        .add_repo(
-            RepoConfig::new("main", BoxRepoFactory::in_memory())
-                .add_table(TableConfig::new("users")),
-        )
-        .await
-        .unwrap();
-    let mut batch = Batch::new();
-    batch.id(1);
-    batch
-        .try_op(
-            "mig",
-            shamir_query_builder::ddl::start_migration("users", "cold", "in_memory").hmac("x"),
-        )
-        .unwrap();
-    let request = batch.to_request_via_msgpack().unwrap();
-    shamir.execute("testdb", &request).await.unwrap();
-    shamir.execute("otherdb", &request).await.unwrap();
-    assert!(shamir.execute("testdb", &request).await.is_err());
-}
-
-#[tokio::test]
-async fn test_migration_lifecycle_in_memory() {
-    use shamir_query_builder::ddl;
-
-    let shamir = setup_shamir().await;
-    // F-5 (#795): the migration API is gated as experimental and disabled
-    // by default; this test exercises the StartMigration success path, so
-    // opt in (the shared setup_shamir() helper is intentionally NOT
-    // modified — it's shared with CRUD tests and with the gate-off
-    // rejection test below).
-    shamir.enable_experimental_migration_api();
-
-    // Seed some data
-    let mut b = Batch::new();
-    b.id(0);
-    b.op_silent(
-        "s",
-        insert("users")
-            .row(doc().set("name", "Alice").unwrap())
-            .row(doc().set("name", "Bob").unwrap())
-            .row(doc().set("name", "Carol").unwrap()),
-    );
-    let seed = b.to_request_via_msgpack().unwrap();
-    shamir.execute("testdb", &seed).await.unwrap();
-
-    // Start migration: users from main -> cold (in_memory)
-    let mut b = Batch::new();
-    b.id(1);
-    b.try_op(
-        "mig",
-        ddl::start_migration("users", "cold", "in_memory").hmac("x"),
-    )
-    .unwrap();
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
-    let resp = shamir.execute("testdb", &req).await.unwrap();
-    let mig_result = &resp.results["mig"].records[0];
-    assert_eq!(mig_result.get_value_str("phase"), Some("cutover_ready"));
-    let migration_id = mig_result
-        .get_value_str("migration_id")
-        .unwrap()
-        .to_string();
-
-    // Query status
-    let mut b = Batch::new();
-    b.id(2);
-    b.migration_status("s", ddl::migration_status(&migration_id));
-    let status_req = b.to_request_via_msgpack().unwrap();
-    let status_resp = shamir.execute("testdb", &status_req).await.unwrap();
-    let status = &status_resp.results["s"].records[0];
-    assert_eq!(status.get_value_str("phase"), Some("cutover_ready"));
-    assert_eq!(status.get_value_i64("records_copied"), Some(3));
-
-    // Commit
-    let mut b = Batch::new();
-    b.id(3);
-    b.try_op("c", ddl::commit_migration(&migration_id).hmac("x"))
-        .expect("build op");
-    let commit_req = b.to_request_via_msgpack().expect("batch request encoding");
-    let commit_resp = shamir.execute("testdb", &commit_req).await.unwrap();
-    let commit = &commit_resp.results["c"].records[0];
-    assert_eq!(commit.get_value_str("phase"), Some("committed"));
-    assert_eq!(commit.get_value_i64("src_records"), Some(3));
-    assert_eq!(commit.get_value_i64("dst_records"), Some(3));
-
-    // Read from the destination table
-    let mut b = Batch::new();
-    b.id(4);
-    b.query("r", Query::with_repo("cold", "users"));
-    let read_req = b.to_request_via_msgpack().unwrap();
-    let read_resp = shamir.execute("testdb", &read_req).await.unwrap();
-    assert_eq!(read_resp.results["r"].records.len(), 3);
-}
-#[tokio::test]
-async fn test_migration_rollback() {
-    use shamir_query_builder::ddl;
-
-    let shamir = setup_shamir().await;
-    // F-5 (#795): opt in to the experimental migration API — this test
-    // exercises the StartMigration success path before rolling back.
-    shamir.enable_experimental_migration_api();
-
-    // Seed
-    let mut b = Batch::new();
-    b.id(0);
-    b.op_silent(
-        "s",
-        insert("users").row(doc().set("name", "Alice").unwrap()),
-    );
-    let seed = b.to_request_via_msgpack().unwrap();
-    shamir.execute("testdb", &seed).await.unwrap();
-
-    // Start migration
-    let mut b = Batch::new();
-    b.id(1);
-    b.try_op(
-        "mig",
-        ddl::start_migration("users", "rollback_dst", "in_memory").hmac("x"),
-    )
-    .unwrap();
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
-    let resp = shamir.execute("testdb", &req).await.unwrap();
-    let migration_id = resp.results["mig"].records[0]
-        .get_value_str("migration_id")
-        .unwrap()
-        .to_string();
-
-    // Rollback
-    let mut b = Batch::new();
-    b.id(2);
-    b.try_op("r", ddl::rollback_migration(&migration_id).hmac("x"))
-        .expect("build op");
-    let rb_req = b.to_request_via_msgpack().expect("batch request encoding");
-    let rb_resp = shamir.execute("testdb", &rb_req).await.unwrap();
-    assert_eq!(
-        rb_resp.results["r"].records[0].get_value_str("phase"),
-        Some("rolled_back")
-    );
-
-    // Status should fail (migration removed)
-    let mut b = Batch::new();
-    b.id(3);
-    b.migration_status("s", ddl::migration_status(&migration_id));
-    let status_req = b.to_request_via_msgpack().unwrap();
-    let status_err = shamir.execute("testdb", &status_req).await.unwrap_err();
-    assert!(matches!(
-        status_err,
-        crate::query::batch::BatchError::QueryError { .. }
-    ));
-}
-#[tokio::test]
-async fn test_migration_unknown_id() {
-    use shamir_query_builder::ddl;
-
-    let shamir = setup_shamir().await;
-
-    let mut b = Batch::new();
-    b.id(1);
-    b.try_op("c", ddl::commit_migration("nonexistent").hmac("x"))
-        .expect("build op");
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
-    let err = shamir.execute("testdb", &req).await.unwrap_err();
-    assert!(matches!(
-        err,
-        crate::query::batch::BatchError::QueryError { .. }
-    ));
-}
-// ============================================================================
-// F-5 (#795): the online migration API is gated as experimental, disabled
-// by default. The next two tests pin the gate's on/off behavior at the
-// execute() level (the index-preservation tests in
-// `tests/migration_index2.rs` incidentally cover the ON path via their
-// own setup; these two pin both transitions deliberately).
-// ============================================================================
-
-/// A fresh `ShamirDb` (no `enable_experimental_migration_api()` call)
-/// must reject `StartMigration` with a structured `QueryError` whose
-/// `code` is `experimental_feature_disabled` and whose message names the
-/// opt-in method — not a panic, not a generic / unclassified error.
-#[tokio::test]
-async fn test_start_migration_rejected_without_experimental_opt_in() {
-    use shamir_query_builder::ddl;
-
-    let shamir = setup_shamir().await;
-    // Deliberately do NOT call shamir.enable_experimental_migration_api().
-
-    let mut b = Batch::new();
-    b.id(1);
-    b.try_op(
-        "mig",
-        ddl::start_migration("users", "cold", "in_memory").hmac("x"),
-    )
-    .unwrap();
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
-    let err = shamir.execute("testdb", &req).await.unwrap_err();
-
-    // Structured error with the specific code, NOT a generic QueryError.
     match err {
         crate::query::batch::BatchError::QueryError { code, message, .. } => {
             assert_eq!(
                 code.as_deref(),
-                Some("experimental_feature_disabled"),
-                "expected experimental_feature_disabled code, got code={code:?}, msg={message}"
-            );
-            // The message must tell the caller exactly what to do and why.
-            assert!(
-                message.contains("enable_experimental_migration_api"),
-                "message must name the opt-in method; got: {message}"
+                Some("unknown_db"),
+                "missing database must carry the typed unknown_db code: {message}"
             );
         }
         other => panic!("expected QueryError, got {other:?}"),
     }
-
-    // Sanity: no migration was started (the gate short-circuits before any
-    // state is touched). The destination repo must not have been created.
-    let db = shamir.get_db("testdb").expect("testdb exists");
-    assert!(
-        !db.has_repo("cold"),
-        "the experimental gate must short-circuit before the dst repo is created"
-    );
-    assert!(
-        shamir.active_migrations().is_empty(),
-        "no MigrationCoordinator should be registered when the gate rejects"
-    );
-}
-
-/// After `enable_experimental_migration_api()` the same `StartMigration`
-/// op proceeds normally (returns `cutover_ready`). This is the dedicated
-/// ON-path counterpart to the test above.
-#[tokio::test]
-async fn test_start_migration_succeeds_after_experimental_opt_in() {
-    use shamir_query_builder::ddl;
-
-    let shamir = setup_shamir().await;
-    shamir.enable_experimental_migration_api();
-
-    // Seed one row so the source table exists and is non-empty.
-    let mut b = Batch::new();
-    b.id(0);
-    b.op_silent(
-        "s",
-        insert("users").row(doc().set("name", "Alice").unwrap()),
-    );
-    shamir
-        .execute("testdb", &b.to_request_via_msgpack().unwrap())
-        .await
-        .unwrap();
-
-    let mut b = Batch::new();
-    b.id(1);
-    b.try_op(
-        "mig",
-        ddl::start_migration("users", "cold", "in_memory").hmac("x"),
-    )
-    .unwrap();
-    let resp = shamir
-        .execute("testdb", &b.to_request_via_msgpack().unwrap())
-        .await
-        .expect("StartMigration must succeed after enable_experimental_migration_api()");
-    let mig = &resp.results["mig"].records[0];
-    assert_eq!(mig.get_value_str("phase"), Some("cutover_ready"));
-    assert!(
-        shamir
-            .active_migrations()
-            .iter()
-            .any(|e| e.value().targets_table("main", "users")),
-        "a MigrationCoordinator targeting main/users must be registered after a successful StartMigration"
-    );
 }
 // ============================================================================
 // CreateRepo via the wire/execute path persists the repo to the catalogue
@@ -618,12 +469,13 @@ async fn create_repo_via_execute_persists_to_catalogue() {
                 .engine("in_memory")
                 .tables(["events"]),
         );
-        let req = b.to_request_via_msgpack().unwrap();
+        let req = b.try_build().unwrap();
         let resp = shamir.execute("production", &req).await.unwrap();
-        assert_eq!(
-            resp.results["cr"].records[0].get_value_str("created_repo"),
-            Some("events_repo")
-        );
+        // payload order: created_repo, created, existed
+        let vals = admin_dvals(&resp.results[&OpSlot(0)].records[0]);
+        assert_eq!(admin_str(vals, 0), Some("events_repo"));
+        assert_eq!(admin_bool(vals, 1), Some(true));
+        assert_eq!(admin_bool(vals, 2), Some(false));
 
         // Persisted to the catalogue immediately (not just in-memory).
         let repos = shamir.system_store().load_repositories().await.unwrap();
@@ -682,19 +534,19 @@ async fn drop_repo_via_execute_clears_catalogue() {
         let mut b = Batch::new();
         b.id(1);
         b.create_repo("cr", ddl::create_repo("scratch_repo").engine("in_memory"));
-        let create = b.to_request_via_msgpack().unwrap();
+        let create = b.try_build().unwrap();
         shamir.execute("production", &create).await.unwrap();
 
         let mut b = Batch::new();
         b.id(2);
         b.try_op("dr", ddl::drop_repo("scratch_repo").hmac("x"))
             .expect("build op");
-        let drop_req = b.to_request_via_msgpack().expect("batch request encoding");
+        let drop_req = b.try_build().expect("batch request encoding");
         let resp = shamir.execute("production", &drop_req).await.unwrap();
-        assert_eq!(
-            resp.results["dr"].records[0].get_value_bool("existed"),
-            Some(true)
-        );
+        // payload order: dropped_repo, existed
+        let vals = admin_dvals(&resp.results[&OpSlot(0)].records[0]);
+        assert_eq!(admin_str(vals, 0), Some("scratch_repo"));
+        assert_eq!(admin_bool(vals, 1), Some(true));
 
         let repos = shamir.system_store().load_repositories().await.unwrap();
         assert!(
@@ -720,14 +572,24 @@ async fn test_execute_unknown_repo() {
     // Use a TableRef with a nonexistent repo (array format: ["repo", "table"])
     let mut b = Batch::new();
     b.id(1);
-    b.query("r", Query::with_repo("nonexistent", "users"));
-    let req = b.to_request_via_msgpack().unwrap();
+    b.try_query("r", Query::with_repo("nonexistent", "users"))
+        .expect("query build");
+    let req = b.try_build().unwrap();
 
     let err = shamir.execute("testdb", &req).await.unwrap_err();
-    assert!(matches!(
-        err,
-        crate::query::batch::BatchError::QueryError { .. }
-    ));
+    match err {
+        crate::query::batch::BatchError::QueryError { code, message, .. } => {
+            assert!(
+                code.is_none(),
+                "a missing repository keeps the untagged parent shape, never unknown_db: {message}"
+            );
+            assert!(
+                message.contains("Repository 'nonexistent' not found"),
+                "missing repository diagnostic must name the repo: {message}"
+            );
+        }
+        other => panic!("expected QueryError, got {other:?}"),
+    }
 }
 // ============================================================================
 // Path-traversal rejection in CreateRepo / CreateDb (audit fix 1)
@@ -740,7 +602,7 @@ async fn create_repo_rejects_dotdot_name() {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("..").engine("in_memory"));
-    let req = b.to_request_via_msgpack().unwrap();
+    let req = b.try_build().unwrap();
     let err = shamir.execute("testdb", &req).await.unwrap_err();
     let msg = format!("{:?}", err);
     assert!(
@@ -756,7 +618,7 @@ async fn create_repo_rejects_slash_in_name() {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("a/b").engine("in_memory"));
-    let req = b.to_request_via_msgpack().unwrap();
+    let req = b.try_build().unwrap();
     let err = shamir.execute("testdb", &req).await.unwrap_err();
     let msg = format!("{:?}", err);
     assert!(
@@ -772,12 +634,13 @@ async fn create_repo_accepts_valid_name() {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("my-repo_01").engine("in_memory"));
-    let req = b.to_request_via_msgpack().unwrap();
+    let req = b.try_build().unwrap();
     let resp = shamir.execute("testdb", &req).await.unwrap();
-    assert_eq!(
-        resp.results["cr"].records[0].get_value_str("created_repo"),
-        Some("my-repo_01")
-    );
+    // payload order: created_repo, created, existed
+    let vals = admin_dvals(&resp.results[&OpSlot(0)].records[0]);
+    assert_eq!(admin_str(vals, 0), Some("my-repo_01"));
+    assert_eq!(admin_bool(vals, 1), Some(true));
+    assert_eq!(admin_bool(vals, 2), Some(false));
 }
 #[tokio::test]
 async fn create_db_rejects_dotdot_name() {
@@ -787,7 +650,7 @@ async fn create_db_rejects_dotdot_name() {
     let mut b = Batch::new();
     b.id(1);
     b.create_db("cd", ddl::create_db(".."));
-    let req = b.to_request_via_msgpack().unwrap();
+    let req = b.try_build().unwrap();
     // Use execute_as with System actor so the unknown-db auth check
     // passes; we need to reach CreateDb validation.
     // Actually, CreateDb is an admin op so we just use execute.
@@ -852,7 +715,7 @@ async fn concurrent_create_db_if_not_exists_is_consistent() {
         let mut b = Batch::new();
         b.id(1);
         b.create_db("cd", ddl::create_db("racedb").if_not_exists());
-        b.to_request_via_msgpack().unwrap()
+        b.try_build().unwrap()
     };
     let req_a = make_req();
     let req_b = make_req();
@@ -871,10 +734,13 @@ async fn concurrent_create_db_if_not_exists_is_consistent() {
     let resp1 = r1.expect("first create_db (if_not_exists) must succeed");
     let resp2 = r2.expect("second create_db (if_not_exists) must succeed");
 
-    let created1 = resp1.results["cd"].records[0].get_value_bool("created");
-    let created2 = resp2.results["cd"].records[0].get_value_bool("created");
-    let existed1 = resp1.results["cd"].records[0].get_value_bool("existed");
-    let existed2 = resp2.results["cd"].records[0].get_value_bool("existed");
+    // create_db payload order: created, existed, db
+    let v1 = admin_dvals(&resp1.results[&OpSlot(0)].records[0]);
+    let v2 = admin_dvals(&resp2.results[&OpSlot(0)].records[0]);
+    let created1 = admin_bool(v1, 0);
+    let created2 = admin_bool(v2, 0);
+    let existed1 = admin_bool(v1, 1);
+    let existed2 = admin_bool(v2, 1);
 
     // Exactly one call must have actually created the database; the other
     // must observe it as already-existing. Both racing to "created" (or
@@ -918,7 +784,7 @@ async fn concurrent_create_repo_if_not_exists_is_consistent() {
                 .engine("in_memory")
                 .if_not_exists(),
         );
-        b.to_request_via_msgpack().unwrap()
+        b.try_build().unwrap()
     };
     let req_a = make_req();
     let req_b = make_req();
@@ -931,10 +797,13 @@ async fn concurrent_create_repo_if_not_exists_is_consistent() {
     let resp1 = r1.expect("first create_repo (if_not_exists) must succeed");
     let resp2 = r2.expect("second create_repo (if_not_exists) must succeed");
 
-    let created1 = resp1.results["cr"].records[0].get_value_bool("created");
-    let created2 = resp2.results["cr"].records[0].get_value_bool("created");
-    let existed1 = resp1.results["cr"].records[0].get_value_bool("existed");
-    let existed2 = resp2.results["cr"].records[0].get_value_bool("existed");
+    // create_repo(if_not_exists) payload order: created_repo, created, existed
+    let v1 = admin_dvals(&resp1.results[&OpSlot(0)].records[0]);
+    let v2 = admin_dvals(&resp2.results[&OpSlot(0)].records[0]);
+    let created1 = admin_bool(v1, 1);
+    let created2 = admin_bool(v2, 1);
+    let existed1 = admin_bool(v1, 2);
+    let existed2 = admin_bool(v2, 2);
 
     let created_count = [created1, created2]
         .iter()

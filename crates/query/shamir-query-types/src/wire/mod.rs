@@ -8,21 +8,27 @@
 //! and the client SDK (`shamir-client`) reference the same definitions
 //! without one depending on the other.
 
-pub mod change_password_secrets;
-pub mod cursor_id;
+pub mod codec;
 pub mod db_message;
-pub mod record_id_string;
-pub mod repl;
+pub mod preflight;
+pub mod replicated;
+pub mod scalars;
+
+pub use crate::auth::auth_key;
+pub use crate::auth::auth_key::{AuthKeyAlgorithm, AuthKeyView};
 
 #[cfg(test)]
 mod tests;
 
-pub use crate::auth::token_admin;
-pub use crate::auth::token_admin::{ApiTokenChannels, ApiTokenMode, ApiTokenView, CreatedApiToken};
-pub use change_password_secrets::ChangePasswordSecrets;
-pub use cursor_id::CursorId;
 pub use db_message::{
-    error_code, DbRequest, DbResponse, OperatorStatus, StatusReplication, StatusRepository,
-    StatusRole, StatusStampOutcome, StatusWal, CURRENT_QUERY_LANG_VERSION,
+    error_code, DbRequest, DbResponse, OperatorStatus, SessionsEnded, StatusReplication,
+    StatusRepository, StatusRole, StatusStampOutcome, StatusWal, CURRENT_QUERY_LANG_VERSION,
 };
-pub use repl::{ReplRepoInfo, ReplRequest, ReplResponse};
+pub use repl::{ReplRepoInfo, ReplRequest, ReplResponse, ReplTableInfo};
+pub use replicated::repl;
+pub use scalars::change_password_secrets;
+pub use scalars::change_password_secrets::{ActiveKeysChoice, ChangePasswordSecrets};
+pub use scalars::cursor_id;
+pub use scalars::cursor_id::CursorId;
+pub use scalars::record_id_string;
+pub use scalars::wire_fault::{nesting_limit_in, WireFault, WireFaultCode, NESTING_LIMIT_MARKER};

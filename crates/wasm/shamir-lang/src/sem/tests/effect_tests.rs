@@ -1,10 +1,11 @@
 use crate::api::{CompileLimits, Stage};
 use crate::front::EntryKind;
 use crate::sem::effects::EffectSet;
+use crate::sem::TypedModule;
 
 use super::helper::{
-    check_source, check_with, check_with_stage, entry_of, expect_clean, expect_codes,
-    SCALAR_EXAMPLE, VALIDATOR_EXAMPLE,
+    check_source, check_with, check_with_recursion, check_with_stage, entry_of, expect_clean,
+    expect_codes, SCALAR_EXAMPLE, VALIDATOR_EXAMPLE,
 };
 
 fn validator_entry(body: &str) -> String {
@@ -446,5 +447,133 @@ fn builder_intrinsic_typing_errors() {
     assert_eq!(
         procedure_codes("@entry scalar probe() -> i64 { let b = batch(); return 1; }"),
         vec!["T007"]
+    );
+}
+
+fn recursive_codes(source: &str, stage: Stage) -> Vec<&'static str> {
+    match check_with_recursion(source, &CompileLimits::default(), stage, true) {
+        Ok(_) => Vec::new(),
+        Err(diags) => diags.iter().map(|diag| diag.code).collect(),
+    }
+}
+
+fn recursive_flag(module: &TypedModule, name: &str) -> Option<bool> {
+    module
+        .functions
+        .iter()
+        .position(|func| func.name == name)
+        .and_then(|index| module.recursive.get(index).copied())
+}
+
+#[test]
+fn gated_direct_recursion_is_accepted_and_marked() {
+    let source = "fn f(n: i64) -> i64 {\n  if (n <= 0) { return 0; }\n  return 1 + f(n - 1);\n}\n@entry scalar probe() -> i64 { return f(3); }\n";
+    let module = check_with_recursion(source, &CompileLimits::default(), Stage::Mvp, true)
+        .expect("gated direct recursion is accepted");
+    assert_eq!(recursive_flag(&module, "f"), Some(true));
+    assert_eq!(recursive_flag(&module, "probe"), Some(false));
+}
+
+#[test]
+fn gated_mutual_recursion_is_accepted_and_marked_deterministically() {
+    let source = "fn f(n: i64) -> i64 {\n  if (n <= 0) { return 0; }\n  return g(n - 1);\n}\nfn g(n: i64) -> i64 {\n  if (n <= 0) { return 1; }\n  return f(n - 1);\n}\n@entry scalar probe() -> i64 { return f(3); }\n";
+    let first = check_with_recursion(source, &CompileLimits::default(), Stage::Mvp, true)
+        .expect("gated mutual recursion is accepted");
+    let second = check_with_recursion(source, &CompileLimits::default(), Stage::Mvp, true)
+        .expect("gated mutual recursion is accepted");
+    assert_eq!(recursive_flag(&first, "f"), Some(true));
+    assert_eq!(recursive_flag(&first, "g"), Some(true));
+    assert_eq!(recursive_flag(&first, "probe"), Some(false));
+    assert_eq!(format!("{first:?}"), format!("{second:?}"));
+}
+
+#[test]
+fn ungated_recursion_still_reports_t008() {
+    let direct = "fn f(n: i64) -> i64 {\n  if (n <= 0) { return 0; }\n  return 1 + f(n - 1);\n}\n@entry scalar probe() -> i64 { return f(3); }\n";
+    assert_eq!(
+        check_with_recursion(direct, &CompileLimits::default(), Stage::Mvp, false)
+            .err()
+            .map(|diags| diags.iter().map(|d| d.code).collect::<Vec<_>>()),
+        Some(vec!["T008"])
+    );
+    let mutual = "fn f(n: i64) -> i64 { return g(n); }\nfn g(n: i64) -> i64 { return f(n); }\n@entry scalar probe() -> i64 { return f(3); }\n";
+    assert_eq!(
+        check_with_recursion(mutual, &CompileLimits::default(), Stage::Mvp, false)
+            .err()
+            .map(|diags| diags.iter().map(|d| d.code).collect::<Vec<_>>()),
+        Some(vec!["T008"])
+    );
+}
+
+#[test]
+fn recursive_effect_propagation_cannot_hide_db_effects() {
+    let helper = "fn db_rows(n: i64) -> i64 {\n  if (n <= 0) {\n    let rows: [{ id: i64 }] = db_query(\"users\", null);\n    return to_i64(len(rows));\n  }\n  return db_rows(n - 1);\n}\n";
+    assert_eq!(
+        recursive_codes(
+            &format!("{helper}@entry scalar probe() -> i64 {{ return db_rows(3); }}"),
+            Stage::Procedures
+        ),
+        vec!["T007"]
+    );
+    assert_eq!(
+        recursive_codes(
+            &format!("{helper}@entry validator require(record: {{ name: string }}?, old_record: {{ name: string }}?) -> Validation {{ if (db_rows(1) >= 0) {{ return record_error(\"x\"); }} return accept(); }}"),
+            Stage::Procedures
+        ),
+        vec!["T007"]
+    );
+    assert!(recursive_codes(
+        &format!("{helper}@entry procedure p() -> i64 {{ return db_rows(3); }}"),
+        Stage::Procedures
+    )
+    .is_empty());
+    let self_recursive = "fn db_row(n: i64) -> i64 {\n  if (n <= 0) {\n    let rows: [{ id: i64 }] = db_query(\"users\", null);\n    return to_i64(len(rows));\n  }\n  return db_row(n - 1);\n}\n";
+    assert_eq!(
+        recursive_codes(
+            &format!("{self_recursive}@entry scalar probe() -> i64 {{ return db_row(3); }}"),
+            Stage::Procedures
+        ),
+        vec!["T007"]
+    );
+    let mutual = "fn even(n: i64) -> i64 {\n  if (n <= 0) { return 0; }\n  return odd(n - 1);\n}\nfn odd(n: i64) -> i64 {\n  if (n <= 0) {\n    let rows: [{ id: i64 }] = db_query(\"users\", null);\n    return to_i64(len(rows));\n  }\n  return even(n - 1);\n}\n";
+    assert_eq!(
+        recursive_codes(
+            &format!("{mutual}@entry scalar probe() -> i64 {{ return even(2); }}"),
+            Stage::Procedures
+        ),
+        vec!["T007"]
+    );
+}
+
+#[test]
+fn recursive_calls_of_entries_remain_rejected_with_t004() {
+    assert!(recursive_codes(
+        "@entry scalar probe() -> i64 { return probe(); }",
+        Stage::Mvp
+    )
+    .contains(&"T004"));
+    let helper_calls_entry = "fn h() -> i64 { return probe(); }\n";
+    assert!(recursive_codes(
+        &format!("{helper_calls_entry}@entry scalar probe() -> i64 {{ return 0; }}"),
+        Stage::Mvp
+    )
+    .contains(&"T004"));
+}
+
+#[test]
+fn condensed_call_graph_respects_the_chain_limit() {
+    let base = "fn f(n: i64) -> i64 {\n  if (n <= 0) { return 0; }\n  return f(n - 1);\n}\nfn h(n: i64) -> i64 { return f(n); }\n";
+    let limits = CompileLimits {
+        max_call_chain: 2,
+        ..CompileLimits::default()
+    };
+    let clean = format!("{base}@entry scalar probe(n: i64) -> i64 {{ return h(n); }}\n");
+    assert!(check_with_recursion(&clean, &limits, Stage::Mvp, true).is_ok());
+    let deep = format!("{base}fn g(n: i64) -> i64 {{ return h(n); }}\n@entry scalar probe(n: i64) -> i64 {{ return g(n); }}\n");
+    assert_eq!(
+        check_with_recursion(&deep, &limits, Stage::Mvp, true)
+            .err()
+            .map(|diags| diags.iter().map(|d| d.code).collect::<Vec<_>>()),
+        Some(vec!["B001"])
     );
 }

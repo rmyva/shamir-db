@@ -1,0 +1,285 @@
+# Lane A1 (task #2031, plan section 4 item 1): the removal register of the
+# legacy named NETWORK surface. Machine-checked by
+# crates/query/shamir-query-types/src/wire/tests/wire_dictionary/ledger/
+# wire_dictionary_ledger/removal_register/register.rs (fn check).
+#
+# Release state (task #2280): the four counters are zero and every identity is
+# a tombstone. Named serialization that is not a network exchange is claimed
+# hit by hit under [exemptions]; anything unclaimed fails.
+#
+# [identities] columns (TAB separated, sorted and unique by the whole row):
+#   class      emitter | acceptor | selector | fixture  (the four counters)
+#   boundary   stable slug of the exchange boundary
+#   root_slot  wire root (or root.member of a bin/slot) the identity carries
+#   direction  c2s | s2c | both | -  (local-only identities are not listed)
+#   producer   short symbol that wrote the named bytes, or -
+#   acceptor   short symbol that read them, or -
+#   fixture    positive legacy fixture symbol (fixture rows only), or -
+#   consumer   short owner of the reading side, or -
+#   path       repository-relative probe file
+#   token      legacy spelling: must be absent from that file, and from the
+#              whole product tree when the file is gone
+#   state      live | retired
+# Retired rows are kept forever.
+#
+# [evidence]   class, boundary, path::test that exercises what replaced it.
+# [contracts]  id, owner, authority, positive path::test (the format works),
+#              negative path::test (no named body reaches the database wire).
+# [exemptions] path, enclosing fn (- for none), token, hits, contract, line.
+#
+# Retired (task #2447): the `ddl-*-function-*` and `ddl-*-validator-*` rows. The
+# artifact refusal hooks are removed: source and module bodies are opaque text
+# values of the numeric wire and carry no field names the protocol interprets.
+# [counters] class<TAB>live rows; must equal the live rows of [identities].
+[counters]
+acceptor	0
+emitter	0
+fixture	0
+selector	0
+# [identities] the legacy named-network identities.
+[identities]
+acceptor	client-mux	SessionEnvelope	s2c	-	classify_frame	-	rust-mux	crates/client/shamir-client/src/client/session/mux/reader.rs	classify_frame	retired
+acceptor	db-body	DbRequest	c2s	-	decode_db_request_named	-	server-db-handler	crates/query/shamir-query-types/src/wire/preflight/request_decode.rs	BodyCodec::Named	retired
+acceptor	db-rest	DbRequest	c2s	-	named_body_is_one_value	-	http-rest-executor	crates/server/shamir-server-security/src/security/perimeter/http_rest/executor.rs	named_body_is_one_value	retired
+acceptor	ddl-check-function-source	CheckFunctionSpec.source	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	deserialize_artifact_refusal	retired
+acceptor	ddl-check-function-wasm	CheckFunctionSpec.wasm	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	deserialize_artifact_refusal	retired
+acceptor	ddl-compare-other	CompareDto.other	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	CompareDto requires numeric wire decoding	retired
+acceptor	ddl-create-function-source	CreateFunctionOp.source	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	deserialize_artifact_refusal	retired
+acceptor	ddl-create-function-wasm	CreateFunctionOp.wasm	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	deserialize_artifact_refusal	retired
+acceptor	ddl-create-index-fields	CreateIndexOp.fields	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	CreateIndexOp requires numeric wire decoding	retired
+acceptor	ddl-create-index-include	CreateIndexOp.include	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	CreateIndexOp requires numeric wire decoding	retired
+acceptor	ddl-create-validator-source	CreateValidatorOp.source	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/validator_ops.rs	deserialize_artifact_refusal	retired
+acceptor	ddl-create-validator-wasm	CreateValidatorOp.wasm	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/validator_ops.rs	deserialize_artifact_refusal	retired
+acceptor	ddl-field-rule-path	FieldRuleWire.0	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	FieldRuleDto requires numeric wire decoding	retired
+acceptor	ddl-foreign-key-ref-field	ForeignKeyDto.ref_field	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	ForeignKeyDto requires numeric wire decoding	retired
+acceptor	ddl-remove-schema-rule-path	RemoveSchemaRuleOp.path	c2s	-	Deserialize	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	pub path: Vec<String>	retired
+acceptor	error-message	DbResponse.Error	s2c	-	DbResponse::Error	-	shamir-query-types	crates/query/shamir-query-types/src/wire/db_message.rs	message: String	retired
+acceptor	filter-field-path	Filter.field	-	-	de_field_path	-	filter-named-reader	crates/query/shamir-query-types/src/read/filter/filter_enum/filter_deserialize.rs	#[serde(deserialize_with = "de_field_path")]	retired
+acceptor	filtervalue-fieldref	FilterValue.FieldRef	-	-	deserialize_named	-	filter-value-named-reader	crates/query/shamir-query-types/src/read/filter_value_decoder.rs	"$ref" => map.next_value().map(|path| FilterValue::FieldRef { path })	retired
+acceptor	filtervalue-queryref	FilterValue.QueryRef	-	-	deserialize_named	-	filter-value-named-reader	crates/query/shamir-query-types/src/read/filter_value_decoder.rs	"$query" => map.next_value().map(|id| FilterValue::QueryRef { id })	retired
+acceptor	insert-op-values	InsertOp.values	-	-	-	-	query-types	crates/query/shamir-query-types/src/ops/write/types.rs	deserialize_values	retired
+acceptor	lane-c3-constraintsdto-one-of	ConstraintsDto.one_of	c2s	-	deserialize_literal_dvals	-	shamir-query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	one_of: Option<Vec<QueryValue>>	retired
+acceptor	lane-c3-createindexop-functional-args	CreateIndexOp.functional_args	c2s	-	deserialize_literal_dvals	-	shamir-query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	functional_args: Option<Vec<QueryValue>>	retired
+acceptor	lane-c3-pagination-after-key	Pagination.After.key	c2s	-	deserialize	-	shamir-query-types	crates/query/shamir-query-types/src/read/clause/limit.rs	key: Vec<QueryValue>	retired
+acceptor	native-db	DbRequest	c2s	-	native_handler_named_decode	-	server-db-handler	crates/server/shamir-server/src/engine/db_handler/repo_admin/native_handler.rs	BodyCodec::Named	retired
+acceptor	numeric-conflict-target	InsertConflict.target	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/insert_conflict.rs	pub target: Vec<String>	retired
+acceptor	numeric-set-key	SetOp.key	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	deserialize_with = "deserialize_value"	retired
+acceptor	numeric-set-value	SetOp.value	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	deserialize_with = "deserialize_value"	retired
+acceptor	numeric-update-set	UpdateOp.set	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	deserialize_with = "deserialize_value"	retired
+acceptor	reply-decode	DbResponse	s2c	-	decode_db_response_named_fallback	-	rust-client	crates/query/shamir-query-types/src/wire/preflight/reply/decode.rs	BodyCodec::Named	retired
+acceptor	rust-client-api	DbResponse	s2c	-	client_decode_db_response	-	rust-client	crates/client/shamir-client/src/client/api/codec.rs	BodyCodec	retired
+acceptor	rust-client-grant	QueryResult.value	s2c	-	grant_reader_sniff	-	rust-client	crates/client/shamir-client/src/client/subscription/grant_reader.rs	sniff_root	retired
+acceptor	token-ws	DbRequest	c2s	-	token_loop_named_decode	-	token-ws-server	crates/server/shamir-sync/src/sync/connection/token_ws/token_loop.rs	BodyCodec::Named	retired
+acceptor	ts-client	QueryResult.value	s2c	-	namedGrantFromValue	-	ts-sdk	crates/client/shamir-client-ts/src/core/support/wire-dict/adapters/impl/c4k/subscription/grant.ts	namedGrantFromValue	retired
+emitter	builder-public	BatchRequest	c2s	Batch::to_msgpack	-	-	builder-callers	crates/query/shamir-query-builder/src/batch/batch_refs.rs	to_vec_named	retired
+emitter	client-dial	DbRequest	c2s	encode_named_into	-	-	server-db-handler	crates/client/shamir-client/src/client/api/codec.rs	encode_named_into	retired
+emitter	db-body	DbResponse	s2c	encode_reply_named	-	-	rust-client	crates/query/shamir-query-types/src/wire/preflight/reply/encode.rs	to_vec_named	retired
+emitter	db-rest	DbResponse	s2c	http_rest_encode_reply	-	-	rest-client	crates/server/shamir-server-security/src/security/perimeter/http_rest/executor.rs	BodyCodec::Named	retired
+emitter	db-rest-ping	DbResponse.Pong	s2c	launcher_named_ping	-	-	python-reference-datadir	crates/server/shamir-server/src/engine/server/server_launcher/http/launcher.rs	to_vec_named(&DbRequest::Ping)	retired
+emitter	ddl-check-function-source	CheckFunctionSpec.source	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	serialize_artifact_refusal	retired
+emitter	ddl-check-function-wasm	CheckFunctionSpec.wasm	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	serialize_artifact_refusal	retired
+emitter	ddl-compare-other	CompareDto.other	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	CompareDto requires numeric wire encoding	retired
+emitter	ddl-create-function-source	CreateFunctionOp.source	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	serialize_artifact_refusal	retired
+emitter	ddl-create-function-wasm	CreateFunctionOp.wasm	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/function_ops.rs	serialize_artifact_refusal	retired
+emitter	ddl-create-index-fields	CreateIndexOp.fields	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	CreateIndexOp requires numeric wire encoding	retired
+emitter	ddl-create-index-include	CreateIndexOp.include	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	CreateIndexOp requires numeric wire encoding	retired
+emitter	ddl-create-validator-source	CreateValidatorOp.source	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/validator_ops.rs	serialize_artifact_refusal	retired
+emitter	ddl-create-validator-wasm	CreateValidatorOp.wasm	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/ddl/validator_ops.rs	serialize_artifact_refusal	retired
+emitter	ddl-field-rule-path	FieldRuleWire.0	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	FieldRuleDto requires numeric wire encoding	retired
+emitter	ddl-foreign-key-ref-field	ForeignKeyDto.ref_field	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	ForeignKeyDto requires numeric wire encoding	retired
+emitter	ddl-remove-schema-rule-path	RemoveSchemaRuleOp.path	c2s	Serialize	-	-	query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	pub path: Vec<String>	retired
+emitter	filter-field-path	Filter.field	-	-	Filter::Serialize	-	filter-named-writer	crates/query/shamir-query-types/src/read/filter/filter_enum/filter_serialize.rs	mod filter_serialize	retired
+emitter	filtervalue-fieldref	FilterValue.FieldRef	-	-	named::serialize	-	filter-value-named-writer	crates/query/shamir-query-types/src/read/filter/filter_value.rs	NamedFilterValue::FieldRef { path }	retired
+emitter	filtervalue-queryref	FilterValue.QueryRef	-	named::serialize	-	-	filter-value-named-writer	crates/query/shamir-query-types/src/read/filter/filter_value.rs	NamedFilterValue::QueryRef {	retired
+emitter	insert-op-values	InsertOp.values	-	-	-	-	query-types	crates/query/shamir-query-types/src/ops/write/types.rs	serialize_values	retired
+emitter	lane-c3-constraintsdto-one-of	ConstraintsDto.one_of	c2s	serialize_literal_dvals	-	-	shamir-query-types	crates/query/shamir-query-types/src/admin/types/db/schema_ops.rs	one_of: Option<Vec<QueryValue>>	retired
+emitter	lane-c3-createindexop-functional-args	CreateIndexOp.functional_args	c2s	serialize_literal_dvals	-	-	shamir-query-types	crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs	functional_args: Option<Vec<QueryValue>>	retired
+emitter	lane-c3-pagination-after-key	Pagination.After.key	c2s	serialize	-	-	shamir-query-types	crates/query/shamir-query-types/src/read/clause/limit.rs	key: Vec<QueryValue>	retired
+emitter	native-db	DbResponse	s2c	handler_core_encode_reply	-	-	rust-client	crates/server/shamir-server/src/engine/db_handler/handler/core.rs	BodyCodec	retired
+emitter	numeric-conflict-target	InsertConflict.target	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/insert_conflict.rs	pub target: Vec<String>	retired
+emitter	numeric-set-key	SetOp.key	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	serialize_with = "serialize_value"	retired
+emitter	numeric-set-value	SetOp.value	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	serialize_with = "serialize_value"	retired
+emitter	numeric-update-set	UpdateOp.set	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/ops/write/types.rs	serialize_with = "serialize_value"	retired
+emitter	replication-event-interior	Pull.events.bin	s2c	repl_handler_events_named	-	-	follower-loop	crates/server/shamir-server/src/engine/db_handler/handlers/repl_handler.rs	to_vec_named	retired
+emitter	replication-event-interior-inproc	Pull.events.bin	s2c	in_process_events_named	-	-	follower-loop	crates/server/shamir-sync/src/sync/replication/transport/in_process.rs	to_vec_named	retired
+emitter	replication-event-interior-numeric	Pull.events.bin	s2c	wire_encode	-	-	follower-loop	crates/query/shamir-query-types/src/wire/replicated/event.rs	to_vec_named	retired
+emitter	replication-transport	ReplRequest	both	prod_factory_named	-	-	follower-dial	crates/server/shamir-sync/src/sync/replication/transport/prod_factory.rs	BodyCodec::Named	retired
+emitter	subscription-ack	DbResponse	s2c	subscribe_handler_encode_reply	-	-	grant-readers	crates/server/shamir-server/src/engine/db_handler/handlers/subscribe_handler.rs	BodyCodec	retired
+emitter	subscription-bridge	SubscriptionPush.data.bin	s2c	named_encode	-	-	push-readers	crates/server/shamir-server/src/engine/subscriptions/core/payload.rs	named_encode	retired
+emitter	subscription-cache	SubscriptionData	s2c	deliver_cache_named	-	-	push-readers	crates/server/shamir-server/src/engine/subscriptions/cache/deliver_cache.rs	BodyCodec	retired
+emitter	subscription-reactive	QueryResult.value	s2c	reactive_nested_named	-	-	ts-named-grant-scan	crates/server/shamir-server/src/engine/subscriptions/flow/reactive.rs	to_vec_named	retired
+emitter	sync-request-loop	SessionEnvelope	s2c	request_loop_write_numeric	-	-	native-client	crates/server/shamir-sync/src/sync/connection/request_loop.rs	write_named	retired
+emitter	token-ws	SessionEnvelope	s2c	token_loop_write_numeric	-	-	token-ws-client	crates/server/shamir-sync/src/sync/connection/token_ws/token_loop.rs	write_named(&mut bytes	retired
+fixture	builder-wire-ops-matrix	BatchRequest	c2s	builder-fixture-writer	-	wire_ops_matrix	query-builder-tests	crates/query/shamir-query-builder/tests/wire_ops_matrix.rs	to_vec_named(	retired
+fixture	e2e-legacy-capture	DbRequest.Ping	c2s	old-named-client	-	captured_named_ping_body	e2e-matrix	crates/devtools/shamir-e2e/tests/matrix/legacy/fixture.rs	NAMED_PONG	retired
+fixture	python-reference-datadir	DbResponse.Pong	s2c	reference-datadir-verifier	-	-	ci-reference-datadir	scripts/runners/make_reference_datadir.py	pong	retired
+fixture	server-benches	BatchRequest	c2s	bench-senders	-	db_handler_rps	server-benches	crates/server/shamir-server/benches/db_handler_rps.rs	to_vec_named	retired
+fixture	shell-raw-scram	DbRequest	c2s	raw-named-client	-	-	shell-admin-tests	crates/server/shamir-server/tests/admin/shell/access_activity/raw_scram.rs	to_vec_named	retired
+fixture	ts-numeric-dial	DbResponse	s2c	-	-	default_named_request_bytes_unchanged	ts-suite	crates/client/shamir-client-ts/src/__tests__/connection/numeric-dial.test.ts	bodyCodec	retired
+selector	body-codec-enum	-	-	BodyCodec	-	-	every-dial	crates/query/shamir-query-types/src/wire/preflight/root_sniff.rs	pub enum BodyCodec	retired
+selector	body-codec-header	-	-	parse_body_codec_header	-	-	http-rest	crates/query/shamir-query-types/src/wire/preflight/reply/encode.rs	BodyCodecHeaderError	retired
+selector	bridge-profile	-	-	BridgeProfile	-	-	subscription-bridge	crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs	BridgeProfile	retired
+selector	builder-msgpack-conversion	-	-	to_request_via_msgpack	-	-	builder-callers	crates/query/shamir-query-builder/src/batch/batch_refs.rs	to_request_via_msgpack	retired
+selector	client-dial-option	-	-	with_body_codec	-	-	rust-client	crates/client/shamir-client/src/client/session/options.rs	with_body_codec	retired
+selector	cohort-selector	-	-	CohortSelector::DEFAULT	-	-	subscription-bridge	crates/server/shamir-server/src/engine/db_handler/handlers/subscribe_handler.rs	CohortSelector	retired
+selector	http-header-knob	-	-	X-Shamir-Body-Codec	-	-	http-clients	crates/net/shamir-transport-http/src/gate.rs	X-Shamir-Body-Codec	retired
+selector	query-named-aggregate-order-group-returning	Aggregate/OrderBy/GroupBy/Returning	c2s	-	-	-	shamir-query-types	crates/query/shamir-query-types/src/read/clause/agg.rs	Field(Vec<String>)	retired
+selector	query-named-select	SelectItem/SelectExpr	c2s	SelectItem::Serialize	SelectItem::Deserialize	-	shamir-query-types	crates/query/shamir-query-types/src/read/core/select.rs	alias: Option<OutputSlot>	retired
+selector	replication-factory-selector	-	-	build_prod_factory_with_codec	-	-	replication-dial	crates/server/shamir-sync/src/sync/replication/transport/prod_factory.rs	build_prod_factory_with_codec	retired
+selector	root-sniff	-	-	sniff_root	-	-	every-dial	crates/query/shamir-query-types/src/wire/preflight/root_sniff.rs	pub fn sniff_root	retired
+selector	ts-body-codec-option	-	-	bodyCodec	-	-	ts-sdk	crates/client/shamir-client-ts/src/core/types/connection.ts	bodyCodec?:	retired
+selector	ts-client-codec-default	-	-	_bodyCodec	-	-	ts-sdk	crates/client/shamir-client-ts/src/core/client/client.ts	_bodyCodec	retired
+selector	wire-mode-global	-	-	is_wire_mode	-	-	local-conversions	crates/query/shamir-query-types/src/wire/codec/entry.rs	is_wire_mode	retired
+[evidence]
+acceptor	client-mux	crates/client/shamir-client/src/client/session/mux/reader/push_tests.rs::tagged_push_is_classified_by_role
+acceptor	db-body	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+acceptor	db-rest	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+acceptor	ddl-check-function-source	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::function_and_validator_ops_refuse_named_wire_bytes
+acceptor	ddl-check-function-wasm	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::function_and_validator_ops_refuse_named_wire_bytes
+acceptor	ddl-compare-other	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/field_rule_tests.rs::field_rule_numeric_decode_succeeds_and_named_decode_is_refused
+acceptor	ddl-create-function-source	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::function_and_validator_ops_refuse_named_wire_bytes
+acceptor	ddl-create-function-wasm	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::function_and_validator_ops_refuse_named_wire_bytes
+acceptor	ddl-create-index-fields	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/create_index_op_tests.rs::create_index_op_has_exact_numeric_bytes_and_refuses_named_bytes
+acceptor	ddl-create-index-include	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/create_index_op_tests.rs::create_index_op_has_exact_numeric_bytes_and_refuses_named_bytes
+acceptor	ddl-create-validator-source	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::function_and_validator_ops_refuse_named_wire_bytes
+acceptor	ddl-create-validator-wasm	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::function_and_validator_ops_refuse_named_wire_bytes
+acceptor	ddl-field-rule-path	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/field_rule_tests.rs::field_rule_numeric_decode_succeeds_and_named_decode_is_refused
+acceptor	ddl-foreign-key-ref-field	crates/query/shamir-query-types/src/admin/types/tests/fk_action_tests.rs::fk_numeric_omitted_actions_round_trip_and_named_form_is_refused
+acceptor	ddl-remove-schema-rule-path	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/batch_side/batch_op/batch_op_tests.rs::batch_op_numeric_refuses_each_retired_named_variant_frame
+acceptor	error-message	crates/query/shamir-query-types/src/wire/tests/db_message/db_message_tests.rs::error_response_wire_bytes_are_unchanged_when_fault_is_boxed
+acceptor	filter-field-path	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/read_side/filter/filter_tests.rs::filter_serializes_field_paths_numerically_and_refuses_named_frames
+acceptor	filtervalue-fieldref	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/read_side/filter/filter_value_tests.rs::filter_value_field_ref_uses_numeric_tag_seven_and_refuses_named_codec
+acceptor	filtervalue-queryref	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/read_side/filter/filter_value_tests.rs::filter_value_field_ref_uses_numeric_tag_seven_and_refuses_named_codec
+acceptor	insert-op-values	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/roots_side/insert_conflict_tests.rs::insert_on_conflict_select_numeric_bytes_are_pinned_by_the_real_encoder
+acceptor	lane-c3-constraintsdto-one-of	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/constraints_dto_wire_tests.rs::one_of_numeric_dval_map_has_exact_bin_key_and_named_mode_refuses
+acceptor	lane-c3-createindexop-functional-args	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/create_index_op_tests.rs::functional_args_numeric_dval_map_bytes_and_named_refusal
+acceptor	lane-c3-pagination-after-key	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/read_side/tagged/pagination_tests.rs::pagination_after_has_exact_numeric_bytes
+acceptor	native-db	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+acceptor	numeric-conflict-target	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/roots_side/insert_conflict_tests.rs::insert_on_conflict_typed_refusals_name_the_exact_contract_class
+acceptor	numeric-set-key	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/roots_side/write_ops/set_op_tests.rs::set_op_exact_numeric_bytes_and_strict_dval_contract
+acceptor	numeric-set-value	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/roots_side/write_ops/set_op_tests.rs::set_op_exact_numeric_bytes_and_strict_dval_contract
+acceptor	numeric-update-set	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/roots_side/write_ops/update_op_tests.rs::update_op_rejects_frames_with_derived_decode_classes
+acceptor	reply-decode	crates/query/shamir-query-types/tests/strict_body_tests.rs::shared_reply_decoder_rejects_trailing_bytes_and_wrong_named_kind
+acceptor	rust-client-api	crates/client/shamir-client/src/tests/auth/strict_reply_tests.rs::reply_consumption_depth_and_kind_refusals_are_typed
+acceptor	rust-client-grant	crates/client/shamir-client/src/client/subscription/tests/grant_reader_tests.rs::wrong_tag_and_wrong_echo_id_are_refused
+acceptor	token-ws	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+acceptor	ts-client	crates/client/shamir-client-ts/src/core/support/wire-dict/adapters/impl/c4k/subscription/__tests__/grant.test.ts::refuses the named grant substitute at the numeric slot
+emitter	builder-public	crates/query/shamir-query-builder/src/batch/tests/op/to_request_via_msgpack_tests.rs::to_msgpack_borrows_request_and_matches_owned_request_encoding
+emitter	client-dial	crates/devtools/shamir-e2e/tests/matrix/numeric/wire_matrix/byte_tap.rs::wire_matrix_public_client_post_auth_requests_are_numeric
+emitter	db-body	crates/query/shamir-query-types/src/wire/preflight/tests/reply_encode_tests.rs::every_reply_sample_is_encoded_as_the_numeric_bytes
+emitter	db-rest	crates/server/shamir-server/src/engine/server/server_launcher/http/tests/rest_dispatcher_tests.rs::ping_dispatches_to_the_handler
+emitter	db-rest-ping	crates/server/shamir-server/src/engine/server/server_launcher/http/tests/rest_dispatcher_tests.rs::ping_dispatches_to_the_handler
+emitter	ddl-check-function-source	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::network_wire_carries_function_and_validator_artifacts
+emitter	ddl-check-function-wasm	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::network_wire_carries_function_and_validator_artifacts
+emitter	ddl-compare-other	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/field_rule_tests.rs::field_rule_numeric_decode_succeeds_and_named_decode_is_refused
+emitter	ddl-create-function-source	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::network_wire_carries_function_and_validator_artifacts
+emitter	ddl-create-function-wasm	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::network_wire_carries_function_and_validator_artifacts
+emitter	ddl-create-index-fields	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/create_index_op_tests.rs::create_index_op_has_exact_numeric_bytes_and_refuses_named_bytes
+emitter	ddl-create-index-include	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/create_index_op_tests.rs::create_index_op_has_exact_numeric_bytes_and_refuses_named_bytes
+emitter	ddl-create-validator-source	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::network_wire_carries_function_and_validator_artifacts
+emitter	ddl-create-validator-wasm	crates/query/shamir-query-types/src/admin/types/tests/function_ops_tests.rs::network_wire_carries_function_and_validator_artifacts
+emitter	ddl-field-rule-path	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/field_rule_tests.rs::field_rule_numeric_decode_succeeds_and_named_decode_is_refused
+emitter	ddl-foreign-key-ref-field	crates/query/shamir-query-types/src/admin/types/tests/fk_action_tests.rs::fk_numeric_omitted_actions_round_trip_and_named_form_is_refused
+emitter	ddl-remove-schema-rule-path	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/batch_side/batch_op/batch_op_tests.rs::batch_op_numeric_refuses_each_retired_named_variant_frame
+emitter	filter-field-path	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/read_side/filter/filter_tests.rs::filter_serializes_field_paths_numerically_and_refuses_named_frames
+emitter	filtervalue-fieldref	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/read_side/filter/filter_value_tests.rs::filter_value_field_ref_uses_numeric_tag_seven_and_refuses_named_codec
+emitter	filtervalue-queryref	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/read_side/filter/filter_value_tests.rs::filter_value_field_ref_uses_numeric_tag_seven_and_refuses_named_codec
+emitter	insert-op-values	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/roots_side/insert_conflict_tests.rs::insert_on_conflict_select_numeric_bytes_are_pinned_by_the_real_encoder
+emitter	lane-c3-constraintsdto-one-of	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/constraints_dto_wire_tests.rs::one_of_numeric_dval_map_has_exact_bin_key_and_named_mode_refuses
+emitter	lane-c3-createindexop-functional-args	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/ddl_side/create_index_op_tests.rs::functional_args_numeric_dval_map_bytes_and_named_refusal
+emitter	lane-c3-pagination-after-key	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/read_side/tagged/pagination_tests.rs::pagination_after_has_exact_numeric_bytes
+emitter	native-db	crates/server/shamir-server/src/engine/db_handler/tests/budget/nested_wrappers/nested_codec_ping_tests.rs::rv_codec_ping_numeric_reply_matches_wire_encode_oracle_and_roundtrips
+emitter	numeric-conflict-target	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/roots_side/insert_conflict_tests.rs::insert_on_conflict_typed_refusals_name_the_exact_contract_class
+emitter	numeric-set-key	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/roots_side/write_ops/set_op_tests.rs::set_op_exact_numeric_bytes_and_strict_dval_contract
+emitter	numeric-set-value	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/roots_side/write_ops/set_op_tests.rs::set_op_exact_numeric_bytes_and_strict_dval_contract
+emitter	numeric-update-set	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/roots_side/write_ops/update_op_tests.rs::update_op_rejects_frames_with_derived_decode_classes
+emitter	replication-event-interior	crates/query/shamir-query-types/src/wire/tests/replicated/event_tests.rs::replicated_event_numeric_variants_round_trip_and_named_maps_are_refused
+emitter	replication-event-interior-inproc	crates/query/shamir-query-types/src/wire/tests/replicated/event_tests.rs::replicated_event_numeric_variants_round_trip_and_named_maps_are_refused
+emitter	replication-event-interior-numeric	crates/query/shamir-query-types/src/wire/tests/replicated/event_tests.rs::replicated_event_numeric_variants_round_trip_and_named_maps_are_refused
+emitter	replication-transport	crates/query/shamir-query-types/src/wire/tests/replicated/repl_tests.rs::repl_error_response_roundtrip
+emitter	subscription-ack	crates/server/shamir-server/src/engine/db_handler/tests/receipts/subscription_ack_tests.rs::default_selector_numeric_request_emits_typed_grant_bytes
+emitter	subscription-bridge	crates/server/shamir-server/src/engine/subscriptions/tests/bridge/bridge_codec_pair_tests.rs::concurrent_bridges_share_numeric_payloads_records_and_keys
+emitter	subscription-cache	crates/server/shamir-server/src/engine/subscriptions/tests/bridge/bridge_codec_pair_tests.rs::concurrent_bridges_share_numeric_payloads_records_and_keys
+emitter	subscription-reactive	crates/server/shamir-server/src/engine/subscriptions/tests/bridge/bridge_codec_reactive_tests.rs::reactive_batch_success_payload_is_numeric_tagged
+emitter	sync-request-loop	crates/server/shamir-sync/src/sync/connection/flow/tests/request_loop_tests.rs::scram_login_request_round_trip_and_body_unchanged
+emitter	token-ws	crates/server/shamir-sync/src/sync/connection/flow/tests/request_loop_tests.rs::scram_login_request_round_trip_and_body_unchanged
+fixture	builder-wire-ops-matrix	crates/query/shamir-query-builder/tests/wire_ops_matrix.rs::unknown_operation_key_is_rejected_by_both_decoders
+fixture	e2e-legacy-capture	crates/devtools/shamir-e2e/tests/matrix/legacy/named_refusal.rs::named_and_numeric_decoder_controls_are_independent
+fixture	python-reference-datadir	crates/server/shamir-server/src/engine/db_handler/tests/budget/nested_wrappers/nested_codec_ping_tests.rs::rv_codec_ping_numeric_reply_matches_wire_encode_oracle_and_roundtrips
+fixture	server-benches	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_ping_is_refused_by_numeric_entrance
+fixture	shell-raw-scram	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+fixture	ts-numeric-dial	crates/client/shamir-client-ts/src/__tests__/connection/numeric-dial.test.ts::a_named_reply_to_a_numeric_request_is_refused_fail_closed
+selector	body-codec-enum	crates/query/shamir-query-types/src/wire/preflight/tests/reply_encode_tests.rs::every_reply_sample_is_encoded_as_the_numeric_bytes
+selector	body-codec-header	crates/server/shamir-server/src/engine/server/server_launcher/http/tests/rest_dispatcher_tests.rs::ping_dispatches_to_the_handler
+selector	bridge-profile	crates/server/shamir-server/src/engine/subscriptions/tests/bridge/bridge_codec_pair_tests.rs::concurrent_bridges_share_numeric_payloads_records_and_keys
+selector	builder-msgpack-conversion	crates/query/shamir-query-builder/src/batch/tests/op/to_request_via_msgpack_tests.rs::round_trip_matches_build
+selector	client-dial-option	crates/devtools/shamir-e2e/tests/matrix/numeric/wire_matrix/byte_tap.rs::wire_matrix_public_client_post_auth_requests_are_numeric
+selector	cohort-selector	crates/server/shamir-server/src/engine/db_handler/tests/receipts/subscription_ack_tests.rs::default_selector_numeric_request_emits_typed_grant_bytes
+selector	http-header-knob	crates/server/shamir-server/src/engine/server/server_launcher/http/tests/rest_dispatcher_tests.rs::ping_dispatches_to_the_handler
+selector	query-named-aggregate-order-group-returning	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/read_side/untagged/aggregate_field_tests.rs::aggregate_field_has_exact_numeric_bytes_and_named_refusal
+selector	query-named-select	crates/query/shamir-query-types/src/wire/codec/tests/derive/converted/read_side/tagged/select_item_tests.rs::select_item_refuses_missing_or_malformed_alias_and_paths
+selector	replication-factory-selector	crates/query/shamir-query-types/src/wire/tests/replicated/repl_tests.rs::repl_error_response_roundtrip
+selector	root-sniff	crates/query/shamir-query-types/src/wire/preflight/tests/numeric_root_tests.rs::text_keyed_fixmap_is_refused
+selector	ts-body-codec-option	crates/client/shamir-client-ts/src/__tests__/connection/numeric-dial.test.ts::execute_uses_numeric_root_encoding_by_construction
+selector	ts-client-codec-default	crates/client/shamir-client-ts/src/__tests__/connection/numeric-dial.test.ts::execute_uses_numeric_root_encoding_by_construction
+selector	wire-mode-global	crates/query/shamir-query-types/src/wire/codec/tests/external_enum_tests.rs::generated_enum_is_numeric_in_any_serializer_and_refuses_named_bodies
+[contracts]
+audit-details	shamir-server	Q7 stored audit chain	crates/server/shamir-server/src/engine/db_handler/tests/receipts/repo_audit/tests.rs::successful_alter_is_audited_before_a_later_batch_failure	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+auth-audit	shamir-server-security	Q7 stored audit chain	crates/server/shamir-server-security/src/security/auth_keys/tests/recovery_tests.rs::release_restores_login_surface_and_writes_audit	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+auth-record	shamir-server-security	Q7 stored auth key record	crates/server/shamir-server-security/src/security/auth_keys/tests/record_tests.rs::auth_key_record_round_trips_and_validates	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+doc-comment	none	prose about a stored encoding, not a codec call	crates/engine/shamir-engine/src/query/batch/tests/batching/serializer/query_value_serializer_tests.rs::two_aliases	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+index-covering	shamir-index	Q7 stored index format	crates/index/shamir-index/src/base_index/tests/hostile_input/covering_projection_hostile_tests.rs::hostile_covering_accepted_seed_roundtrip	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+index-options	shamir-index-core	Q7 stored index meta	crates/index/shamir-index-core/src/model/meta/tests/index_options_tests.rs::empty_round_trip_and_unknown_version	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+info-endpoint	shamir-server-security	Q3 /info keeps its representation	crates/server/shamir-server/tests/misc/audit_log/observability_http.rs::endpoints_return_expected_codes_and_content	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+msgpack-codec	shamir-types	Q7 local value codec	crates/foundation/shamir-types/src/codecs/basic/tests/messagepack_tests.rs::test_messagepack_roundtrip	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+offline-audit	shamir-server	Q7 stored audit chain	crates/server/shamir-server/src/boot/policy/offline_access/tests/restore_tests.rs::a_restore_continues_the_audit_chain_of_the_snapshot	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+resumption-ticket	shamir-connect	Q7 sealed ticket plaintext	crates/net/shamir-connect/src/common/tests/crypto_tests/test_vectors_tests.rs::resumption_ticket_roundtrip_matches_vector	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+schema-seed-records	shamir-db	Q7 stored seed records	crates/engine/shamir-db/src/shamir_db/shamir_db/seed/tests/records_codec_tests.rs::payload_stays_messagepack_under_the_sdp1_envelope	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+seed-artifact	shamir-sync	Q7 interchange seed artifact	crates/server/shamir-sync/src/sync/replication_seed/artifact/logical_dump/content/tests/canonical_value_tests.rs::seed_manifest_digest_matches_committed_reference	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+server-meta	shamir-server	Q7 stored server meta	crates/server/shamir-server/src/boot/policy/superuser_recovery/tests/recovery_tests.rs::a_recovery_is_chained_into_the_server_audit_log	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+tables-registry	shamir-server	Q7 stored tables registry	crates/server/shamir-server/src/tests/registry/tables_registry_tests.rs::add_and_persist_roundtrip	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+user-directory	shamir-server-security	Q7 stored user records	crates/server/shamir-server-security/src/security/user_directory/tests/migration_tests.rs::superuser_flag_round_trips_through_msgpack	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+user-directory-admin-fixture	shamir-server-security	Q7 test seeds of stored user records	crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin/hostile_input/admin_tests.rs::remove_refuses_hostile_target_and_control_works	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+user-directory-update-fixture	shamir-server-security	Q7 test seeds of stored user records	crates/server/shamir-server-security/src/security/user_directory/directory/hostile_updates/update_tests.rs::accepted_seed_control_and_canonical_bytes	crates/server/shamir-server/src/engine/db_handler/tests/misc/invalid_request_tests.rs::named_body_is_refused_by_numeric_entrance
+[exemptions]
+crates/engine/shamir-db/src/shamir_db/shamir_db/seed/records_codec.rs	encode_schema_records	to_vec_named	1	schema-seed-records	let payload = rmp_serde::to_vec_named(records).map_err(|e| DbError::Codec(e.to_string()))?;
+crates/foundation/shamir-types/src/codecs/basic/messagepack.rs	-	to_vec_named	1	msgpack-codec	use rmp_serde::{from_slice, to_vec_named};
+crates/foundation/shamir-types/src/codecs/basic/messagepack.rs	encode	to_vec_named	1	msgpack-codec	to_vec_named(value).map_err(|e| CodecError::Encode(e.to_string()))
+crates/index/shamir-index-core/src/model/meta/index_options.rs	write	to_vec_named	1	index-options	let payload = rmp_serde::to_vec_named(&options)
+crates/index/shamir-index/src/base_index/sorted_index_manager/covering.rs	-	to_vec_named	1	doc-comment	/// Format: `rmp_serde::to_vec_named(&Vec<(String, QueryValue)>)` — bincode is
+crates/index/shamir-index/src/base_index/sorted_index_manager/covering.rs	build_covering_projection	to_vec_named	1	index-covering	match rmp_serde::to_vec_named(&projection) {
+crates/net/shamir-connect/src/server/state/ticket.rs	encrypt_ticket_with_cipher	to_vec_named	1	resumption-ticket	let plaintext = rmp_serde::to_vec_named(plain)
+crates/server/shamir-server-security/src/security/auth_keys/audit.rs	encode_auth_key_audit	to_vec_named	1	auth-audit	rmp_serde::to_vec_named(record).map_err(|e| Error::Encoding(format!("auth audit encode: {e}")))
+crates/server/shamir-server-security/src/security/auth_keys/record.rs	encode_auth_key	to_vec_named	1	auth-record	rmp_serde::to_vec_named(record).map_err(|e| Error::Encoding(format!("auth key encode: {e}")))
+crates/server/shamir-server-security/src/security/observability/mod.rs	info_handler	to_vec_named	1	info-endpoint	let bytes = rmp_serde::to_vec_named(&body).unwrap_or_default();
+crates/server/shamir-server-security/src/security/user_directory/directory.rs	insert	to_vec_named	1	user-directory	let bytes = rmp_serde::to_vec_named(&persisted)
+crates/server/shamir-server-security/src/security/user_directory/directory.rs	invalidate_all_tickets	to_vec_named	1	user-directory	let new_bytes = rmp_serde::to_vec_named(&user)
+crates/server/shamir-server-security/src/security/user_directory/directory.rs	migrate_roles_and_warm	to_vec_named	1	user-directory	let new_bytes = rmp_serde::to_vec_named(&user).map_err(|e| {
+crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin.rs	insert_disabled_import	to_vec_named	1	user-directory	let bytes = rmp_serde::to_vec_named(&persisted)
+crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin.rs	insert_with_scope	to_vec_named	1	user-directory	let bytes = rmp_serde::to_vec_named(&persisted)
+crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin/hostile_input/fixture.rs	fingerprint	to_vec_named	1	user-directory-admin-fixture	out.extend(rmp_serde::to_vec_named(&user.kdf_params).expect("encode kdf"));
+crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin/hostile_input/fixture.rs	seed	to_vec_named	1	user-directory-admin-fixture	let damaged_bytes = rmp_serde::to_vec_named(&damaged).expect("encode deterministic seed");
+crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin/hostile_input/fixture.rs	seed	to_vec_named	1	user-directory-admin-fixture	let sibling_bytes = rmp_serde::to_vec_named(&sibling).expect("encode deterministic sibling");
+crates/server/shamir-server-security/src/security/user_directory/directory/epoch_change.rs	stage_account	to_vec_named	1	user-directory	let bytes = rmp_serde::to_vec_named(user)
+crates/server/shamir-server-security/src/security/user_directory/directory/hostile_updates/fixture.rs	fingerprint	to_vec_named	1	user-directory-update-fixture	out.extend(rmp_serde::to_vec_named(&user.kdf_params).expect("encode kdf"));
+crates/server/shamir-server-security/src/security/user_directory/directory/hostile_updates/fixture.rs	seed	to_vec_named	1	user-directory-update-fixture	let damaged_bytes = rmp_serde::to_vec_named(&damaged).expect("encode deterministic seed");
+crates/server/shamir-server-security/src/security/user_directory/directory/hostile_updates/fixture.rs	seed	to_vec_named	1	user-directory-update-fixture	let sibling_bytes = rmp_serde::to_vec_named(&sibling).expect("encode deterministic sibling");
+crates/server/shamir-server-security/src/security/user_directory/directory/key_admin.rs	quarantine_all_credentials	to_vec_named	1	user-directory	let bytes = rmp_serde::to_vec_named(&user)
+crates/server/shamir-server/src/boot/config/diagnostics/restore.rs	write_pending	to_vec_named	1	offline-audit	let bytes = rmp_serde::to_vec_named(entry).map_err(AuditRecordError::from)?;
+crates/server/shamir-server/src/boot/policy/offline_access/audit_record.rs	write	to_vec_named	1	offline-audit	let details = rmp_serde::to_vec_named(details)?;
+crates/server/shamir-server/src/engine/db_handler/repo_admin/repo_audit.rs	append	to_vec_named	1	audit-details	let Ok(bytes) = rmp_serde::to_vec_named(&details) else {
+crates/server/shamir-server/src/engine/db_handler/repo_admin/repo_audit.rs	enqueue_operator_cancel_audit	to_vec_named	1	audit-details	let details = match rmp_serde::to_vec_named(&CancelAuditDetails { target, outcome }) {
+crates/server/shamir-server/src/engine/db_handler/repo_admin/support/detached_audit.rs	enqueue_security_audit	to_vec_named	1	audit-details	let details = match rmp_serde::to_vec_named(details) {
+crates/server/shamir-server/src/engine/db_handler/repo_admin/support/export_gate.rs	-	to_vec_named	1	doc-comment	//! [`QueryValue`] via `rmp_serde::to_vec_named` →
+crates/server/shamir-server/src/engine/db_handler/repo_admin/support/refused_read_audit.rs	enqueue_refused_read_audit	to_vec_named	1	audit-details	let details = match rmp_serde::to_vec_named(&RefusedReadAuditDetails {
+crates/server/shamir-server/src/engine/db_handler/repo_admin/support/refused_read_audit.rs	enqueue_typed_read_audit	to_vec_named	1	audit-details	let details = match rmp_serde::to_vec_named(&TypedReadAuditDetails { db, repo, table }) {
+crates/server/shamir-server/src/engine/server_meta.rs	put	to_vec_named	1	server-meta	let bytes = rmp_serde::to_vec_named(value)
+crates/server/shamir-server/src/engine/tables_registry.rs	-	to_vec_named	1	doc-comment	//! `rmp_serde::to_vec_named`. The on-disk structure is a map from
+crates/server/shamir-server/src/engine/tables_registry.rs	write_atomic	to_vec_named	1	tables-registry	let bytes = rmp_serde::to_vec_named(snapshot)?;
+crates/server/shamir-sync/src/sync/replication_seed/artifact/encoding/canonical.rs	decode_canonical_named	to_vec_named	1	seed-artifact	rmp_serde::to_vec_named(&canonical_node).map_err(|error| invalid(error.to_string()))?;
+crates/server/shamir-sync/src/sync/replication_seed/artifact/encoding/canonical.rs	decode_canonical_named	to_vec_named	1	seed-artifact	rmp_serde::to_vec_named(&typed_node).map_err(|error| invalid(error.to_string()))?;
+crates/server/shamir-sync/src/sync/replication_seed/artifact/encoding/canonical.rs	decode_canonical_named	to_vec_named	1	seed-artifact	rmp_serde::to_vec_named(&value).map_err(|error| invalid(error.to_string()))?;
+crates/server/shamir-sync/src/sync/replication_seed/artifact/encoding/canonical.rs	encode_canonical_named	to_vec_named	1	seed-artifact	let canonical = rmp_serde::to_vec_named(&node).map_err(|error| invalid(error.to_string()))?;
+crates/server/shamir-sync/src/sync/replication_seed/artifact/encoding/codec.rs	encode	to_vec_named	1	seed-artifact	rmp_serde::to_vec_named(value).map_err(|e| invalid(e.to_string()))
+crates/server/shamir-sync/src/sync/replication_seed/artifact/encoding/encode_bounded.rs	encode_bounded	write_named	1	seed-artifact	if let Err(error) = rmp_serde::encode::write_named(&mut buffer, value) {
+crates/server/shamir-sync/src/sync/replication_seed/artifact/manifest.rs	-	to_vec_named	1	doc-comment	/// Digest is SHA-256 of `to_vec_named(self)`; Complete contains that digest.

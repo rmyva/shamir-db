@@ -11,9 +11,33 @@ use crate::repo::RepoConfig;
 use crate::table::TableConfig;
 use shamir_engine_repo::repo_types::BoxRepoFactory;
 use shamir_engine_table::test_support::schema_test_helpers::query_value_to_inner_tracked;
+use shamir_query_builder::select;
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_builder::Query;
+use shamir_query_types::read::FieldId;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
+use std::rc::Rc;
+
+async fn rows_scope(table: &crate::table::TableManager) -> Rc<LocalFieldDictionary> {
+    let interner = table.interner().get().await.unwrap();
+    let pairs: Vec<(&str, FieldId)> = ["name", "status", "age"]
+        .iter()
+        .map(|name| {
+            (
+                *name,
+                FieldId::new(
+                    interner
+                        .get_ind(name)
+                        .unwrap_or_else(|| panic!("field {name:?} not interned for test query"))
+                        .id(),
+                )
+                .expect("nonzero field id"),
+            )
+        })
+        .collect();
+    Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
 
 /// Create a table with 5 users and a regular index on "status".
 async fn setup_table_with_index() -> crate::table::TableManager {
@@ -74,10 +98,13 @@ async fn explain_index_scan_returns_plan_no_rows() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
+    let scope = rows_scope(&table).await;
     let query: ReadQuery = Query::from("users")
+        .with_scope(scope)
         .where_eq("status", "active")
         .explain()
-        .build();
+        .build()
+        .expect("fixture query lowers through scope");
 
     let result = table.read(&query, &ctx).await.unwrap();
 
@@ -110,11 +137,14 @@ async fn explain_full_scan_returns_plan_no_rows() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
+    let scope = rows_scope(&table).await;
     // Filter on "name" which has no index.
     let query: ReadQuery = Query::from("users")
+        .with_scope(scope)
         .where_eq("name", "Alice")
         .explain()
-        .build();
+        .build()
+        .expect("fixture query lowers through scope");
 
     let result = table.read(&query, &ctx).await.unwrap();
 
@@ -143,11 +173,10 @@ async fn explain_count_star_shows_counter_shortcut() {
     let ctx = FilterContext::new(interner, &refs);
 
     let query: ReadQuery = Query::from("users")
-        .select(vec![shamir_query_types::read::SelectItem::CountAll {
-            alias: None,
-        }])
+        .select(vec![select::count_all(0)])
         .explain()
-        .build();
+        .build()
+        .expect("fixture query lowers through scope");
 
     let result = table.read(&query, &ctx).await.unwrap();
 
@@ -172,7 +201,12 @@ async fn non_explain_query_has_no_explain_field() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let query: ReadQuery = Query::from("users").where_eq("status", "active").build();
+    let scope = rows_scope(&table).await;
+    let query: ReadQuery = Query::from("users")
+        .with_scope(scope)
+        .where_eq("status", "active")
+        .build()
+        .expect("fixture query lowers through scope");
 
     let result = table.read(&query, &ctx).await.unwrap();
 

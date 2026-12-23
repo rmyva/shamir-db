@@ -1,4 +1,6 @@
-use wasm_encoder::{BlockType, Function, Instruction};
+use wasm_encoder::{BlockType, Function, Instruction, MemArg};
+
+use crate::back::runtime::codec::frames::{CONTEXT_KEY_MODE_OFFSET, KEY_MODE_DOCUMENT};
 
 use super::reject::{reject_sequence, FAIL_KEY, FAIL_KEYS, FAIL_STR, FAIL_TRUNC, FAIL_UTF8};
 use super::root::{
@@ -111,13 +113,24 @@ pub(super) fn str_payload(function: &mut Function, params: &DecodeEmit) {
     blob_cell(function, params, TAG_STRING);
 }
 
-/// Binary leaf: a bin key rejects before allocation; no UTF-8 validation.
+/// Binary leaf: a bin key rejects outside DOCUMENT mode (canonical width and
+/// nonzero id checked at key completion); no UTF-8 validation.
 /// Length is in local 10.
 pub(super) fn bin_payload(function: &mut Function, params: &DecodeEmit) {
     let caps = &params.caps;
     function.instruction(&Instruction::LocalGet(L_ISKEY));
     function.instruction(&Instruction::If(BlockType::Empty));
+    function.instruction(&Instruction::LocalGet(0));
+    function.instruction(&Instruction::I32Load(MemArg {
+        offset: u64::from(CONTEXT_KEY_MODE_OFFSET),
+        align: 2,
+        memory_index: 0,
+    }));
+    function.instruction(&Instruction::I32Const(KEY_MODE_DOCUMENT));
+    function.instruction(&Instruction::I32Ne);
+    function.instruction(&Instruction::If(BlockType::Empty));
     reject_sequence(function, params, FAIL_KEY);
+    function.instruction(&Instruction::End);
     function.instruction(&Instruction::End);
     function.instruction(&Instruction::LocalGet(L_LEN));
     function.instruction(&Instruction::I32Const(cap32(caps.string_bytes)));

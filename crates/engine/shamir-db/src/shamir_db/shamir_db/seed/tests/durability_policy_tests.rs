@@ -13,6 +13,8 @@ use crate::engine::table::TableConfig;
 use crate::shamir_db::SystemStoreConfig;
 use crate::ShamirDb;
 
+use crate::shamir_db::dict_scope::field_scope;
+
 fn synced_policy() -> DurabilityPolicy {
     DurabilityPolicy::new(
         WalCommitTier::Synced,
@@ -27,11 +29,15 @@ async fn commit_one(shamir: &ShamirDb, db: &str, repo: &str, table: &str) -> u64
     let mut b = Batch::new();
     b.id(1);
     b.transactional().durability(Durability::Buffered);
-    b.insert(
+    let rs = field_scope(shamir, db, repo, &["name"]).await;
+    b.scopes([rs.scope]);
+    b.try_insert(
         "ins",
         write::Insert::with_repo(repo, table).row(doc! { "name" => "widget" }),
-    );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+        &*rs.resolver,
+    )
+    .expect("fixture insert build");
+    let req = b.try_build().expect("batch request encoding");
     let resp = shamir.execute(db, &req).await.unwrap();
     resp.transaction
         .and_then(|t| t.commit_version)

@@ -319,5 +319,5 @@ async fn send(handler: &ShamirDbHandler, session: &Session, request: &DbRequest)
     let raw = Box::pin(handler.handle(session, &bytes, &conn))
         .await
         .expect("wire handler response");
-    rmp_serde::from_slice(&raw).expect("decode typed response")
+    shamir_query_types::wire::codec::wire_decode::<DbResponse>(&raw).expect("decode typed response")
 }

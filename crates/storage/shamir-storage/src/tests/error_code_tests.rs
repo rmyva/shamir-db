@@ -37,6 +37,8 @@ fn rv_types_2eb39dfd_quota_error_maps_to_wire_code() {
     assert!(message.contains("7"));
     assert!(message.contains("SHAMIR_INTERNER_MAX_NAMES"));
     assert!(message.contains("SHAMIR_INTERNER_MAX_NAME_BYTES"));
+    assert!(message.contains("SHAMIR_INTERNER_PROCESS_MAX_NAMES"));
+    assert!(message.contains("SHAMIR_INTERNER_PROCESS_MAX_NAME_BYTES"));
 
     let via_codec = DbError::from(CodecError::Interner(InternerError::QuotaExceeded {
         label: "repo-17".to_string(),
@@ -44,6 +46,22 @@ fn rv_types_2eb39dfd_quota_error_maps_to_wire_code() {
         limit: 9,
     }));
     assert_eq!(via_codec.code(), Some("interner_quota_exceeded"));
+}
+
+#[test]
+fn duplicate_key_maps_to_unique_violation_wire_code() {
+    assert_eq!(
+        DbError::DuplicateKey("email already exists".into()).code(),
+        Some("unique_violation")
+    );
+}
+
+#[test]
+fn validation_error_maps_to_wire_code() {
+    assert_eq!(
+        DbError::Validation("invalid input".into()).code(),
+        Some("validation")
+    );
 }
 
 #[tokio::test]

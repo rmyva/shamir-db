@@ -100,18 +100,18 @@ redb **40 k/s** · sled **19 k/s** · in_memory 131 k/s · cached 70 k/s · memb
 
 ```sh
 # Сырой backend (opt-0):
-CARGO_TARGET_DIR='D:/dev/rust/.cargo-target-ab-post' cargo bench \
+CARGO_TARGET_DIR='$DEV/.cargo-target-ab-post' cargo bench \
   -p shamir-storage --bench store_raw -- \
   '(sled|redb|in_memory)/(insert/single|set_many/batch/100)'
 
 # Engine tx vs non-tx (opt-0):
-CARGO_TARGET_DIR='D:/dev/rust/.cargo-target-ab-post' cargo bench \
+CARGO_TARGET_DIR='$DEV/.cargo-target-ab-post' cargo bench \
   -p shamir-engine --bench tx_pipeline -- \
   'tx_overhead/(single_insert|batch_pipeline)'
 
 # A/B через worktree:
-git worktree add -f /d/dev/rust/ab-pre  1b1e229
-git worktree add -f /d/dev/rust/ab-post f19d593
+git worktree add -f $DEV/ab-pre  1b1e229
+git worktree add -f $DEV/ab-post f19d593
 # (отдельный CARGO_TARGET_DIR на каждый worktree — иначе шумит)
 ```
 

@@ -270,6 +270,7 @@ async fn event_round_trips_through_msgpack() {
                 value: None,
             },
         ],
+        table_incarnations: Vec::new(),
     };
     let bytes = rmp_serde::to_vec(&original).unwrap();
     let decoded: ChangelogEvent = rmp_serde::from_slice(&bytes).unwrap();

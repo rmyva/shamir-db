@@ -42,7 +42,7 @@ async fn run_status(db: &ShamirDb, identity: crate::shamir_db::system_store::Dat
             },
         }),
     );
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     let error = db
         .execute("testdb", &request)
         .await
@@ -84,7 +84,7 @@ async fn run_plan(
             )],
         }),
     );
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     let error = db
         .execute("testdb", &request)
         .await
@@ -124,7 +124,7 @@ async fn run_apply(
             migration: SchemaMigrationSubmission::new(migration, checksum(migration)),
         }),
     );
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     let error = db
         .execute("testdb", &request)
         .await
@@ -169,6 +169,7 @@ async fn unknown_journal_record_version_scenario() {
         0,
         metadata.clone(),
         migration.clone(),
+        checksum(&migration),
         false,
         &context(),
     ))

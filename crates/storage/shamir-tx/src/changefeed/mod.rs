@@ -72,3 +72,4 @@ pub use repair_pending::RepairPending;
 pub(crate) use feed::core::JournalMsg;
 #[cfg(test)]
 pub(crate) use feed::core::{drain_and_persist, journal_writer_loop, GapMarker};
+pub(crate) use feed::events::written_incarnations;

@@ -1,33 +1,18 @@
 # 12 — Anti-Downgrade Decision Matrix
 
-Decision tables для resumption + listener policy. Сюда же — compromise recovery actions.
+Decision tables для reconnect + listener policy. Сюда же — compromise recovery actions.
 
-## binding_strength rules (SESSION_RESUMPTION §6.1)
+## Reconnect matrix (SESSION_RESUMPTION §5)
 
-```
-binding_strength:
-  binding_mode == 0x00 (none / plain)            → 0
-  binding_mode == 0x02 (tls_no_export browser)   → 1
-  binding_mode == 0x01 (tls_exporter)            → 2
+`binding_mode` и Origin сессии неизменны.
 
-resume reject if binding_strength(now) < binding_strength(at_auth)
-```
-
-## Cross-transport resumption matrix
-
-| at_auth (ticket) | now (resume connection) | Default | strict mode<br/>`allow_browser_ticket_upgrade=false` | strict mode<br/>`disable_plain_ticket_upgrade=true` |
-|---|---|---|---|---|
-| TLS exporter (TCP) | TLS exporter (TCP) | ✅ same tier | ✅ | ✅ |
-| TLS exporter (TCP) | TLS exporter (WSS) | ✅ cross-transport | ✅ | ✅ |
-| TLS exporter (WSS) | TLS exporter (TCP) | ✅ cross-transport | ✅ | ✅ |
-| Browser (WSS) | TLS exporter (TCP) | ✅ upgrade | ❌ rejected | ✅ |
-| Browser (WSS) | Browser (WSS) | ✅ same tier | ✅ | ✅ |
-| TLS exporter | Browser | ❌ DOWNGRADE | ❌ | ❌ |
-| TLS exporter | plain (loopback) | ❌ DOWNGRADE | ❌ | ❌ |
-| Browser | plain | ❌ DOWNGRADE | ❌ | ❌ |
-| plain (loopback) | TLS exporter | ✅ upgrade | ✅ | ❌ rejected |
-| plain | Browser | ✅ upgrade | ✅ | ❌ rejected |
-| plain | plain | ✅ same tier | ✅ | ✅ |
+| Сессия открыта | Новое соединение | Решение |
+|---|---|---|
+| `0x01` (TCP+TLS, native WSS) | `0x01` | ✅ |
+| `0x02` (browser) | `0x02`, тот же Origin | ✅ |
+| `0x02` (browser) | `0x02`, другой Origin | ❌ full login |
+| `0x00` (plain TCP, IPC) | `0x00` | ✅ |
+| любая | другой `binding_mode` | ❌ full login |
 
 ## Listener policy → binding_mode enforcement
 
@@ -51,15 +36,13 @@ resume reject if binding_strength(now) < binding_strength(at_auth)
 | `server_ed25519_priv` | 🔴 Critical | (1) Kill switch `--identity-revoked` (2) Generate new keypair (3) **Force out-of-band re-pin all clients** (4) Audit forensics |
 | `audit_chain_key` | 🟠 High | Rotate с overlap 30d. Compromised entries marked stale. Verify legacy через previous key. |
 | Audit log truncation | 🟠 High | `last_audit_*` checkpoint detects при startup → operator интервенция |
-| DB users snapshot | 🟠 High | `revokeAllUserSessions` + `revokeAllTickets` + force password rotation всем (out-of-band notification) |
+| DB users snapshot | 🟠 High | `revokeAllUserSessions` + force password rotation всем (out-of-band notification) |
 | **Полный SystemStore** | 🔴 Critical | Полный teardown: новый server_meta, fresh keys, `superuser_ever_existed = false`, force re-bootstrap |
 | Client password | 🟡 User-level | User меняет пароль (через self-service §12.5) |
 | Client `known_hosts` | 🟡 Medium | Integrity MAC спасает; иначе re-pin out-of-band |
 | Bootstrap token (в TTL) | 🟠 High (если activated) | TTL 1h спасает; alert на `bootstrap_used` event если source unexpected |
-| `ticket_key` | 🟠 High | `revokeAllTickets` (no overlap, immediate `previous=NULL`) |
-| Browser session ticket (XSS) | 🟡 Medium | One resume-then-counter-blocked. Mitigation: `kickSession` + `revokeUserTickets` |
+| Состояние браузерной сессии (XSS) | 🟡 Medium | Смена пароля или отзыв ключа (§12.4) |
 | `previous_ed25519_priv` (during overlap) | 🟠 High | Emergency rotation (`--identity-revoked`), НЕ planned. Без emergency: orphan recovery (§6.5) даёт MITM окно |
-| Backup restore (counter rollback) | 🟠 High | **MANDATORY** `--revoke-all-tickets-on-start` flag |
 
 ## Bootstrap state invariants
 
@@ -81,11 +64,10 @@ INVARIANT (always):
   (corruption recovery: never auto-bootstrap if this flag is true,
    even if users пуст — manual investigate required)
 
-REGEN STATE:
-  shamir-server --regen-bootstrap --confirm
-  → bootstrap_token_hash != NULL  (fresh token)
-  → superuser_ever_existed remains true
-  → first existing superuser unaffected (operator manual cleanup if needed)
+LOST ADMIN:
+  повторного bootstrap нет; POST-BOOTSTRAP STATE не меняется
+  → офлайн recover-superuser (root / Administrator): новый токен одной
+    учётной записи superuser, IMPLEMENTATION_GUIDE §5.6
 ```
 
 ## Identity rotation invariants
@@ -103,7 +85,6 @@ ROTATION OVERLAP:
   rotation_until_ns = now + 7 days  (set at rotation time)
   → rotateServerIdentity REJECTED (rotation_in_progress_already)
   → auth_ok includes rotation_in_progress payload (orphan recovery)
-  → resume of "previous-issued" ticket REJECTED (force re-auth)
 
 POST-OVERLAP:
   Background task at rotation_until_ns:

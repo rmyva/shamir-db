@@ -38,42 +38,18 @@ impl Wake for Noop {
 }
 
 #[test]
-fn snapshots_clear_and_drop_zeroize_each_owned_value_once() {
-    let session = Arc::new(AtomicUsize::new(0));
-    let ticket = Arc::new(AtomicUsize::new(0));
-    let mut snapshots = secrets::Snapshots::new(
-        Probe(Arc::clone(&session)),
-        Some(Probe(Arc::clone(&ticket))),
-    );
-    assert!(snapshots.session().is_some());
-    assert!(snapshots.ticket().is_some());
-    snapshots.clear();
-    assert!(snapshots.session().is_none());
-    assert!(snapshots.ticket().is_none());
-    assert_eq!(session.load(Ordering::SeqCst), 1);
-    assert_eq!(ticket.load(Ordering::SeqCst), 1);
-    drop(snapshots);
-    assert_eq!(session.load(Ordering::SeqCst), 1);
-    assert_eq!(ticket.load(Ordering::SeqCst), 1);
+fn snapshot_clear_and_drop_zeroize_the_owned_value_once() {
+    let wipes = Arc::new(AtomicUsize::new(0));
+    let mut snapshot = secrets::Snapshot::new(Probe(Arc::clone(&wipes)));
+    assert!(snapshot.get().is_some());
+    snapshot.clear();
+    assert!(snapshot.get().is_none());
+    assert_eq!(wipes.load(Ordering::SeqCst), 1);
+    drop(snapshot);
+    assert_eq!(wipes.load(Ordering::SeqCst), 1);
 
-    let snapshots = secrets::Snapshots::new(
-        Probe(Arc::clone(&session)),
-        Some(Probe(Arc::clone(&ticket))),
-    );
-    drop(snapshots);
-    assert_eq!(session.load(Ordering::SeqCst), 2);
-    assert_eq!(ticket.load(Ordering::SeqCst), 2);
-}
-
-#[test]
-fn absent_ticket_stays_absent_after_clear() {
-    let session = Arc::new(AtomicUsize::new(0));
-    let mut snapshots = secrets::Snapshots::new(Probe(Arc::clone(&session)), None);
-    assert!(snapshots.ticket().is_none());
-    snapshots.clear();
-    assert!(snapshots.session().is_none());
-    assert!(snapshots.ticket().is_none());
-    assert_eq!(session.load(Ordering::SeqCst), 1);
+    drop(secrets::Snapshot::new(Probe(Arc::clone(&wipes))));
+    assert_eq!(wipes.load(Ordering::SeqCst), 2);
 }
 
 #[test]

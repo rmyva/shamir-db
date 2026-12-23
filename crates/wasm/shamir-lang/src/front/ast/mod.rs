@@ -5,7 +5,7 @@ mod node;
 mod statement;
 mod ty;
 
-pub use expression::{BinaryOp, Expr, ExprKind, UnaryOp};
+pub use expression::{BinaryOp, Expr, ExprKind, LambdaParameter, UnaryOp};
 pub use function::{EntryKind, Function, Parameter};
 pub use ids::{ExprId, FunctionId, ParameterId, StatementId, TypeFieldId, TypeId, ValueFieldId};
 pub use node::Module;

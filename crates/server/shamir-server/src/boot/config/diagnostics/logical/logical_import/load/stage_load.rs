@@ -1,41 +1,50 @@
 //! Definitions before records: format-stamp the stage like a fresh boot,
 //! open the engine inside the stage, mint disabled identities, create the
 //! database/repositories/tables with their exported settings, then stream
-//! the records with their exact 16-byte keys in bounded batches.
+//! the records — parallel by repository (one loader worker per repository
+//! over bounded chunk channels, `load/parallel.rs`) or, when a test commit
+//! boundary is armed, through the original fully serial path, which keeps
+//! the boundary's deterministic positions. The per-record machinery lives
+//! in `load/record.rs` and is shared by both paths.
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Instant;
 
-use shamir_db::access::{principal64, Actor};
-use shamir_db::codecs::interned::common::intern_string_key;
-use shamir_db::codecs::interned::query_value_to_inner_with;
-use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
-use shamir_db::engine::table::{InternerManager, TableManager};
-use shamir_db::storage::storage_membuffer::MemBufferConfig;
+use shamir_db::access::{principal64, Actor, ResourceMeta, ResourcePath};
+use shamir_db::engine::repo::{to_mvcc_retention, BoxRepoFactory, RepoConfig};
+use shamir_db::engine::table::InternerManager;
 use shamir_db::{ShamirDb, SystemStoreConfig};
 use shamir_server_security::user_directory::FjallUserDirectory;
+use shamir_sync::backup::open_source_file;
 use shamir_sync::format_stamp::{check_data_dir, EpochPolicy, IgnoreSet, StampMode};
 use shamir_sync::replication_seed::{
-    into_query_value, verify_dump_file, DumpReader, PortableItem, RecordItem, RepositoryEngine,
-    RepositoryItem, TableItem,
+    verify_dump_file, DumpReader, PortableItem, RepositoryEngine, RepositoryItem, TableItem,
 };
-use shamir_types::types::record_id::RecordId;
 use tokio_util::sync::CancellationToken;
 
+use super::super::super::buffer_settings;
+use super::super::driver::phase;
 use super::super::error::LogicalImportError;
 use super::super::reader::CancelledRead;
 use super::super::LogicalImportArgs;
+use super::parallel;
 use super::preflight::Preflight;
-
-/// Records written between interner persist flushes. The artifact is
-/// streamed one item at a time; never a whole table in memory.
-const RECORDS_PER_FLUSH: u32 = 500;
+use super::record::{self, CommitBoundary, LoadContext};
 
 pub(crate) struct Loaded {
     pub(crate) home: ShamirDb,
     pub(crate) db_name: String,
     /// Minted identity name → principal64 catalogue owner id.
     pub(crate) owner_ids: BTreeMap<String, u64>,
+    /// Records written during the streaming record-load phase.
+    pub(crate) records: u64,
+    /// `commit_tx` batch commits issued by the record-load stage.
+    pub(crate) tx_commits: u64,
+    /// Highest staged bytes observed at any flush decision point.
+    pub(crate) peak_staged_bytes: u64,
+    /// Peak of projected bytes held in producer-side repository buffers.
+    pub(crate) peak_unsent_bytes: u64,
 }
 
 /// The staged directory must look like a fresh server data dir: the same
@@ -48,10 +57,13 @@ pub(crate) async fn run(
     pf: &Preflight,
     args: &LogicalImportArgs,
     cancel: &CancellationToken,
+    boundary: Option<CommitBoundary>,
+    fault: Option<String>,
 ) -> Result<Loaded, LogicalImportError> {
     if cancel.is_cancelled() {
         return Err(LogicalImportError::Cancelled);
     }
+    let init_started = Instant::now();
     check_data_dir(
         stage,
         StampMode::Writer,
@@ -64,7 +76,13 @@ pub(crate) async fn run(
         .map_err(|e| load(format!("cannot open the staged engine: {e}")))?;
     let user_dir = FjallUserDirectory::open(stage.join("users"))
         .map_err(|e| load(format!("cannot open the staged user directory: {e}")))?;
+    phase(
+        "init",
+        init_started,
+        &format!("identities={}", pf.identities.len()),
+    );
 
+    let definitions_started = Instant::now();
     let mut owner_ids = BTreeMap::new();
     let mut user_ids = BTreeMap::new();
     for name in pf.identities.keys() {
@@ -92,13 +110,57 @@ pub(crate) async fn run(
         let owner = actor_for(item.owner.as_deref(), &user_ids)?;
         create_table(&home, &db_name, item, owner).await?;
     }
-    load_records(&home, &db_name, artifact, cancel).await?;
+    restore_access(&home, &db_name, pf, &user_ids).await?;
+    phase(
+        "definitions",
+        definitions_started,
+        &format!(
+            "repositories={} tables={} access_settings={}",
+            pf.repos.len(),
+            pf.tables.len(),
+            pf.access.len()
+        ),
+    );
+    let cap_bytes = boundary
+        .as_ref()
+        .filter(|boundary| boundary.is_armed())
+        .map_or(record::RECORD_TX_MAX_BYTES, |boundary| boundary.cap_bytes());
+    let (records, interners, tx_commits, peak_staged_bytes, peak_unsent_bytes) = load_records(
+        &home,
+        &db_name,
+        artifact,
+        cancel,
+        boundary.as_ref(),
+        cap_bytes,
+        fault,
+    )
+    .await?;
+
+    let persist_started = Instant::now();
+    for (repo, interner) in &interners {
+        interner
+            .persist()
+            .await
+            .map_err(|e| load(format!("cannot persist interner for '{repo}': {e}")))?;
+    }
+    phase(
+        "interner_persist",
+        persist_started,
+        &format!("repos={}", interners.len()),
+    );
+
+    let reverify_started = Instant::now();
     verify_input_unchanged(artifact, pf).await?;
+    phase("input_reverify", reverify_started, "");
 
     Ok(Loaded {
         home,
         db_name,
         owner_ids,
+        records,
+        tx_commits,
+        peak_staged_bytes,
+        peak_unsent_bytes,
     })
 }
 
@@ -117,6 +179,57 @@ fn actor_for(
             Ok(Actor::User(principal64(*user_id)))
         }
     }
+}
+
+/// Exported modes and server-wide access entries. Runs once every definition
+/// exists, so no restored restriction can block the load.
+async fn restore_access(
+    home: &ShamirDb,
+    db_name: &str,
+    pf: &Preflight,
+    user_ids: &BTreeMap<String, [u8; 16]>,
+) -> Result<(), LogicalImportError> {
+    let database = &pf.database;
+    let mut definitions = vec![(
+        ResourcePath::database(db_name),
+        &database.owner,
+        database.mode,
+    )];
+    for item in pf.repos.values() {
+        let path = ResourcePath::store(db_name, &item.name);
+        definitions.push((path, &item.owner, item.mode));
+    }
+    for item in pf.tables.values() {
+        let path = ResourcePath::table(db_name, &item.repository, &item.name);
+        definitions.push((path, &item.owner, item.mode));
+    }
+    for (path, owner, mode) in definitions {
+        let owner = actor_for(owner.as_deref(), user_ids)?;
+        // Creation already stored the private default.
+        let created = ResourceMeta::owned_enforced(owner);
+        if mode != created.mode {
+            set_meta(home, &path, ResourceMeta { mode, ..created }).await?;
+        }
+    }
+    for setting in &pf.access {
+        let meta = ResourceMeta {
+            owner: actor_for(setting.owner.as_deref(), user_ids)?,
+            group: None,
+            mode: setting.mode,
+        };
+        set_meta(home, &setting.path(), meta).await?;
+    }
+    Ok(())
+}
+
+async fn set_meta(
+    home: &ShamirDb,
+    path: &ResourcePath,
+    meta: ResourceMeta,
+) -> Result<(), LogicalImportError> {
+    home.set_resource_meta(path, &meta)
+        .await
+        .map_err(|e| load(format!("cannot restore the access entry of {path}: {e}")))
 }
 
 async fn create_repo(
@@ -182,121 +295,158 @@ async fn create_table(
                 item.repository, item.name
             ))
         })?;
-    let Some(ttl) = item.buffer_ttl_ms else {
+    // Before the records load, so that they are written under the policy.
+    if let Some(retention) = &item.retention {
+        table
+            .set_retention(to_mvcc_retention(retention))
+            .await
+            .map_err(|e| {
+                load(format!(
+                    "cannot set history retention for '{}/{}': {e}",
+                    item.repository, item.name
+                ))
+            })?;
+    }
+    let Some(buffer) = buffer_settings::from_dump(item.buffer_ttl_ms, item.buffer_settings)
+        .map_err(|e| load(format!("table '{}/{}': {e}", item.repository, item.name)))?
+    else {
         return Ok(());
     };
-    table
-        .set_buffer_config(&MemBufferConfig {
-            ttl_ms: Some(ttl),
-            ..MemBufferConfig::default()
-        })
-        .await
-        .map_err(|e| {
-            load(format!(
-                "cannot set buffer TTL for '{}/{}': {e}",
-                item.repository, item.name
-            ))
-        })
+    table.set_buffer_config(&buffer).await.map_err(|e| {
+        load(format!(
+            "cannot set the buffer configuration for '{}/{}': {e}",
+            item.repository, item.name
+        ))
+    })
 }
 
-/// Stream the Records section through `TableManager::set` with the exact
-/// exported 16-byte raw key and the converted value.
+/// Stream the Records section through `TableManager::set_tx` inside one
+/// per-repo transaction per [`record::RECORDS_PER_TX`] records or
+/// [`record::RECORD_TX_MAX_BYTES`] staged bytes, carrying the exact exported
+/// 16-byte raw key and the converted value. Parallel mode (no armed test
+/// boundary) runs a fixed pool of loader workers (see
+/// `parallel::MAX_LOADER_WORKERS`); the armed-boundary mode
+/// keeps the fully serial path for deterministic positions. Returns the
+/// record count, the per-repo interners (their final persist runs in `run`)
+/// and the attempt's commit/peak counters. Prints the `record_load` phase
+/// line on BOTH success and failure/cancel exit paths.
 async fn load_records(
     home: &ShamirDb,
     db_name: &str,
     artifact: &Path,
     cancel: &CancellationToken,
-) -> Result<(), LogicalImportError> {
+    boundary: Option<&CommitBoundary>,
+    cap_bytes: u64,
+    fault: Option<String>,
+) -> Result<(u64, BTreeMap<String, InternerManager>, u64, u64, u64), LogicalImportError> {
+    let started = Instant::now();
+    let armed = boundary.is_some_and(|boundary| boundary.is_armed());
+    let (result, serial_stats) = if armed {
+        let mut context = LoadContext::new(boundary, cap_bytes);
+        let result = load_records_serial(home, db_name, artifact, cancel, &mut context)
+            .await
+            .map(|(records, interners)| {
+                (
+                    records,
+                    interners,
+                    context.stats.tx_commits,
+                    context.stats.peak_staged_bytes,
+                    0,
+                )
+            });
+        let stats = (
+            context.stats.records,
+            context.stats.tx_commits,
+            context.stats.peak_staged_bytes,
+            0,
+            0,
+        );
+        (result, stats)
+    } else {
+        let result = parallel::run(home, db_name, artifact, cancel, cap_bytes, fault)
+            .await
+            .map(|load| {
+                (
+                    load.records,
+                    load.interners,
+                    load.tx_commits,
+                    load.peak_staged_bytes,
+                    load.peak_unsent_bytes,
+                )
+            });
+        (result, (0, 0, 0, 0, 0))
+    };
+    let (outcome, records, commits, peak_bytes, peak_unsent_bytes) = match &result {
+        Ok((records, _, commits, peak, unsent)) => ("ok", *records, *commits, *peak, *unsent),
+        Err(LogicalImportError::Cancelled) => (
+            "cancelled",
+            serial_stats.0,
+            serial_stats.1,
+            serial_stats.2,
+            serial_stats.3,
+        ),
+        Err(_) => (
+            "error",
+            serial_stats.0,
+            serial_stats.1,
+            serial_stats.2,
+            serial_stats.3,
+        ),
+    };
+    phase(
+        "record_load",
+        started,
+        &format!(
+            "records={} commits={} peak_bytes={} peak_unsent_bytes={} outcome={} mode={}",
+            records,
+            commits,
+            peak_bytes,
+            peak_unsent_bytes,
+            outcome,
+            if armed { "serial" } else { "parallel" }
+        ),
+    );
+    result
+}
+
+/// The original fully serial record-load path, retained for the armed test
+/// commit boundary: one artifact cursor, one shared context, deterministic
+/// commit positions.
+async fn load_records_serial(
+    home: &ShamirDb,
+    db_name: &str,
+    artifact: &Path,
+    cancel: &CancellationToken,
+    context: &mut LoadContext<'_>,
+) -> Result<(u64, BTreeMap<String, InternerManager>), LogicalImportError> {
     let db = home
         .get_db(db_name)
         .ok_or_else(|| load("database disappeared during load".to_string()))?;
-    let file = std::fs::File::open(artifact)?;
+    let file = open_source_file(artifact)?;
     let mut reader = DumpReader::new(CancelledRead::new(file, cancel.clone()))
-        .map_err(|e| artifact_err(e, cancel))?;
-    let mut tables: BTreeMap<String, TableManager> = BTreeMap::new();
-    let mut interners: BTreeMap<String, InternerManager> = BTreeMap::new();
-    let mut pending: BTreeMap<String, u32> = BTreeMap::new();
-    while let Some(item) = reader.next_item().map_err(|e| artifact_err(e, cancel))? {
-        let PortableItem::Record(record) = item else {
-            continue;
-        };
-        load_record(&db, record, &mut tables, &mut interners, &mut pending).await?;
+        .map_err(|e| record::artifact_err(e, cancel))?;
+    let mut caches = record::LoadCaches::default();
+    loop {
+        let started = Instant::now();
+        let result = reader.next_item();
+        context.timings.read_ms += started.elapsed();
+        match result.map_err(|e| record::artifact_err(e, cancel))? {
+            Some(PortableItem::Record(record)) => {
+                record::load_record(&db, record, &mut caches, cancel, context).await?;
+            }
+            Some(_) => continue,
+            None => break,
+        }
     }
-    for (repo, interner) in &interners {
-        interner
-            .persist()
-            .await
-            .map_err(|e| load(format!("cannot persist interner for '{repo}': {e}")))?;
+    let repos: Vec<String> = caches.txs.keys().cloned().collect();
+    for name in repos {
+        record::commit_remaining(&name, &mut caches, context, cancel).await?;
     }
-    Ok(())
+    Ok((context.stats.records, caches.interners))
 }
 
-async fn load_record(
-    db: &shamir_db::engine::db_instance::db_instance::DbInstance,
-    record: RecordItem,
-    tables: &mut BTreeMap<String, TableManager>,
-    interners: &mut BTreeMap<String, InternerManager>,
-    pending: &mut BTreeMap<String, u32>,
-) -> Result<(), LogicalImportError> {
-    let key: [u8; 16] = record.raw_key.try_into().map_err(|_| {
-        load(format!(
-            "record key for '{}/{}' is not 16 bytes",
-            record.repository, record.table
-        ))
-    })?;
-    let value = into_query_value(record.value)
-        .map_err(|e| load(format!("record value cannot be converted: {e}")))?;
-    let repo_interner = match interners.get(&record.repository) {
-        Some(cached) => cached.clone(),
-        None => {
-            let repo = db
-                .get_repo(&record.repository)
-                .ok_or_else(|| load(format!("repository '{}' disappeared", record.repository)))?;
-            let manager = repo.repo_interner().await.map_err(|e| {
-                load(format!(
-                    "cannot open interner for '{}': {e}",
-                    record.repository
-                ))
-            })?;
-            interners.insert(record.repository.clone(), manager.clone());
-            manager
-        }
-    };
-    let interner = repo_interner
-        .get()
-        .await
-        .map_err(|e| load(format!("cannot load interner: {e}")))?;
-    let inner = query_value_to_inner_with(&value, &|key| intern_string_key(interner, key))
-        .map_err(|e| load(format!("record value cannot be interned: {e}")))?;
-    let table_key = format!("{}/{}", record.repository, record.table);
-    let table = match tables.get(&table_key) {
-        Some(cached) => cached.clone(),
-        None => {
-            let manager = db
-                .get_table(&record.repository, &record.table)
-                .await
-                .map_err(|e| load(format!("cannot open table '{table_key}': {e}")))?;
-            tables.insert(table_key.clone(), manager.clone());
-            manager
-        }
-    };
-    // The raw-key set path bypasses the query builder by design: a keyed
-    // upsert must carry the exact 16-byte record id, which no query
-    // construction can express.
-    table
-        .set(RecordId(key), &inner)
-        .await
-        .map_err(|e| load(format!("cannot write record: {e}")))?;
-    let count = pending.entry(record.repository.clone()).or_insert(0);
-    *count += 1;
-    if *count >= RECORDS_PER_FLUSH {
-        repo_interner
-            .persist()
-            .await
-            .map_err(|e| load(format!("cannot persist interner: {e}")))?;
-        *count = 0;
-    }
-    Ok(())
+fn load(message: String) -> LogicalImportError {
+    LogicalImportError::Load(message)
 }
 
 /// Re-read and re-hash the whole input after loading; any drift from the
@@ -311,19 +461,4 @@ async fn verify_input_unchanged(artifact: &Path, pf: &Preflight) -> Result<(), L
         return Err(LogicalImportError::InputChanged);
     }
     Ok(())
-}
-
-fn load(message: String) -> LogicalImportError {
-    LogicalImportError::Load(message)
-}
-
-fn artifact_err(
-    e: shamir_sync::replication_seed::SeedError,
-    cancel: &CancellationToken,
-) -> LogicalImportError {
-    if cancel.is_cancelled() {
-        LogicalImportError::Cancelled
-    } else {
-        LogicalImportError::Artifact(e)
-    }
 }

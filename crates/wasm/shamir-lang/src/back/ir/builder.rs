@@ -8,6 +8,7 @@ use crate::back::ir::module::IrFunction;
 use crate::back::ir::module::IrLimits;
 use crate::back::ir::module::IrModule;
 use crate::back::ir::ops::cell_tag;
+use crate::back::ir::ops::inst_operands_mut;
 use crate::back::ir::ops::BlockKind;
 use crate::back::ir::ops::InstKind;
 use crate::back::ir::ops::Terminator;
@@ -79,6 +80,21 @@ fn shape_key(shape: &EqShape) -> String {
     render(shape, 0, &mut key);
     key
 }
+
+/// Arena position of every appended id once the blocks are concatenated.
+fn arena_positions(blocks: &[PendingBlock], inst_len: u32) -> Result<Vec<u32>, IrError> {
+    let mut positions = vec![0u32; inst_len as usize];
+    let mut next = 0u32;
+    for (id, _) in blocks.iter().flat_map(|block| &block.insts) {
+        let slot = positions
+            .get_mut(*id as usize)
+            .ok_or(IrError::Internal(E_NODE_ID))?;
+        *slot = next;
+        next = next.checked_add(1).ok_or(IrError::Internal(E_NODE_ID))?;
+    }
+    Ok(positions)
+}
+
 /// Builder failure; `LimitExceeded` always carries the `B001` code.
 #[derive(Debug, Error)]
 pub enum IrError {
@@ -91,16 +107,20 @@ pub enum IrError {
     },
     #[error("internal invariant: {0}")]
     Internal(&'static str),
+    /// A function that does not fit the stack; `message` names it (`B001`).
+    #[error("{message}")]
+    Stack { message: String, span: Span },
 }
 
 /// Block under construction; converted to `IrBlock` at `finish_function`.
 /// Each block OWNS its instruction list; starts are assigned at
-/// `finish_function` (concatenation of the per-block lists in block order),
-/// so tiling always matches the block append order regardless of the order
-/// in which blocks were opened and filled.
+/// `finish_function` (concatenation of the per-block lists in block order).
+/// Blocks may be filled in any order: the ids `append` handed out are
+/// renumbered to the arena positions there.
 struct PendingBlock {
     kind: BlockKind,
-    insts: Vec<Inst>,
+    /// `(id handed out by `append`, instruction)`.
+    insts: Vec<(u32, Inst)>,
     region: Option<u32>,
     terminator: Option<Terminator>,
 }
@@ -206,14 +226,14 @@ impl<'b> IrBuilder<'b> {
         let function = self.current.as_mut().ok_or(IrError::Internal(E_APPEND))?;
         let id =
             u32::try_from(function.inst_len as usize).map_err(|_| IrError::Internal(E_NODE_ID))?;
-        // The inst is owned by its CURRENT block; the arena is assembled by
-        // concatenation in `finish_function`, so the id stays the global index.
+        // The inst is owned by its CURRENT block; `finish_function` maps this
+        // append-order id to the position of the inst in the arena.
         let block = function.current.ok_or(IrError::Internal(E_APPEND))?;
         let pending = function
             .blocks
             .get_mut(block as usize)
             .ok_or(IrError::Internal(E_BLOCK))?;
-        pending.insts.push(Inst { kind, span });
+        pending.insts.push((id, Inst { kind, span }));
         function.inst_len = function
             .inst_len
             .checked_add(1)
@@ -294,49 +314,36 @@ impl<'b> IrBuilder<'b> {
         Ok(())
     }
 
-    /// Terminates the current block with a conditional branch whose THEN
-    /// target is known but whose ELSE target is not; `patch_branch_if`
-    /// names it before the function finishes.
-    pub fn terminate_branch_if_then(&mut self, cond: InstId, then: BlockId) -> Result<(), IrError> {
-        self.terminate(Terminator::BranchIf {
-            cond,
-            then,
-            else_: BlockId(PENDING_BRANCH_TARGET),
-        })
-    }
-
     pub fn terminate_branch_if(
         &mut self,
         cond: InstId,
         then: BlockId,
         else_: BlockId,
+        join: Option<BlockId>,
     ) -> Result<(), IrError> {
-        self.terminate(Terminator::BranchIf { cond, then, else_ })
-    }
-
-    /// Names the else target of one pending conditional-branch terminator.
-    pub fn patch_branch_if(&mut self, block: BlockId, else_target: BlockId) -> Result<(), IrError> {
-        let function = self
-            .current
-            .as_mut()
-            .ok_or(IrError::Internal(E_NO_FUNCTION))?;
-        let pending = function
-            .blocks
-            .get_mut(block.index())
-            .ok_or(IrError::Internal(E_BLOCK))?;
-        match &pending.terminator {
-            Some(Terminator::BranchIf { else_, .. }) if else_.0 == PENDING_BRANCH_TARGET => {}
-            _ => return Err(IrError::Internal("patch on a non-pending branch if")),
-        }
-        let Some(Terminator::BranchIf { cond, then, .. }) = pending.terminator.take() else {
-            return Err(IrError::Internal("patch on a non-pending branch if"));
-        };
-        pending.terminator = Some(Terminator::BranchIf {
+        self.terminate(Terminator::BranchIf {
             cond,
             then,
-            else_: else_target,
-        });
-        Ok(())
+            else_,
+            join,
+        })
+    }
+
+    pub fn terminate_loop_test(
+        &mut self,
+        cond: InstId,
+        exit_on: bool,
+        body: BlockId,
+        exit: BlockId,
+        latch: Option<BlockId>,
+    ) -> Result<(), IrError> {
+        self.terminate(Terminator::LoopTest {
+            cond,
+            exit_on,
+            body,
+            exit,
+            latch,
+        })
     }
 
     pub fn terminate_unreachable(&mut self) -> Result<(), IrError> {
@@ -356,26 +363,32 @@ impl<'b> IrBuilder<'b> {
         if function.blocks.is_empty() {
             return Err(IrError::Internal("finish_function without blocks"));
         }
+        let renumbered = arena_positions(&function.blocks, function.inst_len)?;
+        let renumber = |id: &mut InstId| {
+            if let Some(position) = renumbered.get(id.0 as usize) {
+                id.0 = *position;
+            }
+        };
         let mut start = 0u32;
         let mut blocks = Vec::with_capacity(function.blocks.len());
         let mut insts = Vec::new();
         for pending in function.blocks {
-            let terminator = match pending.terminator {
+            let mut terminator = match pending.terminator {
                 Some(Terminator::Branch(target)) if target.0 == PENDING_BRANCH_TARGET => {
                     return Err(IrError::Internal(
                         "finish_function with an unresolved pending branch",
                     ));
                 }
-                Some(Terminator::BranchIf { then, else_, .. })
-                    if then.0 == PENDING_BRANCH_TARGET || else_.0 == PENDING_BRANCH_TARGET =>
-                {
-                    return Err(IrError::Internal(
-                        "finish_function with an unresolved pending branch if",
-                    ));
-                }
                 Some(terminator) => terminator,
                 None => return Err(IrError::Internal("finish_function with unterminated block")),
             };
+            match &mut terminator {
+                Terminator::Return(Some(value)) | Terminator::TrapCell(value) => renumber(value),
+                Terminator::BranchIf { cond, .. } | Terminator::LoopTest { cond, .. } => {
+                    renumber(cond)
+                }
+                Terminator::Return(None) | Terminator::Branch(_) | Terminator::Unreachable => {}
+            }
             let count =
                 u32::try_from(pending.insts.len()).map_err(|_| IrError::Internal(E_NODE_ID))?;
             blocks.push(IrBlock {
@@ -385,7 +398,10 @@ impl<'b> IrBuilder<'b> {
                 terminator,
                 region: pending.region,
             });
-            insts.extend(pending.insts);
+            for (_, mut inst) in pending.insts {
+                inst_operands_mut(&mut inst.kind, renumber);
+                insts.push(inst);
+            }
             start = start
                 .checked_add(count)
                 .ok_or(IrError::Internal(E_NODE_ID))?;
@@ -551,6 +567,7 @@ impl<'b> IrBuilder<'b> {
             functions: self.functions,
             entry: 0,
             entry_is_validator: false,
+            recursive_functions: Vec::new(),
             static_bytes: self.static_bytes,
             eq_shapes: shape_values,
             type_nodes: Vec::new(),

@@ -93,7 +93,7 @@ Cover at least these scenarios (both languages):
   `assertServerBinaryFresh` — if it flags staleness due to only test-file
   changes (not real server-code changes), you may need to rebuild the
   release server binary once:
-  `CARGO_TARGET_DIR=D:/dev/rust/.cargo-target cargo build --release -p shamir-server`
+  `CARGO_TARGET_DIR=$DEV/.cargo-target cargo build --release -p shamir-server`
   (use forward slashes — a known Git-Bash backslash-escaping bug creates a
   stray `devrust.cargo-target` directory in the repo root otherwise; if it
   appears anyway, delete it before finishing, never commit it).

@@ -23,12 +23,14 @@ use zeroize::Zeroizing;
 
 use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl;
+use shamir_client::builder::dict::FieldResolver;
 use shamir_client::builder::doc;
 use shamir_client::builder::filter::gte;
-use shamir_client::builder::val::{cond, switch_case};
+use shamir_client::builder::val::{cond, switch_case, NavStepInput};
 use shamir_client::builder::write::insert;
 use shamir_client::builder::Query;
 use shamir_client::{Client, ConnectOptions};
+use shamir_query_types::read::OpSlot;
 
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
@@ -47,7 +49,6 @@ fn fast_kdf() -> KdfConfig {
 fn make_config(temp: &TempDir) -> Config {
     let data_dir: PathBuf = temp.path().to_path_buf();
     Config {
-        tokens: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -57,6 +58,7 @@ fn make_config(temp: &TempDir) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: fast_kdf(),
         argon2_concurrent_max: 4,
         listeners: vec![ListenerConfig {
@@ -66,7 +68,7 @@ fn make_config(temp: &TempDir) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -129,7 +131,7 @@ async fn boot() -> (
 /// Creates db `conddb` with repo `main` / table `users`, ready for DML.
 async fn make_db(client: &Client) {
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(0);
     mk_db.create_db("mk", ddl::create_db("conddb"));
     client
         .execute("default", mk_db.build())
@@ -137,7 +139,7 @@ async fn make_db(client: &Client) {
         .expect("create db");
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(0);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("users").repo("main"));
     client
@@ -149,11 +151,17 @@ async fn make_db(client: &Client) {
 /// The canonical vip/regular/newbie `switch_case` classification, mirrored
 /// from the `switch_case()` docstring example: `score >= 100 -> "vip"`,
 /// `score >= 50 -> "regular"`, else `"newbie"`.
-fn tier_switch_case() -> shamir_query_types::filter::FilterValue {
+fn tier_switch_case(dict: &dyn FieldResolver) -> shamir_query_types::filter::FilterValue {
     switch_case(
         vec![
-            (gte("score", 100_i64), "vip".into()),
-            (gte("score", 50_i64), "regular".into()),
+            (
+                gte(dict, "score", 100_i64).expect("score resolves"),
+                "vip".into(),
+            ),
+            (
+                gte(dict, "score", 50_i64).expect("score resolves"),
+                "regular".into(),
+            ),
         ],
         "newbie",
     )
@@ -168,10 +176,11 @@ fn tier_switch_case() -> shamir_query_types::filter::FilterValue {
 async fn switch_case_where_filter_classifies_records_over_real_wire() {
     let (handle, client, _password) = boot().await;
     make_db(&client).await;
+    let dict = crate::util::field_dict(&client, "conddb", "main", &["name", "score", "tier"]).await;
 
     let mut b = Batch::new();
-    b.id("seed");
-    b.insert(
+    b.id(0);
+    b.try_insert(
         "ins",
         insert("users").rows([
             doc! { "name" => "alice", "score" => 120_i64, "tier" => "vip" },
@@ -179,21 +188,36 @@ async fn switch_case_where_filter_classifies_records_over_real_wire() {
             doc! { "name" => "carol", "score" => 10_i64, "tier" => "newbie" },
             doc! { "name" => "dave", "score" => 120_i64, "tier" => "regular" },
         ]),
-    );
-    client.execute("conddb", b.build()).await.expect("seed");
+        &dict,
+    )
+    .unwrap();
+    client
+        .execute_with_touch("conddb", b.build())
+        .await
+        .expect("seed");
 
     // WHERE tier == switch_case(score >= 100 -> vip, score >= 50 -> regular,
     // else newbie): the record's OWN `tier` field must match the tier
     // computed from its OWN `score` field to pass the filter.
     let mut q = Batch::new();
-    q.id("rd");
-    q.query(
-        "rd",
-        Query::from("users").where_eq("tier", tier_switch_case()),
-    );
-    let resp = client.execute("conddb", q.build()).await.expect("read");
+    q.id(0);
+    let rd_handle = q
+        .try_query(
+            "rd",
+            Query::from("users")
+                .with_scope(dict.clone())
+                .where_eq("tier", tier_switch_case(&dict)),
+        )
+        .unwrap();
+    let resp = client
+        .execute_with_touch("conddb", q.build())
+        .await
+        .expect("read");
 
-    let rd = resp.results.get("rd").expect("rd alias");
+    let rd = resp
+        .results
+        .get(&OpSlot(rd_handle.slot()))
+        .expect("rd slot");
     let mut names: Vec<&str> = rd
         .records
         .iter()
@@ -228,39 +252,62 @@ async fn switch_case_where_filter_classifies_records_over_real_wire() {
 async fn nested_three_level_cond_evaluates_correctly_over_real_wire() {
     let (handle, client, _password) = boot().await;
     make_db(&client).await;
+    let dict = crate::util::field_dict(&client, "conddb", "main", &["name", "score", "tier"]).await;
 
     let mut b = Batch::new();
-    b.id("seed");
-    b.insert(
+    b.id(0);
+    b.try_insert(
         "ins",
         insert("users").rows([
             doc! { "name" => "eve", "score" => 200_i64, "tier" => "vip" },
             doc! { "name" => "frank", "score" => 60_i64, "tier" => "regular" },
             doc! { "name" => "grace", "score" => 5_i64, "tier" => "newbie" },
         ]),
-    );
-    client.execute("conddb", b.build()).await.expect("seed");
+        &dict,
+    )
+    .unwrap();
+    client
+        .execute_with_touch("conddb", b.build())
+        .await
+        .expect("seed");
 
     // Hand-nested 3-level $cond, structurally identical to switch_case's
     // output but built via cond(cond(cond(...))) directly, to prove the
     // engine's recursive evaluator handles arbitrary nesting depth, not
     // just the sugar-generated shape.
     let nested = cond(
-        gte("score", 100_i64),
+        gte(&dict, "score", 100_i64).expect("score resolves"),
         "vip",
         cond(
-            gte("score", 50_i64),
+            gte(&dict, "score", 50_i64).expect("score resolves"),
             "regular",
-            cond(gte("score", 1_i64), "newbie", "unranked"),
+            cond(
+                gte(&dict, "score", 1_i64).expect("score resolves"),
+                "newbie",
+                "unranked",
+            ),
         ),
     );
 
     let mut q = Batch::new();
-    q.id("rd");
-    q.query("rd", Query::from("users").where_eq("tier", nested));
-    let resp = client.execute("conddb", q.build()).await.expect("read");
+    q.id(0);
+    let rd_handle = q
+        .try_query(
+            "rd",
+            Query::from("users")
+                .with_scope(dict.clone())
+                .where_eq("tier", nested),
+        )
+        .unwrap();
+    let resp = client
+        .execute_with_touch("conddb", q.build())
+        .await
+        .expect("read");
 
-    let rd = resp.results.get("rd").expect("rd alias");
+    let rd = resp
+        .results
+        .get(&OpSlot(rd_handle.slot()))
+        .expect("rd slot");
     let mut names: Vec<&str> = rd
         .records
         .iter()
@@ -300,28 +347,38 @@ async fn nested_three_level_cond_evaluates_correctly_over_real_wire() {
 async fn cond_branch_referencing_prior_query_result_over_real_wire() {
     let (handle, client, _password) = boot().await;
     make_db(&client).await;
+    let dict = crate::util::field_dict(&client, "conddb", "main", &["name", "score", "tier"]).await;
 
     let mut b = Batch::new();
-    b.id("seed");
-    b.insert(
+    b.id(0);
+    b.try_insert(
         "ins",
         insert("users").rows([
             doc! { "name" => "heidi", "score" => 100_i64, "tier" => "vip" },
             doc! { "name" => "ivan", "score" => 30_i64, "tier" => "newbie" },
         ]),
-    );
-    client.execute("conddb", b.build()).await.expect("seed");
+        &dict,
+    )
+    .unwrap();
+    client
+        .execute_with_touch("conddb", b.build())
+        .await
+        .expect("seed");
 
     // Batch: first query fetches heidi's tier value ("vip"). Second query's
     // WHERE-filter uses a $cond whose `then` branch is a $query reference to
     // that first query's result — i.e. the condition's THEN value is only
     // known after the batch planner resolves the cross-query data edge.
     let mut q = Batch::new();
-    q.id("cross");
-    let threshold = q.query(
-        "threshold_lookup",
-        Query::from("users").where_eq("name", "heidi"),
-    );
+    q.id(0);
+    let threshold = q
+        .try_query(
+            "threshold_lookup",
+            Query::from("users")
+                .with_scope(dict.clone())
+                .where_eq("name", "heidi"),
+        )
+        .unwrap();
 
     // WHERE tier == cond(score >= 100, <tier of heidi row>, "newbie")
     // For heidi (score=100, tier="vip"): cond evaluates to
@@ -329,24 +386,37 @@ async fn cond_branch_referencing_prior_query_result_over_real_wire() {
     // For ivan (score=30, tier="newbie"): cond evaluates to the literal
     // "newbie", which equals ivan's own tier -> he matches too.
     let cross_cond = cond(
-        gte("score", 100_i64),
-        threshold.first().field("tier"),
+        gte(&dict, "score", 100_i64).expect("score resolves"),
+        threshold
+            .first()
+            .field(&dict, [NavStepInput::Key("tier".into())])
+            .expect("tier resolves"),
         "newbie",
     );
 
     // Explicit `after` is redundant now (the $query ref inside $cond is
     // correctly auto-detected as a DataFlow dependency, #642) but kept for
     // clarity/defense-in-depth ordering.
-    let rd = q.query_after(
-        "rd",
-        Query::from("users").where_eq("tier", cross_cond),
-        &[&threshold],
-    );
-    let _ = &rd;
+    let rd_handle = q
+        .try_query_after(
+            "rd",
+            Query::from("users")
+                .with_scope(dict.clone())
+                .where_eq("tier", cross_cond),
+            &[&threshold],
+        )
+        .unwrap();
+    let _ = &rd_handle;
 
-    let resp = client.execute("conddb", q.build()).await.expect("cross");
+    let resp = client
+        .execute_with_touch("conddb", q.build())
+        .await
+        .expect("cross");
 
-    let rd = resp.results.get("rd").expect("rd alias");
+    let rd = resp
+        .results
+        .get(&OpSlot(rd_handle.slot()))
+        .expect("rd slot");
     let mut names: Vec<&str> = rd
         .records
         .iter()

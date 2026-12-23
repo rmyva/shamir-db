@@ -53,12 +53,24 @@ async fn create_profile_and_subscription(shamir: &ShamirDb) {
     );
     b.op("sub", subscription("sub", "tcp://peer:9000", "pub", "prof"));
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
+}
+
+/// Numeric `FieldTarget` for one field spelling in the store dictionary
+/// (the field-ID wire carries ids only).
+fn numeric_target(
+    interner: &shamir_types::core::interner::Interner,
+    field: &str,
+) -> shamir_query_types::read::FieldTarget {
+    let key = interner
+        .get_ind(field)
+        .unwrap_or_else(|| panic!("field {field:?} not interned in the store dictionary"));
+    let id = shamir_query_types::read::FieldId::new(key.id()).expect("nonzero field id");
+    shamir_query_types::read::FieldTarget::Source(
+        shamir_query_types::read::IdPath::new(vec![id]).expect("nonempty path"),
+    )
 }
 
 /// Raw read of one subscription row (mirrors
@@ -69,11 +81,12 @@ async fn subscription_row(shamir: &ShamirDb, name: &str) -> QueryValue {
     let interner = table.interner_for_test().get().await.unwrap();
     let refs = crate::types::common::new_map();
     let ctx = crate::query::filter::FilterContext::new(interner, &refs);
+    let target = numeric_target(interner, "name");
     table
         .read(
             &crate::query::read::ReadQuery::new("subscriptions").filter(
                 crate::query::filter::Filter::Eq {
-                    field: vec!["name".to_string()],
+                    field: target,
                     value: crate::query::filter::FilterValue::String(name.to_string()),
                 },
             ),
@@ -122,10 +135,7 @@ async fn pause_flush_failure_leaves_live_row_paused_and_lease_invalid() {
     b.try_op("pause", alter_subscription("sub").pause())
         .unwrap();
     let err = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap_err();
     assert!(

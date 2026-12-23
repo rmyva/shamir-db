@@ -13,8 +13,19 @@ thread_local! {
     static FAIL_NEXT_REVERSE_SET: Cell<bool> = const { Cell::new(false) };
 }
 
-use super::quota::{QuotaCounters, QuotaRejection};
+use super::quota::{
+    process_interner_budget, process_resident_bytes, resident_name_cost, ProcessInternerBudget,
+    QuotaCounters, QuotaRejection, MAX_REGISTRATION_NAME_BYTES, MAX_REPO_REGISTRATION_BYTES,
+    MAX_REPO_REGISTRATION_NAMES,
+};
 use super::{InternerError, InternerKey, InternerQuota, TouchInd, UserKey};
+
+/// Complete reverse-spine dictionary view captured at one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictionarySnapshot {
+    pub entries: Vec<(InternerKey, UserKey)>,
+    pub watermark: u64,
+}
 
 /// A thread-safe, two-way map for interning strings into compact binary IDs.
 ///
@@ -96,6 +107,8 @@ pub struct Interner {
     /// message names the repository (empty for scratch/new interners).
     quota_label: String,
     counters: QuotaCounters,
+    /// Process-wide budget this interner charges for every admitted name.
+    process_budget: Arc<ProcessInternerBudget>,
     #[cfg(test)]
     all_entries_calls: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -109,8 +122,17 @@ impl Default for Interner {
 }
 
 impl Interner {
-    /// Creates a new, empty Interner.
+    /// Creates a new, empty Interner charging the process-wide budget.
     pub fn new() -> Interner {
+        Self::empty(process_interner_budget())
+    }
+
+    /// Creates a new, empty Interner charging `process_budget`.
+    pub fn with_process_budget(process_budget: Arc<ProcessInternerBudget>) -> Interner {
+        Self::empty(process_budget)
+    }
+
+    fn empty(process_budget: Arc<ProcessInternerBudget>) -> Interner {
         Interner {
             map_user_to_interned: new_dash_map_wc(64),
             // index 0 reserved (sentinel) — a single unset OnceLock.
@@ -121,6 +143,7 @@ impl Interner {
             quota: None,
             quota_label: String::new(),
             counters: QuotaCounters::new(0, 0),
+            process_budget,
             #[cfg(test)]
             all_entries_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -131,81 +154,15 @@ impl Interner {
     /// Creates a new Interner from a pre-existing state.
     /// This is used to "hydrate" interner from a persistent store.
     pub fn with_state(initial_data: Vec<(InternerKey, UserKey)>) -> Result<Self, InternerError> {
-        let mut ids = shamir_collections::TFxMap::default();
-        let mut names = shamir_collections::TFxMap::default();
-        for (key, name) in &initial_data {
-            let id = key.id();
-            if id == 0 {
-                return Err(InternerError::ReservedId);
-            }
-            if let Some(existing) = ids.insert(id, name.as_str()) {
-                if existing != name.as_str() {
-                    return Err(InternerError::IdConflict {
-                        id,
-                        existing: existing.to_owned(),
-                        requested: name.as_str().to_owned(),
-                    });
-                }
-            }
-            if let Some(existing) = names.insert(name.as_str(), id) {
-                if existing != id {
-                    return Err(InternerError::NameConflict {
-                        name: name.as_str().to_owned(),
-                        existing,
-                        requested: id,
-                    });
-                }
-            }
-        }
-        // Fx-hashed distinct-name view of the hydrated data — the quota
-        // counters must reflect distinct names, not duplicate tuples.
-        let names: shamir_collections::TFxSet<&str> =
-            initial_data.iter().map(|(_, name)| name.as_str()).collect();
-        let count = u64::try_from(names.len()).unwrap_or(u64::MAX);
-        let published_generation = count;
-        let bytes = names.iter().fold(0u64, |sum, name| {
-            sum.saturating_add(u64::try_from(name.len()).unwrap_or(u64::MAX))
-        });
-        let map_user_to_interned = new_dash_map_wc(initial_data.len());
-        let mut max_id: u64 = 0;
-        for (interned_key, _) in &initial_data {
-            let id = interned_key.id();
-            if id > max_id {
-                max_id = id;
-            }
-        }
-        // +1 because vec is sized to hold index `max_id` (which is
-        // the highest id assigned), plus the sentinel at 0. Unassigned
-        // ids stay as unset `OnceLock`s (read as `None` — a gap).
-        let size = usize::try_from(max_id)
-            .ok()
-            .and_then(|id| id.checked_add(1))
-            .ok_or(InternerError::IdCollision { id: max_id })?;
-        let mut reverse: Vec<OnceLock<Arc<str>>> = Vec::with_capacity(size);
-        reverse.resize_with(size, OnceLock::new);
+        Self::hydrate(initial_data, None, String::new(), process_interner_budget())
+    }
 
-        for (interned_key, user_key) in initial_data {
-            let id = interned_key.id();
-            let arc: Arc<str> = Arc::from(user_key.as_str());
-            map_user_to_interned.insert(user_key, interned_key);
-            // Identical recaptures may already have populated this slot.
-            let _ = reverse[id as usize].set(arc);
-        }
-
-        Ok(Interner {
-            map_user_to_interned,
-            reverse: ArcSwap::from_pointee(reverse),
-            reverse_write_lock: std::sync::Mutex::new(()),
-            current_id: AtomicU64::new(max_id),
-            published_generation: AtomicU64::new(published_generation),
-            quota: None,
-            quota_label: String::new(),
-            counters: QuotaCounters::new(count, bytes),
-            #[cfg(test)]
-            all_entries_calls: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            max_id_slots_inspected: std::sync::atomic::AtomicUsize::new(0),
-        })
+    /// [`Interner::with_state`] charging `process_budget`.
+    pub fn with_state_and_process_budget(
+        initial_data: Vec<(InternerKey, UserKey)>,
+        process_budget: Arc<ProcessInternerBudget>,
+    ) -> Result<Self, InternerError> {
+        Self::hydrate(initial_data, None, String::new(), process_budget)
     }
 
     /// Creates an interner with cumulative admission limits and hydrated counters.
@@ -222,10 +179,126 @@ impl Interner {
         quota: InternerQuota,
         label: String,
     ) -> Result<Self, InternerError> {
-        let mut interner = Self::with_state(initial_data)?;
-        interner.quota = Some(quota);
-        interner.quota_label = label;
-        Ok(interner)
+        Self::hydrate(initial_data, Some(quota), label, process_interner_budget())
+    }
+
+    /// [`Interner::with_labeled_quota`] charging `process_budget`.
+    pub fn with_labeled_quota_and_process_budget(
+        initial_data: Vec<(InternerKey, UserKey)>,
+        quota: InternerQuota,
+        label: String,
+        process_budget: Arc<ProcessInternerBudget>,
+    ) -> Result<Self, InternerError> {
+        Self::hydrate(initial_data, Some(quota), label, process_budget)
+    }
+
+    fn hydrate(
+        initial_data: Vec<(InternerKey, UserKey)>,
+        quota: Option<InternerQuota>,
+        label: String,
+        process_budget: Arc<ProcessInternerBudget>,
+    ) -> Result<Self, InternerError> {
+        let (count, logical_bytes, max_id) = {
+            let mut ids = shamir_collections::TFxMap::default();
+            let mut names = shamir_collections::TFxMap::default();
+            let mut distinct = shamir_collections::TFxSet::default();
+            let mut max_id: u64 = 0;
+            for (key, name) in &initial_data {
+                Self::validate_registration_name(name.as_str())?;
+                let id = key.id();
+                if id == 0 {
+                    return Err(InternerError::ReservedId);
+                }
+                if let Some(existing) = ids.insert(id, name.as_str()) {
+                    if existing != name.as_str() {
+                        return Err(InternerError::IdConflict {
+                            id,
+                            existing: existing.to_owned(),
+                            requested: name.as_str().to_owned(),
+                        });
+                    }
+                }
+                if let Some(existing) = names.insert(name.as_str(), id) {
+                    if existing != id {
+                        return Err(InternerError::NameConflict {
+                            name: name.as_str().to_owned(),
+                            existing,
+                            requested: id,
+                        });
+                    }
+                }
+                distinct.insert(name.as_str());
+                max_id = max_id.max(id);
+            }
+            let count = u64::try_from(distinct.len()).unwrap_or(u64::MAX);
+            let logical_bytes = distinct.iter().fold(0u64, |sum, name| {
+                sum.saturating_add(u64::try_from(name.len()).unwrap_or(u64::MAX))
+            });
+            (count, logical_bytes, max_id)
+        };
+        // +1 because vec is sized to hold index `max_id` (which is
+        // the highest id assigned), plus the sentinel at 0. Unassigned
+        // ids stay as unset `OnceLock`s (read as `None` — a gap).
+        let size = usize::try_from(max_id)
+            .ok()
+            .and_then(|id| id.checked_add(1))
+            .ok_or(InternerError::IdCollision { id: max_id })?;
+        process_budget
+            .reserve(
+                count,
+                logical_bytes,
+                process_resident_bytes(count, logical_bytes),
+            )
+            .map_err(
+                |QuotaRejection { kind, limit }| InternerError::QuotaExceeded {
+                    label: label.clone(),
+                    kind,
+                    limit,
+                },
+            )?;
+        let map_user_to_interned = new_dash_map_wc(initial_data.len());
+        let mut reverse: Vec<OnceLock<Arc<str>>> = Vec::with_capacity(size);
+        reverse.resize_with(size, OnceLock::new);
+        for (interned_key, user_key) in initial_data {
+            let id = interned_key.id();
+            let arc: Arc<str> = Arc::from(user_key.as_str());
+            map_user_to_interned.insert(user_key, interned_key);
+            // Identical recaptures may already have populated this slot.
+            let _ = reverse[id as usize].set(arc);
+        }
+        let quota = quota.map(|q| InternerQuota {
+            max_names: q.max_names.min(MAX_REPO_REGISTRATION_NAMES),
+            max_bytes: q.max_bytes.min(MAX_REPO_REGISTRATION_BYTES),
+        });
+        Ok(Interner {
+            map_user_to_interned,
+            reverse: ArcSwap::from_pointee(reverse),
+            reverse_write_lock: std::sync::Mutex::new(()),
+            current_id: AtomicU64::new(max_id),
+            published_generation: AtomicU64::new(count),
+            quota,
+            quota_label: label,
+            counters: QuotaCounters::new(count, logical_bytes),
+            process_budget,
+            #[cfg(test)]
+            all_entries_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            max_id_slots_inspected: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn quota_error(&self, QuotaRejection { kind, limit }: QuotaRejection) -> InternerError {
+        InternerError::QuotaExceeded {
+            label: self.quota_label.clone(),
+            kind,
+            limit,
+        }
+    }
+
+    fn refund_admission(&self, name_len: usize, logical_bytes: u64) {
+        self.counters.refund(logical_bytes);
+        self.process_budget
+            .refund(1, logical_bytes, resident_name_cost(name_len));
     }
 
     /// Returns the admitted distinct-name and UTF-8 byte counters.
@@ -233,8 +306,22 @@ impl Interner {
         self.counters.snapshot()
     }
 
+    pub fn validate_registration_name(name: &str) -> Result<(), InternerError> {
+        if name.is_empty() || name.contains('\0') {
+            return Err(InternerError::InvalidName);
+        }
+        if name == "*" {
+            return Err(InternerError::ReservedName);
+        }
+        if name.len() > MAX_REGISTRATION_NAME_BYTES {
+            return Err(InternerError::InvalidName);
+        }
+        Ok(())
+    }
+
     /// Gets an ID for a string, creating it if it doesn't exist.
     pub fn touch_ind<S: AsRef<str>>(&self, str: S) -> Result<TouchInd, InternerError> {
+        Self::validate_registration_name(str.as_ref())?;
         self.touch_ind_impl(str.as_ref(), true)
     }
 
@@ -265,6 +352,7 @@ impl Interner {
     }
 
     pub fn touch_ind_unmetered<S: AsRef<str>>(&self, str: S) -> Result<TouchInd, InternerError> {
+        Self::validate_registration_name(str.as_ref())?;
         self.touch_ind_impl(str.as_ref(), false)
     }
 
@@ -288,25 +376,27 @@ impl Interner {
             return Ok(TouchInd::Exists(existing.clone()));
         }
 
-        let bytes = u64::try_from(s.len()).unwrap_or(u64::MAX);
+        let name_len = s.len();
+        let bytes = u64::try_from(name_len).unwrap_or(u64::MAX);
         // Reserve quota before allocating the key/value, and roll back that
         // reservation on every failure before the forward entry is inserted.
         if enforce_quota {
             if let Some(quota) = self.quota {
                 self.counters
                     .reserve(quota, bytes)
-                    .map_err(
-                        |QuotaRejection { kind, limit }| InternerError::QuotaExceeded {
-                            label: self.quota_label.clone(),
-                            kind,
-                            limit,
-                        },
-                    )?;
+                    .map_err(|rejection| self.quota_error(rejection))?;
             } else {
                 self.counters.count_unmetered(bytes);
             }
         } else {
             self.counters.count_unmetered(bytes);
+        }
+        if let Err(rejection) = self
+            .process_budget
+            .reserve(1, bytes, resident_name_cost(name_len))
+        {
+            self.counters.refund(bytes);
+            return Err(self.quota_error(rejection));
         }
 
         // Test seam sits after admission but before ID allocation/map insertion.
@@ -321,23 +411,23 @@ impl Interner {
         // Automatic IDs and explicit IDs share the reverse-writer lock; publish
         // reverse first so forward readers cannot observe an unresolved ID.
         let Some(new_id) = self.current_id.load(Ordering::Relaxed).checked_add(1) else {
-            self.counters.refund(bytes);
+            self.refund_admission(name_len, bytes);
             return Err(InternerError::IdCollision { id: u64::MAX });
         };
         after_id_allocation(new_id);
         let new_key = InternerKey::new(new_id);
         match self.map_user_to_interned.entry(key) {
             Entry::Occupied(existing) => {
-                self.counters.refund(bytes);
+                self.refund_admission(name_len, bytes);
                 Ok(TouchInd::Exists(existing.get().clone()))
             }
             Entry::Vacant(vacant) => {
                 let Some(idx) = usize::try_from(new_id).ok() else {
-                    self.counters.refund(bytes);
+                    self.refund_admission(name_len, bytes);
                     return Err(InternerError::IdCollision { id: new_id });
                 };
                 if !self.set_reverse_slot_locked(idx, arc) {
-                    self.counters.refund(bytes);
+                    self.refund_admission(name_len, bytes);
                     return Err(InternerError::IdCollision { id: new_id });
                 }
                 between_publications(new_id);
@@ -485,6 +575,21 @@ impl Interner {
         self.len() == 0
     }
 
+    /// Resolves an ID only if this interner has issued and published it.
+    /// This is the strict boundary for ID-bound operations; unlike replay
+    /// APIs it never allocates or mutates the dictionary.
+    pub fn require_issued_id(&self, id: u64) -> Result<UserKey, InternerError> {
+        let reverse = self.reverse.load();
+        let Some(name) = usize::try_from(id)
+            .ok()
+            .and_then(|index| reverse.get(index))
+            .and_then(OnceLock::get)
+        else {
+            return Err(InternerError::IdNotIssued { id });
+        };
+        Ok(UserKey::from_str(name))
+    }
+
     /// Create an InternedKey from a numeric ID.
     #[inline]
     pub fn make_key(&self, id: u64) -> InternerKey {
@@ -511,6 +616,92 @@ impl Interner {
             .iter()
             .rposition(|slot| slot.get().is_some())
             .unwrap_or(0) as u64
+    }
+
+    /// Capture all published entries and the contiguous watermark from one reverse-spine snapshot.
+    pub fn dictionary_snapshot(&self, since: u64) -> Result<DictionarySnapshot, InternerError> {
+        let _publication_guard = self
+            .reverse_write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let reverse = self.reverse.load_full();
+        let mut entries = Vec::new();
+        let mut watermark = 0u64;
+        let mut gap = false;
+        for (index, slot) in reverse.iter().enumerate().skip(1) {
+            match slot.get() {
+                Some(name) => {
+                    entries.push((InternerKey::new(index as u64), UserKey::from_str(name)));
+                    if !gap {
+                        watermark = index as u64;
+                    }
+                }
+                None => gap = true,
+            }
+        }
+        if since > watermark {
+            return Err(InternerError::IdCollision { id: since });
+        }
+        if since > 0 {
+            entries.retain(|(key, _)| key.id() > since);
+        }
+        Ok(DictionarySnapshot { entries, watermark })
+    }
+
+    /// Capture the published dictionary at one reverse-spine snapshot. Returns
+    /// entries only when `entry_bytes` summed over entries with id > `since`
+    /// plus `fixed_bytes(watermark, entry_count)` fits `budget_bytes`; on
+    /// overflow returns `(None, watermark)` without cloning any spelling.
+    pub fn dictionary_snapshot_within(
+        &self,
+        since: u64,
+        budget_bytes: usize,
+        entry_bytes: impl Fn(u64, &str) -> usize,
+        fixed_bytes: impl Fn(u64, usize) -> usize,
+    ) -> Result<(Option<DictionarySnapshot>, u64), InternerError> {
+        let _publication_guard = self
+            .reverse_write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let reverse = self.reverse.load_full();
+        let mut watermark = 0u64;
+        let mut gap = false;
+        let mut entry_count = 0usize;
+        let mut total = 0usize;
+        for (index, slot) in reverse.iter().enumerate().skip(1) {
+            match slot.get() {
+                Some(name) => {
+                    if !gap {
+                        watermark = index as u64;
+                    }
+                    if index as u64 > since {
+                        entry_count += 1;
+                        total = total.saturating_add(entry_bytes(index as u64, name));
+                    }
+                }
+                None => gap = true,
+            }
+        }
+        if since > watermark {
+            return Err(InternerError::IdCollision { id: since });
+        }
+        let fixed = fixed_bytes(watermark, entry_count);
+        if total.checked_add(fixed).is_none_or(|n| n > budget_bytes) {
+            return Ok((None, watermark));
+        }
+        let entries = reverse
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(index, slot)| {
+                if index as u64 <= since {
+                    return None;
+                }
+                slot.get()
+                    .map(|name| (InternerKey::new(index as u64), UserKey::from_str(name)))
+            })
+            .collect();
+        Ok((Some(DictionarySnapshot { entries, watermark }), watermark))
     }
 
     /// Returns all interned entries as (InternerKey, UserKey) pairs.
@@ -569,6 +760,7 @@ impl Interner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+        Self::validate_registration_name(name)?;
         if id == 0 {
             return Err(InternerError::ReservedId);
         }
@@ -609,7 +801,6 @@ impl Interner {
             }
         }
 
-        let arc: Arc<str> = Arc::from(name);
         // CAS into forward map — another thread may have raced us.
         match self.map_user_to_interned.entry(key) {
             Entry::Occupied(existing) => {
@@ -625,9 +816,19 @@ impl Interner {
                 }
             }
             Entry::Vacant(vacant) => {
-                let name_bytes = u64::try_from(name.len()).unwrap_or(u64::MAX);
+                let name_len = name.len();
+                let name_bytes = u64::try_from(name_len).unwrap_or(u64::MAX);
+                if let Err(rejection) =
+                    self.process_budget
+                        .reserve(1, name_bytes, resident_name_cost(name_len))
+                {
+                    return Err(self.quota_error(rejection));
+                }
+                let arc: Arc<str> = Arc::from(name);
                 let new_key = InternerKey::new(id);
                 if !self.set_reverse_slot_locked(idx, arc) {
+                    self.process_budget
+                        .refund(1, name_bytes, resident_name_cost(name_len));
                     return Err(InternerError::IdCollision { id });
                 }
                 between_publications(id);
@@ -744,5 +945,19 @@ impl Interner {
             }
         }
         (out, new_high)
+    }
+}
+
+impl Drop for Interner {
+    fn drop(&mut self) {
+        let (names, logical_bytes) = self.counters.snapshot();
+        if names == 0 && logical_bytes == 0 {
+            return;
+        }
+        self.process_budget.refund(
+            names,
+            logical_bytes,
+            process_resident_bytes(names, logical_bytes),
+        );
     }
 }

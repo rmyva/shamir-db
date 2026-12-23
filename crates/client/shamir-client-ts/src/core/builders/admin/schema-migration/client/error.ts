@@ -18,10 +18,11 @@
  *   - the old peer's unsupported-operation decoder report is recognized
  *     NARROWLY as `code === 'invalid_request'` with the exact message
  *     `Unknown operation type` → `unsupported_server`;
- *   - the server's deferred admission is recognized in EXACTLY its two
- *     observed shapes (raw `schema_migration_operation_deferred:` message
- *     prefix, or the coarse `query` code wrapping the
- *     `BatchError::QueryError` Display) → `deferred_operation`;
+ *   - the server's deferred admission is recognized by its code
+ *     `schema_migration_operation_deferred`, or in EXACTLY its two prose
+ *     shapes (raw `schema_migration_operation_deferred:` message prefix, or
+ *     the coarse `query` code wrapping the `BatchError::QueryError`
+ *     Display) → `deferred_operation`;
  *   - the nine §5.3 stable codes map one-to-one;
  *   - everything else falls back to `server`, preserving the original
  *     code and message (`server_code`).
@@ -135,11 +136,17 @@ export function mapMigrationServerError(
 ): MigrationError {
   // The old peer's decoder reports the unknown typed operation with
   // exactly this message (its Syntax Display passes it through
-  // unchanged); match it exactly, not every `invalid_request`.
+  // unchanged); match it exactly, not every `invalid_request`. On the
+  // numeric WireFault the prose no longer travels: `unsupported_operation`
+  // (code 9) is the wire discriminator for an old peer that cannot decode
+  // the operation at all.
   if (code === 'invalid_request' && message === 'Unknown operation type') {
     return new MigrationError('unsupported_server', message, { serverCode: code });
   }
-  if (isDeferredMessage(code, message)) {
+  if (code === 'unsupported_operation') {
+    return new MigrationError('unsupported_server', message, { serverCode: code });
+  }
+  if (code === 'schema_migration_operation_deferred' || isDeferredMessage(code, message)) {
     return new MigrationError('deferred_operation', message, { serverCode: code });
   }
   switch (code) {

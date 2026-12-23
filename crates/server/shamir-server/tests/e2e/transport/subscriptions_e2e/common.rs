@@ -7,17 +7,17 @@ use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
 
-use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::conn_services::{ConnectionServices, PushRejected, PushSink};
 use shamir_connect::server::session::{Session, SessionPermissions};
+use shamir_query_types::subscription_wire::{decode_push, PushKind, SubscriptionPush};
 
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
 use shamir_query_types::batch::BatchRequest;
-
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_server::db_handler::{DbRequest, DbResponse};
 use shamir_server::subscriptions::SubscriptionRegistry;
 
@@ -140,11 +140,43 @@ pub(crate) async fn make_db_two_repos(
 // ---------- request encoding helpers ----------
 
 pub(crate) fn encode(req: &DbRequest) -> Vec<u8> {
-    rmp_serde::to_vec_named(req).expect("encode req")
+    wire_encode(req).expect("encode req")
 }
-pub(crate) fn decode(bytes: &[u8]) -> DbResponse {
-    rmp_serde::from_slice(bytes).expect("decode response")
+pub(crate) fn decode(request: &DbRequest, bytes: &[u8]) -> DbResponse {
+    // The numeric wire carries the typed grant union natively; resolve the
+    // designated subscription slots request-directed (generic decode leaves
+    // `QueryResult.value` raw until the request supplies the value kind).
+    let mut response: DbResponse = wire_decode(bytes).expect("decode response");
+    let DbRequest::Execute { batch, .. } = request else {
+        return response;
+    };
+    if let DbResponse::Batch {
+        response: batch_response,
+    } = &mut response
+    {
+        for (slot, entry) in &batch.queries {
+            if !matches!(
+                &entry.op,
+                shamir_query_types::batch::BatchOp::Subscribe(_)
+                    | shamir_query_types::batch::BatchOp::Unsubscribe(_)
+            ) {
+                continue;
+            }
+            let Some(result) = batch_response.results.get_mut(slot) else {
+                continue;
+            };
+            if result.value.is_some() {
+                result
+                    .resolve_value(
+                        shamir_query_types::read::query_result::QueryResultValueKind::Grant,
+                    )
+                    .expect("grant slot resolves");
+            }
+        }
+    }
+    response
 }
+
 pub(crate) fn execute_built(db: &str, batch: BatchRequest) -> DbRequest {
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -172,30 +204,93 @@ pub(crate) fn unwrap_batch(resp: DbResponse) -> shamir_query_types::batch::Batch
     }
 }
 
-/// Pull the `sub` id the server injected into `results[alias].value.sub`.
-pub(crate) fn sub_id_of(resp: &shamir_query_types::batch::BatchResponse, alias: &str) -> u64 {
-    use shamir_types::types::value::QueryValue;
+/// Pull the `sub` id the server granted in `results[slot].value`.
+pub(crate) fn sub_id_of(
+    resp: &shamir_query_types::batch::BatchResponse,
+    slot: shamir_query_types::read::OpSlot,
+) -> u64 {
+    use shamir_query_types::read::query_result::QueryResultValue;
+    use shamir_query_types::subscription_wire::SubscriptionResultValue;
     let qr = resp
         .results
-        .get(alias)
-        .unwrap_or_else(|| panic!("missing result for alias {alias}"));
+        .get(&slot)
+        .unwrap_or_else(|| panic!("missing result for slot {:?}", slot));
     let v = qr.value.as_ref().expect("subscribe result has no `value`");
     match v {
-        QueryValue::Map(m) => match m.get("sub") {
-            Some(QueryValue::Int(id)) => *id as u64,
-            other => panic!("subscribe result `sub` is not Int: {:?}", other),
-        },
-        other => panic!("subscribe result value is not Map: {:?}", other),
+        QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant)) => {
+            grant.sub.expect("granted subscription id")
+        }
+        other => panic!(
+            "subscribe result value is not a subscribe grant: {:?}",
+            other
+        ),
     }
+}
+
+/// FK1 — live dictionary resolver + scope fence for `(db, repo)`, the public
+/// `write_domain().admit()` path (mirrors the cursor handler fixtures).
+pub(crate) async fn repo_scope_dict(
+    shamir: &ShamirDb,
+    db: &str,
+    repo: &str,
+    names: &[&str],
+) -> (
+    std::rc::Rc<shamir_query_builder::dict::LocalFieldDictionary>,
+    shamir_query_types::read::ScopeTable,
+) {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::{FieldId, ScopeTable};
+
+    let db_handle = shamir.get_db(db).expect("db exists");
+    let repo_handle = db_handle.get_repo(repo).expect("repo exists");
+    let permit = repo_handle
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = repo_handle
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo_handle.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for name in names {
+        let key = interner
+            .touch_ind(name)
+            .unwrap_or_else(|e| panic!("interner touch {name:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(name, id).expect("dictionary touch failed");
+    }
+    (
+        std::rc::Rc::new(dict),
+        ScopeTable {
+            repo: repo.to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
+}
+
+/// Lower one textual spelling through `dict` into a wire [`FieldTarget`].
+pub(crate) fn field_target(
+    dict: &shamir_query_builder::dict::LocalFieldDictionary,
+    name: &str,
+) -> shamir_query_types::read::FieldTarget {
+    use shamir_query_builder::write::FieldResolver;
+    shamir_query_types::read::FieldTarget::Source(
+        shamir_query_types::read::IdPath::new(vec![dict.field(name).expect("field in dictionary")])
+            .expect("nonempty id path"),
+    )
 }
 
 /// Wait up to `dur` for a single push frame.
 pub(crate) async fn next_push(
     rx: &mut UnboundedReceiver<Vec<u8>>,
     dur: Duration,
-) -> Option<PushEnvelope> {
+) -> Option<SubscriptionPush> {
     let frame = timeout(dur, rx.recv()).await.ok().flatten()?;
-    Some(rmp_serde::from_slice(&frame).expect("decode push envelope"))
+    Some(decode_push(&frame).expect("decode push envelope"))
 }
 
 /// Wait for the first `Event` frame for `sub_id`, draining other kinds
@@ -204,7 +299,7 @@ pub(crate) async fn next_event_for(
     rx: &mut UnboundedReceiver<Vec<u8>>,
     sub_id: u64,
     dur: Duration,
-) -> Option<PushEnvelope> {
+) -> Option<SubscriptionPush> {
     let deadline = tokio::time::Instant::now() + dur;
     loop {
         let now = tokio::time::Instant::now();
@@ -213,7 +308,7 @@ pub(crate) async fn next_event_for(
         }
         let remaining = deadline - now;
         let env = next_push(rx, remaining).await?;
-        if env.sub == sub_id && env.push == PushKind::Event {
+        if env.sub == sub_id && env.kind == PushKind::Event {
             return Some(env);
         }
         // Otherwise keep draining.

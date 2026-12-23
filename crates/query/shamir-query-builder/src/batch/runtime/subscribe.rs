@@ -49,6 +49,7 @@ pub struct Subscribe {
     deliver: DeliverMode,
     initial: bool,
     from_version: Option<u64>,
+    incarnations: bool,
 }
 
 impl Subscribe {
@@ -59,6 +60,7 @@ impl Subscribe {
             deliver: DeliverMode::Records,
             initial: false,
             from_version: None,
+            incarnations: false,
         }
     }
 
@@ -69,6 +71,7 @@ impl Subscribe {
             deliver: DeliverMode::Records,
             initial: false,
             from_version: None,
+            incarnations: false,
         }
     }
 
@@ -79,6 +82,7 @@ impl Subscribe {
             deliver: DeliverMode::Records,
             initial: false,
             from_version: None,
+            incarnations: false,
         }
     }
 
@@ -124,6 +128,13 @@ impl Subscribe {
         self
     }
 
+    /// Ask for the table incarnation on every record and key change (needs a
+    /// server that knows the member).
+    pub fn incarnations(mut self) -> Self {
+        self.incarnations = true;
+        self
+    }
+
     /// Build the [`SubscribeOp`].
     pub fn build(self) -> SubscribeOp {
         SubscribeOp {
@@ -131,6 +142,7 @@ impl Subscribe {
             deliver: self.deliver,
             initial: self.initial,
             from_version: self.from_version,
+            incarnations: self.incarnations,
         }
     }
 }

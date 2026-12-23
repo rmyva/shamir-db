@@ -1,5 +1,5 @@
 use crate::api::Span;
-use crate::back::batch::marker_cell;
+use crate::back::batch::lower_query_ref_field_call;
 use crate::back::ir::{InstId, InstKind, IrError, ValueKind};
 use crate::front::{ExprId, ValueFieldId};
 use crate::sem::TypeData;
@@ -54,6 +54,7 @@ pub(in crate::back::lower) fn lower_record(
                         None
                     }
                 })
+                .or_else(|| shape.field_default(name))
                 .ok_or(IrError::Internal("lower: record literal misses a field"))
         })
         .collect::<Result<Vec<ExprId>, IrError>>()?;
@@ -67,23 +68,21 @@ pub(in crate::back::lower) fn lower_record(
         None
     };
     for (position, value_id) in field_values.iter().enumerate() {
-        let boxed = if let Some(marker) = ctx
+        let value_span = ctx.expr_span(*value_id);
+        let boxed = if ctx
             .typed
             .reference_markers
             .get(value_id.0 as usize)
             .and_then(Option::as_ref)
+            .is_some()
         {
-            let address = marker_cell(&mut ctx.builder, &marker.alias, &marker.path)?;
-            ctx.builder
-                .append(InstKind::StaticCell(address), ctx.expr_span(*value_id))?
+            // the reference markers embed their call shape in the AST args;
+            // the QueryRef FilterValue cell is boxed directly
+            lower_query_ref_field_call(ctx, *value_id, value_span)?
         } else {
             let value = lower_expr(ctx, *value_id)?;
-            to_slot(
-                ctx,
-                ctx.expr_type(*value_id)?,
-                value,
-                ctx.expr_span(*value_id),
-            )?
+            let value_ty = ctx.expr_type(*value_id)?;
+            to_slot(ctx, value_ty, value, value_span)?
         };
         let region = match region_slot {
             Some(slot) => reload(ctx, slot, span)?,

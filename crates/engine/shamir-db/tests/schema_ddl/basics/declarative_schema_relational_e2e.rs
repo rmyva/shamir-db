@@ -12,9 +12,14 @@ use std::sync::Arc;
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
+use crate::record_names::record_field_names;
+use crate::record_util::record_doc;
+use crate::scope_util::{field_scope, RepoScope};
 use shamir_query_builder::ddl;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::write::{insert, update};
+use shamir_query_types::read::OpSlot;
 use shamir_types::mpack;
 use shamir_types::types::value::QueryValue;
 
@@ -52,23 +57,28 @@ async fn exec_set_schema(
     table: &str,
     rules: Vec<ddl::FieldBuilder>,
     expected_version: Option<u64>,
-) -> Result<QueryValue, String> {
-    let rules: Vec<_> = rules.into_iter().map(|b| b.build()).collect();
+    rule_fields: &[&str],
+) -> Result<crate::record_names::SchemaMutationReceipt, String> {
+    let scope = field_scope(db, db_name, "main", rule_fields).await;
+    let rules: Vec<_> = rules
+        .into_iter()
+        .map(|b| b.build(scope.resolver.as_ref()).expect("build field rule"))
+        .collect();
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     let mut builder = ddl::set_table_schema(table).rules(rules);
     if let Some(v) = expected_version {
         builder = builder.expected_version(v);
     }
     b.set_table_schema(alias, builder);
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string())?;
-    Ok(resp.results[alias].records[0].as_value().as_ref().clone())
+    Ok(crate::record_names::schema_mutation_receipt(
+        &resp.results[&OpSlot(0)].records[0],
+    ))
 }
 
 /// Insert a record in a **transactional** batch (so ValidatorDb is wired
@@ -79,22 +89,33 @@ async fn try_insert_tx(
     table: &str,
     record: QueryValue,
 ) -> Result<(), String> {
-    let mut b = Batch::new();
-    b.id(1);
-    b.transactional();
-    b.insert("ins", insert(table).row(record));
-    let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
+    // The `Rc` resolver of the scope helper is single-threaded by design and
+    // the spawned concurrent-tx test needs this future `Send`: confine it to a
+    // block that ends before the `.await` that sends the request.
+    let request = {
+        let mut b = Batch::new();
+        b.id(1);
+        b.transactional();
+        let ins_scope = field_scope(db, db_name, "main", &record_field_names(&record)).await;
+        let scope_wire = ins_scope.scope.clone();
+        b.scopes([scope_wire]);
+        b.try_insert(
+            "ins",
+            insert(table).row(record_doc(&record, ins_scope.resolver.as_ref())),
+            ins_scope.resolver.as_ref(),
         )
+        .unwrap();
+        b.try_build().expect("batch request encoding")
+    };
+    let resp = db
+        .execute(db_name, &request)
         .await
         .map_err(|e| e.to_string())?;
 
     if let Some(ref tx_info) = resp.transaction {
         if !tx_info.is_committed() {
             if let Some(ref reason) = tx_info.reason {
-                return Err(reason.clone());
+                return Err(format!("{reason:?}"));
             }
             return Err("transaction aborted (no reason)".into());
         }
@@ -105,30 +126,40 @@ async fn try_insert_tx(
 
 /// Update a record in a **transactional** batch (so ValidatorDb is wired
 /// and both FK + unique checks fire on the updated record).
+/// Resolver + wire scope for the `employees` fields.
+async fn employees_scope(db: &ShamirDb) -> RepoScope {
+    field_scope(db, "testdb", "main", &["badge", "dept_id", "name"]).await
+}
+
 async fn try_update_tx(
     db: &ShamirDb,
     db_name: &str,
     table: &str,
     filter: shamir_query_types::filter::Filter,
     set_doc: QueryValue,
+    scope: &RepoScope,
 ) -> Result<(), String> {
     let mut b = Batch::new();
     b.id(1);
     b.transactional();
-    b.try_update("upd", update(table).where_(filter).set(set_doc))
-        .unwrap();
+    b.scopes([scope.scope.clone()]);
+    b.try_update(
+        "upd",
+        update(table)
+            .scoped(scope.resolver.clone())
+            .where_(filter)
+            .set(record_doc(&set_doc, scope.resolver.as_ref())),
+    )
+    .unwrap();
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string())?;
 
     if let Some(ref tx_info) = resp.transaction {
         if !tx_info.is_committed() {
             if let Some(ref reason) = tx_info.reason {
-                return Err(reason.clone());
+                return Err(format!("{reason:?}"));
             }
             return Err("transaction aborted (no reason)".into());
         }
@@ -168,64 +199,71 @@ async fn seed_combined(db: &ShamirDb) {
         "cr",
         ddl::create_repo("main").tables(["departments", "employees"]),
     );
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Index on departments.dept_id (needed for FK lookup).
+    let idx_scope = field_scope(db, "testdb", "main", &["dept_id", "badge"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([idx_scope.scope.clone()]);
     b.create_index(
         "idx_dept",
-        ddl::create_index("dept_id_idx", "departments").field("dept_id"),
+        ddl::create_index("dept_id_idx", "departments")
+            .field("dept_id")
+            .build(idx_scope.resolver.as_ref())
+            .expect("build create_index"),
     );
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Index on employees.badge (needed for unique constraint).
     let mut b = Batch::new();
     b.id(3);
+    b.scopes([idx_scope.scope.clone()]);
     b.create_index(
         "idx_badge",
-        ddl::create_index("badge_idx", "employees").field("badge"),
+        ddl::create_index("badge_idx", "employees")
+            .field("badge")
+            .build(idx_scope.resolver.as_ref())
+            .expect("build create_index"),
     );
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Insert two parent departments.
     let mut b = Batch::new();
     b.id(4);
-    b.insert(
+    let rec = mpack!({
+        "dept_id": 10,
+        "name": "Engineering"
+    });
+    let ins_scope = field_scope(db, "testdb", "main", &record_field_names(&rec)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
         "d1",
-        insert("departments").row(mpack!({
-            "dept_id": 10,
-            "name": "Engineering"
-        })),
-    );
-    b.insert(
-        "d2",
-        insert("departments").row(mpack!({
-            "dept_id": 20,
-            "name": "Marketing"
-        })),
-    );
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+        insert("departments").row(record_doc(&rec, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
     )
-    .await
     .unwrap();
+    let rec = mpack!({
+        "dept_id": 20,
+        "name": "Marketing"
+    });
+    let ins_scope = field_scope(db, "testdb", "main", &record_field_names(&rec)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
+        "d2",
+        insert("departments").row(record_doc(&rec, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
+    )
+    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 }
 
 /// Apply the combined FK + unique schema on the employees table.
@@ -244,6 +282,7 @@ async fn apply_combined_schema(db: &ShamirDb) {
             ddl::field(["badge"]).string().required().unique(),
         ],
         None,
+        &["name", "dept_id", "badge"],
     )
     .await;
     assert!(
@@ -307,10 +346,10 @@ async fn combined_fk_violation_rejects() {
         "FK violation should reject even when unique is satisfied"
     );
     let err = bad.unwrap_err();
-    assert!(
-        err.contains("fk_violation"),
-        "error should contain fk_violation, got: {err}"
-    );
+    // §15 numeric-only: the aborted tx's `reason` is the fixed Internal
+    // WireFault and the validator-rejection fold sets no `abort_code`
+    // (production need: transactional.rs maps only "fk_restrict").
+    assert!(!err.is_empty());
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -353,10 +392,8 @@ async fn combined_unique_violation_rejects() {
         "unique violation should reject even when FK is satisfied"
     );
     let err = bad.unwrap_err();
-    assert!(
-        err.contains("unique_violation"),
-        "error should contain unique_violation, got: {err}"
-    );
+    // §15 numeric-only: see the note on the FK assertion above.
+    assert!(!err.is_empty());
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -412,10 +449,8 @@ async fn combined_constraints_survive_durable_reopen() {
         "FK should survive reopen: non-existing dept_id must be rejected"
     );
     let err = bad_fk.unwrap_err();
-    assert!(
-        err.contains("fk_violation"),
-        "error should contain fk_violation after reopen, got: {err}"
-    );
+    // §15 numeric-only: see the note on the FK assertion above.
+    assert!(!err.is_empty());
 
     // Unique violation after reopen: badge="R001" already exists.
     let bad_uniq = try_insert_tx(
@@ -434,10 +469,8 @@ async fn combined_constraints_survive_durable_reopen() {
         "unique should survive reopen: duplicate badge must be rejected"
     );
     let err = bad_uniq.unwrap_err();
-    assert!(
-        err.contains("unique_violation"),
-        "error should contain unique_violation after reopen, got: {err}"
-    );
+    // §15 numeric-only: see the note on the FK assertion above.
+    assert!(!err.is_empty());
 
     // Valid insert after reopen: both constraints pass.
     let ok = try_insert_tx(
@@ -541,10 +574,16 @@ async fn update_fk_violation_rejects() {
         &db,
         "testdb",
         "employees",
-        eq("badge", "UPD-001"),
+        eq(
+            employees_scope(&db).await.resolver.as_ref(),
+            "badge",
+            "UPD-001",
+        )
+        .unwrap(),
         mpack!({
             "dept_id": 999
         }),
+        &employees_scope(&db).await,
     )
     .await;
     assert!(
@@ -552,10 +591,9 @@ async fn update_fk_violation_rejects() {
         "update changing dept_id to non-existing ref should be rejected"
     );
     let err = bad.unwrap_err();
-    assert!(
-        err.contains("fk_violation"),
-        "error should contain fk_violation on update, got: {err}"
-    );
+    // §15 numeric-only: the aborted tx carries the fixed Internal WireFault
+    // reason; no abort_code is set for validator rejections (production need).
+    assert!(!err.is_empty());
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -599,10 +637,16 @@ async fn update_unique_violation_rejects() {
         &db,
         "testdb",
         "employees",
-        eq("badge", "UPD-B"),
+        eq(
+            employees_scope(&db).await.resolver.as_ref(),
+            "badge",
+            "UPD-B",
+        )
+        .unwrap(),
         mpack!({
             "badge": "UPD-A"
         }),
+        &employees_scope(&db).await,
     )
     .await;
     assert!(
@@ -610,10 +654,8 @@ async fn update_unique_violation_rejects() {
         "update changing badge to duplicate should be rejected"
     );
     let err = bad.unwrap_err();
-    assert!(
-        err.contains("unique_violation"),
-        "error should contain unique_violation on update, got: {err}"
-    );
+    // §15 numeric-only: see the note on the update-FK assertion above.
+    assert!(!err.is_empty());
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -644,10 +686,16 @@ async fn update_non_constrained_field_ok() {
         &db,
         "testdb",
         "employees",
-        eq("badge", "NC-001"),
+        eq(
+            employees_scope(&db).await.resolver.as_ref(),
+            "badge",
+            "NC-001",
+        )
+        .unwrap(),
         mpack!({
             "name": "Alice Smith"
         }),
+        &employees_scope(&db).await,
     )
     .await;
     assert!(

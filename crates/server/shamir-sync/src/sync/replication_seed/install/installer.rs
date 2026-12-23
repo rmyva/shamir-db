@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use shamir_db::engine::meta::repo_identity::RepoIdentity;
-use shamir_db::engine::repo::{SeedImageWriter, SeedReceipt, SeedTable};
-use shamir_db::{ShamirDb, SystemStoreConfig};
+use shamir_db::engine::repo::{RepoInstance, SeedImageWriter, SeedReceipt, SeedTable};
+use shamir_db::{database_name_refusal_rule, ShamirDb, SystemStoreConfig};
 
 use crate::format_stamp::{check_data_dir, EpochPolicy, IgnoreSet, StampMode};
 use crate::replication_seed::codec::{decode, digest, METADATA_LIMIT};
@@ -29,6 +29,12 @@ pub async fn install_subscription(
     manifest_digest: &str,
     subscription: &super::subscription::SeedSubscriptionArgs,
 ) -> Result<SeedReceipt, SeedError> {
+    if let Some(rule) = database_name_refusal_rule(db) {
+        // Before the destination check, the existing target/probe could mask this requested-name refusal.
+        return Err(SeedError::Database(shamir_db::DbError::Validation(
+            format!("database name '{db}' {rule}"),
+        )));
+    }
     subscription.validate()?;
     install_inner(
         data_dir,
@@ -76,6 +82,12 @@ async fn install_inner(
     subscription: Option<&super::subscription::SeedSubscriptionArgs>,
     boundary: impl Fn(u8) -> Result<(), SeedError>,
 ) -> Result<SeedReceipt, SeedError> {
+    if let Some(rule) = database_name_refusal_rule(db) {
+        // Before the destination check, the existing target/probe could mask this requested-name refusal.
+        return Err(SeedError::Database(shamir_db::DbError::Validation(
+            format!("database name '{db}' {rule}"),
+        )));
+    }
     let root = artifact.to_owned();
     let expected = manifest_digest.to_owned();
     let manifest = tokio::task::spawn_blocking(move || {
@@ -132,10 +144,7 @@ async fn install_inner(
     let stage = match completed {
         Some(complete) => complete,
         None => {
-            let stage = staging::fresh(&target)?;
-            boundary(0)?;
-            let image = staging::open_image(&stage, repo).await?;
-            let tables = manifest
+            let tables: Vec<SeedTable> = manifest
                 .tables
                 .iter()
                 .map(|table| SeedTable {
@@ -143,36 +152,70 @@ async fn install_inner(
                     live_records: table.live_records,
                 })
                 .collect();
-            // begin reserves/flushed allocation evidence 1 before data, just
-            // like WAL-less follower apply. This conservative recovery evidence
-            // is not image readiness: final floors, gap and Complete follow data.
-            let mut writer = SeedImageWriter::begin(image.clone(), receipt.clone(), tables).await?;
-            boundary(1)?;
-            stream::import(artifact, &manifest, &mut writer, &boundary, &image).await?;
-            boundary(2)?;
-            let schemas = manifest
-                .tables
-                .iter()
-                .map(|table| {
-                    (
-                        table.name.clone(),
-                        table.schema.clone(),
-                        table.schema_version,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let schema_store = home.prepare_seed_schema(&image, db, repo, &schemas).await?;
-            let root = artifact.to_owned();
-            let observed = tokio::task::spawn_blocking(move || verify(&root))
-                .await
-                .map_err(|e| invalid(e.to_string()))??;
-            if observed != manifest_digest {
-                return Err(invalid("seed artifact changed during import"));
+            let mut resumable = staging::resumable(&target)?;
+            loop {
+                // Continue an interrupted attempt of this seed, else start one.
+                let (stage, image, mut writer, resumed) = match resumable.pop() {
+                    Some(stage) => match resume(&stage, repo, &receipt, &tables).await {
+                        Some((image, writer)) => (stage, image, writer, true),
+                        None => continue,
+                    },
+                    None => {
+                        let stage = staging::fresh(&target)?;
+                        boundary(0)?;
+                        let image = staging::open_image(&stage, repo).await?;
+                        // begin reserves/flushed allocation evidence 1 before
+                        // data, just like WAL-less follower apply. This
+                        // conservative recovery evidence is not image
+                        // readiness: final floors, gap and Complete follow data.
+                        let writer =
+                            SeedImageWriter::begin(image.clone(), receipt.clone(), tables.clone())
+                                .await?;
+                        (stage, image, writer, false)
+                    }
+                };
+                boundary(1)?;
+                stream::import(artifact, &manifest, &mut writer, &boundary, &image).await?;
+                boundary(2)?;
+                let root = artifact.to_owned();
+                let observed = tokio::task::spawn_blocking(move || verify(&root))
+                    .await
+                    .map_err(|e| invalid(e.to_string()))??;
+                if observed != manifest_digest {
+                    return Err(invalid("seed artifact changed during import"));
+                }
+                if resumed && !writer.rows_match().await? {
+                    tracing::warn!(
+                        "seed install: {} holds rows the artifact does not name; starting clean",
+                        stage.display()
+                    );
+                    staging::discard(&stage)?;
+                    continue;
+                }
+                let schemas = manifest
+                    .tables
+                    .iter()
+                    .map(|table| {
+                        (
+                            table.name.clone(),
+                            table.schema.clone(),
+                            table.schema_version,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let schema_store = home.prepare_seed_schema(&image, db, repo, &schemas).await?;
+                writer.follows(
+                    manifest
+                        .tables
+                        .iter()
+                        .filter_map(|table| Some((table.name.clone(), table.source_incarnation?)))
+                        .collect(),
+                );
+                writer.finish(&[schema_store]).await?;
+                image.seed_stop_journal_writer().await?;
+                drop(image);
+                break stage;
             }
-            writer.finish(&[schema_store]).await?;
-            image.seed_stop_journal_writer().await?;
-            drop(image);
-            stage
         }
     };
     boundary(3)?;
@@ -188,4 +231,30 @@ async fn install_inner(
         subscription.persist(&home, &image, &receipt).await?;
     }
     Ok(receipt)
+}
+
+/// The writer continuing `stage`, or `None` when only a fresh attempt can help.
+async fn resume(
+    stage: &Path,
+    repo: &str,
+    receipt: &SeedReceipt,
+    tables: &[SeedTable],
+) -> Option<(RepoInstance, SeedImageWriter)> {
+    let outcome = async {
+        let image = staging::open_image(stage, repo).await?;
+        let writer =
+            SeedImageWriter::resume(image.clone(), receipt.clone(), tables.to_vec()).await?;
+        Ok::<_, SeedError>(writer.map(|writer| (image, writer)))
+    }
+    .await;
+    match outcome {
+        Ok(resumed) => resumed,
+        Err(error) => {
+            tracing::warn!(
+                "seed install: {} cannot be continued, starting clean: {error}",
+                stage.display()
+            );
+            None
+        }
+    }
 }

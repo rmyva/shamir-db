@@ -2,7 +2,7 @@
 
 # CRIT-1 — recovery проглатывает ошибку history-записи → truncation стирает ack-коммит (#435)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #435 —
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #435 —
 > CRITICAL находка из панельного ревью (`docs/dev-artifacts/audits/2026-07-06-durability-storage-wal-tx.md`
 > §1.1). Область: `crates/shamir-engine/src/tx/recovery.rs`.
 

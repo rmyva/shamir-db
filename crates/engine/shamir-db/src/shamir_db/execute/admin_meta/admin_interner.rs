@@ -4,23 +4,32 @@
 //! They are transport-only: the server resolves ids / names; building a
 //! client-side auto-cache is deferred to Stage 5.
 
-use crate::access::{Action, ResourcePath};
 use crate::query::batch::{BatchError, BatchOp};
 use crate::query::read::QueryResult;
-use crate::types::value::QueryValue;
-use shamir_types::mpack;
+use shamir_query_types::admin::types::{
+    DictionaryDumpReceipt, DictionaryReceipt, DictionaryTouchReceipt,
+};
+use shamir_query_types::read::receipts::TypedReplyDto;
+use shamir_types::core::interner::quota::{
+    MAX_REGISTRATION_NAMES_PER_REQUEST, MAX_REGISTRATION_NAME_BYTES, MAX_REPO_REGISTRATION_BYTES,
+    MAX_REPO_REGISTRATION_NAMES,
+};
+use shamir_types::core::interner::Interner;
+
+const MAX_REGISTRATION_BYTES_PER_REQUEST: usize = 60 * 1024;
 
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::helpers::admin_result;
+use super::helpers::admin_typed_result;
 
 impl ShamirAdminExecutor {
     /// Dump the repo interner dictionary (id → name).
     ///
-    /// Read-style admin op: authorizes `Action::Read` on the repo Store
-    /// resource. Without `since` the full dictionary is returned; with
-    /// `since` only entries with id > `since` are (delta refresh).
+    /// Read-style admin op, authorized by
+    /// [`ShamirDb::authorize_dictionary_read`](crate::ShamirDb::authorize_dictionary_read).
+    /// Without `since` the full dictionary is returned; with `since` only
+    /// entries with id > `since` are (delta refresh).
     ///
-    /// The reported `epoch` is the highest gap-free id present in the
+    /// The reported `watermark` is the highest gap-free id present in the
     /// returned snapshot — the `entries_after` high-water mark, or for a
     /// full dump the max id among `all_entries()`. This is deliberately
     /// NOT `interner.len()`: under concurrent `touch_ind` the forward
@@ -48,60 +57,57 @@ impl ShamirAdminExecutor {
             |e: shamir_types::access::AccessError| err_code("access_denied", e.to_string());
 
         self.shamir
-            .authorize_access(
-                &self.actor,
-                &ResourcePath::store(self.db_name.clone(), op.interner_dump.clone()),
-                Action::Read,
-            )
+            .authorize_dictionary_read(&self.actor, &self.db_name, &op.interner_dump)
             .await
             .map_err(err_access)?;
 
         let repo = self
             .shamir
             .get_db(&self.db_name)
-            .and_then(|db| db.get_repo(&op.interner_dump))
+            .and_then(|db| self.pinned.resolve(&db, &op.interner_dump))
             .ok_or_else(|| {
                 err(format!(
                     "Repository '{}.{}' not found",
                     self.db_name, op.interner_dump
                 ))
             })?;
+        let permit = repo
+            .write_domain()
+            .admit()
+            .await
+            .map_err(|e| err(e.to_string()))?;
+        let fence = repo
+            .dictionary_incarnation_admitted(&permit)
+            .await
+            .map_err(|e| err(e.to_string()))?;
         let mgr = repo.repo_interner().await.map_err(|e| err(e.to_string()))?;
         let interner = mgr.get().await.map_err(|e| err(e.to_string()))?;
 
-        // Capture entries + the high-water epoch. When `since` is set we
-        // ask `entries_after` for the delta + its gap-free high-water
-        // mark; for a full dump we take `all_entries` and derive the
-        // epoch as the max id present (NOT len() — see the doc comment).
-        let (raw, epoch) = if let Some(since) = op.since {
-            let (entries, high) = interner.entries_after(since as usize);
-            (entries, high as u64)
-        } else {
-            let entries = interner.all_entries();
-            let high = entries.iter().map(|(k, _)| k.id()).max().unwrap_or(0);
-            (entries, high)
-        };
-
-        let entries: Vec<(u64, String)> = raw
-            .into_iter()
-            .map(|(k, u)| (k.id(), u.as_str().to_owned()))
-            .collect();
-
-        Ok(admin_result(mpack!({
-            "interner_dump": @(QueryValue::Str(op.interner_dump.clone())),
-            "epoch": @(QueryValue::Int(epoch as i64)),
-            "entries": @(QueryValue::List(entries.into_iter().map(|(id, name)| {
-                // Wire format: [id, name] — id first, matching the original wire shape.
-                QueryValue::List(vec![QueryValue::Int(id as i64), QueryValue::Str(name)])
-            }).collect())),
-        })))
+        let since = op.since.unwrap_or(0);
+        let snapshot = interner.dictionary_snapshot(since).map_err(|_| {
+            err_code(
+                "invalid_request",
+                "interner cursor is ahead of the contiguous dictionary".to_string(),
+            )
+        })?;
+        Ok(admin_typed_result(TypedReplyDto::DictionaryReceipt(
+            DictionaryReceipt::Dump(DictionaryDumpReceipt {
+                incarnation: fence.incarnation,
+                watermark: snapshot.watermark,
+                entries: snapshot
+                    .entries
+                    .into_iter()
+                    .map(|(key, name)| (key.id(), name.as_str().to_owned()))
+                    .collect(),
+            }),
+        )))?
     }
 
-    /// Register field NAMES, returning the (name → id) mapping.
+    /// Register field NAMES, returning the assigned ids in request order.
     ///
-    /// Write-style admin op: authorizes `Action::Write` on the repo Store
-    /// resource. Anyone who can write records already interns via the
-    /// write path (`write_exec`), so touch is the explicit equivalent.
+    /// Write-style admin op, authorized by
+    /// [`ShamirDb::authorize_dictionary_write`](crate::ShamirDb::authorize_dictionary_write):
+    /// writing a table needs the ids of its new field names.
     /// Newly-minted ids are persisted (`mgr.persist()`) so they survive a
     /// crash. §9.4: a key is ALWAYS a name; `"42"` interns to whatever id
     /// the interner assigns, never raw id 42.
@@ -127,24 +133,46 @@ impl ShamirAdminExecutor {
             |e: shamir_types::access::AccessError| err_code("access_denied", e.to_string());
 
         self.shamir
-            .authorize_access(
-                &self.actor,
-                &ResourcePath::store(self.db_name.clone(), op.interner_touch.clone()),
-                Action::Write,
-            )
+            .authorize_dictionary_write(&self.actor, &self.db_name, &op.interner_touch)
             .await
             .map_err(err_access)?;
+
+        let registration_bytes = op
+            .names
+            .iter()
+            .try_fold(0usize, |total, name| total.checked_add(name.len()));
+        if op.names.len() > MAX_REGISTRATION_NAMES_PER_REQUEST
+            || registration_bytes.is_none_or(|bytes| bytes > MAX_REGISTRATION_BYTES_PER_REQUEST)
+            || op.names.iter().any(|name| {
+                name.len() > MAX_REGISTRATION_NAME_BYTES
+                    || Interner::validate_registration_name(name).is_err()
+            })
+        {
+            return Err(err_code(
+                "invalid_request",
+                "interner registration rejected".to_string(),
+            ));
+        }
 
         let repo = self
             .shamir
             .get_db(&self.db_name)
-            .and_then(|db| db.get_repo(&op.interner_touch))
+            .and_then(|db| self.pinned.resolve(&db, &op.interner_touch))
             .ok_or_else(|| {
                 err(format!(
                     "Repository '{}.{}' not found",
                     self.db_name, op.interner_touch
                 ))
             })?;
+        let permit = repo
+            .write_domain()
+            .admit()
+            .await
+            .map_err(|e| err(e.to_string()))?;
+        let fence = repo
+            .dictionary_incarnation_admitted(&permit)
+            .await
+            .map_err(|e| err(e.to_string()))?;
         let mgr = repo.repo_interner().await.map_err(|e| err(e.to_string()))?;
         let interner = mgr.get().await.map_err(|e| err(e.to_string()))?;
 
@@ -155,13 +183,35 @@ impl ShamirAdminExecutor {
         // persisted, and the failed name yields no mapping.
         let mut mappings: Vec<(String, u64)> = Vec::with_capacity(op.names.len());
         for name in &op.names {
+            let usage = interner.quota_usage();
+            let is_new = interner.get_ind(name).is_none();
+            let bytes = u64::try_from(name.len()).unwrap_or(u64::MAX);
+            if is_new
+                && (usage.0 >= MAX_REPO_REGISTRATION_NAMES
+                    || usage.1.saturating_add(bytes) > MAX_REPO_REGISTRATION_BYTES)
+            {
+                mgr.persist().await.map_err(|pe| err(pe.to_string()))?;
+                return Err(err_code(
+                    "interner_quota_exceeded",
+                    "interner registration rejected".to_string(),
+                ));
+            }
             match interner.touch_ind(name) {
-                Ok(touch) => mappings.push((name.clone(), touch.into_key().id())),
-                Err(e) => {
+                Ok(touch) => {
+                    let id = touch.into_key().id();
+                    interner.require_issued_id(id).map_err(|_| {
+                        err_code(
+                            "interner_id_not_issued",
+                            "interner registration rejected".to_string(),
+                        )
+                    })?;
+                    mappings.push((name.clone(), id));
+                }
+                Err(_) => {
                     mgr.persist().await.map_err(|pe| err(pe.to_string()))?;
                     return Err(err_code(
                         "interner_quota_exceeded",
-                        format!("interner touch '{name}': {e}"),
+                        "interner registration rejected".to_string(),
                     ));
                 }
             }
@@ -173,12 +223,12 @@ impl ShamirAdminExecutor {
 
         let epoch = interner.max_published_id();
 
-        Ok(admin_result(mpack!({
-            "interner_touch": @(QueryValue::Str(op.interner_touch.clone())),
-            "epoch": @(QueryValue::Int(epoch as i64)),
-            "mappings": @(QueryValue::List(mappings.into_iter().map(|(name, id)| {
-                QueryValue::List(vec![QueryValue::Str(name), QueryValue::Int(id as i64)])
-            }).collect())),
-        })))
+        Ok(admin_typed_result(TypedReplyDto::DictionaryReceipt(
+            DictionaryReceipt::Touch(DictionaryTouchReceipt {
+                incarnation: fence.incarnation,
+                observed_high: epoch,
+                ids: mappings.into_iter().map(|(_, id)| id).collect(),
+            }),
+        )))?
     }
 }

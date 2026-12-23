@@ -2,7 +2,7 @@
 
 # VR-7 — /opti: мёртвый dot_u8 на hot-path + норм-кэш Cosine (О-1) (#429)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #429.
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #429.
 > **Следуй дисциплине `/opti`** (см. `.claude/skills/opti/SKILL.md` если
 > доступен, иначе: baseline-бенч ДО → точечная правка → тесты → post-бенч
 > ПОСЛЕ → коммит с цифрами baseline/after/ускорение). НЕ коммить просадку.
@@ -61,7 +61,7 @@ dot_u8(qx, qy);` целиком (или переместить проверку 
 
 ## Бенч (обязательно, /opti-дисциплина)
 
-- `CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench` (forward slashes!)
+- `CARGO_TARGET_DIR=$DEV/.cargo-target-bench` (forward slashes!)
   `cargo bench -p shamir-index --bench <существующий SQ8/quantization
   бенч, найди через ls crates/shamir-index/benches/>`.
 - Baseline ДО правки, post-бенч ПОСЛЕ — зафиксируй числа (mean time,

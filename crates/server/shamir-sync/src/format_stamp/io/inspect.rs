@@ -4,7 +4,10 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use crate::format_stamp::codec::{decode, STAMP_FILE_NAME, STAMP_TMP_NAME};
+use crate::format_stamp::codec::{
+    decode, HEADER_LEN, MAGIC, MAX_BODY_LEN, STAMP_FILE_NAME, STAMP_LAYOUT_VERSION, STAMP_TMP_NAME,
+    TRAILER_LEN,
+};
 use crate::format_stamp::model::{CorruptKind, FormatStamp, StampError};
 
 /// State of the stamp location, computed without writing anything.
@@ -37,11 +40,21 @@ pub fn inspect(dir: &Path) -> StampState {
             },
         };
     };
+    // No layout-1 frame exceeds this: a larger file is never read whole.
+    const MAX_FRAME_LEN: usize = HEADER_LEN + MAX_BODY_LEN + TRAILER_LEN;
     let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
+    if file
+        .by_ref()
+        .take(MAX_FRAME_LEN as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         return StampState::Corrupt {
             kind: CorruptKind::ShortFile,
         };
+    }
+    if bytes.len() > MAX_FRAME_LEN {
+        return oversized(&bytes);
     }
     match decode(&bytes, dir) {
         Ok(stamp) => StampState::Valid(stamp),
@@ -53,5 +66,23 @@ pub fn inspect(dir: &Path) -> StampState {
         Err(_) => StampState::Corrupt {
             kind: CorruptKind::BadBody,
         },
+    }
+}
+
+/// A file above the layout-1 frame cap: only its header is trusted
+/// (design 2.5), a newer layout is still reported as such.
+fn oversized(prefix: &[u8]) -> StampState {
+    if prefix[0..4] != MAGIC {
+        return StampState::Corrupt {
+            kind: CorruptKind::BadMagic,
+        };
+    }
+    let layout = u16::from_le_bytes(prefix[4..6].try_into().expect("2 bytes"));
+    if layout > STAMP_LAYOUT_VERSION {
+        let epoch = u64::from_le_bytes(prefix[6..14].try_into().expect("8 bytes"));
+        return StampState::NewerLayout { layout, epoch };
+    }
+    StampState::Corrupt {
+        kind: CorruptKind::BadBody,
     }
 }

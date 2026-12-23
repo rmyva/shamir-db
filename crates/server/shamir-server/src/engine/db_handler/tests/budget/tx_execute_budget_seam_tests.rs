@@ -15,6 +15,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::query::Query;
 use shamir_query_types::batch::{BatchLimits, BatchRequest};
 
+use crate::db_handler::declare_live_scopes;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
 use crate::tx_registry::{InteractiveTx, TxRegistryError};
 use crate::version::CURRENT_QUERY_LANG_VERSION;
@@ -41,7 +42,7 @@ async fn fixture(lifetime: Duration) -> (ShamirDbHandler, Session, u64) {
     )
     .await
     .expect("add repo");
-    let (tx, snapshot) = db
+    let (tx, snapshot, _) = db
         .tx_begin_as(owner, "app", "main", "snapshot")
         .await
         .expect("begin real transaction");
@@ -71,7 +72,9 @@ async fn fixture(lifetime: Duration) -> (ShamirDbHandler, Session, u64) {
 fn read(limits: BatchLimits) -> BatchRequest {
     let mut batch = Batch::new();
     batch.limits(limits);
-    batch.query("read", Query::from("items"));
+    batch
+        .try_query("read", Query::from("items"))
+        .expect("query registers");
     batch.build()
 }
 
@@ -79,8 +82,9 @@ async fn execute(
     handler: &ShamirDbHandler,
     session: &Session,
     handle: u64,
-    batch: BatchRequest,
+    mut batch: BatchRequest,
 ) -> DbResponse {
+    declare_live_scopes(handler.db(), "app", &mut batch).await;
     handler
         .tx_execute(session, CURRENT_QUERY_LANG_VERSION, "app", handle, batch)
         .await
@@ -92,7 +96,12 @@ async fn assert_removed(handler: &ShamirDbHandler, session: &Session, handle: u6
         Err(TxRegistryError::TxNotFound),
     ));
     match execute(handler, session, handle, read(BatchLimits::default())).await {
-        DbResponse::Error { code, .. } => assert_eq!(code, "tx_not_found"),
+        DbResponse::Error { fault } => {
+            assert_eq!(
+                fault.code,
+                shamir_query_types::wire::WireFaultCode::TxNotFound
+            )
+        }
         other => panic!("removed handle remained executable: {other:?}"),
     }
     assert!(handler.tx_registry.is_empty());
@@ -146,7 +155,10 @@ fn tiny_remaining_lifetime_expires_while_waiting_for_context() {
         drop(guard);
         drop(it);
         match call.await {
-            DbResponse::Error { code, .. } => assert_eq!(code, "limits"),
+            DbResponse::Error { fault } => {
+                let (code, _) = crate::db_handler::db_fault_parts(&fault);
+                assert_eq!(code, "timeout")
+            }
             other => panic!("expected cooperative execution timeout, got {other:?}"),
         }
         assert_removed(&handler, &session, handle).await;
@@ -163,7 +175,10 @@ fn work_limit_error_removes_handle() {
             ..BatchLimits::default()
         };
         match execute(&handler, &session, handle, read(limits)).await {
-            DbResponse::Error { code, .. } => assert_eq!(code, "work_budget_exceeded"),
+            DbResponse::Error { fault } => {
+                let (code, _) = crate::db_handler::db_fault_parts(&fault);
+                assert_eq!(code, "validation")
+            }
             other => panic!("expected work-limit error, got {other:?}"),
         }
         assert_removed(&handler, &session, handle).await;

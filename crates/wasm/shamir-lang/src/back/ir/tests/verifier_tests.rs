@@ -77,6 +77,7 @@ fn module(functions: Vec<IrFunction>) -> IrModule {
         functions,
         entry: 0,
         entry_is_validator: false,
+        recursive_functions: Vec::new(),
         static_bytes: Vec::new(),
         eq_shapes: Vec::new(),
         type_nodes: Vec::new(),
@@ -221,6 +222,7 @@ fn rejects_branch_if_cond_that_is_not_i32() {
                     cond: InstId(0),
                     then: BlockId(1),
                     else_: BlockId(1),
+                    join: None,
                 },
                 None,
             ),
@@ -479,7 +481,7 @@ fn accepts_add_and_while_loop_shapes() {
     let body = builder.open_block(None).expect("body block");
     builder.set_current(header).expect("back to the header");
     builder
-        .terminate_branch_if(cond, body, BlockId(3))
+        .terminate_loop_test(cond, false, body, BlockId(3), None)
         .expect("loop branch");
     builder.set_current(body).expect("emit the body");
     let get = builder.append(InstKind::LocalGet(0), span()).expect("get");
@@ -584,6 +586,7 @@ fn accepts_local_set_in_both_arms_before_the_join_read() {
                     cond: InstId(0),
                     then: BlockId(1),
                     else_: BlockId(2),
+                    join: Some(BlockId(3)),
                 },
                 None,
             ),

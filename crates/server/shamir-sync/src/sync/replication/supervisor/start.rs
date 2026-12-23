@@ -314,6 +314,7 @@ impl SubscriptionSupervisor {
         // not say that every wrapper task has ended: the other wrappers drop
         // their database handles when their tasks end.
         let torn_down = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
         // Last exit tears down the shared lease.
         lease_guard.defuse();
 
@@ -358,6 +359,7 @@ impl SubscriptionSupervisor {
             let done = Arc::clone(&done_flag);
             let lease_for_exit = Arc::clone(&lease);
             let live = Arc::clone(&live_targets);
+            let failed_exit = Arc::clone(&failed);
             let torn_down_exit = Arc::clone(&torn_down);
             #[cfg(test)]
             let teardown_count = Arc::clone(&self.teardown_count);
@@ -455,10 +457,79 @@ impl SubscriptionSupervisor {
                     }
                     (true, None) | (false, _) => Ok(None),
                 };
+                let ended_in_error = matches!(loop_result, Some(Err(_)));
                 if let Some(loop_result) = loop_result {
                     match loop_result {
                         Ok(()) => {}
                         Err(_) if admission.is_err() => {}
+                        Err(e @ ReplError::EventAboveHead { .. }) => {
+                            let (local_m, name_m, message) =
+                                (Arc::clone(&local), sub_name.clone(), e.to_string());
+                            terminal::mark_with_retry(
+                                &local,
+                                &sub_name,
+                                "resync_required (Pull event above head)",
+                                &tok_exit,
+                                generation,
+                                || {
+                                    let local = Arc::clone(&local_m);
+                                    let name = name_m.clone();
+                                    let message = message.clone();
+                                    async move {
+                                        local
+                                            .mark_subscription_terminal_generation(
+                                                &name,
+                                                "resync_required",
+                                                &message,
+                                                Some(generation),
+                                            )
+                                            .await
+                                    }
+                                },
+                            )
+                            .await;
+                            metrics::counter!("shamir_repl_resync_required_total").increment(1);
+                            warn!(
+                                subscription = %sub_name,
+                                error = %e,
+                                "Pull event exceeded reported head; subscription marked resync_required"
+                            );
+                        }
+                        Err(e @ ReplError::TableReplaced { .. }) => {
+                            // What the replica holds is intact, only behind:
+                            // no quarantine, so that a Resume is possible once
+                            // the operator has re-created the table.
+                            let (local_m, name_m, message) =
+                                (Arc::clone(&local), sub_name.clone(), e.to_string());
+                            terminal::mark_with_retry(
+                                &local,
+                                &sub_name,
+                                "table_replaced",
+                                &tok_exit,
+                                generation,
+                                || {
+                                    let local = Arc::clone(&local_m);
+                                    let name = name_m.clone();
+                                    let message = message.clone();
+                                    async move {
+                                        local
+                                            .mark_subscription_terminal_generation(
+                                                &name,
+                                                "table_replaced",
+                                                &message,
+                                                Some(generation),
+                                            )
+                                            .await
+                                    }
+                                },
+                            )
+                            .await;
+                            warn!(
+                                subscription = %sub_name,
+                                error = %e,
+                                "source table replaced; subscription stopped"
+                            );
+                        }
                         Err(e @ ReplError::JournalGap { gap_at, .. })
                         | Err(
                             e @ ReplError::ApplyRejected {
@@ -667,6 +738,10 @@ impl SubscriptionSupervisor {
                                 &local, &sub_name, &e, generation, &tok_exit,
                             )
                             .await;
+                            terminal::note_stopped_target(
+                                &local, &sub_name, &target, &e, generation,
+                            )
+                            .await;
                             warn!(subscription = %sub_name, error = %e, "follower loop terminated");
                         }
                     }
@@ -681,6 +756,9 @@ impl SubscriptionSupervisor {
                         gate.entered.notify_one();
                         gate.release.notified().await;
                     }
+                }
+                if ended_in_error {
+                    failed_exit.store(true, Ordering::Release);
                 }
                 done.store(true, Ordering::Release);
                 if live.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -726,6 +804,7 @@ impl SubscriptionSupervisor {
             cancel,
             joins,
             dones,
+            failed,
             torn_down,
             lease,
             profile: sub.profile.clone(),

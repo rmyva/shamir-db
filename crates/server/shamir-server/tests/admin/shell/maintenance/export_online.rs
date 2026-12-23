@@ -1,16 +1,16 @@
 //! Online-export shell integration probes. The configured exporter lifecycle
 //! is covered by the server's R3 acceptance; this file pins shell-local gates,
-//! token policy, the privilege preflight and the fail-closed unavailable
+//! the privilege preflight and the fail-closed unavailable
 //! response. Batch `status`/`cancel` NEVER reach the server (the dispatcher's
-//! session-only gate, `shell/parser/dispatch.rs::jobs_outcome`, refuses them
+//! session-only gate, `shell/parser/dispatch/operate.rs::jobs_outcome`, refuses them
 //! before any dial), so no test here may expect a server outcome for them:
 //! that refusal is owned by `batch_status_cancel_are_session_only_refusals`.
 
 use std::time::Duration;
 
 use serde_json::Value;
-use shamir_query_builder::{batch::Batch, ddl, token_admin};
-use shamir_query_types::wire::token_admin::{ApiTokenChannels, ApiTokenMode};
+use shamir_query_builder::{batch::Batch, ddl};
+
 use zeroize::Zeroizing;
 
 use super::harness::{
@@ -18,10 +18,8 @@ use super::harness::{
     DB_NAME, PROFILE_NAME, SHELL_USER,
 };
 use super::interactive::{assert_human_field, human_field_value, InteractiveChild};
-use super::secure_fixture::{
-    boot_secure, provision_token, run_token_shell, run_with_secret, write_secure_profile,
-};
-use super::state_data_common::{scram_profile, Relay, TOKEN_SUBSET};
+use super::secure_fixture::run_with_secret;
+use super::state_data_common::{scram_profile, Relay};
 
 /// Batch `start` waits on the SAME session for the terminal status and prints
 /// ONE record; its process bound exceeds the shell's own 55-second wait.
@@ -37,7 +35,6 @@ fn export_online_lifecycle_completes_with_opaque_receipt() {
     let run = super::harness::secure_fixture::run_secret_process_timeout(
         &fixture,
         Some(fixture.canary.clone()),
-        false,
         None,
         &[],
         &["--", "export", "online", "start", EXPORT_LIFE_DB, "--yes"],
@@ -128,12 +125,7 @@ fn assert_safe_streams(fixture: &ShellFixture, stdout: &[u8], stderr: &[u8]) {
     }
 }
 
-/// The PROFILE text is scanned for the canary and secret values ONLY. The
-/// other scan rules do not apply BY CONSTRUCTION: a secure (HTTPS/token)
-/// profile legitimately names the fixture CA file, which the harness copies
-/// UNDER the fixture profile root (`secure_fixture.rs` copies the public
-/// certificate to `profile_home/fixture-ca.pem`), so a separator/root scan of
-/// the profile would reject the fixture itself, not a shell defect.
+/// The PROFILE text is scanned for the canary and secret values ONLY.
 fn assert_safe_profile(fixture: &ShellFixture) {
     let profile_text = read_profile(fixture);
     assert!(
@@ -197,10 +189,10 @@ fn assert_export_guide_examples(fixture: &ShellFixture) {
     assert!(!guide.contains(&profile_home));
     assert!(!guide.contains(&data_dir));
     let walkthrough = guide
-        .split_once("### 11. Онлайн-экспорт")
+        .split_once("### Online export job: экспорт на живом сервере")
         .expect("export guide section")
         .1
-        .split_once("### 12. Токен-сессии")
+        .split_once("## 9. Capacity planning")
         .expect("end export guide section")
         .0;
     let client_block = guide
@@ -297,6 +289,9 @@ fn interactive_export_session_ownership_is_enforced() {
             let outsider_status = outsider
                 .command_until("export online status", "error", "message")
                 .await;
+            // The outsider refusal's `online_export_not_found` classification
+            // now carries its own wire code (45), which the shell maps to its
+            // typed `online_export_not_found` refusal (fixed local message).
             assert_human_field(&outsider_status, "code", "online_export_not_found");
             assert_human_field(
                 &outsider_status,
@@ -438,14 +433,12 @@ fn seed_export_database(fixture: &ShellFixture, db: &'static str) {
                 .await
                 .expect("export seed connect");
             let mut mk_db = Batch::new();
-            mk_db.id("mk-export-db");
             mk_db.create_db("mk", ddl::create_db(db));
             client
                 .execute(SERVER_ROUTING_DB, mk_db.build())
                 .await
                 .expect("create the export database");
             let mut mk_repo = Batch::new();
-            mk_repo.id("mk-export-repo");
             mk_repo.create_repo(
                 "mr",
                 ddl::create_repo("main").engine(ddl::RepoEngine::Fjall),
@@ -455,22 +448,26 @@ fn seed_export_database(fixture: &ShellFixture, db: &'static str) {
                 .await
                 .expect("create the export repository");
             let mut mk_table = Batch::new();
-            mk_table.id("mk-export-table");
             mk_table.create_table("tb", ddl::create_table("rows").repo("main"));
             client
                 .execute(db, mk_table.build())
                 .await
                 .expect("create the export table");
+            let scope =
+                super::seed_wasm::dictionary_scope(&client, db, "main", &["id", "marker"]).await;
             let mut rows = Batch::new();
             for index in 0..3 {
-                rows.insert(
+                rows.try_insert(
                     format!("ins-{index}"),
                     shamir_query_builder::write::insert("rows").row(shamir_query_builder::doc! {
                         "id" => format!("row-{index}"),
                         "marker" => "export-life",
                     }),
-                );
+                    &scope.dict,
+                )
+                .expect("export seed insert registers");
             }
+            rows.scopes(scope.tables.clone());
             client
                 .execute(db, rows.build())
                 .await
@@ -491,7 +488,7 @@ const STATUS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 /// the session must remember the started job's database, because the frozen
 /// server resolves the job by session handle AND the envelope database
 /// (`export_gate.rs` envelope-equality rule, read-only). Mutant: removing the
-/// `job_database` recording in `shell/parser/dispatch.rs::jobs_outcome` (or
+/// `job_database` recording in `shell/parser/dispatch/operate.rs::jobs_outcome` (or
 /// any precedence swap in `jobs.rs::status_envelope`) makes the later
 /// `status`/`cancel` address the routing database and answer
 /// `online_export_not_found` — exactly what these assertions reject.
@@ -622,8 +619,16 @@ fn export_online_local_gates_and_unavailable_are_typed() {
         &["--", "export", "online", "start", DB_NAME, "--yes"],
     );
     assert_safe_output(&fixture, &run);
-    let record = refusal(&run, "export online start", "online_export_unavailable", 5);
+    // The unconfigured-export refusal (`online_export_not_configured`) folds
+    // onto `WireFaultCode::UnsupportedOperation`; the shell surfaces its own
+    // typed `unsupported` refusal (exit 6, fixed local message; server text
+    // never travels).
+    let record = refusal(&run, "export online start", "unsupported", 6);
     assert_eq!(record["op"], "StartExport");
+    assert_eq!(
+        record["message"],
+        "the requested command, transport or authentication combination is not supported"
+    );
 }
 
 #[test]
@@ -643,7 +648,7 @@ fn batch_status_cancel_are_session_only_refusals() {
         let relay = Relay::start(&fixture, fixture.tls_addr);
         overwrite_profile(
             &fixture,
-            &profile.replace(&fixture.tls_addr.to_string(), &relay.addr.to_string()),
+            &super::ktav_edit::set_string(&profile, "address", &relay.addr.to_string()),
         );
         let run = run_shell(&fixture, args);
         assert_export_guide_examples(&fixture);
@@ -669,51 +674,6 @@ fn batch_status_cancel_are_session_only_refusals() {
     }
 }
 
-/// SCRAM-only policy denies token sessions before dialing; a relay proves
-/// every export command results in ZERO server requests.
-#[test]
-fn token_export_refusal_sends_zero_requests() {
-    let secure = boot_secure("token_export_refusal_sends_zero_requests");
-    let fixture = &secure.shell;
-    seed_shell_user(fixture);
-    let token = provision_token(
-        fixture,
-        token_admin::create_api_token("https")
-            .for_user(SHELL_USER)
-            .databases([DB_NAME])
-            .mode(ApiTokenMode::ReadOnly)
-            .channels(ApiTokenChannels::Both),
-    );
-    let relay = Relay::start(fixture, secure.http_addr);
-    write_secure_profile(fixture, "https", relay.addr, DB_NAME, Some(&secure.ca_path));
-    for args in [
-        &["export", "online", "start", DB_NAME, "--yes"][..],
-        &["export", "online", "status"][..],
-        &["export", "online", "cancel", "--yes"][..],
-    ] {
-        fixture
-            .guard
-            .mark(format!("token export: {}", args.join(" ")));
-        let run = run_token_shell(fixture, &token, args);
-        assert_safe_output(fixture, &run);
-        let command = match args[2] {
-            "start" => "export online start",
-            "status" => "export online status",
-            _ => "export online cancel",
-        };
-        let record = refusal(&run, command, "token_request_denied", 4);
-        assert_eq!(record["command"], command);
-        assert_eq!(record["kind"], "error");
-        assert_eq!(record["code"], "token_request_denied");
-        assert_eq!(record["op"], Value::Null);
-        assert_eq!(record["node"], Value::Null);
-        assert_eq!(record["data"], Value::Null);
-        assert_eq!(record["message"], TOKEN_SUBSET);
-        assert_eq!(record.as_object().expect("token error envelope").len(), 8);
-    }
-    assert_eq!(relay.finish(fixture), 0, "token refusals must not dial");
-}
-
 /// The ordinary non-superuser is refused by the privilege preflight. Scope
 /// denial beyond that preflight is owned by the server's R3 tests.
 #[test]
@@ -721,8 +681,11 @@ fn export_start_non_superuser_is_refused_by_the_privilege_preflight() {
     let fixture = boot_export("export_start_non_superuser_is_refused_by_the_privilege_preflight");
     seed_catalogue(&fixture);
     let restricted_password = seed_shell_user(&fixture);
-    let restricted = scram_profile(&fixture, "tls-tcp", &fixture.tls_addr.to_string())
-        .replace("username: admin\n", &format!("username: {SHELL_USER}\n"));
+    let restricted = super::ktav_edit::set_string(
+        &scram_profile(&fixture, "tls-tcp", &fixture.tls_addr.to_string()),
+        "username",
+        SHELL_USER,
+    );
     overwrite_profile(&fixture, &restricted);
     fixture
         .guard
@@ -730,7 +693,6 @@ fn export_start_non_superuser_is_refused_by_the_privilege_preflight() {
     let run = run_with_secret(
         &fixture,
         restricted_password,
-        false,
         &["--", "export", "online", "start", DB_NAME, "--yes"],
     );
     assert_safe_output(&fixture, &run);

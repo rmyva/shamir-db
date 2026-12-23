@@ -120,7 +120,7 @@ Add (or extend an existing) `bench_scale_tool::Harness`-based bench in
 convention, do NOT reach for Criterion APIs) proving the fix: a
 large-N/small-K scan + WHERE + `ORDER BY ... LIMIT K` workload, before vs.
 after, showing materially lower peak allocation/latency. Run it via
-`CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p
+`CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p
 shamir-engine --bench <name>` per the project's bench-cache-isolation rule
 — NOT mixed into the same target dir as `cargo test`/`clippy` runs.
 
@@ -146,7 +146,7 @@ shamir-engine --bench <name>` per the project's bench-cache-isolation rule
 cargo fmt -p shamir-engine -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ./scripts/test.sh -p shamir-engine --full
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine --bench <your-bench-name>
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-engine --bench <your-bench-name>
 ```
 
 When done, give your final summary as plain text: the exact mechanism

@@ -1,8 +1,8 @@
 use crate::repo::{BoxRepo, RepoInstance};
-use crate::table::{TableConfig, TableManager};
+use crate::table::{table_token_for, TableConfig, TableManager};
 use crate::tx::commit::{commit_tx, TxError};
 use shamir_storage::storage_in_memory::InMemoryRepo;
-use shamir_tx::IsolationLevel;
+use shamir_tx::{IsolationLevel, UniqueGuard};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use std::sync::Arc;
@@ -102,4 +102,31 @@ async fn staged_tx_for_dropped_table_is_rejected() {
     })
     .await
     .expect("test timed out");
+}
+
+/// A DROP holds the repository permit while it waits for the commit's writer
+/// counts, so the commit must not wait for the permit to open a table.
+#[tokio::test]
+async fn commit_with_a_unique_guard_never_waits_for_the_repository_permit() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (repo, source) = fixture().await;
+        let (mut tx, id, _snapshot_guard) = stage_write(&repo, &source).await;
+        tx.record_unique_guard(UniqueGuard {
+            table_token: table_token_for("a"),
+            index_key: vec![7; 25].into(),
+            owner: id,
+        });
+
+        let permit = repo.write_domain().admit().await.unwrap();
+        assert!(repo.remove_table("a", &permit));
+        repo.add_table(TableConfig::new("a").with_new_store_id(), &permit);
+
+        assert!(matches!(
+            commit_tx(tx, &repo.core).await,
+            Err(TxError::MigrationFrozen { table }) if table == "a"
+        ));
+        drop(permit);
+    })
+    .await
+    .expect("the commit waited for the repository permit");
 }

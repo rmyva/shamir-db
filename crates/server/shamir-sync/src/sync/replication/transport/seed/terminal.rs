@@ -3,11 +3,16 @@ use std::time::Duration;
 
 use shamir_collections::TMap;
 use shamir_db::engine::db_instance::logical_export::MaintenanceGate;
+use shamir_db::engine::repo::RepoInstance;
+use shamir_db::engine::tx::apply_replicated::apply_replicated_batch;
+use shamir_db::engine::tx::{ApplyOutcome, ApplyPolicy, ReplicatedEvent};
 use shamir_db::query::admin::ReplStream;
 use shamir_db::query::read::{QueryResult, ReadQuery};
 use shamir_db::repl_binding::SubscriptionBinding;
 use shamir_db::types::value::QueryValue;
 use shamir_db::{DbResult, SeedRefusal, ShamirDb};
+use shamir_query_types::read::OpSlot;
+use shamir_types::codecs::basic::from_query_value;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -73,6 +78,101 @@ pub(crate) fn mark_gate_complete() {
     if let Some(gate) = MARK_GATE.lock().expect("mark gate mutex poisoned").take() {
         gate.completed.notify_one();
     }
+}
+
+/// Round 12 F1: a stall/clear DECISION recorded while the apply-gate READ
+/// guard is held. Persistence (which takes the replication control lock
+/// inside `set_subscription_status_message`) happens only after the guard
+/// is dropped — see the loop's post-`drop(_apply_guard)` block.
+pub(crate) enum PendingStall {
+    /// Bookmark advanced: overwrite a reported stall with a progress note.
+    Clear(u64),
+    /// Another swallowed failure: report a stall at the current streak.
+    Note(String),
+}
+
+/// Applies a pulled batch and names the leader version of its outcome. A
+/// rejected batch is replayed event by event to find the rejected one; the
+/// events before it are applied, as those before a replaced table are.
+pub(crate) async fn apply_batch(
+    repo: &RepoInstance,
+    events: &[ReplicatedEvent],
+    bookmark: u64,
+    policy: ApplyPolicy,
+) -> (
+    u64,
+    Result<ApplyOutcome, shamir_db::storage::error::DbError>,
+) {
+    let first = events.first().map_or(0, |event| event.event.commit_version);
+    let whole = apply_replicated_batch(repo.core(), events, bookmark, policy).await;
+    if events.len() < 2 || !matches!(whole, Ok(ApplyOutcome::Rejected { .. })) {
+        return (first, whole);
+    }
+    for event in events {
+        let one = std::slice::from_ref(event);
+        let one = apply_replicated_batch(repo.core(), one, bookmark, policy).await;
+        if !matches!(
+            one,
+            Ok(ApplyOutcome::Applied { .. } | ApplyOutcome::Skipped)
+        ) {
+            return (event.event.commit_version, one);
+        }
+    }
+    (first, whole)
+}
+
+/// Says in the subscription's status that one target's loop ended on an error
+/// that marks nothing: the row stays active and the target is started again.
+pub(crate) async fn note_stopped_target(
+    home: &ShamirDb,
+    name: &str,
+    target: &str,
+    error: &ReplError,
+    generation: u64,
+) {
+    if matches!(
+        error,
+        ReplError::Seed(_) | ReplError::IdentityMismatch { .. }
+    ) {
+        return;
+    }
+    let message = format!(
+        "{}{error}; it is started again",
+        stopped_note_prefix(target)
+    );
+    let _notes = STATUS_NOTES.lock().await;
+    if let Err(mark_error) = home
+        .set_subscription_status_message(name, &message, generation)
+        .await
+    {
+        warn!(subscription = %name, error = %mark_error, "failed to report a stopped target");
+    }
+}
+
+/// Makes "read the note, then replace it" atomic among the writers of
+/// `status_message` here. Taken before the replication control lock.
+static STATUS_NOTES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const STOPPED_NOTE: &str = "follower of ";
+
+/// Starts the note of a leader key that does not match.
+pub(crate) const KEY_NOTE: &str = "leader key mismatch: ";
+
+fn stopped_note_prefix(target: &str) -> String {
+    format!("{STOPPED_NOTE}{target} stopped: ")
+}
+
+/// The `status_message` of subscription `name`, empty when it has none.
+async fn current_note(home: &ShamirDb, name: &str) -> DbResult<String> {
+    let table = home.system_store().subscriptions_table().await?;
+    let records = read_all(&table, "subscriptions").await?;
+    Ok(records
+        .iter()
+        .find(|r| r.get("name").and_then(|v| v.as_str()) == Some(name))
+        .and_then(|r| r.get("status_message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned())
 }
 
 /// Round-6 item 2 currency check: read the CURRENT `system/subscriptions`
@@ -180,7 +280,6 @@ pub(crate) async fn persist_terminal_with_retry(
     let (state, message) = match error {
         ReplError::Seed(reason) => (reason.code(), error.to_string()),
         ReplError::IdentityMismatch { code, .. } => (code.code(), error.to_string()),
-        ReplError::UpstreamKeyMismatch { .. } => ("upstream_key_mismatch", error.to_string()),
         _ => return,
     };
     mark_with_retry(home, name, "persist_terminal", tok, generation, || {
@@ -215,7 +314,6 @@ pub(crate) async fn persist_terminal(
     let (state, message) = match error {
         ReplError::Seed(reason) => (reason.code(), error.to_string()),
         ReplError::IdentityMismatch { code, .. } => (code.code(), error.to_string()),
-        ReplError::UpstreamKeyMismatch { .. } => ("upstream_key_mismatch", error.to_string()),
         _ => return,
     };
     if let Err(mark_error) = home
@@ -254,6 +352,7 @@ async fn persist_live_status(
     name: &str,
     message: &str,
     generation: u64,
+    replaces: impl Fn(&str) -> bool,
 ) -> Option<DbResult<()>> {
     let (db, gate, cancel) = local;
     let _writer = if let Some(gate) = gate {
@@ -265,10 +364,15 @@ async fn persist_live_status(
     } else {
         None
     };
-    Some(
-        db.set_subscription_status_message(name, message, generation)
-            .await,
-    )
+    let _notes = STATUS_NOTES.lock().await;
+    Some(match current_note(db, name).await {
+        Ok(old) if replaces(&old) => {
+            db.set_subscription_status_message(name, message, generation)
+                .await
+        }
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    })
 }
 
 /// PR6b-3 stall visibility: once [`STALL_VISIBILITY_THRESHOLD`] consecutive
@@ -327,7 +431,8 @@ pub(crate) async fn note_swallowed_failure(
     // R7-5: the latch is set ONLY after a SUCCESSFUL persistence — on Err it
     // stays clear so the NEXT failure retries the write (a failed write must
     // never silence the stall permanently).
-    let Some(result) = persist_live_status(local, name, &message, generation).await else {
+    let Some(result) = persist_live_status(local, name, &message, generation, |_| true).await
+    else {
         return;
     };
     match result {
@@ -349,6 +454,35 @@ pub(crate) async fn note_swallowed_failure(
     }
 }
 
+/// Writes a note about a running loop to its subscription's `status_message`,
+/// with the writer and the lock constraint of [`note_swallowed_failure`].
+/// `false` when it has to be tried again.
+pub(crate) async fn report_note(
+    local: (&ShamirDb, Option<&MaintenanceGate>, &CancellationToken),
+    node_id: &str,
+    subscription: Option<&str>,
+    generation: u64,
+    note: &str,
+) -> bool {
+    warn!(node_id = %node_id, "follower_loop: {note}");
+    let Some(name) = subscription else {
+        return true;
+    };
+    match persist_live_status(local, name, note, generation, |_| true).await {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            warn!(
+                node_id = %node_id,
+                subscription = %name,
+                error = %e,
+                "follower_loop: failed to persist status_message (will retry)"
+            );
+            false
+        }
+        None => false,
+    }
+}
+
 /// PR6b-3: the bookmark advanced after a reported stall — overwrite the
 /// stall `status_message` with a progress note so a RECOVERED loop is as
 /// visible as a stalled one was. Uses the same generation-fenced,
@@ -362,13 +496,17 @@ pub(crate) async fn clear_stall(
     bookmark: u64,
     generation: u64,
     stall_reported: &mut bool,
+    standing_note: Option<&str>,
 ) {
     *stall_reported = false;
     let Some(name) = subscription else {
         return;
     };
-    let message = format!("replication progress restored; durable bookmark at {bookmark}");
-    let Some(result) = persist_live_status(local, name, &message, generation).await else {
+    let message = progress_note(bookmark, standing_note);
+    // A stopped target's note is cleared by that target only.
+    let keeps_stopped = |old: &str| !old.starts_with(STOPPED_NOTE);
+    let Some(result) = persist_live_status(local, name, &message, generation, keeps_stopped).await
+    else {
         return;
     };
     if let Err(e) = result {
@@ -385,6 +523,43 @@ pub(crate) async fn clear_stall(
             bookmark,
             "follower_loop: stall cleared (bookmark advanced)"
         );
+    }
+}
+
+fn progress_note(bookmark: u64, standing_note: Option<&str>) -> String {
+    let mut message = format!("replication progress restored; durable bookmark at {bookmark}");
+    // The note being replaced hid what the status has to keep saying.
+    if let Some(note) = standing_note {
+        message.push_str("; ");
+        message.push_str(note);
+    }
+    message
+}
+
+/// On a run's first successful pull: replaces the note saying that this target
+/// had stopped, or that the leader's key did not match,
+/// and no other. `false` when it has to be tried again.
+pub(crate) async fn clear_stopped_note(
+    local: (&ShamirDb, Option<&MaintenanceGate>, &CancellationToken),
+    subscription: Option<&str>,
+    target: (&str, &str),
+    bookmark: u64,
+    generation: u64,
+    standing_note: Option<&str>,
+) -> bool {
+    let Some(name) = subscription else {
+        return true;
+    };
+    let prefix = stopped_note_prefix(&format!("{}/{}", target.0, target.1));
+    let message = progress_note(bookmark, standing_note);
+    let own = |old: &str| old.starts_with(&prefix) || old.starts_with(KEY_NOTE);
+    match persist_live_status(local, name, &message, generation, own).await {
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            warn!(subscription = %name, error = %error, "failed to clear a stopped note (will retry)");
+            false
+        }
+        None => false,
     }
 }
 
@@ -543,11 +718,9 @@ impl crate::replication::supervisor::SubscriptionSupervisor {
     }
 }
 
-/// Reverse `to_qv(&Vec<ReplStream>)`: re-encode the `QueryValue` to msgpack
-/// and deserialise the typed streams back out.
+/// The typed streams of a stored replication profile row.
 pub(crate) fn decode_streams(v: &QueryValue) -> Result<Vec<ReplStream>, String> {
-    let bytes = rmp_serde::to_vec_named(v).map_err(|e| format!("encode streams: {e}"))?;
-    rmp_serde::from_slice::<Vec<ReplStream>>(&bytes).map_err(|e| format!("decode streams: {e}"))
+    from_query_value(v).map_err(|e| format!("decode streams: {e}"))
 }
 
 /// Read every record of a system-store table as owned `QueryValue`s.
@@ -559,7 +732,7 @@ pub(crate) async fn read_all(
     table: &shamir_db::engine::table::TableManager,
     table_name: &str,
 ) -> shamir_db::DbResult<Vec<QueryValue>> {
-    let refs: TMap<String, QueryResult> = TMap::default();
+    let refs: TMap<OpSlot, QueryResult> = TMap::default();
     // S5c-X F1 (Round 6): the FilterContext is built engine-side; no
     // `&Interner` crosses the boundary.
     let ctx = table.info_store_read_view().filter_context(&refs).await?;

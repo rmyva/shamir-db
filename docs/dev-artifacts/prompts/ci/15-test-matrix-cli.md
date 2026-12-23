@@ -72,7 +72,8 @@ existing script. Never print a partial result: any failure is a non-zero exit wi
 a changed path matching `paths` selects `crates` (`tests`: those crates' tests, terminal; `prod`: as if their
 production code changed) and sets `flags`. Seed it with the four edges listed in "Why" (SDK and SDK macros ->
 `shamir-wasm-host` with `prod`; the query-builder fixture and the query-types test vectors -> flag `ts`;
-`deploy/**` -> `shamir-server` with `tests`) and with `canary = [..]` (see item 5).
+`deploy/**` -> `shamir-server` with `tests`), the exact wire-dictionary edge (`docs/guide-docs/client-server-protocol-spec/wire-dictionary.json` ->
+`shamir-query-types` tests and flag `ts`), and with `canary = [..]` (see item 5).
 `--check` scans `crates/**/*.rs` for `include_str!`, `include_bytes!` and
 `concat!(env!("CARGO_MANIFEST_DIR"), "..")` literals that resolve outside the reading package, and the
 `shamir-client-ts` tests for relative paths that leave the TypeScript package; each such target must be inside a

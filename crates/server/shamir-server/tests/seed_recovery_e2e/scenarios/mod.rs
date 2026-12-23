@@ -7,3 +7,4 @@ pub mod b_second_crash;
 pub mod c_refusals;
 pub mod d_restarts;
 pub mod e_upstream_pin;
+pub mod f_acked_writes_survive_kill;

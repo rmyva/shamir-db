@@ -9,8 +9,8 @@ mod journal;
 // `crate::subscriptions::flow::reactive`, …) keep resolving for siblings,
 // tests and the benches.
 pub(crate) use cache::{decode_cache, deliver_cache};
-pub(crate) use core::bridge;
 pub use core::payload;
+pub(crate) use core::{bridge, rights};
 pub use filter::{filter_eval, target_match};
 pub(crate) use flow::{push, registry};
 pub(crate) use journal::{db_journal_source, journal_drain, journal_source};

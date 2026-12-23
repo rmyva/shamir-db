@@ -291,3 +291,109 @@ fn between_cross_type() {
         v_bool(false)
     );
 }
+
+fn float(value: f64) -> QueryValue {
+    QueryValue::F64(value)
+}
+
+/// The decimal form of these arguments is zero; their sign must survive.
+#[test]
+fn a_tiny_float_keeps_its_sign_in_ceil_floor_and_sign() {
+    let r = reg();
+    for tiny in [1e-30, 1e-300, f64::MIN_POSITIVE, 5e-324] {
+        assert_eq!(
+            r.call("ceil", &[float(tiny)]).unwrap(),
+            dec("1"),
+            "{tiny:e}"
+        );
+        assert_eq!(
+            r.call("floor", &[float(-tiny)]).unwrap(),
+            dec("-1"),
+            "{tiny:e}"
+        );
+        for (value, function) in [(tiny, "floor"), (-tiny, "ceil")] {
+            assert_eq!(
+                r.call(function, &[float(value)]).unwrap(),
+                dec("0"),
+                "{value:e}"
+            );
+        }
+        assert_eq!(
+            r.call("sign", &[float(tiny)]).unwrap(),
+            v_int(1),
+            "{tiny:e}"
+        );
+        assert_eq!(
+            r.call("sign", &[float(-tiny)]).unwrap(),
+            v_int(-1),
+            "{tiny:e}"
+        );
+    }
+    assert_eq!(r.call("sign", &[float(-0.0)]).unwrap(), v_int(0));
+}
+
+#[test]
+fn a_tiny_float_stays_a_float_in_abs_neg_and_mod() {
+    let r = reg();
+    for tiny in [1e-30, 1.5e-20] {
+        assert_eq!(r.call("abs", &[float(-tiny)]).unwrap(), float(tiny));
+        assert_eq!(r.call("neg", &[float(tiny)]).unwrap(), float(-tiny));
+    }
+    assert_eq!(
+        r.call("mod", &[float(-1e-30), float(1.0)]).unwrap(),
+        float(-1e-30)
+    );
+    assert_eq!(
+        r.call("mod", &[float(1.0), float(1e-30)]).unwrap_err().code,
+        "out_of_range"
+    );
+    assert_eq!(
+        r.call("mod", &[float(1.0), float(0.0)]).unwrap_err().code,
+        "div_by_zero"
+    );
+}
+
+/// A root below `1e-11` has fewer digits in 28 decimal places than the float.
+#[test]
+fn square_roots_of_tiny_floats_are_exact() {
+    let r = reg();
+    for x in [2e-30_f64, 1e-60, 3e-23, f64::MIN_POSITIVE, 5e-324] {
+        let x = std::hint::black_box(x);
+        assert_eq!(
+            r.call("sqrt", &[float(x)]).unwrap(),
+            float(x.sqrt()),
+            "{x:e}"
+        );
+    }
+    // from here up the decimal holds the root
+    for x in [1.5e-22_f64, 2e-22, 5e-21, 2.0] {
+        let x = std::hint::black_box(x);
+        let QueryValue::Dec(root) = r.call("sqrt", &[float(x)]).unwrap() else {
+            panic!("sqrt({x:e}) is not a decimal");
+        };
+        let read: f64 = root.to_string().parse().unwrap();
+        assert_eq!(read.to_bits(), x.sqrt().to_bits(), "{x:e}");
+    }
+}
+
+#[test]
+fn tiny_powers_are_not_zero() {
+    let r = reg();
+    let (base, exponent) = (std::hint::black_box(10.0_f64), std::hint::black_box(-30.0));
+    assert_eq!(
+        r.call("pow", &[float(base), float(exponent)]).unwrap(),
+        float(base.powf(exponent))
+    );
+    let x = std::hint::black_box(-100.0_f64);
+    assert_eq!(r.call("exp", &[float(x)]).unwrap(), float(x.exp()));
+}
+
+/// Only a user's own vouched function may back a functional index, so no
+/// stored index holds a value these builtins computed.
+#[test]
+fn math_builtins_cannot_back_a_functional_index() {
+    let r = reg();
+    for name in r.names() {
+        assert!(!r.get(name).unwrap().is_indexable(), "{name}");
+    }
+}

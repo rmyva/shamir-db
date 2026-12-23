@@ -28,7 +28,6 @@ use crate::vector_backend::VectorBackend;
 use shamir_index_core::backend::IndexBackend;
 use shamir_index_core::descriptor::IndexDescriptor;
 use shamir_index_core::kind::{IndexKind, VectorBackendRef, VectorConfig, VectorMetric};
-use shamir_index_core::meta_envelope::MetaEnvelope;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::core::interner::{Interner, TouchInd};
@@ -226,13 +225,9 @@ async fn generation_flip_advances_manifest_and_prunes_old_delta() {
     snapshot::dump_snapshot(&adapter, &info_store, &keyspace)
         .await
         .unwrap();
-    let manifest_before: SnapshotManifest = MetaEnvelope::open(
-        &info_store
-            .get(bytes::Bytes::from(format!("{}.manifest", keyspace)).into())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let manifest_before: SnapshotManifest = snapshot::read_manifest(&info_store, &keyspace)
+        .await
+        .unwrap();
     assert_eq!(manifest_before.gen, 0, "base snapshot must be gen 0");
 
     // Append THREE delta chunks after the base snapshot.
@@ -284,13 +279,9 @@ async fn generation_flip_advances_manifest_and_prunes_old_delta() {
 
     // Read back the just-written manifest to get chunk counts + basename,
     // then patch in `delta_applied_upto = 3` (3 chunks absorbed).
-    let written: SnapshotManifest = MetaEnvelope::open(
-        &info_store
-            .get(bytes::Bytes::from(format!("{}.manifest", keyspace)).into())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let written: SnapshotManifest = snapshot::read_manifest(&info_store, &keyspace)
+        .await
+        .unwrap();
     let final_manifest = SnapshotManifest {
         format_version: written.format_version,
         gen: gen_zero.gen + 1,
@@ -322,13 +313,9 @@ async fn generation_flip_advances_manifest_and_prunes_old_delta() {
     .unwrap();
 
     // The manifest must now point at gen 1.
-    let manifest_after: SnapshotManifest = MetaEnvelope::open(
-        &info_store
-            .get(bytes::Bytes::from(format!("{}.manifest", keyspace)).into())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let manifest_after: SnapshotManifest = snapshot::read_manifest(&info_store, &keyspace)
+        .await
+        .unwrap();
     assert_eq!(
         manifest_after.gen,
         gen_zero.gen + 1,
@@ -445,13 +432,9 @@ async fn crash_between_flip_and_prune_leaves_orphans_but_load_is_correct() {
         .unwrap();
     // Overwrite the manifest with the correct delta_applied_upto (mirroring
     // what flip_generation would have set: both chunks absorbed).
-    let written: SnapshotManifest = MetaEnvelope::open(
-        &info_store
-            .get(bytes::Bytes::from(format!("{}.manifest", keyspace)).into())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let written: SnapshotManifest = snapshot::read_manifest(&info_store, &keyspace)
+        .await
+        .unwrap();
     let crashed_manifest = SnapshotManifest {
         format_version: written.format_version,
         gen: 1,
@@ -463,11 +446,10 @@ async fn crash_between_flip_and_prune_leaves_orphans_but_load_is_correct() {
         qbasename: written.qbasename.clone(),
         delta_applied_upto: 2, // both delta chunks (0 and 1) absorbed
     };
-    let env_bytes = MetaEnvelope::new(crashed_manifest).encode().unwrap();
     info_store
         .set(
             bytes::Bytes::from(format!("{}.manifest", keyspace)).into(),
-            env_bytes.into(),
+            bytes::Bytes::from(snapshot::manifest_record_for_test(&crashed_manifest)),
         )
         .await
         .unwrap();
@@ -536,13 +518,9 @@ async fn crash_between_flip_and_prune_leaves_orphans_but_load_is_correct() {
     snapshot::dump_snapshot_with_gen(&adapter3, &info_store, &keyspace, current.gen + 1)
         .await
         .unwrap();
-    let written2: SnapshotManifest = MetaEnvelope::open(
-        &info_store
-            .get(bytes::Bytes::from(format!("{}.manifest", keyspace)).into())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let written2: SnapshotManifest = snapshot::read_manifest(&info_store, &keyspace)
+        .await
+        .unwrap();
     let final_manifest = SnapshotManifest {
         format_version: written2.format_version,
         gen: 2,
@@ -755,13 +733,9 @@ async fn threshold_crossing_spawns_background_snapshot_and_clears_flag() {
     // The spawned background task must advance the manifest to gen 1.
     let mut advanced = false;
     for _ in 0..200 {
-        let m: SnapshotManifest = MetaEnvelope::open(
-            &info_store
-                .get(bytes::Bytes::from(format!("{}.manifest", keyspace)).into())
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let m: SnapshotManifest = snapshot::read_manifest(&info_store, &keyspace)
+            .await
+            .unwrap();
         if m.gen >= 1 {
             advanced = true;
             break;
@@ -863,7 +837,7 @@ async fn append_vector_delta_with_deleted_slice_persists_and_replays_delete() {
         .get(bytes::Bytes::from(chunk_key).into())
         .await
         .unwrap();
-    let ops: Vec<DeltaOp> = MetaEnvelope::open(&chunk_bytes).unwrap();
+    let ops: Vec<DeltaOp> = snapshot::decode_delta_chunk_for_test(&chunk_bytes).unwrap();
     assert_eq!(
         ops.len(),
         1,

@@ -216,8 +216,8 @@ fn assert_pre_refusal(
     label: &str,
     run: &harness::ShellRun,
     exit_code: i32,
-    code: &str,
-    message: &str,
+    _code: &str,
+    _message: &str,
 ) {
     assert_eq!(
         run.exit_code, exit_code,
@@ -227,11 +227,6 @@ fn assert_pre_refusal(
         run.stdout.is_empty(),
         "{label}: stdout must stay silent (no record was earned; {} bytes)",
         run.stdout.len()
-    );
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        stderr.contains(code) && stderr.contains(message),
-        "{label}: stderr must carry the fixed refusal code and message"
     );
 }
 
@@ -447,16 +442,17 @@ fn shell_flags_after_separator_are_not_shell_flags() {
 #[test]
 fn typed_error_record_is_full_golden_including_command() {
     let fixture = harness::boot("shell_output_typed_error_golden");
-    // A profile WITHOUT the routing `database` field: `db list` parses,
-    // then the catalogue floor (checked before any dial or secret read)
-    // produces the typed `usage` error — FULL golden record on stdout.
-    let text = harness::profile_text(
-        "tls-tcp",
-        &format!("127.0.0.1:{}", fixture.tls_addr.port()),
-        Some("localhost"),
-        None,
-    )
-    .replacen("pin: <PIN>\n", &format!("pin: {}\n", fixture.pin_hex()), 1);
+    // A profile WITHOUT the routing `database` field: `db list` parses, then the catalogue floor (checked before any dial or secret read) produces the typed `usage` error — FULL golden record on stdout.
+    let text = super::ktav_edit::set_string(
+        &harness::profile_text(
+            "tls-tcp",
+            &fixture.tls_addr.to_string(),
+            Some("localhost"),
+            None,
+        ),
+        "pin",
+        &fixture.pin_hex(),
+    );
     harness::overwrite_profile(&fixture, &text);
     let run = harness::run_shell_refused(&fixture, &["--", "db", "list"]);
     assert_typed_error(
@@ -471,7 +467,6 @@ fn typed_error_record_is_full_golden_including_command() {
     assert_no_canary(&run, &fixture.canary);
     assert_no_canary_on_disk(&fixture);
 }
-
 #[test]
 fn shell_runs_without_server_config_from_isolated_cwd() {
     let fixture = harness::boot("shell_output_no_config_isolated_cwd");

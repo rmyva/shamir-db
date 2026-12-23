@@ -14,6 +14,9 @@ thiserror = "2.0"
 wat = "=1.254.2"
 wasmparser = "=0.254.2"
 wasmprinter = "=0.254.2"
+# Coverage-ledger integration tests (tests/coverage_ledger_tests.rs) tie the
+# language to the OQL/DDL `BatchOp` enum via the pure DTO crate.
+shamir-query-types = { path = "../../query/shamir-query-types" }
 
 # Test-support surface (`src/testsupport`), enabled only by the host crate's
 # dev-dependency; the design's `cfg(test)`-only placement is impossible

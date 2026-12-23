@@ -13,13 +13,15 @@
 use std::sync::Arc;
 
 use shamir_query_builder::write;
+use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::{InternerKey, TouchInd};
-use shamir_types::mpack;
 use shamir_types::types::common::new_map_wc;
-use shamir_types::types::value::InnerValue;
+use shamir_types::types::value::{InnerValue, QueryValue};
 
 use crate::repo::RepoInstance;
 use crate::table::TableConfig;
@@ -46,15 +48,36 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
     InnerValue::Map(m)
 }
 
+/// Builder scope over the given fixture field names, resolved from the
+/// table's actual interner ids (FK1).
+async fn scope(tbl: &TableManager, names: &[&str]) -> std::rc::Rc<dyn FieldResolver> {
+    let pairs: Vec<(&str, FieldId)> = {
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            out.push((
+                *name,
+                FieldId::new(key_id(tbl, name).await).expect("nonzero fixture field id"),
+            ));
+        }
+        out
+    };
+    std::rc::Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
+
+/// One-segment `IdPath` over an interned field id (FK1).
+fn single_path(id: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(id).expect("nonzero id")]).expect("nonempty path")
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Part B — vector backend staged_vectors re-derivation
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn vector_index_op(dim: u32) -> CreateIndexOp {
+fn vector_index_op(dim: u32, embedding: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: "vec_idx".into(),
         table: "vecs".into(),
-        fields: vec![vec!["embedding".into()]],
+        fields: vec![single_path(embedding)],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -122,8 +145,18 @@ async fn vector_staging_before_index_register_present_after_fix() {
     // vector backend. The generation is captured here.
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let op = write::insert("vecs")
-        .rows([mpack!({ "embedding": [0.5, 0.5, 0.0] })])
-        .build();
+        .rows([doc()
+            .set(
+                "embedding",
+                QueryValue::List(vec![
+                    QueryValue::F64(0.5),
+                    QueryValue::F64(0.5),
+                    QueryValue::F64(0.0),
+                ]),
+            )
+            .unwrap()])
+        .build(scope(&tbl, &["embedding"]).await.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
         .execute_insert_tx(
             &op,
@@ -131,6 +164,7 @@ async fn vector_staging_before_index_register_present_after_fix() {
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -141,7 +175,7 @@ async fn vector_staging_before_index_register_present_after_fix() {
     // The staged row is still only STAGED, so the backfill stream cannot see
     // it — only the pre-existing row gets backfilled. The register bumps the
     // index2 generation past the value captured at step 1.
-    tbl.create_index_v2(&vector_index_op(3))
+    tbl.create_index_v2(&vector_index_op(3, emb_key))
         .await
         .expect("create_index_v2 must succeed");
 
@@ -204,11 +238,11 @@ async fn vector_staging_before_index_register_present_after_fix() {
 // Part C — FTS BumpFtsStats double-count guard (regression test)
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn fts_index_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn fts_index_op(name: &str, table: &str, field: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![single_path(field)],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -250,7 +284,7 @@ async fn fts_quiescent_tx_exactly_one_bumpftsstats_no_double_count() {
 
     // Create the FTS index FIRST — it is live before any tx stages, so the
     // stage-time snapshot includes it and the generation never changes.
-    tbl.create_index_v2(&fts_index_op("title_fts", "docs", "title"))
+    tbl.create_index_v2(&fts_index_op("title_fts", "docs", title_key))
         .await
         .unwrap();
 
@@ -270,8 +304,9 @@ async fn fts_quiescent_tx_exactly_one_bumpftsstats_no_double_count() {
 
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let op = write::insert("docs")
-        .rows([mpack!({ "title": "hello world foo bar" })])
-        .build();
+        .rows([doc().set("title", "hello world foo bar").unwrap()])
+        .build(scope(&tbl, &["title"]).await.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
         .execute_insert_tx(
             &op,
@@ -279,6 +314,7 @@ async fn fts_quiescent_tx_exactly_one_bumpftsstats_no_double_count() {
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -367,8 +403,9 @@ async fn sorted_staging_before_register_present_after_fix() {
     // zero ops. The sorted generation is captured here.
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let op = write::insert("nums")
-        .rows([mpack!({ "val": "42" })])
-        .build();
+        .rows([doc().set("val", "42").unwrap()])
+        .build(scope(&tbl, &["val"]).await.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
         .execute_insert_tx(
             &op,
@@ -376,6 +413,7 @@ async fn sorted_staging_before_register_present_after_fix() {
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();

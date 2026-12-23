@@ -20,6 +20,7 @@ pub use ddl::interner_ops;
 pub use ddl::list_ops;
 pub use ddl::migration_ops;
 pub use ddl::validator_ops;
+pub use repl::journal_hold_ops;
 pub use repl::repl_ops;
 
 pub use buffer_config::{
@@ -35,7 +36,11 @@ pub use function_ops::{
     DescribeFunctionOp, DropFunctionOp, ExportFunctionOp, RenameFunctionFolderOp, RenameFunctionOp,
 };
 pub use index_ops::{CreateIndexOp, DropIndexOp, RenameIndexOp};
-pub use interner_ops::{InternerDumpOp, InternerTouchOp};
+pub use interner_ops::{
+    DictionaryDumpReceipt, DictionaryReceipt, DictionaryTouchReceipt, InternerDumpOp,
+    InternerTouchOp,
+};
+pub use journal_hold_ops::{CancelJournalHoldOp, JournalHoldInfo, ListJournalHoldsOp};
 pub use list_ops::ListOp;
 pub use migration_ops::{
     BackupStatusOp, CancelBackupOp, CancelExportOp, CommitMigrationOp, ExportCancelReceipt,
@@ -46,7 +51,8 @@ pub use repl_ops::{
     AlterSubscriptionOp, CreatePublicationOp, CreateReplicationProfileOp, CreateSubscriptionOp,
     DropPublicationOp, DropReplicationProfileOp, DropSubscriptionOp, ListPublicationsOp,
     ListSubscriptionsOp, ReplDirection, ReplMode, ReplScope, ReplStream, ReplicationStatusOp,
-    SubAction,
+    SeedCatalogueLiveStatus, SeedInstallationState, SeedLineageIdentity, SeedRepositoryLiveStatus,
+    SeedStatusRow, SeedSubscriptionLiveStatus, SubAction,
 };
 pub use repo_ops::{
     AlterRepoOp, CreateRepoOp, DescribeRepoOp, DropRepoOp, RenameDbOp, RenameRepoOp,

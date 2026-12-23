@@ -22,10 +22,12 @@
 use std::sync::Arc;
 
 use shamir_query_builder::write;
+use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::{InternerKey, TouchInd};
-use shamir_types::mpack;
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::InnerValue;
 
@@ -55,13 +57,30 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
     InnerValue::Map(m)
 }
 
+/// Builder scope over the fixture dictionary (`name`), resolved from the
+/// table's actual interner ids (FK1).
+async fn scope(tbl: &TableManager) -> std::rc::Rc<dyn FieldResolver> {
+    let id = key_id(tbl, "name").await;
+    let dict = LocalFieldDictionary::from_pairs([(
+        "name",
+        FieldId::new(id).expect("nonzero fixture field id"),
+    )])
+    .unwrap();
+    std::rc::Rc::new(dict)
+}
+
+/// One-segment `IdPath` over an interned field id (FK1).
+fn single_path(id: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(id).expect("nonzero id")]).expect("nonempty path")
+}
+
 /// A functional `lower(<field>)` index create op (mirrors
 /// `index2_create_barrier_tests`'s helper).
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![single_path(field)],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -133,8 +152,9 @@ async fn tx_staging_before_index_register_commits_with_posting_after_fix() {
     // not-yet-created index. The generation is captured here.
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let op = write::insert("people")
-        .rows([mpack!({ "name": "Bob" })])
-        .build();
+        .rows([doc().set("name", "Bob").unwrap()])
+        .build(scope(&tbl).await.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
         .execute_insert_tx(
             &op,
@@ -142,6 +162,7 @@ async fn tx_staging_before_index_register_commits_with_posting_after_fix() {
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -152,7 +173,7 @@ async fn tx_staging_before_index_register_commits_with_posting_after_fix() {
     // Bob's row is still only STAGED (the tx has not committed), so the
     // backfill stream cannot see it — only Alice gets backfilled. The
     // register bumps the index2 generation past the value captured at step 1.
-    tbl.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
+    tbl.create_index_v2(&functional_lower_op("lower_name", "people", name_field))
         .await
         .expect("create_index_v2 must succeed");
 
@@ -198,14 +219,19 @@ async fn quiescent_tx_unchanged_generation_indexes_via_stage_plan() {
 
     // Create the functional index FIRST — it is live before any tx stages,
     // so the stage-time snapshot includes it and the generation never changes.
-    tbl.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
 
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let op = write::insert("people")
-        .rows([mpack!({ "name": "Carol" })])
-        .build();
+        .rows([doc().set("name", "Carol").unwrap()])
+        .build(scope(&tbl).await.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
         .execute_insert_tx(
             &op,
@@ -213,6 +239,7 @@ async fn quiescent_tx_unchanged_generation_indexes_via_stage_plan() {
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();

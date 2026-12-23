@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use shamir_query_types::admin::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::types::{Repo, Store};
 use shamir_types::core::interner::TouchInd;
 use shamir_types::types::common::{new_map, new_map_wc};
@@ -388,10 +389,27 @@ async fn vector_index_does_not_resurrect_after_restart() {
         .unwrap();
     let tbl1 = open_table(&repo1, "vecs").await;
 
+    // Intern `embedding` first: the migrated `CreateIndexOp.fields` carries
+    // repository-published `FieldId`s (`IdPath`), not string paths.
+    let emb_key_id = {
+        let interner = tbl1.interner().get().await.unwrap();
+        let ti = interner.touch_ind("embedding").unwrap();
+        if let TouchInd::New(k) = &ti {
+            tbl1.interner()
+                .save_new_keys(&[(
+                    k.clone(),
+                    shamir_types::core::interner::UserKey::from_str("embedding"),
+                )])
+                .await
+                .unwrap();
+        }
+        ti.into_key().id()
+    };
+
     let op = CreateIndexOp {
         create_index: "vec_idx".into(),
         table: "vecs".into(),
-        fields: vec![vec!["embedding".into()]],
+        fields: vec![IdPath::new(vec![FieldId::new(emb_key_id).unwrap()]).unwrap()],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -407,21 +425,6 @@ async fn vector_index_does_not_resurrect_after_restart() {
         if_not_exists: false,
     };
     tbl1.create_index_v2(&op).await.unwrap();
-
-    let emb_key_id = {
-        let interner = tbl1.interner().get().await.unwrap();
-        let ti = interner.touch_ind("embedding").unwrap();
-        if let TouchInd::New(k) = &ti {
-            tbl1.interner()
-                .save_new_keys(&[(
-                    k.clone(),
-                    shamir_types::core::interner::UserKey::from_str("embedding"),
-                )])
-                .await
-                .unwrap();
-        }
-        ti.into_key().id()
-    };
 
     for vec in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.95, 0.05, 0.0]] {
         let mut m = new_map_wc(1);

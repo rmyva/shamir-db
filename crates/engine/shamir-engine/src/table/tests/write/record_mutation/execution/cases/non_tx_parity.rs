@@ -1,5 +1,9 @@
+use std::rc::Rc;
+
 use crate::query::filter::eval_context::FilterContext;
 use crate::table::tests::write::record_mutation::execution::shared::write_exec_tests::*;
+use crate::table::tests::write::support::dict_scope;
+use shamir_query_builder::filter;
 use shamir_query_builder::write::{self, doc};
 use shamir_types::types::common::new_map;
 
@@ -10,7 +14,9 @@ use shamir_types::types::common::new_map;
 async fn test_set_nontx_insert_parity() {
     let (table, repo) = setup_empty_table().await;
 
+    let scope = dict_scope(&table, &["email", "name", "score"]).await;
     let op = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "parity@test.com").unwrap())
         .value(
             doc()
@@ -71,7 +77,9 @@ async fn test_set_nontx_update_parity() {
     let (table, repo) = setup_table_with_users().await;
 
     // Alice exists with name, age, status. Upsert by name, adding a new field.
+    let scope = dict_scope(&table, &["name", "status", "badge"]).await;
     let op = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("name", "Alice").unwrap())
         .value(
             doc()
@@ -117,11 +125,9 @@ async fn test_set_nontx_update_parity() {
     let interner = table.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let query =
-        crate::query::read::ReadQuery::new("users").filter(crate::query::filter::Filter::Eq {
-            field: vec!["name".to_string()],
-            value: crate::query::filter::FilterValue::String("Alice".to_string()),
-        });
+    let read_scope = dict_scope(&table, &["name"]).await;
+    let query = crate::query::read::ReadQuery::new("users")
+        .filter(filter::eq(read_scope.as_ref(), "name", "Alice").unwrap());
     let read = table.read(&query, &ctx).await.unwrap();
     assert_eq!(read.records.len(), 1);
     let stored = &read.records[0];

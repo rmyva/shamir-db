@@ -256,6 +256,11 @@ pub struct TxContext {
     /// emission and interner merge (Stage 5).
     pub table_tokens: TFxMap<u64, String>,
 
+    /// Token → incarnation (`store_id`) of the table the writes were staged
+    /// against, filled by the commit's identity check and carried into the WAL
+    /// entry. Absent for a table with no id.
+    pub table_incarnations: TFxMap<u64, RecordId>,
+
     /// Per-repo interner delta (Stage I — collapsed from per-table): entries
     /// genuinely new to the BASE interner that were merged during commit
     /// Phase 1. Each entry is `(field_name, base_id)`. Populated by
@@ -455,6 +460,13 @@ pub struct TxContext {
     /// `&TxContext`; empty for txs that never touch vector indexes.
     pub vector_promote_tickets:
         scc::HashMap<u64, Vec<crate::promote_ticket::VectorPromoteTicket>, THasher>,
+
+    /// [`stage_mark`](Self::stage_mark) taken when the running batch began.
+    /// Still set after a dropped or panicked batch.
+    batch_mark: Option<u64>,
+
+    /// A refused batch staged something: only rollback remains.
+    rollback_only: bool,
 }
 
 impl TxContext {
@@ -482,6 +494,7 @@ impl TxContext {
             read_set: scc::HashMap::with_hasher(THasher::default()),
             cas_set: scc::HashMap::with_hasher(THasher::default()),
             table_tokens: TFxMap::default(),
+            table_incarnations: TFxMap::default(),
             interner_deltas: Vec::new(),
             referenced_interner_ids: TFxMap::default(),
             version_provider: None,
@@ -501,6 +514,8 @@ impl TxContext {
             released_unique_cache: TFxMap::default(),
             vector_delta_acks: scc::HashMap::with_hasher(THasher::default()),
             vector_promote_tickets: scc::HashMap::with_hasher(THasher::default()),
+            batch_mark: None,
+            rollback_only: false,
         }
     }
 
@@ -654,6 +669,38 @@ impl TxContext {
             total = total.saturating_add(dels.len().saturating_mul(16));
         }
         total
+    }
+
+    /// Grows with every staged write, index op, unique reservation and vector.
+    /// Reads, version checks, FK barriers and locks are left out: they can only make a commit
+    /// stricter, never store anything.
+    fn stage_mark(&self) -> u64 {
+        let writes: u64 = self.write_set.values().map(StagingStore::mutations).sum();
+        let vectors: usize = self.staged_vectors.values().map(Vec::len).sum();
+        let deletes: usize = self.staged_vector_deletes.values().map(Vec::len).sum();
+        writes + (self.index_write_set.len() + self.unique_guards.len() + vectors + deletes) as u64
+    }
+
+    /// Call before a batch of an open transaction runs.
+    pub fn begin_batch(&mut self) {
+        self.rollback_only = self.is_rollback_only();
+        self.batch_mark = Some(self.stage_mark());
+    }
+
+    /// Call when the batch ends; a refused one that staged anything dooms the tx.
+    pub fn finish_batch(&mut self, succeeded: bool) {
+        if !succeeded {
+            self.rollback_only = self.is_rollback_only();
+        }
+        self.batch_mark = None;
+    }
+
+    /// True when a commit would store part of a refused (or abandoned) batch.
+    pub fn is_rollback_only(&self) -> bool {
+        self.rollback_only
+            || self
+                .batch_mark
+                .is_some_and(|mark| mark != self.stage_mark())
     }
 
     /// True if the tx has no pending writes / index ops / staging at all.

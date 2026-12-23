@@ -1,9 +1,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use shamir_engine::table::TableManager;
 use shamir_query_builder::val::lit;
+use shamir_query_builder::write::LocalFieldDictionary;
 use shamir_query_builder::{query::Query, select};
 use shamir_storage::{error::DbError, storage_in_memory::InMemoryStore};
 use shamir_tx::{MvccStore, RepoTxGate};
@@ -116,13 +118,15 @@ async fn string_agg_200_rows_stays_within_100_kib_allocation_cap() {
         .unwrap()
         .with_max_accumulator_bytes(100 * 1024);
     let query = Query::from("t")
+        .with_scope(Rc::new(LocalFieldDictionary::new()))
         .select([select::agg_fn_with_args_of(
             "string_agg",
             lit("x"),
-            "joined",
+            0,
             [lit("s".repeat(1024))],
         )])
-        .build();
+        .build()
+        .expect("aggregate query lowers without field spellings");
     LARGEST.store(0, Ordering::Relaxed);
     let baseline = LIVE.load(Ordering::SeqCst);
     PEAK.store(baseline, Ordering::SeqCst);

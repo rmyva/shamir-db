@@ -44,6 +44,13 @@ fn parse_type_inner(
             TypeKind::List(child)
         }
         Some(TokenKind::Punctuation(Punctuation::LeftBrace)) => parse_record_type(parser, depth)?,
+        Some(TokenKind::Identifier(_)) => {
+            let token = parser.advance()?;
+            match token.kind {
+                TokenKind::Identifier(name) => TypeKind::Named(name),
+                _ => return Err(parser.expected("a type")),
+            }
+        }
         _ => return Err(parser.expected("a type")),
     };
     let base_end = parser.previous_span();
@@ -109,6 +116,7 @@ fn parse_record_type(
                 ty,
                 span: join_span(span, parser.previous_span()),
                 depth: field_depth,
+                default: None,
             };
             field_ids.push(parser.add_type_field(field)?);
             if parser.take_punctuation(Punctuation::Comma)? {
@@ -127,14 +135,16 @@ fn parse_record_type(
 fn type_child_depth(parser: &Parser<'_>, kind: &TypeKind) -> u32 {
     match kind {
         TypeKind::Primitive(_) => 0,
+        TypeKind::Named(_) => 0,
         TypeKind::List(id) | TypeKind::Optional(id) => {
             parser.module.ty(*id).map_or(0, |node| node.depth)
         }
-        TypeKind::Record(fields) => fields
+        TypeKind::Record(fields) | TypeKind::Struct { fields, .. } => fields
             .iter()
             .filter_map(|field_id| parser.module.type_field(*field_id).map(|field| field.depth))
             .max()
             .unwrap_or(0),
+        TypeKind::Alias { target, .. } => parser.module.ty(*target).map_or(0, |node| node.depth),
     }
 }
 

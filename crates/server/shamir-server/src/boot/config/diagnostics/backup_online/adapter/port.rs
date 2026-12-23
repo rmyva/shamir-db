@@ -27,15 +27,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use shamir_collections::TFxMap;
+use shamir_collections::{TFxMap, TFxSet};
 use shamir_db::engine::repo::repo_instance::{OnlineBackupError, SealHold, TruncationPinGuard};
 use shamir_db::engine::repo::RepoInstance;
 use shamir_db::ShamirDb;
 use shamir_types::types::value::QueryValue;
 use tokio::runtime::Handle;
+use tokio::sync::OwnedRwLockReadGuard;
 
 use crate::sync::durability::backup::online::progress::{BackupStage, CancelFlag};
 use crate::sync::durability::backup::online::wal_capture::{
@@ -65,8 +66,53 @@ pub struct PortRunState {
     stage: AtomicU8,
     /// Repos excluded from the captured set, with the reason (Q8/Q9).
     excluded: Mutex<Vec<String>>,
-    /// Number of file-backed repos in the step-A catalogue snapshot.
-    snapshot_count: Mutex<usize>,
+    /// `"<db>/<repo>"` of the copied repos in the step-A catalogue snapshot;
+    /// `None` until it is taken.
+    snapshot: Mutex<Option<TFxSet<String>>>,
+}
+
+/// What a backup does with the repository of a catalogue row.
+pub(crate) enum CatalogueRepo {
+    /// It has files and a live instance.
+    Copied {
+        db_name: String,
+        repo_name: String,
+        store_dir: PathBuf,
+    },
+    /// Q8: it has no files.
+    InMemory,
+    /// Q9: a row without a live instance, a dropped repo's inert orphan dir.
+    Dropped,
+}
+
+/// The name and the fate of the repository of `record`. The snapshot and the
+/// count made at the end of a run both read it, so they count the same set.
+pub(crate) fn catalogue_repo(
+    db: &ShamirDb,
+    record: &QueryValue,
+) -> Option<(String, CatalogueRepo)> {
+    let QueryValue::Map(fields) = record else {
+        return None;
+    };
+    let db_name = fields.get("db_name").and_then(|v| v.as_str())?;
+    let repo_name = fields.get("repo_name").and_then(|v| v.as_str())?;
+    let repo = match fields.get("path").and_then(|v| v.as_str()) {
+        None => CatalogueRepo::InMemory,
+        Some(path)
+            if db
+                .get_db(db_name)
+                .and_then(|d| d.get_repo(repo_name))
+                .is_some() =>
+        {
+            CatalogueRepo::Copied {
+                db_name: db_name.to_string(),
+                repo_name: repo_name.to_string(),
+                store_dir: PathBuf::from(path),
+            }
+        }
+        Some(_) => CatalogueRepo::Dropped,
+    };
+    Some((format!("{db_name}/{repo_name}"), repo))
 }
 
 impl PortRunState {
@@ -82,7 +128,20 @@ impl PortRunState {
 
     /// Repos in the step-A catalogue snapshot.
     pub fn snapshot_count(&self) -> usize {
-        *self.snapshot_count.lock()
+        self.snapshot.lock().as_ref().map_or(0, |names| names.len())
+    }
+
+    /// How many of the `live` repos the snapshot does not have; none without
+    /// a snapshot, which leaves nothing to compare with.
+    pub fn created_since_snapshot(&self, live: impl FnOnce() -> Vec<String>) -> usize {
+        if self.snapshot.lock().is_none() {
+            return 0;
+        }
+        let live = live();
+        let snapshot = self.snapshot.lock();
+        snapshot.as_ref().map_or(0, |names| {
+            live.iter().filter(|name| !names.contains(*name)).count()
+        })
     }
 
     /// Stage hint mapped to a protocol stage.
@@ -99,6 +158,13 @@ impl PortRunState {
         self.stage.store(stage, Ordering::Release);
     }
 }
+
+/// Longest a starting backup waits for a running schema migration, catalogue
+/// change or removal of dropped data before it fails.
+const CHANGE_WAIT: Duration = Duration::from_secs(600);
+
+/// The wait after which the log says why the run is still `Preparing`.
+const WAIT_NOTICE: Duration = Duration::from_secs(5);
 
 /// The port over the engine facade. One instance per run: the catalogue is
 /// snapshotted on the first `catalogue()` call (step A) and never re-read
@@ -117,6 +183,11 @@ pub struct EngineBackupPort {
     /// Seal holds per repo, kept until `end_seal` (design "Step 1d
     /// decisions" (a)); removing the entry drops the hold (idempotent).
     seals: Mutex<TFxMap<String, SealHold>>,
+    /// Keeps dropped data on disk from step A to `release_pins`: the copy
+    /// passes must not see directories vanish.
+    reclaim_hold: Mutex<Option<(OwnedRwLockReadGuard<()>, Arc<()>)>>,
+    /// The run's cancellation, which also ends the wait of step A.
+    cancel: CancelFlag,
 }
 
 impl EngineBackupPort {
@@ -136,7 +207,42 @@ impl EngineBackupPort {
             captured: Mutex::new(TFxMap::default()),
             pins: Mutex::new(Vec::new()),
             seals: Mutex::new(TFxMap::default()),
+            reclaim_hold: Mutex::new(None),
+            cancel: CancelFlag::default(),
         }
+    }
+
+    /// Cancel `cancel` to end the wait of step A too.
+    pub fn with_cancel(mut self, cancel: CancelFlag) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Step A keeps the data still. Schema migrations, catalogue changes and
+    /// removals under way are waited for, no longer than [`CHANGE_WAIT`] and
+    /// not past a cancel.
+    fn hold_data(&self) -> Result<(OwnedRwLockReadGuard<()>, Arc<()>), PortError> {
+        let hold = self.bridge(async {
+            let waiting = self.db.hold_dropped_data_within(CHANGE_WAIT);
+            tokio::pin!(waiting);
+            tokio::select! {
+                biased;
+                held = &mut waiting => return held,
+                () = self.cancel.cancelled() => return None,
+                () = tokio::time::sleep(WAIT_NOTICE) => tracing::warn!(
+                    "online backup waits for a running schema migration, catalogue change \
+                     or removal of dropped data"
+                ),
+            }
+            tokio::select! {
+                biased;
+                held = &mut waiting => held,
+                () = self.cancel.cancelled() => None,
+            }
+        });
+        hold.ok_or(PortError::ChangesRunning {
+            waited_secs: CHANGE_WAIT.as_secs(),
+        })
     }
 
     /// Bridge an async facade call onto the runtime handle from the
@@ -201,6 +307,16 @@ impl EngineBackupPort {
     }
 }
 
+/// Copies the bytes into a new file, leaving the source's mode behind.
+fn copy_content(source: &Path, destination: &Path) -> io::Result<()> {
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    io::copy(&mut fs::File::open(source)?, &mut output)?;
+    Ok(())
+}
+
 /// Copy a Fjall directory for validation without exposing the backup tree to recovery writes.
 fn copy_validation_tree(source: &Path, destination: &Path, depth: usize) -> io::Result<()> {
     const MAX_DEPTH: usize = 64;
@@ -224,7 +340,7 @@ fn copy_validation_tree(source: &Path, destination: &Path, depth: usize) -> io::
         } else if metadata.is_dir() {
             copy_validation_tree(&source_path, &destination_path, depth + 1)?;
         } else if metadata.is_file() {
-            fs::copy(source_path, destination_path)?;
+            copy_content(&source_path, &destination_path)?;
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -471,7 +587,7 @@ fn validate_copied_data_dir(
                 "unsupported copied audit validation entry",
             )));
         }
-        fs::copy(&copied_path, temp.path().join(&name)).map_err(PortError::SystemStore)?;
+        copy_content(&copied_path, &temp.path().join(&name)).map_err(PortError::SystemStore)?;
     }
     if source_has_audit_chain && !copied_has_chain {
         return Err(PortError::SystemStore(io::Error::other(
@@ -514,6 +630,22 @@ fn rel_slash(path: &Path) -> String {
 
 impl OnlineBackupPort for EngineBackupPort {
     fn catalogue(&self) -> Result<Vec<RepoSource>, PortError> {
+        let hold = self.hold_data()?;
+        *self.reclaim_hold.lock() = Some(hold);
+        // Repositories an unfinished rename left under a dead name would be
+        // left out of the copy.
+        // The wait for the control lock ends like the one of step A.
+        let give_up = async {
+            tokio::select! {
+                () = self.cancel.cancelled() => {}
+                () = tokio::time::sleep(CHANGE_WAIT) => {}
+            }
+        };
+        self.bridge(self.db.finish_unfinished_renames_unless(give_up))
+            .ok_or(PortError::ChangesRunning {
+                waited_secs: CHANGE_WAIT.as_secs(),
+            })?
+            .map_err(|_| PortError::RenameUnfinished)?;
         let records = self
             .bridge(self.db.system_store().load_repositories())
             .map_err(|error| {
@@ -523,39 +655,29 @@ impl OnlineBackupPort for EngineBackupPort {
         let mut captured = self.captured.lock();
         captured.clear();
         for record in &records {
-            let QueryValue::Map(fields) = record else {
+            let Some((qualified, repo)) = catalogue_repo(&self.db, record) else {
                 continue;
             };
-            let Some(db_name) = fields.get("db_name").and_then(|v| v.as_str()) else {
-                continue;
+            let copied = match repo {
+                CatalogueRepo::Copied {
+                    db_name,
+                    repo_name,
+                    store_dir,
+                } => Ok((db_name, repo_name, store_dir)),
+                CatalogueRepo::InMemory => Err("in-memory, not copied"),
+                // Still copied by the protocol's residual pass, but there is
+                // nothing to pin, capture or seal.
+                CatalogueRepo::Dropped => Err("dropped; dir copied as inert orphan"),
             };
-            let Some(repo_name) = fields.get("repo_name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let _engine = fields.get("engine").and_then(|v| v.as_str());
-            let path = fields.get("path").and_then(|v| v.as_str());
-            let qualified = format!("{db_name}/{repo_name}");
-            // Q8: in-memory repos have no files; reported, never copied.
-            let Some(store_dir) = path.map(PathBuf::from) else {
-                self.run
-                    .excluded
-                    .lock()
-                    .push(format!("{qualified} (in-memory, not copied)"));
-                continue;
-            };
-            // A catalogue row without a live instance is a dropped repo's
-            // inert orphan dir (Q9): still copied by the protocol's residual
-            // pass, but there is nothing to pin, capture or seal.
-            let Some(_instance) = self
-                .db
-                .get_db(db_name)
-                .and_then(|db| db.get_repo(repo_name))
-            else {
-                self.run
-                    .excluded
-                    .lock()
-                    .push(format!("{qualified} (dropped; dir copied as inert orphan)"));
-                continue;
+            let (db_name, repo_name, store_dir) = match copied {
+                Ok(repo) => repo,
+                Err(reason) => {
+                    self.run
+                        .excluded
+                        .lock()
+                        .push(format!("{qualified} ({reason})"));
+                    continue;
+                }
             };
             // WAL dir convention (design 1.3 WAL / durability_access): a
             // sibling of the store dir, `<store file name>.shamirwal`.
@@ -564,21 +686,14 @@ impl OnlineBackupPort for EngineBackupPort {
                 wal.push(".shamirwal");
                 store_dir.with_file_name(wal)
             });
-            captured.insert(
-                qualified.clone(),
-                (
-                    db_name.to_string(),
-                    repo_name.to_string(),
-                    store_dir.clone(),
-                ),
-            );
+            captured.insert(qualified.clone(), (db_name, repo_name, store_dir.clone()));
             sources.push(RepoSource {
                 name: qualified,
                 store_dir,
                 wal_dir,
             });
         }
-        *self.run.snapshot_count.lock() = sources.len();
+        *self.run.snapshot.lock() = Some(captured.keys().cloned().collect());
         Ok(sources)
     }
 
@@ -718,6 +833,7 @@ impl OnlineBackupPort for EngineBackupPort {
 
     fn release_pins(&self) {
         self.pins.lock().clear();
+        *self.reclaim_hold.lock() = None;
     }
 }
 

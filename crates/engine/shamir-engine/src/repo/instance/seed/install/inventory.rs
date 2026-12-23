@@ -43,7 +43,7 @@ impl SeedTable {
                 "seed local table IDs exceed metadata budget".into(),
             ));
         }
-        let ids: Vec<(String, RecordId)> = MetaEnvelope::open(&bytes)
+        let ids: Vec<(String, RecordId)> = MetaEnvelope::open_exact(&bytes)
             .map_err(|e| DbError::Codec(format!("seed local table IDs: {e}")))?;
         if ids.len() != tables.len() {
             return Err(DbError::Codec("seed local table ID count mismatch".into()));
@@ -65,7 +65,7 @@ impl SeedTable {
                 "seed inventory exceeds metadata budget".into(),
             ));
         }
-        let tables: Vec<Self> = MetaEnvelope::open(&bytes)
+        let tables: Vec<Self> = MetaEnvelope::open_exact(&bytes)
             .map_err(|e| DbError::Codec(format!("seed inventory: {e}")))?;
         if tables.len() > 65_536 {
             return Err(DbError::Codec("seed inventory exceeds count budget".into()));

@@ -34,7 +34,7 @@ const READ_BOUND: Duration = Duration::from_secs(120);
 fn shell_secure_wss_scram_idle_heartbeat_survives() {
     let fixture = boot_secure("shell_secure_wss_scram_idle_heartbeat_survives");
     let shell = &fixture.shell;
-    write_secure_profile(shell, "wss", fixture.wss_addr, DB_NAME, None);
+    write_secure_profile(shell, "wss", fixture.wss_addr, DB_NAME);
     let password = shell.canary.clone();
     let suffix = secret_suffix(&password).to_owned();
     let idle_for = WS_PING_INTERVAL + WS_PONG_TIMEOUT + Duration::from_secs(10);

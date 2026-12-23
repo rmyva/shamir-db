@@ -8,7 +8,7 @@ use shamir_types::record_view::RecordRef;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
-use crate::base_index::index_definition::IndexDefinition;
+use crate::base_index::index_definition::{IndexDefinition, PlannedIndex};
 use crate::base_index::index_keys::{
     build_index_key, build_index_key_from_record, build_posting_key, canonical_from_values,
     is_digest_form,
@@ -443,6 +443,10 @@ impl IndexManager {
         let Some(_guard) = self.reader_gate.enter() else {
             return Ok(None);
         };
+        // Checked under the guard: a plan may be older than a rebuild.
+        if self.indexes.state_of(name_interned) == Some(IndexState::Building) {
+            return Ok(None);
+        }
 
         // A probe with no identity (NaN) matches nothing: no posting can
         // exist for it (NaN never produces canonical bytes, inline or
@@ -570,6 +574,24 @@ impl IndexManager {
         }
 
         Ok(Some(record_ids_arc))
+    }
+
+    /// Whether the planned definition is still the one under its name.
+    pub fn is_current(&self, planned: PlannedIndex) -> bool {
+        self.indexes.holds(planned)
+    }
+
+    /// [`lookup_by_index`](Self::lookup_by_index) for a plan: `None`, so the
+    /// caller scans, unless the planned definition still stands after the
+    /// read. A drop sweeps only after retiring it, so a read it could have
+    /// cut short is seen here.
+    pub async fn lookup_planned(
+        &self,
+        planned: PlannedIndex,
+        values: &[InnerValue],
+    ) -> DbResult<Option<Arc<[RecordId]>>> {
+        let ids = self.lookup_by_index(planned.name_interned, values).await?;
+        Ok(ids.filter(|_| self.is_current(planned)))
     }
 
     /// Invalidate posting cache entries for every `SetPosting` /

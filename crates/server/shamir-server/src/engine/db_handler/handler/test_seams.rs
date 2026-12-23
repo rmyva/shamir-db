@@ -93,6 +93,12 @@ pub(in crate::engine::db_handler) struct BeginPause {
     get_record_identity: GetRecordIdentityPause,
     create_cursor_identity: CreateCursorIdentityPause,
     fetch_identity: FetchIdentityPause,
+    fetch_before_state_lock: FetchIdentityPause,
+    fetch_before_publish: FetchIdentityPause,
+    /// Test-only cumulative count of raw-native-path decoded requests (token
+    /// REST and WebSocket decode separately and are not counted). The
+    /// production increment compiles out; see the caller in `core.rs`.
+    decoded_requests: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl BeginPause {
@@ -114,6 +120,21 @@ impl BeginPause {
             reached.wait().await;
             resume.wait().await;
         }
+    }
+
+    /// Counts one decoded raw-native request. Test-only: the only call site
+    /// is `#[cfg(test)]`.
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn note_decoded_request(&self) {
+        self.decoded_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Reads the raw-native-path decode counter.
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn decoded_request_count(&self) -> u64 {
+        self.decoded_requests
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -173,11 +194,46 @@ impl ShamirDbHandler {
         self.begin_pause.fetch_identity.pause().await;
     }
 
+    /// Install a pause after FetchNext lookup and before it acquires cursor state.
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn with_fetch_before_state_lock_pause(
+        self,
+        reached: Arc<tokio::sync::Barrier>,
+        resume: Arc<tokio::sync::Barrier>,
+    ) -> Self {
+        self.begin_pause
+            .fetch_before_state_lock
+            .install(reached, resume);
+        self
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) async fn fetch_before_state_lock_pause(&self) {
+        self.begin_pause.fetch_before_state_lock.pause().await;
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn with_fetch_before_publish_pause(
+        self,
+        reached: Arc<tokio::sync::Barrier>,
+        resume: Arc<tokio::sync::Barrier>,
+    ) -> Self {
+        self.begin_pause
+            .fetch_before_publish
+            .install(reached, resume);
+        self
+    }
+
+    /// Pause FetchNext once after serialization and before terminal arbitration.
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) async fn fetch_before_publish_pause(&self) {
+        self.begin_pause.fetch_before_publish.pause().await;
+    }
+
     /// Reads the raw-native-path decode counter (test-only reader).
     #[cfg(test)]
     pub(in crate::engine::db_handler) fn decoded_request_count(&self) -> u64 {
-        self.decoded_requests
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.begin_pause.decoded_request_count()
     }
 
     /// Install a one-shot pause before this handler's cursor removal.

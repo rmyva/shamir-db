@@ -11,6 +11,7 @@ use shamir_collections::THasher;
 
 use crate::client::subscription::{SubsMap, SubscriptionRegistry};
 use crate::error::{ClientError, CloseCause};
+use crate::LostOutcome;
 
 #[cfg(test)]
 use super::hooks::HookPoint;
@@ -91,6 +92,9 @@ pub(crate) struct Lifecycle {
     /// authoritative state is the shared `ClosedState` plus the registry
     /// entries.
     pub(crate) closed_hint: Arc<AtomicBool>,
+    /// Set once the caller began to close: the server ending the link then is
+    /// no loss.
+    closing: Arc<AtomicBool>,
     /// Closure broadcast (P0 write-phase race): `Some(cause)` once shutdown
     /// ran. Lets waiters blocked OUTSIDE the registry locks (writer
     /// acquisition, in-flight `write_frame`) unblock on the terminal
@@ -108,6 +112,7 @@ impl Lifecycle {
             }),
             subs: Arc::new(SubscriptionRegistry::new(Arc::clone(&closed))),
             closed_hint: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
             closed_tx: Arc::new(watch::Sender::new(None)),
         }
     }
@@ -136,11 +141,23 @@ impl Lifecycle {
         cause
     }
 
+    /// Record the caller's intention, before anything of the close is sent.
+    /// The server may end the link before this client publishes `LocalClose`.
+    pub(crate) fn begin_close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+    }
+
     /// Idempotent terminal transition; the FIRST cause wins. Subscription
     /// shutdown sends each terminal cause, then drains route/buffer state;
     /// the cause is published before the drain, so a registration or push
     /// that lands after the drain visited its key removes its own residue.
     pub(crate) fn shutdown(&self, cause: CloseCause) {
+        let cause = match cause {
+            CloseCause::PeerEof | CloseCause::Io(_) if self.closing.load(Ordering::SeqCst) => {
+                CloseCause::LocalClose
+            }
+            other => other,
+        };
         if !self.pending.closed.publish(cause.clone()) {
             // Already closed — first cause wins, nothing to do.
             return;
@@ -157,7 +174,10 @@ impl Lifecycle {
             false
         });
         for tx in waiters {
-            let _ = tx.send(Err(ClientError::ConnectionClosed(cause.clone())));
+            let _ = tx.send(Err(ClientError::ConnectionClosed(
+                cause.clone(),
+                LostOutcome::Unknown,
+            )));
         }
     }
 }

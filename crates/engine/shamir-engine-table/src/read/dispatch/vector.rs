@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use futures::StreamExt;
@@ -10,22 +9,23 @@ use crate::support::storage::record_cow::RecordCow;
 use crate::table_manager::TableManager;
 use bytes::Bytes;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::filter::{
-    compile_filter_with_context, eval::intern_field_path, FilterNode,
-};
+use shamir_engine_query::query::filter::{compile_filter_with_context, Filter, FilterNode};
 use shamir_engine_query::query::read::{exec, CorruptRecordRef, QueryResult, ReadQuery};
 use shamir_index::backend::{IndexQuery, IndexResult};
 use shamir_index::vector::vector_backend::VectorBackend;
 use shamir_index::vector::{SearchOpts, VectorAdapter as _};
 
-use shamir_query_types::batch::ResultEncoding;
 use shamir_storage::error::{DbError, DbResult};
+use shamir_storage::types::RecordKey;
 use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
 
 use crate::read::execution::candidate_set::index2_shortcut_eligible;
 use crate::read::execution::dispatch::DynBatchStream;
-use crate::read::vector::filtered_vector::{resolve_oversample, FilteredVectorQuery};
+use crate::read::numeric_row::RowContract;
+use crate::read::vector::filtered_vector::{
+    no_vector_index, resolve_oversample, FilteredVectorQuery,
+};
 
 impl TableManager {
     /// Exact snapshot + overlay ranking when the live graph cannot be trusted.
@@ -37,9 +37,15 @@ impl TableManager {
         interner: &Interner,
         fvq: &FilteredVectorQuery,
         tx: Option<&shamir_tx::TxContext>,
+        contract: RowContract,
         start: Instant,
     ) -> DbResult<QueryResult> {
-        let path = intern_field_path(&fvq.field, interner);
+        let path = match &fvq.field {
+            shamir_query_types::read::FieldTarget::Source(p) => {
+                Some(p.segments().iter().map(|id| id.get()).collect::<Vec<u64>>())
+            }
+            _ => None,
+        };
         let lease = match path {
             Some(path) => {
                 self.index2_registry()
@@ -49,9 +55,7 @@ impl TableManager {
             None => None,
         };
         let Some(lease) = lease else {
-            return self
-                .read_fallback_no_vector_index(query, ctx, interner, tx, start)
-                .await;
+            return Err(no_vector_index());
         };
         let vb = lease
             .backend
@@ -147,6 +151,7 @@ impl TableManager {
             "snapshot_vector_exact",
             start,
             corrupt,
+            contract,
         ))
         .await?;
         if let Some(stats) = result.stats.as_mut() {
@@ -189,11 +194,16 @@ impl TableManager {
         interner: &Interner,
         fvq: &FilteredVectorQuery,
         tx: Option<&shamir_tx::TxContext>,
+        contract: RowContract,
         start: Instant,
     ) -> DbResult<QueryResult> {
         // Resolve the vector backend by field path + "vector" kind.
-        let field_path =
-            shamir_engine_query::query::filter::eval::intern_field_path(&fvq.field, interner);
+        let field_path: Option<Vec<u64>> = match &fvq.field {
+            shamir_query_types::read::FieldTarget::Source(p) => {
+                Some(p.segments().iter().map(|id| id.get()).collect())
+            }
+            _ => None,
+        };
         let lease_result = match &field_path {
             Some(fp) => {
                 self.index2_registry()
@@ -202,20 +212,12 @@ impl TableManager {
             }
             None => Ok(None),
         };
-        let backend = match lease_result {
+        let lease = match lease_result {
             Err(e) => return Err(e),
-            Ok(Some(lease)) => lease.backend,
-            Ok(None) => {
-                // No vector index on this field — fall through to the legacy
-                // full-scan path (VectorSimilarity compiles to FilterNode::True,
-                // so the scan returns residual-matched rows unranked). This is
-                // the pre-V3.1 behaviour for a filtered-vector query without
-                // an index.
-                return self
-                    .read_fallback_no_vector_index(query, ctx, interner, tx, start)
-                    .await;
-            }
+            Ok(Some(lease)) => lease,
+            Ok(None) => return Err(no_vector_index()),
         };
+        let backend = &lease.backend;
 
         // Compile the residual predicate once (reused across retry iterations).
         let residual_cb: Option<FilterNode> = fvq
@@ -263,26 +265,27 @@ impl TableManager {
                                 None
                             } else {
                                 let mut rids = Vec::new();
+                                let mut whole = true;
                                 for values in &lookup_sets {
-                                    // P0-3a (#1011): `Ok(None)` = DROP in its
-                                    // drain→sweep window — treat as "no
-                                    // base-index candidates" and let the vector
-                                    // scan fall back to its full (unfiltered)
-                                    // walk, exactly like the prior `Err`/empty
-                                    // handling already does. NEVER silently count
-                                    // it as an empty candidate intersection.
-                                    if let Ok(Some(ids)) = self
+                                    // Unless every set answers, the
+                                    // candidates are partial: use none, and
+                                    // the vector scan filters the residual.
+                                    match self
                                         .index_manager_ref()
-                                        .lookup_by_index(idx_name, values)
+                                        .lookup_planned(idx_name, values)
                                         .await
                                     {
-                                        // Audit 1.5/3.2: `ids` is now
-                                        // `Arc<[RecordId]>` (sorted slice) —
-                                        // iterate the contiguous buffer.
-                                        rids.extend(ids.iter().copied());
+                                        Ok(Some(ids)) => rids.extend(ids.iter().copied()),
+                                        _ => {
+                                            whole = false;
+                                            break;
+                                        }
                                     }
                                 }
-                                if rids.is_empty() {
+                                // Equal `In` members share postings.
+                                rids.sort_unstable();
+                                rids.dedup();
+                                if !whole || rids.is_empty() {
                                     None
                                 } else {
                                     Some(rids)
@@ -352,6 +355,7 @@ impl TableManager {
                                 &ranked,
                                 "pre_filter",
                                 corrupt,
+                                contract,
                             ))
                             .await;
                         } else if selectivity <= co_filter_max_selectivity {
@@ -386,6 +390,7 @@ impl TableManager {
                                 &ranked,
                                 "co_filter",
                                 corrupt,
+                                contract,
                             ))
                             .await;
                         }
@@ -433,10 +438,10 @@ impl TableManager {
                 IndexResult::Ranked(r) => r,
                 IndexResult::Set(_) => {
                     // Vector backend returns Ranked; a Set is a contract
-                    // violation. Fall back rather than panic.
-                    return self
-                        .read_fallback_no_vector_index(query, ctx, interner, tx, start)
-                        .await;
+                    // violation.
+                    return Err(DbError::Internal(
+                        "vector backend returned an unranked set".into(),
+                    ));
                 }
             };
 
@@ -510,71 +515,35 @@ impl TableManager {
             "filtered_vector_scan",
             start,
             corrupt,
+            contract,
         ))
         .await
     }
 
-    /// Fallback for a filtered-vector query that has NO vector index on the
-    /// field. Routes to `read_collecting` / `read_streaming` so the residual
-    /// predicates are still applied (VectorSimilarity compiles to
-    /// `FilterNode::True` → all rows pass the vector conjunct, only the
-    /// residual matters). This preserves pre-V3.1 behaviour.
-    async fn read_fallback_no_vector_index(
+    /// Shared locks of a Pessimistic vector read: every row its residual admits
+    /// may rank. `filter_stream` cannot evaluate the vector conjunct.
+    pub(in crate::read) async fn lock_vector_candidates(
         &self,
-        query: &ReadQuery,
+        residual: Option<&Filter>,
         ctx: &FilterContext<'_>,
-        interner: &Interner,
-        tx: Option<&shamir_tx::TxContext>,
-        start: Instant,
-    ) -> DbResult<QueryResult> {
-        let batch_size = shamir_tunables::store_defaults::FULL_SCAN_BATCH;
-        let filter_cb: Option<Arc<FilterNode>> = query
-            .r#where
-            .as_ref()
-            .map(|f| Arc::new(compile_filter_with_context(f, ctx)));
-        let has_group_by = query.group_by.is_some();
-        let has_agg = exec::has_aggregates(&query.select);
-        let has_order = query.order_by.is_some();
-        let has_distinct = query.select.distinct;
-        let needs_full_collect = has_group_by || has_agg || has_order || has_distinct;
-        if needs_full_collect {
-            self.read_collecting(
-                query,
-                ctx,
-                interner,
-                filter_cb.as_deref(),
-                filter_cb.as_ref().map(Arc::clone),
-                batch_size,
-                start,
-                tx,
-            )
-            .await
-        } else if query.count_total {
-            self.read_counting(
-                query,
-                interner,
-                filter_cb.as_deref(),
-                filter_cb.as_ref().map(Arc::clone),
-                ctx,
-                batch_size,
-                start,
-                tx,
-            )
-            .await
-        } else {
-            self.read_streaming(
-                query,
-                interner,
-                filter_cb.as_deref(),
-                filter_cb.as_ref().map(Arc::clone),
-                ctx,
-                batch_size,
-                start,
-                tx,
-                ResultEncoding::Name,
-            )
-            .await
+        tx: &shamir_tx::TxContext,
+    ) -> DbResult<()> {
+        let residual = residual.map(|f| compile_filter_with_context(f, ctx));
+        let stream = self.list_stream(shamir_tunables::store_defaults::FULL_SCAN_BATCH);
+        futures::pin_mut!(stream);
+        while let Some(batch) = stream.next().await {
+            for (id, cow) in batch? {
+                let admitted = match (&residual, cow.into_inner()) {
+                    (Some(node), Ok(record)) => node.matches(&record, ctx),
+                    _ => true,
+                };
+                if admitted {
+                    self.acquire_pessimistic_read_lock(RecordKey::from_slice(id.as_bytes()), tx)
+                        .await?;
+                }
+            }
         }
+        Ok(())
     }
 
     /// VR-5 (Б-5) — Merge tx-staged vectors into the ranked output of the
@@ -739,6 +708,7 @@ impl TableManager {
         ranked: &[(RecordId, f32)],
         index_tag: &str,
         corrupt: Vec<CorruptRecordRef>,
+        contract: RowContract,
     ) -> DbResult<QueryResult> {
         let rids: Vec<RecordId> = ranked.iter().map(|(r, _)| *r).collect();
         let raw = self.get_many_bytes_tx(&rids, tx).await?;
@@ -747,8 +717,10 @@ impl TableManager {
             .zip(raw)
             .filter_map(|(id, bytes)| bytes.map(|b| (id, b)))
             .collect();
-        Box::pin(self.postprocess_candidates(query, ctx, interner, rows, index_tag, start, corrupt))
-            .await
+        Box::pin(self.postprocess_candidates(
+            query, ctx, interner, rows, index_tag, start, corrupt, contract,
+        ))
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -761,6 +733,7 @@ impl TableManager {
         index_tag: &str,
         start: Instant,
         mut corrupt: Vec<CorruptRecordRef>,
+        contract: RowContract,
     ) -> DbResult<QueryResult> {
         let total = rows.len() as u64;
         let eligible = index2_shortcut_eligible(query);
@@ -807,9 +780,10 @@ impl TableManager {
         } else {
             query
         };
-        let mut result =
-            Box::pin(self.read_collecting_from(effective, ctx, interner, None, stream, start))
-                .await?;
+        let mut result = Box::pin(
+            self.read_collecting_from(effective, ctx, interner, None, stream, start, contract),
+        )
+        .await?;
         if eligible {
             result.pagination = pagination;
         }

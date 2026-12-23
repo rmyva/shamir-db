@@ -5,6 +5,12 @@
 //! drives a live server through `shamir-client` + the typed
 //! `shamir-query-builder` surface (no raw JSON anywhere).
 //!
+//! The scenario contract's stored functions (`ref_wasm_fn`, `ref_lang_fn`)
+//! are installed out-of-band by the `reference_fixture_install` example,
+//! which the generator runs against the stopped data directory through the
+//! embedded executor. This helper verifies both functions exist and behave
+//! (`ref_lang_fn(41) == 42`) through the live server.
+//!
 //! CLI contract:
 //!
 //! ```text
@@ -20,12 +26,14 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::Duration;
 
 use zeroize::Zeroizing;
 
 use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl::{self, GroupRef};
+use shamir_client::builder::dict::{Detached, FieldResolver};
 use shamir_client::builder::val::lit;
 use shamir_client::builder::write::{doc, insert};
 use shamir_client::builder::Query;
@@ -34,6 +42,8 @@ use shamir_connect::common::crypto::derive_session_hmac_key;
 use shamir_query_types::admin::{AddGroupMemberOp, ChmodOp, ChownOp, CreateGroupOp};
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::hmac;
+use shamir_query_types::read::receipts::ListDirectoryReceipt;
+use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
 use shamir_types::access::principal64;
 use shamir_types::types::value::QueryValue;
 
@@ -83,28 +93,71 @@ async fn run() -> Result<(), String> {
     .await
     .map_err(|e| format!("connect failed: {e}"))?;
 
-    apply_ddl(&client).await?;
+    let dict = field_dict(&client).await?;
+    apply_ddl(&client, &dict).await?;
     apply_admin(&client).await?;
-    verify(&client).await?;
+    verify(&client, &dict).await?;
     client.close().await;
 
-    verify_ref_user(args.addr).await
+    verify_ref_user(args.addr, &dict).await
+}
+
+/// FK1 — lower the fixture's field spellings through the server's repo
+/// interner: touch once (BatchOp 61), then resolve each spelling into a
+/// local dictionary for the builders' explicit scopes. Ids come only from
+/// the server.
+async fn field_dict(client: &Client) -> Result<Rc<dyn FieldResolver>, String> {
+    const FIELDS: [&str; 4] = ["k", "n", "vec", "note"];
+    // A touch is fenced on the cached dictionary Inc, and a cold client
+    // learns it only from a dump (op 60) — dump BEFORE touching.
+    client
+        .dump_repo(DB, REPO)
+        .await
+        .map_err(|e| format!("interner dump failed: {e}"))?;
+    let missing: Vec<&str> = FIELDS
+        .into_iter()
+        .filter(|name| client.resolve_field(DB, REPO, name).is_none())
+        .collect();
+    if !missing.is_empty() {
+        client
+            .touch_fields(DB, REPO, &missing)
+            .await
+            .map_err(|e| format!("interner touch failed: {e}"))?;
+    }
+    for name in FIELDS {
+        if client.resolve_field(DB, REPO, name).is_none() {
+            return Err(format!(
+                "field {name:?} missing from the {DB}.{REPO} dictionary"
+            ));
+        }
+    }
+    let scope = client
+        .repo_scope(DB, REPO)
+        .ok_or_else(|| format!("dictionary scope missing for {DB}.{REPO}"))?;
+    Ok(Rc::new(scope))
 }
 
 /// The compatibility test reads `ref_schema_basic` as `ref_user`; prove
 /// the rights allow it before the directory is captured.
-async fn verify_ref_user(addr: SocketAddr) -> Result<(), String> {
+async fn verify_ref_user(addr: SocketAddr, dict: &Rc<dyn FieldResolver>) -> Result<(), String> {
     let client = connect_ref_user(addr).await?;
     let mut batch = Batch::new();
-    batch.id("fixture-ref-user");
-    batch.query("read-basic", Query::from(BASIC_TABLE).order_by_asc("n"));
+    batch.id(1);
+    batch
+        .try_query(
+            "read-basic",
+            Query::from(BASIC_TABLE)
+                .with_scope(dict.clone())
+                .order_by_asc("n"),
+        )
+        .map_err(|e| format!("ref_user query build failed: {e}"))?;
     let resp = client
         .execute(DB, batch.build())
         .await
         .map_err(|e| format!("ref_user read of {BASIC_TABLE} failed: {e}"))?;
     let rows = resp
         .results
-        .get("read-basic")
+        .get(&OpSlot(0))
         .map(|result| result.records.len())
         .unwrap_or(0);
     client.close().await;
@@ -256,58 +309,49 @@ async fn execute(client: &Client, batch: Batch, what: &'static str) -> Result<()
     Ok(())
 }
 
-async fn apply_ddl(client: &Client) -> Result<(), String> {
+async fn apply_ddl(client: &Client, dict: &Rc<dyn FieldResolver>) -> Result<(), String> {
     // ── tables + schema version bump ─────────────────────────────
     let mut batch = Batch::new();
-    batch.id("fixture-tables");
-    batch.create_table(
+    batch.id(1);
+    // Field rules lower textual spellings through the dictionary scope;
+    // these spellings are pre-touched, so a refusal is a programmer error.
+    let scope = dict.as_ref();
+    let rule = |r: Result<shamir_query_types::admin::FieldRuleDto, _>| {
+        r.expect("field rule lowers: spellings pre-touched")
+    };
+    let basic_rules = [
+        rule(ddl::field(["k"]).string().required().build(scope)),
+        rule(ddl::field(["n"]).int().build(scope)),
+        rule(ddl::field(["vec"]).list().array_of("f64").build(scope)),
+    ];
+    let versioned_rules = [
+        rule(ddl::field(["k"]).string().required().build(scope)),
+        rule(ddl::field(["n"]).int().build(scope)),
+        rule(ddl::field(["note"]).string().build(scope)),
+    ];
+    batch.create_table_scoped(
         "create-basic",
-        ddl::create_table(BASIC_TABLE).repo(REPO).schema([
-            ddl::field(["k"]).string().required().build(),
-            ddl::field(["n"]).int().build(),
-            ddl::field(["vec"]).list().array_of("f64").build(),
-        ]),
+        ddl::create_table(BASIC_TABLE)
+            .repo(REPO)
+            .schema(basic_rules.iter().cloned()),
+        scope,
     );
-    batch.create_table(
+    batch.create_table_scoped(
         "create-versioned",
-        ddl::create_table(VERSIONED_TABLE).repo(REPO).schema([
-            ddl::field(["k"]).string().required().build(),
-            ddl::field(["n"]).int().build(),
-        ]),
-    );
-    // `create_table` stores the schema at version 0; each `set_table_schema`
-    // bumps it by one. The compatibility test expects basic >= 1, versioned > 1.
-    batch.set_table_schema(
-        "bump-basic",
-        ddl::set_table_schema(BASIC_TABLE)
+        ddl::create_table(VERSIONED_TABLE)
             .repo(REPO)
-            .rules([
-                ddl::field(["k"]).string().required().build(),
-                ddl::field(["n"]).int().build(),
-                ddl::field(["vec"]).list().array_of("f64").build(),
-            ])
-            .expected_version(0),
+            .schema(versioned_rules[..2].iter().cloned()),
+        scope,
     );
-    batch.set_table_schema(
-        "bump-versioned-1",
+    // `create_table` stores the schema at version 1; `set_table_schema` bumps
+    // it. The compatibility test expects basic >= 1, versioned > 1.
+    batch.set_table_schema_scoped(
+        "bump-versioned",
         ddl::set_table_schema(VERSIONED_TABLE)
             .repo(REPO)
-            .rules([
-                ddl::field(["k"]).string().required().build(),
-                ddl::field(["n"]).int().build(),
-            ])
-            .expected_version(0),
-    );
-    batch.set_table_schema(
-        "bump-versioned-2",
-        ddl::set_table_schema(VERSIONED_TABLE)
-            .repo(REPO)
-            .rules([
-                ddl::field(["k"]).string().required().build(),
-                ddl::field(["n"]).int().build(),
-                ddl::field(["note"]).string().build(),
-            ])
+            .rules(versioned_rules.iter().cloned())
             .expected_version(1),
+        scope,
     );
     execute(client, batch, "table DDL").await?;
 
@@ -320,42 +364,63 @@ async fn apply_ddl(client: &Client) -> Result<(), String> {
         ("r3", 30, [1.0, 0.75, 0.5, 0.25]),
     ];
     let mut batch = Batch::new();
-    batch.id("fixture-rows");
-    batch.insert(
-        "insert-basic",
-        insert(BASIC_TABLE).rows(rows.iter().map(|(k, n, vec)| {
-            doc()
-                .set_value("k", *k)
-                .set_value("n", *n)
-                .set_value("vec", vec_of(vec))
-                .build()
-        })),
-    );
-    batch.insert(
-        "insert-versioned",
-        insert(VERSIONED_TABLE).rows([
-            doc().set_value("k", "v1").set_value("n", 7i64).build(),
-            doc().set_value("k", "v2").set_value("n", 8i64).build(),
-        ]),
-    );
+    batch.id(2);
+    let doc_row = |row: (&str, i64, &[f64; 4])| {
+        let (k, n, vec) = row;
+        doc()
+            .set("k", k)
+            .expect("literal doc field")
+            .set("n", n)
+            .expect("literal doc field")
+            .set("vec", vec_of(vec))
+            .expect("literal doc field")
+    };
+    batch
+        .try_insert(
+            "insert-basic",
+            insert(BASIC_TABLE).rows(rows.iter().map(|(k, n, vec)| doc_row((*k, *n, vec)))),
+            dict.as_ref(),
+        )
+        .map_err(|e| format!("insert-basic lowers failed: {e}"))?;
+    batch
+        .try_insert(
+            "insert-versioned",
+            insert(VERSIONED_TABLE).rows([
+                doc()
+                    .set("k", "v1")
+                    .expect("literal doc field")
+                    .set("n", 7i64)
+                    .expect("literal doc field"),
+                doc()
+                    .set("k", "v2")
+                    .expect("literal doc field")
+                    .set("n", 8i64)
+                    .expect("literal doc field"),
+            ]),
+            dict.as_ref(),
+        )
+        .map_err(|e| format!("insert-versioned lowers failed: {e}"))?;
     execute(client, batch, "row inserts").await?;
 
     // ── indexes ──────────────────────────────────────────────────
     use ddl::{Metric, Quantization, Tokenizer};
     let mut batch = Batch::new();
-    batch.id("fixture-indexes");
+    batch.id(3);
+    // The typed index constructors lower here, so declare what they lower through.
+    batch.scope_auto(dict.as_ref());
+    let lowering = Detached(dict.as_ref());
     batch.create_index(
         "idx-hash",
         ddl::create_index("ref_hash_idx", BASIC_TABLE)
             .repo(REPO)
-            .hash(vec![vec!["k".into()]])
+            .hash(&lowering, vec![vec!["k".into()]])
             .map_err(|e| format!("hash index spec invalid: {e}"))?,
     );
     batch.create_index(
         "idx-sorted",
         ddl::create_index("ref_sorted_idx", BASIC_TABLE)
             .repo(REPO)
-            .sorted_index(vec!["n".into()])
+            .sorted_index(&lowering, vec!["n".into()])
             .map_err(|e| format!("sorted index spec invalid: {e}"))?,
     );
     batch.create_index(
@@ -363,6 +428,7 @@ async fn apply_ddl(client: &Client) -> Result<(), String> {
         ddl::create_index("ref_vector_idx", BASIC_TABLE)
             .repo(REPO)
             .vector(
+                &lowering,
                 vec!["vec".into()],
                 std::num::NonZeroU32::new(4).expect("dim 4"),
                 Metric::Cosine,
@@ -374,31 +440,19 @@ async fn apply_ddl(client: &Client) -> Result<(), String> {
         "idx-fulltext",
         ddl::create_index("ref_fulltext_idx", BASIC_TABLE)
             .repo(REPO)
-            .fts(vec!["k".into()], Tokenizer::Whitespace)
+            .fts(&lowering, vec!["k".into()], Tokenizer::Whitespace)
             .map_err(|e| format!("fts index spec invalid: {e}"))?,
     );
     execute(client, batch, "index DDL").await?;
 
     // ── functions ────────────────────────────────────────────────
-    let mut batch = Batch::new();
-    batch.id("fixture-functions");
-    batch.create_function(
-        "create-lang-fn",
-        ddl::create_function(LANG_FN)
-            .lang("shamir")
-            .source("@entry scalar ref_lang_fn(x: i64) -> i64 { return x + 1; }")
-            .build()
-            .map_err(|e| format!("lang function spec invalid: {e}"))?,
-    );
-    batch.create_function(
-        "create-wasm-fn",
-        ddl::create_function(WASM_FN)
-            .lang("wasm")
-            .wasm(base64_encode(&ref_wasm_fn_bytes()))
-            .build()
-            .map_err(|e| format!("wasm function spec invalid: {e}"))?,
-    );
-    execute(client, batch, "function DDL").await
+    // `ref_wasm_fn` and `ref_lang_fn` are NOT created here: the scenario
+    // contract's functions are installed in-process by the
+    // `reference_fixture_install` example, which the generator runs against
+    // the stopped data directory before this helper's server boot. `verify`
+    // below proves both functions exist and `ref_lang_fn(41) == 42` through
+    // the live server.
+    Ok(())
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -425,7 +479,7 @@ async fn apply_admin(client: &Client) -> Result<(), String> {
     let owner = principal64(user_id);
 
     let mut batch = Batch::new();
-    batch.id("fixture-admin");
+    batch.id(1);
 
     // chmod database default → 0o755 (493): ref_user reads through it.
     let database = ddl::res::database(DB);
@@ -550,14 +604,26 @@ const BASIC_ROWS: [(&str, i64, [f64; 4]); 3] = [
     ("r3", 30, [1.0, 0.75, 0.5, 0.25]),
 ];
 
-async fn verify(client: &Client) -> Result<(), String> {
+async fn verify(client: &Client, dict: &Rc<dyn FieldResolver>) -> Result<(), String> {
     let mut batch = Batch::new();
-    batch.id("fixture-verify");
-    batch.query("read-basic", Query::from(BASIC_TABLE).order_by_asc("n"));
-    batch.query(
-        "read-versioned",
-        Query::from(VERSIONED_TABLE).order_by_asc("n"),
-    );
+    batch.id(2);
+    batch.scope_auto(dict.as_ref());
+    batch
+        .try_query(
+            "read-basic",
+            Query::from(BASIC_TABLE)
+                .with_scope(dict.clone())
+                .order_by_asc("n"),
+        )
+        .map_err(|e| format!("read-basic query build failed: {e}"))?;
+    batch
+        .try_query(
+            "read-versioned",
+            Query::from(VERSIONED_TABLE)
+                .with_scope(dict.clone())
+                .order_by_asc("n"),
+        )
+        .map_err(|e| format!("read-versioned query build failed: {e}"))?;
     batch.call("call-lang-fn", LANG_FN, [lit(41i64)]);
     batch.describe_table(
         "describe-basic",
@@ -570,15 +636,15 @@ async fn verify(client: &Client) -> Result<(), String> {
     batch.list_functions("list-functions", ddl::list_functions());
 
     let resp = client
-        .execute(DB, batch.build())
+        .execute_with_touch(DB, batch.build())
         .await
         .map_err(|e| format!("verification batch failed: {e}"))?;
 
     // ── rows read back, exact ────────────────────────────────────
     let basic = resp
         .results
-        .get("read-basic")
-        .ok_or("verification response missing 'read-basic'")?;
+        .get(&OpSlot(0))
+        .ok_or("verification response missing the read-basic slot")?;
     if basic.records.len() != BASIC_ROWS.len() {
         return Err(format!(
             "{} read back {} rows, expected {}",
@@ -616,8 +682,8 @@ async fn verify(client: &Client) -> Result<(), String> {
 
     let versioned = resp
         .results
-        .get("read-versioned")
-        .ok_or("verification response missing 'read-versioned'")?;
+        .get(&OpSlot(1))
+        .ok_or("verification response missing the read-versioned slot")?;
     let versioned_rows: Vec<(String, i64)> = versioned
         .records
         .iter()
@@ -632,35 +698,38 @@ async fn verify(client: &Client) -> Result<(), String> {
     // ── typed call ref_lang_fn(41) == 42 ─────────────────────────
     let called = resp
         .results
-        .get("call-lang-fn")
-        .ok_or("verification response missing 'call-lang-fn'")?;
-    let value = called
-        .value
-        .as_ref()
-        .ok_or("ref_lang_fn returned no scalar value")?;
-    if value.as_i64() != Some(42) {
-        return Err(format!(
-            "ref_lang_fn(41) returned {value:?}, expected Int(42)"
-        ));
+        .get(&OpSlot(2))
+        .ok_or("verification response missing the call-lang-fn slot")?;
+    // The reply is named by the client: a call result is the single row of
+    // its alias, not a `value`.
+    match called.records.as_slice() {
+        [QueryRecord::Direct(QueryValue::Int(42))] => {}
+        other => {
+            return Err(format!(
+                "ref_lang_fn(41) returned {other:?}, expected Int(42)"
+            ))
+        }
     }
 
     // ── describe: 4 indexes ──────────────────────────────────────
     let described = resp
         .results
-        .get("describe-basic")
-        .ok_or("verification response missing 'describe-basic'")?;
+        .get(&OpSlot(3))
+        .ok_or("verification response missing the describe-basic slot")?;
     let record = described
         .records
         .first()
         .ok_or("describe_table returned no record")?;
-    let described = record.as_value().into_owned();
-    let indexes = described
-        .get("indexes")
-        .and_then(|v| v.as_array())
-        .ok_or("describe_table response has no 'indexes' section")?;
-    let index_names: Vec<&str> = indexes
+    let QueryRecord::TypedReply(reply) = record else {
+        return Err("describe_table did not answer with a typed reply".to_owned());
+    };
+    let TypedReplyDto::DescribeTable(described) = &**reply else {
+        return Err("describe_table did not answer with a describe-table receipt".to_owned());
+    };
+    let index_names: Vec<&str> = described
+        .indexes
         .iter()
-        .filter_map(|i| i.get("name").and_then(|v| v.as_str()))
+        .map(|index| index.name.as_str())
         .collect();
     for expected in [
         "ref_hash_idx",
@@ -676,17 +745,21 @@ async fn verify(client: &Client) -> Result<(), String> {
     }
     let versioned_describe = resp
         .results
-        .get("describe-versioned")
-        .ok_or("verification response missing 'describe-versioned'")?;
+        .get(&OpSlot(4))
+        .ok_or("verification response missing the describe-versioned slot")?;
     let versioned_record = versioned_describe
         .records
         .first()
         .ok_or("describe_table returned no record for the versioned table")?;
-    let schema_version = versioned_record
-        .as_value()
-        .get("schema_version")
-        .and_then(|v| v.as_i64())
-        .ok_or("describe_table response has no 'schema_version'")?;
+    let QueryRecord::TypedReply(versioned_reply) = versioned_record else {
+        return Err("versioned describe_table did not answer with a typed reply".to_owned());
+    };
+    let TypedReplyDto::DescribeTable(versioned) = &**versioned_reply else {
+        return Err(
+            "versioned describe_table did not answer with a describe-table receipt".to_owned(),
+        );
+    };
+    let schema_version = versioned.schema_version;
     if schema_version != 2 {
         return Err(format!(
             "expected schema_version 2 after the set_table_schema bump, describe reports {schema_version}"
@@ -696,21 +769,20 @@ async fn verify(client: &Client) -> Result<(), String> {
     // ── list_functions: 2 functions ──────────────────────────────
     let listed = resp
         .results
-        .get("list-functions")
-        .ok_or("verification response missing 'list-functions'")?;
+        .get(&OpSlot(5))
+        .ok_or("verification response missing the list-functions slot")?;
     let record = listed
         .records
         .first()
         .ok_or("list_functions returned no record")?;
-    let listed_functions = record.as_value().into_owned();
-    let functions = listed_functions
-        .get("functions")
-        .and_then(|v| v.as_array())
-        .ok_or("list_functions response has no 'functions' section")?;
-    let fn_names: Vec<&str> = functions
-        .iter()
-        .filter_map(|f| f.get("name").and_then(|v| v.as_str()))
-        .collect();
+    let QueryRecord::TypedReply(listed_reply) = record else {
+        return Err("list_functions did not answer with a typed reply".to_owned());
+    };
+    let TypedReplyDto::ListDirectory(ListDirectoryReceipt::Functions(functions)) = &**listed_reply
+    else {
+        return Err("list_functions did not answer with a function directory receipt".to_owned());
+    };
+    let fn_names: Vec<&str> = functions.iter().map(|entry| entry.name.as_str()).collect();
     for expected in [LANG_FN, WASM_FN] {
         if !fn_names.contains(&expected) {
             return Err(format!(
@@ -720,126 +792,4 @@ async fn verify(client: &Client) -> Result<(), String> {
     }
 
     Ok(())
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// Echo WASM module — Rust port of make_reference_datadir.ref_wasm_fn_bytes
-// ═══════════════════════════════════════════════════════════════════════
-
-/// LEB128-encode an unsigned value.
-fn leb_u(mut value: u64, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            return;
-        }
-    }
-}
-
-/// LEB128-encode a signed value.
-fn leb_s(mut value: i64, out: &mut Vec<u8>) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
-        if done {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-fn section(id: u8, payload: &[u8], out: &mut Vec<u8>) {
-    out.push(id);
-    leb_u(payload.len() as u64, out);
-    out.extend_from_slice(payload);
-}
-
-fn wasm_name(name: &str, out: &mut Vec<u8>) {
-    let raw = name.as_bytes();
-    leb_u(raw.len() as u64, out);
-    out.extend_from_slice(raw);
-}
-
-/// The echo module: exports `memory`, `shamir_alloc` and `shamir_call`;
-/// `shamir_call` decodes the guest i64 payload and echoes it back.
-fn ref_wasm_fn_bytes() -> Vec<u8> {
-    // types: 0 = (i32) -> i32, 1 = (i32, i32) -> i64
-    let types: Vec<u8> = [
-        vec![0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f],
-        vec![0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7e],
-    ]
-    .concat();
-    let funcs: Vec<u8> = vec![0x02, 0x00, 0x01];
-    let memories: Vec<u8> = vec![0x01, 0x00, 0x02];
-    let mut globals: Vec<u8> = vec![0x01, 0x7f, 0x01, 0x41];
-    leb_s(1024, &mut globals);
-    globals.push(0x0b);
-    let mut exports: Vec<u8> = vec![0x03];
-    wasm_name("memory", &mut exports);
-    exports.extend_from_slice(&[0x02, 0x00]);
-    wasm_name("shamir_alloc", &mut exports);
-    exports.extend_from_slice(&[0x00, 0x00]);
-    wasm_name("shamir_call", &mut exports);
-    exports.extend_from_slice(&[0x00, 0x01]);
-    // shamir_alloc body: ptr = global.get $bump; bump += len; return ptr.
-    let body0: Vec<u8> = [
-        vec![0x23, 0x00, 0x21, 0x01],
-        vec![0x23, 0x00, 0x20, 0x00, 0x6a, 0x24, 0x00],
-        vec![0x20, 0x01, 0x0b],
-    ]
-    .concat();
-    // shamir_call body: (i64(ptr) << 32) | i64(len), echoing the input buffer.
-    let mut body1: Vec<u8> = vec![0x20, 0x00, 0xad, 0x42];
-    leb_s(32, &mut body1);
-    body1.extend_from_slice(&[0x86, 0x20, 0x01, 0xad, 0x84, 0x0b]);
-    let code0: Vec<u8> = [vec![0x01, 0x01, 0x7f], body0].concat(); // 1 local group: 1 x i32
-    let mut code1: Vec<u8> = vec![0x00];
-    code1.extend_from_slice(&body1);
-    let mut codes: Vec<u8> = Vec::new();
-    leb_u(2, &mut codes);
-    leb_u(code0.len() as u64, &mut codes);
-    codes.extend_from_slice(&code0);
-    leb_u(code1.len() as u64, &mut codes);
-    codes.extend_from_slice(&code1);
-
-    let mut module: Vec<u8> = b"\x00asm\x01\x00\x00\x00".to_vec();
-    section(1, &types, &mut module);
-    section(3, &funcs, &mut module);
-    section(5, &memories, &mut module);
-    section(6, &globals, &mut module);
-    section(7, &exports, &mut module);
-    section(10, &codes, &mut module);
-    module
-}
-
-/// Minimal RFC 4648 standard base64 encoder (no external deps allowed here).
-fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
-        out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(triple >> 6) as usize & 0x3f] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[triple as usize & 0x3f] as char
-        } else {
-            '='
-        });
-    }
-    out
 }

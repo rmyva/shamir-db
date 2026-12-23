@@ -6,28 +6,27 @@
 //!
 //! * **Part B — fixture regression:** rebuilding each op through the
 //!   `shamir-query-builder` DDL builders and serializing with
-//!   `rmp_serde::to_vec_named` reproduces the exact hex bytes captured in
+//!   `wire_encode` (the numeric FK1 codec) reproduces the exact hex bytes captured in
 //!   [`fixtures/repl_ddl_msgpack.json`]. Any drift in the Rust wire shape
 //!   (a renamed field, a reordered enum variant, a changed `skip_serializing_if`)
 //!   fails here.
 //!
 //! * **Part C — wire round-trip:** the bytes the builder produces decode back
-//!   to the *same* `BatchOp` variant through the server's decode path. The
-//!   server decodes a `BatchOp` by first materializing the wire map as a
-//!   `QueryValue`, then dispatching on the discriminator key (see
+//!   to the *same* `BatchOp` variant through the strict numeric decode (the
+//!   server's dispatch accepts only the numeric wire codec; see
 //!   `BatchOp::deserialize` in `shamir-query-types::batch::batch_op`). We
-//!   exercise that exact path here: `bytes → QueryValue → BatchOp`. This proves
+//!   exercise that path here: `wire_encode` → `wire_decode`. This proves
 //!   the builder's output is server-parseable — execution is out of scope.
 //!
 //! Determinism: every input string is a fixed literal; no timestamps, randomness,
-//! or HashMap iteration leaks into a serialized field. `rmp_serde::to_vec_named`
-//! emits maps with keys in **struct declaration order** (not alphabetical) —
-//! the fixture's `_key_order_note` documents this for the TS client in #376.
+//! or HashMap iteration leaks into a serialized field. The numeric codec emits
+//! struct members as declaration-order integer keys; the fixture's
+//! `_key_order_note` documents this for the TS client in #376.
 
 use shamir_query_builder::ddl;
 use shamir_query_builder::ddl::{ReplDirection, ReplMode};
 use shamir_query_types::batch::BatchOp;
-use shamir_types::types::value::{QueryValue, Value};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use std::collections::BTreeMap;
 
 /// The canonical 10 repl-DDL `BatchOp` variants — one entry per variant,
@@ -144,8 +143,7 @@ fn fixture_has_exactly_ten_ops() {
 fn builder_reproduces_fixture_hex() {
     let fx = load_fixture();
     for (label, op) in canonical_ops() {
-        let bytes =
-            rmp_serde::to_vec_named(&op).unwrap_or_else(|e| panic!("serialize {label}: {e}"));
+        let bytes = wire_encode(&op).unwrap_or_else(|e| panic!("serialize {label}: {e}"));
         let actual_hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
         let expected_hex = fx
             .get(label)
@@ -159,32 +157,24 @@ fn builder_reproduces_fixture_hex() {
 }
 
 // ============================================================================
-// Part C — wire round-trip: builder bytes → QueryValue → BatchOp (server path).
+// Part C — wire round-trip: builder bytes → strict numeric decode → BatchOp (server path).
 // ============================================================================
 
-/// Exercise the exact server decode path (`bytes → QueryValue → BatchOp`) and
+/// Exercise the exact server decode path (`wire_encode` → `wire_decode`) and
 /// assert the decoded `BatchOp` equals the one the builder produced. This proves
 /// the builder's output is server-parseable back into the same variant; op
 /// *execution* is deliberately out of scope (no engine here).
 #[test]
 fn builder_output_round_trips_through_server_decode_path() {
     for (label, op) in canonical_ops() {
-        // 1. Builder → wire bytes (the canonical contract bytes).
-        let bytes =
-            rmp_serde::to_vec_named(&op).unwrap_or_else(|e| panic!("serialize {label}: {e}"));
+        // 1. Builder → wire bytes (the canonical contract bytes, numeric FK1).
+        let bytes = wire_encode(&op).unwrap_or_else(|e| panic!("serialize {label}: {e}"));
 
-        // 2. Wire bytes → QueryValue (the intermediate map form the server
-        //    buffers in `BatchOp::deserialize`).
-        let qv: QueryValue = rmp_serde::from_slice(&bytes)
-            .unwrap_or_else(|e| panic!("decode {label} bytes → QueryValue: {e}"));
-
-        // 3. QueryValue → BatchOp via the server's discriminator dispatch. The
-        //    server re-encodes the QueryValue through msgpack and runs the typed
-        //    Deserialize — we mirror that two-step hop exactly.
-        let qv_bytes = rmp_serde::to_vec_named(&qv)
-            .unwrap_or_else(|e| panic!("re-encode {label} QueryValue: {e}"));
-        let decoded: BatchOp = rmp_serde::from_slice(&qv_bytes)
-            .unwrap_or_else(|e| panic!("decode {label} QueryValue → BatchOp: {e}"));
+        // 2. The server accepts only the numeric grammar; decode straight
+        //    back through the strict numeric codec (the retired QueryValue
+        //    hop cannot read numeric map keys).
+        let decoded: BatchOp =
+            wire_decode(&bytes).unwrap_or_else(|e| panic!("numeric decode {label}: {e}"));
 
         assert_eq!(
             decoded, op,
@@ -209,7 +199,7 @@ fn read_only_ops_emit_true_discriminator() {
         if !is_read_only {
             continue;
         }
-        let bytes = rmp_serde::to_vec_named(&op).expect("serialize");
+        let bytes = wire_encode(&op).expect("serialize");
         // The last byte for these ops is the boolean true flag (0xc3); a false
         // flag would be skipped entirely, so the entry would have zero value
         // bytes. Assert presence of 0xc3.
@@ -218,18 +208,19 @@ fn read_only_ops_emit_true_discriminator() {
             "`{label}` must end with msgpack true (0xc3); got bytes ending in {:02x?}",
             &bytes[bytes.len().saturating_sub(4)..]
         );
-        // And the decoded QueryValue must be a single-key map with value `true`.
-        let qv: QueryValue = rmp_serde::from_slice(&bytes).expect("qv decode");
-        let map = match &qv {
-            Value::Map(m) => m,
-            _ => panic!("`{label}` decoded to non-map QueryValue: {qv:?}"),
-        };
-        assert_eq!(map.len(), 1, "`{label}` must be a single-key map");
-        let (_k, v) = map.iter().next().unwrap();
-        assert_eq!(
-            v.as_bool(),
-            Some(true),
-            "`{label}` discriminator value must be true"
-        );
+        // And the DECODED payload still carries the boolean flag as true.
+        let decoded: BatchOp = wire_decode(&bytes).expect("decode");
+        match &decoded {
+            BatchOp::ListPublications(inner) => {
+                assert!(inner.list_publications, "`{label}` flag must be true");
+            }
+            BatchOp::ListSubscriptions(inner) => {
+                assert!(inner.list_subscriptions, "`{label}` flag must be true");
+            }
+            BatchOp::ReplicationStatus(inner) => {
+                assert!(inner.replication_status, "`{label}` flag must be true");
+            }
+            other => panic!("`{label}` must be a read-only repl op, got {other:?}"),
+        }
     }
 }

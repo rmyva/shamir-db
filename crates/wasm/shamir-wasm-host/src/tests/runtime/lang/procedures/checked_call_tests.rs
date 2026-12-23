@@ -5,6 +5,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use shamir_lang::{api::CompileLimits, CompileOptions};
+use shamir_types::types::common::TMap;
 use shamir_types::types::value::QueryValue;
 use std::future::Future;
 use std::pin::Pin;
@@ -569,4 +570,48 @@ async fn compiled_checked_call_treats_zero_host_result_as_kind_four_failure() {
         4,
         "zero checked-call result must raise the guest host-contract error kind"
     );
+}
+
+#[tokio::test]
+async fn caller_parameters_survive_a_checked_call_reply() {
+    let engine = Arc::new(WasmEngine::new().expect("engine"));
+    let target = compile_procedure(
+        &engine,
+        "@entry procedure target() -> { id: i64, name: string } { return { id: 7, name: \"reply\" }; }",
+        std::collections::BTreeMap::new(),
+    )
+    .await;
+    let expected_signature = b"procedure()->{id:i64,name:string}".to_vec();
+    let mut catalog = std::collections::BTreeMap::new();
+    catalog.insert("target".to_string(), expected_signature.clone());
+    let caller = compile_procedure(
+        &engine,
+        "@entry procedure caller(keep: string) -> string { let reply: { id: i64, name: string } = call(\"target\", {}); return keep; }",
+        catalog,
+    )
+    .await;
+    let registry = Arc::new(FunctionRegistry::new());
+    registry.register("caller", caller).unwrap();
+    registry.register("target", target).unwrap();
+    let resolver = Arc::new(CompiledCheckedResolver {
+        binding: registry
+            .capture("target")
+            .expect("captured compiled target"),
+        expected_signature,
+    });
+    let context = FnCtx::new()
+        .with_registry(registry.clone())
+        .with_stored_call_resolver(resolver);
+    let mut params: TMap<String, QueryValue> = TMap::default();
+    params.insert("keep".to_string(), QueryValue::Str("kept".to_string()));
+    let result = registry
+        .invoke(
+            "caller",
+            &context,
+            &FnBatch::new(),
+            &Params::from_map(params),
+        )
+        .await
+        .expect("checked call with a record reply");
+    assert_eq!(result, QueryValue::Str("kept".to_string()));
 }

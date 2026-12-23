@@ -12,16 +12,13 @@ mod limits;
 mod ops;
 mod state;
 
-pub use auth::token;
-pub use auth::{bootstrap, changepw, handshake, http_login};
+pub use auth::{activation, bootstrap, changepw, handshake, key_login};
 #[cfg(feature = "durable-fjall")]
 pub use infra::durable_counters;
 pub use infra::{audit_chain, config, conn_services, dispatch};
 pub use limits::{argon2_semaphore, lockout, rate_limit};
 pub use ops::{admin, rotation, user_record};
-pub use state::origin::SessionOrigin;
-pub use state::token_session::TokenSessionStore;
-pub use state::{admission, origin, resume, session, ticket, token_session};
+pub use state::{admission, family, rest_nonce, resume, session, ticket};
 
 pub use conn_services::{ConnectionServices, PushRejected, PushSink};
 pub use dispatch::{dispatch_request, DispatchOutcome, RequestHandler};
@@ -30,7 +27,8 @@ pub use state::admission::{Admission, AdmitReject, SessionRequestSlot, Sid, ACTI
 
 pub use config::{ListenerPolicy, ServerSecrets};
 pub use handshake::{
-    AuthInitView, AuthOkView, ChallengeView, ProofOutcome, ServerHandshake, SESSION_MAX_AGE_NS,
+    AuthInitView, AuthOkView, ChallengeView, IdentitySnapshot, ProofOutcome, ServerHandshake,
+    SESSION_MAX_AGE_NS,
 };
 pub use ticket::{
     check_anti_downgrade, decrypt_ticket, encrypt_ticket, validate_ticket_enums, TicketPlain,

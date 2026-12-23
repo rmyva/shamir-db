@@ -18,17 +18,66 @@ one or more tables in a single repository. They are issued as ordinary batch ops
 1. A normal `BatchResponse` carrying a **grant** (which assigns a `sub` id), and
 2. An open-ended stream of **`PushEnvelope`** frames addressed by that `sub` id.
 
-Push frames are distinguished from request/response traffic by their envelope key:
+Push frames are distinguished from request/response traffic by their positional role tag:
 
-| Frame              | Discriminator key | Carries     |
-|--------------------|-------------------|-------------|
-| `RequestEnvelope`  | `rid`             | request id  |
-| `ResponseEnvelope` | `rid`             | response id |
-| `PushEnvelope`     | `push`            | push kind   |
+| Frame              | Role tag | Carries                                                       |
+|--------------------|----------|---------------------------------------------------------------|
+| `RequestEnvelope`  | `0`      | session id, optional request id, request body bin             |
+| `ResponseEnvelope` | `1`      | optional request id, response body bin                        |
+| `ErrorEnvelope`    | `2`      | optional request id, error string                             |
+| `PushEnvelope`     | `3`      | numeric `SubscriptionPush` (no request id)                    |
 
 Subscriptions are scoped to one connection. They terminate on `UnsubscribeOp`,
 connection close, slow-consumer breach, or any bridge-side fatal error. Termination is
 always announced by a `closed` push (best-effort).
+
+A subscription ends when something it delivers under goes away: one `Event`
+carrying a `ReactiveError`, then `Closed`, in every delivery mode, `records` and
+`keys` included. The server ends it at the change itself; nothing has to be
+written afterwards. The reasons are:
+
+| What happened | Reason |
+|---------------|--------|
+| A source table was dropped or renamed (another table taking the name is the same event) | `unknown_table` |
+| A repository (a source, or the target of a reactive batch or call) or its database was dropped or renamed | `unknown_table` |
+| Another repository instance took the name in place, or the repository's dictionary was replaced | `dictionary_mismatch` |
+
+A repository that is dropped and created again under the name is a drop: the
+reason is `unknown_table`. A renamed table or repository is not followed under
+its new name; subscribe to that name.
+
+When a source table is dropped or renamed, the server drains every source
+repository to the version it holds at that moment, and then the stream ends.
+What the table that left its name wrote and the stream has not yet delivered
+goes to a superuser only; any other subscriber is given nothing more of it. Such
+a table has no record to check a read right against (a dropped one has none, a
+renamed one is another registration under another name), an absent record reads
+as open, and the last one read may predate a revocation. The other sources of
+the stream are delivered as usual, under their own rights. A dropped or renamed
+repository or database ends the stream at once: its journal is gone from that
+name, and changes not yet delivered are lost.
+
+So a subscriber that is not a superuser cannot rely on receiving the last
+changes before a drop or a rename: after `unknown_table` its copy of that table
+is not known to be complete.
+
+A `Subscribe` declares the dictionary of every repository it uses; a missing or
+stale scope is refused. See the fence in
+[WIRE_BODY_CODEC.md](WIRE_BODY_CODEC.md#repository-dictionary-fence-normative).
+
+A subscription follows the table its source named at activation, not the name.
+A journal resume (`from_version`) that starts before that table took the name
+from an earlier one reaches changes of the earlier table:
+
+- a superuser gets them. Set `incarnations` to tell them apart: every record and
+  key change then names the 16-byte incarnation of its table, and a consumer
+  keeps the value it applied last and compares.
+- any other subscriber gets `unknown_table` and `closed` at the first such
+  change (the event mask selects it; the filter is not consulted): the rights to
+  the earlier table's rows are unknown. The same happens at a change the journal
+  records no incarnation for, which is what journals written before
+  incarnations were recorded hold. Resynchronize with `initial: true` and no
+  `from_version`, or resume from a version after that change.
 
 ### 1.1. Volatility contract (normative)
 
@@ -38,7 +87,9 @@ not a durable replication channel. The following is the contract both sides MUST
 1. **Connection-bound lifetime.** Every subscription dies with the connection that
    carried its grant. On WS close — clean or abrupt — the server tears down every
    bridge on that connection. Clients MUST treat connection close as equivalent to
-   a `closed` push for every active subscription on that connection.
+   a `closed` push for every active subscription on that connection. The Rust
+   stream ends and names the cause in `termination()`; the TypeScript iteration
+   rejects with the connection error, while a close by the caller ends it.
 
 2. **No automatic resubscription.** Reference clients (TS / Rust) do **not** silently
    re-issue subscriptions on reconnect. A new connection starts with zero
@@ -111,24 +162,26 @@ Ordering rules:
 
 ## 3. SubscribeOp
 
-Wire discriminator: `"subscribe"` key on the op.
+Operation: `BatchOp::Subscribe`; the batch op is the numeric variant map `{68: SubscribeOp}`
+(variant and field ids from [wire-dictionary.json](wire-dictionary.json)). The payload is:
 
-```msgpack
+```text
 {
-  "subscribe": [
-    { "table": "users", "events": "all" }
+  0: [
+    { 0: "users", 2: 0 }
   ],
-  "deliver": "records",
-  "initial": false
+  1: 0,
+  2: false
 }
 ```
 
-| Field          | Type                        | Required | Default     | Description                                                                                       |
-|----------------|-----------------------------|----------|-------------|---------------------------------------------------------------------------------------------------|
-| `subscribe`    | array of `SubscriptionSource` | yes    | —           | One or more sources to watch. All MUST resolve to the same repository (§7).                       |
-| `deliver`      | `DeliverMode`               | no       | `"records"` | How events are projected before being pushed (§5).                                                |
-| `initial`      | `bool`                      | no       | `false`     | If `true`, server emits a snapshot of current matching records, followed by a single `ready`.     |
-| `from_version` | `u64`                       | no       | absent      | Resume cursor. Server replays journal events strictly after `from_version`. See §13.              |
+| Field (member id)   | Type                        | Required | Default     | Description                                                                                       |
+|---------------------|-----------------------------|----------|-------------|---------------------------------------------------------------------------------------------------|
+| `subscribe` (`0`)   | array of `SubscriptionSource` | yes    | —           | One or more sources to watch. All MUST resolve to the same repository (§7).                       |
+| `deliver` (`1`)     | `DeliverMode`               | no       | `0` (records) | How events are projected before being pushed (§5).                                              |
+| `initial` (`2`)     | `bool`                      | no       | `false`     | If `true`, server emits a snapshot of current matching records, followed by a single `ready`.     |
+| `from_version` (`3`) | `u64`                      | no       | absent      | Resume cursor. Server replays journal events strictly after `from_version`. See §13.              |
+| `incarnations` (`4`) | `bool`                     | no       | `false`     | Name the table incarnation on every record and key change (§1). Written only when `true`; a server that does not know the member refuses the request. |
 
 `initial: true` and `from_version` are not mutually exclusive: journal backfill (if any)
 runs first, then the snapshot, then the `ready` frame, then live events.
@@ -137,16 +190,19 @@ runs first, then the snapshot, then the `ready` frame, then live events.
 
 ## 4. SubscriptionSource
 
-```msgpack
-{ "table": "orders",            "events": "put",    "filter": { "field": "status", "eq": "open" } }
-{ "table": ["hot", "sessions"], "events": "delete"                                                  }
+```text
+{ 0: "orders",            2: 1 }
+{ 0: ["hot", "sessions"], 2: 2 }
 ```
 
-| Field    | Type           | Required | Default | Description                                                  |
-|----------|----------------|----------|---------|--------------------------------------------------------------|
-| `table`  | `TableRef`     | yes      | —       | Either `"name"` (repo = `"main"`) or `["repo", "name"]`.     |
-| `filter` | `Filter`       | no       | absent  | Server-side predicate. Evaluated only on `Put`; see §10.     |
-| `events` | `EventMask`    | no       | `"all"` | `"all"` \| `"put"` \| `"delete"`.                            |
+On the wire the members are `0` `table`, `2` `events` and `4` `filter`; ids `1` and `3`
+are forbidden.
+
+| Field (member id) | Type           | Required | Default | Description                                                  |
+|-------------------|----------------|----------|---------|--------------------------------------------------------------|
+| `table` (`0`)     | `TableRef`     | yes      | —       | Either `"name"` (repo = `"main"`) or `["repo", "name"]`.     |
+| `filter` (`4`)    | `Filter`       | no       | absent  | Server-side predicate. Evaluated only on `Put`; see §10.     |
+| `events` (`2`)    | `EventMask`    | no       | `0` (all) | `0` all \| `1` put \| `2` delete.                          |
 
 Multi-source rules:
 
@@ -160,95 +216,114 @@ Multi-source rules:
 
 ## 5. DeliverMode
 
-Externally tagged. Exactly one of:
+Indexed enum; on the wire the variant id is `0` Records, `1` Keys, `{2: SubBatchOp}`
+Batch, `{3: CallOp}` Call. Exactly one of:
 
-| Wire form                                | Variant   | Pushed payload (`data` field of PushEnvelope)                                  |
-|------------------------------------------|-----------|--------------------------------------------------------------------------------|
-| `"records"`                              | Records   | MessagePack `{ table, op, key, commit_version, value? }`. `value` only on Put.  |
-| `"keys"`                                 | Keys      | MessagePack `{ table, op, key, commit_version }`. No value, both ops.           |
-| `{ "batch": SubBatchOp }`                | Batch     | MessagePack-encoded `BatchResponse` of the reactive sub-batch.                 |
-| `{ "call": CallOp }`                     | Call      | MessagePack-encoded `BatchResponse` wrapping the call result.                  |
+| Wire form           | Variant | Pushed payload (`data` field of PushEnvelope)                                  |
+|---------------------|---------|--------------------------------------------------------------------------------|
+| `0`                 | Records | `SubscriptionData::Records` (variant `0`, §15): `{0: table, 1: op, 2: key, 3?: value, 4: commit_version, 5: source_ordinal, 6?: incarnation}`. `value` only on Put. |
+| `1`                 | Keys    | `SubscriptionData::Keys` (variant `1`, §15): `{0: table, 1: op, 2: key, 3: commit_version, 4: source_ordinal, 5?: incarnation}`. No value, both ops. |
+| `{2: SubBatchOp}`   | Batch   | `SubscriptionData::ReactiveSuccess` (variant `2`, §15) carrying the reactive sub-batch `BatchResponse`. |
+| `{3: CallOp}`       | Call    | `SubscriptionData::ReactiveSuccess` (variant `2`, §15) carrying the `BatchResponse` with the call result. |
 
-Examples:
+Examples (the `deliver` member, id `1`, of `SubscribeOp`):
 
-```msgpack
-"deliver": "records"
+```text
+1: 0
 ```
 
-```msgpack
-"deliver": { "batch": { "batch": { /* BatchRequest */ }, "bind": { "$now": 1700000000 } } }
+```text
+1: { 2: <SubBatchOp> }
 ```
 
-```msgpack
-"deliver": { "call": { "fn": "audit.log", "args": { "event": "$event.op" } } }
+```text
+1: { 3: <CallOp> }
 ```
 
 Exactly **one** `DeliverMode` per `SubscribeOp` — it applies to every source.
 
-For `batch` and `call`, the following bindings are injected into the bind map of the
-wrapper batch before execution, so the sub-batch / function can reference them:
+A `batch` delivery runs as the subscriber, outside the request. Admin ops in it
+require a superuser, and the audited operator actions `alter_repo` and
+`cancel_journal_hold` are refused for everyone (`unsupported_operation`), since
+a delivery writes no audit entry.
 
-| Binding                    | Type     | Source                              |
-|----------------------------|----------|-------------------------------------|
-| `$event.table`             | string   | the changed table                   |
-| `$event.op`                | string   | `"put"` \| `"delete"`               |
-| `$event.key`               | string   | hex-encoded raw key bytes           |
-| `$event.commit_version`    | i64      | the commit version of the change    |
+A `batch` or `call` delivery reads the change that caused it through the event
+value, `FilterValue` member `16`: `{16: {0: member}}`.
 
-User-supplied bindings on the sub-batch take precedence only when their keys do not
-collide with `$event.*`; collisions are overwritten by the injected values.
+| Member | Builder field | Type | Value |
+|---|---|---|---|
+| `0` | `table` | string | the changed table |
+| `1` | `op` | string | `"put"` \| `"delete"` |
+| `2` | `key` | string | the raw record key in lowercase hex |
+| `3` | `commit_version` | i64 | the commit version of the change |
+
+It stands wherever a value does, at any depth of the delivered batch or call:
+filters and `when`, written values (also as a write operand, MessagePack
+extension `1`), `bind`, loop lists, call parameters, and the bodies of nested
+sub-batches and loops. The delivery replaces each reference with the value of
+its own change before the batch runs, so nothing carries over from one delivery
+to the next. A body that reads an event value through `$param` binds it in
+`bind` (`{0: {16: {0: 2}}}`). Outside the `deliver` of a subscription the value
+is refused before anything runs (`validation`), a source filter included.
+
+Clients write it with one helper: Rust `val::event(ReactiveEventField::Key)`,
+TypeScript and Node `filter.event('key')` (the object `{ $event: 'key' }`).
+The `initial` snapshot is not delivered through the batch or call.
 
 ---
 
 ## 6. Grant
 
-The server answers a `SubscribeOp` with a normal `BatchResponse`. The query result for
-the subscribe alias has `value` set to a grant object:
+The server answers a `SubscribeOp` with a normal `BatchResponse`. On the wire, the
+`value` slot of the subscribe result carries the numeric grant union
+`SubscriptionResultValue` (defined by [wire-dictionary.json](wire-dictionary.json)):
+`{9: SubscribeGrant}` for a subscribe and `{10: UnsubscribeGrant}` for an
+unsubscribe.
 
-```msgpack
-{
-  "rid": 42,
-  "results": {
-    "my_sub": {
-      "records": [],
-      "value": {
-        "subscription_grant": true,
-        "sources_count": 1,
-        "sub": 7
-      }
-    }
-  }
-}
-```
+`SubscribeGrant` is `{0: subscription_grant: true, 1: sources_count: u64,
+2?: sub: u64, 3?: error: WireFault}`; `UnsubscribeGrant` is
+`{0: unsubscribe_grant: true, 1: sub_id: u64}`. The TypeScript client returns the
+typed grant `{subscriptionGrant, sourcesCount, sub?, error?}` for subscribe and
+`{unsubscribeGrant, subId}` for unsubscribe.
 
-| Field                 | Type   | Description                                                                |
-|-----------------------|--------|----------------------------------------------------------------------------|
-| `subscription_grant`  | bool   | Always `true` on success. Discriminates from regular query results.        |
-| `sources_count`       | u64    | Number of sources in the original `SubscribeOp`.                           |
-| `sub`                 | u64    | **Server-assigned routing id.** All subsequent `PushEnvelope` frames carry this `sub`. |
+| Member | Type | Description |
+|---|---|---|
+| `0` (`subscription_grant`) | bool | Always `true` on success. Discriminates from regular query results. |
+| `1` (`sources_count`) | u64 | Number of sources in the original `SubscribeOp`. |
+| `2` (`sub`) | u64, optional | **Server-assigned routing id.** All subsequent `PushEnvelope` frames carry this `sub`. Present exactly when the stream was activated. |
+| `3` (`error`) | `WireFault`, optional | Per-alias cap refusal; mutually exclusive with `sub`. A whole-request refusal is a DB error, never a grant. |
 
 The `sub` id is unique per connection. It is the only identifier the server uses to
-address push frames; the client's alias is not echoed.
+address push frames; the client's alias is not echoed on the wire.
 
-`UnsubscribeOp` returns the same envelope shape with:
-
-```msgpack
-{ "unsubscribe_grant": true, "sub_id": 7 }
-```
+`UnsubscribeOp` returns the same `BatchResponse` shape with
+`{10: {0: true, 1: sub_id}}`; the id is the ORIGINAL unsigned `u64` echoed back
+(`u64::MAX` stays unsigned). The union tags 9/10 are refused in `records`, and
+record-only ids 0–8 are refused in a grant slot; data lookalikes (`{sub: 7}`,
+`{}`) are refused, never reinterpreted.
 
 ---
 
 ## 7. Grant rejections
 
-Grant validation runs synchronously during batch preflight, before any batch operation executes, manager is opened, subscription ID is reserved, or bridge is started. Every source is classified there for availability and actor `Read` access. If any source is absent, closed, or unreadable, the entire request is refused with `unknown_table` and the fixed message `table is unavailable`; no grant or push stream is produced. This takes precedence over multi-repository refusal. A source that becomes unavailable after preflight causes activation to fail rather than silently removing that source or delivering a partial stream.
+Grant validation is awaited during batch preflight, before any batch operation executes, manager is opened, subscription ID is reserved, or bridge is started. Every source is classified there for availability and actor `Read` access. If any source is absent, closed, or unreadable, the entire request is refused with `unknown_table` and the fixed message `table is unavailable`; this PREFLIGHT refusal is a single top-level `DbResponse::Error`, before any subscription ID reservation or registration, with no per-alias detail or partial grant. No grant or push stream is produced. This takes precedence over multi-repository refusal.
 
-A rejected grant produces a top-level `QueryError` (no `sub` is assigned, no pushes are emitted). If activation-time reauthorization fails after batch execution, the whole activation response is instead replaced by the same fixed top-level `unknown_table` refusal; earlier batch writes may already have committed.
+After successful preflight and batch execution, activation rechecks source availability and actor `Read` access for EVERY top-level `Subscribe` source, including sources already refused per alias because the subscription cap was reached, before any gate opens. A `Subscribe` op nested inside a `Batch` or `ForEach` is refused earlier, during pre-validation, as a whole-request `DbResponse::Error` with the typed `unsupported_operation` refusal (`nested subscriptions are not supported`); it reserves no subscription ID and starts no bridge, so activation never rechecks a source nested under `Batch`/`ForEach`. Successful release requires every reserved bridge to report readiness and the source recheck to pass. If any recheck fails, the entire request returns one top-level `DbResponse::Error` with `unknown_table` and `table is unavailable`; every subscription ID already reserved by the request is removed, and no push from any alias is delivered. Cap exhaustion alone retains the existing per-alias error and partial-grant behavior; it does not turn the request into a whole-request `unknown_table`. Batch writes may already have committed. This specifies subscribe-time activation only, not periodic ACL checks.
 
 | Code                                       | Condition                                                                                                |
 |--------------------------------------------|----------------------------------------------------------------------------------------------------------|
 | `unknown_table`                            | Any source is absent, closed, or unreadable to the actor.                                                |
 | `multi_repo_subscriptions_not_supported`   | All sources are available, but distinct `table.repo` values across `subscribe[]` have cardinality > 1.  |
 | `subscription_filter_unsupported_operator` | The filter on any source contains a variant not in the supported list below.                             |
+| `unknown_field_id`                         | A source filter or the `deliver` body uses a reserved absent field id (2^63 and above).                  |
+
+**A field no record has yet.** A subscription is compiled once and lives on, so
+it needs the field's real id. An account that may write registers the name when
+it subscribes. An account that may not is refused by the client (`unknown_field`,
+naming the field): write one record with the field first, or subscribe as an
+account that may write. A client that lowers names itself must not send a
+placeholder id in a subscription; ids from 2^63 up are never issued and the
+server refuses them.
 
 **Supported filter variants** (others → rejected):
 
@@ -269,28 +344,25 @@ tree produces the rejection with the offending variant name in the error message
 
 ## 8. PushEnvelope
 
-Server-initiated frame. Always carries the `"push"` key (no `"rid"`).
+Server-initiated frame at role tag `3` of the positional session envelope (no
+request id). On the wire it is the numeric `SubscriptionPush` root
+(`{0: kind, 1: sub, 2: seq, 3?: data, 4?: gap_at}`, defined by
+[wire-dictionary.json](wire-dictionary.json)); the SDK exposes the same members
+as `{push, sub, seq, data?, gap_at?}`.
 
-```msgpack
-{
-  "push": "event",
-  "sub": 7,
-  "seq": 12,
-  "data": "<msgpack-bytes>",
-  "gap_at": null
-}
+```text
+{0: 0, 1: 7, 2: 12, 3: <msgpack-bytes>}
 ```
 
-| Field    | Type            | Required           | Default | Description                                                                |
-|----------|-----------------|--------------------|---------|----------------------------------------------------------------------------|
-| `push`   | `PushKind`      | yes                | —       | One of `event`, `ready`, `gap`, `slow_consumer`, `closed` (§9).            |
-| `sub`    | u64             | yes                | —       | Subscription id from the grant.                                            |
-| `seq`    | u64             | yes                | —       | Per-sub monotonic sequence. Advanced only on successful push.              |
-| `data`   | bytes (opaque)  | only on `event`    | absent  | Payload bytes — encoding depends on `DeliverMode` (§5).                    |
-| `gap_at` | u64             | only on `gap`      | absent  | Lower bound of the gap window (see §9, §13). MAY be absent on lag gaps.    |
+| Member | Type | Required | Description |
+|---|---|---|---|
+| `0` (`kind`) | `PushKind` | yes | Bare unsigned `PushKind` id in declaration order: Event `0`, Gap `1`, SlowConsumer `2`, Ready `3`, Closed `4` (§9). |
+| `1` (`sub`) | u64 | yes | Subscription id from the grant. |
+| `2` (`seq`) | u64 | yes | Per-sub monotonic sequence. Advanced only on successful push. |
+| `3` (`data`) | bytes (opaque) | only on `Event` | Payload bytes — encoding depends on `DeliverMode` (§5). |
+| `4` (`gap_at`) | u64 | only on `Gap` | Lower bound of the gap window (see §9, §13). MAY be absent on lag gaps. |
 
-The envelope itself is serialized as MessagePack on the wire. `data` is an opaque
-byte string; decoding is per-`DeliverMode`.
+`data` is a MessagePack bin and is opaque at this boundary; decoding is per-`DeliverMode`.
 
 ---
 
@@ -324,8 +396,10 @@ subscription as dead after either.
 
 > Internally the changefeed ships record values as MessagePack with `u64` interned map
 > keys. The server resolves these to string keys via the table's interner before
-> running the filter. **Clients always see string-keyed MessagePack payloads**; the
-> on-wire representation never leaks interned ids.
+> running the filter. The delivered push payload is the numeric `SubscriptionData`
+> record (§15): its `key`/`value` are literal `DVal` of the event's source repo, so
+> document maps in a pushed record carry the canonical `FieldId` BIN keys, not
+> string keys, and are never re-interned or walked as operands.
 
 Failure modes (all **fail-closed** — the event is dropped, not delivered):
 
@@ -366,20 +440,21 @@ errored out) the entries SHOULD be evicted on connection close.
 
 ## 12. UnsubscribeOp
 
-Wire discriminator: `"unsubscribe"` key on the op.
+Operation: `BatchOp::Unsubscribe`; the batch op is the numeric variant map `{69: UnsubscribeOp}`
+(variant and field ids from [wire-dictionary.json](wire-dictionary.json)).
 
-```msgpack
-{ "unsubscribe": 7 }
+```text
+{ 0: 7 }
 ```
 
-| Field         | Type | Required | Description                          |
-|---------------|------|----------|--------------------------------------|
-| `unsubscribe` | u64  | yes      | The `sub` id assigned by the grant.  |
+| Field (member id)  | Type | Required | Description                          |
+|--------------------|------|----------|--------------------------------------|
+| `unsubscribe` (`0`) | u64 | yes      | The `sub` id assigned by the grant.  |
 
 Semantics:
 
 - **Idempotent.** Unsubscribing an unknown or already-removed `sub` returns the same
-  `unsubscribe_grant: true` envelope; it is never an error.
+  `{10: {0: true, 1: sub_id}}` grant envelope; it is never an error.
 - **Trailing frames.** Any frames already in-flight (or already in the early buffer)
   MAY still arrive at the client after `UnsubscribeOp` is sent. Clients MUST tolerate
   this.
@@ -451,3 +526,69 @@ builder only" in `CLAUDE.md`):
   + early buffer) and the typed query builder in the same crate.
 - Rust client early buffer: `crates/client/shamir-client/src/subscription.rs`
   (`EARLY_BUFFER_CAP`).
+
+---
+
+## 15. Numeric subscription wire forms
+
+The dictionary (`wire-dictionary.json`) registers three INDEPENDENT roots for the
+numeric subscription path (report 451 §2). They are the wire contract: typed
+readers and canonical writers emitted on the numeric-only database wire. The wire
+does not convert SDK-facing named concepts into wire field names; ids are mapped
+through the dictionary.
+
+- **`SubscriptionResultValue`** — the slot-qualified grant union at
+  `results[alias].value`: a one-entry unsigned map `{9: SubscribeGrant}` /
+  `{10: UnsubscribeGrant}`. The tags deliberately skip the record-only ids
+  0–8 (reserved by the typed reply boundary) and are NOT the declaration
+  order of the union; 9/10 are refused in `records`, and 0–8 are refused in
+  a grant slot. `SubscribeGrant` = `{0: subscription_grant:true,
+  1: sources_count:u64, 2?: sub:u64, 3?: error:WireFault}` — a granted stream
+  always carries `sub`, a per-alias cap refusal carries `error` and no id,
+  and the two are mutually exclusive. `UnsubscribeGrant` =
+  `{0: unsubscribe_grant:true, 1: sub_id:u64}` with the ORIGINAL unsigned
+  id echoed (u64::MAX stays unsigned — never the legacy `as i64`
+  cast). The union is reachable only at the executed subscribe/unsubscribe
+  alias slot via the request-directed slot reader; `QueryResult.value` stays
+  `Option<QueryResultValue>`, so a `Vec` of bytes or a generic value is never
+  a graph edge into the grant interior, and data lookalikes (`{sub:7}`, `{}`)
+  are refused, never reinterpreted.
+
+- **`SubscriptionData`** — the explicit inner union inside an Event push's
+  `data` bin: `{0: Records, 1: Keys, 2: ReactiveSuccess, 3:
+  ReactiveError}` (tags ARE declaration order). `Records` =
+  `{0: table:str, 1: op(0=put/1=delete), 2: key, 3?: value, 4:
+  commit_version:u64, 5: source_ordinal:u64, 6?: incarnation}`; `Keys` =
+  `{0, 1, 2, 3: commit_version:u64, 4: source_ordinal:u64, 5?: incarnation}`
+  with NO value member. `incarnation` is an array of 16 unsigned bytes,
+  present only when `SubscribeOp.incarnations` was set and the change names
+  one (journal entries written by an earlier build do not). The op
+  discriminants are the numeric `ChangeOpKind` values (0 = put, 1 = delete);
+  the SDK representation uses `put`/`delete`. Absent vs PRESENT nil user value
+  is preserved by member presence (a present nil is never dropped; `Delete`
+  never carries a value). `key`/`value` are literal `DVal` of the event's
+  source repo: recursive maps use canonical `FieldId` BIN keys, scalar values
+  stay literal data, and there is no interning or operand walk; `Executable`
+  and `ReflectiveKey` nodes are refused. Snapshot rows reuse variants 0/1 with
+  `commit_version` 0. `ReactiveSuccess` is the bare numeric `BatchResponse`
+  (no DB root); `ReactiveError` is `{0: error: WireFault}`. The empty bin is
+  not a complete payload; trailing bytes are refused.
+
+- **`SubscriptionPush`** — the outer push struct root, distinct from the
+  ordinary response envelope: `{0: kind, 1: sub:u64, 2: seq:u64, 3?:
+  data:bin, 4?: gap_at:u64}`. `kind` is the bare unsigned `PushKind` id in
+  declaration order (Event 0, Gap 1, SlowConsumer 2, Ready 3, Closed 4 —
+  declaration order, not chronology). Event requires exactly one data bin
+  and no gap field; Gap carries no data and an optional position (absent =
+  unknown); the other kinds carry neither. Optional members mean ABSENT,
+  never present nil; the data bin's contents are opaque at this boundary
+  and decoded separately as `SubscriptionData`. Strict unsigned keys (wider
+  uint markers accepted), duplicates and unknown ids refused, whole frame
+  consumed. No `rid` alias and no numeric SCRAM/binding/heartbeat frames.
+
+Shared byte vectors for all three roots live in the wire-dictionary
+`numeric_vectors.json` (`subresultvalue-*`, `subscribe-grant-*`,
+`unsubscribe-grant-*`, `subdata-*`, `subpush-*` families) and are asserted
+by both the Rust dispatch (`vector_tests.rs` +
+`subscription_vectors.rs`) and the TypeScript harness (`vectors.test.ts`
+through the `adapters/impl/c4k/subscription/` readers).

@@ -8,5 +8,6 @@ pub mod tests;
 pub use codec::Codec;
 pub use error::CodecError;
 
-// Re-export basic codecs for convenience
-pub use basic::{from_bytes, to_bytes, MessagePackCodec};
+// Re-export the MessagePack codec for convenience. The binary codec helpers
+// are reached through their own modules (`basic::postcard`).
+pub use basic::MessagePackCodec;

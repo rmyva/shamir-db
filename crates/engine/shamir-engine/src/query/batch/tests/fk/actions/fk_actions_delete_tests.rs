@@ -5,16 +5,27 @@ use shamir_query_builder::filter;
 use shamir_query_builder::write;
 use shamir_query_builder::write::doc;
 use shamir_query_types::admin::FkAction;
+use shamir_query_types::read::OpSlot;
 use shamir_types::access::Actor;
 
 use super::support::FkTestResolver;
-use super::support::{bind_fk_validator, count_rows, insert_helper, read_first_field};
+use super::support::{bind_fk_validator, count_rows, insert_helper, make_scope, read_first_field};
 use crate::db_instance::db_instance::DbInstance;
 use crate::query::batch::execute_batch_unchecked as execute_batch;
+use crate::query::batch::tests::executor::common::default_repo_scope;
 use crate::repo::repo_types::BoxRepoFactory;
 use crate::repo::RepoConfig;
 use crate::table::TableConfig;
 use crate::validator::ValidatorRegistry;
+
+/// Stamp the batch with the fixture's wire scope and build it.
+fn scoped(
+    mut b: shamir_query_builder::batch::Batch,
+    wire_scope: &shamir_query_types::read::ScopeTable,
+) -> shamir_query_types::batch::BatchRequest {
+    b.scopes([wire_scope.clone()]);
+    b.build()
+}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // CASCADE: delete parent → child also deleted
@@ -47,22 +58,31 @@ async fn cascade_deletes_child_when_parent_deleted() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+    let (scope, _) = make_scope(
+        &resolver,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     // Insert parent + child.
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.try_insert(
         "ins_parent",
         write::insert("parent").row(doc().set("id", 1).unwrap().set("name", "Alice").unwrap()),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
     let mut b = Batch::new();
     b.id(2);
-    b.insert(
+    b.try_insert(
         "ins_child",
         write::insert("child").row(
             doc()
@@ -73,8 +93,10 @@ async fn cascade_deletes_child_when_parent_deleted() {
                 .set("label", "c1")
                 .unwrap(),
         ),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
@@ -86,14 +108,14 @@ async fn cascade_deletes_child_when_parent_deleted() {
     b.id(3);
     b.try_delete(
         "del_parent",
-        write::delete("parent").where_(filter::eq("id", 1)),
+        write::delete("parent").where_(filter::eq(scope.as_ref(), "id", 1_i64).unwrap()),
     )
     .unwrap();
-    let req = b.build();
+    let req = scoped(b, &wire_scope);
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert!(resp.results.contains_key("del_parent"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     // Parent gone.
     assert_eq!(count_rows(&resolver, "parent").await, 0);
@@ -148,34 +170,45 @@ async fn cascade_chain_a_to_b_to_c() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+    let (scope, _) = make_scope(&resolver, "a", &["id", "a_id", "b_id"]).await;
 
     // Insert A, B, C.
     let mut b = Batch::new();
     b.id(1);
-    b.insert("ia", write::insert("a").row(doc().set("id", 1).unwrap()));
-    let req = b.build();
+    b.try_insert(
+        "ia",
+        write::insert("a").row(doc().set("id", 1).unwrap()),
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
     let mut b = Batch::new();
     b.id(2);
-    b.insert(
+    b.try_insert(
         "ib",
         write::insert("b").row(doc().set("id", 2).unwrap().set("a_id", 1).unwrap()),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
     let mut b = Batch::new();
     b.id(3);
-    b.insert(
+    b.try_insert(
         "ic",
         write::insert("c").row(doc().set("id", 3).unwrap().set("b_id", 2).unwrap()),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
@@ -187,13 +220,16 @@ async fn cascade_chain_a_to_b_to_c() {
     // Delete A → B and C should also be cascade-deleted.
     let mut b = Batch::new();
     b.id(4);
-    b.try_delete("da", write::delete("a").where_(filter::eq("id", 1)))
-        .unwrap();
-    let req = b.build();
+    b.try_delete(
+        "da",
+        write::delete("a").where_(filter::eq(scope.as_ref(), "id", 1_i64).unwrap()),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert!(resp.results.contains_key("da"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     assert_eq!(count_rows(&resolver, "a").await, 0);
     assert_eq!(count_rows(&resolver, "b").await, 0);
@@ -243,26 +279,32 @@ async fn cascade_cycle_triggers_depth_guard() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+    let (scope, _) = make_scope(&resolver, "x", &["id", "x_id", "y_id"]).await;
 
     // Insert X(id=1, y_id=2), Y(id=2, x_id=1).
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.try_insert(
         "ix",
         write::insert("x").row(doc().set("id", 1).unwrap().set("y_id", 2).unwrap()),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
     let mut b = Batch::new();
     b.id(2);
-    b.insert(
+    b.try_insert(
         "iy",
         write::insert("y").row(doc().set("id", 2).unwrap().set("x_id", 1).unwrap()),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
@@ -270,18 +312,20 @@ async fn cascade_cycle_triggers_depth_guard() {
     // Delete X → cascade should recurse X→Y→X→Y... and hit depth guard.
     let mut b = Batch::new();
     b.id(3);
-    b.try_delete("dx", write::delete("x").where_(filter::eq("id", 1)))
-        .unwrap();
-    let req = b.build();
+    b.try_delete(
+        "dx",
+        write::delete("x").where_(filter::eq(scope.as_ref(), "id", 1_i64).unwrap()),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test").await;
 
     // The batch should fail with fk_cascade_depth.
     match resp {
         Err(e) => {
-            let msg = format!("{e:?}");
             assert!(
-                msg.contains("fk_cascade_depth"),
-                "expected fk_cascade_depth error, got: {msg}"
+                e.code() == Some("fk_cascade_depth"),
+                "expected fk_cascade_depth error, got: {e:?}"
             );
         }
         Ok(r) => {
@@ -369,41 +413,52 @@ async fn cascade_diamond_topology_succeeds() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+    let (scope, _) = make_scope(&resolver, "a", &["id", "a_id", "b_id", "c_id"]).await;
 
     // Insert A(id=1), B(id=2, a_id=1), C(id=3, a_id=1), D(id=4, b_id=2, c_id=3).
     let mut b = Batch::new();
     b.id(1);
-    b.insert("ia", write::insert("a").row(doc().set("id", 1).unwrap()));
-    let req = b.build();
+    b.try_insert(
+        "ia",
+        write::insert("a").row(doc().set("id", 1).unwrap()),
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
     let mut b = Batch::new();
     b.id(2);
-    b.insert(
+    b.try_insert(
         "ib",
         write::insert("b").row(doc().set("id", 2).unwrap().set("a_id", 1).unwrap()),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
     let mut b = Batch::new();
     b.id(3);
-    b.insert(
+    b.try_insert(
         "ic",
         write::insert("c").row(doc().set("id", 3).unwrap().set("a_id", 1).unwrap()),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
     let mut b = Batch::new();
     b.id(4);
-    b.insert(
+    b.try_insert(
         "id_row",
         write::insert("d").row(
             doc()
@@ -414,8 +469,10 @@ async fn cascade_diamond_topology_succeeds() {
                 .set("c_id", 3)
                 .unwrap(),
         ),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
@@ -430,13 +487,16 @@ async fn cascade_diamond_topology_succeeds() {
     // deleted exactly once (no double-delete error mid-cascade).
     let mut b = Batch::new();
     b.id(5);
-    b.try_delete("da", write::delete("a").where_(filter::eq("id", 1)))
-        .unwrap();
-    let req = b.build();
+    b.try_delete(
+        "da",
+        write::delete("a").where_(filter::eq(scope.as_ref(), "id", 1_i64).unwrap()),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert!(resp.results.contains_key("da"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     // All four tables should be empty — the whole diamond was cascade-deleted.
     assert_eq!(count_rows(&resolver, "a").await, 0);
@@ -476,22 +536,31 @@ async fn set_null_nulls_child_field_when_parent_deleted() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+    let (scope, _) = make_scope(
+        &resolver,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     // Insert parent + child.
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.try_insert(
         "ins_parent",
         write::insert("parent").row(doc().set("id", 1).unwrap().set("name", "Alice").unwrap()),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
     let mut b = Batch::new();
     b.id(2);
-    b.insert(
+    b.try_insert(
         "ins_child",
         write::insert("child").row(
             doc()
@@ -502,8 +571,10 @@ async fn set_null_nulls_child_field_when_parent_deleted() {
                 .set("label", "c1")
                 .unwrap(),
         ),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
@@ -515,14 +586,14 @@ async fn set_null_nulls_child_field_when_parent_deleted() {
     b.id(3);
     b.try_delete(
         "del_parent",
-        write::delete("parent").where_(filter::eq("id", 1)),
+        write::delete("parent").where_(filter::eq(scope.as_ref(), "id", 1_i64).unwrap()),
     )
     .unwrap();
-    let req = b.build();
+    let req = scoped(b, &wire_scope);
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert!(resp.results.contains_key("del_parent"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     // Parent gone.
     assert_eq!(count_rows(&resolver, "parent").await, 0);
@@ -564,22 +635,31 @@ async fn set_null_on_non_nullable_field_errors() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+    let (scope, _) = make_scope(
+        &resolver,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     // Insert parent + child.
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.try_insert(
         "ins_parent",
         write::insert("parent").row(doc().set("id", 1).unwrap().set("name", "Alice").unwrap()),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 
     let mut b = Batch::new();
     b.id(2);
-    b.insert(
+    b.try_insert(
         "ins_child",
         write::insert("child").row(
             doc()
@@ -590,8 +670,10 @@ async fn set_null_on_non_nullable_field_errors() {
                 .set("label", "c1")
                 .unwrap(),
         ),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = scoped(b, &wire_scope);
     execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
@@ -601,18 +683,17 @@ async fn set_null_on_non_nullable_field_errors() {
     b.id(3);
     b.try_delete(
         "del_parent",
-        write::delete("parent").where_(filter::eq("id", 1)),
+        write::delete("parent").where_(filter::eq(scope.as_ref(), "id", 1_i64).unwrap()),
     )
     .unwrap();
-    let req = b.build();
+    let req = scoped(b, &wire_scope);
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test").await;
 
     match resp {
         Err(e) => {
-            let msg = format!("{e:?}");
             assert!(
-                msg.contains("set_null_requires_nullable"),
-                "expected set_null_requires_nullable error, got: {msg}"
+                e.code() == Some("set_null_requires_nullable"),
+                "expected set_null_requires_nullable error, got: {e:?}"
             );
         }
         Ok(_) => panic!("Expected set_null_requires_nullable error"),
@@ -659,11 +740,20 @@ async fn cascade_int_parent_f64_child_coercion() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(
+        &resolver,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     // Parent key stored as Int(1).
     insert_helper(
         &resolver,
         "parent",
+        scope.as_ref(),
         doc().set("id", 1_i64).unwrap().set("name", "P").unwrap(),
     )
     .await;
@@ -671,6 +761,7 @@ async fn cascade_int_parent_f64_child_coercion() {
     insert_helper(
         &resolver,
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 10_i64)
             .unwrap()
@@ -688,14 +779,14 @@ async fn cascade_int_parent_f64_child_coercion() {
     b.id(3);
     b.try_delete(
         "del_parent",
-        write::delete("parent").where_(filter::eq("id", 1_i64)),
+        write::delete("parent").where_(filter::eq(scope.as_ref(), "id", 1_i64).unwrap()),
     )
     .unwrap();
-    let req = b.build();
+    let req = scoped(b, &wire_scope);
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert!(resp.results.contains_key("del_parent"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     assert_eq!(count_rows(&resolver, "parent").await, 0);
     assert_eq!(
@@ -733,11 +824,20 @@ async fn cascade_f64_parent_int_child_coercion() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(
+        &resolver,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     // Parent key stored as F64(1.0).
     insert_helper(
         &resolver,
         "parent",
+        scope.as_ref(),
         doc().set("id", 1.0_f64).unwrap().set("name", "P").unwrap(),
     )
     .await;
@@ -745,6 +845,7 @@ async fn cascade_f64_parent_int_child_coercion() {
     insert_helper(
         &resolver,
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 10_i64)
             .unwrap()
@@ -762,14 +863,14 @@ async fn cascade_f64_parent_int_child_coercion() {
     b.id(3);
     b.try_delete(
         "del_parent",
-        write::delete("parent").where_(filter::eq("id", 1.0_f64)),
+        write::delete("parent").where_(filter::eq(scope.as_ref(), "id", 1.0_f64).unwrap()),
     )
     .unwrap();
-    let req = b.build();
+    let req = scoped(b, &wire_scope);
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert!(resp.results.contains_key("del_parent"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     assert_eq!(count_rows(&resolver, "parent").await, 0);
     assert_eq!(
@@ -808,16 +909,26 @@ async fn set_null_int_parent_f64_child_coercion() {
         repo: "default".to_string(),
         registry,
     };
+    let wire_scope = default_repo_scope(&resolver.db).await;
+
+    let (scope, _) = make_scope(
+        &resolver,
+        "parent",
+        &["id", "name", "cid", "parent_id", "label"],
+    )
+    .await;
 
     insert_helper(
         &resolver,
         "parent",
+        scope.as_ref(),
         doc().set("id", 1_i64).unwrap().set("name", "P").unwrap(),
     )
     .await;
     insert_helper(
         &resolver,
         "child",
+        scope.as_ref(),
         doc()
             .set("cid", 10_i64)
             .unwrap()
@@ -833,14 +944,14 @@ async fn set_null_int_parent_f64_child_coercion() {
     b.id(3);
     b.try_delete(
         "del_parent",
-        write::delete("parent").where_(filter::eq("id", 1_i64)),
+        write::delete("parent").where_(filter::eq(scope.as_ref(), "id", 1_i64).unwrap()),
     )
     .unwrap();
-    let req = b.build();
+    let req = scoped(b, &wire_scope);
     let resp = execute_batch(&req, &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert!(resp.results.contains_key("del_parent"));
+    assert!(resp.results.contains_key(&OpSlot(0)));
 
     assert_eq!(count_rows(&resolver, "parent").await, 0);
     assert_eq!(count_rows(&resolver, "child").await, 1);

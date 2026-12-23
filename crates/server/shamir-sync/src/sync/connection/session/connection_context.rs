@@ -1,12 +1,4 @@
-//! Per-connection orchestration — TLS accept → optional WS upgrade →
-//! pre-Argon2id binding-mode check → rate-limit → SCRAM handshake under
-//! Argon2 semaphore + latency padding → lockout register/reset →
-//! session insert with per-user cap → request loop with
-//! `dispatch_request_view` → 5s grace + audit emit on terminal events.
-//!
-//! This module wires every security primitive defined elsewhere in
-//! `shamir-connect` (lockout, rate_limit, argon2_semaphore,
-//! latency, audit_chain, ServerHandshake, dispatch_request_view).
+//! Listener-wide session settings and the per-connection context.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,21 +9,36 @@ use shamir_connect::server::argon2_semaphore::Argon2Semaphore;
 use shamir_connect::server::audit_chain::AuditChainWriter;
 use shamir_connect::server::config::ServerSecrets;
 use shamir_connect::server::dispatch::RequestHandler;
+use shamir_connect::server::family::store::SessionFamilyStore;
 use shamir_connect::server::lockout::LockoutStore;
 use shamir_connect::server::rate_limit::RateLimiter;
-use shamir_connect::server::resume::{ConsumedCounterStore, ResumeConfig};
 use shamir_connect::server::rotation::ServerIdentityState;
 use shamir_connect::server::session::SessionStore;
 
+use crate::connection::session::dict::DictionaryProvider;
 use crate::meta_port::BootstrapMeta;
 use crate::user_directory::FjallUserDirectory;
 
+/// Listener-wide session state shared by every authenticated flow.
+#[derive(Clone)]
+pub struct SessionSettings {
+    /// Process-local session-family store (one authority per server).
+    pub family_store: Arc<SessionFamilyStore>,
+    /// Target audience bound into login, activation and reconnect transcripts.
+    pub audience: String,
+    /// Authorities a key login may dial this listener by; the one the client
+    /// declares is bound into its transcripts. Empty refuses key login.
+    pub canonical_authorities: Vec<String>,
+    /// Optional web origin bound into login and activation transcripts.
+    pub origin: Option<String>,
+    /// Listener profile name bound into the session binding profile.
+    pub listener_profile: String,
+}
+
 /// Live shared state passed into [`handle_connection`].
+#[derive(Clone)]
 pub struct ConnectionContext {
     pub identity: Arc<ServerIdentityState>,
-    /// Mirror of the identity keypair (constructed from same seed as
-    /// `identity` at boot). `verify_proof` requires `&Ed25519Keypair`.
-    pub(crate) identity_keypair_inner: shamir_connect::common::crypto::Ed25519Keypair,
     pub secrets: Arc<ServerSecrets>,
     pub kdf_defaults: KdfParams,
     pub session_store: Arc<SessionStore>,
@@ -40,8 +47,8 @@ pub struct ConnectionContext {
     pub rate_limit: Arc<dyn RateLimiter>,
     pub argon2_sem: Arc<Argon2Semaphore>,
     pub audit: Arc<AuditChainWriter>,
-    pub resume_config: Arc<ResumeConfig>,
-    pub consumed_counters: Arc<dyn ConsumedCounterStore>,
+    /// Listener-wide session-family state bound into every authenticated flow.
+    pub session: SessionSettings,
     pub handler: Arc<dyn RequestHandler>,
     /// Listener-pinned `binding_mode` (0x00 / 0x01 / 0x02) — pre-Argon2id
     /// policy check rejects mismatched client claims.
@@ -75,31 +82,28 @@ pub struct ConnectionContext {
     /// outstanding bootstrap token on the first successful login for the
     /// username it was issued to (RI-9 bootstrap-token lifecycle).
     pub meta: Arc<dyn BootstrapMeta>,
+    /// Authorization-time dictionary snapshot provider (delivery §5).
+    /// `None` sends an empty dictionaries set (tests, tools).
+    pub dictionary_provider: Option<Arc<dyn DictionaryProvider>>,
+    /// Post-auth response frame budget handed to the provider.
+    pub dictionary_frame_budget: usize,
     /// Per-listener task scope and shutdown signals.
     pub tasks: crate::connection::ConnTasks,
 }
 
 impl ConnectionContext {
-    /// Borrow the current Ed25519 keypair for `verify_proof`. Wrapped here
-    /// so the call site can stay short and the shamir-connect API stays
-    /// keypair-based.
-    pub(crate) fn identity_keypair_for_verify(
-        &self,
-    ) -> &shamir_connect::common::crypto::Ed25519Keypair {
-        // ServerIdentityState exposes sign_with_current but not the
-        // raw keypair. For this binding we shadow-copy the keypair into
-        // ConnectionContext during boot (main.rs constructs both from
-        // the same seed). See the field below.
-        &self.identity_keypair_inner
+    /// Copy of the listener context bound to the web origin accepted on one
+    /// browser connection.
+    pub fn with_origin(&self, origin: String) -> Self {
+        let mut ctx = self.clone();
+        ctx.session.origin = Some(origin);
+        ctx
     }
 
-    /// Build a ConnectionContext from its fields plus an explicit keypair
-    /// reference. The keypair MUST share its seed with `identity` — the
-    /// boot path enforces this.
+    /// Build a ConnectionContext from its listener-wide shared state.
     #[allow(clippy::too_many_arguments)]
     pub fn new<M: BootstrapMeta + 'static>(
         identity: Arc<ServerIdentityState>,
-        identity_keypair: shamir_connect::common::crypto::Ed25519Keypair,
         secrets: Arc<ServerSecrets>,
         kdf_defaults: KdfParams,
         session_store: Arc<SessionStore>,
@@ -108,8 +112,7 @@ impl ConnectionContext {
         rate_limit: Arc<dyn RateLimiter>,
         argon2_sem: Arc<Argon2Semaphore>,
         audit: Arc<AuditChainWriter>,
-        resume_config: Arc<ResumeConfig>,
-        consumed_counters: Arc<dyn ConsumedCounterStore>,
+        session: SessionSettings,
         handler: Arc<dyn RequestHandler>,
         binding_mode: BindingMode,
         transport_kind: TransportKind,
@@ -118,11 +121,12 @@ impl ConnectionContext {
         idle_timeout: Duration,
         max_in_flight: usize,
         meta: Arc<M>,
+        dictionary_provider: Option<Arc<dyn DictionaryProvider>>,
+        dictionary_frame_budget: usize,
         tasks: crate::connection::ConnTasks,
     ) -> Arc<Self> {
         Arc::new(Self {
             identity,
-            identity_keypair_inner: identity_keypair,
             secrets,
             kdf_defaults,
             session_store,
@@ -131,8 +135,7 @@ impl ConnectionContext {
             rate_limit,
             argon2_sem,
             audit,
-            resume_config,
-            consumed_counters,
+            session,
             handler,
             binding_mode,
             transport_kind,
@@ -143,6 +146,8 @@ impl ConnectionContext {
             ws_pong_timeout: shamir_tunables::instance_defaults::WS_PONG_TIMEOUT,
             max_in_flight,
             meta,
+            dictionary_provider,
+            dictionary_frame_budget,
             tasks,
         })
     }

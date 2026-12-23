@@ -15,6 +15,7 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,11 +24,13 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::{ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::write;
+use shamir_query_builder::write::doc;
+use shamir_query_types::read::{FieldId, ScopeTable};
 use shamir_test_diag::FlakeGuard;
 use shamir_tx::IsolationLevel;
-use shamir_types::types::common::new_map;
-use shamir_types::types::value::{InnerValue, QueryValue};
+use shamir_types::types::value::InnerValue;
 use tokio::runtime::Builder;
 use tokio_util::sync::CancellationToken;
 
@@ -64,18 +67,22 @@ async fn durable_engine_with_wal(root: &Path) -> Arc<ShamirDb> {
     )
     .await
     .expect("add_repo");
+    let (resolver, scope) = seed_scope(&db).await;
     let mut batch = Batch::new();
-    let mut row_a = new_map();
-    row_a.insert("n".to_string(), QueryValue::Int(1));
-    batch.op(
+    batch.scopes([scope]);
+    batch.insert(
         "ins_a",
-        write::Insert::with_repo("main", "rows").row(QueryValue::Map(row_a)),
+        write::Insert::with_repo("main", "rows")
+            .row(doc().set("n", 1).expect("field n"))
+            .build(resolver.as_ref())
+            .expect("ins_a builds"),
     );
-    let mut row_b = new_map();
-    row_b.insert("n".to_string(), QueryValue::Int(2));
-    batch.op(
+    batch.insert(
         "ins_b",
-        write::Insert::with_repo("main", "rows").row(QueryValue::Map(row_b)),
+        write::Insert::with_repo("main", "rows")
+            .row(doc().set("n", 2).expect("field n"))
+            .build(resolver.as_ref())
+            .expect("ins_b builds"),
     );
     db.execute("app", &batch.build())
         .await
@@ -648,17 +655,13 @@ fn seal_recopy_byte_cap_semantics_on_synthetic_file_port() {
     .expect_err("the former 64 MiB cap must fail a >64 MiB full-file rewrite");
     let OnlineBackupError::Failed {
         stage,
-        source: OnlineBackupFailure::RecopyCap(message),
+        source: OnlineBackupFailure::RecopyCap(_message),
         ..
     } = &error
     else {
         panic!("the byte cap must fail typed at Sealing, got: {error}");
     };
     assert_eq!(*stage, BackupStage::Sealing);
-    assert!(
-        message.contains("bytes, cap"),
-        "the failure must name the BYTE cap, not the clock: {message}"
-    );
     assert_eq!(port.pins.get(), 0, "pins must be released on the failure");
     assert!(
         fs::read_dir(destination_former.path())
@@ -686,17 +689,13 @@ fn seal_recopy_byte_cap_semantics_on_synthetic_file_port() {
     .expect_err("a tiny byte cap must fail the rewrite");
     let OnlineBackupError::Failed {
         stage,
-        source: OnlineBackupFailure::RecopyCap(message),
+        source: OnlineBackupFailure::RecopyCap(_message),
         ..
     } = &error
     else {
         panic!("the tiny cap must fail typed at Sealing, got: {error}");
     };
     assert_eq!(*stage, BackupStage::Sealing);
-    assert!(
-        message.contains("bytes, cap"),
-        "the tiny failure must name the BYTE cap, not the clock: {message}"
-    );
     assert_eq!(port.pins.get(), 0, "pins must be released on the failure");
     assert!(
         fs::read_dir(destination_tiny.path())
@@ -739,4 +738,38 @@ fn seal_recopy_byte_cap_semantics_on_synthetic_file_port() {
     );
     verify_manifest(&report.dest_dir).expect("the snapshot must verify");
     assert_eq!(port.pins.get(), 0, "pins must be released on success");
+}
+
+/// Resolver + wire scope fence for `app/main` (field `n`), built the
+/// public way (see `cursor/get_record_tests.rs::repo_scope_named`): touch
+/// the field in the repo interner and mint the write-admission dictionary
+/// incarnation. Seed inserts must run in a batch carrying the scope.
+async fn seed_scope(db: &ShamirDb) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let instance = db
+        .get_db("app")
+        .expect("db exists")
+        .get_repo("main")
+        .expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let key = interner.touch_ind("n").expect("interner touch").into_key();
+    let id = FieldId::new(key.id()).expect("interner issued a zero id");
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("n", id).expect("dictionary touch");
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
 }

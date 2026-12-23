@@ -1,7 +1,40 @@
-use crate::wire::schema_migration::{SchemaMigration, SchemaMigrationSet};
 use shamir_query_types::admin::types::schema_migration::{SchemaMigrationError, SchemaMigrationOp};
+use shamir_query_types::admin::types::MigrationDictionaries;
 use shamir_query_types::batch::BatchOp;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::{FieldId, IdPath};
+use shamir_query_types::write::DVal;
+
+use crate::dict::{DictError, FieldResolver};
+use crate::wire::schema_migration::{SchemaMigration, SchemaMigrationSet};
+
+// ── dictionary scope ────────────────────────────────────────────────
+
+/// Deterministic test dictionary (FNV-1a spelling → stable nonzero id).
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn sc() -> &'static dyn FieldResolver {
+    &TestDict
+}
+
+fn id_path(segments: &[&str]) -> IdPath {
+    IdPath::new(segments.iter().map(|s| fid(s)).collect()).expect("nonempty path")
+}
 
 fn body(
     id: &str,
@@ -14,7 +47,10 @@ fn body(
 fn builder_accepts_typed_ddl_and_rejects_excluded_operations() {
     let body = SchemaMigration::new("create", 1, "Create table")
         .op(crate::ddl::create_table("users")
-            .schema([crate::ddl::field(["email"]).string().build()])
+            .schema([crate::ddl::field(["email"])
+                .string()
+                .build(sc())
+                .expect("field rule builds")])
             .build())
         .unwrap()
         .build()
@@ -47,9 +83,9 @@ fn builder_rejects_unknown_body_version() {
 /// constructor, with the operation and arguments under test written into
 /// the typed model fields directly (the typed constructor normalizes an
 /// empty argument list to absent, which would hide the `[]` case).
-fn functional_index_op(functional_op: &str, args: Option<Vec<QueryValue>>) -> BatchOp {
+fn functional_index_op(functional_op: &str, args: Option<Vec<DVal>>) -> BatchOp {
     let BatchOp::CreateIndex(mut op) = crate::ddl::create_index("ix_email", "users")
-        .functional(vec![String::from("email")], "lower")
+        .functional(sc(), vec![String::from("email")], "lower")
         .expect("typed functional constructor builds")
     else {
         panic!("the functional constructor builds a create_index operation")
@@ -62,7 +98,7 @@ fn functional_index_op(functional_op: &str, args: Option<Vec<QueryValue>>) -> Ba
 /// One migration body carrying a single functional `create_index`.
 fn functional_body(
     functional_op: &str,
-    args: Option<Vec<QueryValue>>,
+    args: Option<Vec<DVal>>,
 ) -> Result<
     shamir_query_types::admin::types::schema_migration::SchemaMigrationBody,
     SchemaMigrationError,
@@ -81,7 +117,7 @@ fn builder_admits_built_in_functional_ops_without_args() {
     for functional_op in ["lower", "upper", "trim", "length"] {
         let body = SchemaMigration::new("mig_func", 1, "mig_func")
             .op(crate::ddl::create_index("ix_email", "users")
-                .functional(vec![String::from("email")], functional_op)
+                .functional(sc(), vec![String::from("email")], functional_op)
                 .expect("typed functional constructor builds"))
             .unwrap()
             .build()
@@ -90,7 +126,7 @@ fn builder_admits_built_in_functional_ops_without_args() {
             panic!("expected a typed create_index operation")
         };
         assert_eq!(create_index.functional_op.as_deref(), Some(functional_op));
-        assert_eq!(create_index.fields, vec![vec![String::from("email")]]);
+        assert_eq!(create_index.fields, vec![id_path(&["email"])]);
     }
 }
 
@@ -100,7 +136,7 @@ fn builder_admits_built_in_functional_ops_without_args() {
 #[test]
 fn builder_refuses_unbuildable_functional_ops_with_and_without_args() {
     for functional_op in ["substring", "mod", "coalesce", "concat"] {
-        for args in [None, Some(vec![QueryValue::from("arg")])] {
+        for args in [None, Some(vec![DVal::String("arg".to_string())])] {
             let error = functional_body(functional_op, args)
                 .expect_err(&format!("{functional_op} must be refused"));
             let SchemaMigrationError::UnsafeOperation(reason) = &error else {
@@ -119,7 +155,10 @@ fn builder_refuses_unbuildable_functional_ops_with_and_without_args() {
 #[test]
 fn builder_refuses_functional_args_on_admitted_ops_even_empty() {
     for functional_op in ["lower", "upper", "trim", "length"] {
-        for args in [Some(vec![QueryValue::from("arg")]), Some(Vec::new())] {
+        for args in [
+            Some(vec![DVal::String("arg".to_string())]),
+            Some(Vec::new()),
+        ] {
             let error = functional_body(functional_op, args)
                 .expect_err("functional_args on an admitted op must be refused");
             let SchemaMigrationError::UnsafeOperation(reason) = &error else {
@@ -146,8 +185,11 @@ fn set_preserves_order_but_dependency_order_is_canonical() {
         .build()
         .unwrap();
     let set = SchemaMigrationSet::new(vec![first, body("b", 2)]).unwrap();
-    let bytes = set.canonical_bytes().unwrap();
+    let bytes = set.canonical_bytes(&MigrationDictionaries::new()).unwrap();
     assert_eq!(bytes.len(), 2);
-    assert_eq!(set.checksums().unwrap().len(), 2);
+    assert_eq!(
+        set.checksums(&MigrationDictionaries::new()).unwrap().len(),
+        2
+    );
     assert_ne!(bytes[0], bytes[1]);
 }

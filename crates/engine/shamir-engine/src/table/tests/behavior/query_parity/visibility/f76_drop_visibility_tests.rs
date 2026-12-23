@@ -19,6 +19,12 @@ use shamir_index::base_index::backfill_pause_hook::BackfillPauseHook;
 use std::sync::Arc;
 
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OpSlot};
+
+/// One-segment `IdPath` over an interned field id (FK1).
+fn single_path(id: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(id).expect("nonzero id")]).expect("nonempty path")
+}
 use shamir_types::core::interner::{InternerKey, TouchInd};
 use shamir_types::types::common::{new_map, new_map_wc};
 use shamir_types::types::value::InnerValue;
@@ -30,6 +36,7 @@ use crate::repo::RepoInstance;
 use crate::table::TableConfig;
 use crate::table::TableManager;
 use shamir_engine_repo::repo_types::BoxRepo;
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::Query;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 
@@ -58,21 +65,44 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
     InnerValue::Map(m)
 }
 
+/// Builder scope over the fixture dictionary (`status`, `id`), resolved
+/// from the table's actual interner ids (FK1).
+async fn scope(tbl: &TableManager) -> std::rc::Rc<dyn FieldResolver> {
+    let interner = tbl.interner().get().await.unwrap();
+    let pairs: Vec<(&str, FieldId)> = ["status", "id"]
+        .iter()
+        .map(|name| {
+            (
+                *name,
+                FieldId::new(interner.get_ind(name).expect("fixture field interned").id())
+                    .expect("nonzero id"),
+            )
+        })
+        .collect();
+    std::rc::Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
+
 async fn read_eq_status(tbl: &TableManager, value: &str) -> crate::query::read::QueryResult {
     let interner = tbl.interner().get().await.unwrap();
-    let refs = new_map();
+    let refs: shamir_types::types::common::TMap<OpSlot, shamir_query_types::read::QueryResult> =
+        new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let query: ReadQuery = Query::from("people").where_eq("status", value).build();
+    let scope = scope(tbl).await;
+    let query: ReadQuery = Query::from("people")
+        .with_scope(scope)
+        .where_eq("status", value)
+        .build()
+        .expect("query lowers through scope");
     tbl.read(&query, &ctx).await.unwrap()
 }
 
 /// A functional `lower(<field>)` index create op (mirrors
 /// `index2_lifecycle_state_tests.rs`).
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![single_path(field)],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -214,14 +244,18 @@ async fn f76_index2_drop_invisible_during_sweep() {
         .unwrap();
 
     // Build the functional lower(name) index synchronously.
-    tbl.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
 
     // The filter the planner would route to the functional backend.
     let filter = Filter::Computed {
         expr_op: "lower".into(),
-        field: vec!["name".into()],
+        field: FieldTarget::Source(single_path(name_field)),
         expr_args: None,
         cmp: "eq".into(),
         value: FilterValue::String("alice".into()),

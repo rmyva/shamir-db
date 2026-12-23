@@ -1,5 +1,6 @@
 //! Access-control DDL operation DTOs (chmod / chown / chgrp, group CRUD).
 
+use crate::wire::codec::WireCodec;
 use serde::{Deserialize, Serialize};
 
 use super::types::db_ops::is_false;
@@ -14,19 +15,11 @@ use shamir_types::access::ResourcePath;
 /// Wire-encodable reference to a securable resource that maps to
 /// [`ResourcePath`].
 ///
-/// # Shapes
-///
-/// ```text
-/// { "database": "mydb" }
-/// { "store": ["mydb", "main"] }
-/// { "table": ["mydb", "main", "users"] }
-/// { "function": "my_fn" }
-/// { "function_namespace": true }
-/// ```
-///
-/// Each variant is a single-key object so the discriminator is unambiguous.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+/// On the wire each variant is `{variant_id: {0: value}}`; the field names
+/// below are Rust names only.
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[serde(deny_unknown_fields)]
+#[wire_codec(crate = "crate")]
 pub enum ResourceRef {
     /// A database by name.
     Database { database: String },
@@ -40,6 +33,8 @@ pub enum ResourceRef {
     FunctionFolder { function_folder: Vec<String> },
     /// The function namespace singleton.
     FunctionNamespace { function_namespace: bool },
+    /// The source compiler singleton (`compiler://`).
+    Compiler { compiler: bool },
 }
 
 #[cfg(feature = "server")]
@@ -55,6 +50,7 @@ impl ResourceRef {
                 Some(ResourcePath::function_folder(function_folder.clone()))
             }
             ResourceRef::FunctionNamespace { .. } => Some(ResourcePath::FunctionNamespace),
+            ResourceRef::Compiler { .. } => Some(ResourcePath::WasmCompiler),
         }
     }
 }
@@ -65,12 +61,10 @@ impl ResourceRef {
 
 /// Reference to a group — either by name or by numeric id.
 ///
-/// ```text
-/// { "name": "devs" }
-/// { "id": 3 }
-/// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+/// On the wire: `{variant_id: {0: value}}`.
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[serde(deny_unknown_fields)]
+#[wire_codec(crate = "crate")]
 pub enum GroupRef {
     Name { name: String },
     Id { id: u64 },

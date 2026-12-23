@@ -1,6 +1,7 @@
 //! Admin handlers: CreateFunction, DropFunction, RenameFunction, CreateFunctionFolder.
 
 use base64::Engine;
+use shamir_types::core::own_frame::on_heap;
 
 use crate::access::{Action, ResourcePath};
 use crate::query::batch::{BatchError, BatchOp};
@@ -114,23 +115,30 @@ impl ShamirAdminExecutor {
                 Some("shamir") => FunctionSource::Shamir(source),
                 _ => FunctionSource::Source(source),
             };
-            self.shamir
-                .create_function_with_opts_as(&op.create_function, source, opts, self.actor.clone())
-                .await
-                .map_err(|e| err(e.to_string()))?;
+            on_heap(|| {
+                self.shamir.create_function_with_opts_as(
+                    &op.create_function,
+                    source,
+                    opts,
+                    self.actor.clone(),
+                )
+            })
+            .await
+            .map_err(|e| err(e.to_string()))?;
         } else if let Some(ref wasm_b64) = op.wasm {
             let wasm_bytes = base64::engine::general_purpose::STANDARD
                 .decode(wasm_b64)
                 .map_err(|e| err(format!("invalid base64 wasm: {}", e)))?;
-            self.shamir
-                .create_function_with_opts_as(
+            on_heap(|| {
+                self.shamir.create_function_with_opts_as(
                     &op.create_function,
                     FunctionSource::Wasm(&wasm_bytes),
                     opts,
                     self.actor.clone(),
                 )
-                .await
-                .map_err(|e| err(e.to_string()))?;
+            })
+            .await
+            .map_err(|e| err(e.to_string()))?;
         } else {
             return Err(err(
                 "create_function requires either 'source' or 'wasm'".to_string()
@@ -138,7 +146,7 @@ impl ShamirAdminExecutor {
         }
         Ok(admin_result(mpack!({
             "created_function": @(QueryValue::Str(op.create_function.clone())),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_drop_function(
@@ -193,7 +201,7 @@ impl ShamirAdminExecutor {
             return Ok(admin_result(mpack!({
                 "dropped_function": @(QueryValue::Str(op.drop_function.clone())),
                 "existed": false,
-            })));
+            })))?;
         }
 
         // Phase D.3 — bound-validator drop guard.
@@ -226,7 +234,7 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "dropped_function": @(QueryValue::Str(op.drop_function.clone())),
             "existed": @(QueryValue::Bool(existed)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_rename_function(
@@ -262,7 +270,7 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "renamed_function": @(QueryValue::Str(op.rename_function.clone())),
             "to": @(QueryValue::Str(op.to.clone())),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_create_function_folder(
@@ -322,7 +330,7 @@ impl ShamirAdminExecutor {
             "created": @(QueryValue::List(
                 created.into_iter().map(QueryValue::Str).collect(),
             )),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_rename_function_folder(
@@ -401,6 +409,6 @@ impl ShamirAdminExecutor {
             "to": @(QueryValue::List(
                 op.to.iter().map(|s| QueryValue::Str(s.clone())).collect(),
             )),
-        })))
+        })))?
     }
 }

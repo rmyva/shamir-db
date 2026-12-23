@@ -778,6 +778,6 @@ function __napiStampBindingTarget(exportsObject, target) {
 // linked import resolves to `undefined`.
 module.exports.__napiBindingTarget = __napiStampBindingTarget(nativeBinding, __napiLoadedBindingTarget)
 module.exports = nativeBinding
+module.exports.ReconnectState = nativeBinding.ReconnectState
+module.exports.RestSession = nativeBinding.RestSession
 module.exports.ShamirClient = nativeBinding.ShamirClient
-module.exports.ShamirTokenHttpClient = nativeBinding.ShamirTokenHttpClient
-module.exports.login = nativeBinding.login

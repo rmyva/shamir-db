@@ -375,7 +375,7 @@ dashmap → scc. Каждая семья — **отдельный коммит**
 ## 5.5 OSS-generalization (#295) — крейт `captrack` для всех
 
 > Решение: крейт публикуется как самостоятельный OSS (`captrack`), живёт в
-> ОТДЕЛЬНОЙ папке `D:\dev\rust\captrack` (ВНЕ workspace shamir-db, свой git-репо),
+> ОТДЕЛЬНОЙ папке `$DEV\captrack` (ВНЕ workspace shamir-db, свой git-репо),
 > нейтральное имя, ноль shamir-измов. Мы зависим как
 > `captrack = { path = "../captrack", features = ["fxhash"] }` (Фаза 2 #293).
 > In-workspace `crates/shamir-captrack` (#288) — промежуточный, убирается после

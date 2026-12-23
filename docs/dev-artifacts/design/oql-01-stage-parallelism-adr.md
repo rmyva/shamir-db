@@ -74,7 +74,7 @@ real `execute_batch` / `execute_plan_impl` path, against an in-memory
 `BatchPlanner::plan` alone on a 50-op independent batch as an absolute
 baseline (no prior planning-only bench existed).
 
-Run: `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p
+Run: `CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p
 shamir-engine --bench batch_stage_parallelism` (QUICK/JIT-calibrated
 iteration counts, `bench-scale-tool` fixed-iteration harness).
 

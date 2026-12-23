@@ -1,17 +1,14 @@
 //! Owner-local oracles: planner error paths (`UnknownAlias`,
 //! `CircularDependency`) and `collect_required_access` over nested batches.
 
-use shamir_collections::{new_map, TMap};
-use shamir_types::access::Action;
-use shamir_types::types::value::QueryValue;
-
 use crate::batch::planner::BatchPlanner;
 use crate::batch::{
-    collect_required_access, BatchError, BatchLimits, BatchOp, BatchRequest, QueryEntry,
-    ResultEncoding, SubBatchOp,
+    collect_required_access, BatchError, BatchLimits, BatchOp, BatchRequest, QueryEntry, SubBatchOp,
 };
-use crate::read::{Pagination, ReadQuery, Select, Temporal};
+use crate::read::{OpSlot, Pagination, ReadQuery, Select, Temporal};
 use crate::TableRef;
+use shamir_collections::{new_map, TMap};
+use shamir_types::access::Action;
 
 fn read_entry(table: &str) -> QueryEntry {
     let q = ReadQuery {
@@ -35,9 +32,9 @@ fn read_entry(table: &str) -> QueryEntry {
     }
 }
 
-fn batch_request(queries: TMap<String, QueryEntry>) -> BatchRequest {
+fn batch_request(queries: TMap<OpSlot, QueryEntry>) -> BatchRequest {
     BatchRequest {
-        id: QueryValue::Int(1),
+        id: 1,
         name: None,
         transactional: false,
         isolation: None,
@@ -49,11 +46,11 @@ fn batch_request(queries: TMap<String, QueryEntry>) -> BatchRequest {
         return_only: None,
         limits: BatchLimits::default(),
         interner_epochs: TMap::default(),
-        result_encoding: ResultEncoding::default(),
+        scopes: Vec::new(),
     }
 }
 
-fn sub_batch_entry(queries: TMap<String, QueryEntry>) -> QueryEntry {
+fn sub_batch_entry(queries: TMap<OpSlot, QueryEntry>) -> QueryEntry {
     QueryEntry {
         op: BatchOp::Batch(SubBatchOp {
             batch: batch_request(queries),
@@ -68,10 +65,10 @@ fn sub_batch_entry(queries: TMap<String, QueryEntry>) -> QueryEntry {
 
 #[test]
 fn rv_query_types_b53ec5ce_unknown_alias_in_after_is_rejected() {
-    let mut queries: TMap<String, QueryEntry> = new_map();
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
     let mut a = read_entry("t");
-    a.after = vec!["missing".to_string()];
-    queries.insert("a".to_string(), a);
+    a.after = vec![OpSlot(9)];
+    queries.insert(OpSlot(1), a);
 
     let err = BatchPlanner::plan(&queries, &BatchLimits::default())
         .expect_err("`after` naming a non-existent alias must be rejected");
@@ -79,7 +76,7 @@ fn rv_query_types_b53ec5ce_unknown_alias_in_after_is_rejected() {
         matches!(
             &err,
             BatchError::UnknownAlias { alias, referenced_by }
-            if alias == "missing" && referenced_by == "a"
+            if alias == &OpSlot(9) && referenced_by == &OpSlot(1)
         ),
         "expected UnknownAlias{{missing, a}}, got {:?}",
         err
@@ -88,18 +85,18 @@ fn rv_query_types_b53ec5ce_unknown_alias_in_after_is_rejected() {
 
 #[test]
 fn rv_query_types_b53ec5ce_two_alias_cycle_is_circular_dependency() {
-    let mut queries: TMap<String, QueryEntry> = new_map();
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
     let mut a = read_entry("t");
-    a.after = vec!["b".to_string()];
+    a.after = vec![OpSlot(2)];
     let mut b = read_entry("t");
-    b.after = vec!["a".to_string()];
-    queries.insert("a".to_string(), a);
-    queries.insert("b".to_string(), b);
+    b.after = vec![OpSlot(1)];
+    queries.insert(OpSlot(1), a);
+    queries.insert(OpSlot(2), b);
 
     let err = BatchPlanner::plan(&queries, &BatchLimits::default())
         .expect_err("a -> b -> a cycle must be rejected");
     assert!(
-        matches!(&err, BatchError::CircularDependency { cycle } if cycle.iter().any(|a| a == "a") && cycle.iter().any(|a| a == "b")),
+        matches!(&err, BatchError::CircularDependency { cycle } if cycle.iter().any(|a| a == &OpSlot(1)) && cycle.iter().any(|a| a == &OpSlot(2))),
         "expected CircularDependency, got {:?}",
         err
     );
@@ -108,13 +105,13 @@ fn rv_query_types_b53ec5ce_two_alias_cycle_is_circular_dependency() {
 #[test]
 fn rv_query_types_b53ec5ce_collect_required_access_walks_nested_batches() {
     // outer -> Batch{ inner_batch -> Batch{ deep_read } }, plus a top-level read.
-    let mut deepest: TMap<String, QueryEntry> = new_map();
-    deepest.insert("deep_read".to_string(), read_entry("secret"));
-    let mut middle: TMap<String, QueryEntry> = new_map();
-    middle.insert("inner_batch".to_string(), sub_batch_entry(deepest));
-    let mut queries: TMap<String, QueryEntry> = new_map();
-    queries.insert("outer_batch".to_string(), sub_batch_entry(middle));
-    queries.insert("top_read".to_string(), read_entry("visible"));
+    let mut deepest: TMap<OpSlot, QueryEntry> = new_map();
+    deepest.insert(OpSlot(3), read_entry("secret"));
+    let mut middle: TMap<OpSlot, QueryEntry> = new_map();
+    middle.insert(OpSlot(2), sub_batch_entry(deepest));
+    let mut queries: TMap<OpSlot, QueryEntry> = new_map();
+    queries.insert(OpSlot(1), sub_batch_entry(middle));
+    queries.insert(OpSlot(4), read_entry("visible"));
 
     let required = collect_required_access(&queries, "db");
     let actions: Vec<Action> = required.iter().map(|(a, _)| *a).collect();

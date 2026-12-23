@@ -1,0 +1,28 @@
+{
+  "fixed": {
+    "server_identity_public_hex": "db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d",
+    "user_credential_seed_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+    "user_credential_public_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+    "account": "alice",
+    "challenge_id": "22222222222222222222222222222222",
+    "nonce_hex": "2121212121212121212121212121212121212121212121212121212121212121",
+    "expires_at_ns": 1000000000000
+  },
+  "username_forms": [
+    { "raw": "Alice", "normalized": "alice" },
+    { "raw": "\uff21\uff2c\uff29\uff23\uff25", "normalized": "alice" },
+    { "raw": "\uff71\uff98\uff7d", "normalized": "\u30a2\u30ea\u30b9" },
+    { "raw": "\uff76\uff9e", "normalized": "\u30ac" },
+    { "raw": "\u039f\u0394\u039f\u03a3", "normalized": "\u03bf\u03b4\u03bf\u03c3" },
+    { "raw": "\u0130", "normalized": "i\u0307" }
+  ],
+  "domain_tags": {
+    "auth_key_enroll_v1": "5348414d49522d415554482d4b45592d454e524f4c4c2d7631"
+  },
+  "expected": {
+    "server_identity_pin_hex": "9a92d2b54a9a5402de3e65a07a5cb12a8dc6758bd8e8c2ec459563d6b2c081c4",
+    "fingerprint_hex": "3ac85c9cfb8a4f979a2ebf5f0dbb3d7fbd1d353d9d435342c0f6040067a47a70",
+    "transcript_hex": "5348414d49522d415554482d4b45592d454e524f4c4c2d7631000000209a92d2b54a9a5402de3e65a07a5cb12a8dc6758bd8e8c2ec459563d6b2c081c400000005616c696365000000203ac85c9cfb8a4f979a2ebf5f0dbb3d7fbd1d353d9d435342c0f6040067a47a70000000203232323232323232323232323232323232323232323232323232323232323232000000202121212121212121212121212121212121212121212121212121212121212121000000e8d4a51000",
+    "signature_hex": "07bac74bb75c85f1c3bddf46d0f9cd4b8c2aca6dc449f389d1616f24251c52337770c5e0586cf02abf7e37462bac9336d2255a5ab8235e29167fd037ceed9805"
+  }
+}

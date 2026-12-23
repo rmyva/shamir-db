@@ -1,5 +1,5 @@
 //! Wire-path latency benches — Д2 (interactive tx lifecycle) and
-//! Д3 (SCRAM handshake + resume fast-path).
+//! Д3 (SCRAM handshake + reconnect fast-path).
 //!
 //! ## What this measures
 //!
@@ -27,19 +27,17 @@
 //!   * `full_scram_connect` — `Client::connect()` against a freshly
 //!     spawned server. Dominated by Argon2id (memory_kb=19456, t=2,
 //!     p=1 — spec floor).
-//!   * `resume_fast_path` — a fresh SCRAM connect captures a resumption
-//!     ticket + pin per iteration (untimed setup via `bench_batched_async`),
-//!     then `Client::resume()` is timed. Tickets are single-use and the
-//!     server's resume-cache evicts old entries under churn, so a fresh
-//!     ticket per measured iteration is required (mirrors the original
-//!     `iter_batched` design).
+//!   * `reconnect_fast_path` — each iteration gets its own SCRAM session
+//!     (untimed setup via `bench_batched_async`), then
+//!     `Client::reconnect()` is timed: a reconnect retires the previous
+//!     session handle, so a session cannot be reused across iterations.
 
 use std::hint::black_box;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bench_scale_tool::Harness;
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::{FieldId, ScopeTable};
 
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::{BindingMode, TransportKind};
@@ -53,12 +51,14 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::doc;
 use shamir_query_builder::write::upsert;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 
 use shamir_server::db_handler::{DbRequest, DbResponse, ShamirDbHandler};
 
-use shamir_client::{Client, ConnectOptions, ResumeOptions};
+use shamir_client::{Client, ConnectOptions, ReconnectOptions};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -85,7 +85,7 @@ fn fixture_session() -> Session {
     s
 }
 
-async fn build_handler() -> ShamirDbHandler {
+async fn build_handler() -> (ShamirDbHandler, Rc<dyn FieldResolver>, ScopeTable) {
     let shamir = ShamirDb::init_memory().await.expect("init shamir");
     // `create_db`/`add_repo` (System-owned) persist ResourceMeta::owned_enforced
     // (owner-only 0o700) rather than the old open 0o777 default. `fixture_session()`
@@ -103,15 +103,16 @@ async fn build_handler() -> ShamirDbHandler {
         .add_repo_as("app", cfg, bench_user)
         .await
         .expect("add repo");
-    ShamirDbHandler::new(Arc::new(shamir))
+    let (resolver, scope) = live_scope(&shamir, &["id", "qty"]).await;
+    (ShamirDbHandler::new(Arc::new(shamir)), resolver, scope)
 }
 
 fn encode(req: &DbRequest) -> Vec<u8> {
-    rmp_serde::to_vec_named(req).expect("encode req")
+    wire_encode(req).expect("encode req")
 }
 
 fn decode(bytes: &[u8]) -> DbResponse {
-    rmp_serde::from_slice(bytes).expect("decode response")
+    wire_decode(bytes).expect("decode response")
 }
 
 fn tx_begin_bytes() -> Vec<u8> {
@@ -125,16 +126,23 @@ fn tx_begin_bytes() -> Vec<u8> {
 
 /// Build a `TxExecute` payload with `n` upserts via the typed batch
 /// builder — no hand-assembled query shape.
-fn tx_execute_bytes(tx_handle: u64, n: usize) -> Vec<u8> {
+fn tx_execute_bytes(
+    tx_handle: u64,
+    n: usize,
+    resolver: &Rc<dyn FieldResolver>,
+    scope: &ScopeTable,
+) -> Vec<u8> {
     let mut b = Batch::new();
-    b.id("w");
+    b.id(1);
+    b.scopes([scope.clone()]);
     b.return_only(std::iter::empty::<String>());
     for i in 0..n {
         let id = format!("k{i}");
         b.try_upsert(
             format!("s{i}"),
             upsert("items")
-                .key(mpack!({ "id": @(QueryValue::from(id.as_str())) }))
+                .scoped(resolver.clone())
+                .key(doc! { "id" => id.as_str() })
                 .value(doc! { "id" => id.clone(), "qty" => i as i64 }),
         )
         .unwrap();
@@ -258,7 +266,8 @@ fn main() {
     // Group 1: interactive_tx_lifecycle
     // -----------------------------------------------------------------
     {
-        let handler = Arc::new(setup_block_on(build_handler()));
+        let (handler, resolver, scope) = setup_block_on(build_handler());
+        let handler = Arc::new(handler);
         let session = Arc::new(fixture_session());
 
         // -- begin_only: cost of opening a tx, then rolling back so the
@@ -280,6 +289,10 @@ fn main() {
                     // cost; the rollback adds a constant offset.
                     let rb = tx_rollback_bytes(tx);
                     let r = call(&handler, &session, &rb).await;
+                    assert!(
+                        matches!(&r, DbResponse::TxRolledBack { tx_handle } if *tx_handle == tx),
+                        "expected TxRolledBack for tx {tx}, got {r:?}",
+                    );
                     black_box(r);
                 }
             });
@@ -289,22 +302,34 @@ fn main() {
         {
             let handler = handler.clone();
             let session = session.clone();
+            let resolver = resolver.clone();
+            let scope = scope.clone();
             let begin_bytes = tx_begin_bytes();
             h.bench_async(
                 "interactive_tx_lifecycle/begin_execute_commit_minimal",
                 move || {
                     let handler = handler.clone();
                     let session = session.clone();
+                    let resolver = resolver.clone();
+                    let scope = scope.clone();
                     let begin_bytes = begin_bytes.clone();
                     async move {
                         let tx = expect_tx_handle(
                             call(&handler, &session, black_box(&begin_bytes)).await,
                         );
-                        let exec = tx_execute_bytes(tx, 1);
+                        let exec = tx_execute_bytes(tx, 1, &resolver, &scope);
                         let r1 = call(&handler, &session, &exec).await;
+                        assert!(
+                            matches!(&r1, DbResponse::TxBatch { .. }),
+                            "expected TxBatch for tx {tx}, got {r1:?}",
+                        );
                         black_box(&r1);
                         let c1 = tx_commit_bytes(tx);
                         let r2 = call(&handler, &session, &c1).await;
+                        assert!(
+                            matches!(&r2, DbResponse::TxCommitted { .. }),
+                            "expected TxCommitted for tx {tx}, got {r2:?}",
+                        );
                         black_box(r2);
                     }
                 },
@@ -315,22 +340,34 @@ fn main() {
         {
             let handler = handler.clone();
             let session = session.clone();
+            let resolver = resolver.clone();
+            let scope = scope.clone();
             let begin_bytes = tx_begin_bytes();
             h.bench_async(
                 "interactive_tx_lifecycle/begin_execute_n_commit",
                 move || {
                     let handler = handler.clone();
                     let session = session.clone();
+                    let resolver = resolver.clone();
+                    let scope = scope.clone();
                     let begin_bytes = begin_bytes.clone();
                     async move {
                         let tx = expect_tx_handle(
                             call(&handler, &session, black_box(&begin_bytes)).await,
                         );
-                        let exec = tx_execute_bytes(tx, 10);
+                        let exec = tx_execute_bytes(tx, 10, &resolver, &scope);
                         let r1 = call(&handler, &session, &exec).await;
+                        assert!(
+                            matches!(&r1, DbResponse::TxBatch { .. }),
+                            "expected TxBatch for tx {tx}, got {r1:?}",
+                        );
                         black_box(&r1);
                         let c1 = tx_commit_bytes(tx);
                         let r2 = call(&handler, &session, &c1).await;
+                        assert!(
+                            matches!(&r2, DbResponse::TxCommitted { .. }),
+                            "expected TxCommitted for tx {tx}, got {r2:?}",
+                        );
                         black_box(r2);
                     }
                 },
@@ -339,7 +376,7 @@ fn main() {
     }
 
     // -----------------------------------------------------------------
-    // Group 2: handshake_paths — full SCRAM connect vs resumption fast-path
+    // Group 2: handshake_paths — full SCRAM connect vs reconnect fast-path
     // -----------------------------------------------------------------
     //
     // `handle`/`_temp` are declared in `main`'s own scope (not a nested
@@ -348,7 +385,7 @@ fn main() {
     // REGISTER closures here — they don't execute them; execution happens
     // inside `h.run()`. A nested block that shuts the server down before
     // `h.run()` runs tears it down before any registered closure ever
-    // connects, so every `full_scram_connect`/`resume_fast_path` call
+    // connects, so every `full_scram_connect`/`reconnect_fast_path` call
     // hits a dead listener (`ConnectionRefused`).
     //
     // `setup_live_server()` (and the pinned-hash capture below) run on a
@@ -361,7 +398,7 @@ fn main() {
     // loops and the `TcpListener` they own. The listener socket dies (and
     // every subsequent connect gets `ConnectionRefused`) the moment
     // `setup_live_server()` returns, well before any registered
-    // `full_scram_connect`/`resume_fast_path` closure runs. `server_rt`
+    // `full_scram_connect`/`reconnect_fast_path` closure runs. `server_rt`
     // stays alive until after `h.run()` so the accept loops keep running
     // for the whole bench.
     // Multi-thread, NOT `new_current_thread()`: a current-thread runtime
@@ -380,22 +417,6 @@ fn main() {
     let (handle, addr, _temp, password) = server_rt.block_on(setup_live_server());
     let password = Arc::new(password);
     {
-        // Capture a resumption ticket + pin for the resume-path bench setup
-        // needs the pinned hash. Doing this once means the loop only pays
-        // the resume cost, not the full SCRAM cost, on the per-iteration
-        // setup path below.
-        let pinned_hash = server_rt.block_on(async {
-            let client = connect_client(addr, &password).await;
-            // Ensure the session is fully registered server-side before
-            // closing — mirror the pattern in `tests/duplex_e2e.rs::
-            // resume_then_concurrent` which always pings once before
-            // closing & resuming.
-            client.ping().await.expect("setup ping");
-            let pin = client.server_pub_key_pin();
-            client.close().await;
-            pin
-        });
-
         // -- full_scram_connect: Argon2id-bound.
         {
             let password = password.clone();
@@ -409,42 +430,33 @@ fn main() {
             });
         }
 
-        // -- resume_fast_path: skip Argon2id.
+        // -- reconnect_fast_path: skip Argon2id.
         //
-        // Tickets are single-use AND the server's resume-cache evicts old
-        // entries under churn — a simple rotation chain (use ticket N,
-        // capture N+1, repeat) fails after K iterations when the chain
-        // accumulates state the server has decided to drop. Cleanest fix:
-        // `bench_batched_async` — setup phase grabs a fresh ticket via a
-        // full SCRAM connect for EACH measured iteration. The setup cost is
-        // excluded from the measurement, the resume call is what's timed.
+        // A reconnect retires the previous session handle, so each measured
+        // iteration gets its own SCRAM session from the untimed setup phase.
         {
             let password = password.clone();
             h.bench_batched_async(
-                "handshake_paths/resume_fast_path",
+                "handshake_paths/reconnect_fast_path",
                 move || {
                     let password = password.clone();
                     async move {
-                        // Fresh ticket per measured iteration. NOT timed.
-                        let c = connect_client(addr, &password).await;
-                        c.ping().await.expect("setup ping");
-                        let ticket = c
-                            .resumption_ticket()
-                            .expect("server issues ticket")
-                            .to_vec();
-                        c.close().await;
-                        ticket
+                        let client = connect_client(addr, &password).await;
+                        client.ping().await.expect("setup ping");
+                        client
                     }
                 },
-                move |ticket| async move {
-                    let client = Client::resume(ResumeOptions {
-                        addr,
-                        server_name: "localhost".to_string(),
-                        ticket,
-                        pinned_hash,
-                    })
-                    .await
-                    .expect("resume");
+                move |first| async move {
+                    let client = first
+                        .reconnect(ReconnectOptions {
+                            addr,
+                            server_name: "localhost".to_string(),
+                            connect_timeout: None,
+                            handshake_timeout: None,
+                            request_timeout: None,
+                        })
+                        .await
+                        .expect("reconnect");
                     black_box(&client);
                     client.close().await;
                 },
@@ -460,4 +472,32 @@ fn main() {
     // `setup_block_on`'s throwaway runtime) since the accept-loop tasks
     // `shutdown()` cancels/joins were themselves spawned on `server_rt`.
     server_rt.block_on(handle.shutdown());
+}
+
+async fn live_scope(shamir: &ShamirDb, fields: &[&str]) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let db = shamir.get_db("app").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
 }

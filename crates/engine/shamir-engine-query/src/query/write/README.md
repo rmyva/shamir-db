@@ -17,11 +17,14 @@
 pub struct InsertOp {
     pub insert_into: TableRef,  // таблица
     pub values: Vec<Value>,     // массив записей
+    pub on_conflict: Option<InsertConflict>,  // по умолчанию None, в wire не пишется
 }
 ```
 
 ```
 {"insert_into": "users", "values": [{"name": "Alice"}, {"name": "Bob"}]}
+{"insert_into": "tags", "values": [{"name": "postgresql"}],
+ "on_conflict": {"target": ["name"], "action": "select"}}
 ```
 
 Возвращает вставленные записи с присвоенным `_id`.

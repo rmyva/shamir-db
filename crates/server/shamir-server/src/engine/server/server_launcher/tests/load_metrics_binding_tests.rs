@@ -50,7 +50,7 @@ fn boot_config(data_dir: PathBuf) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: KdfConfig {
             memory_kb: 19_456,
             time: 2,
@@ -62,10 +62,10 @@ fn boot_config(data_dir: PathBuf) -> Config {
             kind: ListenerKind::Tcp,
             addr: "127.0.0.1:0".into(),
             profile: Some(ProfileKind::Plain),
-            http: Default::default(),
             path: None,
             kdf_override: None,
             browser_origin_allowlist: Vec::new(),
+            authority: None,
         }],
         tls,
         security: Default::default(),
@@ -315,12 +315,16 @@ async fn run(guard: &FlakeGuard) {
     .await
     .expect("bounded wire create_scram_user")
     .expect_err("wire create_scram_user must be refused while the pool is busy");
-    let shamir_client::ClientError::Db { code, message } = wire_error else {
+    let shamir_client::ClientError::Db { code, message, .. } = wire_error else {
         panic!("wire refusal must be a typed Db error")
     };
     assert_eq!(code, "server_busy", "wire busy code");
+    // FK1 §15: the wire fault carries no server prose; the client renders the
+    // code locally. The in-process port path below still carries the full
+    // `ScramDerivationError::Busy` text.
     assert_eq!(
-        message, "password derivation is busy; retry later",
+        message,
+        "the server is busy and refused this operation; retry after a backoff (server_busy)",
         "wire busy message"
     );
     assert_argon2(&scrape(obs).await, 0, 1);

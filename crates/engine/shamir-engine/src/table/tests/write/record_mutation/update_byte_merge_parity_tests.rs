@@ -18,6 +18,8 @@
 
 use std::sync::Arc;
 
+use std::rc::Rc;
+
 use bytes::Bytes;
 use shamir_query_builder::write::{doc, UpdateReturnMode};
 use shamir_query_builder::{filter, write as w};
@@ -33,6 +35,7 @@ use shamir_types::types::value::InnerValue;
 use crate::table::tests::write::record_mutation::execution::shared::write_exec_tests::{
     insert_via_tx, setup_empty_table, update_via_tx,
 };
+use crate::table::tests::write::support::dict_scope;
 use crate::table::TableManager;
 
 // ============================================================================
@@ -403,6 +406,7 @@ async fn update_indexed_field_reflected_in_index() {
 
     let refs = new_map();
 
+    let scope = dict_scope(&table, &["name", "city", "dummy"]).await;
     // Insert a record with city=NYC.
     let insert_op = w::insert("users")
         .row(
@@ -412,14 +416,16 @@ async fn update_indexed_field_reflected_in_index() {
                 .set("city", "NYC")
                 .unwrap(),
         )
-        .build();
+        .build(scope.as_ref())
+        .unwrap();
     insert_via_tx(&repo, &table, &insert_op, false)
         .await
         .unwrap();
 
     // Update city=NYC → city=LA.
     let update_op = w::update("users")
-        .where_(filter::eq("city", "NYC"))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "city", "NYC").unwrap())
         .set(doc().set("city", "LA").unwrap())
         .returning(UpdateReturnMode::Changed)
         .build()
@@ -438,7 +444,8 @@ async fn update_indexed_field_reflected_in_index() {
 
     // The old posting (NYC) should yield no results.
     let find_nyc = w::update("users")
-        .where_(filter::eq("city", "NYC"))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "city", "NYC").unwrap())
         .set(doc().set("dummy", true).unwrap())
         .build()
         .unwrap();
@@ -452,7 +459,8 @@ async fn update_indexed_field_reflected_in_index() {
 
     // The new posting (LA) should find the record.
     let find_la = w::update("users")
-        .where_(filter::eq("city", "LA"))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "city", "LA").unwrap())
         .set(doc().set("dummy", true).unwrap())
         .returning(UpdateReturnMode::Changed)
         .build()
@@ -470,13 +478,15 @@ async fn update_new_field_with_returning() {
     // Insert a record with just name.
     let insert_op = w::insert("users")
         .row(doc().set("name", "Bob").unwrap())
-        .build();
+        .build(dict_scope(&table, &["name", "email"]).await.as_ref())
+        .unwrap();
     insert_via_tx(&repo, &table, &insert_op, false)
         .await
         .unwrap();
 
     // Update: add a brand-new field `email`.
     let update_op = w::update("users")
+        .scoped(dict_scope(&table, &["email"]).await)
         .set(doc().set("email", "bob@example.com").unwrap())
         .returning(UpdateReturnMode::All)
         .build()

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use super::super::store::TS_TAG;
-use super::super::{ts_key, MvccStore};
+use super::super::{ts_key, MvccStore, RecordCell};
 use super::version_entry::{StreamingGroupByState, VersionEntry};
 use crate::version_codec::{decode_version_key, encode_version_key};
 
@@ -315,10 +315,11 @@ impl MvccStore {
                 }
             }
             scc::hash_map::Entry::Vacant(e) => {
-                e.insert_entry(super::super::store::RecordCell {
+                e.insert_entry(RecordCell {
                     version,
                     vacuum_anchor: 0,
                     reserved_by: 0,
+                    removed: false,
                 });
             }
         }
@@ -422,13 +423,13 @@ impl MvccStore {
         for (commit_version, ops) in pass {
             let v = *commit_version;
             for op in ops {
-                let key = match op {
-                    KvOp::Set(k, _) => k.clone(),
-                    KvOp::Remove(k) => k.clone(),
+                let (key, removes) = match op {
+                    KvOp::Set(k, _) => (k.clone(), false),
+                    KvOp::Remove(k) => (k.clone(), true),
                 };
                 // KvOp keys and the cell map are both `RecordKey`-keyed
                 // (task #532) — pass straight through, no conversion.
-                self.publish_cell(key, v).await;
+                self.publish_cell_sync(key, v, removes);
             }
         }
 
@@ -471,84 +472,6 @@ impl MvccStore {
         self.write_committed_to_history(&ops, commit_version)
             .await?;
         Ok(())
-    }
-
-    /// D2 P1d-2b — ACK-path visible half. Populate ONLY the in-memory
-    /// visibility state for a committed batch: the versioned overlay (the sole
-    /// RAM copy of the value until the drainer writes history) and the per-key
-    /// cell (`publish_cell`), then advance the reader-visible floor. Writes NO
-    /// history and records NO ts — those are the drainer's job
-    /// ([`write_committed_to_history`]).
-    ///
-    /// Synchronous (no `.await` on storage): the overlay + cell are lock-free
-    /// in-memory structures, so this is the cheap ack-path the cutover moves
-    /// the expensive `history.transact` OFF of. Called by `apply_data_batch`
-    /// (commit Phase 5a) after the WAL entry is durable.
-    ///
-    /// Invariant: the overlay MUST hold the value before any reader can observe
-    /// `commit_version` (cell bumped / floor advanced). Insert order below —
-    /// overlay BEFORE cell BEFORE floor — guarantees no window where the cell
-    /// reports `commit_version` while the overlay is empty AND history has not
-    /// yet been drained.
-    pub fn apply_committed_visible(&self, ops: &[KvOp], commit_version: u64) {
-        // D2 P1d-2b: capture the COMMIT-TIME wall clock for this version now,
-        // so the drainer (which writes the durable ts arbitrarily later) stamps
-        // history with commit time, NOT drain time. `now_millis()` honours the
-        // test clock (`set_test_now`) and the real `SystemTime` alike. Stored
-        // once per commit_version (all ops share it); reclaimed by
-        // `gc_overlay_to` once the version is durable (A14: the drain paths
-        // READ this non-destructively, so they no longer remove it here).
-        let _ = self
-            .pending_ts
-            .insert_sync(commit_version, self.now_millis());
-
-        // Populate the overlay with the same bytes that the drainer persists
-        // to history: values for Set operations and empty tombstones for Remove.
-        for op in ops {
-            match op {
-                // KvOp keys and the overlay are both `RecordKey`-keyed
-                // (task #532) — clone straight through, no conversion.
-                KvOp::Set(k, v) => self.overlay.insert(k.clone(), commit_version, v.clone()),
-                KvOp::Remove(k) => self.overlay.insert(k.clone(), commit_version, Bytes::new()),
-            }
-        }
-
-        // Update the in-memory cell for every touched key. This loop calls
-        // the synchronous `finalize_reservation` (CRIT-2: synchronous scc
-        // `entry` modify-or-insert — detailed in the S2 note below), which
-        // atomically publishes `version = commit_version` and clears the
-        // reservation. After this, readers at `>= commit_version` resolve
-        // the value from the overlay.
-        //
-        // SSI fix S2 — FINALIZE the cell-reservation here instead of a plain
-        // `publish_cell_sync`. `finalize_reservation` sets `version =
-        // commit_version` AND clears `reserved_by` in one atomic `entry`, a
-        // STRICT SUPERSET of `publish_cell_sync` (which only set `version`).
-        // On a cell that was never claimed (`reserved_by == 0` — the Snapshot /
-        // Pessimistic / recovery / drainer paths, which do not run the S2 claim)
-        // the `reserved_by = 0` write is a no-op, so the effect is byte-identical
-        // to the old `publish_cell_sync`. On the Serializable claim path it
-        // releases the winning committer's reservation at the exact instant its
-        // version becomes visible — the publish-time half of the "claim decides
-        // who won" inversion.
-        for op in ops {
-            let key = match op {
-                KvOp::Set(k, _) => k.clone(),
-                KvOp::Remove(k) => k.clone(),
-            };
-            // finalize_reservation is synchronous (scc `entry`, no I/O) — the
-            // ack-path stays off `.await` (same rationale as the prior
-            // publish_cell_sync).
-            // KvOp keys and the reservation / cell map are both `RecordKey`-
-            // keyed (task #532) — pass straight through, no conversion.
-            self.finalize_reservation(key, commit_version);
-        }
-
-        // R3: advance the reader-visible floor so subsequent `get_current` /
-        // `current_stream` see the materialized version. In the tx commit path
-        // the caller (`commit_tx`) ALSO publishes via the watermark; this
-        // monotonic fetch_max is safe to call redundantly.
-        self.gate.raise_published(commit_version);
     }
 
     /// D2 P1d-2b — DRAIN/RECOVERY-path history half. Write the committed batch
@@ -697,13 +620,13 @@ impl MvccStore {
     /// failure path.
     pub fn publish_materialized(&self, ops: &[KvOp], commit_version: u64) {
         for op in ops {
-            let key = match op {
-                KvOp::Set(k, _) => k.clone(),
-                KvOp::Remove(k) => k.clone(),
+            let (key, removes) = match op {
+                KvOp::Set(k, _) => (k.clone(), false),
+                KvOp::Remove(k) => (k.clone(), true),
             };
             // KvOp keys and the cell map are both `RecordKey`-keyed
             // (task #532) — pass straight through, no conversion.
-            self.publish_cell_sync(key, commit_version);
+            self.publish_cell_sync(key, commit_version, removes);
         }
 
         // R3: advance the reader-visible floor (monotonic fetch_max). On the
@@ -730,6 +653,7 @@ impl MvccStore {
         batch: usize,
         at_version: u64,
         include_tombstones: bool,
+        bounds: crate::mvcc_store::history::version_entry::ChunkBounds,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
         let history = Arc::clone(&self.history);
         // R3: capture committed floor at stream-open time (explicit parameter).
@@ -744,12 +668,54 @@ impl MvccStore {
         // `Bytes` `orig` recovered from each history version-key. Convert the
         // overlay side ONCE here at stream-open (byte-identical) — it is the
         // small, bounded side of the merge, not a per-row hot-path cost.
-        let overlay: shamir_collections::TMap<Bytes, (u64, Bytes)> = self
+        let overlay: crate::mvcc_store::history::version_entry::OverlayWinners = self
             .overlay
             .snapshot_le(floor)
             .into_iter()
+            // Task #2200: restrict overlay winners to the chunk range BEFORE
+            // the merge — a pure predicate on the decoded key, so per-key
+            // winners are unchanged and per-chunk winners equal the
+            // unbounded stream's winners for the keys in range.
+            .filter(|(k, _, _)| bounds.contains(k))
             .map(|(k, v, val)| (Bytes::from(k), (v, val)))
             .collect();
+        // Task #2200: bound the history scan's physical start at the chunk's
+        // inclusive lower bound. `encode_version_key(lo, 0)` would NOT be a
+        // safe start: it appends the `0xFF` separator immediately after the
+        // 8-byte timestamp prefix, and a real 16-byte record-id whose 9th
+        // byte is `< 0xFF` sorts BEFORE that physical key — its version entry
+        // (and the whole enclosing decoded-key group) would be skipped, and
+        // the previous chunk's exclusive `hi` stops before it too, so the row
+        // is lost entirely. The raw `lo` bytes ARE a safe inclusive lower
+        // bound: physical version keys only ever EXTEND their original key,
+        // so every entry of every decoded key `>= lo` sorts `>= lo`, and the
+        // group-by state machine's `hi` side still stops the scan at the
+        // chunk's exclusive upper bound (`hi` threaded into the `Streaming`
+        // state below). Point reads elsewhere keep the existing
+        // `encode_version_key` lower logic — they bound a SINGLE key's
+        // version namespace.
+        let history_start = bounds.lo.as_deref().map(Bytes::copy_from_slice);
+        // Task #2200 (continuation 3, C): bound the physical scan's END at
+        // the chunk's raw exclusive decoded-key upper bound `bounds.hi`,
+        // passed as the Store's INCLUSIVE physical upper bound. Why the raw
+        // bytes are safe here:
+        // * Physical version keys only ever EXTEND their decoded key
+        //   (`<key> || 0xFF || version_be`). For any out-of-range decoded key
+        //   `d >= hi`, its physical keys sort strictly above `hi` (d == hi
+        //   extends it with 0xFF..; d > hi sorts above outright), so an
+        //   inclusive physical `hi` excludes exactly the out-of-range keys —
+        //   the NEXT chunk's data can never be read into this chunk's
+        //   batches (the previous `None` upper bound let a full batch pull in
+        //   the next range and depend solely on the group-by `hi` check).
+        // * No in-range row is lost: record keys are FIXED-WIDTH 16 bytes,
+        //   so a decoded key can never be a strict lexical prefix of the
+        //   16-byte split boundary `hi`; every in-range physical key is
+        //   `<= hi` (equal only for `d == hi`, which is out of range anyway).
+        // * The raw `hi` itself can never equal an encoded version key:
+        //   encoded keys are 16 bytes + `0xFF` separator + 8-byte version,
+        //   strictly longer than the 16-byte bound. The group-by `hi` check
+        //   (threaded into the `Streaming` state below) stays as defense.
+        let history_end = bounds.hi.clone();
         // Box::pin so the returned stream is `Unpin` — callers (e.g.
         // `TableManager::list_stream`) consume it via `.next()` without
         // pinning, matching the P1 `Pin<Box<dyn Stream>>` contract. A raw
@@ -761,49 +727,63 @@ impl MvccStore {
                 floor,
                 overlay,
                 include_tombstones,
+                bounds,
             },
-            |state| async move {
-                match state {
-                    StreamingGroupByState::Start {
-                        history,
-                        batch_size,
-                        floor,
-                        overlay,
-                        include_tombstones,
-                    } => {
-                        // Boundary: the store now yields `RecordKey` keys; the
-                        // group-by state machine is `Bytes`-keyed throughout, so
-                        // convert each batch key back to `Bytes` (byte-identical)
-                        // at the stream boundary.
-                        let stream =
-                            futures::StreamExt::map(history.iter_stream(batch_size), |batch| {
-                                batch.map(|rows| {
-                                    rows.into_iter().map(|(k, v)| (Bytes::from(k), v)).collect()
-                                })
-                            });
-                        let pin = Box::pin(stream);
-                        let s = StreamingGroupByState::Streaming {
-                            stream: pin,
+            move |state| {
+                // FnMut: clone per call, then move the clone into the future.
+                let history_start = history_start.clone();
+                let history_end = history_end.clone();
+                async move {
+                    match state {
+                        StreamingGroupByState::Start {
+                            history,
                             batch_size,
                             floor,
                             overlay,
-                            cur_key: None,
-                            last_val: None,
-                            last_ver: 0,
-                            out_batch: Vec::new(),
                             include_tombstones,
-                        };
-                        s.drain_and_emit().await
+                            bounds,
+                        } => {
+                            // Boundary: the store now yields `RecordKey` keys; the
+                            // group-by state machine is `Bytes`-keyed throughout, so
+                            // convert each batch key back to `Bytes` (byte-identical)
+                            // at the stream boundary.
+                            let stream = futures::StreamExt::map(
+                                // Physical upper bound = raw chunk `hi` (see the
+                                // safety argument above); the group-by `hi` in
+                                // the state below remains as defense.
+                                history.iter_range_stream(history_start, history_end, batch_size),
+                                |batch| {
+                                    batch.map(|rows| {
+                                        rows.into_iter().map(|(k, v)| (Bytes::from(k), v)).collect()
+                                    })
+                                },
+                            );
+                            let pin = Box::pin(stream);
+                            let s = StreamingGroupByState::Streaming {
+                                stream: pin,
+                                batch_size,
+                                floor,
+                                overlay,
+                                cur_key: None,
+                                last_val: None,
+                                last_ver: 0,
+                                out_batch: Vec::new(),
+                                include_tombstones,
+                                hi: bounds.hi,
+                                range_order: bounds.range_order,
+                            };
+                            s.drain_and_emit().await
+                        }
+                        // C2 fix: a Streaming state returned by a prior
+                        // drain_and_emit (when out_batch filled to batch_size, or
+                        // on a stream error) must CONTINUE draining — not panic.
+                        // The previous `unreachable!()` paniced on the second pull
+                        // whenever the current-key set exceeded one batch.
+                        s @ StreamingGroupByState::Streaming { .. } => s.drain_and_emit().await,
+                        // P1b: overlay-only drain phase (after history exhausted).
+                        s @ StreamingGroupByState::DrainOverlay { .. } => s.drain_and_emit().await,
+                        StreamingGroupByState::Done => None,
                     }
-                    // C2 fix: a Streaming state returned by a prior
-                    // drain_and_emit (when out_batch filled to batch_size, or
-                    // on a stream error) must CONTINUE draining — not panic.
-                    // The previous `unreachable!()` paniced on the second pull
-                    // whenever the current-key set exceeded one batch.
-                    s @ StreamingGroupByState::Streaming { .. } => s.drain_and_emit().await,
-                    // P1b: overlay-only drain phase (after history exhausted).
-                    s @ StreamingGroupByState::DrainOverlay { .. } => s.drain_and_emit().await,
-                    StreamingGroupByState::Done => None,
                 }
             },
         ))

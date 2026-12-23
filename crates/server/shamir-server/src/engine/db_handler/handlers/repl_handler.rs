@@ -16,19 +16,24 @@
 //!
 //! # Long-poll (§5.1 / §5.6)
 //!
-//! `Pull.wait_ms` requests a polite long-poll: if no events are immediately
-//! available the handler re-reads the journal in a short-step loop
-//! (`POLL_STEP`) until the deadline expires or events appear. This is **not**
-//! a subscription — the leader holds no per-follower state, takes no locks,
-//! and never blocks writers (§5.6). The loop is deadline-bounded so an empty
-//! tail always returns within `~wait_ms`.
+//! `Pull.wait_ms` requests a polite long-poll. An empty initial journal read
+//! arms a shared per-repository visibility wake before the final re-read, then
+//! waits for that wake, a coarse fallback, or the unchanged deadline. A bounded
+//! completion-lag burst and minimum dwell limit wake-driven retries. This is
+//! **not** a subscription — the only per-follower state is the follower's
+//! journal hold, and writers are never blocked. The wait is bounded by
+//! `~wait_ms`.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
-use std::sync::Arc;
-#[cfg(test)]
 use tokio::sync::Notify;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static FAIL_PULL_HEAD_READ: bool;
+}
 
 #[cfg(test)]
 pub(crate) struct PullRetryHook {
@@ -41,31 +46,29 @@ tokio::task_local! {
     pub(crate) static PULL_RETRY_HOOK: Arc<PullRetryHook>;
 }
 
-#[cfg(test)]
-async fn pause_before_retry_page() {
-    if let Ok(hook) = PULL_RETRY_HOOK.try_with(Arc::clone) {
-        hook.entered.notify_one();
-        hook.release.notified().await;
-    }
-}
-
 use shamir_connect::server::session::Session;
 use shamir_db::access::{Action, ResourcePath};
+use shamir_db::engine::repo::{RepoInstance, SeedFollower};
+use shamir_query_types::admin::CreatePublicationOp;
+use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::repl::{
-    ReplRepoInfo, ReplRequest, ReplResponse, CURRENT_REPL_PROTO_VER, REPL_CAP_IDENTITY_FENCE,
+    follower_of, seed_hold_of, ReplRepoInfo, ReplRequest, ReplResponse, CURRENT_REPL_PROTO_VER,
+    REPL_CAP_IDENTITY_FENCE,
 };
+use shamir_query_types::wire::replicated::{
+    ReplicatedChangeOp as WireChangeOp, ReplicatedEvent as WireReplicatedEvent,
+    ReplicatedRecordChange as WireRecordChange,
+};
+use shamir_query_types::wire::WireFaultCode;
 use shamir_query_types::ReplicationServe;
-use shamir_sync::replication::LeaderStreamMetrics;
+use shamir_sync::replication::{LeaderStreamMetrics, ReplError};
 
-use crate::replication::in_process::MAX_PULL_EVENTS;
-use crate::replication::source::{authorized_publications, live_schema};
+use crate::replication::in_process::{
+    MAX_PULL_EVENTS, PULL_FALLBACK_STEP, PULL_LAG_BURST, PULL_MIN_PARK_DWELL,
+};
+use crate::replication::source::{advertised_tables, authorized_publications, live_schema};
 
 use crate::db_handler::handler::{session_actor, ShamirDbHandler};
-
-/// Long-poll re-read step. Short enough that the handler stays responsive
-/// (new events appear within ~this interval), long enough to avoid a busy
-/// loop when the tail is empty. See §5.1.
-const POLL_STEP: Duration = Duration::from_millis(50);
 
 /// Pure decision: is the identity-capability fence REQUIRED for the repos
 /// with these serve modes? Required iff ANY repo runs
@@ -95,8 +98,7 @@ impl ShamirDbHandler {
         if !(session.permissions.is_superuser || session.permissions.is_replicator) {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "bad_role".into(),
-                message: "replication requires the `replicator` role".into(),
+                fault_code: WireFaultCode::AccessDenied,
             };
         }
 
@@ -114,11 +116,7 @@ impl ShamirDbHandler {
                 if proto_ver > CURRENT_REPL_PROTO_VER {
                     return ReplResponse::Error {
                         leader_epoch: self.leader_epoch,
-                        code: "proto_ver_unsupported".into(),
-                        message: format!(
-                            "follower proto_ver {proto_ver} exceeds this leader's supported \
-                             version {CURRENT_REPL_PROTO_VER}"
-                        ),
+                        fault_code: WireFaultCode::UnsupportedOperation,
                     };
                 }
                 self.handle_hello(session, capabilities.as_deref()).await
@@ -155,11 +153,10 @@ impl ShamirDbHandler {
         let actor = session_actor(session);
         let publications = match authorized_publications(&self.db, &actor).await {
             Ok(publications) => publications,
-            Err(error) => {
+            Err(_) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "replication_read_error".into(),
-                    message: error.to_string(),
+                    fault_code: WireFaultCode::Internal,
                 }
             }
         };
@@ -200,95 +197,78 @@ impl ShamirDbHandler {
         {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "legacy_follower_refused".into(),
-                message: format!(
-                    "leader advertises completed_reseed repos; follower must advertise the \
-                     '{REPL_CAP_IDENTITY_FENCE}' capability"
-                ),
+                fault_code: WireFaultCode::Validation,
             };
         }
 
         let mut repos = Vec::new();
         for (db_name, repo_name, instance) in &candidates {
-            // S5c-X 2e: a repo whose downstream subscription is
-            // `resync_required` is excluded from advertisement — fail closed
-            // rather than serving a lineage that is being reseeded.
+            // A repository that cannot answer is left out: the others are
+            // served, and its follower asks again.
             match self
-                .db
-                .has_resync_required_subscription_covering(db_name, repo_name)
+                .repo_info(db_name, repo_name, instance, &publications)
                 .await
             {
-                Ok(true) => continue,
-                Ok(false) => {}
+                Ok(Some(info)) => repos.push(info),
+                Ok(None) => {}
                 Err(error) => {
-                    return ReplResponse::Error {
-                        leader_epoch: self.leader_epoch,
-                        code: "replication_read_error".into(),
-                        message: error.to_string(),
-                    };
+                    tracing::warn!("replication: {db_name}/{repo_name} left out of Hello: {error}");
                 }
             }
-            let current_version = self
-                .db
-                .current_commit_version(db_name, repo_name)
-                .await
-                .unwrap_or(0);
-            let metadata = async {
-                let identity = instance.repo_identity().await?;
-                let gap = instance.certified_gap_interval().await?;
-                Ok::<_, shamir_db::DbError>((identity, gap))
-            }
-            .await;
-            let (identity, gap) = match metadata {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    return ReplResponse::Error {
-                        leader_epoch: self.leader_epoch,
-                        code: "replication_read_error".into(),
-                        message: error.to_string(),
-                    };
-                }
-            };
-            let schema_digest = match live_schema(&self.db, db_name, repo_name).await {
-                Ok(digest) => digest,
-                Err(error) => {
-                    return ReplResponse::Error {
-                        leader_epoch: self.leader_epoch,
-                        code: "replication_read_error".into(),
-                        message: error.to_string(),
-                    }
-                }
-            };
-            let settled_version = match instance.consistent_version().await {
-                Ok(version) => version,
-                Err(error) => {
-                    return ReplResponse::Error {
-                        leader_epoch: self.leader_epoch,
-                        code: "replication_read_error".into(),
-                        message: error.to_string(),
-                    }
-                }
-            };
-            repos.push(ReplRepoInfo {
-                schema_digest: Some(schema_digest),
-                settled_version: Some(settled_version),
-                publications: publications.clone(),
-                db: db_name.clone(),
-                repo: repo_name.clone(),
-                current_version,
-                // R0: no retention — the journal floor is 0 (G4).
-                journal_floor: 0,
-                repo_lineage_id: Some(identity.lineage_id),
-                history_epoch: Some(identity.history_epoch),
-                gap_first: gap.map(|(first, _)| first),
-                gap_through: gap.map(|(_, through)| through),
-            });
         }
 
         ReplResponse::Hello {
             leader_epoch: self.leader_epoch,
             repos,
         }
+    }
+
+    /// One repository's Hello entry; `None` when it is withheld.
+    async fn repo_info(
+        &self,
+        db_name: &str,
+        repo_name: &str,
+        instance: &RepoInstance,
+        publications: &[CreatePublicationOp],
+    ) -> Result<Option<ReplRepoInfo>, ReplError> {
+        let storage = |error: shamir_db::DbError| ReplError::Transport(error.to_string());
+        // S5c-X 2e: a repo whose downstream subscription is `resync_required`
+        // is excluded from advertisement — fail closed rather than serving a
+        // lineage that is being reseeded.
+        if self
+            .db
+            .has_resync_required_subscription_covering(db_name, repo_name)
+            .await
+            .map_err(storage)?
+        {
+            return Ok(None);
+        }
+        // Before `current_version`: see `ReplRepoInfo::tables`.
+        let tables = advertised_tables(instance);
+        let current_version = self
+            .db
+            .current_commit_version(db_name, repo_name)
+            .await
+            .unwrap_or(0);
+        let identity = instance.repo_identity().await.map_err(storage)?;
+        let gap = instance.certified_gap_interval().await.map_err(storage)?;
+        let schema_digest = live_schema(&self.db, db_name, repo_name).await?;
+        let settled_version = instance.consistent_version().await.map_err(storage)?;
+        Ok(Some(ReplRepoInfo {
+            tables,
+            schema_digest: Some(schema_digest),
+            settled_version: Some(settled_version),
+            publications: publications.to_vec(),
+            db: db_name.to_owned(),
+            repo: repo_name.to_owned(),
+            current_version,
+            // R0: no retention — the journal floor is 0 (G4).
+            journal_floor: 0,
+            repo_lineage_id: Some(identity.lineage_id),
+            history_epoch: Some(identity.history_epoch),
+            gap_first: gap.map(|(first, _)| first),
+            gap_through: gap.map(|(_, through)| through),
+        }))
     }
 
     /// Pull a batch of changelog events for one repo, with optional
@@ -308,19 +288,22 @@ impl ShamirDbHandler {
 
         // Per-repo authorisation.
         let path = ResourcePath::store(db, repo);
-        if let Err(e) = self.db.authorize_access(&actor, &path, Action::Read).await {
+        if self
+            .db
+            .authorize_access(&actor, &path, Action::Read)
+            .await
+            .is_err()
+        {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "denied_repo".into(),
-                message: e.to_string(),
+                fault_code: WireFaultCode::AccessDenied,
             };
         }
 
         let Some(instance) = self.db.get_db(db).and_then(|db| db.get_repo(repo)) else {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "unknown_repo".into(),
-                message: format!("repository '{db}/{repo}' not found"),
+                fault_code: WireFaultCode::AccessDenied,
             };
         };
         // The authorized, existing repo is now known; only now register its
@@ -340,19 +323,14 @@ impl ShamirDbHandler {
             Ok(true) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "downstream_resync_required".into(),
-                    message: format!(
-                        "repository '{db}/{repo}' is covered by a resync_required downstream \
-                         subscription; refusing to serve"
-                    ),
+                    fault_code: WireFaultCode::Validation,
                 };
             }
             Ok(false) => {}
-            Err(error) => {
+            Err(_) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "replication_read_error".into(),
-                    message: error.to_string(),
+                    fault_code: WireFaultCode::Internal,
                 };
             }
         }
@@ -365,12 +343,24 @@ impl ShamirDbHandler {
         {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "legacy_follower_refused".into(),
-                message: format!(
-                    "repo '{db}/{repo}' runs replication_serve = completed_reseed; follower \
-                     must advertise the '{REPL_CAP_IDENTITY_FENCE}' capability"
-                ),
+                fault_code: WireFaultCode::Validation,
             };
+        }
+        // A follower's first load keeps the journal it still needs in its own
+        // hold, bound to the authenticated account (best-effort: a hold that
+        // is not extended only expires sooner).
+        let (follower_id, node_id) = follower_of(capabilities).unwrap_or_default();
+        let follower = SeedFollower {
+            user_id: session.user_id,
+            user: session.username.clone(),
+            follower_id: follower_id.to_owned(),
+            node_id: node_id.to_owned(),
+        };
+        let tracked = instance
+            .track_journal_hold(&follower, seed_hold_of(capabilities), from_version)
+            .await;
+        if let Err(error) = tracked {
+            tracing::warn!("replication: journal hold for {db}/{repo} failed: {error}");
         }
         // Clamp limit to a non-zero floor so the journal read always has
         // room to return at least one event. A `limit == 0` request is
@@ -390,20 +380,17 @@ impl ShamirDbHandler {
             Ok(None) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "unknown_repo".into(),
-                    message: format!("repository '{db}/{repo}' not found"),
+                    fault_code: WireFaultCode::AccessDenied,
                 };
             }
             Err(error) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: if matches!(error, shamir_db::DbError::ResyncRequired { .. }) {
-                        "downstream_resync_required"
+                    fault_code: if matches!(error, shamir_db::DbError::ResyncRequired { .. }) {
+                        WireFaultCode::Validation
                     } else {
-                        "replication_read_error"
-                    }
-                    .into(),
-                    message: error.to_string(),
+                        WireFaultCode::Internal
+                    },
                 };
             }
         };
@@ -415,106 +402,181 @@ impl ShamirDbHandler {
             if let Some(ms) = wait_ms.map(|ms| ms.min(30_000)) {
                 if ms > 0 {
                     let deadline = Instant::now() + Duration::from_millis(u64::from(ms));
-                    while jr.0.is_empty() {
-                        // Sleep first, then re-read: the initial read was
-                        // already empty, and this avoids a redundant
-                        // immediate re-read of the same empty tail.
-                        let now = Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        // Never sleep past the deadline.
-                        let remaining = deadline - now;
-                        tokio::time::sleep(remaining.min(POLL_STEP)).await;
-
-                        #[cfg(test)]
-                        pause_before_retry_page().await;
-                        match self
-                            .db
-                            .read_changelog_for_replication(db, repo, from_version, effective_limit)
-                            .await
+                    let Some(notify) = self.db.changelog_tail_notify(db, repo) else {
+                        return ReplResponse::Error {
+                            leader_epoch: self.leader_epoch,
+                            fault_code: WireFaultCode::AccessDenied,
+                        };
+                    };
+                    #[cfg(test)]
+                    let guard = shamir_test_diag::FlakeGuard::with_watchdog(
+                        "repl_idle_reads_bounded",
+                        Duration::from_secs(5),
+                    );
+                    let mut wait_config = shamir_db::replication_wait::PullWaitConfig::new(
+                        Arc::clone(&notify),
+                        deadline,
+                        PULL_MIN_PARK_DWELL,
+                        PULL_FALLBACK_STEP,
+                        &PULL_LAG_BURST,
+                    );
+                    #[cfg(test)]
+                    let retry_hook = PULL_RETRY_HOOK.try_with(Arc::clone).ok();
+                    loop {
+                        match shamir_db::replication_wait::wait_page_step(
+                            &mut wait_config,
+                            || {
+                                #[cfg(test)]
+                                let retry_hook = retry_hook.clone();
+                                async move {
+                                    #[cfg(test)]
+                                    if let Some(hook) = retry_hook {
+                                        hook.entered.notify_one();
+                                        hook.release.notified().await;
+                                    }
+                                    self.db
+                                        .read_changelog_for_replication(
+                                            db,
+                                            repo,
+                                            from_version,
+                                            effective_limit,
+                                        )
+                                        .await
+                                }
+                            },
+                            |page| page.as_ref().is_some_and(|page| page.0.is_empty()),
+                        )
+                        .await
                         {
-                            Ok(Some(fresh)) => jr = fresh,
-                            Ok(None) => {
+                            Ok(shamir_db::replication_wait::PullWaitStep::Page(Some(page)))
+                            | Ok(shamir_db::replication_wait::PullWaitStep::Deadline(Some(page))) =>
+                            {
+                                jr = page;
+                                break;
+                            }
+                            Ok(shamir_db::replication_wait::PullWaitStep::Retry) => continue,
+                            Ok(shamir_db::replication_wait::PullWaitStep::Page(None))
+                            | Ok(shamir_db::replication_wait::PullWaitStep::Deadline(None)) => {
                                 return ReplResponse::Error {
                                     leader_epoch: self.leader_epoch,
-                                    code: "unknown_repo".into(),
-                                    message: format!("repository '{db}/{repo}' not found"),
+                                    fault_code: WireFaultCode::AccessDenied,
                                 };
                             }
                             Err(error) => {
                                 return ReplResponse::Error {
                                     leader_epoch: self.leader_epoch,
-                                    code: if matches!(
+                                    fault_code: if matches!(
                                         error,
                                         shamir_db::DbError::ResyncRequired { .. }
                                     ) {
-                                        "downstream_resync_required"
+                                        WireFaultCode::Validation
                                     } else {
-                                        "replication_read_error"
-                                    }
-                                    .into(),
-                                    message: error.to_string(),
+                                        WireFaultCode::Internal
+                                    },
                                 };
                             }
                         }
                     }
+                    #[cfg(test)]
+                    drop(guard);
                 }
             }
         }
 
-        // Encode the events. `to_vec_named` produces a canonical map-style
-        // msgpack so the follower can decode field-by-field.
-        let events_bytes = match rmp_serde::to_vec_named(&jr.0) {
-            Ok(b) => b,
-            Err(e) => {
+        // The events were read by name: a repository replaced meanwhile has
+        // another dictionary, so serve nothing from it under this one.
+        let still_served = self
+            .db
+            .get_db(db)
+            .and_then(|db| db.get_repo(repo))
+            .is_some_and(|live| Arc::ptr_eq(live.write_domain(), instance.write_domain()));
+        let dictionary = match instance.dictionary_incarnation().await {
+            Ok(dictionary) if still_served => dictionary,
+            _ => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "encode_error".into(),
-                    message: format!("failed to encode changelog events: {e}"),
+                    fault_code: WireFaultCode::Internal,
                 };
             }
         };
 
-        let current_version = instance
-            .current_commit_version()
-            .await
-            .unwrap_or(from_version);
-
-        let metadata = async {
-            let identity = instance.repo_identity().await?;
-            let gap = instance.certified_gap_interval().await?;
-            Ok::<_, shamir_db::DbError>((identity, gap))
-        }
-        .await;
-        let (identity, gap) = match metadata {
-            Ok(metadata) => metadata,
-            Err(error) => {
+        let wire_events: Vec<WireReplicatedEvent> =
+            jr.0.iter()
+                .map(|event| WireReplicatedEvent {
+                    repo: event.event.repo.clone(),
+                    commit_version: event.event.commit_version,
+                    tx_id: event.event.tx_id,
+                    actor: event.event.actor.clone(),
+                    timestamp_ns: event.event.timestamp_ns,
+                    changes: event
+                        .event
+                        .changes
+                        .iter()
+                        .map(|change| WireRecordChange {
+                            table: change.table.clone(),
+                            key: change.key.to_vec(),
+                            op: match change.op {
+                                shamir_db::engine::tx::ChangeOp::Put => WireChangeOp::Put,
+                                shamir_db::engine::tx::ChangeOp::Delete => WireChangeOp::Delete,
+                            },
+                            value: change.value.as_ref().map(|value| value.to_vec()),
+                            incarnation: event.event.incarnation_of(&change.table),
+                        })
+                        .collect(),
+                    field_bindings: event.field_bindings.clone(),
+                    dictionary: Some(dictionary),
+                })
+                .collect();
+        let events_bytes = match wire_encode(&wire_events) {
+            Ok(bytes) => bytes,
+            Err(_) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "replication_read_error".into(),
-                    message: error.to_string(),
+                    fault_code: WireFaultCode::Internal,
+                };
+            }
+        };
+
+        let metadata = async {
+            #[cfg(test)]
+            let current_version = if FAIL_PULL_HEAD_READ.try_with(|fail| *fail).unwrap_or(false) {
+                Err(shamir_db::DbError::Internal(
+                    "injected Pull head read failure".into(),
+                ))
+            } else {
+                instance.current_commit_version().await
+            };
+            #[cfg(not(test))]
+            let current_version = instance.current_commit_version().await;
+            let current_version = current_version?;
+            let identity = instance.repo_identity().await?;
+            let gap = instance.certified_gap_interval().await?;
+            Ok::<_, shamir_db::DbError>((current_version, identity, gap))
+        }
+        .await;
+        let (current_version, identity, gap) = match metadata {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                return ReplResponse::Error {
+                    leader_epoch: self.leader_epoch,
+                    fault_code: WireFaultCode::Internal,
                 };
             }
         };
 
         let schema_digest = match live_schema(&self.db, db, repo).await {
             Ok(digest) => digest,
-            Err(error) => {
+            Err(_) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    code: "replication_read_error".into(),
-                    message: error.to_string(),
+                    fault_code: WireFaultCode::Internal,
                 }
             }
         };
-        if let Some(reason) = self.db.read_quarantine_reason(db, repo) {
+        if self.db.read_quarantine_reason(db, repo).is_some() {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                code: "downstream_resync_required".into(),
-                message: format!(
-                    "repository '{db}/{repo}' is quarantined (resync_required): {reason}"
-                ),
+                fault_code: WireFaultCode::Validation,
             };
         }
         // The reported bookmark is durable progress, not the last event in this

@@ -1,8 +1,9 @@
-use bytes::Bytes;
 use shamir_storage::error::DbResult;
 use shamir_types::types::record_id::RecordId;
 
+use crate::base_index::index_definition::IndexDefinition;
 use crate::base_index::write_barrier_flags::REGULAR_INDEX_EXISTS;
+use crate::IndexState;
 
 use super::inner::IndexManager;
 
@@ -320,18 +321,37 @@ impl IndexManager {
         Ok(was_removed)
     }
 
+    /// First half of a rebuild: keep the definition, mark it `Building`
+    /// (durably), and sweep its postings once readers have left. The caller
+    /// holds writers out and ends with a CREATE backfill, which flips it back
+    /// to `Ready`. A stop in between leaves a definition no read takes.
+    pub async fn begin_rebuild(&self, name_interned: u64) -> DbResult<Option<IndexDefinition>> {
+        let Some(mut def) = self.indexes.get_index(name_interned) else {
+            return Ok(None);
+        };
+        let drain_guard = self.reader_gate.begin_drop();
+        def.state = IndexState::Building;
+        self.indexes.add_index(def.clone());
+        self.save_index_info().await?;
+        drain_guard.wait_for_drain().await;
+        self.sweep_index_postings(false, name_interned).await?;
+        self.posting_cache_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        drop(drain_guard);
+        Ok(Some(def))
+    }
+
     /// Сохраняет метаданные индексов в служебное хранилище.
     ///
-    /// Сериализует IndexInfo через bincode и сохраняет под системным ключом.
+    /// Фрейм `[magic "SDBI"][family][version][postcard]` (см.
+    /// `crate::durable_family`); старые `bincode`-байты этим билдом больше не
+    /// читаются — их отвергает `IndexInfo::decode_bytes`.
     /// Сериализует напрямую без клонирования — IndexInfo::serialize конвертирует
     /// DashMap в BTreeMap внутри себя.
     pub(in crate::base_index) async fn save_index_info(&self) -> DbResult<()> {
         let indexes_key = RecordId::system("indexes").to_bytes();
-        let bytes = bincode::serialize(&*self.indexes)
-            .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
-        self.info_store
-            .set(indexes_key.into(), Bytes::from(bytes))
-            .await?;
+        let bytes = self.indexes.encode_bytes()?;
+        self.info_store.set(indexes_key.into(), bytes).await?;
         Ok(())
     }
 }

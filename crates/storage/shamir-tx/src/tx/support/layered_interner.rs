@@ -207,15 +207,23 @@ impl<'a> LayeredInterner<'a> {
 /// Atomically merge `overlay` into `base`. Returns a remap:
 /// `overlay_id → final_base_id`. The caller rewrites any bytes
 /// referencing overlay ids before flush. Result of
-/// [`commit_interner_overlay`]: the id remap and the delta of
-/// genuinely new entries inserted into base during merge.
+/// [`commit_interner_overlay`]: the id remap, the delta of genuinely new
+/// entries inserted into base during merge, and EVERY entry merged.
 #[derive(Debug)]
 pub struct OverlayCommitResult {
     /// `overlay_id → final_base_id` for every overlay entry.
     pub remap: TFxMap<u64, u64>,
     /// Entries that were **new** to base (not previously present).
-    /// Each tuple is `(field_name, base_id)`.
+    /// Each tuple is `(field_name, base_id)`. Subset of [`merged`](Self::merged).
     pub delta: Vec<(String, u64)>,
+    /// EVERY entry merged — new AND already present in base:
+    /// `(field_name, final_base_id)`. A pre-existing entry can still be
+    /// UNDURABLE (its base mapping may have been created in-memory by
+    /// another tx that aborted before its own WAL write), so callers that
+    /// must guarantee WAL coverage for ids above the persisted high-water
+    /// mark filter on `merged`, not on `delta` alone. See A8 in
+    /// `pre_commit_prelock`.
+    pub merged: Vec<(String, u64)>,
 }
 
 pub async fn commit_interner_overlay(
@@ -224,6 +232,7 @@ pub async fn commit_interner_overlay(
 ) -> DbResult<OverlayCommitResult> {
     let mut remap = TFxMap::default();
     let mut delta = Vec::new();
+    let mut merged: Vec<(String, u64)> = Vec::new();
     let mut pending: Vec<(String, u64)> = Vec::new();
     // DEADLOCK FIX (same class as #589 / `cells` map commit `7a4abf62`):
     // `iter_sync`, NOT `iter_async`. The `overlay` map is also touched by
@@ -260,9 +269,80 @@ pub async fn commit_interner_overlay(
             }
         };
         remap.insert(overlay_id, final_id);
+        merged.push((key.clone(), final_id));
         if is_new {
             delta.push((key, final_id));
         }
     }
-    Ok(OverlayCommitResult { remap, delta })
+    Ok(OverlayCommitResult {
+        remap,
+        delta,
+        merged,
+    })
+}
+
+/// Result of [`merge_interner_overlay_existing_names`].
+#[derive(Debug)]
+pub struct OverlayPartialMergeResult {
+    /// `overlay_id → final_base_id` for the SUBSET of overlay entries whose
+    /// name was already present in base (those were remapped; the rest are
+    /// untouched and keep their overlay ids).
+    pub remap: TFxMap<u64, u64>,
+    /// Every entry merged: `(field_name, base_id)`. By construction these
+    /// were all pre-existing in base — none was created by this call — so
+    /// none is a genuinely-new delta entry, but any of them may still be
+    /// undurable (id above the persisted high-water mark) and need a WAL
+    /// delta from this committer (see A8 in `pre_commit_prelock`).
+    pub merged: Vec<(String, u64)>,
+}
+
+/// cancel-safe: yes — read-only against `base` (`get_ind` only; NO
+/// `touch_ind`), so it performs ZERO durable or shared-state mutation. A
+/// cancellation mid-call leaves base untouched and the caller's overlay
+/// intact; re-running is idempotent.
+///
+/// #2196 leak fix (commit-retry path): merge ONLY the overlay entries whose
+/// name is ALREADY present in `base`, remapping those to their existing base
+/// ids, and leave every truly-new name overlay-scoped. Unlike
+/// [`commit_interner_overlay`] this adds NOTHING to base, so an abort after
+/// this call (notably the Phase 2.6 unique-violation abort on the implicit
+/// on-conflict retry path) leaks no name into the shared repo interner.
+///
+/// Why remapping existing names alone is sufficient for the pre-unique-
+/// validation re-derivations (`rederive_base_index_ops_post_stage` /
+/// `rederive_stale_value_ops_post_stage`): every base_index index definition
+/// resolves its `paths` (and `name_interned`) through the BASE interner at
+/// DDL time (`TableManager::intern_path` / `intern_string` call
+/// `Interner::touch_ind` directly), and any DDL that registers a definition
+/// on a table this tx touched is serialized behind the same per-table
+/// `unique_write_lock` / writer-drain barrier this tx holds from Phase 2.5
+/// until after materialize. So every definition the rederivations can see
+/// references a name that was in base BEFORE the caller's first partial
+/// merge — remapping exactly those names makes every record field a
+/// definition references readable under base ids, and no definition can
+/// reference a still-overlay (truly-new) name.
+pub async fn merge_interner_overlay_existing_names(
+    base: &Interner,
+    overlay: &SccHashMap<String, u64, THasher>,
+) -> DbResult<OverlayPartialMergeResult> {
+    let mut remap = TFxMap::default();
+    let mut merged: Vec<(String, u64)> = Vec::new();
+    let mut pending: Vec<(String, u64)> = Vec::new();
+    // `iter_sync` (NOT `iter_async`) — same DEADLOCK FIX class as
+    // `commit_interner_overlay` above; see its note.
+    overlay.iter_sync(|k, v| {
+        pending.push((k.clone(), *v));
+        true
+    });
+
+    for (key, overlay_id) in pending {
+        // get_ind ONLY — never touch_ind. A name absent from base keeps its
+        // overlay id and is merged later, after unique revalidation.
+        if let Some(existing) = base.get_ind(&key) {
+            let final_id = existing.id();
+            remap.insert(overlay_id, final_id);
+            merged.push((key, final_id));
+        }
+    }
+    Ok(OverlayPartialMergeResult { remap, merged })
 }

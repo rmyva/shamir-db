@@ -15,11 +15,13 @@
 //!   whole raw artifact and its typed content carry NO fixture secret
 //!   sentinel (the SCRAM password bytes).
 //! * session-only: a second, independent session never observes the job —
-//!   it gets the typed `ClientError::Db` with the stable
-//!   `online_export_not_found` code, asserted WITHOUT any raw peer-response
-//!   debug output (this fixture carries a secret sentinel).
-//! * unreadable scope: the export is denied, no job or output is visible,
-//!   and a follow-up write still commits.
+//!   it gets the typed `ClientError::Db` refusal; the server's
+//!   `online_export_not_found` classification carries its own wire code
+//!   (45), asserted WITHOUT any raw peer-response debug
+//!   output (this fixture carries a secret sentinel).
+//! * unreadable scope: denied (`export_scope_denied` now lands on
+//!   `AccessDenied`); no job or output is visible, and a follow-up write
+//!   still commits.
 //! * restart: the same data directory and export root reopen; one stale
 //!   temp directory matching the job's own stage pattern is removed at
 //!   boot while a nonmatching operator sentinel file is left untouched.
@@ -46,6 +48,9 @@ use shamir_query_builder::ddl::{self, RepoEngine};
 use shamir_query_types::admin::ExportPhase;
 use shamir_query_types::batch::BatchResponse;
 use shamir_query_types::hmac::{canonical_batch_op, compute_tag_hex, derive_session_hmac_key};
+use shamir_query_types::read::receipts::{AccessAckReceipt, TypedReplyDto};
+use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, ScopeTable};
+use shamir_query_types::write::DVal;
 use shamir_server::config::{
     Config, LoggingConfig, ObservabilityConfig, ProfileKind, SecurityConfig, TlsConfig,
 };
@@ -79,9 +84,10 @@ const ROW_MARKERS: &[&str] = &[
     "online-export-live-row-marker-c",
 ];
 
-/// Stable wire code the server answers an UNOWNED `ExportStatus` with (the
-/// session-scoped registry has no job behind the other session).
-const NOT_FOUND_CODE: &str = "online_export_not_found";
+/// Typed client-visible codes: `online_export_not_found` now carries its
+/// own wire code (45); `export_scope_denied` lands on `AccessDenied`.
+const EXPORT_NOT_FOUND_CODE: &str = "online_export_not_found";
+const EXPORT_SCOPE_DENIED_CODE: &str = "access_denied";
 const ROOT_LOCK: &str = ".shamir-export-root.lock";
 
 /// End-to-end hang detector, including launch, offline import and teardown.
@@ -132,7 +138,7 @@ fn make_config(temp: &TempDir, export_root: PathBuf) -> Config {
         data_dir,
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         logging: LoggingConfig {
             level: "warn".into(),
             slow_query_threshold_ms: 0,
@@ -148,7 +154,7 @@ fn make_config(temp: &TempDir, export_root: PathBuf) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: temp.path().join("data").join("cert.pem"),
@@ -234,18 +240,56 @@ async fn close_client(client: Client) {
         .expect("typed client close outer bound");
 }
 
-async fn execute(client: &Client, db: &str, batch: Batch, aliases: &[&str]) -> BatchResponse {
-    let response = tokio::time::timeout(REQUEST_BUDGET, client.execute(db, batch.build()))
+async fn repo_dict(
+    client: &Client,
+    db: &str,
+    repo: &str,
+    names: &[&str],
+) -> std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver> {
+    client
+        .dump_repo(db, repo)
         .await
-        .expect("fixture batch outer bound")
-        .unwrap_or_else(|_| panic!("fixture batch failed: {aliases:?}"));
+        .expect("interner dump must succeed");
+    let missing: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| client.resolve_field(db, repo, n).is_none())
+        .collect();
+    if !missing.is_empty() {
+        client
+            .touch_fields(db, repo, &missing)
+            .await
+            .expect("interner touch must register the novel names");
+    }
+    for name in names {
+        assert!(
+            client.resolve_field(db, repo, name).is_some(),
+            "field {name:?} missing from the {db}.{repo} dictionary"
+        );
+    }
+    std::rc::Rc::new(
+        client
+            .repo_scope(db, repo)
+            .expect("dump must deliver the dictionary scope and incarnation"),
+    )
+}
+
+async fn execute(client: &Client, db: &str, batch: Batch, aliases: &[&str]) -> BatchResponse {
+    let response =
+        tokio::time::timeout(REQUEST_BUDGET, client.execute_with_touch(db, batch.build()))
+            .await
+            .expect("fixture batch outer bound")
+            .unwrap_or_else(|e| panic!("fixture batch failed: {aliases:?}: {e}"));
     assert_eq!(
         response.results.len(),
         aliases.len(),
         "unexpected result set"
     );
     for &alias in aliases {
-        let result = response.results.get(alias).expect("expected result alias");
+        let result = response
+            .results
+            .get(&OpSlot(0))
+            .expect("expected result alias");
         assert!(!result.skipped, "{alias} must execute");
     }
     response
@@ -256,34 +300,34 @@ async fn execute(client: &Client, db: &str, batch: Batch, aliases: &[&str]) -> B
 /// the wire) and insert the marker rows of [`ROW_MARKERS`].
 async fn create_app_schema(client: &Client) {
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
     // CreateDb is not HMAC-gated. The existing `default` is only the envelope.
     mk_db.create_db("mk", ddl::create_db(APP_DB));
     execute(client, "default", mk_db, &["mk"]).await;
 
     let mut mk_repo = Batch::new();
-    mk_repo.id("mk-repo");
     mk_repo.create_repo("mr", ddl::create_repo(APP_REPO).engine(RepoEngine::Fjall));
     execute(client, APP_DB, mk_repo, &["mr"]).await;
 
     // Independent DDL aliases can run concurrently in a single batch.
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
     mk_table.create_table("tb", ddl::create_table(APP_TABLE).repo(APP_REPO));
     execute(client, APP_DB, mk_table, &["tb"]).await;
 
+    let dict = repo_dict(client, APP_DB, APP_REPO, &["id", "marker"]).await;
     let mut row = Batch::new();
     for (i, marker) in ROW_MARKERS.iter().enumerate() {
         let id = format!("live-{i}");
         // INSERT lets the engine mint the storage RecordId; `id` below is
         // only an application field, not a hand-written storage key.
-        row.insert(
+        row.try_insert(
             format!("ins-{i}"),
             shamir_query_builder::write::insert(APP_TABLE).row(shamir_query_builder::doc! {
                 "id" => id,
                 "marker" => *marker,
             }),
-        );
+            dict.as_ref(),
+        )
+        .expect("marker insert registers");
     }
     let aliases: Vec<_> = (0..ROW_MARKERS.len()).map(|i| format!("ins-{i}")).collect();
     let aliases: Vec<_> = aliases.iter().map(String::as_str).collect();
@@ -293,17 +337,46 @@ async fn create_app_schema(client: &Client) {
 /// Full-scan the fixture table and return the sorted `marker` string values
 /// of all records.
 async fn read_markers_sorted(home: &ShamirDb) -> Vec<String> {
+    let db_handle = home.get_db(APP_DB).expect("db exists");
+    let repo_handle = db_handle.get_repo(APP_REPO).expect("repo exists");
+    let permit = repo_handle
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = repo_handle
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo_handle.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let key = interner
+        .touch_ind("marker")
+        .unwrap_or_else(|e| panic!("interner touch marker: {e}"))
+        .into_key();
+    let marker_id = FieldId::new(key.id()).expect("interner issued a zero id");
     let mut batch = Batch::new();
-    batch.id("rd");
-    batch.query("rd", shamir_query_builder::Query::from(APP_TABLE));
+    batch.scopes([ScopeTable {
+        repo: APP_REPO.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    }]);
+    batch
+        .try_query("rd", shamir_query_builder::Query::from(APP_TABLE))
+        .expect("query registers");
     let response = tokio::time::timeout(DATA_BUDGET, home.execute(APP_DB, &batch.build()))
         .await
         .expect("read rows outer bound")
         .expect("read rows");
-    let mut markers: Vec<String> = response.results["rd"]
+    let mut markers: Vec<String> = response.results[&OpSlot(0)]
         .records
         .iter()
-        .filter_map(|record| record.get_value_str("marker").map(str::to_string))
+        .filter_map(|record| match record {
+            QueryRecord::Full(DVal::Map(fields), _) => match fields.get(&marker_id) {
+                Some(DVal::String(marker)) => Some(marker.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
         .collect();
     markers.sort();
     markers
@@ -329,6 +402,26 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+/// Assert a typed refusal: the wire code is exact and the client-rendered
+/// text carries no path separator and no fixture secret.
+fn assert_folded_refusal<T>(result: Result<T, ClientError>, code: &str, context: &str) {
+    match result {
+        Err(ClientError::Db {
+            code: got, message, ..
+        }) => {
+            assert_eq!(got, code, "{context}: wrong folded code");
+            assert!(
+                !message.contains('/')
+                    && !message.contains('\\')
+                    && !contains_bytes(message.as_bytes(), ADMIN_PASSWORD),
+                "{context}: refusal text leaked a path or secret: {message}"
+            );
+        }
+        Err(error) => panic!("{context}: expected Db[{code}], got {error:?}"),
+        Ok(_) => panic!("{context}: expected Db[{code}], got a success"),
+    }
 }
 
 /// Collect every string carried in a typed dump value (recursively).
@@ -435,21 +528,15 @@ async fn roundtrip() {
     assert!(artifact.is_file(), "artifact exists under the export root");
 
     // Session-only: a second, independent session observes NO job — never
-    // this one's receipt. The refusal is the typed, UNOWNED
-    // `ClientError::Db` with the stable `online_export_not_found` code.
-    // NEVER the raw peer response (this test carries a secret sentinel).
+    // this one's receipt. The server's `online_export_not_found` refusal
+    // carries its own wire code (45), so the typed `ClientError::Db`
+    // carries that label; NEVER the raw peer
+    // response (this test carries a secret sentinel).
     let second = connect_admin(addr).await;
-    match tokio::time::timeout(REQUEST_BUDGET, second.export_status(APP_DB))
+    let status = tokio::time::timeout(REQUEST_BUDGET, second.export_status(APP_DB))
         .await
-        .expect("second session status outer bound")
-    {
-        Err(ClientError::Db { code, .. }) if code == NOT_FOUND_CODE => {}
-        Err(ClientError::Db { .. }) => {
-            panic!("expected Db[{NOT_FOUND_CODE}], got a Db error with a different code")
-        }
-        Err(_) => panic!("expected the typed Db[{NOT_FOUND_CODE}] refusal"),
-        Ok(_) => panic!("another session must not observe the job"),
-    }
+        .expect("second session status outer bound");
+    assert_folded_refusal(status, EXPORT_NOT_FOUND_CODE, "unowned export_status");
 
     // Exactly one final artifact and NO stage directory left behind: the
     // export root holds only the artifact and the root lock file.
@@ -624,12 +711,19 @@ async fn unreadable_scope() {
     let mut chmod = Batch::new();
     chmod.chmod("chmod", signed);
     let response = execute(&client, APP_DB, chmod, &["chmod"]).await;
-    assert_eq!(response.results["chmod"].records.len(), 1);
     assert_eq!(
-        response.results["chmod"].records[0].get_value_i64("mode"),
-        Some(i64::from(mode)),
-        "chmod applied the write-only mode"
+        response.results[&OpSlot(0)].records.len(),
+        1,
+        "chmod returns one typed reply record"
     );
+    let result = &response.results[&OpSlot(0)];
+    let QueryRecord::TypedReply(reply) = &result.records[0] else {
+        panic!("chmod must return a typed reply record");
+    };
+    let TypedReplyDto::AccessAck(AccessAckReceipt::Chmod(ack)) = &**reply else {
+        panic!("chmod must return a Chmod acknowledgement");
+    };
+    assert_eq!(ack.mode, mode, "chmod applied the write-only mode");
 
     let start = tokio::time::timeout(
         REQUEST_BUDGET,
@@ -640,33 +734,43 @@ async fn unreadable_scope() {
     )
     .await
     .expect("denied start outer bound");
-    assert!(
-        matches!(start, Err(ClientError::Db { code, .. }) if code == "export_scope_denied"),
-        "StartExport must deny an unreadable included table"
+    assert_folded_refusal(
+        start,
+        EXPORT_SCOPE_DENIED_CODE,
+        "StartExport must deny an unreadable included table",
     );
     let status = tokio::time::timeout(REQUEST_BUDGET, client.export_status(APP_DB))
         .await
         .expect("same-session status outer bound");
-    assert!(
-        matches!(status, Err(ClientError::Db { code, .. }) if code == NOT_FOUND_CODE),
-        "the denied start must leave no job visible to its own session"
+    assert_folded_refusal(
+        status,
+        "online_export_not_found",
+        "denied start must leave no job visible",
     );
     assert_eq!(entry_names(&export_root), [ROOT_LOCK.to_string()]);
 
     // This fixture has no acquisition observer. A committed follow-up proves
     // writes are admitted after denial, not that there was no transient freeze.
     const FOLLOW_UP: &str = "after-denied-export";
+    let dict = repo_dict(&client, APP_DB, APP_REPO, &["id", "marker"]).await;
     let mut write = Batch::new();
-    write.insert(
-        "write",
-        shamir_query_builder::write::insert(APP_TABLE)
-            .row(shamir_query_builder::doc! { "id" => FOLLOW_UP, "marker" => FOLLOW_UP }),
-    );
+    write
+        .try_insert(
+            "write",
+            shamir_query_builder::write::insert(APP_TABLE)
+                .row(shamir_query_builder::doc! { "id" => FOLLOW_UP, "marker" => FOLLOW_UP }),
+            dict.as_ref(),
+        )
+        .expect("insert registers");
     execute(&client, APP_DB, write, &["write"]).await;
     let mut read = Batch::new();
-    read.query("read", shamir_query_builder::Query::from(APP_TABLE));
+    read.try_query(
+        "read",
+        shamir_query_builder::Query::from(APP_TABLE).with_scope(dict.clone()),
+    )
+    .expect("query registers");
     let response = execute(&client, APP_DB, read, &["read"]).await;
-    let mut markers: Vec<_> = response.results["read"]
+    let mut markers: Vec<_> = response.results[&OpSlot(0)]
         .records
         .iter()
         .map(|record| record.get_value_str("marker").expect("stored marker"))
@@ -733,14 +837,21 @@ async fn restart() {
 
     // Same data: the pre-restart marker rows still read back exactly.
     let client = connect_admin(handle.first_tls_exporter_addr().unwrap()).await;
+    let dict = repo_dict(&client, APP_DB, APP_REPO, &["id", "marker"]).await;
     let mut read = Batch::new();
-    read.id("rd");
-    read.query("rd", shamir_query_builder::Query::from(APP_TABLE));
-    let response = tokio::time::timeout(REQUEST_BUDGET, client.execute(APP_DB, read.build()))
-        .await
-        .expect("read after restart outer bound")
-        .expect("read after restart");
-    let mut markers: Vec<String> = response.results["rd"]
+    read.try_query(
+        "rd",
+        shamir_query_builder::Query::from(APP_TABLE).with_scope(dict.clone()),
+    )
+    .expect("query registers");
+    let response = tokio::time::timeout(
+        REQUEST_BUDGET,
+        client.execute_with_touch(APP_DB, read.build()),
+    )
+    .await
+    .expect("read after restart outer bound")
+    .expect("read after restart");
+    let mut markers: Vec<String> = response.results[&OpSlot(0)]
         .records
         .iter()
         .filter_map(|record| record.get_value_str("marker").map(str::to_string))

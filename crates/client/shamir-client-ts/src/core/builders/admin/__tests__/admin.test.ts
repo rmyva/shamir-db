@@ -50,6 +50,10 @@ describe('ResourceRef (untagged, single-key)', () => {
   it('refFunctionNamespace → {function_namespace: true}', () => {
     expect(admin.refFunctionNamespace()).toEqual({ function_namespace: true });
   });
+
+  it('refCompiler → {compiler: true}', () => {
+    expect(admin.refCompiler()).toEqual({ compiler: true });
+  });
 });
 
 // ── Resource (permission scope, tag="scope") ────────────────────────
@@ -387,22 +391,19 @@ describe('createUser (HMAC)', () => {
       roles: [],
       hmac: fakeSigner.hmacTagHex(canonical),
     });
-    expect(op).not.toHaveProperty('profile');
     expect(op).not.toHaveProperty('database');
   });
 
-  it('with roles, profile, database', () => {
+  it('with roles, database', () => {
     const canonical = canonicalBatchOp('', { create_user: 'bob', password: 'pw', roles: ['admin'], database: 'mydb' });
     const op = admin.createUser(fakeSigner, 'bob', 'pw', {
       roles: ['admin'],
-      profile: { department: 'eng' },
       database: 'mydb',
     });
     expect(op).toEqual({
       create_user: 'bob',
       password: 'pw',
       roles: ['admin'],
-      profile: { department: 'eng' },
       database: 'mydb',
       hmac: fakeSigner.hmacTagHex(canonical),
     });

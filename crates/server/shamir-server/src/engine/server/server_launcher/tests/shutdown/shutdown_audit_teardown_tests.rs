@@ -60,9 +60,9 @@ use shamir_connect::common::time::UnixNanos;
 use shamir_connect::server::audit_chain::{
     AuditAppender, AuditChain, AuditChainWriter, AuditError,
 };
+use shamir_connect::server::family::store::SessionFamilyStore;
 use shamir_connect::server::lockout::InMemoryLockoutStore;
 use shamir_connect::server::rate_limit::InMemoryRateLimiter;
-use shamir_connect::server::resume::InMemoryConsumedCounters;
 use shamir_connect::server::rotation::ServerIdentityState;
 use shamir_connect::server::session::SessionStore;
 use shamir_db::ShutdownReport;
@@ -71,7 +71,8 @@ use tokio::sync::Notify;
 
 use crate::audit_appender::FjallAuditAppender;
 use crate::config::{
-    Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ObservabilityConfig, TlsConfig,
+    Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ObservabilityConfig,
+    ProfileKind, TlsConfig,
 };
 use crate::db_handler::{CancelRefusalAudit, NodeMode};
 use crate::scheduler::{Scheduler, SchedulerConfig, SchedulerInputs};
@@ -372,10 +373,10 @@ async fn run_scheduler_tick_never_returns() {
 
     let scheduler = Scheduler::spawn(
         SchedulerInputs {
-            counters: Arc::new(InMemoryConsumedCounters::new()),
             lockout: Arc::new(InMemoryLockoutStore::new()),
             rate_limit: Arc::new(InMemoryRateLimiter::new(0)),
             session_store: Arc::new(SessionStore::new()),
+            family_store: Arc::new(SessionFamilyStore::new()),
             session_max_age_ns: 24 * 60 * 60 * 1_000_000_000,
             session_idle_ttl_ns: 30 * 60 * 1_000_000_000,
             audit_chain: Arc::new(AuditChain::new([7u8; 32])),
@@ -383,7 +384,6 @@ async fn run_scheduler_tick_never_returns() {
             identity: Arc::new(ServerIdentityState::fresh()),
         },
         SchedulerConfig {
-            counter_gc_period: Duration::from_secs(3600),
             lockout_gc_period: Duration::from_secs(3600),
             rate_limit_gc_period: Duration::from_secs(3600),
             session_gc_period: Duration::from_secs(3600),
@@ -960,7 +960,7 @@ fn boot_config(data_dir: std::path::PathBuf) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: KdfConfig {
             memory_kb: 19_456,
             time: 2,
@@ -969,16 +969,13 @@ fn boot_config(data_dir: std::path::PathBuf) -> Config {
         },
         argon2_concurrent_max: 64,
         listeners: vec![ListenerConfig {
-            kind: ListenerKind::Http,
+            kind: ListenerKind::Tcp,
             addr: "127.0.0.1:0".into(),
-            profile: None,
-            http: crate::boot::config::HttpListenerSettings {
-                tls: Some(false),
-                ..Default::default()
-            },
+            profile: Some(ProfileKind::TlsExporter),
             path: None,
             kdf_override: None,
             browser_origin_allowlist: Vec::new(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),

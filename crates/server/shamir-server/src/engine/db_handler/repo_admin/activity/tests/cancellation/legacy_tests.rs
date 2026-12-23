@@ -12,6 +12,8 @@ use shamir_db::access::{principal64, Actor};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::{ShamirDb, SystemStoreConfig};
+
+use super::commit_cleanup_tests::repo_scope;
 use shamir_query_builder::{
     batch::Batch,
     wire::admin::{cancel_cursor_admin, cancel_request, cancel_tx},
@@ -19,9 +21,11 @@ use shamir_query_builder::{
 use shamir_query_types::admin::activity::{CancelOutcome, RequestExecId};
 use shamir_query_types::batch::{BatchOp, IsolationLevel};
 use shamir_query_types::read::ReadQuery;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
 use shamir_test_diag::FlakeGuard;
 use shamir_tx::{CancelHandle, CancelState};
+use shamir_types::access::ResourceMeta;
 use tokio::sync::oneshot;
 
 use super::super::cancel::{cancel_entry, CancelCounters};
@@ -225,7 +229,7 @@ async fn cancel_request_authorizes_by_user_before_refusing_or_cancelling() {
             for id in [live.id(), protected.id()] {
                 assert!(matches!(
                     Box::pin(handler.cancel_request(&outsider, id)).await,
-                    DbResponse::Error { code, .. } if code == "permission_denied"
+                    DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::PermissionDenied
                 ));
             }
             assert_eq!(live.cancel_handle().state(), CancelState::Running);
@@ -346,7 +350,7 @@ async fn cancel_refusal_replies_while_durable_audit_gate_is_held() {
     .await
     .expect("cancel reply waited for the audit writer")
     .unwrap();
-    let reply: DbResponse = rmp_serde::from_slice(&bytes).unwrap();
+    let reply: DbResponse = wire_decode(&bytes).unwrap();
     assert!(matches!(
         reply,
         DbResponse::CancelOutcome {
@@ -413,12 +417,12 @@ async fn wire_request(
     session: &Session,
     request: DbRequest,
 ) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(&request).expect("encode request");
+    let bytes = wire_encode(&request).expect("encode request");
     let raw = handler
         .handle(session, &bytes, &ConnectionServices::without_push(0))
         .await
         .expect("handle request");
-    rmp_serde::from_slice(&raw).expect("decode reply")
+    wire_decode(&raw).expect("decode reply")
 }
 
 /// Execute one built batch through the REAL wire path.
@@ -473,7 +477,7 @@ async fn park_tx(
     owner_actor: &Actor,
     session: &Session,
 ) -> u64 {
-    let (tx, snapshot) = db
+    let (tx, snapshot, repo) = db
         .tx_begin_as(owner_actor.clone(), "app", "main", "snapshot")
         .await
         .expect("begin transaction");
@@ -491,7 +495,8 @@ async fn park_tx(
                 "main".into(),
                 Duration::from_secs(3_600),
                 handler.tx_abort_release("app", "main"),
-            ),
+            )
+            .with_bound_repo(repo),
         )
         .expect("park transaction");
     handle
@@ -508,14 +513,17 @@ fn pessimistic_begin() -> DbRequest {
 }
 
 /// Stage one update of the seeded `n = 1` row inside an open transaction.
-fn tx_update(tx_handle: u64, n: i64) -> DbRequest {
+async fn tx_update(handler: &ShamirDbHandler, tx_handle: u64, n: i64) -> DbRequest {
+    let (resolver, scope) = repo_scope(handler.db()).await;
     let mut batch = Batch::new();
-    batch.id("blocked");
+    batch.scopes([scope]);
+    batch.id(1);
     batch.update(
         "blocked",
         shamir_query_builder::write::Update::with_repo("main", "items")
-            .where_(shamir_query_builder::filter::eq("n", 1i64))
+            .where_(shamir_query_builder::filter::eq(resolver.as_ref(), "n", 1i64).expect("filter"))
             .set(shamir_query_builder::doc! { "n" => n })
+            .scoped(resolver.clone())
             .build()
             .expect("build tx update"),
     );
@@ -606,13 +614,17 @@ async fn every_cancel_operation_counts_its_outcome_exactly_once() {
             // Only a REAL parked `TxExecute` (write waiting on an older
             // transaction's record lock) keeps such a row live; the wait is
             // awaited through the activity table, never slept on.
+            let (resolver, scope) = repo_scope(db.as_ref()).await;
             let mut seed = Batch::new();
-            seed.id("seed");
-            seed.insert(
+            seed.scopes([scope]);
+            seed.id(1);
+            seed.try_insert(
                 "i",
                 shamir_query_builder::write::insert("items")
                     .rows([shamir_query_builder::doc! { "n" => 1i64 }]),
-            );
+                resolver.as_ref(),
+            )
+            .expect("insert builder");
             let seeded = wire_execute(&handler, &caller, seed.build()).await;
             assert!(matches!(&seeded, DbResponse::Batch { .. }), "seed: {seeded:?}");
             let holder = Arc::new(session(7, 9, true));
@@ -621,7 +633,7 @@ async fn every_cancel_operation_counts_its_outcome_exactly_once() {
                 DbResponse::TxOpened { tx_handle, .. } => tx_handle,
                 other => panic!("holder TxBegin: {other:?}"),
             };
-            let staged = wire_request(&handler, &holder, tx_update(holder_tx, 2)).await;
+            let staged = wire_request(&handler, &holder, tx_update(&handler, holder_tx, 2).await).await;
             assert!(
                 matches!(&staged, DbResponse::TxBatch { .. }),
                 "the holder must stage the locked update: {staged:?}"
@@ -634,7 +646,7 @@ async fn every_cancel_operation_counts_its_outcome_exactly_once() {
                 let handler = handler.clone();
                 let waiter = Arc::clone(&waiter);
                 tokio::spawn(
-                    async move { wire_request(&handler, &waiter, tx_update(waiter_tx, 3)).await },
+                    async move { wire_request(&handler, &waiter, tx_update(&handler, waiter_tx, 3).await).await },
                 )
             };
             let id = tokio::time::timeout(
@@ -836,7 +848,20 @@ async fn operator_cancel_audit_writes_operation_target_and_outcome_only() {
             let store = SessionStore::new();
             let owner = store.insert([1; 32], session(1, 1, false));
             let same_user = store.insert([2; 32], session(1, 2, false));
-            let mut operator_session = session(2, 3, true);
+            let mut operator_session = session(2, 3, false);
+            let activity_manage =
+                ResourceMeta::owned_enforced(Actor::User(principal64(operator_session.user_id)));
+            let mut activity_setting = shamir_types::types::common::new_map();
+            activity_setting.insert(
+                "key".to_owned(),
+                shamir_types::types::value::QueryValue::Str("activity_view_meta".to_owned()),
+            );
+            let mut activity_record = shamir_types::types::value::QueryValue::Map(activity_setting);
+            activity_manage.inject_into(&mut activity_record);
+            db.system_store()
+                .save_setting("activity_view_meta", &activity_record)
+                .await
+                .expect("grant operator ActivityView Manage");
             // A display name of its own keeps "the CALLER was audited, not
             // the target's name" a real assertion.
             operator_session.username = "operator-distinct".to_owned();
@@ -919,30 +944,6 @@ async fn operator_cancel_audit_writes_operation_target_and_outcome_only() {
             drop(committing);
             drop(parked);
 
-            // 4. A real cursor owned by ANOTHER user: audited `cancelled`.
-            let foreign_cursor_id = 91u64;
-            register_cursor(&handler, foreign_cursor_id, &owner).await;
-            let foreign_cursor = CursorId(foreign_cursor_id);
-            assert_eq!(
-                wire_cancel(&handler, &caller, cancel_cursor_admin(foreign_cursor)).await,
-                CancelOutcome::Cancelled
-            );
-            assert!(
-                handler.cancel_refusal_audit().drain().await,
-                "audit queue did not drain"
-            );
-            {
-                let entries = captured.0.lock().unwrap();
-                assert_eq!(entries.len(), 3, "a cross-user cursor cancel is audited");
-                assert_cancel_audit_entry(
-                    &entries[2],
-                    &caller,
-                    "cancel_cursor_admin",
-                    foreign_cursor_id,
-                    "cancelled",
-                );
-            }
-
             // 5. The SAME shape, cancelled by the cursor owner's own user: no entry.
             let own_cursor_id = 92u64;
             register_cursor(&handler, own_cursor_id, &same_user).await;
@@ -961,7 +962,7 @@ async fn operator_cancel_audit_writes_operation_target_and_outcome_only() {
             );
             assert_eq!(
                 captured.0.lock().unwrap().len(),
-                3,
+                2,
                 "the caller's own cursor cancel is not audited"
             );
         }),

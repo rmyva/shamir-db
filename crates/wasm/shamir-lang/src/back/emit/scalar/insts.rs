@@ -7,7 +7,7 @@
 
 use wasm_encoder::{BlockType, Function, Ieee64, Instruction};
 
-use crate::back::emit::module::EmitError;
+use crate::back::emit::core::module::EmitError;
 use crate::back::ir::{FloatOp, Inst, InstId, InstKind};
 
 use super::arith::{emit_cast, emit_checked_arith, emit_compare};
@@ -219,6 +219,24 @@ pub(super) fn emit_inst(
             function.instruction(&Instruction::Call(projection));
             store_result(env, function, position)?;
         }
+        InstKind::ScalarCall { name, args, result } => {
+            let helper = env
+                .plan
+                .scalar_call_index
+                .ok_or(EmitError::Internal("missing scalar-call helper"))?;
+            let projection = env
+                .plan
+                .db_projection_indices
+                .iter()
+                .find(|(node, _)| node == result)
+                .map(|(_, index)| *index)
+                .ok_or(EmitError::Internal("missing scalar-call projection"))?;
+            function.instruction(&Instruction::LocalGet(env.local_of(*name)?));
+            function.instruction(&Instruction::LocalGet(env.local_of(*args)?));
+            function.instruction(&Instruction::Call(helper));
+            function.instruction(&Instruction::Call(projection));
+            store_result(env, function, position)?;
+        }
         InstKind::BatchAppend {
             batch,
             alias,
@@ -334,6 +352,17 @@ pub(super) fn emit_inst(
             function.instruction(&Instruction::I32Load(mem32(4)));
             store_result(env, function, position)?;
         }
+        InstKind::GuestOp { op, args } => {
+            let helper = env
+                .plan
+                .guest_op_index(*op)
+                .ok_or(EmitError::Internal("missing guest helper"))?;
+            for &arg in args {
+                function.instruction(&Instruction::LocalGet(env.local_of(arg)?));
+            }
+            function.instruction(&Instruction::Call(helper));
+            store_result(env, function, position)?;
+        }
         InstKind::BytesCompare { left, right } => {
             function.instruction(&Instruction::LocalGet(env.local_of(*left)?));
             function.instruction(&Instruction::LocalGet(env.local_of(*right)?));
@@ -364,6 +393,70 @@ pub(super) fn emit_inst(
                 .checked_add(*callee)
                 .ok_or(EmitError::Internal("function index overflow"))?;
             function.instruction(&Instruction::Call(index));
+            store_result(env, function, position)?;
+        }
+        InstKind::FieldIdOf { name } => {
+            // resolve the field-name STRING cell through the guest dictionary
+            let helper = env
+                .plan
+                .dict_resolve_index
+                .ok_or(EmitError::Internal("missing dict resolve helper"))?;
+            let s0 = env.s0();
+            function.instruction(&Instruction::LocalGet(env.local_of(*name)?));
+            function.instruction(&Instruction::LocalSet(s0));
+            function.instruction(&Instruction::LocalGet(s0));
+            function.instruction(&Instruction::I64Load(mem64(8)));
+            function.instruction(&Instruction::I32WrapI64);
+            function.instruction(&Instruction::LocalGet(s0));
+            function.instruction(&Instruction::I32Load(mem32(4)));
+            function.instruction(&Instruction::Call(helper));
+            store_result(env, function, position)?;
+        }
+        InstKind::QuerySlot { batch, alias } => {
+            let helper = env
+                .plan
+                .query_slot_index
+                .ok_or(EmitError::Internal("missing query slot helper"))?;
+            function.instruction(&Instruction::LocalGet(env.local_of(*batch)?));
+            function.instruction(&Instruction::LocalGet(env.local_of(*alias)?));
+            function.instruction(&Instruction::Call(helper));
+            store_result(env, function, position)?;
+        }
+        InstKind::BatchId { batch, id } => {
+            let helper = env
+                .plan
+                .batch_id_index
+                .ok_or(EmitError::Internal("missing batch id helper"))?;
+            function.instruction(&Instruction::LocalGet(env.local_of(*batch)?));
+            function.instruction(&Instruction::LocalGet(env.local_of(*id)?));
+            function.instruction(&Instruction::Call(helper));
+            store_result(env, function, position)?;
+        }
+        InstKind::NormalizeDocument { value } => {
+            let helper = env
+                .plan
+                .normalize_doc_index
+                .ok_or(EmitError::Internal("missing normalize_doc helper"))?;
+            function.instruction(&Instruction::LocalGet(env.local_of(*value)?));
+            function.instruction(&Instruction::Call(helper));
+            store_result(env, function, position)?;
+        }
+        InstKind::EncodeDocument { value } => {
+            let helper = env
+                .plan
+                .encode_doc_index
+                .ok_or(EmitError::Internal("missing encode_doc helper"))?;
+            function.instruction(&Instruction::LocalGet(env.local_of(*value)?));
+            function.instruction(&Instruction::Call(helper));
+            store_result(env, function, position)?;
+        }
+        InstKind::ToFilterValue { value } => {
+            let helper = env
+                .plan
+                .filter_value_index
+                .ok_or(EmitError::Internal("missing filter_value helper"))?;
+            function.instruction(&Instruction::LocalGet(env.local_of(*value)?));
+            function.instruction(&Instruction::Call(helper));
             store_result(env, function, position)?;
         }
         // Values live in locals: dropping one is free.

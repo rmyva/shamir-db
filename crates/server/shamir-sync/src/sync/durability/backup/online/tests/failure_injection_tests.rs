@@ -883,3 +883,66 @@ fn g_cancel_inside_end_seal_fails_at_sealing_cleans_up_and_releases_pins() {
     );
     assert_source_untouched(&before, &source);
 }
+
+/// Step A that was waiting for running changes when the run was cancelled.
+struct CancelDuringCatalogue<'a> {
+    inner: &'a TestPort,
+    cancel: &'a CancelFlag,
+}
+
+impl OnlineBackupPort for CancelDuringCatalogue<'_> {
+    fn catalogue(&self) -> Result<Vec<RepoSource>, PortError> {
+        self.cancel.cancel();
+        Err(PortError::ChangesRunning { waited_secs: 1 })
+    }
+    fn acquire_pins(&self) -> Result<(), PortError> {
+        self.inner.acquire_pins()
+    }
+    fn capture_point(&self, repo: &str) -> Result<CapturedPoint, PortError> {
+        self.inner.capture_point(repo)
+    }
+    fn capture_system_store(&self) -> Result<u64, PortError> {
+        self.inner.capture_system_store()
+    }
+    fn seal_point(&self, repo: &str) -> Result<CapturedPoint, PortError> {
+        self.inner.seal_point(repo)
+    }
+    fn end_seal(&self, repo: &str) {
+        self.inner.end_seal(repo)
+    }
+    fn release_pins(&self) {
+        self.inner.release_pins()
+    }
+}
+
+#[test]
+fn a_cancel_while_step_a_waits_is_a_cancellation_not_a_failure() {
+    let source = temp_dir("cancel_catalogue_source");
+    let to = temp_dir("cancel_catalogue_to");
+    TestPort::source_with_data(&source);
+    let inner = TestPort::single_repo(&source);
+    let cancel = CancelFlag::default();
+    let wrapper = CancelDuringCatalogue {
+        inner: &inner,
+        cancel: &cancel,
+    };
+    let result = run_online_backup(
+        &wrapper,
+        &source,
+        &to,
+        &cancel,
+        &mut BackupProgress::new(),
+        &CopyOptions::default(),
+        &SealRecopyCap::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(OnlineBackupError::Cancelled {
+            stage: BackupStage::Preparing,
+            ..
+        })
+    ));
+    assert_eq!(fs::read_dir(&to).expect("destination").count(), 0);
+    let _ = fs::remove_dir_all(&source);
+    let _ = fs::remove_dir_all(&to);
+}

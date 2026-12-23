@@ -11,6 +11,7 @@ pub enum SchemaMigrationError {
     DuplicateId(String),
     UnsupportedOperation(&'static str),
     UnsafeOperation(&'static str),
+    NestingTooDeep { limit: usize },
 }
 
 impl fmt::Display for SchemaMigrationError {
@@ -41,6 +42,12 @@ impl fmt::Display for SchemaMigrationError {
             }
             Self::UnsafeOperation(reason) => {
                 write!(f, "unsafe application schema migration operation: {reason}")
+            }
+            Self::NestingTooDeep { limit } => {
+                write!(
+                    f,
+                    "schema migration value nesting exceeds the nesting limit {limit}"
+                )
             }
         }
     }

@@ -3,7 +3,7 @@
 ## Observed symptom (evidence, not interpretation)
 
 On the GitHub-hosted `cargo test lib (windows-latest)` job, two tests of `shamir-db` failed within one
-second of each other (full log saved at `D:\system_artefact\orch\flake_win_20261023.log`, a plain
+second of each other (full log saved at `$ARTIFACTS\orch\flake_win_20261023.log`, a plain
 UTF-8 log with the CI prefixes already removed; the failing region is around lines 15313-15480; the
 summary line is `7372 tests run: 7370 passed, 2 failed`):
 
@@ -21,8 +21,8 @@ summary line is `7372 tests run: 7370 passed, 2 failed`):
   the checkpoint; the `flush_buffers` stage is wrapped in `tokio::time::timeout_at(deadline, ...)`.
 - The same two test names were already reported as the Windows flake task #1378 earlier ("Windows
   `durability_levels_tests::buffered_batch_executes_successfully`"), and an older log from another
-  occurrence may exist as `D:\system_artefact\orch\ci189_win_lib.log` (check; use any other saved
-  Windows logs in `D:\system_artefact\orch\` too). Master CI passes these tests most of the time.
+  occurrence may exist as `$ARTIFACTS\orch\ci189_win_lib.log` (check; use any other saved
+  Windows logs in `$ARTIFACTS\orch\` too). Master CI passes these tests most of the time.
 
 ## Task
 

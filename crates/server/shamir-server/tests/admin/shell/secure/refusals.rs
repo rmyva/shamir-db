@@ -1,33 +1,16 @@
-//! R5 PR2 transport policy and pre-dial token-subset acceptance.
-
-use std::net::SocketAddr;
-use std::time::Duration;
+//! R5 PR2 transport policy and pre-dial refusal acceptance.
 
 use serde_json::Value;
-use shamir_query_builder::token_admin;
-use shamir_query_types::wire::token_admin::{ApiTokenChannels, ApiTokenMode};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
 
-use super::harness::{
-    overwrite_profile, profile_text, run_shell, seed_catalogue, seed_shell_user, ShellFixture,
-    ShellRun, DB_NAME, PROFILE_NAME, REPO_NAME, SHELL_USER,
-};
-use super::secure_fixture::{boot_secure, provision_token, run_token_shell, write_secure_profile};
+use super::harness::{overwrite_profile, profile_text, run_shell, ShellFixture, ShellRun, DB_NAME};
+use super::secure_fixture::boot_secure;
 
-const BOUND: Duration = Duration::from_secs(120);
 const PLAINTEXT: &str = "refusing plaintext admin connection; use TLS TCP, WSS, or local IPC";
-const TOKEN_TRANSPORT: &str = "API tokens require HTTPS REST or the native token WSS listener";
-const DEFERRED: &str =
-    "browser profile and HTTP password login are deferred; HTTP login mints a reusable API token, not a session";
+const DEFERRED: &str = "browser profile is deferred";
 const RESUME: &str = "session resume is never used by the admin shell; log in fresh";
 const MISSING_PIN: &str =
     "SCRAM server identity pin is required; configure a verified pin in the profile";
 const PIN_MISMATCH: &str = "server identity pin does not match the verified pin in the profile";
-const TOKEN_SUBSET: &str =
-    "token sessions expose only the read-only shell subset; log in with SCRAM for this command";
 
 fn record(run: &ShellRun, command: &str) -> Value {
     let line = run
@@ -106,8 +89,8 @@ fn shell_secure_transport_refusals() {
         profile_text(transport, address, sni, Some(DB_NAME))
     };
     let write = |transport: &str, address: &str| {
-        let text = profile(transport, address)
-            .replace("pin: <PIN>\n", &format!("pin: {}\n", fixture.pin_hex()));
+        let text =
+            super::ktav_edit::set_string(&profile(transport, address), "pin", &fixture.pin_hex());
         overwrite_profile(fixture, &text);
     };
     let loopback = fixture.tls_addr.to_string();
@@ -119,26 +102,6 @@ fn shell_secure_transport_refusals() {
             "ping",
             Some("Ping"),
             ("plaintext_refused", PLAINTEXT),
-        );
-        policy_probe(
-            fixture,
-            &["--auth", "token", "--", "ping"],
-            "ping",
-            Some("Ping"),
-            ("token_transport_refused", TOKEN_TRANSPORT),
-        );
-    }
-    for (transport, addr) in [
-        ("tls-tcp", loopback.as_str()),
-        ("ipc", fixture.ipc_addr.as_str()),
-    ] {
-        write(transport, addr);
-        policy_probe(
-            fixture,
-            &["--auth", "token", "--", "ping"],
-            "ping",
-            Some("Ping"),
-            ("token_transport_refused", TOKEN_TRANSPORT),
         );
     }
     for transport in ["browser-wss", "browser-token", "http-login", "tls-resume"] {
@@ -153,7 +116,8 @@ fn shell_secure_transport_refusals() {
     }
 
     write("tls-tcp", &loopback);
-    for auth in ["browser", "http-login"] {
+    {
+        let auth = "browser";
         let expected = ("deferred", DEFERRED);
         policy_probe(
             fixture,
@@ -177,6 +141,31 @@ fn shell_secure_transport_refusals() {
             expected,
         );
     }
+    // `--auth http-login` is no longer a grammar value (HTTP login was
+    // removed): every spelling is the pre-parse typed usage refusal -
+    // stderr-only fixed line, exit 1, no stdout record, no argv echo.
+    for args in [
+        &["--auth", "http-login", "--", "ping"] as &[&str],
+        &["--auth", "http-login", "--", "connect"] as &[&str],
+        &["connect", "--auth", "http-login"] as &[&str],
+    ] {
+        let run = run_shell(fixture, args);
+        assert!(
+            !run.contains_canary(fixture.canary.as_str()),
+            "shell secret leaked"
+        );
+        assert!(
+            run.stdout.is_empty(),
+            "no stdout record for a pre-parse refusal"
+        );
+        assert_eq!(run.exit_code, 1, "wrong exit for the unknown --auth value");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains("error: usage invalid command usage"),
+            "wrong usage refusal text"
+        );
+        assert!(!stderr.contains("http-login"), "argv echoed in the refusal");
+    }
     let expected = ("resume_refused", RESUME);
     policy_probe(fixture, &["--resume", "--", "ping"], "ping", None, expected);
     policy_probe(
@@ -192,17 +181,35 @@ fn shell_secure_transport_refusals() {
     let wss = secure.wss_addr.to_string();
     overwrite_profile(
         fixture,
-        &profile("native-wss", &wss).replace("pin: <PIN>\n", ""),
+        &super::ktav_edit::remove_setting(&profile("native-wss", &wss), "pin"),
     );
-    policy_probe(
-        fixture,
-        &["ping"],
+    // No pin: still refused, and stderr shows the pin the server presents.
+    let run = run_shell(fixture, &["ping"]);
+    assert!(
+        !run.contains_canary(fixture.canary.as_str()),
+        "shell secret leaked"
+    );
+    assert_eq!(run.exit_code, 6, "a missing pin is refused");
+    assert!(
+        String::from_utf8_lossy(&run.stderr)
+            .contains(&format!("server presented pin: {}", fixture.pin_hex())),
+        "the presented pin is shown"
+    );
+    let refused = ShellRun {
+        exit_code: run.exit_code,
+        stdout: run.stdout,
+        stderr: Vec::new(),
+    };
+    assert_refusal(
+        &refused,
         "ping",
         Some("Ping"),
-        ("missing_pin", MISSING_PIN),
+        6,
+        "missing_pin",
+        MISSING_PIN,
     );
     let wrong_pin = if fixture.pin == [0; 32] { "ab" } else { "00" }.repeat(32);
-    let text = profile("wss", &wss).replace("pin: <PIN>\n", &format!("pin: {wrong_pin}\n"));
+    let text = super::ktav_edit::set_string(&profile("wss", &wss), "pin", &wrong_pin);
     overwrite_profile(fixture, &text);
     policy_probe(
         fixture,
@@ -211,129 +218,4 @@ fn shell_secure_transport_refusals() {
         Some("Ping"),
         ("pin_mismatch", PIN_MISMATCH),
     );
-}
-
-/// One subprocess owns a fresh relay. The relay counts the first downstream
-/// connection (0 or 1 is enough to falsify pre-dial), forwarding TLS unchanged.
-struct Relay {
-    addr: SocketAddr,
-    stop: oneshot::Sender<()>,
-    task: JoinHandle<usize>,
-}
-
-impl Relay {
-    fn start(fixture: &ShellFixture, target: SocketAddr) -> Self {
-        fixture.rt.run(async move {
-            let listener = timeout(BOUND, TcpListener::bind("127.0.0.1:0"))
-                .await
-                .expect("relay bind timed out")
-                .expect("relay bind failed");
-            let addr = listener.local_addr().expect("relay bound address");
-            let (stop, mut stopped) = oneshot::channel();
-            let task = tokio::spawn(async move {
-                timeout(BOUND, async {
-                    let accepted = tokio::select! {
-                        accepted = listener.accept() => Some(accepted),
-                        _ = &mut stopped => None,
-                    };
-                    let Some(accepted) = accepted else {
-                        // The child has exited. Check the kernel's accept
-                        // queue directly, even if Tokio has not yet delivered
-                        // the socket readiness event. into_std is nonblocking.
-                        let listener = listener.into_std().expect("convert relay listener");
-                        return match listener.accept() {
-                            Ok(_) => 1,
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => 0,
-                            Err(_) => panic!("relay accept queue check failed"),
-                        };
-                    };
-                    let mut downstream = accepted.expect("relay accept failed").0;
-                    tokio::select! {
-                        // Stop abandons the copy and drops both streams; the
-                        // positive control has already received its reply.
-                        _ = &mut stopped => {},
-                        () = async {
-                            let mut upstream = TcpStream::connect(target)
-                                .await
-                                .expect("relay upstream connect failed");
-                            // A child can reset TCP during teardown. The shell
-                            // result, not a clean TLS shutdown, is the control.
-                            let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
-                        } => {},
-                    }
-                    1
-                })
-                .await
-                .expect("relay timed out")
-            });
-            Self { addr, stop, task }
-        })
-    }
-
-    fn finish(self, fixture: &ShellFixture) -> usize {
-        // The receiver can already be gone if the connected child closed TCP.
-        let _ = self.stop.send(());
-        fixture.rt.run(async move {
-            let mut task = self.task;
-            match timeout(BOUND, &mut task).await {
-                Ok(result) => result.expect("relay task failed"),
-                Err(_) => {
-                    task.abort();
-                    panic!("relay join timed out");
-                }
-            }
-        })
-    }
-}
-
-#[test]
-fn shell_token_commands_outside_subset_never_dial() {
-    let secure = boot_secure("shell_token_commands_outside_subset_never_dial");
-    let fixture = &secure.shell;
-    seed_catalogue(fixture);
-    seed_shell_user(fixture);
-    for transport in ["https", "token-wss"] {
-        fixture.guard.mark(transport);
-        let token = provision_token(
-            fixture,
-            token_admin::create_api_token(transport)
-                .for_user(SHELL_USER)
-                .mode(ApiTokenMode::ReadOnly)
-                .channels(ApiTokenChannels::Both),
-        );
-        let probe = |args: &[&str]| {
-            let relay = Relay::start(fixture, secure.http_addr);
-            write_secure_profile(
-                fixture,
-                transport,
-                relay.addr,
-                DB_NAME,
-                Some(&secure.ca_path),
-            );
-            let run = run_token_shell(fixture, &token, args);
-            let accepted = relay.finish(fixture);
-            (run, accepted)
-        };
-        // Validate the same TLS target, profile shape and token first. An
-        // accidental dial followed by a local denial still increments the relay.
-        let (positive, accepted) = probe(&["ping"]);
-        assert_eq!(positive.exit_code, 0, "{transport} positive control failed");
-        let value = record(&positive, "ping");
-        assert!(value["kind"].as_str() == Some("result"));
-        assert!(value["op"].as_str() == Some("Ping"));
-        assert_eq!(value["data"]["ok"].as_bool(), Some(true));
-        assert_eq!(accepted, 1, "{transport} positive control missed relay");
-
-        // All parseable PR2 commands outside the positive subset; connect is
-        // lifecycle, and the later-stage command grammar is deliberately absent.
-        for (args, command) in [
-            (&["repo", "describe", REPO_NAME][..], "repo describe"),
-            (&["profile", "list"][..], "profile list"),
-            (&["profile", "show", PROFILE_NAME][..], "profile show"),
-        ] {
-            let (run, accepted) = probe(args);
-            assert_eq!(accepted, 0, "{transport} {command} dialed before refusal");
-            assert_refusal(&run, command, None, 4, "token_request_denied", TOKEN_SUBSET);
-        }
-    }
 }

@@ -29,7 +29,6 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{
     alter_subscription, repl_scope, replication_profile, subscription,
 };
-use shamir_query_builder::doc;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 
 use crate::replication::supervisor::{ReplSourceFactory, SubscriptionSupervisor};
@@ -85,10 +84,7 @@ async fn create_profile(follower: &ShamirDb) {
         ),
     );
     follower
-        .execute(
-            "app",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("app", &b.try_build().expect("batch request encoding"))
         .await
         .expect("create profile");
 }
@@ -103,12 +99,7 @@ async fn execute_op(
     batch.id(id);
     batch.op("op", op);
     follower
-        .execute(
-            "app",
-            &batch
-                .to_request_via_msgpack()
-                .expect("batch request encoding"),
-        )
+        .execute("app", &batch.try_build().expect("batch request encoding"))
         .await
 }
 
@@ -126,14 +117,16 @@ async fn execute_op(
 /// admission path these tests exist to exercise — while the destination
 /// stays MemBuffer/Hybrid so the refusal still fires.
 async fn inject_legacy_row(follower: &ShamirDb, name: &str, state: &str) {
-    let mut row: QueryValue = doc! {
-        "name" => name,
-        "upstream" => "tcp://leader:9000",
-        "publication" => "pub_ab",
-        "profile" => "prof_ab",
-        "state" => state,
-    }
-    .into();
+    let mut row_map = shamir_db::types::common::new_map();
+    row_map.insert("name".to_string(), QueryValue::from(name));
+    row_map.insert(
+        "upstream".to_string(),
+        QueryValue::from("tcp://leader:9000"),
+    );
+    row_map.insert("publication".to_string(), QueryValue::from("pub_ab"));
+    row_map.insert("profile".to_string(), QueryValue::from("prof_ab"));
+    row_map.insert("state".to_string(), QueryValue::from(state));
+    let mut row: QueryValue = QueryValue::Map(row_map);
     let binding = SubscriptionBinding::new(
         SUBSCRIPTION_BINDING_VERSION,
         1,
@@ -310,7 +303,7 @@ async fn hybrid_destination_is_refused_by_supervisor_without_spinning() {
     let message = field(&row, "status_message").expect("terminal message");
     assert!(
         message.contains("atomic batches")
-            && message.contains("raw in-memory or raw fjall repository"),
+            && message.contains("use an in_memory or fjall repository"),
         "unexpected status_message: {message}"
     );
 
@@ -354,7 +347,7 @@ async fn membuffer_destination_is_refused_up_front() {
     let message = field(&row, "status_message").expect("terminal message");
     assert!(
         message.contains("atomic batches")
-            && message.contains("raw in-memory or raw fjall repository"),
+            && message.contains("use an in_memory or fjall repository"),
         "unexpected status_message: {message}"
     );
 

@@ -19,14 +19,14 @@
 
 use wasm_encoder::{BlockType, Function, Instruction, MemArg, ValType};
 
-use crate::back::emit::abi::WrapperBases;
-use crate::back::emit::module::{EmissionPlan, EmitError};
+use crate::back::emit::core::abi::WrapperBases;
+use crate::back::emit::core::module::{EmissionPlan, EmitError};
 use crate::back::ir::DbOp;
 use crate::back::runtime::{
     CONTEXT_CELL_BASE_OFFSET, CONTEXT_FRAME_BASE_OFFSET, CONTEXT_INPUT_LEN_OFFSET,
-    CONTEXT_INPUT_PTR_OFFSET, CONTEXT_KEEP_ORDER_OFFSET, CONTEXT_OUTPUT_CAP_OFFSET,
-    CONTEXT_OUTPUT_LEN_OFFSET, CONTEXT_OUTPUT_PTR_OFFSET, CONTEXT_RESERVED_OFFSET,
-    CONTEXT_SCRATCH_OFFSET,
+    CONTEXT_INPUT_PTR_OFFSET, CONTEXT_KEEP_ORDER_OFFSET, CONTEXT_KEY_MODE_OFFSET,
+    CONTEXT_OUTPUT_CAP_OFFSET, CONTEXT_OUTPUT_LEN_OFFSET, CONTEXT_OUTPUT_PTR_OFFSET,
+    CONTEXT_RESERVED_OFFSET, CONTEXT_SCRATCH_OFFSET, KEY_MODE_PROTOCOL, KEY_MODE_RECORD,
 };
 
 /// Capacity of the per-execution argument buffer: the encoder raises its
@@ -60,6 +60,109 @@ fn mem64(offset: u32) -> MemArg {
         align: 3,
         memory_index: 0,
     }
+}
+
+/// Single-instruction push helpers keep the numeric-wire emitters terse.
+fn lg(function: &mut Function, local: u32) {
+    function.instruction(&Instruction::LocalGet(local));
+}
+fn ic(function: &mut Function, value: i32) {
+    function.instruction(&Instruction::I32Const(value));
+}
+fn st(function: &mut Function, local: u32, offset: u32, value: i32) {
+    lg(function, local);
+    ic(function, value);
+    function.instruction(&Instruction::I32Store(mem32(offset)));
+}
+fn ld_into(function: &mut Function, src: u32, dst: u32, offset: u32) {
+    lg(function, src);
+    function.instruction(&Instruction::I32Load(mem32(offset)));
+    function.instruction(&Instruction::LocalSet(dst));
+}
+/// Loads the payload's low 32 bits of `src` into `dst`.
+fn load_low(function: &mut Function, src: u32, dst: u32) {
+    lg(function, src);
+    function.instruction(&Instruction::I64Load(mem64(8)));
+    function.instruction(&Instruction::I32WrapI64);
+    function.instruction(&Instruction::LocalSet(dst));
+}
+/// Pushes `src.tag != tag` for the caller's `If`.
+fn tag_ne(function: &mut Function, src: u32, is_local: bool, tag: i32) {
+    if is_local {
+        lg(function, src);
+    } else {
+        ic(function, src as i32);
+    }
+    function.instruction(&Instruction::I32Load(mem32(0)));
+    ic(function, tag);
+    function.instruction(&Instruction::I32Ne);
+}
+fn raise_at(function: &mut Function, plan: &EmissionPlan, kind: i32, message: u32, len: u32) {
+    ic(function, kind);
+    ic(function, message as i32);
+    ic(function, len as i32);
+    function.instruction(&Instruction::Call(plan.raise_index));
+    function.instruction(&Instruction::Unreachable);
+}
+fn raise_if_tag_ne(
+    function: &mut Function,
+    plan: &EmissionPlan,
+    src: u32,
+    is_local: bool,
+    tag: i32,
+    kind: i32,
+) {
+    let (message, message_len) = if kind == 2 {
+        (plan.msg_alias, MSG_LEN)
+    } else {
+        (plan.msg_arg, 3)
+    };
+    tag_ne(function, src, is_local, tag);
+    function.instruction(&Instruction::If(BlockType::Empty));
+    raise_at(function, plan, kind, message, message_len);
+    function.instruction(&Instruction::End);
+}
+fn end_if(function: &mut Function) {
+    function.instruction(&Instruction::End);
+}
+/// Opens `for i in 0..count` over the i32 locals (caller closes with
+/// `loop_step`).
+fn loop_open(function: &mut Function, i_local: u32, count_local: u32) {
+    function.instruction(&Instruction::Block(BlockType::Empty));
+    function.instruction(&Instruction::Loop(BlockType::Empty));
+    lg(function, i_local);
+    lg(function, count_local);
+    function.instruction(&Instruction::I32GeU);
+    function.instruction(&Instruction::BrIf(1));
+}
+/// Increments the loop index and closes the loop's `Loop`/`Block`.
+fn loop_step(function: &mut Function, i_local: u32) {
+    lg(function, i_local);
+    ic(function, 1);
+    function.instruction(&Instruction::I32Add);
+    function.instruction(&Instruction::LocalSet(i_local));
+    function.instruction(&Instruction::Br(0));
+    function.instruction(&Instruction::End);
+    function.instruction(&Instruction::End);
+}
+/// Stores `src_local` (zero-extended) as a cell payload pointer.
+fn store_ptr(function: &mut Function, cell_local: u32, src_local: u32) {
+    lg(function, cell_local);
+    lg(function, src_local);
+    function.instruction(&Instruction::I64ExtendI32U);
+    function.instruction(&Instruction::I64Store(mem64(8)));
+}
+fn require_dynamic_map(function: &mut Function, plan: &EmissionPlan, cell: u32, is_local: bool) {
+    raise_if_tag_ne(function, plan, cell, is_local, TAG_DYNAMIC_MAP, 3);
+}
+fn memory_copy_from(function: &mut Function, dst_local: u32, src_local: u32, size: i32) {
+    lg(function, dst_local);
+    lg(function, src_local);
+    ic(function, size);
+    function.instruction(&Instruction::MemoryCopy {
+        src_mem: 0,
+        dst_mem: 0,
+    });
 }
 
 fn store_i32(function: &mut Function, ctx: u32, offset: u32, value: u32) {
@@ -176,6 +279,13 @@ pub(crate) fn emit_db_call_helper(
     function.instruction(&Instruction::I32Store(mem32(CONTEXT_OUTPUT_PTR_OFFSET)));
     store_i32(&mut function, ctx, CONTEXT_OUTPUT_LEN_OFFSET, 0);
     copy_cell_to_address(&mut function, bases.scratch, 1);
+    // record key mode: the host answer maps named QueryValue fields
+    store_i32(
+        &mut function,
+        ctx,
+        CONTEXT_KEY_MODE_OFFSET,
+        KEY_MODE_RECORD as u32,
+    );
     function.instruction(&Instruction::I32Const(ctx as i32));
     function.instruction(&Instruction::Call(plan.encode_index));
     function.instruction(&Instruction::LocalGet(buffer));
@@ -200,6 +310,12 @@ pub(crate) fn emit_db_call_helper(
     function.instruction(&Instruction::Else);
     // decode the packed answer into the context scratch cell
     emit_context_init(&mut function, &bases, bases.output_cap);
+    store_i32(
+        &mut function,
+        ctx,
+        CONTEXT_KEY_MODE_OFFSET,
+        KEY_MODE_RECORD as u32,
+    );
     function.instruction(&Instruction::I32Const(ctx as i32));
     function.instruction(&Instruction::LocalGet(packed));
     function.instruction(&Instruction::I64Const(32));
@@ -233,86 +349,82 @@ pub(crate) fn emit_db_call_helper(
 }
 
 // ---------------------------------------------------------------------------
-// Typed builder helpers (`batch_read`/`batch_insert`, `db_execute`,
-// `response_rows`/`response_inserted`)
+// Numeric Batch cell/response helpers (`batch_read`/`batch_insert`,
+// `db_execute`, `response_rows`/`response_inserted`)
 // ---------------------------------------------------------------------------
+//
+// Cell layouts implemented here:
+//
+// Batch cell (tag 11): payload low 32 bits = region pointer; the region is
+// two contiguous 16-byte cells: cell 0 = plan root DYNAMIC_MAP cell (tag 14,
+// aux = 5 pairs, payload = pairs region pointer), cell 1 = alias registry
+// LIST cell (tag 8, aux = count, payload = alias-items region of STRING cell
+// copies; append order equals slot index). The five plan pairs in order:
+// `{0: id}` (I64), `{2: transactional}` (BOOL), `{7: queries}` (DYNAMIC_MAP
+// of `{slot: entry}` pairs), `{8: return_all}` (BOOL true), `{10: limits}`.
+//
+// Response cell (tag 13): aux = raw response byte length; payload =
+// `(alias_list_cell_addr << 32) | response_bytes_ptr`. The host `db_execute`
+// import returns `(ptr << 32) | len`, so the pointer is bits 32..63 of the
+// packed i64.
 
 /// Cap on operations per batch plan (the design `max_queries`).
 const MAX_BATCH_OPERATIONS: i32 = 50;
 /// Longest alias accepted by `batch_read`/`batch_insert`.
 const MAX_ALIAS_BYTES: i32 = 64;
 /// Cell tags the helpers read (mirror `runtime::CellTag`).
+const TAG_I64: i32 = 4;
+const TAG_LIST: i32 = 8;
 const TAG_STRING: i32 = 6;
 const TAG_DYNAMIC_MAP: i32 = 14;
-/// Stable cell tag of the opaque response cell (mirrors `CellTag::Response`).
+/// Stable cell tags of the Batch/Response envelopes.
+const BATCH_TAG: i32 = 11;
 const RESPONSE_TAG: i32 = 13;
-const TAG_I64: i32 = 4;
-/// Byte length of the response keys baked into the static image.
-const RESULTS_KEY_LEN: u32 = 7;
-const RECORDS_KEY_LEN: u32 = 7;
-const STATS_KEY_LEN: u32 = 5;
-const RECORDS_SCANNED_KEY_LEN: u32 = 15;
-/// Number of cells in the BatchRequest record (`id` .. `result_encoding`).
-const REQUEST_FIELDS: u32 = 6;
-/// Field position of `queries` in the BatchRequest record.
-const QUERIES_FIELD: u32 = 2;
-
-fn raise_with(function: &mut Function, plan: &EmissionPlan, kind: i32, message: u32, len: u32) {
-    function.instruction(&Instruction::I32Const(kind));
-    function.instruction(&Instruction::I32Const(message as i32));
-    function.instruction(&Instruction::I32Const(len as i32));
-    function.instruction(&Instruction::Call(plan.raise_index));
-    function.instruction(&Instruction::Unreachable);
-}
+/// The alias/bound helpers share a five-byte kind-2 message.
+const MSG_LEN: u32 = 5;
 
 /// `(batch cell, alias cell, entry cell) -> new batch cell`: validates the
 /// alias (1..=64 ASCII identifier bytes, unique) and the operation cap, then
-/// returns a copy of the plan whose `queries` map has the new `(alias,
-/// entry)` pair appended; the input plan is never mutated.
+/// returns a copy of the Batch whose `queries` map and alias registry gained
+/// one pair; the input Batch cell is never mutated.
 pub(crate) fn emit_batch_append_helper(plan: &EmissionPlan) -> Result<Function, EmitError> {
     let aptr: u32 = 3;
     let alen: u32 = 4;
-    let region_old: u32 = 5;
-    let queries: u32 = 6;
-    let count: u32 = 7;
-    let pairs_old: u32 = 8;
-    let index: u32 = 9;
-    let pairs_new: u32 = 10;
-    let region_new: u32 = 11;
-    let newcell: u32 = 12;
-    let ch: u32 = 13;
-    let key: u32 = 14;
-    let mut function = Function::new([(12, ValType::I32)]);
-    let alias_len = 5u32;
+    let ch: u32 = 5;
+    let idx: u32 = 6;
+    let region: u32 = 7;
+    let old_pairs: u32 = 8;
+    let queries: u32 = 9;
+    let count: u32 = 10;
+    let qpairs: u32 = 11;
+    let item: u32 = 12;
+    let qpairs_new: u32 = 13;
+    let new_pairs: u32 = 14;
+    let items_old: u32 = 15;
+    let items_new: u32 = 16;
+    let alist: u32 = 17;
+    let new_region: u32 = 18;
+    let new_batch: u32 = 19;
+    let mut function = Function::new([(17, ValType::I32)]);
 
-    function.instruction(&Instruction::LocalGet(1));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::LocalSet(aptr));
-    function.instruction(&Instruction::LocalGet(1));
-    function.instruction(&Instruction::I32Load(mem32(4)));
-    function.instruction(&Instruction::LocalSet(alen));
+    load_low(&mut function, 1, aptr);
+    ld_into(&mut function, 1, alen, 4);
     // length 1..=64
-    function.instruction(&Instruction::LocalGet(alen));
+    lg(&mut function, alen);
     function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::LocalGet(alen));
-    function.instruction(&Instruction::I32Const(MAX_ALIAS_BYTES));
+    lg(&mut function, alen);
+    ic(&mut function, MAX_ALIAS_BYTES);
     function.instruction(&Instruction::I32GtU);
     function.instruction(&Instruction::I32Or);
     function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 2, plan.msg_alias, alias_len);
-    function.instruction(&Instruction::End);
-    // every byte: letter, underscore, or (not first) digit
-    function.instruction(&Instruction::I32Const(0));
-    function.instruction(&Instruction::LocalSet(index));
-    function.instruction(&Instruction::Block(BlockType::Empty));
-    function.instruction(&Instruction::Loop(BlockType::Empty));
-    function.instruction(&Instruction::LocalGet(index));
-    function.instruction(&Instruction::LocalGet(alen));
-    function.instruction(&Instruction::I32GeU);
-    function.instruction(&Instruction::BrIf(1));
-    function.instruction(&Instruction::LocalGet(aptr));
-    function.instruction(&Instruction::LocalGet(index));
+    raise_at(&mut function, plan, 2, plan.msg_alias, MSG_LEN);
+    end_if(&mut function);
+    // every byte: letter, underscore, or (not the first) digit
+    ic(&mut function, 0);
+    function.instruction(&Instruction::LocalSet(idx));
+    loop_open(&mut function, idx, alen);
+    lg(&mut function, aptr);
+    lg(&mut function, idx);
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::I32Load8U(MemArg {
         offset: 0,
@@ -320,193 +432,226 @@ pub(crate) fn emit_batch_append_helper(plan: &EmissionPlan) -> Result<Function, 
         memory_index: 0,
     }));
     function.instruction(&Instruction::LocalSet(ch));
-    // lower: ch - 'a' <=u 25
-    function.instruction(&Instruction::LocalGet(ch));
-    function.instruction(&Instruction::I32Const(97));
-    function.instruction(&Instruction::I32Sub);
-    function.instruction(&Instruction::I32Const(25));
-    function.instruction(&Instruction::I32LeU);
-    // upper: ch - 'A' <=u 25
-    function.instruction(&Instruction::LocalGet(ch));
-    function.instruction(&Instruction::I32Const(65));
-    function.instruction(&Instruction::I32Sub);
-    function.instruction(&Instruction::I32Const(25));
-    function.instruction(&Instruction::I32LeU);
+    // lower: ch - 'a' <=u 25; upper: ch - 'A' <=u 25; underscore
+    for base in [97, 65] {
+        lg(&mut function, ch);
+        ic(&mut function, base);
+        function.instruction(&Instruction::I32Sub);
+        ic(&mut function, 25);
+        function.instruction(&Instruction::I32LeU);
+    }
     function.instruction(&Instruction::I32Or);
-    // underscore
-    function.instruction(&Instruction::LocalGet(ch));
-    function.instruction(&Instruction::I32Const(95));
+    lg(&mut function, ch);
+    ic(&mut function, 95);
     function.instruction(&Instruction::I32Eq);
     function.instruction(&Instruction::I32Or);
     // digit when not the first byte
-    function.instruction(&Instruction::LocalGet(ch));
-    function.instruction(&Instruction::I32Const(48));
+    lg(&mut function, ch);
+    ic(&mut function, 48);
     function.instruction(&Instruction::I32Sub);
-    function.instruction(&Instruction::I32Const(9));
+    ic(&mut function, 9);
     function.instruction(&Instruction::I32LeU);
-    function.instruction(&Instruction::LocalGet(index));
-    function.instruction(&Instruction::I32Const(0));
+    lg(&mut function, idx);
+    ic(&mut function, 0);
     function.instruction(&Instruction::I32Ne);
     function.instruction(&Instruction::I32And);
     function.instruction(&Instruction::I32Or);
     function.instruction(&Instruction::I32Eqz);
     function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 2, plan.msg_alias, alias_len);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(index));
-    function.instruction(&Instruction::I32Const(1));
-    function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::LocalSet(index));
-    function.instruction(&Instruction::Br(0));
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::End);
+    raise_at(&mut function, plan, 2, plan.msg_alias, MSG_LEN);
+    end_if(&mut function);
+    loop_step(&mut function, idx);
 
-    // the existing queries map: region slot 2 of the plan record
-    function.instruction(&Instruction::LocalGet(0));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::LocalSet(region_old));
-    function.instruction(&Instruction::LocalGet(region_old));
-    function.instruction(&Instruction::I32Const((QUERIES_FIELD * 16) as i32));
+    // the input must be a Batch cell whose plan root is the 5-pair template
+    raise_if_tag_ne(&mut function, plan, 0, true, BATCH_TAG, 2);
+    load_low(&mut function, 0, region);
+    require_dynamic_map(&mut function, plan, region, true);
+    lg(&mut function, region);
+    function.instruction(&Instruction::I32Load(mem32(4)));
+    ic(&mut function, 5);
+    function.instruction(&Instruction::I32Ne);
+    function.instruction(&Instruction::If(BlockType::Empty));
+    raise_at(&mut function, plan, 2, plan.msg_alias, MSG_LEN);
+    end_if(&mut function);
+    load_low(&mut function, region, old_pairs);
+    // `queries` is plan pair 2: its value cell lives at old_pairs + 80
+    lg(&mut function, old_pairs);
+    ic(&mut function, 80);
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::LocalSet(queries));
-    function.instruction(&Instruction::LocalGet(queries));
-    function.instruction(&Instruction::I32Load(mem32(4)));
-    function.instruction(&Instruction::LocalSet(count));
-    function.instruction(&Instruction::LocalGet(queries));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::LocalSet(pairs_old));
+    ld_into(&mut function, queries, count, 4);
+    load_low(&mut function, queries, qpairs);
     // operation cap
-    function.instruction(&Instruction::LocalGet(count));
-    function.instruction(&Instruction::I32Const(MAX_BATCH_OPERATIONS));
+    lg(&mut function, count);
+    ic(&mut function, MAX_BATCH_OPERATIONS);
     function.instruction(&Instruction::I32GeU);
     function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 2, plan.msg_bound, 5);
-    function.instruction(&Instruction::End);
-    // duplicate alias
-    function.instruction(&Instruction::I32Const(0));
-    function.instruction(&Instruction::LocalSet(index));
-    function.instruction(&Instruction::Block(BlockType::Empty));
-    function.instruction(&Instruction::Loop(BlockType::Empty));
-    function.instruction(&Instruction::LocalGet(index));
-    function.instruction(&Instruction::LocalGet(count));
-    function.instruction(&Instruction::I32GeU);
-    function.instruction(&Instruction::BrIf(1));
-    function.instruction(&Instruction::LocalGet(pairs_old));
-    function.instruction(&Instruction::LocalGet(index));
-    function.instruction(&Instruction::I32Const(32));
-    function.instruction(&Instruction::I32Mul);
+    raise_at(&mut function, plan, 2, plan.msg_bound, MSG_LEN);
+    end_if(&mut function);
+    // alias registry: LIST cell whose aux matches the query count
+    lg(&mut function, region);
+    ic(&mut function, 16);
     function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::LocalSet(key));
-    function.instruction(&Instruction::LocalGet(key));
+    function.instruction(&Instruction::LocalSet(alist));
+    raise_if_tag_ne(&mut function, plan, alist, true, TAG_LIST, 2);
+    lg(&mut function, alist);
     function.instruction(&Instruction::I32Load(mem32(4)));
-    function.instruction(&Instruction::LocalGet(alen));
-    function.instruction(&Instruction::I32Eq);
+    lg(&mut function, count);
+    function.instruction(&Instruction::I32Ne);
     function.instruction(&Instruction::If(BlockType::Empty));
-    function.instruction(&Instruction::LocalGet(aptr));
-    function.instruction(&Instruction::LocalGet(alen));
-    function.instruction(&Instruction::LocalGet(key));
+    raise_at(&mut function, plan, 2, plan.msg_alias, MSG_LEN);
+    end_if(&mut function);
+    load_low(&mut function, alist, items_old);
+    // duplicate alias scan over the stored STRING cell copies
+    ic(&mut function, 0);
+    function.instruction(&Instruction::LocalSet(idx));
+    loop_open(&mut function, idx, count);
+    lg(&mut function, items_old);
+    lg(&mut function, idx);
+    ic(&mut function, 4);
+    function.instruction(&Instruction::I32Shl);
+    function.instruction(&Instruction::I32Add);
+    function.instruction(&Instruction::LocalSet(item));
+    lg(&mut function, item);
+    function.instruction(&Instruction::I32Load(mem32(0)));
+    ic(&mut function, TAG_STRING);
+    function.instruction(&Instruction::I32Eq);
+    ld_into(&mut function, item, ch, 4);
+    lg(&mut function, ch);
+    lg(&mut function, alen);
+    function.instruction(&Instruction::I32Eq);
+    function.instruction(&Instruction::I32And);
+    function.instruction(&Instruction::If(BlockType::Empty));
+    lg(&mut function, aptr);
+    lg(&mut function, alen);
+    lg(&mut function, item);
     function.instruction(&Instruction::I64Load(mem64(8)));
     function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::LocalGet(alen));
+    lg(&mut function, ch);
     function.instruction(&Instruction::Call(plan.compare_index));
     function.instruction(&Instruction::I32Eqz);
     function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 2, plan.msg_alias, alias_len);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(index));
-    function.instruction(&Instruction::I32Const(1));
-    function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::LocalSet(index));
-    function.instruction(&Instruction::Br(0));
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::End);
+    raise_at(&mut function, plan, 2, plan.msg_alias, MSG_LEN);
+    end_if(&mut function);
+    end_if(&mut function);
+    loop_step(&mut function, idx);
 
-    // new pairs region: old pairs, then the new (alias, entry) pair
-    function.instruction(&Instruction::LocalGet(count));
-    function.instruction(&Instruction::I32Const(1));
+    // new queries pairs region: old pairs, then the new (slot, entry) pair
+    lg(&mut function, count);
+    ic(&mut function, 1);
     function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::I32Const(5));
+    ic(&mut function, 5);
     function.instruction(&Instruction::I32Shl);
     function.instruction(&Instruction::Call(plan.alloc_index));
-    function.instruction(&Instruction::LocalSet(pairs_new));
-    function.instruction(&Instruction::LocalGet(pairs_new));
-    function.instruction(&Instruction::LocalGet(pairs_old));
-    function.instruction(&Instruction::LocalGet(count));
-    function.instruction(&Instruction::I32Const(1));
+    function.instruction(&Instruction::LocalSet(qpairs_new));
+    lg(&mut function, qpairs_new);
+    lg(&mut function, qpairs);
+    lg(&mut function, count);
+    ic(&mut function, 5);
     function.instruction(&Instruction::I32Shl);
-    function.instruction(&Instruction::Call(plan.copy_cells_index));
-    function.instruction(&Instruction::LocalGet(pairs_new));
-    function.instruction(&Instruction::LocalGet(count));
-    function.instruction(&Instruction::I32Const(5));
+    function.instruction(&Instruction::MemoryCopy {
+        src_mem: 0,
+        dst_mem: 0,
+    });
+    lg(&mut function, qpairs_new);
+    lg(&mut function, count);
+    ic(&mut function, 5);
     function.instruction(&Instruction::I32Shl);
     function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::LocalSet(key));
-    for (from_local, to_offset) in [(1u32, 0u32), (2, 16)] {
-        for offset in [0u32, 4] {
-            function.instruction(&Instruction::LocalGet(key));
-            function.instruction(&Instruction::LocalGet(from_local));
-            function.instruction(&Instruction::I32Load(mem32(offset)));
-            function.instruction(&Instruction::I32Store(mem32(to_offset + offset)));
-        }
-        function.instruction(&Instruction::LocalGet(key));
-        function.instruction(&Instruction::LocalGet(from_local));
-        function.instruction(&Instruction::I64Load(mem64(8)));
-        function.instruction(&Instruction::I64Store(mem64(to_offset + 8)));
-    }
-    // new plan region: a copy of the six cells with `queries` replaced
-    function.instruction(&Instruction::I32Const((REQUEST_FIELDS * 16) as i32));
+    function.instruction(&Instruction::LocalSet(item));
+    // key cell: I64 slot index = count; value cell: copy of the entry cell
+    st(&mut function, item, 0, TAG_I64);
+    st(&mut function, item, 4, 0);
+    lg(&mut function, item);
+    lg(&mut function, count);
+    function.instruction(&Instruction::I64ExtendI32U);
+    function.instruction(&Instruction::I64Store(mem64(8)));
+    lg(&mut function, item);
+    ic(&mut function, 16);
+    function.instruction(&Instruction::I32Add);
+    lg(&mut function, 2);
+    ic(&mut function, 16);
+    function.instruction(&Instruction::MemoryCopy {
+        src_mem: 0,
+        dst_mem: 0,
+    });
+    // new plan pairs region: 160 bytes copied, the `queries` cell replaced
+    ic(&mut function, 5 * 32);
     function.instruction(&Instruction::Call(plan.alloc_index));
-    function.instruction(&Instruction::LocalSet(region_new));
-    function.instruction(&Instruction::LocalGet(region_new));
-    function.instruction(&Instruction::LocalGet(region_old));
-    function.instruction(&Instruction::I32Const(REQUEST_FIELDS as i32));
-    function.instruction(&Instruction::Call(plan.copy_cells_index));
-    function.instruction(&Instruction::LocalGet(region_new));
-    function.instruction(&Instruction::I32Const((QUERIES_FIELD * 16) as i32));
+    function.instruction(&Instruction::LocalSet(new_pairs));
+    memory_copy_from(&mut function, new_pairs, old_pairs, 5 * 32);
+    lg(&mut function, new_pairs);
+    ic(&mut function, 80);
     function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::LocalSet(key));
-    function.instruction(&Instruction::LocalGet(key));
-    function.instruction(&Instruction::I32Const(TAG_DYNAMIC_MAP));
-    function.instruction(&Instruction::I32Store(mem32(0)));
-    function.instruction(&Instruction::LocalGet(key));
-    function.instruction(&Instruction::LocalGet(count));
-    function.instruction(&Instruction::I32Const(1));
+    function.instruction(&Instruction::LocalSet(item));
+    st(&mut function, item, 0, TAG_DYNAMIC_MAP);
+    lg(&mut function, item);
+    lg(&mut function, count);
+    ic(&mut function, 1);
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::I32Store(mem32(4)));
-    function.instruction(&Instruction::LocalGet(key));
-    function.instruction(&Instruction::LocalGet(pairs_new));
-    function.instruction(&Instruction::I64ExtendI32U);
-    function.instruction(&Instruction::I64Store(mem64(8)));
-    // the new record cell: same tag/aux, descriptor kept, region replaced
-    function.instruction(&Instruction::I32Const(16));
+    store_ptr(&mut function, item, qpairs_new);
+    // new alias items region: old copies plus a copy of the alias cell
+    lg(&mut function, count);
+    ic(&mut function, 1);
+    function.instruction(&Instruction::I32Add);
+    ic(&mut function, 4);
+    function.instruction(&Instruction::I32Shl);
     function.instruction(&Instruction::Call(plan.alloc_index));
-    function.instruction(&Instruction::LocalSet(newcell));
-    for offset in [0u32, 4] {
-        function.instruction(&Instruction::LocalGet(newcell));
-        function.instruction(&Instruction::LocalGet(0));
-        function.instruction(&Instruction::I32Load(mem32(offset)));
-        function.instruction(&Instruction::I32Store(mem32(offset)));
-    }
-    function.instruction(&Instruction::LocalGet(newcell));
-    function.instruction(&Instruction::LocalGet(0));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I64Const(-4_294_967_296));
-    function.instruction(&Instruction::I64And);
-    function.instruction(&Instruction::LocalGet(region_new));
-    function.instruction(&Instruction::I64ExtendI32U);
-    function.instruction(&Instruction::I64Or);
-    function.instruction(&Instruction::I64Store(mem64(8)));
-    function.instruction(&Instruction::LocalGet(newcell));
+    function.instruction(&Instruction::LocalSet(items_new));
+    lg(&mut function, items_new);
+    lg(&mut function, items_old);
+    lg(&mut function, count);
+    ic(&mut function, 4);
+    function.instruction(&Instruction::I32Shl);
+    function.instruction(&Instruction::MemoryCopy {
+        src_mem: 0,
+        dst_mem: 0,
+    });
+    lg(&mut function, items_new);
+    lg(&mut function, count);
+    ic(&mut function, 4);
+    function.instruction(&Instruction::I32Shl);
+    function.instruction(&Instruction::I32Add);
+    lg(&mut function, 1);
+    ic(&mut function, 16);
+    function.instruction(&Instruction::MemoryCopy {
+        src_mem: 0,
+        dst_mem: 0,
+    });
+    // new 2-cell region: plan root cell + alias registry cell
+    ic(&mut function, 32);
+    function.instruction(&Instruction::Call(plan.alloc_index));
+    function.instruction(&Instruction::LocalSet(new_region));
+    st(&mut function, new_region, 0, TAG_DYNAMIC_MAP);
+    st(&mut function, new_region, 4, 5);
+    store_ptr(&mut function, new_region, new_pairs);
+    lg(&mut function, new_region);
+    ic(&mut function, 16);
+    function.instruction(&Instruction::I32Add);
+    function.instruction(&Instruction::LocalSet(item));
+    st(&mut function, item, 0, TAG_LIST);
+    lg(&mut function, item);
+    lg(&mut function, count);
+    ic(&mut function, 1);
+    function.instruction(&Instruction::I32Add);
+    function.instruction(&Instruction::I32Store(mem32(4)));
+    store_ptr(&mut function, item, items_new);
+    // fresh Batch cell over the new region
+    ic(&mut function, 16);
+    function.instruction(&Instruction::Call(plan.alloc_index));
+    function.instruction(&Instruction::LocalSet(new_batch));
+    st(&mut function, new_batch, 0, BATCH_TAG);
+    st(&mut function, new_batch, 4, 0);
+    store_ptr(&mut function, new_batch, new_region);
+    lg(&mut function, new_batch);
     function.instruction(&Instruction::End);
     Ok(function)
 }
 
-/// `(request cell) -> response cell`: encodes the request record, calls the
-/// host `db_execute` import and wraps the answer bytes `(ptr, len)` into an
-/// opaque response cell (tag RESPONSE, aux = length, payload = pointer).
+/// `(batch cell) -> response cell`: encodes the Batch cell, calls the host
+/// `db_execute` import and wraps the packed answer `(ptr, len)` together
+/// with the request's alias registry into an opaque response cell.
 pub(crate) fn emit_db_execute_helper(
     plan: &EmissionPlan,
     import_index: u32,
@@ -516,346 +661,91 @@ pub(crate) fn emit_db_execute_helper(
     let buffer: u32 = 1;
     let length: u32 = 2;
     let cell: u32 = 3;
-    let packed: u32 = 4;
-    let mut function = Function::new([(3, ValType::I32), (1, ValType::I64)]);
+    let region: u32 = 4;
+    let packed: u32 = 5; // i64
+    let mut function = Function::new([(4, ValType::I32), (1, ValType::I64)]);
+    raise_if_tag_ne(&mut function, plan, 0, true, BATCH_TAG, 2);
+    load_low(&mut function, 0, region);
+    require_dynamic_map(&mut function, plan, region, true);
+    lg(&mut function, region);
+    function.instruction(&Instruction::I32Load(mem32(4)));
+    ic(&mut function, 5);
+    function.instruction(&Instruction::I32Ne);
+    function.instruction(&Instruction::If(BlockType::Empty));
+    raise_at(&mut function, plan, 2, plan.msg_alias, MSG_LEN);
+    end_if(&mut function);
     emit_context_init(&mut function, &bases, DB_BUFFER_BYTES);
-    function.instruction(&Instruction::I32Const(ctx as i32));
+    // lazily allocate the per-execution encoder buffer at offset 56
+    ic(&mut function, ctx as i32);
     function.instruction(&Instruction::I32Load(mem32(CONTEXT_DB_BUFFER_OFFSET)));
     function.instruction(&Instruction::LocalTee(buffer));
     function.instruction(&Instruction::I32Eqz);
     function.instruction(&Instruction::If(BlockType::Empty));
-    function.instruction(&Instruction::I32Const(DB_BUFFER_BYTES as i32));
+    ic(&mut function, DB_BUFFER_BYTES as i32);
     function.instruction(&Instruction::Call(plan.alloc_index));
     function.instruction(&Instruction::LocalSet(buffer));
-    function.instruction(&Instruction::I32Const(ctx as i32));
-    function.instruction(&Instruction::LocalGet(buffer));
+    ic(&mut function, ctx as i32);
+    lg(&mut function, buffer);
     function.instruction(&Instruction::I32Store(mem32(CONTEXT_DB_BUFFER_OFFSET)));
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::I32Const(ctx as i32));
-    function.instruction(&Instruction::LocalGet(buffer));
+    end_if(&mut function);
+    ic(&mut function, ctx as i32);
+    lg(&mut function, buffer);
     function.instruction(&Instruction::I32Store(mem32(CONTEXT_OUTPUT_PTR_OFFSET)));
     store_i32(&mut function, ctx, CONTEXT_OUTPUT_LEN_OFFSET, 0);
-    copy_cell_to_address(&mut function, bases.scratch, 0);
+    // the plan root is the first cell of the Batch region; the Batch cell itself
+    // is not encodable
+    copy_cell_to_address(&mut function, bases.scratch, region);
     // the request keeps the insertion order of its dynamic maps (`queries`)
     store_i32(&mut function, ctx, CONTEXT_KEEP_ORDER_OFFSET, 1);
-    function.instruction(&Instruction::I32Const(ctx as i32));
+    store_i32(
+        &mut function,
+        ctx,
+        CONTEXT_KEY_MODE_OFFSET,
+        KEY_MODE_PROTOCOL as u32,
+    );
+    ic(&mut function, ctx as i32);
     function.instruction(&Instruction::Call(plan.encode_index));
     store_i32(&mut function, ctx, CONTEXT_KEEP_ORDER_OFFSET, 0);
-    function.instruction(&Instruction::I32Const(ctx as i32));
+    ic(&mut function, ctx as i32);
     function.instruction(&Instruction::I32Load(mem32(CONTEXT_OUTPUT_LEN_OFFSET)));
     function.instruction(&Instruction::LocalSet(length));
-    function.instruction(&Instruction::LocalGet(buffer));
-    function.instruction(&Instruction::LocalGet(length));
+    lg(&mut function, buffer);
+    lg(&mut function, length);
     function.instruction(&Instruction::Call(import_index));
     function.instruction(&Instruction::LocalSet(packed));
-    // opaque response cell: tag RESPONSE, aux = answer length, payload = ptr
-    function.instruction(&Instruction::I32Const(16));
+    // response cell: tag RESPONSE, aux = length, payload = (alias << 32) | ptr
+    ic(&mut function, 16);
     function.instruction(&Instruction::Call(plan.alloc_index));
     function.instruction(&Instruction::LocalSet(cell));
-    function.instruction(&Instruction::LocalGet(cell));
-    function.instruction(&Instruction::I32Const(RESPONSE_TAG));
-    function.instruction(&Instruction::I32Store(mem32(0)));
-    function.instruction(&Instruction::LocalGet(cell));
-    function.instruction(&Instruction::LocalGet(packed));
+    st(&mut function, cell, 0, RESPONSE_TAG);
+    lg(&mut function, cell);
+    lg(&mut function, packed);
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::I32Store(mem32(4)));
-    function.instruction(&Instruction::LocalGet(cell));
-    function.instruction(&Instruction::LocalGet(packed));
+    lg(&mut function, cell);
+    lg(&mut function, region);
+    ic(&mut function, 16);
+    function.instruction(&Instruction::I32Add);
+    function.instruction(&Instruction::I64ExtendI32U);
+    function.instruction(&Instruction::I64Const(32));
+    function.instruction(&Instruction::I64Shl);
+    lg(&mut function, packed);
     function.instruction(&Instruction::I64Const(32));
     function.instruction(&Instruction::I64ShrU);
+    function.instruction(&Instruction::I32WrapI64);
+    function.instruction(&Instruction::I64ExtendI32U);
+    function.instruction(&Instruction::I64Or);
     function.instruction(&Instruction::I64Store(mem64(8)));
     if let Some(tx_check) = plan.tx_check_plan {
-        function.instruction(&Instruction::LocalGet(0));
-        function.instruction(&Instruction::LocalGet(cell));
+        lg(&mut function, 0);
+        lg(&mut function, cell);
         function.instruction(&Instruction::Call(tx_check.helper_index));
         function.instruction(&Instruction::LocalSet(cell));
     }
-    function.instruction(&Instruction::LocalGet(cell));
+    lg(&mut function, cell);
     if let Some(skip_check_index) = plan.skip_check_index {
         function.instruction(&Instruction::Call(skip_check_index));
     }
-    function.instruction(&Instruction::End);
-    Ok(function)
-}
-
-/// `(map cell, key ptr, key len) -> child cell pointer or 0`: scans the pairs
-/// of a decoded dynamic map for a string key.
-pub(crate) fn emit_dynmap_find_helper(plan: &EmissionPlan) -> Result<Function, EmitError> {
-    let count: u32 = 3;
-    let pairs: u32 = 4;
-    let index: u32 = 5;
-    let key: u32 = 6;
-    let mut function = Function::new([(4, ValType::I32)]);
-    function.instruction(&Instruction::LocalGet(0));
-    function.instruction(&Instruction::I32Load(mem32(4)));
-    function.instruction(&Instruction::LocalSet(count));
-    function.instruction(&Instruction::LocalGet(0));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::LocalSet(pairs));
-    function.instruction(&Instruction::I32Const(0));
-    function.instruction(&Instruction::LocalSet(index));
-    function.instruction(&Instruction::Block(BlockType::Empty));
-    function.instruction(&Instruction::Loop(BlockType::Empty));
-    function.instruction(&Instruction::LocalGet(index));
-    function.instruction(&Instruction::LocalGet(count));
-    function.instruction(&Instruction::I32GeU);
-    function.instruction(&Instruction::BrIf(1));
-    function.instruction(&Instruction::LocalGet(pairs));
-    function.instruction(&Instruction::LocalGet(index));
-    function.instruction(&Instruction::I32Const(32));
-    function.instruction(&Instruction::I32Mul);
-    function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::LocalSet(key));
-    // string key of the same length with equal bytes
-    function.instruction(&Instruction::LocalGet(key));
-    function.instruction(&Instruction::I32Load(mem32(0)));
-    function.instruction(&Instruction::I32Const(TAG_STRING));
-    function.instruction(&Instruction::I32Eq);
-    function.instruction(&Instruction::LocalGet(key));
-    function.instruction(&Instruction::I32Load(mem32(4)));
-    function.instruction(&Instruction::LocalGet(2));
-    function.instruction(&Instruction::I32Eq);
-    function.instruction(&Instruction::I32And);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    function.instruction(&Instruction::LocalGet(1));
-    function.instruction(&Instruction::LocalGet(2));
-    function.instruction(&Instruction::LocalGet(key));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::LocalGet(2));
-    function.instruction(&Instruction::Call(plan.compare_index));
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    function.instruction(&Instruction::LocalGet(key));
-    function.instruction(&Instruction::I32Const(16));
-    function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::Return);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(index));
-    function.instruction(&Instruction::I32Const(1));
-    function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::LocalSet(index));
-    function.instruction(&Instruction::Br(0));
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::I32Const(0));
-    function.instruction(&Instruction::End);
-    Ok(function)
-}
-
-/// `(response cell, alias cell) -> i64? cell`: projects response statistics.
-pub(crate) fn emit_response_affected_helper(
-    plan: &EmissionPlan,
-    find: u32,
-) -> Result<Function, EmitError> {
-    let bases = plan.wrapper_bases();
-    let ctx = bases.context;
-    let alias_ptr: u32 = 2;
-    let alias_len: u32 = 3;
-    let found: u32 = 4;
-    let result: u32 = 5;
-    let mut function = Function::new([(4, ValType::I32)]);
-    function.instruction(&Instruction::LocalGet(1));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::LocalSet(alias_ptr));
-    function.instruction(&Instruction::LocalGet(1));
-    function.instruction(&Instruction::I32Load(mem32(4)));
-    function.instruction(&Instruction::LocalSet(alias_len));
-    emit_context_init(&mut function, &bases, bases.output_cap);
-    function.instruction(&Instruction::I32Const(ctx as i32));
-    function.instruction(&Instruction::LocalGet(0));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::I32Store(mem32(CONTEXT_INPUT_PTR_OFFSET)));
-    function.instruction(&Instruction::I32Const(ctx as i32));
-    function.instruction(&Instruction::LocalGet(0));
-    function.instruction(&Instruction::I32Load(mem32(4)));
-    function.instruction(&Instruction::I32Store(mem32(CONTEXT_INPUT_LEN_OFFSET)));
-    function.instruction(&Instruction::I32Const(ctx as i32));
-    function.instruction(&Instruction::Call(plan.decode_index));
-    require_dynamic_map(&mut function, plan, bases.scratch, false);
-    function.instruction(&Instruction::I32Const(bases.scratch as i32));
-    function.instruction(&Instruction::I32Const(plan.key_results as i32));
-    function.instruction(&Instruction::I32Const(RESULTS_KEY_LEN as i32));
-    function.instruction(&Instruction::Call(find));
-    function.instruction(&Instruction::LocalTee(found));
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-    require_dynamic_map(&mut function, plan, found, true);
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::LocalGet(alias_ptr));
-    function.instruction(&Instruction::LocalGet(alias_len));
-    function.instruction(&Instruction::Call(find));
-    function.instruction(&Instruction::LocalTee(found));
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
-    function.instruction(&Instruction::I32Const(bases.null as i32));
-    function.instruction(&Instruction::Else);
-    require_dynamic_map(&mut function, plan, found, true);
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::I32Const(plan.key_stats as i32));
-    function.instruction(&Instruction::I32Const(STATS_KEY_LEN as i32));
-    function.instruction(&Instruction::Call(find));
-    function.instruction(&Instruction::LocalTee(found));
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-    require_dynamic_map(&mut function, plan, found, true);
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::I32Const(plan.key_records_scanned as i32));
-    function.instruction(&Instruction::I32Const(RECORDS_SCANNED_KEY_LEN as i32));
-    function.instruction(&Instruction::Call(find));
-    function.instruction(&Instruction::LocalTee(found));
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::I32Load(mem32(0)));
-    function.instruction(&Instruction::I32Const(TAG_I64));
-    function.instruction(&Instruction::I32Ne);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::I32Load(mem32(4)));
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I64Const(0));
-    function.instruction(&Instruction::I64LtS);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::I32Const(16));
-    function.instruction(&Instruction::Call(plan.alloc_index));
-    function.instruction(&Instruction::LocalSet(result));
-    function.instruction(&Instruction::LocalGet(result));
-    function.instruction(&Instruction::I32Const(TAG_I64));
-    function.instruction(&Instruction::I32Store(mem32(0)));
-    function.instruction(&Instruction::LocalGet(result));
-    function.instruction(&Instruction::I32Const(0));
-    function.instruction(&Instruction::I32Store(mem32(4)));
-    function.instruction(&Instruction::LocalGet(result));
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I64Store(mem64(8)));
-    function.instruction(&Instruction::LocalGet(result));
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::End);
-    Ok(function)
-}
-
-fn require_dynamic_map(function: &mut Function, plan: &EmissionPlan, cell: u32, is_local: bool) {
-    if is_local {
-        function.instruction(&Instruction::LocalGet(cell));
-    } else {
-        function.instruction(&Instruction::I32Const(cell as i32));
-    }
-    function.instruction(&Instruction::I32Load(mem32(0)));
-    function.instruction(&Instruction::I32Const(TAG_DYNAMIC_MAP));
-    function.instruction(&Instruction::I32Ne);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-}
-/// `(response cell, alias cell) -> records list cell or the null cell`:
-/// decodes the raw answer and walks `results -> alias -> records`; a missing
-/// `results` map, a non-map level or a missing `records` list is a codec
-/// failure (kind 3), a missing alias reads as null.
-pub(crate) fn emit_response_get_helper(
-    plan: &EmissionPlan,
-    find_index: u32,
-) -> Result<Function, EmitError> {
-    let bases = plan.wrapper_bases();
-    let ctx = bases.context;
-    let aptr: u32 = 2;
-    let alen: u32 = 3;
-    let found: u32 = 4;
-    let mut function = Function::new([(3, ValType::I32)]);
-    function.instruction(&Instruction::LocalGet(1));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::LocalSet(aptr));
-    function.instruction(&Instruction::LocalGet(1));
-    function.instruction(&Instruction::I32Load(mem32(4)));
-    function.instruction(&Instruction::LocalSet(alen));
-    emit_context_init(&mut function, &bases, bases.output_cap);
-    function.instruction(&Instruction::I32Const(ctx as i32));
-    function.instruction(&Instruction::LocalGet(0));
-    function.instruction(&Instruction::I64Load(mem64(8)));
-    function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::I32Store(mem32(CONTEXT_INPUT_PTR_OFFSET)));
-    function.instruction(&Instruction::I32Const(ctx as i32));
-    function.instruction(&Instruction::LocalGet(0));
-    function.instruction(&Instruction::I32Load(mem32(4)));
-    function.instruction(&Instruction::I32Store(mem32(CONTEXT_INPUT_LEN_OFFSET)));
-    function.instruction(&Instruction::I32Const(ctx as i32));
-    function.instruction(&Instruction::Call(plan.decode_index));
-    // root must be a map
-    function.instruction(&Instruction::I32Const(bases.scratch as i32));
-    function.instruction(&Instruction::I32Load(mem32(0)));
-    function.instruction(&Instruction::I32Const(TAG_DYNAMIC_MAP));
-    function.instruction(&Instruction::I32Ne);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-    // results = root["results"]
-    function.instruction(&Instruction::I32Const(bases.scratch as i32));
-    function.instruction(&Instruction::I32Const(plan.key_results as i32));
-    function.instruction(&Instruction::I32Const(RESULTS_KEY_LEN as i32));
-    function.instruction(&Instruction::Call(find_index));
-    function.instruction(&Instruction::LocalTee(found));
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::I32Load(mem32(0)));
-    function.instruction(&Instruction::I32Const(TAG_DYNAMIC_MAP));
-    function.instruction(&Instruction::I32Ne);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-    // entry = results[alias]; absent alias is null
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::LocalGet(aptr));
-    function.instruction(&Instruction::LocalGet(alen));
-    function.instruction(&Instruction::Call(find_index));
-    function.instruction(&Instruction::LocalTee(found));
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
-    function.instruction(&Instruction::I32Const(bases.null as i32));
-    function.instruction(&Instruction::Else);
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::I32Load(mem32(0)));
-    function.instruction(&Instruction::I32Const(TAG_DYNAMIC_MAP));
-    function.instruction(&Instruction::I32Ne);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-    // records = entry["records"]
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::I32Const(plan.key_records as i32));
-    function.instruction(&Instruction::I32Const(RECORDS_KEY_LEN as i32));
-    function.instruction(&Instruction::Call(find_index));
-    function.instruction(&Instruction::LocalTee(found));
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::If(BlockType::Empty));
-    raise_with(&mut function, plan, 3, plan.msg_arg, 3);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(found));
-    function.instruction(&Instruction::End);
     function.instruction(&Instruction::End);
     Ok(function)
 }

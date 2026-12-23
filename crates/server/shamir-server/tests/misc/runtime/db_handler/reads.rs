@@ -1,18 +1,19 @@
 //! Multi-record reads with filter/order/limit and multi-query batches
 //! chained through `$query` references.
 
-use shamir_types::mpack;
-
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::FieldResolver;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::upsert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::{OpSlot, QueryRecord};
+use shamir_query_types::write::DVal;
 
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_server::db_handler::{DbResponse, ShamirDbHandler};
 
-use super::common::{decode, encode, execute_built, make_db_with_table, user_session};
+use super::common::{decode, encode, execute_built, make_db_with_table, repo_scope, user_session};
 
 // --------------------------------------------------------------------------
 // Multi-record read with WHERE + ORDER BY + LIMIT — confirm nothing is
@@ -22,48 +23,32 @@ use super::common::{decode, encode, execute_built, make_db_with_table, user_sess
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_with_filter_order_limit_returns_full_payload() {
     let shamir = make_db_with_table("prod", "main", "items").await;
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = user_session();
 
     // Seed 5 records via Set ops in a single batch.
+    let (resolver, scope) = repo_scope(&shamir, "prod", "main", &["id", "qty"]).await;
+    let qty_id = resolver.field("qty").expect("qty resolves");
     let mut b = Batch::new();
-    b.id("seed");
+    b.id(1);
+    b.scopes([scope.clone()]);
     b.return_only(std::iter::empty::<String>());
-    b.try_upsert(
-        "s1",
-        upsert("items")
-            .key(mpack!({"id": "a"}))
-            .value(doc! { "id" => "a", "qty" => 3 }),
-    )
-    .unwrap();
-    b.try_upsert(
-        "s2",
-        upsert("items")
-            .key(mpack!({"id": "b"}))
-            .value(doc! { "id" => "b", "qty" => 1 }),
-    )
-    .unwrap();
-    b.try_upsert(
-        "s3",
-        upsert("items")
-            .key(mpack!({"id": "c"}))
-            .value(doc! { "id" => "c", "qty" => 4 }),
-    )
-    .unwrap();
-    b.try_upsert(
-        "s4",
-        upsert("items")
-            .key(mpack!({"id": "d"}))
-            .value(doc! { "id" => "d", "qty" => 1 }),
-    )
-    .unwrap();
-    b.try_upsert(
-        "s5",
-        upsert("items")
-            .key(mpack!({"id": "e"}))
-            .value(doc! { "id" => "e", "qty" => 5 }),
-    )
-    .unwrap();
+    for (alias, key, qty) in [
+        ("s1", "a", 3),
+        ("s2", "b", 1),
+        ("s3", "c", 4),
+        ("s4", "d", 1),
+        ("s5", "e", 5),
+    ] {
+        b.try_upsert(
+            alias,
+            upsert("items")
+                .scoped(resolver.clone())
+                .key(doc! { "id" => key })
+                .value(doc! { "id" => key, "qty" => qty }),
+        )
+        .unwrap();
+    }
     let seed = execute_built("prod", b.build());
     let _ = handler
         .handle(
@@ -76,15 +61,15 @@ async fn read_with_filter_order_limit_returns_full_payload() {
 
     // Query: qty >= 3, ordered by qty DESC, limit 2.
     let mut b = Batch::new();
-    b.id("rd");
-    b.query(
-        "top",
-        Query::from("items")
-            .where_gte("qty", 3)
-            .order_by_desc("qty")
-            .limit(2)
-            .offset(0),
-    );
+    b.id(2);
+    b.scopes([scope.clone()]);
+    let q = Query::from("items")
+        .with_scope(resolver.clone())
+        .where_gte("qty", 3)
+        .order_by_desc("qty")
+        .limit(2)
+        .offset(0);
+    let h = b.try_query("top", q).expect("query registers");
     let read = execute_built("prod", b.build());
     let res = decode(
         &handler
@@ -101,12 +86,22 @@ async fn read_with_filter_order_limit_returns_full_payload() {
         other => panic!("expected Batch, got {:?}", other),
     };
 
-    let qr = resp.results.get("top").expect("top result present");
+    let qr = resp
+        .results
+        .get(&OpSlot(h.slot()))
+        .expect("top result present");
     assert_eq!(qr.records.len(), 2, "limit=2 should yield exactly 2 rows");
 
     // ORDER BY qty DESC over {3,4,5} → top two are 5 then 4.
-    assert_eq!(qr.records[0].get_value_i64("qty"), Some(5));
-    assert_eq!(qr.records[1].get_value_i64("qty"), Some(4));
+    let qty_of = |record: &QueryRecord| match record {
+        QueryRecord::Full(DVal::Map(row), _) => match row.get(&qty_id) {
+            Some(DVal::Int(value)) => *value,
+            other => panic!("qty value is {other:?}"),
+        },
+        other => panic!("expected numeric full row, got {other:?}"),
+    };
+    assert_eq!(qty_of(&qr.records[0]), 5);
+    assert_eq!(qty_of(&qr.records[1]), 4);
 
     // Stats and pagination metadata flow through.
     assert!(qr.stats.is_some(), "stats should be returned");
@@ -135,45 +130,53 @@ async fn multi_query_batch_with_query_reference() {
         let db = shamir.get_db("prod").expect("prod db");
         db.create_table("main", "orders").await.expect("add orders");
     }
-    let handler = ShamirDbHandler::new(shamir);
+    let handler = ShamirDbHandler::new(shamir.clone());
     let session = user_session();
 
     // Seed users + orders.
+    let (resolver, scope) =
+        repo_scope(&shamir, "prod", "main", &["id", "name", "user_id", "amt"]).await;
     let mut b = Batch::new();
-    b.id("seed");
+    b.id(1);
+    b.scopes([scope.clone()]);
     b.return_only(std::iter::empty::<String>());
     b.try_upsert(
         "u1",
         upsert("users")
-            .key(mpack!({"id": 1}))
+            .scoped(resolver.clone())
+            .key(doc! { "id" => 1 })
             .value(doc! { "id" => 1, "name" => "alice" }),
     )
     .unwrap();
     b.try_upsert(
         "u2",
         upsert("users")
-            .key(mpack!({"id": 2}))
+            .scoped(resolver.clone())
+            .key(doc! { "id" => 2 })
             .value(doc! { "id" => 2, "name" => "bob" }),
     )
     .unwrap();
     b.try_upsert(
         "o1",
         upsert("orders")
-            .key(mpack!({"id": 100}))
+            .scoped(resolver.clone())
+            .key(doc! { "id" => 100 })
             .value(doc! { "id" => 100, "user_id" => 1, "amt" => 9 }),
     )
     .unwrap();
     b.try_upsert(
         "o2",
         upsert("orders")
-            .key(mpack!({"id": 101}))
+            .scoped(resolver.clone())
+            .key(doc! { "id" => 101 })
             .value(doc! { "id" => 101, "user_id" => 1, "amt" => 4 }),
     )
     .unwrap();
     b.try_upsert(
         "o3",
         upsert("orders")
-            .key(mpack!({"id": 102}))
+            .scoped(resolver.clone())
+            .key(doc! { "id" => 102 })
             .value(doc! { "id" => 102, "user_id" => 2, "amt" => 7 }),
     )
     .unwrap();
@@ -190,12 +193,32 @@ async fn multi_query_batch_with_query_reference() {
     // alice's orders: read user, then read orders WHERE user_id = $query
     // reference into the first result.
     let mut b = Batch::new();
-    b.id("chained");
-    let user_h = b.query("user", Query::from("users").where_eq("name", "alice"));
-    b.query(
+    b.id(2);
+    b.scopes([scope.clone()]);
+    let user_h = b
+        .try_query(
+            "user",
+            Query::from("users")
+                .with_scope(resolver.clone())
+                .where_eq("name", "alice"),
+        )
+        .expect("user query registers");
+    let user_id = user_h
+        .first()
+        .field(
+            resolver.as_ref(),
+            [shamir_query_builder::val::NavStepInput::Key(
+                "id".to_string(),
+            )],
+        )
+        .expect("query ref field");
+    b.try_query(
         "user_orders",
-        Query::from("orders").where_eq("user_id", user_h.first().field("id")),
-    );
+        Query::from("orders")
+            .with_scope(resolver.clone())
+            .where_eq("user_id", user_id),
+    )
+    .expect("orders query registers");
     let chained = execute_built("prod", b.build());
     let res = decode(
         &handler
@@ -213,9 +236,9 @@ async fn multi_query_batch_with_query_reference() {
     };
 
     // Both aliases are returned.
-    let user = resp.results.get("user").expect("user result");
+    let user = resp.results.get(&OpSlot(0)).expect("user result");
     assert_eq!(user.records.len(), 1, "alice exists once");
-    let orders = resp.results.get("user_orders").expect("orders result");
+    let orders = resp.results.get(&OpSlot(1)).expect("orders result");
     assert_eq!(orders.records.len(), 2, "alice has 2 orders");
 
     // Execution plan must show that `user_orders` is in a later stage than
@@ -223,12 +246,12 @@ async fn multi_query_batch_with_query_reference() {
     let user_stage = resp
         .execution_plan
         .iter()
-        .position(|stage| stage.iter().any(|a| a == "user"))
+        .position(|stage| stage.contains(&OpSlot(0)))
         .expect("user in plan");
     let orders_stage = resp
         .execution_plan
         .iter()
-        .position(|stage| stage.iter().any(|a| a == "user_orders"))
+        .position(|stage| stage.contains(&OpSlot(1)))
         .expect("user_orders in plan");
     assert!(
         orders_stage > user_stage,

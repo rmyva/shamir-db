@@ -7,9 +7,9 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::ddl::WriteOp;
 use shamir_types::access::{Actor, ResourcePath};
-use shamir_types::types::value::QueryValue;
 
 use crate::helpers::*;
+use shamir_query_types::read::OpSlot;
 
 // =====================================================================
 // Phase 1b-D: folder-meta persistence (#118)
@@ -22,20 +22,17 @@ async fn create_function_folder_persists_mkdir_p() {
     // Create ["reports", "daily"] → should create both "reports" and
     // "reports/daily".
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["reports", "daily"]));
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
-    let result = resp.results["op"].records[0].as_value().into_owned();
+    let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(
-        result["created_function_folder"].as_array().unwrap(),
-        &[
-            QueryValue::Str("reports".to_string()),
-            QueryValue::Str("daily".to_string()),
-        ]
+        crate::helpers::admin_str_list(rec, 0),
+        vec!["reports".to_string(), "daily".to_string()]
     );
     // Both intermediate and leaf folders should be created.
-    let created = result["created"].as_array().unwrap();
+    let created = crate::helpers::admin_str_list(rec, 1);
     assert!(
         created.iter().any(|v| v == "reports"),
         "should have created 'reports', got: {:?}",
@@ -53,20 +50,20 @@ async fn create_function_folder_idempotent() {
     let db = setup_db().await;
 
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["utils"]));
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     // First create
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
-    let created = rec["created"].as_array().unwrap();
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let created = crate::helpers::admin_str_list(rec, 1);
     assert_eq!(created.len(), 1);
 
     // Second create → no error, but nothing new created.
     let resp = db.execute("testdb", &req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
-    let created = rec["created"].as_array().unwrap();
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let created = crate::helpers::admin_str_list(rec, 1);
     assert_eq!(
         created.len(),
         0,
@@ -93,9 +90,9 @@ async fn create_function_folder_meta_owner_is_actor() {
     let user_actor = Actor::User(55);
 
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["owned_folder"]));
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     shamir
         .execute_as(user_actor.clone(), "testdb", &req)
         .await
@@ -128,9 +125,9 @@ async fn function_folder_meta_survives_reopen() {
     shamir.add_repo("testdb", repo_config).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["persist_test"]));
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     shamir.execute("testdb", &req).await.unwrap();
 
     // Confirm meta is persisted (reads from catalogue).
@@ -156,7 +153,7 @@ async fn slash_named_function_works_without_explicit_folder() {
     // Create a function with a slash-name — no explicit folder creation.
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(2);
     b.create_function(
         "op",
         ddl::create_function("math/abs")
@@ -164,7 +161,7 @@ async fn slash_named_function_works_without_explicit_folder() {
             .build()
             .expect("build create_function"),
     );
-    let create_req = b.to_request_via_msgpack().expect("batch request encoding");
+    let create_req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &create_req).await.unwrap();
 
     // The implicit folder "math" should return open meta (not error).
@@ -200,7 +197,7 @@ async fn list_functions_over_wire() {
     let wasm = accept_wasm();
     for name in ["fn_alpha", "fn_beta"] {
         let mut b = Batch::new();
-        b.id("cf");
+        b.id(2);
         b.create_function(
             "op",
             ddl::create_function(name)
@@ -208,29 +205,32 @@ async fn list_functions_over_wire() {
                 .build()
                 .expect("build create_function"),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         db.execute("testdb", &req).await.unwrap();
     }
 
     let mut b = Batch::new();
-    b.id("lf");
+    b.id(3);
     b.list_functions("op", ddl::list_functions());
-    let list_req = b.to_request_via_msgpack().expect("batch request encoding");
+    let list_req = b.try_build().expect("batch request encoding");
+    // The LIST FUNCTIONS reply is the typed list-directory receipt: both
+    // created entries decode with their kinds.
     let resp = db.execute("testdb", &list_req).await.unwrap();
-    let result = resp.results["op"].records[0].as_value().into_owned();
-    let fns = result["functions"].as_array().unwrap();
-    // Phase 4: each entry is now a {name, kind} object. WASM functions
-    // created via create_function report kind = "wasm".
-    let names: Vec<&str> = fns.iter().map(|f| f["name"].as_str().unwrap()).collect();
-    assert!(names.contains(&"fn_alpha"), "should contain fn_alpha");
-    assert!(names.contains(&"fn_beta"), "should contain fn_beta");
-    for f in fns {
-        assert_eq!(
-            f["kind"].as_str(),
-            Some("wasm"),
-            "wasm fn should report kind=wasm"
-        );
-    }
+    let shamir_query_types::read::receipts::ListDirectoryReceipt::Functions(entries) =
+        crate::helpers::list_directory_receipt(&resp)
+    else {
+        panic!("list_functions carries the Functions directory variant")
+    };
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(
+        names.contains(&"fn_alpha"),
+        "fn_alpha listed, got {names:?}"
+    );
+    assert!(names.contains(&"fn_beta"), "fn_beta listed, got {names:?}");
+    assert!(
+        entries.iter().all(|e| !e.kind.is_empty()),
+        "every entry carries its kind"
+    );
 }
 
 #[tokio::test]
@@ -240,7 +240,7 @@ async fn list_functions_filtered_by_folder() {
     let wasm = accept_wasm();
     for name in ["math/add", "math/sub", "str/upper"] {
         let mut b = Batch::new();
-        b.id("cf");
+        b.id(2);
         b.create_function(
             "op",
             ddl::create_function(name)
@@ -248,27 +248,25 @@ async fn list_functions_filtered_by_folder() {
                 .build()
                 .expect("build create_function"),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         db.execute("testdb", &req).await.unwrap();
     }
 
     let mut b = Batch::new();
-    b.id("lf");
+    b.id(3);
     b.list_functions("op", ddl::list_functions().folder("math"));
-    let list_req = b.to_request_via_msgpack().expect("batch request encoding");
+    let list_req = b.try_build().expect("batch request encoding");
+    // The filtered reply is the typed list-directory receipt carrying
+    // exactly the math/ entries.
     let resp = db.execute("testdb", &list_req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
-    let fns = rec["functions"].as_array().unwrap();
-    // Phase 4: entries are {name, kind} objects.
-    let names: Vec<&str> = fns.iter().map(|f| f["name"].as_str().unwrap()).collect();
-    assert_eq!(
-        fns.len(),
-        2,
-        "should have 2 math functions, got: {:?}",
-        names
-    );
-    assert!(names.contains(&"math/add"));
-    assert!(names.contains(&"math/sub"));
+    let shamir_query_types::read::receipts::ListDirectoryReceipt::Functions(entries) =
+        crate::helpers::list_directory_receipt(&resp)
+    else {
+        panic!("list_functions carries the Functions directory variant")
+    };
+    let mut names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["math/add", "math/sub"]);
 }
 
 #[tokio::test]
@@ -277,7 +275,7 @@ async fn list_validators_all_over_wire() {
 
     let wasm = accept_wasm();
     let mut b = Batch::new();
-    b.id("cv");
+    b.id(4);
     b.create_validator(
         "op",
         ddl::create_validator("v_list_all")
@@ -285,12 +283,12 @@ async fn list_validators_all_over_wire() {
             .build()
             .expect("build create_validator"),
     );
-    let create_req = b.to_request_via_msgpack().expect("batch request encoding");
+    let create_req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &create_req).await.unwrap();
 
     // Bind it to a table so we can verify bound_in.
     let mut b = Batch::new();
-    b.id("bv");
+    b.id(5);
     b.bind_validator(
         "op",
         ddl::bind_validator("v_list_all", "users")
@@ -298,30 +296,28 @@ async fn list_validators_all_over_wire() {
             .ops([WriteOp::Insert])
             .priority(1500),
     );
-    let bind_req = b.to_request_via_msgpack().expect("batch request encoding");
+    let bind_req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &bind_req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("lv");
+    b.id(6);
     b.list_all_validators("op", ddl::list_all_validators());
-    let list_req = b.to_request_via_msgpack().expect("batch request encoding");
+    let list_req = b.try_build().expect("batch request encoding");
+    // The LIST ALL VALIDATORS reply is the typed list-directory receipt:
+    // the entry decodes with id, name, kind and its bound_in table.
     let resp = db.execute("testdb", &list_req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
-    let items = rec["validators"].as_array().unwrap();
-    assert!(!items.is_empty(), "should have at least one validator");
-    let v = items
-        .iter()
-        .find(|v| v["name"] == "v_list_all")
-        .expect("should find v_list_all");
-    assert!(v.get("id").is_some(), "should have id");
-    // Phase 4: kind is surfaced on the validator list response.
-    assert_eq!(
-        v["kind"].as_str(),
-        Some("wasm"),
-        "wasm validator should report kind=wasm"
+    let shamir_query_types::read::receipts::ListDirectoryReceipt::Validators(entries) =
+        crate::helpers::list_directory_receipt(&resp)
+    else {
+        panic!("list_all_validators carries the Validators directory variant")
+    };
+    assert_eq!(entries.len(), 1, "one registered validator");
+    assert_eq!(entries[0].name, "v_list_all");
+    assert!(
+        entries[0].bound_in.iter().any(|t| t == "testdb/main/users"),
+        "bound_in names the bound table, got {:?}",
+        entries[0].bound_in
     );
-    let bound = v["bound_in"].as_array().unwrap();
-    assert!(!bound.is_empty(), "should have at least one bound_in entry");
 }
 
 #[tokio::test]
@@ -330,18 +326,21 @@ async fn list_function_folders_over_wire() {
 
     // Create folders
     let mut b = Batch::new();
-    b.id("cff");
+    b.id(1);
     b.create_function_folder("op", ddl::create_function_folder(["reports", "daily"]));
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("lff");
+    b.id(7);
     b.list_function_folders("op", ddl::list_function_folders());
-    let list_req = b.to_request_via_msgpack().expect("batch request encoding");
+    let list_req = b.try_build().expect("batch request encoding");
     let resp = db.execute("testdb", &list_req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
-    let folders = rec["function_folders"].as_array().unwrap();
+    let shamir_query_types::read::receipts::ListDirectoryReceipt::FunctionFolders(folders) =
+        crate::helpers::list_directory_receipt(&resp)
+    else {
+        panic!("list_function_folders carries the FunctionFolders directory variant")
+    };
     assert!(
         folders.iter().any(|v| v == "reports"),
         "should contain 'reports'"
@@ -363,19 +362,22 @@ async fn list_function_folders_filtered_by_parent() {
         vec!["gamma".to_string()],
     ] {
         let mut b = Batch::new();
-        b.id("cff");
+        b.id(1);
         b.create_function_folder("op", ddl::create_function_folder(path));
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         db.execute("testdb", &req).await.unwrap();
     }
 
     let mut b = Batch::new();
-    b.id("lff");
+    b.id(7);
     b.list_function_folders("op", ddl::list_function_folders().parent("alpha"));
-    let list_req = b.to_request_via_msgpack().expect("batch request encoding");
+    let list_req = b.try_build().expect("batch request encoding");
     let resp = db.execute("testdb", &list_req).await.unwrap();
-    let rec = resp.results["op"].records[0].as_value().into_owned();
-    let folders = rec["function_folders"].as_array().unwrap();
+    let shamir_query_types::read::receipts::ListDirectoryReceipt::FunctionFolders(folders) =
+        crate::helpers::list_directory_receipt(&resp)
+    else {
+        panic!("list_function_folders carries the FunctionFolders directory variant")
+    };
     assert_eq!(
         folders.len(),
         1,

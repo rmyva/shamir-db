@@ -77,11 +77,9 @@ where
     let (mut tx, _guard) = Box::pin(begin_implicit_batch_tx(repo, actor, alias)).await?;
 
     // Stage the write into the tx. On error drop tx/_guard = RAII abort.
-    let wr = stage(&mut tx).await.map_err(|e| BatchError::QueryError {
-        alias: alias.to_string(),
-        message: e.to_string(),
-        code: e.code().map(str::to_owned),
-    })?;
+    let wr = stage(&mut tx)
+        .await
+        .map_err(|e| crate::query::batch::query_runner::write_error(alias, &e))?;
 
     // Commit — folds everything into one WalEntryV2 / one commit_version.
     Box::pin(commit_implicit_batch_tx(repo, tx, alias)).await?;

@@ -1,32 +1,37 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::super::super::bridge::bridge_task;
 use super::super::super::registry::SubscriptionRegistry;
 use super::pausing_sink::PausingSink;
 use super::quarantine_termination_tests::{bridge_database, quarantine, write_user};
 use crate::subscriptions::tests::bridge::bridge_snapshot_cut_tests::{Hook, HOOK};
-use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
 use shamir_connect::server::conn_services::{PushRejected, PushSink};
 use shamir_db::access::Actor;
 use shamir_query_builder::batch::subscribe::SourceBuilder;
 use shamir_query_types::batch::BatchLimits;
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
+use shamir_query_types::subscription_wire::{decode_push, PushKind, SubscriptionPush};
 use tokio::sync::mpsc;
 
-struct RecordingSink(mpsc::Sender<PushEnvelope>);
+struct RecordingSink(mpsc::Sender<SubscriptionPush>);
 
 impl PushSink for RecordingSink {
     fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
         self.0
-            .try_send(rmp_serde::from_slice(&frame).unwrap())
+            .try_send(decode_push(&frame).unwrap())
             .map_err(|_| PushRejected)
     }
 }
 
 #[tokio::test]
 async fn event_page_read_before_flip_is_discarded_after_resume() {
-    let db = bridge_database().await;
-    write_user(&db, "seed").await;
+    let db = tokio::time::timeout(Duration::from_secs(30), bridge_database())
+        .await
+        .expect("bridge_database timed out");
+    tokio::time::timeout(Duration::from_secs(30), write_user(&db, "seed"))
+        .await
+        .expect("seed write_user timed out");
     let registry = Arc::new(SubscriptionRegistry::new());
     registry.try_reserve().unwrap();
     registry.reserve_pending(7);
@@ -57,22 +62,47 @@ async fn event_page_read_before_flip_is_discarded_after_resume() {
         )
         .await;
     });
-    assert_eq!(observed.recv().await.unwrap().push, PushKind::Event);
-    assert_eq!(observed.recv().await.unwrap().push, PushKind::Ready);
-    write_user(&db, "paused-page").await;
-    page_entered.await;
-    quarantine(&db).await;
+    let first = tokio::time::timeout(Duration::from_secs(30), observed.recv())
+        .await
+        .expect("snapshot Event frame timed out")
+        .unwrap();
+    assert_eq!(first.kind, PushKind::Event);
+    let ready = tokio::time::timeout(Duration::from_secs(30), observed.recv())
+        .await
+        .expect("Ready frame timed out")
+        .unwrap();
+    assert_eq!(ready.kind, PushKind::Ready);
+    tokio::time::timeout(Duration::from_secs(30), write_user(&db, "paused-page"))
+        .await
+        .expect("paused-page write_user timed out");
+    tokio::time::timeout(Duration::from_secs(30), page_entered.as_mut())
+        .await
+        .expect("page hook entry timed out");
+    tokio::time::timeout(Duration::from_secs(30), quarantine(&db))
+        .await
+        .expect("quarantine setup timed out");
     hook.release.notify_one();
-    assert_eq!(observed.recv().await.unwrap().push, PushKind::Closed);
+    let closed = tokio::time::timeout(Duration::from_secs(30), observed.recv())
+        .await
+        .expect("Closed frame timed out")
+        .unwrap();
+    assert_eq!(closed.kind, PushKind::Closed);
     assert!(observed.try_recv().is_err());
-    bridge.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), bridge)
+        .await
+        .expect("bridge task exit timed out")
+        .unwrap();
     assert_eq!(registry.count(), 0);
 }
 
 #[tokio::test]
 async fn bridge_is_revoked_while_event_retries_backpressure() {
-    let db = bridge_database().await;
-    write_user(&db, "seed").await;
+    let db = tokio::time::timeout(Duration::from_secs(30), bridge_database())
+        .await
+        .expect("bridge_database timed out");
+    tokio::time::timeout(Duration::from_secs(30), write_user(&db, "seed"))
+        .await
+        .expect("seed write_user timed out");
     let (frames, mut observed) = mpsc::channel(32);
     let sink = PausingSink::new(frames);
     let entered = sink.entered.notified();
@@ -95,16 +125,37 @@ async fn bridge_is_revoked_while_event_retries_backpressure() {
         BatchLimits::default(),
         bridge_registry,
     ));
-    assert_eq!(observed.recv().await.unwrap().push, PushKind::Event);
-    assert_eq!(observed.recv().await.unwrap().push, PushKind::Ready);
-    write_user(&db, "blocked-event").await;
-    entered.await;
-    quarantine(&db).await;
+    let first = tokio::time::timeout(Duration::from_secs(30), observed.recv())
+        .await
+        .expect("snapshot Event frame timed out")
+        .unwrap();
+    assert_eq!(first.kind, PushKind::Event);
+    let ready = tokio::time::timeout(Duration::from_secs(30), observed.recv())
+        .await
+        .expect("Ready frame timed out")
+        .unwrap();
+    assert_eq!(ready.kind, PushKind::Ready);
+    tokio::time::timeout(Duration::from_secs(30), write_user(&db, "blocked-event"))
+        .await
+        .expect("blocked-event write_user timed out");
+    tokio::time::timeout(Duration::from_secs(30), entered.as_mut())
+        .await
+        .expect("backpressure hook entry timed out");
+    tokio::time::timeout(Duration::from_secs(30), quarantine(&db))
+        .await
+        .expect("quarantine setup timed out");
     sink.allow_after_revoke
         .store(true, std::sync::atomic::Ordering::Release);
-    assert_eq!(observed.recv().await.unwrap().push, PushKind::Closed);
+    let closed = tokio::time::timeout(Duration::from_secs(30), observed.recv())
+        .await
+        .expect("Closed frame timed out")
+        .unwrap();
+    assert_eq!(closed.kind, PushKind::Closed);
     assert!(observed.try_recv().is_err());
-    bridge.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), bridge)
+        .await
+        .expect("bridge task exit timed out")
+        .unwrap();
     assert_eq!(registry.count(), 0);
 }
 
@@ -145,7 +196,7 @@ async fn materialized_snapshot_read_cannot_deliver_after_flip() {
     snapshot_entered.await;
     quarantine(&db).await;
     hook.release.notify_one();
-    assert_eq!(observed.recv().await.unwrap().push, PushKind::Closed);
+    assert_eq!(observed.recv().await.unwrap().kind, PushKind::Closed);
     assert!(observed.try_recv().is_err());
     bridge.await.unwrap();
     assert_eq!(registry.count(), 0);

@@ -1,0 +1,42 @@
+# 466 - SW2 repair: the Rust client must keep the checked subscription grant and give it to the caller (task #2263, under #2029)
+
+Strategy: ONE executor, do the work yourself (no sub-agents, wait on nothing). Own worktree and branch `sw2-fix-grants-2210`, based on `batch-n-2210` (the third wire batch, not yet landed; it contains the Rust client reader and mux of lane SW2, the shared wire contract of lane SW1 and the research report below). The orchestrator gates, commits and pushes. Nothing may be built or tested. Default behavior (Named request codec) must stay byte-identical.
+
+## What and why
+
+Research report `docs/dev-artifacts/reports/2026-12-13-live-matrix.md`, section 4 "two broken joins", item 2 (read it in full, plus sections 3 and 6), confirmed by the orchestrator reading `crates/client/shamir-client/src/client/api/codec.rs`:
+
+`decode_db_response_checked(body, expected)` calls `check_reply_slots(body, expected)?` (which returns the CHECKED grants: `Vec<CheckedGrant>` with the unsigned ids), discards that vector, and then generic-decodes the ORIGINAL bytes. `QueryResult.value` is `Option<QueryValue>` with String map keys, so a numeric-opt-in public client that subscribes gets nothing usable from `execute`: the checked unsigned id never reaches `subscribe_push(u64)`, and the generic decode of a typed grant union does not produce the legacy named marker. The reader's unit oracle (`subscription/tests/grant_reader_tests.rs`) calls the private checker directly, so this join was never tested. Both receive paths (`api/request.rs` about lines 655-671 and the execute path in `api/request/execute.rs`) go through the same discarding step.
+
+## Deliver
+
+- Keep the immutable per-request expectation (`expected_slots(&DbRequest)`, captured BEFORE the send) and carry the checked grants forward: after `check_reply_slots` succeeds, project each CHECKED grant (and only a checked one) into the existing named projection at its designated alias only (the projection functions and their independent tests already exist: `subscription/tests/projection_tests.rs`, "numeric u64 access vs exact named local bytes"; reuse them, do not write a second projection), so the returned `BatchResponse` carries the same `QueryResult.value` the named path produces (marker, `sources_count`, `sub`; the cap refusal carries the `error` text and no `sub`; unsubscribe echoes the original id). Ordinary aliases stay on the generic decode untouched; a lookalike value at a non-designated alias stays data.
+- Expose the unsigned id exactly: whatever the caller needs to call `subscribe_push` must come from the checked grant, never from the lossy projected `QueryValue` integer if that can be signed or rounded (ids above `i64::MAX` must stay exact). Choose the smallest ADDITIVE surface (for example a crate-visible accessor consumed by the existing public subscribe path, or one new method on the existing handle types); do NOT change the signature or the default behavior of `Client::execute`. If the smallest correct surface is a new public method on `Client`, say so in the report: it is an API addition the owner must see.
+- Fail closed: a typed numeric reply that does not match the request-derived expectation is a typed protocol error (as today), never a retry, never a fall back to the other codec; a LEGACY (named-grant-inside-numeric-DB-root) reply from a default-off server stays refused by the strict reader (decision of the program: refuse rather than negotiate); do not weaken it.
+- Tests (new, in the existing test folders of `subscription/tests/`; check each folder's entry count, at most 7): drive the PUBLIC decode path (`decode_db_response_checked` or the layer above it that the real send path calls), not the private checker, with real typed ack bytes: take them from the shared wire oracles (`DB_RESPONSE_BATCH_NUMERIC`-style literals in `shamir-query-types` tests or the registry vectors read by their names), or build them with the SW1 encoders in the test; never hand-type bytes or counts. Cases: granted + cap refusal in one batch, unsubscribe echo with `u64::MAX`, a returned ordinary alias unchanged, a lookalike marker at a non-designated alias stays data, duplicate granted sub id refused, mismatch refused with no partial result.
+
+## Hard constraints
+
+- Write set: `crates/client/shamir-client/src/client/{api,subscription}/**` and their tests only. No server, no TypeScript, no `shamir-query-types` edits (if a needed public API is missing there, STOP and report the exact gap). `request.rs` has 962 lines (limit 1000): put new logic in new files (one primary item per file, `mod.rs` re-exports only), do not grow it past 1000.
+- No dependency/version/manifest change, no new `#[allow]`, clippy limit 7 function arguments, unused imports and dead code fail `-D warnings`, trait imports, private module paths (`shamir_query_types::ops` is private; use crate-root re-exports), `Option` vs `Result` in every `?`.
+- Allowed local checks only: `python -I scripts/ci/check_layout.py`, `rustfmt --edition 2021 <file>`, reading, throwaway standard-library Python. NO cargo.
+
+## Report (at most twelve lines)
+
+What changed (files, line counts), the exact surface you added or changed (name, visibility, who calls it), how the exact unsigned id reaches the caller, each oracle and the production mutation it catches, anything that needs an owner decision, defects found elsewhere (file:line), `rustfmt` and `check_layout.py` exit codes, crates to gate (expected `shamir-client shamir-e2e shamir-client-node`).
+
+## Rules (verbatim from the repository policy, binding)
+
+**Compile / build / test policy.** Compilation, builds and tests run on GitHub CI, not on this machine. NEVER run `cargo test`, `cargo nextest`, `./scripts/test.sh`, `cargo t` / `cargo tl`, `cargo build`, `cargo run`, `cargo bench`, `cargo doc`, any `npm` / `tsc` / `vitest` build or test, WASM builds, e2e or integration harnesses, python unit tests of the CI helpers. A worker that ran a build or a test had its result rejected. Allowed locally, scoped to the crates you touched: `cargo check -p <crate> --all-targets`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo fmt -p <crate>` and `cargo fmt -p <crate> -- --check`, `python -I scripts/ci/check_layout.py`. In THIS lane do NOT run any cargo command at all: the orchestrator runs every gate through the machine-wide cargo FIFO after you finish and sends you the findings. Every child you start carries this policy verbatim.
+
+⛔ NEVER run `git reset` / `checkout` / `clean` / `stash` / `restore` / `rm`, or any git command that mutates the working tree or index. Only edit files; the orchestrator commits.
+
+HARD RULES: NEVER run `rm`, `rmdir`, `del`, `mv` or any command that deletes or moves files, in the worktree or anywhere else; NEVER write, create or delete anything outside the worktree. If a file must disappear, overwrite it with the corrected content or name it in the report. A Python or shell edit run in a background command can fail silently: verify each edit by reading the file afterwards.
+
+At most 1000 lines per source file, at most 7 entries per folder (count the direct entries of every folder you touch yourself, untracked new files included), one primary item per `.rs` file, `mod.rs` re-exports only, no inline `#[cfg(test)] mod`, no local `use`, no new `#[allow]`, no visibility widening of an existing item. Queries in tests and code are built with the query builder, never hand-assembled JSON (serde round-trip tests of the wire shape are the documented exception). No machine path, drive letter, user name or temp folder in any repository file. Format single files with `rustfmt --edition 2021 <file>` after your LAST edit (TypeScript: keep the surrounding style; prettier is not run).
+
+A RED ORACLE is a test named `red_*` with the doc comment `RED ORACLE (suspected production defect, kept red on purpose)`. When your production fix makes it pass, rename it to a plain descriptive name (drop `red_` and the RED ORACLE doc line, keep the assertion strict and unchanged in meaning). Never weaken an oracle to make it pass; if you conclude an oracle itself is wrong, keep it and explain with the code line.
+
+## Report (fifteen lines at most)
+
+What changed (files and lines), the tests and what each proves (renamed oracles named old -> new, any oracle still red and why), the real `rustfmt` and `check_layout.py` exit codes after your last edit, the crates the orchestrator must gate, and what is NOT done and why.

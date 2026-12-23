@@ -13,28 +13,35 @@
 //! the follower refusal sits in the server's single `BatchOp::ApplicationSchema`
 //! gate (step 2b-1) plus the engine-side read-only flag (step 2b-3a).
 //!
-//! The admission helpers at the end of this file (`authorize_database_manage`,
+//! The admission helpers of this file (`authorize_database_manage`,
 //! `map_store_error`, `applied_head`, `submission_body`, `coded`,
-//! `operation_kind_and_target`) are shared with `apply.rs`.
+//! `refuse_hmac_gated`, `preflight_new_table_schemas`) are shared with
+//! `apply.rs`. What the DDL handlers would refuse only during a run is refused
+//! here and by apply alike (`apply/catalogue_preflight.rs`).
 
-use shamir_collections::TFxSet;
+use shamir_collections::{TFxMap, TFxSet};
+use shamir_query_types::admin::types::schema_migration::canonical::MigrationDictionaries;
 use shamir_query_types::admin::types::schema_migration::{
-    canonical_body_checksum, SchemaMigrationBody, SchemaMigrationOp, SchemaMigrationPlanRequest,
-    SchemaMigrationPlanResult, SchemaMigrationPlannedOperation, SchemaMigrationPredecessor,
-    SchemaMigrationSubmission, SchemaMigrationWarning,
+    canonical_body_checksum_with, journaled_body_checksum_with, SchemaMigrationBody,
+    SchemaMigrationError, SchemaMigrationOp, SchemaMigrationOperationKind,
+    SchemaMigrationPlanRequest, SchemaMigrationPlanResult, SchemaMigrationPlannedOperation,
+    SchemaMigrationPredecessor, SchemaMigrationRecoveryAdvice, SchemaMigrationSubmission,
+    SchemaMigrationWarning,
 };
-use shamir_types::types::common::new_map;
+use shamir_types::core::own_frame::on_heap;
 
-use crate::access::{Action, ResourcePath};
-use crate::query::batch::BatchError;
-use crate::query::read::QueryResult;
+use crate::access::{Action, Actor, ResourcePath};
+use crate::query::admin::FieldRuleDto;
+use crate::query::batch::{BatchError, BatchOp};
+use crate::query::read::{QueryRecord, QueryResult};
 use crate::shamir_db::system_store::{DatabaseIdentity, MigrationHistory};
-use crate::types::value::QueryValue;
 
 use super::super::admin_dispatch::ShamirAdminExecutor;
-use super::super::helpers::admin_result;
+use super::apply::{carried_operations, preflight_catalogue};
+use super::dictionaries::{live_dictionaries, submissions_repos};
 use super::function_family::admission::{
-    is_function_family, preflight_checks, preflight_dependencies, validate_binding_scope,
+    authorize_superuser_operations, family_batch_op, is_function_family, preflight_checks,
+    preflight_dependencies, validate_binding_scope,
 };
 
 /// §5.2 authorization for the plan arm: `Manage` on the database through the
@@ -56,6 +63,169 @@ pub(in crate::shamir_db::execute) async fn authorize_database_manage(
             message: error.to_string(),
             code: Some("access_denied".to_string()),
         })
+}
+
+/// What a table name means at one point of a migration body.
+#[derive(Clone, Copy)]
+enum Binding<'a> {
+    /// The table that bears this name now.
+    Current(&'a str),
+    /// A table the body creates.
+    Created,
+    /// Renamed away by the body.
+    Gone,
+}
+
+fn binding<'a>(
+    bound: &TFxMap<(&'a str, &'a str), Binding<'a>>,
+    repo: &'a str,
+    name: &'a str,
+) -> Binding<'a> {
+    let key = (repo, name);
+    bound.get(&key).copied().unwrap_or(Binding::Current(name))
+}
+
+/// Schema rules need `Manage` on their table, and a foreign key on the table it
+/// references, as outside a migration, before anything is journaled. Names are
+/// followed through the body's creates and renames, so the check lands on the
+/// table that will bear the name; a table the body creates is its author's. An
+/// absent table is refused like a closed one. `operations` are those still to
+/// run.
+pub(in crate::shamir_db::execute) async fn authorize_schema_rule_operations(
+    executor: &ShamirAdminExecutor,
+    operations: &[SchemaMigrationOp],
+) -> Result<(), BatchError> {
+    if matches!(executor.actor, Actor::System | Actor::Admin(_)) {
+        return Ok(());
+    }
+    let db = executor.db_name.as_str();
+    let exists = |repo: &str, table: &str| {
+        executor.shamir.catalogue_table_exists(db, repo, table) == Some(true)
+    };
+    let mut bound: TFxMap<(&str, &str), Binding<'_>> = TFxMap::default();
+    for operation in operations {
+        let (repo, table, rules): (&str, &str, &[FieldRuleDto]) = match operation {
+            SchemaMigrationOp::CreateTable(op) => {
+                let (repo, name) = (op.repo.as_str(), op.create_table.as_str());
+                // `if_not_exists` on a present table creates nothing.
+                if !matches!(binding(&bound, repo, name), Binding::Current(t) if exists(repo, t)) {
+                    bound.insert((repo, name), Binding::Created);
+                }
+                continue;
+            }
+            SchemaMigrationOp::RenameTable(op) => {
+                let (repo, from) = (op.repo.as_str(), op.rename_table.as_str());
+                let moved = binding(&bound, repo, from);
+                // An absent source was renamed by an interrupted run: `to`
+                // already bears the table.
+                if !matches!(moved, Binding::Current(t) if !exists(repo, t)) {
+                    bound.insert((repo, op.to.as_str()), moved);
+                    bound.insert((repo, from), Binding::Gone);
+                }
+                continue;
+            }
+            SchemaMigrationOp::SetTableSchema(op) => (&op.repo, &op.set_table_schema, &op.schema),
+            SchemaMigrationOp::AddSchemaRule(op) => (
+                &op.repo,
+                &op.add_schema_rule,
+                std::slice::from_ref(&op.rule),
+            ),
+            SchemaMigrationOp::RemoveSchemaRule(op) => (&op.repo, &op.remove_schema_rule, &[]),
+            _ => continue,
+        };
+        let parents = rules
+            .iter()
+            .filter_map(|rule| rule.constraints.foreign_key.as_ref())
+            .map(|fk| fk.ref_table.as_str());
+        for name in std::iter::once(table).chain(parents) {
+            let current = match binding(&bound, repo, name) {
+                Binding::Current(current) => current,
+                Binding::Created => continue,
+                Binding::Gone => {
+                    return Err(coded(
+                        "access_denied",
+                        format!("no right to manage table '{repo}/{name}'"),
+                    ))
+                }
+            };
+            let path = ResourcePath::table(db, repo, current);
+            executor
+                .shamir
+                .authorize_access(&executor.actor, &path, Action::Manage)
+                .await
+                .map_err(|error| coded("access_denied", error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse rules of a new table that could not be stored before anything is
+/// journaled: a failure after an intent leaves the database fenced.
+pub(in crate::shamir_db::execute) async fn preflight_new_table_schemas(
+    executor: &ShamirAdminExecutor,
+    operations: &[SchemaMigrationOp],
+) -> Result<(), BatchError> {
+    for operation in operations {
+        let SchemaMigrationOp::CreateTable(op) = operation else {
+            continue;
+        };
+        let Some(rules) = op.schema.as_deref().filter(|rules| !rules.is_empty()) else {
+            continue;
+        };
+        // A missing repository has its own refusal.
+        let db = executor.shamir.get_db(&executor.db_name);
+        if db.and_then(|db| db.get_repo(&op.repo)).is_none() {
+            continue;
+        }
+        executor
+            .check_new_table_schema(&op.repo, &op.create_table, rules)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Refuse an HMAC-gated operation: a migration body cannot carry verifiable
+/// session tags, so no run could ever execute it.
+pub(in crate::shamir_db::execute) fn refuse_hmac_gated(
+    operations: &[SchemaMigrationOp],
+    migration_id: &str,
+) -> Result<(), BatchError> {
+    for operation in operations {
+        let Some(op) = fence_batch_op(operation) else {
+            continue;
+        };
+        if shamir_query_types::hmac::hmac_policy(&op)
+            == shamir_query_types::hmac::HmacPolicy::Required
+        {
+            return Err(coded(
+                "hmac_required",
+                format!(
+                    "operation '{}' of migration {migration_id} is HMAC-gated; migration \
+                     bodies cannot carry verifiable session-HMAC tags in this step, so the \
+                     migration is stopped before any intent is written",
+                    operation_kind_name(operation_kind_and_target(operation).0)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Convert an admitted migration operation to its `BatchOp` shape for the
+/// HMAC-policy preflight, delegating function and validator shapes.
+fn fence_batch_op(operation: &SchemaMigrationOp) -> Option<BatchOp> {
+    match operation {
+        SchemaMigrationOp::CreateTable(op) => Some(BatchOp::CreateTable((**op).clone())),
+        SchemaMigrationOp::DropTable(op) => Some(BatchOp::DropTable((**op).clone())),
+        SchemaMigrationOp::RenameTable(op) => Some(BatchOp::RenameTable((**op).clone())),
+        SchemaMigrationOp::CreateIndex(op) => Some(BatchOp::CreateIndex((**op).clone())),
+        SchemaMigrationOp::DropIndex(op) => Some(BatchOp::DropIndex((**op).clone())),
+        SchemaMigrationOp::RenameIndex(op) => Some(BatchOp::RenameIndex((**op).clone())),
+        SchemaMigrationOp::SetTableSchema(op) => Some(BatchOp::SetTableSchema((**op).clone())),
+        SchemaMigrationOp::AddSchemaRule(op) => Some(BatchOp::AddSchemaRule((**op).clone())),
+        SchemaMigrationOp::RemoveSchemaRule(op) => Some(BatchOp::RemoveSchemaRule((**op).clone())),
+        _ => family_batch_op(operation),
+    }
 }
 
 /// Validate the submitted set against the durable journal and encode the
@@ -122,24 +292,41 @@ pub(in crate::shamir_db::execute) async fn plan_application_schema(
             ),
         ));
     }
-    let next = validate_submissions(&history, request, predecessor.ordinal)?;
+    // One pin set over every submitted body's repos: each operation
+    // resolves through its own repo's LIVE dictionary (field-id wire §11).
+    let repos = submissions_repos(&request.migrations);
+    let dictionaries = live_dictionaries(&executor.shamir, &executor.db_name, &repos).await;
+    let next = validate_submissions(&history, request, predecessor.ordinal, &dictionaries)?;
+    // Only the planned migration counts; the applied prefix is not re-run.
+    on_heap(|| authorize_superuser_operations(executor, &next.operations)).await?;
     for operation in &next.operations {
         validate_binding_scope(&executor.db_name, operation)?;
     }
-    Box::pin(preflight_checks(executor, &next.operations)).await?;
-    let dependencies_resolved = Box::pin(preflight_dependencies(
-        executor,
-        &next.function_dependencies,
-        false,
-    ))
-    .await?;
+    refuse_hmac_gated(&next.operations, &next.metadata.id)?;
+    // What a refused run of this ordinal already applied is not judged again.
+    let carried =
+        on_heap(|| carried_operations(executor, &history, next.metadata.ordinal, &next.operations))
+            .await?
+            .len();
+    let pending = &next.operations[carried..];
+    on_heap(|| authorize_schema_rule_operations(executor, pending)).await?;
+    on_heap(|| preflight_new_table_schemas(executor, pending)).await?;
+    on_heap(|| preflight_checks(executor, &next.operations)).await?;
+    on_heap(|| preflight_catalogue(executor, pending)).await?;
+    let dependencies_resolved =
+        on_heap(|| preflight_dependencies(executor, &next.function_dependencies, false)).await?;
     let result = plan_result(
         request.protocol_version,
         &predecessor,
         next,
         dependencies_resolved,
     );
-    Ok(admin_result(plan_value(&result)))
+    Ok(QueryResult {
+        records: vec![QueryRecord::TypedReply(Box::new(
+            shamir_query_types::read::TypedReplyDto::SchemaMigrationPlanResult(result),
+        ))],
+        ..QueryResult::default()
+    })
 }
 
 /// Server-side validation of every submitted migration: nothing is trusted
@@ -152,6 +339,7 @@ fn validate_submissions<'a>(
     history: &MigrationHistory,
     request: &'a SchemaMigrationPlanRequest,
     last_applied_ordinal: u64,
+    dictionaries: &MigrationDictionaries,
 ) -> Result<&'a SchemaMigrationSubmission, BatchError> {
     let mut expected_ordinal = last_applied_ordinal.checked_add(1).ok_or_else(|| {
         coded(
@@ -163,17 +351,21 @@ fn validate_submissions<'a>(
     let mut planned: Option<&'a SchemaMigrationSubmission> = None;
     for submission in &request.migrations {
         let body = submission_body(submission);
-        body.validate().map_err(|error| BatchError::QueryError {
+        body.validate().map_err(admission_refusal)?;
+        let applied = history
+            .applied
+            .iter()
+            .find(|event| event.migration.ordinal == submission.metadata.ordinal);
+        // Applied history may predate the current canonical form.
+        let recomputed = match applied {
+            Some(_) => journaled_body_checksum_with(&body, dictionaries),
+            None => canonical_body_checksum_with(&body, dictionaries),
+        }
+        .map_err(|error| BatchError::QueryError {
             alias: String::new(),
             message: error.to_string(),
             code: None,
         })?;
-        let recomputed =
-            canonical_body_checksum(&body).map_err(|error| BatchError::QueryError {
-                alias: String::new(),
-                message: error.to_string(),
-                code: None,
-            })?;
         if recomputed != submission.checksum {
             return Err(coded(
                 "schema_migration_checksum_mismatch",
@@ -189,11 +381,7 @@ fn validate_submissions<'a>(
                 format!("duplicate migration id {}", submission.metadata.id),
             ));
         }
-        if let Some(applied) = history
-            .applied
-            .iter()
-            .find(|event| event.migration.ordinal == submission.metadata.ordinal)
-        {
+        if let Some(applied) = applied {
             if applied.migration.id != submission.metadata.id || applied.checksum != recomputed {
                 return Err(coded(
                     "schema_migration_checksum_mismatch",
@@ -313,7 +501,7 @@ fn plan_result(
             .collect();
         operations.push(SchemaMigrationPlannedOperation {
             operation_index: u32::try_from(index).unwrap_or(u32::MAX),
-            operation_kind: kind.to_string(),
+            operation_kind: kind,
             target: target.to_string(),
             work_bound: None,
             dependent_functions,
@@ -325,27 +513,16 @@ fn plan_result(
         warnings.push(SchemaMigrationWarning::ServerGlobalRegistrationBlastRadius);
         warnings.push(SchemaMigrationWarning::DependencyListMustBeReviewed);
     }
-    let mut recovery_summary =
-        "no down migrations; recovery is resume under a new fence, operator \
-         reconciliation, or restore of the pre-migration backup"
-            .to_string();
+    let mut recovery_summary = vec![
+        SchemaMigrationRecoveryAdvice::ResumeUnderNewFence,
+        SchemaMigrationRecoveryAdvice::Reconcile,
+        SchemaMigrationRecoveryAdvice::Restore,
+    ];
     if !dependencies_resolved {
-        recovery_summary.push_str("; apply is blocked by unresolved function dependencies");
+        recovery_summary.push(SchemaMigrationRecoveryAdvice::UnresolvedDependencies);
     }
     if !submission.function_dependencies.is_empty() {
-        recovery_summary.push_str(
-            "; apply requires current resolution of declared function dependencies \
-             (not a signature guarantee): ",
-        );
-        for (index, declaration) in submission.function_dependencies.iter().enumerate() {
-            if index != 0 {
-                recovery_summary.push_str("; ");
-            }
-            recovery_summary.push_str(&format!(
-                "{:?} depends on {:?}",
-                declaration.function, declaration.depends_on,
-            ));
-        }
+        recovery_summary.push(SchemaMigrationRecoveryAdvice::ReviewDeclaredDependencies);
     }
     SchemaMigrationPlanResult {
         protocol_version,
@@ -365,162 +542,103 @@ fn plan_result(
 /// Stable snake_case kind and target object of one admitted operation.
 pub(in crate::shamir_db::execute) fn operation_kind_and_target(
     operation: &SchemaMigrationOp,
-) -> (&'static str, &str) {
+) -> (SchemaMigrationOperationKind, &str) {
     match operation {
-        SchemaMigrationOp::CreateTable(op) => ("create_table", &op.create_table),
-        SchemaMigrationOp::DropTable(op) => ("drop_table", &op.drop_table),
-        SchemaMigrationOp::RenameTable(op) => ("rename_table", &op.rename_table),
-        SchemaMigrationOp::CreateIndex(op) => ("create_index", &op.create_index),
-        SchemaMigrationOp::DropIndex(op) => ("drop_index", &op.drop_index),
-        SchemaMigrationOp::RenameIndex(op) => ("rename_index", &op.rename_index),
-        SchemaMigrationOp::SetTableSchema(op) => ("set_table_schema", &op.set_table_schema),
-        SchemaMigrationOp::AddSchemaRule(op) => ("add_schema_rule", &op.add_schema_rule),
-        SchemaMigrationOp::RemoveSchemaRule(op) => ("remove_schema_rule", &op.remove_schema_rule),
-        SchemaMigrationOp::CreateFunction(op) => ("create_function", &op.create_function),
-        SchemaMigrationOp::DropFunction(op) => ("drop_function", &op.drop_function),
-        SchemaMigrationOp::RenameFunction(op) => ("rename_function", &op.rename_function),
-        SchemaMigrationOp::CheckFunction(_) => ("check_function", ""),
-        SchemaMigrationOp::AlterFunction(op) => ("alter_function", &op.alter_function),
-        SchemaMigrationOp::CreateValidator(op) => ("create_validator", &op.create_validator),
-        SchemaMigrationOp::DropValidator(op) => ("drop_validator", &op.drop_validator),
-        SchemaMigrationOp::RenameValidator(op) => ("rename_validator", &op.rename_validator),
-        SchemaMigrationOp::BindValidator(op) => ("bind_validator", &op.bind_validator),
-        SchemaMigrationOp::UnbindValidator(op) => ("unbind_validator", &op.unbind_validator),
-    }
-}
-
-/// Encode the typed result with the serde field names of
-/// `SchemaMigrationPlanResult` — the same wire shape convention as the
-/// status arm.
-fn plan_value(result: &SchemaMigrationPlanResult) -> QueryValue {
-    let mut metadata = new_map();
-    metadata.insert(
-        "id".to_string(),
-        QueryValue::Str(result.migration.id.clone()),
-    );
-    metadata.insert(
-        "ordinal".to_string(),
-        QueryValue::Int(result.migration.ordinal as i64),
-    );
-    metadata.insert(
-        "display_name".to_string(),
-        QueryValue::Str(result.migration.display_name.clone()),
-    );
-    metadata.insert(
-        "canonical_version".to_string(),
-        QueryValue::Int(result.migration.canonical_version as i64),
-    );
-    let mut predecessor = new_map();
-    if let Some(id) = &result.predecessor.migration_id {
-        predecessor.insert("migration_id".to_string(), QueryValue::Str(id.clone()));
-    }
-    predecessor.insert(
-        "ordinal".to_string(),
-        QueryValue::Int(result.predecessor.ordinal as i64),
-    );
-    predecessor.insert(
-        "checksum".to_string(),
-        QueryValue::Bin(result.predecessor.checksum.to_vec()),
-    );
-    let operations = result
-        .operations
-        .iter()
-        .map(|operation| {
-            let mut map = new_map();
-            map.insert(
-                "operation_index".to_string(),
-                QueryValue::Int(operation.operation_index as i64),
-            );
-            map.insert(
-                "operation_kind".to_string(),
-                QueryValue::Str(operation.operation_kind.clone()),
-            );
-            map.insert(
-                "target".to_string(),
-                QueryValue::Str(operation.target.clone()),
-            );
-            if let Some(work_bound) = operation.work_bound {
-                map.insert("work_bound".to_string(), QueryValue::Int(work_bound as i64));
-            }
-            if !operation.dependent_functions.is_empty() {
-                map.insert(
-                    "dependent_functions".to_string(),
-                    QueryValue::List(
-                        operation
-                            .dependent_functions
-                            .iter()
-                            .map(|name| QueryValue::Str(name.clone()))
-                            .collect(),
-                    ),
-                );
-            }
-            if !operation.affected_database_registrations.is_empty() {
-                map.insert(
-                    "affected_database_registrations".to_string(),
-                    QueryValue::List(
-                        operation
-                            .affected_database_registrations
-                            .iter()
-                            .map(|name| QueryValue::Str(name.clone()))
-                            .collect(),
-                    ),
-                );
-            }
-            QueryValue::Map(map)
-        })
-        .collect();
-    let mut value = new_map();
-    value.insert(
-        "protocol_version".to_string(),
-        QueryValue::Int(result.protocol_version as i64),
-    );
-    value.insert("migration".to_string(), QueryValue::Map(metadata));
-    value.insert(
-        "checksum".to_string(),
-        QueryValue::Bin(result.checksum.to_vec()),
-    );
-    value.insert("predecessor".to_string(), QueryValue::Map(predecessor));
-    value.insert("operations".to_string(), QueryValue::List(operations));
-    if let Some(total_work_bound) = result.total_work_bound {
-        value.insert(
-            "total_work_bound".to_string(),
-            QueryValue::Int(total_work_bound as i64),
-        );
-    }
-    value.insert(
-        "warnings".to_string(),
-        QueryValue::List(
-            result
-                .warnings
-                .iter()
-                .map(|warning| QueryValue::Str(warning_str(warning).to_string()))
-                .collect(),
-        ),
-    );
-    if let Some(recovery_summary) = &result.recovery_summary {
-        value.insert(
-            "recovery_summary".to_string(),
-            QueryValue::Str(recovery_summary.clone()),
-        );
-    }
-    if let Some(requires_server_wide_fence) = result.requires_server_wide_fence {
-        value.insert(
-            "requires_server_wide_fence".to_string(),
-            QueryValue::Bool(requires_server_wide_fence),
-        );
-    }
-    QueryValue::Map(value)
-}
-
-fn warning_str(warning: &SchemaMigrationWarning) -> &'static str {
-    match warning {
-        SchemaMigrationWarning::ServerGlobalRegistrationBlastRadius => {
-            "server_global_registration_blast_radius"
+        SchemaMigrationOp::CreateTable(op) => {
+            (SchemaMigrationOperationKind::CreateTable, &op.create_table)
         }
-        SchemaMigrationWarning::MaintenanceFenceRequired => "maintenance_fence_required",
-        SchemaMigrationWarning::RecoveryRequiresPostcondition => "recovery_requires_postcondition",
-        SchemaMigrationWarning::DependencyListMustBeReviewed => "dependency_list_must_be_reviewed",
-        SchemaMigrationWarning::DataDmlNotAdmitted => "data_dml_not_admitted",
+        SchemaMigrationOp::DropTable(op) => {
+            (SchemaMigrationOperationKind::DropTable, &op.drop_table)
+        }
+        SchemaMigrationOp::RenameTable(op) => {
+            (SchemaMigrationOperationKind::RenameTable, &op.rename_table)
+        }
+        SchemaMigrationOp::CreateIndex(op) => {
+            (SchemaMigrationOperationKind::CreateIndex, &op.create_index)
+        }
+        SchemaMigrationOp::DropIndex(op) => {
+            (SchemaMigrationOperationKind::DropIndex, &op.drop_index)
+        }
+        SchemaMigrationOp::RenameIndex(op) => {
+            (SchemaMigrationOperationKind::RenameIndex, &op.rename_index)
+        }
+        SchemaMigrationOp::SetTableSchema(op) => (
+            SchemaMigrationOperationKind::SetTableSchema,
+            &op.set_table_schema,
+        ),
+        SchemaMigrationOp::AddSchemaRule(op) => (
+            SchemaMigrationOperationKind::AddSchemaRule,
+            &op.add_schema_rule,
+        ),
+        SchemaMigrationOp::RemoveSchemaRule(op) => (
+            SchemaMigrationOperationKind::RemoveSchemaRule,
+            &op.remove_schema_rule,
+        ),
+        SchemaMigrationOp::CreateFunction(op) => (
+            SchemaMigrationOperationKind::CreateFunction,
+            &op.create_function,
+        ),
+        SchemaMigrationOp::DropFunction(op) => (
+            SchemaMigrationOperationKind::DropFunction,
+            &op.drop_function,
+        ),
+        SchemaMigrationOp::RenameFunction(op) => (
+            SchemaMigrationOperationKind::RenameFunction,
+            &op.rename_function,
+        ),
+        SchemaMigrationOp::CheckFunction(_) => (SchemaMigrationOperationKind::CheckFunction, ""),
+        SchemaMigrationOp::AlterFunction(op) => (
+            SchemaMigrationOperationKind::AlterFunction,
+            &op.alter_function,
+        ),
+        SchemaMigrationOp::CreateValidator(op) => (
+            SchemaMigrationOperationKind::CreateValidator,
+            &op.create_validator,
+        ),
+        SchemaMigrationOp::DropValidator(op) => (
+            SchemaMigrationOperationKind::DropValidator,
+            &op.drop_validator,
+        ),
+        SchemaMigrationOp::RenameValidator(op) => (
+            SchemaMigrationOperationKind::RenameValidator,
+            &op.rename_validator,
+        ),
+        SchemaMigrationOp::BindValidator(op) => (
+            SchemaMigrationOperationKind::BindValidator,
+            &op.bind_validator,
+        ),
+        SchemaMigrationOp::UnbindValidator(op) => (
+            SchemaMigrationOperationKind::UnbindValidator,
+            &op.unbind_validator,
+        ),
+    }
+}
+
+/// Stable snake_case name of one [`SchemaMigrationOperationKind`], used for
+/// the human-readable HMAC admission error text in `apply.rs`.
+pub(in crate::shamir_db::execute) fn operation_kind_name(
+    kind: SchemaMigrationOperationKind,
+) -> &'static str {
+    match kind {
+        SchemaMigrationOperationKind::CreateTable => "create_table",
+        SchemaMigrationOperationKind::DropTable => "drop_table",
+        SchemaMigrationOperationKind::RenameTable => "rename_table",
+        SchemaMigrationOperationKind::CreateIndex => "create_index",
+        SchemaMigrationOperationKind::DropIndex => "drop_index",
+        SchemaMigrationOperationKind::RenameIndex => "rename_index",
+        SchemaMigrationOperationKind::SetTableSchema => "set_table_schema",
+        SchemaMigrationOperationKind::AddSchemaRule => "add_schema_rule",
+        SchemaMigrationOperationKind::RemoveSchemaRule => "remove_schema_rule",
+        SchemaMigrationOperationKind::CreateFunction => "create_function",
+        SchemaMigrationOperationKind::DropFunction => "drop_function",
+        SchemaMigrationOperationKind::RenameFunction => "rename_function",
+        SchemaMigrationOperationKind::CheckFunction => "check_function",
+        SchemaMigrationOperationKind::AlterFunction => "alter_function",
+        SchemaMigrationOperationKind::CreateValidator => "create_validator",
+        SchemaMigrationOperationKind::DropValidator => "drop_validator",
+        SchemaMigrationOperationKind::RenameValidator => "rename_validator",
+        SchemaMigrationOperationKind::BindValidator => "bind_validator",
+        SchemaMigrationOperationKind::UnbindValidator => "unbind_validator",
     }
 }
 
@@ -529,6 +647,19 @@ pub(in crate::shamir_db::execute) fn coded(code: &str, message: String) -> Batch
         alias: String::new(),
         message,
         code: Some(code.to_string()),
+    }
+}
+
+/// A refused migration body; only the nesting bound has a code of its own.
+pub(in crate::shamir_db::execute) fn admission_refusal(error: SchemaMigrationError) -> BatchError {
+    let code = match &error {
+        SchemaMigrationError::NestingTooDeep { .. } => Some("nesting_too_deep".to_string()),
+        _ => None,
+    };
+    BatchError::QueryError {
+        alias: String::new(),
+        message: error.to_string(),
+        code,
     }
 }
 

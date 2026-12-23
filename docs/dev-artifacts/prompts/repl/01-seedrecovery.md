@@ -1,0 +1,2 @@
+# 01-seedrecovery
+Fix failing shamir-server::repl seed_recovery_e2e scenarios (a-f) on the numeric wire. Suspect legacy JSON/msgpack wire shapes in replication/seed paths vs numeric frames (authoritative codec: crates/query/shamir-query-types), or SeedRepositoryStatusLive/durability.wal_commit describe issues. Scope: tests/seed_recovery_e2e/**, helpers; production only for proven bugs. Gates: rush-wrapped clippy/fmt for shamir-server, check_layout.py. No git writes; brief only, orchestrator commits.

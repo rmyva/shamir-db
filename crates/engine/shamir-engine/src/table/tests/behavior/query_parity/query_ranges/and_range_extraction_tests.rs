@@ -15,8 +15,10 @@ use crate::table::TableConfig;
 use shamir_engine_repo::repo_types::BoxRepoFactory;
 use shamir_engine_table::test_support::schema_test_helpers::query_value_to_inner_tracked;
 use shamir_query_builder::filter::{and, eq, gte, lte};
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::Query;
 use shamir_query_types::filter::Filter;
+use shamir_query_types::read::FieldId;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
@@ -40,10 +42,23 @@ impl Rng {
     }
 }
 
+/// One randomized AND query's predicate parameters.
+#[derive(Clone, Copy)]
+struct TrialSpec {
+    lo: i64,
+    hi: i64,
+    name: Option<&'static str>,
+    color: Option<&'static str>,
+    rank: Option<i64>,
+}
+
 /// Create two identical tables (one with sorted index, one without) and
-/// populate with `n` records having fields `x` (int), `name` (str),
-/// `color` (str), `rank` (int).
-async fn setup_pair(n: usize) -> (crate::table::TableManager, crate::table::TableManager) {
+/// populate with `n` random records plus one guaranteed witness row per trial
+/// having fields `x` (int), `name` (str), `color` (str), `rank` (int).
+async fn setup_pair(
+    n: usize,
+    trials: &[TrialSpec],
+) -> (crate::table::TableManager, crate::table::TableManager) {
     let repo_config_idx = RepoConfig {
         name: "indexed".to_string(),
         factory: BoxRepoFactory::in_memory(),
@@ -89,6 +104,33 @@ async fn setup_pair(n: usize) -> (crate::table::TableManager, crate::table::Tabl
         }
     }
 
+    // One witness row per trial: x = lo lies inside [lo, hi] and the equality
+    // conjuncts use the trial's exact parameter values (an unconstrained field
+    // takes any value). This keeps every conjunction nonempty deterministically
+    // without constraining the randomized population itself.
+    for trial in trials {
+        let mut map = new_map();
+        map.insert("x".to_string(), QueryValue::Int(trial.lo));
+        map.insert(
+            "name".to_string(),
+            QueryValue::Str(trial.name.unwrap_or(names[0]).into()),
+        );
+        map.insert(
+            "color".to_string(),
+            QueryValue::Str(trial.color.unwrap_or(colors[0]).into()),
+        );
+        map.insert("rank".to_string(), QueryValue::Int(trial.rank.unwrap_or(0)));
+        let val = QueryValue::Map(map);
+        for tbl in [&tbl_idx, &tbl_ref] {
+            let interner = tbl.interner().get().await.unwrap();
+            let (inner, new_keys) = query_value_to_inner_tracked(&val, interner).unwrap();
+            if !new_keys.is_empty() {
+                tbl.interner().save_new_keys(&new_keys).await.unwrap();
+            }
+            tbl.insert(&inner).await.unwrap();
+        }
+    }
+
     // Create sorted index on `x` ONLY on the indexed table.
     tbl_idx
         .create_sorted_index("x_sorted", &["x"])
@@ -98,12 +140,37 @@ async fn setup_pair(n: usize) -> (crate::table::TableManager, crate::table::Tabl
     (tbl_idx, tbl_ref)
 }
 
-/// Extract the `x` field (i64) from each record, sort, and return.
+/// Builder scope over the fixture dictionary (`x`, `name`, `color`, `rank`),
+/// resolved from the table's actual interner ids (FK1).
+async fn scope(tbl: &crate::table::TableManager) -> std::rc::Rc<dyn FieldResolver> {
+    let interner = tbl.interner().get().await.unwrap();
+    let pairs: Vec<(&str, FieldId)> = ["x", "name", "color", "rank"]
+        .iter()
+        .map(|name| {
+            (
+                *name,
+                FieldId::new(interner.get_ind(name).expect("fixture field interned").id())
+                    .expect("nonzero id"),
+            )
+        })
+        .collect();
+    std::rc::Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
+
+/// Extract the `x` field (i64) from every record, sort, and return.
+///
+/// Refuses to silently drop rows: every nonempty query record must yield
+/// exactly one `x` value — a `filter_map` here would let a shape change
+/// (rows losing their `x` field) shrink BOTH sides to empty and compare
+/// equal vacuously.
 fn sorted_x_values(result: &crate::query::read::QueryResult) -> Vec<i64> {
     let mut xs: Vec<i64> = result
         .records
         .iter()
-        .filter_map(|r| r.get_value_i64("x"))
+        .map(|r| {
+            r.get_value_i64("x")
+                .unwrap_or_else(|| panic!("every record must carry an 'x' field, got {r:?}"))
+        })
         .collect();
     xs.sort();
     xs
@@ -115,47 +182,94 @@ fn sorted_x_values(result: &crate::query::read::QueryResult) -> Vec<i64> {
 /// table (full scan).
 #[tokio::test]
 async fn and_range_extraction_byte_identical_full_scan() {
-    let (tbl_idx, tbl_ref) = setup_pair(1000).await;
-
     let names = ["alice", "bob", "charlie", "dave"];
     let colors = ["red", "green", "blue"];
 
     let mut rng = Rng::new(0xDEAD_BEEF);
-
-    for trial in 0..50 {
+    let mut trials = Vec::with_capacity(50);
+    for _ in 0..50 {
         // Random range bounds on x.
         let lo = rng.next_i64(0, 150);
         let hi = rng.next_i64(lo, 200);
 
-        // Start with the range predicate.
-        let mut preds: Vec<Filter> = vec![gte("x", lo), lte("x", hi)];
-
-        // Add 0-3 equality predicates on other fields.
+        // Draw the predicate parameters first (identical for both tables).
         let n_eq = (rng.next() % 4) as usize;
-        if n_eq >= 1 {
-            let name = names[(rng.next() % names.len() as u64) as usize];
-            preds.push(eq("name", name));
-        }
-        if n_eq >= 2 {
-            let color = colors[(rng.next() % colors.len() as u64) as usize];
-            preds.push(eq("color", color));
-        }
-        if n_eq >= 3 {
-            let rank = rng.next_i64(0, 10);
-            preds.push(eq("rank", rank));
-        }
+        let name = if n_eq >= 1 {
+            Some(names[(rng.next() % names.len() as u64) as usize])
+        } else {
+            None
+        };
+        let color = if n_eq >= 2 {
+            Some(colors[(rng.next() % colors.len() as u64) as usize])
+        } else {
+            None
+        };
+        let rank = if n_eq >= 3 {
+            Some(rng.next_i64(0, 10))
+        } else {
+            None
+        };
+        trials.push(TrialSpec {
+            lo,
+            hi,
+            name,
+            color,
+            rank,
+        });
+    }
 
-        let filter = and(preds);
+    let (tbl_idx, tbl_ref) = setup_pair(1000, &trials).await;
+    let scope_idx = scope(&tbl_idx).await;
+    let scope_ref = scope(&tbl_ref).await;
 
-        let q_idx: ReadQuery = Query::from("data").where_(filter.clone()).build();
-        let q_ref: ReadQuery = Query::from("data").where_(filter).build();
+    for (trial, spec) in trials.iter().enumerate() {
+        let lo = spec.lo;
+        let hi = spec.hi;
+        let name = spec.name;
+        let color = spec.color;
+        let rank = spec.rank;
+
+        // Lower the same predicate set through each table's dictionary scope.
+        let lower = |s: std::rc::Rc<dyn FieldResolver>| -> Filter {
+            let mut preds = vec![
+                gte(s.as_ref(), "x", lo).unwrap(),
+                lte(s.as_ref(), "x", hi).unwrap(),
+            ];
+            if let Some(name) = name {
+                preds.push(eq(s.as_ref(), "name", name).unwrap());
+            }
+            if let Some(color) = color {
+                preds.push(eq(s.as_ref(), "color", color).unwrap());
+            }
+            if let Some(rank) = rank {
+                preds.push(eq(s.as_ref(), "rank", rank).unwrap());
+            }
+            and(preds)
+        };
+
+        let q_idx: ReadQuery = Query::from("data")
+            .with_scope(scope_idx.clone())
+            .where_(lower(scope_idx.clone()))
+            .build()
+            .expect("query lowers through scope");
+        let q_ref: ReadQuery = Query::from("data")
+            .with_scope(scope_ref.clone())
+            .where_(lower(scope_ref.clone()))
+            .build()
+            .expect("query lowers through scope");
 
         let interner_idx = tbl_idx.interner().get().await.unwrap();
-        let refs_idx = new_map();
+        let refs_idx: shamir_types::types::common::TMap<
+            shamir_query_types::read::OpSlot,
+            shamir_query_types::read::QueryResult,
+        > = new_map();
         let ctx_idx = FilterContext::new(interner_idx, &refs_idx);
 
         let interner_ref = tbl_ref.interner().get().await.unwrap();
-        let refs_ref = new_map();
+        let refs_ref: shamir_types::types::common::TMap<
+            shamir_query_types::read::OpSlot,
+            shamir_query_types::read::QueryResult,
+        > = new_map();
         let ctx_ref = FilterContext::new(interner_ref, &refs_ref);
 
         let res_idx = tbl_idx.read(&q_idx, &ctx_idx).await.unwrap();
@@ -174,14 +288,40 @@ async fn and_range_extraction_byte_identical_full_scan() {
 
         assert_eq!(xs_idx, xs_ref, "trial {trial}: x-value sets diverge");
 
-        // The indexed table should use the sorted index (not full scan).
-        if let Some(ref stats) = res_idx.stats {
-            if let Some(ref used) = stats.index_used {
-                assert!(
-                    used.contains("sorted_idx_"),
-                    "trial {trial}: expected sorted_idx usage, got {used:?}"
-                );
-            }
+        // The extraction must have one value per nonempty query record —
+        // two EMPTY extractions must never compare equal vacuously: every
+        // trial's range [lo, hi] intersects the fixture's populated `x`
+        // domain (0..=200), so both sides must be nonempty.
+        assert_eq!(
+            xs_idx.len(),
+            res_idx.records.len(),
+            "trial {trial}: extracted x values must be 1:1 with records"
+        );
+        assert!(
+            !xs_idx.is_empty(),
+            "trial {trial}: range [{lo}, {hi}] must match at least one row in the \
+             populated fixture (empty-vs-empty would prove nothing)"
+        );
+        // The actual range result must honor the extracted bounds.
+        assert!(
+            xs_idx.first().is_some_and(|&x| x >= lo) && xs_idx.last().is_some_and(|&x| x <= hi),
+            "trial {trial}: returned x values must lie inside the queried range \
+             [{lo}, {hi}] (min={:?}, max={:?})",
+            xs_idx.first(),
+            xs_idx.last()
+        );
+
+        // The indexed table must report stats; when an index marker is
+        // present it must be the sorted index (not full scan).
+        let stats = res_idx
+            .stats
+            .as_ref()
+            .unwrap_or_else(|| panic!("trial {trial}: indexed read must report stats"));
+        if let Some(used) = stats.index_used.as_deref() {
+            assert!(
+                used.contains("sorted_idx_"),
+                "trial {trial}: expected sorted_idx usage, got {used:?}"
+            );
         }
     }
 }

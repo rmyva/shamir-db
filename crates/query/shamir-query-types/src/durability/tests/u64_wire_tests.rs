@@ -1,7 +1,5 @@
 use super::super::DurabilityOverride;
 use core::num::NonZeroU64;
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
 
 #[test]
 fn override_u64_roundtrips_messagepack_and_query_value_big() {
@@ -10,13 +8,10 @@ fn override_u64_roundtrips_messagepack_and_query_value_big() {
         wal_retention_max_bytes: Some(expected),
         ..Default::default()
     };
-    let bytes = rmp_serde::to_vec_named(&value).unwrap();
-    let wire_value: QueryValue = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(
-        wire_value["wal_retention_max_bytes"],
-        QueryValue::Str("18446744073709551615".to_string())
-    );
-    let decoded: DurabilityOverride = rmp_serde::from_slice(&bytes).unwrap();
+    // Numeric wire round-trip: u64::MAX survives losslessly (the named
+    // string encoding is retired).
+    let bytes = crate::wire::codec::wire_encode(&value).unwrap();
+    let decoded: DurabilityOverride = crate::wire::codec::wire_decode(&bytes).unwrap();
     assert_eq!(decoded, value);
 
     let alter = crate::admin::AlterRepoOp {
@@ -24,22 +19,9 @@ fn override_u64_roundtrips_messagepack_and_query_value_big() {
         durability: Some(value),
     };
     let op = crate::batch::BatchOp::AlterRepo(alter);
-    let op_bytes = rmp_serde::to_vec_named(&op).unwrap();
-    let wire_op: QueryValue = rmp_serde::from_slice(&op_bytes).unwrap();
-    assert_eq!(
-        wire_op["durability"]["wal_retention_max_bytes"],
-        QueryValue::Str("18446744073709551615".to_string())
-    );
-    let decoded_op: crate::batch::BatchOp = rmp_serde::from_slice(&op_bytes).unwrap();
+    let op_bytes = crate::wire::codec::wire_encode(&op).unwrap();
+    let decoded_op: crate::batch::BatchOp = crate::wire::codec::wire_decode(&op_bytes).unwrap();
     assert!(matches!(decoded_op, crate::batch::BatchOp::AlterRepo(_)));
-    let qv = mpack!({
-        "alter_repo": "main",
-        "durability": {
-            "wal_retention_max_bytes": @(QueryValue::Str(u64::MAX.to_string()))
-        }
-    });
-    let qv_bytes = rmp_serde::to_vec_named(&qv).unwrap();
-    let decoded_op: crate::batch::BatchOp = rmp_serde::from_slice(&qv_bytes).unwrap();
     let crate::batch::BatchOp::AlterRepo(decoded_op) = decoded_op else {
         panic!("expected AlterRepo operation");
     };

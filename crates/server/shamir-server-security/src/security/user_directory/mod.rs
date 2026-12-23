@@ -39,8 +39,10 @@ mod scram_gate;
 #[cfg(test)]
 mod tests;
 
-pub use derive_scram_record::{derive_scram_record, derive_scram_record_gated};
-pub use directory::FjallUserDirectory;
+pub use derive_scram_record::{
+    derive_scram_record, derive_scram_record_gated, derive_scram_record_in,
+};
+pub use directory::{FjallUserDirectory, SessionFence};
 #[cfg(test)]
 pub(crate) use record::project_user_ids_to_principal64;
 #[cfg(test)]

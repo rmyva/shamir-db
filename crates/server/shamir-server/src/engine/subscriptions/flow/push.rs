@@ -2,56 +2,88 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
-use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
+use shamir_connect::common::push_envelope::PushKind;
 use shamir_connect::server::conn_services::PushSink;
 use shamir_db::access::Actor;
+use shamir_db::engine::table::InternerReadView;
 use shamir_db::shamir_db::ChangelogDeliveryGate;
 use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
 use shamir_query_types::batch::BatchLimits;
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
+use shamir_query_types::subscription_wire::{
+    encode_push, PushKind as WirePushKind, SubscriptionPush, SubscriptionWireError,
+};
 use shamir_tunables::instance_defaults::SLOW_CONSUMER_THRESHOLD;
 
 use super::reactive::{execute_reactive_batch, execute_reactive_call};
 use crate::subscriptions::payload::{make_event_data, make_keys_data};
 
-/// Borrowing version of [`PushEnvelope`] used for serialization only.
-///
-/// Identical wire format — the `data` field borrows a `&[u8]` instead of
-/// owning a `Vec<u8>`, eliminating a per-subscriber deep-copy of the
-/// cached payload.
-#[derive(Serialize)]
-struct PushEnvelopeRef<'a> {
-    push: PushKind,
+/// Serialize ONE outer push frame (all five kinds) as the numeric
+/// `SubscriptionPush` struct root. The retry path re-pushes the SAME returned
+/// `Vec<u8>` (cloned per attempt by the sink).
+pub(crate) fn encode_outer_frame(
+    kind: PushKind,
     sub: u64,
     seq: u64,
-    /// RV-CONNECT-60D4DAB1: bin encoding, matching `PushEnvelope`.
-    #[serde(skip_serializing_if = "Option::is_none", with = "serde_bytes")]
-    data: Option<&'a [u8]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<&[u8]>,
     gap_at: Option<u64>,
+) -> Result<Vec<u8>, SubscriptionWireError> {
+    let push = SubscriptionPush {
+        kind: match kind {
+            PushKind::Event => WirePushKind::Event,
+            PushKind::Gap => WirePushKind::Gap,
+            PushKind::SlowConsumer => WirePushKind::SlowConsumer,
+            PushKind::Ready => WirePushKind::Ready,
+            PushKind::Closed => WirePushKind::Closed,
+        },
+        sub,
+        seq,
+        data: data.map(<[u8]>::to_vec),
+        gap_at,
+    };
+    encode_push(&push)
 }
 
 /// Build deliver payload for a single change, dispatching on `DeliverMode`.
+/// `Err` is a real encoding failure: the caller must not cache or push it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn make_deliver_data(
     deliver: &DeliverMode,
     db: &ShamirDb,
     db_name: &str,
+    repo: &str,
     actor: &Actor,
     change: &shamir_tx::changefeed::RecordChange,
     value_qv: Option<&QueryValue>,
+    interner: Option<&InternerReadView>,
     commit_version: u64,
+    source_ordinal: u64,
+    incarnation: Option<[u8; 16]>,
     query_limits: &BatchLimits,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, SubscriptionWireError> {
     match deliver {
-        DeliverMode::Records => make_event_data(change, value_qv, commit_version),
-        DeliverMode::Keys => make_keys_data(&change.table, &change.op, &change.key, commit_version),
+        DeliverMode::Records => make_event_data(
+            change,
+            value_qv,
+            interner,
+            commit_version,
+            source_ordinal,
+            incarnation,
+        ),
+        DeliverMode::Keys => make_keys_data(
+            &change.table,
+            &change.op,
+            &change.key,
+            commit_version,
+            source_ordinal,
+            incarnation,
+        ),
         DeliverMode::Batch(sub_batch) => {
             execute_reactive_batch(
                 db,
                 db_name,
+                repo,
                 actor,
                 sub_batch,
                 change,
@@ -64,6 +96,7 @@ pub(crate) async fn make_deliver_data(
             execute_reactive_call(
                 db,
                 db_name,
+                repo,
                 actor,
                 call_op,
                 change,
@@ -112,14 +145,14 @@ pub(crate) async fn push_required_gated(
         }
     }
 
-    let slow_consumer = PushEnvelope {
-        push: PushKind::SlowConsumer,
-        sub: sub_id,
-        seq: seq.load(Ordering::Relaxed),
-        data: None,
-        gap_at: None,
-    };
-    if let Ok(frame) = rmp_serde::to_vec_named(&slow_consumer) {
+    let slow_consumer_frame = encode_outer_frame(
+        PushKind::SlowConsumer,
+        sub_id,
+        seq.load(Ordering::Relaxed),
+        None,
+        None,
+    );
+    if let Ok(frame) = slow_consumer_frame {
         if let Some(accepted) = gate.try_with_delivery(|| push.try_push(frame).is_ok()) {
             if accepted {
                 seq.fetch_add(1, Ordering::Relaxed);
@@ -138,14 +171,13 @@ pub(crate) async fn try_push_event_gated(
     seq: &AtomicU64,
     data: &[u8],
 ) -> bool {
-    let envelope = PushEnvelopeRef {
-        push: PushKind::Event,
-        sub: sub_id,
-        seq: seq.load(Ordering::Relaxed),
-        data: Some(data),
-        gap_at: None,
-    };
-    let frame = match rmp_serde::to_vec_named(&envelope) {
+    let frame = match encode_outer_frame(
+        PushKind::Event,
+        sub_id,
+        seq.load(Ordering::Relaxed),
+        Some(data),
+        None,
+    ) {
         Ok(frame) => frame,
         Err(error) => {
             tracing::warn!(sub_id, %error, "event serialization failed - closing subscription");
@@ -178,16 +210,16 @@ pub(crate) async fn push_required(
         }
     }
 
-    let sc = PushEnvelope {
-        push: PushKind::SlowConsumer,
-        sub: sub_id,
-        seq: seq.load(Ordering::Relaxed),
-        data: None,
-        gap_at: None,
-    };
-    if let Ok(sc_frame) = rmp_serde::to_vec_named(&sc) {
+    let slow_consumer_frame = encode_outer_frame(
+        PushKind::SlowConsumer,
+        sub_id,
+        seq.load(Ordering::Relaxed),
+        None,
+        None,
+    );
+    if let Ok(frame) = slow_consumer_frame {
         // Terminal notification only: rejection cannot keep the bridge alive.
-        if push.try_push(sc_frame).is_ok() {
+        if push.try_push(frame).is_ok() {
             seq.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -205,14 +237,13 @@ pub(crate) async fn try_push_event(
     seq: &AtomicU64,
     data: &[u8],
 ) -> bool {
-    let envelope = PushEnvelopeRef {
-        push: PushKind::Event,
-        sub: sub_id,
-        seq: seq.load(Ordering::Relaxed),
-        data: Some(data),
-        gap_at: None,
-    };
-    let frame = match rmp_serde::to_vec_named(&envelope) {
+    let frame = match encode_outer_frame(
+        PushKind::Event,
+        sub_id,
+        seq.load(Ordering::Relaxed),
+        Some(data),
+        None,
+    ) {
         Ok(frame) => frame,
         Err(error) => {
             tracing::warn!(sub_id, %error, "event serialization failed - closing subscription");

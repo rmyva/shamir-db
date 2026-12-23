@@ -96,7 +96,7 @@ the same `create_index_with_concurrent_writers` scenario at `100_000` and
 `1_000_000` rows (in addition to the existing `5_000`), using the SAME
 harness pattern (`h.bench_batched_async` with a distinct scenario name per
 scale, e.g. `"create_index_with_concurrent_writers/100k_rows"`). Run it
-(`CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p
+(`CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p
 shamir-engine --bench f78_writer_latency`) and update the bench file's own
 "Measured results" doc comment (~line 39-49) with the NEW percentiles at
 each scale — this is the concrete evidence backing the operational warning

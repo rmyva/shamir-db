@@ -9,8 +9,8 @@
 //!   one (rid=2); with cap > 1 the fast reply arrives first.
 //! * **Test 2** — lock-step (`max_in_flight = 1`): replies arrive in wire order
 //!   regardless of handler speed.
-//! * **Test 3** — `ReplyAndBreak`: a missing session triggers `session_expired`;
-//!   the reply arrives and then the connection is closed (EOF on next read).
+//! * **Test 3** — missing session row triggers `session_expired`; the reply
+//!   arrives and then the connection is closed (EOF on next read).
 //! * **Test 4** — burst: 16 concurrent requests all get responses; rid set matches.
 
 use shamir_collections::TFxSet;
@@ -20,13 +20,31 @@ use std::time::Duration;
 use tokio::io::duplex;
 use tokio::time::timeout;
 
-use shamir_connect::common::envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope};
+use shamir_connect::common::credential::HolderSigner;
+use shamir_connect::common::envelope::{ErrorEnvelope, ResponseEnvelope};
+use shamir_connect::common::handle::SessionHandle;
+use shamir_connect::common::kdf_params::KdfParams;
+use shamir_connect::common::proof_envelope::{AuthenticatedRequestEnvelope, ProofRequestFrame};
+use shamir_connect::common::scram::DerivedKeys;
+use shamir_connect::common::time::UnixNanos;
+use shamir_connect::common::transcript::SessionBindingProfile;
 use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::server::argon2_semaphore::Argon2Semaphore;
+use shamir_connect::server::audit_chain::{
+    AuditAppender, AuditChain, AuditChainWriter, AuditEntry,
+};
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::{HandlerFuture, RequestHandler};
+use shamir_connect::server::family::snapshot::NewFamily;
+use shamir_connect::server::family::store::SessionFamilyStore;
+use shamir_connect::server::lockout::InMemoryLockoutStore;
+use shamir_connect::server::rate_limit::InMemoryRateLimiter;
+use shamir_connect::server::rotation::ServerIdentityState;
 use shamir_connect::server::session::{Session, SessionPermissions, SessionStore};
+use shamir_connect::server::user_record::UserRecord;
+use zeroize::Zeroizing;
 
-use shamir_server::connection::{request_loop, ConnTasks};
+use shamir_server::connection::{request_loop, ConnTasks, SessionSettings};
 use shamir_server::framer::{Framer, TcpFramer};
 
 use shamir_transport_tcp::framing::{read_frame_into, write_frame_into, MAX_FRAME_SIZE_DEFAULT};
@@ -66,34 +84,67 @@ impl RequestHandler for StubHandler {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// A signed request-frame source bound to one open session family.
+struct FixtureGrant {
+    session: Arc<shamir_server::connection::ConnectionSession>,
+    handle: SessionHandle,
+    generation: u64,
+    generation_nonce: [u8; 32],
+    connection_nonce: [u8; 32],
+    holder: HolderSigner,
+    next_sequence: u64,
+}
+
+impl FixtureGrant {
+    /// Sign and encode one request frame with the next sequence number.
+    fn frame(&mut self, request_id: u32, body: &[u8]) -> Vec<u8> {
+        let envelope = AuthenticatedRequestEnvelope {
+            handle_digest: self.handle.digest(),
+            generation: self.generation,
+            connection_nonce: self.connection_nonce,
+            generation_nonce: self.generation_nonce,
+            sequence: self.next_sequence,
+            request_id: Some(request_id),
+            body: body.to_vec(),
+        };
+        self.next_sequence += 1;
+        ProofRequestFrame::sign(envelope, &self.holder)
+            .expect("sign request frame")
+            .to_msgpack()
+            .expect("encode request frame")
+    }
+}
+
 /// Build a minimal `Arc<ConnectionContext>` with the given `max_in_flight` and
-/// a pre-inserted session with `session_id = [0xAB; 32]`. Uses the production
-/// `CONN_IDLE_TIMEOUT` default; use [`make_ctx_with_session_and_idle_timeout`]
-/// to override it for idle-timeout tests.
+/// a freshly-opened session family (with the matching `Session` row inserted
+/// when `insert_session`). Uses the production `CONN_IDLE_TIMEOUT` default;
+/// use [`make_ctx_with_session_and_idle_timeout`] to override it.
 fn make_ctx_with_session(
     max_in_flight: usize,
-) -> (Arc<shamir_server::connection::ConnectionContext>, [u8; 32]) {
+) -> (
+    Arc<shamir_server::connection::ConnectionContext>,
+    FixtureGrant,
+) {
     make_ctx_with_session_and_idle_timeout(
         max_in_flight,
         shamir_tunables::instance_defaults::CONN_IDLE_TIMEOUT,
+        true,
     )
 }
 
 /// Same as [`make_ctx_with_session`] but with an explicit `idle_timeout`, so
 /// tests can exercise the post-auth idle-timeout close path (task #616 pt.3)
-/// without waiting on the 600 s production default.
+/// without waiting on the 600 s production default. When `insert_session` is
+/// false the `SessionStore` row is left out, so every dispatch yields
+/// `session_expired`.
 fn make_ctx_with_session_and_idle_timeout(
     max_in_flight: usize,
     idle_timeout: Duration,
-) -> (Arc<shamir_server::connection::ConnectionContext>, [u8; 32]) {
-    use shamir_connect::common::kdf_params::KdfParams;
-    use shamir_connect::server::argon2_semaphore::Argon2Semaphore;
-    use shamir_connect::server::audit_chain::{AuditChain, AuditChainWriter};
-    use shamir_connect::server::config::ServerSecrets;
-    use shamir_connect::server::lockout::InMemoryLockoutStore;
-    use shamir_connect::server::rate_limit::InMemoryRateLimiter;
-    use shamir_connect::server::resume::ResumeConfig;
-    use shamir_connect::server::rotation::ServerIdentityState;
+    insert_session: bool,
+) -> (
+    Arc<shamir_server::connection::ConnectionContext>,
+    FixtureGrant,
+) {
     let kdf = KdfParams {
         memory_kb: 19_456,
         time: 2,
@@ -103,74 +154,119 @@ fn make_ctx_with_session_and_idle_timeout(
 
     let seed = [0x11u8; 32];
     let identity = ServerIdentityState::from_material(&seed, None, None, 1);
-    let keypair = shamir_connect::common::crypto::Ed25519Keypair::from_seed(&seed);
 
-    let secrets = Arc::new(ServerSecrets {
+    let secrets = Arc::new(shamir_connect::server::config::ServerSecrets {
         server_secret: [0x22u8; 32],
         lockout_secret: [0x33u8; 32],
     });
 
     let session_store = Arc::new(SessionStore::new());
 
-    // Insert a session so dispatches can find it.
-    let session_id = [0xABu8; 32];
-    let session = Session::new(
-        [0u8; 16],
-        "test".into(),
-        SessionPermissions::from_roles(vec!["read_write".into()]),
-        TransportKind::Tcp,
-        BindingMode::TlsExporter,
-        [0u8; 32],
-        1_000_000,
-    );
-    session_store.insert(session_id, session);
-
     // User directory in a temp file (TempDir kept alive via Box::leak for test).
     let temp = tempfile::TempDir::new().unwrap();
-    let temp_path = temp.path().join("u.redb");
-    let user_dir = shamir_server::user_directory::FjallUserDirectory::open(&temp_path)
-        .expect("open user dir for test");
+    let user_dir = Arc::new(
+        shamir_server::user_directory::FjallUserDirectory::open(temp.path().join("u.redb"))
+            .expect("open user dir for test"),
+    );
     let meta = Arc::new(
         shamir_server::server_meta::ServerMetaStore::open_or_init(temp.path().join("meta"))
             .expect("open server meta store for test"),
     );
-    // Leak the temp dir so the redb file lives until process exit (test only).
+    // Leak the temp dir so the store files live until process exit (test only).
     Box::leak(Box::new(temp));
+
+    // Insert a directory user so family admission can recheck it.
+    let derived =
+        DerivedKeys::derive(b"duplex-test-password", &[0x42u8; 16], &kdf).expect("derive scram");
+    let user_id = user_dir
+        .insert_with_scope(
+            "test".to_string(),
+            UserRecord {
+                salt: [0x42u8; 16],
+                stored_key: derived.stored_key,
+                server_key: derived.server_key,
+                kdf_params: kdf,
+                tickets_invalid_before_ns: 0,
+            },
+            None,
+        )
+        .expect("insert fixture user");
+
+    // Open one session family; holder is a symmetric key the tests sign with.
+    let holder = HolderSigner::Mac(Zeroizing::new([0x5cu8; 32]));
+    let family_store = Arc::new(SessionFamilyStore::new());
+    let now = UnixNanos::try_now().expect("fixture clock").as_u64();
+    let opened = family_store
+        .open_family(
+            NewFamily {
+                user_id,
+                // Empty credential id = SCRAM (password) family.
+                credential_id: String::new(),
+                credential_epoch: 0,
+                audience: "shamir-db".to_owned(),
+                origin: None,
+                binding: SessionBindingProfile::new(
+                    "tcp".to_owned(),
+                    TransportKind::Tcp,
+                    BindingMode::TlsExporter,
+                    [0u8; 32],
+                ),
+                holder: holder.verifying(),
+            },
+            now,
+        )
+        .expect("open fixture session family");
+    let snapshot = family_store
+        .snapshot_for_handle(&opened.handle)
+        .expect("fixture family snapshot");
+    let sid = *snapshot.internal_identity.as_bytes();
+
+    if insert_session {
+        session_store.insert(
+            sid,
+            Session::new(
+                user_id,
+                "test".into(),
+                SessionPermissions::from_roles(vec!["read_write".into()]),
+                TransportKind::Tcp,
+                BindingMode::TlsExporter,
+                [0u8; 32],
+                now,
+            ),
+        );
+    }
 
     // No-op audit: in-memory chain + noop appender.
     let chain = AuditChain::new([0u8; 32]);
     struct NoopAppender;
-    impl shamir_connect::server::audit_chain::AuditAppender for NoopAppender {
-        fn append_entry(
-            &self,
-            _entry: &shamir_connect::server::audit_chain::AuditEntry,
-        ) -> Result<(), std::io::Error> {
+    impl AuditAppender for NoopAppender {
+        fn append_entry(&self, _entry: &AuditEntry) -> Result<(), std::io::Error> {
             Ok(())
         }
         fn checkpoint(&self, _next_seq: u64, _prev_hmac: &[u8; 32]) -> Result<(), std::io::Error> {
             Ok(())
         }
     }
-    let appender =
-        Arc::new(NoopAppender) as Arc<dyn shamir_connect::server::audit_chain::AuditAppender>;
+    let appender = Arc::new(NoopAppender) as Arc<dyn AuditAppender>;
     let audit = Arc::new(AuditChainWriter::new(chain, appender));
 
-    let resume = Arc::new(ResumeConfig::new([0x44u8; 32], None, false, false));
-
-    let counters = Arc::new(shamir_connect::server::resume::InMemoryConsumedCounters::new());
     let ctx = shamir_server::connection::ConnectionContext::new(
         Arc::new(identity),
-        keypair,
         secrets,
         kdf,
         session_store,
-        Arc::new(user_dir),
+        user_dir,
         Arc::new(InMemoryLockoutStore::new()),
         Arc::new(InMemoryRateLimiter::new(0)),
         Arc::new(Argon2Semaphore::with_capacity(4)),
         audit,
-        resume,
-        counters,
+        SessionSettings {
+            family_store,
+            audience: "shamir-db".to_owned(),
+            canonical_authorities: vec!["127.0.0.1:0".to_owned()],
+            origin: None,
+            listener_profile: "tcp".to_owned(),
+        },
         Arc::new(StubHandler),
         BindingMode::TlsExporter,
         TransportKind::Tcp,
@@ -179,25 +275,35 @@ fn make_ctx_with_session_and_idle_timeout(
         idle_timeout,
         max_in_flight,
         meta,
+        None,
+        0,
         ConnTasks::new(tokio_util::sync::CancellationToken::new()),
     );
 
-    (ctx, session_id)
+    let grant = FixtureGrant {
+        session: Arc::new(shamir_server::connection::ConnectionSession::new(
+            opened.handle,
+            *snapshot.connection_nonce.as_bytes(),
+        )),
+        handle: opened.handle,
+        generation: snapshot.generation.as_u64(),
+        generation_nonce: *snapshot.generation_nonce.as_bytes(),
+        connection_nonce: *snapshot.connection_nonce.as_bytes(),
+        holder,
+        next_sequence: 0,
+    };
+
+    (ctx, grant)
 }
 
-/// Write one `RequestEnvelope` onto `writer`.
+/// Write one signed request frame onto `writer`.
 async fn client_send<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
-    sid: &[u8; 32],
+    grant: &mut FixtureGrant,
     rid: u32,
     body: &[u8],
 ) {
-    let env = RequestEnvelope {
-        session_id: sid.to_vec(),
-        request_id: Some(rid),
-        req: body.to_vec(),
-    };
-    let bytes = env.to_msgpack().unwrap();
+    let bytes = grant.frame(rid, body);
     let mut scratch = Vec::new();
     write_frame_into(writer, &bytes, &mut scratch)
         .await
@@ -233,18 +339,18 @@ async fn client_recv_error<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> S
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplex_test1_fast_overtakes_slow() {
-    let (ctx, sid) = make_ctx_with_session(8);
+    let (ctx, mut grant) = make_ctx_with_session(8);
 
     let (server_io, client_io) = duplex(128 * 1024);
     let (server_r, server_w) = TcpFramer::new(server_io).split();
 
-    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, sid));
+    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, grant.session.clone()));
 
     let (mut cr, mut cw) = tokio::io::split(client_io);
 
     // Send slow (rid=1) then fast (rid=2) without waiting.
-    client_send(&mut cw, &sid, 1, b"slow").await;
-    client_send(&mut cw, &sid, 2, b"fast").await;
+    client_send(&mut cw, &mut grant, 1, b"slow").await;
+    client_send(&mut cw, &mut grant, 2, b"fast").await;
 
     // With cap=8, both dispatch tasks run concurrently.
     // fast (200 ms sleep vs 0 ms) should complete first.
@@ -271,20 +377,20 @@ async fn duplex_test1_fast_overtakes_slow() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplex_test2_cap1_lockstep_order() {
-    let (ctx, sid) = make_ctx_with_session(1);
+    let (ctx, mut grant) = make_ctx_with_session(1);
 
     let (server_io, client_io) = duplex(128 * 1024);
     let (server_r, server_w) = TcpFramer::new(server_io).split();
 
-    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, sid));
+    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, grant.session.clone()));
 
     let (mut cr, mut cw) = tokio::io::split(client_io);
 
     // Send slow (rid=1) then fast (rid=2).
     // With cap=1 the reader stalls after accepting rid=1 until its permit
     // is released — so rid=2 is dispatched only after rid=1 completes.
-    client_send(&mut cw, &sid, 1, b"slow").await;
-    client_send(&mut cw, &sid, 2, b"fast").await;
+    client_send(&mut cw, &mut grant, 1, b"slow").await;
+    client_send(&mut cw, &mut grant, 2, b"fast").await;
 
     let first = timeout(Duration::from_secs(3), client_recv_rid(&mut cr))
         .await
@@ -302,25 +408,29 @@ async fn duplex_test2_cap1_lockstep_order() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3 — ReplyAndBreak: unknown session → reply + connection close
+// Test 3 — ReplyAndBreak: missing session row → reply + connection close
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplex_test3_reply_and_close_on_session_expired() {
-    // Use a context with a session_id that is NOT inserted in the store.
-    let (ctx, _valid_sid) = make_ctx_with_session(8);
-    let unknown_sid = [0xFFu8; 32]; // deliberately absent from the store
+    // Open a family WITHOUT inserting the Session row: dispatch cannot find
+    // the session and must answer session_expired.
+    let (ctx, mut grant) = make_ctx_with_session_and_idle_timeout(
+        8,
+        shamir_tunables::instance_defaults::CONN_IDLE_TIMEOUT,
+        false,
+    );
 
     let (server_io, client_io) = duplex(128 * 1024);
     let (server_r, server_w) = TcpFramer::new(server_io).split();
 
-    // Pass the unknown sid — the loop will still process the request and send
-    // session_expired before closing.
-    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, unknown_sid));
+    // The frame is valid (proof, family, generation all match), but the
+    // session row is absent — the loop replies session_expired before closing.
+    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, grant.session.clone()));
 
     let (mut cr, mut cw) = tokio::io::split(client_io);
 
-    client_send(&mut cw, &unknown_sid, 42, b"anything").await;
+    client_send(&mut cw, &mut grant, 42, b"anything").await;
 
     let err = timeout(Duration::from_secs(2), client_recv_error(&mut cr))
         .await
@@ -355,18 +465,21 @@ async fn duplex_test3_reply_and_close_on_session_expired() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplex_test5_server_exits_after_reply_and_close_without_client_eof() {
     // Context with NO inserted session — every request will yield session_expired.
-    let (ctx, _valid_sid) = make_ctx_with_session(8);
-    let unknown_sid = [0xCCu8; 32];
+    let (ctx, mut grant) = make_ctx_with_session_and_idle_timeout(
+        8,
+        shamir_tunables::instance_defaults::CONN_IDLE_TIMEOUT,
+        false,
+    );
 
     let (server_io, client_io) = duplex(128 * 1024);
     let (server_r, server_w) = TcpFramer::new(server_io).split();
 
-    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, unknown_sid));
+    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, grant.session.clone()));
 
     let (mut cr, mut cw) = tokio::io::split(client_io);
 
-    // Send one request with the unknown sid.
-    client_send(&mut cw, &unknown_sid, 1, b"anything").await;
+    // Send one request.
+    client_send(&mut cw, &mut grant, 1, b"anything").await;
 
     // Read the session_expired error reply.
     let err = timeout(Duration::from_secs(2), client_recv_error(&mut cr))
@@ -396,18 +509,18 @@ async fn duplex_test5_server_exits_after_reply_and_close_without_client_eof() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplex_test4_burst_16_requests() {
     const N: u32 = 16;
-    let (ctx, sid) = make_ctx_with_session(N as usize);
+    let (ctx, mut grant) = make_ctx_with_session(N as usize);
 
     let (server_io, client_io) = duplex(512 * 1024);
     let (server_r, server_w) = TcpFramer::new(server_io).split();
 
-    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, sid));
+    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, grant.session.clone()));
 
     let (mut cr, mut cw) = tokio::io::split(client_io);
 
     // Send all 16 requests without waiting.
     for rid in 1..=N {
-        client_send(&mut cw, &sid, rid, b"fast").await;
+        client_send(&mut cw, &mut grant, rid, b"fast").await;
     }
 
     // Collect all 16 responses.
@@ -440,12 +553,12 @@ async fn duplex_test4_burst_16_requests() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplex_test6_idle_timeout_closes_silent_connection() {
     let idle_timeout = Duration::from_millis(200);
-    let (ctx, sid) = make_ctx_with_session_and_idle_timeout(8, idle_timeout);
+    let (ctx, grant) = make_ctx_with_session_and_idle_timeout(8, idle_timeout, true);
 
     let (server_io, client_io) = duplex(128 * 1024);
     let (server_r, server_w) = TcpFramer::new(server_io).split();
 
-    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, sid));
+    let loop_task = tokio::spawn(request_loop(ctx, server_r, server_w, grant.session));
 
     let (mut cr, cw) = tokio::io::split(client_io);
 

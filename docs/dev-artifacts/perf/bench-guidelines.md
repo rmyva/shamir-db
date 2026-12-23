@@ -110,11 +110,11 @@ CARGO_TARGET_DIR=target-bench cargo bench --workspace
 
 ```bash
 # Итеративная работа (QUICK, default):
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p <crate> --bench <name>
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p <crate> --bench <name>
 
 # Smoke check (compile + sanity):
-BENCH_SMOKE=1 CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p <crate> --bench <name>
+BENCH_SMOKE=1 CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p <crate> --bench <name>
 
 # С heavy shapes (1M+):
-BENCH_HUGE=1 CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p <crate> --bench <name>
+BENCH_HUGE=1 CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p <crate> --bench <name>
 ```

@@ -1,6 +1,7 @@
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use shamir_sync::format_stamp::migration::{parse_records, JournalRecord};
 use shamir_sync::format_stamp::{
@@ -9,9 +10,13 @@ use shamir_sync::format_stamp::{
 };
 
 use super::support::{
-    args, config, invoke, invoke_with, older_data_dir, read_stamp, temp, write_epoch, CountingStep,
-    DirSnapshot,
+    args, config, invoke, invoke_with, older_data_dir, policy, read_stamp, temp, write_epoch,
+    CountingStep, DirSnapshot,
 };
+use crate::audit_appender::FjallAuditAppender;
+use crate::backup::{backup, BackupError};
+use crate::restore::{restore_under, RestoreRecordError, PENDING_AUDIT_FILE};
+use crate::server_meta::ServerMetaStore;
 
 #[test]
 fn full_run_advances_epoch_finishes_journal_and_preserves_all_non_migration_data() {
@@ -390,4 +395,46 @@ fn real_backup_can_complete_the_run_after_lock_file_is_created() {
         2
     );
     assert!(result.stdout.contains("backup gate: PASS:"));
+}
+
+/// Restored data of an older format takes the audit entry of its restore once
+/// the migration has run.
+#[test]
+fn the_migration_writes_the_entry_a_restore_left_pending() {
+    let root = temp();
+    let source = root.path().join("source");
+    older_data_dir(&source);
+    drop(ServerMetaStore::open_or_init(source.join("server_meta")).expect("server_meta"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let from = loop {
+        // Windows releases the store locks late.
+        match backup(&source, &root.path().join("snapshots")) {
+            Ok(report) => break report.dest_dir,
+            Err(BackupError::SourceRunning(_)) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => panic!("backup: {error}"),
+        }
+    };
+    let data = root.path().join("data");
+
+    let (_, unrecorded) = restore_under(&from, &data, true, &policy()).expect("restore");
+
+    assert!(
+        matches!(unrecorded, Some(RestoreRecordError::Deferred(_))),
+        "{unrecorded:?}"
+    );
+    assert!(data.join(PENDING_AUDIT_FILE).is_file());
+
+    let migrated = invoke(&config(&data), &args(true, false, None, true));
+
+    assert!(migrated.result.is_ok(), "{}", migrated.stderr);
+    assert!(
+        !data.join(PENDING_AUDIT_FILE).exists(),
+        "{}",
+        migrated.stderr
+    );
+    let entries = FjallAuditAppender::read_log_for_verify(&data).expect("audit log");
+    let events: Vec<&str> = entries.iter().map(|entry| entry.event.as_str()).collect();
+    assert_eq!(events, ["restore"]);
 }

@@ -20,17 +20,17 @@ thread that later layers will tug on for verification. This is the
 first membrane.
 
 **Through the membrane — `shamir-connect`.** Here is the handshake:
-`auth_init → challenge → client_proof → auth_ok`. SCRAM-Argon2id
+`auth_init → challenge → client_proof → auth_ok → activation`. SCRAM-Argon2id
 kneads the password down to a `stored_key`; Ed25519 signs the server's
 own identity. The output is a `Session`. Sessions live in the
-`SessionStore`, each with permissions, expiry, and a family-counter
-for possible resumption tickets. Authentication and storage are not
+`SessionStore`, each with permissions and expiry; a session family
+holds the client's holder key and lets it reconnect. Authentication and storage are not
 yet "the database" — they are the contract of the connection.
 
 **`shamir-server` is the dispatcher.** It bridges *connection* and
 *database*. `dispatch_request_view` first checks §7.5 — has the
 session been revoked (`tickets_invalid_before_ns`)? If alive, it
-unwraps `RequestEnvelope` → `DbRequest`. The single coarse permission
+unwraps the signed request envelope → `DbRequest`. The single coarse permission
 check happens here: `is_admin? → require superuser`. After that it
 hands the batch to `ShamirDb::execute`.
 
@@ -78,7 +78,7 @@ info) → `DbResponse::Batch` → msgpack → `ResponseEnvelope` → frame
 
 Running alongside the main current:
 
-- **Scheduler** ticks: GC of stale sessions, rotation of `ticket_key`,
+- **Scheduler** ticks: GC of stale sessions and session families,
   eviction of expired lockout entries.
 - **AuditAppender** accumulates events and flushes an HMAC-chained
   block into `audit_log.redb` at most every 5 seconds.
@@ -134,12 +134,9 @@ boundaries stay clean.
   directly before the regular API is available. The reuse keeps the
   read/write path single — the alternative would be a parallel
   specialized binary path for system metadata.
-- *Resumption tickets* are a system-within-a-system. The complexity is
-  not accidental: each piece (rotating `ticket_key`, family-counter,
-  durable `consumed_counters`, anti-downgrade matrix, TLS-exporter
-  AAD, 24 h max chain age) defends against a distinct threat. See
-  `docs/guide-docs/client-server-protocol-spec/SESSION_RESUMPTION.md` for the
-  full mapping.
+- *Reconnect* continues a live session without a password: the client proves
+  its holder key, and every reconnect retires the previous generation. See
+  `docs/guide-docs/client-server-protocol-spec/SESSION_RESUMPTION.md`.
 - *Transactions* — `BatchRequest.transactional: bool` exists on the
   wire but the executor currently ignores it. The plan to wire it
   through (MVCC via the storage backends that support it; one-repo

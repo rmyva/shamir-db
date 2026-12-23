@@ -5,3 +5,6 @@ pub(crate) mod export;
 pub(crate) mod hooks;
 pub(crate) mod lifecycle;
 pub(crate) mod reader;
+
+#[cfg(test)]
+mod hostile_input;

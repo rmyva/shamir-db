@@ -9,7 +9,7 @@
 ## Example: a 4 GiB container → ~1 GiB budget → memory_kb=131072 (128 MiB)
 ## allows argon2_concurrent_max up to ~8.
 ##
-## Schema is documented in `crates/server/shamir-server/src/config.rs`.
+## Schema is documented in `crates/server/shamir-server/src/boot/config.rs`.
 
 data_dir: /var/lib/shamir-db
 
@@ -63,22 +63,26 @@ argon2_concurrent_max: 12
 ##   * 7331  tcp+tls_exporter   → native binding_mode 0x01
 ##   * 7332  ws+tls_exporter    → wss:///shamir/v1 native (binding_mode 0x01)
 ##   * 7333  ws+tls_no_export   → wss:///shamir/v1/browser (binding_mode 0x02)
-## Shared HTTP body budget is 16 times the largest HTTP listener body cap: 128 MiB here if no listener has a larger cap.
 listeners: [
     {
         kind: tcp
         addr: 0.0.0.0:7331
+        ## Key login signs the name clients dial; without it key login is
+        ## refused on this address.
+        ## authority: db.example.com:7331
         profile: tls_exporter
     }
     {
         kind: ws
         addr: 0.0.0.0:7332
+        ## authority: db.example.com:7332
         profile: tls_exporter
         path: /shamir/v1
     }
     {
         kind: ws
         addr: 0.0.0.0:7333
+        ## authority: db.example.com:7333
         profile: tls_no_export
         path: /shamir/v1/browser
         ## Browser endpoints MUST list the allowed Origin headers.
@@ -87,49 +91,7 @@ listeners: [
             https://app.example.com
         ]
     }
-    ## Token REST, loopback plaintext, login disabled.
-    ## {
-    ##     kind: http
-    ##     addr: 127.0.0.1:7340
-    ##     tls: false
-    ##     max_request_body_bytes: 8388608
-    ##     ## 8 MiB body cap -> 128 MiB shared budget if it is the largest HTTP cap
-    ##     head_timeout_ms: 5000
-    ##     body_timeout_ms: 30000
-    ##     request_timeout_ms: 120000
-    ##     login: {
-    ##         enabled: false
-    ##         authority_allowlist: []
-    ##     }
-    ## }
-    ## Optional TLS login on loopback; configure top-level tls cert/key first.
-    ## {
-    ##     kind: http
-    ##     addr: 127.0.0.1:7341
-    ##     tls: true
-    ##     max_request_body_bytes: 8388608
-    ##     ## 8 MiB body cap -> 128 MiB shared budget if it is the largest HTTP cap
-    ##     head_timeout_ms: 5000
-    ##     body_timeout_ms: 30000
-    ##     request_timeout_ms: 120000
-    ##     login: {
-    ##         enabled: true
-    ##         authority_allowlist: []
-    ##     }
-    ## }
 ]
-
-## tokens: {
-##     default_ttl_days: 30
-##     max_ttl_days: 180
-##     max_per_user: 20
-##     allow_self_service: true
-##     session_max_age_hours: 24
-##     max_sockets_per_token: 8
-##     max_sockets_per_owner: 32
-##     login_ttl: 86400
-##     login_allow_read_write: false
-## }
 
 tls: {
     cert_path: /var/lib/shamir-db/cert.pem
@@ -188,4 +150,10 @@ transactions: {
     max_visibility_wait_ms: 30000
     allow_strict_visibility_wait: true
     read_visibility_timeout_ms: 5000
+}
+
+## Memory of all read caches together; a table's buffer limits apply under it.
+## Default 536870912 (512 MiB); 0 turns read caching off.
+read_cache: {
+    max_bytes: 536870912
 }

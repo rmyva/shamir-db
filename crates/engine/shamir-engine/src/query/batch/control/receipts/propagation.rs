@@ -1,14 +1,17 @@
 use super::accounting::write_result_to_query_result_with_encoding;
 use crate::query::batch::exec_scope::ExecScope;
 use crate::query::batch::executor_traits::{AdminExecutor, BatchResolver, FunctionInvoker};
+use crate::query::batch::producers::load_producers;
 use crate::query::batch::query_runner::{build_resolved_refs, resolve_skip, skipped_query_result};
 use crate::query::batch::result_size::ResultSize;
 use crate::query::batch::{BatchError, BatchOp, BatchPlan, BatchRequest, QueryEntry, QueryRunner};
 use crate::query::read::QueryResult;
 use crate::query::write::WriteResult;
-use shamir_query_types::batch::{ResultEncoding, TransactionInfo, VisibilityWait};
+use shamir_query_types::batch::{TransactionInfo, VisibilityWait};
+use shamir_query_types::read::OpSlot;
 use shamir_types::access::Actor;
 use shamir_types::core::interner::Interner;
+use shamir_types::core::own_frame::on_heap;
 use shamir_types::types::common::{new_map_wc, TMap};
 use shamir_types::types::value::QueryValue;
 
@@ -18,22 +21,23 @@ impl QueryRunner<'_> {
         &mut self,
         alias: &str,
         entry: &QueryEntry,
-        refs: &TMap<String, QueryResult>,
+        refs: &TMap<OpSlot, QueryResult>,
     ) -> Result<QueryResult, BatchError> {
         let started = std::time::Instant::now();
         // Boxed: the per-op future is large and must not be copied by value
         // through the task-local wrapper at every recursion level.
         let result =
-            super::dependency::scope(Box::pin(self.run_with_wait(alias, entry, refs, None))).await;
+            super::dependency::scope(on_heap(|| self.run_with_wait(alias, entry, refs, None)))
+                .await;
         self.observe_op(entry, started.elapsed(), result.as_ref().err());
         result
     }
 }
 
 pub(in crate::query::batch) fn filter(
-    mut results: TMap<String, QueryResult>,
+    mut results: TMap<OpSlot, QueryResult>,
     request: &BatchRequest,
-) -> TMap<String, QueryResult> {
+) -> TMap<OpSlot, QueryResult> {
     for (alias, result) in &mut results {
         let selected = request.return_only.as_ref().map_or_else(
             || request.return_all || request.queries.get(alias).is_some_and(|e| e.return_result),
@@ -51,11 +55,11 @@ pub(in crate::query::batch) fn filter(
 }
 
 pub(in crate::query::batch) fn stamp(
-    mut results: TMap<String, QueryResult>,
-    queries: &TMap<String, QueryEntry>,
+    mut results: TMap<OpSlot, QueryResult>,
+    queries: &TMap<OpSlot, QueryEntry>,
     info: &TransactionInfo,
     depth: usize,
-) -> TMap<String, QueryResult> {
+) -> TMap<OpSlot, QueryResult> {
     if depth > 0 {
         for (alias, result) in &mut results {
             if !result.skipped && queries.get(alias).is_some_and(|e| e.op.is_write()) {
@@ -71,14 +75,13 @@ pub(in crate::query::batch) fn stamp(
 
 pub(in crate::query::batch) fn attach(
     value: WriteResult,
-    encoding: ResultEncoding,
     interner: &Interner,
     receipt: TransactionInfo,
-) -> QueryResult {
-    QueryResult {
+) -> Result<QueryResult, BatchError> {
+    Ok(QueryResult {
         receipt: Some(receipt),
-        ..write_result_to_query_result_with_encoding(value, encoding, interner)
-    }
+        ..write_result_to_query_result_with_encoding(value, interner)?
+    })
 }
 
 /// Receipt-bearing non-transactional dispatch. Only pending receipts require
@@ -86,38 +89,39 @@ pub(in crate::query::batch) fn attach(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::query::batch) async fn execute_plan(
     plan: &mut BatchPlan,
-    queries: &TMap<String, QueryEntry>,
+    queries: &TMap<OpSlot, QueryEntry>,
     resolver: &dyn BatchResolver,
     admin: Option<&dyn AdminExecutor>,
     invoker: Option<&dyn FunctionInvoker>,
     actor: &Actor,
     db_name: &str,
     depth: usize,
-    params: &TMap<String, QueryValue>,
-    encoding: ResultEncoding,
+    params: &TMap<u64, QueryValue>,
     scope: &ExecScope,
     wait: Option<VisibilityWait>,
-) -> Result<TMap<String, QueryResult>, BatchError> {
-    let mut results: TMap<String, QueryResult> = new_map_wc(queries.len());
+) -> Result<TMap<OpSlot, QueryResult>, BatchError> {
+    let mut results: TMap<OpSlot, QueryResult> = new_map_wc(queries.len());
     for stage in &plan.stages {
         for alias in stage {
             scope.check()?;
+            let alias_str = alias.0.to_string();
             let entry = queries.get(alias).ok_or_else(|| {
-                BatchError::query_coded(alias, "validation", "query entry not found")
+                BatchError::query_coded(alias_str.as_str(), "validation", "query entry not found")
             })?;
             let deps = plan.edge_provenance.get(alias);
             let failed_dependency = deps.and_then(|deps| {
                 deps.iter()
                     .filter(|(_, kind)| kind.is_data_flow())
-                    .find_map(|(alias, _)| results.get(alias).and_then(super::dependency::failure))
+                    .find_map(|(dep, _)| results.get(dep).and_then(super::dependency::failure))
             });
             let refs = build_resolved_refs(&results, deps);
+            let producers = on_heap(|| load_producers(queries, &refs, resolver)).await;
             if let Some(position) = failed_dependency {
                 let result = super::dependency::failure_result(position)?;
                 if scope.enforce_result_size() {
                     scope.charge_bytes(ResultSize::result(&result))?;
                 }
-                results.insert(alias.clone(), result);
+                results.insert(*alias, result);
                 continue;
             }
             if resolve_skip(
@@ -127,12 +131,13 @@ pub(in crate::query::batch) async fn execute_plan(
                 &refs,
                 params,
                 resolver.scalar_resolver(),
+                producers.clone(),
             ) {
                 let result = skipped_query_result();
                 if scope.enforce_result_size() {
                     scope.charge_bytes(ResultSize::result(&result))?;
                 }
-                results.insert(alias.clone(), result);
+                results.insert(*alias, result);
                 continue;
             }
             // Caller-reconcile contract: a pending commit never provides a
@@ -140,7 +145,7 @@ pub(in crate::query::batch) async fn execute_plan(
             let write_dependency = if matches!(&entry.op, BatchOp::Read(_)) {
                 deps.and_then(|deps| {
                     deps.keys()
-                        .find_map(|alias| results.get(alias).and_then(super::dependency::pending))
+                        .find_map(|dep| results.get(dep).and_then(super::dependency::pending))
                 })
             } else {
                 None
@@ -151,7 +156,7 @@ pub(in crate::query::batch) async fn execute_plan(
                 if scope.enforce_result_size() {
                     scope.charge_bytes(ResultSize::result(&result))?;
                 }
-                results.insert(alias.clone(), result);
+                results.insert(*alias, result);
                 continue;
             }
             scope.charge_work(1)?;
@@ -164,17 +169,20 @@ pub(in crate::query::batch) async fn execute_plan(
                 db_name,
                 depth,
                 params,
-                result_encoding: encoding,
                 scope,
+                producers,
                 pending_shape: None,
             };
-            let _guard = crate::query::batch::op_watchdog::register_op_watchdog(alias);
+            let _guard = crate::query::batch::op_watchdog::register_op_watchdog(&alias_str);
             let started = std::time::Instant::now();
-            let outcome = runner.run_with_wait(alias, entry, &refs, wait).await;
+            let outcome = on_heap(|| runner.run_with_wait(&alias_str, entry, &refs, wait)).await;
             runner.observe_op(entry, started.elapsed(), outcome.as_ref().err());
             let result = outcome?;
             if started.elapsed() > std::time::Duration::from_secs(1) {
-                log::warn!("batch op '{alias}' exceeded the one-second slow-op threshold");
+                log::warn!(
+                    "batch op '{}' exceeded the one-second slow-op threshold",
+                    alias_str
+                );
             }
             if scope.enforce_result_size()
                 && !matches!(
@@ -187,7 +195,7 @@ pub(in crate::query::batch) async fn execute_plan(
             if let (Some(table), Some(receipt)) = (entry.op.table_ref(), &result.receipt) {
                 super::dependency::record(&table.repo, receipt);
             }
-            results.insert(alias.clone(), result);
+            results.insert(*alias, result);
         }
     }
     Ok(results)

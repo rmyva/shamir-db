@@ -1,11 +1,11 @@
-use serde::{Deserialize, Serialize};
+use crate::wire::codec::WireCodec;
 
 use super::{
     SchemaMigrationApplyRequest, SchemaMigrationPlanRequest, SchemaMigrationStatusRequest,
 };
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "operation", content = "payload", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[wire_codec(crate = "crate")]
 pub enum SchemaMigrationAdminOp {
     ApplicationSchemaStatus(SchemaMigrationStatusRequest),
     ApplicationSchemaPlan(SchemaMigrationPlanRequest),

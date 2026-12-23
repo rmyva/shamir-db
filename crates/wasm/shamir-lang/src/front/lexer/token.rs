@@ -78,6 +78,8 @@ pub enum Operator {
     GreaterEqual,
     AndAnd,
     OrOr,
+    /// A single `|`, the delimiter of lambda parameters.
+    Pipe,
     Range,
     Arrow,
 }
@@ -93,6 +95,7 @@ pub enum Punctuation {
     RightBracket,
     Comma,
     Colon,
+    DoubleColon,
     Semicolon,
     Dot,
     Question,

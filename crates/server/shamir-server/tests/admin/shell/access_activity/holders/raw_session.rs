@@ -1,6 +1,7 @@
 use crate::shell_tests::access_activity_raw_scram::{login as scram_login, roundtrip};
 use crate::shell_tests::harness::{ShellFixture, DB_NAME};
 use shamir_query_types::batch::BatchResponse;
+use shamir_scram_test_support::HeldSession;
 use shamir_server::db_handler::{DbRequest, DbResponse};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ pub(in crate::shell_tests) struct RawSession {
     pub(in crate::shell_tests) deadline: Instant,
 }
 pub(in crate::shell_tests) struct RawState {
-    pub(in crate::shell_tests) sid: [u8; 32],
+    pub(in crate::shell_tests) sid: HeldSession,
     pub(in crate::shell_tests) next_rid: u32,
     pub(in crate::shell_tests) read: TlsRead,
     pub(in crate::shell_tests) write: TlsWrite,
@@ -94,7 +95,10 @@ pub(in crate::shell_tests) async fn exchange(
 pub(in crate::shell_tests) fn batch_reply(response: DbResponse, context: &str) -> BatchResponse {
     match response {
         DbResponse::Batch { response } | DbResponse::TxBatch { response } => response,
-        DbResponse::Error { code, .. } => panic!("{context}: server replied `{code}`"),
+        DbResponse::Error { fault } => {
+            let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
+            panic!("{context}: server replied `{code}`")
+        }
         _ => panic!("{context}: unexpected reply shape"),
     }
 }
@@ -115,7 +119,8 @@ pub(in crate::shell_tests) fn rollback_tx(
             rolled_back, tx_handle,
             "session A rolls back the handle it opened"
         ),
-        DbResponse::Error { code, .. } => {
+        DbResponse::Error { fault } => {
+            let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
             panic!("session A rolls back its transaction: server replied `{code}`")
         }
         _ => panic!("session A rolls back its transaction: unexpected reply shape"),

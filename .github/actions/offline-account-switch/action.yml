@@ -1,0 +1,22 @@
+name: 'Offline commands started as root'
+description: >
+  Runs the offline commands under sudo against a data directory of an
+  unprivileged account, with the release `shamir-server` the job has already
+  built (`SHAMIR_SERVER_BIN`): nothing of the directory may end up root's, the
+  account's server must start afterwards and unsafe ownership must be refused.
+  Linux with passwordless sudo. `result` is `passed` only when every check ran;
+  the merge gate requires it from the job.
+
+outputs:
+  result:
+    description: '`passed` once every check ran and held'
+    value: ${{ steps.switch.outputs.result }}
+
+runs:
+  using: composite
+  steps:
+    - id: switch
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -I "$GITHUB_ACTION_PATH/switch_check.py" "${SHAMIR_SERVER_BIN:?no server binary}"

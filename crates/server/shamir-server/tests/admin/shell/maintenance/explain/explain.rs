@@ -123,6 +123,49 @@ fn envelope(run: &super::harness::ShellRun, case: &str) -> serde_json::Value {
     record(run, case)
 }
 
+/// Guard note describing the fixture's `audit.log`: its length AND the event
+/// kind of its first record. Frames are the appender's fixed tab-separated
+/// form with the event in field 3; a missing file, an empty file and a
+/// malformed first record are each described rather than read as a length.
+/// When metadata succeeds but the read fails, the known length is preserved
+/// next to the exact read error; a non-UTF-8 event field falls back to the
+/// file's first 16 bytes in hex instead of a lossy conversion.
+fn audit_snapshot(fixture: &super::harness::ShellFixture, path: &std::path::Path, key: &str) {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fixture.guard.note(key, "absent");
+            return;
+        }
+        Err(error) => {
+            fixture.guard.note(key, format!("error: {error}"));
+            return;
+        }
+    };
+    let len = meta.len();
+    let description = match std::fs::read(path) {
+        Ok(bytes) if bytes.is_empty() => "len=0 first_kind=none".to_string(),
+        Ok(bytes) => {
+            let line = bytes.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
+            match line.split(|byte| *byte == b'\t').nth(2) {
+                Some(kind) if !kind.is_empty() => match std::str::from_utf8(kind) {
+                    Ok(kind) => format!("len={len} first_kind={kind}"),
+                    Err(_) => {
+                        let head: Vec<u8> = bytes.iter().take(16).copied().collect();
+                        format!("len={len} first_kind=hex:{}", hex::encode(head))
+                    }
+                },
+                _ => {
+                    let head: Vec<u8> = bytes.iter().take(16).copied().collect();
+                    format!("len={len} first_kind=hex:{}", hex::encode(head))
+                }
+            }
+        }
+        Err(error) => format!("len={len} error: {error}"),
+    };
+    fixture.guard.note(key, description);
+}
+
 /// Hash every regular file below `root` into relative-path → hex digest.
 fn hash_tree(root: &std::path::Path) -> std::collections::BTreeMap<String, String> {
     let mut hashes = std::collections::BTreeMap::new();
@@ -268,21 +311,57 @@ fn explained_commands_print_the_documented_sections() {
 /// manifest, no config), so not one byte may change. On Windows a data
 /// file that the running fixture server holds byte-range locked cannot be
 /// read: such a file is pinned by its length instead.
+///
+/// Phase/writer marks: the fixture server is gracefully shut down BEFORE
+/// the baseline, and the shutdown's own report must be CLEAN before the
+/// hash. A clean report proves the audit teardown's final synchronous drain
+/// completed: teardown records the failures it can observe (scheduler join
+/// timeout, flusher join, skipped final close, final flush, anchor write,
+/// close thread) as a report error, and `ShutdownReport::is_clean()` requires none of them, so
+/// the boot's own events (the only legitimate server-side writer of
+/// `audit.log`) are durable and the 5 s background flush tick can never
+/// land after the baseline. The seven explained commands are answered
+/// locally before any dial (`maintenance_outcome` returns `action.local()`
+/// first), so they need no live server; the guard notes the log's length
+/// and first record kind at the baseline and at the end, so a recurrence
+/// names the phase and the writer instead of a bare map diff.
 #[test]
 fn explained_commands_change_nothing_on_disk() {
-    let fixture = super::harness::boot("explained_commands_change_nothing_on_disk");
+    let mut fixture = super::harness::boot("explained_commands_change_nothing_on_disk");
     let data_dir = super::harness::secure_fixture::data_dir(&fixture).to_path_buf();
+    fixture.guard.mark("no-effect: fixture shutdown start");
+    // Same 150 s ceiling as the fixture's private SHUTDOWN_BOUND (duplicated
+    // locally; no visibility widening).
+    const SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(150);
+    let report = fixture
+        .shutdown_with_deadline_report(std::time::Instant::now() + SHUTDOWN_BOUND)
+        .expect("fixture server must still be present at shutdown time");
+    assert!(
+        report.is_clean(),
+        "fixture shutdown must be clean before the baseline: \
+         errors={:?} repository_failures={:?}",
+        report.errors(),
+        report.repository_failures()
+    );
+    fixture
+        .guard
+        .mark("no-effect: audit drained (clean shutdown report)");
+    audit_snapshot(&fixture, &data_dir.join("audit.log"), "audit_before");
+    fixture.guard.mark("no-effect: baseline hash");
     let before = hash_tree(&data_dir);
     assert!(
         !before.is_empty(),
         "the fixture data directory must hold files to hash"
     );
+    fixture.guard.mark("no-effect: seven explained runs");
     for case in EXPLAINED_CASES {
         let mut argv = vec!["--"];
         argv.extend_from_slice(case.tail);
         let run = super::harness::run_shell(&fixture, &argv);
         super::harness::assert_exit(&run, 0);
     }
+    fixture.guard.mark("no-effect: final hash");
+    audit_snapshot(&fixture, &data_dir.join("audit.log"), "audit_after");
     let after = hash_tree(&data_dir);
     assert_eq!(
         before, after,

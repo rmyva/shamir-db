@@ -1,10 +1,33 @@
+use crate::access::Actor;
+use crate::{validate_seed_hello, AdminExecOptions, SeedRefusal, ShamirDb};
 use shamir_engine::meta::repo_identity::RepoIdentity;
 use shamir_engine::repo::SeedReceipt;
+use shamir_query_builder::batch::Batch;
+use shamir_query_builder::ddl::replication_status;
 use shamir_query_types::admin::{CreatePublicationOp, ReplScope};
-use shamir_query_types::batch::{BatchError, BatchResponse};
+use shamir_query_types::batch::{BatchError, BatchResponse, ExecPolicy};
+#[cfg(unix)]
+use shamir_query_types::read::receipts::ListSubscriptionsReceipt;
+#[cfg(unix)]
+use shamir_query_types::read::QueryRecord;
+#[cfg(unix)]
+use shamir_query_types::read::TypedReplyDto;
 use shamir_query_types::wire::repl::{ReplRepoInfo, ReplResponse};
 
-use crate::{validate_seed_hello, SeedRefusal, ShamirDb};
+/// Unwrap the typed id-11 `ListSubscriptionsReceipt` from a reply record:
+/// the list family answers with its own typed record (never the status
+/// slot), and this helper names both wrong-shape cases exactly the way the
+/// inline let-else chains did.
+#[cfg(unix)]
+pub(super) fn list_subscriptions_receipt(record: &QueryRecord) -> &ListSubscriptionsReceipt {
+    let QueryRecord::TypedReply(dto) = record else {
+        panic!("the list family emits its own typed id-11 record, got {record:?}");
+    };
+    match &**dto {
+        TypedReplyDto::ListSubscriptions(receipt) => receipt,
+        other => panic!("the list record carries the id-11 receipt, got {other:?}"),
+    }
+}
 
 /// A peer-metadata mutation paired with the refusal it must provoke.
 pub(super) type MetadataCase = (fn(&mut ReplRepoInfo), SeedRefusal);
@@ -28,6 +51,7 @@ pub(super) fn hello() -> ReplResponse {
     ReplResponse::Hello {
         leader_epoch: 1,
         repos: vec![ReplRepoInfo {
+            tables: Vec::new(),
             db: "app".into(),
             repo: "main".into(),
             current_version: 10,
@@ -120,4 +144,45 @@ pub(super) async fn assert_absent_quarantined(
     let err = read.unwrap_err();
     assert_eq!(err.code(), Some("unknown_table"), "{db}/{repo}: {err}");
     assert_changelog_refused(shamir, db, repo).await;
+}
+
+/// Lowercase hex of `bytes`.
+#[cfg(unix)]
+pub(super) fn to_hex(bytes: &[u8]) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        hex.push(HEX_DIGITS[usize::from(byte >> 4)] as char);
+        hex.push(HEX_DIGITS[usize::from(byte & 0x0f)] as char);
+    }
+    hex
+}
+
+/// Options for an EMBEDDED admin batch.
+pub(super) fn numeric_admin_options() -> AdminExecOptions {
+    AdminExecOptions {
+        policy: ExecPolicy::EMBEDDED,
+        repo_admin_observer: None,
+        cancel: None,
+    }
+}
+
+/// Execute the read-only `ReplicationStatus` batch.
+pub(super) async fn numeric_status_response(
+    shamir: &ShamirDb,
+    database: &str,
+    id: u64,
+) -> BatchResponse {
+    let mut batch = Batch::new();
+    batch.id(id);
+    batch.op("rs", replication_status());
+    shamir
+        .execute_with_admin_options(
+            Actor::System,
+            database,
+            &batch.try_build().unwrap(),
+            numeric_admin_options(),
+        )
+        .await
+        .unwrap()
 }

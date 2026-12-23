@@ -2,7 +2,7 @@
 
 # V-fix — провести tx-committed vector deletes в HNSW-граф + delta (gap#1)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Реализуешь
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Реализуешь
 > задачу #416 — pre-existing HIGH-6 gap#1. Сейчас tx-удаление строки с
 > vector-индексом НЕ доходит до HNSW-графа: вектор остаётся ghost'ом в
 > ANN-поиске (И до рестарта — живой граф не тумбстонит, И после — в delta нет

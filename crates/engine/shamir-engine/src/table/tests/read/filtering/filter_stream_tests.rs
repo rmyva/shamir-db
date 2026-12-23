@@ -10,13 +10,73 @@ use crate::query::filter::eval_context::FilterContext;
 use crate::query::read::{QueryRecord, QueryResult};
 use crate::repo::RepoConfig;
 use crate::table::TableConfig;
+use shamir_collections::TMap;
 use shamir_engine_repo::repo_types::BoxRepoFactory;
 use shamir_engine_table::test_support::schema_test_helpers::query_value_to_inner_tracked;
 use shamir_engine_table::test_support::stream_utils::collect_filter_stream;
 use shamir_query_builder::filter::{and, eq, gt, gte, in_, lt, lte, ne, not, not_in, or};
-use shamir_query_builder::val::qref;
+use shamir_query_builder::val::{qref, NavStepInput};
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
+use shamir_query_types::read::{FieldId, OpSlot, OutputSlot};
+use shamir_query_types::write::DVal;
 use shamir_types::mpack;
 use shamir_types::types::common::new_map;
+use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::InnerValue;
+use std::rc::Rc;
+
+/// Build a simulated producer row: a projected SELECT column at a single
+/// output slot (matching the numeric envelope the engine actually emits).
+fn projection_row(slot: u64, value: DVal) -> QueryRecord {
+    let mut slots: TMap<OutputSlot, DVal> = new_map();
+    slots.insert(OutputSlot(slot), value);
+    QueryRecord::Projection(slots, None)
+}
+
+/// Build a producer row carrying multiple output slots in ONE Projection.
+fn projection_row_multi(entries: &[(u64, DVal)]) -> QueryRecord {
+    let mut slots: TMap<OutputSlot, DVal> = new_map();
+    for (slot, value) in entries {
+        slots.insert(OutputSlot(*slot), value.clone());
+    }
+    QueryRecord::Projection(slots, None)
+}
+
+async fn rows_scope(table: &crate::table::TableManager) -> Rc<LocalFieldDictionary> {
+    // Row fields plus every nav-key spelling used by qref steps below.
+    let fields = [
+        "name",
+        "status",
+        "age",
+        "score",
+        "min_score",
+        "min_age",
+        "cutoff",
+        "score_threshold",
+        "max_age",
+        "min",
+        "max",
+        "allowed",
+        "threshold",
+        "val",
+        "n",
+        "s",
+        "value",
+    ];
+    let interner = table.interner().get().await.unwrap();
+    let pairs: Vec<(&str, FieldId)> = fields
+        .iter()
+        .map(|name| {
+            (
+                *name,
+                FieldId::new(interner.touch_ind(name).unwrap().into_key().id())
+                    .expect("nonzero field id"),
+            )
+        })
+        .collect();
+    table.interner().persist().await.unwrap();
+    Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
+}
 
 /// Create a DbInstance with one "users" table, insert test records, return the table manager.
 async fn setup_table_with_users() -> crate::table::TableManager {
@@ -49,17 +109,14 @@ async fn setup_table_with_users() -> crate::table::TableManager {
 /// Extract name strings from filtered results using the interner
 async fn extract_names(
     table: &crate::table::TableManager,
-    results: &[(
-        shamir_types::types::record_id::RecordId,
-        shamir_types::types::value::InnerValue,
-    )],
+    results: &[(RecordId, InnerValue)],
 ) -> Vec<String> {
     let interner = table.interner().get().await.unwrap();
     let name_key = interner.get_ind("name").unwrap();
     let mut names = Vec::new();
     for (_id, record) in results {
-        if let shamir_types::types::value::InnerValue::Map(map) = record {
-            if let Some(shamir_types::types::value::InnerValue::Str(name)) = map.get(&name_key) {
+        if let InnerValue::Map(map) = record {
+            if let Some(InnerValue::Str(name)) = map.get(&name_key) {
                 names.push(name.clone());
             }
         }
@@ -78,8 +135,9 @@ async fn test_filter_stream_eq_status_active() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    let filter = eq("status", "active");
+    let filter = eq(&*scope, "status", "active").unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -95,8 +153,9 @@ async fn test_filter_stream_eq_no_match() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    let filter = eq("status", "banned");
+    let filter = eq(&*scope, "status", "banned").unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -114,8 +173,9 @@ async fn test_filter_stream_gt_age() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    let filter = gt("age", 28);
+    let filter = gt(&*scope, "age", 28).unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -132,8 +192,9 @@ async fn test_filter_stream_lte_age() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    let filter = lte("age", 25);
+    let filter = lte(&*scope, "age", 25).unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -154,8 +215,12 @@ async fn test_filter_stream_and() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    let filter = and([eq("status", "active"), gte("score", 60)]);
+    let filter = and([
+        eq(&*scope, "status", "active").unwrap(),
+        gte(&*scope, "score", 60).unwrap(),
+    ]);
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -176,8 +241,12 @@ async fn test_filter_stream_or() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    let filter = or([eq("status", "deleted"), gt("age", 34)]);
+    let filter = or([
+        eq(&*scope, "status", "deleted").unwrap(),
+        gt(&*scope, "age", 34).unwrap(),
+    ]);
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -198,8 +267,9 @@ async fn test_filter_stream_not() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    let filter = not(eq("status", "active"));
+    let filter = not(eq(&*scope, "status", "active").unwrap());
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -220,8 +290,9 @@ async fn test_filter_stream_ne() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    let filter = ne("status", "active");
+    let filter = ne(&*scope, "status", "active").unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -242,11 +313,15 @@ async fn test_filter_stream_nested_and_or() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
     // (status == "active" AND score >= 60) OR (status == "inactive")
     let filter = or([
-        and([eq("status", "active"), gte("score", 60)]),
-        eq("status", "inactive"),
+        and([
+            eq(&*scope, "status", "active").unwrap(),
+            gte(&*scope, "score", 60).unwrap(),
+        ]),
+        eq(&*scope, "status", "inactive").unwrap(),
     ]);
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
@@ -268,13 +343,17 @@ async fn test_filter_stream_triple_nesting() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
     // NOT ( (status == "deleted") OR (status == "inactive" AND score < 90) )
     // Excluded: Eve(deleted), Carol(inactive, score 80 < 90)
     // Remaining: Alice, Bob, Dave
     let filter = not(or([
-        eq("status", "deleted"),
-        and([eq("status", "inactive"), lt("score", 90)]),
+        eq(&*scope, "status", "deleted").unwrap(),
+        and([
+            eq(&*scope, "status", "inactive").unwrap(),
+            lt(&*scope, "score", 90).unwrap(),
+        ]),
     ]));
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
@@ -295,8 +374,9 @@ async fn test_filter_stream_small_batches() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    let filter = eq("status", "active");
+    let filter = eq(&*scope, "status", "active").unwrap();
     // batch_size=2 forces multiple iterations over 5 records
     let results = collect_filter_stream(table.filter_stream(2, &filter, &ctx).await.unwrap())
         .await
@@ -315,18 +395,31 @@ async fn test_filter_stream_small_batches() {
 async fn test_filter_stream_with_query_ref() {
     let table = setup_table_with_users().await;
 
-    // Simulated resolved query result: a query "threshold" returned [{min_score: 70}]
+    // Simulated resolved query result: a query "threshold" returned a
+    // projected column min_score at OutputSlot(0) = 70
     let mut refs = new_map();
     refs.insert(
-        "threshold".to_string(),
-        QueryResult::records_only(vec![QueryRecord::Direct(mpack!({"min_score": 70}))]),
+        OpSlot(0),
+        QueryResult::records_only(vec![projection_row(0, DVal::Int(70))]),
     );
 
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    // score >= $query("@threshold[0].min_score")
-    let filter = gte("score", qref("threshold", "[0].min_score"));
+    // score >= @threshold[0].Output(0)
+    // (slot-keyed qref: NavStepInput::Index(0), NavStepInput::Output(0))
+    let filter = gte(
+        &*scope,
+        "score",
+        qref(
+            0,
+            &*scope,
+            [NavStepInput::Index(0), NavStepInput::Output(0)],
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -347,9 +440,10 @@ async fn test_filter_stream_all_excluded() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
     // age > 100 — nobody
-    let filter = gt("age", 100);
+    let filter = gt(&*scope, "age", 100).unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -367,9 +461,10 @@ async fn test_filter_stream_all_match() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
     // age > 0 — everyone
-    let filter = gt("age", 0);
+    let filter = gt(&*scope, "age", 0).unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -385,26 +480,46 @@ async fn test_filter_stream_all_match() {
 async fn test_filter_stream_query_ref_in_and() {
     let table = setup_table_with_users().await;
 
-    // Two resolved queries:
-    //   "config"  -> [{min_age: 25}]
-    //   "scoring" -> [{cutoff: 60}]
+    //   "config"  -> [{Output(0): 25}]
+    //   "scoring" -> [{Output(0): 60}]
     let mut refs = new_map();
     refs.insert(
-        "config".to_string(),
-        QueryResult::records_only(vec![QueryRecord::Direct(mpack!({"min_age": 25}))]),
+        OpSlot(0),
+        QueryResult::records_only(vec![projection_row(0, DVal::Int(25))]),
     );
     refs.insert(
-        "scoring".to_string(),
-        QueryResult::records_only(vec![QueryRecord::Direct(mpack!({"cutoff": 60}))]),
+        OpSlot(1),
+        QueryResult::records_only(vec![projection_row(0, DVal::Int(60))]),
     );
 
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    // age >= @config[0].min_age AND score >= @scoring[0].cutoff
+    // age >= @config[0].Output(0) AND score >= @scoring[0].Output(0)
     let filter = and([
-        gte("age", qref("config", "[0].min_age")),
-        gte("score", qref("scoring", "[0].cutoff")),
+        gte(
+            &*scope,
+            "age",
+            qref(
+                0,
+                &*scope,
+                [NavStepInput::Index(0), NavStepInput::Output(0)],
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        gte(
+            &*scope,
+            "score",
+            qref(
+                1,
+                &*scope,
+                [NavStepInput::Index(0), NavStepInput::Output(0)],
+            )
+            .unwrap(),
+        )
+        .unwrap(),
     ]);
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
@@ -421,20 +536,31 @@ async fn test_filter_stream_query_ref_in_and() {
 async fn test_filter_stream_query_ref_in_or_with_literal() {
     let table = setup_table_with_users().await;
 
-    // "vip_list" -> [{score_threshold: 90}]
+    // "vip_list" -> [{Output(0): 90}]
     let mut refs = new_map();
     refs.insert(
-        "vip_list".to_string(),
-        QueryResult::records_only(vec![QueryRecord::Direct(mpack!({"score_threshold": 90}))]),
+        OpSlot(0),
+        QueryResult::records_only(vec![projection_row(0, DVal::Int(90))]),
     );
 
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    // (score >= @vip_list[0].score_threshold) OR (status == "deleted")
+    // (score >= @vip_list[0].Output(0)) OR (status == "deleted")
     let filter = or([
-        gte("score", qref("vip_list", "[0].score_threshold")),
-        eq("status", "deleted"),
+        gte(
+            &*scope,
+            "score",
+            qref(
+                0,
+                &*scope,
+                [NavStepInput::Index(0), NavStepInput::Output(0)],
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        eq(&*scope, "status", "deleted").unwrap(),
     ]);
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
@@ -450,19 +576,30 @@ async fn test_filter_stream_query_ref_in_or_with_literal() {
 async fn test_filter_stream_not_query_ref() {
     let table = setup_table_with_users().await;
 
-    // "limits" -> [{max_age: 30}]
+    // "limits" -> [{Output(0): 30}]
     let mut refs = new_map();
     refs.insert(
-        "limits".to_string(),
-        QueryResult::records_only(vec![QueryRecord::Direct(mpack!({"max_age": 30}))]),
+        OpSlot(0),
+        QueryResult::records_only(vec![projection_row(0, DVal::Int(30))]),
     );
 
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    // NOT (age > @limits[0].max_age)
+    // NOT (age > @limits[0].Output(0))
     // age > 30 is only Carol(35), so NOT gives everyone except Carol
-    let filter = not(gt("age", qref("limits", "[0].max_age")));
+    let filter = not(gt(
+        &*scope,
+        "age",
+        qref(
+            0,
+            &*scope,
+            [NavStepInput::Index(0), NavStepInput::Output(0)],
+        )
+        .unwrap(),
+    )
+    .unwrap());
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -476,46 +613,88 @@ async fn test_filter_stream_not_query_ref() {
 async fn test_filter_stream_deep_nesting_with_multiple_query_refs() {
     let table = setup_table_with_users().await;
 
-    // "age_range" -> [{min: 24, max: 31}]
-    // "status_config" -> [{allowed: "active"}]
+    // Frank: active, age 40 (above the 31 upper bound), score 85 — proves
+    // the upper-bound qref is enforced.
+    let (frank, _) = query_value_to_inner_tracked(
+        &mpack!({"name": "Frank", "age": 40, "status": "active", "score": 85}),
+        table.interner().get().await.unwrap(),
+    )
+    .expect("intern");
+    table.insert(&frank).await.unwrap();
+
+    // "age_range" -> [{Output(0): 24, Output(1): 31}]  (one row, both slots)
+    // "status_config" -> [{Output(0): "active"}]
     let mut refs = new_map();
     refs.insert(
-        "age_range".to_string(),
-        QueryResult::records_only(vec![QueryRecord::Direct(mpack!({"min": 24, "max": 31}))]),
+        OpSlot(0),
+        QueryResult::records_only(vec![projection_row_multi(&[
+            (0, DVal::Int(24)),
+            (1, DVal::Int(31)),
+        ])]),
     );
     refs.insert(
-        "status_config".to_string(),
-        QueryResult::records_only(vec![QueryRecord::Direct(mpack!({"allowed": "active"}))]),
+        OpSlot(1),
+        QueryResult::records_only(vec![projection_row(0, DVal::String("active".into()))]),
     );
 
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
     // AND [
-    //   status == @status_config[0].allowed,      -- must be "active"
+    //   status == @status_config[0].Output(0),     -- must be "active"
     //   OR [
-    //     age >= @age_range[0].min AND age <= @age_range[0].max,  -- 24..31
+    //     age >= @age_range[0].Output(0) AND age <= @age_range[0].Output(1),  -- 24..31
     //     NOT(score < 90)                          -- score >= 90
     //   ]
     // ]
     let filter = and([
-        eq("status", qref("status_config", "[0].allowed")),
+        eq(
+            &*scope,
+            "status",
+            qref(
+                1,
+                &*scope,
+                [NavStepInput::Index(0), NavStepInput::Output(0)],
+            )
+            .unwrap(),
+        )
+        .unwrap(),
         or([
             and([
-                gte("age", qref("age_range", "[0].min")),
-                lte("age", qref("age_range", "[0].max")),
+                gte(
+                    &*scope,
+                    "age",
+                    qref(
+                        0,
+                        &*scope,
+                        [NavStepInput::Index(0), NavStepInput::Output(0)],
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                lte(
+                    &*scope,
+                    "age",
+                    qref(
+                        0,
+                        &*scope,
+                        [NavStepInput::Index(0), NavStepInput::Output(1)],
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
             ]),
-            not(lt("score", 90)),
+            not(lt(&*scope, "score", 90).unwrap()),
         ]),
     ]);
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
 
-    // Must be active: Alice(30), Bob(25), Dave(22)
-    // Then OR branch:
-    //   age in 24..31: Alice(30), Bob(25) — Dave(22) excluded
-    //   OR score >= 90: Alice(95) — already in, Bob(60) no, Dave(45) no
+    // Must be active: Alice(30), Bob(25), Dave(22), Frank(40)
+    // age in 24..31: Alice(30), Bob(25) — Dave(22), Frank(40) excluded
+    // OR score >= 90: Alice(95) — already in; Bob(60), Dave(45), Frank(85) no
     // Result: Alice(both branches), Bob(age branch)
     assert_eq!(results.len(), 2);
     let names = extract_names(&table, &results).await;
@@ -530,9 +709,20 @@ async fn test_filter_stream_query_ref_missing_graceful() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    // age >= @nonexistent[0].value — should not match anything (unresolvable ref)
-    let filter = gte("age", qref("nonexistent", "[0].value"));
+    // age >= @nonexistent[9][Output(0)] — should not match anything (unresolvable ref)
+    let filter = gte(
+        &*scope,
+        "age",
+        qref(
+            9,
+            &*scope,
+            [NavStepInput::Index(0), NavStepInput::Output(0)],
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -544,25 +734,36 @@ async fn test_filter_stream_query_ref_missing_graceful() {
 async fn test_filter_stream_mixed_query_ref_field_ref_literal() {
     let table = setup_table_with_users().await;
 
-    // "bonus" -> [{threshold: 50}]
+    // "bonus" -> [{Output(0): 50}]
     let mut refs = new_map();
     refs.insert(
-        "bonus".to_string(),
-        QueryResult::records_only(vec![QueryRecord::Direct(mpack!({"threshold": 50}))]),
+        OpSlot(0),
+        QueryResult::records_only(vec![projection_row(0, DVal::Int(50))]),
     );
 
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
     // AND [
-    //   score >= @bonus[0].threshold,   -- QueryRef: score >= 50
+    //   score >= @bonus[0].Output(0),   -- QueryRef: score >= 50
     //   status != "deleted",            -- literal
     //   age > 23                        -- literal
     // ]
     let filter = and([
-        gte("score", qref("bonus", "[0].threshold")),
-        ne("status", "deleted"),
-        gt("age", 23),
+        gte(
+            &*scope,
+            "score",
+            qref(
+                0,
+                &*scope,
+                [NavStepInput::Index(0), NavStepInput::Output(0)],
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        ne(&*scope, "status", "deleted").unwrap(),
+        gt(&*scope, "age", 23).unwrap(),
     ]);
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
@@ -586,8 +787,9 @@ async fn test_filter_stream_in_literals() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    let filter = in_("status", ["active", "inactive"]);
+    let filter = in_(&*scope, "status", ["active", "inactive"]).unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -604,8 +806,9 @@ async fn test_filter_stream_not_in_literals() {
     let refs = new_map();
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    let filter = not_in("status", ["deleted", "inactive"]);
+    let filter = not_in(&*scope, "status", ["deleted", "inactive"]).unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -624,21 +827,28 @@ async fn test_filter_stream_not_in_literals() {
 async fn test_filter_stream_in_query_ref_column() {
     let table = setup_table_with_users().await;
 
-    // "whitelist" query returned [{status: "active"}, {status: "inactive"}]
+    // "whitelist" query returned projected status rows at OutputSlot(0):
+    // ["active", "inactive"]
     let mut refs = new_map();
     refs.insert(
-        "whitelist".to_string(),
+        OpSlot(0),
         QueryResult::records_only(vec![
-            QueryRecord::Direct(mpack!({"status": "active"})),
-            QueryRecord::Direct(mpack!({"status": "inactive"})),
+            projection_row(0, DVal::String("active".into())),
+            projection_row(0, DVal::String("inactive".into())),
         ]),
     );
 
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    // status IN @whitelist[].status
-    let filter = in_("status", [qref("whitelist", "[].status")]);
+    // status IN @whitelist[].Output(0)
+    let filter = in_(
+        &*scope,
+        "status",
+        [qref(0, &*scope, [NavStepInput::All, NavStepInput::Output(0)]).unwrap()],
+    )
+    .unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -653,21 +863,28 @@ async fn test_filter_stream_in_query_ref_column() {
 async fn test_filter_stream_not_in_query_ref_column() {
     let table = setup_table_with_users().await;
 
-    // "exclude_scores" query returned scores to exclude
+    // "exclude_scores" query returned projected val rows at OutputSlot(0):
+    // [45, 70]
     let mut refs = new_map();
     refs.insert(
-        "exclude_scores".to_string(),
+        OpSlot(0),
         QueryResult::records_only(vec![
-            QueryRecord::Direct(mpack!({"val": 45})),
-            QueryRecord::Direct(mpack!({"val": 70})),
+            projection_row(0, DVal::Int(45)),
+            projection_row(0, DVal::Int(70)),
         ]),
     );
 
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
-    // score NOT IN @exclude_scores[].val
-    let filter = not_in("score", [qref("exclude_scores", "[].val")]);
+    // score NOT IN @exclude_scores[].Output(0)
+    let filter = not_in(
+        &*scope,
+        "score",
+        [qref(0, &*scope, [NavStepInput::All, NavStepInput::Output(0)]).unwrap()],
+    )
+    .unwrap();
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();
@@ -686,31 +903,47 @@ async fn test_filter_stream_not_in_query_ref_column() {
 async fn test_filter_stream_in_query_ref_nested_and() {
     let table = setup_table_with_users().await;
 
-    // "allowed_statuses" -> [{s: "active"}, {s: "inactive"}]
-    // "min_scores" -> [{threshold: 60}]
+    // "allowed_statuses" -> [{Output(0): "active"}, {Output(0): "inactive"}]
+    // "min_scores" -> [{Output(0): 60}]
     let mut refs = new_map();
     refs.insert(
-        "allowed_statuses".to_string(),
+        OpSlot(0),
         QueryResult::records_only(vec![
-            QueryRecord::Direct(mpack!({"s": "active"})),
-            QueryRecord::Direct(mpack!({"s": "inactive"})),
+            projection_row(0, DVal::String("active".into())),
+            projection_row(0, DVal::String("inactive".into())),
         ]),
     );
     refs.insert(
-        "min_scores".to_string(),
-        QueryResult::records_only(vec![QueryRecord::Direct(mpack!({"threshold": 60}))]),
+        OpSlot(1),
+        QueryResult::records_only(vec![projection_row(0, DVal::Int(60))]),
     );
 
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
     // AND [
-    //   status IN @allowed_statuses[].s,
-    //   score >= @min_scores[0].threshold
+    //   status IN @allowed_statuses[].Output(0),
+    //   score >= @min_scores[0].Output(0)
     // ]
     let filter = and([
-        in_("status", [qref("allowed_statuses", "[].s")]),
-        gte("score", qref("min_scores", "[0].threshold")),
+        in_(
+            &*scope,
+            "status",
+            [qref(0, &*scope, [NavStepInput::All, NavStepInput::Output(0)]).unwrap()],
+        )
+        .unwrap(),
+        gte(
+            &*scope,
+            "score",
+            qref(
+                1,
+                &*scope,
+                [NavStepInput::Index(0), NavStepInput::Output(0)],
+            )
+            .unwrap(),
+        )
+        .unwrap(),
     ]);
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
@@ -727,27 +960,36 @@ async fn test_filter_stream_in_query_ref_nested_and() {
 async fn test_filter_stream_not_in_query_ref_with_or() {
     let table = setup_table_with_users().await;
 
-    // "blacklist" -> [{n: "Dave"}, {n: "Eve"}]
+    // "blacklist" -> [{Output(0): "Dave"}, {Output(0): "Eve"}]
     let mut refs = new_map();
     refs.insert(
-        "blacklist".to_string(),
+        OpSlot(0),
         QueryResult::records_only(vec![
-            QueryRecord::Direct(mpack!({"n": "Dave"})),
-            QueryRecord::Direct(mpack!({"n": "Eve"})),
+            projection_row(0, DVal::String("Dave".into())),
+            projection_row(0, DVal::String("Eve".into())),
         ]),
     );
 
     let interner = table.interner().get().await.unwrap();
     let ctx = FilterContext::new(interner, &refs);
+    let scope = rows_scope(&table).await;
 
     // OR [
-    //   name NOT IN @blacklist[].n,      -- excludes Dave and Eve
+    //   name NOT IN @blacklist[].Output(0),  -- excludes Dave and Eve
     //   score > 90                        -- only Alice(95)
     // ]
     // NOT IN branch: Alice, Bob, Carol
     // score > 90 branch: Alice
     // Union: Alice, Bob, Carol
-    let filter = or([not_in("name", [qref("blacklist", "[].n")]), gt("score", 90)]);
+    let filter = or([
+        not_in(
+            &*scope,
+            "name",
+            [qref(0, &*scope, [NavStepInput::All, NavStepInput::Output(0)]).unwrap()],
+        )
+        .unwrap(),
+        gt(&*scope, "score", 90).unwrap(),
+    ]);
     let results = collect_filter_stream(table.filter_stream(100, &filter, &ctx).await.unwrap())
         .await
         .unwrap();

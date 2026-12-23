@@ -12,8 +12,9 @@
 //! explicit `connect` (incl. auth refusals), a sticky sentinel makes further
 //! non-`connect` commands refuse until an explicit `connect` succeeds (a
 //! consumed secret source is never re-read). Every awaited request is
-//! bounded by [`crate::shell::connect::REQUEST_TIMEOUT`]; Ctrl+C maps to
-//! [`ShellError::Interrupted`]. For the in-package `tests/admin/` acceptance
+//! bounded by [`crate::shell::connect::REQUEST_TIMEOUT`], except a long
+//! operation (an index build, a migration), which has no deadline; Ctrl+C
+//! maps to [`ShellError::Interrupted`]. For the in-package `tests/admin/` acceptance
 //! (no TTY in CI), [`run_scripted`] drives the SAME loop from injected
 //! input/stderr/terminal/profile root; the production interactive arm
 //! delegates to the same entry with the real handles and `None` profile
@@ -28,14 +29,12 @@ use clap::Parser as ClapParser;
 
 use super::dispatch::dispatch;
 use super::grammar::{command_id, CommandArgs, Mode, ShellArgs};
+use super::help::INTERACTIVE_HELP;
 use super::input::{read_line_bounded, ReadLine};
-use super::session::{Ctx, Session};
+use super::session::{end_session, Ctx, Session};
 use crate::shell::output::{self, ShellError};
 use crate::shell::terminal;
 use crate::shell::terminal::secret::Terminal;
-
-/// Fixed interactive help (stderr only; never argv-derived).
-const INTERACTIVE_HELP: &str = "commands:\n  connect [NAME] [--auth scram|token]\n  ping\n  profile list | profile show NAME\n  db list\n  repo list | repo describe REPO\n  table list REPO | table describe REPO TABLE | table schema REPO TABLE\n  index list REPO TABLE\n  function list [FOLDER]\n  status\n  version show | version stamp | version migrate\n  replication subscriptions\n  data count DATABASE REPO TABLE | data head DATABASE REPO TABLE N | data get DATABASE REPO TABLE KEY\n  user list\n  group tree [--db DB] | group members\n  rights show PATH\n  chmod PATH MODE [--yes] | chown PATH OWNER [--yes] | chgrp PATH GROUP [--yes]\n  activity sessions [--all] [--limit N] | activity requests [--all] [--limit N] | activity cancel REQUEST_ID [--yes]\n  backup start --to DIR [--yes] | backup status | backup cancel [--yes]\n  backup verify SNAPSHOT | backup restore | backup snapshot | backup schedule show\n  schema-migration status --database-id ID\n  export online start DATABASE [--repo R] [--table T] [--schema-only] [--include-artifacts] [--yes]\n  export online status (interactive only)\n  export online cancel [--yes] (interactive only)\n  export logical | import logical\n  diag wal | diag durability REPO | diag integrity\n  quit | exit\nsecret source flags: --secret-stdin | --secret-fd N (Unix only) | --secret-env NAME | --secret-prompt\ncaution: --secret-env NAME accepts only SHAMIR_SHELL_PASSWORD for SCRAM or SHAMIR_SHELL_TOKEN for token auth; an environment variable's value can be visible to other processes on the host and to shell history, so prefer --secret-stdin or the no-echo --secret-prompt. Profiles are stored in the profile directory (see `profile list`); the pin is never displayed.\nThe user, group and rights commands are SCRAM-only and a token session refuses them before any request.\nThe chmod, chown and chgrp mutations require confirmation (interactive `yes` or --yes), are SCRAM-only, and refuse the root resource; the server authorizes every request.\nThe activity commands are SCRAM-only, and a cancel must be issued from another session than the one running the request.\nThe backup commands are SCRAM-only; start and cancel require confirmation and the --to path is passed to the server unmodified. backup verify, backup restore, backup snapshot, version migrate, export logical, import logical and diag integrity are explained only: the shell prints the manual command, its OS rights and its destructive effects and runs nothing. backup schedule show is a working command.\n";
 
 /// Shell entry point; argv after the leading `shell` token. Returns the
 /// design §5 exit code. The locks are taken up front (locking is
@@ -148,18 +147,34 @@ pub(crate) fn run_scripted(
 }
 
 /// Refuses any secret-bearing argv flag (bare or `=` form) before parsing.
+/// `--key-file` names a path and is deliberately not in the list.
 fn refuse_argv_secret(argv: &[OsString]) -> Option<u8> {
+    const NAMES: [&str; 7] = [
+        "--key",
+        "--key-hex",
+        "--password",
+        "--old-password",
+        "--new-password",
+        "--private-key",
+        "--seed",
+    ];
     for arg in argv {
         let text = arg.to_string_lossy();
-        if text == "--password"
-            || text == "--token"
-            || text.starts_with("--password=")
-            || text.starts_with("--token=")
-        {
-            return Some(pre_refuse(ShellError::ArgvSecret));
+        for name in NAMES {
+            if is_secret_flag(&text, name) {
+                return Some(pre_refuse(ShellError::ArgvSecret));
+            }
         }
     }
     None
+}
+
+/// One secret-bearing flag name, bare or `=` form (`--key-file` never matches).
+fn is_secret_flag(text: &str, name: &str) -> bool {
+    text == name
+        || text
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('='))
 }
 
 /// Splits argv at the first literal `--` (options / batch command).
@@ -223,13 +238,42 @@ fn run_batch(
     }
     let mut session: Option<Session> = None;
     let (id, op, result) = dispatch(shell, Mode::Batch, command, &mut session, runtime, ctx);
-    output::emit(true, id, op, result)
+    let lost = connection_lost(&result);
+    let exit = output::emit(true, id, op, result);
+    if !lost {
+        end_session(&mut session, runtime);
+    }
+    exit
 }
 
-/// The real interactive loop shared by production and the scripted entry.
+/// Whether the failure leaves nothing to say over this connection.
+fn connection_lost<T>(result: &Result<T, ShellError>) -> bool {
+    matches!(
+        result,
+        Err(ShellError::Connection
+            | ShellError::ConnectionLost
+            | ShellError::Timeout
+            | ShellError::HeadWallTime
+            | ShellError::Interrupted)
+    )
+}
+
+/// The real interactive mode shared by production and the scripted entry;
+/// the session still open when it ends is logged out.
 fn run_interactive(shell: &ShellArgs, runtime: &tokio::runtime::Runtime, ctx: &mut Ctx<'_>) -> u8 {
-    let prompt = if shell.quiet { "" } else { "> " };
     let mut session: Option<Session> = None;
+    let exit = interactive_loop(shell, runtime, ctx, &mut session);
+    end_session(&mut session, runtime);
+    exit
+}
+
+fn interactive_loop(
+    shell: &ShellArgs,
+    runtime: &tokio::runtime::Runtime,
+    ctx: &mut Ctx<'_>,
+    session: &mut Option<Session>,
+) -> u8 {
+    let prompt = if shell.quiet { "" } else { "> " };
     // Design §3.2: an interactively declined confirmation exits with the
     // typed refusal code (6). The refusal is REMEMBERED for the rest of the
     // session, so a later `exit`/EOF cannot turn it into exit 0.
@@ -267,34 +311,22 @@ fn run_interactive(shell: &ShellArgs, runtime: &tokio::runtime::Runtime, ctx: &m
             Err(_) => {
                 if tokens[0] == "connect" {
                     let auth = session.as_ref().map_or(shell.auth, |state| state.auth);
-                    session = Some(Session {
+                    end_session(session, runtime);
+                    *session = Some(Session {
                         auth,
                         live: None,
                         job_database: None,
+                        tx: None,
                     });
                 }
                 output::emit_human(&mut *ctx.stderr, "shell", Err(ShellError::Usage));
                 continue;
             }
         };
-        let (id, _, result) = dispatch(
-            shell,
-            Mode::Interactive,
-            command,
-            &mut session,
-            runtime,
-            ctx,
-        );
-        let connection_lost = matches!(
-            result,
-            Err(ShellError::Connection
-                | ShellError::Timeout
-                | ShellError::HeadWallTime
-                | ShellError::Interrupted,)
-        );
-        if let Some(session) = session.as_mut() {
-            if connection_lost {
-                session.live = None;
+        let (id, _, result) = dispatch(shell, Mode::Interactive, command, session, runtime, ctx);
+        if let Some(state) = session.as_mut() {
+            if connection_lost(&result) {
+                state.live = None;
             }
         }
         // One human record per command; stdout stays silent. Ctrl+C exits

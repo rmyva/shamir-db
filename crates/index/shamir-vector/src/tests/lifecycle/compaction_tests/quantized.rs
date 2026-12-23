@@ -209,9 +209,9 @@ async fn vr6_sq8_compaction_recall_smoke() {
 #[tokio::test]
 async fn vr6_sq8_compaction_snapshot_is_v2() {
     use crate::snapshot::{
-        self, dump_snapshot, load_snapshot, SnapshotSidecar, SNAPSHOT_FORMAT_VERSION,
+        self, dump_snapshot, load_snapshot, sidecar_from_record_for_test, SnapshotSidecar,
+        SNAPSHOT_FORMAT_VERSION,
     };
-    use shamir_index_core::meta_envelope::MetaEnvelope;
     use shamir_storage::storage_in_memory::InMemoryStore;
     use shamir_storage::types::Store;
 
@@ -225,17 +225,17 @@ async fn vr6_sq8_compaction_snapshot_is_v2() {
     let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     dump_snapshot(&new, &store, KS).await.unwrap();
 
-    // Sidecar must stamp format_version = 2 and carry QuantMeta.
+    // Sidecar must stamp the current format_version and carry QuantMeta.
     let sidecar_k = snapshot::sidecar_key_for_test(KS, 0);
     let sidecar_bytes = store.get(sidecar_k).await.unwrap();
-    let sidecar: SnapshotSidecar = MetaEnvelope::open(&sidecar_bytes).unwrap();
+    let sidecar: SnapshotSidecar = sidecar_from_record_for_test(&sidecar_bytes).unwrap();
     assert_eq!(
         sidecar.format_version, SNAPSHOT_FORMAT_VERSION,
         "#428: post-compaction snapshot format_version != SNAPSHOT_FORMAT_VERSION"
     );
     assert!(
         sidecar.quantization.is_some(),
-        "#428: post-compaction v2 sidecar has no quantization (QuantMeta lost)"
+        "#428: post-compaction sidecar has no quantization (QuantMeta lost)"
     );
 
     // Round-trip: load produces a fitted quantized adapter.

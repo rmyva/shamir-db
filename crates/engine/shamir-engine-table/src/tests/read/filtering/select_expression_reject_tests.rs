@@ -15,9 +15,10 @@
 //! type surfaces the same correct result AND that the old rejection error
 //! no longer fires for any of them.
 
-use std::sync::Arc;
-
-use shamir_query_types::filter::{FieldPath, Filter, FilterValue};
+use crate::support::test_seams::test_support::filter_field_target;
+use crate::TableManager;
+use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::select::Select;
 use shamir_query_types::read::{At, ReadQuery, SelectExpr, SelectExprValue, SelectItem, Temporal};
 use shamir_storage::storage_in_memory::InMemoryStore;
@@ -25,29 +26,27 @@ use shamir_storage::types::Store;
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::{InnerValue, QueryValue};
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
+use std::sync::Arc;
 
 /// A `SELECT age, (age + 1) AS bumped` item list — proves a real arithmetic
 /// `SelectExpr::Add { Field, Literal }` tree, not just a bare literal.
-fn select_with_expression() -> Select {
+fn select_with_expression(interner: &shamir_types::core::interner::Interner) -> Select {
     Select {
         items: vec![
             SelectItem::Field {
-                path: vec!["age".to_string()],
-                alias: None,
+                path: filter_field_target::field_target(interner, "age"),
+                alias: shamir_query_types::read::OutputSlot(0),
             },
             SelectItem::Expression {
                 expr: SelectExpr::Add {
                     left: Box::new(SelectExpr::Field {
-                        path: vec!["age".to_string()],
+                        path: filter_field_target::field_target(interner, "age"),
                     }),
                     right: Box::new(SelectExpr::Literal {
                         value: SelectExprValue::Int(1),
                     }),
                 },
-                alias: Some("bumped".to_string()),
+                alias: shamir_query_types::read::OutputSlot(1),
             },
         ],
         distinct: false,
@@ -60,14 +59,32 @@ fn select_with_expression() -> Select {
 fn assert_expression_evaluated(records: &[shamir_query_types::read::QueryRecord]) {
     assert!(!records.is_empty(), "expected at least one row");
     for r in records {
-        let qv = r.as_value();
-        let age = match &qv["age"] {
-            QueryValue::Int(i) => *i,
-            other => panic!("expected age: Int, got {other:?}"),
-        };
-        let bumped = match &qv["bumped"] {
-            QueryValue::Int(i) => *i,
-            other => panic!("expected bumped: Int, got {other:?}"),
+        // Numeric rows carry the two select items in their declared slots
+        // (0 = `age`, 1 = the computed expression); the legacy local
+        // contract keeps name-keyed `Direct` rows.
+        let (age, bumped) = match r {
+            shamir_query_types::read::QueryRecord::Projection(slots, _) => {
+                let read_slot =
+                    |slot: u64| match slots.get(&shamir_query_types::read::OutputSlot(slot)) {
+                        Some(shamir_query_types::write::DVal::Int(i)) => *i,
+                        other => panic!("expected slot {slot}: Int, got {other:?}"),
+                    };
+                (read_slot(0), read_slot(1))
+            }
+            other => {
+                let qv = other.as_value();
+                let age = match &qv["age"] {
+                    QueryValue::Int(i) => *i,
+                    v => panic!("expected age: Int, got {v:?}"),
+                };
+                // Textual `as` aliases are gone: an expression item's
+                // derived label is the literal "expr" (see SelectProjection).
+                let bumped = match &qv["expr"] {
+                    QueryValue::Int(i) => *i,
+                    v => panic!("expected expr (the computed bump): Int, got {v:?}"),
+                };
+                (age, bumped)
+            }
         };
         assert_eq!(bumped, age + 1, "bumped must equal age + 1");
     }
@@ -107,7 +124,7 @@ async fn full_scan_evaluates_select_expression() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let query = ReadQuery::new("t").select(select_with_expression());
+    let query = ReadQuery::new("t").select(select_with_expression(interner));
     let result = tbl.read(&query, &ctx).await.unwrap();
     assert_expression_evaluated(&result.records);
 }
@@ -129,16 +146,30 @@ async fn index2_scan_evaluates_select_expression() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let query = ReadQuery::new("t")
-        .select(select_with_expression())
-        .filter(Filter::Eq {
-            field: FieldPath::from(vec!["age".to_string()]),
-            value: FilterValue::Int(30),
-        });
+    let select = select_with_expression(interner);
+    let expr_slot = match &select.items[1] {
+        SelectItem::Expression { alias, .. } => *alias,
+        other => panic!("expected expression item at ordinal 1, got {other:?}"),
+    };
+    let query = ReadQuery::new("t").select(select).filter(Filter::Eq {
+        field: filter_field_target::field_target(interner, "age"),
+        value: FilterValue::Int(30),
+    });
     let result = tbl.read(&query, &ctx).await.unwrap();
     assert_expression_evaluated(&result.records);
     assert_eq!(result.records.len(), 1);
-    assert_eq!(result.records[0].as_value()["bumped"], QueryValue::Int(31));
+    let bumped = match &result.records[0] {
+        shamir_query_types::read::QueryRecord::Projection(slots, _) => {
+            match slots.get(&expr_slot) {
+                Some(shamir_query_types::write::DVal::Int(i)) => *i,
+                other => {
+                    panic!("expected slot {expr_slot:?} (computed expression): Int, got {other:?}")
+                }
+            }
+        }
+        other => panic!("expected slot-keyed Projection row, got {other:?}"),
+    };
+    assert_eq!(bumped, 31);
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -169,7 +200,7 @@ async fn temporal_asof_evaluates_select_expression() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    let mut query = ReadQuery::new("t").select(select_with_expression());
+    let mut query = ReadQuery::new("t").select(select_with_expression(interner));
     query.temporal = Temporal::AsOf {
         at: At::Version(v1),
     };

@@ -97,8 +97,11 @@ pub(super) async fn run_background_snapshot(
         .as_hnsw_adapter()
         .ok_or_else(|| SnapshotError::Backend("background snapshot on non-HnswAdapter".into()))?;
 
-    // Missing metadata has no verified old generation; corruption instead
-    // takes the preservation path below, without trusting any chunk counts.
+    // Missing metadata has no verified old generation; corruption or a
+    // snapshot written by the removed bincode format instead takes the
+    // recovery path below (old vector snapshots are rebuilt, owner decision in
+    // `docs/dev-artifacts/design/bincode-to-postcard.md`), without trusting
+    // any chunk counts.
     let mut recovery = false;
     let (old_gen, old_graph_chunks, old_data_chunks, old_qgraph_chunks, old_qdata_chunks): (
         u32,
@@ -114,7 +117,11 @@ pub(super) async fn run_background_snapshot(
             m.qgraph_chunks,
             m.qdata_chunks,
         ),
-        Err(SnapshotError::NotFound | SnapshotError::Corrupt(_)) => {
+        Err(
+            SnapshotError::NotFound
+            | SnapshotError::Corrupt(_)
+            | SnapshotError::UnsupportedOldFormat(_),
+        ) => {
             recovery = true;
             (0, 0, 0, 0, 0)
         }

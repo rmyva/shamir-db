@@ -5,7 +5,7 @@ publish = false
 edition = "2021"
 description = "ShamirDB shared owner-private directory primitive — create/verify a directory only the current OS account can access (Unix mode 0700 / Windows protected one-ACE DACL)."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/PHPCraftdream/shamir-db"
+repository = "https://github.com/shamir-db/shamir-db"
 
 [target.'cfg(unix)'.dependencies]
 # Same version/features `shamir-wasm-host` uses — `geteuid` for the uid check.

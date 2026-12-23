@@ -4,9 +4,9 @@ pub mod lexer;
 mod parser;
 
 pub use ast::{
-    BinaryOp, EntryKind, Expr, ExprId, ExprKind, ForKind, Function, FunctionId, Module, Parameter,
-    ParameterId, PrimitiveType, Statement, StatementId, StatementKind, Type, TypeField,
-    TypeFieldId, TypeId, TypeKind, UnaryOp, ValueField, ValueFieldId,
+    BinaryOp, EntryKind, Expr, ExprId, ExprKind, ForKind, Function, FunctionId, LambdaParameter,
+    Module, Parameter, ParameterId, PrimitiveType, Statement, StatementId, StatementKind, Type,
+    TypeField, TypeFieldId, TypeId, TypeKind, UnaryOp, ValueField, ValueFieldId,
 };
 pub use budget::CompileBudget;
 pub use lexer::{

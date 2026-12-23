@@ -54,7 +54,15 @@ impl ShamirDb {
                     }
                 }
             }
-            let validator_id = RecordId::new();
+            // A resumed install may have bound one already: replace it, never
+            // stack a second (this is the only writer of bindings here).
+            let validator_id = repo
+                .get_table(name)
+                .await?
+                .validator_bindings()
+                .iter()
+                .find(|binding| binding.priority == SCHEMA_VALIDATOR_PRIORITY)
+                .map_or_else(RecordId::new, |binding| binding.validator_id);
             if !matches!(schema, QueryValue::Null) {
                 let validator: Arc<dyn RecordValidator> =
                     Arc::new(SchemaValidator::new(parse_schema(&schema, interner)?));

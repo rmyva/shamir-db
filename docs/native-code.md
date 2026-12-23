@@ -30,17 +30,16 @@ stale entry both fail.
 
 | Build tool | Allowed direct dependents |
 | --- | --- |
-| `cc` | `aws-lc-sys`, `cmake`, `blake3`, `generator`, `iana-time-zone-haiku`, `wasmtime`, `wasmtime-internal-fiber` |
+| `cc` | `aws-lc-sys`, `cmake`, `blake3`, `generator`, `wasmtime`, `wasmtime-internal-fiber` |
 | `cmake` | `aws-lc-sys` |
 | `pkg-config` | `aws-lc-sys` |
 | `bindgen` | `libproc` |
 
 The graph is an inventory over every feature and target, not a statement
 of what one product build compiles. Entries that appear in it without
-compiling C in a product build: `generator` (loom only),
-`iana-time-zone-haiku` (Haiku targets only), `blake3` (its `cc`
-build-dependency is inactive under the `pure` feature), `libproc` (macOS
-only, no C is compiled), `cmake` (only a helper of `aws-lc-sys`).
+compiling C in a product build: `generator` (loom only), `blake3` (its
+`cc` build-dependency is inactive under the `pure` feature), `libproc`
+(macOS only, no C is compiled), `cmake` (only a helper of `aws-lc-sys`).
 
 Hard deny list — these must never be in the built graph, even though some
 remain in `Cargo.lock` as unused entries: `ring`, `libmimalloc-sys`,

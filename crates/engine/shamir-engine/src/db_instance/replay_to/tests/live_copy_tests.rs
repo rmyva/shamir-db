@@ -12,13 +12,15 @@ use std::future::Future;
 use std::path::Path;
 
 use shamir_query_builder::batch::{Batch, Durability};
+use shamir_query_builder::dict::{DictError, FieldResolver};
+use shamir_query_builder::write::doc;
 use shamir_query_builder::{write, Query};
 use shamir_query_types::batch::VisibilityWait;
+use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, ScopeTable};
+use shamir_query_types::write::DVal;
 use shamir_storage::error::DbResult;
 use shamir_types::access::Actor;
-use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::QueryValue;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -35,6 +37,58 @@ const REPO: &str = "data";
 const TABLE: &str = "items";
 
 struct Resolver(RepoInstance);
+
+impl Resolver {
+    fn repo(&self) -> &RepoInstance {
+        &self.0
+    }
+}
+
+/// Wire scope for a batch request: the repo's live dictionary-incarnation
+/// fence via the public admission path. Ops spell plain table names, so the
+/// wire repo is the TableRef default ("main").
+async fn wire_scope(repo: &RepoInstance) -> ScopeTable {
+    let permit = repo.write_domain().admit().await.unwrap();
+    let fence = repo.dictionary_incarnation_admitted(&permit).await.unwrap();
+    ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    }
+}
+
+struct InternerScope(Vec<(String, u64)>);
+
+impl FieldResolver for InternerScope {
+    fn field(&self, name: &str) -> Result<shamir_query_types::read::FieldId, DictError> {
+        self.0
+            .iter()
+            .find(|(spelling, _)| spelling == name)
+            .and_then(|(_, id)| shamir_query_types::read::FieldId::new(*id))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
+
+async fn interner_scope(repo: &RepoInstance, names: &[&str]) -> InternerScope {
+    let manager = bounded("open fixture interner", repo.repo_interner())
+        .await
+        .unwrap();
+    let interner = bounded("load fixture interner", manager.get())
+        .await
+        .unwrap();
+    for name in names {
+        interner.touch_ind(name).unwrap();
+    }
+    let scope = InternerScope(
+        names
+            .iter()
+            .map(|n| (n.to_string(), interner.get_ind(n).unwrap().id()))
+            .collect(),
+    );
+    bounded("persist fixture interner", manager.persist())
+        .await
+        .unwrap();
+    scope
+}
 
 #[async_trait::async_trait]
 impl TableResolver for Resolver {
@@ -72,15 +126,25 @@ async fn open(store: &Path, config: TableConfig) -> RepoInstance {
     repo
 }
 
-async fn commit(resolver: &Resolver, name: &str, visibility: VisibilityWait) -> u64 {
-    let mut fields = new_map();
-    fields.insert("name".into(), QueryValue::Str(name.into()));
+async fn commit(
+    resolver: &Resolver,
+    scope: &InternerScope,
+    name: &str,
+    visibility: VisibilityWait,
+) -> u64 {
     let mut batch = Batch::new();
     batch.transactional().visibility_wait(visibility);
     if matches!(visibility, VisibilityWait::Strict) {
         batch.durability(Durability::Synced);
     }
-    batch.insert(name, write::insert(TABLE).row(QueryValue::Map(fields)));
+    batch.scopes([wire_scope(resolver.repo()).await]);
+    batch.insert(
+        name,
+        write::insert(TABLE)
+            .row(doc().set("name", name).unwrap())
+            .build(scope)
+            .unwrap(),
+    );
     let response = bounded(
         name,
         execute_batch_unchecked(&batch.build(), resolver, None, None, Actor::System, "test"),
@@ -91,19 +155,35 @@ async fn commit(resolver: &Resolver, name: &str, visibility: VisibilityWait) -> 
 }
 
 async fn rows(repo: &RepoInstance) -> Vec<String> {
+    let table = repo.get_table(TABLE).await.unwrap();
+    let interner = table.interner().get().await.unwrap();
+    let name_id = interner
+        .get_ind("name")
+        .and_then(|key| FieldId::new(key.id()))
+        .expect("name field id registered");
     let resolver = Resolver(repo.clone());
     let mut batch = Batch::new();
-    batch.query("probe", Query::from(TABLE));
+    batch.scopes([wire_scope(repo).await]);
+    let probe = batch.try_query("probe", Query::from(TABLE)).unwrap();
     let response = bounded(
         "read probe rows",
         execute_batch_unchecked(&batch.build(), &resolver, None, None, Actor::System, "test"),
     )
     .await
     .unwrap();
-    let mut names: Vec<_> = response.results["probe"]
+    let mut names: Vec<_> = response
+        .results
+        .get(&OpSlot(probe.slot()))
+        .unwrap()
         .records
         .iter()
-        .map(|row| row.get_value_str("name").unwrap().to_owned())
+        .map(|row| match row {
+            QueryRecord::Full(DVal::Map(fields), _) => match fields.get(&name_id) {
+                Some(DVal::String(name)) => name.clone(),
+                other => panic!("expected string `name` field, got {other:?}"),
+            },
+            other => panic!("expected QueryRecord::Full row, got {other:?}"),
+        })
         .collect();
     names.sort_unstable();
     names
@@ -144,6 +224,7 @@ async fn replay_of_live_copy_matches_source_at_seal() {
     let pin = bounded("pin WAL history", repo.acquire_truncation_pin(0))
         .await
         .unwrap();
+    let scope = interner_scope(&repo, &["name"]).await;
 
     let (first_tx, first_rx) = oneshot::channel();
     let (store_copied_tx, store_copied_rx) = oneshot::channel();
@@ -154,13 +235,13 @@ async fn replay_of_live_copy_matches_source_at_seal() {
     let mut writer = JoinSet::new();
     writer.spawn(async move {
         first_tx
-            .send(commit(&resolver, "before_capture", VisibilityWait::Strict).await)
+            .send(commit(&resolver, &scope, "before_capture", VisibilityWait::Strict).await)
             .unwrap();
         bounded("wait for store copy", store_copied_rx)
             .await
             .unwrap();
         second_tx
-            .send(commit(&resolver, "before_seal", VisibilityWait::Strict).await)
+            .send(commit(&resolver, &scope, "before_seal", VisibilityWait::Strict).await)
             .unwrap();
         bounded("wait for seal readiness", seal_ready_rx)
             .await
@@ -170,7 +251,12 @@ async fn replay_of_live_copy_matches_source_at_seal() {
         // future has appended nothing. The handshake tells the main task
         // the attempt has been initiated, so the WAL stage that follows
         // is provably pre-attempt.
-        let mut pending_commit = Box::pin(commit(&resolver, "after_seal", VisibilityWait::Strict));
+        let mut pending_commit = Box::pin(commit(
+            &resolver,
+            &scope,
+            "after_seal",
+            VisibilityWait::Strict,
+        ));
         assert!(
             futures::poll!(pending_commit.as_mut()).is_pending(),
             "the post-seal commit must stay pending while the seal hold \

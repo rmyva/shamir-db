@@ -14,10 +14,12 @@
 //! self-referential `SET NULL` and non-self-referential `CASCADE` continue to
 //! be accepted.
 
+use crate::scope_util::field_scope;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_types::admin::FkAction;
+use shamir_query_types::read::OpSlot;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Helpers
@@ -29,19 +31,24 @@ async fn exec_set_schema(
     alias: &str,
     table: &str,
     rules: Vec<ddl::FieldBuilder>,
-) -> Result<shamir_types::types::value::QueryValue, String> {
-    let rules: Vec<_> = rules.into_iter().map(|b| b.build()).collect();
+    rule_fields: &[&str],
+) -> Result<crate::record_names::SchemaMutationReceipt, String> {
+    let scope = field_scope(db, "testdb", "main", rule_fields).await;
+    let rules: Vec<_> = rules
+        .into_iter()
+        .map(|b| b.build(scope.resolver.as_ref()).expect("build field rule"))
+        .collect();
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema(alias, ddl::set_table_schema(table).rules(rules));
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string())?;
-    Ok(resp.results[alias].records[0].as_value().as_ref().clone())
+    Ok(crate::record_names::schema_mutation_receipt(
+        &resp.results[&OpSlot(0)].records[0],
+    ))
 }
 
 /// Execute an `add_schema_rule` DDL op and return the response result or error.
@@ -50,20 +57,25 @@ async fn exec_add_schema_rule(
     alias: &str,
     table: &str,
     rule: ddl::FieldBuilder,
-) -> Result<shamir_types::types::value::QueryValue, String> {
-    let rule = rule.build();
+    rule_fields: &[&str],
+) -> Result<crate::record_names::SchemaMutationReceipt, String> {
+    let scope = field_scope(db, "testdb", "main", rule_fields).await;
     let mut b = Batch::new();
     b.id(1);
-    b.try_add_schema_rule(alias, ddl::add_schema_rule(table).rule(rule))
-        .unwrap();
+    b.scopes([scope.scope.clone()]);
+    b.try_add_schema_rule(
+        alias,
+        ddl::add_schema_rule(table).rule(rule),
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string())?;
-    Ok(resp.results[alias].records[0].as_value().as_ref().clone())
+    Ok(crate::record_names::schema_mutation_receipt(
+        &resp.results[&OpSlot(0)].records[0],
+    ))
 }
 
 /// Set up a db + repo with a single `employees` table and an index on `id`
@@ -75,23 +87,25 @@ async fn setup() -> ShamirDb {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["employees"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Index on employees.id — the FK target field.
+    let idx_scope = field_scope(&db, "testdb", "main", &["id"]).await;
     let mut b = Batch::new();
     b.id(2);
-    b.create_index("idx", ddl::create_index("id_idx", "employees").field("id"));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    b.scopes([idx_scope.scope.clone()]);
+    b.create_index(
+        "idx",
+        ddl::create_index("id_idx", "employees")
+            .field("id")
+            .build(idx_scope.resolver.as_ref())
+            .expect("build create_index"),
+    );
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     db
 }
@@ -112,6 +126,7 @@ async fn self_ref_cascade_rejected_via_set_table_schema() {
             .int()
             .nullable()
             .foreign_key_on_delete("employees", "id", FkAction::Cascade)],
+        &["manager_id", "id"],
     )
     .await;
 
@@ -142,6 +157,7 @@ async fn self_ref_cascade_rejected_via_add_schema_rule() {
             .int()
             .nullable()
             .foreign_key_on_delete("employees", "id", FkAction::Cascade),
+        &["manager_id", "id"],
     )
     .await;
 
@@ -175,6 +191,7 @@ async fn self_ref_set_null_accepted_at_ddl() {
             .int()
             .nullable()
             .foreign_key_on_delete("employees", "id", FkAction::SetNull)],
+        &["manager_id", "id"],
     )
     .await;
 
@@ -200,23 +217,25 @@ async fn non_self_ref_cascade_still_accepted() {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["parent", "child"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Index on parent.id (FK target).
+    let idx_scope = field_scope(&db, "testdb", "main", &["id"]).await;
     let mut b = Batch::new();
     b.id(2);
-    b.create_index("idx", ddl::create_index("id_idx", "parent").field("id"));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    b.scopes([idx_scope.scope.clone()]);
+    b.create_index(
+        "idx",
+        ddl::create_index("id_idx", "parent")
+            .field("id")
+            .build(idx_scope.resolver.as_ref())
+            .expect("build create_index"),
+    );
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     let result = exec_set_schema(
         &db,
@@ -226,6 +245,7 @@ async fn non_self_ref_cascade_still_accepted() {
             .int()
             .nullable()
             .foreign_key_on_delete("parent", "id", FkAction::Cascade)],
+        &["parent_id", "id"],
     )
     .await;
 

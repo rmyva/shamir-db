@@ -2,7 +2,7 @@
 
 # V6.2 — расширение TS e2e: crates/shamir-client-ts/src/__tests__/e2e-vector.test.ts
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #414:
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #414:
 > расширить существующий `e2e-vector.test.ts` (vitest, харнесс
 > `e2e-harness.ts` — поднимает реальный сервер) на ВСЕ новые векторные
 > возможности кампании через ТИПИЗИРОВАННЫЙ TS-билдер (НЕ raw JSON — билдер

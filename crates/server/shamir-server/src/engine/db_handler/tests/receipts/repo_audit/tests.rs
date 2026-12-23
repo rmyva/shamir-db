@@ -16,6 +16,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::val::lit;
 use shamir_query_types::batch::BatchRequest;
 use shamir_query_types::durability::{DurabilityOverride, WalCommitTier};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_types::types::value::QueryValue;
 
@@ -97,12 +98,12 @@ async fn send(
         db: "app".into(),
         batch,
     };
-    let bytes = rmp_serde::to_vec_named(&request).unwrap();
+    let bytes = wire_encode(&request).unwrap();
     let response = handler
         .handle(session, &bytes, &ConnectionServices::without_push(0))
         .await
         .unwrap();
-    rmp_serde::from_slice(&response).unwrap()
+    wire_decode(&response).unwrap()
 }
 
 #[tokio::test]
@@ -156,7 +157,7 @@ async fn permission_and_invalid_alters_emit_no_audit_event() {
     let denied = session(false, [4; 16]);
     let denied_response = send(&handler, &denied, alter_batch("denied", "main", true)).await;
     assert!(
-        matches!(denied_response, DbResponse::Error { ref code, .. } if code == "permission_denied")
+        matches!(denied_response, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::PermissionDenied)
     );
     assert!(appender.0.lock().is_empty());
 
@@ -164,7 +165,9 @@ async fn permission_and_invalid_alters_emit_no_audit_event() {
     let mut invalid = Batch::new();
     invalid.alter_repo("invalid", shamir_query_builder::ddl::alter_repo("missing"));
     let invalid_response = send(&handler, &permitted, invalid.build()).await;
-    assert!(matches!(invalid_response, DbResponse::Error { ref code, .. } if code == "unknown_db"));
+    assert!(
+        matches!(invalid_response, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest)
+    );
     assert!(appender.0.lock().is_empty());
 }
 
@@ -186,7 +189,9 @@ async fn successful_alter_is_audited_before_a_later_batch_failure() {
     );
     batch.after(&later, &alter);
     let response = send(&handler, &session, batch.build()).await;
-    assert!(matches!(response, DbResponse::Error { ref code, .. } if code == "invalid_request"));
+    assert!(
+        matches!(response, DbResponse::Error { ref fault } if crate::db_handler::db_fault_label(fault) == "invalid_request")
+    );
     assert_eq!(appender.0.lock().len(), 1);
 }
 
@@ -219,7 +224,7 @@ async fn foreach_execution_audits_each_alter_iteration() {
         })),
     );
     let mut outer = Batch::new();
-    outer.for_each("loop", vec![lit(1), lit(2)], "item", body.build());
+    outer.for_each("loop", vec![lit(1), lit(2)], 0, body.build());
     let _ = send(&handler, &session, outer.build()).await;
     assert_eq!(appender.0.lock().len(), 2);
 }
@@ -252,13 +257,15 @@ async fn interactive_tx_execute_audits_successful_alter_before_failure_and_rollb
         tx_handle: handle,
         batch: batch.build(),
     };
-    let bytes = rmp_serde::to_vec_named(&request).unwrap();
+    let bytes = wire_encode(&request).unwrap();
     let response = handler
         .handle(&session, &bytes, &ConnectionServices::without_push(0))
         .await
         .unwrap();
-    let response: DbResponse = rmp_serde::from_slice(&response).unwrap();
-    assert!(matches!(response, DbResponse::Error { ref code, .. } if code == "unknown_db"));
+    let response: DbResponse = wire_decode(&response).unwrap();
+    assert!(
+        matches!(response, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest)
+    );
     assert_eq!(appender.0.lock().len(), 1);
     assert!(matches!(
         handler.tx_rollback(&session, "app", handle).await,

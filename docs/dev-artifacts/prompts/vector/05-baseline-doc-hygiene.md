@@ -2,7 +2,7 @@
 
 # V0.5 — baseline-отчёт + гигиена доков (закрывает фазу P0)
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 0.5 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`.
 
 ## Контекст (что уже готово, коммиты)
@@ -25,8 +25,8 @@
 `docs/dev-artifacts/benchmarks/vector/2026-07-05-baseline.md`.
 - Запусти vector_report НАПРЯМУЮ (perimeter-guard блокирует `cargo run`!):
   `cargo build --release -p shamir-engine --example vector_report` (с
-  `CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench`), затем выполни бинарь
-  `D:/dev/rust/.cargo-target-bench/release/examples/vector_report` — он печатает
+  `CARGO_TARGET_DIR=$DEV/.cargo-target-bench`), затем выполни бинарь
+  `$DEV/.cargo-target-bench/release/examples/vector_report` — он печатает
   готовый markdown-блок. Вставь его в отчёт.
 - Для латентности — можно приложить SMOKE-числа criterion (по желанию, если
   быстро): `BENCH_SMOKE=1 CARGO_TARGET_DIR=... cargo bench -p shamir-engine

@@ -7,7 +7,9 @@ use std::time::SystemTime;
 
 use shamir_sync::format_stamp::{write_stamp, EpochPolicy, FormatStamp};
 
-use crate::config::{Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, TlsConfig};
+use crate::config::{
+    Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
+};
 use crate::server::ServerLauncher;
 
 /// Fixed timestamp for reproducible fixtures.
@@ -26,7 +28,7 @@ pub fn config(dir: &Path) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: KdfConfig {
             memory_kb: 19_456,
             time: 2,
@@ -35,16 +37,13 @@ pub fn config(dir: &Path) -> Config {
         },
         argon2_concurrent_max: 4,
         listeners: vec![ListenerConfig {
-            kind: ListenerKind::Http,
+            kind: ListenerKind::Tcp,
             addr: "127.0.0.1:0".into(),
-            profile: None,
-            http: crate::config::HttpListenerSettings {
-                tls: Some(false),
-                ..Default::default()
-            },
+            profile: Some(ProfileKind::TlsExporter),
             path: None,
             kdf_override: None,
             browser_origin_allowlist: Vec::new(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: dir.join("cert.pem"),

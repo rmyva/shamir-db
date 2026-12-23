@@ -5,7 +5,7 @@ publish = false
 edition = "2021"
 description = "Failure-only diagnostics for flaky tests: a test-scoped timeline guard with a bounded process-wide log/tracing capture ring. Dev-only — never a production dependency."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/PHPCraftdream/shamir-db"
+repository = "https://github.com/shamir-db/shamir-db"
 
 [lib]
 # Doctests are banned project-wide (slow: recompile-per-example).

@@ -6,8 +6,10 @@
 //! `Committed` means raw data replay is complete, NOT admin finalisation.
 //! Re-entering final drain in Committed is a no-op (and persists the receipt).
 //!
-//! State uses the existing bincode MigrationState layout, unchanged, under
-//! `__migration_state_<id>` in the source info store. Finalisation progress is
+//! State is persisted under `__migration_state_<id>` in the source info store
+//! as `[magic "SHMS"][version][postcard(MigrationState)]`; a pre-Postcard
+//! bincode state is refused as an unsupported old format, never migrated in
+//! place. Finalisation progress is
 //! a separate single-byte `__migration_finalise_<id>` record: absent/0 = seed
 //! pending, 1 = seed durable/index population pending, 2 = both complete.
 //! Old experimental states without progress therefore start at 0. Admin retry

@@ -40,7 +40,9 @@ pub(super) enum SnapshotKind {
 pub(super) fn classify_snapshot_kind(from: &Path) -> Result<SnapshotKind, RestoreError> {
     let manifest_path = from.join(backup::MANIFEST_FILE_NAME);
     let refuse = |e| RestoreError::ManifestVerification(e);
-    let mut file = backup::open_plain_snapshot_file(&manifest_path).map_err(|e| {
+    let opened = backup::resolve_source(from)
+        .and_then(|real| backup::open_strict(&real.join(backup::MANIFEST_FILE_NAME)));
+    let mut file = opened.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             refuse(BackupError::ManifestMissing(manifest_path.clone()))
         } else if e.kind() == std::io::ErrorKind::InvalidData {

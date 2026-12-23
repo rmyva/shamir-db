@@ -47,10 +47,11 @@ peers that don't use them see no wire changes.
   uses).
 - The array is `Some` only when the originating `ReadQuery::with_version ==
   true` AND the table has an MVCC backing store.
-- Paths that cannot structurally attribute a single record version to a result
-  row (aggregates, `ORDER BY` / `DISTINCT` which reorder rows, non-MVCC tables)
-  leave `versions = None` even when `with_version == true`. This is opt-in
-  assistance, never a correctness contract — callers must handle `None`.
+- `with_version` with `GROUP BY`, aggregates, `DISTINCT` or an `AsOf` read is
+  refused: no version can be reported for such a row.
+- A non-MVCC table leaves `versions = None` even when `with_version == true`.
+  This is opt-in assistance, never a correctness contract — callers must handle
+  `None`.
 
 ## Write side: `expected_version`
 
@@ -112,7 +113,7 @@ explicit-Serializable).
 | Language | Read builder | Update builder | Delete builder |
 |----------|-------------|----------------|----------------|
 | Rust | `Query::with_version()` | `Update::expected_version(v)` | `Delete::expected_version(v)` |
-| TypeScript | `Query.withVersion()` | `UpdateBuilder.expectedVersion(v)` | `del(table, where, { expectedVersion: v })` |
+| TypeScript and Node (`@shamir/client` builders) | `Query.withVersion()` | `UpdateBuilder.expectedVersion(v)` | `del(table, where, { expectedVersion: v })` |
 
 ## Error code: `version_conflict`
 
@@ -120,16 +121,17 @@ When the immediate check fails, the error surfaces as:
 
 - `BatchError::QueryError { code: Some("version_conflict".to_string()), ... }`
   in batch responses.
-- `DbResponse::Error { code: "version_conflict", message: "table '...': key ...
-  expected version N but found M" }` on the wire.
+- `DbResponse::Error` with the numeric fault code of `version_conflict` on the
+  wire. No server text travels; a client renders the message from the code.
 
-### TS SDK surfacing
+### SDK surfacing
 
-The TS SDK surfaces this as a `ShamirDbError` with `code === "version_conflict"`.
-Use the `isVersionConflict(err)` helper to branch:
+Rust reports `ClientError::Db { code: "version_conflict", .. }`. TypeScript and
+Node throw a `ShamirDbError` with `code === "version_conflict"`. In TypeScript
+the `isVersionConflict(err)` helper branches on it (in Node compare `err.code`):
 
 ```typescript
-import { isVersionConflict } from 'shamir-client-ts';
+import { isVersionConflict } from '@shamir/client';
 
 try {
   await db.run(update(...).expectedVersion(v));

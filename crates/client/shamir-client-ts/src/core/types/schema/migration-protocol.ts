@@ -261,7 +261,8 @@ export interface SchemaMigrationPlanResult {
   operations: readonly SchemaMigrationPlannedOperationResult[];
   total_work_bound?: U64;
   warnings?: readonly SchemaMigrationWarning[];
-  recovery_summary?: string;
+  /** Advice names (`SchemaMigrationRecoveryAdvice`, snake_case). */
+  recovery_summary?: readonly string[];
   requires_server_wide_fence?: boolean;
 }
 

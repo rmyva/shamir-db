@@ -19,6 +19,8 @@ pub(crate) struct JournalDrain {
     progress: Option<u64>,
     retry: Option<Instant>,
     backoff: Duration,
+    /// The stream ends once every cursor has reached its own.
+    end: Option<u64>,
 }
 
 impl JournalDrain {
@@ -30,6 +32,7 @@ impl JournalDrain {
             progress: None,
             retry: None,
             backoff: Duration::from_millis(5),
+            end: None,
         }
     }
 
@@ -65,6 +68,14 @@ impl JournalDrain {
         GF: Future<Output = ()>,
     {
         loop {
+            for (ri, state) in states.iter_mut().enumerate() {
+                if state.end.is_none() {
+                    if let Some(end) = source.end_cut(&repos[ri]).await {
+                        state.end = Some(end);
+                        state.hint(Some(end));
+                    }
+                }
+            }
             for (ri, state) in states.iter_mut().enumerate() {
                 if !state.dirty {
                     continue;
@@ -152,6 +163,14 @@ impl JournalDrain {
                     }
                 }
             }
+            if !states.is_empty()
+                && states
+                    .iter()
+                    .all(|state| state.end.is_some_and(|end| state.cursor >= end))
+            {
+                return Ok(());
+            }
+            let open = states.iter().any(|state| state.end.is_none());
             let dirty = states.iter().any(|state| state.dirty);
             let pending = states
                 .iter()
@@ -197,6 +216,8 @@ impl JournalDrain {
             }
             tokio::select! {
                 biased;
+                // The next round takes the end position.
+                () = source.end_changed(), if open => {}
                 Some((ri, result)) = waits.next(), if pending => {
                     result?;
                     states[ri].progress = None;

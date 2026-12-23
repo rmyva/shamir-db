@@ -1,6 +1,7 @@
 //! Byte-budget + error-shaping helpers for the cursor wire handlers.
 
 use shamir_db::query::batch::BatchError;
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 
 use crate::byte_budget::{stash_guard, ByteBudgetGuard};
 use crate::db_handler::cursor_support::resolve_repo;
@@ -64,17 +65,19 @@ pub(in crate::engine::db_handler) fn error_response(e: &BatchError) -> DbRespons
         // bypass the CALLER's `max_result_size`, stay fenced by the
         // operator's cap, and are charged to the response-byte budget.
         return DbResponse::AsOfVisibilityTimeout {
-            code: "as_of_visibility_timeout".into(),
-            message: e.to_string(),
+            fault: Box::new(WireFault::code(WireFaultCode::Internal)),
             requested: *requested,
             visible_through: *visible_through,
             blocking_version: *blocking_version,
         };
     }
-    DbResponse::Error {
-        code: crate::db_handler::handler::error_code(e).to_string(),
-        message: e.to_string(),
+    if let BatchError::Rejected { fault, .. } = e {
+        return crate::db_handler::validator_refusal_response(fault, &e.to_string());
     }
+    crate::db_handler::db_error_response(
+        crate::db_handler::handler::error_code(e).to_string(),
+        e.to_string(),
+    )
 }
 
 /// CR-B2: reserve an upfront, pessimistic slice of the RI-15 global
@@ -163,7 +166,7 @@ pub(super) async fn enforce_page_budget(
         return Ok(None);
     }
 
-    let Ok(bytes) = rmp_serde::to_vec_named(response) else {
+    let Ok(bytes) = shamir_query_types::wire::preflight::encode_reply(response) else {
         // Mirrors `execute()`: a serialization failure here is swallowed
         // (the `if let Ok(...)` in `execute()` silently skips the acquire
         // on `Err`) rather than treated as a hard error — the response

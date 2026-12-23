@@ -1,4 +1,6 @@
 #[cfg(feature = "crypto")]
+mod admin_hmac_reserved_tests;
+#[cfg(feature = "crypto")]
 mod admin_hmac_v2_vectors;
 #[cfg(feature = "crypto")]
 pub mod hmac_tests;
@@ -6,5 +8,3 @@ pub mod hmac_tests;
 mod online_export_hmac_tests;
 #[cfg(feature = "crypto")]
 pub mod shape_stats_hmac_tests;
-#[cfg(feature = "crypto")]
-mod token_admin_hmac_tests;

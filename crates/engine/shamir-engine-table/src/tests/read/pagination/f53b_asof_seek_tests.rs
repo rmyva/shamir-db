@@ -34,23 +34,23 @@
 //! - `asof_seek_gate_fallback_on_concurrent_delete` — same but with DELETE.
 
 use crate::read_asof_seek::{SeekLoopPreIterHook, TEST_SEEK_LOOP_PRE_ITER_HOOK};
-use shamir_query_types::filter::{FieldPath, Filter, FilterValue};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
-
-use std::sync::Arc;
-
-use shamir_query_types::read::select::Select;
-use shamir_query_types::read::{At, OrderBy, Pagination, ReadQuery, Temporal};
-use shamir_storage::storage_in_memory::InMemoryStore;
-use shamir_storage::types::Store;
-use shamir_tx::{MvccStore, RepoTxGate, Retention};
-use shamir_types::types::common::new_map;
-use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::{InnerValue, QueryValue};
-
+use crate::support::test_seams::test_support::filter_field_target::field_target;
 use crate::TableManager;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::read::{QueryRecord, QueryResult};
+use shamir_query_types::filter::{Filter, FilterValue};
+use shamir_query_types::read::select::Select;
+use shamir_query_types::read::{At, OrderBy, OutputSlot, Pagination, ReadQuery, Temporal};
+use shamir_query_types::write::DVal;
+use shamir_storage::storage_in_memory::InMemoryStore;
+use shamir_storage::types::Store;
+use shamir_tx::{MvccStore, RepoTxGate, Retention};
+use shamir_types::core::interner::Interner;
+use shamir_types::types::common::new_map;
+use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::{InnerValue, QueryValue};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Harness — MVCC table with a single-column sorted index on `score` (Int).
@@ -112,12 +112,24 @@ fn pinned_at(gate: &RepoTxGate) -> u64 {
 }
 
 /// `score` (i64) for each row of a `QueryResult`, in result order.
+///
+/// Seek-arm rows under the numeric contract are slot-keyed `Projection`
+/// rows or `Full` field-id rows; local paths keep name-keyed rows
+/// (`InsertedRecord` fields or legacy `Direct`).
+fn row_score(record: &QueryRecord) -> Option<i64> {
+    match record {
+        QueryRecord::Projection(slots, _) => match slots.get(&OutputSlot(0)) {
+            Some(DVal::Int(v)) => Some(*v),
+            _ => None,
+        },
+        QueryRecord::Inserted(rec) => rec.fields.get("score").and_then(QueryValue::as_i64),
+        QueryRecord::Direct(value) => value.get("score").and_then(QueryValue::as_i64),
+        _ => None,
+    }
+}
+
 fn baseline_scores(result: &QueryResult) -> Vec<i64> {
-    result
-        .records
-        .iter()
-        .filter_map(|r| r.get_value_i64("score"))
-        .collect()
+    result.records.iter().filter_map(row_score).collect()
 }
 
 /// Extract the `_id` (RecordId) from a `QueryRecord::Inserted` row — the
@@ -126,18 +138,25 @@ fn baseline_scores(result: &QueryResult) -> Vec<i64> {
 fn row_id(record: &QueryRecord) -> Option<RecordId> {
     match record {
         QueryRecord::Inserted(rec) => rec.id,
+        QueryRecord::Full(_, id) | QueryRecord::Projection(_, id) => *id,
         _ => None,
     }
 }
 
 /// Build a seek AsOf query (ASC): ORDER BY + `Pagination::After` + at the
 /// pinned version. This is the shape that triggers the new seek arm.
-fn seek_query_asc(seek: i64, limit: u64, pinned: u64, after_id: Option<RecordId>) -> ReadQuery {
+fn seek_query_asc(
+    interner: &Interner,
+    seek: i64,
+    limit: u64,
+    pinned: u64,
+    after_id: Option<RecordId>,
+) -> ReadQuery {
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"))
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")))
         .pagination(Pagination::after_with_id(
-            vec![QueryValue::Int(seek)],
+            vec![DVal::Int(seek)],
             Some(limit),
             after_id,
         ));
@@ -148,12 +167,18 @@ fn seek_query_asc(seek: i64, limit: u64, pinned: u64, after_id: Option<RecordId>
 }
 
 /// Build a seek AsOf query for DESC direction.
-fn seek_query_desc(seek: i64, limit: u64, pinned: u64, after_id: Option<RecordId>) -> ReadQuery {
+fn seek_query_desc(
+    interner: &Interner,
+    seek: i64,
+    limit: u64,
+    pinned: u64,
+    after_id: Option<RecordId>,
+) -> ReadQuery {
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::desc("score"))
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::desc(field_target(interner, "score")))
         .pagination(Pagination::after_with_id(
-            vec![QueryValue::Int(seek)],
+            vec![DVal::Int(seek)],
             Some(limit),
             after_id,
         ));
@@ -226,7 +251,7 @@ async fn asof_seek_asc_pages_match_baseline() {
     let mut after_id = None;
 
     for page_num in 1..=3u64 {
-        let q = seek_query_asc(seek_val, page_size, pinned, after_id);
+        let q = seek_query_asc(interner, seek_val, page_size, pinned, after_id);
         let p = tbl.read(&q, &ctx).await.unwrap();
         assert_seek_path(&p);
         let scanned = p.stats.as_ref().unwrap().records_scanned;
@@ -239,7 +264,7 @@ async fn asof_seek_asc_pages_match_baseline() {
 
         // Baseline comparison: full-scan query at the pinned version.
         // Use the same LIMIT to compare this page's slice.
-        let bq = baseline_asc_page(seek_val, page_size, pinned);
+        let bq = baseline_asc_page(interner, seek_val, page_size, pinned);
         let b = tbl.read(&bq, &ctx).await.unwrap();
         all_baseline_scanned += b.stats.as_ref().unwrap().records_scanned;
         assert_eq!(
@@ -250,7 +275,7 @@ async fn asof_seek_asc_pages_match_baseline() {
 
         // Thread the tie-breaker for the next page.
         if let Some(last) = p.records.last() {
-            seek_val = last.get_value_i64("score").unwrap();
+            seek_val = row_score(last).unwrap();
             after_id = row_id(last);
         }
     }
@@ -269,7 +294,7 @@ async fn asof_seek_asc_pages_match_baseline() {
     );
 
     // Page 4 must be EMPTY.
-    let q4 = seek_query_asc(seek_val, page_size, pinned, after_id);
+    let q4 = seek_query_asc(interner, seek_val, page_size, pinned, after_id);
     let p4 = tbl.read(&q4, &ctx).await.unwrap();
     assert!(
         p4.records.is_empty(),
@@ -281,11 +306,11 @@ async fn asof_seek_asc_pages_match_baseline() {
 /// Baseline full-scan ASC page with inclusive boundary + OFFSET 1 (mirrors
 /// the cursor's boundary_filter + tie_skip so the baseline matches the
 /// seek's "strictly after" semantics).
-fn baseline_asc_page(seek_score: i64, limit: u64, pinned: u64) -> ReadQuery {
+fn baseline_asc_page(interner: &Interner, seek_score: i64, limit: u64, pinned: u64) -> ReadQuery {
     let offset = if seek_score == i64::MIN { 0 } else { 1 };
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"))
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")))
         .limit(limit)
         .offset(offset);
     q.temporal = Temporal::AsOf {
@@ -293,7 +318,7 @@ fn baseline_asc_page(seek_score: i64, limit: u64, pinned: u64) -> ReadQuery {
     };
     if seek_score != i64::MIN {
         q.r#where = Some(Filter::Gte {
-            field: FieldPath::from(vec!["score".to_string()]),
+            field: field_target(interner, "score"),
             value: FilterValue::Int(seek_score),
         });
     }
@@ -322,7 +347,7 @@ async fn asof_seek_desc_parity() {
 
     // DESC first page: seek from i64::MAX so every real score is strictly
     // before it (DESC walks high→low).
-    let q1 = seek_query_desc(i64::MAX, page_size, pinned, None);
+    let q1 = seek_query_desc(interner, i64::MAX, page_size, pinned, None);
     let p1 = tbl.read(&q1, &ctx).await.unwrap();
     assert_seek_path(&p1);
     // DESC order: 290, 280, ..., 200.
@@ -339,10 +364,10 @@ async fn asof_seek_desc_parity() {
 
     // Thread the tie-breaker.
     let last_id_1 = row_id(p1.records.last().unwrap()).unwrap();
-    let last_score_1 = p1.records.last().unwrap().get_value_i64("score").unwrap();
+    let last_score_1 = row_score(p1.records.last().unwrap()).unwrap();
 
     // Page 2 DESC: 190, 180, ..., 100.
-    let q2 = seek_query_desc(last_score_1, page_size, pinned, Some(last_id_1));
+    let q2 = seek_query_desc(interner, last_score_1, page_size, pinned, Some(last_id_1));
     let p2 = tbl.read(&q2, &ctx).await.unwrap();
     assert_seek_path(&p2);
     assert_eq!(
@@ -353,8 +378,8 @@ async fn asof_seek_desc_parity() {
 
     // Page 3 DESC: 90, 80, ..., 0.
     let last_id_2 = row_id(p2.records.last().unwrap()).unwrap();
-    let last_score_2 = p2.records.last().unwrap().get_value_i64("score").unwrap();
-    let q3 = seek_query_desc(last_score_2, page_size, pinned, Some(last_id_2));
+    let last_score_2 = row_score(p2.records.last().unwrap()).unwrap();
+    let q3 = seek_query_desc(interner, last_score_2, page_size, pinned, Some(last_id_2));
     let p3 = tbl.read(&q3, &ctx).await.unwrap();
     assert_seek_path(&p3);
     assert_eq!(
@@ -407,7 +432,7 @@ async fn asof_seek_gate_fallback_on_concurrent_insert() {
     let ctx = FilterContext::new(interner, &refs);
 
     // The gate has advanced past the pin: the seek arm must DECLINE.
-    let q = seek_query_asc(i64::MIN, 100, pinned, None);
+    let q = seek_query_asc(interner, i64::MIN, 100, pinned, None);
     let result = tbl.read(&q, &ctx).await.unwrap();
     assert_fullscan_path(&result);
     // The late insert must NOT appear.
@@ -442,7 +467,6 @@ async fn asof_seek_gate_fallback_on_concurrent_update() {
         let interner = tbl.interner().get().await.unwrap();
         interner.touch_ind("score").unwrap().key().id()
     };
-
     // UPDATE the score-30 row to score-35 AFTER the pin (moves its posting
     // from the 30 position to the 35 position).
     let row30 = find_row_with_score(&mvcc, &ids, 30, pinned, score_id).await;
@@ -470,7 +494,7 @@ async fn asof_seek_gate_fallback_on_concurrent_update() {
     let ctx = FilterContext::new(interner, &refs);
 
     // The gate has advanced past the pin: the seek arm must DECLINE.
-    let q = seek_query_asc(i64::MIN, 100, pinned, None);
+    let q = seek_query_asc(interner, i64::MIN, 100, pinned, None);
     let result = tbl.read(&q, &ctx).await.unwrap();
     assert_fullscan_path(&result);
     // Baseline: the row is STILL at score 30 (its pinned value).
@@ -511,7 +535,7 @@ async fn asof_seek_gate_fallback_on_concurrent_delete() {
     let ctx = FilterContext::new(interner, &refs);
 
     // The gate has advanced: the seek arm must DECLINE.
-    let q = seek_query_asc(i64::MIN, 100, pinned, None);
+    let q = seek_query_asc(interner, i64::MIN, 100, pinned, None);
     let result = tbl.read(&q, &ctx).await.unwrap();
     assert_fullscan_path(&result);
     // Baseline: the row STILL existed at pin (tombstone is post-pin).
@@ -619,8 +643,8 @@ async fn f58_post_check_catches_mid_scan_delete() {
     // entry gate, and parks at the F-58 seam before the loop.
     let tbl_r = tbl.clone();
     let read_handle = tokio::spawn(async move {
-        let q = seek_query_asc(i64::MIN, 3, pinned, None);
         let interner = tbl_r.interner().get().await.unwrap();
+        let q = seek_query_asc(interner, i64::MIN, 3, pinned, None);
         let refs = new_map();
         let ctx = FilterContext::new(interner, &refs);
         tbl_r.read(&q, &ctx).await.unwrap()
@@ -829,7 +853,7 @@ async fn f67_cross_index_mutation_does_not_disable_unrelated_cursor() {
     // must still take the seek fast path — the gate for `score_idx` never
     // tripped, and the sentinel is never a candidate this page's classifier
     // observes.
-    let q_score = seek_query_asc_two_idx(i64::MIN, 10, pinned);
+    let q_score = seek_query_asc_two_idx(interner, i64::MIN, 10, pinned);
     let result_score = tbl.read(&q_score, &ctx).await.unwrap();
     assert_seek_path(&result_score);
     assert_eq!(
@@ -877,12 +901,12 @@ async fn f67_cross_index_mutation_does_not_disable_unrelated_cursor() {
 /// mirrors `seek_query_asc` but is kept separate since it's only used by the
 /// F-67 cross-index test (the two-index harness is otherwise independent of
 /// the single-index harness's helpers).
-fn seek_query_asc_two_idx(seek: i64, limit: u64, pinned: u64) -> ReadQuery {
+fn seek_query_asc_two_idx(interner: &Interner, seek: i64, limit: u64, pinned: u64) -> ReadQuery {
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"))
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")))
         .pagination(Pagination::after_with_id(
-            vec![QueryValue::Int(seek)],
+            vec![DVal::Int(seek)],
             Some(limit),
             None,
         ));
@@ -890,4 +914,23 @@ fn seek_query_asc_two_idx(seek: i64, limit: u64, pinned: u64) -> ReadQuery {
         at: At::Version(pinned),
     };
     q
+}
+
+/// A rebuilt index proves nothing about rows older than the rebuild, and the
+/// as-of gate moves with it.
+#[tokio::test]
+async fn repair_does_not_prove_rows_of_older_versions() {
+    let (tbl, mvcc, gate) = make_mvcc_score_table().await;
+    let older = pinned_at(&gate);
+    let _ = insert_score(&tbl, &mvcc, 1, "a").await;
+    let name = tbl.sorted_indexes().iter_indexes()[0].name_interned;
+    let pinned = pinned_at(&gate);
+
+    tbl.repair().await.unwrap();
+
+    let indexes = tbl.sorted_indexes();
+    assert!(indexes.holds_every_row(name));
+    assert!(!indexes.holds_every_row_since(name, older));
+    assert!(indexes.holds_every_row_since(name, pinned));
+    assert!(indexes.last_mutation_version(name) >= pinned);
 }

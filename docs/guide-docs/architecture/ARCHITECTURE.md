@@ -604,18 +604,11 @@ const client = await connect({
   password: 'correct horse battery staple',
   tls: { rejectUnauthorized: false },
   origin: 'https://127.0.0.1',
+  trustedPin: serverPin, // SHA256 of the server identity key, from a trusted source
 });
 ```
 
-The raw wire shapes below document the handshake protocol (wire form; clients build this via `connect()`):
-
-```msgpack
-{ "op": "auth_init", "username": "admin", "client_nonce": "<bytes>" }
-```
-
-```msgpack
-{ "op": "auth_finish", "client_proof": "<bytes>" }
-```
+The handshake is a separate protocol from database request/reply bodies. Current branch handshake views include `user`, `client_nonce`, `binding_mode`, and `version` for `auth_init` (`crates/net/shamir-connect/src/server/auth/handshake.rs`, `AuthInitView`); SDK clients use the handshake API rather than constructing wire maps. Status: subject to owner decision, see open questions.
 
 ### 2. User provisioning
 
@@ -878,14 +871,7 @@ const info = await client.txCommit('my_app', opened.tx_handle);
 // await client.txRollback('my_app', opened.tx_handle);
 ```
 
-Wire form for raw transaction protocol (wire form; clients build this via the builder):
-
-```msgpack
-{ "op": "tx_begin",   "db": "my_app", "repo": "main" }
-{ "op": "tx_execute", "tx_handle": 1, "batch": { "…": "…" } }
-{ "op": "tx_commit",  "tx_handle": 1 }
-{ "op": "tx_rollback","tx_handle": 1 }
-```
+Transaction lifecycle is exposed through the SDK transaction API. Database request/reply bodies use the numeric-only wire, with variant and field ids defined by [wire-dictionary.json](../client-server-protocol-spec/wire-dictionary.json); SDK consumers use named methods and builders rather than numeric wire maps. Query construction uses the query builder.
 
 **Isolation Levels:**
 | Level | Description |
@@ -921,6 +907,7 @@ const client = await connect({
   password: 'correct horse battery staple',
   tls: { rejectUnauthorized: false },
   origin: 'https://127.0.0.1',
+  trustedPin: serverPin, // SHA256 of the server identity key, from a trusted source
 });
 
 // Browser
@@ -930,6 +917,7 @@ const client = await connect({
   port: 443,
   username: 'reader',
   password: 's3cret',
+  trustedPin: serverPin, // shipped with the application
 });
 ```
 

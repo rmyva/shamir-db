@@ -8,11 +8,12 @@
 
 use std::sync::Arc;
 
-use shamir_connect::common::error::EnvironmentError;
+use shamir_connect::common::error::{EnvironmentError, Error};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::server::admin::UserDirectory as _;
 use shamir_db::{PortError, PrincipalInfo, PrincipalResolver, UserAdminPort};
+use shamir_server_security::background::JobKind;
 
 use shamir_server_security::user_directory::{
     derive_scram_record_gated, ScramDerivationError, ScramDerivationGate,
@@ -62,6 +63,30 @@ impl DirectoryPorts {
             arc.clone() as Arc<dyn UserAdminPort>,
             arc as Arc<dyn PrincipalResolver>,
         )
+    }
+}
+
+impl DirectoryPorts {
+    /// Run a directory write on a blocking thread: it fsyncs, and it ends the
+    /// sessions it revokes before returning, so a dropped request cannot split
+    /// the two. Shutdown waits for the thread; once it began, the write is
+    /// refused.
+    async fn write<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&FjallUserDirectory) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, PortError> {
+        let dir = Arc::clone(&self.dir);
+        let job = dir
+            .background_jobs()
+            .try_start(JobKind::DirectoryWrite)
+            .ok_or_else(|| PortError::server_busy("the server is shutting down"))?;
+        tokio::task::spawn_blocking(job.cover_blocking(move || op(&dir)))
+            .await
+            .map_err(|error| PortError::other(error.to_string()))?
+            .map_err(|error| match error {
+                Error::UserNotFound => PortError::user_not_found(error.to_string()),
+                other => PortError::other(other.to_string()),
+            })
     }
 }
 
@@ -142,42 +167,28 @@ impl UserAdminPort for DirectoryPorts {
     }
 
     async fn drop_user(&self, name: &str) -> Result<bool, PortError> {
-        self.dir
-            .remove(name)
-            .map_err(|error| PortError::other(error.to_string()))
+        let name = name.to_owned();
+        self.write(move |dir| dir.remove(&name)).await
     }
 
     async fn grant_role(&self, user: &str, role: &str) -> Result<(), PortError> {
         let now_ns = now_ns_for_port()?;
-        self.dir
-            .grant_role(user, role, now_ns)
-            .map(|_| ())
-            .map_err(|error| match error {
-                shamir_connect::common::error::Error::UserNotFound => {
-                    PortError::user_not_found(error.to_string())
-                }
-                other => PortError::other(other.to_string()),
-            })
+        let (user, role) = (user.to_owned(), role.to_owned());
+        self.write(move |dir| dir.grant_role(&user, &role, now_ns).map(drop))
+            .await
     }
 
     async fn revoke_role(&self, user: &str, role: &str) -> Result<(), PortError> {
         let now_ns = now_ns_for_port()?;
-        self.dir
-            .revoke_role(user, role, now_ns)
-            .map(|_| ())
-            .map_err(|error| match error {
-                shamir_connect::common::error::Error::UserNotFound => {
-                    PortError::user_not_found(error.to_string())
-                }
-                other => PortError::other(other.to_string()),
-            })
+        let (user, role) = (user.to_owned(), role.to_owned());
+        self.write(move |dir| dir.revoke_role(&user, &role, now_ns).map(drop))
+            .await
     }
 
     async fn set_superuser(&self, user: &str, on: bool) -> Result<(), PortError> {
         let now_ns = now_ns_for_port()?;
-        self.dir
-            .set_superuser(user, on, now_ns)
-            .map(|_| ())
-            .map_err(|error| PortError::other(error.to_string()))
+        let user = user.to_owned();
+        self.write(move |dir| dir.set_superuser(&user, on, now_ns).map(drop))
+            .await
     }
 }

@@ -16,6 +16,7 @@ use shamir_transport_tcp::tls::{
 use super::binding::ChannelBinding;
 use super::write_sink::WriteSink;
 use crate::client::session::entry::{PHASE_TCP, PHASE_TLS};
+use crate::client::{effective_timeout, DEFAULT_CONNECT_TIMEOUT};
 use crate::error::ClientError;
 
 /// The transport side of a freshly dialed connection: the read half, the
@@ -92,16 +93,15 @@ pub(crate) async fn dial_tcp_plain(
 /// Establish the underlying TCP connection, optionally bounded by a
 /// connect deadline.
 ///
-/// `timeout` is `None` → unbounded wait (the OS TCP stack is the only
-/// bound), preserving the client's original behaviour for callers that do
-/// not set [`ConnectOptions::connect_timeout`]. `Some(d)` bounds the
-/// attempt via [`tokio::time::timeout`]; if the socket does not connect
-/// within `d`, [`ClientError::ConnectTimeout`] is returned.
+/// `timeout` is [`ConnectOptions::connect_timeout`] as given: `None` is the
+/// default, zero is unbounded. An attempt past the deadline is
+/// [`ClientError::ConnectTimeout`].
 pub(crate) async fn connect_tcp(
     addr: SocketAddr,
     timeout: Option<std::time::Duration>,
 ) -> Result<TcpStream, ClientError> {
-    connect_with_timeout(TcpStream::connect(addr), timeout).await
+    let limit = effective_timeout(timeout, Some(DEFAULT_CONNECT_TIMEOUT));
+    connect_with_timeout(TcpStream::connect(addr), limit).await
 }
 
 /// Establish the underlying local-IPC connection (Unix domain socket /
@@ -111,7 +111,8 @@ pub(crate) async fn connect_ipc(
     addr: &str,
     timeout: Option<std::time::Duration>,
 ) -> Result<IpcClientStream, ClientError> {
-    connect_with_timeout(shamir_transport_ipc::connect(addr), timeout).await
+    let limit = effective_timeout(timeout, Some(DEFAULT_CONNECT_TIMEOUT));
+    connect_with_timeout(shamir_transport_ipc::connect(addr), limit).await
 }
 
 pub(crate) async fn connect_with_timeout<T, E>(

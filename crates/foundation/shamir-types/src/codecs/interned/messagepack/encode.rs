@@ -2,7 +2,7 @@
 
 use crate::codecs::CodecError;
 use crate::core::interner::{Interner, InternerKey};
-use crate::types::value::{InnerValue, QueryValue, Value};
+use crate::types::value::{unsigned_above_i64, InnerValue, QueryValue, Value};
 use bytes::Bytes;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
@@ -34,7 +34,10 @@ impl Serialize for InternedRef<'_> {
             Value::Int(i) => ser.serialize_i64(*i),
             Value::F64(f) => ser.serialize_f64(*f),
             Value::Dec(d) => ser.serialize_str(&d.to_string()),
-            Value::Big(b) => ser.serialize_str(&b.to_string()),
+            Value::Big(b) => match unsigned_above_i64(b) {
+                Some(n) => ser.serialize_u64(n),
+                None => ser.serialize_str(&b.to_string()),
+            },
             Value::Str(s) => ser.serialize_str(s),
             Value::Bin(b) => ser.serialize_bytes(b),
             Value::List(l) => {
@@ -203,7 +206,10 @@ where
             Value::Int(i) => ser.serialize_i64(*i),
             Value::F64(f) => ser.serialize_f64(*f),
             Value::Dec(d) => ser.serialize_str(&d.to_string()),
-            Value::Big(b) => ser.serialize_str(&b.to_string()),
+            Value::Big(b) => match unsigned_above_i64(b) {
+                Some(n) => ser.serialize_u64(n),
+                None => ser.serialize_str(&b.to_string()),
+            },
             Value::Str(s) => ser.serialize_str(s),
             Value::Bin(b) => ser.serialize_bytes(b),
             Value::List(l) => {

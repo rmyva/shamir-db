@@ -1,11 +1,15 @@
-use crate::expr::{ExprError, IndexExpr};
+use crate::expr::{ExprError, IndexExpr, MAX_INDEX_EXPR_DEPTH};
 use shamir_funclib::registry::FnEntry;
 use shamir_funclib::scalar_resolver::{ScalarResolver, UserScalarLayer};
+use shamir_types::codecs::basic::postcard::{from_bytes, to_bytes};
 use shamir_types::core::interner::{Interner, InternerKey, TouchInd};
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::{InnerValue, QueryValue};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+/// Decode ceiling for the expression oracles; every fixture here is smaller.
+const MAX_BYTES: usize = 64 * 1024;
 
 fn intern(i: &Interner, s: &str) -> u64 {
     match i.touch_ind(s).unwrap() {
@@ -325,8 +329,8 @@ fn serde_round_trip() {
     let expr = IndexExpr::Lower(Box::new(IndexExpr::Trim(Box::new(IndexExpr::Field(vec![
         42,
     ])))));
-    let bytes = bincode::serialize(&expr).unwrap();
-    let got: IndexExpr = bincode::deserialize(&bytes).unwrap();
+    let bytes = to_bytes(&expr).expect("postcard encode");
+    let got: IndexExpr = from_bytes(&bytes, MAX_BYTES).expect("postcard decode");
     match got {
         IndexExpr::Lower(inner) => match *inner {
             IndexExpr::Trim(inner2) => match *inner2 {
@@ -337,4 +341,68 @@ fn serde_round_trip() {
         },
         _ => panic!("wrong outer"),
     }
+}
+
+/// `links` nesting levels of `Lower` around one leaf.
+fn nested_lower(links: u32) -> IndexExpr {
+    let mut expr = IndexExpr::Field(vec![42]);
+    for _ in 0..links {
+        expr = IndexExpr::Lower(Box::new(expr));
+    }
+    expr
+}
+
+/// A `Box` recursion chain at the bound decodes to the same tree; one level
+/// past it is a typed decode refusal, so a corrupt persisted blob cannot drive
+/// unbounded decode recursion (design bincode-to-postcard §1.6).
+#[test]
+fn nesting_past_the_bound_is_a_typed_decode_refusal() {
+    let within = nested_lower(MAX_INDEX_EXPR_DEPTH);
+    let bytes = to_bytes(&within).expect("postcard encode");
+    let decoded: IndexExpr = from_bytes(&bytes, MAX_BYTES).unwrap_or_else(|error| {
+        panic!("depth {MAX_INDEX_EXPR_DEPTH} is the bound and must decode: {error}")
+    });
+    assert_eq!(
+        format!("{decoded:?}"),
+        format!("{within:?}"),
+        "a within-bound chain must decode to the identical tree"
+    );
+
+    let past = nested_lower(MAX_INDEX_EXPR_DEPTH + 1);
+    let bytes = to_bytes(&past).expect("postcard encode");
+    assert!(
+        from_bytes::<IndexExpr>(&bytes, MAX_BYTES).is_err(),
+        "{} nesting level(s) must be refused",
+        MAX_INDEX_EXPR_DEPTH + 1
+    );
+}
+
+/// The `Vec` lanes (`Concat`/`Coalesce`) cost one level each and are bounded
+/// on the same counter as the `Box` lanes.
+#[test]
+fn vec_lanes_are_bounded_too() {
+    let mut within = IndexExpr::Field(vec![42]);
+    for _ in 0..MAX_INDEX_EXPR_DEPTH {
+        within = IndexExpr::Concat(vec![within]);
+    }
+    let bytes = to_bytes(&within).expect("postcard encode");
+    let decoded: IndexExpr = from_bytes(&bytes, MAX_BYTES).unwrap_or_else(|error| {
+        panic!("depth {MAX_INDEX_EXPR_DEPTH} is the bound and must decode: {error}")
+    });
+    assert_eq!(
+        format!("{decoded:?}"),
+        format!("{within:?}"),
+        "a within-bound Concat chain must decode to the identical tree"
+    );
+
+    let mut past = IndexExpr::Field(vec![42]);
+    for _ in 0..MAX_INDEX_EXPR_DEPTH + 1 {
+        past = IndexExpr::Concat(vec![past]);
+    }
+    let bytes = to_bytes(&past).expect("postcard encode");
+    assert!(
+        from_bytes::<IndexExpr>(&bytes, MAX_BYTES).is_err(),
+        "{} Concat level(s) must be refused",
+        MAX_INDEX_EXPR_DEPTH + 1
+    );
 }

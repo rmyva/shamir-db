@@ -1,9 +1,8 @@
-//! Framing scanner and guarded I/O for validating HTTP request heads.
+//! HTTP/1.1 wire framing: request head parsing and body reading.
 
-pub(crate) mod canned_login;
-/// I/O wrapper that validates framing before forwarding request bytes.
-pub(crate) mod guarded_io;
-/// Incremental request-head scanner and verdicts.
-pub mod scanner;
-#[cfg(test)]
-mod tests;
+pub(crate) mod body;
+pub(crate) mod head;
+
+pub(crate) use body::{read_body, BodyReadError};
+pub(crate) use head::{read_head, HeadReadError};
+pub use head::{HeadParseError, RequestHead};

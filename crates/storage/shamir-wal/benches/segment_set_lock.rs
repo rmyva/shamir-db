@@ -70,7 +70,7 @@ const SEG_MAX_BYTES: u64 = 1 << 30; // 1 GiB
 /// not isolated lock cost or per-call latency.
 ///
 /// The payload template is encoded ONCE at setup and cloned per append, so the
-/// timed region contains no bincode encode work — only the unavoidable
+/// timed region contains no WAL encode work — only the unavoidable
 /// per-append clone, framing, blocking dispatch and file writes.
 const APPENDS_PER_TASK: usize = 2_000;
 

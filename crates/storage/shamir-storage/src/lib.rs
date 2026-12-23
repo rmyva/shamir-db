@@ -17,7 +17,7 @@ pub mod core;
 pub mod key_bytes;
 mod stores;
 
-pub use core::{error, types};
+pub use core::{error, rejected_fault, types};
 pub use stores::storage_cached;
 pub use stores::storage_in_memory;
 pub use stores::storage_membuffer;

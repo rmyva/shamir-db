@@ -35,15 +35,18 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{repl_scope, replication_profile, subscription};
 use shamir_query_builder::doc;
-use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::repl::ReplResponse;
+use shamir_query_types::wire::replicated::ReplicatedEvent as WireReplicatedEvent;
+use shamir_query_types::wire::WireFaultCode;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::{field_scope, wire_events};
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
@@ -79,23 +82,25 @@ async fn write_rows_without_journal_wait(leader: &ShamirDb, n: usize) {
     for i in 0..n {
         let key_str = format!("k{i}");
         let mut batch = Batch::named("ins");
-        batch.id("ins");
+        batch.id(1);
         batch.transactional();
-        batch.insert(
-            "i",
-            insert("items").rows([doc! {
-                "id" => key_str,
-                "v" => i as i64,
-            }]),
-        );
+        let (resolver, scope) = field_scope(leader, "app", "main", &["id", "v"]).await;
+        batch.scopes([scope]);
+        batch
+            .try_insert(
+                "i",
+                insert("items").row(doc! {
+                    "id" => key_str,
+                    "v" => i as i64,
+                }),
+                resolver.as_ref(),
+            )
+            .expect("fixture insert lowers through the dictionary scope");
         let resp = leader
             .execute_as(owner.clone(), "app", &batch.build())
             .await
             .expect("fixture write should succeed");
-        assert!(
-            !resp.results.contains_key("__error"),
-            "write failed: {resp:?}",
-        );
+        assert!(!resp.results.is_empty(), "write failed: {resp:?}",);
     }
 }
 
@@ -463,10 +468,19 @@ async fn assert_gap_stops_loop(gap_at: u64) {
         }),
         "fixture bindings must cover every referenced id with its real name"
     );
-    let events_bytes = rmp_serde::to_vec_named(&events).expect("encode events");
-    let decoded: Vec<ReplicatedEvent> =
-        rmp_serde::from_slice(&events_bytes).expect("decode fixture events");
-    assert_eq!(decoded, events);
+    let events_bytes = wire_encode(&wire_events(&events)).expect("encode numeric events");
+    let decoded: Vec<WireReplicatedEvent> =
+        wire_decode(&events_bytes).expect("decode numeric fixture events");
+    assert_eq!(
+        decoded
+            .iter()
+            .map(|event| event.commit_version)
+            .collect::<Vec<_>>(),
+        events
+            .iter()
+            .map(|event| event.event.commit_version)
+            .collect::<Vec<_>>(),
+    );
     assert!(!events_bytes.is_empty(), "fixture must carry an event");
 
     let follower = build_db("follower").await;
@@ -579,7 +593,7 @@ impl ReplSource for MalformedPutSource {
                 assert!(change.value.is_some());
                 change.value = Some(vec![0xC1].into());
             }
-            *events = rmp_serde::to_vec_named(&decoded).expect("encode malformed Put");
+            *events = wire_encode(&wire_events(&decoded)).expect("encode numeric malformed Put");
         }
         Ok(response)
     }
@@ -732,12 +746,7 @@ async fn assert_supervisor_rejection_marks_resync(unknown_table: bool) {
         ),
     );
     follower
-        .execute(
-            "app",
-            &batch
-                .to_request_via_msgpack()
-                .expect("batch request encoding"),
-        )
+        .execute("app", &batch.try_build().expect("batch request encoding"))
         .await
         .expect("create profile and subscription");
     let repo = follower.get_db("app").unwrap().get_repo("main").unwrap();
@@ -756,7 +765,7 @@ async fn assert_supervisor_rejection_marks_resync(unknown_table: bool) {
     let interner = subscriptions.interner_for_test().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let query = Query::from("subscriptions").build();
+    let query = shamir_db::query::read::ReadQuery::new("subscriptions");
     let rows = subscriptions.read(&query, &ctx).await.unwrap();
     assert_eq!(rows.records.len(), 1);
     let row = rows.records[0].as_value();
@@ -918,8 +927,7 @@ async fn legacy_follower_refusal_is_terminal_missing_identity() {
         ) -> Result<ReplResponse, ReplError> {
             Ok(ReplResponse::Error {
                 leader_epoch: 1,
-                code: "legacy_follower_refused".into(),
-                message: "leader advertises completed_reseed repos".into(),
+                fault_code: WireFaultCode::UnsupportedOperation,
             })
         }
     }

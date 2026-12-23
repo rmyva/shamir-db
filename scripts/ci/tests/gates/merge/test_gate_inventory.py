@@ -12,7 +12,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
 import merge_gate_check as mgc  # noqa: E402
 
 CI = os.path.join(ROOT, ".github", "workflows", "ci.yml")
+RELEASE = os.path.join(ROOT, ".github", "workflows", "release.yml")
+NIGHTLY = os.path.join(ROOT, ".github", "workflows", "ts-e2e-nightly.yml")
+MACOS = os.path.join(ROOT, ".github", "workflows", "macos.yml")
 OUTSIDE_THE_AGGREGATE = {"engine-features-fast", "merge-gate"}
+LIVE_EVIDENCE_JOBS = ("ts-e2e", "node-e2e")
+# The one definition of each lane, shared by the gate, nightly and release.
+LIVE_ACTIONS = {"ts-e2e": "live-ts", "node-e2e": "live-node"}
+LIVE_EVIDENCE_CONSUMERS = ("build", "sbom", "sign", "github-release")
 EXPECTED_TREE_SKIP_JOBS = frozenset(
     {
         "test-build",
@@ -23,6 +30,8 @@ EXPECTED_TREE_SKIP_JOBS = frozenset(
         "node-binding",
         "test-discovery",
         "rust-guard-selftest",
+        "ts-e2e",
+        "node-e2e",
     }
 )
 
@@ -30,6 +39,15 @@ EXPECTED_TREE_SKIP_JOBS = frozenset(
 def read_ci():
     with open(CI, encoding="utf-8") as handle:
         return handle.read()
+
+
+def read_workflow(path):
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def read_action(job):
+    return read_workflow(os.path.join(ROOT, ".github", "actions", LIVE_ACTIONS[job], "action.yml"))
 
 
 def job_keys(text):
@@ -51,6 +69,17 @@ def merge_gate_needs(text):
     if not match:
         raise AssertionError("merge-gate has no inline `needs: [...]` list")
     return [item.strip() for item in match.group(1).split(",") if item.strip()]
+
+
+def job_needs(text, name):
+    block = job_block(text, name)
+    inline = re.search(r"(?m)^    needs: \[([^\]]*)\]\s*$", block)
+    if inline:
+        return [item.strip() for item in inline.group(1).split(",") if item.strip()]
+    wrapped = re.search(r"(?m)^    needs:\s*\n\s+\[([^\]]*)\]\s*$", block)
+    if not wrapped:
+        raise AssertionError("%s has no inline or wrapped `needs:` list" % name)
+    return [item.strip() for item in wrapped.group(1).split(",") if item.strip()]
 
 
 class GateInventoryTests(unittest.TestCase):
@@ -86,6 +115,30 @@ class GateInventoryTests(unittest.TestCase):
         self.assertIn("test_matrix.py", block)
         self.assertIn("matrix-self-check", merge_gate_needs(text))
 
+    def test_semver_job_is_selected_full_tier_and_pins_the_tool(self):
+        text = read_ci()
+        block = job_block(text, "semver")
+        self.assertIn(
+            "if: needs.plan.outputs.full == 'true' && needs.affected.outputs.run_semver == 'true'\n",
+            block)
+        self.assertEqual(job_needs(text, "semver"), ["plan", "affected"])
+        self.assertIn("tool: cargo-semver-checks@0.51.0\n", block)
+        self.assertIn("fetch-depth: 0", block)
+        self.assertIn("scripts/ci/gates/compiled/semver_check.py", block)
+        self.assertNotIn("continue-on-error", block)
+        self.assertIn("run_semver: ${{ steps.select.outputs.run_semver }}", job_block(text, "affected"))
+
+    def test_release_recursion_runs_outside_pull_requests(self):
+        block = job_block(read_ci(), "recursion-release")
+        self.assertIn(
+            "if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'\n",
+            block)
+        self.assertIn("os: [ubuntu-latest, windows-latest]\n", block)
+        self.assertIn("--release", block)
+        self.assertIn("--no-tests=fail", block)
+        self.assertNotIn("continue-on-error", block)
+        self.assertEqual(mgc.SCHEDULED_ONLY_JOBS, {"recursion-release"})
+
     def test_tree_skip_inventory_is_exact(self):
         self.assertEqual(mgc.TREE_SKIP_JOBS, EXPECTED_TREE_SKIP_JOBS)
         self.assertTrue(
@@ -110,6 +163,137 @@ class GateInventoryTests(unittest.TestCase):
         }
         self.assertLessEqual(guarded_jobs, EXPECTED_TREE_SKIP_JOBS)
         self.assertNotIn("wasm32-guest-check", guarded_jobs)
+
+
+class LiveEvidenceInventoryTests(unittest.TestCase):
+    """Brief 478 lane A4: the live lanes and the release chain that requires them.
+
+    A live cell that is never executed is not evidence, and a release job that
+    does not depend on the live lane is not gated by it. These assertions pin
+    the job set, the needs chains and the fail-closed contract text so a later
+    edit cannot silently unhook either half.
+    """
+
+    def test_release_defines_both_live_lanes_and_every_consumer_needs_them(self):
+        text = read_workflow(RELEASE)
+        keys = set(job_keys(text))
+        for job in LIVE_EVIDENCE_JOBS:
+            self.assertIn(job, keys, "release.yml lost the %s live lane" % job)
+        for consumer in LIVE_EVIDENCE_CONSUMERS:
+            self.assertIn(consumer, keys)
+            needs = job_needs(text, consumer)
+            for job in LIVE_EVIDENCE_JOBS:
+                self.assertIn(job, needs, "%s does not require %s" % (consumer, job))
+
+    def test_release_signs_and_attaches_every_client_package(self):
+        text = read_workflow(RELEASE)
+        sign = job_block(text, "sign")
+        self.assertIn("pattern: client-*", sign)
+        self.assertIn("for f in *.tar.gz *.tgz *.zip; do", sign)
+        release = job_block(text, "github-release")
+        self.assertIn("fail_on_unmatched_files: true", release)
+        for attachment in (
+            "shamir-client-bundle-*.tar.gz",
+            "shamir-client-ts-*.tgz",
+            "shamir-client-node-*.tgz",
+        ):
+            for line in (attachment, attachment + ".sha256"):
+                self.assertRegex(release, r"(?m)^            artifacts/%s$" % re.escape(line))
+
+    def test_live_lanes_fail_closed_on_their_own_evidence(self):
+        for path in (RELEASE, NIGHTLY):
+            text = read_workflow(path)
+            for job, action in LIVE_ACTIONS.items():
+                with self.subTest(workflow=os.path.basename(path), job=job):
+                    self.assertIn("uses: ./.github/actions/%s\n" % action, job_block(text, job))
+        for job in LIVE_EVIDENCE_JOBS:
+            action = read_action(job)
+            with self.subTest(job=job):
+                self.assertIn("scripts/ci/gates/merge_gate_check.py --live-evidence", action)
+                self.assertIn('--expected-sha "$GITHUB_SHA"', action)
+                self.assertIn('--actual-sha "$(git rev-parse HEAD)"', action)
+                self.assertIn('--server-binary "${SHAMIR_SERVER_BIN:-}"', action)
+                self.assertIn('--server-sha256 "${SHAMIR_SERVER_SHA256:-}"', action)
+                self.assertIn("--fixture crates/query/shamir-query-types", action)
+                self.assertIn("--fixture crates/devtools/shamir-e2e/tests/matrix/legacy", action)
+                self.assertRegex(action, r"(?m)^      if: always\(\)$")
+                self.assertNotIn("continue-on-error", action)
+
+    def test_the_ts_lane_runs_the_browser_suite_under_its_own_evidence(self):
+        action = read_action("ts-e2e")
+        self.assertIn("npm run test:browser", action)
+        self.assertEqual(action.count("merge_gate_check.py --live-evidence"), 2)
+        self.assertIn('--counts "$RUNNER_TEMP/ts-browser.json"', action)
+
+    def test_gate_nightly_and_release_share_one_definition_per_lane(self):
+        for path in (CI, RELEASE, NIGHTLY):
+            text = read_workflow(path)
+            for job, action in LIVE_ACTIONS.items():
+                block = job_block(text, job)
+                with self.subTest(workflow=os.path.basename(path), job=job):
+                    self.assertIn("uses: actions/checkout@", block)
+                    self.assertIn("uses: ./.github/actions/%s\n" % action, block)
+                    self.assertNotRegex(block, r"(?m)^\s+(- )?run:",
+                                        "a lane step outside the shared action is a second copy")
+
+    def test_the_gate_runs_the_offline_account_switch_and_requires_its_output(self):
+        block = job_block(read_ci(), "ts-e2e")
+        self.assertIn(
+            "offline_account_switch: ${{ steps.account.outputs.result }}\n", block)
+        self.assertRegex(
+            block,
+            r"(?m)^      - uses: \./\.github/actions/live-ts\n(?:      #.*\n)*"
+            r"      - id: account\n        uses: \./\.github/actions/offline-account-switch\n")
+        self.assertIn("offline_account_switch", mgc.REQUIRED_OUTPUTS["ts-e2e"])
+        folder = os.path.join(ROOT, ".github", "actions", "offline-account-switch")
+        action = read_workflow(os.path.join(folder, "action.yml"))
+        self.assertIn('"$GITHUB_ACTION_PATH/switch_check.py" "${SHAMIR_SERVER_BIN:?', action)
+        self.assertIn("value: ${{ steps.switch.outputs.result }}", action)
+        self.assertNotRegex(action, r"(?m)^\s+(if|continue-on-error):")
+        script = read_workflow(os.path.join(folder, "switch_check.py"))
+        self.assertEqual(script.count("result=passed\\n"), 1)
+
+    def test_lanes_keep_their_two_platforms(self):
+        for path in (CI, RELEASE, NIGHTLY):
+            text = read_workflow(path)
+            self.assertIn("runs-on: ubuntu-latest", job_block(text, "ts-e2e"))
+            self.assertIn("runs-on: windows-latest", job_block(text, "node-e2e"))
+
+    def test_no_live_lane_declares_a_skip_allowance(self):
+        for job in LIVE_EVIDENCE_JOBS:
+            with self.subTest(job=job):
+                self.assertNotIn("--allow-skip", read_action(job),
+                                 "every live lane must run every suite")
+
+    def test_gate_lanes_are_selected_full_tier_and_only_they_drop_fat_lto(self):
+        ci = read_workflow(CI)
+        for job in LIVE_EVIDENCE_JOBS:
+            block = job_block(ci, job)
+            with self.subTest(job=job):
+                self.assertIn(job, merge_gate_needs(ci))
+                self.assertEqual(job_needs(ci, job), ["plan", "affected"])
+                self.assertIn(
+                    "if: needs.plan.outputs.full == 'true' && needs.affected.outputs.run_live == 'true' "
+                    "&& needs.affected.outputs.tree_green != 'true'\n", block)
+                self.assertNotIn("continue-on-error", block)
+                self.assertIn('CARGO_PROFILE_RELEASE_LTO: "false"', block)
+                for path in (RELEASE, NIGHTLY):
+                    self.assertNotIn("CARGO_PROFILE_", job_block(read_workflow(path), job))
+        self.assertIn("run_live: ${{ steps.select.outputs.run_live }}", job_block(ci, "affected"))
+
+    def test_macos_runs_only_in_its_own_workflow_one_job_at_a_time(self):
+        # macOS runs only on workflow_dispatch/schedule (owner decision
+        # 2026-12-14); jobs queued together lose the few macOS machines.
+        self.assertNotIn("macos-latest", read_ci())
+        text = read_workflow(MACOS)
+        self.assertNotIn("pull_request", text)
+        self.assertNotIn("push:", text)
+        self.assertIn("  schedule:\n", text)
+        self.assertIn("  workflow_dispatch:\n", text)
+        block = job_block(text, "macos")
+        self.assertIn("max-parallel: 1\n", block)
+        self.assertIn("--release", block)
+        self.assertNotIn("continue-on-error", block)
 
 
 if __name__ == "__main__":

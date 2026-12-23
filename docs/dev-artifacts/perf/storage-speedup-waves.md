@@ -62,7 +62,7 @@ redb-commit не на горячем пути. memory-178k/s на диске н�
 **Бенч-изоляция.** Любой бенч — ТОЛЬКО с выделенным таргетом, иначе ломается
 инкрементальный кэш test/clippy:
 ```
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p <crate> --bench <name>
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p <crate> --bench <name>
 ```
 Quick-режим — дефолт (sample_size=10). Гейт прогонять ОДИН раз в конце цикла, не
 между baseline/post бенч-прогонами.
@@ -111,9 +111,9 @@ L2 упрощает группу. **3.x** после **2.1**. **2.2 (L3)** ∥ *
 **Цель:** свежие числа, breakdown горячих путей. Кода нет.
 **Действия:**
 ```
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-storage \
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-storage \
   --bench store_raw -- '(sled|redb|in_memory)/(insert/single|set_many/batch/100)'
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine \
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-engine \
   --bench tx_pipeline -- 'tx_overhead/(single_insert|batch_pipeline)'
 ```
 **Зафиксировать** в обновлённый `bench-snapshot`: реальную долю spawn_blocking-hop

@@ -21,9 +21,14 @@
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
+use crate::record_names::record_field_names;
+use crate::record_util::record_doc;
+use crate::scope_util::field_scope;
 use shamir_query_builder::ddl;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::write::{insert, update};
+use shamir_query_types::read::OpSlot;
 use shamir_types::mpack;
 use shamir_types::types::value::QueryValue;
 
@@ -61,23 +66,28 @@ async fn exec_set_schema(
     table: &str,
     rules: Vec<ddl::FieldBuilder>,
     expected_version: Option<u64>,
-) -> Result<QueryValue, String> {
-    let rules: Vec<_> = rules.into_iter().map(|b| b.build()).collect();
+    rule_fields: &[&str],
+) -> Result<crate::record_names::SchemaMutationReceipt, String> {
+    let scope = field_scope(db, db_name, "main", rule_fields).await;
+    let rules: Vec<_> = rules
+        .into_iter()
+        .map(|b| b.build(scope.resolver.as_ref()).expect("build field rule"))
+        .collect();
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     let mut builder = ddl::set_table_schema(table).rules(rules);
     if let Some(v) = expected_version {
         builder = builder.expected_version(v);
     }
     b.set_table_schema(alias, builder);
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string())?;
-    Ok(resp.results[alias].records[0].as_value().as_ref().clone())
+    Ok(crate::record_names::schema_mutation_receipt(
+        &resp.results[&OpSlot(0)].records[0],
+    ))
 }
 
 /// Insert a record in a **transactional** batch (so ValidatorDb is wired
@@ -95,12 +105,16 @@ async fn try_insert_tx(
     let mut b = Batch::new();
     b.id(1);
     b.transactional();
-    b.insert("ins", insert(table).row(record));
+    let ins_scope = field_scope(db, db_name, "main", &record_field_names(&record)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
+        "ins",
+        insert(table).row(record_doc(&record, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
+    )
+    .unwrap();
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string())?;
 
@@ -108,7 +122,7 @@ async fn try_insert_tx(
     if let Some(ref tx_info) = resp.transaction {
         if !tx_info.is_committed() {
             if let Some(ref reason) = tx_info.reason {
-                return Err(reason.clone());
+                return Err(format!("{reason:?}"));
             }
             return Err("transaction aborted (no reason)".into());
         }
@@ -132,20 +146,31 @@ async fn try_insert_tx_two_stmts(
     let mut b = Batch::new();
     b.id(1);
     b.transactional();
-    b.insert("ins1", insert(table).row(r1));
-    b.insert("ins2", insert(table).row(r2));
+    let ins_scope = field_scope(db, db_name, "main", &record_field_names(&r1)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
+        "ins1",
+        insert(table).row(record_doc(&r1, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
+    )
+    .unwrap();
+    let ins_scope = field_scope(db, db_name, "main", &record_field_names(&r2)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
+        "ins2",
+        insert(table).row(record_doc(&r2, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
+    )
+    .unwrap();
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string())?;
 
     if let Some(ref tx_info) = resp.transaction {
         if !tx_info.is_committed() {
             if let Some(ref reason) = tx_info.reason {
-                return Err(reason.clone());
+                return Err(format!("{reason:?}"));
             }
             return Err("transaction aborted (no reason)".into());
         }
@@ -171,13 +196,17 @@ async fn try_insert_autocommit(
     let mut b = Batch::new();
     b.id(1);
     // NOTE: deliberately NOT calling b.transactional() — autocommit path.
-    b.insert("ins", insert(table).row(record));
-    db.execute(
-        db_name,
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+    let ins_scope = field_scope(db, db_name, "main", &record_field_names(&record)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
+        "ins",
+        insert(table).row(record_doc(&record, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .unwrap();
+    db.execute(db_name, &b.try_build().expect("batch request encoding"))
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -205,26 +234,25 @@ async fn seed_with_index(db: &ShamirDb) {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Create an index on users.email.
+    let scope = field_scope(db, "testdb", "main", &["email"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "idx",
-        ddl::create_index("email_idx", "users").field("email"),
+        ddl::create_index("email_idx", "users")
+            .field("email")
+            .build(scope.resolver.as_ref())
+            .expect("build create_index"),
     );
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -246,6 +274,7 @@ async fn unique_accept_new_reject_duplicate() {
             ddl::field(["email"]).string().required().unique(),
         ],
         None,
+        &["name", "email"],
     )
     .await;
     assert!(
@@ -283,11 +312,9 @@ async fn unique_accept_new_reject_duplicate() {
     )
     .await;
     assert!(bad.is_err(), "duplicate unique email should be rejected");
-    let err = bad.unwrap_err();
-    assert!(
-        err.contains("unique_violation"),
-        "error should contain unique_violation, got: {err}"
-    );
+    // §15 numeric-only: the aborted tx's `reason` is the fixed Internal
+    // WireFault and the validator-rejection fold sets no `abort_code`
+    // (production need: transactional.rs maps only "fk_restrict").
 
     // Third insert with different email — should pass.
     let ok2 = try_insert_tx(
@@ -320,12 +347,9 @@ async fn unique_without_index_rejected_at_ddl() {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Try to set unique schema without an index on the field.
     let result = exec_set_schema(
@@ -335,6 +359,7 @@ async fn unique_without_index_rejected_at_ddl() {
         "users",
         vec![ddl::field(["email"]).string().required().unique()],
         None,
+        &["email"],
     )
     .await;
     assert!(
@@ -367,6 +392,7 @@ async fn unique_batch_duplicate_within_tx() {
             ddl::field(["email"]).string().required().unique(),
         ],
         None,
+        &["name", "email"],
     )
     .await;
     assert!(result.is_ok());
@@ -393,11 +419,7 @@ async fn unique_batch_duplicate_within_tx() {
         bad.is_err(),
         "multi-statement duplicate unique email should be rejected within one tx"
     );
-    let err = bad.unwrap_err();
-    assert!(
-        err.contains("unique_violation"),
-        "error should contain unique_violation for staged-probe dup, got: {err}"
-    );
+    // §15: aborted tx carries only the numeric Internal reason (see above).
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -423,6 +445,7 @@ async fn unique_survives_durable_reopen() {
                 ddl::field(["email"]).string().required().unique(),
             ],
             None,
+            &["name", "email"],
         )
         .await;
         assert!(result.is_ok());
@@ -464,11 +487,7 @@ async fn unique_survives_durable_reopen() {
         bad.is_err(),
         "unique should survive reopen: duplicate email must still be rejected"
     );
-    let err = bad.unwrap_err();
-    assert!(
-        err.contains("unique_violation"),
-        "error should contain unique_violation after reopen, got: {err}"
-    );
+    // §15: aborted tx carries only the numeric Internal reason (see above).
 
     // New unique email — should pass.
     let ok = try_insert_tx(
@@ -529,6 +548,7 @@ async fn unique_null_bypass_allows_multiple_nulls() {
             ddl::field(["email"]).string().nullable().unique(),
         ],
         None,
+        &["name", "email"],
     )
     .await;
     assert!(
@@ -586,6 +606,7 @@ async fn unique_update_skip_if_unchanged() {
             ddl::field(["email"]).string().required().unique(),
         ],
         None,
+        &["name", "email"],
     )
     .await;
     assert!(
@@ -625,20 +646,23 @@ async fn unique_update_skip_if_unchanged() {
     let mut b = Batch::new();
     b.id(1);
     b.transactional();
+    let scope = field_scope(&db, "testdb", "main", &["email", "name"]).await;
+    b.scopes([scope.scope.clone()]);
     b.try_update(
         "upd",
         update("users")
-            .where_(eq("email", "alice@skip.com"))
-            .set(mpack!({
-                "name": "Alicia"
-            })),
+            .scoped(scope.resolver.clone())
+            .where_(eq(scope.resolver.as_ref(), "email", "alice@skip.com").unwrap())
+            .set(record_doc(
+                &mpack!({
+                    "name": "Alicia"
+                }),
+                scope.resolver.as_ref(),
+            )),
     )
     .unwrap();
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .map_err(|e| e.to_string());
 
@@ -675,6 +699,7 @@ async fn unique_autocommit_enforcement() {
             ddl::field(["email"]).string().required().unique(),
         ],
         None,
+        &["name", "email"],
     )
     .await;
     assert!(
@@ -716,11 +741,7 @@ async fn unique_autocommit_enforcement() {
         bad.is_err(),
         "duplicate autocommit insert should be rejected (probe fires on implicit tx)"
     );
-    let err = bad.unwrap_err();
-    assert!(
-        err.contains("unique_violation"),
-        "autocommit duplicate error should contain unique_violation, got: {err}"
-    );
+    crate::record_names::assert_validator_fault(&bad.unwrap_err(), 7);
 }
 
 // ───────────────────────────────────────────────────────────────────────
@@ -741,26 +762,26 @@ async fn unique_bare_index_without_rule_rejects_duplicate() {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["items"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Create a UNIQUE index on items.sku — but do NOT set a schema unique
     // rule (no set_table_schema call at all).
+    let scope = field_scope(&db, "testdb", "main", &["sku"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "idx",
-        ddl::create_index("sku_idx", "items").field("sku").unique(),
+        ddl::create_index("sku_idx", "items")
+            .field("sku")
+            .unique()
+            .build(scope.resolver.as_ref())
+            .expect("build create_index"),
     );
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await;
     assert!(
         resp.is_ok(),

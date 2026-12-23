@@ -1,0 +1,31 @@
+# 328 - USER-REMOVE-INDEX-INTEGRITY (task #2193, review finding P2 of 2026-12-08): `remove` must not leave a stale `user_id_index` entry
+
+Strategy: one rush executor, own worktree and branch `fix-userremove-2193`, based on `fuzz-secupdates-2192` (a sibling lane branch, stacked on purpose: it carries the hostile-input fixtures and the red test of this finding; never edit other lanes' files except where this brief says so). Scope (only these paths): `crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin.rs` (production fix), `crates/server/shamir-server-security/src/security/user_directory/directory.rs` (only if a small helper is truly needed) and the test files under `crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin/hostile_input/` (the red test lives there). Nothing else.
+
+## Why
+
+An independent review of 2026-12-08 (statically confirmed by the orchestrator at `a56fd48c5`): `UserDirectory::remove` (`directory_admin.rs:40-65`) removes the primary record under the USERNAME given as the argument, but removes the two index entries (`user_id_index`, `principal64_index`) under the `user_id` DECODED FROM THE STORED BLOB. If the stored blob still decodes but carries a user id different from the one it is indexed under, `remove` deletes the user, returns `Ok(true)` and leaves the original `user_id_index` entry behind; the next open rebuilds a `principal64` entry from that leftover (`directory.rs:99-111`): an index entry for an account that no longer exists. The test `red_remove_with_changed_stored_user_id_leaves_stale_index` in `hostile_input/admin_tests.rs` (about line 337) proves it by reopening. (Nothing read so far shows that the leftover alone lets anyone log in as the removed account; do not claim that.)
+
+## What to build
+
+1. The production fix, narrowest layer: in `remove`, BEFORE the first write, read `user_id_index` for the decoded `user_id` and compare the stored username with the `username` argument. Present and different: return a typed integrity error (use the crate's existing `Error` variants; `Error::Encoding` with a short fixed message is consistent with the neighbouring "corrupt user_id" refusal; read the enum first and decide), change NOTHING (no record, no index entry), and do not count it as a removal. Present and equal: proceed exactly as today. Absent: nothing stale can be left, so proceed as today and say in the report that you read the code that creates the index and why this is safe. Keep the superuser-count guard and the fsync ordering as they are. No new dependency, no signature change, no visibility widening.
+2. Tests (test code only besides the fix): rewrite `red_remove_with_changed_stored_user_id_leaves_stale_index` to the NEW contract and rename it without the `red_` prefix (for example `remove_refuses_when_stored_user_id_is_indexed_under_another_name`): the call returns the integrity error; after `persist` and reopen the primary record, `user_id_index` and `principal64_index` entries of BOTH the indexed id and the stored id are exactly as before; the valid control on the same open instance (removing a healthy sibling) still works. Keep every other test unchanged. Add a control that a consistent user is removed and leaves no entry in either index after reopen.
+3. Read the whole `hostile_input/` folder and the neighbouring tests once after your last edit for compile and clippy classes (moved values, unused imports and variables, dead code, doc lines starting with `>`, items after a test module).
+
+## Rules (verbatim from the repository policy, binding)
+
+**Compile / build / test policy.** Compilation, builds and tests run on GitHub CI, not on this machine. NEVER run `cargo test`, `cargo nextest`, `./scripts/test.sh`, `cargo t` / `cargo tl`, `cargo build`, `cargo run`, `cargo bench`, `cargo doc`, any `npm` / `tsc` / `vitest` build or test, WASM builds, e2e or integration harnesses, python unit tests of the CI helpers. A worker that ran a build or a test had its result rejected. Allowed locally, scoped to the crates you touched: `cargo check -p <crate> --all-targets`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo fmt -p <crate>` and `cargo fmt -p <crate> -- --check`, `python -I scripts/ci/check_layout.py`. In THIS lane do NOT run any cargo command at all: the orchestrator runs every gate through the machine-wide cargo FIFO after you finish and sends you the findings. Every child you start carries this policy verbatim.
+
+⛔ NEVER run `git reset` / `checkout` / `clean` / `stash` / `restore` / `rm`, or any git command that mutates the working tree or index. Only edit files; the orchestrator commits.
+
+HARD RULES: NEVER run `rm`, `rmdir`, `del`, `mv` or any command that deletes or moves files, in the worktree or anywhere else; NEVER write, create or delete anything outside the worktree (an earlier round a delegated worker ran `rm -rf` on a directory OUTSIDE the worktree; that must never happen again). If a file must disappear, overwrite it with the corrected content or name it in the report. A Python or shell edit run in a background command can fail silently: verify each edit by reading the file afterwards.
+
+At most 1000 lines per source file, at most 7 entries per folder (count the direct entries of every folder you touch yourself), one primary item per `.rs` file, `mod.rs` re-exports only, no inline `#[cfg(test)] mod`, no local `use`, no new `#[allow]`, no visibility widening of an existing item. Comments in code are as short as possible. No machine path, drive letter, user name or temp folder in any repository file. Format single files with `rustfmt --edition 2021 <file>` after your LAST edit.
+
+## Gates after your LAST edit, each with its real exit code
+
+`rustfmt --edition 2021` of every edited file and `python -I scripts/ci/check_layout.py`. An exit code from before the last edit is not a result.
+
+## Report (twelve lines at most)
+
+What changed (file and line, with the production lines you read for the absent-entry decision), the real gate outputs, what is NOT done and why. A claim you did not observe is not a result. Anything you believe needs a build or a test run: say so here, do not run it.

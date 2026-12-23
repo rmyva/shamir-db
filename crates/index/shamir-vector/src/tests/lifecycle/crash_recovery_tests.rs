@@ -14,7 +14,7 @@
 //!    (fewer bytes than the crc covers) → per-chunk crc32 mismatch →
 //!    `load_snapshot` returns `Corrupt` → `restore_on_open` warns + rebuilds.
 //! 2. **corrupt manifest** — the manifest bytes are replaced with garbage
-//!    that fails `MetaEnvelope::open` → `read_manifest` / `load_snapshot`
+//!    that fails the record frame check → `read_manifest` / `load_snapshot`
 //!    returns `Corrupt` → `restore_on_open` warns + rebuilds.
 //! 3. **hnsw_rs version mismatch on the open path** — the sidecar's
 //!    `hnsw_rs_version` is substituted with a foreign value (a separate
@@ -54,7 +54,6 @@ use crate::vector_backend::VectorBackend;
 use shamir_index_core::backend::{IndexBackend, IndexQuery, IndexResult};
 use shamir_index_core::descriptor::IndexDescriptor;
 use shamir_index_core::kind::{IndexKind, VectorBackendRef, VectorConfig, VectorMetric};
-use shamir_index_core::meta_envelope::MetaEnvelope;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::core::interner::{Interner, InternerKey, TouchInd};
@@ -215,37 +214,26 @@ async fn truncated_chunk_falls_back_to_rebuild_without_panic() {
     let id: u32 = 10;
     let (_adapter, keyspace, _rids) = dump_fresh_snapshot(id, &info_store).await;
 
-    // Truncate one graph chunk's PAYLOAD bytes: decode the ChunkHeader, chop
-    // the payload Vec in half, re-encode WITH THE SAME crc32. The payload no
+    // Truncate one graph chunk's PAYLOAD bytes: decode the chunk record, chop
+    // the payload body in half, re-encode WITH THE SAME crc32. The payload no
     // longer matches the recorded crc → per-chunk crc check fails at load
-    // with Corrupt. (A bare truncation of the on-wire bytes would instead
-    // fail bincode deserialisation — also Corrupt, but a different message;
-    // we pick the payload-truncation route so the failure is unambiguous and
-    // robust to bincode's length-prefix encoding.)
-    use serde::{Deserialize, Serialize};
-    #[derive(Serialize, Deserialize)]
-    struct ChunkHeaderWire {
-        idx: u32,
-        crc32: u32,
-        bytes: Vec<u8>,
-    }
+    // with Corrupt. (A bare truncation of the on-wire bytes would instead fail
+    // the record decode — also Corrupt, but a different message; we pick the
+    // payload-truncation route so the failure is unambiguous.)
     let chunk_key = snapshot::chunk_key_for_test(&keyspace, 0, "graph", 0);
     let original = info_store.get(chunk_key.clone()).await.unwrap();
-    let mut header: ChunkHeaderWire = bincode::deserialize(&original).unwrap();
-    let half = header.bytes.len() / 2;
+    let (idx, crc32, mut body) = snapshot::chunk_record_parts_for_test(&original).unwrap();
+    let half = body.len() / 2;
     if half == 0 {
         // The first graph chunk for 300 small-dim vectors can be small; if
         // truncating to half would leave an empty payload, drop just one
         // byte so the crc still mismatches.
-        header.bytes.pop();
+        body.pop();
     } else {
-        header.bytes.truncate(half);
+        body.truncate(half);
     }
-    let truncated = bincode::serialize(&header).unwrap();
-    info_store
-        .set(chunk_key, bytes::Bytes::from(truncated))
-        .await
-        .unwrap();
+    let truncated = snapshot::chunk_record_for_test(idx, crc32, &body);
+    info_store.set(chunk_key, truncated).await.unwrap();
 
     // Open — restore_on_open must warn + fall back to a full rebuild.
     let backend = make_backend(&i, id, DIM, VectorMetric::L2);
@@ -289,11 +277,10 @@ async fn corrupt_manifest_falls_back_to_rebuild_without_panic() {
     let id: u32 = 11;
     let (_adapter, keyspace, _rids) = dump_fresh_snapshot(id, &info_store).await;
 
-    // Overwrite the manifest with bytes that cannot decode as a MetaEnvelope.
-    // `read_manifest` → `MetaEnvelope::open` → `MetaError::Decode` → mapped
-    // to `SnapshotError::Corrupt`. (A bad-magic payload would map to
-    // `Corrupt` too; we pick pure garbage so the failure is unconditional
-    // regardless of bincode quirks.)
+    // Overwrite the manifest with bytes that carry no snapshot record framing.
+    // `read_manifest` -> the frame check -> `SnapshotError::Corrupt`. (Pure
+    // garbage is neither the current magic nor the removed `SDB2` envelope, so
+    // the failure is unconditional and independent of any payload byte.)
     let manifest_k = format!("{}.manifest", keyspace);
     info_store
         .set(
@@ -464,20 +451,21 @@ async fn hnsw_rs_0_3_4_version_mismatch_on_open_falls_back_to_rebuild() {
     // fires AFTER chunks are fetched+verified, just before handing the dump
     // to the loader (snapshot.rs:621). Both must route through
     // `restore_on_open`'s warn+rebuild arm.
-    let manifest_bytes = info_store
-        .get(bytes::Bytes::from(format!("{}.manifest", keyspace)).into())
+    let manifest: snapshot::SnapshotManifest = snapshot::read_manifest(&info_store, &keyspace)
         .await
         .unwrap();
-    let manifest: snapshot::SnapshotManifest = MetaEnvelope::open(&manifest_bytes).unwrap();
+    assert_eq!(
+        manifest.format_version,
+        snapshot::SNAPSHOT_FORMAT_VERSION,
+        "the dumper stamps the current record layout"
+    );
     let sidecar_k = snapshot::sidecar_key_for_test(&keyspace, manifest.gen);
     let sidecar_bytes = info_store.get(sidecar_k.clone()).await.unwrap();
-    let mut sidecar: SnapshotSidecar = MetaEnvelope::open(&sidecar_bytes).unwrap();
+    let mut sidecar: SnapshotSidecar =
+        snapshot::sidecar_from_record_for_test(&sidecar_bytes).unwrap();
     sidecar.hnsw_rs_version = "0.3.4".to_string();
-    let tampered = MetaEnvelope::new(sidecar).encode().unwrap();
-    info_store
-        .set(sidecar_k, bytes::Bytes::from(tampered))
-        .await
-        .unwrap();
+    let tampered = bytes::Bytes::from(snapshot::sidecar_record_for_test(&sidecar));
+    info_store.set(sidecar_k, tampered).await.unwrap();
     // Reach the version validation rather than a stale metadata checksum.
     info_store
         .remove(bytes::Bytes::from(format!("{}.integrity", keyspace)).into())

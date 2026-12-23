@@ -11,7 +11,11 @@ use shamir_query_builder::ddl::{repl_scope, replication_profile, subscription};
 use shamir_query_builder::doc;
 use shamir_query_builder::Query;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
-use shamir_query_types::batch::{BatchError, BatchResponse};
+use shamir_query_types::batch::BatchError;
+use shamir_query_types::read::OpSlot;
+
+use crate::shamir_db::dict_scope;
+use crate::shamir_db::dict_scope::{field_scope, field_scope_peek};
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
@@ -72,35 +76,49 @@ async fn setup() -> ShamirDb {
 async fn seed_row(shamir: &ShamirDb, db: &str, repo: &str, name: &str) {
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    let rs = field_scope(shamir, db, repo, &["name", "age"]).await;
+    b.scopes([rs.scope]);
+    b.try_insert(
         "ins",
         shamir_query_builder::write::Insert::with_repo(repo, "users")
             .row(doc! { "name" => name, "age" => 30 }),
-    );
+        &*rs.resolver,
+    )
+    .expect("fixture insert build");
     shamir
-        .execute(
-            db,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db, &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 }
 
-/// Plain SELECT against `{db}/{repo}.users`.
-async fn read_users(
-    db_handle: &ShamirDb,
-    db: &str,
-    repo: &str,
-) -> Result<BatchResponse, BatchError> {
+/// Plain SELECT against `{db}/{repo}.users`, returning the served row as a
+/// named `QueryValue` map: numeric wire rows are ID-keyed `Full` DVal maps,
+/// lowered through the fixture dictionary. An empty result set (zero records)
+/// is served as `Null` — an empty table legitimately serves zero rows.
+async fn read_users(db_handle: &ShamirDb, db: &str, repo: &str) -> Result<QueryValue, BatchError> {
     let mut b = Batch::new();
     b.id(9);
-    b.query("r", Query::with_repo(repo, "users"));
-    db_handle
-        .execute(
-            db,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
-        .await
+    // Peek, don't touch: this helper must not touch the destination repo's
+    // interner — this file's reseed fixtures install a fresh staging image
+    // over `testdb/main` and `SeedImageWriter::begin` refuses a non-empty
+    // interner. Peek returns the real ids once the seed has registered the
+    // names, so post-reseed decoding is unchanged.
+    let rs = field_scope_peek(db_handle, db, repo, &["name", "age"]).await;
+    b.scopes([rs.scope]);
+    b.try_query(
+        "r",
+        Query::with_repo(repo, "users").with_scope(std::rc::Rc::clone(&rs.resolver)),
+    )
+    .expect("fixture query build");
+    let resp = db_handle
+        .execute(db, &b.try_build().expect("batch request encoding"))
+        .await?;
+    let Some(rec) = resp.results[&OpSlot(0)].records.first() else {
+        // The op served no records: an empty table legitimately serves zero
+        // rows.
+        return Ok(QueryValue::Null);
+    };
+    Ok(dict_scope::served_row(rec, &*rs.resolver, &["name", "age"]))
 }
 
 /// Create a Pull profile + ACTIVE subscription whose durable binding is
@@ -121,10 +139,7 @@ async fn quarantine(shamir: &ShamirDb, sub: &str, profile: &str, destinations: &
     b.op("profile", builder);
     b.op("sub", subscription(sub, "tcp://peer:9000", "pub", profile));
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     shamir
@@ -161,10 +176,9 @@ async fn assert_unavailable_before_reseed(shamir: &ShamirDb, db: &str, repo: &st
 /// Assert the read SUCCEEDED and served the seeded row's actual data (parsed,
 /// not just `is_ok`).
 async fn assert_serves_named_row(shamir: &ShamirDb, db: &str, repo: &str, name: &str) {
-    let resp = read_users(shamir, db, repo)
+    let served = read_users(shamir, db, repo)
         .await
         .unwrap_or_else(|e| panic!("{db}/{repo} must stay readable: {e}"));
-    let served = resp.results["r"].records[0].as_value().into_owned();
     assert_eq!(
         served.get("name").and_then(|v| v.as_str()),
         Some(name),
@@ -189,12 +203,11 @@ async fn clear_subscription(shamir: &ShamirDb, name: &str) {
     let ctx = crate::query::filter::FilterContext::new(interner, &refs);
     let mut row = table
         .read(
-            &crate::query::read::ReadQuery::new("subscriptions").filter(
-                crate::query::filter::Filter::Eq {
-                    field: vec!["name".to_string()],
-                    value: crate::query::filter::FilterValue::String(name.to_string()),
-                },
-            ),
+            &crate::query::read::ReadQuery::new("subscriptions").filter(dict_scope::eq_filter(
+                interner,
+                "name",
+                crate::query::filter::FilterValue::String(name.to_string()),
+            )),
             &ctx,
         )
         .await
@@ -351,10 +364,7 @@ async fn binding_scope_overlap_clearing_through_real_reseed_resume() {
     b.try_op("alt", alter_subscription("sub1").resume())
         .unwrap();
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 
@@ -393,10 +403,7 @@ async fn binding_scope_resume_removes_quarantine_marker_durably() {
     b.id(3);
     b.try_op("alt", alter_subscription("sub").resume()).unwrap();
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 
@@ -461,10 +468,7 @@ async fn binding_scope_resume_marker_removal_survives_reopen() {
         b.id(3);
         b.try_op("alt", alter_subscription("sub").resume()).unwrap();
         shamir
-            .execute(
-                "testdb",
-                &b.to_request_via_msgpack().expect("batch request encoding"),
-            )
+            .execute("testdb", &b.try_build().expect("batch request encoding"))
             .await
             .unwrap();
     }
@@ -496,8 +500,7 @@ async fn binding_scope_resume_marker_removal_survives_reopen() {
     assert_eq!(row.get("status_message"), None);
     assert_eq!(row.get("resync_from_receipt"), None);
     assert_eq!(row.get("state").and_then(|v| v.as_str()), Some("active"));
-    let resp = read_users(&shamir, "testdb", "main").await.unwrap();
-    let served = resp.results["r"].records[0].as_value().into_owned();
+    let served = read_users(&shamir, "testdb", "main").await.unwrap();
     assert_eq!(
         served.get("name").and_then(|v| v.as_str()),
         Some("replacement")
@@ -629,9 +632,7 @@ async fn resume_releases_stale_same_name_claim_after_recovery() {
     shamir
         .execute(
             "testdb",
-            &batch
-                .to_request_via_msgpack()
-                .expect("batch request encoding"),
+            &batch.try_build().expect("batch request encoding"),
         )
         .await
         .unwrap();
@@ -697,10 +698,7 @@ async fn set_profile_alone_preserves_complete_row_through_reopen() {
             subscription("sub", "tcp://peer:9000", "pub", "prof_a"),
         );
         shamir
-            .execute(
-                "testdb",
-                &b.to_request_via_msgpack().expect("batch request encoding"),
-            )
+            .execute("testdb", &b.try_build().expect("batch request encoding"))
             .await
             .unwrap();
         before = super::super::catalogue::rows(&shamir, "subscriptions")
@@ -722,9 +720,7 @@ async fn set_profile_alone_preserves_complete_row_through_reopen() {
         shamir
             .execute(
                 "testdb",
-                &change
-                    .to_request_via_msgpack()
-                    .expect("batch request encoding"),
+                &change.try_build().expect("batch request encoding"),
             )
             .await
             .unwrap();
@@ -807,10 +803,7 @@ async fn pause_and_set_profile_persist_exact_durable_row() {
             subscription("sub", "tcp://peer:9000", "pub", "prof_a"),
         );
         shamir
-            .execute(
-                "testdb",
-                &b.to_request_via_msgpack().expect("batch request encoding"),
-            )
+            .execute("testdb", &b.try_build().expect("batch request encoding"))
             .await
             .unwrap();
 
@@ -820,10 +813,7 @@ async fn pause_and_set_profile_persist_exact_durable_row() {
         b.try_op("alt", alter_subscription("sub").set_profile("prof_b"))
             .unwrap();
         shamir
-            .execute(
-                "testdb",
-                &b.to_request_via_msgpack().expect("batch request encoding"),
-            )
+            .execute("testdb", &b.try_build().expect("batch request encoding"))
             .await
             .unwrap();
         let rows = super::super::catalogue::rows(&shamir, "subscriptions")
@@ -843,10 +833,7 @@ async fn pause_and_set_profile_persist_exact_durable_row() {
         b.id(4);
         b.try_op("alt", alter_subscription("sub").pause()).unwrap();
         shamir
-            .execute(
-                "testdb",
-                &b.to_request_via_msgpack().expect("batch request encoding"),
-            )
+            .execute("testdb", &b.try_build().expect("batch request encoding"))
             .await
             .unwrap();
         let rows = super::super::catalogue::rows(&shamir, "subscriptions")

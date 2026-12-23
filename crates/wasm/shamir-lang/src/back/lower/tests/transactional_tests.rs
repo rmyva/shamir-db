@@ -6,6 +6,12 @@ use crate::sem;
 
 const STATIC_BASE: usize = 1_088;
 
+fn has_kind<F: Fn(&InstKind) -> bool>(ir: &crate::back::ir::IrModule, found: F) -> bool {
+    ir.functions
+        .iter()
+        .any(|function| function.insts.iter().any(|inst| found(&inst.kind)))
+}
+
 fn lower(source: &str) -> crate::back::ir::IrModule {
     let limits = CompileLimits::default();
     let parsed = front::parse(source, &limits).expect("source parses");
@@ -19,29 +25,6 @@ fn lower(source: &str) -> crate::back::ir::IrModule {
 
 fn has_text(image: &[u8], text: &[u8]) -> bool {
     image.windows(text.len()).any(|window| window == text)
-}
-
-fn descriptor_names(image: &[u8], expected: &[&[u8]]) -> bool {
-    image.windows(4 + expected.len() * 8).any(|descriptor| {
-        u32::from_le_bytes(descriptor[0..4].try_into().expect("count")) as usize == expected.len()
-            && expected.iter().enumerate().all(|(index, name)| {
-                let start = 4 + index * 8;
-                let len = u32::from_le_bytes(
-                    descriptor[start..start + 4]
-                        .try_into()
-                        .expect("name length"),
-                ) as usize;
-                let address = u32::from_le_bytes(
-                    descriptor[start + 4..start + 8]
-                        .try_into()
-                        .expect("name address"),
-                ) as usize;
-                address
-                    .checked_sub(STATIC_BASE)
-                    .and_then(|offset| image.get(offset..offset + len))
-                    == Some(*name)
-            })
-    })
 }
 
 #[test]
@@ -64,15 +47,37 @@ fn transactional_request_cell_sets_static_bool_true() {
         .expect("transactional request bakes");
     let image = builder.finish().expect("builder finishes").static_bytes;
     assert_ne!(request, original_cell);
-    let offset = request as usize - STATIC_BASE;
-    let cell = &image[offset..offset + 16];
+    // Batch cell: tag 11, payload low32 = region of two inline cells
+    let cell = &image[request as usize - STATIC_BASE..request as usize - STATIC_BASE + 16];
     assert_eq!(
         u32::from_le_bytes(cell[0..4].try_into().expect("tag")),
-        cell_tag::RECORD
+        cell_tag::BATCH
     );
-    let record_payload = u64::from_le_bytes(cell[8..16].try_into().expect("payload"));
-    let request_region = record_payload as u32 as usize - STATIC_BASE;
-    let transactional = &image[request_region + 16..request_region + 32];
+    assert_eq!(u32::from_le_bytes(cell[4..8].try_into().expect("aux")), 0);
+    let region = u64::from_le_bytes(cell[8..16].try_into().expect("payload")) as u32 as usize;
+    let plan = &image[region - STATIC_BASE..region - STATIC_BASE + 16];
+    // plan root: DYNAMIC_MAP with five pairs
+    assert_eq!(
+        u32::from_le_bytes(plan[0..4].try_into().expect("plan tag")),
+        cell_tag::DYNAMIC_MAP
+    );
+    assert_eq!(
+        u32::from_le_bytes(plan[4..8].try_into().expect("plan aux")),
+        5
+    );
+    let pairs = u64::from_le_bytes(plan[8..16].try_into().expect("plan payload")) as u32 as usize;
+    // pair 1 (wire key 2) = transactional bool
+    let pair_base = pairs - STATIC_BASE;
+    let key = &image[pair_base + 32..pair_base + 48];
+    assert_eq!(
+        u32::from_le_bytes(key[0..4].try_into().expect("key tag")),
+        cell_tag::I64
+    );
+    assert_eq!(
+        u64::from_le_bytes(key[8..16].try_into().expect("key payload")),
+        2
+    );
+    let transactional = &image[pair_base + 48..pair_base + 64];
     assert_eq!(
         u32::from_le_bytes(transactional[0..4].try_into().expect("bool tag")),
         cell_tag::BOOL
@@ -84,7 +89,7 @@ fn transactional_request_cell_sets_static_bool_true() {
 }
 
 #[test]
-fn only_transactional_guarded_read_insert_descriptors_add_abort_on_skip() {
+fn guarded_references_lower_to_runtime_filter_construction() {
     let transactional = lower(
         r#"
 @entry procedure p() -> i64 {
@@ -99,27 +104,27 @@ fn only_transactional_guarded_read_insert_descriptors_add_abort_on_skip() {
 }
 "#,
     );
-    assert!(descriptor_names(
-        &transactional.static_bytes,
-        &[
-            b"from",
-            b"select",
-            b"where",
-            b"return_result",
-            b"when",
-            b"abort_on_skip"
-        ]
-    ));
-    assert!(descriptor_names(
-        &transactional.static_bytes,
-        &[
-            b"insert_into",
-            b"values",
-            b"return_result",
-            b"when",
-            b"abort_on_skip"
-        ]
-    ));
+    assert!(transactional.transactional, "batch_tx marks the module");
+    assert!(
+        transactional.reference_guards,
+        "guarded values build guards"
+    );
+    assert!(has_kind(&transactional, |kind| matches!(
+        kind,
+        InstKind::FieldIdOf { .. }
+    )));
+    assert!(has_kind(&transactional, |kind| matches!(
+        kind,
+        InstKind::QuerySlot { .. }
+    )));
+    assert!(has_kind(&transactional, |kind| matches!(
+        kind,
+        InstKind::BatchAppend { .. }
+    )));
+    assert!(has_kind(&transactional, |kind| matches!(
+        kind,
+        InstKind::EncodeDocument { .. }
+    )));
 
     let ordinary = lower(
         r#"
@@ -132,11 +137,19 @@ fn only_transactional_guarded_read_insert_descriptors_add_abort_on_skip() {
 }
 "#,
     );
-    assert!(descriptor_names(
-        &ordinary.static_bytes,
-        &[b"from", b"select", b"where", b"return_result", b"when"]
-    ));
-    assert!(!has_text(&ordinary.static_bytes, b"abort_on_skip"));
+    assert!(
+        !ordinary.transactional,
+        "plain batch stays non-transactional"
+    );
+    assert!(
+        ordinary.reference_guards,
+        "the guarded value builds a guard"
+    );
+    // the retired named descriptors must be gone
+    for name in [b"$query".as_slice(), b"abort_on_skip".as_slice()] {
+        assert!(!has_text(&ordinary.static_bytes, name));
+    }
+    assert!(has_text(&ordinary.static_bytes, b"value_nav/type_of"));
     assert!(ordinary.functions.iter().any(|function| {
         function
             .insts

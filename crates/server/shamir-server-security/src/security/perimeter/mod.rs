@@ -1,10 +1,8 @@
-//! Network-edge protections: TLS material and the response byte budget.
+//! Network-edge protections: TLS material, the response byte budget and the
+//! canonical-authority helper for the browser session listener.
 
 /// Shared response-byte budget and reservations.
 pub mod byte_budget;
-pub mod http_login;
-/// REST bearer-token authentication and execution.
-pub mod http_rest;
-/// HTTP WebSocket channel security and admission.
+/// Canonical authority parsing retained for the browser session WSS listener.
 pub mod http_ws;
 pub mod tls;

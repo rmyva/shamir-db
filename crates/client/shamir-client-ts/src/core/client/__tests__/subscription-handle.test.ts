@@ -1,6 +1,14 @@
+import { createRequire } from 'node:module';
 import { describe, it, expect } from 'vitest';
 import { SubscriptionRouter } from '../subscription-router.js';
 import { SubscriptionHandle } from '../subscription-handle.js';
+import type { SubId } from '../../types/stream/subscribe.js';
+
+const hex = (s: string): Uint8Array =>
+  Uint8Array.from((s.match(/.{2}/g) as string[]).map((h) => parseInt(h, 16)));
+
+// data_tests.rs RECORDS_HEX — the 21-byte Records literal (with source_ordinal).
+const RECORDS_HEX = '81008600a57573657273010002a16b032a04070500';
 
 describe('SubscriptionHandle', () => {
   it('yields events via async iteration', async () => {
@@ -66,7 +74,7 @@ describe('SubscriptionHandle', () => {
     const handle = new SubscriptionHandle(5, router);
 
     const events: number[] = [];
-    handle.on((ev) => events.push(ev.seq));
+    handle.on((ev) => events.push(ev.seq as number));
 
     router.route({ push: 'event', sub: 5, seq: 10 });
     router.route({ push: 'event', sub: 5, seq: 20 });
@@ -83,5 +91,158 @@ describe('SubscriptionHandle', () => {
     await handle.return();
     const result = await handle.next();
     expect(result.done).toBe(true);
+  });
+});
+
+describe('SubscriptionHandle — bounds and terminal semantics (report 451 §3)', () => {
+  it('a terminal does not erase the queued Gap: drain in order, then done', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(1, router);
+    // Gap arrives, is queued; Closed follows immediately (same seq, per §1).
+    router.route({ push: 'gap', sub: 1, seq: 100, gap_at: 50 });
+    router.route({ push: 'closed', sub: 1, seq: 100 });
+    const ev = await handle.next();
+    expect(ev.done).toBe(false);
+    expect(ev.value.kind).toBe('gap');
+    expect(ev.value.gap_at).toBe(50);
+    const end = await handle.next();
+    expect(end.done).toBe(true);
+  });
+
+  it('resolves waiting consumers from the queued items before done', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(2, router);
+    router.route({ push: 'event', sub: 2, seq: 1 }); // queued (no waiter yet)
+    const pending = handle.next(); // waiter registered
+    router.route({ push: 'closed', sub: 2, seq: 2 }); // terminal while waiting
+    const first = await pending;
+    expect(first.done).toBe(false);
+    expect(first.value.seq).toBe(1);
+    expect((await handle.next()).done).toBe(true);
+  });
+
+  it('caps the live queue at 256 (drop NEW, observable)', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(3, router);
+    const drops: number[] = [];
+    handle.onOverflow = (total) => drops.push(total);
+    for (let i = 0; i < 258; i++) router.route({ push: 'event', sub: 3, seq: i });
+    expect(handle.dropped).toBe(2);
+    expect(drops).toEqual([1, 2]);
+    const seqs: number[] = [];
+    for (let i = 0; i < 256; i++) {
+      const r = await handle.next();
+      if (!r.done) seqs.push(r.value.seq as number);
+    }
+    expect(seqs).toEqual(Array.from({ length: 256 }, (_, i) => i));
+  });
+
+  it('carries exact bigint ids through the handle (routing-width oracle)', async () => {
+    const router = new SubscriptionRouter();
+    const bigSub: SubId = 9007199254740993n;
+    const handle = new SubscriptionHandle(bigSub, router);
+    // seq u64::MAX arrives on the bigint sub.
+    router.route({
+      push: 'ready',
+      sub: 9007199254740993n,
+      seq: 0xffff_ffff_ffff_ffffn,
+    });
+    const r = await handle.next();
+    expect(r.done).toBe(false);
+    expect(handle.subId).toBe(9007199254740993n);
+    await handle.unsubscribe();
+    expect((await handle.next()).done).toBe(true);
+  });
+
+  it('decodeData types the raw records bin additively', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(5, router);
+    const ev = { kind: 'event' as const, seq: 1, data: hex(RECORDS_HEX) };
+    const data = handle.decodeData(ev);
+    expect(data).toBeDefined();
+    expect(data?.variant).toBe('records');
+    if (data?.variant === 'records') {
+      expect(data.table).toBe('users');
+      expect(data.value).toBe(42);
+    }
+    expect(handle.decodeData({ kind: 'closed', seq: 1 })).toBeUndefined();
+  });
+});
+
+describe('on(): the callback form', () => {
+  it('leaves what the handler throws unhandled', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(5, router);
+    const previous = process.listeners('unhandledRejection');
+    process.removeAllListeners('unhandledRejection');
+    try {
+      const unhandled = new Promise<unknown>((resolve) => process.once('unhandledRejection', resolve));
+      handle.on(() => {
+        throw new Error('handler failed');
+      });
+      router.route({ push: 'event', sub: 5, seq: 1 });
+      await expect(unhandled).resolves.toMatchObject({ message: 'handler failed' });
+      expect((await handle.next()).done).toBe(true);
+    } finally {
+      for (const listener of previous) process.on('unhandledRejection', listener);
+    }
+  });
+});
+
+describe('the Node package: subscriptions of db(name).runLive', () => {
+  const require = createRequire(import.meta.url);
+  const { liveRouter, closedByCaller } = require('../../../../../shamir-client-node/js/facade/database.js') as {
+    liveRouter: (parts: object) => SubscriptionRouter;
+    closedByCaller: (client: object) => void;
+  };
+
+  /** A native client whose push queue the test ends. */
+  function fakeNative() {
+    let end!: { lose: (error: Error) => void; close: () => void };
+    const frames = new Promise<null>((resolve, reject) => {
+      end = { lose: reject, close: () => resolve(null) };
+    });
+    return {
+      end,
+      native: {
+        openSubscription: () => undefined,
+        closeSubscription: () => undefined,
+        nextPush: () => frames,
+      },
+    };
+  }
+
+  it('rejects when the connection is lost', async () => {
+    const { native, end } = fakeNative();
+    const router = liveRouter({ SubscriptionRouter, native, client: {} });
+    const waiting = new SubscriptionHandle(1, router).next();
+    end.lose(new Error('peer eof'));
+    await expect(waiting).rejects.toThrow('peer eof');
+  });
+
+  it('ends quietly when the caller closed before the handle was made', async () => {
+    const client = {};
+    const native = {
+      openSubscription: () => {
+        throw new Error('client closed');
+      },
+      closeSubscription: () => undefined,
+      nextPush: () => Promise.resolve(null),
+    };
+    const router = liveRouter({ SubscriptionRouter, native, client });
+    closedByCaller(client);
+    await expect(new SubscriptionHandle(1, router).next()).resolves.toMatchObject({ done: true });
+  });
+
+  it('ends quietly when the caller closes, whichever way the link ends', async () => {
+    for (const how of ['lose', 'close'] as const) {
+      const { native, end } = fakeNative();
+      const client = {};
+      const router = liveRouter({ SubscriptionRouter, native, client });
+      const waiting = new SubscriptionHandle(1, router).next();
+      closedByCaller(client);
+      end[how](new Error('peer eof'));
+      await expect(waiting).resolves.toMatchObject({ done: true });
+    }
   });
 });

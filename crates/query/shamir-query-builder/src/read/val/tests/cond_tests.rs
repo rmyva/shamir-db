@@ -2,27 +2,44 @@
 //! through msgpack.
 
 use shamir_query_types::filter::{Cond, Filter, FilterValue};
-use shamir_types::mpack;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath};
 
 use crate::val::*;
 
-/// Serialize → msgpack-decoded QueryValue, assert equality, then round-trip
-/// the original FilterValue back and assert structural equality. Mirrors the
-/// helper in `val_tests`.
-fn assert_wire(fv: FilterValue, expected: shamir_types::types::value::QueryValue) {
-    let bytes = rmp_serde::to_vec_named(&fv).expect("serialize");
-    let got: shamir_types::types::value::QueryValue =
-        rmp_serde::from_slice(&bytes).expect("decode QueryValue");
-    assert_eq!(got, expected, "wire shape mismatch");
-    let back: FilterValue = rmp_serde::from_slice(&bytes).expect("round-trip");
-    assert_eq!(back, fv, "round-trip mismatch");
+/// Deterministic test dictionary: every spelling maps to a stable nonzero
+/// `FieldId` (FNV-1a), mirroring a repo-published dump without network I/O.
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+fn path(segments: &[&str]) -> FieldTarget {
+    FieldTarget::Source(
+        IdPath::new(segments.iter().map(|s| fid(s)).collect()).expect("nonempty path"),
+    )
+}
+
+/// `$cond` payloads embed a `Filter` whose `IdPath` refuses the named
+/// msgpack encoding (FK1), so assert exact structure plus a canonical wire
+/// encode/decode round trip instead of a named literal block.
+fn assert_wire(fv: FilterValue, expected: FilterValue) {
+    let bytes = shamir_query_types::wire::codec::wire_encode(&fv).expect("wire encode");
+    let back: FilterValue =
+        shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
+    assert_eq!(back, expected, "wire shape mismatch");
+    let again = shamir_query_types::wire::codec::wire_encode(&back).expect("re-encode");
+    assert_eq!(again, bytes, "round-trip mismatch");
 }
 
 #[test]
 fn cond_basic() {
     // Structural: built via val::cond must equal hand-built DTO.
     let condition = Filter::Eq {
-        field: vec!["active".to_owned()],
+        field: path(&["active"]),
         value: lit(true),
     };
     let built = cond(condition.clone(), lit("yes"), lit("no"));
@@ -34,39 +51,37 @@ fn cond_basic() {
     // Wire shape.
     assert_wire(
         built,
-        mpack!({
-            "$cond": {
-                "if": {
-                    "op": "eq",
-                    "field": ["active"],
-                    "value": true
+        FilterValue::Cond {
+            cond: Box::new(Cond::new(
+                Filter::Eq {
+                    field: path(&["active"]),
+                    value: lit(true),
                 },
-                "then": "yes",
-                "else": "no"
-            }
-        }),
+                lit("yes"),
+                lit("no"),
+            )),
+        },
     );
 }
 
 #[test]
 fn cond_with_comparison() {
     let condition = Filter::Gte {
-        field: vec!["score".to_owned()],
+        field: path(&["score"]),
         value: lit(100_i64),
     };
     assert_wire(
         cond(condition, lit("vip"), lit("regular")),
-        mpack!({
-            "$cond": {
-                "if": {
-                    "op": "gte",
-                    "field": ["score"],
-                    "value": 100
+        FilterValue::Cond {
+            cond: Box::new(Cond::new(
+                Filter::Gte {
+                    field: path(&["score"]),
+                    value: lit(100_i64),
                 },
-                "then": "vip",
-                "else": "regular"
-            }
-        }),
+                lit("vip"),
+                lit("regular"),
+            )),
+        },
     );
 }
 
@@ -75,11 +90,11 @@ fn switch_case_matches_manual_nesting() {
     // Same vip/regular/newbie scenario as `cond_nested_else`, built via
     // `switch_case` instead of hand-nesting — must be structurally identical.
     let vip_cond = Filter::Gte {
-        field: vec!["score".to_owned()],
+        field: path(&["score"]),
         value: lit(100_i64),
     };
     let regular_cond = Filter::Gte {
-        field: vec!["score".to_owned()],
+        field: path(&["score"]),
         value: lit(50_i64),
     };
 
@@ -101,27 +116,25 @@ fn switch_case_matches_manual_nesting() {
 
     assert_wire(
         built,
-        mpack!({
-            "$cond": {
-                "if": {
-                    "op": "gte",
-                    "field": ["score"],
-                    "value": 100
+        FilterValue::Cond {
+            cond: Box::new(Cond::new(
+                Filter::Gte {
+                    field: path(&["score"]),
+                    value: lit(100_i64),
                 },
-                "then": "vip",
-                "else": {
-                    "$cond": {
-                        "if": {
-                            "op": "gte",
-                            "field": ["score"],
-                            "value": 50
+                lit("vip"),
+                FilterValue::Cond {
+                    cond: Box::new(Cond::new(
+                        Filter::Gte {
+                            field: path(&["score"]),
+                            value: lit(50_i64),
                         },
-                        "then": "regular",
-                        "else": "newbie"
-                    }
-                }
-            }
-        }),
+                        lit("regular"),
+                        lit("newbie"),
+                    )),
+                },
+            )),
+        },
     );
 }
 
@@ -129,37 +142,35 @@ fn switch_case_matches_manual_nesting() {
 fn cond_nested_else() {
     // Outer cond's else branch is itself a cond.
     let inner_cond = Filter::Gte {
-        field: vec!["score".to_owned()],
+        field: path(&["score"]),
         value: lit(50_i64),
     };
     let inner = cond(inner_cond, lit("regular"), lit("newbie"));
 
     let outer_cond = Filter::Gte {
-        field: vec!["score".to_owned()],
+        field: path(&["score"]),
         value: lit(100_i64),
     };
     assert_wire(
         cond(outer_cond, lit("vip"), inner),
-        mpack!({
-            "$cond": {
-                "if": {
-                    "op": "gte",
-                    "field": ["score"],
-                    "value": 100
+        FilterValue::Cond {
+            cond: Box::new(Cond::new(
+                Filter::Gte {
+                    field: path(&["score"]),
+                    value: lit(100_i64),
                 },
-                "then": "vip",
-                "else": {
-                    "$cond": {
-                        "if": {
-                            "op": "gte",
-                            "field": ["score"],
-                            "value": 50
+                lit("vip"),
+                FilterValue::Cond {
+                    cond: Box::new(Cond::new(
+                        Filter::Gte {
+                            field: path(&["score"]),
+                            value: lit(50_i64),
                         },
-                        "then": "regular",
-                        "else": "newbie"
-                    }
-                }
-            }
-        }),
+                        lit("regular"),
+                        lit("newbie"),
+                    )),
+                },
+            )),
+        },
     );
 }

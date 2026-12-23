@@ -35,6 +35,28 @@ impl std::fmt::Debug for IdentityStoreOverride {
     }
 }
 
+/// Park at the configured phase; cancellation releases a parked loop.
+#[cfg(test)]
+pub(super) async fn apply_park_wait(
+    repo: &str,
+    hook: Option<&ApplyParkHook>,
+    cancel: &CancellationToken,
+) -> bool {
+    if let Some(hook) = hook {
+        if hook.repo.as_deref() == Some(repo) {
+            hook.arrived.notify_one();
+            tokio::select! {
+                _ = hook.release.notified() => true,
+                _ = cancel.cancelled() => false,
+            }
+        } else {
+            true
+        }
+    } else {
+        true
+    }
+}
+
 /// Run the complete production loop body with a test-only identity store.
 #[cfg(test)]
 pub(crate) async fn run_follower_loop_with_identity_store(

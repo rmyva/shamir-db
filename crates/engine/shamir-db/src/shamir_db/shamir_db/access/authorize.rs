@@ -41,12 +41,37 @@ impl ShamirDb {
         self.authorize_access_in(actor, path, action, None).await
     }
 
+    /// [`Self::authorize_access`] for a principal whose root authority the
+    /// caller has verified itself (a directory superuser): `Root` is not
+    /// traversed; everything below it is checked as usual.
+    pub async fn authorize_access_below_root(
+        &self,
+        actor: &Actor,
+        path: &ResourcePath,
+        action: Action,
+    ) -> Result<(), AccessError> {
+        self.authorize_access_walk(actor, path, action, None, true)
+            .await
+    }
+
     pub(super) async fn authorize_access_in(
         &self,
         actor: &Actor,
         path: &ResourcePath,
         action: Action,
         memo: Option<&super::batch_gate::AclMemo>,
+    ) -> Result<(), AccessError> {
+        self.authorize_access_walk(actor, path, action, memo, false)
+            .await
+    }
+
+    async fn authorize_access_walk(
+        &self,
+        actor: &Actor,
+        path: &ResourcePath,
+        action: Action,
+        memo: Option<&super::batch_gate::AclMemo>,
+        root_granted: bool,
     ) -> Result<(), AccessError> {
         // Engine-level observability trace (R2) — always emitted, always Ok.
         // NOT the enforcement gate; see `trace_access`'s doc comment.
@@ -67,6 +92,9 @@ impl ShamirDb {
 
         // Traversal: each ancestor needs Execute.
         for anc in path.as_ref().ancestors() {
+            if root_granted && matches!(anc, ResourcePathRef::Root) {
+                continue;
+            }
             let anc_meta = match Self::meta_memo(self, anc, memo).await {
                 Ok(m) => m,
                 Err(e) => {

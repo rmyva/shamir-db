@@ -1,14 +1,33 @@
-use super::body::{Encoder, SchemaMigrationCanonicalError};
-use crate::admin::types::schema_ops::{FieldRuleDto, NumDto};
+use super::body::{Encoder, RuleForm, SchemaMigrationCanonicalError};
+use super::dictionary::MigrationDictionaries;
 use crate::admin::types::{
     AddSchemaRuleOp, AlterFunctionOp, BindValidatorOp, CheckFunctionOp, CreateIndexOp,
-    CreateTableOp, RemoveSchemaRuleOp, RenameFunctionOp, RenameIndexOp, RenameTableOp,
-    RenameValidatorOp, SetTableSchemaOp, UnbindValidatorOp,
+    CreateTableOp, FieldRuleDto, NumDto, RemoveSchemaRuleOp, RenameFunctionOp, RenameIndexOp,
+    RenameTableOp, RenameValidatorOp, SetTableSchemaOp, UnbindValidatorOp,
 };
-use crate::filter::FilterValue;
+use crate::read::filter::FilterValue;
+use crate::read::IdPath;
+#[cfg(test)]
 use shamir_types::types::value::QueryValue;
 
 const PREFIX: &[u8] = b"shamir-db schema migration op v1\0";
+
+#[path = "legacy.rs"]
+mod legacy;
+
+/// Lazy resolution: a nonempty id-addressed path needs this operation's
+/// pinned repository dictionary; a path-free operation encodes without
+/// any pin. An unpinned repo refuses only at the first real path.
+fn resolve_path<'a>(
+    dictionaries: &'a MigrationDictionaries,
+    repo: &str,
+    path: &IdPath,
+) -> Result<Vec<&'a str>, SchemaMigrationCanonicalError> {
+    if path.segments().is_empty() {
+        return Ok(Vec::new());
+    }
+    dictionaries.for_repo(repo)?.resolve_path(path)
+}
 
 fn start(tag: u16) -> Encoder {
     let mut encoder = Encoder::new();
@@ -21,50 +40,34 @@ fn finish(encoder: Encoder) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
     Ok(encoder.bytes)
 }
 
-fn strings(encoder: &mut Encoder, values: &[String]) -> Result<(), SchemaMigrationCanonicalError> {
-    encoder.strings(values)
-}
-
-fn paths(
-    encoder: &mut Encoder,
-    values: &[Vec<String>],
-) -> Result<(), SchemaMigrationCanonicalError> {
-    encoder.count(values.len())?;
-    for path in values {
-        strings(encoder, path)?;
-    }
-    Ok(())
-}
-
 pub(super) fn encode_create_table(
     value: &CreateTableOp,
+    dictionaries: &MigrationDictionaries,
+    form: RuleForm,
 ) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
-    let CreateTableOp {
-        create_table,
-        repo,
-        if_not_exists,
-        retention,
-        schema,
-    } = value;
     let mut encoder = start(1);
-    encoder.str(create_table)?;
-    encoder.str(repo)?;
-    encoder.bool(*if_not_exists);
-    encoder.optional(retention.as_ref(), |e, value| {
-        e.optional(value.max_age_secs.as_ref(), |e, value| {
-            e.u64(*value);
-            Ok(())
-        })?;
-        e.optional(value.max_count.as_ref(), |e, value| {
-            e.u64(*value);
-            Ok(())
-        })?;
-        e.optional(value.min_count.as_ref(), |e, value| {
-            e.u64(*value);
-            Ok(())
-        })
-    })?;
-    encoder.optional(schema.as_ref(), |e, schema| encode_rules(e, schema))?;
+    encoder.str(&value.create_table)?;
+    encoder.str(&value.repo)?;
+    encoder.bool(value.if_not_exists);
+    match &value.retention {
+        None => encoder.u8(0),
+        Some(retention) => {
+            encoder.u8(1);
+            encoder.optional_u64(retention.max_age_secs.as_ref())?;
+            encoder.optional_u64(retention.max_count.as_ref())?;
+            encoder.optional_u64(retention.min_count.as_ref())?;
+        }
+    }
+    match &value.schema {
+        None => encoder.u8(0),
+        Some(rules) => {
+            encoder.u8(1);
+            encoder.count(rules.len())?;
+            for rule in rules {
+                encode_rule(&mut encoder, rule, dictionaries, &value.repo, form)?;
+            }
+        }
+    }
     finish(encoder)
 }
 
@@ -85,51 +88,30 @@ pub(super) fn encode_rename_table(
 
 pub(super) fn encode_create_index(
     value: &CreateIndexOp,
+    dictionaries: &MigrationDictionaries,
 ) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
-    let CreateIndexOp {
-        create_index,
-        table,
-        fields,
-        unique,
-        sorted,
-        repo,
-        index_type,
-        fts_tokenizer,
-        fts_language,
-        functional_op,
-        functional_args,
-        vector_dim,
-        vector_metric,
-        vector_quantization,
-        include,
-        if_not_exists,
-    } = value;
+    if value.functional_args.is_some() {
+        return Err(SchemaMigrationCanonicalError::InvalidModel(
+            "functional_args are not admitted in the canonical encoding".to_owned(),
+        ));
+    }
     let mut encoder = start(4);
-    encoder.str(create_index)?;
-    encoder.str(table)?;
-    paths(&mut encoder, fields)?;
-    encoder.bool(*unique);
-    encoder.bool(*sorted);
-    encoder.str(repo)?;
-    encode_optional_str(&mut encoder, index_type.as_ref())?;
-    encode_optional_str(&mut encoder, fts_tokenizer.as_ref())?;
-    encode_optional_str(&mut encoder, fts_language.as_ref())?;
-    encode_optional_str(&mut encoder, functional_op.as_ref())?;
-    encoder.optional(functional_args.as_ref(), |e, args| {
-        e.count(args.len())?;
-        for value in args {
-            encode_value(e, value, 0)?;
-        }
-        Ok(())
-    })?;
-    encoder.optional(vector_dim.as_ref(), |e, value| {
-        e.u32(*value);
-        Ok(())
-    })?;
-    encode_optional_str(&mut encoder, vector_metric.as_ref())?;
-    encode_optional_str(&mut encoder, vector_quantization.as_ref())?;
-    paths(&mut encoder, include)?;
-    encoder.bool(*if_not_exists);
+    encoder.str(&value.create_index)?;
+    encoder.str(&value.table)?;
+    encode_paths(&mut encoder, &value.fields, dictionaries, &value.repo)?;
+    encoder.bool(value.unique);
+    encoder.bool(value.sorted);
+    encoder.str(&value.repo)?;
+    encode_optional_str(&mut encoder, value.index_type.as_ref())?;
+    encode_optional_str(&mut encoder, value.fts_tokenizer.as_ref())?;
+    encode_optional_str(&mut encoder, value.fts_language.as_ref())?;
+    encode_optional_str(&mut encoder, value.functional_op.as_ref())?;
+    encoder.u8(0);
+    encoder.optional_u32(value.vector_dim.as_ref())?;
+    encode_optional_str(&mut encoder, value.vector_metric.as_ref())?;
+    encode_optional_str(&mut encoder, value.vector_quantization.as_ref())?;
+    encode_paths(&mut encoder, &value.include, dictionaries, &value.repo)?;
+    encoder.bool(value.if_not_exists);
     finish(encoder)
 }
 
@@ -155,52 +137,206 @@ pub(super) fn encode_rename_index(
 
 pub(super) fn encode_set_schema(
     value: &SetTableSchemaOp,
+    dictionaries: &MigrationDictionaries,
+    form: RuleForm,
 ) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
-    let SetTableSchemaOp {
-        set_table_schema,
-        repo,
-        schema,
-        expected_version,
-    } = value;
     let mut encoder = start(7);
-    encoder.str(set_table_schema)?;
-    encoder.str(repo)?;
-    encode_rules(&mut encoder, schema)?;
-    encoder.optional(expected_version.as_ref(), |e, value| {
-        e.u64(*value);
-        Ok(())
-    })?;
+    encoder.str(&value.set_table_schema)?;
+    encoder.str(&value.repo)?;
+    encoder.count(value.schema.len())?;
+    for rule in &value.schema {
+        encode_rule(&mut encoder, rule, dictionaries, &value.repo, form)?;
+    }
+    encoder.optional_u64(value.expected_version.as_ref())?;
     finish(encoder)
 }
 
 pub(super) fn encode_add_schema_rule(
     value: &AddSchemaRuleOp,
+    dictionaries: &MigrationDictionaries,
+    form: RuleForm,
 ) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
-    let AddSchemaRuleOp {
-        add_schema_rule,
-        repo,
-        rule,
-    } = value;
     let mut encoder = start(8);
-    encoder.str(add_schema_rule)?;
-    encoder.str(repo)?;
-    encode_rule(&mut encoder, rule)?;
+    encoder.str(&value.add_schema_rule)?;
+    encoder.str(&value.repo)?;
+    encode_rule(&mut encoder, &value.rule, dictionaries, &value.repo, form)?;
     finish(encoder)
 }
 
 pub(super) fn encode_remove_schema_rule(
     value: &RemoveSchemaRuleOp,
+    dictionaries: &MigrationDictionaries,
 ) -> Result<Vec<u8>, SchemaMigrationCanonicalError> {
-    let RemoveSchemaRuleOp {
-        remove_schema_rule,
-        repo,
-        path,
-    } = value;
     let mut encoder = start(9);
-    encoder.str(remove_schema_rule)?;
-    encoder.str(repo)?;
-    strings(&mut encoder, path)?;
+    encoder.str(&value.remove_schema_rule)?;
+    encoder.str(&value.repo)?;
+    let path = resolve_path(dictionaries, &value.repo, &value.path)?;
+    encoder.count(path.len())?;
+    for segment in path {
+        encoder.str(segment)?;
+    }
     finish(encoder)
+}
+
+/// One canonical schema rule: paths resolve through the pinned dictionary
+/// back to their semantic spellings, so the checksum is spelling-stable.
+fn encode_rule(
+    encoder: &mut Encoder,
+    rule: &FieldRuleDto,
+    dictionaries: &MigrationDictionaries,
+    repo: &str,
+    form: RuleForm,
+) -> Result<(), SchemaMigrationCanonicalError> {
+    if form == RuleForm::BeforeFieldIds {
+        return legacy::encode_rule(encoder, rule, dictionaries, repo);
+    }
+    let path = resolve_path(dictionaries, repo, &rule.path)?;
+    encoder.count(path.len())?;
+    for segment in path {
+        encoder.str(segment)?;
+    }
+    encoder.str(&rule.r#type)?;
+    let constraints = &rule.constraints;
+    encoder.optional_bool(constraints.required.as_ref())?;
+    encoder.optional_bool(constraints.nullable.as_ref())?;
+    encoder.optional_bool(constraints.unsigned.as_ref())?;
+    encode_num_bound(encoder, constraints.min.as_ref())?;
+    encode_num_bound(encoder, constraints.max.as_ref())?;
+    encoder.optional_u64(constraints.len.as_ref())?;
+    encoder.optional_u64(constraints.max_len.as_ref())?;
+    encoder.optional_u64(constraints.min_len.as_ref())?;
+    if constraints.one_of.is_some() {
+        return Err(SchemaMigrationCanonicalError::InvalidModel(
+            "one_of is not admitted in the canonical encoding".to_owned(),
+        ));
+    }
+    encoder.u8(0);
+    match &constraints.default {
+        None => encoder.u8(0),
+        Some(value) => {
+            encoder.u8(1);
+            encode_default_value(encoder, value, 0)?;
+        }
+    }
+    encode_optional_str(encoder, constraints.array_of.as_ref())?;
+    encode_optional_str(encoder, constraints.format.as_ref())?;
+    if constraints.scalar.is_some() || constraints.compare.is_some() {
+        return Err(SchemaMigrationCanonicalError::InvalidModel(
+            "scalar and compare constraints are not admitted in the canonical encoding".to_owned(),
+        ));
+    }
+    if constraints.foreign_key.is_some() || constraints.unique.is_some() {
+        return Err(SchemaMigrationCanonicalError::InvalidModel(
+            "foreign_key and unique constraints are not admitted in the canonical encoding"
+                .to_owned(),
+        ));
+    }
+    encoder.u8(0);
+    encoder.u8(0);
+    encoder.bool(constraints.auto_now);
+    encoder.bool(constraints.auto_now_add);
+    Ok(())
+}
+
+fn encode_num_bound(
+    encoder: &mut Encoder,
+    bound: Option<&NumDto>,
+) -> Result<(), SchemaMigrationCanonicalError> {
+    match bound {
+        None => encoder.u8(0),
+        Some(NumDto::Int(value)) => {
+            encoder.u8(1);
+            encoder.u8(0);
+            encoder.i64(*value);
+        }
+        Some(NumDto::F64(value)) => {
+            if !value.is_finite() {
+                return Err(SchemaMigrationCanonicalError::InvalidModel(
+                    "non-finite schema bound".to_owned(),
+                ));
+            }
+            encoder.u8(1);
+            encoder.u8(1);
+            encoder
+                .bytes
+                .extend_from_slice(&value.to_bits().to_be_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Literal-only canonical default: null/bool/int/float/string/binary/list.
+/// Expression, reference and navigation defaults are refused.
+fn encode_default_value(
+    encoder: &mut Encoder,
+    value: &FilterValue,
+    depth: usize,
+) -> Result<(), SchemaMigrationCanonicalError> {
+    if depth > 64 {
+        return Err(SchemaMigrationCanonicalError::InvalidModel(
+            "schema default nesting exceeds 64".to_owned(),
+        ));
+    }
+    match value {
+        FilterValue::Null => encoder.u8(0),
+        FilterValue::Bool(value) => {
+            encoder.u8(1);
+            encoder.bool(*value);
+        }
+        FilterValue::Int(value) => {
+            encoder.u8(2);
+            encoder.i64(*value);
+        }
+        FilterValue::Float(value) => {
+            if !value.is_finite() {
+                return Err(SchemaMigrationCanonicalError::InvalidModel(
+                    "non-finite schema default".to_owned(),
+                ));
+            }
+            encoder.u8(3);
+            encoder
+                .bytes
+                .extend_from_slice(&value.to_bits().to_be_bytes());
+        }
+        FilterValue::String(value) => {
+            encoder.u8(6);
+            encoder.str(value)?;
+        }
+        FilterValue::Binary(value) => {
+            encoder.u8(7);
+            encoder.bytes(value)?;
+        }
+        FilterValue::Array(values) => {
+            encoder.u8(8);
+            encoder.count(values.len())?;
+            for value in values {
+                encode_default_value(encoder, value, depth + 1)?;
+            }
+        }
+        _ => {
+            return Err(SchemaMigrationCanonicalError::InvalidModel(
+                "non-literal schema default is not admitted in the canonical encoding".to_owned(),
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn encode_paths(
+    encoder: &mut Encoder,
+    paths: &[IdPath],
+    dictionaries: &MigrationDictionaries,
+    repo: &str,
+) -> Result<(), SchemaMigrationCanonicalError> {
+    encoder.count(paths.len())?;
+    for path in paths {
+        let segments = resolve_path(dictionaries, repo, path)?;
+        encoder.count(segments.len())?;
+        for segment in segments {
+            encoder.str(segment)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn encode_rename_function(
@@ -326,196 +462,7 @@ fn encode_optional_str(
     encoder.optional(value, |e, value| e.str(value))
 }
 
-fn encode_rules(
-    encoder: &mut Encoder,
-    rules: &[FieldRuleDto],
-) -> Result<(), SchemaMigrationCanonicalError> {
-    encoder.count(rules.len())?;
-    for rule in rules {
-        encode_rule(encoder, rule)?;
-    }
-    Ok(())
-}
-
-fn encode_rule(
-    encoder: &mut Encoder,
-    rule: &FieldRuleDto,
-) -> Result<(), SchemaMigrationCanonicalError> {
-    let FieldRuleDto {
-        path,
-        r#type,
-        constraints,
-        keyset_safe: _,
-    } = rule;
-    strings(encoder, path)?;
-    encoder.str(r#type)?;
-    let crate::admin::types::schema_ops::ConstraintsDto {
-        required,
-        nullable,
-        unsigned,
-        min,
-        max,
-        len,
-        max_len,
-        min_len,
-        one_of,
-        default,
-        array_of,
-        scalar: _,
-        format,
-        compare: _,
-        foreign_key,
-        unique,
-        auto_now,
-        auto_now_add,
-    } = constraints;
-    encode_optional_bool(encoder, required.as_ref());
-    encode_optional_bool(encoder, nullable.as_ref());
-    encode_optional_bool(encoder, unsigned.as_ref());
-    encode_num(encoder, min.as_ref())?;
-    encode_num(encoder, max.as_ref())?;
-    encode_optional_u64(encoder, len.as_ref());
-    encode_optional_u64(encoder, max_len.as_ref());
-    encode_optional_u64(encoder, min_len.as_ref());
-    encoder.optional(one_of.as_ref(), |e, values| {
-        e.count(values.len())?;
-        for value in values {
-            encode_value(e, value, 0)?;
-        }
-        Ok(())
-    })?;
-    encoder.optional(default.as_ref(), |e, value| {
-        encode_filter_value(e, value, 0)
-    })?;
-    encode_optional_str(encoder, array_of.as_ref())?;
-    if let Some(format) = format {
-        encoder.optional(Some(format), |e, value| e.str(value))?;
-    } else {
-        encoder.optional(None::<&String>, |e, value| e.str(value))?;
-    }
-    encoder.optional(foreign_key.as_ref(), |e, key| {
-        e.str(&key.ref_table)?;
-        e.str(&key.ref_field)?;
-        encode_fk_action(e, key.on_delete);
-        encode_fk_action(e, key.on_update);
-        Ok(())
-    })?;
-    encode_optional_bool(encoder, unique.as_ref());
-    encoder.bool(*auto_now);
-    encoder.bool(*auto_now_add);
-    Ok(())
-}
-
-fn encode_optional_bool(encoder: &mut Encoder, value: Option<&bool>) {
-    match value {
-        None => encoder.u8(0),
-        Some(value) => {
-            encoder.u8(1);
-            encoder.bool(*value);
-        }
-    }
-}
-fn encode_optional_u64(encoder: &mut Encoder, value: Option<&u64>) {
-    match value {
-        None => encoder.u8(0),
-        Some(value) => {
-            encoder.u8(1);
-            encoder.u64(*value);
-        }
-    }
-}
-fn encode_fk_action(encoder: &mut Encoder, value: crate::admin::types::fk_action::FkAction) {
-    encoder.u8(match value {
-        crate::admin::types::fk_action::FkAction::NoAction => 0,
-        crate::admin::types::fk_action::FkAction::Restrict => 1,
-        crate::admin::types::fk_action::FkAction::Cascade => 2,
-        crate::admin::types::fk_action::FkAction::SetNull => 3,
-    });
-}
-
-fn encode_num(
-    encoder: &mut Encoder,
-    value: Option<&NumDto>,
-) -> Result<(), SchemaMigrationCanonicalError> {
-    encoder.optional(value, |e, value| match value {
-        NumDto::Int(value) => {
-            e.u8(0);
-            e.i64(*value);
-            Ok(())
-        }
-        NumDto::F64(number) => {
-            if !number.is_finite() {
-                return Err(SchemaMigrationCanonicalError::InvalidModel(
-                    "non-finite number".to_owned(),
-                ));
-            }
-            e.u8(1);
-            e.bytes.extend_from_slice(&number.to_bits().to_be_bytes());
-            Ok(())
-        }
-    })
-}
-
-fn encode_filter_value(
-    encoder: &mut Encoder,
-    value: &FilterValue,
-    depth: usize,
-) -> Result<(), SchemaMigrationCanonicalError> {
-    if depth > 64 {
-        return Err(SchemaMigrationCanonicalError::InvalidModel(
-            "filter value nesting exceeds 64".to_owned(),
-        ));
-    }
-    match value {
-        FilterValue::Null => encoder.u8(0),
-        FilterValue::Bool(value) => {
-            encoder.u8(1);
-            encoder.bool(*value);
-        }
-        FilterValue::Int(value) => {
-            encoder.u8(2);
-            encoder.i64(*value);
-        }
-        FilterValue::Float(value) => {
-            if !value.is_finite() {
-                return Err(SchemaMigrationCanonicalError::InvalidModel(
-                    "non-finite filter float".to_owned(),
-                ));
-            }
-            encoder.u8(3);
-            encoder
-                .bytes
-                .extend_from_slice(&value.to_bits().to_be_bytes());
-        }
-        FilterValue::Binary(value) => {
-            encoder.u8(4);
-            encoder.bytes(value)?;
-        }
-        FilterValue::String(value) => {
-            encoder.u8(5);
-            encoder.str(value)?;
-        }
-        FilterValue::Array(values) => {
-            encoder.u8(6);
-            encoder.count(values.len())?;
-            for value in values {
-                encode_filter_value(encoder, value, depth + 1)?;
-            }
-        }
-        FilterValue::FieldRef { .. }
-        | FilterValue::QueryRef { .. }
-        | FilterValue::FnCall { .. }
-        | FilterValue::Expr { .. }
-        | FilterValue::Cond { .. }
-        | FilterValue::Param { .. } => {
-            return Err(SchemaMigrationCanonicalError::InvalidModel(
-                "dynamic filter value is excluded".to_owned(),
-            ))
-        }
-    }
-    Ok(())
-}
-
+#[cfg(test)]
 pub(super) fn encode_value(
     encoder: &mut Encoder,
     value: &QueryValue,

@@ -1,9 +1,9 @@
 //! Follower refusal for application-schema operations (R1c 2b-1, design
 //! §4.5): a `ReadOnly` (follower/read-replica) node refuses EVERY
 //! `BatchOp::ApplicationSchema` arm — including the read-only status arm —
-//! with the stable code `schema_migration_follower_read_only`, before the
-//! generic read-only-replica classification. On a `ReadWrite` node the
-//! status op passes the gate and executes against the engine.
+//! before the generic read-only-replica classification, with its own code
+//! `schema_migration_follower_read_only`. On a `ReadWrite` node the status op
+//! passes the gate and executes against the engine.
 //!
 //! Requests are built exclusively through `shamir-query-builder` (CLAUDE.md).
 
@@ -29,6 +29,7 @@ use shamir_query_types::admin::types::schema_migration::{
 };
 
 use crate::db_handler::config::NodeMode;
+use crate::db_handler::execute::ExecuteCtx;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
@@ -77,17 +78,17 @@ async fn follower_refuses_application_schema_status_as_stale() {
     let conn = ConnectionServices::without_push(0);
 
     let resp = handler
-        .execute(
-            &session,
+        .execute_with_rid(
+            &ExecuteCtx::new(&session, &conn, None),
             CURRENT_QUERY_LANG_VERSION,
             "app",
             status_batch(),
-            &conn,
         )
         .await;
 
     match resp {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
             assert_eq!(
                 code, "schema_migration_follower_read_only",
                 "wrong code; message: {message}"
@@ -129,17 +130,17 @@ async fn follower_refuses_application_schema_plan_as_stale() {
     let conn = ConnectionServices::without_push(0);
 
     let resp = handler
-        .execute(
-            &session,
+        .execute_with_rid(
+            &ExecuteCtx::new(&session, &conn, None),
             CURRENT_QUERY_LANG_VERSION,
             "app",
             plan_batch(),
-            &conn,
         )
         .await;
 
     match resp {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
             assert_eq!(
                 code, "schema_migration_follower_read_only",
                 "wrong code; message: {message}"
@@ -156,12 +157,11 @@ async fn read_write_node_serves_application_schema_status() {
     let conn = ConnectionServices::without_push(0);
 
     let resp = handler
-        .execute(
-            &session,
+        .execute_with_rid(
+            &ExecuteCtx::new(&session, &conn, None),
             CURRENT_QUERY_LANG_VERSION,
             "app",
             status_batch(),
-            &conn,
         )
         .await;
 
@@ -214,12 +214,11 @@ async fn follower_refuses_application_schema_apply_as_stale() {
         let conn = ConnectionServices::without_push(0);
 
         handler
-            .execute(
-                &session,
+            .execute_with_rid(
+                &ExecuteCtx::new(&session, &conn, None),
                 CURRENT_QUERY_LANG_VERSION,
                 "app",
                 apply_batch(),
-                &conn,
             )
             .await
     };
@@ -232,7 +231,8 @@ async fn follower_refuses_application_schema_apply_as_stale() {
         .expect("apply refusal must complete within 180s");
 
     match resp {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
             assert_eq!(
                 code, "schema_migration_follower_read_only",
                 "wrong code; message: {message}"

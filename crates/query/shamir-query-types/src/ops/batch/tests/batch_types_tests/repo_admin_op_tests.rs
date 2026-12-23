@@ -1,27 +1,35 @@
-use shamir_types::mpack;
-
 use crate::admin::{AlterRepoOp, DescribeRepoOp};
 use crate::batch::BatchOp;
+use crate::durability::{DurabilityOverride, WalCommitTier};
+use crate::wire::codec::{wire_decode, wire_encode};
 
 #[test]
 fn alter_repo_batch_op_roundtrips_and_classifies_as_write() {
-    let wire = mpack!({
-        "alter_repo": "main",
-        "durability": { "wal_commit": "synced" }
+    let op = BatchOp::AlterRepo(AlterRepoOp {
+        alter_repo: "main".to_string(),
+        durability: Some(DurabilityOverride {
+            wal_commit: Some(WalCommitTier::Synced),
+            wal_retention_max_bytes: None,
+            on_wal_retention_exceeded: None,
+            replication_serve: None,
+        }),
     });
-    let bytes = rmp_serde::to_vec_named(&wire).expect("encode alter_repo batch op");
-    let op: BatchOp = rmp_serde::from_slice(&bytes).expect("decode AlterRepoOp through BatchOp");
-    assert!(matches!(op, BatchOp::AlterRepo(AlterRepoOp { .. })));
-    assert!(op.is_write());
-    assert!(op.is_admin());
+    let bytes = wire_encode(&op).expect("encode alter_repo batch op");
+    let back: BatchOp = wire_decode(&bytes).expect("decode AlterRepoOp through BatchOp");
+    assert!(matches!(back, BatchOp::AlterRepo(AlterRepoOp { .. })));
+    assert!(back.is_write());
+    assert!(back.is_admin());
 }
 
 #[test]
 fn describe_repo_batch_op_roundtrips_and_classifies_as_read() {
-    let wire = mpack!({ "describe_repo": "main" });
-    let bytes = rmp_serde::to_vec_named(&wire).expect("encode describe_repo batch op");
-    let op: BatchOp = rmp_serde::from_slice(&bytes).expect("decode DescribeRepoOp through BatchOp");
-    assert!(matches!(op, BatchOp::DescribeRepo(DescribeRepoOp { .. })));
-    assert!(!op.is_write());
-    assert!(op.is_admin());
+    let op = BatchOp::DescribeRepo(DescribeRepoOp {
+        describe_repo: "main".to_string(),
+        repo: "main".to_string(),
+    });
+    let bytes = wire_encode(&op).expect("encode describe_repo batch op");
+    let back: BatchOp = wire_decode(&bytes).expect("decode DescribeRepoOp through BatchOp");
+    assert!(matches!(back, BatchOp::DescribeRepo(DescribeRepoOp { .. })));
+    assert!(!back.is_write());
+    assert!(back.is_admin());
 }

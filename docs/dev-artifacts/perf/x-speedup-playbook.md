@@ -319,7 +319,7 @@ Estimated win: small per query but eliminates an alloc on every read â€” ad
 Risk: low
 Attack hint: static singleton; lazy ctx construction.
 
-Files referenced: D:\dev\rust\shamir-db\crates\shamir-engine\src\table\read_exec.rs, D:\dev\rust\shamir-db\crates\shamir-engine\src\table\table_manager_streaming.rs, D:\dev\rust\shamir-db\crates\shamir-engine\src\query\filter\eval_bytes.rs, D:\dev\rust\shamir-db\crates\shamir-engine\src\query\filter\resolve.rs, D:\dev\rust\shamir-db\crates\shamir-engine\src\query\read\select_projection.rs, D:\dev\rust\shamir-db\crates\shamir-engine\src\query\read\exec.rs.
+Files referenced: $REPO\crates\shamir-engine\src\table\read_exec.rs, $REPO\crates\shamir-engine\src\table\table_manager_streaming.rs, $REPO\crates\shamir-engine\src\query\filter\eval_bytes.rs, $REPO\crates\shamir-engine\src\query\filter\resolve.rs, $REPO\crates\shamir-engine\src\query\read\select_projection.rs, $REPO\crates\shamir-engine\src\query\read\exec.rs.
 
 ---
 
@@ -428,7 +428,7 @@ I have enough. Let me finalize the report.
 [WAL emit + recovery]
 
 ## Target 1: serde_bytes_bytes round-trips Bytes via owned Vec on every WalOpV2 decode
-File:line: D:/dev/rust/shamir-db/crates/shamir-wal/src/wal_entry_v2.rs:116-119
+File:line: $REPO/crates/shamir-wal/src/wal_entry_v2.rs:116-119
 Current shape: `deserialize` collects into `ByteBuf` then `Bytes::from(bb.into_vec())` â€” heap alloc + copy per Put/IndexPut body during recovery, and the encode side `serde_bytes::Bytes::new(b.as_ref()).serialize` re-copies through bincode's byte path.
 What's wasteful: Body bytes (often KB-sized record payloads, MessagePack) are copied at least once per encode and once per decode; bincode's default `serialize` then materialises whole buffer in `encode()` too. For N-op batches with R-byte records this is O(NÂ·R) memcpy that could be zero-copy.
 Ã—N proposal: Replace bincode + serde_bytes with a hand-rolled framed codec (tag byte + varint len + raw slice) writing directly into the caller's `BytesMut`; on decode hand out `Bytes::slice` ranges over the original storage value (zero-copy). Drops one full copy of every payload and the entire serde machinery.
@@ -437,7 +437,7 @@ Risk: medium (wire format change â€” needs version bump V2â†’V3 with d
 Attack hint: zero-copy `Bytes::slice` framing, eliminate bincode for V2
 
 ## Target 2: begin_many allocates+encodes serially in a Vec loop
-File:line: D:/dev/rust/shamir-db/crates/shamir-tx/src/repo_wal_manager.rs:88-100
+File:line: $REPO/crates/shamir-tx/src/repo_wal_manager.rs:88-100
 Current shape: `for entry in entries { encode()?; items.push(...) }` â€” sequential CPU encode of N independent entries before any I/O.
 What's wasteful: Each `encode()` is pure CPU (bincode) yet runs serially on the commit task's executor thread. With group-commit batching dozens-hundreds of txs, encode latency adds linearly to commit critical-path; also each entry allocates a fresh `Vec<u8>` (capacity 256).
 Ã—N proposal: (a) Pre-compute total capacity from `ops.len()` heuristics and encode all entries into one contiguous arena `BytesMut`, slicing per-entry views â€” single allocation. (b) For batches above a threshold, `rayon::join` / `par_iter` the encode (CPU-bound, embarrassingly parallel) before the single `set_many`.
@@ -446,7 +446,7 @@ Risk: low
 Attack hint: arena encode + parallel encode for N>=K
 
 ## Target 3: encode/begin are `async fn` despite being pure CPU until the final `set`
-File:line: D:/dev/rust/shamir-db/crates/shamir-wal/src/wal_entry_v2.rs:187 and repo_wal_manager.rs:72,88
+File:line: $REPO/crates/shamir-wal/src/wal_entry_v2.rs:187 and repo_wal_manager.rs:72,88
 Current shape: `WalEntryV2::encode` is sync (OK), but it's called from inside `async fn begin/begin_many` which means the entire encode lives in the async state machine of the commit task.
 What's wasteful: Holding the tokio task across a multi-ms bincode encode of a large batch blocks the reactor thread; no `spawn_blocking` boundary.
 Ã—N proposal: For `begin_many` with large aggregate ops count, move encode into `spawn_blocking`; or simpler â€” run encode in a `rayon` scope and `.await` a oneshot. Frees the runtime worker for other commits / reads.
@@ -455,7 +455,7 @@ Risk: low
 Attack hint: spawn_blocking boundary at the encode step
 
 ## Target 4: list_inflight pushes into unsized Vec and re-allocates the decoded body
-File:line: D:/dev/rust/shamir-db/crates/shamir-wal/src/wal_manager.rs:123-146 and shamir-tx/src/repo_wal_manager.rs:137-150
+File:line: $REPO/crates/shamir-wal/src/wal_manager.rs:123-146 and shamir-tx/src/repo_wal_manager.rs:137-150
 Current shape: `let mut out = Vec::new(); ... out.push(...)` â€” recovery scan grows unbounded `Vec`; both managers scan the *same* prefix independently in series.
 What's wasteful: Recovery iterates the whole `__wal_active_` prefix twice (once per manager), doubling I/O. Each entry is fully decoded via bincode even when only `txn_id` / `commit_version` is needed for the seed-floor / sort step.
 Ã—N proposal: Single shared scan that dispatches V1/V2 once by magic, returning a borrowed view; lazy-decode bodies only for the entries selected for replay. Pre-allocate `Vec::with_capacity` after a count probe, or build directly into a typed map (`scc::TreeIndex<u64,â€¦>` keyed by `commit_version`) to skip the later sort step.
@@ -464,7 +464,7 @@ Risk: medium
 Attack hint: fuse two scans, lazy decode, build sorted container inline
 
 ## Target 5: Per-entry WalActiveKey allocates a fresh BytesMut(21) in a tight loop
-File:line: D:/dev/rust/shamir-db/crates/shamir-wal/src/active_key.rs:30-35 (called from repo_wal_manager.rs:95)
+File:line: $REPO/crates/shamir-wal/src/active_key.rs:30-35 (called from repo_wal_manager.rs:95)
 Current shape: `BytesMut::with_capacity(21); extend_from_slice(PREFIX); put_u64; freeze` â€” heap alloc per key.
 What's wasteful: For begin_many with N entries we allocate N independent 21-byte buffers. Heap traffic dominates for small-payload index-only txs.
 Ã—N proposal: Pack all N keys into one contiguous `Vec<u8>` (N*21 bytes) and hand out `Bytes::slice` views referencing one Arc â€” single allocation. Or use inline `[u8; 21]` arrays since keys are fixed-length and `Store::set_many` accepts owned `Bytes` (could be `Bytes::from_static`-style cheap slice).
@@ -473,7 +473,7 @@ Risk: low
 Attack hint: arena-allocated key block, shared Arc backing
 
 ## Target 6: V1/V2 dispatch via magic-sniff + double-decode path on every recovered entry
-File:line: D:/dev/rust/shamir-db/crates/shamir-wal/src/wal_manager.rs:135-142
+File:line: $REPO/crates/shamir-wal/src/wal_manager.rs:135-142
 Current shape: `looks_like_v2` then either `WalEntryV2::decode` (re-validates magic again) or bincode V1.
 What's wasteful: Magic bytes checked twice for every V2 entry (`looks_like_v2` then `decode`); branch is also unpredictable when V1+V2 mixed.
 Ã—N proposal: Single fused dispatch that consumes the 5-byte header in one parse and dispatches into a single decoder, returning `WalEntryAny`. Combined with Target 1's framed codec this becomes a tag-byte switch.
@@ -482,7 +482,7 @@ Risk: low
 Attack hint: one-shot header parse
 
 ## Target 7: commit() is awaited synchronously despite commit_async existing unused
-File:line: D:/dev/rust/shamir-db/crates/shamir-tx/src/repo_wal_manager.rs:107-112 (comment at 117-120 confirms commit path uses sync)
+File:line: $REPO/crates/shamir-tx/src/repo_wal_manager.rs:107-112 (comment at 117-120 confirms commit path uses sync)
 Current shape: Commit path awaits `info_store.remove` inline; on fsync backends this is 5-10 ms NTFS.
 What's wasteful: Critical-path ACK blocked on marker delete though recovery is idempotent (forward-fix re-applies). Comment at line 117-120 documents `commit_async` exists for exactly this but isn't wired.
 Ã—N proposal: Switch `commit_tx` to fire-and-forget `commit_async`, batch removals into a delete-queue periodically flushed via `remove_many` (mirror of begin_many group-commit). Removes marker-delete from commit latency entirely.
@@ -491,7 +491,7 @@ Risk: medium (recovery must remain idempotent under racing replays)
 Attack hint: group-commit on remove side too â€” add `WalManager::commit_many` and a coalescing queue
 
 ## Target 8: started_at_ns SystemTime::now() syscall per WalEntryV2::new
-File:line: D:/dev/rust/shamir-db/crates/shamir-wal/src/wal_entry_v2.rs:160-163 (and wal_entry.rs:34-38)
+File:line: $REPO/crates/shamir-wal/src/wal_entry_v2.rs:160-163 (and wal_entry.rs:34-38)
 Current shape: Every entry calls `SystemTime::now().duration_since(UNIX_EPOCH)` â€” a VDSO syscall.
 What's wasteful: In begin_many with N entries, N syscalls for what could be one timestamp + N identical (or `+i`) values. The field is informational (recovery sorts by `commit_version`, not `started_at_ns`).
 Ã—N proposal: Sample `SystemTime::now()` once per batch in `begin_many` and stamp all entries; or, since `commit_version` is the canonical ordering key, drop `started_at_ns` from the encoded entry entirely (saves 8 bytes + the syscall per entry).
@@ -500,7 +500,7 @@ Risk: low
 Attack hint: hoist timestamp out of the loop / drop field
 
 ## Target 9: WalOp counter ops for insert_many allocate per-row Vec via map+collect
-File:line: D:/dev/rust/shamir-db/crates/shamir-wal/src/wal_manager.rs:150-169
+File:line: $REPO/crates/shamir-wal/src/wal_manager.rs:150-169
 Current shape: `record_ids.iter().map(...).collect()` produces a fresh `Vec<WalOp>` of N enum-tagged 24-byte items just to be re-serialized.
 What's wasteful: An intermediate Vec of `WalOp` is built solely to feed bincode that then walks it linearly. For N=10k inserts that's ~240 KB of throwaway memory and an extra pass.
 Ã—N proposal: Stream-serialize directly: bypass `Vec<WalOp>` and write the bincode header + repeat-loop over `record_ids` straight into the output buffer (custom emitter). Eliminates the intermediate allocation entirely.
@@ -509,7 +509,7 @@ Risk: low
 Attack hint: direct-emit serializer, skip intermediate Vec<WalOp>
 
 ## Target 10: WalEntry (V1) still uses bincode with no envelope versioning â€” locks future format
-File:line: D:/dev/rust/shamir-db/crates/shamir-wal/src/wal_manager.rs:73-74,139-141
+File:line: $REPO/crates/shamir-wal/src/wal_manager.rs:73-74,139-141
 Current shape: V1 encode/decode is raw bincode; magic-prefix dispatch only protects V2.
 What's wasteful: Any future V1 schema change requires the doctor's full-rebuild fallback. More importantly, the V1 path keeps bincode dependency hot and prevents unifying both onto Target 1's zero-copy framed codec.
 Ã—N proposal: Migrate V1 entries to the same framed envelope as V2 (single magic-byte tag), unify both decoders to one branchless path, and retire bincode from the WAL hot path entirely.
@@ -617,7 +617,7 @@ Risk: low
 Attack hint: insert into StreamMap with `usize` keys instead of repo Strings; keep repo->idx only for setup.
 ```
 
-Key files: `D:/dev/rust/shamir-db/crates/shamir-server/src/subscriptions/{bridge,push,decode_cache,deliver_cache,target_match,payload}.rs`.
+Key files: `$REPO/crates/shamir-server/src/subscriptions/{bridge,push,decode_cache,deliver_cache,target_match,payload}.rs`.
 
 ---
 

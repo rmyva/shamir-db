@@ -37,15 +37,15 @@
 //! | DropReplicationProfile | 0x001D |
 //! | DropPublication | 0x001E |
 //! | DropSubscription | 0x001F |
-//! | CreateApiToken | 0x0020 |
-//! | ListApiTokens | 0x0021 |
-//! | RevokeApiToken | 0x0022 |
-//! | RevokeUserTokens | 0x0023 |
+//! | KickSessions | 0x0024 |
+//!
+//! Wire-auth v2 tags `0x0020`–`0x0023` (the retired token-admin
+//! operations) are PERMANENTLY RESERVED and must never be reused for any
+//! new operation.
 
 use crate::admin::{GroupRef, PurgeScope, ResourceRef};
 use crate::batch::BatchOp;
 use crate::batch::BatchOp::*;
-use crate::wire::token_admin::{ApiTokenChannels, ApiTokenMode};
 use crate::wire::DbRequest;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -85,10 +85,7 @@ enum OpTag {
     DropReplicationProfile = 0x001D,
     DropPublication = 0x001E,
     DropSubscription = 0x001F,
-    CreateApiToken = 0x0020,
-    ListApiTokens = 0x0021,
-    RevokeApiToken = 0x0022,
-    RevokeUserTokens = 0x0023,
+    KickSessions = 0x0024,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanonicalEncodingError {
@@ -128,10 +125,6 @@ impl Encoder {
     }
     fn bool(&mut self, b: bool) {
         self.bytes.push(u8::from(b));
-    }
-    /// Encodes a discriminant byte.
-    fn u8(&mut self, n: u8) {
-        self.bytes.push(n);
     }
     fn opt<T>(
         &mut self,
@@ -189,6 +182,7 @@ impl Encoder {
                 self.list(function_folder)?;
             }
             ResourceRef::FunctionNamespace { .. } => self.bytes.push(5),
+            ResourceRef::Compiler { .. } => self.bytes.push(6),
         }
         Ok(())
     }
@@ -328,6 +322,10 @@ pub fn hmac_policy(op: &BatchOp) -> HmacPolicy {
         // stored data.
         | ListShapeStats(_)
         | ResetShapeStats(_)
+        // Journal holds: like the other operator cancellations, superuser
+        // only and no stored data is touched.
+        | ListJournalHolds(_)
+        | CancelJournalHold(_)
         | CancelRequest(_)
         // R4b-3: both operator cancellation ops act on transient server state,
         // not destructive; they are permission-checked at the handler.
@@ -729,50 +727,17 @@ pub fn canonical_db_request(r: &DbRequest) -> Result<Vec<u8>, CanonicalOpError> 
             e.str(user)?;
             e.bool(*on)
         }
-        DbRequest::CreateApiToken {
-            label,
-            ttl_secs,
-            mode,
-            channels,
-            databases,
-            for_user,
+        DbRequest::KickSessions {
+            user,
+            session,
             hmac: _,
         } => {
-            e = Encoder::new(OpTag::CreateApiToken);
-            e.str(label)?;
-            e.opt(*ttl_secs, |e, value| {
+            e = Encoder::new(OpTag::KickSessions);
+            e.str(user)?;
+            e.opt(*session, |e, value| {
                 e.u64(value);
                 Ok(())
             })?;
-            e.opt(*mode, |e, value| {
-                e.u8(match value {
-                    ApiTokenMode::ReadOnly => 0,
-                    ApiTokenMode::ReadWrite => 1,
-                });
-                Ok(())
-            })?;
-            e.opt(*channels, |e, value| {
-                e.u8(match value {
-                    ApiTokenChannels::Rest => 0,
-                    ApiTokenChannels::Ws => 1,
-                    ApiTokenChannels::Both => 2,
-                });
-                Ok(())
-            })?;
-            e.opt(databases.as_ref(), |e, value| e.list(value))?;
-            e.opt(for_user.as_deref(), |e, value| e.str(value))?;
-        }
-        DbRequest::ListApiTokens { for_user, hmac: _ } => {
-            e = Encoder::new(OpTag::ListApiTokens);
-            e.opt(for_user.as_deref(), |e, value| e.str(value))?;
-        }
-        DbRequest::RevokeApiToken { id, hmac: _ } => {
-            e = Encoder::new(OpTag::RevokeApiToken);
-            e.str(id)?;
-        }
-        DbRequest::RevokeUserTokens { user, hmac: _ } => {
-            e = Encoder::new(OpTag::RevokeUserTokens);
-            e.opt(user.as_deref(), |e, value| e.str(value))?;
         }
         _ => return Err(CanonicalOpError::UnsupportedOperation),
     }
@@ -814,6 +779,64 @@ pub fn supplied_hmac(op: &BatchOp) -> Option<&str> {
         DropSubscription(x) => x.hmac.as_deref(),
         _ => None,
     }
+}
+/// HMAC field of the operations [`canonical_batch_op`] encodes.
+fn hmac_slot(op: &mut BatchOp) -> Option<&mut Option<String>> {
+    match op {
+        DropDb(x) => Some(&mut x.hmac),
+        DropRepo(x) => Some(&mut x.hmac),
+        DropTable(x) => Some(&mut x.hmac),
+        DropIndex(x) => Some(&mut x.hmac),
+        DropUser(x) => Some(&mut x.hmac),
+        StartMigration(x) => Some(&mut x.hmac),
+        CommitMigration(x) => Some(&mut x.hmac),
+        RollbackMigration(x) => Some(&mut x.hmac),
+        GrantRole(x) => Some(&mut x.hmac),
+        RevokeRole(x) => Some(&mut x.hmac),
+        Chmod(x) => Some(&mut x.hmac),
+        Chown(x) => Some(&mut x.hmac),
+        Chgrp(x) => Some(&mut x.hmac),
+        CreateUser(x) => Some(&mut x.hmac),
+        SetRetention(x) => Some(&mut x.hmac),
+        PurgeHistory(x) => Some(&mut x.hmac),
+        CreateGroup(x) => Some(&mut x.hmac),
+        DropGroup(x) => Some(&mut x.hmac),
+        RenameGroup(x) => Some(&mut x.hmac),
+        AddGroupMember(x) => Some(&mut x.hmac),
+        RemoveGroupMember(x) => Some(&mut x.hmac),
+        CreateFunction(x) => Some(&mut x.hmac),
+        CreateValidator(x) => Some(&mut x.hmac),
+        DropFunction(x) => Some(&mut x.hmac),
+        DropValidator(x) => Some(&mut x.hmac),
+        DropReplicationProfile(x) => Some(&mut x.hmac),
+        DropPublication(x) => Some(&mut x.hmac),
+        DropSubscription(x) => Some(&mut x.hmac),
+        _ => None,
+    }
+}
+/// Tag `op` for `db` with the session-derived key, replacing any tag it carries.
+/// Operations in a `Batch` or `ForEach` body are tagged too; an operation
+/// without a canonical form is left untouched.
+pub fn sign_batch_op(key: &[u8; 32], db: &str, op: &mut BatchOp) -> Result<(), CanonicalOpError> {
+    let body = match &mut *op {
+        Batch(sub) => Some(&mut sub.batch),
+        ForEach(each) => Some(&mut each.batch),
+        _ => None,
+    };
+    if let Some(body) = body {
+        for entry in body.queries.values_mut() {
+            sign_batch_op(key, db, &mut entry.op)?;
+        }
+        return Ok(());
+    }
+    if hmac_slot(op).is_none() {
+        return Ok(());
+    }
+    let canonical = canonical_batch_op(db, op)?;
+    if let Some(slot) = hmac_slot(op) {
+        *slot = Some(compute_tag_hex(key, &canonical));
+    }
+    Ok(())
 }
 /// Unchanged session key derivation: SHA-256 domain separation over the session id.
 pub fn derive_session_hmac_key(session_id: &[u8; 32]) -> [u8; 32] {

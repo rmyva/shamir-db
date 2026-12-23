@@ -12,6 +12,7 @@ use shamir_query_types::read::{DdlOpKind, DdlOpState};
 use shamir_types::core::interner::TouchInd;
 
 use crate::helpers::*;
+use shamir_query_types::read::OpSlot;
 
 // =====================================================================
 // Scenario 1: Catalog-based resolution correctly drops a unique index.
@@ -19,18 +20,22 @@ use crate::helpers::*;
 #[tokio::test]
 async fn drop_unique_index_via_catalog_resolution() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["name"]).await;
 
     // 1. Create a UNIQUE index.
     {
         let mut b = Batch::new();
-        b.id("ci");
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
         b.create_index(
             "op",
             ddl::create_index("idx_name", "users")
                 .field("name")
-                .unique(),
+                .unique()
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         db.execute("testdb", &req)
             .await
             .expect("create unique index");
@@ -39,7 +44,7 @@ async fn drop_unique_index_via_catalog_resolution() {
     // 2. DROP INDEX — must succeed and drop the correct (unique) index.
     let removed = {
         let mut b = Batch::new();
-        b.id("di");
+        b.id(2);
         b.drop_index(
             "op",
             ddl::drop_index("idx_name", "users")
@@ -47,9 +52,9 @@ async fn drop_unique_index_via_catalog_resolution() {
                 .build()
                 .expect("build op"),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         let resp = db.execute("testdb", &req).await.expect("drop");
-        resp.results["op"].records[0].get_value_bool("existed")
+        crate::helpers::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1)
     };
     assert_eq!(
         removed,
@@ -71,16 +76,21 @@ async fn drop_unique_index_via_catalog_resolution() {
 #[tokio::test]
 async fn drop_regular_index_via_catalog_resolution() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["age"]).await;
 
     // 1. Create a REGULAR (non-unique) index.
     {
         let mut b = Batch::new();
-        b.id("ci");
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
         b.create_index(
             "op",
-            ddl::create_index("idx_age", "users").field("age"), // unique defaults to false
+            ddl::create_index("idx_age", "users")
+                .field("age")
+                .build(scope.resolver.as_ref())
+                .unwrap(), // unique defaults to false
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         db.execute("testdb", &req)
             .await
             .expect("create regular index");
@@ -89,7 +99,7 @@ async fn drop_regular_index_via_catalog_resolution() {
     // 2. DROP INDEX — must succeed and drop the correct (regular) index.
     let removed = {
         let mut b = Batch::new();
-        b.id("di");
+        b.id(2);
         b.drop_index(
             "op",
             ddl::drop_index("idx_age", "users")
@@ -97,9 +107,9 @@ async fn drop_regular_index_via_catalog_resolution() {
                 .build()
                 .expect("build op"),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         let resp = db.execute("testdb", &req).await.expect("drop");
-        resp.results["op"].records[0].get_value_bool("existed")
+        crate::helpers::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1)
     };
     assert_eq!(
         removed,
@@ -122,18 +132,22 @@ async fn drop_regular_index_via_catalog_resolution() {
 #[tokio::test]
 async fn drop_unique_index_via_catalog_resolution_if_exists() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["email"]).await;
 
     // 1. Create a UNIQUE index.
     {
         let mut b = Batch::new();
-        b.id("ci");
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
         b.create_index(
             "op",
             ddl::create_index("idx_email", "users")
                 .field("email")
-                .unique(),
+                .unique()
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         db.execute("testdb", &req)
             .await
             .expect("create unique index");
@@ -143,7 +157,7 @@ async fn drop_unique_index_via_catalog_resolution_if_exists() {
     //    correct (unique) index, NOT no-op as "existed: false".
     let removed = {
         let mut b = Batch::new();
-        b.id("di");
+        b.id(2);
         b.drop_index(
             "op",
             ddl::drop_index("idx_email", "users")
@@ -152,12 +166,12 @@ async fn drop_unique_index_via_catalog_resolution_if_exists() {
                 .build()
                 .expect("build op"),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         let resp = db
             .execute("testdb", &req)
             .await
             .expect("drop with if_exists");
-        resp.results["op"].records[0].get_value_bool("existed")
+        crate::helpers::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1)
     };
     assert_eq!(removed, Some(true), "IF EXISTS must report existed:true");
 
@@ -176,13 +190,21 @@ async fn drop_unique_index_via_catalog_resolution_if_exists() {
 #[tokio::test]
 async fn drop_regular_index_via_catalog_resolution_if_exists() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["score"]).await;
 
     // 1. Create a REGULAR (non-unique) index.
     {
         let mut b = Batch::new();
-        b.id("ci");
-        b.create_index("op", ddl::create_index("idx_score", "users").field("score"));
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
+        b.create_index(
+            "op",
+            ddl::create_index("idx_score", "users")
+                .field("score")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
+        );
+        let req = b.try_build().expect("batch request encoding");
         db.execute("testdb", &req)
             .await
             .expect("create regular index");
@@ -192,7 +214,7 @@ async fn drop_regular_index_via_catalog_resolution_if_exists() {
     //    correct (regular) index.
     let removed = {
         let mut b = Batch::new();
-        b.id("di");
+        b.id(2);
         b.drop_index(
             "op",
             ddl::drop_index("idx_score", "users")
@@ -201,12 +223,12 @@ async fn drop_regular_index_via_catalog_resolution_if_exists() {
                 .build()
                 .expect("build op"),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         let resp = db
             .execute("testdb", &req)
             .await
             .expect("drop with if_exists");
-        resp.results["op"].records[0].get_value_bool("existed")
+        crate::helpers::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1)
     };
     assert_eq!(removed, Some(true), "IF EXISTS must report existed:true");
 
@@ -225,18 +247,22 @@ async fn drop_regular_index_via_catalog_resolution_if_exists() {
 #[tokio::test]
 async fn ddl_op_kind_reflects_true_family_unique_index() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["phone"]).await;
 
     // 1. Create a UNIQUE index.
     {
         let mut b = Batch::new();
-        b.id("ci");
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
         b.create_index(
             "op",
             ddl::create_index("idx_phone", "users")
                 .field("phone")
-                .unique(),
+                .unique()
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         db.execute("testdb", &req)
             .await
             .expect("create unique index");
@@ -245,7 +271,7 @@ async fn ddl_op_kind_reflects_true_family_unique_index() {
     // 2. DROP INDEX and capture op_id.
     let op_id = {
         let mut b = Batch::new();
-        b.id("di");
+        b.id(2);
         b.drop_index(
             "op",
             ddl::drop_index("idx_phone", "users")
@@ -253,9 +279,9 @@ async fn ddl_op_kind_reflects_true_family_unique_index() {
                 .build()
                 .expect("build op"),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         let resp = db.execute("testdb", &req).await.expect("drop");
-        resp.results["op"].op_id.expect("op_id must be set")
+        resp.results[&OpSlot(0)].op_id.expect("op_id must be set")
     };
 
     // 3. Poll the op status via get_ddl_op_status and assert the logged
@@ -290,16 +316,21 @@ async fn ddl_op_kind_reflects_true_family_unique_index() {
 #[tokio::test]
 async fn ddl_op_kind_reflects_true_family_regular_index() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["address"]).await;
 
     // 1. Create a REGULAR (non-unique) index.
     {
         let mut b = Batch::new();
-        b.id("ci");
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
         b.create_index(
             "op",
-            ddl::create_index("idx_address", "users").field("address"),
+            ddl::create_index("idx_address", "users")
+                .field("address")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         db.execute("testdb", &req)
             .await
             .expect("create regular index");
@@ -308,7 +339,7 @@ async fn ddl_op_kind_reflects_true_family_regular_index() {
     // 2. DROP INDEX and capture op_id.
     let op_id = {
         let mut b = Batch::new();
-        b.id("di");
+        b.id(2);
         b.drop_index(
             "op",
             ddl::drop_index("idx_address", "users")
@@ -316,9 +347,9 @@ async fn ddl_op_kind_reflects_true_family_regular_index() {
                 .build()
                 .expect("build op"),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         let resp = db.execute("testdb", &req).await.expect("drop");
-        resp.results["op"].op_id.expect("op_id must be set")
+        resp.results[&OpSlot(0)].op_id.expect("op_id must be set")
     };
 
     // 3. Poll the op status and assert the logged kind is DropHashIndex
@@ -354,19 +385,23 @@ async fn ddl_op_kind_reflects_true_family_regular_index() {
 #[tokio::test]
 async fn ddl_op_kind_reflects_index2_family() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["name"]).await;
 
     // 1. Create an index2 (functional) backend.
     {
         let mut b = Batch::new();
-        b.id("ci");
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
         b.create_index(
             "op",
             ddl::create_index("func_idx", "users")
                 .field("name")
                 .index_type("functional")
-                .functional_op("lower"),
+                .functional_op("lower")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         db.execute("testdb", &req)
             .await
             .expect("create functional index");
@@ -375,7 +410,7 @@ async fn ddl_op_kind_reflects_index2_family() {
     // 2. DROP INDEX and capture op_id.
     let op_id = {
         let mut b = Batch::new();
-        b.id("di");
+        b.id(2);
         b.drop_index(
             "op",
             ddl::drop_index("func_idx", "users")
@@ -383,9 +418,9 @@ async fn ddl_op_kind_reflects_index2_family() {
                 .build()
                 .expect("build op"),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         let resp = db.execute("testdb", &req).await.expect("drop");
-        resp.results["op"].op_id.expect("op_id must be set")
+        resp.results[&OpSlot(0)].op_id.expect("op_id must be set")
     };
 
     // 3. Poll the op status and assert the logged kind is DropIndex2.
@@ -427,18 +462,23 @@ async fn ddl_op_kind_reflects_index2_family() {
 #[tokio::test]
 async fn drop_index_refuses_genuine_cross_family_collision() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["name"]).await;
 
     // 1. Create a REGULAR index named "shared_name" through the normal wire
     //    path (this alone is legitimate — #1010's preflight has nothing to
     //    object to yet).
     {
         let mut b = Batch::new();
-        b.id("ci");
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
         b.create_index(
             "op",
-            ddl::create_index("shared_name", "users").field("name"),
+            ddl::create_index("shared_name", "users")
+                .field("name")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
-        let req = b.to_request_via_msgpack().expect("batch request encoding");
+        let req = b.try_build().expect("batch request encoding");
         db.execute("testdb", &req)
             .await
             .expect("create regular index");
@@ -472,7 +512,7 @@ async fn drop_index_refuses_genuine_cross_family_collision() {
     //    cross_family_collision — not silently drop only the regular index
     //    and leave the illegally-registered sorted definition behind.
     let mut b = Batch::new();
-    b.id("di");
+    b.id(2);
     b.drop_index(
         "op",
         ddl::drop_index("shared_name", "users")
@@ -480,7 +520,7 @@ async fn drop_index_refuses_genuine_cross_family_collision() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let err = db.execute("testdb", &req).await.unwrap_err();
     assert_eq!(
         err.code(),
@@ -501,7 +541,7 @@ async fn drop_index_missing_without_if_exists_returns_error() {
     // DROP INDEX on a table that exists but has no such index, without
     // if_exists → must return an error, not a no-op.
     let mut b = Batch::new();
-    b.id("di");
+    b.id(2);
     b.drop_index(
         "op",
         ddl::drop_index("nonexistent_idx", "users")
@@ -509,7 +549,7 @@ async fn drop_index_missing_without_if_exists_returns_error() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let err = db.execute("testdb", &req).await.unwrap_err();
 
     assert_eq!(
@@ -530,7 +570,7 @@ async fn drop_index_missing_with_if_exists_returns_existed_false() {
     // DROP INDEX ... IF EXISTS on a missing index → must return
     // {"existed": false} instead of an error.
     let mut b = Batch::new();
-    b.id("di");
+    b.id(2);
     b.drop_index(
         "op",
         ddl::drop_index("nonexistent_idx", "users")
@@ -539,12 +579,12 @@ async fn drop_index_missing_with_if_exists_returns_existed_false() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let resp = db
         .execute("testdb", &req)
         .await
         .expect("DROP INDEX ... IF EXISTS should not error");
-    let existed = resp.results["op"].records[0].get_value_bool("existed");
+    let existed = crate::helpers::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1);
     assert_eq!(
         existed,
         Some(false),

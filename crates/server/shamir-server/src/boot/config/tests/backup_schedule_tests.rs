@@ -41,13 +41,25 @@ fn assert_invalid<T: std::fmt::Debug>(result: Result<T, ConfigError>, expected: 
     }
 }
 
+fn insert_value(text: &str, path: &str, value: &ktav::Value) -> String {
+    ktav::edit::insert_value(text, path, value)
+        .unwrap_or_else(|error| panic!("failed to insert ktav setting {path:?}: {error:?}"))
+}
+
+fn default_backup_value(retention: &str) -> ktav::Value {
+    ktav::parse(&format!(
+        "destination: backups\ninterval: 1m\n{retention}\n"
+    ))
+    .unwrap_or_else(|error| panic!("failed to build ktav setting \"backup\": {error:?}"))
+}
+
 #[test]
 fn omitted_backup_is_disabled_and_enabled_block_has_defaults() {
     let original: Config = ktav::from_str(EXAMPLE).unwrap();
     assert!(original.backup.is_none());
-    for retention in ["", "retention: {}\n"] {
-        let text =
-            format!("{EXAMPLE}\nbackup: {{\ndestination: backups\ninterval: 1m\n{retention}}}\n");
+    for retention in ["", "retention: {}"] {
+        let value = default_backup_value(retention);
+        let text = insert_value(EXAMPLE, "backup", &value);
         let parsed: Config = ktav::from_str(&text).unwrap();
         let schedule = parsed.backup.unwrap();
         assert_eq!(schedule.destination, Path::new("backups"));
@@ -66,10 +78,13 @@ fn ktav_accepts_custom_values_and_refuses_invalid_schema() {
         fs::write(&file, format!("{EXAMPLE}\nbackup: {{\n{block}\n}}\n")).unwrap();
         Config::from_file(&file)
     };
-    let mut config = parse(
-        "destination: copies\ninterval: 2h\nwindow: 22:00-06:00\nrun_on_start: true\nretention: {\nkeep_last: 3\n}",
+    let custom_backup_value = ktav::parse(
+        "destination: copies\ninterval: 2h\nwindow: 22:00-06:00\nrun_on_start: true\nretention: {\nkeep_last: 3\n}\n",
     )
     .unwrap();
+    let custom_text = insert_value(EXAMPLE, "backup", &custom_backup_value);
+    fs::write(&file, custom_text).unwrap();
+    let mut config = Config::from_file(&file).unwrap();
     let schedule = config.backup.as_mut().unwrap();
     assert_eq!(schedule.destination, Path::new("copies"));
     assert_eq!(schedule.interval, "2h");

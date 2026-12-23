@@ -6,7 +6,8 @@ use shamir_query_types::batch::BatchOp;
 use crate::batch::{IntoBatchOp, TryIntoBatchOp};
 use crate::write::BuilderError;
 
-/// Change a live table's history-retention policy. `repo` defaults to
+/// Change a live table's history-retention policy. The server stores it with
+/// the table; a replication follower keeps its own. `repo` defaults to
 /// `"main"`. Returns a builder (HMAC-gated, see [`SetRetention::hmac`]).
 pub fn set_retention(table: impl Into<String>, retention: Retention) -> SetRetention {
     SetRetention {
@@ -133,6 +134,7 @@ pub fn changes_since(from: u64) -> ChangesSince {
         from,
         repo: "main".to_owned(),
         limit: None,
+        incarnations: false,
     }
 }
 
@@ -141,6 +143,7 @@ pub struct ChangesSince {
     from: u64,
     repo: String,
     limit: Option<u64>,
+    incarnations: bool,
 }
 
 impl ChangesSince {
@@ -156,12 +159,20 @@ impl ChangesSince {
         self
     }
 
+    /// Ask for the table incarnation on every record change (needs a server
+    /// that knows the member).
+    pub fn incarnations(mut self) -> Self {
+        self.incarnations = true;
+        self
+    }
+
     /// Finalize into a [`BatchOp`].
     pub fn build(self) -> BatchOp {
         BatchOp::ChangesSince(ChangesSinceOp {
             changes_since: self.from,
             repo: self.repo,
             limit: self.limit,
+            incarnations: self.incarnations,
         })
     }
 }

@@ -20,7 +20,7 @@ impl ShamirDb {
         config: SystemStoreConfig,
         policy: DurabilityPolicy,
     ) -> DbResult<Self> {
-        Self::init_inner(config, EnvPolicy::default(), false, policy).await
+        Self::init_inner(config, EnvPolicy::default(), false, policy, false).await
     }
 
     pub(super) fn resolve_durability(policy: DurabilityPolicy) -> DbResult<DurabilityPolicy> {

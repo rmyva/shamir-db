@@ -13,12 +13,15 @@
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_types::read::OpSlot;
 use shamir_types::core::interner::TouchInd;
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
 use crate::engine::table::TableConfig;
 use crate::ShamirDb;
+
+use crate::shamir_db::dict_scope::field_scope;
 
 /// In-memory `ShamirDb` with `testdb` / `main` / `items`, plus a regular
 /// index and a sorted index BOTH named `"shared_name"` — seeded directly
@@ -83,7 +86,7 @@ async fn drop_index_refuses_pre_existing_cross_family_collision() {
             .build()
             .expect("valid DROP INDEX operation"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     let err = shamir
         .execute("testdb", &req)
@@ -203,13 +206,17 @@ async fn invalid_foreign_key_action_blocks_schema_rewrite_without_persisting() {
         .unwrap()
         .unwrap();
     let mut batch = Batch::new();
-    batch.id("remove");
+    batch.id(0);
+    let scope = field_scope(&db, "testdb", "main", &["first"]).await;
     batch.remove_schema_rule(
         "remove",
-        ddl::remove_schema_rule("items", ["first"]).repo("main"),
+        ddl::remove_schema_rule("items", ["first"])
+            .repo("main")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
     assert!(db
-        .execute("testdb", &batch.to_request_via_msgpack().unwrap())
+        .execute("testdb", &batch.try_build().unwrap())
         .await
         .is_err());
     let after = db
@@ -274,29 +281,43 @@ async fn rv_db_9257b8e1_removing_missing_rule_keeps_schema_version() {
     );
 
     let mut batch = Batch::new();
-    batch.id("remove");
+    batch.id(0);
+    let scope = field_scope(&shamir, "testdb", "main", &["does_not_exist"]).await;
     batch.remove_schema_rule(
         "remove",
-        ddl::remove_schema_rule("items", ["does_not_exist"]).repo("main"),
+        ddl::remove_schema_rule("items", ["does_not_exist"])
+            .repo("main")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    let request = batch
-        .to_request_via_msgpack()
-        .expect("batch request encoding");
+    let request = batch.try_build().expect("batch request encoding");
     let response = shamir.execute("testdb", &request).await.unwrap();
-    let result = &response.results["remove"];
+    let result = &response.results[&OpSlot(0)];
     let record = &result.records[0];
-    let crate::query::read::QueryRecord::Direct(record) = record else {
-        panic!("DDL result should be a direct record");
+    let crate::query::read::QueryRecord::TypedReply(dto) = record else {
+        panic!("remove_schema_rule payload should be a typed reply row, got {record:?}");
     };
+    let shamir_query_types::read::TypedReplyDto::SchemaReceipt(receipt) = &**dto else {
+        panic!("the typed reply is the schema receipt, got {dto:?}");
+    };
+    let shamir_query_types::read::receipts::SchemaReceiptDto::Mutation {
+        operation_tag,
+        receipt,
+    } = receipt
+    else {
+        panic!("remove_schema_rule is a schema mutation receipt, got {receipt:?}");
+    };
+    assert_eq!(*operation_tag, 54);
     assert_eq!(
-        record.get("removed").and_then(|value| value.as_bool()),
-        Some(false)
+        receipt.table, None,
+        "members absent from the reply stay omitted"
     );
+    assert_eq!(receipt.repo, None);
+    assert_eq!(receipt.ok, None);
+    assert_eq!(receipt.removed, Some(Some(false)));
     assert_eq!(
-        record
-            .get("schema_version")
-            .and_then(|value| value.as_i64()),
-        Some(0)
+        receipt.schema_version, 0,
+        "removed must be false and schema_version must be 0"
     );
 
     let schema = shamir

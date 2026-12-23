@@ -21,7 +21,7 @@ backslash-escaping bug creates a stray directory in the repo root
 otherwise):
 
 ```
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench -p shamir-engine --bench for_each_eval
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench -p shamir-engine --bench for_each_eval
 ```
 
 ## Context
@@ -65,7 +65,7 @@ it, copy and adapt.
 
 ## Verification (MANDATORY before you report done)
 
-- Run the bench: `CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo
+- Run the bench: `CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo
   bench -p shamir-engine --bench for_each_eval` and capture the REAL output
   numbers.
 - Write a doc-comment header in the bench file itself (mirror

@@ -1,6 +1,6 @@
 use wasm_encoder::{BlockType, Function, Ieee64, Instruction};
 
-use crate::back::emit::module::EmitError;
+use crate::back::emit::core::module::EmitError;
 use crate::back::ir::{ArithOp, CastOp, CmpOp, ValueKind};
 
 use super::control::EmitEnv;

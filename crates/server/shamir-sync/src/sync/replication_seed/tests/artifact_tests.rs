@@ -33,6 +33,39 @@ async fn fixture() -> ShamirDb {
     db
 }
 
+/// One committed row: an export refuses a repository nobody wrote to.
+#[cfg(unix)]
+async fn write_one_row(source: &ShamirDb) {
+    let repo = source.get_db("app").unwrap().get_repo("main").unwrap();
+    let table = repo.get_table("rows").await.unwrap();
+    let manager = repo.repo_interner().await.unwrap();
+    let payload = nested_payload(manager.get().await.unwrap());
+    table
+        .mvcc_store_for_test()
+        .unwrap()
+        .set_versioned_no_wait(RecordKey::from_slice(b"row"), payload.into())
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repository_nobody_wrote_to_is_not_exported() {
+    let source = fixture().await;
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("seed");
+    let error = export_open(&source, "app", "main", &out, 1024)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no committed write"), "{error}");
+    assert!(!out.exists());
+    write_one_row(&source).await;
+    export_open(&source, "app", "main", &out, 1024)
+        .await
+        .unwrap();
+}
+
 fn nested_payload(interner: &Interner) -> Vec<u8> {
     let outer = interner.touch_ind("outer").unwrap().into_key();
     let inner = interner.touch_ind("nested").unwrap().into_key();
@@ -109,6 +142,7 @@ async fn empty_tables_exact_keys_nested_bindings_and_tiny_chunks() {
 #[tokio::test]
 async fn verify_rejects_flip_missing_extra_and_interruption() {
     let source = fixture().await;
+    write_one_row(&source).await;
     let dir = TempDir::new().unwrap();
     let out = dir.path().join("seed");
     export_open(&source, "app", "main", &out, 1024)

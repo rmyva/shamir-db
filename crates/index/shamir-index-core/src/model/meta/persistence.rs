@@ -40,14 +40,26 @@
 //! such index returns the envelope to version 1. The flip from 1 to 2 with
 //! every FTS/functional descriptor marked `Building` is the durable commit
 //! point of the index2 migration ([`save_persisted_index2_metadata`]).
+//!
+//! # Codec generation (#2208)
+//!
+//! Every persisted payload here is `Postcard`: `_m.idx` under the `SDP1`
+//! envelope magic, the DROP/RENAME tombstones under their own four-byte
+//! magic. The previous generation's `bincode` bodies are refused with a
+//! typed error naming the export/import remedy — the alpha has no in-place
+//! upgrade path — and dispatch is always by the external magic, never by
+//! trying both decoders.
 
 use crate::descriptor::IndexDescriptor;
-use crate::{MetaEnvelope, MetaError};
+use crate::MetaEnvelope;
 use bytes::Bytes;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use shamir_storage::types::{KvOp, RecordKey, Store};
 use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
+use shamir_types::codecs::basic::postcard::{
+    from_bytes as decode_postcard, to_bytes as encode_postcard,
+};
 use shamir_types::types::record_id::RecordId;
 use std::sync::Arc;
 
@@ -168,20 +180,7 @@ pub async fn load_index2_metadata(
     Ok(Some((version, persisted)))
 }
 
-/// Decode the `__meta__/indexes` blob into the current [`PersistedIndexes`],
-/// with a forward-compat fallback for blobs written BEFORE the `state`
-/// field existed (F-50 Step 3a).
-///
-/// bincode 1.3.3 does NOT honour `#[serde(default)]` for a NEW trailing
-/// field — a pre-`state` blob fails to decode as the current shape with
-/// `io error: unexpected end of file` (proven by the F-50 Step 3a
-/// round-trip test, `tests/index_state_compat_tests.rs`). So the current
-/// shape is tried first; on a decode failure the pre-`state` shadow shape
-/// is tried and each descriptor is lifted to `state = Ready` (every
-/// pre-`state` persisted index was fully built — a `Building` index could
-/// never have been persisted before the `state` field existed). Any other
-/// failure (bad magic, unsupported envelope version, or a blob that
-/// decodes as NEITHER shape — genuine corruption) is surfaced as an error.
+/// Decode the `__meta__/indexes` blob into the current [`PersistedIndexes`].
 #[cfg(test)]
 pub(crate) fn decode_persisted_indexes(
     bytes: &[u8],
@@ -189,99 +188,31 @@ pub(crate) fn decode_persisted_indexes(
     decode_persisted_indexes_with_version(bytes).map(|(_, p)| p)
 }
 
+/// Decode the `__meta__/indexes` blob: one `SDP1` envelope
+/// (`[magic][version: u16][written_at_nanos: u64][Postcard payload]`) whose
+/// payload is the WHOLE record, so it is read through the EXACT door and any
+/// byte after the payload is a typed refusal. Payload schema versions 1 and 2
+/// are accepted (2 once an FTS/functional descriptor is persisted).
+///
+/// There is no forward-compat fallback for the pre-`state` descriptor shape
+/// any more (#2208): those blobs were written by the removed `SDB2` bincode
+/// generation, which the envelope refuses as `MetaError::OldFormat` before a
+/// single payload byte is looked at, and its `Display` carries the
+/// export/import remedy. Nothing is ever tried twice — dispatch is by the
+/// magic alone, because Postcard is positional too and a guessed decode of
+/// one generation's bytes under the other's schema silently misparses.
 pub(crate) fn decode_persisted_indexes_with_version(
     bytes: &[u8],
 ) -> Result<(u16, PersistedIndexes), shamir_storage::error::DbError> {
     let (version, mut persisted) =
-        match MetaEnvelope::<PersistedIndexes>::open_accepting(bytes, &[1, 2]) {
-            Ok((version, p)) => Ok((version, p)),
-            Err(MetaError::Decode(new_err)) => {
-                // Possible pre-`state` blob — try the legacy shadow shape.
-                match MetaEnvelope::<forward_compat::PersistedIndexesNoState>::open(bytes) {
-                    Ok(legacy) => {
-                        log::warn!(
-                            "index2 metadata: decoded with pre-`state` legacy fallback \
-                         ({} descriptor(s) lifted to state=Ready). \
-                         New-shape decode error: {}",
-                            legacy.descriptors.len(),
-                            new_err
-                        );
-                        Ok((1, PersistedIndexes::from(legacy)))
-                    }
-                    Err(legacy_err) => {
-                        // Decodes as neither shape — genuine corruption.
-                        Err(shamir_storage::error::DbError::Internal(format!(
-                            "index2 metadata decode failed (new shape: {new_err}; \
-                         legacy shape: {legacy_err})"
-                        )))
-                    }
-                }
-            }
-            Err(e) => Err(shamir_storage::error::DbError::Internal(e.to_string())),
-        }?;
+        MetaEnvelope::<PersistedIndexes>::open_accepting_exact(bytes, &[1, 2])
+            .map_err(|error| shamir_storage::error::DbError::Internal(error.to_string()))?;
     for descriptor in &mut persisted.descriptors {
         if let crate::kind::IndexKind::Vector(config) = &mut descriptor.kind {
             config.quantization = super::index_options::decode(&descriptor.options)?;
         }
     }
     Ok((version, persisted))
-}
-
-/// Pre-`state` on-disk shadow shapes used ONLY by the forward-compat
-/// fallback in [`load_index2_metadata`]. These mirror the exact field
-/// order/types of `IndexDescriptor`/`PersistedIndexes` as they existed
-/// BEFORE the `state: IndexState` field was added (F-50 Step 3a), so
-/// genuinely old on-disk bytes can be decoded and lifted to the current
-/// shape. Write-side always emits the current shape; these are read-only.
-mod forward_compat {
-    use crate::kind::IndexKind;
-    use serde::{Deserialize, Serialize};
-    use smallvec::SmallVec;
-
-    /// Pre-`state` `IndexDescriptor` shadow.
-    #[derive(Debug, Serialize, Deserialize)]
-    pub(in crate::persistence) struct IndexDescriptorNoState {
-        pub id: u32,
-        pub name: String,
-        pub name_interned: u64,
-        pub paths: SmallVec<[Vec<u64>; 2]>,
-        pub kind: IndexKind,
-        pub created_at_nanos: u64,
-        #[serde(default)]
-        pub options: Vec<u8>,
-    }
-
-    /// Pre-`state` `PersistedIndexes` shadow.
-    #[derive(Debug, Serialize, Deserialize)]
-    pub(in crate::persistence) struct PersistedIndexesNoState {
-        pub next_id: u32,
-        pub descriptors: Vec<IndexDescriptorNoState>,
-    }
-}
-
-impl From<forward_compat::PersistedIndexesNoState> for PersistedIndexes {
-    fn from(legacy: forward_compat::PersistedIndexesNoState) -> Self {
-        PersistedIndexes {
-            next_id: legacy.next_id,
-            descriptors: legacy
-                .descriptors
-                .into_iter()
-                .map(|d| IndexDescriptor {
-                    id: d.id,
-                    name: d.name,
-                    name_interned: d.name_interned,
-                    paths: d.paths,
-                    kind: d.kind,
-                    created_at_nanos: d.created_at_nanos,
-                    options: d.options,
-                    // Every pre-`state` persisted index was fully built;
-                    // a `Building` index could not have been persisted
-                    // before this field existed.
-                    state: crate::state::IndexState::default(),
-                })
-                .collect(),
-        }
-    }
 }
 
 // ============================================================================
@@ -479,10 +410,10 @@ pub async fn clear_identity_markers(
 // tombstoned id's name via persisted metadata) until the tombstone clears.
 //
 // Tombstone shape: `Vec<(u32, String, Option<String>)>` (descriptor id, index name, op_id)
-// serialized via bincode under `system:_m.idx.drop`. A separate key was chosen
-// (mirroring #959's `idx_drop`/`uidx_drop` and #972's `sidx_drop`) to avoid touching
-// `save_index2_metadata`/`load_index2_metadata`'s forward-compat fallback chain.
-// An absent key or empty vec means "no in-progress drops".
+// under `system:_m.idx.drop`. A separate key was chosen
+// (mirroring #959's `idx_drop`/`uidx_drop` and #972's `sidx_drop`) to keep
+// the tombstone out of `save_index2_metadata`/`load_index2_metadata`'s
+// decode path. An absent key or empty vec means "no in-progress drops".
 //
 // **CRITICAL** (the hard-won #959 collision lesson): `RecordId::system(name)`
 // truncates `name` to 12 bytes. The key `"_m.idx.drop"` (11 bytes, no
@@ -499,123 +430,111 @@ pub async fn clear_identity_markers(
 // 2. Use the name to write the correct DdlOpStatus
 // 3. Use the op_id to ensure clients can poll the exact operation they triggered
 //
-// #1204: the blob is now version-tagged: `[INDEX2_DROP_TOMBSTONE_VERSION |
-// bincode(Vec<(u32, String, Option<String>)>)]`, mirroring
-// `base_index::ddl_op_log::DDL_OP_LOG_VERSION`'s version-byte-prefix pattern
-// (fail closed on an unrecognized version byte, no silent misparse as the
-// current shape). See `decode_dropping_index2`'s doc for why the version
-// byte value (0x81, NOT 0x01) and the decode tier order were both chosen
-// deliberately, and for the explicit backward-compat decision (pre-#1051
-// bare `Vec<u32>` support dropped; pre-#1204 unversioned tuple-vec support
-// kept) reached for #1204.
+// #1204: the blob became version-tagged (`[0x81 | bincode(entries)]`).
+//
+// #2208: the body is `Postcard` and the tag is a four-byte magic,
+// `[INDEX2_DROP_TOMBSTONE_MAGIC | postcard(entries)]`. A four-byte magic is
+// the answer to #1204's own collision analysis: a ONE-byte version tag sits in
+// front of an unversioned list blob whose first byte is the element COUNT, so a
+// one-entry legacy blob (`0x01 ...`) was indistinguishable from a version tag —
+// which is why #1204 had to pick the high-bit `0x81`. Under a four-byte magic a
+// legacy blob cannot match the tag at all, so every pre-#2208 body (both the
+// #1204 `[0x81][bincode]` form and the pre-#1204 bare `bincode` form) is a
+// typed old-format refusal instead of a decode attempt, and no legacy decode
+// tier is needed.
 
-/// Version byte for the index2 DROP tombstone envelope (#1204).
+/// Outer magic of the current index2 DROP tombstone generation (#2208).
 ///
-/// Deliberately **0x81** (high bit set), NOT a small value like
-/// `base_index::ddl_op_log::DDL_OP_LOG_VERSION`'s `0x01`. `bincode`'s fixint
-/// `u64` length prefix puts the vector's element COUNT in the first
-/// (LE) byte, so an unversioned `bincode(Vec<..>)` blob with exactly one
-/// entry — the single most common non-empty on-disk state for this key —
-/// serializes with a leading byte of `0x01` (proven by
-/// `p1204_version_byte_does_not_collide_with_legacy_len_1_first_byte`).
-/// `ddl_op_log`'s key was "born versioned" (no unversioned data ever
-/// existed under it), so `0x01` is safe there; this key is NOT — a low
-/// version byte here would risk misreading a genuine one-entry legacy
-/// tombstone as a (garbage) versioned payload. `0x81` cannot collide with a
-/// legacy length-prefix byte unless >= 129 index2 DROPs are simultaneously
-/// in flight against one table, which cannot happen: every entry reaches
-/// `add_to_dropping_index2` only under that table's serialized DDL
-/// admission path.
-const INDEX2_DROP_TOMBSTONE_VERSION: u8 = 0x81;
+/// The tombstone is `[INDEX2_DROP_TOMBSTONE_MAGIC | postcard(entries)]`. The
+/// magic alone decides the format: there is no "try Postcard, then bincode"
+/// dispatch (design bincode-to-postcard §3), because both codecs are positional
+/// and a guessed decode of one generation's bytes under the other's schema
+/// silently misparses.
+const INDEX2_DROP_TOMBSTONE_MAGIC: [u8; 4] = *b"IDD1";
 
-/// Strict (reject-trailing-bytes) `bincode` decode of the tombstone entry
-/// list. `bincode::deserialize`'s top-level convenience function defaults
-/// to ALLOWING trailing bytes, which this key cannot afford: the
-/// version-byte disambiguation in `decode_dropping_index2` relies on a
-/// structurally-invalid decode attempt failing outright rather than
-/// silently succeeding against a truncated prefix of the wrong shape.
-fn strict_decode_dropping_entries(
+/// Outer magic of the current index2 RENAME tombstone generation (#2208).
+const INDEX2_RENAME_TOMBSTONE_MAGIC: [u8; 4] = *b"IDR1";
+
+/// Input ceiling for one tombstone blob, enforced by the strict Postcard helper
+/// BEFORE any decoding.
+///
+/// A tombstone only holds the DROP/RENAME operations in flight against one
+/// table's index2 family, and every entry reaches it under that table's
+/// serialized DDL admission path, so a handful of entries is the realistic
+/// range. The ceiling exists to refuse a hostile length prefix before the
+/// decoder can allocate from it; it is not a working-set estimate.
+const MAX_INDEX2_TOMBSTONE_BYTES: usize = 1024 * 1024;
+
+/// Encode one tombstone generation: `[magic | postcard(entries)]`.
+fn encode_tombstone<T>(
+    magic: &[u8; 4],
+    what: &str,
+    entries: &T,
+) -> Result<Bytes, shamir_storage::error::DbError>
+where
+    T: Serialize,
+{
+    let body = encode_postcard(entries).map_err(|error| {
+        shamir_storage::error::DbError::Codec(format!("{what} encode failed: {error}"))
+    })?;
+    let mut bytes = Vec::with_capacity(magic.len() + body.len());
+    bytes.extend_from_slice(magic);
+    bytes.extend_from_slice(&body);
+    Ok(Bytes::from(bytes))
+}
+
+/// Strict decode of one tombstone generation: the four-byte magic, then the
+/// whole Postcard entry list (trailing bytes are a typed refusal).
+///
+/// Any other prefix is an unsupported OLD format, refused with a typed error
+/// that names the remedy: the alpha has no in-place upgrade path, so data from
+/// a pre-#2208 binary is exported there and imported here. Nothing is guessed.
+fn decode_tombstone<T>(
+    magic: &[u8; 4],
+    what: &str,
     bytes: &[u8],
-) -> Result<Vec<(u32, String, Option<String>)>, bincode::Error> {
-    use bincode::Options;
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .reject_trailing_bytes()
-        .deserialize(bytes)
+) -> Result<T, shamir_storage::error::DbError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let Some(body) = bytes.strip_prefix(magic.as_slice()) else {
+        let shown = bytes.len().min(magic.len());
+        return Err(shamir_storage::error::DbError::Codec(format!(
+            "{what}: unsupported old tombstone format: expected the {magic:?} magic, got the \
+             first {shown} byte(s) {:?} (or fewer bytes than a magic); the bincode-era body is \
+             not decoded — export the data with the previous release and import it here",
+            &bytes[..shown]
+        )));
+    };
+    decode_postcard(body, MAX_INDEX2_TOMBSTONE_BYTES)
+        .map_err(|error| shamir_storage::error::DbError::Codec(format!("{what}: {error}")))
 }
 
 /// Encode the index2 DROP tombstone as
-/// `[INDEX2_DROP_TOMBSTONE_VERSION | bincode(entries)]`.
+/// `[INDEX2_DROP_TOMBSTONE_MAGIC | postcard(entries)]`.
 fn encode_dropping_index2(
     entries: &[(u32, String, Option<String>)],
 ) -> Result<Bytes, shamir_storage::error::DbError> {
-    let body = bincode::serialize(entries).map_err(|e| {
-        shamir_storage::error::DbError::Codec(format!("system:_m.idx.drop encode failed: {e}"))
-    })?;
-    let mut bytes = Vec::with_capacity(1 + body.len());
-    bytes.push(INDEX2_DROP_TOMBSTONE_VERSION);
-    bytes.extend_from_slice(&body);
-    Ok(Bytes::from(bytes))
+    encode_tombstone(&INDEX2_DROP_TOMBSTONE_MAGIC, "system:_m.idx.drop", &entries)
 }
 
 /// Decode the index2 DROP tombstone blob. An empty byte string decodes to
 /// an empty `Vec` ("no in-progress drops" — an absent key is handled by the
 /// caller before this is reached).
 ///
-/// #1204 decode strategy / explicit backward-compat decision:
-///   1. `[INDEX2_DROP_TOMBSTONE_VERSION | bincode(entries)]` — the current
-///      versioned format. Decoded strictly; a payload decode failure here
-///      is a genuine reported error, with NO further fallback attempted
-///      (falling through to tier 2 on a payload error would defeat the
-///      point of having a version byte at all).
-///   2. Otherwise: tried as the LEGACY, unversioned
-///      `bincode(Vec<(u32, String, Option<String>)>)` blob — the exact
-///      format every `add_to_dropping_index2`/`clear_from_dropping_index2`
-///      call wrote between #1051 and #1204. **Deliberately kept**: this is
-///      not a rare crash-window artifact — `clear_from_dropping_index2`
-///      never deletes the key, so EVERY table that has ever completed one
-///      index2 DROP has this exact unversioned empty-vec blob durably on
-///      disk today. Dropping this fallback would fail `TableManager::create`
-///      (table open, via `recover_index2_drops`) outright for every such
-///      table on the next restart.
-///   3. The bare pre-#1051 `Vec<u32>` shape (no name/op_id) is
-///      **intentionally NOT supported** as of #1204 (previously handled by
-///      a second fallback tier here). That shape could only be produced by
-///      a process that crashed mid-DROP on a pre-#1051 binary (before
-///      2026-08-09) and has never been reopened since — any reopen on a
-///      #1051-or-later binary already recovers and rewrites this key in the
-///      current shape. Bytes in that shape now fail closed with
-///      `DbError::Codec` (they are structurally too short to parse as tier
-///      2's tuple shape for any non-trivial entry count, so this is a clean
-///      error, not a silent misparse) rather than being silently
-///      resurrected with a synthesized empty name / `op_id: None`. See
-///      `p1051_old_format_index2_drop_tombstone_now_errors` for the
-///      before/after.
+/// Only `[INDEX2_DROP_TOMBSTONE_MAGIC | postcard(entries)]` decodes. Every
+/// pre-#2208 body — the #1204 `[0x81 | bincode(entries)]` form, the pre-#1204
+/// unversioned `bincode(Vec<(u32, String, Option<String>)>)` form, and the bare
+/// pre-#1051 `Vec<u32>` form — is an unsupported old format and is refused as
+/// `DbError::Codec` by the magic dispatch, never decoded (design
+/// bincode-to-postcard §3.1 removed every bincode durable decoder).
 fn decode_dropping_index2(
     bytes: &[u8],
 ) -> Result<Vec<(u32, String, Option<String>)>, shamir_storage::error::DbError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if bytes[0] == INDEX2_DROP_TOMBSTONE_VERSION {
-        return strict_decode_dropping_entries(&bytes[1..]).map_err(|e| {
-            shamir_storage::error::DbError::Codec(format!(
-                "system:_m.idx.drop: versioned ({INDEX2_DROP_TOMBSTONE_VERSION:#04x}) \
-                 payload decode failed: {e}"
-            ))
-        });
-    }
-    // Legacy tier: pre-#1204 unversioned Vec<(u32, String, Option<String>)>.
-    strict_decode_dropping_entries(bytes).map_err(|e| {
-        shamir_storage::error::DbError::Codec(format!(
-            "system:_m.idx.drop: first byte {:#04x} is not the current version \
-             ({INDEX2_DROP_TOMBSTONE_VERSION:#04x}) and the blob does not decode as the \
-             legacy unversioned Vec<(u32,String,Option<String>)> shape either \
-             (genuine corruption, an unsupported future format, or a pre-#1051 \
-             bare Vec<u32> blob — the latter is no longer supported as of #1204): {e}",
-            bytes[0]
-        ))
-    })
+    decode_tombstone(&INDEX2_DROP_TOMBSTONE_MAGIC, "system:_m.idx.drop", bytes)
 }
 
 /// System key for the index2 DROP tombstone (`Vec<(u32, String, Option<String>)>` of id + name + op_id).
@@ -627,8 +546,8 @@ fn meta_key_indexes_drop() -> RecordId {
 /// key is absent (`NotFound`) or contains an empty vec — both mean "no
 /// in-progress drops". Mirrors #972's `load_dropping_sorted`.
 ///
-/// See [`decode_dropping_index2`] for the #1204 version-byte decode
-/// strategy and the explicit backward-compat decision it documents.
+/// See [`decode_dropping_index2`] for the magic dispatch and the old-format
+/// refusal it documents.
 pub async fn load_dropping_index2(
     info_store: &Arc<dyn Store>,
 ) -> Result<Vec<(u32, String, Option<String>)>, shamir_storage::error::DbError> {
@@ -653,7 +572,8 @@ pub async fn load_dropping_index2(
 /// the caller does not have an op_id (e.g., a non-DDL path), and the tombstone entry
 /// will have `op_id = None` (backward compatible with pre-#1051 format).
 ///
-/// #1204: writes the version-tagged envelope (see [`encode_dropping_index2`]).
+/// #2208: writes `[INDEX2_DROP_TOMBSTONE_MAGIC | postcard(entries)]` (see
+/// [`encode_dropping_index2`]).
 pub async fn add_to_dropping_index2(
     id: u32,
     name: String,
@@ -675,11 +595,11 @@ pub async fn add_to_dropping_index2(
 /// `save_index2_metadata` (the reduced metadata must be durable first).
 /// Mirrors #972's `clear_from_dropping_sorted`.
 ///
-/// #1204: writes the version-tagged envelope (see [`encode_dropping_index2`]),
-/// same as [`add_to_dropping_index2`] — both write paths (and the
-/// recovery-clear loop in `shamir-engine`'s `recover_index2_drops`, which
-/// now calls this fn directly instead of hand-rolling a raw write) must
-/// agree on the wire format.
+/// #2208: writes `[INDEX2_DROP_TOMBSTONE_MAGIC | postcard(entries)]` (see
+/// [`encode_dropping_index2`]), same as [`add_to_dropping_index2`] — both write
+/// paths (and the recovery-clear loop in `shamir-engine`'s
+/// `recover_index2_drops`, which now calls this fn directly instead of
+/// hand-rolling a raw write) must agree on the wire format.
 pub async fn clear_from_dropping_index2(
     id: u32,
     info_store: &Arc<dyn Store>,
@@ -707,13 +627,13 @@ pub async fn clear_from_dropping_index2(
 // DROP tombstone closes drop_index2's sweep→persist window.
 //
 // Tombstone shape: `Vec<(u32, String, String, Option<String>)>` (descriptor
-// id, old name, new name, op_id) serialized via bincode under a dedicated
-// key, so it never touches `save_index2_metadata`/`load_index2_metadata`'s
-// forward-compat decode chain.
+// id, old name, new name, op_id) under a dedicated key, so it never touches
+// `save_index2_metadata`/`load_index2_metadata`'s decode path.
 //
-// This is a BRAND NEW key as of #1066 — there is no legacy on-disk format to
-// fall back to (unlike the DROP tombstone's `Vec<u32>` pre-#1051 fallback),
-// so `load_renaming_index2` decodes directly with no shadow-shape branch.
+// This key is new as of #1066, so the only bodies ever written before #2208
+// were bare bincode lists; those are now an unsupported old format (see
+// [`decode_tombstone`]), and `load_renaming_index2` has no shadow-shape
+// branch to fall back to.
 //
 // **CRITICAL** (the #959 collision lesson, re-verified here):
 // `RecordId::system(name)` truncates `name` to 12 bytes. The key
@@ -737,9 +657,10 @@ fn meta_key_indexes_rename() -> RecordId {
 
 /// Load the persisted index2 RENAME tombstone. Returns an empty `Vec` if the
 /// key is absent (`NotFound`) or contains an empty vec — both mean "no
-/// in-progress renames". Mirrors `load_dropping_index2`, but this key is new
-/// as of #1066 — there is no legacy format to fall back to, so a decode
-/// failure is a genuine error rather than a fallback trigger.
+/// in-progress renames". Mirrors `load_dropping_index2`.
+///
+/// Only `[INDEX2_RENAME_TOMBSTONE_MAGIC | postcard(entries)]` decodes; every
+/// pre-#2208 bare bincode list is a typed unsupported-old-format refusal.
 pub async fn load_renaming_index2(
     info_store: &Arc<dyn Store>,
 ) -> Result<Vec<(u32, String, String, Option<String>)>, shamir_storage::error::DbError> {
@@ -749,13 +670,7 @@ pub async fn load_renaming_index2(
             if bytes.is_empty() {
                 return Ok(Vec::new());
             }
-            bincode::deserialize::<Vec<(u32, String, String, Option<String>)>>(&bytes).map_err(
-                |e| {
-                    shamir_storage::error::DbError::Codec(format!(
-                        "system:_m.idx.ren decode failed: {e}"
-                    ))
-                },
-            )
+            decode_tombstone(&INDEX2_RENAME_TOMBSTONE_MAGIC, "system:_m.idx.ren", &bytes)
         }
         Err(shamir_storage::error::DbError::NotFound(_)) => Ok(Vec::new()),
         Err(e) => Err(e),
@@ -785,9 +700,12 @@ pub async fn add_to_renaming_index2(
         current.push((id, old_name, new_name, op_id));
     }
     let key = meta_key_indexes_rename().to_bytes();
-    let bytes = bincode::serialize(&current)
-        .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
-    info_store.set(key.into(), Bytes::from(bytes)).await?;
+    let bytes = encode_tombstone(
+        &INDEX2_RENAME_TOMBSTONE_MAGIC,
+        "system:_m.idx.ren",
+        &current,
+    )?;
+    info_store.set(key.into(), bytes).await?;
     Ok(())
 }
 
@@ -803,9 +721,12 @@ pub async fn clear_from_renaming_index2(
     let mut current = load_renaming_index2(info_store).await?;
     current.retain(|&(existing_id, ..)| existing_id != id);
     let key = meta_key_indexes_rename().to_bytes();
-    let bytes = bincode::serialize(&current)
-        .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))?;
-    info_store.set(key.into(), Bytes::from(bytes)).await?;
+    let bytes = encode_tombstone(
+        &INDEX2_RENAME_TOMBSTONE_MAGIC,
+        "system:_m.idx.ren",
+        &current,
+    )?;
+    info_store.set(key.into(), bytes).await?;
     Ok(())
 }
 

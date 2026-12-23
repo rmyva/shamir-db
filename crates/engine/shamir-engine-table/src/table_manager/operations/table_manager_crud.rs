@@ -1,5 +1,7 @@
 use bytes::Bytes;
+use futures::StreamExt;
 use shamir_collections::TFxSet;
+use shamir_engine_repo::RepoWritePermit;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::RecordKey;
 use shamir_types::types::record_id::RecordId;
@@ -9,6 +11,8 @@ use crate::table_manager::TableManager;
 #[cfg(any(test, feature = "test-util"))]
 use crate::TEST_READ_ONE_TX_BYTES_FAILURE;
 use shamir_index::base_index::index_definition::IndexDefinition;
+use shamir_index::base_index::write_barrier_flags::REGULAR_INDEX_CREATE;
+use shamir_tunables::store_defaults::FULL_SCAN_BATCH;
 
 impl TableManager {
     pub(crate) fn ensure_repo_readable(&self) -> DbResult<()> {
@@ -685,10 +689,103 @@ impl TableManager {
         Ok((created, version))
     }
 
-    /// Count records (uses stored counter for O(1) performance)
+    /// Number of records: O(1) from the counter. A counter that is not exact
+    /// (see `RecordCounter`) is counted once first; writes to the table wait
+    /// for that scan.
     pub async fn count(&self) -> DbResult<usize> {
         self.ensure_repo_readable()?;
+        if !self.counter.is_exact().await? {
+            return Box::pin(self.count_once()).await;
+        }
         Ok(self.counter.get().await? as usize)
+    }
+
+    /// Never waits for DDL (the caller may hold what that wait would need):
+    /// while DDL runs, scan and keep nothing.
+    async fn count_once(&self) -> DbResult<usize> {
+        if self.ensure_attached().is_ok() {
+            if let Some(permit) = self.write_domain.try_admit() {
+                if let Ok(admission) = self.ddl_admission.clone().try_lock_owned() {
+                    let _barrier = self
+                        .raise_write_barrier(REGULAR_INDEX_CREATE, admission)
+                        .await;
+                    return Ok(self.settle_count(&permit).await? as usize);
+                }
+            }
+        }
+        Ok(self.live_rows(u64::MAX).await? as usize)
+    }
+
+    /// [`count`](Self::count) for a caller that holds repository admission.
+    pub async fn count_admitted(&self, permit: &RepoWritePermit) -> DbResult<u64> {
+        if self.counter.is_exact().await? {
+            return self.counter.get().await;
+        }
+        Box::pin(async {
+            let _barrier = self
+                .begin_write_barrier_admitted(REGULAR_INDEX_CREATE, permit)
+                .await;
+            self.settle_count(permit).await
+        })
+        .await
+    }
+
+    /// Writers must be held out.
+    async fn settle_count(&self, permit: &RepoWritePermit) -> DbResult<u64> {
+        if !self.counter.is_exact().await? {
+            let rows = self.live_rows(u64::MAX).await?;
+            self.counter.set_to_admitted(rows, permit).await?;
+        }
+        self.counter.get().await
+    }
+
+    /// Records in the newest applied state, stopping once `limit` is reached.
+    async fn live_rows(&self, limit: u64) -> DbResult<u64> {
+        let mut rows = 0u64;
+        if let Some(mvcc) = self.mvcc_store_ref() {
+            let stream = mvcc.snapshot_stream(FULL_SCAN_BATCH, u64::MAX);
+            futures::pin_mut!(stream);
+            while rows < limit {
+                let Some(batch) = stream.next().await else {
+                    break;
+                };
+                rows += batch?.len() as u64;
+            }
+        } else {
+            let mut stream = self.table.data_store().iter_stream(FULL_SCAN_BATCH);
+            while rows < limit {
+                let Some(batch) = stream.next().await else {
+                    break;
+                };
+                rows += batch?.len() as u64;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Whether the table holds no record, read from the records themselves: a
+    /// proof must not rest on the counter. Writers must be held out.
+    pub async fn is_proven_empty(&self) -> DbResult<bool> {
+        self.ensure_repo_readable()?;
+        if self.counter.is_exact().await? && self.counter.get().await? != 0 {
+            return Ok(false);
+        }
+        Ok(self.live_rows(1).await? == 0)
+    }
+
+    /// Run at table open, before any writer has the manager: an empty table
+    /// counts zero. Best-effort, a failure leaves the count to `count`.
+    pub async fn settle_count_at_open(&self) {
+        if !self.write_domain.count_probe_allowed() {
+            return;
+        }
+        if let Ok(false) = self.counter.is_exact().await {
+            if let Ok(0) = self.live_rows(1).await {
+                if let Err(e) = self.counter.assume_exact(0).await {
+                    log::warn!("table '{}': cannot settle its count: {e}", self.name);
+                }
+            }
+        }
     }
 
     /// Get a record by RecordId

@@ -68,17 +68,21 @@ fn migration_set_requires_contiguous_input_order_unique_ids_and_ordinals() {
 #[test]
 fn nested_schema_expressions_are_rejected_and_server_computed_flags_are_ignored() {
     let schema = vec![crate::admin::types::FieldRuleDto {
-        path: vec!["x".to_owned()],
+        path: crate::read::IdPath::new(vec![crate::read::FieldId::new(1).unwrap()]).unwrap(),
         r#type: "int".to_owned(),
         constraints: crate::admin::types::ConstraintsDto {
-            default: Some(crate::filter::FilterValue::field_ref("other")),
+            default: Some(crate::filter::FilterValue::field_ref(
+                crate::read::FieldTarget::Source(
+                    crate::read::IdPath::new(vec![crate::read::FieldId::new(1).unwrap()]).unwrap(),
+                ),
+            )),
             ..Default::default()
         },
         keyset_safe: false,
     }];
     assert!(validate_schema_rules(&schema).is_err());
     let schema = vec![crate::admin::types::FieldRuleDto {
-        path: vec!["x".to_owned()],
+        path: crate::read::IdPath::new(vec![crate::read::FieldId::new(1).unwrap()]).unwrap(),
         r#type: "int".to_owned(),
         constraints: Default::default(),
         keyset_safe: true,
@@ -151,6 +155,31 @@ fn dependency_names_must_be_unique_and_nonempty() {
 }
 
 #[test]
+fn schema_default_nesting_is_bounded_at_64() {
+    let refused = |levels: usize| {
+        let default = (0..levels).fold(crate::filter::FilterValue::Int(1), |inner, _| {
+            crate::filter::FilterValue::Array(vec![inner])
+        });
+        validate_schema_rules(&[crate::admin::types::FieldRuleDto {
+            path: crate::read::IdPath::new(vec![crate::read::FieldId::new(1).unwrap()]).unwrap(),
+            r#type: "list".to_owned(),
+            constraints: crate::admin::types::ConstraintsDto {
+                default: Some(default),
+                ..Default::default()
+            },
+            keyset_safe: false,
+        }])
+        .err()
+    };
+    assert_eq!(refused(63), None);
+    assert_eq!(refused(64), None);
+    assert_eq!(
+        refused(65),
+        Some(SchemaMigrationError::NestingTooDeep { limit: 64 })
+    );
+}
+
+#[test]
 fn query_value_literals_are_bounded() {
     let value = QueryValue::List(vec![QueryValue::Str("x".to_owned())]);
     assert!(validate_query_value(&value, 0).is_ok());
@@ -159,12 +188,14 @@ fn query_value_literals_are_bounded() {
 fn create_index(
     index_type: Option<&str>,
     functional_op: Option<&str>,
-    functional_args: Option<Vec<QueryValue>>,
+    functional_args: Option<Vec<crate::ops::write::DVal>>,
 ) -> SchemaMigrationOp {
     SchemaMigrationOp::CreateIndex(Box::new(crate::admin::types::CreateIndexOp {
         create_index: "items_by_label".to_owned(),
         table: "items".to_owned(),
-        fields: vec![vec!["label".to_owned()]],
+        fields: vec![
+            crate::read::IdPath::new(vec![crate::read::FieldId::new(1).unwrap()]).unwrap(),
+        ],
         unique: false,
         sorted: false,
         repo: "main".to_owned(),
@@ -214,7 +245,9 @@ fn functional_index_requires_an_explicit_builtin_operation() {
 fn functional_args_are_refused_even_when_empty() {
     for functional_args in [
         Some(Vec::new()),
-        Some(vec![QueryValue::List(vec![QueryValue::Int(1)])]),
+        Some(vec![crate::ops::write::DVal::Array(vec![
+            crate::ops::write::DVal::Int(1),
+        ])]),
     ] {
         let operation = create_index(Some("functional"), Some("lower"), functional_args);
         assert_eq!(

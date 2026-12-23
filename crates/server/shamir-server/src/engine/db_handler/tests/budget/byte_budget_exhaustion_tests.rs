@@ -16,6 +16,7 @@ use std::time::Duration;
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::conn_services::ConnectionServices;
+use shamir_connect::server::dispatch::RequestHandler;
 use shamir_connect::server::session::{Session, SessionPermissions};
 
 use shamir_db::access::{principal64, Actor};
@@ -24,12 +25,15 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
+use shamir_query_types::read::{FieldId, ScopeTable};
 
 use crate::byte_budget::{run_with_guard_slot, take_stashed_guard, ByteBudget, ByteBudgetGuard};
 use crate::db_handler::config::QueryLimitsCap;
+use crate::db_handler::execute::ExecuteCtx;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
@@ -88,22 +92,25 @@ async fn build_handler(
     // Seed rows through the handler path (execute) so table state is
     // identical to how a real client would populate it.
     let padding = "x".repeat(256);
+    let (dict, scope) = seed_dict_and_scope(&shamir, &["id", "pad"]).await;
     let mut b = Batch::new();
+    b.scopes([scope]);
     for i in 0..n_rows {
-        b.insert(
+        b.try_insert(
             format!("i{i}"),
             insert("items").row(doc! { "id" => format!("k{i}"), "pad" => padding.clone() }),
-        );
+            &dict,
+        )
+        .expect("seed insert registers");
     }
     let session = alice_session();
     let conn = ConnectionServices::without_push(0);
     let resp = seed_handler
-        .execute(
-            &session,
+        .execute_with_rid(
+            &ExecuteCtx::new(&session, &conn, None),
             CURRENT_QUERY_LANG_VERSION,
             "app",
             b.build(),
-            &conn,
         )
         .await;
     assert!(
@@ -115,32 +122,54 @@ async fn build_handler(
         .with_byte_budget(byte_budget)
 }
 
-fn select_all_batch() -> shamir_query_builder::BatchRequest {
+async fn select_all_batch(handler: &ShamirDbHandler) -> shamir_query_builder::BatchRequest {
     let mut b = Batch::new();
-    b.query("r1", Query::from("items"));
+    b.scopes([main_scope(handler).await]);
+    b.try_query("r1", Query::from("items"))
+        .expect("query registers");
     b.build()
 }
+/// Live `app.main` scope fence for the fixture repo (public fixture path:
+/// write admission + dictionary incarnation, mirrors
+/// `shamir-db/tests/rename_repo_e2e/scope_util.rs`).
+async fn main_scope(handler: &ShamirDbHandler) -> ScopeTable {
+    let db = handler.db().get_db("app").expect("db exists");
+    let instance = db.get_repo("main").expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    }
+}
 
-/// Run `handler.execute(..)` for a SELECT-all batch, scoped exactly like a
-/// real dispatch task (`run_with_guard_slot` + `take_stashed_guard`
-/// immediately after). Returns the response plus whatever guard `execute`
-/// stashed for it (`None` when the budget is unbounded).
+/// Run the raw numeric wire handler for a SELECT-all batch, scoped like a
+/// dispatch task. Returns the response plus its writer reservation.
 async fn execute_select_with_guard(
     handler: &ShamirDbHandler,
 ) -> (DbResponse, Option<ByteBudgetGuard>) {
+    let req = shamir_query_types::wire::DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: "app".to_string(),
+        batch: select_all_batch(handler).await,
+    };
+    let req_bytes = shamir_query_types::wire::codec::wire_encode(&req).expect("encode request");
     let session = alice_session();
     let conn = ConnectionServices::without_push(0);
     run_with_guard_slot(async {
-        let resp = handler
-            .execute(
-                &session,
-                CURRENT_QUERY_LANG_VERSION,
-                "app",
-                select_all_batch(),
-                &conn,
-            )
-            .await;
-        (resp, take_stashed_guard())
+        let reply = handler
+            .handle(&session, &req_bytes, &conn)
+            .await
+            .expect("handle");
+        let response = shamir_query_types::wire::codec::wire_decode(&reply).expect("decode reply");
+        (response, take_stashed_guard())
     })
     .await
 }
@@ -153,19 +182,22 @@ async fn measure_one_response_size(n_rows: usize) -> usize {
     let handler = build_handler(n_rows, ByteBudget::unbounded(), QueryLimitsCap::UNLIMITED).await;
     let session = alice_session();
     let conn = ConnectionServices::without_push(0);
-    let resp = handler
-        .execute(
-            &session,
-            CURRENT_QUERY_LANG_VERSION,
-            "app",
-            select_all_batch(),
-            &conn,
-        )
-        .await;
-    match resp {
-        DbResponse::Batch { response } => {
-            rmp_serde::to_vec_named(&response).expect("serialize").len()
-        }
+    let request = shamir_query_types::wire::DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: "app".into(),
+        batch: select_all_batch(&handler).await,
+    };
+    let req_bytes = shamir_query_types::wire::codec::wire_encode(&request).expect("encode request");
+    let response_bytes = handler
+        .handle(&session, &req_bytes, &conn)
+        .await
+        .expect("handle request");
+    let response: DbResponse =
+        shamir_query_types::wire::codec::wire_decode(&response_bytes).expect("decode reply");
+    // The charge is the measured reply bytes themselves: re-encoding the
+    // decoded value can differ in size, so the handler output is the measure.
+    match response {
+        DbResponse::Batch { .. } => response_bytes.len(),
         other => panic!("expected DbResponse::Batch, got {other:?}"),
     }
 }
@@ -284,7 +316,9 @@ async fn release_on_simulated_write_error_recovers_budget() {
     let (resp, guard) = execute_select_with_guard(&handler).await;
     assert!(matches!(resp, DbResponse::Batch { .. }));
     let guard = guard.expect("bounded budget must stash a guard");
-    assert!(budget.used() >= one_response);
+    // The reply carries `execution_time_us` as a variable-width integer, so two
+    // runs of the same query differ by at most 8 bytes (fixint 1 .. u64 9).
+    assert!(budget.used() + 8 >= one_response);
 
     // Simulate the writer task's error path: `connection::request_loop`'s
     // writer drops `budget_guard` unconditionally after
@@ -305,4 +339,41 @@ async fn release_on_simulated_write_error_recovers_budget() {
     let (resp2, guard2) = execute_select_with_guard(&handler).await;
     assert!(matches!(resp2, DbResponse::Batch { .. }));
     drop(guard2);
+}
+
+/// Touch the fixture fields in the live repo interner (public fixture path,
+/// mirrors `shamir-db/tests/rename_repo_e2e/scope_util.rs`) and mint the
+/// write-admission scope fence. The returned dictionary carries the LIVE
+/// field ids, so op lowering matches the interner exactly.
+async fn seed_dict_and_scope(
+    shamir: &ShamirDb,
+    fields: &[&str],
+) -> (LocalFieldDictionary, ScopeTable) {
+    let db = shamir.get_db("app").expect("db exists");
+    let instance = db.get_repo("main").expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (dict, scope)
 }

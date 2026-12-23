@@ -16,18 +16,16 @@ use crate::subscriptions::deliver_cache::{
     deliver_cache_evict_up_to, deliver_cache_get, deliver_cache_insert,
 };
 
-/// Fixed db_id for the decode-cache depth probe — the key now carries a db
-/// dimension (cross-db collision fix); a constant keeps this single-db probe
-/// unchanged.
+/// The repository instance the decode-cache depth probe keys by.
 const DB: u64 = 0xD2;
 
 /// Count survivors by probing `cache_get` for all entries in [lo_cv..=hi_cv].
 /// O(range * changes_per_commit) — fine for a measurement probe.
-fn decode_survivors(repo: &str, lo_cv: u64, hi_cv: u64, changes_per_commit: usize) -> usize {
+fn decode_survivors(lo_cv: u64, hi_cv: u64, changes_per_commit: usize) -> usize {
     let mut count = 0;
     for cv in lo_cv..=hi_cv {
         for idx in 0..changes_per_commit {
-            if cache_get(DB, repo, cv, idx).is_some() {
+            if cache_get(DB, cv, idx).is_some() {
                 count += 1;
             }
         }
@@ -35,18 +33,12 @@ fn decode_survivors(repo: &str, lo_cv: u64, hi_cv: u64, changes_per_commit: usiz
     count
 }
 
-fn deliver_survivors(
-    db_id: u64,
-    repo: &str,
-    lo_cv: u64,
-    hi_cv: u64,
-    changes_per_commit: usize,
-) -> usize {
+fn deliver_survivors(db_id: u64, lo_cv: u64, hi_cv: u64, changes_per_commit: usize) -> usize {
     let mut count = 0;
     for cv in lo_cv..=hi_cv {
         for idx in 0..changes_per_commit {
             for mode in [0u8, 1u8] {
-                if deliver_cache_get(db_id, repo, cv, idx, mode).is_some() {
+                if deliver_cache_get(db_id, cv, idx, mode, 0).is_some() {
                     count += 1;
                 }
             }
@@ -64,9 +56,6 @@ fn deliver_survivors(
 /// commits.
 #[test]
 fn probe_decode_cache_depth_healthy_consumer() {
-    // Use a unique repo to avoid cross-test pollution on the global cache.
-    let repo = format!("depth_probe_decode_{}", std::process::id());
-
     let commits = 1000u64;
     let changes_per_commit = 3usize;
     let consumer_lag = 5u64; // evict every 5 commits
@@ -77,7 +66,7 @@ fn probe_decode_cache_depth_healthy_consumer() {
 
     for cv in 1..=commits {
         for idx in 0..changes_per_commit {
-            cache_insert(DB, &repo, cv, idx, None);
+            cache_insert(DB, cv, idx, None);
         }
 
         // Consumer evicts every `consumer_lag` commits.
@@ -90,7 +79,7 @@ fn probe_decode_cache_depth_healthy_consumer() {
         if cv % 100 == 0 || cv <= 20 {
             // Count live entries: from (last_evicted+1) to cv.
             let lo = last_evicted + 1;
-            let d = decode_survivors(&repo, lo, cv, changes_per_commit);
+            let d = decode_survivors(lo, cv, changes_per_commit);
             if d > peak {
                 peak = d;
             }
@@ -100,7 +89,7 @@ fn probe_decode_cache_depth_healthy_consumer() {
 
     // Final eviction — consumer catches up.
     cache_evict_up_to(commits);
-    let final_depth = decode_survivors(&repo, 1, commits, changes_per_commit);
+    let final_depth = decode_survivors(1, commits, changes_per_commit);
 
     eprintln!(
         "STAGE0_CACHE_PROBE decode: commits={commits} changes_per_commit={changes_per_commit} \
@@ -121,7 +110,6 @@ fn probe_decode_cache_depth_healthy_consumer() {
 /// Same probe for the deliver cache.
 #[test]
 fn probe_deliver_cache_depth_healthy_consumer() {
-    let repo = format!("depth_probe_deliver_{}", std::process::id());
     let db_id: u64 = 0xDEAD_CAFE;
 
     let commits = 1000u64;
@@ -135,7 +123,7 @@ fn probe_deliver_cache_depth_healthy_consumer() {
     for cv in 1..=commits {
         for idx in 0..changes_per_commit {
             for &mode in &[0u8, 1u8] {
-                deliver_cache_insert(db_id, &repo, cv, idx, mode, vec![cv as u8]);
+                deliver_cache_insert(db_id, cv, idx, mode, 0, vec![cv as u8]);
             }
         }
 
@@ -147,7 +135,7 @@ fn probe_deliver_cache_depth_healthy_consumer() {
 
         if cv % 100 == 0 || cv <= 20 {
             let lo = last_evicted + 1;
-            let d = deliver_survivors(db_id, &repo, lo, cv, changes_per_commit);
+            let d = deliver_survivors(db_id, lo, cv, changes_per_commit);
             if d > peak {
                 peak = d;
             }
@@ -156,7 +144,7 @@ fn probe_deliver_cache_depth_healthy_consumer() {
     }
 
     deliver_cache_evict_up_to(commits);
-    let final_depth = deliver_survivors(db_id, &repo, 1, commits, changes_per_commit);
+    let final_depth = deliver_survivors(db_id, 1, commits, changes_per_commit);
 
     eprintln!(
         "STAGE0_CACHE_PROBE deliver: commits={commits} changes_per_commit={changes_per_commit} \

@@ -45,7 +45,7 @@ fn one_op(op: impl shamir_query_builder::batch::IntoBatchOp) -> BatchRequest {
     let mut b = Batch::new();
     b.id(1);
     b.op("op", op);
-    b.to_request_via_msgpack().expect("batch request encoding")
+    b.try_build().expect("batch request encoding")
 }
 
 // ===========================================================================
@@ -632,6 +632,60 @@ async fn create_user_server_busy_error_propagates_from_port() {
             .contains("directory is temporarily saturated"),
         "the port's message must be preserved in the propagated error: {err}"
     );
+}
+
+/// A directory that refuses every write as busy, as at shutdown.
+struct BusyWritePort;
+
+#[async_trait]
+impl UserAdminPort for BusyWritePort {
+    async fn create_user(
+        &self,
+        _name: &str,
+        _password: &str,
+        _roles: Vec<String>,
+        _database: Option<String>,
+    ) -> Result<[u8; 16], PortError> {
+        Err(PortError::server_busy("the server is shutting down"))
+    }
+    async fn drop_user(&self, _name: &str) -> Result<bool, PortError> {
+        Err(PortError::server_busy("the server is shutting down"))
+    }
+    async fn grant_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
+        Err(PortError::server_busy("the server is shutting down"))
+    }
+    async fn revoke_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
+        Err(PortError::server_busy("the server is shutting down"))
+    }
+    async fn set_superuser(&self, _user: &str, _on: bool) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_busy_directory_is_server_busy_for_every_user_write() {
+    let shamir = setup()
+        .await
+        .with_user_admin_port(Arc::new(BusyWritePort) as Arc<dyn UserAdminPort>);
+    let requests = [
+        one_op(ddl::drop_user("bob").hmac("dummy").build().unwrap()),
+        one_op(
+            ddl::grant_role("analyst", "bob")
+                .hmac("dummy")
+                .build()
+                .unwrap(),
+        ),
+        one_op(
+            ddl::revoke_role("analyst", "bob")
+                .hmac("dummy")
+                .build()
+                .unwrap(),
+        ),
+    ];
+    for request in &requests {
+        let error = shamir.execute("testdb", request).await.unwrap_err();
+        assert_eq!(error.code(), Some("server_busy"), "{error}");
+    }
 }
 
 // ===========================================================================

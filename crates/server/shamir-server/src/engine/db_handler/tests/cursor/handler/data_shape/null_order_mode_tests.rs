@@ -1,7 +1,7 @@
 //! CR-D2 (#783) Null/missing ORDER BY value tests: null/missing/NaN
 //! ORDER BY columns must fall back to offset mode without losing rows.
 
-use shamir_query_types::read::{OrderBy, ReadQuery};
+use shamir_query_types::read::ReadQuery;
 use std::sync::Arc;
 
 use shamir_db::access::{principal64, Actor};
@@ -12,14 +12,59 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
+use shamir_query_builder::Query;
 use shamir_query_types::filter::FilterValue;
 use shamir_query_types::wire::DbResponse;
+use shamir_tx::IsolationLevel;
+use shamir_types::codecs::interned::query_value_to_inner;
+use shamir_types::types::common::new_map;
+use shamir_types::types::value::QueryValue;
 
 use crate::cursor_registry::PaginationMode;
 use crate::db_handler::config::CursorLimitsCap;
 use crate::db_handler::handler::ShamirDbHandler;
 
 use super::super::common::*;
+
+/// Store NaN-scored rows below the write path, which refuses them: rows
+/// written before that refusal are still on disk.
+async fn insert_nan_rows(shamir: &ShamirDb, seqs: std::ops::Range<i64>) {
+    let db = shamir.get_db("app").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let table = shamir
+        .get_table("app", "main", "items")
+        .await
+        .expect("get_table");
+    let names = repo.repo_interner().await.expect("repo interner");
+    let interner = names.get().await.expect("interner");
+    let (mut tx, snapshot) = repo
+        .begin_tx(IsolationLevel::Snapshot)
+        .await
+        .expect("begin_tx");
+    for seq in seqs {
+        let mut row = new_map();
+        row.insert("seq".to_string(), QueryValue::Int(seq));
+        row.insert("score".to_string(), QueryValue::F64(f64::NAN));
+        let value = query_value_to_inner(&QueryValue::Map(row), interner).expect("row");
+        table
+            .insert_tx(&value, Some(&mut tx))
+            .await
+            .expect("insert_tx");
+    }
+    repo.commit_tx(tx).await.expect("commit_tx");
+    drop(snapshot);
+}
+
+/// Build a ReadQuery over `app.main.items` ordered by `field`, with the
+/// textual field lowered through the repo's live dictionary (field-ID wire).
+async fn ordered_query(handler: &ShamirDbHandler, field: &str) -> ReadQuery {
+    let (resolver, _scope) = repo_scope(handler.db(), &["seq", "score"]).await;
+    Query::with_repo("main", "items")
+        .with_scope(resolver)
+        .order_by_asc(field)
+        .build()
+        .expect("build query")
+}
 
 // ---------------------------------------------------------------------------
 // CR-D2 (#783, release blocker) — keyset cursor silently loses Null/missing
@@ -69,7 +114,9 @@ async fn build_handler_with_nullable_scores(
         .expect("add repo");
 
     if !scores.is_empty() {
+        let (resolver, scope) = repo_scope(&shamir, &["seq", "score"]).await;
         let mut b = Batch::new();
+        b.scopes([scope]);
         for (i, score) in scores.iter().enumerate() {
             let row = match score {
                 Some(s) => doc! { "seq" => i as i64, "score" => *s },
@@ -77,7 +124,13 @@ async fn build_handler_with_nullable_scores(
                 // both must trip the same IS NULL existence probe.
                 None => doc! { "seq" => i as i64, "score" => FilterValue::Null },
             };
-            b.insert(format!("i{i}"), insert("items").row(row));
+            b.insert(
+                format!("i{i}"),
+                insert("items")
+                    .row(row)
+                    .build(resolver.as_ref())
+                    .expect("build insert"),
+            );
         }
         let batch = b.build();
         shamir
@@ -102,10 +155,16 @@ async fn build_handler_with_nullable_scores(
 async fn null_order_by_value_asc_is_not_silently_dropped() {
     let scores = [Some(0), Some(1), Some(2), None, None];
     let handler = build_handler_with_nullable_scores(&scores, CursorLimitsCap::UNLIMITED).await;
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, "score").await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let (cursor_id, mut seqs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -116,7 +175,7 @@ async fn null_order_by_value_asc_is_not_silently_dropped() {
             let seqs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("seq").expect("seq present"))
+                .map(|r| record_i64(r, seq).expect("seq present"))
                 .collect();
             (cursor_id, seqs)
         }
@@ -166,17 +225,25 @@ async fn missing_order_by_field_is_not_silently_dropped() {
         .expect("add repo");
 
     // 3 rows with a real `score`, 2 rows that never set `score` at all.
+    let (resolver, scope) = repo_scope(&shamir, &["seq", "score"]).await;
     let mut b = Batch::new();
+    b.scopes([scope]);
     for i in 0..3 {
         b.insert(
             format!("i{i}"),
-            insert("items").row(doc! { "seq" => i as i64, "score" => i as i64 }),
+            insert("items")
+                .row(doc! { "seq" => i as i64, "score" => i as i64 })
+                .build(resolver.as_ref())
+                .expect("build insert"),
         );
     }
     for i in 3..5 {
         b.insert(
             format!("i{i}"),
-            insert("items").row(doc! { "seq" => i as i64 }), // no "score" key at all
+            insert("items")
+                .row(doc! { "seq" => i as i64 }) // no "score" key at all
+                .build(resolver.as_ref())
+                .expect("build insert"),
         );
     }
     let batch = b.build();
@@ -187,10 +254,16 @@ async fn missing_order_by_field_is_not_silently_dropped() {
 
     let handler =
         ShamirDbHandler::new(Arc::new(shamir)).with_cursor_limits(CursorLimitsCap::UNLIMITED);
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, "score").await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let (cursor_id, mut seqs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -201,7 +274,7 @@ async fn missing_order_by_field_is_not_silently_dropped() {
             let seqs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("seq").expect("seq present"))
+                .map(|r| record_i64(r, seq).expect("seq present"))
                 .collect();
             (cursor_id, seqs)
         }
@@ -233,10 +306,16 @@ async fn missing_order_by_field_is_not_silently_dropped() {
 #[tokio::test]
 async fn null_probe_regression_non_null_column_stays_keyset() {
     let handler = build_handler_with_scores(&[10, 10, 10, 10], CursorLimitsCap::UNLIMITED).await;
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, "score").await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let (cursor_id, mut seqs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -247,7 +326,7 @@ async fn null_probe_regression_non_null_column_stays_keyset() {
             let seqs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("seq").expect("seq present"))
+                .map(|r| record_i64(r, seq).expect("seq present"))
                 .collect();
             (cursor_id, seqs)
         }
@@ -309,16 +388,15 @@ async fn nan_order_by_value_forces_offset_mode_no_loss() {
     // silent loss under Keyset mode. After F-1, this schemaless `F64` column
     // never reaches Keyset mode at all.
     let mut b = Batch::new();
+    let (resolver, scope) = repo_scope(&shamir, &["seq", "score"]).await;
+    b.scopes([scope]);
     for i in 0..3 {
         b.insert(
             format!("i{i}"),
-            insert("items").row(doc! { "seq" => i as i64, "score" => i as f64 }),
-        );
-    }
-    for i in 3..5 {
-        b.insert(
-            format!("i{i}"),
-            insert("items").row(doc! { "seq" => i as i64, "score" => f64::NAN }),
+            insert("items")
+                .row(doc! { "seq" => i as i64, "score" => i as f64 })
+                .build(resolver.as_ref())
+                .expect("build insert"),
         );
     }
     let batch = b.build();
@@ -326,13 +404,20 @@ async fn nan_order_by_value_forces_offset_mode_no_loss() {
         .execute_as(owner, "app", &batch)
         .await
         .expect("seed rows");
+    insert_nan_rows(&shamir, 3..5).await;
 
     let handler =
         ShamirDbHandler::new(Arc::new(shamir)).with_cursor_limits(CursorLimitsCap::UNLIMITED);
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, "score").await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let (cursor_id, mut seqs, mut has_more) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -342,7 +427,7 @@ async fn nan_order_by_value_forces_offset_mode_no_loss() {
             let seqs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("seq").expect("seq present"))
+                .map(|r| record_i64(r, seq).expect("seq present"))
                 .collect();
             (cursor_id, seqs, has_more)
         }
@@ -374,10 +459,7 @@ async fn nan_order_by_value_forces_offset_mode_no_loss() {
                 page, has_more: hm, ..
             } => {
                 for r in &page.records {
-                    seqs.push(
-                        r.get_value_i64("seq")
-                            .expect("every row must carry a seq field"),
-                    );
+                    seqs.push(record_i64(r, seq).expect("every row must carry a seq field"));
                 }
                 has_more = hm;
             }

@@ -2,7 +2,7 @@
  * Replication pull-API end-to-end (REPLICATION §5).
  *
  * Exercises the privileged `client.repl(Buffer)` napi method (added in
- * `crates/client/shamir-client-node/src/lib.rs`) against a live `shamir-server`:
+ * `crates/client/shamir-client-node/src/client.rs`) against a live `shamir-server`:
  *
  *   1. Setup — as the bootstrap admin (superuser): create `app/main/items`,
  *      write rows (each commit emits a changelog event), OPEN the access
@@ -16,15 +16,15 @@
  *   3. ReplPull — from version 0 returns a non-empty `events` byte blob
  *      (encoded `Vec<ChangelogEvent>`) and `current_version > 0`.
  *   4. Deny-by-default — a plain user (no `replicator` role) sends
- *      ReplHello and gets `repl_kind === "error"`, `code === "bad_role"`.
+ *      ReplHello and gets the `error` variant with the numeric fault code
+ *      for access_denied.
  *
- * Wire shapes (`crates/query/shamir-query-types/src/wire/repl.rs`):
- *   ReplRequest  — internally tagged on `repl_op`  (snake_case).
- *   ReplResponse — internally tagged on `repl_kind` (snake_case).
+ * Wire shapes (`crates/query/shamir-query-types/src/wire/replicated/repl.rs`):
+ *   ReplRequest / ReplResponse — numeric frames, named here by `variant`.
  * The `events` field in `Pull` is `serde_bytes` — a raw byte blob.
  *
- * The napi `repl` method takes/returns msgpack `Buffer`s (matching the
- * `execute` FFI pattern) — we encode/decode with `@msgpack/msgpack` here.
+ * The napi `repl` method takes/returns numeric wire bytes — built and read
+ * with `encodeReplRequest` / `decodeReplResponse` of `@shamir/client/numeric`.
  *
  * NOTE: This file requires the napi binding to be rebuilt from the current
  * source (which adds `repl`). The prebuilt `.node` in the repo may predate
@@ -33,20 +33,18 @@
 
 'use strict';
 
-const { encode, decode } = require('@msgpack/msgpack');
 const { ShamirClient } = require('shamir-client');
 const { ddl, admin, write, replication } = require('@shamir/client');
+const { encodeReplRequest, decodeReplResponse } = require('@shamir/client/numeric');
 const hmac = require('../helpers/hmac');
 
-/** Encode a ReplRequest object → msgpack Buffer for the napi boundary. */
+/** Encode a ReplRequest object into the Buffer of the napi boundary. */
 function replBuf(req) {
-  return Buffer.from(encode(req));
+  return Buffer.from(encodeReplRequest(req));
 }
 
-/** Decode a msgpack ReplResponse Buffer → JS object. */
-function replDecode(buf) {
-  return decode(new Uint8Array(buf));
-}
+// `WireFaultCode::AccessDenied`: the replication error carries numbers only.
+const ACCESS_DENIED = 3;
 
 module.exports = async function ({ client, server, fixtures, test, assert, assertEq, assertThrows }) {
   // ---------------------------------------------------------------------
@@ -140,13 +138,13 @@ module.exports = async function ({ client, server, fixtures, test, assert, asser
       acceptNewHost: true,
     });
     try {
-      const resp = replDecode(await repl.repl(replBuf({
-        repl_op: 'hello',
+      const resp = decodeReplResponse(await repl.repl(replBuf({
+        variant: 'hello',
         proto_ver: 1,
         node_id: 'n1',
       })));
 
-      assertEq(resp.repl_kind, 'hello', `expected hello, got ${JSON.stringify(resp)}`);
+      assertEq(resp.variant, 'hello', `expected hello, got ${JSON.stringify(resp)}`);
       assertEq(resp.leader_epoch, 1, `leader_epoch: ${JSON.stringify(resp)}`);
       assert(Array.isArray(resp.repos), `repos should be an array: ${JSON.stringify(resp)}`);
 
@@ -158,8 +156,8 @@ module.exports = async function ({ client, server, fixtures, test, assert, asser
       if (main.current_version === 0) {
         let latest = main;
         for (let attempt = 0; attempt < 100; attempt += 1) {
-          const again = replDecode(await repl.repl(replBuf({
-            repl_op: 'hello',
+          const again = decodeReplResponse(await repl.repl(replBuf({
+            variant: 'hello',
             proto_ver: 1,
             node_id: 'n1',
           })));
@@ -187,15 +185,15 @@ module.exports = async function ({ client, server, fixtures, test, assert, asser
       acceptNewHost: true,
     });
     try {
-      const resp = replDecode(await repl.repl(replBuf({
-        repl_op: 'pull',
+      const resp = decodeReplResponse(await repl.repl(replBuf({
+        variant: 'pull',
         db,
         repo,
         from_version: 0,
         limit: 100,
       })));
 
-      assertEq(resp.repl_kind, 'pull', `expected pull, got ${JSON.stringify(resp)}`);
+      assertEq(resp.variant, 'pull', `expected pull, got ${JSON.stringify(resp)}`);
       assertEq(resp.leader_epoch, 1, `leader_epoch: ${JSON.stringify(resp)}`);
       assert(
         resp.current_version > 0,
@@ -216,7 +214,7 @@ module.exports = async function ({ client, server, fixtures, test, assert, asser
   // ---------------------------------------------------------------------
   // Scenario 4: deny-by-default — plain user (no replicator role).
   // ---------------------------------------------------------------------
-  test('ReplHello as plain user → error / bad_role', async () => {
+  test('ReplHello as plain user → error / access_denied', async () => {
     const plain = await ShamirClient.connect({
       host: server.host,
       port: server.port,
@@ -226,8 +224,8 @@ module.exports = async function ({ client, server, fixtures, test, assert, asser
       acceptNewHost: true,
     });
     try {
-      const resp = replDecode(await plain.repl(replBuf({
-        repl_op: 'hello',
+      const resp = decodeReplResponse(await plain.repl(replBuf({
+        variant: 'hello',
         proto_ver: 1,
         node_id: 'n2',
       })));
@@ -236,8 +234,8 @@ module.exports = async function ({ client, server, fixtures, test, assert, asser
       // thrown exception), ReplResponse::Error is a *successful* wire
       // reply carrying the repl-layer error variant — so it decodes
       // normally here.
-      assertEq(resp.repl_kind, 'error', `expected error, got ${JSON.stringify(resp)}`);
-      assertEq(resp.code, 'bad_role', `expected bad_role, got ${JSON.stringify(resp)}`);
+      assertEq(resp.variant, 'error', `expected error, got ${JSON.stringify(resp)}`);
+      assertEq(resp.fault_code, ACCESS_DENIED, `expected access_denied, got ${JSON.stringify(resp)}`);
       assertEq(resp.leader_epoch, 1, `leader_epoch: ${JSON.stringify(resp)}`);
     } finally {
       await plain.close();
@@ -531,6 +529,13 @@ module.exports = async function ({ client, server, fixtures, test, assert, asser
       'active',
       `replication_status should reflect active mid-lifecycle: ${JSON.stringify(statusEntry)}`
     );
+    // The live numeric reply carries the same subscriptions, in the same
+    // states, as list_subscriptions.
+    for (const listed of listAfterSetProfile.results.l.records[0].subscriptions) {
+      const row = statusEntries.find((s) => s.name === listed.name);
+      assert(row, `${listed.name} missing from replication_status: ${JSON.stringify(statusEntries)}`);
+      assertEq(row.state, listed.state, `replication_status state: ${JSON.stringify(row)}`);
+    }
 
     // alter_subscription against a name that never existed → not_found
     // (admin_replication.rs::handle_alter_subscription returns a

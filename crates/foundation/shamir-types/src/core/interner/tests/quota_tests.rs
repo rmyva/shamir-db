@@ -12,6 +12,18 @@ fn quota(max_names: u64, max_bytes: u64) -> InternerQuota {
 }
 
 #[test]
+fn invalid_and_reserved_registration_names_allocate_nothing() {
+    let interner = Interner::new();
+    for name in ["", "*", "bad\0name"] {
+        assert!(interner.touch_ind(name).is_err());
+        assert!(interner.get_ind(name).is_none());
+    }
+    assert_eq!(interner.len(), 0);
+    assert_eq!(interner.generation(), 0);
+    assert_eq!(interner.quota_usage(), (0, 0));
+}
+
+#[test]
 fn rv_types_2eb39dfd_boundaries_do_not_advance_rejected_id() {
     let interner = Interner::with_quota(Vec::new(), quota(2, 3)).unwrap();
     interner.touch_ind("é").unwrap();
@@ -58,6 +70,14 @@ fn rv_types_2eb39dfd_quota_error_display_names_env_and_label() {
     assert!(
         msg.contains("repo-a"),
         "labeled interner must name the repo: {msg}"
+    );
+    assert!(
+        msg.contains("SHAMIR_INTERNER_PROCESS_MAX_NAMES"),
+        "message must name the process-wide env knobs: {msg}"
+    );
+    assert!(
+        msg.contains("SHAMIR_INTERNER_PROCESS_MAX_NAME_BYTES"),
+        "message must name the process-wide env knobs: {msg}"
     );
 }
 
@@ -161,4 +181,41 @@ fn hydration_rejects_conflicting_pairs_and_accepts_recaptures() {
     assert_eq!(interner.quota_usage(), (2, 2));
     assert_eq!(interner.get_str(&InternerKey::new(1)).as_deref(), Some("a"));
     assert_eq!(interner.entries_after(0).1, 1);
+}
+
+#[test]
+fn over_long_names_are_refused_on_every_registration_path() {
+    let long = "a".repeat(257);
+    let exact = "b".repeat(256);
+
+    let interner = Interner::new();
+    assert_eq!(interner.touch_ind(&long), Err(InternerError::InvalidName));
+    assert_eq!(
+        interner.touch_ind_unmetered(&long),
+        Err(InternerError::InvalidName)
+    );
+    assert_eq!(
+        interner.touch_with_id(&long, 1),
+        Err(InternerError::InvalidName)
+    );
+    assert_eq!(interner.get_ind(&long), None);
+    assert!(interner.is_empty());
+    assert_eq!(interner.generation(), 0);
+    assert_eq!(interner.quota_usage(), (0, 0));
+
+    let hydrated = vec![(InternerKey::new(1), UserKey::from_str(&long))];
+    assert_eq!(
+        Interner::with_state(hydrated.clone()).map(|_| ()),
+        Err(InternerError::InvalidName)
+    );
+    assert_eq!(
+        Interner::with_quota(hydrated, quota(8, 1024)).map(|_| ()),
+        Err(InternerError::InvalidName)
+    );
+
+    assert!(interner.touch_ind(&exact).is_ok());
+    let other = "c".repeat(256);
+    let explicit = Interner::new();
+    explicit.touch_with_id(&other, 1).unwrap();
+    assert_eq!(explicit.get_ind(&other), Some(InternerKey::new(1)));
 }

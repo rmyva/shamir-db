@@ -1,25 +1,31 @@
-//! By-name field access for validators — zero interning on the call path.
+//! Field access for validators by lane-1 numeric field ids — zero string
+//! spelling on the typed call path.
 //!
-//! [`RecordFields`] is the universal by-name entry point for both native and
-//! WASM validators. Interning ids are hidden from the author; the validator
-//! writes `fields.scalar(&["age"])` and the backing resolves names → ids
-//! lazily (for [`ViewFields`]) or via direct string lookup (for
-//! [`OwnedFields`]).
+//! [`RecordFields`] is the universal entry point for both native and WASM
+//! validators. Rule paths are [`IdPath`](shamir_query_types::read::IdPath)s of [`FieldId`]s; the validator
+//! writes `fields.scalar(&[age_id])` and the backing reaches the stored bytes
+//! either through the interned record lens directly ([`ViewFields`]) or by
+//! resolving each id through the repo interner at the string-keyed
+//! `QueryValue::Map` adapter boundary ([`OwnedFields`]).
 //!
 //! Two backings ship with Phase 0:
 //!
 //! - [`ViewFields`] — wraps a zero-copy [`RecordView`] + [`Interner`] reference.
-//!   Name → id resolution is lazy and point-wise (no full de-intern).
+//!   Ids are used as-is (`InternerKey::new(FieldId::get())`); no spelling.
 //!   Used for the DELETE path (and will be used for INSERT/UPDATE once the
 //!   write path exposes a `RecordView`).
 //!
 //! - [`OwnedFields`] — wraps a `&QueryValue` (the `QueryValue::Map` form
-//!   already produced by INSERT/UPDATE resolved_values). Direct string key
-//!   lookup; no interner needed.
+//!   already produced by INSERT/UPDATE resolved_values). Its keys are
+//!   historical strings, so each [`FieldId`] is spelled point-wise through
+//!   [`Interner::get_str`] — the only place a spelling is genuinely needed on
+//!   this adapter, never stored as a parallel named path.
 
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
+use shamir_query_types::read::FieldId;
+use shamir_types::codecs::interned::inner_value_to_query_value;
 use shamir_types::codecs::CodecError;
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::record_view::{Kind, RecordRef, RecordView, ScalarRef};
@@ -27,10 +33,10 @@ use shamir_types::types::value::{InnerValue, QueryValue};
 
 // ── trait ────────────────────────────────────────────────────────────────────
 
-/// By-name read-only access to a record's fields.
+/// Read-only access to a record's fields by numeric field path.
 ///
-/// Path segments are field names as `&str` slices — no interning ids visible
-/// to the validator author.  Implementations resolve names lazily.
+/// Path segments are repository-published [`FieldId`]s — no names, no
+/// spelling, no dictionary lookups on this surface.
 ///
 /// `Send + Sync` are required so the `&dyn RecordFields` reference can be
 /// held safely across `.await` points on the tokio write path.
@@ -39,12 +45,12 @@ pub trait RecordFields: Send + Sync {
     ///
     /// Returns `None` if the path is absent, traverses a non-map, or the leaf
     /// is a container / non-comparable type.
-    fn scalar(&self, path: &[&str]) -> Option<ScalarRef<'_>>;
+    fn scalar(&self, path: &[FieldId]) -> Option<ScalarRef<'_>>;
 
     /// Borrowed `&str` at `path` (string scalar only).
     ///
     /// Convenience shorthand for `scalar(path) == Some(ScalarRef::Str(_))`.
-    fn str(&self, path: &[&str]) -> Option<&str> {
+    fn str(&self, path: &[FieldId]) -> Option<&str> {
         match self.scalar(path) {
             Some(ScalarRef::Str(s)) => Some(s),
             _ => None,
@@ -54,25 +60,30 @@ pub trait RecordFields: Send + Sync {
     /// Classify the value at `path` without extracting it.
     ///
     /// Returns `None` if the path is absent or traverses a non-map.
-    fn present(&self, path: &[&str]) -> Option<Kind>;
+    fn present(&self, path: &[FieldId]) -> Option<Kind>;
 
     /// Materialise the value at `path` as an owned [`InnerValue`].
     ///
     /// Intended for containers (List/Map/Set) and other non-scalar types.
     /// Scalar callers should prefer [`scalar`](Self::scalar) (zero-copy).
-    fn materialize(&self, path: &[&str]) -> Option<InnerValue>;
+    fn materialize(&self, path: &[FieldId]) -> Option<InnerValue>;
+
+    /// The value at `path` as records spell it: map keys by name at every
+    /// depth, which `materialize` cannot carry on every backing.
+    fn named_value(&self, path: &[FieldId]) -> Option<QueryValue>;
 
     /// Borrow a non-scalar value when it has the same representation as materialization.
-    fn borrowed_value(&self, _path: &[&str]) -> Option<&QueryValue> {
+    fn borrowed_value(&self, _path: &[FieldId]) -> Option<&QueryValue> {
         None
     }
 
     /// Materialise the **whole record** as an owned `QueryValue::Map`.
     ///
     /// This is the §5b escape hatch used exclusively by [`WasmRecordValidator`]
-    /// to build the `Params` that the WASM guest ABI requires. Native and
-    /// declarative validators never call this method — they use `scalar` /
-    /// `str` / `present` by name.
+    /// to build the `Params` that the WASM guest ABI requires (the guest ABI's
+    /// named-map form is a local adapter boundary). Native and declarative
+    /// validators never call this method — they use `scalar` / `str` /
+    /// `present` by id.
     ///
     /// [`WasmRecordValidator`]: crate::validator::WasmRecordValidator
     fn to_query_value(&self) -> Result<QueryValue, CodecError>;
@@ -91,15 +102,15 @@ pub trait RecordFields: Send + Sync {
 /// `shamir_engine_query::query::filter::caches::field_path_cache` for the concrete hazard an
 /// address-keyed cache caused elsewhere in this codebase.
 struct PathCache {
-    path: Vec<Box<str>>,
+    path: Vec<FieldId>,
     ids: Arc<[InternerKey]>,
 }
 
 /// [`RecordFields`] backed by a zero-copy [`RecordView`] lens.
 ///
-/// Name → interned-id resolution is **lazy and point-wise** via
-/// [`Interner::get_ind`] — no full de-intern of the record.  Used on the
-/// DELETE path where the record is stored as raw msgpack bytes.
+/// Field ids map to interner keys 1:1 (`InternerKey::new(FieldId::get())`) —
+/// no name resolution, no full de-intern of the record. Used on the DELETE
+/// path where the record is stored as raw msgpack bytes.
 pub struct ViewFields<'a> {
     /// The zero-copy msgpack lens.
     pub view: &'a RecordView<'a>,
@@ -125,38 +136,25 @@ impl<'a> ViewFields<'a> {
     }
 
     #[cfg(test)]
-    pub(crate) fn cached_path_ids(&self, path: &[&str]) -> Option<Arc<[InternerKey]>> {
+    pub(crate) fn cached_path_ids(&self, path: &[FieldId]) -> Option<Arc<[InternerKey]>> {
         self.resolve_path(path).map(|cache| Arc::clone(&cache.ids))
     }
 
-    /// Resolve a string path to an interned-id path, returning `None` if any
-    /// segment is unknown to the interner.
-    ///
-    /// Memoizes the single most recently resolved path (see [`PathCache`])
-    /// so the repeated probes `FieldRule::check`/`check_extended` makes for
-    /// ONE field don't each re-walk the interner from scratch. A cache miss
-    /// (different path, or first probe) falls through to the full
-    /// `get_ind` walk and refreshes the slot; a resolution failure (unknown
-    /// segment) is not cached — `Option::collect`'s short-circuit already
-    /// makes that path cheap.
-    fn resolve_path(&self, path: &[&str]) -> Option<Arc<PathCache>> {
+    /// Map an id path to interner keys, memoizing the single most recently
+    /// resolved path (see [`PathCache`]) so the repeated probes
+    /// `FieldRule::check`/`check_extended` makes for ONE field don't each
+    /// rebuild the key slice from scratch.
+    fn resolve_path(&self, path: &[FieldId]) -> Option<Arc<PathCache>> {
         if let Some(cached) = self.path_cache.load_full() {
-            if cached.path.len() == path.len()
-                && cached
-                    .path
-                    .iter()
-                    .zip(path.iter())
-                    .all(|(cached_seg, seg)| cached_seg.as_ref() == *seg)
-            {
+            if cached.path == path {
                 return Some(cached);
             }
         }
 
-        let ids: Option<Vec<InternerKey>> =
-            path.iter().map(|seg| self.interner.get_ind(*seg)).collect();
+        let ids: Vec<InternerKey> = path.iter().map(|seg| InternerKey::new(seg.get())).collect();
         let cached = Arc::new(PathCache {
-            path: path.iter().map(|seg| Box::from(*seg)).collect(),
-            ids: ids?.into(),
+            path: path.to_vec(),
+            ids: ids.into(),
         });
         self.path_cache.store(Some(Arc::clone(&cached)));
         Some(cached)
@@ -164,24 +162,28 @@ impl<'a> ViewFields<'a> {
 }
 
 impl<'a> RecordFields for ViewFields<'a> {
-    fn scalar(&self, path: &[&str]) -> Option<ScalarRef<'_>> {
+    fn scalar(&self, path: &[FieldId]) -> Option<ScalarRef<'_>> {
         let ids = self.resolve_path(path)?;
         self.view.scalar_at(&ids.ids)
     }
 
-    fn str(&self, path: &[&str]) -> Option<&str> {
+    fn str(&self, path: &[FieldId]) -> Option<&str> {
         let ids = self.resolve_path(path)?;
         self.view.str_at(&ids.ids)
     }
 
-    fn present(&self, path: &[&str]) -> Option<Kind> {
+    fn present(&self, path: &[FieldId]) -> Option<Kind> {
         let ids = self.resolve_path(path)?;
         self.view.present_kind_at(&ids.ids)
     }
 
-    fn materialize(&self, path: &[&str]) -> Option<InnerValue> {
+    fn materialize(&self, path: &[FieldId]) -> Option<InnerValue> {
         let ids = self.resolve_path(path)?;
         self.view.materialize_at(&ids.ids)
+    }
+
+    fn named_value(&self, path: &[FieldId]) -> Option<QueryValue> {
+        inner_value_to_query_value(&self.materialize(path)?, self.interner).ok()
     }
 
     fn to_query_value(&self) -> Result<QueryValue, CodecError> {
@@ -194,15 +196,31 @@ impl<'a> RecordFields for ViewFields<'a> {
 /// [`RecordFields`] backed by a `QueryValue::Map` (string-keyed, owned form).
 ///
 /// Used transitionally on INSERT/UPDATE paths where the record is already a
-/// `QueryValue` (the `resolved_values` produced by `write_exec.rs`).  No
-/// interner is needed — map lookups are direct string comparisons.
+/// `QueryValue` (the `resolved_values` produced by `write_exec.rs`). Map
+/// keys are historical strings, so each [`FieldId`] is spelled point-wise
+/// through the repo interner — the local adapter boundary, never a stored
+/// parallel named path.
 pub struct OwnedFields<'a> {
     /// The underlying `QueryValue` (should be `QueryValue::Map`).
     pub qv: &'a QueryValue,
+    /// The repo interner, used only to spell [`FieldId`] → map key.
+    pub interner: &'a Interner,
 }
 
-/// Navigate a [`QueryValue::Map`] hierarchy by string path.
-fn qv_descend<'a>(root: &'a QueryValue, path: &[&str]) -> Option<&'a QueryValue> {
+impl<'a> OwnedFields<'a> {
+    /// Construct a lens over `qv`, spelling ids through `interner`.
+    pub fn new(qv: &'a QueryValue, interner: &'a Interner) -> Self {
+        Self { qv, interner }
+    }
+}
+
+/// Navigate a [`QueryValue::Map`] hierarchy by numeric field path, spelling
+/// each segment through `interner`.
+fn qv_descend<'a>(
+    root: &'a QueryValue,
+    path: &[FieldId],
+    interner: &'a Interner,
+) -> Option<&'a QueryValue> {
     if path.is_empty() {
         return None;
     }
@@ -210,7 +228,8 @@ fn qv_descend<'a>(root: &'a QueryValue, path: &[&str]) -> Option<&'a QueryValue>
     for seg in path {
         match cur {
             QueryValue::Map(m) => {
-                cur = m.get(*seg)?;
+                let key = interner.get_str(&InternerKey::new(seg.get()))?;
+                cur = m.get(key.as_ref())?;
             }
             _ => return None,
         }
@@ -284,27 +303,31 @@ fn can_borrow_materialized(value: &QueryValue) -> bool {
 }
 
 impl<'a> RecordFields for OwnedFields<'a> {
-    fn scalar(&self, path: &[&str]) -> Option<ScalarRef<'_>> {
-        qv_descend(self.qv, path).and_then(qv_to_scalar)
+    fn scalar(&self, path: &[FieldId]) -> Option<ScalarRef<'_>> {
+        qv_descend(self.qv, path, self.interner).and_then(qv_to_scalar)
     }
 
-    fn str(&self, path: &[&str]) -> Option<&str> {
-        match qv_descend(self.qv, path) {
+    fn str(&self, path: &[FieldId]) -> Option<&str> {
+        match qv_descend(self.qv, path, self.interner) {
             Some(QueryValue::Str(s)) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn present(&self, path: &[&str]) -> Option<Kind> {
-        qv_descend(self.qv, path).map(qv_to_kind)
+    fn present(&self, path: &[FieldId]) -> Option<Kind> {
+        qv_descend(self.qv, path, self.interner).map(qv_to_kind)
     }
 
-    fn materialize(&self, path: &[&str]) -> Option<InnerValue> {
-        qv_descend(self.qv, path).map(qv_to_inner)
+    fn materialize(&self, path: &[FieldId]) -> Option<InnerValue> {
+        qv_descend(self.qv, path, self.interner).map(qv_to_inner)
     }
 
-    fn borrowed_value(&self, path: &[&str]) -> Option<&QueryValue> {
-        let value = qv_descend(self.qv, path)?;
+    fn named_value(&self, path: &[FieldId]) -> Option<QueryValue> {
+        qv_descend(self.qv, path, self.interner).cloned()
+    }
+
+    fn borrowed_value(&self, path: &[FieldId]) -> Option<&QueryValue> {
+        let value = qv_descend(self.qv, path, self.interner)?;
         can_borrow_materialized(value).then_some(value)
     }
 

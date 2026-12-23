@@ -4,12 +4,13 @@ use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationFunctionDependencies, SchemaMigrationOp,
 };
 use shamir_query_types::admin::{CheckFunctionOp, CheckFunctionSpec};
+use shamir_types::core::own_frame::on_heap;
 
-use crate::access::{Action, ResourcePath};
+use crate::access::{Action, Actor, ResourcePath};
 use crate::query::batch::{BatchError, BatchOp};
 
 use super::super::super::admin_dispatch::ShamirAdminExecutor;
-use super::super::plan::coded;
+use super::super::plan::{coded, operation_kind_and_target, operation_kind_name};
 use super::{execution, registration};
 
 pub(in crate::shamir_db::execute::admin_db_schema_migration) fn family_batch_op(
@@ -36,6 +37,67 @@ pub(in crate::shamir_db::execute::admin_db_schema_migration) fn family_batch_op(
         | SchemaMigrationOp::AddSchemaRule(_)
         | SchemaMigrationOp::RemoveSchemaRule(_) => None,
     }
+}
+
+/// Operations a network server leaves to superusers unless a right admits them,
+/// inside a migration as outside it. A WASM check is one too: it compiles up to
+/// a whole module.
+/// Drops are absent because they need an HMAC tag, which a migration cannot
+/// carry.
+fn needs_superuser(operation: &SchemaMigrationOp) -> bool {
+    match operation {
+        SchemaMigrationOp::CreateFunction(_)
+        | SchemaMigrationOp::CheckFunction(_)
+        | SchemaMigrationOp::RenameFunction(_)
+        | SchemaMigrationOp::AlterFunction(_)
+        | SchemaMigrationOp::CreateValidator(_)
+        | SchemaMigrationOp::RenameValidator(_)
+        | SchemaMigrationOp::BindValidator(_)
+        | SchemaMigrationOp::UnbindValidator(_) => true,
+        SchemaMigrationOp::DropFunction(_)
+        | SchemaMigrationOp::DropValidator(_)
+        | SchemaMigrationOp::CreateTable(_)
+        | SchemaMigrationOp::DropTable(_)
+        | SchemaMigrationOp::RenameTable(_)
+        | SchemaMigrationOp::CreateIndex(_)
+        | SchemaMigrationOp::DropIndex(_)
+        | SchemaMigrationOp::RenameIndex(_)
+        | SchemaMigrationOp::SetTableSchema(_)
+        | SchemaMigrationOp::AddSchemaRule(_)
+        | SchemaMigrationOp::RemoveSchemaRule(_) => false,
+    }
+}
+
+/// Refuses a migration with a function or validator operation left to
+/// superusers, before anything is compiled, written or journaled. Compiling
+/// `shamir` source passes with `Execute` on `compiler://`, as outside a migration.
+pub(in crate::shamir_db::execute::admin_db_schema_migration) async fn authorize_superuser_operations(
+    executor: &ShamirAdminExecutor,
+    operations: &[SchemaMigrationOp],
+) -> Result<(), BatchError> {
+    if matches!(executor.actor, Actor::System | Actor::Admin(_))
+        || !executor.shamir.migration_functions_require_admin()
+    {
+        return Ok(());
+    }
+    for operation in operations {
+        if !needs_superuser(operation) {
+            continue;
+        }
+        if let Some(op) = family_batch_op(operation) {
+            if on_heap(|| executor.shamir.admitted_by_rights(&executor.actor, &op)).await {
+                continue;
+            }
+        }
+        return Err(coded(
+            "permission_denied",
+            format!(
+                "migration operation '{}' requires superuser",
+                operation_kind_name(operation_kind_and_target(operation).0)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub(in crate::shamir_db::execute::admin_db_schema_migration) fn is_function_family(
@@ -89,15 +151,14 @@ pub(in crate::shamir_db::execute::admin_db_schema_migration) fn defer_bind(
     operation: &SchemaMigrationOp,
 ) -> Result<(), BatchError> {
     if let SchemaMigrationOp::BindValidator(op) = operation {
-        return Err(BatchError::QueryError {
-            alias: String::new(),
-            code: None,
-            message: format!(
+        return Err(coded(
+            "schema_migration_operation_deferred",
+            format!(
                 "schema_migration_operation_deferred: cannot safely validate existing rows \
                  before binding validator '{}' to table '{}.{}.{}'",
                 op.bind_validator, op.db, op.repo, op.table,
             ),
-        });
+        ));
     }
     Ok(())
 }
@@ -122,7 +183,7 @@ pub(in crate::shamir_db::execute::admin_db_schema_migration) async fn preflight_
             _ => continue,
         };
         let op = BatchOp::CheckFunction(CheckFunctionOp { check_function });
-        Box::pin(execution::execute(executor, &op)).await?;
+        on_heap(|| execution::execute(executor, &op)).await?;
     }
     Ok(())
 }
@@ -132,11 +193,11 @@ async fn authorize(
     path: &ResourcePath,
     action: Action,
 ) -> Result<(), BatchError> {
-    Box::pin(
+    on_heap(|| {
         executor
             .shamir
-            .authorize_access(&executor.actor, path, action),
-    )
+            .authorize_access(&executor.actor, path, action)
+    })
     .await
     .map_err(|_| {
         coded(
@@ -163,12 +224,8 @@ pub(in crate::shamir_db::execute::admin_db_schema_migration) async fn authorize_
             (ResourcePath::function(&op.drop_function), Action::Delete)
         }
         SchemaMigrationOp::RenameFunction(op) => {
-            Box::pin(authorize(
-                executor,
-                &ResourcePath::FunctionNamespace,
-                Action::Create,
-            ))
-            .await?;
+            on_heap(|| authorize(executor, &ResourcePath::FunctionNamespace, Action::Create))
+                .await?;
             (ResourcePath::function(&op.rename_function), Action::Write)
         }
         SchemaMigrationOp::AlterFunction(op) => {
@@ -186,7 +243,7 @@ pub(in crate::shamir_db::execute::admin_db_schema_migration) async fn authorize_
         ),
         _ => return Ok(()),
     };
-    Box::pin(authorize(executor, &path, action)).await
+    on_heap(|| authorize(executor, &path, action)).await
 }
 
 /// For recovered function renames only, after journal and registration
@@ -197,20 +254,11 @@ pub(in crate::shamir_db::execute::admin_db_schema_migration) async fn authorize_
     operation: &SchemaMigrationOp,
 ) -> Result<(), BatchError> {
     if let SchemaMigrationOp::RenameFunction(op) = operation {
-        Box::pin(authorize(
-            executor,
-            &ResourcePath::FunctionNamespace,
-            Action::Create,
-        ))
-        .await?;
-        Box::pin(authorize(
-            executor,
-            &ResourcePath::function(&op.to),
-            Action::Write,
-        ))
-        .await
+        on_heap(|| authorize(executor, &ResourcePath::FunctionNamespace, Action::Create)).await?;
+        let destination = ResourcePath::function(&op.to);
+        on_heap(|| authorize(executor, &destination, Action::Write)).await
     } else {
-        Box::pin(authorize_family_operation(executor, operation)).await
+        on_heap(|| authorize_family_operation(executor, operation)).await
     }
 }
 
@@ -226,9 +274,9 @@ pub(in crate::shamir_db::execute::admin_db_schema_migration) async fn preflight_
     for edge in dependencies {
         for name in std::iter::once(&edge.function).chain(&edge.depends_on) {
             let path = ResourcePath::function(name);
-            Box::pin(authorize(executor, &path, Action::Read)).await?;
+            on_heap(|| authorize(executor, &path, Action::Read)).await?;
             if !matches!(
-                Box::pin(registration::function(executor, name)).await,
+                on_heap(|| registration::function(executor, name)).await,
                 Ok(Some(_))
             ) {
                 all_resolved = false;

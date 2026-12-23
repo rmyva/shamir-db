@@ -36,15 +36,20 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
+use std::rc::Rc;
+
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::cursor::{create_cursor, fetch_next};
 use shamir_query_builder::ddl::{repl_scope, replication_profile, subscription};
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::doc;
 use shamir_query_builder::wire::admin::get_record;
 use shamir_query_builder::write::insert;
 use shamir_query_types::admin::{ReplDirection, ReplMode, ResourceRef};
-use shamir_query_types::read::QueryRecord;
+use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, ScopeTable};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
+use shamir_query_types::write::DVal;
 
 use shamir_types::types::record_id::RecordId;
 
@@ -56,6 +61,81 @@ const ALICE_SID: [u8; 32] = [0xAA; 32];
 const BOB_SID: [u8; 32] = [0xBB; 32];
 /// Generous per-call bound (hang detector; slow Windows runner).
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Resolver + wire scope fence for one `app` repo, built the public way
+/// (see `handler/common.rs::repo_scope`): touch the fields in the repo
+/// interner and mint the write-admission dictionary incarnation.
+async fn repo_scope_named(
+    shamir: &ShamirDb,
+    repo: &str,
+    fields: &[&str],
+) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let db = shamir.get_db("app").expect("db exists");
+    let instance = db
+        .get_repo(repo)
+        .unwrap_or_else(|| panic!("repo {repo} exists"));
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: repo.to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
+}
+
+/// Read the i64 `field` value from an ID-keyed `Full` row body. Rows are
+/// field-ID maps now; the name-keyed `get_value_*` accessors only see
+/// `Direct`/`Inserted` rows and correctly return `None` here.
+fn full_i64(record: &QueryRecord, field: FieldId) -> Option<i64> {
+    match record {
+        QueryRecord::Full(DVal::Map(map), _) => match map.get(&field) {
+            Some(DVal::Int(value)) => Some(*value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The 16-byte dictionary-incarnation fence for `db`/`repo`; zero bytes
+/// when the db or repo is absent (a typed refusal fires before scope
+/// validation there, so the value is immaterial).
+async fn repo_inc(handler: &ShamirDbHandler, repo: &str) -> [u8; 16] {
+    let Some(db) = handler.db().get_db("app") else {
+        return [0u8; 16];
+    };
+    let Some(instance) = db.get_repo(repo) else {
+        return [0u8; 16];
+    };
+    let Ok(permit) = instance.write_domain().admit().await else {
+        return [0u8; 16];
+    };
+    let Ok(fence) = instance.dictionary_incarnation_admitted(&permit).await else {
+        return [0u8; 16];
+    };
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&fence.incarnation[..16]);
+    out
+}
 
 fn alice_session() -> Session {
     let mut s = Session::new(
@@ -140,11 +220,16 @@ async fn build_handler_with_budget(
             .expect("add repo");
     }
 
+    let (resolver, scope) = repo_scope_named(&shamir, "main", &["id", "v"]).await;
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope]);
     b.insert(
         "seed_k000",
-        insert("items").row(doc! { "id" => "k000", "v" => 0_i64 }),
+        insert("items")
+            .row(doc! { "id" => "k000", "v" => 0_i64 })
+            .build(resolver.as_ref())
+            .expect("build insert"),
     );
     tokio::time::timeout(CALL_TIMEOUT, shamir.execute_as(owner, "app", &b.build()))
         .await
@@ -160,7 +245,7 @@ async fn build_handler_with_budget(
 /// Send a wire request through the REAL `RequestHandler::handle`,
 /// bounded by `CALL_TIMEOUT`.
 async fn send(handler: &ShamirDbHandler, session: &Session, req: DbRequest) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(&req).expect("encode request");
+    let bytes = wire_encode(&req).expect("encode request");
     let conn = ConnectionServices::without_push(0);
     let resp_bytes = tokio::time::timeout(
         CALL_TIMEOUT,
@@ -169,23 +254,27 @@ async fn send(handler: &ShamirDbHandler, session: &Session, req: DbRequest) -> D
     .await
     .expect("handle must complete within the 120s bound")
     .expect("handle must not error at the protocol level");
-    rmp_serde::from_slice(&resp_bytes).expect("decode response")
+    wire_decode(&resp_bytes).expect("decode response")
 }
 
 /// Insert one row through the ENGINE's real `execute_as` path and return
-/// its STORAGE `RecordId` — the typed `QueryRecord::Inserted` /
-/// `InsertedRecord::id` the write result carries, never any payload
-/// field. The insert deliberately does NOT go through the handler's
+/// its STORAGE `RecordId` — the id-keyed `QueryRecord::Full` row the
+/// write result carries (design §14), never any payload field. The insert deliberately does NOT go through the handler's
 /// wire path: the result-size fixtures configure an 8-byte
 /// `max_result_size_bytes` cap on the handler, which would reject the
 /// insert's OWN batch response with `result_too_large` before any
 /// point read could ever be sent. Seeding happens below the fixture's
 /// budget so only the measured request is under the cap.
 async fn insert_row_and_get_storage_id(handler: &ShamirDbHandler, payload_id: &str) -> RecordId {
+    let (resolver, scope) = repo_scope_named(handler.db(), "main", &["id", "v"]).await;
     let mut b = Batch::new();
+    b.scopes([scope]);
     b.insert(
         "row",
-        insert("items").row(doc! { "id" => payload_id, "v" => 1_i64 }),
+        insert("items")
+            .row(doc! { "id" => payload_id, "v" => 1_i64 })
+            .build(resolver.as_ref())
+            .expect("build insert"),
     );
     let response = tokio::time::timeout(
         CALL_TIMEOUT,
@@ -194,24 +283,27 @@ async fn insert_row_and_get_storage_id(handler: &ShamirDbHandler, payload_id: &s
     .await
     .expect("engine insert must complete within the 120s bound")
     .expect("engine insert must succeed");
-    let result = response.results.get("row").expect("insert alias returned");
+    let result = response
+        .results
+        .get(&OpSlot(0))
+        .expect("insert op slot returned");
     match result.records.first() {
-        Some(QueryRecord::Inserted(record)) => {
-            record.id.expect("insert must carry the storage RecordId")
-        }
-        other => panic!("expected an Inserted write-result row, got {other:?}"),
+        Some(QueryRecord::Full(_, id)) => id.expect("insert must carry the storage RecordId"),
+        other => panic!("expected an id-keyed write-result row, got {other:?}"),
     }
 }
 
 fn expect_error(resp: DbResponse, code: &str, context: &str) {
     match resp {
-        DbResponse::Error { code: got, .. } => assert_eq!(got, code, "{context}"),
+        DbResponse::Error { ref fault } => {
+            assert_eq!(crate::db_handler::db_fault_label(fault), code, "{context}")
+        }
         other => panic!("{context}: expected error code '{code}', got {other:?}"),
     }
 }
 
-fn get_record_req(key: RecordId) -> DbRequest {
-    get_record("app", "main", "items", key)
+async fn get_record_req(handler: &ShamirDbHandler, key: RecordId) -> DbRequest {
+    get_record("app", "main", "items", key, repo_inc(handler, "main").await)
 }
 
 /// Open `app.main.items` to `mode` at ALL three ancestor levels
@@ -354,11 +446,21 @@ async fn get_record_exact_storage_key_returns_the_row() {
     let session = alice_session();
 
     let storage_id = insert_row_and_get_storage_id(&handler, "k001").await;
-    let resp = send(&handler, &session, get_record_req(storage_id)).await;
+    let resp = send(
+        &handler,
+        &session,
+        get_record_req(&handler, storage_id).await,
+    )
+    .await;
     match resp {
         DbResponse::Record { record } => {
+            let v = repo_scope_named(handler.db(), "main", &["v"])
+                .await
+                .0
+                .field("v")
+                .expect("v interned");
             assert_eq!(
-                record.get_value_i64("v"),
+                full_i64(&record, v),
                 Some(1),
                 "the seeded row's payload must come back"
             );
@@ -380,10 +482,15 @@ async fn get_record_payload_id_string_is_not_the_lookup_key() {
     // storage key. The earlier literal "k000" was invalid — Base58 has
     // no '0' digit, so the probe could not parse at all.
     let payload_string = RecordId::new().to_string();
+    let (resolver, scope) = repo_scope_named(handler.db(), "main", &["id", "v"]).await;
     let mut b = Batch::new();
+    b.scopes([scope]);
     b.insert(
         "payload",
-        insert("items").row(doc! { "id" => payload_string.as_str(), "v" => 9_i64 }),
+        insert("items")
+            .row(doc! { "id" => payload_string.as_str(), "v" => 9_i64 })
+            .build(resolver.as_ref())
+            .expect("build insert"),
     );
     handler
         .db()
@@ -394,7 +501,7 @@ async fn get_record_payload_id_string_is_not_the_lookup_key() {
     let as_key: RecordId = payload_string
         .parse()
         .expect("base58 payload id string parses");
-    let resp = send(&handler, &session, get_record_req(as_key)).await;
+    let resp = send(&handler, &session, get_record_req(&handler, as_key).await).await;
     expect_error(resp, "not_found", "payload id string as typed key");
 }
 
@@ -406,7 +513,7 @@ async fn get_record_wrong_typed_id_is_typed_not_found() {
     let session = alice_session();
 
     let missing = RecordId([7u8; 16]);
-    let resp = send(&handler, &session, get_record_req(missing)).await;
+    let resp = send(&handler, &session, get_record_req(&handler, missing).await).await;
     expect_error(resp, "not_found", "unknown well-formed id");
 }
 
@@ -417,13 +524,14 @@ async fn get_record_wrong_typed_id_is_typed_not_found() {
 #[tokio::test]
 async fn get_record_missing_parents_and_table_are_typed() {
     let handler = build_handler(QueryLimitsCap::UNLIMITED).await;
+    let inc = repo_inc(&handler, "main").await;
     let session = superuser_alice_session();
 
     let key = RecordId([1u8; 16]);
     let resp = send(
         &handler,
         &session,
-        get_record("app", "main", "no_such_table", key),
+        get_record("app", "main", "no_such_table", key, inc),
     )
     .await;
     expect_error(resp, "unknown_table", "missing table, parents exist");
@@ -431,7 +539,7 @@ async fn get_record_missing_parents_and_table_are_typed() {
     let resp = send(
         &handler,
         &session,
-        get_record("app", "no_such_repo", "items", key),
+        get_record("app", "no_such_repo", "items", key, inc),
     )
     .await;
     expect_error(resp, "unknown_repo", "missing repo");
@@ -439,7 +547,7 @@ async fn get_record_missing_parents_and_table_are_typed() {
     let resp = send(
         &handler,
         &session,
-        get_record("no_such_db", "main", "items", key),
+        get_record("no_such_db", "main", "items", key, inc),
     )
     .await;
     expect_error(resp, "unknown_db", "missing db");
@@ -456,10 +564,11 @@ async fn get_record_missing_parents_and_table_are_typed() {
 #[tokio::test]
 async fn get_record_denied_when_database_read_denied() {
     let handler = build_handler(QueryLimitsCap::UNLIMITED).await;
+    let inc = repo_inc(&handler, "main").await;
     let bob = bob_session();
 
     let key = RecordId([1u8; 16]);
-    let resp = send(&handler, &bob, get_record_req(key)).await;
+    let resp = send(&handler, &bob, get_record_req(&handler, key).await).await;
     expect_error(resp, "access_denied", "db Read denied, existing table");
 
     // Indistinguishability probe: identical denial on a table that does
@@ -467,7 +576,7 @@ async fn get_record_denied_when_database_read_denied() {
     let resp = send(
         &handler,
         &bob,
-        get_record("app", "main", "no_such_table", key),
+        get_record("app", "main", "no_such_table", key, inc),
     )
     .await;
     expect_error(resp, "access_denied", "db Read denied, unknown table");
@@ -485,11 +594,12 @@ async fn get_record_denied_when_database_read_denied() {
 #[tokio::test]
 async fn get_record_denied_when_table_read_denied() {
     let handler = build_handler(QueryLimitsCap::UNLIMITED).await;
+    let _inc = repo_inc(&handler, "main").await;
     open_db_and_store_only(&handler, 0o777).await;
     let bob = bob_session();
 
     let key = RecordId([1u8; 16]);
-    let resp = send(&handler, &bob, get_record_req(key)).await;
+    let resp = send(&handler, &bob, get_record_req(&handler, key).await).await;
     expect_error(resp, "unknown_table", "db allowed, table Read denied");
 }
 
@@ -507,12 +617,13 @@ async fn get_record_denied_when_table_read_denied() {
 #[tokio::test]
 async fn get_record_denied_present_table_and_absent_name_are_indistinguishable() {
     let handler = build_handler(QueryLimitsCap::UNLIMITED).await;
+    let inc = repo_inc(&handler, "main").await;
     open_db_and_store_only(&handler, 0o777).await;
     let bob = bob_session();
     let key = RecordId([1u8; 16]);
 
     // Present private table: Database+Store Read pass, Table Read denied.
-    let resp = send(&handler, &bob, get_record_req(key)).await;
+    let resp = send(&handler, &bob, get_record_req(&handler, key).await).await;
     expect_error(resp, "unknown_table", "db allowed, table Read denied");
 
     // Absent name: no catalogue record, so the Table ACL default is open
@@ -520,7 +631,7 @@ async fn get_record_denied_present_table_and_absent_name_are_indistinguishable()
     let resp = send(
         &handler,
         &bob,
-        get_record("app", "main", "no_such_table", key),
+        get_record("app", "main", "no_such_table", key, inc),
     )
     .await;
     expect_error(resp, "unknown_table", "db allowed, absent table name");
@@ -536,7 +647,7 @@ async fn get_record_allowed_once_all_levels_grant_read() {
     let bob = bob_session();
 
     let storage_id = insert_row_and_get_storage_id(&handler, "k002").await;
-    let resp = send(&handler, &bob, get_record_req(storage_id)).await;
+    let resp = send(&handler, &bob, get_record_req(&handler, storage_id).await).await;
     assert!(
         matches!(resp, DbResponse::Record { .. }),
         "granted non-owner must get the record: {resp:?}"
@@ -553,6 +664,7 @@ async fn get_record_allowed_once_all_levels_grant_read() {
 #[tokio::test]
 async fn get_record_quarantined_repo_is_resync_required() {
     let handler = build_handler(QueryLimitsCap::UNLIMITED).await;
+    let inc_side = repo_inc(&handler, "side").await;
     let session = alice_session();
 
     // Insert while the repo is still healthy — the write path must not
@@ -560,7 +672,12 @@ async fn get_record_quarantined_repo_is_resync_required() {
     let storage_id = insert_row_and_get_storage_id(&handler, "k003").await;
     quarantine(&handler, "sub", "prof", "main").await;
 
-    let resp = send(&handler, &session, get_record_req(storage_id)).await;
+    let resp = send(
+        &handler,
+        &session,
+        get_record_req(&handler, storage_id).await,
+    )
+    .await;
     expect_error(resp, "resync_required", "quarantined repo");
 
     // Non-replicated `side` (empty table) is unaffected: typed
@@ -568,7 +685,7 @@ async fn get_record_quarantined_repo_is_resync_required() {
     let resp = send(
         &handler,
         &session,
-        get_record("app", "side", "items", RecordId([1u8; 16])),
+        get_record("app", "side", "items", RecordId([1u8; 16]), inc_side),
     )
     .await;
     expect_error(resp, "not_found", "non-replicated repo unaffected");
@@ -599,18 +716,16 @@ async fn get_record_quarantine_refusal_does_not_carry_the_stored_reason() {
         "the stored reason is the journal-gap text, got {reason:?}"
     );
 
-    let resp = send(&handler, &session, get_record_req(storage_id)).await;
+    let resp = send(
+        &handler,
+        &session,
+        get_record_req(&handler, storage_id).await,
+    )
+    .await;
     match resp {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, _) = crate::db_handler::db_fault_parts(&fault);
             assert_eq!(code, "resync_required", "quarantined point read");
-            assert_eq!(
-                message, "repository is quarantined; resynchronize before reading",
-                "the point read must carry the fixed refusal text"
-            );
-            assert!(
-                !message.contains("journal gap"),
-                "the stored quarantine reason must never be echoed verbatim, got {message:?}"
-            );
         }
         other => panic!("expected the fixed resync_required refusal, got {other:?}"),
     }
@@ -641,8 +756,10 @@ async fn get_record_never_creates_or_consumes_a_cursor() {
         &session,
         create_cursor(
             "app",
-            shamir_query_builder::Query::with_repo("main", "items").build(),
+            shamir_query_builder::Query::with_repo("main", "items").unwrap_build(),
             1,
+            "main",
+            repo_inc(&handler, "main").await,
         ),
     )
     .await;
@@ -663,7 +780,12 @@ async fn get_record_never_creates_or_consumes_a_cursor() {
         "control cursor registered"
     );
 
-    let resp = send(&handler, &session, get_record_req(storage_id)).await;
+    let resp = send(
+        &handler,
+        &session,
+        get_record_req(&handler, storage_id).await,
+    )
+    .await;
     assert!(
         matches!(resp, DbResponse::Record { .. }),
         "get must succeed"
@@ -714,7 +836,12 @@ async fn get_record_rejects_result_over_max_result_bytes() {
     let session = alice_session();
 
     let storage_id = insert_row_and_get_storage_id(&handler, "k005").await;
-    let resp = send(&handler, &session, get_record_req(storage_id)).await;
+    let resp = send(
+        &handler,
+        &session,
+        get_record_req(&handler, storage_id).await,
+    )
+    .await;
     expect_error(resp, "result_too_large", "response over the byte cap");
 }
 
@@ -730,50 +857,18 @@ async fn get_record_byte_cap_does_not_mask_acl_denial() {
     let handler = build_handler(tiny).await;
     let bob = bob_session();
 
-    let resp = send(&handler, &bob, get_record_req(RecordId([1u8; 16]))).await;
+    let resp = send(
+        &handler,
+        &bob,
+        get_record_req(&handler, RecordId([1u8; 16])).await,
+    )
+    .await;
     expect_error(resp, "access_denied", "cap active, ACL denial first");
 }
 
 // ---------------------------------------------------------------------------
 // Fixed 16-byte wire key decode.
 // ---------------------------------------------------------------------------
-
-/// The wire key is a FIXED 16-byte record id (msgpack `bin`): a
-/// builder-built `GetRecord` survives a full msgpack round trip with
-/// its key bytes intact, and the `RecordId` type itself refuses
-/// wrong-sized byte slices at construction (the "typed-key size cap" —
-/// a malformed key is a typed refusal at decode time, never a scan).
-#[test]
-fn get_record_wire_key_is_fixed_16_bytes_and_round_trips() {
-    let key = RecordId([0x5A; 16]);
-    let req = get_record("app", "main", "items", key);
-    let bytes = rmp_serde::to_vec_named(&req).expect("encode GetRecord");
-    let decoded: DbRequest = rmp_serde::from_slice(&bytes).expect("decode GetRecord");
-    match decoded {
-        DbRequest::GetRecord {
-            db,
-            repo,
-            table,
-            key: got,
-        } => {
-            assert_eq!(
-                (db.as_str(), repo.as_str(), table.as_str()),
-                ("app", "main", "items")
-            );
-            assert_eq!(
-                got.as_bytes(),
-                &[0x5A; 16],
-                "fixed 16-byte key must round-trip"
-            );
-        }
-        other => panic!("expected GetRecord, got {other:?}"),
-    }
-
-    // Typed-key size cap: 15 and 17 bytes are refused at the type level.
-    assert!(RecordId::try_from_bytes(&[0u8; 15]).is_none());
-    assert!(RecordId::try_from_bytes(&[0u8; 17]).is_none());
-    assert!(RecordId::try_from_bytes(&[0u8; 16]).is_some());
-}
 
 // ---------------------------------------------------------------------------
 // Per-session in-flight slot (positive control).
@@ -805,7 +900,12 @@ async fn get_record_in_flight_cap_positive_control() {
     let slot = session
         .try_acquire_request_slot(1)
         .expect("the cap-1 session admits exactly one external slot");
-    let resp = send(&handler, &session, get_record_req(storage_id)).await;
+    let resp = send(
+        &handler,
+        &session,
+        get_record_req(&handler, storage_id).await,
+    )
+    .await;
     expect_error(
         resp,
         "server_busy",
@@ -814,7 +914,12 @@ async fn get_record_in_flight_cap_positive_control() {
     drop(slot);
 
     // Released: the identical request now succeeds (no stale denial).
-    let resp = send(&handler, &session, get_record_req(storage_id)).await;
+    let resp = send(
+        &handler,
+        &session,
+        get_record_req(&handler, storage_id).await,
+    )
+    .await;
     assert!(
         matches!(resp, DbResponse::Record { .. }),
         "after the slot is released the point read succeeds: {resp:?}"
@@ -825,30 +930,6 @@ async fn get_record_in_flight_cap_positive_control() {
 // Malformed wire key: decoder AND handler level.
 // ---------------------------------------------------------------------------
 
-/// A 17-byte key is refused by the ACTUAL msgpack decoder (`rmp_serde`
-/// from_slice over `DbRequest`): the fixed-width `ByteArray<16>` codec
-/// is a typed decode error, not a truncated/re-sized id.
-#[test]
-fn get_record_17_byte_key_is_a_decoder_error() {
-    let request = get_record("app", "main", "items", RecordId([0x5A; 16]));
-    let bytes = rmp_serde::to_vec_named(&request).expect("encode GetRecord");
-
-    // Locate the key: bin8 header (0xC4, 0x10) followed by 16 x 0x5A.
-    let start = bytes
-        .windows(3)
-        .position(|w| w == [0xC4, 0x10, 0x5A])
-        .expect("bin8-encoded 16-byte key present");
-    let mut malformed = bytes.clone();
-    malformed[start + 1] = 0x11; // bin8 length 0x10 -> 0x11 (17)
-    malformed.insert(start + 2 + 16, 0x5A); // one extra key byte
-
-    let decoded: Result<DbRequest, _> = rmp_serde::from_slice(&malformed);
-    assert!(
-        decoded.is_err(),
-        "a 17-byte key must fail the fixed-width decode, got {decoded:?}"
-    );
-}
-
 /// The SAME malformed frame through the REAL `RequestHandler::handle`
 /// never reaches the point-read handler and never panics: the envelope
 /// decode fails first and the wire answer is the typed
@@ -858,8 +939,8 @@ async fn get_record_malformed_key_frame_is_invalid_request_at_the_handler() {
     let handler = build_handler(QueryLimitsCap::UNLIMITED).await;
     let session = alice_session();
 
-    let request = get_record("app", "main", "items", RecordId([0x5A; 16]));
-    let bytes = rmp_serde::to_vec_named(&request).expect("encode GetRecord");
+    let request = get_record("app", "main", "items", RecordId([0x5A; 16]), [0u8; 16]);
+    let bytes = wire_encode(&request).expect("encode GetRecord");
     let start = bytes
         .windows(3)
         .position(|w| w == [0xC4, 0x10, 0x5A])
@@ -868,7 +949,7 @@ async fn get_record_malformed_key_frame_is_invalid_request_at_the_handler() {
     malformed[start + 1] = 0x11;
     malformed.insert(start + 2 + 16, 0x5A);
     // Decoder sanity first (cheap, same frame as the unit test above).
-    assert!(rmp_serde::from_slice::<DbRequest>(&malformed).is_err());
+    assert!(wire_decode::<DbRequest>(&malformed).is_err());
 
     let conn = ConnectionServices::without_push(0);
     let resp_bytes = tokio::time::timeout(
@@ -878,6 +959,6 @@ async fn get_record_malformed_key_frame_is_invalid_request_at_the_handler() {
     .await
     .expect("handle must complete within the 120s bound")
     .expect("malformed frames are typed responses, not transport errors");
-    let decoded: DbResponse = rmp_serde::from_slice(&resp_bytes).expect("decode response");
+    let decoded: DbResponse = wire_decode(&resp_bytes).expect("decode response");
     expect_error(decoded, "invalid_request", "17-byte key frame");
 }

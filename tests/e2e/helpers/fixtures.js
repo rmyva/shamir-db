@@ -53,6 +53,20 @@ async function setupDb(client, label, tableNames = ['items']) {
 }
 
 /**
+ * Create tables in `default.main`, the server's own buffered repository.
+ * Returns their names, unique per `labels`.
+ */
+async function setupBufferedTables(client, labels) {
+  const names = labels.map(uniqueDbName);
+  const queries = {};
+  names.forEach((name, i) => {
+    queries[`tb${i}`] = ddl.createTable(name, { repo: 'main' });
+  });
+  await client.execute('default', { id: `setup-${names[0]}`, queries });
+  return names;
+}
+
+/**
  * Bulk-seed records into a table via a single batch of `set` ops.
  * `records` must be an array of objects each carrying the values that
  * uniquely identify the row under the supplied `keyFields`.
@@ -67,4 +81,4 @@ async function seed(client, db, table, records, keyFields = ['id']) {
   return client.execute(db, { id: `seed-${db}-${table}`, queries });
 }
 
-module.exports = { setupDb, seed, uniqueDbName };
+module.exports = { setupDb, setupBufferedTables, seed, uniqueDbName };

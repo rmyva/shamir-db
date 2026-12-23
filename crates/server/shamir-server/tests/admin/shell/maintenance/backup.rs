@@ -4,21 +4,18 @@
 //!
 //! These pin the online-copy command surface against the REAL server: the
 //! typed status projection, the confirmation refusal before dispatch, the
-//! server-side destination validation of an unmodified relative path, the
-//! follower refusal, and the token refusal.
+//! server-side destination validation of an unmodified relative path, and
+//! the follower refusal.
 
 use std::path::Path;
 
 use serde_json::Value;
-use shamir_query_builder::token_admin;
-use shamir_query_types::wire::token_admin::{ApiTokenChannels, ApiTokenMode};
 use tempfile::TempDir;
 
 use super::harness::{
     assert_exit, boot, boot_follower, overwrite_profile, profile_text, run_shell, seed_catalogue,
-    seed_shell_user, ShellFixture, ShellRun, DB_NAME, SHELL_USER,
+    ShellFixture, ShellRun, DB_NAME,
 };
-use super::secure_fixture::{boot_secure, provision_token, run_with_secret, write_secure_profile};
 use super::state_data_common::scram_profile;
 
 /// The launcher-created routing database. The follower fixture cannot be
@@ -122,13 +119,16 @@ fn use_admin_profile(fixture: &ShellFixture) {
 /// Point a follower's profile at the bootstrap admin over TLS-TCP on the
 /// launcher-created [`DEFAULT_DB`].
 fn use_default_profile(fixture: &ShellFixture) {
-    let text = profile_text(
-        "tls-tcp",
-        &fixture.tls_addr.to_string(),
-        Some("localhost"),
-        Some(DEFAULT_DB),
-    )
-    .replace("pin: <PIN>\n", &format!("pin: {}\n", fixture.pin_hex()));
+    let text = super::ktav_edit::set_string(
+        &profile_text(
+            "tls-tcp",
+            &fixture.tls_addr.to_string(),
+            Some("localhost"),
+            Some(DEFAULT_DB),
+        ),
+        "pin",
+        &fixture.pin_hex(),
+    );
     overwrite_profile(fixture, &text);
 }
 
@@ -236,12 +236,16 @@ fn export_online_unconfigured_is_typed_without_path_or_secret() {
         &fixture,
         &["--", "export", "online", "start", DB_NAME, "--yes"],
     );
+    // The unconfigured-export refusal (`online_export_not_configured`) folds
+    // onto `WireFaultCode::UnsupportedOperation` (FK1 §15), which the shell
+    // surfaces as its own typed `unsupported` refusal (exit 6, no path or
+    // secret detail).
     refused_run(
         &run,
         "export online start",
         Some("StartExport"),
-        "online_export_unavailable",
-        5,
+        "unsupported",
+        6,
     );
     let output = String::from_utf8_lossy(&run.stdout);
     assert!(!output.contains('/'));
@@ -530,8 +534,8 @@ fn backup_cancel_with_yes_answers_the_current_run() {
 }
 
 /// A RELATIVE destination is passed UNMODIFIED and refused by the server's
-/// own policy: exit 5 with `backup_invalid_destination`, and the shell never
-/// created or resolved the path.
+/// own policy: exit 5, and the shell never created or resolved the path.
+/// The refusal keeps its own code `backup_invalid_destination`.
 #[test]
 fn relative_destination_is_refused_by_the_server_unmodified() {
     let fixture = boot("relative_destination_is_refused_by_the_server_unmodified");
@@ -552,9 +556,9 @@ fn relative_destination_is_refused_by_the_server_unmodified() {
     );
 }
 
-/// A follower (read-only node) refuses the node-local start/cancel with the
-/// stable `online_backup_follower_read_only` code; the read-only status view
-/// still answers.
+/// A follower (read-only node) refuses the node-local start/cancel with
+/// `online_backup_follower_read_only`; the read-only status view still
+/// answers.
 #[test]
 fn follower_refuses_start_and_cancel() {
     let destination_dir = TempDir::new().expect("destination tempdir");
@@ -584,75 +588,4 @@ fn follower_refuses_start_and_cancel() {
         "backup status",
         "BackupStatus",
     );
-}
-
-/// §3.3: the maintenance commands are SCRAM only. Every online-copy command
-/// (and the WAL diagnostic) is refused in a token session with the fixed
-/// `token_request_denied` code and exit 4 BEFORE any request: the empty
-/// `data` and the absent op label are the pre-dispatch evidence (the
-/// counting-relay proof lives in `state_data::token_subset`). This also pins
-/// the gate ORDER: the token refusal precedes both the explained payload and
-/// the unsupported refusal, and no request is sent.
-#[test]
-fn token_session_is_refused_with_no_request() {
-    let destination_dir = TempDir::new().expect("destination tempdir");
-    let secure = boot_secure("token_session_is_refused_with_no_request");
-    let fixture = &secure.shell;
-    seed_catalogue(fixture);
-    seed_shell_user(fixture);
-    let token = provision_token(
-        fixture,
-        token_admin::create_api_token("https")
-            .for_user(SHELL_USER)
-            .databases([DB_NAME])
-            .mode(ApiTokenMode::ReadOnly)
-            .channels(ApiTokenChannels::Both),
-    );
-    write_secure_profile(
-        fixture,
-        "https",
-        secure.http_addr,
-        DB_NAME,
-        Some(&secure.ca_path),
-    );
-    let to = destination(&destination_dir);
-    let start = ["--", "backup", "start", "--to", to.as_str(), "--yes"];
-
-    for (args, command) in [
-        (&["--", "backup", "status"][..], "backup status"),
-        (&start[..], "backup start"),
-        (&["--", "backup", "cancel", "--yes"][..], "backup cancel"),
-        (&["--", "backup", "verify", "SNAPSHOT"][..], "backup verify"),
-        (&["--", "backup", "restore"][..], "backup restore"),
-        (&["--", "backup", "snapshot"][..], "backup snapshot"),
-        (
-            &["--", "backup", "schedule", "show"][..],
-            "backup schedule show",
-        ),
-        (&["--", "diag", "wal"][..], "diag wal"),
-        (&["--", "diag", "durability", "main"][..], "diag durability"),
-        (&["--", "diag", "integrity"][..], "diag integrity"),
-        (&["--", "version", "stamp"][..], "version stamp"),
-        (&["--", "version", "migrate"][..], "version migrate"),
-        (
-            &[
-                "--",
-                "schema-migration",
-                "status",
-                "--database-id",
-                "1111111111111111",
-            ][..],
-            "schema-migration status",
-        ),
-        (&["--", "export", "logical"][..], "export logical"),
-        (&["--", "import", "logical"][..], "import logical"),
-    ] {
-        fixture.guard.mark(format!("token: {}", args.join(" ")));
-        let run = run_with_secret(fixture, token.clone(), true, args);
-        assert!(
-            !run.contains_canary(token.as_str()),
-            "the token leaked in a refusal"
-        );
-        refused_run(&run, command, None, "token_request_denied", 4);
-    }
 }

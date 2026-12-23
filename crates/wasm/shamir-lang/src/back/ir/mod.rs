@@ -14,7 +14,9 @@ pub(crate) use module::{
     TypeNodeKind,
 };
 pub(crate) use ops::{
-    cell_tag, inst_result_kind, ArithOp, BlockKind, CastOp, CmpOp, DbOp, FloatOp, InstKind,
-    Terminator, ValueKind,
+    cell_tag, inst_result_kind, ArithOp, CastOp, CmpOp, DbOp, FloatOp, GuestOp, InstKind,
+    ValueKind, ValueShape,
 };
-pub(crate) use verifier::verify;
+#[cfg(test)]
+pub(crate) use ops::{BlockKind, Terminator};
+pub(crate) use verifier::{structure, verify, Step};

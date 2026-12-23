@@ -5,7 +5,7 @@
 //! unbounded manifest read. A marker-broken completed run reuses its bounded
 //! capture when it succeeds; if capture is refused, attribution stays at the
 //! zero/unknown values set by the protocol and the manifest is not reread.
-//! Small registry helpers (`unix_nanos`, `live_repo_count`, the manual
+//! Small registry helpers (`unix_nanos`, `live_copied_repos`, the manual
 //! `full_error_chain`), the public status snapshot and the production seal
 //! re-copy cap moved here for layout with every call site kept.
 
@@ -15,6 +15,7 @@ use std::time::SystemTime;
 use shamir_db::ShamirDb;
 use tokio::runtime::Handle;
 
+use super::adapter::{catalogue_repo, CatalogueRepo};
 use crate::sync::durability::backup::online::manifest;
 use crate::sync::durability::backup::online::progress::{BackupProgress, BackupStage};
 use crate::sync::durability::backup::online::protocol::{
@@ -136,14 +137,21 @@ fn from_decoded(parsed: Option<manifest::ManifestV2>) -> Vec<(String, u64, u64)>
     }
     totals
 }
-/// Best-effort live catalogue row count; a failed read reports 0 (the
-/// created-during note then reads 0 rather than failing the record).
-pub(super) fn live_repo_count(db: &ShamirDb, runtime: &Handle) -> usize {
+/// Best-effort names of the repos a backup taken now would copy; a failed
+/// read reports none (the created-during note then reads 0 rather than failing
+/// the record).
+pub(super) fn live_copied_repos(db: &ShamirDb, runtime: &Handle) -> Vec<String> {
     let stores = db.system_store();
-    runtime
+    let records = runtime
         .block_on(Box::pin(stores.load_repositories()))
-        .map(|records| records.len())
-        .unwrap_or(0)
+        .unwrap_or_default();
+    records
+        .iter()
+        .filter_map(|record| match catalogue_repo(db, record)? {
+            (name, CatalogueRepo::Copied { .. }) => Some(name),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(super) fn unix_nanos() -> u128 {

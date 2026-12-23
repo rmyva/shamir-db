@@ -14,10 +14,10 @@
 //! re-sort).
 
 use crate::codecs::interned::messagepack::{
-    query_value_to_storage_bytes, query_value_to_storage_bytes_into,
+    inner_to_msgpack, query_value_to_storage_bytes, query_value_to_storage_bytes_into,
 };
 use crate::codecs::interned::query_value_to_inner_with;
-use crate::core::interner::InternerKey;
+use crate::core::interner::{Interner, InternerKey};
 use crate::types::common::{new_map, new_set};
 use crate::types::value::{InnerValue, QueryValue, Value};
 use bytes::Bytes;
@@ -181,6 +181,25 @@ fn storage_bytes_dec_big() {
     // Big that does not fit in i64 either — must still serialize as str.
     let big_neg = BigInt::from_str("-99999999999999999999999999").unwrap();
     assert_byte_identical("big_neg", &Value::Big(big_neg));
+}
+
+/// An integer above `i64::MAX` has one stored form for every encoder: the
+/// uint64 an insert stores.
+#[test]
+fn storage_bytes_unsigned_above_i64_is_uint64() {
+    for n in [i64::MAX as u64 + 1, u64::MAX] {
+        let value = QueryValue::from(n);
+        assert_byte_identical("uint64", &value);
+        let f = make_first_seen_interner();
+        let direct = query_value_to_storage_bytes(&value, &f).unwrap();
+        let mut expected = vec![0xcf];
+        expected.extend_from_slice(&n.to_be_bytes());
+        assert_eq!(direct.as_ref(), expected.as_slice());
+        assert_eq!(value.to_bytes().unwrap().as_ref(), expected.as_slice());
+        let inner = query_value_to_inner_with(&value, &f).unwrap();
+        let named = inner_to_msgpack(&Interner::new(), &inner).unwrap();
+        assert_eq!(named, expected);
+    }
 }
 
 // --------------------------------------------------------------------------

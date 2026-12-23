@@ -13,6 +13,7 @@
 //! (`pub(crate)`), which an external integration test file cannot reach.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use futures::StreamExt;
 use tempfile::TempDir;
@@ -20,6 +21,7 @@ use zeroize::Zeroizing;
 
 use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl;
+use shamir_client::builder::dict::{Detached, FieldResolver};
 use shamir_client::builder::doc;
 use shamir_client::builder::write::insert;
 use shamir_client::builder::Query;
@@ -44,7 +46,6 @@ fn fast_kdf() -> KdfConfig {
 fn make_config(temp: &TempDir) -> Config {
     let data_dir: PathBuf = temp.path().to_path_buf();
     Config {
-        tokens: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -54,6 +55,7 @@ fn make_config(temp: &TempDir) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: fast_kdf(),
         argon2_concurrent_max: 4,
         listeners: vec![ListenerConfig {
@@ -63,7 +65,7 @@ fn make_config(temp: &TempDir) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -118,10 +120,11 @@ async fn boot() -> (ServerHandle, Client, TempDir) {
 }
 
 /// Create `db`/`repo`/`table` and seed `n` rows (`{ sku: "kNNN", qty: NNN }`)
-/// via one batch upsert per row.
-async fn seed_rows(client: &Client, n: usize) {
+/// via one batch upsert per row. Returns the repo's field dictionary for
+/// building dictionary-scoped read queries.
+async fn seed_rows(client: &Client, n: usize) -> Rc<dyn FieldResolver> {
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(0);
     mk_db.create_db("mk", ddl::create_db("prod"));
     client
         .execute("default", mk_db.build())
@@ -129,25 +132,30 @@ async fn seed_rows(client: &Client, n: usize) {
         .expect("create db");
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(0);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     client
         .execute("prod", mk_table.build())
         .await
         .expect("create table");
+    let dict = crate::util::field_dict(client, "prod", "main", &["sku", "qty"]).await;
 
     let mut batch = Batch::new();
     for i in 0..n {
-        batch.insert(
-            format!("i{i}"),
-            insert("items").row(doc! { "sku" => format!("k{i:03}"), "qty" => i as i64 }),
-        );
+        batch
+            .try_insert(
+                format!("i{i}"),
+                insert("items").row(doc! { "sku" => format!("k{i:03}"), "qty" => i as i64 }),
+                &dict,
+            )
+            .unwrap();
     }
     client
         .execute("prod", batch.build())
         .await
         .expect("seed rows");
+    dict
 }
 
 // ---------------------------------------------------------------------------
@@ -160,10 +168,15 @@ async fn stream_cursor_paginates_all_rows_in_order() {
     let (handle, client, _temp) = boot().await;
 
     // 7 rows / page_size 2 -> 4 pages (2,2,2,1).
-    seed_rows(&client, 7).await;
+    let dict = seed_rows(&client, 7).await;
 
-    let query = Query::from("items").order_by_asc("qty").build();
-    let stream = client.stream_cursor("prod", query, 2);
+    let scope = crate::util::scope_table(&client, "prod", "main");
+    let query = Query::from("items")
+        .with_scope(Rc::new(Detached(dict.clone())))
+        .order_by_asc("qty")
+        .build()
+        .expect("query build");
+    let stream = client.stream_cursor("prod", query, 2, vec![scope]);
     let results: Vec<_> = stream.collect().await;
 
     assert_eq!(results.len(), 7, "must yield exactly the seeded row count");
@@ -191,11 +204,17 @@ async fn stream_cursor_surfaces_asof_rejection_as_db_error() {
     let (handle, client, _temp) = boot().await;
 
     seed_rows(&client, 3).await;
+    let dict = crate::util::field_dict(&client, "prod", "main", &["sku", "qty"]).await;
 
-    let mut query = Query::from("items").order_by_asc("qty").build();
+    let mut query = Query::from("items")
+        .with_scope(Rc::new(Detached(dict.clone())))
+        .order_by_asc("qty")
+        .build()
+        .expect("query build");
     query.temporal = Temporal::AsOf { at: At::Version(1) };
 
-    let mut stream = client.stream_cursor("prod", query, 2);
+    let scope = crate::util::scope_table(&client, "prod", "main");
+    let mut stream = client.stream_cursor("prod", query, 2, vec![scope]);
     let first = stream
         .next()
         .await
@@ -224,14 +243,17 @@ async fn stream_cursor_surfaces_asof_rejection_as_db_error() {
 async fn stream_cursor_empty_result_set_yields_no_items() {
     let (handle, client, _temp) = boot().await;
 
-    seed_rows(&client, 3).await;
+    let dict = seed_rows(&client, 3).await;
 
+    let scope = crate::util::scope_table(&client, "prod", "main");
     let query = Query::from("items")
+        .with_scope(Rc::new(Detached(dict.clone())))
         .where_gt("qty", 1000_i64)
         .order_by_asc("qty")
-        .build();
+        .build()
+        .expect("query build");
 
-    let stream = client.stream_cursor("prod", query, 2);
+    let stream = client.stream_cursor("prod", query, 2, vec![scope]);
     let results: Vec<_> = stream.collect().await;
     assert!(
         results.is_empty(),

@@ -144,10 +144,20 @@ use bench_scale_tool::Harness;
 use shamir_engine::query::filter::{
     resolve_filter_query, Cond, Filter, FilterContext, FilterExpr, FilterExprOp, FilterValue,
 };
-use shamir_query_types::read::QueryResult;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OpSlot, QueryResult};
 use shamir_types::core::interner::{Interner, TouchInd};
 use shamir_types::types::common::{new_map_wc, TMap};
 use shamir_types::types::value::InnerValue;
+
+fn field_target(interner: &Interner, name: &str) -> FieldTarget {
+    FieldTarget::Source(
+        IdPath::new(vec![FieldId::new(
+            interner.get_ind(name).expect("field interned").id(),
+        )
+        .unwrap()])
+        .unwrap(),
+    )
+}
 
 fn make_record(interner: &Interner, idx: u32) -> InnerValue {
     let touch = |s: &str| match interner.touch_ind(s).unwrap() {
@@ -194,7 +204,7 @@ fn main() {
     let records: &'static Vec<InnerValue> = Box::leak(Box::new(
         (0..1000).map(|i| make_record(interner, i)).collect(),
     ));
-    let empty_refs: &'static TMap<String, QueryResult> = Box::leak(Box::new(new_map_wc(0)));
+    let empty_refs: &'static TMap<OpSlot, QueryResult> = Box::leak(Box::new(new_map_wc(0)));
     let ctx: &'static FilterContext<'static> =
         Box::leak(Box::new(FilterContext::new(interner, empty_refs)));
 
@@ -212,7 +222,7 @@ fn main() {
     let cond_2branch: &'static FilterValue = Box::leak(Box::new(FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Gt {
-                field: vec!["age".to_string()],
+                field: field_target(interner, "age"),
                 value: FilterValue::Int(18),
             },
             FilterValue::Int(1),
@@ -233,7 +243,7 @@ fn main() {
     let level3 = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Gt {
-                field: vec!["age".to_string()],
+                field: field_target(interner, "age"),
                 value: FilterValue::Int(18),
             },
             FilterValue::String("adult".to_string()),
@@ -243,7 +253,7 @@ fn main() {
     let level2 = FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Gte {
-                field: vec!["score".to_string()],
+                field: field_target(interner, "score"),
                 value: FilterValue::Int(50),
             },
             FilterValue::String("regular".to_string()),
@@ -253,7 +263,7 @@ fn main() {
     let cond_nested_3level: &'static FilterValue = Box::leak(Box::new(FilterValue::Cond {
         cond: Box::new(Cond::new(
             Filter::Gte {
-                field: vec!["score".to_string()],
+                field: field_target(interner, "score"),
                 value: FilterValue::Int(100),
             },
             FilterValue::String("vip".to_string()),
@@ -273,8 +283,8 @@ fn main() {
         expr: FilterExpr::new(
             FilterExprOp::Add,
             vec![
-                FilterValue::field_ref("age"),
-                FilterValue::field_ref("score"),
+                FilterValue::field_ref(field_target(interner, "age")),
+                FilterValue::field_ref(field_target(interner, "score")),
             ],
         ),
     }));

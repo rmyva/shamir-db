@@ -1,0 +1,477 @@
+בְּשֵׁם יהוה הָרַחֲמָן וְהַחַנּוּן
+
+# Rust-клиент (`shamir-client`)
+
+Как войти на сервер из Rust, проверить его личность, писать и читать по именам полей, вести транзакции, подписывать опасные операции и разбирать ошибки. Какие способы входа и транспорты есть — в [`client-matrix.md`](./client-matrix.md). Запросы собираются билдерами из `shamir_client::builder`.
+
+## Вход по паролю
+
+```rust
+use shamir_client::{Client, ConnectOptions};
+use zeroize::Zeroizing;
+
+let options = ConnectOptions {
+    addr: "127.0.0.1:7331".parse()?,
+    server_name: "localhost".into(),
+    username: "alice".into(),
+    password: Zeroizing::new(password),
+    accept_new_host: false,
+    trusted_pin: Some(pin), // SHA256(server_pub_key)
+    connect_timeout: None,
+    handshake_timeout: None,
+    request_timeout: None,
+};
+let client = Client::connect(options).await?;
+client.ping().await?;
+```
+
+Таймауты одинаковы во всех SDK: `None` — значение по умолчанию, `Some(Duration::ZERO)` — без ограничения. Подключение (`connect_timeout`) — 10 с, всё рукопожатие (`handshake_timeout`) — 30 с, запрос (`request_timeout`) — 35 с. У [долгой операции](./client-matrix.md#дедлайны-и-исход-commit) (построение индекса, миграция, очистка истории; `is_long_operation`) без заданного `request_timeout` дедлайна нет.
+
+`connect_ws`, `connect_plain` (только loopback), `connect_ws_browser` и `connect_local` — те же правила на других транспортах; `connect_key*` — вход по ключу Ed25519, пин для него обязателен.
+
+## Незнакомый сервер
+
+Без `trusted_pin` и без `accept_new_host` вход по паролю возвращает `ClientError::UnknownServer { presented_pin }` — после проверки подписи challenge и до отправки чего-либо, производного от пароля. Сверьте отпечаток по доверенному каналу и повторите вход с ним.
+
+```rust
+let client = match Client::connect(options.clone()).await {
+    Err(ClientError::UnknownServer { presented_pin }) => {
+        confirm_with_user(presented_pin)?; // ваша проверка
+        Client::connect(ConnectOptions {
+            trusted_pin: Some(presented_pin),
+            ..options
+        })
+        .await?
+    }
+    other => other?,
+};
+let pin = client.server_pub_key_pin(); // тот же отпечаток: сохраните его
+```
+
+## Смена пароля
+
+```rust
+use shamir_client::{ActiveKeysChoice, ClientError, CloseCause};
+
+client
+    .change_password(
+        Zeroizing::new(old_password),
+        Zeroizing::new(new_password),
+        ActiveKeysChoice::KeepActive, // или RevokeAll; значения по умолчанию нет
+    )
+    .await?;
+// Сервер завершил все сессии учётной записи, эту тоже.
+assert!(matches!(
+    client.ping().await,
+    Err(ClientError::ConnectionClosed(CloseCause::PasswordChanged))
+));
+// Дальше — новый Client::connect с новым паролем.
+```
+
+- `KeepActive` оставляет ключи входа действующими, `RevokeAll` отзывает все.
+- Новый пароль: от 12 до 1024 символов, не одни пробелы и не один повторённый символ; иначе `ClientError::InvalidPassword` и ничего не отправлено.
+- Неверный старый пароль — `ClientError::Db` с кодом `access_denied`.
+- В сессии, открытой bootstrap-токеном, `old_password` — сам токен: так администратор один раз задаёт первый пароль.
+- Оба пароля и производные ключи затираются на всех путях.
+- Таймаут или отмена после проверочного запроса оставляют исход неизвестным: войдите и выясните, какой пароль действует.
+
+## Переподключение
+
+`reconnect`, `reconnect_ws`, `reconnect_plain`, `reconnect_local` и `reconnect_ws_browser` продолжают сессию на новом соединении без пароля. Новый клиент помнит имя учётной записи: `change_password` и регистрация ключа (`begin_auth_key_enrollment` → `auth_key_enrollment_transcript(None, …)` → `add_auth_key`) работают на нём без `for_user`; привязка канала берётся от нового соединения.
+
+Чтобы продолжить сессию после того, как клиента не стало, выгрузите состояние:
+
+```rust
+let state = client.reconnect_state();
+client.disconnect().await;
+let next = state.reconnect(options).await?;
+```
+
+`ReconnectState` живёт только в памяти, в `Debug` ничего не показывает и стирается при `drop`. После выгрузки `close` только закрывает соединение. Состояние работает один раз: сервер меняет handle при каждом переподключении, использованное или старое состояние даёт `PrimaryLoginRequired`, а после `logout` библиотека отклоняет его сама. Транспорты те же: `reconnect`, `reconnect_ws`, `reconnect_plain`, `reconnect_local`, `reconnect_ws_browser`.
+
+## Завершение сессии
+
+```rust
+let ended = client.logout(false).await?;          // своя сессия; `client` поглощён
+let ended = other.logout(true).await?;            // своя и все остальные сессии пользователя
+let ended = admin.kick_sessions("bob", None).await?;           // все сессии bob, только superuser
+let ended = admin.kick_sessions("bob", Some(handle)).await?;   // одна: session_handle из list_activity
+```
+
+`logout` забывает секреты сессии и закрывает соединение даже тогда, когда сервер выход не подтвердил (тогда это `Err`).
+
+`close` тоже завершает сессию и сразу освобождает её место (на учётную запись их 16). Исключение — клиент, который уже вызвал `reconnect`: сессия перешла к преемнику, и `close` закрывает только соединение. `disconnect` всегда только закрывает соединение: сессия держит место, пока не кончится по своим правилам. Так же ведёт себя `drop`.
+
+## Поддержание сессии
+
+Соединение, по которому 10 минут нет запросов, сервер рвёт, а сессию без запросов 15 минут — завершает. Клиент, который только держит подписки, сам шлёт `ping` после трёх минут тишины. `client.set_keepalive(Some(period))` меняет период, `set_keepalive(None)` выключает. Процесс из-за этих `ping` не задерживается.
+
+Если сервер закрыл вход без ответа, ошибка называет причину: ограничение частоты входов (10 в секунду на диапазон адресов), блокировку после неудачных попыток или предел в 16 сессий на учётную запись.
+
+## REST
+
+Если на сервере включён `security.rest_listener`, `Client::open_rest_session(authority)` открывает по этому соединению REST-сессию для запросов без состояния по HTTPS:
+
+```rust
+let rest = client.open_rest_session("db.example.com:7443").await?;
+rest.ping().await?;
+let reply = rest.request(&client, &DbRequest::Ping).await?;
+```
+
+- Каждый запрос берёт одноразовый nonce по соединению `client`; закрытие соединения, `reconnect`, `logout` и kick завершают REST-сессию.
+- Сертификат слушателя закреплён отпечатком, названным сервером по этому соединению; `RestSession::with_trust` заменяет это доверием к своему CA.
+- `execute_named(&client, db, |batch, names| …)` пишет и читает по именам, как `Client::execute_named` (подписки через REST не выдаются).
+- `execute(&client, db, batch)` принимает батч с уже переведёнными в номера именами и отдаёт строки с номерами, как `Client::execute`. Оба забывают словари, которые DDL батча вывел из употребления.
+- `prepare` и `send` разделяют подпись и отправку; подготовленный запрос действует один раз и не дольше 30 секунд.
+- `ClientError::RestStatus { status }` — отказ сервера; `ClientError::RestOutcomeUnknown` — запрос ушёл, ответ потерян: запись могла примениться, клиент её не повторяет.
+
+## Запись и чтение по именам: подключение и схема
+
+По проводу ходят номера полей (field id) из словаря репозитория, а не имена. Приложению знать это не нужно. Зависимости примеров: `shamir-client`, `tokio`; `serde` — для разбора строк в структуры, `futures` — для курсоров, `shamir-types` — для макроса `mpack!`.
+
+```rust
+use shamir_client::builder::batch::Batch;
+use shamir_client::builder::ddl;
+use shamir_client::{Client, ConnectOptions};
+use zeroize::Zeroizing;
+
+let client = Client::connect(ConnectOptions {
+    addr: "127.0.0.1:3742".parse()?,
+    server_name: "localhost".into(),
+    username: "admin".into(),
+    password: Zeroizing::new(b"secret".to_vec()),
+    accept_new_host: true, // TOFU; дальше передавайте trusted_pin
+    trusted_pin: None,
+    connect_timeout: None,
+    handshake_timeout: None,
+    request_timeout: None,
+})
+.await?;
+
+let mut db = Batch::new();
+db.create_db("db", ddl::create_db("shop"));
+client.execute("default", db.try_build()?).await?;
+
+let mut schema = Batch::new();
+schema.create_repo("repo", ddl::create_repo("main"));
+schema.create_table("users", ddl::create_table("users").repo("main"));
+client.execute("shop", schema.try_build()?).await?;
+```
+
+## Запись: один вызов `execute_named`
+
+Замыкание наполняет батч. Везде, где билдер просит словарь, передайте `names.repo("<репозиторий>")` (таблицы без явного репозитория лежат в `main`). Клиент сам загрузит словарь, зарегистрирует новые имена, переведёт их в номера и отправит батч.
+
+```rust
+use shamir_client::builder::write::{doc, insert};
+use shamir_types::mpack;
+
+let reply = client
+    .execute_named("shop", |batch, names| {
+        let main = names.repo("main");
+        let ann = doc()
+            .set("name", "Ann")?
+            .set("age", 41)?
+            // Вложенные объекты и списки: ключи на любой глубине — имена полей.
+            .set_literal("address", mpack!({ "city": "Riga", "tags": ["a", "b"] }));
+        batch.transactional();
+        Ok(batch.try_insert("add", insert("users").row(ann), &main)?)
+    })
+    .await?;
+```
+
+То же для всего, что несёт имена: ключи `set`/`update`, цели `on_conflict`, пути индексов и схем, фильтры, сортировка, группировка.
+
+```rust
+use shamir_client::builder::write::{doc, update, upsert};
+use shamir_client::builder::filter;
+
+client
+    .execute_named("shop", |batch, names| {
+        let main = names.repo("main");
+        let change = update("users")
+            .scoped(main.clone())
+            .where_(filter::eq(&main, "name", "Ann")?)
+            .set(doc().set("age", 42)?);
+        batch.try_update("change", change)?;
+        let put = upsert("users")
+            .scoped(main)
+            .key(doc().set("name", "Bob")?)
+            .value(doc().set("age", 30)?);
+        Ok(batch.try_upsert("put", put)?)
+    })
+    .await?;
+```
+
+Замыкание вызывается дважды (сбор имён и сборка), а после `dictionary_mismatch` — ещё два раза. Оно должно каждый раз собирать один и тот же батч и не иметь побочных эффектов.
+
+## Чтение: строки с именами
+
+`reply.response` — обычный `BatchResponse`: полные строки лежат под именами полей, проекции — под объявленными псевдонимами или именами полей, на любой глубине, включая вложенные батчи и `for_each`. Строка записи (полная или проекция) несёт ещё её id в `_id`; поле с тем же именем имеет приоритет.
+
+```rust
+use shamir_client::builder::response::BatchResponseExt;
+use shamir_client::builder::{select, Query};
+
+#[derive(serde::Deserialize)]
+struct Adult {
+    who: String,
+    city: String,
+}
+
+let reply = client
+    .execute_named("shop", |batch, names| {
+        let main = names.repo("main");
+        let city = select::field(main.as_ref(), ["address", "city"])?;
+        let adults = Query::from("users")
+            .with_scope(main.clone())
+            .where_gt("age", 18)
+            .select([select::named("who", "name"), select::unnamed(city)]);
+        let total = select::sum(main.as_ref(), "age", 0)?;
+        let totals = Query::from("users")
+            .with_scope(main)
+            .select([select::named("years", total), select::unnamed(select::count_all(0))]);
+        Ok((batch.try_query("adults", adults)?, batch.try_query("totals", totals)?))
+    })
+    .await?;
+
+let (adults, totals) = &reply.handles;
+let adults: Vec<Adult> = reply.response.rows_as(adults)?; // who, city
+let totals = reply.response.rows(totals); // years, count
+```
+
+Подписи колонок:
+
+1. `select::named("псевдоним", item)` — объявленный псевдоним (в `q!` — `as`). В одном списке `select([..])` элементы одного типа: рядом с `named` остальные оборачиваются в `select::unnamed`.
+2. Без псевдонима: имя поля (для пути — последний сегмент), `count`, `sum_<путь>`, имя функции, `expr`.
+3. Две колонки с одной подписью — ошибка до отправки.
+
+Результат `call` приходит одной строкой своего алиаса. Поле, которое никто никогда не записывал, ни с чем не совпадает; права на запись для такого чтения не нужны.
+
+## Курсор и чтение по ключу
+
+```rust
+use futures::StreamExt;
+
+let mut cursor = client
+    .open_cursor_named("shop", 100, |names| {
+        Ok(Query::from("users")
+            .with_scope(names.repo("main"))
+            .order_by_asc("age"))
+    })
+    .await?;
+while let Some(row) = cursor.next().await {
+    println!("{:?}", row?.get_value_str("name"));
+}
+
+// `key` — RecordId из поля `_id` прочитанной строки.
+let record = client.get_record_named("shop", "main", "users", key).await?;
+```
+
+## Подписки
+
+```rust
+use shamir_client::builder::batch::subscribe::{SourceBuilder, Subscribe};
+use shamir_client::NamedPushData;
+
+let reply = client
+    .execute_named("shop", |batch, names| {
+        let adults = filter::gt(&names.repo("main"), "age", 18)?;
+        let source = SourceBuilder::table("users").filter(adults).build();
+        Ok(batch.subscribe("sub", Subscribe::source(source).build()))
+    })
+    .await?;
+
+let mut subscription = client.named_subscription(&reply, &reply.handles)?;
+while let Some(push) = subscription.next().await {
+    if let Some(NamedPushData::Change(change)) = push?.data {
+        println!("{} {:?}", change.table, change.value);
+    }
+}
+```
+
+Подписка держится за таблицу, а не за имя. Если её удалили или переименовали
+(или удалили репозиторий либо базу), приходит `NamedPushData::ReactiveError` с
+`unknown_table`, затем поток заканчивается. Ещё не доставленные изменения
+удалённой или переименованной таблицы получает только суперпользователь,
+остальные источники подписки дочитываются. `dictionary_mismatch` в этом месте означает, что под
+именем репозитория оказался другой экземпляр. `Subscribe::...incarnations()` добавляет в `change.incarnation`
+16 байт инкарнации таблицы, а `client.changes_since_with_incarnations` — то же
+поле в записи журнала; по нему видно, что после повторной подписки или чтения
+журнала под прежним именем оказалась другая таблица.
+
+`client.name_record(db, repo, dictionary, bytes)` называет поля в сырых записях (`value` событий `changes_since`, репликация). `dictionary` — инкарнация словаря, под которым запись сделана: поле `dictionary` события репликации или значение, которое возвращает `client.changes_since_with_dictionary`. Запись называется только этим словарём; если репозиторий с тех пор заменён, это ошибка, а не чужие имена. `None` (старый сервер) называет запись по закэшированному словарю.
+
+## Низкоуровневый путь
+
+Для биндингов и инструментов остаются номера:
+
+1. `execute`, `execute_with_grants` — отправить батч и получить ответ с номерами.
+2. `execute_with_touch` — отправить уже переведённый батч и назвать строки ответа. Имён он не регистрирует.
+3. `dump_repo`, `refresh_repo`, `touch_fields`, `repo_scope` — словарь вручную.
+4. `prepare_named` и `name_response` — две половины `execute_named`, если батч нужно отправить другим способом.
+5. Номера полей принимаются только вместе с объявленным словарём, иначе `unknown_repo_scope` и ничего не выполнено. Если словарь этого репозитория у клиента есть, а батч его не объявляет (фильтр без `.scoped`, правила, добавленные обычным методом `Batch`), клиент отказывает сам, до отправки. Словарь из `repo_scope` несёт репозиторий, поэтому готовое значение из него не получить: `build` запроса, записи, индекса (и конструкторы `hash`, `vector`, …) и правила схемы отказывают с `DictError::ScopeWouldBeDropped`. Регистрируйте через `try_query`, `try_insert`, `try_update`, `try_upsert`, `try_delete`, `try_create_index`, `try_create_index_with` (любой конструктор индекса), `try_add_schema_rule`, `try_remove_schema_rule`; правила полей — через `create_table_scoped` и `set_table_schema_scoped`. Они объявляют словарь сами. Если объявляете его вы (`batch.scope_auto(&scope)`, список scopes курсора), переводите через `dict::Detached(&scope)`:
+
+   ```rust
+   use shamir_client::builder::ddl;
+
+   let scope = client.repo_scope("shop", "main").expect("словарь загружен");
+   let mut batch = Batch::new();
+   batch.try_create_index_with("i", &scope, |scope| {
+       ddl::create_index("users_name", "users").hash(scope, vec![vec!["name".into()]])
+   })?;
+   ```
+
+   У `names.repo(..)` внутри `execute_named` этого ограничения нет: словарь объявляет клиент.
+
+## Словарь и повторы
+
+1. Неизвестный номер в ответе — одно обновление словаря, затем ошибка `ClientError::Protocol`; номер вместо имени не возвращается. Ответ называется только тем словарём, под которым он получен: если репозиторий успели заменить, это ошибка, а не имена из нового словаря.
+2. Каждое чтение и подписка объявляют словарь репозитория, `SELECT *` и подписка без фильтра тоже. Клиент объявляет словари, полученные при входе (пароль, ключ, переподключение), сам; `resolve_field` и `field_name` видят их без дампа. Словаря нет или он старый — сервер отвечает `dictionary_mismatch`, клиент загружает его и повторяет запрос один раз. Словарь, объявленный вами (`batch.scopes`, `scope_auto`), клиент не подменяет.
+3. `dictionary_mismatch` означает, что ничего не выполнено: клиент выбрасывает словарь, загружает заново и повторяет один раз. Так же обрабатывается смена словаря, замеченная при регистрации имён, и отказ курсору или чтению по ключу из-за старого словаря.
+4. Удаление, переименование и создание репозитория или БД, отправленные этим клиентом, сразу сбрасывают его кэш.
+5. Репозиторий, удалённый и созданный заново *другим* клиентом: сервер сверяет словарь каждого запроса и отвечает `dictionary_mismatch`, ничего не выполнив. `execute_named` загружает словарь и повторяет сам; так же поступает `execute` для батча без номеров полей. Батч с номерами после `execute` соберите заново с новым словарём.
+6. Подписка на поле, которого ещё нет ни в одной записи, у учётной записи без права записи отклоняется (`ClientError::Db`, код `unknown_field`, с именем поля): она скомпилировалась бы раз и навсегда и не совпала бы ни с чем. Запишите сначала одну запись с этим полем или подпишитесь учётной записью с правом записи. Разовое чтение такого поля по-прежнему просто ничего не находит.
+7. Ответы административных операций (`create_table` и другие) приходят с именами полей, как в TypeScript: `{created_table, repo, created, existed}`. `create_index` с `if_not_exists` для уже существующего индекса отвечает `{created_index, table, repo, created: false, existed: true}`.
+8. Ошибка, пришедшая уже после ответа сервера (на этапе именования), означает, что батч выполнен: не повторяйте запись вслепую.
+
+## Интерактивные транзакции
+
+```rust
+use shamir_client::{CommitResult, IsolationLevel};
+
+// `debit`, `credit` — BatchRequest из билдера; транзакция на один репозиторий.
+let tx = client
+    .transaction("shop", "main", Some(IsolationLevel::Serializable))
+    .await?;
+tx.execute(debit).await?;
+tx.execute(credit).await?;
+let CommitResult::Committed { visibility, .. } = tx.commit(None).await?;
+```
+
+- `transaction` возвращает `Transaction`: `execute`, `commit`, `rollback`, `handle`, `snapshot_version`, `isolation`. `?` из `execute` уронит область, и транзакция откатится.
+- То же по «сырому» номеру: `tx_begin`, `tx_execute`, `tx_commit`, `tx_rollback`. Номер действует только в своей сессии. Переподключённый клиент (`reconnect`) — та же сессия и может продолжить по номеру.
+- В сессии не больше одной открытой транзакции.
+- Отклонённый пакет, успевший что-то накопить (запись, индекс, резерв уникальности), оставляет транзакции только откат: следующие `execute` и `commit` отвечают `tx_rollback_only` (не повторяемо, действие `rollback_and_restart`) — откатите и начните заново. Пакет, отклонённый до накопления, транзакцию не портит.
+
+### Откат при `drop`
+
+`Transaction`, брошенная без `commit` и `rollback` (ранний `?`, паника, отменённый future), откатывается **по мере возможности**: `drop` не может ждать, поэтому клиент шлёт откат перед следующим своим запросом или в `close()`. До этого сервер держит транзакцию и её блокировки, не дольше своего предельного срока жизни. Так же и при потере соединения: разрыв сам по себе ничего не фиксирует и не откатывает. Нужно освободить сразу — вызовите `rollback()`.
+
+### Параметры
+
+| Что | Где задаётся |
+|---|---|
+| изоляция: `Snapshot` (по умолчанию), `Serializable`, `Pessimistic` | `transaction` / `tx_begin` |
+| ожидание видимости (`VisibilityWait`) | `commit` / `tx_commit`; в пакете внутри транзакции сервер его отклоняет |
+| лимиты и предельное время выполнения | `limits` пакета, переданного в `execute` |
+| таймаут ответа на клиенте | `ConnectOptions::request_timeout` (по умолчанию 35 с, у долгой операции — нет; `Some(Duration::ZERO)` — без ограничения) |
+| `durability` | поля у интерактивной транзакции в протоколе нет: значение `durability` пакета внутри неё сервер не применяет; действует настройка репозитория |
+
+Транзакция из одного пакета без интерактивности — `execute_transactional`.
+
+### Исход `commit`
+
+| Результат | Что случилось |
+|---|---|
+| `Ok(CommitResult::Committed { .. })` | зафиксировано; `visibility` и предупреждение о durability — внутри |
+| `Err(ClientError::TransactionOutcome(info))`, `info.status == Aborted` | отменено; причина — `error.abort_reason()` |
+| `Err(..)` и `error.is_outcome_unknown() == true` | неизвестно: не повторяйте запись, пока не сверите состояние |
+| прочие `Err(..)` | отклонено, ничего не записано |
+
+SDK ничего не повторяет сам и не откатывает транзакцию после неизвестного исхода.
+
+## Подтверждение опасных операций
+
+Сервер требует у разрушающих операций (удаления, миграции, права, пользователи, группы, история, замена функций и валидаторов) метку HMAC от ключа сессии. Ключ не покидает клиента: операцию подписывает `sign_op`.
+
+```rust
+use shamir_client::builder::batch::Batch;
+use shamir_client::builder::ddl;
+
+let mut batch = Batch::new();
+batch.id(1);
+batch.op("drop", client.sign_op("shop", ddl::drop_table("old_items").if_exists())?);
+client.execute("shop", batch.try_build()?).await?;
+```
+
+- `sign_op(db, op)` принимает билдер разрушающей операции (вызывать `.hmac(..)` не нужно) или готовый `BatchOp`, в том числе вложенный пакет или цикл `for_each`: метки получают все операции внутри. Операция без метки возвращается без изменений.
+- `hmac_tag_hex(canonical)` — та же метка для канонической формы, собранной вне `sign_op`; `send_request` отправляет готовый `DbRequest` как есть (для биндингов; подпись на вызывающем).
+- `db` — та база, на которой пакет выполнится. Метка действует только в этой сессии.
+- `chmod`, `chown`, `chgrp`, `create_scram_user`, `set_superuser`, `set_replicator` подписывают сами.
+
+```rust
+client.set_superuser("operator", true).await?;
+client.set_replicator("follower", true).await?;
+```
+
+Обе операции — только для суперпользователя; последнего суперпользователя снять нельзя; сессии изменённой учётной записи заканчиваются.
+
+## Вход по ключу в браузерном профиле
+
+Слушатель `ws`, `profile: tls_no_export` (за прокси, который обрывает TLS). Ключ заранее добавлен к учётной записи (`begin_auth_key_enrollment`, `add_auth_key`), пин сервера обязателен.
+
+```rust
+use shamir_client::{Client, CredentialKey, KeyConnectOptions, WssTrust};
+
+let client = Client::connect_key_ws_browser(
+    KeyConnectOptions {
+        addr,
+        server_name: "db.example.com".into(),
+        username: "app".into(),
+        kid,
+        credential: CredentialKey::from_hex(&seed_hex)?,
+        trusted_pin,
+        canonical_authority: String::new(),
+        origin: Some("https://app.example.com".into()), // из allowlist слушателя
+        connect_timeout: None,
+        handshake_timeout: None,
+        request_timeout: None,
+    },
+    WssTrust::webpki_roots(),
+)
+.await?;
+```
+
+Переподключение такой сессии — `reconnect_ws_browser`. Остальные транспорты: `connect_key`, `connect_key_ws`, `connect_key_plain`, `connect_key_local`.
+
+### Свой подписант
+
+Ключ может не попадать в клиента: реализуйте `CredentialSigner` (`public_key` и асинхронный `sign`) и передайте `CredentialKey::from_signer(Arc::new(..))` туда же, куда ключ из seed, для любого транспорта.
+
+```rust
+struct Hsm { /* .. */ }
+
+impl CredentialSigner for Hsm {
+    fn public_key(&self) -> [u8; 32] {
+        self.public_key
+    }
+
+    fn sign<'a>(&'a self, message: &'a [u8]) -> SignFuture<'a> {
+        Box::pin(async move { Ok(self.sign_ed25519(message).await?) })
+    }
+}
+```
+
+Подпись проверяется по открытому ключу до отправки (`InvalidCredential`). Ошибка подписанта — `ClientError::CredentialSigner` с ней в `source`; молчащий подписант обрывается по `handshake_timeout`, поэтому `sign` не должен блокировать поток. `CredentialKey::sign` (для подписи при регистрации ключа) асинхронный и возвращает `Result`.
+
+## Ошибки
+
+| Метод `ClientError` | Смысл |
+|---|---|
+| `is_retryable()` | тот же запрос (после отменённого `commit` — вся транзакция) может пройти со второй попытки |
+| `client_action()` | что делать приложению: `ClientAction`, имена как у TypeScript (`as_str()`) |
+| `is_outcome_unknown()` | запись могла быть применена; сначала сверьте состояние |
+| `field_faults()` | отказы по полям отклонённой записи: код и путь из номеров полей |
+
+`ClientError::ServerIdentityChanged` — ключ сервера не тот, что в пине, или подпись не сошлась. Проверенная подписанная смена ключа лежит в `rotation` (`previous_pin`, `new_pin`, `transition_until_ns`) и сама не принимается: сверьте `new_pin` по доверенному каналу и передайте его как `trusted_pin`.
+
+У `execute_named` текст ошибки называет эти пути и именами (`fields=[..]`) — по словарю, который объявил батч. Для причины отменённой транзакции есть `client.refused_field_names(&reply, fault)`.
+
+Запись, не прошедшая схему, приходит с кодом нарушенного правила (`missing_required`, `type_mismatch`, `out_of_range`, `fk_violation`, …), а при разных нарушениях — `validation` со списком в `field_faults()`. Для создания `foreign_key` или `unique` без индекса — `fk_requires_index` и `unique_requires_index`.
+
+Код `nesting_too_deep` означает «упростите запрос» (фильтр, вложенные батчи, документ), а не ошибку клиента: не повторяется, `client_action()` — `simplify_request`, предел называет текст ошибки (`limit=<n>`).
+
+Таблица кодов — та же, что у TypeScript-клиента (`core/support/errors.ts`), и правило потерянного ответа то же. `RequestTimeout`, `ConnectionClosed`, `Server`, `RestStatus` и `RestOutcomeUnknown` несут `LostOutcome`: `NothingApplied` у чтения, идемпотентного закрытия и вызова, который не был отправлен, — тогда `is_outcome_unknown()` ложно, а таймаут ещё и `is_retryable()`. У записи — `Unknown`. Все вызовы после потери соединения возвращают `ConnectionClosed` с `NothingApplied`. `RestNotSent` — REST-слушатель недоступен, ничего не отправлено. Таймауты соединения и рукопожатия повторяемы.
+
+`ClientError::Db` тоже несёт `outcome`. Нетранзакционный пакет коммитит каждую операцию отдельно, а ошибка одна на весь пакет: если в нём есть запись и это не одна простая операция, отказ имеет неизвестный исход и не повторяется — `[вставка, переименование таблицы]` с `tx_conflict` вставку уже выполнил. Исключения — коды, которые сервер даёт только до первой операции. `result_too_large`, `cancelled`, `wal_durability` и `schema_migration_in_doubt` неизвестны и для пакета из одной операции. `RestStatus` `408`/`429`/`503` на запись после `RestSession::with_trust` тоже неизвестен: прокси мог ответить после пересылки. Полное правило — в [`client-matrix.md`](./client-matrix.md#оставшиеся-различия-клиентов).

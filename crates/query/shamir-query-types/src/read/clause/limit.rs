@@ -1,21 +1,20 @@
 //! Pagination — LIMIT/OFFSET, page-based, and keyset (seek) pagination.
 
-use std::fmt::{self, Write};
-
-use num_bigint::{BigInt, Sign};
+use crate::ops::write::operand::WriteDValRef;
+use crate::ops::write::DVal;
+use crate::wire::codec::WireCodec;
 use serde::{Deserialize, Serialize};
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::QueryValue;
-use shamir_types::types::value::Value::{Big, Bin, Bool, Dec, Int, List, Map, Null, Set, Str, F64};
 
 /// Pagination mode for queries.
 ///
 /// Note: this enum is **not** `Copy` because the [`Pagination::After`] variant
-/// owns a `Vec<QueryValue>` seek key. Call sites already pass `Pagination` by
+/// owns a `Vec<DVal>` seek key. Call sites already pass `Pagination` by
 /// reference or by move, so dropping `Copy` has no ripple beyond the derive
 /// list itself.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "mode", deny_unknown_fields)]
+#[derive(Debug, Clone, WireCodec)]
+#[serde(deny_unknown_fields)]
+#[wire_codec(crate = "crate")]
 #[derive(Default)]
 pub enum Pagination {
     /// Classic limit + offset
@@ -42,12 +41,10 @@ pub enum Pagination {
     /// [`Pagination::resolve`]; use [`Pagination::keyset`] to inspect the seek
     /// tuple. The planner consumes `keyset()` in a downstream task.
     ///
-    /// Wire tag is `"After"` (PascalCase) — consistent with the sibling
-    /// `LimitOffset` / `Page` / `None` variants, which use the default
-    /// serde-variant-name tag (no rename).
     After {
-        /// Ordered seek tuple (one value per ORDER BY column).
-        key: Vec<QueryValue>,
+        /// Ordered seek tuple (one literal DVal per ORDER BY column).
+        #[serde(with = "pagination_key")]
+        key: Vec<DVal>,
         /// Maximum records to return after the seek tuple.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u64>,
@@ -85,11 +82,8 @@ pub enum Pagination {
     None,
 }
 
-/// Manual equality because `QueryValue` does not implement `PartialEq`.
-///
-/// For `After`, values are compared in their MessagePack wire representation.
-/// Big integers compared with strings or decimals allocate only for a
-/// candidate wider than `i128` whose sign, digits and length can match.
+/// Manual equality: keyset seek values compare in their numeric wire
+/// representation (floats by bit pattern), maps by field-id insertion order.
 impl PartialEq for Pagination {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -124,132 +118,93 @@ impl PartialEq for Pagination {
                     limit: lim2,
                     after_id: aid2,
                 },
-            ) => lim1 == lim2 && aid1 == aid2 && sequence_eq(k1.iter(), k2.iter()),
+            ) => lim1 == lim2 && aid1 == aid2 && dval_sequence_eq(k1, k2),
             (Pagination::None, Pagination::None) => true,
             _ => false,
         }
     }
 }
 
-// Decimal Display writes into a bounded stack buffer (96-bit coefficient and
-// scale at most 28), preserving scale and signed-zero formatting.
-struct DecimalText {
-    bytes: [u8; 64],
-    len: usize,
+fn dval_sequence_eq(left: &[DVal], right: &[DVal]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| dval_wire_eq(a, b))
 }
 
-impl DecimalText {
-    fn of(value: &impl fmt::Display) -> Option<Self> {
-        let mut text = DecimalText {
-            bytes: [0; 64],
-            len: 0,
-        };
-        write!(&mut text, "{value}").ok()?;
-        Some(text)
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
-
-impl Write for DecimalText {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        let end = self.len.checked_add(text.len()).ok_or(fmt::Error)?;
-        let target = self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?;
-        target.copy_from_slice(text.as_bytes());
-        self.len = end;
-        Ok(())
-    }
-}
-
-fn decimal_eq_text(decimal: &impl fmt::Display, text: &str) -> bool {
-    let mut buffer = DecimalText {
-        bytes: [0; 64],
-        len: 0,
-    };
-    write!(&mut buffer, "{decimal}").is_ok() && &buffer.bytes[..buffer.len] == text.as_bytes()
-}
-
-// Every Big up to 38 digits formats into the stack buffer. A wider one can
-// only equal a canonical decimal string of its own sign and digit count, so
-// anything else is rejected before the one heap formatting a real candidate
-// needs.
-fn big_eq_text(big: &BigInt, text: &str) -> bool {
-    if let Ok(small) = i128::try_from(big) {
-        return DecimalText::of(&small).is_some_and(|d| d.as_bytes() == text.as_bytes());
-    }
-    big_text_shape_matches(big, text) && big.to_string() == text
-}
-
-// A decimal's text is at most 31 bytes and a Big outside `i128` has at least
-// 39 digits, so only the stack-formatted range can be equal.
-fn big_eq_decimal(big: &BigInt, decimal: &impl fmt::Display) -> bool {
-    i128::try_from(big).is_ok_and(|small| {
-        matches!(
-            (DecimalText::of(&small), DecimalText::of(decimal)),
-            (Some(a), Some(b)) if a.as_bytes() == b.as_bytes()
-        )
-    })
-}
-
-// 2^(bits-1) <= |big| < 2^bits and log10(2) lies in (0.30102, 0.30103), so
-// the digit count is bounded by these integer estimates without slack.
-fn big_text_shape_matches(big: &BigInt, text: &str) -> bool {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
-    let bits = u128::from(big.bits());
-    let fewest = bits.saturating_sub(1) * 30102 / 100_000 + 1;
-    let most = bits * 30103 / 100_000 + 1;
-    let count = digits.len() as u128;
-    negative == (big.sign() == Sign::Minus)
-        && !digits.starts_with('0')
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && (fewest..=most).contains(&count)
-}
-
-fn sequence_eq<'a>(
-    left: impl ExactSizeIterator<Item = &'a QueryValue>,
-    right: impl ExactSizeIterator<Item = &'a QueryValue>,
-) -> bool {
-    left.len() == right.len() && left.zip(right).all(|(a, b)| wire_value_eq(a, b))
-}
-
-// Mirror QueryValue::serialize, including cross-variant string and sequence
-// representations and insertion order. BigInt's decimal Display allocates;
-// `big_eq_text` and `big_eq_decimal` keep that off every non-candidate path.
-fn wire_value_eq(left: &QueryValue, right: &QueryValue) -> bool {
+fn dval_wire_eq(left: &DVal, right: &DVal) -> bool {
     match (left, right) {
-        (Null, Null) => true,
-        (Bool(a), Bool(b)) => a == b,
-        (Int(a), Int(b)) => a == b,
-        (F64(a), F64(b)) => a.to_bits() == b.to_bits(),
-        (Str(a), Str(b)) => a == b,
-        (Big(a), Big(b)) => a == b,
-        (Dec(a), Str(b)) | (Str(b), Dec(a)) => decimal_eq_text(a, b),
-        (Dec(a), Dec(b)) => {
-            let mut text = DecimalText {
-                bytes: [0; 64],
-                len: 0,
-            };
-            write!(&mut text, "{a}").is_ok()
-                && std::str::from_utf8(&text.bytes[..text.len]).is_ok_and(|s| decimal_eq_text(b, s))
-        }
-        (Big(a), Str(b)) | (Str(b), Big(a)) => big_eq_text(a, b),
-        (Big(a), Dec(b)) | (Dec(b), Big(a)) => big_eq_decimal(a, b),
-        (Bin(a), Bin(b)) => a == b,
-        (List(a), List(b)) => sequence_eq(a.iter(), b.iter()),
-        (Set(a), Set(b)) => sequence_eq(a.iter(), b.iter()),
-        (List(a), Set(b)) | (Set(b), List(a)) => sequence_eq(a.iter(), b.iter()),
-        (Map(a), Map(b)) => {
+        (DVal::Null, DVal::Null) => true,
+        (DVal::Bool(a), DVal::Bool(b)) => a == b,
+        (DVal::Int(a), DVal::Int(b)) => a == b,
+        (DVal::Uint(a), DVal::Uint(b)) => a == b,
+        (DVal::Float(a), DVal::Float(b)) => a.to_bits() == b.to_bits(),
+        (DVal::Binary(a), DVal::Binary(b)) => a == b,
+        (DVal::String(a), DVal::String(b)) => a == b,
+        (DVal::Array(a), DVal::Array(b)) => dval_sequence_eq(a, b),
+        (DVal::Map(a), DVal::Map(b)) => {
             a.len() == b.len()
                 && a.iter()
                     .zip(b.iter())
-                    .all(|((ka, va), (kb, vb))| ka == kb && wire_value_eq(va, vb))
+                    .all(|((ka, va), (kb, vb))| ka == kb && dval_wire_eq(va, vb))
         }
+        (DVal::Executable(a), DVal::Executable(b)) => matches!(
+            (crate::wire::codec::wire_encode(a), crate::wire::codec::wire_encode(b)),
+            (Ok(a), Ok(b)) if a == b
+        ),
+        (
+            DVal::ReflectiveKey {
+                scope: sa,
+                field: fa,
+            },
+            DVal::ReflectiveKey {
+                scope: sb,
+                field: fb,
+            },
+        ) => sa == sb && fa == fb,
         _ => false,
+    }
+}
+
+/// Serde `with`-module for the row-10 literal DVal seek tuple: executable and
+/// reflective values are refused on both encode and decode.
+mod pagination_key {
+    use super::{DVal, WriteDValRef};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        values: &[DVal],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(values.len()))?;
+        for value in values {
+            if contains_nonliteral(value) {
+                return Err(serde::ser::Error::custom(
+                    "pagination seek values must be literal DVal values",
+                ));
+            }
+            seq.serialize_element(&WriteDValRef(value))?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<DVal>, D::Error> {
+        let values = Vec::<DVal>::deserialize(deserializer)?;
+        if values.iter().any(contains_nonliteral) {
+            return Err(serde::de::Error::custom(
+                "pagination seek values must be literal DVal values",
+            ));
+        }
+        Ok(values)
+    }
+
+    fn contains_nonliteral(value: &DVal) -> bool {
+        match value {
+            DVal::Executable(_) | DVal::ReflectiveKey { .. } => true,
+            DVal::Array(values) => values.iter().any(contains_nonliteral),
+            DVal::Map(values) => values.values().any(contains_nonliteral),
+            _ => false,
+        }
     }
 }
 
@@ -335,7 +290,7 @@ impl Pagination {
     /// Returns `Some((key_slice, limit))` for [`Pagination::After`], and
     /// `None` for every other variant. The planner uses this to build a
     /// strict-prefix range scan over the ORDER BY key space.
-    pub fn keyset(&self) -> Option<(&[QueryValue], Option<u64>)> {
+    pub fn keyset(&self) -> Option<(&[DVal], Option<u64>)> {
         match self {
             Pagination::After { key, limit, .. } => Some((key.as_slice(), *limit)),
             _ => None,
@@ -369,7 +324,7 @@ impl Pagination {
 
     /// Keyset / seek pagination: return up to `limit` rows ordered after the
     /// tuple `key`.
-    pub fn after(key: Vec<QueryValue>, limit: Option<u64>) -> Self {
+    pub fn after(key: Vec<DVal>, limit: Option<u64>) -> Self {
         Pagination::After {
             key,
             limit,
@@ -387,11 +342,7 @@ impl Pagination {
     /// ORDER BY value, so rows tied on the same value across a page boundary
     /// are no longer silently dropped. `after(key, limit)` (no tie-breaker)
     /// stays the backward-compatible default.
-    pub fn after_with_id(
-        key: Vec<QueryValue>,
-        limit: Option<u64>,
-        after_id: Option<RecordId>,
-    ) -> Self {
+    pub fn after_with_id(key: Vec<DVal>, limit: Option<u64>, after_id: Option<RecordId>) -> Self {
         Pagination::After {
             key,
             limit,

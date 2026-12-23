@@ -43,6 +43,14 @@ export type DeliverMode =
   | { batch: { batch: BatchRequest; bind?: Record<string, FilterValue> } }
   | { call: CallOp };
 
+/**
+ * A u64 subscription id / sequence / version at the JS boundary: a safe
+ * non-negative number, or a bigint for values past 2^53 (never a lossy
+ * `Number` projection; normalized identically in both routers, the
+ * handle, `unsubscribe` and `from_version`).
+ */
+export type SubId = number | bigint;
+
 // ── SubscribeOp ─────────────────────────────────────────────────────
 
 /** Wire shape for a subscribe batch operation. */
@@ -50,14 +58,16 @@ export interface SubscribeOp {
   subscribe: SubscriptionSource[];
   deliver?: DeliverMode;
   initial?: boolean;
-  from_version?: number;
+  from_version?: SubId;
+  /** Name the table incarnation on every change (older servers refuse the member). */
+  incarnations?: boolean;
 }
 
 // ── UnsubscribeOp ───────────────────────────────────────────────────
 
 /** Wire shape for an unsubscribe batch operation. */
 export interface UnsubscribeOp {
-  unsubscribe: number;
+  unsubscribe: SubId;
 }
 
 // ── Push envelope (server → client) ────────────────────────────────
@@ -68,8 +78,8 @@ export type PushKind = 'event' | 'gap' | 'slow_consumer' | 'ready' | 'closed';
 /** Server push envelope for a subscription. */
 export interface PushEnvelope {
   push: PushKind;
-  sub: number;
-  seq: number;
+  sub: SubId;
+  seq: SubId;
   data?: Uint8Array;
-  gap_at?: number;
+  gap_at?: SubId;
 }

@@ -6,15 +6,11 @@ use crate::tx_registry::TxAbortRelease;
 /// takes it. On drop it releases the Level-3 record locks through the
 /// parking-time releaser, as a detached task, so a dropped commit future cannot lose the release.
 ///
-/// Known limit: once `disarm()` hands the context to the engine, cleanup is the pipeline's own
-/// responsibility. The pipeline awaits, before `CommitDriver::new` (`shamir-engine`
-/// `tx/commit/pipeline/phase/commit/entry.rs:756`), at `commit_admission().acquire_leader` (:685-689),
-/// `repo.tx_gate()` (:703), the `requires_reopen` checks (:710, :728), `repo.repo_wal()` (:720) and
-/// `pre_commit_prelock` (:745); a request dropped in those windows releases through the pipeline's
-/// inline error arms ONLY if its poll reaches them, otherwise the Level-3 locks stay held with no
-/// owner left to release them (a younger transaction waits for them, it does not remove them). Guard-covered exits: a name that no longer resolves at commit (released through the bound
-/// releaser, spawned+awaited), authorization denial (awaited here), drop before the pipeline starts (guard
-/// Drop), drop during the denial release (release task survives). Tracked in task #2020.
+/// Once `disarm()` hands the context to the engine, a dropped request is covered there: the engine's
+/// `TxLockGuard` releases the locks until the commit driver takes over. Guard-covered exits: a name
+/// that no longer resolves at commit (released through the bound releaser, spawned+awaited),
+/// authorization denial (awaited here), drop before the pipeline starts (guard Drop), drop during
+/// the denial release (release task survives).
 pub(in crate::engine::db_handler) struct ParkedCommitCleanup {
     ctx: Option<TxContext>,
     pub(in crate::engine::db_handler) release: TxAbortRelease,

@@ -12,7 +12,7 @@ use shamir_wasm_admission::{
     ABI_SECTION, EXPORT_ALLOC, EXPORT_CALL, EXPORT_MEMORY, ORIGIN_SECTION, SUPPORTED_ABI_VERSION,
 };
 
-use crate::back::emit::module::EmitError;
+use crate::back::emit::core::module::EmitError;
 use crate::back::ir::ValueKind;
 use crate::back::runtime::{Layout, RuntimeError, STATIC_START};
 
@@ -51,6 +51,8 @@ pub(crate) struct ModuleImage {
     /// Database call helpers, last in the function index space.
     pub(crate) db_call_functions: Vec<(u32, Function)>,
     pub(crate) checked_call_functions: Vec<(u32, Function)>,
+    /// The qualified-builtin bridge, last in the function index space.
+    pub(crate) scalar_call_functions: Vec<(u32, Function)>,
 }
 
 /// Assembles the complete module: custom ABI/origin sections, type, import
@@ -120,6 +122,9 @@ pub(crate) fn assemble(image: &ModuleImage) -> Result<(Vec<u8>, u64), RuntimeErr
     for (type_index, _) in &image.checked_call_functions {
         functions.function(*type_index);
     }
+    for (type_index, _) in &image.scalar_call_functions {
+        functions.function(*type_index);
+    }
 
     let mut memories = MemorySection::new();
     memories.memory(MemoryType {
@@ -181,6 +186,9 @@ pub(crate) fn assemble(image: &ModuleImage) -> Result<(Vec<u8>, u64), RuntimeErr
         code.function(function);
     }
     for (_, function) in &image.checked_call_functions {
+        code.function(function);
+    }
+    for (_, function) in &image.scalar_call_functions {
         code.function(function);
     }
 

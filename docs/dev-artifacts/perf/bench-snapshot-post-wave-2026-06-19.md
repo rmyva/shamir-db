@@ -139,13 +139,13 @@ git worktree add --detach .cargo-prewave-tree cdb4120
 
 # Save prewave baseline (already saved):
 cd .cargo-prewave-tree && BENCH_FULL=1 \
-  CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench-delta \
+  CARGO_TARGET_DIR=$DEV/.cargo-target-bench-delta \
   cargo bench -p shamir-engine --bench tx_pipeline -- \
   --save-baseline prewave 'tx_overhead/(single_insert|batch_pipeline)'
 
 # Compare HEAD vs prewave:
 cd .. && BENCH_FULL=1 \
-  CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench-delta \
+  CARGO_TARGET_DIR=$DEV/.cargo-target-bench-delta \
   cargo bench -p shamir-engine --bench tx_pipeline -- \
   --baseline prewave 'tx_overhead/(single_insert|batch_pipeline)'
 ```

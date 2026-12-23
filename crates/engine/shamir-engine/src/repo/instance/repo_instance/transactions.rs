@@ -117,7 +117,7 @@ impl RepoInstance {
     /// unchanged even though they share the same gate and storage.
     /// Value-only implicit commits remain Strict until VIS-4 provides receipts.
     pub fn with_commit_visibility_wait(mut self, wait: VisibilityWait) -> Self {
-        self.core.horizon.set_commit_visibility_wait(wait);
+        self.core.set_commit_visibility_wait(wait);
         self
     }
 

@@ -79,10 +79,7 @@ pub(in crate::engine::db_handler) const SERVER_BUSY: &str = "server_busy";
 /// in-flight request slots are exhausted (see the module bounding docs).
 pub(in crate::engine::db_handler) fn server_busy_response() -> shamir_query_types::wire::DbResponse
 {
-    shamir_query_types::wire::DbResponse::Error {
-        code: SERVER_BUSY.to_owned(),
-        message: SERVER_BUSY.to_owned(),
-    }
+    crate::db_handler::db_error_response(SERVER_BUSY.to_owned(), SERVER_BUSY.to_owned())
 }
 
 /// One in-flight batch row. Static discriminant names only

@@ -18,18 +18,24 @@ use shamir_db::engine::db_instance::logical_export::MaintenanceGate;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::storage::storage_membuffer::MemBufferConfig;
 use shamir_db::{DbError, ShamirDb, SystemStoreConfig};
+use std::rc::Rc;
+
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::{doc, write};
+use shamir_query_types::read::{FieldId, ScopeTable};
+use shamir_query_types::write::DVal;
 use shamir_server::logical_dump::{self, LogicalExportArgs};
 use shamir_server::logical_import::{self, ImportReport, LogicalImportArgs, LogicalImportError};
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::replication_seed::{
-    from_query_value, DatabaseItem, DumpReader, DumpScope, DumpWriter, Durability, EncryptionMode,
-    IdentityItem, IdentityKind, LogicalDumpHeader, LogicalValue, PortableItem, RecordItem,
-    RepositoryEngine, RepositoryItem, RepositoryVersion, SectionInventory, SectionKind, SeedError,
-    TableItem,
+    decode_canonical, encode_canonical, from_query_value, DatabaseItem, DumpReader, DumpScope,
+    DumpWriter, Durability, EncryptionMode, IdentityItem, IdentityKind, LogicalDumpHeader,
+    LogicalValue, PortableItem, RecordItem, RepositoryEngine, RepositoryItem, RepositoryVersion,
+    SectionInventory, SectionKind, SectionRecord, SeedError, TableItem, Trailer,
 };
 use shamir_types::types::value::QueryValue;
+use shamir_types::types::value::Value;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -76,10 +82,10 @@ pub fn stage_timeout<T>(rt: &Runtime, label: &'static str, fut: impl Future<Outp
 /// other error fails at once. The pause runs on the caller's runtime, which
 /// also lets the dropped engine's tasks finish.
 ///
-/// The export error can be downcast to `SeedError::Database`, but the Fjall
-/// backend stores only `DbError::Storage(e.to_string())`. Match the exact
-/// `fjall::Error::Locked` display text from Fjall 3.1.13, not the error chain's
-/// formatted text.
+/// The Fjall backend flattens the error to text and the driver wraps it in
+/// context ("seed repository: Storage backend error: FjallError: Locked"), so
+/// no typed variant is reachable; match the `fjall::Error::Locked` display
+/// text inside the error chain's formatted text.
 pub async fn export_waiting_for_locks(
     root: &Path,
     args: &LogicalExportArgs,
@@ -89,10 +95,7 @@ pub async fn export_waiting_for_locks(
         match logical_dump::export(root, args, CancellationToken::new()).await {
             Ok(report) => return report,
             Err(error) => {
-                let locked = matches!(
-                    error.downcast_ref::<SeedError>(),
-                    Some(SeedError::Database(DbError::Storage(message))) if message == "Locked"
-                );
+                let locked = format!("{error:#}").contains("FjallError: Locked");
                 let retry_at = tokio::time::Instant::now() + Duration::from_millis(50);
                 if !locked || retry_at >= deadline {
                     panic!("logical export failed: {error:#}");
@@ -126,15 +129,22 @@ pub fn import_args(input: &Path, target: &Path) -> LogicalImportArgs {
     }
 }
 
+pub fn import_args_as_db(input: &Path, target: &Path, name: &str) -> LogicalImportArgs {
+    LogicalImportArgs {
+        input: input.into(),
+        target: target.into(),
+        schema_only: false,
+        as_db: Some(name.into()),
+    }
+}
+
 /// Drive the offline export driver synchronously; the fixture database must
 /// already be closed.
 pub fn export_now(
     root: &Path,
     args: &LogicalExportArgs,
 ) -> shamir_sync::replication_seed::DumpReport {
-    runtime()
-        .block_on(logical_dump::export(root, args, CancellationToken::new()))
-        .unwrap()
+    runtime().block_on(export_waiting_for_locks(root, args))
 }
 
 /// Drive the offline import driver synchronously and keep the typed result.
@@ -225,12 +235,108 @@ pub async fn build_fixture(root: &Path) -> Fixture {
         .await
         .unwrap();
     home.system_store()
-        .save_setting(
-            "root_meta",
-            &doc! { "owner" => 0_i64, "mode" => 0o700_i64 }.into(),
-        )
+        .save_setting("root_meta", &{
+            let mut m = shamir_types::types::common::new_map();
+            m.insert(
+                "owner".to_string(),
+                shamir_types::types::value::Value::Int(0_i64),
+            );
+            m.insert(
+                "mode".to_string(),
+                shamir_types::types::value::Value::Int(0o700_i64),
+            );
+            shamir_types::types::value::Value::Map(m)
+        })
         .await
         .unwrap();
+
+    /// Live dictionary resolver + §B.6 scope fence for one repo (public path).
+    async fn scope_of(
+        home: &ShamirDb,
+        db: &str,
+        repo: &str,
+        fields: &[&str],
+    ) -> (Rc<dyn FieldResolver>, ScopeTable) {
+        let db_handle = home.get_db(db).expect("db exists");
+        let repo_handle = db_handle.get_repo(repo).expect("repo exists");
+        let permit = repo_handle
+            .write_domain()
+            .admit()
+            .await
+            .expect("write admission");
+        let fence = repo_handle
+            .dictionary_incarnation_admitted(&permit)
+            .await
+            .expect("dictionary fence");
+        let mgr = repo_handle.repo_interner().await.expect("repo interner");
+        let interner = mgr.get().await.expect("interner");
+        let mut dict = LocalFieldDictionary::new();
+        for field in fields {
+            let key = interner
+                .touch_ind(field)
+                .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+                .into_key();
+            let id = FieldId::new(key.id()).expect("interner issued a zero id");
+            dict.touch(field, id).expect("dictionary touch failed");
+        }
+        (
+            Rc::new(dict),
+            ScopeTable {
+                repo: repo.to_string(),
+                incarnation: fence.incarnation.to_vec(),
+            },
+        )
+    }
+
+    /// Lower a string-keyed `QueryValue` map into an id-keyed wire row through
+    /// `resolver` (nested maps recurse; every textual key must be published).
+    fn qv_row(
+        resolver: &dyn FieldResolver,
+        row: &shamir_types::types::common::TMap<String, QueryValue>,
+    ) -> shamir_types::types::common::TMap<FieldId, shamir_query_types::write::DVal> {
+        let mut out = shamir_types::types::common::new_map();
+        for (key, value) in row {
+            let id = resolver
+                .field(key)
+                .unwrap_or_else(|e| panic!("field {key:?}: {e}"));
+            let id = FieldId::new(id.get()).expect("field id");
+            let dv = match value {
+                Value::Null => DVal::Null,
+                Value::Bool(b) => DVal::Bool(*b),
+                Value::Int(i) => DVal::Int(*i),
+                Value::F64(f) => DVal::Float(*f),
+                Value::Str(t) => DVal::String(t.clone()),
+                Value::Bin(b) => DVal::Binary(b.clone()),
+                Value::List(items) => {
+                    DVal::Array(items.iter().map(|v| qv_scalar(resolver, v)).collect())
+                }
+                Value::Map(nested) => DVal::Map(qv_row(resolver, nested)),
+                other => panic!("unsupported fixture value kind: {other:?}"),
+            };
+            out.insert(id, dv);
+        }
+        out
+    }
+
+    /// Scalar / non-map projection used inside lists.
+    fn qv_scalar(
+        resolver: &dyn FieldResolver,
+        value: &QueryValue,
+    ) -> shamir_query_types::write::DVal {
+        match value {
+            Value::Map(m) => DVal::Map(qv_row(resolver, m)),
+            Value::List(items) => {
+                DVal::Array(items.iter().map(|v| qv_scalar(resolver, v)).collect())
+            }
+            Value::Null => DVal::Null,
+            Value::Bool(b) => DVal::Bool(*b),
+            Value::Int(i) => DVal::Int(*i),
+            Value::F64(f) => DVal::Float(*f),
+            Value::Str(t) => DVal::String(t.clone()),
+            Value::Bin(b) => DVal::Binary(b.clone()),
+            other => panic!("unsupported fixture value kind: {other:?}"),
+        }
+    }
 
     let mut batch = Batch::new();
     {
@@ -252,22 +358,46 @@ pub async fn build_fixture(root: &Path) -> Fixture {
         nested.insert("z".to_string(), QueryValue::Int(1));
         nested.insert("a".to_string(), QueryValue::Str("x".into()));
         l.insert("m".to_string(), QueryValue::Map(nested));
+        let (rows_resolver, rows_scope) = scope_of(
+            &home,
+            "app",
+            "main",
+            &["s", "i", "f", "b", "z", "flag", "l", "m", "a", "name"],
+        )
+        .await;
+        let (_events_resolver, events_scope) = scope_of(&home, "app", "cold", &["kind", "n"]).await;
+        batch.scopes([rows_scope, events_scope]);
         batch.op(
             "put_rows_rich",
-            write::Insert::with_repo("main", "rows").row(QueryValue::Map(l)),
+            write::Insert::with_repo("main", "rows")
+                .row_dval(DVal::Map(qv_row(rows_resolver.as_ref(), &l)))
+                .build(rows_resolver.as_ref())
+                .expect("row lowers"),
         );
     }
+    let (rows_resolver, rows_scope) = scope_of(&home, "app", "main", &["s", "name"]).await;
+    let (events_resolver, events_scope) = scope_of(&home, "app", "cold", &["kind", "n"]).await;
+    batch.scopes([rows_scope, events_scope]);
     batch.op(
         "put_rows_second",
-        write::Insert::with_repo("main", "rows").row(doc! { "s" => "second" }),
+        write::Insert::with_repo("main", "rows")
+            .row(doc! { "s" => "second" })
+            .build(rows_resolver.as_ref())
+            .expect("row lowers"),
     );
     batch.op(
         "put_users_ada",
-        write::Insert::with_repo("main", "users").row(doc! { "name" => "ada" }),
+        write::Insert::with_repo("main", "users")
+            .row(doc! { "name" => "ada" })
+            .build(rows_resolver.as_ref())
+            .expect("row lowers"),
     );
     batch.op(
         "put_events_tick",
-        write::Insert::with_repo("cold", "events").row(doc! { "kind" => "tick", "n" => 7_i64 }),
+        write::Insert::with_repo("cold", "events")
+            .row(doc! { "kind" => "tick", "n" => 7_i64 })
+            .build(events_resolver.as_ref())
+            .expect("row lowers"),
     );
     home.execute("app", &batch.build()).await.unwrap();
     home.flush_all_waiting().await.unwrap();
@@ -396,7 +526,7 @@ pub async fn engine_snapshot(
                 let mut root_meta_owner = None;
                 for (_, row) in catalogue(&reader, "settings").await? {
                     if row.get("key").and_then(QueryValue::as_str) == Some("root_meta") {
-                        root_meta_owner = row_owner(&row);
+                        root_meta_owner = row.get("value").and_then(row_owner);
                     }
                 }
                 Ok(EngineSnapshot {
@@ -437,6 +567,25 @@ fn row_owner(row: &QueryValue) -> Option<u64> {
 /// database "app" (optionally owned by a logical name), repository "main"
 /// (Fjall, default durability), table "main/rows" and an optional record.
 pub fn handcrafted_bytes(database_owner: Option<&str>, record_key: Option<Vec<u8>>) -> Vec<u8> {
+    handcrafted_bytes_for_database("app", database_owner, record_key)
+}
+
+pub fn handcrafted_bytes_for_database(
+    database_name: &str,
+    database_owner: Option<&str>,
+    record_key: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let database = DatabaseItem {
+        name: database_name.into(),
+        owner: database_owner.map(Into::into),
+        group: None,
+        mode: 0o644,
+        settings: Vec::new(),
+    };
+    handcrafted_bytes_with(database, record_key)
+}
+
+pub fn handcrafted_bytes_with(database: DatabaseItem, record_key: Option<Vec<u8>>) -> Vec<u8> {
     let sections = SectionKind::ORDERED
         .into_iter()
         .map(|section| SectionInventory {
@@ -480,13 +629,7 @@ pub fn handcrafted_bytes(database_owner: Option<&str>, record_key: Option<Vec<u8
         ),
         (
             SectionKind::Database,
-            vec![PortableItem::Database(DatabaseItem {
-                name: "app".into(),
-                owner: database_owner.map(Into::into),
-                group: None,
-                mode: 0o644,
-                settings: Vec::new(),
-            })],
+            vec![PortableItem::Database(database)],
         ),
         (
             SectionKind::Repositories,
@@ -509,6 +652,8 @@ pub fn handcrafted_bytes(database_owner: Option<&str>, record_key: Option<Vec<u8
                 schema: LogicalValue::Null,
                 schema_validator: None,
                 buffer_ttl_ms: None,
+                buffer_settings: None,
+                retention: None,
                 owner: None,
                 group: None,
                 mode: 0o600,
@@ -545,6 +690,195 @@ pub fn handcrafted_bytes(database_owner: Option<&str>, record_key: Option<Vec<u8
     }
     writer.finish().expect("trailer writes");
     bytes
+}
+
+pub fn handcrafted_records_bytes(records: &[(&str, &str, Vec<u8>)]) -> Result<Vec<u8>, SeedError> {
+    let mut bytes = Vec::new();
+    let mut writer = DumpWriter::new(&mut bytes, fixture_header())?;
+    for section in SectionKind::ORDERED {
+        writer.start_section(section)?;
+        match section {
+            SectionKind::Identities => {
+                writer.write_item(&PortableItem::Identity(IdentityItem {
+                    logical_name: "alice".into(),
+                    kind: IdentityKind::User,
+                    disabled_on_import: true,
+                }))?
+            }
+            SectionKind::Database => writer.write_item(&PortableItem::Database(DatabaseItem {
+                name: "app".into(),
+                owner: None,
+                group: None,
+                mode: 0o644,
+                settings: Vec::new(),
+            }))?,
+            SectionKind::Repositories => {
+                writer.write_item(&PortableItem::Repository(RepositoryItem {
+                    name: "main".into(),
+                    engine: RepositoryEngine::Fjall,
+                    durability: Durability::Default,
+                    owner: None,
+                    group: None,
+                    mode: 0o600,
+                }))?
+            }
+            SectionKind::Tables => {
+                for table in ["other", "rows"] {
+                    writer.write_item(&PortableItem::Table(TableItem {
+                        repository: "main".into(),
+                        name: table.into(),
+                        enable_indexes: false,
+                        schema_version: 0,
+                        schema: LogicalValue::Null,
+                        schema_validator: None,
+                        buffer_ttl_ms: None,
+                        buffer_settings: None,
+                        retention: None,
+                        owner: None,
+                        group: None,
+                        mode: 0o600,
+                    }))?;
+                }
+            }
+            SectionKind::Records => {
+                for (repository, table, raw_key) in records {
+                    writer.write_item(&PortableItem::Record(RecordItem {
+                        repository: (*repository).into(),
+                        table: (*table).into(),
+                        raw_key: raw_key.clone(),
+                        value: LogicalValue::Map(vec![("v".into(), LogicalValue::Int(1))]),
+                    }))?;
+                }
+            }
+            _ => {}
+        }
+        writer.end_section()?;
+    }
+    writer.finish()?;
+    Ok(bytes)
+}
+
+fn fixture_header() -> LogicalDumpHeader {
+    LogicalDumpHeader {
+        format_version: 1,
+        required_features: Vec::new(),
+        source_storage_epoch: None,
+        application_schema_version: None,
+        snapshot_instant: 1_700_000_000,
+        repository_versions: vec![RepositoryVersion {
+            repository: "main".into(),
+            version: 1,
+        }],
+        scope: DumpScope {
+            repository: None,
+            table: None,
+            schema_only: false,
+            include_artifacts: false,
+        },
+        encryption: EncryptionMode::None,
+        sections: SectionKind::ORDERED
+            .into_iter()
+            .map(|section| SectionInventory {
+                section,
+                expected_items: if section == SectionKind::End {
+                    Some(0)
+                } else {
+                    None
+                },
+            })
+            .collect(),
+    }
+}
+
+/// Rewrite one record's key while preserving a valid container, section
+/// digest, frame checksums, and trailer digest. The seed DumpWriter rejects
+/// malformed order, so start from its valid artifact and use canonical codec
+/// helpers only for this negative-fixture mutation.
+pub fn change_record_key(
+    bytes: &[u8],
+    record_index: usize,
+    expected_key: &[u8],
+    replacement_key: Vec<u8>,
+) -> Vec<u8> {
+    let (frames_start, frames) = walk_frames(bytes);
+    let mut payloads: Vec<Vec<u8>> = frames
+        .iter()
+        .map(|frame| {
+            let length = u32::from_be_bytes(bytes[frame.start..frame.start + 4].try_into().unwrap())
+                as usize;
+            bytes[frame.start + 4..frame.start + 4 + length].to_vec()
+        })
+        .collect();
+    let trailer_index = payloads.len() - 1;
+    let mut record_index_seen = 0usize;
+    for payload in payloads.iter_mut().take(trailer_index) {
+        let mut item: SectionRecord<PortableItem> = decode_canonical(payload).unwrap();
+        if let SectionRecord::Item {
+            section: SectionKind::Records,
+            item: PortableItem::Record(record),
+        } = &mut item
+        {
+            if record_index_seen == record_index {
+                assert_eq!(record.raw_key, expected_key, "selected raw key before edit");
+                record.raw_key = replacement_key.clone();
+            }
+            record_index_seen += 1;
+        }
+        *payload = encode_canonical(&item).unwrap();
+    }
+    assert!(record_index_seen > record_index, "requested record exists");
+
+    let mut section_digest = Sha256::new();
+    for payload in payloads.iter().take(trailer_index) {
+        if matches!(
+            decode_canonical::<SectionRecord<PortableItem>>(payload).unwrap(),
+            SectionRecord::Item {
+                section: SectionKind::Records,
+                ..
+            }
+        ) {
+            section_digest.update(payload);
+        }
+    }
+    for payload in payloads.iter_mut().take(trailer_index) {
+        let mut item: SectionRecord<PortableItem> = decode_canonical(payload).unwrap();
+        if let SectionRecord::End {
+            section: SectionKind::Records,
+            digest,
+            ..
+        } = &mut item
+        {
+            *digest = section_digest.clone().finalize().into();
+            *payload = encode_canonical(&item).unwrap();
+        }
+    }
+
+    let record_digest: [u8; 32] = section_digest.finalize().into();
+    let mut output = bytes[..frames_start].to_vec();
+    for (sequence, payload) in payloads.iter().take(trailer_index).enumerate() {
+        append_frame(&mut output, sequence as u64, payload);
+    }
+    let mut trailer: Trailer = decode_canonical(&payloads[trailer_index]).unwrap();
+    trailer.prefix_sha256 = Sha256::digest(&output).into();
+    trailer
+        .sections
+        .iter_mut()
+        .find(|section| section.section == SectionKind::Records)
+        .expect("records section report exists")
+        .digest = record_digest;
+    payloads[trailer_index] = encode_canonical(&trailer).unwrap();
+    append_frame(&mut output, trailer_index as u64, &payloads[trailer_index]);
+    output
+}
+
+fn append_frame(output: &mut Vec<u8>, sequence: u64, payload: &[u8]) {
+    output.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    output.extend_from_slice(payload);
+    let mut checksum = Sha256::new();
+    checksum.update(sequence.to_be_bytes());
+    checksum.update((payload.len() as u32).to_be_bytes());
+    checksum.update(payload);
+    output.extend_from_slice(&checksum.finalize());
 }
 
 pub fn write_bytes(path: &Path, bytes: &[u8]) -> PathBuf {

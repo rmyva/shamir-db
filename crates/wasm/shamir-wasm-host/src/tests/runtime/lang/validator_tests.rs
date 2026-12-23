@@ -3,7 +3,7 @@
 //!
 //! Part A drives a raw wasmtime harness so the design's manual byte vectors
 //! are observable byte for byte (`WasmFunction::call` decodes into
-//! `QueryValue` and cannot see raw bytes — the limitation `scalar_tests.rs`
+//! `QueryValue` and cannot see raw bytes — the limitation `scalar/scalar_tests.rs`
 //! and `module_tests.rs` document). Part B drives the real
 //! `WasmFunction::call` harness for decoded-value coverage.
 //!
@@ -123,7 +123,7 @@ async fn raw_worked_example_deletion_reports_record_required_byte_for_byte() {
 // ---------------------------------------------------------------------------
 
 /// Compile a fixture and load it through the M1 harness (own local copy; each
-/// test file in this crate is self-contained, mirroring `scalar_tests.rs`).
+/// test file in this crate is self-contained, mirroring `scalar/scalar_tests.rs`).
 async fn compiled(source: &str) -> WasmFunction {
     let module = compile(source, &CompileOptions::default()).expect("fixture compiles");
     let engine = Arc::new(WasmEngine::new().expect("engine constructed"));

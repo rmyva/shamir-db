@@ -17,6 +17,7 @@ pub use item::{
 };
 pub use security::{AclAction, AclGrant, AclItem, IdentityItem, IdentityKind, ResourceRef};
 pub use system::{
-    DatabaseItem, Durability, RepositoryEngine, RepositoryItem, SettingItem, SettingKey, TableItem,
+    DatabaseItem, Durability, RepositoryEngine, RepositoryItem, SettingItem, SettingKey,
+    TableBufferSettings, TableItem,
 };
 pub use values::{LogicalValue, RecordItem};

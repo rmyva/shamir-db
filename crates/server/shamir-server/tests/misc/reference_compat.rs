@@ -30,22 +30,32 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::admin::DictionaryReceipt;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::query_result::QueryResultValueKind;
+use shamir_query_types::read::receipts::{
+    DescribeFunctionReceipt, DescribeFunctionState, DescribeTableReceipt,
+    FunctionValidatorReceiptDto, TypedReplyDto,
+};
+use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, ScopeTable};
+use shamir_query_types::write::DVal;
 use tempfile::TempDir;
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
-use shamir_connect::common::envelope::{RequestEnvelope, ResponseEnvelope};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
+use shamir_connect::common::envelope::ResponseEnvelope;
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
+
+use shamir_scram_test_support::{decode_auth_ok, Activation, Binding, HeldSession};
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 use shamir_transport_tcp::tls::{
     extract_tls_exporter, make_client_config_app_authenticated, AppLayerServerAuth,
 };
 
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_server::db_handler::{DbRequest, DbResponse};
 use shamir_server::migrate::{run as run_format_migrate, FormatMigrateArgs};
 use shamir_sync::format_stamp::{
@@ -81,40 +91,9 @@ struct WireAuthInit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WireChallenge {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
 struct WireClientProof {
     #[serde(with = "serde_bytes")]
     client_proof: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireAuthOk {
-    #[serde(with = "serde_bytes")]
-    server_signature: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    server_pub_key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    identity_sig: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    session_id: Vec<u8>,
-    expires_at_ns: u64,
-    #[serde(default, with = "serde_bytes")]
-    resumption_ticket: Vec<u8>,
-    #[serde(default)]
-    resumption_expires_at_ns: u64,
-    #[serde(default)]
-    server_query_version: u8,
 }
 
 // --------------------------------------------------------------------------
@@ -362,11 +341,11 @@ fn assert_views_equal(committed: &SemanticView, fresh: &SemanticView) {
     assert_eq!(committed.stamp_epoch, fresh.stamp_epoch, "stamp epoch");
 }
 
-/// Logged-in session halves and the session id.
+/// Logged-in session halves and the held session.
 type Session = (
     ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>,
     WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
-    [u8; 32],
+    HeldSession,
 );
 
 /// Accept-time rate-limit attempts before a login is a failure.
@@ -413,7 +392,7 @@ async fn login_once(addr: SocketAddr, username: &str, password: &[u8]) -> Option
         .build()
         .expect("handshake builder");
 
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -425,25 +404,11 @@ async fn login_once(addr: SocketAddr, username: &str, password: &[u8]) -> Option
         .expect("send auth_init");
 
     let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.ok()?;
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = crate::common::decode_signed_challenge(&ch_bytes, &hs);
 
     let mut password_buf = password.to_vec();
     let (proof, derived, am) = hs
-        .process_challenge(&challenge, &mut password_buf)
+        .process_challenge_version(&challenge, &mut password_buf, ProtocolVersion(2))
         .expect("process challenge");
     let proof_wire = WireClientProof {
         client_proof: proof.to_vec(),
@@ -455,7 +420,7 @@ async fn login_once(addr: SocketAddr, username: &str, password: &[u8]) -> Option
     let ok_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT)
         .await
         .expect("read auth_ok");
-    let ok_wire: WireAuthOk = rmp_serde::from_slice(&ok_bytes).unwrap();
+    let ok_wire = decode_auth_ok(&ok_bytes).unwrap();
     let mut sig32 = [0u8; 32];
     sig32.copy_from_slice(&ok_wire.server_signature);
     let mut pub32 = [0u8; 32];
@@ -470,8 +435,8 @@ async fn login_once(addr: SocketAddr, username: &str, password: &[u8]) -> Option
         identity_sig: id_sig,
         session_id,
         expires_at_ns: ok_wire.expires_at_ns,
-        resumption_ticket: Some(ok_wire.resumption_ticket.clone()),
-        resumption_expires_at_ns: Some(ok_wire.resumption_expires_at_ns),
+        resumption_ticket: None,
+        resumption_expires_at_ns: None,
         rotation_in_progress: None,
         kdf_upgrade_required: None,
     };
@@ -479,12 +444,25 @@ async fn login_once(addr: SocketAddr, username: &str, password: &[u8]) -> Option
         .process_auth_ok(&auth_ok, &derived, &am, |_pin| {})
         .expect("process auth_ok");
 
-    Some((r, w, session_id))
+    let session = Activation::new(
+        &derived.client_key,
+        &am,
+        session_id,
+        Binding {
+            transport: TransportKind::Tcp,
+            mode: BindingMode::TlsExporter,
+            exporter,
+        },
+    )
+    .run(&mut r, &mut w)
+    .await;
+
+    Some((r, w, session))
 }
 
 async fn roundtrip<R, W>(
     req: &DbRequest,
-    sid: [u8; 32],
+    sid: HeldSession,
     rid: u32,
     w: &mut W,
     r: &mut R,
@@ -493,10 +471,10 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let bytes = rmp_serde::to_vec_named(req).expect("encode req");
-    let envelope = RequestEnvelope::new(sid, Some(rid), bytes);
-    let envelope_bytes = envelope.to_msgpack().expect("envelope encode");
-    write_frame(w, &envelope_bytes).await.expect("send request");
+    let bytes = wire_encode(req).expect("encode req");
+    write_frame(w, &sid.request(rid, bytes))
+        .await
+        .expect("send request");
     let resp_bytes = tokio::time::timeout(
         Duration::from_secs(30),
         read_frame(r, MAX_FRAME_SIZE_DEFAULT),
@@ -505,12 +483,12 @@ where
     .expect("response within 30s")
     .expect("read response");
     let resp_envelope = ResponseEnvelope::from_msgpack(&resp_bytes).expect("response envelope");
-    rmp_serde::from_slice(&resp_envelope.res).expect("decode DbResponse")
+    wire_decode(&resp_envelope.res).expect("decode DbResponse")
 }
 
 async fn execute<R, W>(
     req: DbRequest,
-    sid: [u8; 32],
+    sid: HeldSession,
     rid: u32,
     w: &mut W,
     r: &mut R,
@@ -525,10 +503,12 @@ where
     }
 }
 
-fn read_req(table: &str) -> DbRequest {
+fn read_req(table: &str, scope: &ScopeTable) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("rd");
-    b.query("rd", shamir_query_builder::Query::from(table));
+    b.id(1);
+    b.scopes([scope.clone()]);
+    b.try_query("rd", shamir_query_builder::Query::from(table))
+        .expect("query registers");
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
         db: "default".into(),
@@ -536,9 +516,10 @@ fn read_req(table: &str) -> DbRequest {
     }
 }
 
-fn describe_req(table: &str) -> DbRequest {
+fn describe_req(table: &str, scope: &ScopeTable) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("dsc");
+    b.id(2);
+    b.scopes([scope.clone()]);
     b.describe_table("dsc", shamir_query_builder::ddl::describe_table(table));
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -549,7 +530,7 @@ fn describe_req(table: &str) -> DbRequest {
 
 fn describe_function_req(name: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("dfn");
+    b.id(3);
     b.describe_function("dfn", shamir_query_builder::ddl::describe_function(name));
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -558,9 +539,10 @@ fn describe_function_req(name: &str) -> DbRequest {
     }
 }
 
-fn call_lang_fn_req(arg: i64) -> DbRequest {
+fn call_lang_fn_req(arg: i64, scope: &ScopeTable) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("fn_call");
+    b.id(4);
+    b.scopes([scope.clone()]);
     b.call(
         "fn_call",
         "ref_lang_fn",
@@ -575,7 +557,7 @@ fn call_lang_fn_req(arg: i64) -> DbRequest {
 
 fn access_tree_req() -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
-    b.id("tree");
+    b.id(5);
     b.access_tree("tree", shamir_query_builder::ddl::access_tree().depth(3));
     DbRequest::Execute {
         query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
@@ -584,49 +566,108 @@ fn access_tree_req() -> DbRequest {
     }
 }
 
-fn rows_of(resp: &shamir_db::query::BatchResponse, alias: &str) -> Vec<(String, i64)> {
+fn dictionary_req() -> DbRequest {
+    let mut b = shamir_query_builder::batch::Batch::new();
+    b.id(8);
+    let _ = b.op(
+        "dump",
+        shamir_query_builder::ddl::interner_dump().repo("main"),
+    );
+    DbRequest::Execute {
+        query_version: shamir_server::version::CURRENT_QUERY_LANG_VERSION,
+        db: "default".into(),
+        batch: b.build(),
+    }
+}
+
+fn typed_reply<'a>(resp: &'a shamir_db::query::BatchResponse, alias: &str) -> &'a TypedReplyDto {
     let rd = resp
         .results
-        .get(alias)
-        .unwrap_or_else(|| panic!("alias {alias} missing"));
+        .get(&OpSlot(0))
+        .unwrap_or_else(|| panic!("result slot 0 ({alias}) missing"));
+    let QueryRecord::TypedReply(reply) = rd
+        .records
+        .first()
+        .unwrap_or_else(|| panic!("no reply record in {alias}"))
+    else {
+        panic!("expected typed reply in {alias}, got {:?}", rd.records);
+    };
+    reply.as_ref()
+}
+
+fn dictionary_fields(resp: &shamir_db::query::BatchResponse) -> (FieldId, FieldId, ScopeTable) {
+    let TypedReplyDto::DictionaryReceipt(DictionaryReceipt::Dump(dump)) =
+        typed_reply(resp, "dictionary dump")
+    else {
+        panic!("expected dictionary dump receipt");
+    };
+    let resolve = |name: &str| {
+        let id = dump
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.as_str() == name)
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("dictionary missing field {name}"));
+        FieldId::new(id).expect("dictionary field id is nonzero")
+    };
+    let scope = ScopeTable {
+        repo: "main".to_owned(),
+        incarnation: dump.incarnation.to_vec(),
+    };
+    (resolve("k"), resolve("n"), scope)
+}
+
+fn rows_of(
+    resp: &shamir_db::query::BatchResponse,
+    alias: &str,
+    k_id: FieldId,
+    n_id: FieldId,
+) -> Vec<(String, i64)> {
+    let rd = resp
+        .results
+        .get(&OpSlot(0))
+        .unwrap_or_else(|| panic!("result slot 0 ({alias}) missing"));
     let mut rows = Vec::new();
     for record in &rd.records {
-        let k = record
-            .get_value_str("k")
-            .unwrap_or_else(|| panic!("row missing key field 'k' in {alias}"))
-            .to_owned();
-        let n = record
-            .get_value_i64("n")
-            .unwrap_or_else(|| panic!("row missing field 'n' in {alias}"));
+        let QueryRecord::Full(DVal::Map(row), _) = record else {
+            panic!("row is not a numeric full row in {alias}: {record:?}");
+        };
+        let k = match row.get(&k_id) {
+            Some(DVal::String(k)) => k.clone(),
+            other => panic!("row missing key field 'k' in {alias}: {other:?}"),
+        };
+        let n = match row.get(&n_id) {
+            Some(DVal::Int(n)) => *n,
+            other => panic!("row missing field 'n' in {alias}: {other:?}"),
+        };
         rows.push((k, n));
     }
     rows.sort();
     rows
 }
 
-fn describe_map(resp: &shamir_db::query::BatchResponse, alias: &str) -> QueryValue {
-    let rd = resp
-        .results
-        .get(alias)
-        .unwrap_or_else(|| panic!("alias {alias} missing"));
-    rd.records[0].as_value().as_ref().clone()
+fn describe_table(resp: &shamir_db::query::BatchResponse, alias: &str) -> DescribeTableReceipt {
+    let TypedReplyDto::DescribeTable(receipt) = typed_reply(resp, alias) else {
+        panic!("expected DescribeTable receipt in {alias}");
+    };
+    receipt.clone()
 }
 
-fn schema_version_of(desc: &QueryValue) -> i64 {
-    desc.get("schema_version")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0)
+fn describe_function(
+    resp: &shamir_db::query::BatchResponse,
+    alias: &str,
+) -> DescribeFunctionReceipt {
+    let TypedReplyDto::FunctionValidatorReceipt(FunctionValidatorReceiptDto::DescribeFunction(
+        receipt,
+    )) = typed_reply(resp, alias)
+    else {
+        panic!("expected DescribeFunction receipt in {alias}");
+    };
+    receipt.clone()
 }
 
-fn index_names_of(desc: &QueryValue) -> Vec<String> {
-    let mut names = Vec::new();
-    if let Some(indexes) = desc.get("indexes").and_then(|v| v.as_array()) {
-        for idx in indexes {
-            if let Some(name) = idx.get("name").and_then(|v| v.as_str()) {
-                names.push(name.to_owned());
-            }
-        }
-    }
+fn index_names_of(desc: &DescribeTableReceipt) -> Vec<String> {
+    let mut names: Vec<String> = desc.indexes.iter().map(|idx| idx.name.clone()).collect();
     names.sort();
     names
 }
@@ -646,37 +687,55 @@ async fn open_and_observe(data_dir: &TempDir) -> SemanticView {
     let addr = handle.first_tls_exporter_addr().expect("bound addr");
     guard.mark("server started");
 
+    let field_ids: Option<(FieldId, FieldId, ScopeTable)>;
     // Admin: rows, schema, indexes, functions, rights tree.
     {
         guard.mark("admin login");
         let (mut r, mut w, sid) = login(addr, "admin", FIXTURE_ADMIN_PASSWORD).await;
         guard.mark("admin logged in");
-        let resp = execute(read_req("ref_schema_basic"), sid, 1, &mut w, &mut r).await;
-        view.basic_rows = rows_of(&resp, "rd");
-        let resp = execute(read_req("ref_schema_versioned"), sid, 2, &mut w, &mut r).await;
-        view.versioned_rows = rows_of(&resp, "rd");
-        let resp = execute(describe_req("ref_schema_basic"), sid, 3, &mut w, &mut r).await;
-        let desc = describe_map(&resp, "dsc");
-        view.basic_schema_version = schema_version_of(&desc);
+        let resp = execute(dictionary_req(), sid, 1, &mut w, &mut r).await;
+        let (k_id, n_id, scope) = dictionary_fields(&resp);
+        field_ids = Some((k_id, n_id, scope.clone()));
+        let resp = execute(read_req("ref_schema_basic", &scope), sid, 2, &mut w, &mut r).await;
+        view.basic_rows = rows_of(&resp, "rd", k_id, n_id);
+        let request = read_req("ref_schema_versioned", &scope);
+        let resp = execute(request, sid, 3, &mut w, &mut r).await;
+        view.versioned_rows = rows_of(&resp, "rd", k_id, n_id);
+        let request = describe_req("ref_schema_basic", &scope);
+        let resp = execute(request, sid, 4, &mut w, &mut r).await;
+        let desc = describe_table(&resp, "dsc");
+        view.basic_schema_version =
+            i64::try_from(desc.schema_version).expect("basic schema_version fits i64");
         view.index_names = index_names_of(&desc);
-        let resp = execute(describe_req("ref_schema_versioned"), sid, 4, &mut w, &mut r).await;
-        view.versioned_schema_version = schema_version_of(&describe_map(&resp, "dsc"));
-        let resp = execute(describe_function_req("ref_wasm_fn"), sid, 5, &mut w, &mut r).await;
-        let desc = describe_map(&resp, "dfn");
-        view.wasm_fn_loaded = desc
-            .get("state")
-            .and_then(|s| s.get("kind"))
-            .and_then(|v| v.as_str())
-            == Some("loaded");
-        view.wasm_fn_lang = desc.get("lang").and_then(|v| v.as_str()).map(str::to_owned);
-        let resp = execute(call_lang_fn_req(41), sid, 6, &mut w, &mut r).await;
+        let request = describe_req("ref_schema_versioned", &scope);
+        let resp = execute(request, sid, 5, &mut w, &mut r).await;
+        let desc = describe_table(&resp, "dsc");
+        view.versioned_schema_version =
+            i64::try_from(desc.schema_version).expect("versioned schema_version fits i64");
+        let resp = execute(describe_function_req("ref_wasm_fn"), sid, 6, &mut w, &mut r).await;
+        let desc = describe_function(&resp, "dfn");
+        view.wasm_fn_loaded = matches!(desc.state, DescribeFunctionState::Loaded);
+        view.wasm_fn_lang = Some(desc.lang);
+        let resp = execute(call_lang_fn_req(41, &scope), sid, 7, &mut w, &mut r).await;
         view.lang_fn_answer = resp
             .results
-            .get("fn_call")
+            .get(&OpSlot(0))
             .and_then(|qr| qr.value.as_ref())
-            .and_then(|v| v.as_i64());
-        let resp = execute(access_tree_req(), sid, 7, &mut w, &mut r).await;
-        view.access_tree_present = resp.results.contains_key("tree");
+            // Generic wire decode leaves the value slot Unresolved
+            // (request-directed interpretation); resolve it as a Call
+            // value exactly like the client does
+            // (shamir-client `call_dval_from_value`).
+            .and_then(|v| {
+                v.clone()
+                    .resolve(QueryResultValueKind::Call)
+                    .ok()
+                    .and_then(|resolved| match resolved {
+                        QueryResultValue::Call(DVal::Int(i)) => Some(i),
+                        _ => None,
+                    })
+            });
+        let resp = execute(access_tree_req(), sid, 8, &mut w, &mut r).await;
+        view.access_tree_present = resp.results.contains_key(&OpSlot(0));
         let _ = w.shutdown().await;
         let mut drain = [0u8; 1];
         let _ = r.read(&mut drain).await;
@@ -687,8 +746,9 @@ async fn open_and_observe(data_dir: &TempDir) -> SemanticView {
         guard.mark("ref_user login");
         let (mut r, mut w, sid) = login(addr, "ref_user", FIXTURE_REF_USER_PASSWORD).await;
         guard.mark("ref_user logged in");
-        let resp = execute(read_req("ref_schema_basic"), sid, 1, &mut w, &mut r).await;
-        view.ref_user_rows_ok = rows_of(&resp, "rd") == view.basic_rows;
+        let (k_id, n_id, scope) = field_ids.expect("admin dictionary dump ran first");
+        let resp = execute(read_req("ref_schema_basic", &scope), sid, 1, &mut w, &mut r).await;
+        view.ref_user_rows_ok = rows_of(&resp, "rd", k_id, n_id) == view.basic_rows;
         let _ = w.shutdown().await;
         let mut drain = [0u8; 1];
         let _ = r.read(&mut drain).await;

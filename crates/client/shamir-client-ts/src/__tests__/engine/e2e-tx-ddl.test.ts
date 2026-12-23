@@ -549,7 +549,8 @@ describe.skipIf(!SERVER_AVAILABLE)(
 
       // The outer transactional batch aborts because the sub-batch is also transactional.
       // The server returns a BatchResponse with transaction.status = "aborted" and
-      // a reason containing "nested_tx_not_supported". The client resolves (not rejects).
+      // the reason `call_in_tx_not_supported` (the wire code of a nested
+      // transaction). The client resolves (not rejects).
       const resp = await db
         .batch('nested-tx-in-tx')
         .add('pre', write.insert('log', [{ event: 'outer' }]))
@@ -559,7 +560,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
 
       expect(resp.transaction).toBeDefined();
       expect(resp.transaction!.status).toBe('aborted');
-      expect(resp.transaction!.reason).toMatch(/nested_tx_not_supported/i);
+      expect(resp.transaction!.reason).toBe('call_in_tx_not_supported');
     });
   },
 );

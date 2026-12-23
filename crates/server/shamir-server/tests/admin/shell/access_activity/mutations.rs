@@ -3,7 +3,7 @@
 //! server-side authorization decision. The signing seam is proven over the
 //! real wire (a `sign()`ed op is accepted, a wrong tag and an unknown target
 //! are refused by the server itself), and the zero-dial claims (unconfirmed
-//! mutations, the §3.3 token refusal, locally invalid selectors) use the
+//! mutations, locally invalid selectors) use the
 //! counting relay. Drives the shared helpers of [`super::state_data_common`].
 
 use serde_json::Value;
@@ -11,10 +11,11 @@ use shamir_client::Client;
 use shamir_client::ClientError as Wire;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
-use shamir_query_builder::token_admin;
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::hmac as canon;
-use shamir_query_types::wire::token_admin::{ApiTokenChannels, ApiTokenMode};
+use shamir_query_types::read::receipts::{AccessAckReceipt, TypedReplyDto};
+use shamir_query_types::read::QueryRecord;
+use shamir_query_types::write::DVal;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -22,12 +23,8 @@ use super::harness::{
     connect_tls_owned, overwrite_profile, run_shell, seed_catalogue, seed_shell_user, ShellFixture,
     DB_NAME, PLAIN_TABLE, REPO_NAME, SHELL_USER,
 };
-use super::secure_fixture::{
-    boot_secure, provision_token, run_token_shell, run_with_secret, write_secure_profile,
-};
-use super::state_data_common::{
-    data, leaf_u64, refusal, scram_profile, Relay, BOUND, TOKEN_SUBSET,
-};
+use super::secure_fixture::{boot_secure, run_with_secret};
+use super::state_data_common::{data, leaf_u64, refusal, scram_profile, Relay, BOUND};
 
 /// Routing database every admin batch rides on (same value as the harness
 /// seeding batches).
@@ -106,7 +103,6 @@ fn create_catalogue_group(fixture: &ShellFixture, name: &str) -> u64 {
             .build()
             .expect("typed create-group builder");
         let mut batch = Batch::new();
-        batch.id("mk_access_group");
         batch.create_group("mkgroup", op);
         let response = timeout(BOUND, client.execute(ROUTING_DB, batch.build()))
             .await
@@ -114,15 +110,22 @@ fn create_catalogue_group(fixture: &ShellFixture, name: &str) -> u64 {
             .expect("group create executes");
         let result = response
             .results
-            .get("mkgroup")
+            .get(&shamir_query_types::read::OpSlot(0))
             .expect("create-group alias present");
         assert_eq!(
             result.records.len(),
             1,
             "create_group must echo exactly one record"
         );
-        let id = result.records[0]
-            .get_value_u64("group_id")
+        let QueryRecord::Result(DVal::Array(values), None) = &result.records[0] else {
+            panic!("create_group must return a numeric array result");
+        };
+        let [DVal::String(created), DVal::Int(group_id)] = values.as_slice() else {
+            panic!("create_group echo shape changed: {values:?}");
+        };
+        assert_eq!(created, &name, "create_group echoes the group name");
+        let id = u64::try_from(*group_id)
+            .map_err(|_| "create_group id is out of u64 range")
             .expect("server-minted `group_id` on create_group");
         timeout(BOUND, client.close())
             .await
@@ -227,15 +230,17 @@ fn chmod_non_superuser_denied() {
     seed_catalogue(fixture);
     let user_password = seed_shell_user(fixture);
     let path = table_path();
-    let restricted = scram_profile(fixture, "tls-tcp", &fixture.tls_addr.to_string())
-        .replace("username: admin\n", &format!("username: {SHELL_USER}\n"));
+    let restricted = super::ktav_edit::set_string(
+        &scram_profile(fixture, "tls-tcp", &fixture.tls_addr.to_string()),
+        "username",
+        SHELL_USER,
+    );
     overwrite_profile(fixture, &restricted);
 
     fixture.guard.mark("chmod: restricted principal");
     let run = run_with_secret(
         fixture,
         user_password.clone(),
-        false,
         &["chmod", path.as_str(), "0750", "--yes"],
     );
     assert!(
@@ -366,7 +371,6 @@ fn signed_chmod_over_the_wire_is_accepted_and_a_wrong_tag_is_refused() {
             .sign(&key, ROUTING_DB)
             .expect("signed chmod op");
         let mut batch = Batch::new();
-        batch.id("wire_chmod_signed");
         batch.op("chmod", signed);
         let response = timeout(BOUND, client.execute(ROUTING_DB, batch.build()))
             .await
@@ -374,18 +378,20 @@ fn signed_chmod_over_the_wire_is_accepted_and_a_wrong_tag_is_refused() {
             .expect("the server must accept a correctly signed chmod");
         let result = response
             .results
-            .get("chmod")
+            .get(&shamir_query_types::read::OpSlot(0))
             .expect("signed chmod alias present");
         assert_eq!(
             result.records.len(),
             1,
             "an accepted chmod must echo exactly one record"
         );
-        assert_eq!(
-            result.records[0].get_value_i64("mode"),
-            Some(i64::from(0o705)),
-            "the server must echo the applied mode"
-        );
+        let QueryRecord::TypedReply(reply) = &result.records[0] else {
+            panic!("chmod must return its typed access ack");
+        };
+        let TypedReplyDto::AccessAck(AccessAckReceipt::Chmod(ack)) = reply.as_ref() else {
+            panic!("chmod must return a chmod access ack");
+        };
+        assert_eq!(ack.mode, 0o705, "the server must echo the applied mode");
 
         // 2. deliberately wrong tag: refused with `hmac_mismatch`.
         let wrong = ddl::chmod(resource, 0o707)
@@ -393,7 +399,6 @@ fn signed_chmod_over_the_wire_is_accepted_and_a_wrong_tag_is_refused() {
             .build()
             .expect("typed chmod with a placeholder tag");
         let mut batch = Batch::new();
-        batch.id("wire_chmod_wrong_tag");
         batch.op("chmod", wrong);
         let wrong_code = execute_code(&client, batch.build()).await;
 
@@ -403,7 +408,6 @@ fn signed_chmod_over_the_wire_is_accepted_and_a_wrong_tag_is_refused() {
             .sign(&key, ROUTING_DB)
             .expect("signed chmod op for an unknown target");
         let mut batch = Batch::new();
-        batch.id("wire_chmod_unknown_target");
         batch.op("chmod", unknown);
         let unknown_code = execute_code(&client, batch.build()).await;
 
@@ -419,10 +423,9 @@ fn signed_chmod_over_the_wire_is_accepted_and_a_wrong_tag_is_refused() {
     );
     // The unknown target fails while the mode is applied: the engine's
     // `set_resource_meta` reports an alias-less `NotFound` QueryError, which
-    // the server classifies as `unknown_db` (its OWN typed code, distinct
-    // from both `hmac_mismatch` and `access_denied`).
+    // the numeric wire folds onto the fixed `InvalidRequest` refusal.
     assert_eq!(
-        unknown_code, "unknown_db",
+        unknown_code, "invalid_request",
         "an unknown target must be refused by the server, not by the client"
     );
 
@@ -494,7 +497,6 @@ fn signed_chown_and_chgrp_are_required_and_unknown_targets_are_refused() {
             .sign(&key, ROUTING_DB)
             .expect("signed chown op");
         let mut batch = Batch::new();
-        batch.id("wire_chown_signed");
         batch.op("chown", signed_chown);
         timeout(BOUND, client.execute(ROUTING_DB, batch.build()))
             .await
@@ -505,7 +507,6 @@ fn signed_chown_and_chgrp_are_required_and_unknown_targets_are_refused() {
         // builder refuses to build without a tag, so a placeholder is attached
         // and then cleared (the shape `permission_e2e/common.rs` uses).
         let mut batch = Batch::new();
-        batch.id("wire_chown_no_tag");
         batch.op(
             "chown",
             without_tag(
@@ -519,7 +520,6 @@ fn signed_chown_and_chgrp_are_required_and_unknown_targets_are_refused() {
 
         // 3. chown with a wrong tag: tag verification refuses it.
         let mut batch = Batch::new();
-        batch.id("wire_chown_wrong_tag");
         batch.op(
             "chown",
             ddl::chown(resource.clone(), other_owner_id)
@@ -531,7 +531,6 @@ fn signed_chown_and_chgrp_are_required_and_unknown_targets_are_refused() {
 
         // 4. correctly signed chown for an UNKNOWN target.
         let mut batch = Batch::new();
-        batch.id("wire_chown_unknown_target");
         batch.op(
             "chown",
             ddl::chown(
@@ -548,7 +547,6 @@ fn signed_chown_and_chgrp_are_required_and_unknown_targets_are_refused() {
             .sign(&key, ROUTING_DB)
             .expect("signed chgrp op");
         let mut batch = Batch::new();
-        batch.id("wire_chgrp_signed");
         batch.op("chgrp", signed_chgrp);
         timeout(BOUND, client.execute(ROUTING_DB, batch.build()))
             .await
@@ -557,7 +555,6 @@ fn signed_chown_and_chgrp_are_required_and_unknown_targets_are_refused() {
 
         // 6. chgrp with the tag stripped.
         let mut batch = Batch::new();
-        batch.id("wire_chgrp_no_tag");
         batch.op(
             "chgrp",
             without_tag(
@@ -571,7 +568,6 @@ fn signed_chown_and_chgrp_are_required_and_unknown_targets_are_refused() {
 
         // 7. chgrp with a wrong tag.
         let mut batch = Batch::new();
-        batch.id("wire_chgrp_wrong_tag");
         batch.op(
             "chgrp",
             ddl::chgrp(resource, None)
@@ -605,7 +601,7 @@ fn signed_chown_and_chgrp_are_required_and_unknown_targets_are_refused() {
         "a wrongly tagged chown must be refused by the server"
     );
     assert_eq!(
-        chown_unknown, "unknown_db",
+        chown_unknown, "invalid_request",
         "a signed chown for an unknown target must be refused by the server"
     );
     assert_eq!(
@@ -683,62 +679,6 @@ fn unconfirmed_mutations_open_no_connection() {
     );
 }
 
-/// §3.3 for the mutation commands: a token session refuses each of them with
-/// the fixed subset message and exit 4, and the profile points at an address
-/// NOTHING listens on, so any dial would surface as `connection_failed`
-/// (exit 2) instead. Mutant: a command that re-entered the token allowlist
-/// would exit 2.
-///
-/// The four read-only rights views are repeated here at the same dead
-/// address (their relay-backed coverage lives in
-/// `access.rs::token_session_refuses_rights_commands`) so the whole §3.3
-/// rights set is pinned against a dial in one place.
-#[test]
-fn token_session_refuses_mutations_without_dialing() {
-    let secure = boot_secure("token_session_refuses_mutations_without_dialing");
-    let fixture = &secure.shell;
-    seed_catalogue(fixture);
-    seed_shell_user(fixture);
-    let token = provision_token(
-        fixture,
-        token_admin::create_api_token("https")
-            .for_user(SHELL_USER)
-            .databases([DB_NAME])
-            .mode(ApiTokenMode::ReadOnly)
-            .channels(ApiTokenChannels::Both),
-    );
-    // The counting relay sits in front of the HTTPS listener: the token
-    // gate must refuse all seven commands without accepting a single
-    // downstream connection (the relay reports `1` for a real dial — see
-    // `state_data::token_subset::token_subset_zero_dial_proven_by_relay_counter`).
-    let relay = Relay::start(fixture, secure.http_addr);
-    write_secure_profile(fixture, "https", relay.addr, DB_NAME, Some(&secure.ca_path));
-    let path = table_path();
-
-    for (args, command_part) in [
-        (&["user", "list"][..], "user"),
-        (&["group", "tree"][..], "group"),
-        (&["group", "members"][..], "group"),
-        (&["rights", "show", DB_NAME][..], "rights"),
-        (&["chmod", path.as_str(), "0750", "--yes"][..], "chmod"),
-        (&["chown", path.as_str(), SHELL_USER, "--yes"][..], "chown"),
-        (&["chgrp", path.as_str(), GROUP_NAME, "--yes"][..], "chgrp"),
-    ] {
-        fixture.guard.mark(format!("token: {}", args.join(" ")));
-        let run = run_token_shell(fixture, &token, args);
-        let value = refusal(&run, command_part, "token_request_denied", 4);
-        assert!(
-            value["message"].as_str() == Some(TOKEN_SUBSET),
-            "wrong fixed token-subset message for `{command_part}`"
-        );
-    }
-    assert_eq!(
-        relay.finish(fixture),
-        0,
-        "a refused mutation must not open a downstream connection"
-    );
-}
-
 // ── Wire helpers ─────────────────────────────────────────────────────
 
 /// The server's typed refusal code of one batch that is expected to fail.
@@ -758,13 +698,13 @@ async fn execute_code(client: &Client, request: shamir_query_types::batch::Batch
 /// the server message nor any handshake text is carried onward.
 fn client_error_code(error: &shamir_client::ClientError) -> String {
     match error {
-        Wire::Db { code, .. } | Wire::Server { code } => code.clone(),
+        Wire::Db { code, .. } | Wire::Server { code, .. } => code.clone(),
         Wire::Io(_) => String::from("io"),
         Wire::Tls { .. } => String::from("tls"),
         Wire::Transport { .. } => String::from("transport"),
         Wire::Handshake { .. } => String::from("handshake"),
         Wire::Protocol(_) => String::from("protocol"),
-        Wire::IdentityRotationPending { .. } => String::from("identity_rotation_pending"),
+        Wire::ServerIdentityChanged(_) => String::from("server_identity_changed"),
         Wire::TransactionOutcome(_) => String::from("transaction_outcome"),
         Wire::AsOfVisibilityTimeout { .. } => String::from("as_of_visibility_timeout"),
         Wire::AsOfFutureVersion { .. } => String::from("as_of_future_version"),
@@ -780,11 +720,17 @@ fn client_error_code(error: &shamir_client::ClientError) -> String {
         Wire::Encode(_) => String::from("encode"),
         Wire::Decode(_) => String::from("decode"),
         Wire::InvalidUsername(_) => String::from("invalid_username"),
-        Wire::ConnectionClosed(_) => String::from("connection_closed"),
+        Wire::ConnectionClosed(_, _) => String::from("connection_closed"),
         Wire::ConnectTimeout(_) => String::from("connect_timeout"),
-        Wire::RequestTimeout(_) => String::from("request_timeout"),
+        Wire::RequestTimeout(_, _) => String::from("request_timeout"),
         Wire::HandshakeTimeout(..) => String::from("handshake_timeout"),
-        Wire::Http { .. } => String::from("http"),
-        Wire::InvalidToken => String::from("invalid_token"),
+        Wire::PrimaryLoginRequired => String::from("primary_login_required"),
+        Wire::InvalidCredential(_) => String::from("invalid_credential"),
+        Wire::CredentialSigner(_) => String::from("credential_signer"),
+        Wire::InvalidPassword(_) => String::from("invalid_password"),
+        Wire::UnknownServer { .. } => String::from("unknown_server"),
+        Wire::RestStatus { .. } => String::from("rest_status"),
+        Wire::RestOutcomeUnknown { .. } => String::from("rest_outcome_unknown"),
+        Wire::RestNotSent { .. } => String::from("rest_not_sent"),
     }
 }

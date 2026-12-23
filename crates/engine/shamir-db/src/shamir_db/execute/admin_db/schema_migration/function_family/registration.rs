@@ -11,6 +11,7 @@ use shamir_engine::function::{
     admit_module, AdmissionPolicy, FunctionMeta, ModuleHash, Security, TierMode, Visibility,
 };
 use shamir_funclib::canonical::canonical_hash;
+use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::{filter, Query};
 use shamir_query_types::admin::{CreateFunctionOp, CreateValidatorOp};
 use shamir_types::types::record_id::RecordId;
@@ -103,6 +104,27 @@ impl Registration {
 
     pub(super) fn optimize(&self) -> Option<&str> {
         self.optimize
+    }
+
+    /// Gives back the optimize mode the registration had before a later
+    /// `alter_function` set `altered_to`, the only field it changes. `held`
+    /// recognises the earlier registration.
+    pub(super) fn before_alter(
+        &mut self,
+        altered_to: &str,
+        held: impl Fn(&Self) -> Result<bool, BatchError>,
+    ) -> Result<(), BatchError> {
+        if self.optimize == Some(altered_to) {
+            for mode in ["auto", "now", "never"] {
+                self.optimize = Some(mode);
+                if held(self)? {
+                    return Ok(());
+                }
+            }
+        }
+        Err(postcondition(
+            "registration is not the one a later alter_function changed",
+        ))
     }
 
     fn matches_payload(
@@ -237,7 +259,7 @@ pub(super) async fn validator(
         Ok::<_, BatchError>(registration)
     })
     .await
-    .map_err(|_| postcondition("stored validator module validation did not finish"))??;
+    .map_err(|_| backend())??;
     if registry.id_for_name(name) != Some(id)
         || !registry
             .get_by_id(&id)
@@ -268,9 +290,20 @@ async fn catalogue_row(
         .filter_context(&refs)
         .await
         .map_err(|_| backend())?;
+    let mut dict = LocalFieldDictionary::new();
+    let name_id = table
+        .info_store_read_view()
+        .interned_field_id("name")
+        .await
+        .map_err(|_| backend())?
+        .ok_or_else(backend)?;
+    let name_fid = shamir_query_types::read::FieldId::new(name_id).ok_or_else(backend)?;
+    dict.touch("name", name_fid).map_err(|_| backend())?;
+    let eq = filter::eq(&dict, "name", name).map_err(|_| backend())?;
     let query = Query::from(table_name)
-        .where_(filter::eq("name", name))
-        .build();
+        .where_(eq)
+        .build()
+        .map_err(|_| backend())?;
     let result = table.read(&query, &ctx).await.map_err(|_| backend())?;
     if !result.corrupt_records.is_empty() || result.records.len() > 1 {
         return Err(malformed());

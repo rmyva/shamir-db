@@ -4,9 +4,11 @@
 use shamir_engine::function::Params;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::Query;
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::value::QueryValue;
 
 use super::support::{compile_or_skip, exec_built, setup_db_with_people_table};
+use crate::row_util::ScopeFieldIds;
 
 // ── Slice 8b: DB read/write from WASM functions ──────────────────────
 
@@ -75,22 +77,32 @@ async fn wasm_function_inserts_and_queries() {
 
     // Independent verification: read the table directly via execute to prove
     // the write persisted (not just an in-memory echo inside the function).
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "main", &["id", "name"]).await;
     let mut b = Batch::new();
-    b.id("verify");
-    b.query("all", Query::from("people"));
-    let resp = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+    b.id(1);
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::from("people")
+            .with_scope(scope.resolver.clone())
+            .clone(),
     )
-    .await;
-    let records = &resp.results["all"].records;
+    .unwrap();
+    let resp = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         1,
         "independent read should find exactly 1 persisted row"
     );
-    assert_eq!(records[0].get_value_i64("id"), Some(1));
-    assert_eq!(records[0].get_value_str("name"), Some("neo"));
+    assert_eq!(
+        crate::row_field_util::row_get_i64(&records[0], scope.field_id("id")),
+        Some(1)
+    );
+    assert_eq!(
+        crate::row_util::row_get_str(&records[0], scope.field_id("name")),
+        Some("neo")
+    );
 }
 
 /// A WASM function inserts a doc then reads it back by key via `db_get`.
@@ -114,16 +126,26 @@ async fn wasm_function_get_by_key() {
     );
 
     // Independent persistence check.
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "main", &["id", "name"]).await;
     let mut b = Batch::new();
-    b.id("verify");
-    b.query("all", Query::from("people"));
-    let resp = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+    b.id(1);
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::from("people")
+            .with_scope(scope.resolver.clone())
+            .clone(),
     )
-    .await;
-    let records = &resp.results["all"].records;
+    .unwrap();
+    let resp = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].get_value_i64("id"), Some(42));
-    assert_eq!(records[0].get_value_str("name"), Some("trinity"));
+    assert_eq!(
+        crate::row_field_util::row_get_i64(&records[0], scope.field_id("id")),
+        Some(42)
+    );
+    assert_eq!(
+        crate::row_util::row_get_str(&records[0], scope.field_id("name")),
+        Some("trinity")
+    );
 }

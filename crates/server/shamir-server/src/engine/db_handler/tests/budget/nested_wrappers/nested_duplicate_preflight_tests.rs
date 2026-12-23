@@ -1,17 +1,19 @@
 //! Raw-wire duplicate nested aliases must be capped before BatchOp buffers
 //! their op into QueryValue and typed decoding collapses duplicate keys.
 
-use serde::Serialize;
+use std::sync::Arc;
+
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::write::{self, doc};
-use shamir_query_builder::Query;
+use shamir_query_builder::dict::LocalFieldDictionary;
+use shamir_query_builder::write;
+use shamir_query_types::read::FieldId;
+use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
-use std::sync::Arc;
 
 use crate::db_handler::handler::ShamirDbHandler;
 
@@ -27,106 +29,91 @@ fn session() -> Session {
     )
 }
 
-struct DuplicateMap(usize);
-impl Serialize for DuplicateMap {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map((0..self.0).map(|_| ("alias", Query::from("t").build())))
-    }
-}
-
-#[derive(Serialize)]
-struct NestedBatch {
-    id: &'static str,
-    queries: DuplicateMap,
-}
-#[derive(Serialize)]
-struct NestedOp {
-    batch: NestedBatch,
-}
-#[derive(Serialize)]
-struct OuterBatch {
-    id: &'static str,
-    queries: std::collections::BTreeMap<&'static str, NestedOp>,
-}
-#[derive(Serialize)]
-struct RawExecute {
-    op: &'static str,
-    query_version: u32,
-    db: &'static str,
-    batch: OuterBatch,
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rv_collections_da7d2cd3_builder_insert_cap_is_validated_before_decode() {
     let mut batch = Batch::new();
-    batch.id("insert-cap");
-    let mut row = doc();
+    batch.id(1);
+    let mut b = write::doc();
     for index in 0..1001 {
-        row = row
+        b = b
             .set(format!("field_{index}"), index as i64)
             .expect("add document field");
     }
-    let insert = write::insert("t").row(row).build();
+    let insert = write::insert("t")
+        .row(b)
+        .build(&field_dict())
+        .expect("insert builds");
     batch.op("insert", insert);
-    let batch_request = batch
-        .to_request_via_msgpack()
-        .expect("batch request encoding");
-    #[derive(Serialize)]
-    struct BuilderExecute<'a> {
-        op: &'static str,
-        query_version: u32,
-        db: &'static str,
-        batch: &'a shamir_query_types::batch::BatchRequest,
-    }
-    let bytes = rmp_serde::to_vec_named(&BuilderExecute {
-        op: "execute",
+    let batch_request = batch.try_build().expect("batch request encoding");
+    let bytes = wire_encode(&DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
-        db: "prod",
-        batch: &batch_request,
+        db: "prod".into(),
+        batch: batch_request,
     })
-    .expect("serialize real execute request");
+    .expect("serialize numeric execute request");
 
-    assert!(shamir_query_types::validate_request_alias_caps(&bytes).is_ok());
-    let decoded = rmp_serde::from_slice::<DbRequest>(&bytes).expect("typed decode");
+    assert!(
+        shamir_query_types::wire::preflight::numeric_caps::validate_numeric_request_caps(&bytes)
+            .is_ok()
+    );
+    let decoded = shamir_query_types::wire::codec::wire_decode::<DbRequest>(&bytes)
+        .expect("strict typed decode");
     assert!(matches!(decoded, DbRequest::Execute { .. }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rv_collections_da7d2cd3_handler_preflights_nested_duplicate_map_before_decode() {
+async fn rv_collections_da7d2cd3_handler_preflights_nested_alias_cap_before_decode() {
     let db = ShamirDb::init_memory().await.expect("init shamir");
     let handler = ShamirDbHandler::new(Arc::new(db));
-    let mut nested = std::collections::BTreeMap::new();
-    nested.insert(
-        "sub",
-        NestedOp {
-            batch: NestedBatch {
-                id: "nested",
-                queries: DuplicateMap(1001),
-            },
-        },
-    );
-    let complete = rmp_serde::to_vec_named(&RawExecute {
-        op: "execute",
+    let mut inner = Batch::new();
+    inner.id(2);
+    for index in 0..1001 {
+        inner
+            .try_query(format!("q{index}"), shamir_query_builder::Query::from("t"))
+            .expect("query registers");
+    }
+    let mut outer = Batch::new();
+    outer.id(3);
+    outer.sub_batch_no_bind("sub", inner.build());
+    let bytes = wire_encode(&DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
-        db: "prod",
-        batch: OuterBatch {
-            id: "outer",
-            queries: nested,
-        },
+        db: "prod".into(),
+        batch: outer.build(),
     })
-    .expect("encode request");
-    let mut truncated = complete;
-    truncated.pop();
+    .expect("encode numeric nested alias-cap request");
 
     let response = handler
-        .handle(&session(), &truncated, &ConnectionServices::without_push(0))
+        .handle(&session(), &bytes, &ConnectionServices::without_push(0))
         .await
         .expect("invalid request returns encoded error");
-    let response: DbResponse = rmp_serde::from_slice(&response).expect("decode response");
-    assert!(matches!(response, DbResponse::Error { code, message }
-        if code == "invalid_request" && message.contains("decode cap")));
+    let response: DbResponse =
+        shamir_query_types::wire::codec::wire_decode(&response).expect("decode response");
+    let DbResponse::Error { fault } = response else {
+        panic!("expected the preflight refusal, got {response:?}");
+    };
+    let (code, _) = crate::db_handler::db_fault_parts(&fault);
+    assert_eq!(code, "invalid_request");
+}
 
-    // Counterfactual: absent preflight, typed duplicate-key collapse leaves a
-    // valid under-cap map; truncation then reports EOF/different decode error.
-    assert!(rmp_serde::from_slice::<DbRequest>(&truncated).is_err());
+fn dict() -> LocalFieldDictionary {
+    let mut dict = LocalFieldDictionary::new();
+    for (i, field) in ["id", "pad"].iter().enumerate() {
+        dict.touch(field, FieldId::new(i as u64 + 1).expect("nonzero field id"))
+            .expect("dictionary touch");
+    }
+    dict
+}
+
+/// Dictionary that also registers every `field_{index}` used by the
+/// 1001-field preflight fixture.
+fn field_dict() -> LocalFieldDictionary {
+    let mut dict = dict();
+    for index in 0..1001u64 {
+        dict.touch(
+            &format!("field_{index}"),
+            FieldId::new(index + 10).expect("nonzero field id"),
+        )
+        .expect("dictionary touch");
+    }
+    dict
 }

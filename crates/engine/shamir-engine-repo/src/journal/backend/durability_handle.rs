@@ -57,6 +57,10 @@ pub struct DurabilityHandle {
     /// passed to it. Shared across clones (one mutex per underlying repo,
     /// not per handle).
     pub marker_write_mutex: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes writers of the journal holds (a load-then-write record).
+    /// Contention: a pull that changes a hold, retention over its cap, and
+    /// operator requests; a caught-up pull without a hold does not take it.
+    pub seed_hold_mutex: Arc<tokio::sync::Mutex<()>>,
     /// S5c-X PR6b-2a: repository write-admission domain, constructed BEFORE
     /// any recovery/publication; every clone shares one instance.
     pub write_domain: Arc<RepoWriteDomain>,
@@ -91,6 +95,7 @@ impl DurabilityHandle {
             retention[3],
             retention[4],
             self.journal_dropped_total(),
+            self.wal_retention_gate.holds_given_up_total(),
         ];
         snapshot
     }

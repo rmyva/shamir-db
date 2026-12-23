@@ -13,7 +13,7 @@ ns/строка. Базлайн на старте кампании: **~83µs/с�
 ns/строка** → пайплайн = **×33** над дном. Цель — приблизиться к дну.
 
 **Протокол измерения (на каждый цикл):**
-`CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-db --bench
+`CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-db --bench
 engine_perf -- bulk_insert` (QUICK). Before (текущий HEAD) → реализация → After.
 Привести ns/строка before/after + Δ%. Гейт: `fmt --check` + `clippy --all-targets
 -D warnings` + `./scripts/test.sh @oracle` (+ батч/insert корректность). Коммит по

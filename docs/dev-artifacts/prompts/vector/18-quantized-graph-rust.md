@@ -2,7 +2,7 @@
 
 # V5.2 Фаза A — квантованный HNSW-граф (Rust core) + DDL/wire/builder
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Реализуешь
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Реализуешь
 > ФАЗУ A листа #411 (V5.2) строго по дизайну `docs/dev-artifacts/design/vector-quantized-graph.md`
 > (прочитай ЦЕЛИКОМ — он источник истины по механизму, Вариант A). Фаза A —
 > ТОЛЬКО Rust: config + ShamirDistU8 + dual-graph adapter + fit + rescore +

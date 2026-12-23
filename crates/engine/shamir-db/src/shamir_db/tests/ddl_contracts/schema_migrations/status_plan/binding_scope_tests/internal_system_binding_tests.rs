@@ -56,7 +56,7 @@ fn internal_system_binding_is_visible_and_removable() {
                 .repo(REPO)
                 .build(),
         );
-        let request = tables.to_request_via_msgpack().unwrap();
+        let request = tables.try_build().unwrap();
         bounded(db.execute(SERVING, &request)).await.unwrap();
 
         watchdog.mark("persist an actual internal settings-table binding");

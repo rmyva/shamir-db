@@ -28,12 +28,17 @@
 //! "schema is unchanged" assertion keeps passing — which is precisely why
 //! those assertions are not vacuous.
 
+use shamir_query_types::read::receipts::{
+    SchemaGetReceipt, SchemaMutationReceipt, SchemaReceiptDto, TypedReplyDto,
+};
+use shamir_query_types::read::QueryRecord;
 use std::future::Future;
 use std::time::Duration;
 
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
 
@@ -67,10 +72,13 @@ async fn within_budget<F: Future>(fut: F) -> F::Output {
         .expect("operation exceeded the 120s budget")
 }
 
+/// Resolver + wire scope for the fixture's published `age`/`email` fields.
+async fn schema_scope(db: &ShamirDb) -> crate::scope_util::RepoScope {
+    crate::scope_util::field_scope(db, DB, REPO, &["age", "email"]).await
+}
+
 fn request(batch: &Batch) -> shamir_db::query::batch::BatchRequest {
-    batch
-        .to_request_via_msgpack()
-        .expect("batch request encoding")
+    batch.try_build().expect("batch request encoding")
 }
 
 /// Build the shared fixture:
@@ -91,18 +99,25 @@ async fn fixture() -> Fixture {
         .await
         .expect("create_repo must succeed");
 
+    let scope = schema_scope(&db).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema(
         "ss",
-        ddl::set_table_schema(TABLE).rules([ddl::field(["age"]).int().min(0).max(150).build()]),
+        ddl::set_table_schema(TABLE).rules([ddl::field(["age"])
+            .int()
+            .min(0)
+            .max(150)
+            .build(scope.resolver.as_ref())
+            .unwrap()]),
     );
     let resp = within_budget(db.execute(DB, &request(&b)))
         .await
         .expect("set_table_schema must succeed");
-    let r = resp.results["ss"].records[0].as_value().as_ref().clone();
-    assert_eq!(r.get("ok").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(r.get("schema_version").and_then(|v| v.as_i64()), Some(1));
+    let r = schema_mutation_receipt(&resp.results[&OpSlot(0)].records[0]);
+    assert_eq!(r.ok.flatten(), Some(true));
+    assert_eq!(r.schema_version, 1);
 
     // 3. Capture the catalogue's schema validator id and re-register the SAME
     //    artifact under a different id, so `id_for_name` no longer resolves
@@ -173,27 +188,34 @@ struct CatalogueSnapshot {
 async fn catalogue_snapshot(db: &ShamirDb) -> CatalogueSnapshot {
     let mut b = Batch::new();
     b.id(90);
+    let scope = schema_scope(db).await;
+    b.scopes([scope.scope.clone()]);
     b.get_table_schema("gs", ddl::get_table_schema(TABLE));
     let resp = within_budget(db.execute(DB, &request(&b)))
         .await
         .expect("get_table_schema must succeed");
-    let r = resp.results["gs"].records[0].as_value().as_ref().clone();
+    let r = schema_get_receipt(&resp.results[&OpSlot(0)].records[0]);
 
-    let schema_version = r
-        .get("schema_version")
-        .and_then(|v| v.as_i64())
-        .expect("schema_version must be present");
+    let schema_version = r.schema_version as i64;
+    // The typed rule paths carry repository field ids; map them back to
+    // their spellings through the fixture scope (the fixture registers
+    // exactly the fields this catalogue can hold).
+    let scope = schema_scope(db).await;
+    let spellings = ["age", "email"];
     let mut rule_paths: Vec<String> = r
-        .get("schema")
-        .and_then(|v| v.as_array())
-        .expect("schema must be an array")
+        .schema
         .iter()
         .map(|rule| {
-            rule.get("path")
-                .and_then(|p| p.as_array())
-                .expect("every rule must carry a path")
+            rule.path
+                .segments()
                 .iter()
-                .map(|seg| seg.as_str().unwrap_or("<non-str>").to_string())
+                .map(|seg| {
+                    spellings
+                        .iter()
+                        .find(|name| scope.resolver.field(name) == Ok(*seg))
+                        .map(|name| name.to_string())
+                        .unwrap_or_else(|| "<unresolved>".to_string())
+                })
                 .collect::<Vec<_>>()
                 .join(".")
         })
@@ -257,9 +279,12 @@ async fn add_schema_rule_refuses_an_in_doubt_table_before_activating_or_replacin
 
     let mut b = Batch::new();
     b.id(10);
+    let scope = schema_scope(&fx.db).await;
+    b.scopes([scope.scope.clone()]);
     b.try_add_schema_rule(
         "ar",
         ddl::add_schema_rule(TABLE).rule(ddl::field(["email"]).string().required()),
+        scope.resolver.as_ref(),
     )
     .expect("add-schema-rule builder is complete");
     let message = expect_batch_error(&fx.db, &b).await;
@@ -317,7 +342,14 @@ async fn remove_schema_rule_refuses_an_in_doubt_table_before_activating_or_repla
 
     let mut b = Batch::new();
     b.id(20);
-    b.remove_schema_rule("rr", ddl::remove_schema_rule(TABLE, ["age"]));
+    let scope = schema_scope(&fx.db).await;
+    b.scopes([scope.scope.clone()]);
+    b.op(
+        "rr",
+        ddl::remove_schema_rule(TABLE, ["age"])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
     let message = expect_batch_error(&fx.db, &b).await;
     assert!(
         message.contains("in doubt"),
@@ -339,4 +371,28 @@ async fn remove_schema_rule_refuses_an_in_doubt_table_before_activating_or_repla
         after.rule_paths
     );
     assert_still_in_doubt(&fx.db).await;
+}
+
+// ─── Typed schema receipt unwrappers (numeric wire) ─────────────────────
+
+fn schema_mutation_receipt(rec: &QueryRecord) -> SchemaMutationReceipt {
+    match rec {
+        QueryRecord::TypedReply(dto) => match &**dto {
+            TypedReplyDto::SchemaReceipt(SchemaReceiptDto::Mutation { receipt, .. }) => {
+                receipt.clone()
+            }
+            other => panic!("expected a SchemaReceipt::Mutation typed reply, got: {other:?}"),
+        },
+        other => panic!("expected a typed reply record, got: {other:?}"),
+    }
+}
+
+fn schema_get_receipt(rec: &QueryRecord) -> SchemaGetReceipt {
+    match rec {
+        QueryRecord::TypedReply(dto) => match &**dto {
+            TypedReplyDto::SchemaReceipt(SchemaReceiptDto::Get(receipt)) => receipt.clone(),
+            other => panic!("expected a SchemaReceipt::Get typed reply, got: {other:?}"),
+        },
+        other => panic!("expected a typed reply record, got: {other:?}"),
+    }
 }

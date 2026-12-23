@@ -45,24 +45,24 @@
 //!   tombstone-inclusive enumeration) is INVISIBLE to the seek. Same
 //!   conclusion: the gate + fallback is mandatory.
 
-use std::sync::Arc;
-
+use crate::support::test_seams::test_support::filter_field_target::field_target;
+use crate::TableManager;
 use bytes::Bytes;
-use shamir_query_types::filter::{FieldPath, Filter, FilterValue};
+use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_engine_query::query::read::QueryResult;
+use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::select::Select;
 use shamir_query_types::read::{At, OrderBy, ReadQuery, Temporal};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
+use shamir_types::core::interner::Interner;
 use shamir_types::core::sort_codec;
 use shamir_types::record_view::RecordView;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-
-use crate::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::read::QueryResult;
+use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Harness — MVCC table with a single-column sorted index on `score` (Int ASC).
@@ -169,9 +169,9 @@ fn baseline_scores(result: &QueryResult) -> Vec<i64> {
 
 /// Inclusive boundary filter `score >= n` — mirrors the cursor's
 /// `boundary_filter()` (CR-A4: inclusive on the seek key).
-fn score_gte(n: i64) -> Filter {
+fn score_gte(interner: &Interner, n: i64) -> Filter {
     Filter::Gte {
-        field: FieldPath::from(vec!["score".to_string()]),
+        field: field_target(interner, "score"),
         value: FilterValue::Int(n),
     }
 }
@@ -358,7 +358,7 @@ async fn red_current_asof_path_scans_full_table_per_page() {
 
     let page_size = 10u64;
     // Page 1: no boundary, OFFSET 0.
-    let q1 = asof_page_query(None, 0, page_size, pinned);
+    let q1 = asof_page_query(interner, None, 0, page_size, pinned);
     let r1 = tbl.read(&q1, &ctx).await.unwrap();
     // Pages 2..3: inclusive boundary on the prior page's last score + OFFSET 1
     // (skip the re-included boundary row — the cursor's `tie_skip`, CR-A4).
@@ -367,14 +367,14 @@ async fn red_current_asof_path_scans_full_table_per_page() {
         .last()
         .and_then(|r| r.get_value_i64("score"))
         .unwrap();
-    let q2 = asof_page_query(Some(last1), 1, page_size, pinned);
+    let q2 = asof_page_query(interner, Some(last1), 1, page_size, pinned);
     let r2 = tbl.read(&q2, &ctx).await.unwrap();
     let last2 = r2
         .records
         .last()
         .and_then(|r| r.get_value_i64("score"))
         .unwrap();
-    let q3 = asof_page_query(Some(last2), 1, page_size, pinned);
+    let q3 = asof_page_query(interner, Some(last2), 1, page_size, pinned);
     let r3 = tbl.read(&q3, &ctx).await.unwrap();
 
     let n = 30u64;
@@ -449,7 +449,7 @@ async fn green_asof_seek_matches_baseline_with_insert_after_pin() {
     // ── Page 1 (no concurrent write yet) ─────────────────────────────────
     let p1 =
         asof_index_seek_spike(&tbl, pinned, index_name, &lo, None, None, page_size, true).await;
-    let q1 = asof_page_query(None, 0, page_size as u64, pinned);
+    let q1 = asof_page_query(interner, None, 0, page_size as u64, pinned);
     let b1 = tbl.read(&q1, &ctx).await.unwrap();
     assert_eq!(
         spike_scores(&p1, score_id),
@@ -486,7 +486,7 @@ async fn green_asof_seek_matches_baseline_with_insert_after_pin() {
         true,
     )
     .await;
-    let q2 = asof_page_query(Some(p1_last_score), 1, page_size as u64, pinned);
+    let q2 = asof_page_query(interner, Some(p1_last_score), 1, page_size as u64, pinned);
     let b2 = tbl.read(&q2, &ctx).await.unwrap();
     assert_eq!(
         spike_scores(&p2, score_id),
@@ -536,7 +536,7 @@ async fn green_asof_seek_matches_baseline_with_insert_after_pin() {
         true,
     )
     .await;
-    let q3 = asof_page_query(Some(p2_last_score), 1, page_size as u64, pinned);
+    let q3 = asof_page_query(interner, Some(p2_last_score), 1, page_size as u64, pinned);
     let b3 = tbl.read(&q3, &ctx).await.unwrap();
     assert_eq!(
         spike_scores(&p3, score_id),
@@ -661,8 +661,8 @@ async fn negative_update_indexed_field_after_pin_seek_cannot_place_row() {
     // Baseline (full scan at pinned): the row is STILL at score 30 (its
     // pinned value), so ASC order is 10,20,30,40,50.
     let q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"))
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")))
         .into_temporal(Temporal::AsOf {
             at: At::Version(pinned),
         });
@@ -737,8 +737,8 @@ async fn negative_delete_after_pin_seek_misses_row() {
     // Baseline (full scan at pinned): the row STILL existed at pin (its
     // tombstone is post-pin), so the baseline returns it at score 30.
     let q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"))
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")))
         .into_temporal(Temporal::AsOf {
             at: At::Version(pinned),
         });
@@ -774,21 +774,22 @@ async fn negative_delete_after_pin_seek_misses_row() {
 /// Build a cursor-style AsOf page query: ORDER BY score ASC + inclusive
 /// boundary + OFFSET tie-skip + LIMIT, at the pinned version.
 fn asof_page_query(
+    interner: &Interner,
     boundary_score: Option<i64>,
     tie_skip: u64,
     limit: u64,
     pinned: u64,
 ) -> ReadQuery {
     let mut q = ReadQuery::new("t")
-        .select(Select::fields(["score"]))
-        .order_by(OrderBy::asc("score"))
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")))
         .limit(limit)
         .offset(tie_skip)
         .into_temporal(Temporal::AsOf {
             at: At::Version(pinned),
         });
     if let Some(n) = boundary_score {
-        q.r#where = Some(score_gte(n));
+        q.r#where = Some(score_gte(interner, n));
     }
     q
 }

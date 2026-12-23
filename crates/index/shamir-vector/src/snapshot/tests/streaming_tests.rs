@@ -2,14 +2,16 @@
 
 use crate::adapter::VectorAdapter;
 use crate::hnsw_adapter::{await_fitted, HnswAdapter, HnswConfig};
-use crate::snapshot::codec::{chunk_key, manifest_key, sidecar_key, ChunkHeader};
+use crate::snapshot::codec::{
+    chunk_key, decode_chunk_record, encode_chunk_record, manifest_key, sidecar_key,
+};
+use crate::snapshot::legacy::decode_manifest;
 use crate::snapshot::manifest::{integrity_bytes, integrity_key};
 use crate::snapshot::{dump_snapshot_with_gen, load_snapshot, SnapshotError, SnapshotManifest};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::Stream;
 use shamir_index_core::kind::{VectorMetric, VectorQuantization};
-use shamir_index_core::meta_envelope::MetaEnvelope;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
@@ -81,7 +83,7 @@ async fn adapter() -> HnswAdapter {
 }
 
 async fn manifest(store: &Arc<dyn Store>) -> SnapshotManifest {
-    MetaEnvelope::open(&store.get(manifest_key(KEYSPACE)).await.unwrap()).unwrap()
+    decode_manifest(&store.get(manifest_key(KEYSPACE)).await.unwrap()).unwrap()
 }
 
 #[tokio::test]
@@ -103,7 +105,7 @@ async fn streamed_quantized_chunks_preserve_header_and_crc() {
                 .get(chunk_key(KEYSPACE, manifest.gen, section, index as usize))
                 .await
                 .unwrap();
-            let header: ChunkHeader = bincode::deserialize(&encoded).unwrap();
+            let header = decode_chunk_record(&encoded).unwrap();
             assert_eq!(header.idx, index);
             assert_eq!(header.crc32, crc32fast::hash(&header.bytes));
         }
@@ -174,10 +176,10 @@ async fn missing_and_corrupt_chunks_remain_corrupt_errors() {
         Err(SnapshotError::Corrupt(_))
     ));
     store.set(key.clone(), encoded.clone()).await.unwrap();
-    let mut header: ChunkHeader = bincode::deserialize(&encoded).unwrap();
+    let mut header = decode_chunk_record(&encoded).unwrap();
     header.bytes[0] ^= 1;
     store
-        .set(key, bincode::serialize(&header).unwrap().into())
+        .set(key, encode_chunk_record(&header).unwrap())
         .await
         .unwrap();
     assert!(matches!(

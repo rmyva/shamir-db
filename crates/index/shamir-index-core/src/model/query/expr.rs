@@ -23,38 +23,120 @@ use smallvec::SmallVec;
 
 /// A pure, deterministic expression that transforms a record's field
 /// value into a computed index key.
-/// Bincode persists variant ordinals: never reorder or remove variants; append only.
+/// Enum variants are persisted by ordinal: never reorder or remove variants;
+/// append only.
+///
+/// Every recursive field decodes through `bounded_expr` / `bounded_expr_vec`,
+/// which enforce [`MAX_INDEX_EXPR_DEPTH`], so a hostile or
+/// corrupt persisted blob cannot drive unbounded decode recursion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IndexExpr {
     /// Extract a field by interned path.
     Field(Vec<u64>),
     /// Lowercase a string value.
-    Lower(Box<IndexExpr>),
+    Lower(#[serde(deserialize_with = "bounded_expr")] Box<IndexExpr>),
     /// Uppercase a string value.
-    Upper(Box<IndexExpr>),
+    Upper(#[serde(deserialize_with = "bounded_expr")] Box<IndexExpr>),
     /// Trim leading/trailing whitespace.
-    Trim(Box<IndexExpr>),
+    Trim(#[serde(deserialize_with = "bounded_expr")] Box<IndexExpr>),
     /// String or list length.
-    Length(Box<IndexExpr>),
+    Length(#[serde(deserialize_with = "bounded_expr")] Box<IndexExpr>),
     /// Substring extraction.
     Substring {
+        #[serde(deserialize_with = "bounded_expr")]
         src: Box<IndexExpr>,
         start: u32,
         len: u32,
     },
     /// Traverse into a nested map by interned keys.
-    NestedPath(Box<IndexExpr>, Vec<u64>),
+    NestedPath(
+        #[serde(deserialize_with = "bounded_expr")] Box<IndexExpr>,
+        Vec<u64>,
+    ),
     /// Concatenate N expressions' string results.
-    Concat(Vec<IndexExpr>),
+    Concat(#[serde(deserialize_with = "bounded_expr_vec")] Vec<IndexExpr>),
     /// Integer modulo (useful for shard/partition indexes).
-    Mod(Box<IndexExpr>, i64),
+    Mod(
+        #[serde(deserialize_with = "bounded_expr")] Box<IndexExpr>,
+        i64,
+    ),
     /// First non-null value (NULL handling).
-    Coalesce(Vec<IndexExpr>),
+    Coalesce(#[serde(deserialize_with = "bounded_expr_vec")] Vec<IndexExpr>),
     /// User-registered scalar function applied to a field. The `name`
     /// is resolved at eval time against a [`ScalarResolver`] by the
     /// `FunctionalBackend`. Only `.trusted_pure()`-vouched scalars are
     /// allowed here — the name is persisted, the callable is per-process.
-    Scalar { name: String, inner: Box<IndexExpr> },
+    Scalar {
+        name: String,
+        #[serde(deserialize_with = "bounded_expr")]
+        inner: Box<IndexExpr>,
+    },
+}
+
+/// Maximum nesting depth accepted when DECODING an [`IndexExpr`].
+///
+/// The AST is recursive, and a byte cap bounds allocation without bounding
+/// recursion: a persisted blob can nest one level per byte (`0x01` is the
+/// `Lower` tag) and exhaust the decoding thread's stack long before any
+/// post-decode depth check could run. Every recursive field therefore decodes
+/// through the private `bounded_expr` / `bounded_expr_vec` guards, which refuse
+/// past this many nesting levels with a typed serde error (design
+/// bincode-to-postcard §1.6). Persisted descriptors nest a handful of levels;
+/// the bound never rejects a hand-written one.
+pub const MAX_INDEX_EXPR_DEPTH: u32 = 32;
+
+thread_local! {
+    /// Nesting depth of the `IndexExpr` decode in progress on this thread.
+    static INDEX_EXPR_DECODE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Restores the thread's decode depth when a guarded field finishes, including
+/// on an error return or a panic unwind.
+struct ExprDecodeGuard;
+
+impl ExprDecodeGuard {
+    fn enter<E: serde::de::Error>() -> Result<Self, E> {
+        INDEX_EXPR_DECODE_DEPTH.with(|depth| {
+            let next = depth.get().saturating_add(1);
+            if next > MAX_INDEX_EXPR_DEPTH {
+                return Err(E::custom(format!(
+                    "IndexExpr nesting deeper than {MAX_INDEX_EXPR_DEPTH} level(s)"
+                )));
+            }
+            depth.set(next);
+            Ok(ExprDecodeGuard)
+        })
+    }
+}
+
+impl Drop for ExprDecodeGuard {
+    fn drop(&mut self) {
+        INDEX_EXPR_DECODE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// `deserialize_with` guard for one recursive `Box<IndexExpr>` field.
+///
+/// `Postcard` collapses serde's custom message, so the refusal surfaces as a
+/// plain typed decode error; the bound itself is pinned by the depth oracle in
+/// `tests/model/expr_tests.rs`.
+fn bounded_expr<'de, D>(deserializer: D) -> Result<Box<IndexExpr>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _guard = ExprDecodeGuard::enter::<D::Error>()?;
+    Box::<IndexExpr>::deserialize(deserializer)
+}
+
+/// `deserialize_with` guard for one recursive `Vec<IndexExpr>` field: the
+/// vector costs one nesting level, and each element's own recursive fields are
+/// guarded as they decode.
+fn bounded_expr_vec<'de, D>(deserializer: D) -> Result<Vec<IndexExpr>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _guard = ExprDecodeGuard::enter::<D::Error>()?;
+    Vec::<IndexExpr>::deserialize(deserializer)
 }
 
 #[derive(Debug, thiserror::Error)]

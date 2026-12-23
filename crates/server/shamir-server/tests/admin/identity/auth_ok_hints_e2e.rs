@@ -120,14 +120,11 @@ async fn rv_client_f20c09bf_rotation_pending_e2e() {
     let handle = launch(&temp, common::fast_kdf()).await;
     let addr = handle.first_tls_exporter_addr().expect("bound");
     match Client::connect(client_options(addr, Some(old_pin))).await {
-        Err(ClientError::IdentityRotationPending {
-            previous_pin,
-            new_pin: observed_new,
-            transition_until_ns: observed_until,
-        }) => {
-            assert_eq!(previous_pin, old_pin);
-            assert_eq!(observed_new, new_pin);
-            assert_eq!(observed_until, transition_until_ns);
+        Err(ClientError::ServerIdentityChanged(change)) => {
+            let rotation = change.rotation.expect("a verified pending rotation");
+            assert_eq!(rotation.previous_pin, old_pin);
+            assert_eq!(rotation.new_pin, new_pin);
+            assert_eq!(rotation.transition_until_ns, transition_until_ns);
         }
         other => panic!("expected pending rotation, got {:?}", other.err()),
     }
@@ -139,8 +136,8 @@ async fn rv_client_f20c09bf_rotation_pending_e2e() {
     let unrelated = Client::connect(client_options(addr, Some([0xa5; 32]))).await;
     assert!(matches!(
         unrelated,
-        Err(ClientError::Handshake { ref context, .. })
-            if context.contains("server_identity_changed")
+        Err(ClientError::ServerIdentityChanged(change))
+            if change.rotation.is_none() && change.context.contains("server_identity_changed")
     ));
     handle.shutdown().await;
 }

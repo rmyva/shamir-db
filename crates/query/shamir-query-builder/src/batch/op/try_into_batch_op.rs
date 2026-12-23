@@ -1,4 +1,5 @@
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::ScopeTable;
 
 use crate::write::BuilderError;
 
@@ -25,13 +26,28 @@ use crate::write::BuilderError;
 /// ([`crate::batch::Batch::try_update`], …) to surface a malformed op as a
 /// typed error rather than a panic.
 pub trait TryIntoBatchOp {
-    /// Convert into a [`BatchOp`], or return the typed [`BuilderError`].
+    /// Convert into a [`BatchOp`], or return the typed [`BuilderError`]. A
+    /// bare op cannot carry a dictionary, so a repo scope is refused here.
     fn try_into_batch_op(self) -> Result<BatchOp, BuilderError>;
+
+    /// [`Self::try_into_batch_op`] plus the repo dictionaries the op was
+    /// lowered through: what `Batch::try_op` registers.
+    fn try_into_declared(self) -> Result<(BatchOp, Vec<ScopeTable>), BuilderError>
+    where
+        Self: Sized,
+    {
+        Ok((self.try_into_batch_op()?, Vec::new()))
+    }
 }
 
 impl TryIntoBatchOp for crate::write::Update {
     fn try_into_batch_op(self) -> Result<BatchOp, BuilderError> {
         Ok(BatchOp::Update(self.build()?))
+    }
+
+    fn try_into_declared(self) -> Result<(BatchOp, Vec<ScopeTable>), BuilderError> {
+        let tables = self.scope_tables();
+        Ok((BatchOp::Update(self.detached().build()?), tables))
     }
 }
 
@@ -39,17 +55,21 @@ impl TryIntoBatchOp for crate::write::Upsert {
     fn try_into_batch_op(self) -> Result<BatchOp, BuilderError> {
         Ok(BatchOp::Set(self.build()?))
     }
+
+    fn try_into_declared(self) -> Result<(BatchOp, Vec<ScopeTable>), BuilderError> {
+        let tables = self.scope_tables();
+        Ok((BatchOp::Set(self.detached().build()?), tables))
+    }
 }
 
 impl TryIntoBatchOp for crate::write::Delete {
     fn try_into_batch_op(self) -> Result<BatchOp, BuilderError> {
         Ok(BatchOp::Delete(self.build()?))
     }
-}
 
-impl TryIntoBatchOp for crate::ddl::AddSchemaRuleBuilder {
-    fn try_into_batch_op(self) -> Result<BatchOp, BuilderError> {
-        self.build()
+    fn try_into_declared(self) -> Result<(BatchOp, Vec<ScopeTable>), BuilderError> {
+        let tables = self.scope_tables();
+        Ok((BatchOp::Delete(self.detached().build()?), tables))
     }
 }
 

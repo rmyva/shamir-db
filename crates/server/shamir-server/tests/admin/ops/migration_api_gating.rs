@@ -64,7 +64,7 @@ async fn boot_with_default_config_leaves_experimental_migration_api_disabled() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let temp = TempDir::new().expect("tempdir");
 
-    // `make_test_config` builds `security: Default::default()` — i.e. the
+    // `make_test_config` leaves every migration setting at its default — the
     // flag is never set, mirroring every existing config that predates F-15.
     let config: Config = make_test_config(&temp, "127.0.0.1:0");
     let bootstrap = BootstrapMode::Password {

@@ -35,7 +35,7 @@
 //! then owns the timed latency sweep.
 //!
 //! Run (isolated bench target dir, per the workspace bench-cache rule):
-//!   `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p
+//!   `CARGO_TARGET_DIR=../.cargo-target-bench cargo bench -p
 //!    shamir-engine --bench streaming_topk`
 
 use std::hint::black_box;
@@ -45,9 +45,10 @@ use bench_scale_tool::Harness;
 use shamir_engine::query::filter::eval_context::FilterContext;
 use shamir_engine::query::read::{OrderBy, ReadQuery};
 use shamir_engine::table::table_manager::TableManager;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
-use shamir_types::core::interner::TouchInd;
+use shamir_types::core::interner::{Interner, TouchInd};
 use shamir_types::types::common::{new_map, new_map_wc};
 use shamir_types::types::value::InnerValue;
 
@@ -95,18 +96,24 @@ async fn build_table() -> TableManager {
     mgr
 }
 
+fn score_target(interner: &Interner) -> FieldTarget {
+    let id = FieldId::new(interner.touch_ind("score").unwrap().into_key().id())
+        .expect("interner ids are nonzero");
+    FieldTarget::Source(IdPath::new(vec![id]).expect("paths are nonempty"))
+}
+
 /// `ORDER BY score ASC LIMIT K` — the F-53a streaming bounded-heap path.
-fn query_streaming_topk() -> ReadQuery {
+fn query_streaming_topk(interner: &Interner) -> ReadQuery {
     ReadQuery::new("bench_table")
-        .order_by(OrderBy::asc("score"))
+        .order_by(OrderBy::asc(score_target(interner)))
         .limit(K)
 }
 
 /// `ORDER BY score ASC` with NO limit — the full-materialisation shape the
 /// pre-F-53a `ORDER BY + LIMIT` path took internally (full `rec_acc` Vec +
 /// full sort). Used as the "before" baseline.
-fn query_full_materialize() -> ReadQuery {
-    ReadQuery::new("bench_table").order_by(OrderBy::asc("score"))
+fn query_full_materialize(interner: &Interner) -> ReadQuery {
+    ReadQuery::new("bench_table").order_by(OrderBy::asc(score_target(interner)))
 }
 
 /// One-shot peak-allocation sample for a single read. Resets the
@@ -135,13 +142,16 @@ fn main() {
     // Build the table ONCE — both the peak sample and the latency workloads
     // read from the same fixture (shared setup, per harness plan 1).
     let mgr = rt.block_on(build_table());
+    let tbl_interner = rt.block_on(mgr.interner_for_test().get()).unwrap();
+    let q_streaming = query_streaming_topk(tbl_interner);
+    let q_full = query_full_materialize(tbl_interner);
 
     // ── Peak-allocation sample (printed, not harness-timed) ───────────────
     // The whole point of F-53a: the streaming path holds O(K) projected rows
     // while the full-materialise path holds O(N). Same table, same source
     // bytes alive — the delta is the projected-row accumulation.
-    let peak_streaming = rt.block_on(peak_of_read(&mgr, &query_streaming_topk()));
-    let peak_full = rt.block_on(peak_of_read(&mgr, &query_full_materialize()));
+    let peak_streaming = rt.block_on(peak_of_read(&mgr, &q_streaming));
+    let peak_full = rt.block_on(peak_of_read(&mgr, &q_full));
     let ratio = peak_full as f64 / peak_streaming.max(1) as f64;
     eprintln!(
         "F-53a peak allocation (N={N}, K={K}): \
@@ -157,7 +167,7 @@ fn main() {
 
     {
         let mgr = mgr.clone();
-        let q = query_streaming_topk();
+        let q = q_streaming.clone();
         h.bench_async("streaming_topk/limit_10", move || {
             let mgr = mgr.clone();
             let q = q.clone();
@@ -172,7 +182,7 @@ fn main() {
 
     {
         let mgr = mgr.clone();
-        let q = query_full_materialize();
+        let q = q_full.clone();
         h.bench_async("full_materialize/no_limit", move || {
             let mgr = mgr.clone();
             let q = q.clone();

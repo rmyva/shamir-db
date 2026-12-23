@@ -55,13 +55,7 @@ def exported(root: Path):
             if typ is not None: types[n]=typ
         for typ,n in MACRO.findall(text):
             if typ!="histogram": add(n,typ); continue
-            login=server/"shamir-server-security/src/security/observability/login_histogram.rs"
-            lt=strip_comments(login.read_text(encoding="utf-8")) if login.exists() else ""
-            configured=set(re.findall(r'"(shamir_login_http_(?:begin|finish)_duration_seconds)"',lt))
-            if n in configured:
-                for suf,t in (("_bucket","gauge"),("_count","counter"),("_sum","gauge")): add(n+suf,t)
-            else:
-                add(n,"gauge"); add(n+"_sum","gauge"); add(n+"_count","counter")
+            add(n,"gauge"); add(n+"_sum","gauge"); add(n+"_count","counter")
         if p.name=="durability_export.rs":
             for table in ("GAUGES","COUNTERS","JOURNAL_COUNTERS"):
                 m=re.search(rf"const {table}[^=]*=\s*\[(.*?)\n\];",text,re.S)

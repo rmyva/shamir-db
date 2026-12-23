@@ -37,6 +37,8 @@ mod metrics;
 #[cfg(test)]
 mod test_hooks;
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 #[path = "tests/mod.rs"]
 mod tests;
 

@@ -2,7 +2,7 @@
 
 # V6.3 — OQL-поверхность векторных фич + guide 06-search
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #415
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #415
 > (последний лист V6 кампании, roadmap
 > `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md` §6.3): сверка OQL-форм
 > векторных фич + актуализация `docs/guide-docs/guide/06-search.md`.

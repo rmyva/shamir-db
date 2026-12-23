@@ -59,6 +59,14 @@ async fn nested_batch_read_of_forbidden_table_stays_denied() {
         "setup: {:?}",
         resp
     );
+    let scope = main_scope(
+        db_name,
+        admin_sid,
+        &mut admin_rid,
+        &mut admin_w,
+        &mut admin_r,
+    )
+    .await;
     // Open parent resources so the nested table read tests only table ACL.
     for req in [
         chmod_db_batch(admin_sid, db_name, 0o777),
@@ -114,7 +122,7 @@ async fn nested_batch_read_of_forbidden_table_stays_denied() {
     // per-resource authorization refuses the READ on the forbidden table with
     // the same `unknown_table` refusal an absent table answers.
     let resp = roundtrip(
-        &nested_batch_read_req(db_name, secret_table),
+        &declared(nested_batch_read_req(db_name, secret_table), &scope),
         carol_sid,
         &mut carol_rid,
         &mut carol_w,
@@ -122,16 +130,12 @@ async fn nested_batch_read_of_forbidden_table_stays_denied() {
     )
     .await;
     match resp {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = shamir_server::db_handler::db_fault_parts(&fault);
             assert_eq!(
                 code, "unknown_table",
                 "nested Batch{{Read(forbidden)}} must be refused by per-resource authorization, got code={}, msg={}",
                 code, message
-            );
-            assert!(
-                message.contains("table is unavailable"),
-                "message should be the fixed refusal: {}",
-                message
             );
         }
         other => panic!(

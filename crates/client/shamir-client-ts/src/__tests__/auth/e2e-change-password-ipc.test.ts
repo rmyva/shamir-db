@@ -36,6 +36,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
           addr,
           username: ADMIN_USER,
           password: ADMIN_PASSWORD,
+          acceptNewHost: true,
         });
       } catch (e) {
         console.error('[e2e-change-password-ipc] connection failed. Server logs:\n' + server.logs());
@@ -63,7 +64,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
 
       const user = await connectLocalAs(addr, uname, oldPw);
       try {
-        await user.changePassword(oldPw, newPw);
+        await user.changePassword(oldPw, newPw, 'keep_active');
       } finally {
         try { await user.close(); } catch { /* ok */ }
       }
@@ -85,7 +86,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
       const user = await connectLocalAs(addr, uname, correctPw);
       try {
         await expect(
-          user.changePassword(wrongPw, newPw),
+          user.changePassword(wrongPw, newPw, 'revoke_all'),
         ).rejects.toThrow();
 
         const reconnected = await connectLocalAs(addr, uname, correctPw);

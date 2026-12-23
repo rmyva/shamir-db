@@ -1,6 +1,7 @@
 use shamir_query_types::admin::AlterRepoOp;
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::durability::DurabilityOverride;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 
 #[test]
 fn repo_admin_ops_roundtrip_full_u64_via_batch_op_codec() {
@@ -12,8 +13,8 @@ fn repo_admin_ops_roundtrip_full_u64_via_batch_op_codec() {
         alter_repo: "main".into(),
         durability: Some(override_value),
     });
-    let bytes = rmp_serde::to_vec_named(&alter).unwrap();
-    let decoded: BatchOp = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = wire_encode(&alter).unwrap();
+    let decoded: BatchOp = wire_decode(&bytes).unwrap();
     assert_eq!(decoded, alter);
 
     let mut batch = shamir_query_builder::batch::Batch::new();
@@ -22,7 +23,7 @@ fn repo_admin_ops_roundtrip_full_u64_via_batch_op_codec() {
         shamir_query_builder::ddl::create_repo("main").durability(override_value),
     );
     let request = batch.build();
-    let bytes = rmp_serde::to_vec_named(&request).unwrap();
-    let decoded: shamir_query_types::batch::BatchRequest = rmp_serde::from_slice(&bytes).unwrap();
+    let bytes = wire_encode(&request).unwrap();
+    let decoded: shamir_query_types::batch::BatchRequest = wire_decode(&bytes).unwrap();
     assert_eq!(decoded, request);
 }

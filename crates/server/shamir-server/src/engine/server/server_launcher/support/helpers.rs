@@ -11,29 +11,45 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
+use shamir_connect::common::crypto::sha256;
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::argon2_semaphore::Argon2Semaphore;
 use shamir_connect::server::audit_chain::AuditChainWriter;
 use shamir_connect::server::config::ServerSecrets;
-use shamir_connect::server::resume::{InMemoryConsumedCounters, ResumeConfig};
 use shamir_connect::server::session::SessionStore;
 
 use shamir_transport_ws::browser::BrowserOriginPolicy;
 
 use shamir_db::access::Actor;
 use shamir_db::ShamirDb;
+use shamir_sync::DictionaryProvider;
 
 use crate::config::{Config, ResolvedSchedule};
 use crate::connection::{ConnTasks, ConnectionContext};
+use crate::db_handler::{DictionarySnapshotService, DICTIONARY_FRAME_BUDGET};
 use crate::server::boot_error::BootError;
 use crate::server_meta::ServerMetaStore;
 use crate::sync::durability::backup::provision_snapshot_lease;
 use crate::user_directory::FjallUserDirectory;
 
 use crate::bootstrap::BootstrapOutcome;
+
+/// Bridge the production snapshot reader onto the shamir-sync-owned
+/// `DictionaryProvider` seam (delivery §5) — the inherent
+/// `DictionarySnapshotService::snapshots_for` is what the body calls
+/// (inherent methods win over the trait method at the call site).
+#[async_trait::async_trait]
+impl DictionaryProvider for DictionarySnapshotService {
+    async fn snapshots_for(
+        &self,
+        actor: &Actor,
+        frame_budget_bytes: usize,
+    ) -> Vec<shamir_connect::common::wire::RepoDictionarySnapshot> {
+        self.snapshots_for(actor, frame_budget_bytes).await
+    }
+}
 
 pub(super) fn resolve_backup(
     config: &Config,
@@ -135,14 +151,10 @@ pub(super) fn browser_origin_policy_from(
     BrowserOriginPolicy::try_allow(allowlist.iter().cloned()).map_err(BootError::Bind)
 }
 
-/// Build a per-listener `ConnectionContext`. Each listener gets its own
-/// `Ed25519Keypair` reconstructed from the same identity seed — this is a
-/// workaround for shamir-connect's `verify_proof` API requiring
-/// `&Ed25519Keypair` while `ServerIdentityState` doesn't expose the keypair.
+/// Build a per-listener `ConnectionContext` from the shared identity state.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_ctx(
     identity: &Arc<shamir_connect::server::rotation::ServerIdentityState>,
-    identity_seed: [u8; 32],
     secrets: &Arc<ServerSecrets>,
     kdf: KdfParams,
     session_store: &Arc<SessionStore>,
@@ -151,21 +163,25 @@ pub(super) fn build_ctx(
     rate_limit: Arc<dyn shamir_connect::server::rate_limit::RateLimiter>,
     argon2_sem: &Arc<Argon2Semaphore>,
     audit_writer: &Arc<AuditChainWriter>,
-    resume_config: &Arc<ResumeConfig>,
+    session: crate::connection::SessionSettings,
     handler: &Arc<dyn shamir_connect::server::dispatch::RequestHandler>,
     binding_mode: BindingMode,
     transport_kind: TransportKind,
     kdf_override: Option<KdfParams>,
     auth_init_timeout: Duration,
     meta: &Arc<ServerMetaStore>,
+    db: &Arc<ShamirDb>,
     tasks: ConnTasks,
 ) -> Arc<ConnectionContext> {
-    let identity_keypair = Ed25519Keypair::from_seed(&identity_seed);
     let max_in_flight = shamir_tunables::instance_defaults::CONN_MAX_IN_FLIGHT;
     let idle_timeout = shamir_tunables::instance_defaults::CONN_IDLE_TIMEOUT;
+    // Dictionary delivery at authorization (field-id-dictionary-delivery §5):
+    // every listener context carries the production snapshot reader bound by
+    // the post-auth frame minus the grant envelope. The trait is not
+    // named here — coercion into the ConnectionContext field type applies.
+    let dictionary_provider = DictionarySnapshotService::new(db.clone());
     ConnectionContext::new(
         identity.clone(),
-        identity_keypair,
         secrets.clone(),
         kdf,
         session_store.clone(),
@@ -174,8 +190,7 @@ pub(super) fn build_ctx(
         rate_limit,
         argon2_sem.clone(),
         audit_writer.clone(),
-        resume_config.clone(),
-        Arc::new(InMemoryConsumedCounters::new()),
+        session,
         handler.clone(),
         binding_mode,
         transport_kind,
@@ -184,6 +199,8 @@ pub(super) fn build_ctx(
         idle_timeout,
         max_in_flight,
         meta.clone(),
+        Some(Arc::new(dictionary_provider)),
+        DICTIONARY_FRAME_BUDGET,
         tasks,
     )
 }
@@ -252,6 +269,17 @@ pub(super) fn log_bootstrap_outcome(name: &str, outcome: &BootstrapOutcome) {
     match outcome {
         BootstrapOutcome::AlreadyExists => {
             tracing::debug!(user = %name, "bootstrap: user already exists");
+        }
+        BootstrapOutcome::SuperuserExists { names } => {
+            tracing::warn!(
+                user = %name,
+                superusers = %names.join(", "),
+                "bootstrap: no account was created, this data directory already has a \
+                 superuser. Log in as one of the listed superusers and create further ones \
+                 over that session; start with --bootstrap-user <listed name> or \
+                 --skip-bootstrap to silence this (restored accounts first need \
+                 `release-quarantine`)",
+            );
         }
         BootstrapOutcome::Created { token: None, .. } => {
             tracing::warn!(

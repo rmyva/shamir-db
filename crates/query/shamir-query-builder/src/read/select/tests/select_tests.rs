@@ -1,36 +1,133 @@
-//! Tests for `select` module — every constructor is verified against exact
-//! wire shape and round-tripped through msgpack.
+//! Tests for `select` module — every constructor is verified against the
+//! exact wire DTO and round-tripped through the canonical numeric msgpack
+//! codec (FK1: paths travel as `FieldTarget`/`IdPath` and output columns as
+//! `OutputSlot`s, so the named-text `mpack!` literal shape is replaced by
+//! hand-built expected `SelectItem`s compared after a wire encode/decode
+//! round trip — same assertion strength, ID-based grammar).
 
-use shamir_query_types::read::SelectItem;
-use shamir_query_types::read::{SelectExpr, SelectExprValue};
-use shamir_types::mpack;
+use shamir_query_types::read::{
+    AggFunc, AggregateField, FieldId, FieldTarget, IdPath, OutputSlot, SelectExpr, SelectExprValue,
+    SelectItem,
+};
 
+use crate::dict::{DictError, FieldResolver};
 use crate::select::*;
-use crate::val::{col, func as vfunc, lit};
+use crate::val::IntoFieldPath;
+use crate::val::{col as _col, func as vfunc, lit};
+
+// ── dictionary scope ─────────────────────────────────────────────────
+
+/// Deterministic test dictionary: every spelling maps to a stable nonzero
+/// `FieldId` (FNV-1a), mirroring a repo-published dump without network I/O.
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+fn id_path(segments: &[&str]) -> IdPath {
+    IdPath::new(segments.iter().map(|s| fid(s)).collect()).expect("nonempty path")
+}
+
+fn src(segments: &[&str]) -> FieldTarget {
+    FieldTarget::Source(id_path(segments))
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn scope() -> std::rc::Rc<dyn FieldResolver> {
+    std::rc::Rc::new(TestDict)
+}
+
+/// Scoped shims shadowing the glob import (slot 0 = the constructor's
+/// placeholder slot, re-assigned to the declaration ordinal by the builder).
+fn field(path_: impl IntoFieldPath) -> SelectItem {
+    crate::select::field(scope().as_ref(), path_).expect("field resolved")
+}
+
+fn field_as(path_: impl IntoFieldPath, slot: u64) -> SelectItem {
+    crate::select::field_as(scope().as_ref(), path_, slot).expect("field resolved")
+}
+
+fn agg(func: AggFunc, field: impl IntoFieldPath, slot: u64) -> SelectItem {
+    crate::select::agg(scope().as_ref(), func, field, slot).expect("field resolved")
+}
+
+fn agg_distinct(func: AggFunc, field: impl IntoFieldPath, slot: u64) -> SelectItem {
+    crate::select::agg_distinct(scope().as_ref(), func, field, slot).expect("field resolved")
+}
+
+fn sum(field: impl IntoFieldPath, slot: u64) -> SelectItem {
+    crate::select::sum(scope().as_ref(), field, slot).expect("field resolved")
+}
+
+fn avg(field: impl IntoFieldPath, slot: u64) -> SelectItem {
+    crate::select::avg(scope().as_ref(), field, slot).expect("field resolved")
+}
+
+fn min(field: impl IntoFieldPath, slot: u64) -> SelectItem {
+    crate::select::min(scope().as_ref(), field, slot).expect("field resolved")
+}
+
+fn max(field: impl IntoFieldPath, slot: u64) -> SelectItem {
+    crate::select::max(scope().as_ref(), field, slot).expect("field resolved")
+}
+
+fn count(field: impl IntoFieldPath, slot: u64) -> SelectItem {
+    crate::select::count(scope().as_ref(), field, slot).expect("field resolved")
+}
+
+fn agg_fn(name: &str, field: impl IntoFieldPath, slot: u64) -> SelectItem {
+    crate::select::agg_fn(scope().as_ref(), name, field, slot).expect("field resolved")
+}
+
+fn agg_fn_distinct(name: &str, field: impl IntoFieldPath, slot: u64) -> SelectItem {
+    crate::select::agg_fn_distinct(scope().as_ref(), name, field, slot).expect("field resolved")
+}
+
+fn agg_fn_with_args(
+    name: &str,
+    field: impl IntoFieldPath,
+    slot: u64,
+    args: impl IntoIterator<Item = shamir_query_types::filter::FilterValue>,
+) -> SelectItem {
+    crate::select::agg_fn_with_args(scope().as_ref(), name, field, slot, args)
+        .expect("field resolved")
+}
+
+fn col(name: &str) -> shamir_query_types::filter::FilterValue {
+    _col(scope().as_ref(), name).expect("field resolved")
+}
 
 // ── helpers ──────────────────────────────────────────────────────────
 
-/// Serialize → msgpack-decoded QueryValue, assert equality, then round-trip
-/// the original type back and assert structural equality.
-fn assert_wire(item: SelectItem, expected: shamir_types::types::value::QueryValue) {
-    let bytes = rmp_serde::to_vec_named(&item).expect("serialize");
-    let got: shamir_types::types::value::QueryValue =
-        rmp_serde::from_slice(&bytes).expect("decode QueryValue");
+/// Encode through the canonical numeric wire codec, decode back, and assert
+/// exact structural equality against the hand-built expected DTO, then
+/// re-encode and assert byte-for-byte stability.
+fn assert_wire(item: SelectItem, expected: SelectItem) {
+    let bytes = shamir_query_types::wire::codec::wire_encode(&item).expect("wire encode");
+    let got: SelectItem =
+        shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode");
     assert_eq!(got, expected, "wire shape mismatch");
-    let back: SelectItem = rmp_serde::from_slice(&bytes).expect("round-trip");
-    assert_eq!(back, item, "round-trip mismatch");
+    let again = shamir_query_types::wire::codec::wire_encode(&got).expect("re-encode");
+    assert_eq!(again, bytes, "round-trip mismatch");
 }
 
 // ── all ──────────────────────────────────────────────────────────────
 
 #[test]
 fn test_all() {
-    assert_wire(
-        all(),
-        mpack!({
-            "type": "all"
-        }),
-    );
+    assert_wire(all(), SelectItem::All);
 }
 
 // ── field ────────────────────────────────────────────────────────────
@@ -39,10 +136,10 @@ fn test_all() {
 fn test_field_single_segment() {
     assert_wire(
         field("name"),
-        mpack!({
-            "type": "field",
-            "path": ["name"]
-        }),
+        SelectItem::Field {
+            path: src(&["name"]),
+            alias: OutputSlot(0),
+        },
     );
 }
 
@@ -50,22 +147,23 @@ fn test_field_single_segment() {
 fn test_field_nested_path() {
     assert_wire(
         field(["address", "zip"]),
-        mpack!({
-            "type": "field",
-            "path": ["address", "zip"]
-        }),
+        SelectItem::Field {
+            path: src(&["address", "zip"]),
+            alias: OutputSlot(0),
+        },
     );
 }
 
 #[test]
 fn test_field_as() {
+    // Pre-FK1 the alias was a display name; the wire carries the output
+    // slot (FK1 row 6) and the label stays presentation-only.
     assert_wire(
-        field_as("email", "user_email"),
-        mpack!({
-            "type": "field",
-            "path": ["email"],
-            "alias": "user_email"
-        }),
+        field_as("email", 3),
+        SelectItem::Field {
+            path: src(&["email"]),
+            alias: OutputSlot(3),
+        },
     );
 }
 
@@ -74,17 +172,12 @@ fn test_field_as() {
 #[test]
 fn test_func() {
     assert_wire(
-        func("up", "strings/upper", [col("name")]),
-        mpack!({
-            "type": "function",
-            "name": "strings/upper",
-            "args": [
-                {
-                    "$ref": ["name"]
-                }
-            ],
-            "alias": "up"
-        }),
+        func("strings/upper", [col("name")], 2),
+        SelectItem::Function {
+            name: "strings/upper".to_owned(),
+            args: vec![col_as_ref("name")],
+            alias: OutputSlot(2),
+        },
     );
 }
 
@@ -92,29 +185,23 @@ fn test_func() {
 fn test_func_nested_args() {
     assert_wire(
         func(
-            "greeting",
             "strings/concat",
             [vfunc("strings/upper", [col("name")]), crate::val::lit("!")],
+            5,
         ),
-        mpack!({
-            "type": "function",
-            "name": "strings/concat",
-            "args": [
-                {
-                    "$fn": {
-                        "name": "strings/upper",
-                        "args": [
-                            {
-                                "$ref": ["name"]
-                            }
-                        ]
-                    }
-                },
-                "!"
+        SelectItem::Function {
+            name: "strings/concat".to_owned(),
+            args: vec![
+                vfunc("strings/upper", [col_as_ref("name")]),
+                crate::val::lit("!"),
             ],
-            "alias": "greeting"
-        }),
+            alias: OutputSlot(5),
+        },
     );
+}
+
+fn col_as_ref(name: &str) -> shamir_query_types::filter::FilterValue {
+    shamir_query_types::filter::FilterValue::FieldRef { path: src(&[name]) }
 }
 
 // ── expr / expr_as (computed SELECT expression, #1024) ──────────────
@@ -123,7 +210,6 @@ fn test_func_nested_args() {
 fn test_expr_as_literal_only() {
     assert_wire(
         expr_as(
-            "five",
             SelectExpr::Add {
                 left: Box::new(SelectExpr::Literal {
                     value: SelectExprValue::Int(2),
@@ -132,22 +218,19 @@ fn test_expr_as_literal_only() {
                     value: SelectExprValue::Int(3),
                 }),
             },
+            7,
         ),
-        mpack!({
-            "type": "expr",
-            "expr": {
-                "op": "add",
-                "left": {
-                    "op": "literal",
-                    "value": 2
-                },
-                "right": {
-                    "op": "literal",
-                    "value": 3
-                }
+        SelectItem::Expression {
+            expr: SelectExpr::Add {
+                left: Box::new(SelectExpr::Literal {
+                    value: SelectExprValue::Int(2),
+                }),
+                right: Box::new(SelectExpr::Literal {
+                    value: SelectExprValue::Int(3),
+                }),
             },
-            "alias": "five"
-        }),
+            alias: OutputSlot(7),
+        },
     );
 }
 
@@ -155,31 +238,27 @@ fn test_expr_as_literal_only() {
 fn test_expr_as_field_arithmetic() {
     assert_wire(
         expr_as(
-            "total",
             SelectExpr::Mul {
                 left: Box::new(SelectExpr::Field {
-                    path: vec!["price".to_string()],
+                    path: FieldTarget::Source(id_path(&["price"])),
                 }),
                 right: Box::new(SelectExpr::Field {
-                    path: vec!["qty".to_string()],
+                    path: FieldTarget::Source(id_path(&["qty"])),
                 }),
             },
+            1,
         ),
-        mpack!({
-            "type": "expr",
-            "expr": {
-                "op": "mul",
-                "left": {
-                    "op": "field",
-                    "path": ["price"]
-                },
-                "right": {
-                    "op": "field",
-                    "path": ["qty"]
-                }
+        SelectItem::Expression {
+            expr: SelectExpr::Mul {
+                left: Box::new(SelectExpr::Field {
+                    path: FieldTarget::Source(id_path(&["price"])),
+                }),
+                right: Box::new(SelectExpr::Field {
+                    path: FieldTarget::Source(id_path(&["qty"])),
+                }),
             },
-            "alias": "total"
-        }),
+            alias: OutputSlot(1),
+        },
     );
 }
 
@@ -189,13 +268,12 @@ fn test_expr_no_alias_omits_alias_key() {
         expr(SelectExpr::Literal {
             value: SelectExprValue::Int(1),
         }),
-        mpack!({
-            "type": "expr",
-            "expr": {
-                "op": "literal",
-                "value": 1
-            }
-        }),
+        SelectItem::Expression {
+            expr: SelectExpr::Literal {
+                value: SelectExprValue::Int(1),
+            },
+            alias: OutputSlot(0),
+        },
     );
 }
 
@@ -204,11 +282,10 @@ fn test_expr_no_alias_omits_alias_key() {
 #[test]
 fn test_count_all() {
     assert_wire(
-        count_all("n"),
-        mpack!({
-            "type": "count_all",
-            "alias": "n"
-        }),
+        count_all(4),
+        SelectItem::CountAll {
+            alias: OutputSlot(4),
+        },
     );
 }
 
@@ -217,132 +294,136 @@ fn test_count_all() {
 #[test]
 fn test_agg_sum() {
     assert_wire(
-        agg(AggFunc::Sum, "amount", "total"),
-        mpack!({
-            "type": "aggregate",
-            "func": "sum",
-            "field": ["amount"],
-            "alias": "total",
-            "distinct": false
-        }),
+        agg(AggFunc::Sum, "amount", 1),
+        SelectItem::Aggregate {
+            func: AggFunc::Sum,
+            field: AggregateField::Field(id_path(&["amount"])),
+            input: None,
+            alias: OutputSlot(1),
+            distinct: false,
+        },
     );
 }
 
 #[test]
 fn test_agg_distinct() {
     assert_wire(
-        agg_distinct(AggFunc::Count, "email", "unique_emails"),
-        mpack!({
-            "type": "aggregate",
-            "func": "count",
-            "field": ["email"],
-            "alias": "unique_emails",
-            "distinct": true
-        }),
+        agg_distinct(AggFunc::Count, "email", 2),
+        SelectItem::Aggregate {
+            func: AggFunc::Count,
+            field: AggregateField::Field(id_path(&["email"])),
+            input: None,
+            alias: OutputSlot(2),
+            distinct: true,
+        },
     );
 }
 
 // ── convenience wrappers ────────────────────────────────────────────
 
+fn sum_expected(field_path: &[&str], slot: u64) -> SelectItem {
+    SelectItem::Aggregate {
+        func: AggFunc::Sum,
+        field: AggregateField::Field(id_path(field_path)),
+        input: None,
+        alias: OutputSlot(slot),
+        distinct: false,
+    }
+}
+
 #[test]
 fn test_sum() {
-    assert_wire(
-        sum("amount", "total"),
-        mpack!({
-            "type": "aggregate",
-            "func": "sum",
-            "field": ["amount"],
-            "alias": "total",
-            "distinct": false
-        }),
-    );
+    assert_wire(sum("amount", 1), sum_expected(&["amount"], 1));
 }
 
 #[test]
 fn test_avg() {
     assert_wire(
-        avg("score", "mean_score"),
-        mpack!({
-            "type": "aggregate",
-            "func": "avg",
-            "field": ["score"],
-            "alias": "mean_score",
-            "distinct": false
-        }),
+        avg("score", 1),
+        SelectItem::Aggregate {
+            func: AggFunc::Avg,
+            field: AggregateField::Field(id_path(&["score"])),
+            input: None,
+            alias: OutputSlot(1),
+            distinct: false,
+        },
     );
 }
 
 #[test]
 fn test_min() {
     assert_wire(
-        min("price", "cheapest"),
-        mpack!({
-            "type": "aggregate",
-            "func": "min",
-            "field": ["price"],
-            "alias": "cheapest",
-            "distinct": false
-        }),
+        min("price", 1),
+        SelectItem::Aggregate {
+            func: AggFunc::Min,
+            field: AggregateField::Field(id_path(&["price"])),
+            input: None,
+            alias: OutputSlot(1),
+            distinct: false,
+        },
     );
 }
 
 #[test]
 fn test_max() {
     assert_wire(
-        max("price", "most_expensive"),
-        mpack!({
-            "type": "aggregate",
-            "func": "max",
-            "field": ["price"],
-            "alias": "most_expensive",
-            "distinct": false
-        }),
+        max("price", 1),
+        SelectItem::Aggregate {
+            func: AggFunc::Max,
+            field: AggregateField::Field(id_path(&["price"])),
+            input: None,
+            alias: OutputSlot(1),
+            distinct: false,
+        },
     );
 }
 
 #[test]
 fn test_count() {
     assert_wire(
-        count("user_id", "user_count"),
-        mpack!({
-            "type": "aggregate",
-            "func": "count",
-            "field": ["user_id"],
-            "alias": "user_count",
-            "distinct": false
-        }),
+        count("user_id", 1),
+        SelectItem::Aggregate {
+            func: AggFunc::Count,
+            field: AggregateField::Field(id_path(&["user_id"])),
+            input: None,
+            alias: OutputSlot(1),
+            distinct: false,
+        },
     );
 }
 
 // ── agg_fn (funclib aggregates) ─────────────────────────────────────
 
+fn agg_fn_expected(
+    name: &str,
+    field_path: &[&str],
+    slot: u64,
+    distinct: bool,
+    args: Vec<shamir_query_types::filter::FilterValue>,
+) -> SelectItem {
+    SelectItem::AggregateFn {
+        name: name.to_owned(),
+        field: AggregateField::Field(id_path(field_path)),
+        input: None,
+        args,
+        alias: OutputSlot(slot),
+        distinct,
+    }
+}
+
 #[test]
 fn test_agg_fn() {
     assert_wire(
-        agg_fn("median", "age", "med"),
-        mpack!({
-            "type": "aggregate_fn",
-            "name": "median",
-            "field": ["age"],
-            "args": [],
-            "alias": "med",
-            "distinct": false
-        }),
+        agg_fn("median", "age", 3),
+        agg_fn_expected("median", &["age"], 3, false, Vec::new()),
     );
 }
 
 #[test]
 fn test_agg_fn_distinct() {
     assert_wire(
-        agg_fn_distinct("count_distinct", "category", "uniq_cats"),
-        mpack!({
-            "type": "aggregate_fn",
-            "name": "count_distinct",
-            "field": ["category"],
-            "args": [],
-            "alias": "uniq_cats",
-            "distinct": true
-        }),
+        agg_fn_distinct("count_distinct", "category", 2),
+        agg_fn_expected("count_distinct", &["category"], 2, true, Vec::new()),
     );
 }
 
@@ -351,43 +432,23 @@ fn test_agg_fn_distinct() {
 #[test]
 fn test_agg_nested_path() {
     assert_wire(
-        sum(["order", "amount"], "order_total"),
-        mpack!({
-            "type": "aggregate",
-            "func": "sum",
-            "field": ["order", "amount"],
-            "alias": "order_total",
-            "distinct": false
-        }),
+        sum(["order", "amount"], 1),
+        sum_expected(&["order", "amount"], 1),
     );
 }
 
 #[test]
 fn test_agg_fn_nested_path() {
     assert_wire(
-        agg_fn("stddev", ["stats", "latency"], "lat_sd"),
-        mpack!({
-            "type": "aggregate_fn",
-            "name": "stddev",
-            "field": ["stats", "latency"],
-            "args": [],
-            "alias": "lat_sd",
-            "distinct": false
-        }),
+        agg_fn("stddev", ["stats", "latency"], 4),
+        agg_fn_expected("stddev", &["stats", "latency"], 4, false, Vec::new()),
     );
 }
 
 #[test]
 fn test_agg_fn_with_args() {
     assert_wire(
-        agg_fn_with_args("percentile", "score", "p90", [lit(0.9)]),
-        mpack!({
-            "type": "aggregate_fn",
-            "name": "percentile",
-            "field": ["score"],
-            "args": [0.9],
-            "alias": "p90",
-            "distinct": false
-        }),
+        agg_fn_with_args("percentile", "score", 5, [lit(0.9)]),
+        agg_fn_expected("percentile", &["score"], 5, false, vec![lit(0.9_f64)]),
     );
 }

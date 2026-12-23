@@ -15,6 +15,7 @@
 //! exactly ONE compiled entry after N evaluations of the SAME condition
 //! proves `compile_filter` ran once, not N times.
 
+use crate::query::filter::tests::eval_tests::shared::helpers::id_path;
 use shamir_types::core::interner::Interner;
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::{InnerValue, QueryValue};
@@ -24,8 +25,9 @@ use crate::query::filter::eval::resolve_filter_query;
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::{Cond, Filter, FilterValue};
 use crate::query::read::QueryResult;
+use shamir_query_types::read::{FieldTarget, OpSlot};
 
-fn empty_refs() -> TMap<String, QueryResult> {
+fn empty_refs() -> TMap<OpSlot, QueryResult> {
     new_map()
 }
 
@@ -39,10 +41,10 @@ fn make_score_record(interner: &Interner, score: i64) -> InnerValue {
 /// A `$cond` testing `score > 50 ? "high" : "low"` — mirrors
 /// `cond_cache_tests.rs`'s fixture (WHERE-clause shape: threshold
 /// comparison, no cache pre-scan).
-fn make_score_cond() -> Cond {
+fn make_score_cond(interner: &Interner) -> Cond {
     Cond::new(
         Filter::Gt {
-            field: vec!["score".to_string()],
+            field: FieldTarget::Source(id_path(interner, &["score"])),
             value: FilterValue::Int(50),
         },
         FilterValue::String("high".to_string()),
@@ -52,10 +54,10 @@ fn make_score_cond() -> Cond {
 
 /// A `$cond` whose condition is a `Regex` match — the review's concrete
 /// motivating hazard: `Regex::new` is expensive to run per row.
-fn make_regex_cond() -> Cond {
+fn make_regex_cond(interner: &Interner) -> Cond {
     Cond::new(
         Filter::Regex {
-            field: vec!["name".to_string()],
+            field: FieldTarget::Source(id_path(interner, &["name"])),
             pattern: "^a.*e$".to_string(),
         },
         FilterValue::String("matched".to_string()),
@@ -79,7 +81,7 @@ fn where_clause_reuses_compiled_cond_across_many_rows() {
     let interner = Interner::new();
     interner.touch_ind("score").unwrap();
 
-    let cond = make_score_cond();
+    let cond = make_score_cond(&interner);
     let fv = FilterValue::Cond {
         cond: Box::new(cond),
     };
@@ -123,7 +125,7 @@ fn where_clause_reuses_compiled_regex_cond_across_many_rows() {
     let interner = Interner::new();
     interner.touch_ind("name").unwrap();
 
-    let cond = make_regex_cond();
+    let cond = make_regex_cond(&interner);
     let fv = FilterValue::Cond {
         cond: Box::new(cond),
     };
@@ -167,10 +169,10 @@ fn distinct_conditions_get_distinct_cache_entries() {
     interner.touch_ind("name").unwrap();
 
     let score_fv = FilterValue::Cond {
-        cond: Box::new(make_score_cond()),
+        cond: Box::new(make_score_cond(&interner)),
     };
     let regex_fv = FilterValue::Cond {
-        cond: Box::new(make_regex_cond()),
+        cond: Box::new(make_regex_cond(&interner)),
     };
 
     let refs = empty_refs();
@@ -215,7 +217,7 @@ fn compile_cond_cached_returns_the_same_arc_on_repeated_calls() {
     let interner = Interner::new();
     interner.touch_ind("score").unwrap();
 
-    let cond = make_score_cond();
+    let cond = make_score_cond(&interner);
     let cache = new_local_cond_cache();
 
     let first = compile_cond_cached(&cache, &cond.condition, &interner).unwrap();
@@ -243,10 +245,10 @@ fn compile_cond_cached_returns_the_same_arc_on_repeated_calls() {
 // resolve to its own compiled node.
 
 /// A distinct filter used for collision/reuse fixtures.
-fn make_age_cond() -> Box<Cond> {
+fn make_age_cond(interner: &Interner) -> Box<Cond> {
     Box::new(Cond::new(
         Filter::Lt {
-            field: vec!["age".to_string()],
+            field: FieldTarget::Source(id_path(interner, &["age"])),
             value: FilterValue::Int(18),
         },
         FilterValue::String("minor".to_string()),
@@ -266,12 +268,12 @@ fn compile_cond_cached_rejects_stale_entry_at_reused_address() {
     interner.touch_ind("score").unwrap();
     interner.touch_ind("age").unwrap();
 
-    let cond_b = make_age_cond();
+    let cond_b = make_age_cond(&interner);
     let cache = new_local_cond_cache();
 
     // Inject the stale entry exactly as the old bug would leave it: keyed by
     // B's address, but holding a DIFFERENT filter (score > 50) and node.
-    let stale_cond = make_score_cond();
+    let stale_cond = make_score_cond(&interner);
     let stale_node = compile_cond_cached(&cache, &stale_cond.condition, &interner).unwrap();
     let addr_b = &*cond_b.condition as *const Filter as usize;
     let stale_addr = &*stale_cond.condition as *const Filter as usize;
@@ -305,8 +307,8 @@ fn compile_cond_cached_distinct_conditions_get_distinct_nodes() {
     interner.touch_ind("score").unwrap();
     interner.touch_ind("age").unwrap();
 
-    let cond_a = make_score_cond();
-    let cond_b = make_age_cond();
+    let cond_a = make_score_cond(&interner);
+    let cond_b = make_age_cond(&interner);
     let cache = new_local_cond_cache();
 
     let node_a = compile_cond_cached(&cache, &cond_a.condition, &interner).unwrap();

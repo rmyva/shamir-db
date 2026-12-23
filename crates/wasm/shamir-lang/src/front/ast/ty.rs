@@ -25,6 +25,15 @@ pub enum TypeKind {
     Optional(TypeId),
     List(TypeId),
     Record(Vec<TypeFieldId>),
+    Named(String),
+    Struct {
+        name: String,
+        fields: Vec<TypeFieldId>,
+    },
+    Alias {
+        name: String,
+        target: TypeId,
+    },
 }
 
 /// Record member declaration.
@@ -34,6 +43,7 @@ pub struct TypeField {
     pub ty: TypeId,
     pub span: Span,
     pub depth: u32,
+    pub default: Option<ExprId>,
 }
 
 /// Type node; descendants are arena IDs, never boxed trees.

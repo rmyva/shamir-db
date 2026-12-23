@@ -277,6 +277,29 @@ fn check_inst_kinds(
         | InstKind::CellLen(cell) => {
             want(kind(*cell), ValueKind::I32, String::from("cell operand"))?
         }
+        InstKind::GuestOp { op, args } => {
+            if args.len() != op.arity() {
+                return Err(kind_error(
+                    function_index,
+                    block_index,
+                    inst_id,
+                    format!("{:?} expects {} args, got {}", op, op.arity(), args.len()),
+                ));
+            }
+            for (position, arg) in args.iter().enumerate() {
+                want(kind(*arg), ValueKind::I32, format!("operand {}", position))?;
+            }
+            if let Some(lambda) = op.lambda() {
+                if lambda >= module.functions.len() as u32 {
+                    return Err(out_of_range(
+                        function_index,
+                        block_index,
+                        inst_id,
+                        format!("lambda index {}", lambda),
+                    ));
+                }
+            }
+        }
         InstKind::CellStoreAux { cell, value } => {
             want(kind(*cell), ValueKind::I32, String::from("cell operand"))?;
             want(kind(*value), ValueKind::I32, String::from("aux value"))?;
@@ -321,6 +344,22 @@ fn check_inst_kinds(
                 ValueKind::I32,
                 String::from("request operand"),
             )?;
+        }
+        InstKind::FieldIdOf { name } => {
+            want(kind(*name), ValueKind::I32, String::from("name operand"))?;
+        }
+        InstKind::QuerySlot { batch, alias } => {
+            want(kind(*batch), ValueKind::I32, String::from("batch operand"))?;
+            want(kind(*alias), ValueKind::I32, String::from("alias operand"))?;
+        }
+        InstKind::BatchId { batch, id } => {
+            want(kind(*batch), ValueKind::I32, String::from("batch operand"))?;
+            want(kind(*id), ValueKind::I32, String::from("id operand"))?;
+        }
+        InstKind::NormalizeDocument { value }
+        | InstKind::EncodeDocument { value }
+        | InstKind::ToFilterValue { value } => {
+            want(kind(*value), ValueKind::I32, String::from("value operand"))?;
         }
         InstKind::ResponseAffected { response, alias } => {
             want(
@@ -371,6 +410,22 @@ fn check_inst_kinds(
             }
         }
 
+        InstKind::ScalarCall { name, args, result } => {
+            want(kind(*name), ValueKind::I32, String::from("name operand"))?;
+            want(
+                kind(*args),
+                ValueKind::I32,
+                String::from("arguments operand"),
+            )?;
+            if *result >= module.type_nodes.len() as u32 {
+                return Err(out_of_range(
+                    function_index,
+                    block_index,
+                    inst_id,
+                    String::from("scalar-call result type node"),
+                ));
+            }
+        }
         InstKind::DbCall { table, arg, .. } => {
             want(kind(*table), ValueKind::I32, String::from("table operand"))?;
             want(kind(*arg), ValueKind::I32, String::from("argument operand"))?;
@@ -560,7 +615,7 @@ pub(crate) fn verify_terminator(
             }
         }
         Terminator::Branch(_) => {}
-        Terminator::BranchIf { cond, .. } => {
+        Terminator::BranchIf { cond, .. } | Terminator::LoopTest { cond, .. } => {
             let observed = check_operand(*cond, "branch cond")?;
             if observed != ValueKind::I32 {
                 return Err(kind_error(

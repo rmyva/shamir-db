@@ -3,4 +3,5 @@
 //! with a clear message when the privilege is missing.
 
 mod create_tests;
+mod file_tests;
 mod verify_tests;

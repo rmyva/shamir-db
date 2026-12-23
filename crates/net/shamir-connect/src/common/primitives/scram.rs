@@ -102,6 +102,26 @@ pub fn verify_client_proof(
     constant_time_eq(&recomputed, &stored_key_or_fake.0)
 }
 
+/// Verify the client proof and return the recovered `client_key` on success.
+///
+/// Mirrors [`verify_client_proof`] in constant time, but yields the
+/// recovered [`ClientKey`] (zeroized on drop) for callers that need to
+/// derive session activation material from it.
+pub fn verify_client_proof_recover_key(
+    client_proof: &ClientProof,
+    stored_key_or_fake: &StoredKey,
+    auth_message: &AuthMessage,
+) -> Option<ClientKey> {
+    let signature = hmac_sha256(&stored_key_or_fake.0, auth_message.as_bytes());
+    let recovered = Zeroizing::new(recover_client_key(client_proof, &signature));
+    let recomputed = sha256(&recovered[..]);
+    if constant_time_eq(&recomputed, &stored_key_or_fake.0) {
+        Some(recovered)
+    } else {
+        None
+    }
+}
+
 /// Compute `server_signature = HMAC(server_key, auth_message)`.
 ///
 /// Server sends this in `auth_ok` for client-side mutual authentication

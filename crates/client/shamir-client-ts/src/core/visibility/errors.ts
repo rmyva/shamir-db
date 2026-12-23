@@ -1,9 +1,22 @@
-import { ShamirDbError } from '../support/errors.js';
+import { ShamirDbError, dbFaultDetail, faultDetail, fieldFaults } from '../support/errors.js';
 import { position } from './positions.js';
 
 const codes = new Set(['as_of_visibility_timeout', 'as_of_future_version',
   'as_of_reopen_required', 'resync_required', 'visibility_future_version', 'visibility_wait_invalid',
   'write_committed_visibility_pending']);
+
+/** The fault code of a decoded error reply: a plain `error` frame carries
+ * `code`; the `as_of_visibility_timeout` frame carries it inside its numeric
+ * `fault` member (`{0: WireFault, 1..3: positions}`). */
+export function responseFaultCode(response: Record<string, unknown>): string | undefined {
+  if (typeof response.code === 'string') return response.code;
+  const fault = response.fault;
+  if (fault !== null && typeof fault === 'object' && !Array.isArray(fault)) {
+    const code = (fault as { code?: unknown }).code;
+    if (typeof code === 'string') return code;
+  }
+  return undefined;
+}
 
 /** Only AsOf timeout currently has structured positions on the wire. */
 export class VisibilityError extends ShamirDbError {
@@ -12,7 +25,13 @@ export class VisibilityError extends ShamirDbError {
   readonly blocking_version?: bigint;
 
   constructor(response: Record<string, unknown>) {
-    super(String(response.code), String(response.message ?? ''));
+    // The numeric WireFault carries NO server text (FK1 §15): render the
+    // prose locally from the code; a structured visibility timeout reply
+    // may still carry its own local message member.
+    const code = String(responseFaultCode(response));
+    super(code, typeof response.message === 'string'
+      ? response.message
+      : dbFaultDetail(code));
     this.name = 'VisibilityError';
     Object.setPrototypeOf(this, VisibilityError.prototype);
     if (response.kind === 'as_of_visibility_timeout') {
@@ -25,8 +44,12 @@ export class VisibilityError extends ShamirDbError {
 
 export function responseError(response: Record<string, unknown>): Error {
   try {
-    return codes.has(String(response.code)) ? new VisibilityError(response)
-      : new ShamirDbError(String(response.code ?? 'unknown'), String(response.message ?? ''));
+    const code = String(responseFaultCode(response) ?? 'unknown');
+    if (codes.has(code)) return new VisibilityError(response);
+    const faults = fieldFaults(response);
+    const trace = response.op_trace;
+    const ops = Array.isArray(trace) ? ` ops=[${trace.join(',')}]` : '';
+    return new ShamirDbError(code, faultDetail(code, faults, response.numeric_limit) + ops, faults);
   } catch (error) {
     return error instanceof Error ? error : new Error(String(error));
   }

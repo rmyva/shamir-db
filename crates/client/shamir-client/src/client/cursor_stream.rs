@@ -7,6 +7,10 @@
 //! longer need to materialize as one big `Vec` on the CLIENT side either
 //! (mirroring FG-5b's server-side fix for the same underlying problem).
 //!
+//! Rows arrive keyed by names (`QueryRecord::Direct`).
+//! [`Client::open_cursor_named`](crate::Client::open_cursor_named) also takes
+//! the query by name and supplies the scope fence itself.
+//!
 //! # Cleanup — no network call in `Drop`
 //!
 //! Unlike [`SubscriptionHandle`](crate::subscription::SubscriptionHandle),
@@ -29,17 +33,20 @@
 //!   default: 60s) — the SAME backstop-for-abandoned-resources philosophy
 //!   FG-5b's own design already documents, not an afterthought here either.
 
+use std::num::NonZeroU32;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use futures::stream::{self, Stream};
 
-use shamir_query_types::read::{QueryRecord, ReadQuery};
+use shamir_query_types::read::{QueryRecord, QueryResult, ReadQuery, ScopeTable};
 use shamir_query_types::wire::{CursorId, DbResponse};
 
 use crate::builder::cursor::{cancel_cursor, create_cursor, fetch_next};
 use crate::error::ClientError;
+use crate::interner_cache::naming::{Absent, ReadNaming, SlotPlan};
 use crate::Client;
 
 /// Evolving state driving the `unfold`-based inner stream.
@@ -61,9 +68,16 @@ enum State<'a> {
         // negligible, one-time cost.
         query: Box<ReadQuery>,
         page_size: u32,
+        // §B.6 scope fence (repo name + server-issued dictionary
+        // incarnation). The CLIENT does not yet learn the incarnation from
+        // the dictionary-dump reply (record 21 member 1) — OWNER DECISION
+        // pending — so callers must supply the scope table explicitly.
+        scopes: Vec<ScopeTable>,
     },
     Buffered {
         client: &'a Client,
+        db: String,
+        naming: Arc<ReadNaming>,
         cursor_id: CursorId,
         page_size: u32,
         remaining: std::vec::IntoIter<QueryRecord>,
@@ -102,6 +116,14 @@ async fn best_effort_cancel(client: &Client, cursor_id: CursorId) {
     }
 }
 
+/// The size of the next page: the one set on the stream, else the opening one.
+fn asked_size(resized: &AtomicU32, page_size: u32) -> u32 {
+    match resized.load(Ordering::Relaxed) {
+        0 => page_size,
+        set => set,
+    }
+}
+
 /// One step of the `unfold` state machine: `Some((item, next_state))` to
 /// yield `item` and continue, or `None` to end the stream.
 ///
@@ -117,6 +139,7 @@ async fn best_effort_cancel(client: &Client, cursor_id: CursorId) {
 async fn step<'a>(
     mut state: State<'a>,
     cursor_cell: &OnceLock<CursorId>,
+    resized: &AtomicU32,
 ) -> Option<(Result<QueryRecord, ClientError>, State<'a>)> {
     loop {
         state = match state {
@@ -125,8 +148,40 @@ async fn step<'a>(
                 db,
                 query,
                 page_size,
+                scopes,
             } => {
-                let req = create_cursor(db, *query, page_size);
+                // The caller supplies the §B.6 scope fence (the client has no
+                // independent incarnation source — owner decision pending);
+                // the builder derives the wire scopes from the fence's
+                // first (repo, incarnation) pair.
+                let Some(fence) = scopes.first() else {
+                    return Some((
+                        Err(ClientError::Protocol(
+                            "scope fence must name at least one repo".to_owned(),
+                        )),
+                        State::Exhausted,
+                    ));
+                };
+                let Ok(incarnation) = <[u8; 16]>::try_from(fence.incarnation.as_slice()) else {
+                    return Some((
+                        Err(ClientError::Protocol(
+                            "scope fence incarnation must be 16 bytes".to_owned(),
+                        )),
+                        State::Exhausted,
+                    ));
+                };
+                let plan = match SlotPlan::read(&query, &[]) {
+                    Ok(plan) => plan,
+                    Err(e) => return Some((Err(e), State::Exhausted)),
+                };
+                let naming = Arc::new(ReadNaming {
+                    plan,
+                    absent: Absent::default(),
+                    pinned: vec![(fence.repo.clone(), incarnation)],
+                });
+                let repo = fence.repo.clone();
+                let asked = asked_size(resized, page_size);
+                let req = create_cursor(db.as_str(), *query, asked, &repo, incarnation);
                 match client.roundtrip(&req).await {
                     Ok(DbResponse::CursorPage {
                         cursor_id,
@@ -134,8 +189,17 @@ async fn step<'a>(
                         has_more,
                     }) => {
                         let _ = cursor_cell.set(cursor_id);
+                        let page = match client.name_page(&db, &naming, &page).await {
+                            Ok(page) => page,
+                            Err(e) => {
+                                best_effort_cancel(client, cursor_id).await;
+                                return Some((Err(e), State::Exhausted));
+                            }
+                        };
                         State::Buffered {
                             client,
+                            db,
+                            naming,
                             cursor_id,
                             page_size,
                             remaining: page.records.into_iter(),
@@ -155,6 +219,8 @@ async fn step<'a>(
             }
             State::Buffered {
                 client,
+                db,
+                naming,
                 cursor_id,
                 page_size,
                 mut remaining,
@@ -165,6 +231,8 @@ async fn step<'a>(
                         Ok(rec),
                         State::Buffered {
                             client,
+                            db,
+                            naming,
                             cursor_id,
                             page_size,
                             remaining,
@@ -175,15 +243,26 @@ async fn step<'a>(
                 if !has_more {
                     return None;
                 }
-                let req = fetch_next(cursor_id, Some(page_size));
+                let req = fetch_next(cursor_id, Some(asked_size(resized, page_size)));
                 match client.roundtrip(&req).await {
-                    Ok(DbResponse::CursorPage { page, has_more, .. }) => State::Buffered {
-                        client,
-                        cursor_id,
-                        page_size,
-                        remaining: page.records.into_iter(),
-                        has_more,
-                    },
+                    Ok(DbResponse::CursorPage { page, has_more, .. }) => {
+                        let page = match client.name_page(&db, &naming, &page).await {
+                            Ok(page) => page,
+                            Err(e) => {
+                                best_effort_cancel(client, cursor_id).await;
+                                return Some((Err(e), State::Exhausted));
+                            }
+                        };
+                        State::Buffered {
+                            client,
+                            db,
+                            naming,
+                            cursor_id,
+                            page_size,
+                            remaining: page.records.into_iter(),
+                            has_more,
+                        }
+                    }
                     Ok(other) => {
                         best_effort_cancel(client, cursor_id).await;
                         return Some((
@@ -225,31 +304,89 @@ pub struct CursorStream<'a> {
     /// `None` until the first page has been fetched (a `close()` before
     /// any poll is then a no-op — nothing to cancel).
     cursor_id: Arc<OnceLock<CursorId>>,
+    /// The page size set after opening; `0` while there is none.
+    resized: Arc<AtomicU32>,
     inner: Pin<Box<dyn Stream<Item = Result<QueryRecord, ClientError>> + 'a>>,
 }
 
 impl<'a> CursorStream<'a> {
-    pub(crate) fn new(client: &'a Client, db: &str, query: ReadQuery, page_size: u32) -> Self {
-        let cursor_id = Arc::new(OnceLock::new());
-        let cursor_id_for_stream = cursor_id.clone();
-
+    pub(crate) fn new(
+        client: &'a Client,
+        db: &str,
+        query: ReadQuery,
+        page_size: u32,
+        scopes: Vec<ScopeTable>,
+    ) -> Self {
         let initial = State::Init {
             client,
             db: db.to_string(),
             query: Box::new(query),
             page_size,
+            scopes,
         };
 
+        Self::from_state(client, Arc::new(OnceLock::new()), initial)
+    }
+
+    /// A stream over an already opened cursor, naming its first page.
+    pub(crate) async fn resumed(
+        client: &'a Client,
+        db: &str,
+        naming: Arc<ReadNaming>,
+        page_size: u32,
+        cursor_id: CursorId,
+        page: QueryResult,
+        has_more: bool,
+    ) -> Result<CursorStream<'a>, ClientError> {
+        let page = match client.name_page(db, &naming, &page).await {
+            Ok(page) => page,
+            Err(e) => {
+                best_effort_cancel(client, cursor_id).await;
+                return Err(e);
+            }
+        };
+        let state = State::Buffered {
+            client,
+            db: db.to_string(),
+            naming,
+            cursor_id,
+            page_size,
+            remaining: page.records.into_iter(),
+            has_more,
+        };
+        Ok(Self::from_state(
+            client,
+            Arc::new(OnceLock::from(cursor_id)),
+            state,
+        ))
+    }
+
+    fn from_state(
+        client: &'a Client,
+        cursor_id: Arc<OnceLock<CursorId>>,
+        initial: State<'a>,
+    ) -> Self {
+        let cursor_id_for_stream = cursor_id.clone();
+        let resized = Arc::new(AtomicU32::new(0));
+        let resized_for_stream = resized.clone();
         let inner = stream::unfold(initial, move |state| {
             let cursor_id_cell = cursor_id_for_stream.clone();
-            async move { step(state, &cursor_id_cell).await }
+            let resized = resized_for_stream.clone();
+            async move { step(state, &cursor_id_cell, &resized).await }
         });
 
         Self {
             client,
             cursor_id,
+            resized,
             inner: Box::pin(inner),
         }
+    }
+
+    /// Records per page for every fetch from now on; a page already buffered
+    /// is handed out first.
+    pub fn set_page_size(&self, page_size: NonZeroU32) {
+        self.resized.store(page_size.get(), Ordering::Relaxed);
     }
 
     /// The server-assigned cursor id, once known.

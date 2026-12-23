@@ -183,7 +183,7 @@ npx vitest run src/__tests__
 ```
 
 The fresh `shamir-server` binary this brief's investigation used is at
-`D:\dev\rust\.cargo-target\release\shamir-server.exe` (rebuilt
+`$DEV\.cargo-target\release\shamir-server.exe` (rebuilt
 2026-07-13 12:40) — the e2e harness's new stale-binary guard (task
 #566) will refuse a stale binary automatically now, so if verification
 fails with a "stale shamir-server binary" error, rebuild

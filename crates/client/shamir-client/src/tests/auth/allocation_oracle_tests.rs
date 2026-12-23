@@ -48,10 +48,10 @@
 //! ## Item L4-RV-CLIENT-1C219006 (interner pre-touch version gate)
 //! `execute_with_receipts` used to pass `Some(self.interner_cache())`
 //! unconditionally, so even a LEGACY peer (server_query_version < 2) got
-//! `get_or_create` cache entries for every distinct repo. The gate now
-//! mirrors `Client::execute`'s `should_advertise_interner_epochs` check; the
-//! third oracle fails on the old code because the registry gains entries for
-//! `(db, repo)` even with the v0 peer.
+//! `get_or_create` cache entries for every distinct repo. The ambient
+//! interner epoch channel is tombstoned (§B), so the third oracle pins
+//! that NEITHER a v0 peer nor a v2 peer gains registry entries for
+//! `(db, repo)`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -59,14 +59,16 @@ use std::pin::pin;
 
 use shamir_connect::common::envelope::ResponseEnvelope;
 use shamir_query_types::batch::{BatchRequest, BatchResponse};
+use shamir_query_types::wire::codec::wire_encode;
 use shamir_types::types::common::TMap;
-use shamir_types::types::value::QueryValue;
 use tokio::io::{duplex, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 
+use shamir_query_types::write::DVal;
+
 use crate::builder::batch::Batch;
-use crate::builder::write::{insert, Insert};
+use crate::builder::write::{doc, insert, Insert};
 use crate::client::{HookPoint, LifecycleHooks};
 use crate::{Client, DbResponse};
 use zeroize::Zeroizing;
@@ -114,6 +116,13 @@ fn window_load_bytes() -> usize {
     WINDOW_BYTES.with(Cell::get)
 }
 
+/// Run `operation` and count the bytes it allocates on this thread.
+pub(crate) fn allocated_bytes<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+    window_reset();
+    let value = operation();
+    (value, window_load_bytes())
+}
+
 /// ALLOCATION-FREE peer-side frame read for the measured window: the 4-byte
 /// prefix goes into a STACK buffer and the body into a Vec PRE-RESERVED in
 /// setup (the allocating `read_frame` is banned inside the window). Returns
@@ -155,13 +164,13 @@ async fn write_response_frame(writer: &mut (impl AsyncWrite + Unpin), rid: u32, 
 
 /// A valid framed Pong answer so a warm-up ping roundtrip completes.
 async fn write_pong(writer: &mut (impl AsyncWrite + Unpin), rid: u32) {
-    let payload = rmp_serde::to_vec_named(&DbResponse::Pong).expect("encode pong");
+    let payload = wire_encode(&DbResponse::Pong).expect("encode pong");
     write_response_frame(writer, rid, payload).await;
 }
 
 fn empty_batch_response() -> BatchResponse {
     BatchResponse {
-        id: QueryValue::Null,
+        id: 0,
         results: TMap::default(),
         execution_plan: Vec::new(),
         edge_provenance: TMap::default(),
@@ -173,7 +182,7 @@ fn empty_batch_response() -> BatchResponse {
 
 /// A valid framed `DbResponse::Batch` answer for `execute_with_receipts`.
 async fn write_batch_response(writer: &mut (impl AsyncWrite + Unpin), rid: u32) {
-    let payload = rmp_serde::to_vec_named(&DbResponse::Batch {
+    let payload = wire_encode(&DbResponse::Batch {
         response: empty_batch_response(),
     })
     .expect("encode batch response");
@@ -183,22 +192,55 @@ async fn write_batch_response(writer: &mut (impl AsyncWrite + Unpin), rid: u32) 
 /// Payload of the request measured by the write-phase oracle.
 const BIG_PAYLOAD: usize = 16 * 1024;
 
+/// Always-resolving dictionary scope (FNV-1a of the spelling, mirroring the
+/// query-builder test dictionary): these inserts are structural fixtures,
+/// not dictionary-semantics probes.
+struct FixtureDict;
+
+impl shamir_query_builder::dict::FieldResolver for FixtureDict {
+    fn field(
+        &self,
+        name: &str,
+    ) -> Result<shamir_query_types::read::FieldId, shamir_query_builder::dict::DictError> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in name.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        shamir_query_types::read::FieldId::new(hash)
+            .ok_or(shamir_query_builder::dict::DictError::InvalidFieldId(hash))
+    }
+}
+
 fn big_batch() -> BatchRequest {
     let mut batch = Batch::new();
-    batch.insert(
-        "big",
-        insert("items").row(QueryValue::Bin(vec![0x5a; BIG_PAYLOAD])),
-    );
+    batch
+        .try_insert(
+            "big",
+            insert("items").row(doc().set_dval("f", DVal::Binary(vec![0x5a; BIG_PAYLOAD]))),
+            &FixtureDict,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
     batch.build()
 }
 
 fn two_repo_batch() -> BatchRequest {
     let mut batch = Batch::new();
-    batch.insert("w1", insert("items").row(QueryValue::Null));
-    batch.insert(
-        "w2",
-        Insert::with_repo("hot", "sessions").row(QueryValue::Null),
-    );
+    let scope = FixtureDict;
+    batch
+        .try_insert(
+            "w1",
+            insert("items").row(doc().set_dval("f", DVal::Null)),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
+    batch
+        .try_insert(
+            "w2",
+            Insert::with_repo("hot", "sessions").row(doc().set_dval("f", DVal::Null)),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
     batch.build()
 }
 
@@ -478,11 +520,11 @@ async fn rv_client_e16a04e5_d_concurrent_request_reuses_slots_during_response_wa
 
 // ─── Card L4-RV-CLIENT-1C219006 ─────────────────────────────────────────────
 
-/// A legacy peer (default `server_query_version` 0 for `Client::for_test`)
-/// must NOT get interner-cache entries pre-touched by
-/// `execute_with_receipts`; a v2 peer MUST. On the OLD code the registry was
-/// passed unconditionally, so the first assertion fails (the legacy exchange
-/// `get_or_create`s entries for every distinct repo).
+/// `execute_with_receipts` must NOT pre-touch interner-cache entries for
+/// ANY peer: the ambient epoch/delta channel is tombstoned (§B), so neither
+/// a legacy peer (default `server_query_version` 0 for `Client::for_test`)
+/// nor a v2 peer may create entries (`get_or_create` used to run for every
+/// distinct repo).
 #[tokio::test(flavor = "current_thread")]
 async fn rv_client_1c219006_execute_with_receipts_legacy_peer_skips_interner_pretouch() {
     let (client_write, mut server_read) = duplex(64 * 1024);
@@ -516,8 +558,9 @@ async fn rv_client_1c219006_execute_with_receipts_legacy_peer_skips_interner_pre
          (db, hot)"
     );
 
-    // Positive control: the SAME client flipped to a v2 peer — the gate now
-    // passes and the pre-touch DOES create the entries.
+    // Positive control: the SAME client flipped to a v2 peer still must
+    // not pre-touch: the ambient channel is tombstoned (§B), so no peer
+    // version may create registry entries here.
     client.set_server_query_version_for_test(2);
     client.set_next_request_id_for_test(42);
     let fut = client.execute_with_receipts("db", two_repo_batch(), None);
@@ -534,11 +577,11 @@ async fn rv_client_1c219006_execute_with_receipts_legacy_peer_skips_interner_pre
         client
             .interner_cache()
             .peek_for_test("db", "main")
-            .is_some(),
-        "v2 peer: pre-touch must create (db, main)"
+            .is_none(),
+        "v2 peer: tombstoned ambient channel must NOT pre-touch (db, main)"
     );
     assert!(
-        client.interner_cache().peek_for_test("db", "hot").is_some(),
-        "v2 peer: pre-touch must create (db, hot)"
+        client.interner_cache().peek_for_test("db", "hot").is_none(),
+        "v2 peer: tombstoned ambient channel must NOT pre-touch (db, hot)"
     );
 }

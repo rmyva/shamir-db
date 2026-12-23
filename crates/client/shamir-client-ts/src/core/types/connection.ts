@@ -1,31 +1,3 @@
-import type { ApiToken } from '../../entry/api-token.js';
-
-/** Internal transport contracts; token is always an opaque validated handle. */
-export interface TokenHttpConnectOptions {
-  auth: 'token'; channel: 'http'; url: string; token: ApiToken;
-  requestTimeoutMs?: number; connectTimeoutMs?: number; signal?: AbortSignal;
-}
-export type NodeTokenHttpConnectOptions = TokenHttpConnectOptions & { tls?: TokenTlsOptions; origin?: string };
-export type BrowserTokenHttpConnectOptions = TokenHttpConnectOptions & { tls?: never; origin?: never };
-export interface NodeTokenWsConnectOptions extends Omit<TokenHttpConnectOptions, 'channel'> { channel: 'ws'; tls?: TokenTlsOptions; origin?: string; }
-export type BrowserTokenWsConnectOptions = Omit<NodeTokenWsConnectOptions, 'tls' | 'origin'> & { tls?: never; origin?: never };
-export type TokenWsConnectOptions = NodeTokenWsConnectOptions | BrowserTokenWsConnectOptions;
-
-export type TokenConnectOptions = {
-  auth: 'token'; channel?: 'http' | 'ws'; url: string; token: ApiToken | string;
-  requestTimeoutMs?: number; connectTimeoutMs?: number; signal?: AbortSignal;
-};
-export type NodeTokenConnectOptions = TokenConnectOptions & { tls?: TokenTlsOptions; origin?: string; username?: never; password?: never; host?: never; port?: never };
-export type BrowserTokenConnectOptions = TokenConnectOptions & { tls?: never; origin?: never; username?: never; password?: never; host?: never; port?: never };
-export type NodeConnectOptions = ScramConnectOptions | NodeTokenConnectOptions;
-export type BrowserConnectOptions = ScramConnectOptions | BrowserTokenConnectOptions;
-
-export interface TokenTlsOptions {
-  ca?: string | Uint8Array;
-  allowInsecureTlsForDevelopment?: true;
-}
-
-
 /**
  * Connection wire types.
  *
@@ -50,54 +22,15 @@ export interface TokenTlsOptions {
 export type SessionTransport = 'ws-browser' | 'tcp' | 'tcp-plain' | 'ws-native';
 
 /**
- * Options for {@link ShamirClient.resume} — fast reconnection using a
- * resumption ticket obtained from a previous session.
- */
-export interface ResumeOptions {
-  host: string;
-  port: number;
-  /** Resumption ticket bytes obtained from a previous session. */
-  ticket: Uint8Array;
-  /** Server public key pinned from the first connection. */
-  serverPubKey: Uint8Array;
-  /** Transport; see {@link SessionTransport}. */
-  transport?: SessionTransport;
-  /**
-   * TLS options. `ca`: PEM CA certificate(s) trusted for the server
-   * certificate, used by 'tcp' and 'ws-native' only (setting it with the
-   * browser-profile or the 'tcp-plain' transport throws). Trust = `rejectUnauthorized`
-   * (default true) plus `ca`; on a tls_exporter resume the server additionally
-   * proves its Ed25519 identity before the ticket is sent.
-   */
-  tls?: { rejectUnauthorized?: boolean; ca?: string | Uint8Array };
-  /**
-   * Origin header sent on the WS upgrade. Defaults to `https://${host}`.
-   */
-  origin?: string;
-  /**
-   * Per-request deadline in ms (Finding 2.2). A pending request that gets no
-   * server response within this budget rejects with a {@link ShamirTimeoutError}
-   * instead of hanging forever. Defaults to {@link DEFAULT_REQUEST_TIMEOUT_MS}.
-   * Pass `0` to disable.
-   */
-  requestTimeoutMs?: number;
-  /**
-   * Deadline in ms for the initial connection attempt (Finding 2.2). Defaults
-   * to {@link DEFAULT_CONNECT_TIMEOUT_MS}. Pass `0` to disable.
-   */
-  connectTimeoutMs?: number;
-}
-
-/**
  * Connection parameters (mirrors the napi `ConnectOptions`).
  *
  * The server's Ed25519 identity is verified in every session handshake:
  * pass `trustedPin` (captured on a previous connection via
- * `ShamirClient.trustedPin()`) to pin it — the recommended hardening; a
- * mismatch throws `ServerIdentityChangedError` and no session is
- * established. With no pin the first server is accepted
- * (trust-on-first-use, `acceptNewHost`, default `true`) and its pin is
- * exposed for persistence.
+ * `ShamirClient.trustedPin()`) to pin it; a mismatch throws
+ * `ServerIdentityChangedError` and no session is established. No unknown
+ * server is trusted by default: without a pin the login throws
+ * `UnknownServerError` (it carries the presented pin) unless
+ * `acceptNewHost: true` asks for trust-on-first-use.
  */
 export interface ConnectOptions {
   host: string;
@@ -113,10 +46,16 @@ export interface ConnectOptions {
    */
   trustedPin?: Uint8Array;
   /**
-   * Trust-on-first-use (default `true`): with no `trustedPin`, the first
-   * server is accepted and its pin is exposed via `ShamirClient.trustedPin()`
-   * for persistence. `false` with no `trustedPin` refuses to connect before
-   * any network I/O.
+   * Session audience bound into the activation transcript. Defaults to
+   * `'shamir-db'` (SESSION_AUDIENCE); must match the server's
+   * `SessionSettings.audience`.
+   */
+  audience?: string;
+  /**
+   * Trust-on-first-use (default `false`): with no `trustedPin`, accept the
+   * server that answers and expose its pin via `ShamirClient.trustedPin()`
+   * for persistence. Otherwise the login stops with `UnknownServerError`
+   * before any password-derived byte is sent.
    */
   acceptNewHost?: boolean;
   /** Transport; see {@link SessionTransport}. */
@@ -132,15 +71,18 @@ export interface ConnectOptions {
   tls?: { rejectUnauthorized?: boolean; ca?: string | Uint8Array };
   /**
    * Origin header sent on the WS upgrade. The server's browser endpoint
-   * REQUIRES an Origin in its allowlist (browser.rs §9). Defaults to
-   * `https://${host}`.
+   * REQUIRES an Origin in its allowlist (browser.rs §9). Defaults to the
+   * page origin in a browser, else `https://${host}`.
    */
   origin?: string;
   /**
    * Per-request deadline in ms (Finding 2.2). A pending request that gets no
    * server response within this budget rejects with a {@link ShamirTimeoutError}
-   * instead of hanging forever. Defaults to {@link DEFAULT_REQUEST_TIMEOUT_MS}.
-   * Pass `0` to disable.
+   * instead of hanging forever. Unset: {@link DEFAULT_REQUEST_TIMEOUT_MS}, but
+   * none for a long operation the server runs to completion (index create or
+   * rename, table rename, schema change, migration start, apply and commit,
+   * history purge, function and validator compilation). A value set here
+   * applies to every request; `0` disables the deadline.
    */
   requestTimeoutMs?: number;
   /**
@@ -148,6 +90,12 @@ export interface ConnectOptions {
    * to {@link DEFAULT_CONNECT_TIMEOUT_MS}. Pass `0` to disable.
    */
   connectTimeoutMs?: number;
+  /**
+   * Deadline in ms for the whole login, dial and handshake: rejects with a
+   * {@link ShamirTimeoutError} of phase `'handshake'`. Defaults to
+   * {@link DEFAULT_HANDSHAKE_TIMEOUT_MS}. Pass `0` to disable.
+   */
+  handshakeTimeoutMs?: number;
 }
 export type ScramConnectOptions = ConnectOptions;
 
@@ -170,6 +118,8 @@ export interface ConnectLocalOptions {
   password: string;
   /** Pinned `SHA256(server_pub_key)`; see {@link ConnectOptions.trustedPin}. */
   trustedPin?: Uint8Array;
+  /** Session audience; see {@link ConnectOptions.audience}. */
+  audience?: string;
   /** Trust-on-first-use; see {@link ConnectOptions.acceptNewHost}. */
   acceptNewHost?: boolean;
   /**
@@ -181,37 +131,8 @@ export interface ConnectLocalOptions {
    * {@link ConnectOptions.connectTimeoutMs}.
    */
   connectTimeoutMs?: number;
-}
-
-/**
- * Options for {@link ShamirClient.resumeLocal} — fast reconnection using a
- * resumption ticket over the local-IPC transport (Unix domain socket /
- * Windows Named Pipe, spec TRANSPORT_UNIX.md). The channel binding is
- * `BINDING_MODE_NONE` (0x00), so — unlike the tls_exporter resume — no
- * server identity proof is exchanged; the resume frame goes out right after
- * the dial, mirroring the Rust client's IPC resume. No `host`/`port`/`tls`/
- * `origin` — the OS-level access boundary (file permissions / DACL,
- * enforced server-side) replaces transport encryption. Node-only.
- */
-export interface ResumeLocalOptions {
-  /**
-   * Raw platform endpoint: an absolute Unix socket path or a `\\.\pipe\name`
-   * Windows pipe. Same addressing as {@link ConnectLocalOptions.addr}.
-   */
-  addr: string;
-  /** Resumption ticket bytes obtained from a previous session. */
-  ticket: Uint8Array;
-  /** Server public key pinned from the first connection. */
-  serverPubKey: Uint8Array;
-  /**
-   * Per-request deadline in ms — see {@link ConnectOptions.requestTimeoutMs}.
-   */
-  requestTimeoutMs?: number;
-  /**
-   * Deadline in ms for the initial connection attempt — see
-   * {@link ConnectOptions.connectTimeoutMs}.
-   */
-  connectTimeoutMs?: number;
+  /** See {@link ConnectOptions.handshakeTimeoutMs}. */
+  handshakeTimeoutMs?: number;
 }
 
 /**
@@ -224,3 +145,6 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 35_000;
 
 /** Default deadline for the initial connection attempt. */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+
+/** Default deadline for the whole login, dial included. */
+export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;

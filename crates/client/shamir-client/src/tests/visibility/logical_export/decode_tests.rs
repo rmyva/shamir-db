@@ -11,30 +11,132 @@
 //! `ClientError::Db` code
 //! and message of a definitive rejection are preserved verbatim.
 
-use serde_bytes::ByteBuf;
+use shamir_connect::common::envelope::ResponseEnvelope;
+use shamir_transport_tcp::framing::write_frame;
 use std::future::Future;
 
 use shamir_query_builder::ddl::migration;
-use shamir_query_types::admin::ExportPhase;
+use shamir_query_types::admin::{ExportPhase, ExportStartReceipt, ExportStatusReceipt};
 use shamir_query_types::batch::{BatchOp, BatchResponse, QueryEntry};
-use shamir_query_types::read::{QueryRecord, QueryResult};
-use shamir_query_types::wire::{DbRequest, DbResponse};
+use shamir_query_types::read::{OpSlot, QueryRecord, QueryResult, TypedReplyDto};
+use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
+use shamir_query_types::write::DVal;
 use shamir_types::types::value::QueryValue;
 
 use crate::error::ClientError;
-use crate::tests::schema_migration::harness::{
-    admin_batch_response, client_on, read_request, respond, respond_admin_payload, respond_db_error,
-};
+use crate::tests::schema_migration::harness::{client_on, read_request, respond, respond_db_error};
 
-/// The node-local envelope placeholder database the client methods are
-/// called with — deliberately DIFFERENT from the op's export scope database
-/// (the export scope travels flat inside the op, not in the envelope).
 const ENVELOPE_DB: &str = "export-envelope-placeholder";
+
+async fn respond_named_direct<W: tokio::io::AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    rid: Option<u32>,
+    slot: OpSlot,
+    payload: QueryValue,
+) {
+    // Build the legacy NAMED-root reply frame WITHOUT serializing the
+    // QueryRecord (Direct rows are local-only): encode the payload QueryValue
+    // via named msgpack and hand-assemble a string-keyed map body.
+    let payload_bytes = rmp_serde::to_vec_named(&payload).expect("payload QueryValue encodes");
+    let payload_value = rmpv::decode::read_value(&mut std::io::Cursor::new(&payload_bytes))
+        .expect("payload msgpack decodes to rmpv");
+    let body_value = rmpv::Value::Map(vec![
+        (
+            rmpv::Value::String("kind".into()),
+            rmpv::Value::String("batch".into()),
+        ),
+        (
+            rmpv::Value::String("response".into()),
+            rmpv::Value::Map(vec![
+                (
+                    rmpv::Value::String("id".into()),
+                    rmpv::Value::Integer(rmpv::Integer::from(0)),
+                ),
+                (
+                    rmpv::Value::String("results".into()),
+                    rmpv::Value::Map(vec![(
+                        rmpv::Value::Integer(rmpv::Integer::from(slot.0)),
+                        rmpv::Value::Map(vec![(
+                            rmpv::Value::String("records".into()),
+                            rmpv::Value::Array(vec![payload_value]),
+                        )]),
+                    )]),
+                ),
+            ]),
+        ),
+    ]);
+    let mut body = Vec::new();
+    rmpv::encode::write_value(&mut body, &body_value).expect("named body encodes");
+    let envelope = ResponseEnvelope::ok(rid, body);
+    write_frame(
+        writer,
+        &envelope.to_msgpack().expect("response envelope encodes"),
+    )
+    .await
+    .expect("write named response frame");
+}
+
+/// Numeric-wire fixture record for the refusal arms: a tag-24 scalar row
+/// is encodable on the numeric wire yet is never a typed receipt record.
+fn numeric_row_record() -> QueryRecord {
+    QueryRecord::Result(DVal::Int(1), None)
+}
+
+async fn respond_typed_admin_payload<W: tokio::io::AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    rid: Option<u32>,
+    slot: OpSlot,
+    op: &BatchOp,
+    payload: QueryValue,
+) {
+    let record = match op {
+        BatchOp::StartExport(_) => rmp_serde::to_vec_named(&payload)
+            .ok()
+            .and_then(|bytes| rmp_serde::from_slice::<ExportStartReceipt>(&bytes).ok())
+            .map(|receipt| {
+                QueryRecord::TypedReply(Box::new(TypedReplyDto::ExportStartReceipt(receipt)))
+            }),
+        BatchOp::ExportStatus(_) => rmp_serde::to_vec_named(&payload)
+            .ok()
+            .and_then(|bytes| rmp_serde::from_slice::<ExportStatusReceipt>(&bytes).ok())
+            .map(|receipt| {
+                QueryRecord::TypedReply(Box::new(TypedReplyDto::ExportStatusReceipt(receipt)))
+            }),
+        BatchOp::CancelExport(_) => rmp_serde::to_vec_named(&payload)
+            .ok()
+            .and_then(|bytes| {
+                rmp_serde::from_slice::<shamir_query_types::admin::ExportCancelReceipt>(&bytes).ok()
+            })
+            .map(|receipt| {
+                QueryRecord::TypedReply(Box::new(TypedReplyDto::ExportCancelReceipt(receipt)))
+            }),
+        _ => None,
+    }
+    .expect("every export op carries a typed reply");
+    let mut results = shamir_collections::new_map();
+    results.insert(
+        slot,
+        QueryResult {
+            records: vec![record],
+            ..QueryResult::default()
+        },
+    );
+    let response = BatchResponse {
+        id: 0,
+        results,
+        execution_plan: Vec::new(),
+        edge_provenance: shamir_collections::new_map(),
+        execution_time_us: 0,
+        transaction: None,
+        interner_delta: shamir_collections::new_map(),
+    };
+    respond(writer, rid, DbResponse::Batch { response }).await;
+}
 
 /// Extract the envelope database, alias and typed batch operation of a
 /// scripted request (the ACTUAL wire shape the client emitted — nothing
 /// hand-written).
-fn export_op(request: &DbRequest) -> (String, String, BatchOp) {
+fn export_op(request: &DbRequest) -> (String, OpSlot, BatchOp) {
     let DbRequest::Execute { db, batch, .. } = request else {
         panic!("expected DbRequest::Execute, got {request:?}")
     };
@@ -43,9 +145,9 @@ fn export_op(request: &DbRequest) -> (String, String, BatchOp) {
         1,
         "each export call sends exactly one admin operation"
     );
-    let (alias, entry): (&String, &QueryEntry) =
+    let (slot, entry): (&OpSlot, &QueryEntry) =
         batch.queries.iter().next().expect("single query entry");
-    (db.clone(), alias.clone(), entry.op.clone())
+    (db.clone(), *slot, entry.op.clone())
 }
 
 fn str_value(text: &str) -> QueryValue {
@@ -99,10 +201,10 @@ async fn start_export_sends_typed_op_and_decodes_receipt() {
         let (rid, request) = bound(read_request(&mut reader))
             .await
             .expect("peer reads the start request");
-        let (envelope_db, alias, op) = export_op(&request);
+        let (envelope_db, slot, op) = export_op(&request);
         assert_eq!(envelope_db, ENVELOPE_DB, "envelope db is the placeholder");
-        assert_eq!(alias, "start_export");
-        let BatchOp::StartExport(start) = op else {
+        assert_eq!(slot, OpSlot(0), "the single op is assigned slot 0");
+        let BatchOp::StartExport(start) = &op else {
             panic!("expected a typed StartExport op");
         };
         assert_eq!(start.database, "live-db");
@@ -110,10 +212,11 @@ async fn start_export_sends_typed_op_and_decodes_receipt() {
         assert_eq!(start.table.as_deref(), Some("table-one"));
         assert!(start.schema_only);
         assert!(!start.include_artifacts);
-        respond_admin_payload(
+        respond_typed_admin_payload(
             &mut writer,
             rid,
-            &alias,
+            slot,
+            &op,
             receipt_map(&[("export_id", str_value("exp-1"))]),
         )
         .await;
@@ -195,10 +298,10 @@ async fn status_decodes_phase_counters_and_failure_strings() {
             let (rid, request) = bound(read_request(&mut reader))
                 .await
                 .expect("peer reads the status request");
-            let (_, alias, op) = export_op(&request);
-            assert_eq!(alias, "export_status");
+            let (_, slot, op) = export_op(&request);
+            assert_eq!(slot, OpSlot(0), "the single op is assigned slot 0");
             assert!(matches!(op, BatchOp::ExportStatus(_)), "typed status op");
-            respond_admin_payload(&mut writer, rid, &alias, payload).await;
+            respond_typed_admin_payload(&mut writer, rid, slot, &op, payload).await;
         });
         let receipt = bound(client.export_status(ENVELOPE_DB))
             .await
@@ -227,8 +330,8 @@ async fn status_decodes_phase_counters_and_failure_strings() {
     }
 }
 
-/// A definitive server rejection keeps the typed `Db` code and message;
-/// nothing is retried client-side.
+/// A definitive typed server fault keeps its stable code; nothing is
+/// retried client-side.
 #[tokio::test]
 async fn db_error_preserves_typed_code_and_message() {
     let (client_to_server, server_reader) = tokio::io::duplex(64 * 1024);
@@ -240,15 +343,15 @@ async fn db_error_preserves_typed_code_and_message() {
         let (rid, _request) = bound(read_request(&mut reader))
             .await
             .expect("peer reads the start request");
-        respond_db_error(&mut writer, rid, "export_in_progress", "a job already runs").await;
+        respond_db_error(&mut writer, rid, WireFaultCode::Internal).await;
     });
     let error = bound(client.start_export(ENVELOPE_DB, migration::start_export("live-db")))
         .await
         .expect_err("definitive rejection");
     match error {
-        ClientError::Db { code, message } => {
-            assert_eq!(code, "export_in_progress");
-            assert_eq!(message, "a job already runs");
+        ClientError::Db { code, message, .. } => {
+            assert_eq!(code, "internal");
+            assert_eq!(message, "an internal server error occurred (internal)");
         }
         other => panic!("expected the preserved Db error, got {other:?}"),
     }
@@ -256,7 +359,7 @@ async fn db_error_preserves_typed_code_and_message() {
 }
 
 /// A result carrying MORE than one record fails CLOSED: the client accepts
-/// exactly the single direct record of the server's one-result dispatch
+/// exactly the single typed record of the server's one-result dispatch
 /// convention, nothing wider.
 #[tokio::test]
 async fn two_record_result_fails_closed() {
@@ -269,18 +372,28 @@ async fn two_record_result_fails_closed() {
         let (rid, request) = bound(read_request(&mut reader))
             .await
             .expect("peer reads the status request");
-        let (_, alias, _) = export_op(&request);
-        let record = QueryRecord::Direct(QueryValue::Map(shamir_collections::new_map()));
+        let (_, slot, _) = export_op(&request);
+        let record = QueryRecord::TypedReply(Box::new(TypedReplyDto::ExportStatusReceipt(
+            ExportStatusReceipt {
+                export_id: "exp-1".into(),
+                phase: ExportPhase::Done,
+                sections: 0,
+                items: 0,
+                bytes: 0,
+                artifact_name: None,
+                failure: None,
+            },
+        )));
         let mut results = shamir_collections::new_map();
         results.insert(
-            alias.clone(),
+            slot,
             QueryResult {
                 records: vec![record.clone(), record],
                 ..QueryResult::default()
             },
         );
         let response = BatchResponse {
-            id: QueryValue::Null,
+            id: 0,
             results,
             execution_plan: Vec::new(),
             edge_provenance: shamir_collections::new_map(),
@@ -303,8 +416,9 @@ async fn two_record_result_fails_closed() {
     bound(peer).await.expect("peer task");
 }
 
-/// A NON-direct record fails CLOSED; the error names the local alias and
-/// carries no peer payload.
+/// A NON-typed record fails CLOSED; the error names the local alias and
+/// carries no peer payload. The numeric wire carries the refusal as a
+/// tag-24 scalar row — encodable, yet never a receipt carrier.
 #[tokio::test]
 async fn non_direct_record_fails_closed() {
     let (client_to_server, server_reader) = tokio::io::duplex(64 * 1024);
@@ -316,17 +430,17 @@ async fn non_direct_record_fails_closed() {
         let (rid, request) = bound(read_request(&mut reader))
             .await
             .expect("peer reads the status request");
-        let (_, alias, _) = export_op(&request);
+        let (_, slot, _) = export_op(&request);
         let mut results = shamir_collections::new_map();
         results.insert(
-            alias.clone(),
+            slot,
             QueryResult {
-                records: vec![QueryRecord::IdBytes(ByteBuf::from(vec![1, 2, 3]))],
+                records: vec![numeric_row_record()],
                 ..QueryResult::default()
             },
         );
         let response = BatchResponse {
-            id: QueryValue::Null,
+            id: 0,
             results,
             execution_plan: Vec::new(),
             edge_provenance: shamir_collections::new_map(),
@@ -342,29 +456,24 @@ async fn non_direct_record_fails_closed() {
     let ClientError::Protocol(text) = error else {
         panic!("expected a typed protocol failure");
     };
-    assert!(
-        text.contains("not a direct record") && text.contains("export_status"),
-        "the failure names the local alias and the shape: {text}"
+    assert_eq!(
+        text, "export_status numeric row record is not a typed receipt record",
+        "the exact static shape refusal, no peer payload echoed: {text}"
     );
     bound(peer).await.expect("peer task");
 }
 
-/// An unknown field inside an OTHERWISE-VALID done receipt fails the
-/// decode (`deny_unknown_fields`): the fixture carries every mandatory
-/// field plus the artifact, so the only fault is the extra field — the
-/// oracle is not vacuous. No path, secret or future field is silently
-/// ignored, and the static failure message does not echo the peer value.
+/// A numeric client receiving the retired NAMED direct receipt map (here
+/// carrying an extra `path` field) fails CLOSED at the strict numeric reply
+/// boundary: the named surface is removed, so the payload is never decoded
+/// and the static refusal never echoes the peer value.
 #[tokio::test]
 async fn unknown_receipt_field_fails_closed_without_echo() {
-    let payload = receipt_map(&[
-        ("export_id", str_value("exp-1")),
-        ("phase", str_value("done")),
-        ("sections", QueryValue::Int(1)),
-        ("items", QueryValue::Int(2)),
-        ("bytes", QueryValue::Int(3)),
-        ("artifact_name", str_value("dump-2026.opaque")),
-        ("path", str_value("/srv/private/out")),
-    ]);
+    let mut payload = valid_done_status_payload();
+    let QueryValue::Map(ref mut fields) = payload else {
+        unreachable!()
+    };
+    fields.insert("path".into(), str_value("/srv/private/out"));
     let (client_to_server, server_reader) = tokio::io::duplex(64 * 1024);
     let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);
     let client = client_on(client_reader, client_to_server);
@@ -374,33 +483,30 @@ async fn unknown_receipt_field_fails_closed_without_echo() {
         let (rid, _request) = bound(read_request(&mut reader))
             .await
             .expect("peer reads the status request");
-        respond_admin_payload(&mut writer, rid, "export_status", payload).await;
+        respond_named_direct(&mut writer, rid, OpSlot(0), payload).await;
     });
     let error = bound(client.export_status(ENVELOPE_DB))
         .await
         .expect_err("fail closed");
-    let ClientError::Protocol(text) = error else {
-        panic!("expected a typed protocol failure");
-    };
-    assert!(
-        text.contains("decode failed") && !text.contains("/srv/private/out"),
-        "static failure, no peer data echoed: {text}"
+    assert_eq!(
+        error.to_string(),
+        "decode: strict decode refused: the reply is keyed by text, not by numeric field ids"
     );
+    assert!(!format!("{error:?}").contains("/srv/private/out"));
     bound(peer).await.expect("peer task");
 }
 
 /// A response without the operation alias fails CLOSED — the client does
 /// not guess which result to decode, so the one-result leniency applies
-/// only to the exact alias it sent. The peer answers the one-result
+/// only to the exact op slot it sent. The peer answers the one-result
 /// dispatch convention faithfully: exactly ONE result, one direct record,
-/// a FULLY valid done `ExportStatusReceipt` — but under a WRONG alias.
-/// The failure must therefore be the STATIC missing-alias error naming
-/// only the local alias, with the valid payload never decoded and never
-/// echoed: a decoder that accepted an arbitrary sole alias would decode
+/// a FULLY valid done `ExportStatusReceipt` — but under a WRONG slot.
+/// The failure must therefore be the STATIC missing-slot error naming
+/// only the local slot, with the valid payload never decoded and never
+/// echoed: a decoder that accepted an arbitrary sole slot would decode
 /// this fixture and fail the test.
 #[tokio::test]
 async fn missing_result_fails_closed() {
-    const WRONG_ALIAS: &str = "not_the_sent_alias";
     let (client_to_server, server_reader) = tokio::io::duplex(64 * 1024);
     let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);
     let client = client_on(client_reader, client_to_server);
@@ -410,11 +516,36 @@ async fn missing_result_fails_closed() {
         let (rid, request) = bound(read_request(&mut reader))
             .await
             .expect("peer reads the status request");
-        let (_, alias, _) = export_op(&request);
-        assert_eq!(alias, "export_status", "the sent alias stays local");
-        // One result, one direct record, a fully valid receipt — only the
-        // alias is wrong (typed helper, no hand-built query wire).
-        let response = admin_batch_response(WRONG_ALIAS, valid_done_status_payload());
+        let (_, slot, _) = export_op(&request);
+        assert_eq!(slot, OpSlot(0), "the sent op is assigned slot 0");
+        let record = QueryRecord::TypedReply(Box::new(TypedReplyDto::ExportStatusReceipt(
+            ExportStatusReceipt {
+                export_id: "exp-1".into(),
+                phase: ExportPhase::Done,
+                sections: 12,
+                items: 340,
+                bytes: 8192,
+                artifact_name: Some("dump-2026.opaque".into()),
+                failure: None,
+            },
+        )));
+        let mut results = shamir_collections::new_map();
+        results.insert(
+            OpSlot(1),
+            QueryResult {
+                records: vec![record],
+                ..QueryResult::default()
+            },
+        );
+        let response = BatchResponse {
+            id: 0,
+            results,
+            execution_plan: Vec::new(),
+            edge_provenance: shamir_collections::new_map(),
+            execution_time_us: 0,
+            transaction: None,
+            interner_delta: shamir_collections::new_map(),
+        };
         respond(&mut writer, rid, DbResponse::Batch { response }).await;
     });
     let error = bound(client.export_status(ENVELOPE_DB))
@@ -423,12 +554,11 @@ async fn missing_result_fails_closed() {
     let ClientError::Protocol(text) = error else {
         panic!("expected a typed protocol failure");
     };
-    // STATIC exact message: the local alias only, no peer value echoed.
+    // STATIC exact message: the local slot and alias only, no peer value echoed.
     assert_eq!(
-        text, "export_status result missing from batch response",
-        "the exact static missing-alias error, nothing decoded from the peer: {text}"
+        text, "op slot 0 (export_status) result missing from batch response",
+        "the exact static missing-slot error, nothing decoded from the peer: {text}"
     );
-    assert!(!text.contains(WRONG_ALIAS));
     assert!(!text.contains("dump-2026.opaque"));
     bound(peer).await.expect("peer task");
 }
@@ -456,9 +586,9 @@ async fn dropped_start_response_future_resolves_via_same_session_status() {
             .await
             .expect("bounded start read")
             .expect("peer reads the start request");
-        let (envelope_db, alias, _) = export_op(&request);
+        let (envelope_db, slot, _) = export_op(&request);
         assert_eq!(envelope_db, ENVELOPE_DB);
-        assert_eq!(alias, "start_export");
+        assert_eq!(slot, OpSlot(0));
         start_seen
             .send(())
             .expect("the caller is still waiting on the start send");
@@ -468,16 +598,14 @@ async fn dropped_start_response_future_resolves_via_same_session_status() {
             .await
             .expect("bounded status read")
             .expect("session still usable after the dropped start future");
-        let (_, alias, op) = export_op(&request);
-        assert_eq!(
-            alias, "export_status",
-            "exactly status next, never a resend"
-        );
+        let (_, slot, op) = export_op(&request);
+        assert_eq!(slot, OpSlot(0), "exactly status next, never a resend");
         assert!(matches!(op, BatchOp::ExportStatus(_)), "typed status op");
-        respond_admin_payload(
+        respond_typed_admin_payload(
             &mut writer,
             rid,
-            &alias,
+            slot,
+            &op,
             receipt_map(&[
                 ("export_id", str_value("exp-9")),
                 ("phase", str_value("exporting")),
@@ -538,14 +666,15 @@ async fn cancel_sends_typed_op_and_decodes_receipt() {
         let (rid, request) = bound(read_request(&mut reader))
             .await
             .expect("peer reads the cancel request");
-        let (envelope_db, alias, op) = export_op(&request);
+        let (envelope_db, slot, op) = export_op(&request);
         assert_eq!(envelope_db, ENVELOPE_DB);
-        assert_eq!(alias, "cancel_export");
+        assert_eq!(slot, OpSlot(0));
         assert!(matches!(op, BatchOp::CancelExport(_)), "typed cancel op");
-        respond_admin_payload(
+        respond_typed_admin_payload(
             &mut writer,
             rid,
-            &alias,
+            slot,
+            &op,
             receipt_map(&[("cancelled", QueryValue::Bool(true))]),
         )
         .await;
@@ -554,5 +683,78 @@ async fn cancel_sends_typed_op_and_decodes_receipt() {
         .await
         .expect("cancel receipt decodes");
     assert!(receipt.cancelled);
+    bound(peer).await.expect("peer task");
+}
+
+/// The numeric wire cannot carry a legacy direct receipt map at all
+/// (`QueryRecord::Direct` refuses numeric row encoding), so the numeric
+/// refusal arm is exercised with the nearest encodable non-typed carrier:
+/// a tag-24 scalar row must still be refused as a receipt.
+#[tokio::test]
+async fn numeric_export_refuses_a_numeric_row_record() {
+    let (client_to_server, server_reader) = tokio::io::duplex(64 * 1024);
+    let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+    let client = client_on(client_reader, client_to_server);
+    let peer = tokio::spawn(async move {
+        let mut writer = server_writer;
+        let mut reader = server_reader;
+        let (rid, request) = bound(read_request(&mut reader))
+            .await
+            .expect("read numeric status request");
+        let (_, slot, _) = export_op(&request);
+        let mut results = shamir_collections::new_map();
+        results.insert(
+            slot,
+            QueryResult {
+                records: vec![numeric_row_record()],
+                ..QueryResult::default()
+            },
+        );
+        let response = BatchResponse {
+            id: 0,
+            results,
+            execution_plan: Vec::new(),
+            edge_provenance: shamir_collections::new_map(),
+            execution_time_us: 0,
+            transaction: None,
+            interner_delta: shamir_collections::new_map(),
+        };
+        respond(&mut writer, rid, DbResponse::Batch { response }).await;
+    });
+    let error = bound(client.export_status(ENVELOPE_DB))
+        .await
+        .expect_err("a numeric row record is not a receipt");
+    assert!(
+        matches!(&error, ClientError::Protocol(message) if message == "export_status numeric row record is not a typed receipt record"),
+        "numeric row record is rejected by the receipt decode without echo: {error:?}"
+    );
+    bound(peer).await.expect("peer task");
+}
+
+/// The historical name records the RETIRED contract: the legacy NAMED
+/// direct receipt map is removed (FK1 flag day), so a numeric client that
+/// receives it must refuse it closed at the strict numeric reply boundary
+/// instead of decoding a receipt.
+#[tokio::test]
+async fn named_export_still_accepts_legacy_direct_receipt_map() {
+    let (client_to_server, server_reader) = tokio::io::duplex(64 * 1024);
+    let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+    let client = client_on(client_reader, client_to_server);
+    let peer = tokio::spawn(async move {
+        let mut writer = server_writer;
+        let mut reader = server_reader;
+        let (rid, request) = bound(read_request(&mut reader))
+            .await
+            .expect("read numeric status request");
+        let (_, slot, _) = export_op(&request);
+        respond_named_direct(&mut writer, rid, slot, valid_done_status_payload()).await;
+    });
+    let error = bound(client.export_status(ENVELOPE_DB))
+        .await
+        .expect_err("the retired named direct receipt map must be refused");
+    assert_eq!(
+        error.to_string(),
+        "decode: strict decode refused: the reply is keyed by text, not by numeric field ids"
+    );
     bound(peer).await.expect("peer task");
 }

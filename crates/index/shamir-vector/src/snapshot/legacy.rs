@@ -1,55 +1,34 @@
-//! Schema-derived v1 metadata layouts and validated inner-version dispatch.
-//! Graph loading additionally requires the supported hnsw_rs version; 0.3.4
-//! is rejected with VersionMismatch and the backend rebuilds from source.
+//! Validated inner-layout dispatch for the persisted snapshot metadata.
 //!
-//! Layouts mirror `3ed3069b^:crates/index/shamir-index/src/vector/snapshot.rs`.
+//! Every record is `[magic "SV<kind><generation>"][postcard payload]` (see
+//! [`super::codec`]). The payload's leading field is the inner snapshot-layout
+//! version, so the probe reads only the frame header plus that field and
+//! refuses an unsupported layout BEFORE the full payload is decoded — a
+//! record written by a future layout reports `VersionMismatch`, not a
+//! misleading payload decode error.
+//!
+//! The v1 and v2 bincode layouts are removed (alpha has no in-place upgrade
+//! path): a record written by the previous release is refused with
+//! `SnapshotError::UnsupportedOldFormat` by the frame check, before any
+//! payload byte is interpreted. Graph loading additionally requires the
+//! supported `hnsw_rs` version; 0.3.4 is rejected with `VersionMismatch` and
+//! the backend rebuilds from source.
 
-use serde::{Deserialize, Serialize};
-use shamir_index_core::kind::VectorMetric;
-use shamir_index_core::meta_envelope::MetaEnvelope;
-use shamir_types::types::record_id::RecordId;
-
-use super::codec::{map_meta_err, SNAPSHOT_SUPPORTED_VERSIONS};
+use super::codec::{
+    decode, decode_prefix, RecordKind, MANIFEST_RECORD_MAX_BYTES, SIDECAR_RECORD_MAX_BYTES,
+    SNAPSHOT_SUPPORTED_VERSIONS,
+};
 use super::{SnapshotError, SnapshotManifest, SnapshotSidecar};
+use serde::Deserialize;
 
-#[derive(Serialize, Deserialize)]
+/// The leading fields of every snapshot payload: the inner layout version.
+#[derive(Deserialize)]
 struct VersionProbe {
     format_version: u16,
 }
 
-#[derive(Serialize, Deserialize)]
-struct ManifestV1 {
-    format_version: u16,
-    gen: u32,
-    graph_chunks: u32,
-    data_chunks: u32,
-    basename: String,
-    delta_applied_upto: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SidecarV1 {
-    format_version: u16,
-    dim: u32,
-    metric: VectorMetric,
-    ef_search: usize,
-    m: u8,
-    max_layer: usize,
-    ef_construction: usize,
-    next_id: usize,
-    rid_map: Vec<(usize, RecordId)>,
-    rid_to_internal: Vec<(RecordId, usize)>,
-    tombstones: Vec<usize>,
-    vectors: Vec<(usize, Vec<f32>)>,
-    hnsw_rs_version: String,
-    quantization: Option<Vec<u8>>,
-    sections_crc32: u32,
-    graph_len: u64,
-    data_len: u64,
-}
-
-fn version(bytes: &[u8]) -> Result<u16, SnapshotError> {
-    let probe: VersionProbe = MetaEnvelope::open(bytes).map_err(map_meta_err)?;
+fn version(bytes: &[u8], kind: RecordKind) -> Result<u16, SnapshotError> {
+    let probe: VersionProbe = decode_prefix(kind, bytes)?;
     if !SNAPSHOT_SUPPORTED_VERSIONS.contains(&probe.format_version) {
         return Err(SnapshotError::VersionMismatch(format!(
             "snapshot format version {} not in supported set {:?}",
@@ -60,63 +39,13 @@ fn version(bytes: &[u8]) -> Result<u16, SnapshotError> {
 }
 
 pub(super) fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, SnapshotError> {
-    match version(bytes)? {
-        1 => {
-            let old: ManifestV1 = MetaEnvelope::open(bytes).map_err(map_meta_err)?;
-            Ok(SnapshotManifest {
-                format_version: old.format_version,
-                gen: old.gen,
-                graph_chunks: old.graph_chunks,
-                data_chunks: old.data_chunks,
-                qgraph_chunks: 0,
-                qdata_chunks: 0,
-                basename: old.basename,
-                qbasename: String::new(),
-                delta_applied_upto: old.delta_applied_upto,
-            })
-        }
-        2 => MetaEnvelope::open(bytes).map_err(map_meta_err),
-        other => Err(SnapshotError::VersionMismatch(format!(
-            "unknown snapshot format {other}"
-        ))),
-    }
+    version(bytes, RecordKind::MANIFEST)?;
+    decode(RecordKind::MANIFEST, bytes, MANIFEST_RECORD_MAX_BYTES)
 }
 
 pub(super) fn decode_sidecar(bytes: &[u8]) -> Result<SnapshotSidecar, SnapshotError> {
-    match version(bytes)? {
-        1 => {
-            let old: SidecarV1 = MetaEnvelope::open(bytes).map_err(map_meta_err)?;
-            if old.quantization.is_some() {
-                return Err(SnapshotError::VersionMismatch(
-                    "v1 reserved quantization field is populated".into(),
-                ));
-            }
-            Ok(SnapshotSidecar {
-                format_version: old.format_version,
-                dim: old.dim,
-                metric: old.metric,
-                ef_search: old.ef_search,
-                m: old.m,
-                max_layer: old.max_layer,
-                ef_construction: old.ef_construction,
-                next_id: old.next_id,
-                rid_map: old.rid_map,
-                rid_to_internal: old.rid_to_internal,
-                tombstones: old.tombstones,
-                vectors: old.vectors,
-                hnsw_rs_version: old.hnsw_rs_version,
-                quantization: None,
-                vectors_u8: Vec::new(),
-                sections_crc32: old.sections_crc32,
-                graph_len: old.graph_len,
-                data_len: old.data_len,
-            })
-        }
-        2 => MetaEnvelope::open(bytes).map_err(map_meta_err),
-        other => Err(SnapshotError::VersionMismatch(format!(
-            "unknown snapshot format {other}"
-        ))),
-    }
+    version(bytes, RecordKind::SIDECAR)?;
+    decode(RecordKind::SIDECAR, bytes, SIDECAR_RECORD_MAX_BYTES)
 }
 
 #[cfg(test)]

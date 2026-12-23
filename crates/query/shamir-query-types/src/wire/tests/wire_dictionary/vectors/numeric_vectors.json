@@ -1,0 +1,5536 @@
+[
+  {
+    "name": "replicated-event-system-put",
+    "family": "replication",
+    "type": "ReplicatedEvent",
+    "kind": "accept",
+    "hex": "8700a46d61696e0109020c0300044d05918400a5757365727301c403010203020003c40204050693920ba56669727374920ca67365636f6e64920da57468697264"
+  },
+  {
+    "name": "replicated-event-admin-delete",
+    "family": "replication",
+    "type": "ReplicatedEvent",
+    "kind": "accept",
+    "hex": "8700a46d61696e0109020c0381012a044d05918400a5757365727301c403010203020103c40204050693920ba56669727374920ca67365636f6e64920da57468697264"
+  },
+  {
+    "name": "replicated-event-user-put",
+    "family": "replication",
+    "type": "ReplicatedEvent",
+    "kind": "accept",
+    "hex": "8700a46d61696e0109020c03810249044d05918400a5757365727301c403010203020003c40204050693920ba56669727374920ca67365636f6e64920da57468697264"
+  },
+  {
+    "name": "replicated-event-named-map-refused",
+    "family": "replication",
+    "type": "ReplicatedEvent",
+    "kind": "reject",
+    "hex": "87a47265706fa46d61696eac636f6d6d69745f76657273696f6e09a574785f69640ca56163746fceab53797374656dac74696d657374616d705f6e73004a6368616e67657391",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "filter-eq-string",
+    "family": "read",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "810082009101018105a179"
+  },
+  {
+    "name": "filter-and-or-not-is-null",
+    "family": "read",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "8113810091811481009181158100810981009101"
+  },
+  {
+    "name": "filter-computed-lower-eq",
+    "family": "read",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "811a8400a56c6f77657201910103a26571048105a179"
+  },
+  {
+    "name": "filter-contains-param",
+    "family": "read",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "810d8200910101810c810001"
+  },
+  {
+    "name": "filter-fts-and-mode",
+    "family": "read",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "81188300910101a17102a3616e64"
+  },
+  {
+    "name": "filter-between-ints",
+    "family": "read",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "8110830091010181020102810202"
+  },
+  {
+    "name": "filter-nested-field-id",
+    "family": "read",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "810082009211cd012c0100"
+  },
+  {
+    "name": "filter-text-field-path-rejected",
+    "family": "reject",
+    "type": "Filter",
+    "kind": "reject",
+    "hex": "8100820091a178018101c3",
+    "error": "decode"
+  },
+  {
+    "name": "filter-binary-field-path-rejected",
+    "family": "reject",
+    "type": "Filter",
+    "kind": "reject",
+    "hex": "8100820091c40178018101c3",
+    "error": "decode"
+  },
+  {
+    "name": "filter-nested-unknown-member-rejected",
+    "family": "reject",
+    "type": "Filter",
+    "kind": "reject",
+    "hex": "810082009101018105a17802c3",
+    "error": "decode"
+  },
+  {
+    "name": "filter-value-map-wrapped-null-rejected",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8100c0",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "filter-value-bool-true",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "8101c3"
+  },
+  {
+    "name": "filter-value-int-7",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810207"
+  },
+  {
+    "name": "filter-value-float-1-5",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "8103cb3ff8000000000000"
+  },
+  {
+    "name": "filter-value-binary",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "8104c4020102"
+  },
+  {
+    "name": "filter-value-string-x",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "8105a178"
+  },
+  {
+    "name": "filter-value-array-null",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "81069100"
+  },
+  {
+    "name": "filter-value-field-ref",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810781009108"
+  },
+  {
+    "name": "filter-value-query-ref-slot-zero",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "81088200000190"
+  },
+  {
+    "name": "filter-value-query-ref-projected-column",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "8108820000019181042a"
+  },
+  {
+    "name": "reject-filter-value-query-ref-named-alias",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "81088100a171",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-filter-value-query-ref-signed-op-slot",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810882d0000190",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-filter-value-query-ref-signed-index",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810882000001918101d005",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-filter-value-query-ref-duplicate-field",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8108820000000190",
+    "error": "decode"
+  },
+  {
+    "name": "reject-filter-value-query-ref-extra-key",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8108820000019002c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-filter-value-query-ref-trailing-bytes",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "81088200000190ff",
+    "error": "decode"
+  },
+  {
+    "name": "filter-value-query-ref",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810882000001938101008100118100cd012c"
+  },
+  {
+    "name": "reject-batch-request-tombstoned-result-encoding",
+    "family": "batch",
+    "type": "BatchRequest",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "8600c002c20781a177830081008200a57573657273018200910001c201c3038109810091a661637469766508c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400c00"
+  },
+  {
+    "name": "batch-response-minimal",
+    "family": "batch",
+    "type": "BatchResponse",
+    "kind": "accept",
+    "hex": "840007018002900405"
+  },
+  {
+    "name": "reject-batch-request-skipped-name-field",
+    "family": "batch",
+    "type": "BatchRequest",
+    "kind": "reject",
+    "hex": "83000001a1780780",
+    "error": "decode"
+  },
+  {
+    "name": "reject-batch-request-extra-field",
+    "family": "batch",
+    "type": "BatchRequest",
+    "kind": "reject",
+    "hex": "8200c00dc0",
+    "error": "decode"
+  },
+  {
+    "name": "batch-request-minimal",
+    "family": "batch",
+    "type": "BatchRequest",
+    "kind": "accept",
+    "hex": "85000002c2078008c30a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240"
+  },
+  {
+    "name": "filter-value-fn-call-now",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810981008100a34e4f57"
+  },
+  {
+    "name": "filter-value-expr-add",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810a81008200000191810201"
+  },
+  {
+    "name": "filter-value-cond-is-null",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810b81008300810981009108018105a37965730200"
+  },
+  {
+    "name": "filter-value-param-slot-one",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810c810001"
+  },
+  {
+    "name": "reject-filter-value-param-signed-slot",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810c8100d001",
+    "error": "decode"
+  },
+  {
+    "name": "filter-value-param-slot-zero",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810c810000"
+  },
+  {
+    "name": "filter-value-literal-key-f42",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810d81002a"
+  },
+  {
+    "name": "filter-value-navigation-map-negative-list-step",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810e8100928100118101ff"
+  },
+  {
+    "name": "filter-value-navigation-field-step",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810e810091810008"
+  },
+  {
+    "name": "filter-value-navigation-positive-list-index-step",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810e810091810103"
+  },
+  {
+    "name": "filter-value-navigation-empty",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810e810090"
+  },
+  {
+    "name": "filter-value-literal-document-map-f17-int1",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "810f810081c4011101"
+  },
+  {
+    "name": "reject-filter-value-literal-key-named-form",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810d81a178",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-filter-value-navigation-named-form",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810ea178",
+    "error": "decode"
+  },
+  {
+    "name": "reject-filter-value-literal-document-named-form",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810fa178",
+    "error": "decode"
+  },
+  {
+    "name": "reject-filter-value-literal-document-executable-nested-map",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810f810081c40101c70a01810981008100a34e4f57",
+    "error": "decode"
+  },
+  {
+    "name": "reject-filter-value-literal-document-executable",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810f8100c70a01810981008100a34e4f57",
+    "error": "decode"
+  },
+  {
+    "name": "reject-filter-value-literal-document-reflective",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810f8100c70302920001",
+    "error": "decode"
+  },
+  {"name": "reject-filter-value-literal-document-depth-excess", "family": "read", "type": "FilterValue", "kind": "reject", "hex": "810f81009191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191912a", "error": "decode"},
+  {
+    "name": "filter-value-fn-call-pick-literal-key-array",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "8109810081018200a47069636b0191810691810d810002"
+  },
+  {
+    "name": "filter-value-fn-call-has-key-literal-key",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "8109810081018200a76861735f6b65790191810d810002"
+  },
+  {
+    "name": "filter-value-fn-call-exists-navigation-map-negative-list",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "8109810081018200a66578697374730191810e8100928100118101ff"
+  },
+  {
+    "name": "filter-value-fn-call-exists-navigation-empty",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "8109810081018200a66578697374730191810e810090"
+  },
+  {
+    "name": "reject-filter-value-fn-call-pick-bare-literal-key",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8109810081018200a47069636b0191810d810002",
+    "error": "decode"
+  },
+  {
+    "name": "reject-filter-value-fn-call-has-key-literal-key-array",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8109810081018200a76861735f6b65790191810691810d810002",
+    "error": "decode"
+  },
+  {
+    "name": "reject-filter-value-fn-call-exists-literal-key",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8109810081018200a66578697374730191810d810002",
+    "error": "decode"
+  },
+  {"name": "fn-call-complex-row10-args", "family": "read", "type": "FnCall", "kind": "accept", "hex": "81018200a8434f414c455343450193810d8100cd012c810e810092810011810101810f810081c4011101"},
+  {"name": "reject-fn-call-duplicate-member", "family": "read", "type": "FnCall", "kind": "reject", "hex": "81018200a16100a161", "error": "decode"},
+  {
+    "name": "resource-ref-database",
+    "family": "batch",
+    "type": "ResourceRef",
+    "kind": "accept",
+    "hex": "81008100a26462"
+  },
+  {
+    "name": "resource-ref-store",
+    "family": "batch",
+    "type": "ResourceRef",
+    "kind": "accept",
+    "hex": "8101810092a26462a46d61696e"
+  },
+  {
+    "name": "resource-ref-table",
+    "family": "batch",
+    "type": "ResourceRef",
+    "kind": "accept",
+    "hex": "8102810093a26462a46d61696ea57573657273"
+  },
+  {
+    "name": "resource-ref-function",
+    "family": "batch",
+    "type": "ResourceRef",
+    "kind": "accept",
+    "hex": "81038100a2666e"
+  },
+  {
+    "name": "resource-ref-function-folder",
+    "family": "batch",
+    "type": "ResourceRef",
+    "kind": "accept",
+    "hex": "8104810092a47465616da2666e"
+  },
+  {
+    "name": "resource-ref-function-namespace",
+    "family": "batch",
+    "type": "ResourceRef",
+    "kind": "accept",
+    "hex": "81058100c3"
+  },
+  {
+    "name": "resource-ref-compiler",
+    "family": "batch",
+    "type": "ResourceRef",
+    "kind": "accept",
+    "hex": "81068100c3"
+  },
+  {
+    "name": "batch-op-create-db",
+    "family": "batch",
+    "type": "BatchOp",
+    "kind": "accept",
+    "hex": "81058100a178"
+  },
+  {
+    "name": "batch-op-drop-db",
+    "family": "batch",
+    "type": "BatchOp",
+    "kind": "accept",
+    "hex": "81068100a178"
+  },
+  {
+    "name": "batch-op-get-buffer-config",
+    "family": "batch",
+    "type": "BatchOp",
+    "kind": "accept",
+    "hex": "81138200a17801a46d61696e"
+  },
+  {
+    "name": "batch-op-cancel-request",
+    "family": "batch",
+    "type": "BatchOp",
+    "kind": "accept",
+    "hex": "815807"
+  },
+  {
+    "name": "batch-op-cancel-tx",
+    "family": "batch",
+    "type": "BatchOp",
+    "kind": "accept",
+    "hex": "815907"
+  },
+  {
+    "name": "batch-op-cancel-cursor-admin",
+    "family": "batch",
+    "type": "BatchOp",
+    "kind": "accept",
+    "hex": "815a07"
+  },
+  {
+    "name": "batch-op-list-journal-holds",
+    "family": "batch",
+    "type": "BatchOp",
+    "kind": "accept",
+    "hex": "815d8100a46d61696e"
+  },
+  {
+    "name": "batch-op-cancel-journal-hold",
+    "family": "batch",
+    "type": "BatchOp",
+    "kind": "accept",
+    "hex": "815e8200a17801a46d61696e"
+  },
+  {
+    "name": "query-entry-plain",
+    "family": "batch",
+    "type": "QueryEntry",
+    "kind": "accept",
+    "hex": "820081068100a17801c3"
+  },
+  {
+    "name": "query-entry-populated",
+    "family": "batch",
+    "type": "QueryEntry",
+    "kind": "accept",
+    "hex": "840081068100a17801c202910004c3"
+  },
+  {
+    "name": "wire-fault-internal",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81000a"
+  },
+  {
+    "name": "wire-fault-leaf-faults",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "82000a0a91810006"
+  },
+  {
+    "name": "wire-fault-as_of_future_version",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81001b"
+  },
+  {
+    "name": "wire-fault-as_of_reopen_required",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81001c"
+  },
+  {
+    "name": "wire-fault-visibility_future_version",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81001d"
+  },
+  {
+    "name": "wire-fault-visibility_wait_invalid",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81001e"
+  },
+  {
+    "name": "wire-fault-write_committed_visibility_pending",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81001f"
+  },
+  {
+    "name": "wire-fault-resync_required",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810020"
+  },
+  {
+    "name": "wire-fault-as_of_visibility_timeout",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810021"
+  },
+  {
+    "name": "wire-fault-schema_migration_in_progress",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81003c"
+  },
+  {
+    "name": "wire-fault-schema_migration_in_doubt",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81003d"
+  },
+  {
+    "name": "wire-fault-schema_migration_checksum_mismatch",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81003e"
+  },
+  {
+    "name": "wire-fault-schema_migration_gap",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81003f"
+  },
+  {
+    "name": "wire-fault-schema_migration_predecessor_mismatch",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810040"
+  },
+  {
+    "name": "wire-fault-schema_migration_follower_read_only",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810041"
+  },
+  {
+    "name": "wire-fault-schema_migration_durability_unavailable",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810042"
+  },
+  {
+    "name": "wire-fault-schema_migration_postcondition_failed",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810043"
+  },
+  {
+    "name": "wire-fault-schema_migration_identity_mismatch",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810044"
+  },
+  {
+    "name": "wire-fault-schema_migration_operation_deferred",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810045"
+  },
+  {
+    "name": "wire-fault-server_busy",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810046"
+  },
+  {
+    "name": "wire-fault-user_exists",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810047"
+  },
+  {
+    "name": "wire-fault-tx_not_found",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810048"
+  },
+  {
+    "name": "wire-fault-tx_too_large",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810049"
+  },
+  {
+    "name": "wire-fault-tx_handle_conflict",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81004a"
+  },
+  {
+    "name": "wire-fault-timeout",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81004b"
+  },
+  {
+    "name": "wire-fault-lock_timeout",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81004c"
+  },
+  {
+    "name": "wire-fault-read_only_replica",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81004d"
+  },
+  {
+    "name": "wire-fault-online_backup_follower_read_only",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81004e"
+  },
+  {
+    "name": "wire-fault-permission_denied",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81004f"
+  },
+  {
+    "name": "wire-fault-hmac_required",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810050"
+  },
+  {
+    "name": "wire-fault-hmac_mismatch",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810051"
+  },
+  {
+    "name": "wire-fault-invalid_owner",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810052"
+  },
+  {
+    "name": "wire-fault-backup_invalid_destination",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810053"
+  },
+  {
+    "name": "wire-fault-backup_io_error",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810054"
+  },
+  {
+    "name": "wire-fault-nesting_too_deep",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810055"
+  },
+  {
+    "name": "wire-fault-nesting_too_deep-limit",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "820055090a"
+  },
+  {
+    "name": "wire-fault-missing_required",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810056"
+  },
+  {
+    "name": "wire-fault-schema-leaf-faults",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "8200060a9283005602000391038300580200039104"
+  },
+  {
+    "name": "wire-fault-unique_requires_index",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810061"
+  },
+  {
+    "name": "wire-fault-rename_index_failed",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810062"
+  },
+  {
+    "name": "wire-fault-cross_family_collision",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810063"
+  },
+  {
+    "name": "wire-fault-repository_replaced",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810064"
+  },
+  {
+    "name": "wire-fault-gateway_op_disallowed",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810065"
+  },
+  {
+    "name": "wire-fault-invalid_username",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810066"
+  },
+  {
+    "name": "wire-fault-tx_already_open",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810067"
+  },
+  {
+    "name": "wire-fault-tx_wrong_db",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810068"
+  },
+  {
+    "name": "wire-fault-tx_wrong_repo",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810069"
+  },
+  {
+    "name": "wire-fault-unknown_repo_scope",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81006a"
+  },
+  {
+    "name": "wire-fault-buffer_config_no_effect",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81006b"
+  },
+  {
+    "name": "wire-fault-cursor_id_conflict",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81006c"
+  },
+  {
+    "name": "wire-fault-unsupported_query_version",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81006d"
+  },
+  {
+    "name": "wire-fault-transaction_aborted",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81006e"
+  },
+  {
+    "name": "wire-fault-tx_rollback_only",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "81006f"
+  },
+  {
+    "name": "wire-fault-unknown_repo_scope-op",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "82006a049100"
+  },
+  {
+    "name": "wire-fault-forbidden-member-one",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "82000a01c0",
+    "error": "decode"
+  },
+  {
+    "name": "wire-fault-named-code",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "8100a178",
+    "error": "decode"
+  },
+  {
+    "name": "wire-fault-named-key",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "81a1300a",
+    "error": "decode"
+  },
+  {
+    "name": "wire-fault-signed-key",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "81d0000a",
+    "error": "decode"
+  },
+  {
+    "name": "wire-fault-signed-code",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "8100d000",
+    "error": "decode"
+  },
+  {
+    "name": "wire-fault-signed-leaf-key",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "82000a0a9181d0000a",
+    "error": "decode"
+  },
+  {
+    "name": "wire-fault-duplicate-code",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "82000a0006",
+    "error": "decode"
+  },
+  {
+    "name": "wire-fault-unknown-member",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "82000a0bc0",
+    "error": "decode"
+  },
+  {
+    "name": "wire-fault-member10-too-many",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "82000a0a91a0",
+    "error": "decode"
+  },
+  {
+    "name": "wire-fault-member10-nested",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "82000a0a9182000a0a91",
+    "error": "decode"
+  },
+  {
+    "name": "wire-fault-path-needs-repo",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "82000a039101",
+    "error": "decode"
+  },
+  {
+    "name": "wire-fault-member-one-refused",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "reject",
+    "hex": "82000a01c0",
+    "error": "decode"
+  },
+  {
+    "name": "repl-error-numeric-code",
+    "family": "admin",
+    "type": "ReplResponse",
+    "kind": "accept",
+    "hex": "8102820001010a"
+  },
+  {
+    "name": "repl-error-message-member-refused",
+    "family": "admin",
+    "type": "ReplResponse",
+    "kind": "reject",
+    "hex": "8102820001010a02a16d",
+    "error": "decode"
+  },
+  {
+    "name": "repl-request-hello",
+    "family": "admin",
+    "type": "ReplRequest",
+    "kind": "accept",
+    "hex": "810082000101a16e"
+  },
+  {
+    "name": "repl-request-hello-capabilities",
+    "family": "admin",
+    "type": "ReplRequest",
+    "kind": "accept",
+    "hex": "810083000101a16e0291a178"
+  },
+  {
+    "name": "repl-request-hello-proto-ver-max",
+    "family": "admin",
+    "type": "ReplRequest",
+    "kind": "accept",
+    "hex": "81008200ceffffffff01a16e"
+  },
+  {
+    "name": "repl-request-pull-minimal",
+    "family": "admin",
+    "type": "ReplRequest",
+    "kind": "accept",
+    "hex": "81018400a16401a17202020303"
+  },
+  {
+    "name": "repl-request-pull-wait-ms",
+    "family": "admin",
+    "type": "ReplRequest",
+    "kind": "accept",
+    "hex": "81018500a16401a172020203030404"
+  },
+  {
+    "name": "repl-request-pull-capabilities",
+    "family": "admin",
+    "type": "ReplRequest",
+    "kind": "accept",
+    "hex": "81018500a16401a172020203030591a178"
+  },
+  {
+    "name": "repl-request-pull-both-optionals",
+    "family": "admin",
+    "type": "ReplRequest",
+    "kind": "accept",
+    "hex": "81018600a16401a1720202030304040591a178"
+  },
+  {
+    "name": "repl-request-pull-integer-boundaries",
+    "family": "admin",
+    "type": "ReplRequest",
+    "kind": "accept",
+    "hex": "81018500a16401a17202cfffffffffffffffff03ceffffffff04ceffffffff"
+  },
+  {
+    "name": "activity-row-session",
+    "family": "admin",
+    "type": "ActivityRow",
+    "kind": "accept",
+    "hex": "810087000101a16102a1740302040305040605"
+  },
+  {
+    "name": "activity-row-cursor",
+    "family": "admin",
+    "type": "ActivityRow",
+    "kind": "accept",
+    "hex": "810386000b010102a16103a17404020503"
+  },
+  {
+    "name": "reset-shape-stats-req",
+    "family": "admin",
+    "type": "ResetShapeStatsReq",
+    "kind": "accept",
+    "hex": "8100a46d61696e"
+  },
+  {
+    "name": "list-shape-stats-req-without-limit",
+    "family": "admin",
+    "type": "ListShapeStatsReq",
+    "kind": "accept",
+    "hex": "8100a46d61696e"
+  },
+  {
+    "name": "list-shape-stats-req-with-limit",
+    "family": "admin",
+    "type": "ListShapeStatsReq",
+    "kind": "accept",
+    "hex": "8200a46d61696e0140"
+  },
+  {
+    "name": "reject-field-ref-text-segment",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8107810091a178",
+    "error": "decode"
+  },
+  {
+    "name": "reject-field-ref-map-instead-of-array",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8107810082000101c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-field-ref-bin-path",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "81078100c40109",
+    "error": "decode"
+  },
+  {
+    "name": "reject-field-ref-zero-id",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810781009100",
+    "error": "decode"
+  },
+  {
+    "name": "reject-field-ref-empty-path",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8107810090",
+    "error": "decode"
+  },
+  {
+    "name": "reject-field-ref-wrong-path-shape",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "81078100a178",
+    "error": "decode"
+  },
+  {
+    "name": "reject-field-ref-signed-id",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8107810091d008",
+    "error": "decode"
+  },
+  {
+    "name": "reject-field-ref-trailing-bytes",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810781009108ff",
+    "error": "decode"
+  },
+  {
+    "name": "reject-unknown-identifier",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8163c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-bare-payload-id",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "01",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-signed-marker",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "d000",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-string-key",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "81a178c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-second-entry",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8205a17801c0",
+    "error": "multiple-entries"
+  },
+  {
+    "name": "reject-top-level-array",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "90",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-nil",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "c0",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-trailing-bytes",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "00ff",
+    "error": "decode"
+  },
+  {
+    "name": "reject-empty-map",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "80",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-root-string",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "a178",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-wrong-payload-type",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8101a178",
+    "error": "decode"
+  },
+  {
+    "name": "reject-bare-unknown-id",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "63",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-signed-map-key",
+    "family": "reject",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "81d000c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "scalar-u64-zero",
+    "family": "scalar",
+    "type": "u64",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "scalar-u64-127",
+    "family": "scalar",
+    "type": "u64",
+    "kind": "accept",
+    "hex": "7f"
+  },
+  {
+    "name": "scalar-u64-128",
+    "family": "scalar",
+    "type": "u64",
+    "kind": "accept",
+    "hex": "cc80"
+  },
+  {
+    "name": "scalar-u64-255",
+    "family": "scalar",
+    "type": "u64",
+    "kind": "accept",
+    "hex": "ccff"
+  },
+  {
+    "name": "scalar-u64-256",
+    "family": "scalar",
+    "type": "u64",
+    "kind": "accept",
+    "hex": "cd0100"
+  },
+  {
+    "name": "scalar-u64-65535",
+    "family": "scalar",
+    "type": "u64",
+    "kind": "accept",
+    "hex": "cdffff"
+  },
+  {
+    "name": "scalar-u64-65536",
+    "family": "scalar",
+    "type": "u64",
+    "kind": "accept",
+    "hex": "ce00010000"
+  },
+  {
+    "name": "scalar-u64-4294967295",
+    "family": "scalar",
+    "type": "u64",
+    "kind": "accept",
+    "hex": "ceffffffff"
+  },
+  {
+    "name": "scalar-u64-4294967296",
+    "family": "scalar",
+    "type": "u64",
+    "kind": "accept",
+    "hex": "cf0000000100000000"
+  },
+  {
+    "name": "scalar-u64-max",
+    "family": "scalar",
+    "type": "u64",
+    "kind": "accept",
+    "hex": "cfffffffffffffffff"
+  },
+  {
+    "name": "scalar-i64-minus-1",
+    "family": "scalar",
+    "type": "i64",
+    "kind": "accept",
+    "hex": "ff"
+  },
+  {
+    "name": "scalar-i64-minus-32",
+    "family": "scalar",
+    "type": "i64",
+    "kind": "accept",
+    "hex": "e0"
+  },
+  {
+    "name": "scalar-i64-minus-33",
+    "family": "scalar",
+    "type": "i64",
+    "kind": "accept",
+    "hex": "d0df"
+  },
+  {
+    "name": "scalar-i64-minus-128",
+    "family": "scalar",
+    "type": "i64",
+    "kind": "accept",
+    "hex": "d080"
+  },
+  {
+    "name": "scalar-i64-minus-129",
+    "family": "scalar",
+    "type": "i64",
+    "kind": "accept",
+    "hex": "d1ff7f"
+  },
+  {
+    "name": "scalar-i64-minus-32768",
+    "family": "scalar",
+    "type": "i64",
+    "kind": "accept",
+    "hex": "d18000"
+  },
+  {
+    "name": "scalar-i64-minus-32769",
+    "family": "scalar",
+    "type": "i64",
+    "kind": "accept",
+    "hex": "d2ffff7fff"
+  },
+  {
+    "name": "scalar-i64-min",
+    "family": "scalar",
+    "type": "i64",
+    "kind": "accept",
+    "hex": "d38000000000000000"
+  },
+  {
+    "name": "scalar-f32-1-5",
+    "family": "scalar",
+    "type": "f32",
+    "kind": "accept",
+    "hex": "ca3fc00000"
+  },
+  {
+    "name": "scalar-f64-1",
+    "family": "scalar",
+    "type": "f64",
+    "kind": "accept",
+    "hex": "cb3ff0000000000000"
+  },
+  {
+    "name": "scalar-bin-len-0",
+    "family": "scalar",
+    "type": "serde_bytes::ByteBuf",
+    "kind": "accept",
+    "hex": "c400"
+  },
+  {
+    "name": "scalar-bin-len-1",
+    "family": "scalar",
+    "type": "serde_bytes::ByteBuf",
+    "kind": "accept",
+    "hex": "c401ff"
+  },
+  {
+    "name": "scalar-bin-len-255",
+    "family": "scalar",
+    "type": "serde_bytes::ByteBuf",
+    "kind": "accept",
+    "hex": "c4ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+    "name": "scalar-bin-len-256",
+    "family": "scalar",
+    "type": "serde_bytes::ByteBuf",
+    "kind": "accept",
+    "hex": "c50100ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  {
+    "name": "scalar-str-len-0",
+    "family": "scalar",
+    "type": "String",
+    "kind": "accept",
+    "hex": "a0"
+  },
+  {
+    "name": "scalar-str-len-31",
+    "family": "scalar",
+    "type": "String",
+    "kind": "accept",
+    "hex": "bf61616161616161616161616161616161616161616161616161616161616161"
+  },
+  {
+    "name": "scalar-str-len-32",
+    "family": "scalar",
+    "type": "String",
+    "kind": "accept",
+    "hex": "d9206161616161616161616161616161616161616161616161616161616161616161"
+  },
+  {
+    "name": "scalar-str-len-255",
+    "family": "scalar",
+    "type": "String",
+    "kind": "accept",
+    "hex": "d9ff616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+  },
+  {
+    "name": "scalar-str-len-256",
+    "family": "scalar",
+    "type": "String",
+    "kind": "accept",
+    "hex": "da010061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+  },
+  {
+    "name": "dbrequest-ping",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "hex": "00",
+    "variant": "ping"
+  },
+  {
+    "name": "dbrequest-status",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "hex": "15",
+    "variant": "status"
+  },
+  {
+    "name": "dbrequest-ping-nil-form",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "hex": "8100c0",
+    "variant": "ping",
+    "nilForm": true
+  },
+  {
+    "name": "reject-dbrequest-legacy-named-execute-frame",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "810283000401a3646230028600c002c20783a17282008100830092a3686f74a57573657273018200910001c2058100820005010a01c3a169820081018100a5757365727301c3a177830081008200a57573657273018200910001c201c3038109810091a661637469766508c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400c00",
+    "variant": "execute"
+  },
+  {
+    "name": "dbresponse-pong",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "00",
+    "variant": "pong"
+  },
+  {
+    "name": "dbresponse-api-token-revoked",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "09",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbresponse-shape-stats-reset",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "0d",
+    "variant": "shape_stats_reset"
+  },
+  {
+    "name": "dbresponse-change-password-ok",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "15",
+    "variant": "change_password_ok"
+  },
+  {
+    "name": "dbresponse-tx-rolled-back",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "8112810009",
+    "variant": "tx_rolled_back"
+  },
+  {
+    "name": "dbrequest-reject-unknown-identifier",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "8163c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbrequest-reject-second-entry",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "8200c001c0",
+    "error": "multiple-entries"
+  },
+  {
+    "name": "dbrequest-reject-empty-map",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "80",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "dbrequest-reject-nil",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "c0",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "dbrequest-reject-root-string",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "a178",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "dbrequest-reject-signed-marker",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "d000",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbrequest-reject-string-key",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "81a178c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbrequest-reject-wrong-payload-type",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "8101a178",
+    "error": "decode"
+  },
+  {
+    "name": "dbrequest-reject-trailing-bytes",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "00ff",
+    "error": "decode"
+  },
+  {
+    "name": "dbrequest-reject-bare-payload-id",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "01",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "dbrequest-reject-bare-unknown-id",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "63",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbrequest-reject-top-level-array",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "90",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "dbrequest-reject-signed-map-key",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "81d000c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbresponse-reject-unknown-identifier",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "8163c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbresponse-reject-second-entry",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "8200c001c0",
+    "error": "multiple-entries"
+  },
+  {
+    "name": "dbresponse-reject-empty-map",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "80",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "dbresponse-reject-nil",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "c0",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "dbresponse-reject-root-string",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "a178",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "dbresponse-reject-signed-marker",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "d000",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbresponse-reject-string-key",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "81a178c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbresponse-reject-wrong-payload-type",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "8101a178",
+    "error": "decode"
+  },
+  {
+    "name": "dbresponse-reject-trailing-bytes",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "00ff",
+    "error": "decode"
+  },
+  {
+    "name": "dbresponse-reject-bare-payload-id",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "01",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "dbresponse-reject-bare-unknown-id",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "63",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbresponse-reject-top-level-array",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "90",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "dbresponse-reject-signed-map-key",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "81d000c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbrequest-tx-rollback",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "hex": "81078200a36462300109",
+    "variant": "tx_rollback"
+  },
+  {
+    "name": "dbrequest-change-password-challenge",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "hex": "81098100c403010203",
+    "variant": "change_password_challenge"
+  },
+  {
+    "name": "dbrequest-set-superuser",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "hex": "810b8300a3626f6201c302a462656566",
+    "variant": "set_superuser"
+  },
+  {
+    "name": "dbrequest-set-superuser-none",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "hex": "810b8300a3626f6201c302c0",
+    "variant": "set_superuser"
+  },
+  {
+    "name": "dbrequest-set-replicator",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "hex": "810c8300a56361726f6c01c202c0",
+    "variant": "set_replicator"
+  },
+  {
+    "name": "dbrequest-list-api-tokens",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "810e8200c001a462616431",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbrequest-revoke-api-token",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "810f8200a3746f6b01c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbrequest-revoke-user-tokens",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "81108200c001a462656532",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbrequest-get-ddl-op-status",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "hex": "81148400a364623001a46d61696e02a5757365727303a46f702d31",
+    "variant": "get_ddl_op_status"
+  },
+  {
+    "name": "dbresponse-as-of-visibility-timeout",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "8102840081000a012b02280329",
+    "variant": "as_of_visibility_timeout"
+  },
+  {
+    "name": "dbresponse-user-created",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "81048200a5616c69636501c402abcd",
+    "variant": "user_created"
+  },
+  {
+    "name": "dbresponse-superuser-set",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "81058200a3626f6201c3",
+    "variant": "superuser_set"
+  },
+  {
+    "name": "dbresponse-replicator-set",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "81068200a56361726f6c01c2",
+    "variant": "replicator_set"
+  },
+  {
+    "name": "dbresponse-api-user-tokens-revoked",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "810a810003",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbresponse-error",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "810e81000a",
+    "variant": "error"
+  },
+  {
+    "name": "dbresponse-tx-opened",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "810f830009010a02a8736e617073686f74",
+    "variant": "tx_opened"
+  },
+  {
+    "name": "dbresponse-change-password-challenge",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "81148600c4040102030401c402aaaa02cd4c00030204010513",
+    "variant": "change_password_challenge"
+  },
+  {
+    "name": "dbresponse-reject-error-wrong-member-type",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "810e82000101a66e6f20726f77",
+    "error": "decode"
+  },
+  {
+    "name": "dbresponse-reject-error-missing-member",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "810e8100a96e6f745f666f756e64",
+    "error": "decode"
+  },
+  {
+    "name": "dbrequest-create-scram-user",
+    "family": "root",
+    "type": "DbRequest",
+    "variant": "create_scram_user",
+    "kind": "accept",
+    "hex": "81038400a5616c69636501a270770291a672656164657203a463616665"
+  },
+  {
+    "name": "dbrequest-create-scram-user-none",
+    "family": "root",
+    "type": "DbRequest",
+    "variant": "create_scram_user",
+    "kind": "accept",
+    "hex": "81038400a5616c69636501a27077029003c0"
+  },
+  {
+    "name": "dbrequest-tx-begin",
+    "family": "root",
+    "type": "DbRequest",
+    "variant": "tx_begin",
+    "kind": "accept",
+    "hex": "810484000001a364623002a46d61696e0301"
+  },
+  {
+    "name": "dbrequest-fetch-next",
+    "family": "root",
+    "type": "DbRequest",
+    "variant": "fetch_next",
+    "kind": "accept",
+    "hex": "81128200050107"
+  },
+  {
+    "name": "dbrequest-fetch-next-none",
+    "family": "root",
+    "type": "DbRequest",
+    "variant": "fetch_next",
+    "kind": "accept",
+    "hex": "811282000501c0"
+  },
+  {
+    "name": "dbrequest-cancel-cursor",
+    "family": "root",
+    "type": "DbRequest",
+    "variant": "cancel_cursor",
+    "kind": "accept",
+    "hex": "8113810005"
+  },
+  {
+    "name": "dbrequest-create-api-token",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "810d8700a26369013c020003020491a364623005a3626f6206a466303064",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbrequest-create-api-token-none",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "810d8700a2636901c002c003c004c005c006c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbrequest-change-password-verify",
+    "family": "root",
+    "type": "DbRequest",
+    "variant": "change_password_verify",
+    "kind": "accept",
+    "hex": "810a8500c4010201c4010302c4010403c401050400"
+  },
+  {
+    "name": "dbrequest-change-password-verify-revoke-all",
+    "family": "root",
+    "type": "DbRequest",
+    "variant": "change_password_verify",
+    "kind": "accept",
+    "hex": "810a8500c4010201c4010302c4010403c401050401"
+  },
+  {
+    "name": "dbrequest-reject-change-password-verify-missing-active-keys",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "810a8400c4010201c4010302c4010403c40105",
+    "error": "decode"
+  },
+  {
+    "name": "dbrequest-reject-change-password-verify-unknown-active-keys",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "810a8500c4010201c4010302c4010403c401050402",
+    "error": "decode"
+  },
+  {
+    "name": "dbresponse-cancel-outcome",
+    "family": "root",
+    "type": "DbResponse",
+    "variant": "cancel_outcome",
+    "kind": "accept",
+    "hex": "8119810003"
+  },
+  {
+    "name": "dbresponse-cursor-closed",
+    "family": "root",
+    "type": "DbResponse",
+    "variant": "cursor_closed",
+    "kind": "accept",
+    "hex": "8117810005"
+  },
+  {
+    "name": "dbresponse-api-tokens-listed",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "81088100918900a3746f6b01a2636902a3626f620300040005c00601070208c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbresponse-api-tokens-listed-empty",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "8108810090",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbresponse-api-token-created",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "81078900a46447397201a673336372657402a2636903a3626f620400050006c007010802",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbresponse-api-token-created-some",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "hex": "81078900a46447397201a673336372657402a2636903a3626f62040005000691a364623007010802",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "dbresponse-shape-stats-page",
+    "family": "root",
+    "type": "DbResponse",
+    "variant": "shape_stats_page",
+    "kind": "accept",
+    "hex": "810c81008400900183000001000200020003c2"
+  },
+  {
+    "name": "dbrequest-reject-tx-begin-enum-out-of-range",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "810484000001a364623002a46d61696e0303",
+    "error": "decode"
+  },
+  {
+    "name": "dbrequest-reject-fetch-next-wrong-member-type",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "reject",
+    "hex": "81128100a178",
+    "error": "decode"
+  },
+  {
+    "name": "activity-kind-canonical",
+    "family": "ActivityKind",
+    "type": "ActivityKind",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "activity-request-state-canonical",
+    "family": "ActivityRequestState",
+    "type": "ActivityRequestState",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "activity-scope-canonical",
+    "family": "ActivityScope",
+    "type": "ActivityScope",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "activity-tx-state-canonical",
+    "family": "ActivityTxState",
+    "type": "ActivityTxState",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "agg-func-canonical",
+    "family": "AggFunc",
+    "type": "AggFunc",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "cancel-outcome-canonical",
+    "family": "CancelOutcome",
+    "type": "CancelOutcome",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "filter-expr-op-canonical",
+    "family": "FilterExprOp",
+    "type": "FilterExprOp",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "fk-action-canonical",
+    "family": "FkAction",
+    "type": "FkAction",
+    "kind": "accept",
+    "hex": "02"
+  },
+  {
+    "name": "isolation-level-canonical",
+    "family": "IsolationLevel",
+    "type": "IsolationLevel",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "order-direction-canonical",
+    "family": "OrderDirection",
+    "type": "OrderDirection",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "result-encoding-canonical",
+    "family": "ResultEncoding",
+    "type": "ResultEncoding",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "value-compare-op-canonical",
+    "family": "ValueCompareOp",
+    "type": "ValueCompareOp",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "visibility-pending-reason-canonical",
+    "family": "VisibilityPendingReason",
+    "type": "VisibilityPendingReason",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "write-op-canonical",
+    "family": "WriteOp",
+    "type": "WriteOp",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "status-role-canonical",
+    "family": "StatusRole",
+    "type": "StatusRole",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "status-stamp-outcome-canonical",
+    "family": "StatusStampOutcome",
+    "type": "StatusStampOutcome",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "cursor-id-canonical",
+    "family": "CursorId",
+    "type": "CursorId",
+    "kind": "accept",
+    "hex": "05"
+  },
+  {
+    "name": "request-exec-id-canonical",
+    "family": "RequestExecId",
+    "type": "RequestExecId",
+    "kind": "accept",
+    "hex": "05"
+  },
+  {
+    "name": "secret-string-canonical",
+    "family": "SecretString",
+    "type": "SecretString",
+    "kind": "accept",
+    "hex": "a27077"
+  },
+  {
+    "name": "alter-function-op-canonical",
+    "family": "AlterFunctionOp",
+    "type": "AlterFunctionOp",
+    "kind": "accept",
+    "hex": "8200a364623001a3646230"
+  },
+  {
+    "name": "bind-validator-op-canonical",
+    "family": "BindValidatorOp",
+    "type": "BindValidatorOp",
+    "kind": "accept",
+    "hex": "8600a364623001a364623002a364623003a36462300491000503"
+  },
+  {
+    "name": "change-password-secrets-canonical",
+    "family": "ChangePasswordSecrets",
+    "type": "ChangePasswordSecrets",
+    "kind": "accept",
+    "hex": "8500c402010201c402010202c402010203c40201020400"
+  },
+  {
+    "name": "check-function-op-canonical",
+    "family": "CheckFunctionOp",
+    "type": "CheckFunctionOp",
+    "kind": "accept",
+    "hex": "810080"
+  },
+  {
+    "name": "check-function-op-source",
+    "family": "CheckFunctionOp",
+    "type": "CheckFunctionOp",
+    "kind": "accept",
+    "hex": "81008102a178"
+  },
+  {
+    "name": "check-function-op-wasm",
+    "family": "CheckFunctionOp",
+    "type": "CheckFunctionOp",
+    "kind": "accept",
+    "hex": "81008101a178"
+  },
+  {
+    "name": "check-function-op-metadata-only",
+    "family": "CheckFunctionOp",
+    "type": "CheckFunctionOp",
+    "kind": "accept",
+    "hex": "810080"
+  },
+  {
+    "name": "check-function-spec-canonical",
+    "family": "CheckFunctionSpec",
+    "type": "CheckFunctionSpec",
+    "kind": "accept",
+    "hex": "80"
+  },
+  {
+    "name": "check-function-spec-source",
+    "family": "CheckFunctionSpec",
+    "type": "CheckFunctionSpec",
+    "kind": "accept",
+    "hex": "8102a178"
+  },
+  {
+    "name": "check-function-spec-wasm",
+    "family": "CheckFunctionSpec",
+    "type": "CheckFunctionSpec",
+    "kind": "accept",
+    "hex": "8101a178"
+  },
+  {
+    "name": "check-function-spec-metadata-only",
+    "family": "CheckFunctionSpec",
+    "type": "CheckFunctionSpec",
+    "kind": "accept",
+    "hex": "80"
+  },
+  {
+    "name": "create-function-op-canonical",
+    "family": "CreateFunctionOp",
+    "type": "CreateFunctionOp",
+    "kind": "accept",
+    "hex": "8200a16603c2"
+  },
+  {
+    "name": "create-function-op-source",
+    "family": "CreateFunctionOp",
+    "type": "CreateFunctionOp",
+    "kind": "accept",
+    "hex": "8300a16601a17803c2"
+  },
+  {
+    "name": "create-function-op-wasm",
+    "family": "CreateFunctionOp",
+    "type": "CreateFunctionOp",
+    "kind": "accept",
+    "hex": "8300a16602a17803c2"
+  },
+  {
+    "name": "create-validator-op-canonical",
+    "family": "CreateValidatorOp",
+    "type": "CreateValidatorOp",
+    "kind": "accept",
+    "hex": "8200a17603c2"
+  },
+  {
+    "name": "create-validator-op-source",
+    "family": "CreateValidatorOp",
+    "type": "CreateValidatorOp",
+    "kind": "accept",
+    "hex": "8300a17601a17803c2"
+  },
+  {
+    "name": "create-validator-op-wasm",
+    "family": "CreateValidatorOp",
+    "type": "CreateValidatorOp",
+    "kind": "accept",
+    "hex": "8300a17602a17803c2"
+  },
+  {
+    "name": "drop-function-op-canonical",
+    "family": "DropFunctionOp",
+    "type": "DropFunctionOp",
+    "kind": "accept",
+    "hex": "8300a364623001c302a3646230"
+  },
+  {
+    "name": "drop-table-op-canonical",
+    "family": "DropTableOp",
+    "type": "DropTableOp",
+    "kind": "accept",
+    "hex": "8500a364623001a364623002a364623003c304c3"
+  },
+  {
+    "name": "drop-validator-op-canonical",
+    "family": "DropValidatorOp",
+    "type": "DropValidatorOp",
+    "kind": "accept",
+    "hex": "8300a364623001c302a3646230"
+  },
+  {
+    "name": "rename-function-op-canonical",
+    "family": "RenameFunctionOp",
+    "type": "RenameFunctionOp",
+    "kind": "accept",
+    "hex": "8200a364623001a3646230"
+  },
+  {
+    "name": "rename-table-op-canonical",
+    "family": "RenameTableOp",
+    "type": "RenameTableOp",
+    "kind": "accept",
+    "hex": "8300a364623001a364623002a3646230"
+  },
+  {
+    "name": "rename-validator-op-canonical",
+    "family": "RenameValidatorOp",
+    "type": "RenameValidatorOp",
+    "kind": "accept",
+    "hex": "8200a364623001a3646230"
+  },
+  {
+    "name": "retention-canonical",
+    "family": "Retention",
+    "type": "Retention",
+    "kind": "accept",
+    "hex": "83000301030203"
+  },
+  {
+    "name": "schema-migration-metadata-canonical",
+    "family": "SchemaMigrationMetadata",
+    "type": "SchemaMigrationMetadata",
+    "kind": "accept",
+    "hex": "8400a3646230010302a36462300303"
+  },
+  {
+    "name": "shape-stats-page-canonical",
+    "family": "ShapeStatsPage",
+    "type": "ShapeStatsPage",
+    "kind": "accept",
+    "hex": "8400918400a36462300103020303030183000301030203020303c3"
+  },
+  {
+    "name": "shape-stats-totals-canonical",
+    "family": "ShapeStatsTotals",
+    "type": "ShapeStatsTotals",
+    "kind": "accept",
+    "hex": "83000301030203"
+  },
+  {
+    "name": "status-replication-canonical",
+    "family": "StatusReplication",
+    "type": "StatusReplication",
+    "kind": "accept",
+    "hex": "8500a364623001a3646230020303030403"
+  },
+  {
+    "name": "status-wal-canonical",
+    "family": "StatusWal",
+    "type": "StatusWal",
+    "kind": "accept",
+    "hex": "8b00c30103020303030403050306030703080309030a03"
+  },
+  {
+    "name": "typed-reply-schema-get-receipt",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "accept",
+    "hex": "8112820037018400a17401a17202900301"
+  },
+  {
+    "name": "typed-reply-list-indexes-receipt",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "accept",
+    "hex": "810d82000301918200a16901c3"
+  },
+  {
+    "name": "typed-reply-describe-table-receipt",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "accept",
+    "hex": "81198600a17401a1720290030104918200a16901c30590"
+  },
+  {
+    "name": "typed-reply-schema-set-receipt",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "accept",
+    "hex": "8112820034018400a5757365727301a46d61696e02c30303"
+  },
+  {
+    "name": "typed-reply-schema-add-receipt",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "accept",
+    "hex": "8112820035018400a5757365727301a46d61696e02c30303"
+  },
+  {
+    "name": "typed-reply-schema-remove-receipt",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "accept",
+    "hex": "8112820036018500a5757365727301a46d61696e02c3030404c3"
+  },
+  {
+    "name": "typed-reply-schema-named-ddl-refused",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "8112a174"
+  },
+  {
+    "name": "typed-reply-seed-status-empty-envelope",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "accept",
+    "hex": "8108810090"
+  },
+  {
+    "name": "typed-reply-seed-status-repository-ordinary",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "accept",
+    "hex": "81088100918100de001700a16401a17202a17303a670617573656404a670617573656405c006c007c008c009000a010b000cc00dc00ec00fc010c011c012c013c014c015c01600"
+  },
+  {
+    "name": "typed-reply-seed-status-catalogue-fallback",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "accept",
+    "hex": "810881009181018800a17301a47065657202a17003a1660401050106918200a16401a17207a6706175736564"
+  },
+  {
+    "name": "seed-subscription-live-empty-bare",
+    "family": "SeedSubscriptionLiveStatus",
+    "type": "SeedSubscriptionLiveStatus",
+    "kind": "accept",
+    "hex": "810090"
+  },
+  {
+    "name": "seed-repository-live-ordinary-bare",
+    "family": "SeedRepositoryLiveStatus",
+    "type": "SeedRepositoryLiveStatus",
+    "kind": "accept",
+    "hex": "de001700a16401a17202a17303a670617573656404a670617573656405c006c007c008c009000a010b000cc00dc00ec00fc010c011c012c013c014c015c01600"
+  },
+  {
+    "name": "seed-catalogue-live-fallback-bare",
+    "family": "SeedCatalogueLiveStatus",
+    "type": "SeedCatalogueLiveStatus",
+    "kind": "accept",
+    "hex": "8800a17301a47065657202a17003a1660401050106918200a16401a17207a6706175736564"
+  },
+  {
+    "name": "typed-reply-seed-status-reserved-id-3",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "reject",
+    "error": "invalid-identifier",
+    "hex": "8103810090"
+  },
+  {
+    "name": "typed-reply-seed-status-string-key",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "reject",
+    "error": "invalid-identifier",
+    "hex": "81a138810090"
+  },
+  {
+    "name": "typed-reply-seed-status-signed-key",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "reject",
+    "error": "invalid-identifier",
+    "hex": "81ff80"
+  },
+  {
+    "name": "typed-reply-seed-status-multiple-entries",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "reject",
+    "error": "multiple-entries",
+    "hex": "82088100900a80"
+  },
+  {
+    "name": "typed-reply-seed-status-trailing-bytes",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "810881009000"
+  },
+  {
+    "name": "typed-reply-seed-status-bad-row-tag",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "reject",
+    "error": "invalid-identifier",
+    "hex": "8108810091810280"
+  },
+  {
+    "name": "typed-reply-dictionary-touch-receipt",
+    "family": "TypedReplyDto",
+    "type": "TypedReplyDto",
+    "kind": "accept",
+    "hex": "811584003d01c410000102030405060708090a0b0c0d0e0f0203039105"
+  },
+  {
+    "name": "seed-subscription-live-row-tag-string",
+    "family": "SeedSubscriptionLiveStatus",
+    "type": "SeedSubscriptionLiveStatus",
+    "kind": "reject",
+    "error": "invalid-identifier",
+    "hex": "81a130c0"
+  },
+  {
+    "name": "seed-repository-live-missing-member",
+    "family": "SeedRepositoryLiveStatus",
+    "type": "SeedRepositoryLiveStatus",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "8100a161"
+  },
+  {
+    "name": "seed-repository-live-bad-lineage-width",
+    "family": "SeedRepositoryLiveStatus",
+    "type": "SeedRepositoryLiveStatus",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "81118f0000000000000000000000000000000000"
+  },
+  {
+    "name": "seed-catalogue-live-unmodelled-index",
+    "family": "SeedCatalogueLiveStatus",
+    "type": "SeedCatalogueLiveStatus",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "810ea178"
+  },
+  {
+    "name": "unbind-validator-op-canonical",
+    "family": "UnbindValidatorOp",
+    "type": "UnbindValidatorOp",
+    "kind": "accept",
+    "hex": "8400a364623001a364623002a364623003a3646230"
+  },
+  {
+    "name": "dbrequest-tx-begin-null-isolation",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "variant": "tx_begin",
+    "hex": "810483000001a364623002a46d61696e"
+  },
+  {
+    "name": "create-db-op-canonical",
+    "family": "CreateDbOp",
+    "type": "CreateDbOp",
+    "kind": "accept",
+    "hex": "8100a178"
+  },
+  {
+    "name": "drop-db-op-canonical",
+    "family": "DropDbOp",
+    "type": "DropDbOp",
+    "kind": "accept",
+    "hex": "8100a178"
+  },
+  {
+    "name": "get-buffer-config-op-canonical",
+    "family": "GetBufferConfigOp",
+    "type": "GetBufferConfigOp",
+    "kind": "accept",
+    "hex": "8200a17801a46d61696e"
+  },
+  {
+    "name": "reject-foreign-key-dto-wrong-member-type",
+    "family": "ForeignKeyDto",
+    "type": "ForeignKeyDto",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "84000701a17802020300"
+  },
+  {
+    "name": "reject-foreign-key-dto-enum-out-of-range",
+    "family": "ForeignKeyDto",
+    "type": "ForeignKeyDto",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "8400a17801a17802090300"
+  },
+  {
+    "name": "visibilitywait-strict",
+    "family": "VisibilityWait",
+    "type": "VisibilityWait",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "visibilitywait-bounded-zero",
+    "family": "VisibilityWait",
+    "type": "VisibilityWait",
+    "kind": "accept",
+    "hex": "8101810000"
+  },
+  {
+    "name": "visibilitywait-bounded-five",
+    "family": "VisibilityWait",
+    "type": "VisibilityWait",
+    "kind": "accept",
+    "hex": "8101810005"
+  },
+  {
+    "name": "visibilitywait-bounded-u64-max",
+    "family": "VisibilityWait",
+    "type": "VisibilityWait",
+    "kind": "accept",
+    "hex": "81018100cfffffffffffffffff"
+  },
+  {
+    "name": "visibilitystate-visible",
+    "family": "VisibilityState",
+    "type": "VisibilityState",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "visibilitystate-pending-timeout",
+    "family": "VisibilityState",
+    "type": "VisibilityState",
+    "kind": "accept",
+    "hex": "810183000301040200"
+  },
+  {
+    "name": "visibilitystate-pending-reopen-required",
+    "family": "VisibilityState",
+    "type": "VisibilityState",
+    "kind": "accept",
+    "hex": "810183000301040201"
+  },
+  {
+    "name": "visibilitystate-pending-u64-boundary",
+    "family": "VisibilityState",
+    "type": "VisibilityState",
+    "kind": "accept",
+    "hex": "81018300cffffffffffffffffe01cfffffffffffffffff0200"
+  },
+  {
+    "name": "dbrequest-wait-for-visibility",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "variant": "wait_for_visibility",
+    "hex": "810185000401a364623002a46d61696e032a0481018100ccfa"
+  },
+  {
+    "name": "dbrequest-tx-commit-none",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "variant": "tx_commit",
+    "hex": "810683000402a36462300309"
+  },
+  {
+    "name": "dbrequest-tx-commit-some-strict",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "variant": "tx_commit",
+    "hex": "8106840004010002a36462300309"
+  },
+  {
+    "name": "dbresponse-visibility-observed-visible",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "variant": "visibility_observed",
+    "hex": "81018200070100"
+  },
+  {
+    "name": "reject-visibilitystate-wrong-member-type",
+    "family": "VisibilityState",
+    "type": "VisibilityState",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "81018300a17801040200"
+  },
+  {
+    "name": "reject-visibilitystate-unknown-variant",
+    "family": "VisibilityState",
+    "type": "VisibilityState",
+    "kind": "reject",
+    "error": "invalid-identifier",
+    "hex": "8102c0"
+  },
+  {
+    "name": "groupref-name-devs",
+    "family": "GroupRef",
+    "type": "GroupRef",
+    "kind": "accept",
+    "hex": "81008100a464657673"
+  },
+  {
+    "name": "groupref-name-empty",
+    "family": "GroupRef",
+    "type": "GroupRef",
+    "kind": "accept",
+    "hex": "81008100a0"
+  },
+  {
+    "name": "groupref-id-three",
+    "family": "GroupRef",
+    "type": "GroupRef",
+    "kind": "accept",
+    "hex": "8101810003"
+  },
+  {
+    "name": "groupref-id-zero",
+    "family": "GroupRef",
+    "type": "GroupRef",
+    "kind": "accept",
+    "hex": "8101810000"
+  },
+  {
+    "name": "groupref-id-u64-max",
+    "family": "GroupRef",
+    "type": "GroupRef",
+    "kind": "accept",
+    "hex": "81018100cfffffffffffffffff"
+  },
+  {
+    "name": "listop-databases",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "listop-repos",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "accept",
+    "hex": "01"
+  },
+  {
+    "name": "listop-tables",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "accept",
+    "hex": "81028100ab7461626c65732d7265706f"
+  },
+  {
+    "name": "listop-indexes",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "accept",
+    "hex": "81038200ac6f72646572732d7461626c6501ac696e64657865732d7265706f"
+  },
+  {
+    "name": "listop-users",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "accept",
+    "hex": "04"
+  },
+  {
+    "name": "listop-functions-none",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "accept",
+    "hex": "810580"
+  },
+  {
+    "name": "listop-functions-some",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "accept",
+    "hex": "81058100b0616e616c79746963732d666f6c646572"
+  },
+  {
+    "name": "listop-validators",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "accept",
+    "hex": "06"
+  },
+  {
+    "name": "listop-function-folders-none",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "accept",
+    "hex": "810780"
+  },
+  {
+    "name": "listop-function-folders-some",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "accept",
+    "hex": "81078100ad706172656e742d666f6c646572"
+  },
+  {
+    "name": "reject-groupref-unknown-variant",
+    "family": "GroupRef",
+    "type": "GroupRef",
+    "kind": "reject",
+    "error": "invalid-identifier",
+    "hex": "8102c0"
+  },
+  {
+    "name": "reject-groupref-wrong-member-type",
+    "family": "GroupRef",
+    "type": "GroupRef",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "8100810003"
+  },
+  {
+    "name": "reject-listop-unknown-variant",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "reject",
+    "error": "invalid-identifier",
+    "hex": "8163c0"
+  },
+  {
+    "name": "reject-listop-wrong-member-type",
+    "family": "ListOp",
+    "type": "ListOp",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "81028100c0"
+  },
+  {
+    "name": "ddl-op-kind-create-hash-index",
+    "family": "DdlOpKind",
+    "type": "DdlOpKind",
+    "kind": "accept",
+    "hex": "81008200a2697801a66f7264657273"
+  },
+  {
+    "name": "ddl-op-state-in-progress-canonical",
+    "family": "DdlOpState",
+    "type": "DdlOpState",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "at-version-u64-max",
+    "family": "At",
+    "type": "At",
+    "kind": "accept",
+    "hex": "8100cfffffffffffffffff"
+  },
+  {
+    "name": "order-by-item-asc-field-id-1",
+    "family": "OrderByItem",
+    "type": "OrderByItem",
+    "kind": "accept",
+    "hex": "820091010100"
+  },
+  {
+    "name": "order-by-empty",
+    "family": "OrderBy",
+    "type": "OrderBy",
+    "kind": "accept",
+    "hex": "810090"
+  },
+  {
+    "name": "group-by-empty",
+    "family": "GroupBy",
+    "type": "GroupBy",
+    "kind": "accept",
+    "hex": "8200900290"
+  },
+  {
+    "name": "buffer-config-dto-minimal",
+    "family": "BufferConfigDto",
+    "type": "BufferConfigDto",
+    "kind": "accept",
+    "hex": "840000010003000400"
+  },
+  {
+    "name": "buffer-config-patch-ttl-null",
+    "family": "BufferConfigPatch",
+    "type": "BufferConfigPatch",
+    "kind": "accept",
+    "hex": "8102c0"
+  },
+  {
+    "name": "set-buffer-config-op-minimal",
+    "family": "SetBufferConfigOp",
+    "type": "SetBufferConfigOp",
+    "kind": "accept",
+    "hex": "8300a17401a46d61696e02840000010003000400"
+  },
+  {
+    "name": "alter-buffer-config-op-minimal",
+    "family": "AlterBufferConfigOp",
+    "type": "AlterBufferConfigOp",
+    "kind": "accept",
+    "hex": "8300a17401a46d61696e0280"
+  },
+  {
+    "name": "create-repo-op-minimal",
+    "family": "CreateRepoOp",
+    "type": "CreateRepoOp",
+    "kind": "accept",
+    "hex": "8100a172"
+  },
+  {
+    "name": "alter-repo-op-durability-default",
+    "family": "AlterRepoOp",
+    "type": "AlterRepoOp",
+    "kind": "accept",
+    "hex": "8200a1720180"
+  },
+  {
+    "name": "sub-action-set-profile",
+    "family": "SubAction",
+    "type": "SubAction",
+    "kind": "accept",
+    "hex": "8102a170"
+  },
+  {
+    "name": "subscription-source-minimal",
+    "family": "SubscriptionSource",
+    "type": "SubscriptionSource",
+    "kind": "accept",
+    "hex": "8200a575736572730200"
+  },
+  {
+    "name": "alter-subscription-op-pause",
+    "family": "AlterSubscriptionOp",
+    "type": "AlterSubscriptionOp",
+    "kind": "accept",
+    "hex": "8200a1730100"
+  },
+  {"name": "setop-executable-param-p", "family": "SetOp", "type": "SetOp", "kind": "accept", "hex": "8300a5757365727301a16b02c70501810c810001"},
+  {"name": "setop-map-field1-int1", "family": "SetOp", "type": "SetOp", "kind": "accept", "hex": "8300a575736572730181c40101010281c4010201"},
+  {"name": "setop-map-field1-int2", "family": "SetOp", "type": "SetOp", "kind": "accept", "hex": "8300a575736572730181c40101010281c4010202"},
+  {"name": "setop-plain", "family": "SetOp", "type": "SetOp", "kind": "accept", "hex": "8300a5757365727301a16b0281c4010101"},
+  {"name": "updateop-executable-param-p", "family": "UpdateOp", "type": "UpdateOp", "kind": "accept", "hex": "8200a5757365727302c70501810c810001"},
+  {"name": "updateop-map-field1-int1", "family": "UpdateOp", "type": "UpdateOp", "kind": "accept", "hex": "8200a575736572730281c4010101"},
+  {"name": "updateop-minimal", "family": "UpdateOp", "type": "UpdateOp", "kind": "accept", "hex": "8200a5757365727302a176"},
+  {"name": "updateop-select", "family": "UpdateOp", "type": "UpdateOp", "kind": "accept", "hex": "8300a5757365727302a1760382000101919101"},
+  {"name": "dval-map-field1-int1", "family": "DVal", "type": "DVal", "kind": "accept", "hex": "81c4010101"},
+  {"name": "dval-executable-param-p", "family": "DVal", "type": "DVal", "kind": "accept", "hex": "c70501810c810001"},
+  {"name": "dval-reflective-key-ext-plus2", "family": "DVal", "type": "DVal", "kind": "accept", "hex": "c70302920101"},
+  {"name": "reject-dval-ext-plus2-wrong-shape", "family": "DVal", "type": "DVal", "kind": "reject", "error": "decode", "hex": "c702029101"},
+  {"name": "reject-dval-ext-plus2-noncanonical-integer", "family": "DVal", "type": "DVal", "kind": "reject", "error": "decode", "hex": "c7040292cc0101"},
+  {"name": "reject-dval-map-non-bin-key", "family": "DVal", "type": "DVal", "kind": "reject", "error": "decode", "hex": "81a17801"},
+  {"name": "reject-dval-map-noncanonical-key-width", "family": "DVal", "type": "DVal", "kind": "reject", "error": "decode", "hex": "81c402010001"},
+  {"name": "reject-updateop-contextual-ext-plus2", "family": "UpdateOp", "type": "UpdateOp", "kind": "reject", "error": "decode", "hex": "8200a5757365727302c70302920101"},
+  {"name": "reject-setop-ext-plus1-tag-in-write-context", "family": "SetOp", "type": "SetOp", "kind": "reject", "error": "decode", "hex": "8300a57573657273010102c70302920101"},
+  {"name": "reject-dval-malformed-ext-plus1", "family": "DVal", "type": "DVal", "kind": "reject", "error": "decode", "hex": "d40102"},
+  {"name": "reject-dval-ext-plus1-signed-slot", "family": "DVal", "type": "DVal", "kind": "reject", "error": "decode", "hex": "c70601810c8100d001"},
+  {"name": "reject-dval-wrong-ext-tag", "family": "DVal", "type": "DVal", "kind": "reject", "error": "decode", "hex": "c70303920101"},
+  {"name": "insertconflict-select", "family": "InsertConflict", "type": "InsertConflict", "kind": "accept", "hex": "82009191010100"},
+  {"name": "reject-insertconflict-empty-target", "family": "InsertConflict", "type": "InsertConflict", "kind": "reject", "error": "decode", "hex": "8200900100"},
+  {"name": "reject-insertconflict-duplicate-target", "family": "InsertConflict", "type": "InsertConflict", "kind": "reject", "error": "decode", "hex": "82009291910191910100"},
+  {"name": "reject-insertconflict-multisegment-target", "family": "InsertConflict", "type": "InsertConflict", "kind": "reject", "error": "decode", "hex": "8200919201020100"},
+  {"name": "reject-insertconflict-unknown-member", "family": "InsertConflict", "type": "InsertConflict", "kind": "reject", "error": "decode", "hex": "8300919191010002c0"},
+  {
+    "name": "delivermode-records",
+    "family": "DeliverMode",
+    "type": "DeliverMode",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "delivermode-keys",
+    "family": "DeliverMode",
+    "type": "DeliverMode",
+    "kind": "accept",
+    "hex": "01"
+  },
+  {
+    "name": "delivermode-batch",
+    "family": "DeliverMode",
+    "type": "DeliverMode",
+    "kind": "accept",
+    "hex": "8102810085000002c2078100830081008200a57573657273018200910001c201c30381098100911508c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240"
+  },
+  {
+    "name": "foreachop-loop",
+    "family": "ForEachOp",
+    "type": "ForEachOp",
+    "kind": "accept",
+    "hex": "83008105a17801000285000002c2078100830081008200a57573657273018200910001c201c30381098100911508c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240"
+  },
+  {
+    "name": "subscribeop-minimal",
+    "family": "SubscribeOp",
+    "type": "SubscribeOp",
+    "kind": "accept",
+    "hex": "8300918200a575736572730200010002c2"
+  },
+  {
+    "name": "subscribeop-full",
+    "family": "SubscribeOp",
+    "type": "SubscribeOp",
+    "kind": "accept",
+    "hex": "8400918200a575736572730200010002c20305"
+  },
+  {
+    "name": "insertedrecord-map",
+    "family": "InsertedRecord",
+    "type": "InsertedRecord",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "82a16101a16202"
+  },
+  {
+    "name": "insertedrecord-scalar",
+    "family": "InsertedRecord",
+    "type": "InsertedRecord",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "01"
+  },
+  {
+    "name": "aggregate-field-all",
+    "family": "AggregateField",
+    "type": "AggregateField",
+    "kind": "accept",
+    "hex": "01"
+  },
+  {
+    "name": "aggregate-field-path-one",
+    "family": "AggregateField",
+    "type": "AggregateField",
+    "kind": "accept",
+    "hex": "81009101"
+  },
+  {
+    "name": "reject-aggregate-field-empty-path",
+    "family": "AggregateField",
+    "type": "AggregateField",
+    "kind": "reject",
+    "hex": "810090",
+    "error": "decode"
+  },
+  {
+    "name": "num-dto-int-5",
+    "family": "NumDto",
+    "type": "NumDto",
+    "kind": "accept",
+    "hex": "810005"
+  },
+  {
+    "name": "num-dto-f64-1-5",
+    "family": "NumDto",
+    "type": "NumDto",
+    "kind": "accept",
+    "hex": "8101cb3ff8000000000000"
+  },
+  {
+    "name": "select-expr-value-null",
+    "family": "SelectExprValue",
+    "type": "SelectExprValue",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "select-expr-value-bool-true",
+    "family": "SelectExprValue",
+    "type": "SelectExprValue",
+    "kind": "accept",
+    "hex": "8101c3"
+  },
+  {
+    "name": "select-expr-value-int-5",
+    "family": "SelectExprValue",
+    "type": "SelectExprValue",
+    "kind": "accept",
+    "hex": "810205"
+  },
+  {
+    "name": "select-expr-value-float-1-5",
+    "family": "SelectExprValue",
+    "type": "SelectExprValue",
+    "kind": "accept",
+    "hex": "8103cb3ff8000000000000"
+  },
+  {
+    "name": "select-expr-value-string-x",
+    "family": "SelectExprValue",
+    "type": "SelectExprValue",
+    "kind": "accept",
+    "hex": "8104a178"
+  },
+  {
+    "name": "batch-limits-default",
+    "family": "BatchLimits",
+    "type": "BatchLimits",
+    "kind": "accept",
+    "hex": "8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240"
+  },
+  {
+    "name": "reject-aggregate-field-wrong-member-type",
+    "family": "AggregateField",
+    "type": "AggregateField",
+    "kind": "reject",
+    "hex": "810081000a",
+    "error": "decode"
+  },
+  {
+    "name": "reject-aggregate-field-signed-identifier",
+    "family": "AggregateField",
+    "type": "AggregateField",
+    "kind": "reject",
+    "hex": "81d001c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-aggregate-field-named-form",
+    "family": "AggregateField",
+    "type": "AggregateField",
+    "kind": "reject",
+    "hex": "81a54669656c6491a178",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-aggregate-field-multiple-entries",
+    "family": "AggregateField",
+    "type": "AggregateField",
+    "kind": "reject",
+    "hex": "82009101c0",
+    "error": "multiple-entries"
+  },
+  {
+    "name": "reject-aggregate-field-trailing-bytes",
+    "family": "AggregateField",
+    "type": "AggregateField",
+    "kind": "reject",
+    "hex": "01ff",
+    "error": "decode"
+  },
+  {
+    "name": "reject-aggregate-field-unknown-variant",
+    "family": "AggregateField",
+    "type": "AggregateField",
+    "kind": "reject",
+    "hex": "8102c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "chgrp-canonical",
+    "family": "ChgrpOp",
+    "type": "ChgrpOp",
+    "kind": "accept",
+    "hex": "83008102810093a26462a46d61696ea57573657273010302a26162"
+  },
+  {
+    "name": "chown-canonical",
+    "family": "ChownOp",
+    "type": "ChownOp",
+    "kind": "accept",
+    "hex": "83008102810093a26462a46d61696ea57573657273010702a26162"
+  },
+  {
+    "name": "chmod-canonical",
+    "family": "ChmodOp",
+    "type": "ChmodOp",
+    "kind": "accept",
+    "hex": "83008102810093a26462a46d61696ea5757365727301cd01c002a26162"
+  },
+  {
+    "name": "purge-scope-age",
+    "family": "PurgeScope",
+    "type": "PurgeScope",
+    "kind": "accept",
+    "hex": "810181003c"
+  },
+  {
+    "name": "purge-history-canonical",
+    "family": "PurgeHistoryOp",
+    "type": "PurgeHistoryOp",
+    "kind": "accept",
+    "hex": "8400a5757365727301a46d61696e02810181003c03a26162"
+  },
+  {
+    "name": "corrupt-record-ref-zero-id",
+    "family": "CorruptRecordRef",
+    "type": "CorruptRecordRef",
+    "kind": "accept",
+    "hex": "8200a5757365727301b031313131313131313131313131313131"
+  },
+  {
+    "name": "delete-op-canonical",
+    "family": "DeleteOp",
+    "type": "DeleteOp",
+    "kind": "accept",
+    "hex": "8400a5757365727301810082009111018105a1790281009191010307"
+  },
+  {
+    "name": "call-op-canonical",
+    "family": "CallOp",
+    "type": "CallOp",
+    "kind": "accept",
+    "hex": "8300a2666e019181020702a46d61696e"
+  },
+  {
+    "name": "interner-delta-one-entry",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "82000301919201a161"
+  },
+  {
+    "name": "bytebuf-bin8-len2",
+    "family": "scalar",
+    "type": "serde_bytes::ByteBuf",
+    "kind": "accept",
+    "hex": "c4020a0b"
+  },
+  {
+    "name": "reject-at-unknown-variant",
+    "family": "read",
+    "type": "At",
+    "kind": "reject",
+    "hex": "8102c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-ddl-op-kind-unknown-variant",
+    "family": "read",
+    "type": "DdlOpKind",
+    "kind": "reject",
+    "hex": "810bc0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-ddl-op-state-unknown-variant",
+    "family": "read",
+    "type": "DdlOpState",
+    "kind": "reject",
+    "hex": "8105c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-sub-action-unknown-variant",
+    "family": "read",
+    "type": "SubAction",
+    "kind": "reject",
+    "hex": "8103c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-purge-scope-unknown-variant",
+    "family": "batch",
+    "type": "PurgeScope",
+    "kind": "reject",
+    "hex": "8102c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-purgescope-wrong-member-type",
+    "family": "batch",
+    "type": "PurgeScope",
+    "kind": "reject",
+    "hex": "81008100a178",
+    "error": "decode"
+  },
+  {
+    "name": "reject-purgescope-multiple-entries",
+    "family": "batch",
+    "type": "PurgeScope",
+    "kind": "reject",
+    "hex": "8200c001c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-order-by-item-unknown-member",
+    "family": "read",
+    "type": "OrderByItem",
+    "kind": "reject",
+    "hex": "82009003c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-order-by-item-wrong-member-type",
+    "family": "read",
+    "type": "OrderByItem",
+    "kind": "reject",
+    "hex": "8200c001c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-purge-history-unknown-member",
+    "family": "batch",
+    "type": "PurgeHistoryOp",
+    "kind": "reject",
+    "hex": "8500a5757365727301a46d61696e02810181003c03a261620400",
+    "error": "decode"
+  },
+  {
+    "name": "reject-alter-subscription-op-unknown-nested-variant",
+    "family": "read",
+    "type": "AlterSubscriptionOp",
+    "kind": "reject",
+    "hex": "8200a1730105",
+    "error": "decode"
+  },
+  {
+    "name": "table-ref-main",
+    "family": "TableRef",
+    "type": "TableRef",
+    "kind": "accept",
+    "hex": "a57573657273"
+  },
+  {
+    "name": "table-ref-pair",
+    "family": "TableRef",
+    "type": "TableRef",
+    "kind": "accept",
+    "hex": "92a3686f74a873657373696f6e73"
+  },
+  {
+    "name": "record-id-bin16",
+    "family": "RecordId",
+    "type": "RecordId",
+    "kind": "accept",
+    "hex": "c41007070707070707070707070707070707"
+  },
+  {
+    "name": "durability-override-empty",
+    "family": "DurabilityOverride",
+    "type": "DurabilityOverride",
+    "kind": "accept",
+    "hex": "80"
+  },
+  {
+    "name": "durability-override-full",
+    "family": "DurabilityOverride",
+    "type": "DurabilityOverride",
+    "kind": "accept",
+    "hex": "84000101a43130323402010301"
+  },
+  {
+    "name": "durability-override-retention-u64max",
+    "family": "DurabilityOverride",
+    "type": "DurabilityOverride",
+    "kind": "accept",
+    "hex": "8101b43138343436373434303733373039353531363135"
+  },
+  {
+    "name": "transaction-info-minimal",
+    "family": "TransactionInfo",
+    "type": "TransactionInfo",
+    "kind": "accept",
+    "hex": "830001010107c3"
+  },
+  {
+    "name": "transaction-info-populated",
+    "family": "TransactionInfo",
+    "type": "TransactionInfo",
+    "kind": "accept",
+    "hex": "88000701010281000a0306048100060505060607c2"
+  },
+  {
+    "name": "transaction-info-indeterminate",
+    "family": "TransactionInfo",
+    "type": "TransactionInfo",
+    "kind": "accept",
+    "hex": "86000801020481000a0509060a07c2"
+  },
+  {
+    "name": "transaction-info-committed-visible",
+    "family": "TransactionInfo",
+    "type": "TransactionInfo",
+    "kind": "accept",
+    "hex": "840002010007c30800"
+  },
+  {
+    "name": "transaction-info-committed-pending",
+    "family": "TransactionInfo",
+    "type": "TransactionInfo",
+    "kind": "accept",
+    "hex": "840003010007c308810183000501060200"
+  },
+  {
+    "name": "dbrequest-get-record",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "hex": "81168500a364623001a46d61696e02a5757365727303c41007070707070707070707070707070707049192a46d61696ec410000102030405060708090a0b0c0d0e0f",
+    "variant": "get_record"
+  },
+  {
+    "name": "dbresponse-tx-committed",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "hex": "8111810086000101000529062a07c30800",
+    "variant": "tx_committed"
+  },
+  {
+    "name": "reject-table-ref-nil",
+    "family": "TableRef",
+    "type": "TableRef",
+    "kind": "reject",
+    "hex": "c0",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-table-ref-map",
+    "family": "TableRef",
+    "type": "TableRef",
+    "kind": "reject",
+    "hex": "81a178a179",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-table-ref-three-elements",
+    "family": "TableRef",
+    "type": "TableRef",
+    "kind": "reject",
+    "hex": "93a161a162a163",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-table-ref-non-string-element",
+    "family": "TableRef",
+    "type": "TableRef",
+    "kind": "reject",
+    "hex": "92a16101",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-table-ref-trailing-bytes",
+    "family": "TableRef",
+    "type": "TableRef",
+    "kind": "reject",
+    "hex": "a57573657273ff",
+    "error": "decode"
+  },
+  {
+    "name": "reject-record-id-bin15",
+    "family": "RecordId",
+    "type": "RecordId",
+    "kind": "reject",
+    "hex": "c40f070707070707070707070707070707",
+    "error": "decode"
+  },
+  {
+    "name": "reject-record-id-bin17",
+    "family": "RecordId",
+    "type": "RecordId",
+    "kind": "reject",
+    "hex": "c4110707070707070707070707070707070707",
+    "error": "decode"
+  },
+  {
+    "name": "reject-record-id-integer",
+    "family": "RecordId",
+    "type": "RecordId",
+    "kind": "reject",
+    "hex": "01",
+    "error": "decode"
+  },
+  {
+    "name": "reject-durability-override-unknown-member",
+    "family": "DurabilityOverride",
+    "type": "DurabilityOverride",
+    "kind": "reject",
+    "hex": "8109c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-durability-override-zero-retention",
+    "family": "DurabilityOverride",
+    "type": "DurabilityOverride",
+    "kind": "reject",
+    "hex": "810100",
+    "error": "decode"
+  },
+  {
+    "name": "reject-durability-override-wrong-member-type",
+    "family": "DurabilityOverride",
+    "type": "DurabilityOverride",
+    "kind": "reject",
+    "hex": "810180",
+    "error": "decode"
+  },
+  {
+    "name": "reject-transaction-info-wrong-type",
+    "family": "TransactionInfo",
+    "type": "TransactionInfo",
+    "kind": "reject",
+    "hex": "8200a178010101",
+    "error": "decode"
+  },
+  {
+    "name": "reject-transaction-info-missing-status",
+    "family": "TransactionInfo",
+    "type": "TransactionInfo",
+    "kind": "reject",
+    "hex": "810001",
+    "error": "decode"
+  },
+  {
+    "name": "reject-transaction-info-duplicate-id",
+    "family": "TransactionInfo",
+    "type": "TransactionInfo",
+    "kind": "reject",
+    "hex": "830001000201010101",
+    "error": "decode"
+  },
+  {
+    "name": "reject-transaction-info-committed-without-visibility",
+    "family": "TransactionInfo",
+    "type": "TransactionInfo",
+    "kind": "reject",
+    "hex": "8200010100",
+    "error": "decode"
+  },
+  {
+    "name": "reject-transaction-info-indeterminate-without-commit-version",
+    "family": "TransactionInfo",
+    "type": "TransactionInfo",
+    "kind": "reject",
+    "hex": "8200010102",
+    "error": "decode"
+  },
+  {
+    "name": "reject-transaction-info-unknown-status",
+    "family": "TransactionInfo",
+    "type": "TransactionInfo",
+    "kind": "reject",
+    "hex": "8200010103",
+    "error": "decode"
+  },
+  {
+    "name": "buffer-config-patch-empty",
+    "family": "BufferConfigPatch",
+    "type": "BufferConfigPatch",
+    "kind": "accept",
+    "hex": "80"
+  },
+  {
+    "name": "buffer-config-patch-ttl-127",
+    "family": "BufferConfigPatch",
+    "type": "BufferConfigPatch",
+    "kind": "accept",
+    "hex": "81027f"
+  },
+  {
+    "name": "buffer-config-patch-full",
+    "family": "BufferConfigPatch",
+    "type": "BufferConfigPatch",
+    "kind": "accept",
+    "hex": "8500ccff01cd0100020003cdffff04cf0000000100000000"
+  },
+  {
+    "name": "alter-buffer-config-op-ttl-null",
+    "family": "AlterBufferConfigOp",
+    "type": "AlterBufferConfigOp",
+    "kind": "accept",
+    "hex": "8300a17401a46d61696e028102c0"
+  },
+  {
+    "name": "interner-delta-empty",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "8200030190"
+  },
+  {
+    "name": "interner-delta-two-entries",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "82000301929201a1619202a162"
+  },
+  {
+    "name": "interner-delta-epoch-0",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "8200000190"
+  },
+  {
+    "name": "interner-delta-epoch-127",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "82007f0190"
+  },
+  {
+    "name": "interner-delta-epoch-128",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "8200cc800190"
+  },
+  {
+    "name": "interner-delta-epoch-255",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "8200ccff0190"
+  },
+  {
+    "name": "interner-delta-epoch-256",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "8200cd01000190"
+  },
+  {
+    "name": "interner-delta-epoch-65535",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "8200cdffff0190"
+  },
+  {
+    "name": "interner-delta-epoch-65536",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "8200ce000100000190"
+  },
+  {
+    "name": "interner-delta-epoch-4294967295",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "8200ceffffffff0190"
+  },
+  {
+    "name": "interner-delta-epoch-4294967296",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "8200cf00000001000000000190"
+  },
+  {
+    "name": "interner-delta-epoch-u64max",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "accept",
+    "hex": "8200cfffffffffffffffff0190"
+  },
+  {
+    "name": "reject-buffer-config-patch-unknown-member",
+    "family": "BufferConfigPatch",
+    "type": "BufferConfigPatch",
+    "kind": "reject",
+    "hex": "8105c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-buffer-config-patch-ttl-wrong-type",
+    "family": "BufferConfigPatch",
+    "type": "BufferConfigPatch",
+    "kind": "reject",
+    "hex": "8102a178",
+    "error": "decode"
+  },
+  {
+    "name": "reject-buffer-config-patch-trailing-bytes",
+    "family": "BufferConfigPatch",
+    "type": "BufferConfigPatch",
+    "kind": "reject",
+    "hex": "80ff",
+    "error": "decode"
+  },
+  {
+    "name": "reject-buffer-config-patch-string-identifier",
+    "family": "BufferConfigPatch",
+    "type": "BufferConfigPatch",
+    "kind": "reject",
+    "hex": "81a17800",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-interner-delta-wrong-epoch-type",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "reject",
+    "hex": "8200a1780190",
+    "error": "decode"
+  },
+  {
+    "name": "reject-interner-delta-wrong-entry-type",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "reject",
+    "hex": "820003019101",
+    "error": "decode"
+  },
+  {
+    "name": "reject-interner-delta-entry-tuple-wrong-type",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "reject",
+    "hex": "820003019192a178a161",
+    "error": "decode"
+  },
+  {
+    "name": "reject-interner-delta-pair-wrong-length",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "reject",
+    "hex": "82000301919101",
+    "error": "decode"
+  },
+  {
+    "name": "reject-interner-delta-scalar",
+    "family": "InternerDelta",
+    "type": "InternerDelta",
+    "kind": "reject",
+    "hex": "01",
+    "error": "decode"
+  },
+  {
+    "name": "filter-value-null",
+    "family": "FilterValue",
+    "type": "FilterValue",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "filter-is-null",
+    "family": "Filter",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "810981009101"
+  },
+  {
+    "name": "filter-like",
+    "family": "Filter",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "81068200910101a170"
+  },
+  {
+    "name": "filter-in",
+    "family": "Filter",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "810b820091010191810201"
+  },
+  {
+    "name": "filter-not",
+    "family": "Filter",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "81158100810981009101"
+  },
+  {
+    "name": "filter-or",
+    "family": "Filter",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "8114810091810981009101"
+  },
+  {
+    "name": "filter-value-compare",
+    "family": "Filter",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "81178300810201010002810202"
+  },
+  {
+    "name": "filter-vector-similarity",
+    "family": "Filter",
+    "type": "Filter",
+    "kind": "accept",
+    "hex": "8119830091010191ca3f8000000202"
+  },
+  {
+    "name": "filter-value-reject-binary-int-array",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "8104920102",
+    "error": "decode"
+  },
+  {
+    "name": "filter-value-reject-unknown-id",
+    "family": "read",
+    "type": "FilterValue",
+    "kind": "reject",
+    "hex": "810dc0",
+    "error": "decode"
+  },
+  {
+    "name": "filter-reject-signed-identifier",
+    "family": "read",
+    "type": "Filter",
+    "kind": "reject",
+    "hex": "81d000820091a178018105a179",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "filter-reject-missing-required-value",
+    "family": "read",
+    "type": "Filter",
+    "kind": "reject",
+    "hex": "81018100a178",
+    "error": "decode"
+  },
+  {
+    "name": "filter-reject-multiple-entries",
+    "family": "read",
+    "type": "Filter",
+    "kind": "reject",
+    "hex": "820082009101018105a17901c0",
+    "error": "multiple-entries"
+  },
+  {
+    "name": "filter-reject-trailing-bytes",
+    "family": "read",
+    "type": "Filter",
+    "kind": "reject",
+    "hex": "8100820091a178018105a179ff",
+    "error": "decode"
+  },
+  {
+    "name": "list-activity-with-options",
+    "family": "ListActivityReq",
+    "type": "ListActivityReq",
+    "kind": "accept",
+    "hex": "8400010101020a03a163"
+  },
+  {
+    "name": "list-activity-without-options",
+    "family": "ListActivityReq",
+    "type": "ListActivityReq",
+    "kind": "accept",
+    "hex": "8200010101"
+  },
+  {
+    "name": "list-activity-scope-all-kind-all",
+    "family": "ListActivityReq",
+    "type": "ListActivityReq",
+    "kind": "accept",
+    "hex": "8200000104"
+  },
+  {
+    "name": "schema-migration-predecessor-zero",
+    "family": "SchemaMigrationPredecessor",
+    "type": "SchemaMigrationPredecessor",
+    "kind": "accept",
+    "hex": "82010002dc00200000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+    "name": "dbrequest-repl-frame-hello",
+    "family": "root",
+    "type": "DbRequest",
+    "kind": "accept",
+    "variant": "repl",
+    "hex": "8108810082000101a16e"
+  },
+  {
+    "name": "reject-list-activity-unknown-id",
+    "family": "ListActivityReq",
+    "type": "ListActivityReq",
+    "kind": "reject",
+    "hex": "830000010004c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-list-activity-signed-identifier",
+    "family": "ListActivityReq",
+    "type": "ListActivityReq",
+    "kind": "reject",
+    "hex": "81d000c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-list-activity-nil",
+    "family": "ListActivityReq",
+    "type": "ListActivityReq",
+    "kind": "reject",
+    "hex": "c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-list-shape-stats-unknown-id",
+    "family": "ListShapeStatsReq",
+    "type": "ListShapeStatsReq",
+    "kind": "reject",
+    "hex": "8200a46d61696e02c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-list-shape-stats-string-identifier",
+    "family": "ListShapeStatsReq",
+    "type": "ListShapeStatsReq",
+    "kind": "reject",
+    "hex": "81a178c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-reset-shape-stats-unknown-id",
+    "family": "ResetShapeStatsReq",
+    "type": "ResetShapeStatsReq",
+    "kind": "reject",
+    "hex": "8200a46d61696e01c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-reset-shape-stats-string-identifier",
+    "family": "ResetShapeStatsReq",
+    "type": "ResetShapeStatsReq",
+    "kind": "reject",
+    "hex": "81a178c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "delete-op-both-skipped",
+    "family": "DeleteOp",
+    "type": "DeleteOp",
+    "kind": "accept",
+    "hex": "8200a5757365727301810082009111018105a179"
+  },
+  {
+    "name": "delete-op-version-128",
+    "family": "DeleteOp",
+    "type": "DeleteOp",
+    "kind": "accept",
+    "hex": "8300a5757365727301810082009111018105a17903cc80"
+  },
+  {
+    "name": "delete-op-select-empty-map",
+    "family": "DeleteOp",
+    "type": "DeleteOp",
+    "kind": "accept",
+    "hex": "8400a5757365727301810082009111018105a17902800307"
+  },
+  {
+    "name": "call-op-params-skipped",
+    "family": "CallOp",
+    "type": "CallOp",
+    "kind": "accept",
+    "hex": "8200a2666e02a46d61696e"
+  },
+  {
+    "name": "call-op-repo-explicit",
+    "family": "CallOp",
+    "type": "CallOp",
+    "kind": "accept",
+    "hex": "8200a2666e02a761726368697665"
+  },
+  {
+    "name": "group-by-field-id-1",
+    "family": "GroupBy",
+    "type": "GroupBy",
+    "kind": "accept",
+    "hex": "8200919101029100"
+  },
+  {
+    "name": "group-by-field-id-1-having-eq",
+    "family": "GroupBy",
+    "type": "GroupBy",
+    "kind": "accept",
+    "hex": "830091910101810082009101018105a179029100"
+  },
+  {
+    "name": "group-by-having-output-slot",
+    "family": "GroupBy",
+    "type": "GroupBy",
+    "kind": "accept",
+    "hex": "83009191010181008200810000018101c3029100"
+  },
+  {
+    "name": "reject-group-by-misaligned-output-slots",
+    "family": "GroupBy",
+    "type": "GroupBy",
+    "kind": "reject",
+    "hex": "82009191010290",
+    "error": "decode"
+  },
+  {
+    "name": "reject-group-by-duplicate-slot-different-fields",
+    "family": "GroupBy",
+    "type": "GroupBy",
+    "kind": "reject",
+    "hex": "8300929101910202920000",
+    "error": "decode"
+  },
+  {
+    "name": "reject-group-by-duplicate-member",
+    "family": "GroupBy",
+    "type": "GroupBy",
+    "kind": "reject",
+    "hex": "830091910100919102029100",
+    "error": "decode"
+  },
+
+  {
+    "name": "create-repo-op-tables",
+    "family": "CreateRepoOp",
+    "type": "CreateRepoOp",
+    "kind": "accept",
+    "hex": "8200a1720391a174"
+  },
+  {
+    "name": "create-repo-op-full",
+    "family": "CreateRepoOp",
+    "type": "CreateRepoOp",
+    "kind": "accept",
+    "hex": "8600a17201a36d656d02a1700391a17404c30580"
+  },
+  {
+    "name": "create-repo-op-durability-full",
+    "family": "CreateRepoOp",
+    "type": "CreateRepoOp",
+    "kind": "accept",
+    "hex": "8200a1720584000101a43130323402010301"
+  },
+  {
+    "name": "alter-repo-op-minimal",
+    "family": "AlterRepoOp",
+    "type": "AlterRepoOp",
+    "kind": "accept",
+    "hex": "8100a172"
+  },
+  {
+    "name": "alter-repo-op-u64max",
+    "family": "AlterRepoOp",
+    "type": "AlterRepoOp",
+    "kind": "accept",
+    "hex": "8200a172018101b43138343436373434303733373039353531363135"
+  },
+  {
+    "name": "subscription-source-events-put",
+    "family": "SubscriptionSource",
+    "type": "SubscriptionSource",
+    "kind": "accept",
+    "hex": "8200a575736572730201"
+  },
+  {
+    "name": "subscription-source-with-filter",
+    "family": "SubscriptionSource",
+    "type": "SubscriptionSource",
+    "kind": "accept",
+    "hex": "8300a57573657273020004810082009111018105a179"
+  },
+  {
+    "name": "delete-op-select-present-version-skipped",
+    "family": "DeleteOp",
+    "type": "DeleteOp",
+    "kind": "accept",
+    "hex": "8300a5757365727301810082009111018105a179028100919101"
+  },
+  {
+    "name": "create-repo-op-if-not-exists",
+    "family": "CreateRepoOp",
+    "type": "CreateRepoOp",
+    "kind": "accept",
+    "hex": "8200a17204c3"
+  },
+  {
+    "name": "reject-delete-op-unknown-member",
+    "family": "DeleteOp",
+    "type": "DeleteOp",
+    "kind": "reject",
+    "hex": "8500a5757365727301810082009111018105a17902810091910103070500",
+    "error": "decode"
+  },
+  {
+    "name": "reject-delete-op-nil-table-ref",
+    "family": "DeleteOp",
+    "type": "DeleteOp",
+    "kind": "reject",
+    "hex": "8400c001810082009111018105a1790281009191010307",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-call-op-unknown-member",
+    "family": "CallOp",
+    "type": "CallOp",
+    "kind": "reject",
+    "hex": "8400a2666e019181020702a46d61696e0300",
+    "error": "decode"
+  },
+  {
+    "name": "reject-call-op-wrong-call-type",
+    "family": "CallOp",
+    "type": "CallOp",
+    "kind": "reject",
+    "hex": "82000102a46d61696e",
+    "error": "decode"
+  },
+  {
+    "name": "reject-group-by-unknown-member",
+    "family": "GroupBy",
+    "type": "GroupBy",
+    "kind": "reject",
+    "hex": "82009002c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-group-by-scalar",
+    "family": "GroupBy",
+    "type": "GroupBy",
+    "kind": "reject",
+    "hex": "c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-create-repo-op-unknown-member",
+    "family": "CreateRepoOp",
+    "type": "CreateRepoOp",
+    "kind": "reject",
+    "hex": "8200a17206c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-create-repo-op-wrong-type",
+    "family": "CreateRepoOp",
+    "type": "CreateRepoOp",
+    "kind": "reject",
+    "hex": "8100c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-create-repo-op-nested-unknown-member",
+    "family": "CreateRepoOp",
+    "type": "CreateRepoOp",
+    "kind": "reject",
+    "hex": "8200a172058109c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-alter-repo-op-unknown-member",
+    "family": "AlterRepoOp",
+    "type": "AlterRepoOp",
+    "kind": "reject",
+    "hex": "8200a17202c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-alter-repo-op-wrong-durability-type",
+    "family": "AlterRepoOp",
+    "type": "AlterRepoOp",
+    "kind": "reject",
+    "hex": "8200a17201a178",
+    "error": "decode"
+  },
+  {
+    "name": "reject-subscription-source-filter-member-1",
+    "family": "SubscriptionSource",
+    "type": "SubscriptionSource",
+    "kind": "reject",
+    "hex": "8300a5757365727301c00200",
+    "error": "decode"
+  },
+  {
+    "name": "reject-subscription-source-filter-text-key",
+    "family": "SubscriptionSource",
+    "type": "SubscriptionSource",
+    "kind": "reject",
+    "hex": "8200a57573657273a666696c746572c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-subscription-source-unknown-member",
+    "family": "SubscriptionSource",
+    "type": "SubscriptionSource",
+    "kind": "reject",
+    "hex": "8300a57573657273020003c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-subscription-source-events-nil",
+    "family": "SubscriptionSource",
+    "type": "SubscriptionSource",
+    "kind": "reject",
+    "hex": "8200a5757365727302c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-bytebuf-map",
+    "family": "ByteBuf",
+    "type": "serde_bytes::ByteBuf",
+    "kind": "reject",
+    "hex": "810000",
+    "error": "decode"
+  },
+  {
+    "name": "reject-bytebuf-scalar",
+    "family": "ByteBuf",
+    "type": "serde_bytes::ByteBuf",
+    "kind": "reject",
+    "hex": "01",
+    "error": "decode"
+  },
+  {
+    "name": "reject-bytebuf-trailing",
+    "family": "ByteBuf",
+    "type": "serde_bytes::ByteBuf",
+    "kind": "reject",
+    "hex": "c4020a0bff",
+    "error": "decode"
+  },
+  {
+    "name": "reject-call-op-params-filtervalue-bin-wrong-shape",
+    "family": "CallOp",
+    "type": "CallOp",
+    "kind": "reject",
+    "hex": "8200a2666e01918104920102",
+    "error": "decode"
+  },
+  {
+    "name": "reject-group-by-having-filter-bare-payload-id",
+    "family": "GroupBy",
+    "type": "GroupBy",
+    "kind": "reject",
+    "hex": "8200900100",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-subscription-source-table-ref-scalar",
+    "family": "SubscriptionSource",
+    "type": "SubscriptionSource",
+    "kind": "reject",
+    "hex": "8200000200",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "schema-migration-target-zero",
+    "family": "SchemaMigrationTarget",
+    "type": "SchemaMigrationTarget",
+    "kind": "accept",
+    "hex": "8100b031313131313131313131313131313131"
+  },
+  {
+    "name": "corrupt-record-ref-prefixed",
+    "family": "CorruptRecordRef",
+    "type": "CorruptRecordRef",
+    "kind": "accept",
+    "hex": "8200a5757365727301b531313131327162375156476865354445787778726a"
+  },
+  {
+    "name": "drop-index-op-absent-request-id",
+    "family": "DropIndexOp",
+    "type": "DropIndexOp",
+    "kind": "accept",
+    "hex": "8300a16901a17402a172"
+  },
+  {
+    "name": "drop-index-op-present-request-id",
+    "family": "DropIndexOp",
+    "type": "DropIndexOp",
+    "kind": "accept",
+    "hex": "8400a16901a17402a17205b5384466626a584c7468374150767433715150677466"
+  },
+  {
+    "name": "rename-index-op-absent-request-id",
+    "family": "RenameIndexOp",
+    "type": "RenameIndexOp",
+    "kind": "accept",
+    "hex": "8400a16901a16a02a17403a172"
+  },
+  {
+    "name": "rename-index-op-present-request-id",
+    "family": "RenameIndexOp",
+    "type": "RenameIndexOp",
+    "kind": "accept",
+    "hex": "8500a16901a16a02a17403a17205b5384466626a584c7468374150767433715150677466"
+  },
+  {
+    "name": "ddl-op-status",
+    "family": "DdlOpStatus",
+    "type": "DdlOpStatus",
+    "kind": "accept",
+    "hex": "8300b5384466626a584c7468374150767433715150677466010a0200"
+  },
+  {
+    "name": "activity-page-empty",
+    "family": "ActivityPage",
+    "type": "ActivityPage",
+    "kind": "accept",
+    "hex": "810090"
+  },
+  {
+    "name": "activity-page-session-row",
+    "family": "ActivityPage",
+    "type": "ActivityPage",
+    "kind": "accept",
+    "hex": "810091810087000101a16102a1740302040305040605"
+  },
+  {
+    "name": "select-expr-add-fields",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "accept",
+    "hex": "8100820081048100910101810481009102"
+  },
+  {
+    "name": "select-expr-sub-fields",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "accept",
+    "hex": "8101820081048100910101810481009102"
+  },
+  {
+    "name": "select-expr-mul-fields",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "accept",
+    "hex": "8102820081048100910101810481009102"
+  },
+  {
+    "name": "select-expr-div-fields",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "accept",
+    "hex": "8103820081048100910101810481009102"
+  },
+  {
+    "name": "select-expr-field",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "accept",
+    "hex": "810481009101"
+  },
+  {
+    "name": "select-expr-literal-null",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "accept",
+    "hex": "8105810000"
+  },
+  {
+    "name": "select-expr-literal-bool-true",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "accept",
+    "hex": "810581008101c3"
+  },
+  {
+    "name": "select-expr-literal-int-5",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "accept",
+    "hex": "81058100810205"
+  },
+  {
+    "name": "select-expr-literal-float-1-5",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "accept",
+    "hex": "810581008103cb3ff8000000000000"
+  },
+  {
+    "name": "select-expr-literal-string-x",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "accept",
+    "hex": "810581008104a178"
+  },
+  {
+    "name": "select-expr-nested",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "accept",
+    "hex": "81008200810481009101018101820081048100910201810481009101"
+  },
+  {
+    "name": "status-repository-sample",
+    "family": "StatusRepository",
+    "type": "StatusRepository",
+    "kind": "accept",
+    "hex": "8500a364623001a46d61696e028003c0048b00c2010a02090301040a050306020702080009000a64"
+  },
+  {
+    "name": "operator-status-sample",
+    "family": "OperatorStatus",
+    "type": "OperatorStatus",
+    "kind": "accept",
+    "hex": "8800aa302e302e302d7465737401010202032a040005a66e6f64652d6106918500a364623001a46d61696e020003c0040707918500a364623001a46d61696e028003c0048b00c2010a02090301040a050306020702080009000a64"
+  },
+  {
+    "name": "dbresponse-activity-page-empty",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "variant": "activity_page",
+    "hex": "810b8100810090"
+  },
+  {
+    "name": "dbresponse-activity-page-session-row",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "variant": "activity_page",
+    "hex": "810b8100810091810087000101a16102a1740302040305040605"
+  },
+  {
+    "name": "dbresponse-ddl-op-status-some",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "variant": "ddl_op_status",
+    "hex": "811881008300b5384466626a584c7468374150767433715150677466010a0200"
+  },
+  {
+    "name": "dbresponse-ddl-op-status-none",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "variant": "ddl_op_status",
+    "hex": "81188100c0"
+  },
+  {
+    "name": "dbresponse-status-sample",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "variant": "status",
+    "hex": "811a81008800aa302e302e302d7465737401010202032a040005a66e6f64652d6106918500a364623001a46d61696e020003c0040707918500a364623001a46d61696e028003c0048b00c2010a02090301040a050306020702080009000a64"
+  },
+  {
+    "name": "reject-corrupt-record-ref-invalid-base58",
+    "family": "CorruptRecordRef",
+    "type": "CorruptRecordRef",
+    "kind": "reject",
+    "hex": "8200a5757365727301a17a",
+    "error": "decode"
+  },
+  {
+    "name": "reject-corrupt-record-ref-bin-id",
+    "family": "CorruptRecordRef",
+    "type": "CorruptRecordRef",
+    "kind": "reject",
+    "hex": "8200a5757365727301c41000000000000000000000000000000000",
+    "error": "decode"
+  },
+  {
+    "name": "reject-schema-migration-target-unknown-member",
+    "family": "SchemaMigrationTarget",
+    "type": "SchemaMigrationTarget",
+    "kind": "reject",
+    "hex": "8200b03131313131313131313131313131313101c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-schema-migration-target-short-base58",
+    "family": "SchemaMigrationTarget",
+    "type": "SchemaMigrationTarget",
+    "kind": "reject",
+    "hex": "8100af313131313131313131313131313131",
+    "error": "decode"
+  },
+  {
+    "name": "reject-drop-index-op-bin-request-id",
+    "family": "DropIndexOp",
+    "type": "DropIndexOp",
+    "kind": "reject",
+    "hex": "8400a16901a17402a17205c41000000000000000000000000000000000",
+    "error": "decode"
+  },
+  {
+    "name": "reject-drop-index-op-invalid-base58-request-id",
+    "family": "DropIndexOp",
+    "type": "DropIndexOp",
+    "kind": "reject",
+    "hex": "8400a16901a17402a17205a17a",
+    "error": "decode"
+  },
+  {
+    "name": "reject-select-expr-unknown-variant",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "reject",
+    "hex": "8163c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-select-expr-empty-map",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "reject",
+    "hex": "80",
+    "error": "decode"
+  },
+  {
+    "name": "reject-select-expr-nil",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "reject",
+    "hex": "c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-select-expr-array",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "reject",
+    "hex": "90",
+    "error": "decode"
+  },
+  {
+    "name": "reject-select-expr-multiple-entries",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "reject",
+    "hex": "820481009005c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-select-expr-field-path-nil",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "reject",
+    "hex": "81048100c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-select-expr-signed-id",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "reject",
+    "hex": "81d000c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-select-expr-string-key",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "reject",
+    "hex": "81a178c0",
+    "error": "invalid-identifier"
+  },
+  {
+    "name": "reject-select-expr-bare-id",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "reject",
+    "hex": "00",
+    "error": "decode"
+  },
+  {
+    "name": "reject-select-expr-field-unknown-member",
+    "family": "SelectExpr",
+    "type": "SelectExpr",
+    "kind": "reject",
+    "hex": "810482009001c0",
+    "error": "decode"
+  },
+  {
+    "name": "query-value-null",
+    "family": "QueryValue",
+    "type": "QueryValue",
+    "kind": "accept",
+    "hex": "c0"
+  },
+  {
+    "name": "query-value-int-one",
+    "family": "QueryValue",
+    "type": "QueryValue",
+    "kind": "accept",
+    "hex": "01"
+  },
+  {
+    "name": "query-value-str-k",
+    "family": "QueryValue",
+    "type": "QueryValue",
+    "kind": "accept",
+    "hex": "a16b"
+  },
+  {
+    "name": "query-value-map-qty",
+    "family": "QueryValue",
+    "type": "QueryValue",
+    "kind": "accept",
+    "hex": "81a371747901"
+  },
+  {
+    "name": "query-value-bin-010203",
+    "family": "QueryValue",
+    "type": "QueryValue",
+    "kind": "accept",
+    "hex": "c403010203"
+  },
+  {
+    "name": "query-value-f64-1-5",
+    "family": "QueryValue",
+    "type": "QueryValue",
+    "kind": "accept",
+    "hex": "cb3ff8000000000000"
+  },
+  {
+    "name": "insertop-records-idmsgpack",
+    "family": "InsertOp",
+    "type": "InsertOp",
+    "kind": "accept",
+    "hex": "8200a575736572730291c40581c4010107"
+  },
+  {
+    "name": "insertop-reject-record-duplicate-field-key",
+    "family": "InsertOp",
+    "type": "InsertOp",
+    "kind": "reject",
+    "hex": "8200a575736572730291c40982c4010101c4010102",
+    "error": "decode"
+  },
+  {
+    "name": "reject-insertop-values-member-1",
+    "family": "InsertOp",
+    "type": "InsertOp",
+    "kind": "reject",
+    "hex": "8200a57573657273019181a371747901",
+    "error": "decode"
+  },
+  {"name": "insertop-onconflict-select", "family": "InsertOp", "type": "InsertOp", "kind": "accept", "hex": "8200a575736572730482009191010100"},
+  {"name": "insertop-reject-onconflict-unknown-action", "family": "InsertOp", "type": "InsertOp", "kind": "reject", "error": "decode", "hex": "8300a575736572730291c40581c40101070482009191010101"},
+  {"name": "insertop-reject-onconflict-wrong-slot", "family": "InsertOp", "type": "InsertOp", "kind": "reject", "error": "decode", "hex": "8300a575736572730291c40581c401010704820091910101c0"},
+  {"name": "insertop-reject-onconflict-truncated", "family": "InsertOp", "type": "InsertOp", "kind": "reject", "error": "decode", "hex": "8300a575736572730291c40581c40101070482"},
+  {"name": "insertop-returning-address", "family": "InsertOp", "type": "InsertOp", "kind": "accept", "hex": "8300a575736572730291c40581c4010107038100919111"},
+  {"name": "insertop-reject-record-array", "family": "InsertOp", "type": "InsertOp", "kind": "reject", "error": "decode", "hex": "8200a575736572730291c40981c401019181a17801"},
+  {"name": "insertop-reject-record-multiple-values", "family": "InsertOp", "type": "InsertOp", "kind": "reject", "error": "decode", "hex": "8200a575736572730291c4020107"},
+  {"name": "insertop-reject-record-noncanonical-field-key", "family": "InsertOp", "type": "InsertOp", "kind": "reject", "error": "decode", "hex": "8200a575736572730291c40681c402010007"},
+  {"name": "insertop-reject-trailing-bytes", "family": "InsertOp", "type": "InsertOp", "kind": "reject", "error": "decode", "hex": "8200a575736572730291c40581c401010700"},
+  {
+    "name": "update-select-changed-fields",
+    "family": "UpdateSelect",
+    "type": "UpdateSelect",
+    "kind": "accept",
+    "hex": "82000101919101"
+  },  {
+    "name": "reject-update-select-multi-segment-returning-path",
+    "family": "UpdateSelect",
+    "type": "UpdateSelect",
+    "kind": "reject",
+    "hex": "82000101919211cd012c",
+    "error": "decode"
+  },
+  {
+    "name": "reject-update-select-output-alias-returning-target",
+    "family": "UpdateSelect",
+    "type": "UpdateSelect",
+    "kind": "reject",
+    "hex": "8200010191810000",
+    "error": "decode"
+  },
+
+  {
+    "name": "update-select-all-mode",
+    "family": "UpdateSelect",
+    "type": "UpdateSelect",
+    "kind": "accept",
+    "hex": "810000"
+  },
+  {
+    "name": "update-select-unchanged-mode",
+    "family": "UpdateSelect",
+    "type": "UpdateSelect",
+    "kind": "accept",
+    "hex": "810002"
+  },
+  {
+    "name": "delete-select-source-and-record-identity",
+    "family": "DeleteSelect",
+    "type": "DeleteSelect",
+    "kind": "accept",
+    "hex": "81009291118101c0"
+  },
+  {
+    "name": "reject-delete-select-multi-segment-returning-path",
+    "family": "DeleteSelect",
+    "type": "DeleteSelect",
+    "kind": "reject",
+    "hex": "81009211cd012c",
+    "error": "decode"
+  },
+  {
+    "name": "reject-delete-select-output-alias-returning-target",
+    "family": "DeleteSelect",
+    "type": "DeleteSelect",
+    "kind": "reject",
+    "hex": "8100810000",
+    "error": "decode"
+  },
+  {
+    "name": "insert-select-source-and-record-identity",
+    "family": "InsertSelect",
+    "type": "InsertSelect",
+    "kind": "accept",
+    "hex": "81009291118101c0"
+  },
+  {
+    "name": "reject-insert-select-multi-segment-returning-path",
+    "family": "InsertSelect",
+    "type": "InsertSelect",
+    "kind": "reject",
+    "hex": "81009211cd012c",
+    "error": "decode"
+  },
+  {
+    "name": "reject-insert-select-output-alias-returning-target",
+    "family": "InsertSelect",
+    "type": "InsertSelect",
+    "kind": "reject",
+    "hex": "8100810000",
+    "error": "decode"
+  },
+  {
+    "name": "update-return-mode-all",
+    "family": "UpdateReturnMode",
+    "type": "UpdateReturnMode",
+    "kind": "accept",
+    "hex": "00"
+  },
+  {
+    "name": "update-return-mode-changed",
+    "family": "UpdateReturnMode",
+    "type": "UpdateReturnMode",
+    "kind": "accept",
+    "hex": "01"
+  },
+  {
+    "name": "update-return-mode-unchanged",
+    "family": "UpdateReturnMode",
+    "type": "UpdateReturnMode",
+    "kind": "accept",
+    "hex": "02"
+  },
+  {
+    "name": "schema-migration-status-request-canonical",
+    "family": "SchemaMigrationStatusRequest",
+    "type": "SchemaMigrationStatusRequest",
+    "kind": "accept",
+    "hex": "820001018100b031313131313131313131313131313131"
+  },
+  {
+    "name": "reject-schema-migration-status-request-unknown-member",
+    "family": "SchemaMigrationStatusRequest",
+    "type": "SchemaMigrationStatusRequest",
+    "kind": "reject",
+    "hex": "830001018100b0313131313131313131313131313102c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-setop-unknown-member",
+    "family": "SetOp",
+    "type": "SetOp",
+    "kind": "reject",
+    "hex": "8400a5757365727301a16b0281a37174790103c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-setop-wrong-table-ref-type",
+    "family": "SetOp",
+    "type": "SetOp",
+    "kind": "reject",
+    "hex": "8301a16b0281c401010100c3",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-setop-trailing-bytes",
+    "family": "SetOp",
+    "type": "SetOp",
+    "kind": "reject",
+    "hex": "8300a5757365727301a16b0281a371747901ff",
+    "error": "decode"
+  },
+  {
+    "name": "reject-setop-scalar-nil",
+    "family": "SetOp",
+    "type": "SetOp",
+    "kind": "reject",
+    "hex": "c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-updateop-unknown-member",
+    "family": "UpdateOp",
+    "type": "UpdateOp",
+    "kind": "reject",
+    "hex": "8300a5757365727302a17605c0",
+    "error": "decode"
+  },
+  {
+    "name": "reject-updateop-wrong-expected-version-type",
+    "family": "UpdateOp",
+    "type": "UpdateOp",
+    "kind": "reject",
+    "hex": "8300a5757365727302a17604a178",
+    "error": "decode"
+  },
+  {
+    "name": "reject-updateop-wrong-table-ref-type",
+    "family": "UpdateOp",
+    "type": "UpdateOp",
+    "kind": "reject",
+    "hex": "8302a176040700c3",
+    "error": "invalid-shape"
+  },
+  {
+    "name": "reject-updateop-trailing-bytes",
+    "family": "UpdateOp",
+    "type": "UpdateOp",
+    "kind": "reject",
+    "hex": "8200a5757365727302a176ff",
+    "error": "decode"
+  },
+  {
+    "name": "reject-updateop-scalar-nil",
+    "family": "UpdateOp",
+    "type": "UpdateOp",
+    "kind": "reject",
+    "hex": "c0",
+    "error": "decode"
+  },
+  {"name": "pagination-none", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "03"},
+  {"name": "pagination-limit-offset-minimal", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "8100810100"},
+  {"name": "pagination-limit-offset-max-offset", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "810082000001cfffffffffffffffff"},
+  {"name": "pagination-limit-offset-max-limit", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "81008200cfffffffffffffffff0100"},
+  {"name": "pagination-page-zero-max", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "810182000001cfffffffffffffffff"},
+  {"name": "pagination-page-max-zero", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "81018200cfffffffffffffffff0100"},
+  {"name": "pagination-after-dval-numeric-map", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "810281009181c4011101"},
+  {"name": "reject-pagination-named-key","family":"Pagination","type":"Pagination","kind":"reject","hex":"82a46d6f6465a54166746572a36b65799107","error":"invalid-identifier"},
+  {"name": "reject-pagination-after-executable-key","family":"Pagination","type":"Pagination","kind":"reject","hex":"8102810091c70a01810981008100a34e4f57","error":"decode"},
+  {"name": "reject-pagination-after-reflective-key","family":"Pagination","type":"Pagination","kind":"reject","hex":"8102810091c70302920001","error":"decode"},
+  {"name": "pagination-after-empty-key", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "8102810090"},
+  {"name": "pagination-after-key-int-str-null", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "810281009307a178c0"},
+  {"name": "pagination-after-limit", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "810282009307a178c00105"},
+  {"name": "pagination-after-id", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "810282009307a178c002b031313131313131313131313131313131"},
+  {"name": "pagination-after-min-id", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "8102820091c002b031313131313131313131313131313131"},
+  {"name": "pagination-after-dval-variety", "family": "Pagination", "type": "Pagination", "kind": "accept", "hex": "8102810094cb4000000000000000c402010291c081c4010101"},
+  {"name": "reject-pagination-after-dval-duplicate-known-member", "family": "Pagination", "type": "Pagination", "kind": "reject", "hex": "81028200900090", "error": "decode"},
+  {"name": "reject-pagination-unknown-after-member", "family": "Pagination", "type": "Pagination", "kind": "reject", "hex": "810282009003c0", "error": "decode"},
+  {"name": "reject-pagination-page-unknown-member", "family": "Pagination", "type": "Pagination", "kind": "reject", "hex": "8101830000010002c0", "error": "decode"},
+  {"name": "reject-pagination-unknown-variant", "family": "Pagination", "type": "Pagination", "kind": "reject", "hex": "8163c0", "error": "invalid-identifier"},
+  {"name": "reject-pagination-empty-map", "family": "Pagination", "type": "Pagination", "kind": "reject", "hex": "80", "error": "invalid-shape"},
+  {"name": "reject-pagination-multiple-entries", "family": "Pagination", "type": "Pagination", "kind": "reject", "hex": "820081010001c0", "error": "multiple-entries"},
+  {"name": "reject-pagination-string-identifier", "family": "Pagination", "type": "Pagination", "kind": "reject", "hex": "81a178c0", "error": "invalid-identifier"},
+  {"name": "reject-pagination-signed-identifier", "family": "Pagination", "type": "Pagination", "kind": "reject", "hex": "d000", "error": "invalid-identifier"},
+  {"name": "reject-pagination-trailing-bytes", "family": "Pagination", "type": "Pagination", "kind": "reject", "hex": "03ff", "error": "decode"},
+  {"name": "select-item-all", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "00"},
+  {"name": "select-item-field", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "810182009202030100"},
+  {"name": "select-item-field-alias", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "810182009202030102"},
+  {"name": "select-item-expression-literal-int5", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "81068200810581008102050100"},
+  {"name": "select-item-expression-field-id-1", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "810682008104810091010100"},
+  {"name": "select-item-expression-field-id-1-alias", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "810682008104810091010101"},
+  {"name": "select-item-count-all", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "8103810000"},
+  {"name": "select-item-count-all-alias", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "8103810001"},
+  {"name": "select-item-aggregate-minimal", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "81028400000101030004c2"},
+  {"name": "select-item-aggregate-input-int7", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "8102850000010102810207030004c2"},
+  {"name": "select-item-aggregate-field-id-1", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "81028400010181009101030004c2"},
+  {"name": "select-item-aggregatefn-minimal", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "81048500a16601010390040005c2"},
+  {"name": "select-item-aggregatefn-input-null", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "81048600a166010102000390040005c2"},
+  {"name": "select-item-function-minimal", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "81058300a16601900200"},
+  {"name": "select-item-function-args", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "81058300a16601928102078107810091010200"},
+  {"name": "select-item-aggregate-alias", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "81028400000101030104c2"},
+  {"name": "select-item-aggregatefn-args-ref", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "81048500a16601010392810207810781009101040005c2"},
+  {"name": "select-item-aggregatefn-alias", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "81048500a16601010390040105c2"},
+  {"name": "select-item-function-alias", "family": "SelectItem", "type": "SelectItem", "kind": "accept", "hex": "81058300a16601900201"},
+  {"name": "reject-select-item-field-unknown-member", "family": "SelectItem", "type": "SelectItem", "kind": "reject", "hex": "810182009002c0", "error": "decode"},
+  {"name": "reject-select-item-aggregate-unknown-member", "family": "SelectItem", "type": "SelectItem", "kind": "reject", "hex": "8102830000010105c0", "error": "decode"},
+  {"name": "reject-select-item-aggregatefn-unknown-member", "family": "SelectItem", "type": "SelectItem", "kind": "reject", "hex": "81048400a1660101039006c0", "error": "decode"},
+  {"name": "reject-select-item-function-unknown-member", "family": "SelectItem", "type": "SelectItem", "kind": "reject", "hex": "81058300a166019003c0", "error": "decode"},
+  {"name": "reject-select-item-input-bare-nil", "family": "SelectItem", "type": "SelectItem", "kind": "reject", "hex": "8102840000010102c004c2", "error": "invalid-shape"},
+  {"name": "constraints-dto-default", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "80"},
+  {"name": "constraints-dto-required", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "8100c3"},
+  {"name": "constraints-dto-nullable", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "8101c2"},
+  {"name": "constraints-dto-unsigned", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "8102c3"},
+  {"name": "constraints-dto-min-int5", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "8103810005"},
+  {"name": "constraints-dto-max-int9", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "8104810009"},
+  {"name": "constraints-dto-len", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "810503"},
+  {"name": "constraints-dto-max-len", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "810607"},
+  {"name": "constraints-dto-min-len", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "810701"},
+  {"name": "constraints-dto-one-of-null", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "810891c0"},
+  {"name": "constraints-dto-one-of-map-f17-int1", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "81089181c4011101"},
+  {"name": "reject-constraints-dto-one-of-named-form", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "reject", "hex": "8108a36f6e655f6f6691c0", "error": "decode"},
+  {"name": "reject-constraints-dto-one-of-executable", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "reject", "hex": "810891c70a01810981008100a34e4f57", "error": "decode"},
+  {"name": "reject-constraints-dto-one-of-reflective", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "reject", "hex": "810891c70302920001", "error": "decode"},
+  {"name": "reject-constraints-dto-duplicate-known-member", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "reject", "hex": "820fc30fc2", "error": "decode"},
+  {"name": "reject-constraints-dto-unknown-member", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "reject", "hex": "8112c0", "error": "decode"},
+  {"name": "reject-constraints-dto-one-of-depth-excess", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "reject", "hex": "8108919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191912a", "error": "decode"},
+  {"name": "constraints-dto-default-int42", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "810981022a"},
+  {"name": "constraints-dto-array-of", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "810aa3696e74"},
+  {"name": "constraints-dto-scalar", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "810ba173"},
+  {"name": "constraints-dto-format", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "810ca475756964"},
+  {
+    "name": "constraints-dto-compare",
+    "family": "ConstraintsDto",
+    "type": "ConstraintsDto",
+    "kind": "accept",
+    "hex": "810d8200910101a13e"
+  },
+  {
+    "name": "compare-dto-numeric-path",
+    "family": "CompareDto",
+    "type": "CompareDto",
+    "kind": "accept",
+    "hex": "8200910101a13e"
+  },
+  {
+    "name": "reject-compare-dto-named-path",
+    "family": "CompareDto",
+    "type": "CompareDto",
+    "kind": "reject",
+    "hex": "820091a17801a13e",
+    "error": "decode"
+  },
+  {
+    "name": "constraints-dto-foreign-key",
+    "family": "ConstraintsDto",
+    "type": "ConstraintsDto",
+    "kind": "accept",
+    "hex": "810e8300a1740191030201"
+  },
+  {
+    "name": "foreign-key-dto-numeric-ref-field",
+    "family": "ForeignKeyDto",
+    "type": "ForeignKeyDto",
+    "kind": "accept",
+    "hex": "8300a1740191030201"
+  },
+  {
+    "name": "reject-foreign-key-dto-multi-segment-ref-field",
+    "family": "ForeignKeyDto",
+    "type": "ForeignKeyDto",
+    "kind": "reject",
+    "hex": "8400a1740192020302020301",
+    "error": "decode"
+  },
+  {
+    "name": "reject-foreign-key-dto-named-ref-field",
+    "family": "ForeignKeyDto",
+    "type": "ForeignKeyDto",
+    "kind": "reject",
+    "hex": "8200a17401a163",
+    "error": "decode"
+  },
+  {"name": "constraints-dto-unique", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "810fc3"},
+  {"name": "constraints-dto-auto-now", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "8110c3"},
+  {"name": "constraints-dto-auto-now-add", "family": "ConstraintsDto", "type": "ConstraintsDto", "kind": "accept", "hex": "8111c3"},
+  {
+    "name": "constraints-dto-full",
+    "family": "ConstraintsDto",
+    "type": "ConstraintsDto",
+    "kind": "accept",
+    "hex": "de001200c301c202c30381000504810009050306070701089201a1780981022a0aa3696e740ba1730ca4757569640d8200910101a13e0e8300a17401910302010fc310c311c3"
+  },
+  {
+    "name": "create-index-op-named-fields-refused",
+    "family": "CreateIndexOp",
+    "type": "CreateIndexOp",
+    "kind": "reject",
+    "hex": "8600a2697801a174029191a16103c204c205a46d61696e",
+    "error": "decode"
+  },
+  {
+    "name": "create-index-op-fields-includes-numeric",
+    "family": "CreateIndexOp",
+    "type": "CreateIndexOp",
+    "kind": "accept",
+    "hex": "8700a2697801a1740291910103c204c205a46d61696e0e919102"
+  },
+  {"name": "reject-create-index-op-unknown-member", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "reject", "hex": "8500a2697801a174029191a16105a46d61696e10c0", "error": "decode"},
+  {"name": "create-index-op-functional-args-map-f17-int1", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "accept", "hex": "8700a2697801a1740291910103c204c205a46d61696e0a9181c4011101"},
+  {"name": "create-index-op-minimal", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "accept", "hex": "8600a2697801a1740291910103c204c205a46d61696e"},
+  {"name": "create-index-op-full", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "accept", "hex": "de001000a2697801a1740291910103c304c305a46d61696e06a366747307aa7768697465737061636508a2656e09a56c6f7765720a91030b080ca26c320da37371380e9191020fc3"},
+  {"name": "create-index-op-fts-whitespace", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "accept", "hex": "8700a2697801a1740291910103c204c205a46d61696e07aa77686974657370616365"},
+  {"name": "create-index-op-fts-unicode", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "accept", "hex": "8700a2697801a1740291910103c204c205a46d61696e07a7756e69636f6465"},
+  {"name": "create-index-op-fts-ngram", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "accept", "hex": "8700a2697801a1740291910103c204c205a46d61696e07a56e6772616d"},
+  {"name": "create-index-op-fts-ngram3", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "accept", "hex": "8700a2697801a1740291910103c204c205a46d61696e07a66e6772616d33"},
+  {"name": "create-index-op-fts-stemmed-en", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "accept", "hex": "8700a2697801a1740291910103c204c205a46d61696e07aa7374656d6d65645f656e"},
+  {"name": "reject-create-index-op-functional-args-named-form", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "reject", "hex": "8500a2697801a1740291910103c204c205a46d61696e0aa666756e6374696f6e616c5f6172677391c0", "error": "decode"},
+  {"name": "reject-create-index-op-functional-args-executable", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "reject", "hex": "8700a2697801a1740291910103c204c205a46d61696e0a91c70a01810981008100a34e4f57", "error": "decode"},
+  {"name": "reject-create-index-op-functional-args-reflective", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "reject", "hex": "8700a2697801a1740291910103c204c205a46d61696e0a91c70302920001", "error": "decode"},
+  {"name": "reject-create-index-op-unknown-tokenizer", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "reject", "hex": "8500a2697801a174029191a16105a46d61696e07a5626f677573", "error": "decode"},
+  {"name": "reject-create-index-op-duplicate-member", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "reject", "hex": "8400a2697801a1740291910100a26978", "error": "decode"},
+  {"name": "reject-create-index-op-functional-args-depth-excess", "family": "CreateIndexOp", "type": "CreateIndexOp", "kind": "reject", "hex": "8700a2697801a1740291910103c204c205a46d61696e0a919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191912a", "error": "decode"},
+  {"name": "reject-pagination-page-wrong-type-string", "family": "Pagination", "type": "Pagination", "kind": "reject", "hex": "8101a178", "error": "decode"},
+  {"name": "reject-field-rule-nil", "family": "FieldRuleDto", "type": "FieldRuleDto", "kind": "reject", "hex": "c0", "error": "decode"},
+  {"name": "reject-field-rule-bare-int", "family": "FieldRuleDto", "type": "FieldRuleDto", "kind": "reject", "hex": "00", "error": "decode"},
+  {
+    "name": "field-rule-named-path-refused",
+    "family": "FieldRuleDto",
+    "type": "FieldRuleDto",
+    "kind": "reject",
+    "hex": "8200a17801a3696e74",
+    "error": "decode"
+  },
+  {
+    "name": "field-rule-full-numeric",
+    "family": "FieldRuleDto",
+    "type": "FieldRuleDto",
+    "kind": "accept",
+    "hex": "de001500910101a3696e7402c303c304c205c30681000507810009080309070a010b9201a1780c81022a0da3696e740ea1730fa475756964108200910201a13e118300a174019103020112c313c314c3"
+  },
+  {"name": "reject-field-rule-duplicate-member", "family": "FieldRuleDto", "type": "FieldRuleDto", "kind": "reject", "hex": "8300910101a3696e74009101", "error": "decode"},
+  {"name": "readquery-smallest", "family": "read", "type": "ReadQuery", "kind": "accept", "hex": "8200a57573657273018200910001c2"},
+  {"name": "readquery-nested-cond", "family": "read", "type": "ReadQuery", "kind": "accept", "hex": "8300a57573657273018200910001c20281008200910101810b81008300810981009102018105a572656164790200"},
+  {"name": "readquery-full", "family": "read", "type": "ReadQuery", "kind": "accept", "hex": "830092a3686f74a57573657273018200910001c2058100820005010a"},
+  {"name": "worked-select-address-city-place-order-slot", "family": "root", "type": "DbRequest", "kind": "accept", "variant": "execute", "hex": "810283000501a1640286000102c2078100820081008400a17401820091810182009211cd012c010001c202810082009109018101c3048100918200810000010101c308c30a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec410000102030405060708090a0b0c0d0e0f"},
+  {"name": "reject-select-named-single-string-path-round5", "family": "Select", "type": "SelectItem", "kind": "reject", "error": "decode", "hex": "81018200a5706c6163650100"},
+  {"name": "reject-select-unknown-output-slot-round5", "family": "Select", "type": "Select", "kind": "reject", "error": "decode", "hex": "820091810182009111010101c2"},
+  {"name": "reject-select-duplicate-output-slot-round5", "family": "Select", "type": "Select", "kind": "reject", "error": "decode", "hex": "8200928101820091110100810182009112010001c2"},
+  {"name": "reject-select-trailing-bytes-round5", "family": "Select", "type": "Select", "kind": "reject", "error": "decode", "hex": "8200910001c2c0"},
+  {"name": "reject-readquery-trailing-byte", "family": "read", "type": "ReadQuery", "kind": "reject", "error": "decode", "hex": "8200a57573657273018200910001c200"},
+  {"name": "temporal-as-of", "family": "read", "type": "Temporal", "kind": "accept", "hex": "81018100810009"},
+  {"name": "queryresult-empty", "family": "read", "type": "QueryResult", "kind": "accept", "hex": "810190"},
+  {"name": "queryresult-rows", "family": "read", "type": "QueryResult", "kind": "accept", "hex": "810192811881000781188100a178"},
+  {"name": "queryresult-reflective-key", "family": "read", "type": "QueryResult", "kind": "accept", "hex": "82019004c7050292cd012c07"},
+  {"name": "queryresult-reject-reflective-key-wrong-tuple", "family": "read", "type": "QueryResult", "kind": "reject", "error": "decode", "hex": "8104c702029101"},
+  {"name": "reject-read-select-named-text-path", "family": "Select", "type": "SelectItem", "kind": "reject", "error": "decode", "hex": "81018200a5706c6163650100"},
+  {"name": "reject-select-duplicate-output-slot", "family": "Select", "type": "Select", "kind": "reject", "error": "decode", "hex": "8200928101820091110100810182009111010001c2"},
+  {"name": "queryresult-full", "family": "read", "type": "QueryResult", "kind": "accept", "hex": "8b0086000901000504060507c308000192811881000781188100a178028400a3696478010a020203030386000401010201030204c305c204a6616e737765720583000301a26933020b06c30792030408918200a17401b03131313131313131313131313131313109b0313131313131313131313131313131310a8101810007"},
+  {
+    "name": "add-schema-rule-full",
+    "family": "admin",
+    "type": "AddSchemaRuleOp",
+    "kind": "accept",
+    "hex": "8300a5757365727301a46d61696e028400910101a6737472696e6703c30a02"
+  },
+  {
+    "name": "remove-schema-rule-numeric-path",
+    "family": "RemoveSchemaRuleOp",
+    "type": "RemoveSchemaRuleOp",
+    "kind": "accept",
+    "hex": "8300a17401a46d61696e029101"
+  },
+  {
+    "name": "reject-remove-schema-rule-named-path",
+    "family": "RemoveSchemaRuleOp",
+    "type": "RemoveSchemaRuleOp",
+    "kind": "reject",
+    "hex": "8300a17401a46d61696e0291a178",
+    "error": "decode"
+  },
+  {"name": "create-table-minimal", "family": "admin", "type": "CreateTableOp", "kind": "accept", "hex": "8200a17401a46d61696e"},
+  {
+    "name": "create-table-full",
+    "family": "admin",
+    "type": "CreateTableOp",
+    "kind": "accept",
+    "hex": "8500a5757365727301a3686f7402c3038200cd0e10010004918400910101a6737472696e6703c30a02"
+  },
+  {"name": "set-table-schema-minimal", "family": "admin", "type": "SetTableSchemaOp", "kind": "accept", "hex": "8300a5757365727301a46d61696e0290"},
+  {
+    "name": "set-table-schema-full",
+    "family": "admin",
+    "type": "SetTableSchemaOp",
+    "kind": "accept",
+    "hex": "8400a5757365727301a46d61696e02918400910101a6737472696e6703c30a020303"
+  },
+  {"name": "create-cursor-root", "family": "root", "type": "DbRequest", "kind": "accept", "hex": "811185000501a3617070028200a57573657273018200910001c20332049192a46d61696ec41000000000000000000000000000000000", "variant": "create_cursor"},
+  {"name": "cursor-page-root", "family": "root", "type": "DbResponse", "kind": "accept", "hex": "811683002a0181019002c2", "variant": "cursor_page"},
+  {"name": "record-root", "family": "root", "type": "DbResponse", "kind": "accept", "hex": "811b810081168100c40581c4010101", "variant": "record"},
+  {
+    "name": "reject-add-schema-rule-unknown-member-id",
+    "family": "admin",
+    "type": "AddSchemaRuleOp",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "8400a17401a46d61696e028400910101a6737472696e6703c30a0203c0"
+  },
+  {"name": "reject-create-table-unknown-member-id", "family": "admin", "type": "CreateTableOp", "kind": "reject", "error": "decode", "hex": "8200a17405c0"},
+  {"name": "reject-set-table-schema-unknown-member-id", "family": "admin", "type": "SetTableSchemaOp", "kind": "reject", "error": "decode", "hex": "8400a17401a46d61696e029004c0"},
+  {"name": "reject-create-cursor-two-entry-root", "family": "root", "type": "DbRequest", "kind": "reject", "error": "multiple-entries", "hex": "821185000501a3617070028200a57573657273018200910001c20332049192a46d61696ec4100000000000000000000000000000000000c0"},
+  {"name": "reject-record-nil-payload", "family": "root", "type": "DbResponse", "kind": "reject", "error": "decode", "hex": "811bc0"},
+  {"name": "select-all", "family": "Select", "type": "Select", "kind": "accept", "hex": "8200910001c2"},
+  {"name": "select-field-alias-distinct", "family": "Select", "type": "Select", "kind": "accept", "hex": "820091810182009101010001c3"},
+  {"name": "temporal-latest", "family": "Temporal", "type": "Temporal", "kind": "accept", "hex": "00"},
+  {"name": "at-timestamp-zero", "family": "At", "type": "At", "kind": "accept", "hex": "810100"},
+  {"name": "at-version-zero", "family": "At", "type": "At", "kind": "accept", "hex": "810000"},
+  {"name": "queryrecord-direct-int-seven", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "07"},
+  {"name": "queryrecord-direct-null", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "c0"},
+  {"name": "queryrecord-direct-str-x", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "a178"},
+  {"name": "queryrecord-direct-f64-two", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "cb4000000000000000"},
+  {"name": "queryrecord-direct-list-null", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "91c0"},
+  {"name": "queryrecord-direct-map-a-one", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81a16101"},
+  {"name": "queryrecord-inserted-map-b-seven", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81a16207"},
+  {"name": "queryrecord-inserted-id-map-b-seven", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "82a35f6964b031313131313131313131313131313131a16207"},
+  {"name": "queryrecord-bin-idbytes", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "c4020102"},
+  {"name": "queryrecord-reject-nan", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "cb7ff8000000000000"},
+  {"name": "queryrecord-reject-infinity", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "cb7ff0000000000000"},
+  {"name": "queryrecord-reject-negative-infinity", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "cbfff0000000000000"},
+  {"name": "queryrecord-typed-apply-result","family": "QueryRecord","type": "QueryRecord","kind": "accept","hex": "810587000101a16d020303dc0020000000000000000000000000000000000000000000000000000000000000000004a76170706c69656405050609"},
+  {"name": "queryrecord-typed-plan-result","family": "QueryRecord","type": "QueryRecord","kind": "accept","hex": "8106860001018400a0010002a0030102dc002000000000000000000000000000000000000000000000000000000000000000000382010002dc002000000000000000000000000000000000000000000000000000000000000000000490069101"},
+  {"name": "queryrecord-typed-status-result","family": "QueryRecord","type": "QueryRecord","kind": "accept","hex": "8107850001018100b031313131313131313131313131313131030005040800"},
+  {"name": "typed-reply-status-error","family": "QueryRecord","type": "QueryRecord","kind": "accept","hex": "8107860001018100b0313131313131313131313131313131310300050407030800"},
+  {"name": "queryrecord-reject-reserved-id-3","family": "QueryRecord","type": "QueryRecord","kind": "reject","error": "invalid-identifier","hex": "8103c0"},
+  {"name": "queryrecord-reject-unknown-id-8","family": "QueryRecord","type": "QueryRecord","kind": "reject","error": "decode","hex": "8108c0"},
+  {"name": "queryrecord-reject-typed-plan-empty-map","family": "QueryRecord","type": "QueryRecord","kind": "reject","error": "decode","hex": "810680"},
+  {
+    "name": "subresultvalue-reject-incomplete-grant",
+    "family": "SubscriptionResultValue",
+    "type": "SubscriptionResultValue",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "81098200c30101"
+  },
+  {"name": "queryrecord-full-map-absent-id", "family": "QueryRecord", "type": "QueryRecord", "kind": "accept", "hex": "81168100c40581c4010101"},
+  {"name": "queryrecord-full-map-present-id", "family": "QueryRecord", "type": "QueryRecord", "kind": "accept", "hex": "81168200c40581c401010101b031313131313131313131313131313131"},
+  {"name": "queryrecord-projection-absent-slot", "family": "QueryRecord", "type": "QueryRecord", "kind": "accept", "hex": "8117810080"},
+  {"name": "queryrecord-projection-present-nil", "family": "QueryRecord", "type": "QueryRecord", "kind": "accept", "hex": "811781008100c0"},
+  {"name": "queryrecord-projection-present-id", "family": "QueryRecord", "type": "QueryRecord", "kind": "accept", "hex": "8117820081000701b031313131313131313131313131313131"},
+  {"name": "queryrecord-projection-nested-reflective-key", "family": "QueryRecord", "type": "QueryRecord", "kind": "accept", "hex": "81178100810091c70302920101"},
+  {"name": "queryrecord-result-scalar-absent-id", "family": "QueryRecord", "type": "QueryRecord", "kind": "accept", "hex": "8118810007"},
+  {"name": "queryrecord-result-scalar-present-id", "family": "QueryRecord", "type": "QueryRecord", "kind": "accept", "hex": "811882000701b031313131313131313131313131313131"},
+  {"name": "queryrecord-result-nested-reflective-key", "family": "QueryRecord", "type": "QueryRecord", "kind": "accept", "hex": "8118810091c70302920101"},
+  {"name": "queryrecord-result-binary-scalar", "family": "QueryRecord", "type": "QueryRecord", "kind": "accept", "hex": "81188100c4020102"},
+  {"name": "queryrecord-reject-full-unknown-member", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "8116820000c40481c4010102c0"},
+  {"name": "queryrecord-reject-full-duplicate-member", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "8116820000c40481c4010100c40481c40101"},
+  {"name": "queryrecord-reject-full-named-slot", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81168100c40481a17801"},
+  {"name": "queryrecord-reject-projection-unknown-member", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81168200008002c0"},
+  {"name": "queryrecord-reject-projection-duplicate-member", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "8116820000800080"},
+  {"name": "queryrecord-reject-result-unknown-member", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "811882000702c0"},
+  {"name": "queryrecord-reject-result-duplicate-member", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81188200070008"},
+  {"name": "queryrecord-reject-result-trailing", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "811881000707"},
+  {"name": "queryrecord-reject-tag24-binary-map-row", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "8118810081c4010101"},
+  {"name": "queryrecord-reject-tag22-raw-bin-value", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81168100c4020102"},
+  {"name": "queryrecord-reject-tag23-bin-value", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81178100c4020102"},
+  {"name": "queryrecord-reject-named-tag22", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81a232328100c40481c40101"},
+  {"name": "queryrecord-reject-named-tag23", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81a23233810080"},
+  {"name": "queryrecord-reject-named-tag24", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81a23234810007"},
+  {"name": "queryrecord-reject-raw-outer-bin", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "c40100"},
+  {"name": "queryrecord-reject-direct-trailing", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "0707"},
+  {"name": "queryrecord-reject-duplicate-outer-entry", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "8216801680"},
+  {"name": "queryrecord-reject-full-bin-trailing", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81168100c40481c40101c0"},
+  {"name": "queryrecord-reject-full-bin-non-map", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81168100c40101"},
+  {"name": "queryrecord-reject-result-map", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "81188100810007"},
+  {"name": "queryrecord-reject-projection-scalar", "family": "QueryRecord", "type": "QueryRecord", "kind": "reject", "error": "decode", "hex": "8117810007"},
+  {"name": "session-envelope-request", "family": "session-envelope", "type": "RequestEnvelope", "kind": "accept", "hex": "9400c420000000000000000000000000000000000000000000000000000000000000000007c402aabb"},
+  {"name": "session-envelope-response", "family": "session-envelope", "type": "ResponseEnvelope", "kind": "accept", "hex": "930107c402aabb"},
+  {"name": "session-envelope-error", "family": "session-envelope", "type": "ErrorEnvelope", "kind": "accept", "hex": "9302c0af696e76616c69645f72657175657374"},
+  {"name": "session-envelope-push-ready", "family": "session-envelope", "type": "PushEnvelope", "kind": "accept", "hex": "920383000301010202"},
+  {"name": "subresultvalue-grant-active","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "accept","hex": "81098300c301010207"},
+  {
+    "name": "subresultvalue-grant-cap-refusal",
+    "family": "SubscriptionResultValue",
+    "type": "SubscriptionResultValue",
+    "kind": "accept",
+    "hex": "81098300c301010381000a"
+  },
+  {
+    "name": "subresultvalue-grant-active-max-count",
+    "family": "SubscriptionResultValue",
+    "type": "SubscriptionResultValue",
+    "kind": "accept",
+    "hex": "81098300c301cfffffffffffffffff0207"
+  },
+  {
+    "name": "subresultvalue-grant-cap-refusal-max-count",
+    "family": "SubscriptionResultValue",
+    "type": "SubscriptionResultValue",
+    "kind": "accept",
+    "hex": "81098300c301cfffffffffffffffff0381000a"
+  },
+  {"name": "subresultvalue-unsubscribe-seven","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "accept","hex": "810a8200c30107"},
+  {"name": "subresultvalue-unsubscribe-max","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "accept","hex": "810a8200c301cfffffffffffffffff"},
+  {
+    "name": "subscribe-grant-reject-incomplete",
+    "family": "SubscribeGrant",
+    "type": "SubscribeGrant",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "8200c30101"
+  },
+  {
+    "name": "subscribe-grant-active-max-count",
+    "family": "SubscribeGrant",
+    "type": "SubscribeGrant",
+    "kind": "accept",
+    "hex": "8300c301cfffffffffffffffff0207"
+  },
+  {
+    "name": "subscribe-grant-refusal-max-count",
+    "family": "SubscribeGrant",
+    "type": "SubscribeGrant",
+    "kind": "accept",
+    "hex": "8300c301cfffffffffffffffff0381000a"
+  },
+  {"name": "subscribe-grant-active","family": "SubscribeGrant","type": "SubscribeGrant","kind": "accept","hex": "8300c301010207"},
+  {
+    "name": "subscribe-grant-cap-refusal",
+    "family": "SubscribeGrant",
+    "type": "SubscribeGrant",
+    "kind": "accept",
+    "hex": "8300c301010381000a"
+  },
+  {
+    "name": "subscribe-grant-cap-refusal-named-rejected",
+    "family": "SubscribeGrant",
+    "type": "SubscribeGrant",
+    "kind": "reject",
+    "hex": "8300c3010103d92d737562736372697074696f6e206c696d697420726561636865642028312070657220636f6e6e656374696f6e29",
+    "error": "decode"
+  },
+  {"name": "unsubscribe-grant-seven","family": "UnsubscribeGrant","type": "UnsubscribeGrant","kind": "accept","hex": "8200c30107"},
+  {"name": "unsubscribe-grant-max","family": "UnsubscribeGrant","type": "UnsubscribeGrant","kind": "accept","hex": "8200c301cfffffffffffffffff"},
+  {
+    "name": "subdata-live-records",
+    "family": "SubscriptionData",
+    "type": "SubscriptionData",
+    "kind": "accept",
+    "hex": "81008600a57573657273010002a16b032a04070500"
+  },
+  {
+    "name": "subdata-live-records-absent-value",
+    "family": "SubscriptionData",
+    "type": "SubscriptionData",
+    "kind": "accept",
+    "hex": "81008500a57573657273010002a16b04030500"
+  },
+  {
+    "name": "subdata-live-records-present-nil",
+    "family": "SubscriptionData",
+    "type": "SubscriptionData",
+    "kind": "accept",
+    "hex": "81008600a57573657273010002a16b03c004070500"
+  },
+  {
+    "name": "subdata-keys-delete",
+    "family": "SubscriptionData",
+    "type": "SubscriptionData",
+    "kind": "accept",
+    "hex": "81018500a57573657273010102a16b03090400"
+  },
+  {
+    "name": "subdata-snapshot-records",
+    "family": "SubscriptionData",
+    "type": "SubscriptionData",
+    "kind": "accept",
+    "hex": "81008600a57573657273010002a16b0381c40101a16b04000500"
+  },
+  {
+    "name": "subdata-snapshot-keys",
+    "family": "SubscriptionData",
+    "type": "SubscriptionData",
+    "kind": "accept",
+    "hex": "81018500a57573657273010002a16b03000400"
+  },
+  {
+    "name": "subdata-live-records-source-ordinal-two",
+    "family": "SubscriptionData",
+    "type": "SubscriptionData",
+    "kind": "accept",
+    "hex": "81008600a57573657273010002a16b032a04070502"
+  },
+  {
+    "name": "subdata-record-source-ordinal-required",
+    "family": "SubscriptionData",
+    "type": "SubscriptionData",
+    "kind": "reject",
+    "hex": "81008500a57573657273010002a16b032a0407",
+    "error": "decode"
+  },
+  {
+    "name": "subdata-keys-delete-source-ordinal-two",
+    "family": "SubscriptionData",
+    "type": "SubscriptionData",
+    "kind": "accept",
+    "hex": "81018500a57573657273010102a16b03090402"
+  },
+  {"name": "subdata-reactive-success-minimal","family": "SubscriptionData","type": "SubscriptionData","kind": "accept","hex": "8102840007018002900405"},
+  {
+    "name": "subdata-reactive-error",
+    "family": "SubscriptionData",
+    "type": "SubscriptionData",
+    "kind": "accept",
+    "hex": "8103810081000a"
+  },
+  {
+    "name": "subscriptionrecord-live-put",
+    "family": "SubscriptionRecord",
+    "type": "SubscriptionRecord",
+    "kind": "accept",
+    "hex": "8600a57573657273010002a16b032a04070500"
+  },
+  {
+    "name": "subscriptionkeyrecord-delete",
+    "family": "SubscriptionKeyRecord",
+    "type": "SubscriptionKeyRecord",
+    "kind": "accept",
+    "hex": "8500a57573657273010102a16b03090400"
+  },
+  {
+    "name": "reactiveerror-x",
+    "family": "ReactiveError",
+    "type": "ReactiveError",
+    "kind": "accept",
+    "hex": "810081000a"
+  },
+  {"name": "subpush-event","family": "SubscriptionPush","type": "SubscriptionPush","kind": "accept","hex": "8400000101020203c403010203"},
+  {"name": "subpush-gap-at","family": "SubscriptionPush","type": "SubscriptionPush","kind": "accept","hex": "840001010102640432"},
+  {"name": "subpush-gap-unknown-at","family": "SubscriptionPush","type": "SubscriptionPush","kind": "accept","hex": "83000101010264"},
+  {"name": "subpush-slow-consumer","family": "SubscriptionPush","type": "SubscriptionPush","kind": "accept","hex": "83000201010202"},
+  {"name": "subpush-ready","family": "SubscriptionPush","type": "SubscriptionPush","kind": "accept","hex": "83000301010202"},
+  {"name": "subpush-closed","family": "SubscriptionPush","type": "SubscriptionPush","kind": "accept","hex": "83000401010202"},
+  {"name": "subpush-reject-unknown-kind","family": "SubscriptionPush","type": "SubscriptionPush","kind": "reject","error": "decode","hex": "83000501010202"},
+  {"name": "subpush-reject-duplicate-sub-missing-seq","family": "SubscriptionPush","type": "SubscriptionPush","kind": "reject","error": "decode","hex": "83000301010102"},
+  {"name": "subpush-reject-trailing-byte","family": "SubscriptionPush","type": "SubscriptionPush","kind": "reject","error": "decode","hex": "8300030101020200"},
+  {"name": "subpush-reject-data-on-closed","family": "SubscriptionPush","type": "SubscriptionPush","kind": "reject","error": "decode","hex": "8300040101020203c403010203"},
+  {"name": "subpush-reject-gap-field-on-event","family": "SubscriptionPush","type": "SubscriptionPush","kind": "reject","error": "decode","hex": "8500000101020203c4030102030432"},
+  {"name": "subpush-reject-event-data-array","family": "SubscriptionPush","type": "SubscriptionPush","kind": "reject","error": "decode","hex": "8400000101020293010203"},
+  {"name": "subpush-reject-absent-event-data","family": "SubscriptionPush","type": "SubscriptionPush","kind": "reject","error": "decode","hex": "83000001010202"},
+  {"name": "subpush-reject-nil-gap-at","family": "SubscriptionPush","type": "SubscriptionPush","kind": "reject","error": "decode","hex": "8400010101026404c0"},
+  {"name": "subpush-reject-nil-data-bin","family": "SubscriptionPush","type": "SubscriptionPush","kind": "reject","error": "decode","hex": "8400000101020203c0"},
+  {"name": "subdata-reject-grant-tag","family": "SubscriptionData","type": "SubscriptionData","kind": "reject","error": "decode","hex": "81098200c30101"},
+  {"name": "subdata-live-keys-commit-42","family": "SubscriptionData","type": "SubscriptionData","kind": "accept","hex": "81018500a57573657273010102a16b032a0409"},
+  {"name": "subdata-reject-bad-op-tag","family": "SubscriptionData","type": "SubscriptionData","kind": "reject","error": "decode","hex": "81008500a57573657273010202a16b032a0407"},
+  {"name": "subdata-reject-db-root-reactive","family": "SubscriptionData","type": "SubscriptionData","kind": "reject","error": "decode","hex": "810281038100840007018002900405"},
+  {"name": "subdata-reject-depth-over-256","family": "SubscriptionData","type": "SubscriptionData","kind": "reject","error": "decode","hex": "81008600a174010002a16b0391919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191919191910004010501"},
+  {"name": "subresultvalue-reject-record-id-tag","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "reject","error": "decode","hex": "81088200c30101"},
+  {"name": "subresultvalue-reject-reserved-id-3","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "reject","error": "decode","hex": "81038200c30101"},
+  {"name": "subresultvalue-reject-second-entry","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "reject","error": "decode","hex": "82098200c301010a8200c30107"},
+  {"name": "subresultvalue-reject-false-marker","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "reject","error": "decode","hex": "81098200c20101"},
+  {"name": "subresultvalue-reject-sub-and-error","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "reject","error": "decode","hex": "81098400c30101020703a178"},
+  {"name": "subresultvalue-reject-missing-sub-id","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "reject","error": "decode","hex": "810a8100c3"},
+  {"name": "subresultvalue-reject-duplicate-field","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "reject","error": "decode","hex": "81098300c3010000c3"},
+  {"name": "subresultvalue-reject-signed-sub-id","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "reject","error": "decode","hex": "810a8200c301d007"},
+  {"name": "subresultvalue-reject-named-substitute","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "reject","error": "decode","hex": "82b2737562736372697074696f6e5f6772616e74c3ad736f75726365735f636f756e7401"},
+  {"name": "subresultvalue-reject-scalar-payload","family": "SubscriptionResultValue","type": "SubscriptionResultValue","kind": "reject","error": "decode","hex": "81090285"},
+  {"name":"typed-reply-list-subscriptions-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"810b8100918800a17301a17502a17003a1660401050106918200a16401a17207a6616374697665"},
+  {"name":"typed-reply-list-subscriptions-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810b8200918800a17301a17502a17003a1660401050106918200a16401a17207a661637469766500918800a17301a17502a17003a1660401050106918200a16401a17207a6616374697665"},
+  {"name":"typed-reply-list-subscriptions-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810b8200918800a17301a17502a17003a1660401050106918200a16401a17207a66163746976650900"},
+  {"name":"typed-reply-list-subscriptions-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810b8100918800a17301a17502a17003a1660401050106918200a16401a17207a661637469766500"},
+  {"name":"typed-reply-list-subscriptions-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810b810005"},
+  {"name":"typed-reply-list-publications-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"810c8100918200a17001918100a164"},
+  {"name":"typed-reply-list-publications-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810c8200918200a17001918100a16400918200a17001918100a164"},
+  {"name":"typed-reply-list-publications-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810c8200918200a17001918100a1640900"},
+  {"name":"typed-reply-list-publications-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810c8100918200a17001918100a16400"},
+  {"name":"typed-reply-list-publications-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810c810005"},
+  {"name":"typed-reply-repo-receipt-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"810f820000018500a17201a16402a6656e67696e650484000001cd10000200030005c0"},
+  {"name":"typed-reply-repo-receipt-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810f830000018500a17201a16402a6656e67696e650484000001cd10000200030005c00000"},
+  {"name":"typed-reply-repo-receipt-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810f830000018500a17201a16402a6656e67696e650484000001cd10000200030005c00900"},
+  {"name":"typed-reply-repo-receipt-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810f820000018500a17201a16402a6656e67696e650484000001cd10000200030005c000"},
+  {"name":"typed-reply-repo-receipt-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"810f8200070180"},
+  {"name":"typed-reply-access-tree-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81108200000183008600a4726f6f7401a4726f6f74020006cd01ff07c3089001918600a16601a866756e6374696f6e020006cd01ff07c209c30282009182000101a5616c6963650190"},
+  {"name":"typed-reply-access-tree-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81108300000183008600a4726f6f7401a4726f6f74020006cd01ff07c3089001918600a16601a866756e6374696f6e020006cd01ff07c209c30282009182000101a5616c69636501900000"},
+  {"name":"typed-reply-access-tree-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81108300000183008600a4726f6f7401a4726f6f74020006cd01ff07c3089001918600a16601a866756e6374696f6e020006cd01ff07c209c30282009182000101a5616c69636501900900"},
+  {"name":"typed-reply-access-tree-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81108200000183008600a4726f6f7401a4726f6f74020006cd01ff07c3089001918600a16601a866756e6374696f6e020006cd01ff07c209c30282009182000101a5616c696365019000"},
+  {"name":"typed-reply-access-tree-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81108200000100"},
+  {"name":"typed-reply-function-validator-receipt-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"8111820000018500a16601a47761736d0600078400010102020303030882000101a46f6f7073"},
+  {"name":"typed-reply-function-validator-receipt-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"8111830000018500a16601a47761736d0600078400010102020303030882000101a46f6f70730000"},
+  {"name":"typed-reply-function-validator-receipt-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"8111830000018500a16601a47761736d0600078400010102020303030882000101a46f6f70730900"},
+  {"name":"typed-reply-function-validator-receipt-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"8111820000018500a16601a47761736d0600078400010102020303030882000101a46f6f707300"},
+  {"name":"typed-reply-function-validator-receipt-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81118200090180"},
+  {"name":"typed-reply-buffer-config-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811484008400cd0400010203030404010102a17403a172"},
+  {"name":"typed-reply-buffer-config-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811485008400cd0400010203030404010102a17403a172008400cd0400010203030404"},
+  {"name":"typed-reply-buffer-config-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811485008400cd0400010203030404010102a17403a1720900"},
+  {"name":"typed-reply-buffer-config-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811484008400cd0400010203030404010102a17403a17200"},
+  {"name":"typed-reply-buffer-config-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81148400a178010002a17403a172"},
+  {"name":"typed-reply-list-directory-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811a82000401918300a5616c696365010702c3"},
+  {"name":"typed-reply-list-directory-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811a83000401918300a5616c696365010702c30004"},
+  {"name":"typed-reply-list-directory-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811a83000401918300a5616c696365010702c30900"},
+  {"name":"typed-reply-list-directory-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811a82000401918300a5616c696365010702c300"},
+  {"name":"typed-reply-list-directory-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811a8200000190"},
+  {"name":"typed-reply-access-chmod-ack-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81108200010182008102810093a26462a46d61696ea5757365727301cd01e8"},
+  {"name":"typed-reply-access-chmod-ack-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81108300010182008102810093a26462a46d61696ea5757365727301cd01e80001"},
+  {"name":"typed-reply-access-chmod-ack-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81108300010182008102810093a26462a46d61696ea5757365727301cd01e80900"},
+  {"name":"typed-reply-access-chmod-ack-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81108200010182008102810093a26462a46d61696ea5757365727301cd01e800"},
+  {"name":"typed-reply-access-chmod-ack-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81108200010100"},
+  {"name":"typed-reply-access-chown-ack-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811082000201820081008100a26462012a"},
+  {"name":"typed-reply-access-chown-ack-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811083000201820081008100a26462012a0002"},
+  {"name":"typed-reply-access-chown-ack-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811083000201820081008100a26462012a0900"},
+  {"name":"typed-reply-access-chown-ack-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811082000201820081008100a26462012a00"},
+  {"name":"typed-reply-access-chown-ack-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81108200020100"},
+  {"name":"typed-reply-access-chgrp-ack-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811082000301820081038100a1660103"},
+  {"name":"typed-reply-access-chgrp-ack-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811083000301820081038100a16601030003"},
+  {"name":"typed-reply-access-chgrp-ack-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811083000301820081038100a16601030900"},
+  {"name":"typed-reply-access-chgrp-ack-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811082000301820081038100a166010300"},
+  {"name":"typed-reply-access-chgrp-ack-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81108200030100"},
+  {"name":"typed-reply-backup-start-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811b820000018200a46f622d3101a82f6261636b757073"},
+  {"name":"typed-reply-backup-start-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b830000018200a46f622d3101a82f6261636b7570730000"},
+  {"name":"typed-reply-backup-start-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b830000018200a46f622d3101a82f6261636b7570730900"},
+  {"name":"typed-reply-backup-start-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b820000018200a46f622d3101a82f6261636b75707300"},
+  {"name":"typed-reply-backup-start-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b8200000100"},
+  {"name":"typed-reply-backup-status-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811b820001018c00a46f622d3101a82f6261636b75707302aa2f6261636b7570732f6403a331323304c305c206a448617368078300a44861736802a331323303918300a46d61696e010a02020891a3746d7009030a010bc0"},
+  {"name":"typed-reply-backup-status-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b830001018c00a46f622d3101a82f6261636b75707302aa2f6261636b7570732f6403a331323304c305c206a448617368078300a44861736802a331323303918300a46d61696e010a02020891a3746d7009030a010bc00001"},
+  {"name":"typed-reply-backup-status-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b830001018c00a46f622d3101a82f6261636b75707302aa2f6261636b7570732f6403a331323304c305c206a448617368078300a44861736802a331323303918300a46d61696e010a02020891a3746d7009030a010bc00900"},
+  {"name":"typed-reply-backup-status-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b820001018c00a46f622d3101a82f6261636b75707302aa2f6261636b7570732f6403a331323304c305c206a448617368078300a44861736802a331323303918300a46d61696e010a02020891a3746d7009030a010bc000"},
+  {"name":"typed-reply-backup-status-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b8200010100"},
+  {"name":"typed-reply-backup-cancel-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811b820002018100c3"},
+  {"name":"typed-reply-backup-cancel-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b830002018100c30002"},
+  {"name":"typed-reply-backup-cancel-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b830002018100c30900"},
+  {"name":"typed-reply-backup-cancel-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b820002018100c300"},
+  {"name":"typed-reply-backup-cancel-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811b8200020100"},
+  {"name":"typed-reply-access-chgrp-ack-clear","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811082000301820081038100a16601c0"},
+  {"name":"typed-reply-backup-status-absent","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811b820001018a00a46f622d3101a82f6261636b75707303a331323304c205c206a449646c65078300a449646c6502a1300390089009000a00"},
+  {"name":"typed-reply-backup-status-explicit-nil","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811b820001018d00a46f622d3101a82f6261636b75707302c003a331323304c305c206a449646c65078300a449646c6502a1300390089009000a000bc00cc0"},
+  {"name":"dbrequest-list-auth-keys-user","family":"root","type":"DbRequest","kind":"accept","variant":"list_auth_keys","hex":"811c8100a5616c696365"},
+  {"name":"dbrequest-list-auth-keys-self","family":"root","type":"DbRequest","kind":"accept","variant":"list_auth_keys","hex":"811c8100c0"},
+  {"name":"dbrequest-begin-auth-key-enrollment-self","family":"root","type":"DbRequest","kind":"accept","variant":"begin_auth_key_enrollment","hex":"811d8400c0010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a36c6162"},
+  {"name":"dbrequest-begin-auth-key-enrollment-user","family":"root","type":"DbRequest","kind":"accept","variant":"begin_auth_key_enrollment","hex":"811d8400a3626f62010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a36c6162"},
+  {"name":"dbrequest-add-auth-key-user","family":"root","type":"DbRequest","kind":"accept","variant":"add_auth_key","hex":"811e8400a56361726f6c01a463682d3102c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003c4400102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"},
+  {"name":"dbrequest-add-auth-key-self","family":"root","type":"DbRequest","kind":"accept","variant":"add_auth_key","hex":"811e8400c001a463682d3102c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003c4400102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"},
+  {"name":"dbrequest-revoke-auth-key-self","family":"root","type":"DbRequest","kind":"accept","variant":"revoke_auth_key","hex":"811f8200c001a36b2d31"},
+  {"name":"dbrequest-revoke-auth-key-user","family":"root","type":"DbRequest","kind":"accept","variant":"revoke_auth_key","hex":"811f8200a46461766501a36b2d31"},
+  {"name":"dbresponse-auth-keys-listed","family":"root","type":"DbResponse","kind":"accept","variant":"auth_keys_listed","hex":"811c8100928800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c007048800a36b2d32010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806cd270f0704"},
+  {"name":"dbresponse-auth-key-enrollment-challenge","family":"root","type":"DbResponse","kind":"accept","variant":"auth_key_enrollment_challenge","hex":"811d8300a463682d3101c40307080902cd1388"},
+  {"name":"dbresponse-auth-key-added","family":"root","type":"DbResponse","kind":"accept","variant":"auth_key_added","hex":"811e81008800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c00704"},
+  {"name":"dbresponse-auth-key-revoked","family":"root","type":"DbResponse","kind":"accept","variant":"auth_key_revoked","hex":"811f8100a36b2d31"},
+  {"name":"dbrequest-reject-revoke-auth-key-missing-kid","family":"root","type":"DbRequest","kind":"reject","error":"decode","hex":"811f8100c0"},
+  {"name":"dbrequest-reject-begin-auth-key-enrollment-unknown-algorithm","family":"root","type":"DbRequest","kind":"reject","error":"decode","hex":"811d8400c0010502c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a36c6162"},
+  {"name":"dbresponse-reject-auth-key-added-nil-key","family":"root","type":"DbResponse","kind":"reject","error":"decode","hex":"811e8100c0"},
+  {"name":"dbresponse-reject-auth-key-revoked-wrong-kid-type","family":"root","type":"DbResponse","kind":"reject","error":"decode","hex":"811f810005"},
+  {"name":"typed-reply-export-start-receipt","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81008100a56578702d31"},
+  {"name":"typed-reply-export-status-receipt","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81018600a56578702d310103020203cd012c04ce0001117005aa6578702d312e64756d70"},
+  {"name":"typed-reply-export-status-failed-receipt","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81018600a56578702d3101040200030004000602"},
+  {"name":"typed-reply-export-cancel-receipt","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81028100c3"},
+  {"name":"typed-reply-changes-since-events","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"810484000701938600a46d61696e01080209030004cf17979cfe362a000005928400a5757365727301c40201020200039205ccc88400a5757365727301c40103020103c08600a46d61696e010a020b0381012a040c05908600a46d61696e010d020e038102cfffffffffffffffff040f059002c0030f"},
+  {"name":"typed-reply-migration-plan-operations","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"8106890001018400a26d31010102a56669727374030102dc0020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0382010002dc0020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0492840000010102a56974656d73030a850001010702a56974656d730491a1660591a26462050a0691010792000408c3"},
+  {"name":"typed-reply-migration-status-in-doubt","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"8107890001018100b5384466626a584c746837415076743371515067746602a26d31030104dc0020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0500068600a26d3201020200030304a8696e5f646f7562740581003d080309918300a26d31010102dc0020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"},
+  {"name":"typed-reply-describe-table-full","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81198b00a17401a46d61696e02918300910101a6737472696e6703c3030204918300a16901c202a5627472656505918200a17601cd03e806810164078400ce0010000001cd01f403cd07d0046408a5616c69636509a573746166660acd01c0"},
+  {"name":"typed-reply-dictionary-dump-receipt","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811584003c01c410000102030405060708090a0b0c0d0e0f020203929201a269649202a46e616d65"},
+  {"name":"typed-reply-repo-alter-durability","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"810f820001018300a46d61696e01c3028200010200"},
+  {"name":"typed-reply-list-validators","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"8111820001018200918200a17601cd03e801a174"},
+  {"name":"typed-reply-list-directory-functions","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811a82000501918200a2666e01a47761736d"},
+  {"name":"typed-reply-list-directory-validators","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811a82000601918400a369643101a17602a47761736d0391a66d61696e2f74"},
+  {"name":"typed-reply-list-directory-function-folders","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811a8200070192a773637269707473ad736372697074732f6461696c79"},
+  {"name":"queryrecord-full-row-id-with-i-and-o","family":"QueryRecord","type":"QueryRecord","kind":"accept","hex":"81168200c40a82c40101fbc40102a17801b53843326b437a734232664a79394d695a6f73316d53"},
+  {"name":"dbresponse-activity-page-request-row","family":"root","type":"DbResponse","kind":"accept","hex":"810b8100810091810186000502a16103a361707004a47265616405040609","variant":"activity_page"},
+  {"name":"dbresponse-batch-result-members","family":"root","type":"DbResponse","kind":"accept","hex":"8103810084000701810087019181168200c40581c401010101b53843326b437a734232664a79394d695a6f73316d53028400c00103020103090383000104c305c207910408918200a17401b53843326b437a734232664a79394d695a6f73316d5309b53843326b437a734232664a79394d695a6f73316d530a810181006402919100040c","variant":"batch"},
+  {"name":"dbresponse-tx-batch-empty","family":"root","type":"DbResponse","kind":"accept","hex":"81108100840000018002900400","variant":"tx_batch"},
+  {"name":"dbresponse-repl-error","family":"root","type":"DbResponse","kind":"accept","hex":"81138102820001010a","variant":"repl"},
+  {"name":"dbrequest-logout-own","family":"root","type":"DbRequest","kind":"accept","variant":"logout","hex":"81208100c2"},
+  {"name":"dbrequest-logout-all","family":"root","type":"DbRequest","kind":"accept","variant":"logout","hex":"81208100c3"},
+  {"name":"dbrequest-kick-sessions-all","family":"root","type":"DbRequest","kind":"accept","variant":"kick_sessions","hex":"81218300a3626f6201c002c0"},
+  {"name":"dbrequest-kick-sessions-one","family":"root","type":"DbRequest","kind":"accept","variant":"kick_sessions","hex":"81218300a5616c696365010702a23030"},
+  {"name":"dbresponse-sessions-ended","family":"root","type":"DbResponse","kind":"accept","variant":"sessions_ended","hex":"8120810002"},
+  {"name":"dbrequest-reject-logout-nil-choice","family":"root","type":"DbRequest","kind":"reject","error":"decode","hex":"81208100c0"},
+  {"name":"dbrequest-open-rest-session","family":"root","type":"DbRequest","kind":"accept","variant":"open_rest_session","hex":"81228100b364622e6578616d706c652e636f6d3a38343433"},
+  {"name":"dbrequest-issue-rest-nonces","family":"root","type":"DbRequest","kind":"accept","variant":"issue_rest_nonces","hex":"8123810004"},
+  {"name":"dbresponse-rest-session-opened","family":"root","type":"DbResponse","kind":"accept","variant":"rest_session_opened","hex":"81218500c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20010202c4202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4003c4204142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6004cd1388"},
+  {"name":"dbresponse-rest-nonces-issued","family":"root","type":"DbResponse","kind":"accept","variant":"rest_nonces_issued","hex":"81228200c4400102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4001cd7530"},
+  {"name":"dbrequest-reject-issue-rest-nonces-wrong-count-type","family":"root","type":"DbRequest","kind":"reject","error":"decode","hex":"81238100a134"},
+  {"name":"dbresponse-reject-rest-nonces-issued-wrong-nonces-type","family":"root","type":"DbResponse","kind":"reject","error":"decode","hex":"81228200050105"}
+]

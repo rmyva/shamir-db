@@ -2,7 +2,7 @@
 
 # V6.1 — Node e2e полного стека: tests/e2e/tests/18-vectors.test.js
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #413:
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #413:
 > написать e2e-тест ПОЛНОГО стека (Node-клиент → WS/TCP → сервер → engine →
 > HNSW) для всех новых векторных возможностей кампании. Существующий каркас:
 > `tests/e2e/` (runner `e2e.test.js`, helpers, tests/01..17). Образец

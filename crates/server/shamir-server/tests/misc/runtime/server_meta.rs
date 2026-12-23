@@ -199,6 +199,68 @@ fn finalize_identity_rotation_clears_previous() {
     assert!(final_identity.rotation_until_ns().is_none());
 }
 
+#[test]
+fn persisted_identity_rotation_rehydrates_and_clears_signed_proof() {
+    let (_dir, path) = tmp_path();
+    let store = ServerMetaStore::open_or_init(&path).expect("init");
+    let previous_seed = store
+        .current_identity_seed()
+        .expect("initial identity seed");
+    let current_seed = [0x6du8; 32];
+    let transition_until_ns = 1_800_000_000_000_000_000u64;
+    let new_version = 1;
+
+    store
+        .store_identity_after_rotate(
+            current_seed,
+            previous_seed,
+            transition_until_ns,
+            new_version,
+        )
+        .expect("persist rotated identity");
+    drop(store);
+
+    // Rehydration must reconstruct the signed challenge proof from persisted
+    // seeds, not merely expose the previous/current keys.
+    let store = ServerMetaStore::open_or_init(&path).expect("reopen rotated identity");
+    let identity = store.identity_state().expect("rehydrated identity state");
+    let snapshot = identity.snapshot_at(transition_until_ns - 1);
+    assert!(snapshot.rotation_active);
+    assert_eq!(snapshot.key_version, new_version);
+    let previous_pub = snapshot
+        .previous_signer
+        .as_ref()
+        .expect("previous signer during overlap")
+        .public_bytes();
+    let current_pub = snapshot.current_signer.public_bytes();
+    let proof_input = shamir_connect::common::rotation::build_rotation_proof_input(
+        &previous_pub,
+        &current_pub,
+        transition_until_ns,
+    );
+    let proof = snapshot
+        .rotation_proof
+        .expect("rehydrated challenge rotation proof");
+    assert!(
+        shamir_connect::common::crypto::ed25519_verify_strict(&previous_pub, &proof_input, &proof,),
+        "rehydrated proof must verify under persisted previous key"
+    );
+
+    store
+        .finalize_identity_rotation()
+        .expect("finalize persisted rotation");
+    drop(store);
+    let store = ServerMetaStore::open_or_init(&path).expect("reopen finalized identity");
+    let finalized = store.identity_state().expect("finalized identity state");
+    let finalized_snapshot = finalized.snapshot_at(transition_until_ns);
+    assert_eq!(finalized.current_version(), new_version);
+    assert!(finalized_snapshot.previous_signer.is_none());
+    assert!(
+        finalized_snapshot.rotation_proof.is_none(),
+        "finalization must clear proof in persisted state and after re-read"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Bootstrap consume
 // ---------------------------------------------------------------------------

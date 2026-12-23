@@ -5,31 +5,31 @@ use shamir_collections::TMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use super::super::online::manifest::BACKUP_META_FILE_NAME;
 
-use super::{ManifestFileEntry, MANIFEST_FILE_NAME};
+use super::{
+    list_strict, open_strict, resolve_source, BackupError, EntryKind, ManifestFileEntry, OutputDir,
+    MANIFEST_FILE_NAME,
+};
 
 // Mirrors offline.rs's hash-stream buffer.
 const COPY_STREAM_BUFFER_SIZE: usize = 1024 * 1024;
 
-/// Create the destination handle of one streamed copy. `fs::copy` carried the
-/// source permissions over; the streamed copy keeps that behaviour: on Unix the
-/// file is CREATED with the source's permission bits (so a private file is never
-/// briefly readable under the process umask) and the caller re-applies the
-/// exact permissions on the open handle after the bytes are written.
-pub(crate) fn create_copy_output(path: &Path, source: &fs::Permissions) -> io::Result<File> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(source.mode());
-    #[cfg(not(unix))]
-    let _ = source;
-    options.open(path)
+/// The permission bits a copy keeps: never set-uid, set-gid or sticky, which
+/// would lend the copier's account to whoever runs the file.
+#[cfg(unix)]
+pub(crate) fn plain_mode(source: fs::Permissions) -> fs::Permissions {
+    fs::Permissions::from_mode(source.mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn plain_mode(source: fs::Permissions) -> fs::Permissions {
+    source
 }
 
 /// Typed refusal of the RESTORE-side copy gate: the walk refuses any
@@ -52,13 +52,12 @@ pub(crate) enum CopyGateError {
     /// Manifest-relative slash-separated path only — never the staging root.
     UnmanifestedFile(String),
     /// A manifest-listed file's copied bytes differ from its verified entry
-    /// (size and/or sha256). Manifest-relative path only.
+    /// (size and/or sha256). Manifest-relative path only; what the refused
+    /// file holds, its size and hash, is not carried.
     ListedFileMismatch {
         path: String,
         expected_sha256: String,
         expected_size_bytes: u64,
-        actual_sha256: String,
-        actual_size_bytes: u64,
     },
 }
 
@@ -165,8 +164,6 @@ pub(crate) fn stream_copy(
                     path: rel.to_string(),
                     expected_sha256: entry.sha256.clone(),
                     expected_size_bytes: entry.size_bytes,
-                    actual_sha256,
-                    actual_size_bytes: n,
                 });
             }
         } else {
@@ -191,4 +188,159 @@ pub(crate) fn stream_copy(
         )));
     }
     Ok((n, actual_sha256))
+}
+
+/// A verification refusal for a restore: what kind it was, without the names,
+/// sizes or hashes of what was refused.
+pub(crate) fn describe_refusal(error: &BackupError) -> String {
+    let what = match error {
+        BackupError::Io(error) => return format!("io error ({})", error.kind()),
+        BackupError::ChecksumMismatch { .. } => "checksum mismatch",
+        BackupError::UnmanifestedFile(_) => "a file the manifest does not list",
+        BackupError::ManifestInvalid(_) => "the manifest is invalid",
+        BackupError::UnsafeManifestPath(_) => "unsafe manifest entry path",
+        BackupError::UnconfinedManifestPath(_) | BackupError::ManifestPathNotRegularFile(_) => {
+            "a manifest path is refused"
+        }
+        BackupError::DuplicateManifestEntry(_) => "duplicate manifest entry",
+        BackupError::CacheManifestPath(_) => "the manifest lists a cache path",
+        BackupError::NonCanonicalWalName { .. }
+        | BackupError::UndeclaredWalFile { .. }
+        | BackupError::WalFileUnmanifested(_)
+        | BackupError::WalFileOutsideDir { .. }
+        | BackupError::DuplicateWalDir { .. }
+        | BackupError::WalListingPathMismatch { .. } => "the wal listing is refused",
+        other => return other.to_string(),
+    };
+    what.to_string()
+}
+
+/// The copy of `backup` and of `restore`'s staging. The source and the existing
+/// destination `dst` are resolved once, and every name below them is opened or
+/// created through directory handles, following no link at any depth.
+///
+/// F-19 (#812): fsyncs `dst` once every entry this call added to it has been
+/// written (see the sync at the end of [`copy_tree`]) — so
+/// every directory the walk writes into, at every recursion level, gets its
+/// own directory-entry fsync, not just the top-level destination a caller
+/// passes in. Cache exclusion applies only to the root invocation; nested
+/// directories named `cache` remain ordinary user data.
+///
+/// `ledger` binds the walk to the verified manifest (round-2 finding 1):
+/// `Some` on the restore path (hash + entry comparison in the copy pass;
+/// unlisted regular files refuse), `None` on the backup path (backup WRITES
+/// the manifest after the walk — nothing to compare against, nothing may
+/// refuse).
+pub(crate) fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    bytes: &mut u64,
+    files: &mut u64,
+    exclude_cache: bool,
+    top_level: bool,
+    ledger: Option<&RestoreCopyLedger>,
+) -> Result<(), CopyGateError> {
+    let real = resolve_source(src).map_err(CopyGateError::Io)?;
+    let dst = OutputDir::open(dst).map_err(CopyGateError::Io)?;
+    copy_tree(
+        (real.as_path(), src),
+        &dst,
+        bytes,
+        files,
+        exclude_cache && top_level,
+        ledger,
+    )
+}
+
+/// One directory of the walk: `src` is where it is read from and how the
+/// caller names it.
+fn copy_tree(
+    src: (&Path, &Path),
+    dst: &OutputDir,
+    bytes: &mut u64,
+    files: &mut u64,
+    exclude_cache: bool,
+    ledger: Option<&RestoreCopyLedger>,
+) -> Result<(), CopyGateError> {
+    let (real, named) = src;
+    for (file_name, kind) in list_strict(real).map_err(CopyGateError::Io)? {
+        if exclude_cache && file_name == "cache" {
+            continue;
+        }
+        // A restored directory still holds the manifest of its snapshot; the
+        // new one is written after the walk, and only under a free name.
+        if exclude_cache && ledger.is_none() && file_name == MANIFEST_FILE_NAME {
+            continue;
+        }
+        let path = named.join(&file_name);
+        // The verifiers reject non-Unicode names, and the ledger keys by the
+        // lossy relative form: a name that is not valid Unicode could alias a
+        // listed entry, so the restore walk refuses it before creating output.
+        if let Some(ledger) = ledger {
+            if file_name.to_str().is_none() {
+                return Err(CopyGateError::UnmanifestedFile(ledger.relative(&path)));
+            }
+        }
+        let source = real.join(&file_name);
+        match kind {
+            EntryKind::Dir => {
+                let target = dst.dir(&file_name).map_err(CopyGateError::Io)?;
+                let inner = (source.as_path(), path.as_path());
+                copy_tree(inner, &target, bytes, files, false, ledger)?;
+            }
+            EntryKind::File => {
+                // The opened source handle is the one copied and hashed.
+                let mut input = open_strict(&source).map_err(|e| match (&ledger, e.kind()) {
+                    // Truthful typed refusal where the ledger exists: the
+                    // no-follow open refused the entry as a link or a
+                    // non-regular object. The backup path has no ledger and
+                    // no manifest-relative path — generic Io.
+                    (Some(ledger), io::ErrorKind::InvalidData) => CopyGateError::NotARegularFile {
+                        path: ledger.relative(&path),
+                    },
+                    _ => CopyGateError::Io(e),
+                })?;
+                let input_metadata = input.metadata().map_err(CopyGateError::Io)?;
+                let opened_size = input_metadata.len();
+                // `fs::copy` kept the source permissions; the streamed copy
+                // must too (a 0600 key must not become 0644 under the umask).
+                let source_permissions = plain_mode(input_metadata.permissions());
+                let mut output = dst
+                    .create(&file_name, Some(&source_permissions))
+                    .map_err(CopyGateError::Io)?;
+                // Finding 1a/1b: copy+hash in one pass, gate on the verified
+                // ledger entry before this file counts as copied.
+                let gate = ledger.map(|ledger| (ledger, ledger.relative(&path)));
+                let (n, _staged_digest) = stream_copy(
+                    &mut input,
+                    &mut output,
+                    opened_size,
+                    gate.as_ref().map(|(ledger, rel)| (*ledger, rel.as_str())),
+                )?;
+                output
+                    .set_permissions(source_permissions)
+                    .map_err(CopyGateError::Io)?;
+                output.sync_all().map_err(CopyGateError::Io)?;
+                // F-12 (#812): the copy's own handle is synced in place, so
+                // the copied bytes are durable before this returns.
+                *bytes += n;
+                *files += 1;
+            }
+            // Links / sockets / fifos: skip with a warning. A fjall database
+            // is a directory tree of journal (`*.jnl`) + LSM segment files —
+            // none of those should normally be one of these.
+            EntryKind::Other => {
+                tracing::warn!(path = %path.display(), "backup: skipping non-regular file");
+            }
+        }
+    }
+    // F-19 (#812): fsync `dst` once every entry this invocation added to it
+    // (copied files, newly-created subdirectories) has been written — this
+    // makes those DIRECTORY ENTRIES durable, not just the copied files'
+    // CONTENT (handled above). Each nested subdirectory gets its own entries
+    // made durable by its own invocation; `backup()`'s `dest_dir` additionally
+    // gets a final fsync after `write_manifest`. Log-only on failure, same
+    // contract as `fsync_dir`'s other call sites.
+    dst.sync();
+    Ok(())
 }

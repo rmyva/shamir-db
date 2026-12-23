@@ -120,7 +120,7 @@ children (e.g. 10k+ child rows, a small fraction matching the FK
 constraint's referencing value) and a supporting index on the FK column,
 before vs. after, for a CASCADE or SET NULL action — showing materially
 fewer rows scanned / lower latency. Run via
-`CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p
+`CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p
 shamir-engine --bench <name>`, isolated from `test`/`clippy`'s target
 dir per the project's bench-cache convention.
 
@@ -146,7 +146,7 @@ dir per the project's bench-cache convention.
 cargo fmt -p shamir-engine -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ./scripts/test.sh -p shamir-engine --full
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine --bench <your-bench-name>
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-engine --bench <your-bench-name>
 ```
 
 When done, give your final summary as plain text: exactly which of items

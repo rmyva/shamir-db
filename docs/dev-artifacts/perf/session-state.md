@@ -115,7 +115,7 @@ framed WAL codec вместо bincode.
 При следующей сессии:
 
 ```bash
-cd D:\dev\rust\shamir-db
+cd $REPO
 git log --oneline -5   # последний коммит должен быть 2876ec7
 git status             # должен быть clean
 ```

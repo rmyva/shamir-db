@@ -23,6 +23,9 @@
 #[path = "admin_ddl/admin_table_index.rs"]
 mod admin_table_index;
 
+#[path = "admin_ddl/admin_index_ops.rs"]
+mod admin_index_ops;
+
 #[path = "admin_ddl/admin_users_roles.rs"]
 mod admin_users_roles;
 
@@ -44,6 +47,9 @@ mod admin_schema;
 #[path = "admin_ddl/schema_codec.rs"]
 mod schema_codec;
 
+#[path = "admin_ddl/schema/rule_admission.rs"]
+mod rule_admission;
+
 // ── admin_db/ — DB/repo lifecycle, migration, retention, replication ───────
 
 #[path = "admin_db/admin_db_repo.rs"]
@@ -57,6 +63,9 @@ mod admin_retention;
 
 #[path = "admin_db/admin_replication.rs"]
 mod admin_replication;
+
+pub use db_execute::AdminExecOptions;
+pub use db_tx::TxExecOptions;
 
 // R1c 2b-3a reorg: the three schema-migration handler files moved into the
 // topical subfolder `admin_db/schema_migration/` (a re-export-only `mod.rs`
@@ -96,11 +105,11 @@ mod helpers;
 #[path = "core/table_resolver.rs"]
 mod table_resolver;
 
+#[path = "core/scope_pin/mod.rs"]
+mod scope_pin;
+
 #[path = "core/function_invoker.rs"]
 mod function_invoker;
-
-#[path = "core/ambient_interner.rs"]
-mod ambient_interner;
 
 // ── repo_admin/ — repo durability, db execute, quarantine ──────────────────
 
@@ -121,8 +130,13 @@ pub(crate) mod quarantine_cache;
 pub(crate) mod replication_seed;
 
 #[cfg(test)]
+#[path = "admin_db/tests/mod.rs"]
+mod admin_db_tests;
+#[cfg(test)]
 #[path = "core/tests/mod.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::dict_scope;
 
 #[cfg(test)]
 pub(crate) use quarantine_cache::SKIP_READ_QUARANTINE_FOR_TEST;

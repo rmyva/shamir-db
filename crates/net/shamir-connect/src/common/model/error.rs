@@ -83,6 +83,22 @@ pub enum Error {
     #[error("unsupported_version")]
     UnsupportedVersion,
 
+    /// The peer closed or rejected before a challenge, possibly speaking another handshake version.
+    #[error("server may speak another handshake version")]
+    HandshakeVersionMismatch,
+
+    /// The server closed a login where a reply was due: it refuses and
+    /// throttles logins without a body.
+    #[error(
+        "the server throttles logins (10 per second per address range), locks out repeated \
+         failures and keeps at most 16 sessions per account"
+    )]
+    LoginRefused,
+
+    /// Challenge fields do not conform to the positional wire layout.
+    #[error("invalid challenge layout")]
+    ChallengeLayout,
+
     /// Bootstrap handshake failed — generic (§14.3).
     #[error("bootstrap_failed")]
     BootstrapFailed,
@@ -157,6 +173,9 @@ impl Error {
                 retry_after: *retry_after,
             },
             Error::UnsupportedVersion => Error::UnsupportedVersion,
+            Error::HandshakeVersionMismatch => Error::AuthFailed,
+            Error::LoginRefused => Error::AuthFailed,
+            Error::ChallengeLayout => Error::AuthFailed,
             Error::BootstrapFailed => Error::BootstrapFailed,
             Error::AuthFailed => Error::AuthFailed,
             // Internal failure causes: explicitly collapsed to the generic

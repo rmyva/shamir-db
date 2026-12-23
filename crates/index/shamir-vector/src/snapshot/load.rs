@@ -10,7 +10,6 @@ use futures::StreamExt;
 use hnsw_rs::hnsw::Hnsw;
 use hnsw_rs::hnswio::HnswIo;
 use serde::{Deserialize, Serialize};
-use shamir_index_core::meta_envelope::MetaEnvelope;
 use shamir_storage::types::{KvOp, RecordKey, Store};
 use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
 use shamir_types::types::common::THasher;
@@ -21,7 +20,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use super::codec::{
-    chunk_key, manifest_key, map_meta_err, sidecar_key, ChunkHeader, HNSW_RS_VERSION,
+    self, chunk_key, decode_chunk_record, decode_quant_meta, encode, encode_manifest, manifest_key,
+    sidecar_key, RecordKind, DELTA_RECORD_MAX_BYTES, HNSW_RS_VERSION,
 };
 use super::legacy::{decode_manifest, decode_sidecar};
 use super::manifest::{integrity_bytes, integrity_key, validate_basename, verify_integrity};
@@ -45,9 +45,10 @@ const REPLAY_BATCH_LIMIT: usize = 128;
 /// snapshot flip (`run_background_snapshot` reads the current gen + chunk
 /// counts to drive the prune).
 ///
-/// V5.3 (#412): accepts both v1 and v2 manifests (see
-/// [`super::codec::SNAPSHOT_SUPPORTED_VERSIONS`]). A v3+ manifest is refused with
-/// `VersionMismatch`.
+/// Only the current postcard layout decodes (see
+/// [`super::codec::SNAPSHOT_SUPPORTED_VERSIONS`]): another layout version is
+/// refused with `VersionMismatch`, a record written by the removed bincode
+/// format with `UnsupportedOldFormat`.
 pub async fn read_manifest(
     store: &Arc<dyn Store>,
     keyspace: &str,
@@ -87,7 +88,7 @@ async fn read_metadata(
 /// sidecar (with cross-section crc verify) → temp files → `HnswIo` →
 /// `Box::leak` for loader lifetime → `Hnsw<'static>` → adapter.
 ///
-/// V5.3 (#412): for a quantized v2 snapshot (`sidecar.quantization.is_some()`
+/// V5.3 (#412): for a quantized snapshot (`sidecar.quantization.is_some()`
 /// AND `manifest.qgraph_chunks > 0`), this ALSO:
 ///  * decodes the `QuantMeta` from `sidecar.quantization` and reconstructs
 ///    the [`Sq8Quantizer`];
@@ -98,7 +99,8 @@ async fn read_metadata(
 ///    so `is_fitted == true`, the u8 graph + quantizer + `vectors_u8` are
 ///    all live, and post-load search goes the quantized path.
 ///
-/// The v1 and v2 sidecar layouts decode, but graph loading requires the
+/// Only the current postcard record layout decodes (an old bincode snapshot is
+/// refused with `UnsupportedOldFormat`), and graph loading requires the
 /// supported `hnsw_rs` version. Version 0.3.4 is rejected with
 /// `VersionMismatch`; the backend can rebuild from source instead.
 pub async fn load_snapshot(
@@ -131,6 +133,13 @@ pub(crate) async fn load_snapshot_with_intent(
         return Err(SnapshotError::Corrupt(
             "invalid dimensions or HNSW parameters".into(),
         ));
+    }
+    if sidecar
+        .vectors
+        .iter()
+        .any(|(_, vector)| vector.iter().any(|coordinate| !coordinate.is_finite()))
+    {
+        return Err(SnapshotError::Corrupt("non-finite vector body".into()));
     }
     let quantized = sidecar.quantization.is_some();
     if quantized != (manifest.qgraph_chunks > 0 && manifest.qdata_chunks > 0)
@@ -177,8 +186,11 @@ pub(crate) async fn load_snapshot_with_intent(
 
     let quantizer: Option<Arc<Sq8Quantizer>> = match &sidecar.quantization {
         Some(blob) => {
-            let meta: QuantMeta = bincode::deserialize(blob).map_err(|error| {
-                SnapshotError::Corrupt(format!("quantizer metadata decode: {error}"))
+            let meta: QuantMeta = decode_quant_meta(blob).map_err(|error| match error {
+                SnapshotError::Corrupt(message) => {
+                    SnapshotError::Corrupt(format!("quantizer metadata decode: {message}"))
+                }
+                other => other,
             })?;
             Some(Arc::new(
                 meta.try_to_quantizer(dim)
@@ -450,8 +462,11 @@ async fn stream_section_to_file(
         let file_for_chunk = file;
         let hasher_for_chunk = section_hasher.clone();
         let (next_file, next_hasher, bytes_read) = tokio::task::spawn_blocking(move || {
-            let header: ChunkHeader = bincode::deserialize(&record).map_err(|error| {
-                SnapshotError::Corrupt(format!("{section} chunk {idx} decode: {error}"))
+            let header = decode_chunk_record(&record).map_err(|error| match error {
+                SnapshotError::Corrupt(message) => {
+                    SnapshotError::Corrupt(format!("{section} chunk {idx} decode: {message}"))
+                }
+                other => other,
             })?;
             if header.idx != idx {
                 return Err(SnapshotError::Corrupt(format!(
@@ -490,8 +505,10 @@ async fn stream_section_to_file(
 // ============================================================================
 //
 // Between full snapshots, every Phase 5d promote appends a `DeltaOp` chunk to
-// the info store. The chunk is a `Vec<DeltaOp>` bincode'd inside a
-// `MetaEnvelope`, written under a monotonic zero-padded key
+// the info store. The chunk is a `Vec<DeltaOp>` sealed in its OWN postcard
+// record (`SVD1`, independent of the snapshot's format version: delta chunks
+// live outside the snapshot generation), written under a monotonic zero-padded
+// key
 // `<keyspace>.delta.NNNNNNNNNN`. On restart, after `load_snapshot` rebuilds
 // the base graph, the replay walks every chunk with index >
 // `manifest.delta_applied_upto` and applies each `DeltaOp` to the freshly-
@@ -566,20 +583,29 @@ pub async fn append_delta(
         // without a "decode empty envelope" special case.
         return Ok(());
     }
-    let env = MetaEnvelope::new(ops.to_vec());
-    let bytes = env
-        .encode()
-        .map_err(|e| SnapshotError::Serde(e.to_string()))?;
-    store
-        .set(delta_chunk_key(keyspace, idx), Bytes::from(bytes))
-        .await?;
+    let bytes = encode(RecordKind::DELTA, ops)?;
+    store.set(delta_chunk_key(keyspace, idx), bytes).await?;
     Ok(())
 }
 
 /// Decode a delta chunk's bytes into its `Vec<DeltaOp>`. Shared by the
 /// restart-replay path and the tests.
 fn decode_delta_chunk(bytes: &[u8]) -> Result<Vec<DeltaOp>, SnapshotError> {
-    MetaEnvelope::<Vec<DeltaOp>>::open(bytes).map_err(map_meta_err)
+    codec::decode(RecordKind::DELTA, bytes, DELTA_RECORD_MAX_BYTES)
+}
+
+/// [`decode_delta_chunk`] for the codec contract tests, which live outside
+/// this module (`snapshot::tests`).
+#[cfg(test)]
+pub(crate) fn decode_delta_chunk_for_test(bytes: &[u8]) -> Result<Vec<DeltaOp>, SnapshotError> {
+    decode_delta_chunk(bytes)
+}
+
+/// [`append_delta`]'s framing without the store: the exact record bytes the
+/// writer persists, for the codec contract tests.
+#[cfg(test)]
+pub(crate) fn encode_delta_chunk_for_test(ops: &[DeltaOp]) -> Bytes {
+    encode(RecordKind::DELTA, ops).expect("delta chunk serializable")
 }
 
 /// Replay every delta chunk with index greater than or equal to
@@ -726,9 +752,7 @@ pub(crate) async fn publish_manifest_without_prune(
     manifest: SnapshotManifest,
 ) -> Result<(), SnapshotError> {
     let sidecar = store.get(sidecar_key(keyspace, manifest.gen)).await?;
-    let manifest_bytes = MetaEnvelope::new(manifest)
-        .encode()
-        .map_err(|e| SnapshotError::Serde(e.to_string()))?;
+    let manifest_bytes = encode_manifest(&manifest)?;
     store
         .transact(vec![
             KvOp::Set(

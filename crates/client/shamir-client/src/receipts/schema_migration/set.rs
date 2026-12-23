@@ -5,8 +5,16 @@
 //! the SHA-256 canonical checksums so every later comparison is allocation
 //! free. Construction validates ordering, contiguity and unique ids BEFORE
 //! anything can be sent: a malformed set can never reach the wire.
+//!
+//! A migration with `foreign_key`, `unique` or `one_of` rules was applied
+//! before field ids: it keeps the checksum of that time, matches applied
+//! history only and is never sent as a new migration.
 
-use shamir_query_types::admin::types::schema_migration::SchemaMigrationBody;
+use shamir_query_types::admin::types::schema_migration::{
+    canonical_body_checksum_with, has_constraints_without_current_form,
+    journaled_body_checksum_with, SchemaMigrationBody, SchemaMigrationCanonicalError,
+};
+use shamir_query_types::admin::types::MigrationDictionaries;
 
 use super::error::MigrationError;
 
@@ -17,16 +25,57 @@ use super::error::MigrationError;
 pub struct ApplicationMigrationSet {
     inner: shamir_query_builder::SchemaMigrationSet,
     checksums: Vec<[u8; 32]>,
+    /// Why the body at each position cannot be applied anew, if it cannot.
+    refusals: Vec<Option<SchemaMigrationCanonicalError>>,
 }
 
 impl ApplicationMigrationSet {
-    /// Validate and build the set, caching the canonical checksums. Both the
-    /// structural validation (unique ids, contiguous one-based ordinals) and
-    /// the canonical checksum computation happen here — before any send.
+    /// Validate and build the set, caching the canonical checksums. Field-free
+    /// bodies (no id-addressed DDL paths) need no pinned dictionary; a body
+    /// whose operations carry field paths refuses closed here.
     pub fn new(bodies: Vec<SchemaMigrationBody>) -> Result<Self, MigrationError> {
+        Self::with_dictionaries(bodies, &MigrationDictionaries::new())
+    }
+
+    /// Validate and build the set with the caller-supplied per-repo reverse
+    /// dictionaries, so bodies WITH id-addressed field paths can have their
+    /// canonical checksums recomputed locally. The client has no public way
+    /// to learn the live dictionary today: the caller that built the bodies
+    /// through the typed builders supplies the same mappings.
+    pub fn with_dictionaries(
+        bodies: Vec<SchemaMigrationBody>,
+        dictionaries: &MigrationDictionaries,
+    ) -> Result<Self, MigrationError> {
         let inner = shamir_query_builder::SchemaMigrationSet::new(bodies)?;
-        let checksums = inner.checksums()?;
-        Ok(Self { inner, checksums })
+        let checksums = inner
+            .bodies()
+            .iter()
+            .map(|body| journaled_body_checksum_with(body, dictionaries))
+            .collect::<Result<_, _>>()?;
+        let refusals = inner
+            .bodies()
+            .iter()
+            .map(|body| {
+                has_constraints_without_current_form(body)
+                    .then(|| canonical_body_checksum_with(body, dictionaries).err())
+                    .flatten()
+            })
+            .collect();
+        Ok(Self {
+            inner,
+            checksums,
+            refusals,
+        })
+    }
+
+    /// Refuse to send the body at `ordinal` as a new migration when the
+    /// current canonical form has none for it.
+    pub(super) fn require_applicable(&self, ordinal: u64) -> Result<(), MigrationError> {
+        let index = usize::try_from(ordinal.saturating_sub(1)).unwrap_or(usize::MAX);
+        match self.refusals.get(index) {
+            Some(Some(refusal)) => Err(refusal.clone().into()),
+            _ => Ok(()),
+        }
     }
 
     /// Read the migration bodies without allowing the set to be mutated.

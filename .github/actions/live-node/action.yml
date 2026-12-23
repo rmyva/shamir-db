@@ -1,0 +1,79 @@
+name: 'Live Node binding lane'
+description: >
+  The single definition of the Node native binding lane (tests/e2e) against a
+  real `shamir-server`, shared by the pull request gate (ci.yml `node-e2e`),
+  the nightly (ts-e2e-nightly.yml) and the release (release.yml). Follows
+  tests/e2e/README.md: `npm install && npm run build` (TypeScript client
+  dist, release server, release napi binding), then `npm test`, then the
+  fail-closed live-evidence contract. The caller checks out the candidate
+  first and chooses the runner (windows: the napi build path of this
+  repository is x86_64-pc-windows-msvc). A caller may cheapen the build
+  through job-level `CARGO_PROFILE_RELEASE_*` variables.
+
+runs:
+  using: composite
+  steps:
+    - name: Verify the checked-out candidate commit
+      shell: bash
+      run: |
+        set -euo pipefail
+        actual="$(git rev-parse HEAD)"
+        if [ "$actual" != "$GITHUB_SHA" ]; then
+          echo "::error::checked out $actual, expected the candidate $GITHUB_SHA"
+          exit 1
+        fi
+    - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
+    - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+    # No `cache: npm` here: `tests/e2e/package-lock.json` is deliberately
+    # gitignored (its only real dependency is a local `file:` path), and
+    # setup-node fails outright on a cache-dependency-path that does not exist.
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      with:
+        node-version: '22'
+    # `npm run build` (tests/e2e/package.json) = build:client-ts (the
+    # gitignored `dist/` of `@shamir/client`, which tests/e2e depends on) +
+    # build:server (`cargo build --release -p shamir-server`) + build:binding
+    # (`napi build --platform --release`).
+    - name: Build server + napi binding
+      shell: bash
+      working-directory: tests/e2e
+      run: |
+        set -euo pipefail
+        npm install && npm run build
+    # The harness always drives `<repo>/target/release/shamir-server.exe`;
+    # record that exact file and its sha256 before the tests run, so the
+    # contract below ties the run to the candidate binary, not to a leftover
+    # in the workspace.
+    - name: Verify the server binary the harness drives
+      shell: bash
+      run: |
+        set -euo pipefail
+        bin="$GITHUB_WORKSPACE/target/release/shamir-server.exe"
+        test -f "$bin"
+        {
+          echo "SHAMIR_SERVER_BIN=$bin"
+          echo "SHAMIR_SERVER_SHA256=$(sha256sum < "$bin" | cut -d' ' -f1)"
+        } >> "$GITHUB_ENV"
+    - name: Node e2e
+      shell: bash
+      working-directory: tests/e2e
+      run: |
+        set -euo pipefail
+        npm test 2>&1 | tee "$RUNNER_TEMP/node-e2e.log"
+    # Fail closed on the same contract as the TS lane. The Node runner prints
+    # one bullet per registered skip; this lane declares no allowance, so any
+    # skipped test fails the run.
+    - name: Live-evidence contract (fail closed)
+      if: always()
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -I scripts/ci/gates/merge_gate_check.py --live-evidence \
+          --expected-sha "$GITHUB_SHA" \
+          --actual-sha "$(git rev-parse HEAD)" \
+          --server-binary "${SHAMIR_SERVER_BIN:-}" \
+          --server-sha256 "${SHAMIR_SERVER_SHA256:-}" \
+          --fixture crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json \
+          --fixture crates/devtools/shamir-e2e/tests/matrix/legacy/fixtures/captured_named_ping_body.bin \
+          --counts "$RUNNER_TEMP/node-e2e.log" \
+          --counts-kind node-runner-log

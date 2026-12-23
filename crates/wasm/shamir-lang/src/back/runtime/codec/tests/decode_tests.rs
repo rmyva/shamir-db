@@ -6,7 +6,7 @@ use super::super::frames::{FRAME_BYTES, FRAME_COUNT};
 use crate::back::runtime::codec::decode::{
     emit_decode_root, reject_message, DecodeEmit, LOCAL_TYPES,
 };
-use crate::back::runtime::layout::RuntimeCaps;
+use crate::back::runtime::mem::layout::RuntimeCaps;
 
 /// Stand-in indices; emission only encodes them into `call` operands.
 fn fixture() -> DecodeEmit {

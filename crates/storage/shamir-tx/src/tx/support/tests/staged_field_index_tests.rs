@@ -225,3 +225,19 @@ async fn rv_engine_0db9257b_index_matches_linear_scan() {
         parity(&staging, &field, &queries, step);
     }
 }
+
+#[test]
+fn a_big_integer_is_a_probe_candidate() {
+    let field = InternerKey::new(1);
+    let mut staging = StagingStore::new(Arc::new(InMemoryStore::new()));
+    let QueryValue::Big(big) = QueryValue::from(u64::MAX) else {
+        panic!("u64::MAX is a big integer");
+    };
+    staging.set(key(1), record(&field, InnerValue::Big(big)));
+    for query in [
+        QueryValue::from(u64::MAX),
+        QueryValue::Str(u64::MAX.to_string()),
+    ] {
+        assert_eq!(staging.probe_field(&field, &query).len(), 1, "{query:?}");
+    }
+}

@@ -15,8 +15,12 @@
 //! - Reject if `Origin` is not in the operator-configured allowlist.
 //! - Allowlist supports exact match (`https://app.example.com`) and
 //!   wildcard for subdomains (`https://*.example.com`).
+//! - Never safe, refused: plain `http://` for a non-loopback host, and a
+//!   wildcard over a top-level domain (`https://*.com`).
+//! - Accepted and reported by [`BrowserOriginPolicy::warnings`]: loopback
+//!   `http://` and any other wildcard.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use thiserror::Error;
 
 /// Operator-configured origin policy for the browser endpoint.
@@ -35,24 +39,44 @@ impl BrowserOriginPolicy {
     /// - exact: `https://app.example.com`
     /// - wildcard: `https://*.example.com` (matches one subdomain level)
     ///
-    /// Malformed entries are ignored. Prefer `try_allow` for configuration.
+    /// Malformed and never-safe entries are ignored. Prefer `try_allow` for
+    /// configuration.
     pub fn allow(origins: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             allowed: origins
                 .into_iter()
                 .map(Into::into)
-                .filter(|s| valid_origin(s, true))
+                .filter(|s| {
+                    valid_origin(s, true) && !matches!(pattern_risk(s), PatternRisk::Refused(_))
+                })
                 .collect(),
         }
     }
 
-    /// Reject malformed origin patterns instead of silently ignoring them.
+    /// Reject malformed and never-safe origin patterns instead of silently
+    /// ignoring them.
     pub fn try_allow(origins: impl IntoIterator<Item = impl Into<String>>) -> Result<Self, String> {
         let allowed: Vec<String> = origins.into_iter().map(Into::into).collect();
-        if let Some(bad) = allowed.iter().find(|s| !valid_origin(s, true)) {
-            return Err(format!("invalid origin pattern: {bad}"));
+        for pattern in &allowed {
+            if !valid_origin(pattern, true) {
+                return Err(format!("invalid origin pattern: {pattern}"));
+            }
+            if let PatternRisk::Refused(reason) = pattern_risk(pattern) {
+                return Err(format!("unsafe origin pattern {pattern}: {reason}"));
+            }
         }
         Ok(Self { allowed })
+    }
+
+    /// Accepted patterns the operator should know the limits of, with the
+    /// reason for each. The server logs them once at start.
+    pub fn warnings(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.allowed
+            .iter()
+            .filter_map(|pattern| match pattern_risk(pattern) {
+                PatternRisk::Warned(reason) => Some((pattern.as_str(), reason)),
+                PatternRisk::Plain | PatternRisk::Refused(_) => None,
+            })
     }
 
     /// Test whether an `Origin` header value is allowed by this policy.
@@ -68,6 +92,63 @@ impl BrowserOriginPolicy {
     pub fn allowed_count(&self) -> usize {
         self.allowed.len()
     }
+}
+
+/// What the threat model says about one well-formed pattern.
+enum PatternRisk {
+    Plain,
+    Warned(&'static str),
+    Refused(&'static str),
+}
+
+/// Single-label suffixes reserved for private use.
+const PRIVATE_SUFFIXES: [&str; 4] = ["localhost", "local", "internal", "test"];
+
+fn pattern_risk(pattern: &str) -> PatternRisk {
+    let (plain_http, authority) = match pattern.strip_prefix("http://") {
+        Some(authority) => (true, authority),
+        None => (false, pattern.strip_prefix("https://").unwrap_or(pattern)),
+    };
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => authority.split(':').next().unwrap_or(authority),
+    };
+    let (host, wildcard) = match host.strip_prefix("*.") {
+        Some(suffix) => (suffix, true),
+        None => (host, false),
+    };
+    let loopback = is_loopback_host(host);
+    if plain_http {
+        return if loopback {
+            PatternRisk::Warned("plain HTTP: safe only for a page served on the client's machine")
+        } else {
+            PatternRisk::Refused(
+                "a page served over plain HTTP can be rewritten by anyone on the network; \
+                 use https (http is accepted for loopback hosts only)",
+            )
+        };
+    }
+    if !wildcard || loopback {
+        return PatternRisk::Plain;
+    }
+    if !host.contains('.')
+        && !PRIVATE_SUFFIXES
+            .iter()
+            .any(|s| host.eq_ignore_ascii_case(s))
+    {
+        return PatternRisk::Refused("a wildcard over a top-level domain matches unrelated sites");
+    }
+    PatternRisk::Warned("wildcard: every subdomain is trusted, including a taken-over one")
+}
+
+/// `localhost`, `*.localhost` (RFC 6761) or a loopback address.
+fn is_loopback_host(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip.to_canonical().is_loopback();
+    }
+    host.rsplit('.')
+        .next()
+        .is_some_and(|label| label.eq_ignore_ascii_case("localhost"))
 }
 
 // Validate only serialized HTTP(S) tuple origins; preserve their exact spelling.

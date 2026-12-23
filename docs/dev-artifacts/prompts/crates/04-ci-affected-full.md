@@ -88,7 +88,7 @@ WASM builds, e2e harnesses, any command whose purpose is to build the project or
 Allowed locally, scoped to the touched crates only: `cargo check -p <crate> --all-targets`,
 `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo fmt -p <crate>` and `-- --check`,
 `python -I scripts/ci/check_layout.py` (reads tracked files only; new files are invisible to it until
-staged: say so, do not work around it). Use `CARGO_TARGET_DIR=D:/system_artefact/target-ci` (outside the
+staged: say so, do not work around it). Use `CARGO_TARGET_DIR=$ARTIFACTS/target-ci` (outside the
 repository) and never pipe check/clippy through head/tail. Crates you will touch: none (CI scripts and workflows only; no cargo run is needed), plus every
 dependent whose public signature or path you changed (grep the workspace). `Cargo.lock` may change only by what
 this task needs: run `cargo check` once WITHOUT --locked so cargo writes it, and say so. If you believe you need a

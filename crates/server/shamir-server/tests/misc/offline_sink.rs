@@ -7,7 +7,7 @@
 //! With `SinkMode::Config`, `logging::init_for` builds the batched file writer,
 //! whose `OpenOptions::new().create(true).append(true).open(path)`
 //! (`shamir-server-security/src/security/observability/logging/mod.rs:348`)
-//! runs during boot — i.e. BEFORE the token CLI takes, and is refused, the
+//! runs during boot — i.e. BEFORE the seed export takes, and is refused, the
 //! offline maintenance lock — so `server.log` exists even though the command
 //! did nothing. With `SinkMode::StdoutOnly` the configured path is never
 //! opened, created or stat-ed.
@@ -17,6 +17,12 @@
 //! compile-time property) unconditionally in
 //! `run_async`, so the sink was always created and the `!exists()` assertion
 //! below fails there too. The parent's fix (`ef4ef5b5d`) already passes.
+//!
+//! Unix only: the offline command used here, `replication-seed-export`,
+//! refuses on every other platform before it reaches the maintenance lock
+//! ("durable seed publication is supported only on Unix"), so the lock
+//! refusal this test pins cannot be produced there.
+#![cfg(unix)]
 
 use std::io::Read;
 use std::path::Path;
@@ -28,12 +34,13 @@ use shamir_server::config::Config;
 /// Generous hang detector for the child process; not a latency assertion.
 const WATCHDOG: Duration = Duration::from_secs(120);
 
-/// Exact contention text of `LockFailure::Contention`
-/// (`crates/server/shamir-server/src/boot/policy/token_cli/commands/lock.rs:18`).
-/// Asserting it — rather than only a non-zero exit — keeps this test from
-/// passing when the child failed for an unrelated reason (unparsable config,
-/// bad arguments), which would also exit non-zero without creating a sink.
-const LOCK_CONTENTION_TEXT: &str = "offline token command requires a stopped server";
+/// Prefix of `SeedError::Io` (`shamir-sync` replication seed error): the
+/// maintenance-lock refusal of `replication-seed-export` surfaces as an I/O
+/// error from `MaintenanceOpen::open`. Asserting it — rather than only a
+/// non-zero exit — keeps this test from passing when the child failed for an
+/// unrelated reason (unparsable config, bad arguments), which would also exit
+/// non-zero without creating a sink.
+const LOCK_CONTENTION_TEXT: &str = "seed I/O";
 
 /// Render a path for a Ktav scalar with forward slashes only, so a Windows
 /// backslash can never be read as an escape by the Ktav parser.
@@ -81,14 +88,14 @@ tls: {{
     )
 }
 
-/// An offline `token create` refused by the data-directory lock must exit
+/// An offline `replication-seed-export` refused by the data-directory lock must exit
 /// non-zero and must not have created the configured diagnostic sink
 /// (`logging.file`) anywhere in the data directory.
 ///
 /// The lock is taken through `shamir_sync::durability::maintenance_lock::acquire`
 /// — the exact function `shamir-server`'s own `maintenance_lock` module
-/// re-exports for the CLI, wrapped by
-/// `boot/policy/token_cli/commands/lock.rs:42`. (`shamir_server::maintenance_lock`
+/// re-exports for the CLI, and `MaintenanceOpen::open` takes it first.
+/// (`shamir_server::maintenance_lock`
 /// is `pub(crate)`, so it is not nameable from an integration test; importing
 /// `shamir_sync` directly uses the same function, not a copy.)
 ///
@@ -124,18 +131,17 @@ fn offline_command_refused_by_its_lock_creates_no_sink_file() {
     // on a full pipe before exiting.
     let stdout_path = temp.path().join("child.stdout");
     let stderr_path = temp.path().join("child.stderr");
-    let out_file = temp.path().join("token.out");
+    let out_dir = temp.path().join("seed-out");
     let mut child = Command::new(env!("CARGO_BIN_EXE_shamir-server"))
         .arg("--config")
         .arg(&config_path)
-        .arg("token")
-        .arg("create")
-        .arg("--user")
-        .arg("admin")
-        .arg("--label")
-        .arg("x")
-        .arg("--out-file")
-        .arg(&out_file)
+        .arg("replication-seed-export")
+        .arg("--db")
+        .arg("d")
+        .arg("--repo")
+        .arg("r")
+        .arg("--out")
+        .arg(&out_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(
             std::fs::File::create(&stdout_path).expect("create child stdout file"),

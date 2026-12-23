@@ -6,23 +6,26 @@
 use std::time::Instant;
 
 use crate::read::dispatch::explain::contains_vector_similarity;
+use crate::read::dispatch::scan::KeysetSource;
+use crate::read::planning::read_shape::check_read_shape;
 use crate::read::vector::filtered_vector::{
-    snapshot_vector_query, try_extract_filtered_vector_query,
+    no_vector_index, snapshot_vector_query, try_extract_filtered_vector_query,
 };
 use crate::support::storage::record_cow::RecordCow;
 use crate::table_manager::TableManager;
-use shamir_engine_query::query::filter::eval::intern_field_path;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_engine_query::query::filter::Filter;
 use shamir_engine_query::query::read::{
     exec, GroupBy, QueryResult, QueryStats, ReadQuery, Select, SelectItem, Temporal,
 };
 
 use shamir_query_types::batch::ResultEncoding;
 use shamir_storage::error::{DbError, DbResult};
-use shamir_types::core::interner::InternerKey;
-use shamir_types::types::common::new_map_wc;
+use shamir_types::types::common::new_set;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
+
+use crate::read::numeric_row::{aggregate_slot_row_qv, RowContract};
 
 /// Boxed, `Send`-able stream of decoded record batches used by the three scan
 /// execution paths (`read_collecting`, `read_counting`, `read_streaming`).
@@ -131,11 +134,12 @@ pub(crate) fn versions_from_matched(
 //   - the select is `SELECT *` (contains at least one `SelectItem::All`, or
 //     the items list is empty which defaults to all), AND no GROUP BY; OR
 //   - the select is a plain field projection: every item is
-//     `SelectItem::Field { alias: None }` — no aliases, no aggregates, no
-//     computed/Function/Expression items.
+//     `SelectItem::Field` (its `alias` is a request-local `OutputSlot`,
+//     not a rename — slots never disqualify id-nativeness), no aggregates,
+//     no computed/Function/Expression items.
 //   - AND group_by is None.
 //
-// Falls back (returns false) for GROUP BY, aggregates, aliases, Function,
+// Falls back (returns false) for GROUP BY, aggregates, Function,
 // Expression, CountAll — those need server-side de-interning or computation.
 // ============================================================================
 
@@ -145,10 +149,11 @@ pub(crate) fn versions_from_matched(
 /// Fallback triggers (returns `false`):
 /// - Any `SelectItem` that is not `Field` or `All`: aggregates (`Aggregate`,
 ///   `AggregateFn`, `CountAll`), `Function`, `Expression`.
-/// - Any `SelectItem::Field` that has an `alias` — the alias renames the
-///   output key, which cannot be represented in an id-keyed result without
-///   interning the alias.
 /// - `group_by.is_some()`.
+///
+/// Aliases are request-local `OutputSlot`s (FK1 §6), not renames: a plain
+/// `Field` item stays id-native regardless of its slot, so it no longer
+/// disqualifies the pass-through path.
 pub(crate) fn is_select_simple(select: &Select, group_by: Option<&GroupBy>) -> bool {
     if group_by.is_some() {
         return false;
@@ -156,11 +161,10 @@ pub(crate) fn is_select_simple(select: &Select, group_by: Option<&GroupBy>) -> b
     for item in &select.items {
         match item {
             SelectItem::All => {}
-            SelectItem::Field { alias, .. } => {
-                if alias.is_some() {
-                    return false;
-                }
-            }
+            // Output slots are request-declared, not renames: the id-keyed
+            // row keeps the raw id keys and the slot map is applied at the
+            // wire projection, so an aliased Field item stays simple.
+            SelectItem::Field { .. } => {}
             // Aggregates, computed, functions → fallback.
             SelectItem::Aggregate { .. }
             | SelectItem::AggregateFn { .. }
@@ -178,43 +182,12 @@ pub(crate) fn is_select_all(select: &Select) -> bool {
     select.items.is_empty() || select.items.iter().any(|i| matches!(i, SelectItem::All))
 }
 
-/// Intern the top-level field name (last path segment) of each plain
-/// `SelectItem::Field` item and return the resulting interned-key list.
-/// Called only when `is_select_simple` is true and `is_select_all` is false.
-///
-/// Returns `None` when any path is un-internable (miss in the interner) —
-/// that field does not exist in this table so the projection would silently
-/// drop it; we fall back to the Name path to preserve behaviour parity.
-pub(crate) fn intern_simple_projection_ids_with_context(
-    select: &Select,
-    ctx: &FilterContext<'_>,
-) -> Option<Vec<InternerKey>> {
-    let mut ids = Vec::with_capacity(select.items.len());
-    for item in &select.items {
-        if let SelectItem::Field { path, .. } = item {
-            // For a simple field path `["a", "b"]` the stored id is the TOP-LEVEL
-            // key only (`a`). Nested fields are reached through the map hierarchy
-            // in the stored bytes — the projection copies the whole top-level value.
-            // For a single-segment path `["a"]`, the id is `a` directly.
-            // Multi-segment paths would require hierarchical projection which
-            // `record_view_to_id_msgpack` does not support → fall back.
-            if path.len() != 1 {
-                return None;
-            }
-            let key = path.first()?;
-            let k = ctx.resolve_interner_id(key).map(InternerKey::new)?;
-            ids.push(k);
-        }
-    }
-    Some(ids)
-}
-
 impl TableManager {
     // ============================================================================
     // Read query execution
     // ============================================================================
 
-    /// Execute a read query pipeline (Name encoding — server de-interns rows).
+    /// Execute a read query pipeline under the local Direct row contract.
     ///
     /// Tries index scan first if a suitable index exists for the WHERE clause.
     /// Falls back to streaming scan otherwise.
@@ -224,23 +197,24 @@ impl TableManager {
     /// 2. **Counting** — count_total without ORDER BY, memory ~ page_size
     /// 3. **Collecting** — ORDER BY / GROUP BY / DISTINCT / aggregates
     pub async fn read(&self, query: &ReadQuery, ctx: &FilterContext<'_>) -> DbResult<QueryResult> {
-        self.read_impl(query, ctx, None, ResultEncoding::Name).await
+        self.read_impl(query, ctx, None, RowContract::LocalDirect)
+            .await
     }
 
     /// Like `read` but honours a client-requested [`ResultEncoding`].
     ///
-    /// When `encoding == Id` and the query is "simple" (SELECT * or plain
-    /// field projection, no GROUP BY / aggregates / aliases / computed), rows
-    /// are returned as [`QueryRecord::IdBytes`](shamir_engine_query::query::read::QueryRecord::IdBytes) — raw id-keyed storage msgpack,
-    /// no server de-interning.  For everything else falls back to
-    /// [`ResultEncoding::Name`] (R5 de-intern path, fully intact).
+    /// `encoding == Id` and a "simple" query (SELECT * or plain field
+    /// projection, no GROUP BY / aggregates / computed) emit typed numeric
+    /// rows (see `crate::read::numeric_row`); everything else keeps the
+    /// local Direct row contract.
     pub async fn read_with_encoding(
         &self,
         query: &ReadQuery,
         ctx: &FilterContext<'_>,
         encoding: ResultEncoding,
     ) -> DbResult<QueryResult> {
-        self.read_impl(query, ctx, None, encoding).await
+        self.read_impl(query, ctx, None, RowContract::Numeric(encoding))
+            .await
     }
 
     /// tx-aware variant of `read` used by `read_tx` to fuse the SSI
@@ -255,7 +229,8 @@ impl TableManager {
         ctx: &FilterContext<'_>,
         tx: Option<&shamir_tx::TxContext>,
     ) -> DbResult<QueryResult> {
-        self.read_impl(query, ctx, tx, ResultEncoding::Name).await
+        self.read_impl(query, ctx, tx, RowContract::LocalDirect)
+            .await
     }
 
     /// Like `read_for_tx` but honours a client-requested [`ResultEncoding`].
@@ -266,7 +241,8 @@ impl TableManager {
         tx: Option<&shamir_tx::TxContext>,
         encoding: ResultEncoding,
     ) -> DbResult<QueryResult> {
-        self.read_impl(query, ctx, tx, encoding).await
+        self.read_impl(query, ctx, tx, RowContract::Numeric(encoding))
+            .await
     }
 
     async fn read_impl(
@@ -274,7 +250,7 @@ impl TableManager {
         query: &ReadQuery,
         ctx: &FilterContext<'_>,
         tx: Option<&shamir_tx::TxContext>,
-        encoding: ResultEncoding,
+        contract: RowContract,
     ) -> DbResult<QueryResult> {
         // Attach the interactive-tx overlay snapshot unless the caller already
         // did. Selected inline: no extra async layer on the read path.
@@ -293,6 +269,16 @@ impl TableManager {
         let batch_size = shamir_tunables::store_defaults::FULL_SCAN_BATCH;
         let interner = self.interner().get().await?;
 
+        let checked = check_read_shape(query, interner, ctx.interner_overlay_reverse())?;
+        let query = checked.as_ref().unwrap_or(query);
+
+        if let Some(t) = tx.filter(|t| t.isolation == shamir_tx::IsolationLevel::Pessimistic) {
+            if let Some(fvq) = query.r#where.as_ref().and_then(snapshot_vector_query) {
+                self.lock_vector_candidates(fvq.residual.as_ref(), ctx, t)
+                    .await?;
+            }
+        }
+
         // T4: temporal reads. `History` returns the per-key version
         // timeline for the records that currently match `where`;
         // `AsOf` (point-in-time via versioned indexes) is a later
@@ -304,11 +290,13 @@ impl TableManager {
             Temporal::Latest => {}
             Temporal::AsOf { at } => {
                 return self
-                    .read_as_of(query, ctx, interner, at.clone(), start)
+                    .read_as_of(query, ctx, interner, at.clone(), contract, start)
                     .await;
             }
             Temporal::History { .. } => {
-                return self.read_history(query, ctx, interner, start).await;
+                return self
+                    .read_history(query, ctx, interner, contract, start)
+                    .await;
             }
         }
 
@@ -357,8 +345,10 @@ impl TableManager {
                 // The live ANN graph cannot be certified complete at a snapshot (graph
                 // promotion follows publication and direct writes update the graph after
                 // MVCC), so snapshot vector reads rank exactly: O(N*d) over the snapshot.
-                return Box::pin(self.read_snapshot_vector(query, ctx, interner, &fvq, tx, start))
-                    .await;
+                return Box::pin(
+                    self.read_snapshot_vector(query, ctx, interner, &fvq, tx, contract, start),
+                )
+                .await;
             }
             if !query
                 .r#where
@@ -367,18 +357,27 @@ impl TableManager {
             {
                 if query.pagination.keyset().is_some()
                     || query.order_by.as_ref().is_some_and(|order| {
-                        order
-                            .items
-                            .iter()
-                            .any(|item| item.field.len() == 1 && item.field[0] == "_id")
+                        order.items.iter().any(|item| {
+                            matches!(
+                                item.field,
+                                shamir_query_types::read::FieldTarget::RecordIdentity
+                            )
+                        })
                     })
                 {
                     return self
-                        .read_snapshot_keyset(query, ctx, interner, tx, start)
+                        .read_keyset_scan(
+                            query,
+                            ctx,
+                            interner,
+                            KeysetSource::Tx(tx),
+                            contract,
+                            start,
+                        )
                         .await;
                 }
                 return self
-                    .read_scan(query, ctx, interner, tx, encoding, batch_size, start)
+                    .read_scan(query, ctx, interner, tx, contract, batch_size, start)
                     .await;
             }
         }
@@ -411,78 +410,69 @@ impl TableManager {
                 ..
             } = &query.select.items[0]
             {
-                if let Some(field_path) = intern_field_path(path, interner) {
-                    // F-72 (#899, P0): state-filtered — a `Building` sorted
-                    // index (CREATE INDEX backfill in flight) must fall
-                    // through to the full scan below, not answer MIN from a
-                    // half-populated index.
-                    // P0-3a (#1037): IndexDrainInProgress also falls through.
-                    if let Some(def) = self.sorted_indexes().find_by_field_ready(&field_path) {
-                        match self.sorted_indexes().lookup_min(def.name_interned).await {
-                            Err(DbError::IndexDrainInProgress(_)) => {
-                                // Index is in drain window — fall through to full scan.
-                            }
-                            Err(e) => return Err(e),
-                            Ok(Some(id)) => {
-                                // Load the record and extract the field value.
-                                let record = self.get(id).await?;
-                                let val = shamir_engine_query::query::filter::eval::resolve_field(
-                                    &record,
-                                    &field_path,
-                                );
-                                let qv_val = match val {
-                                    Some(v) => {
-                                        shamir_types::codecs::interned::inner_value_to_query_value(
-                                            &v, interner,
-                                        )?
-                                    }
-                                    None => QueryValue::Null,
-                                };
-                                let key = alias
-                                    .as_deref()
-                                    .unwrap_or_else(|| {
-                                        path.last().map(|s| s.as_str()).unwrap_or("min")
-                                    })
-                                    .to_string();
-                                let mut obj = new_map_wc(1);
-                                obj.insert(key, qv_val);
-                                return Ok(QueryResult::with_stats(
-                                    vec![shamir_engine_query::query::read::QueryRecord::Direct(
-                                        QueryValue::Map(obj),
-                                    )],
-                                    QueryStats {
-                                        index_used: Some(format!(
-                                            "sorted_idx_{}_min",
-                                            def.name_interned
-                                        )),
-                                        records_scanned: 1,
-                                        records_returned: 1,
-                                        execution_time_us: start.elapsed().as_micros() as u64,
-                                    },
-                                )
-                                .with_versions(collect_versions(
-                                    query.with_version,
-                                    self.mvcc_store_ref(),
-                                    std::slice::from_ref(&id),
-                                )));
-                            }
-                            Ok(None) => {
-                                // Index genuinely has no entries — fall through to full scan.
-                            }
+                let field_path: Vec<u64> = path.segments().iter().map(|id| id.get()).collect();
+                // F-72 (#899, P0): state-filtered — a `Building` sorted
+                // index (CREATE INDEX backfill in flight) must fall
+                // through to the full scan below, not answer MIN from a
+                // half-populated index.
+                // P0-3a (#1037): IndexDrainInProgress also falls through.
+                if let Some(def) = self.sorted_indexes().find_by_field_ready(&field_path) {
+                    let planned = def.planned();
+                    match self.sorted_extreme(def.name_interned, true).await {
+                        Err(DbError::IndexDrainInProgress(_)) => {
+                            // Index is in drain window — fall through to full scan.
+                        }
+                        Err(e) => return Err(e),
+                        Ok(Some(id)) if self.sorted_indexes().is_current(planned) => {
+                            // Load the record and extract the field value.
+                            let record = self.get(id).await?;
+                            let val = shamir_engine_query::query::filter::eval::resolve_field(
+                                &record,
+                                &field_path,
+                            );
+                            let qv_val = match val {
+                                Some(v) => {
+                                    shamir_types::codecs::interned::inner_value_to_query_value(
+                                        &v, interner,
+                                    )?
+                                }
+                                None => QueryValue::Null,
+                            };
+                            // §6: the row carries the item's output slot; the
+                            // default aggregate label (last path segment) is a
+                            // client-side display concern only.
+                            let row = aggregate_slot_row_qv(*alias, &qv_val, ctx)?;
+                            return Ok(QueryResult::with_stats(
+                                vec![row],
+                                QueryStats {
+                                    index_used: Some(format!(
+                                        "sorted_idx_{}_min",
+                                        def.name_interned
+                                    )),
+                                    records_scanned: 1,
+                                    records_returned: 1,
+                                    execution_time_us: start.elapsed().as_micros() as u64,
+                                },
+                            )
+                            .with_versions(collect_versions(
+                                query.with_version,
+                                self.mvcc_store_ref(),
+                                std::slice::from_ref(&id),
+                            )));
+                        }
+                        Ok(_) => {
+                            // No entries, no answer a scan would share, or
+                            // the index changed since the plan.
                         }
                     }
                 }
             }
 
             if let SelectItem::CountAll { alias } = &query.select.items[0] {
-                let count: u64 = self.counter().get().await?;
-                let key = alias.as_deref().unwrap_or("count").to_string();
-                let mut obj = new_map_wc(1);
-                obj.insert(key, QueryValue::Int(count as i64));
+                let count = self.count().await?;
+                let row = aggregate_slot_row_qv(*alias, &QueryValue::Int(count as i64), ctx)?;
                 return Ok(QueryResult::with_stats(
-                    vec![shamir_engine_query::query::read::QueryRecord::Direct(
-                        QueryValue::Map(obj),
-                    )],
+                    vec![row],
                     QueryStats {
                         index_used: Some("__record_counter__".to_string()),
                         records_scanned: 0,
@@ -500,7 +490,7 @@ impl TableManager {
         if let Some(ref filter) = query.r#where {
             if let Some(fvq) = try_extract_filtered_vector_query(filter) {
                 return Box::pin(
-                    self.read_filtered_vector_scan(query, ctx, interner, &fvq, tx, start),
+                    self.read_filtered_vector_scan(query, ctx, interner, &fvq, tx, contract, start),
                 )
                 .await;
             }
@@ -544,9 +534,15 @@ impl TableManager {
                     tag,
                     start,
                     Vec::new(),
+                    contract,
                 ))
                 .await;
             }
+        }
+
+        // No vector index answered it, and no scan can.
+        if matches!(query.r#where, Some(Filter::VectorSimilarity { .. })) {
+            return Err(no_vector_index());
         }
 
         // Try index scan first (base_index btree)
@@ -568,9 +564,12 @@ impl TableManager {
                     && query.pagination.is_none()
                     && query.select.items.len() == 1
                 {
-                    if let SelectItem::CountAll { alias } = &query.select.items[0] {
+                    if let SelectItem::CountAll { alias: _ } = &query.select.items[0] {
                         let mut total: u64 = 0;
                         let mut index_usable = true;
+                        // Equal members (1, 1.0) share postings, so several
+                        // sets count their union.
+                        let mut union = new_set::<RecordId>();
                         for values in &lookup_sets {
                             // P0-3a (#1011): `None` = a DROP of this index is
                             // in its drain→sweep window — do NOT count it as 0
@@ -579,10 +578,11 @@ impl TableManager {
                             // recomputes the count correctly.
                             match self
                                 .index_manager_ref()
-                                .lookup_by_index(idx_name, values)
+                                .lookup_planned(idx_name, values)
                                 .await?
                             {
-                                Some(ids) => total += ids.len() as u64,
+                                Some(ids) if lookup_sets.len() == 1 => total = ids.len() as u64,
+                                Some(ids) => union.extend(ids.iter().copied()),
                                 None => {
                                     index_usable = false;
                                     break;
@@ -594,15 +594,16 @@ impl TableManager {
                             // call below (it would observe the same `None`): the
                             // DROP-window result must come from a full scan.
                         } else {
-                            let key = alias.as_deref().unwrap_or("count").to_string();
-                            let mut obj = new_map_wc(1);
-                            obj.insert(key, QueryValue::Int(total as i64));
+                            let SelectItem::CountAll { alias } = &query.select.items[0] else {
+                                unreachable!("count shortcut guards a single CountAll item");
+                            };
+                            total += union.len() as u64;
+                            let row =
+                                aggregate_slot_row_qv(*alias, &QueryValue::Int(total as i64), ctx)?;
                             return Ok(QueryResult::with_stats(
-                                vec![shamir_engine_query::query::read::QueryRecord::Direct(
-                                    QueryValue::Map(obj),
-                                )],
+                                vec![row],
                                 QueryStats {
-                                    index_used: Some(format!("idx_{idx_name}")),
+                                    index_used: Some(format!("idx_{}", idx_name.name_interned)),
                                     records_scanned: total,
                                     records_returned: 1,
                                     execution_time_us: start.elapsed().as_micros() as u64,
@@ -626,6 +627,7 @@ impl TableManager {
                         idx_name,
                         &lookup_sets,
                         residual.as_ref(),
+                        contract,
                         start,
                     )
                     .await?
@@ -656,68 +658,60 @@ impl TableManager {
                 ..
             } = &query.select.items[0]
             {
-                if let Some(field_path) = intern_field_path(path, interner) {
-                    // F-72 (#899, P0): state-filtered — see the MIN arm above.
-                    // P0-3a (#1037): IndexDrainInProgress also falls through.
-                    if let Some(def) = self.sorted_indexes().find_by_field_ready(&field_path) {
-                        match self.sorted_indexes().lookup_max(def.name_interned).await {
-                            Err(DbError::IndexDrainInProgress(_)) => {
-                                // Index is in drain window — fall through to full scan.
-                            }
-                            Err(e) => return Err(e),
-                            Ok(Some(id)) => {
-                                let record = self.get(id).await?;
-                                let val = shamir_engine_query::query::filter::eval::resolve_field(
-                                    &record,
-                                    &field_path,
-                                );
-                                let qv_val = match val {
-                                    Some(v) => {
-                                        shamir_types::codecs::interned::inner_value_to_query_value(
-                                            &v, interner,
-                                        )?
-                                    }
-                                    None => QueryValue::Null,
-                                };
-                                let key = alias
-                                    .as_deref()
-                                    .unwrap_or_else(|| {
-                                        path.last().map(|s| s.as_str()).unwrap_or("max")
-                                    })
-                                    .to_string();
-                                let mut obj = new_map_wc(1);
-                                obj.insert(key, qv_val);
-                                return Ok(QueryResult {
-                                    records: vec![
-                                        shamir_engine_query::query::read::QueryRecord::Direct(
-                                            QueryValue::Map(obj),
-                                        ),
-                                    ],
-                                    stats: Some(QueryStats {
-                                        index_used: Some(format!(
-                                            "sorted_idx_{}_max",
-                                            def.name_interned
-                                        )),
-                                        records_scanned: 1,
-                                        records_returned: 1,
-                                        execution_time_us: start.elapsed().as_micros() as u64,
-                                    }),
-                                    pagination: None,
-                                    value: None,
-                                    explain: None,
-                                    skipped: false,
-                                    versions: collect_versions(
-                                        query.with_version,
-                                        self.mvcc_store_ref(),
-                                        std::slice::from_ref(&id),
-                                    ),
-                                    corrupt_records: Vec::new(),
-                                    ..Default::default()
-                                });
-                            }
-                            Ok(None) => {
-                                // Index genuinely has no entries — fall through to full scan.
-                            }
+                let field_path: Vec<u64> = path.segments().iter().map(|id| id.get()).collect();
+                // F-72 (#899, P0): state-filtered — see the MIN arm above.
+                // P0-3a (#1037): IndexDrainInProgress also falls through.
+                if let Some(def) = self.sorted_indexes().find_by_field_ready(&field_path) {
+                    let planned = def.planned();
+                    match self.sorted_extreme(def.name_interned, false).await {
+                        Err(DbError::IndexDrainInProgress(_)) => {
+                            // Index is in drain window — fall through to full scan.
+                        }
+                        Err(e) => return Err(e),
+                        Ok(Some(id)) if self.sorted_indexes().is_current(planned) => {
+                            let record = self.get(id).await?;
+                            let val = shamir_engine_query::query::filter::eval::resolve_field(
+                                &record,
+                                &field_path,
+                            );
+                            let qv_val = match val {
+                                Some(v) => {
+                                    shamir_types::codecs::interned::inner_value_to_query_value(
+                                        &v, interner,
+                                    )?
+                                }
+                                None => QueryValue::Null,
+                            };
+                            // §6: slot-keyed aggregate row (label is client-side
+                            // display only).
+                            let row = aggregate_slot_row_qv(*alias, &qv_val, ctx)?;
+                            return Ok(QueryResult {
+                                records: vec![row],
+                                stats: Some(QueryStats {
+                                    index_used: Some(format!(
+                                        "sorted_idx_{}_max",
+                                        def.name_interned
+                                    )),
+                                    records_scanned: 1,
+                                    records_returned: 1,
+                                    execution_time_us: start.elapsed().as_micros() as u64,
+                                }),
+                                pagination: None,
+                                value: None,
+                                explain: None,
+                                skipped: false,
+                                versions: collect_versions(
+                                    query.with_version,
+                                    self.mvcc_store_ref(),
+                                    std::slice::from_ref(&id),
+                                ),
+                                corrupt_records: Vec::new(),
+                                ..Default::default()
+                            });
+                        }
+                        Ok(_) => {
+                            // No entries, no answer a scan would share, or
+                            // the index changed since the plan.
                         }
                     }
                 }
@@ -743,18 +737,31 @@ impl TableManager {
                     query,
                     ctx,
                     interner,
-                    idx_name,
+                    idx_name.name_interned,
                     &encoded_key,
                     after_id.as_ref(),
                     limit,
                     direction,
+                    contract,
                     start,
                 )
                 .await
             {
-                Ok(result) => return Ok(result),
-                Err(DbError::IndexDrainInProgress(_)) => {
-                    // Index is in drain window — fall through to full scan below.
+                Ok(Some(result)) if self.sorted_indexes().is_current(idx_name) => {
+                    return Ok(result)
+                }
+                // No answer from the index, or it changed since the plan.
+                Ok(_) | Err(DbError::IndexDrainInProgress(_)) => {
+                    return self
+                        .read_keyset_scan(
+                            query,
+                            ctx,
+                            interner,
+                            KeysetSource::Fallback(tx),
+                            contract,
+                            start,
+                        )
+                        .await;
                 }
                 Err(e) => return Err(e),
             }
@@ -782,10 +789,23 @@ impl TableManager {
             self.try_plan_order_limit_fast_path_with_context(query, interner, Some(ctx))
         {
             match self
-                .read_order_limit_fast(query, ctx, interner, idx_name, take, skip, direction, start)
+                .read_order_limit_fast(
+                    query,
+                    ctx,
+                    interner,
+                    idx_name.name_interned,
+                    take,
+                    skip,
+                    direction,
+                    contract,
+                    start,
+                )
                 .await
             {
-                Ok(result) => return Ok(result),
+                Ok(Some(result)) if self.sorted_indexes().is_current(idx_name) => {
+                    return Ok(result)
+                }
+                Ok(_) => {}
                 Err(DbError::IndexDrainInProgress(_)) => {
                     // Index is in drain window — fall through to full scan below.
                 }
@@ -808,15 +828,17 @@ impl TableManager {
                         query,
                         ctx,
                         interner,
-                        idx_name,
+                        idx_name.name_interned,
                         lo.as_deref(),
                         hi.as_deref(),
                         residual.as_ref(),
+                        contract,
                         start,
                     )
                     .await
                 {
-                    Ok(result) => return Ok(result),
+                    Ok(result) if self.sorted_indexes().is_current(idx_name) => return Ok(result),
+                    Ok(_) => {}
                     Err(DbError::IndexDrainInProgress(_)) => {
                         // Index is in drain window — fall through to full scan below.
                     }
@@ -838,15 +860,17 @@ impl TableManager {
                         query,
                         ctx,
                         interner,
-                        idx_name,
+                        idx_name.name_interned,
                         lo.as_deref(),
                         hi.as_deref(),
                         residual.as_ref(),
+                        contract,
                         start,
                     )
                     .await
                 {
-                    Ok(result) => return Ok(result),
+                    Ok(result) if self.sorted_indexes().is_current(idx_name) => return Ok(result),
+                    Ok(_) => {}
                     Err(DbError::IndexDrainInProgress(_)) => {
                         // Index is in drain window — fall through to full scan below.
                     }
@@ -855,7 +879,23 @@ impl TableManager {
             }
         }
 
-        self.read_scan(query, ctx, interner, tx, encoding, batch_size, start)
+        self.read_scan(query, ctx, interner, tx, contract, batch_size, start)
+            .await
+    }
+}
+
+impl TableManager {
+    /// The row a scan's `min` (`forward`) or `max` picks, when the index can
+    /// tell: its non-null values are of one family, so no other family can
+    /// have been met first by a scan.
+    async fn sorted_extreme(&self, index_name: u64, forward: bool) -> DbResult<Option<RecordId>> {
+        let [_, boolean, number, text, bytes] = self.sorted_indexes().families(index_name).await?;
+        let comparable = [boolean, number, text];
+        if bytes || comparable.iter().filter(|held| **held).count() != 1 {
+            return Ok(None);
+        }
+        self.sorted_indexes()
+            .lookup_extreme(index_name, forward)
             .await
     }
 }

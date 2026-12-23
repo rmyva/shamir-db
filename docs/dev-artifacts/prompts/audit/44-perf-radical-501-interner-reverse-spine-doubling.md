@@ -151,7 +151,7 @@ honest before/after ns/op at N=100/200/300, and ideally add one larger N
 before picking N, it targets ~10ms/call) to make the O(N²)→O(N) shape
 visible at a scale closer to the audit's "10k+ fields" scenario. Follow
 this repo's `CARGO_TARGET_DIR=<isolated-dir>` (note: on this Windows/bash
-setup, use a POSIX-style path like `/d/dev/rust/.cargo-target-bench`, NOT
+setup, use a POSIX-style path like `$DEV/.cargo-target-bench`, NOT
 a backslash Windows path — the bash env-var expansion mangles backslashes)
 convention for a clean incremental-cache bench run.
 

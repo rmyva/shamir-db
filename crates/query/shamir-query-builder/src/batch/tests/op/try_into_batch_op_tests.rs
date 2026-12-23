@@ -9,26 +9,60 @@
 //!   existing panicking path (regression guard proving the new path does not
 //!   change the wire shape).
 
-use shamir_types::types::value::QueryValue;
+use std::rc::Rc;
+
+use shamir_query_types::read::OpSlot;
 
 use crate::batch::Batch;
 use crate::ddl;
+use crate::dict::{DictError, FieldResolver};
 use crate::filter;
-use crate::wire::ToWire;
 use crate::write::{self, doc, BuilderError};
+
+// ── dictionary scope ────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> shamir_query_types::read::FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    shamir_query_types::read::FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<shamir_query_types::read::FieldId, DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn scope() -> Rc<dyn FieldResolver> {
+    Rc::new(TestDict)
+}
+
+/// Scoped leaf equality (returns the built `Filter`).
+fn feq(
+    field: &str,
+    value: impl Into<shamir_query_types::filter::FilterValue>,
+) -> shamir_query_types::filter::Filter {
+    filter::eq(scope().as_ref(), field, value).expect("field resolved")
+}
 
 /// Build two batches via the fallible `try_*` method and assert their wire
 /// shapes are identical via msgpack round-trip (determinism guard).
 fn assert_try_path_deterministic(try_path: impl Fn(&mut Batch)) {
     let mut b1 = Batch::new();
     try_path(&mut b1);
-    let j1 = b1.build().to_query_value().unwrap();
+    let r1 = b1.build();
 
     let mut b2 = Batch::new();
     try_path(&mut b2);
-    let j2 = b2.build().to_query_value().unwrap();
+    let r2 = b2.build();
 
-    assert_eq!(j1, j2, "try_* path must be deterministic");
+    assert_eq!(r1, r2, "try_* path must be deterministic");
 }
 
 // ============================================================================
@@ -39,7 +73,7 @@ fn assert_try_path_deterministic(try_path: impl Fn(&mut Batch)) {
 fn try_update_without_set_returns_missing_set_value() {
     let mut b = Batch::new();
     let err = b
-        .try_update("u", write::update("users").where_(filter::eq("id", 1)))
+        .try_update("u", write::update("users").where_(feq("id", 1)))
         .unwrap_err();
     assert_eq!(err, BuilderError::MissingSetValue);
 }
@@ -48,8 +82,9 @@ fn try_update_without_set_returns_missing_set_value() {
 fn try_update_happy_path_produces_valid_batch() {
     let upd = || {
         write::update("users")
-            .where_(filter::eq("id", 1))
+            .where_(feq("id", 1))
             .set(doc().set("name", "Bob").unwrap())
+            .scoped(scope())
     };
     assert_try_path_deterministic(|b| {
         b.try_update("u", upd()).unwrap();
@@ -76,7 +111,7 @@ fn try_upsert_without_key_returns_missing_key() {
 fn try_upsert_without_value_returns_missing_value() {
     let mut b = Batch::new();
     let err = b
-        .try_upsert("s", write::upsert("cache").key(shamir_types::mpack!("k1")))
+        .try_upsert("s", write::upsert("cache").key_scalar("k1"))
         .unwrap_err();
     assert_eq!(err, BuilderError::MissingValue);
 }
@@ -85,8 +120,9 @@ fn try_upsert_without_value_returns_missing_value() {
 fn try_upsert_happy_path_produces_valid_batch() {
     let ups = || {
         write::upsert("cache")
-            .key(shamir_types::mpack!("k1"))
+            .key_scalar("k1")
             .value(doc().set("v", 42).unwrap())
+            .scoped(scope())
     };
     assert_try_path_deterministic(|b| {
         b.try_upsert("s", ups()).unwrap();
@@ -106,7 +142,7 @@ fn try_delete_without_where_returns_missing_where_clause() {
 
 #[test]
 fn try_delete_happy_path_produces_valid_batch() {
-    let del = || write::delete("sessions").where_(filter::eq("expired", true));
+    let del = || write::delete("sessions").where_(feq("expired", true));
     assert_try_path_deterministic(|b| {
         b.try_delete("d", del()).unwrap();
     });
@@ -120,7 +156,7 @@ fn try_delete_happy_path_produces_valid_batch() {
 fn try_add_schema_rule_without_rule_returns_missing_rule() {
     let mut b = Batch::new();
     let err = b
-        .try_add_schema_rule("r", ddl::add_schema_rule("users"))
+        .try_add_schema_rule("r", ddl::add_schema_rule("users"), scope().as_ref())
         .unwrap_err();
     assert_eq!(err, BuilderError::MissingRule);
 }
@@ -129,7 +165,8 @@ fn try_add_schema_rule_without_rule_returns_missing_rule() {
 fn try_add_schema_rule_happy_path_produces_valid_batch() {
     let rule = || ddl::add_schema_rule("users").rule(ddl::field(["status"]).string());
     assert_try_path_deterministic(|b| {
-        b.try_add_schema_rule("r", rule()).unwrap();
+        b.try_add_schema_rule("r", rule(), scope().as_ref())
+            .unwrap();
     });
 }
 
@@ -161,29 +198,41 @@ fn try_op_alter_subscription_happy_path_produces_valid_batch() {
 #[test]
 fn try_op_dispatches_to_all_five_fallible_builders() {
     let mut b = Batch::new();
-    b.try_update("u", write::update("t").set(doc().set("a", 1).unwrap()))
-        .unwrap();
+    b.try_update(
+        "u",
+        write::update("t")
+            .set(doc().set("a", 1).unwrap())
+            .scoped(scope()),
+    )
+    .unwrap();
     b.try_upsert(
         "s",
         write::upsert("t")
-            .key(shamir_types::mpack!("k"))
-            .value(doc().set("v", 2).unwrap()),
+            .key_scalar("k")
+            .value(doc().set("v", 2).unwrap())
+            .scoped(scope()),
     )
     .unwrap();
-    b.try_delete("d", write::delete("t").where_(filter::eq("x", 0)))
+    b.try_delete("d", write::delete("t").where_(feq("x", 0)))
         .unwrap();
-    b.try_op("r", ddl::add_schema_rule("t").rule(ddl::field(["n"]).int()))
-        .unwrap();
+    b.try_add_schema_rule(
+        "r",
+        ddl::add_schema_rule("t").rule(ddl::field(["n"]).int()),
+        scope().as_ref(),
+    )
+    .unwrap();
     b.try_op("sub", ddl::alter_subscription("s1").resume())
         .unwrap();
 
-    let qv = b.build().to_query_value().unwrap();
-    let queries = match &qv["queries"] {
-        QueryValue::Map(m) => m,
-        other => panic!("expected Map for queries, got {other:?}"),
-    };
-    assert_eq!(queries.len(), 5);
+    let req = b.build();
+    assert_eq!(req.queries.len(), 5);
     // Spot-check the two ops that go through the generic try_op path.
-    assert!(queries["r"].get("add_schema_rule").is_some());
-    assert!(queries["sub"].get("alter_subscription").is_some());
+    assert!(matches!(
+        req.queries[&OpSlot(3)].op,
+        shamir_query_types::batch::BatchOp::AddSchemaRule(_)
+    ));
+    assert!(matches!(
+        req.queries[&OpSlot(4)].op,
+        shamir_query_types::batch::BatchOp::AlterSubscription(_)
+    ));
 }

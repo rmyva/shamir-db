@@ -31,6 +31,7 @@ use crate::common::envelope::{
 use crate::common::error::Result;
 use crate::server::conn_services::ConnectionServices;
 use crate::server::session::{Session, SessionStore};
+use crate::server::state::admission::Sid;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -68,6 +69,10 @@ pub trait RequestHandler: Send + Sync {
     ) -> HandlerFuture<'a> {
         self.handle(session, req, conn)
     }
+
+    /// The session may no longer be served: drop what is held for it outside
+    /// the session store. Default: nothing is held.
+    fn release_session(&self, _session_id: &Sid) {}
 }
 
 /// RV-CONNECT-2A423D73: handler `Err(String)` diagnostics (e.g. response
@@ -128,7 +133,9 @@ pub async fn dispatch_request<H: RequestHandler + ?Sized, F: Fn(&[u8; 16]) -> u6
     // Per-spec §7.5 [NORMATIVE]: kill stale sessions on next request.
     let user_invalid_before = lookup_tickets_invalid_before_ns(&session.user_id);
     if !session.is_valid_for_user(user_invalid_before) {
-        // Remove from store immediately so concurrent requests can't reuse.
+        // Remove from store immediately so concurrent requests can't reuse;
+        // marked first, so a running one leaves nothing behind.
+        session.mark_ended();
         store.remove(&sid);
         return Ok(DispatchOutcome::Error(ErrorEnvelope::new(
             envelope.request_id,
@@ -161,18 +168,9 @@ pub async fn dispatch_request<H: RequestHandler + ?Sized, F: Fn(&[u8; 16]) -> u6
     }
 }
 
-/// **Optim #4** zero-copy variant of [`dispatch_request`].
-///
-/// Takes a [`RequestEnvelopeView`] borrowed directly from a wire buffer —
-/// no `Vec<u8>` allocation for `session_id` or `req`. Functionally
-/// identical: same §7.5 validity check, same handler dispatch, same
-/// outcome shape.
-///
-/// Use this on transport hot paths where you already hold the raw msgpack
-/// bytes; pair with [`shamir-transport-tcp::framing::read_frame_into`] to
-/// keep the entire request path allocation-free.
+/// Identical to `dispatch_request`, with the request fields already decoded.
 pub async fn dispatch_request_view<H: RequestHandler + ?Sized, F: Fn(&[u8; 16]) -> u64>(
-    view: &RequestEnvelopeView<'_>,
+    view: &RequestEnvelopeView,
     store: &SessionStore,
     lookup_tickets_invalid_before_ns: F,
     handler: &H,
@@ -181,7 +179,7 @@ pub async fn dispatch_request_view<H: RequestHandler + ?Sized, F: Fn(&[u8; 16]) 
     let sid = view.session_id_array()?;
     let now_ns = crate::common::time::UnixNanos::try_now()?.as_u64();
 
-    let session: Arc<Session> = match store.lookup_at(sid, now_ns) {
+    let session: Arc<Session> = match store.lookup_at(&sid, now_ns) {
         Some(s) => s,
         None => {
             return Ok(DispatchOutcome::Error(ErrorEnvelope::new(
@@ -193,7 +191,8 @@ pub async fn dispatch_request_view<H: RequestHandler + ?Sized, F: Fn(&[u8; 16]) 
 
     let user_invalid_before = lookup_tickets_invalid_before_ns(&session.user_id);
     if !session.is_valid_for_user(user_invalid_before) {
-        store.remove(sid);
+        session.mark_ended();
+        store.remove(&sid);
         return Ok(DispatchOutcome::Error(ErrorEnvelope::new(
             view.request_id,
             "session_invalidated",
@@ -213,7 +212,7 @@ pub async fn dispatch_request_view<H: RequestHandler + ?Sized, F: Fn(&[u8; 16]) 
     // Application-level dispatch — async, no blocking bridge needed.
     // Same rid forwarding as [`dispatch_request`] (R4b-1).
     match handler
-        .handle_with_request_id(&session, view.req, conn, view.request_id)
+        .handle_with_request_id(&session, &view.req, conn, view.request_id)
         .await
     {
         Ok(res_bytes) => Ok(DispatchOutcome::Response(ResponseEnvelope::ok(

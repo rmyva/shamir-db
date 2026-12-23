@@ -10,6 +10,7 @@ use crate::query::filter::{
 };
 use shamir_funclib::agg::Aggregator;
 use shamir_funclib::registry::ScalarError;
+use shamir_query_types::read::BindingSlot;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_types::record_view::RecordRef;
 use shamir_types::types::common::new_map_wc;
@@ -187,13 +188,17 @@ pub(super) fn resolve_aggregate_input(
                 ) {
                     return Err(DbError::Validation("type_mismatch".into()));
                 }
-                let name = index.to_string();
-                params.insert(name.clone(), value);
-                bound.args.push(FilterValue::Param { name });
+                // Positional expression args bind to request-local binding
+                // slots (`$param={12:{0:B}}`), keyed by `BindingSlot::get()`.
+                let slot = BindingSlot(index as u64);
+                params.insert(slot.0, value);
+                bound.args.push(FilterValue::Param { slot });
             }
             let fresh = FilterContext::new(ctx.interner, ctx.resolved_refs)
                 .with_params(&params)
                 .with_scalars(ctx.scalars.clone())
+                .with_producer_interner(ctx.producer_interner)
+                .with_producers(ctx.producers.clone())
                 .with_overlay_snapshot(ctx.interner_overlay.clone())
                 .with_overlay_ids_snapshot(ctx.interner_overlay_ids.clone());
             resolve_filter_query(&FilterValue::Expr { expr: bound }, record, &fresh)

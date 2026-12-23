@@ -19,10 +19,14 @@
 //!   `ScalarError("bad_pattern")`.
 //! - All functions are pure + deterministic but remain unvouched for indexing.
 
+use crate::compare::compare;
 use crate::functions::text::regex_cache;
-use crate::registry::{arg_i64, arg_str, v_bool, FnEntry, ScalarError, ScalarRegistry};
+use crate::registry::{
+    arg_dec, arg_i64, arg_str, v_bool, v_dec, FnEntry, ScalarError, ScalarRegistry,
+};
 use regex::Regex;
 use shamir_types::types::value::QueryValue;
+use std::cmp::Ordering;
 use std::sync::LazyLock;
 
 static EMAIL_RE: LazyLock<Regex> =
@@ -45,6 +49,16 @@ static IPV4_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 // Loose E.164: optional leading '+', then 7..=15 digits.
 static PHONE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\+?[1-9][0-9]{6,14}$").unwrap());
+
+/// One argument of `in_range` in the form [`compare`] takes exactly: a float
+/// stays a float, any other number becomes a `Dec`.
+fn bound_value(args: &[QueryValue], i: usize) -> Result<QueryValue, ScalarError> {
+    let decimal = arg_dec(args, i)?;
+    Ok(match args.get(i) {
+        Some(float @ QueryValue::F64(_)) => float.clone(),
+        _ => v_dec(decimal),
+    })
+}
 
 /// Validate an IPv6 textual address (covers `::` compression and the
 /// IPv4-mapped tail form) by deferring to the std-library parser.
@@ -103,7 +117,10 @@ fn is_text_encoded_str(s: &str) -> bool {
 
 /// Maximum container nesting accepted by the validator — a `{`/`[` deeper
 /// than this is rejected instead of driving unbounded mutual recursion.
-const MAX_JSON_DEPTH: usize = 128;
+/// Must stay 127: serde_json (and `parse_json` on the same text) refuses
+/// when the 128th nested container is attempted, so nesting depth 128 is
+/// the first depth BOTH implementations refuse.
+const MAX_JSON_DEPTH: usize = 127;
 
 struct TextFormatParser<'a> {
     b: &'a [u8],
@@ -228,11 +245,43 @@ impl TextFormatParser<'_> {
                         }
                         Some(b'u') => {
                             self.i += 1;
+                            let mut cp: u32 = 0;
                             for _ in 0..4 {
                                 match self.b.get(self.i) {
-                                    Some(h) if h.is_ascii_hexdigit() => self.i += 1,
+                                    Some(h) if h.is_ascii_hexdigit() => {
+                                        cp = cp * 16 + (*h as char).to_digit(16).unwrap_or(0);
+                                        self.i += 1;
+                                    }
                                     _ => return false,
                                 }
+                            }
+                            // A high surrogate is legal only in a pair
+                            // immediately followed by a low-surrogate escape;
+                            // a lone low surrogate is never legal. This keeps
+                            // is_json in agreement with parse_json (serde_json
+                            // refuses unpaired surrogate escapes).
+                            if (0xD800..=0xDBFF).contains(&cp) {
+                                if self.b.get(self.i) != Some(&b'\\')
+                                    || self.b.get(self.i + 1) != Some(&b'u')
+                                {
+                                    return false;
+                                }
+                                self.i += 2;
+                                let mut lo: u32 = 0;
+                                for _ in 0..4 {
+                                    match self.b.get(self.i) {
+                                        Some(h) if h.is_ascii_hexdigit() => {
+                                            lo = lo * 16 + (*h as char).to_digit(16).unwrap_or(0);
+                                            self.i += 1;
+                                        }
+                                        _ => return false,
+                                    }
+                                }
+                                if !(0xDC00..=0xDFFF).contains(&lo) {
+                                    return false;
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&cp) {
+                                return false;
                             }
                         }
                         _ => return false,
@@ -284,7 +333,19 @@ impl TextFormatParser<'_> {
                 self.i += 1;
             }
         }
-        self.i > start
+        // A syntactically valid lexeme whose f64 parse overflows to infinity
+        // must be refused: parse_json (serde_json NumberOutOfRange) refuses
+        // the same text, so is_json must not accept what its own decoder
+        // cannot decode. The lexeme span is pure ASCII, so it is always
+        // valid UTF-8.
+        if self.i <= start {
+            return false;
+        }
+        let lexeme = match std::str::from_utf8(&self.b[start..self.i]) {
+            Ok(l) => l,
+            Err(_) => return false,
+        };
+        lexeme.parse::<f64>().is_ok_and(|v| v.is_finite())
     }
 }
 
@@ -343,13 +404,15 @@ pub fn register(reg: &mut ScalarRegistry) {
         "in_range",
         FnEntry::pure(
             |a| {
-                let x = crate::registry::arg_dec(a, 0)?;
-                let lo = crate::registry::arg_dec(a, 1)?;
-                let hi = crate::registry::arg_dec(a, 2)?;
-                if lo > hi {
+                let x = bound_value(a, 0)?;
+                let lo = bound_value(a, 1)?;
+                let hi = bound_value(a, 2)?;
+                if compare(&lo, &hi) == Ordering::Greater {
                     return Err(ScalarError::builtin("bad_bounds"));
                 }
-                Ok(v_bool(x >= lo && x <= hi))
+                Ok(v_bool(
+                    compare(&x, &lo) != Ordering::Less && compare(&x, &hi) != Ordering::Greater,
+                ))
             },
             3,
             Some(3),

@@ -53,10 +53,9 @@
 //! responses must be EQUAL (the fast-path loser gets the identical stored
 //! response). A loser may instead be refused typed: in preflight mode
 //! `NothingToApply` / `InProgress` / `PredecessorMismatch`; in raw mode ONLY
-//! the result-record error codes `schema_migration_in_progress` /
-//! `schema_migration_predecessor_mismatch` (a raw send can never produce a
-//! client-side `NothingToApply` — the ordinal is submitted explicitly — so
-//! that code is impossible here and any other record error fails the test).
+//! `schema_migration_in_progress` (a live owner, or a lost fence CAS; a raw
+//! send can never produce a client-side `NothingToApply` — the ordinal is
+//! submitted explicitly — and any other error fails the test).
 //! The DURABLE effect is pinned identically in both modes: afterwards
 //! `status` reports EXACTLY ONE applied event for the raced ordinal (exact
 //! id and canonical checksum, fence released generation 2, no unresolved
@@ -73,15 +72,14 @@
 //! a real-server test in `shamir-e2e` cannot read the journal directly.
 //!
 //! Raw decode note: an applied raw send answers with the applied result
-//! record, asserted field by field on its `QueryValue` payload map
-//! (`migration_id`, `ordinal`, `status`, `fence_generation` — the wire
-//! shape the typed `SchemaMigrationApplyResult` deserializes from); a
-//! refusal is an ENVELOPE-level error answered as
+//! as `TypedReply(SchemaMigrationApplyResult)`, asserted field by field at
+//! the typed reply slot; a refusal is an ENVELOPE-level error answered as
 //! `ClientError::Db { code }` / `ClientError::Server { code }` and is
-//! matched on the stable §5.3 code strings. The typed client decode
+//! matched on the fault label `schema_migration_in_progress` and, for
+//! `ClientError::Db`, the client's exact rendered fault prose. The typed client decode
 //! helpers are `pub(super)` inside `shamir-client`, and `rmp_serde` is not
 //! a dependency of this test crate (no new dependencies allowed), so the
-//! payload-map assertion IS the typed-record assertion here.
+//! typed DTO assertions are kept at the typed reply slot here.
 //!
 //! Fence-generation vocabulary (as in `rust_migration_tests.rs`): EXPECTED
 //! = what the client sends (status-derived), ACQUIRED = the generation the
@@ -118,7 +116,7 @@ use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationApplyRequest, SchemaMigrationPredecessor,
 };
 use shamir_query_types::batch::BatchResponse;
-use shamir_query_types::read::QueryRecord;
+use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
 
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
@@ -126,7 +124,6 @@ use shamir_server::config::{
 use shamir_server::server::{BootstrapMode, ServerHandle, ServerLauncher};
 use shamir_test_diag::FlakeGuard;
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::QueryValue;
 
 use tokio::sync::Barrier;
 
@@ -136,7 +133,6 @@ const R2_ID: &str = "restart-create-audit";
 const R3_ID: &str = "restart-create-metrics";
 const RACE_ID: &str = "race-create-events";
 const DRIFT_TABLE: &str = "items_tampered";
-const APPLY_ALIAS: &str = "apply_application_schema_migration";
 const ADMIN_PASSWORD: &[u8] = b"correct horse battery staple";
 const TEST_TIMEOUT: Duration = Duration::from_secs(360);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -154,7 +150,6 @@ enum RaceMode {
 fn migration_config(temp: &TempDir) -> Config {
     let data_dir: PathBuf = temp.path().to_path_buf();
     Config {
-        tokens: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -164,6 +159,7 @@ fn migration_config(temp: &TempDir) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: KdfConfig {
             memory_kb: 19_456,
             time: 2,
@@ -180,7 +176,7 @@ fn migration_config(temp: &TempDir) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -271,14 +267,14 @@ async fn connect_client(addr: std::net::SocketAddr) -> Client {
 /// Fixture: db + a PERSISTENT Fjall repo (explicit durable engine).
 async fn create_db_and_repo(client: &Client) {
     let mut mk = Batch::new();
-    mk.id("mk-db");
+    mk.id(1);
     mk.create_db(DB, ddl::create_db(DB));
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute("default", mk.build()))
         .await
         .expect("create db deadline")
         .expect("create db");
     let mut repo = Batch::new();
-    repo.id("mk-repo");
+    repo.id(2);
     repo.create_repo("mr", ddl::create_repo("main").engine(RepoEngine::Fjall));
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, repo.build()))
         .await
@@ -590,43 +586,46 @@ async fn send_raw_apply(
     request: SchemaMigrationApplyRequest,
 ) -> Result<BatchResponse, ClientError> {
     let mut batch = RawBatch::new();
-    batch.id("raw-race-apply");
-    batch.op(APPLY_ALIAS, apply_application_schema_migration(request));
+    batch.id(1);
+    batch.op(
+        "apply_application_schema_migration",
+        apply_application_schema_migration(request),
+    );
     let built = batch.try_build().expect("the raw apply batch builds");
     tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, built))
         .await
         .expect("raw apply deadline")
 }
 
-/// The direct record payload of the raw apply result (the typed
-/// `SchemaMigrationApplyResult` wire shape, asserted as a map).
-fn raw_apply_payload(response: &BatchResponse) -> &QueryValue {
+/// The typed apply reply of the raw apply result.
+fn raw_apply_result(response: &BatchResponse) -> &SchemaMigrationApplyResult {
     let result = response
         .results
-        .get(APPLY_ALIAS)
-        .expect("the apply result is present under the operation alias");
+        .get(&OpSlot(0))
+        .expect("the apply result is present");
     let record = result
         .records
         .first()
         .expect("the apply result carries a payload record");
     match record {
-        QueryRecord::Direct(payload) => payload,
-        other => panic!("the apply payload is a direct record, got {other:?}"),
+        QueryRecord::TypedReply(payload) => match payload.as_ref() {
+            TypedReplyDto::SchemaMigrationApplyResult(payload) => payload,
+            other => panic!("the apply payload is the typed result, got {other:?}"),
+        },
+        other => panic!("the apply payload is the typed result, got {other:?}"),
     }
 }
 
-/// A successful race response, kept for the identical-response assertion:
-/// the typed result (preflight) or the raw payload map (raw).
+/// A successful race response, kept for the identical-response assertion.
 #[derive(Debug, PartialEq)]
 enum AppliedResponse {
     Typed(SchemaMigrationApplyResult),
-    Map(QueryValue),
 }
 
 /// One applier's outcome, normalized across the two send paths.
 #[derive(Debug)]
 enum RaceOutcome {
-    /// The stored applied response (typed, or the raw payload map).
+    /// The stored typed applied response.
     Applied(AppliedResponse),
     /// A typed refusal (allowed refusal kinds are enumerated per mode in
     /// the `classify_*` functions; only the variant is distinguished here).
@@ -664,44 +663,40 @@ fn classify_preflight(outcome: &Result<SchemaMigrationApplyResult, MigrationErro
 fn classify_raw(outcome: &Result<BatchResponse, ClientError>) -> RaceOutcome {
     match outcome {
         Ok(response) => {
-            // Applied: the typed `SchemaMigrationApplyResult` fields, on the
-            // wire shape the typed struct deserializes from. A successful
-            // envelope carries the applied result record (a refusal is an
-            // ENVELOPE-level error, never an error field inside the
-            // record).
-            let payload = raw_apply_payload(response).clone();
-            match payload.get("migration_id") {
-                Some(QueryValue::Str(id)) => assert_eq!(id, RACE_ID),
-                other => panic!("the applied result reports migration_id, got {other:?}"),
-            }
-            match payload.get("ordinal") {
-                Some(QueryValue::Int(1)) => {}
-                other => panic!("the applied result reports ordinal 1, got {other:?}"),
-            }
-            match payload.get("status") {
-                Some(QueryValue::Str(status)) => assert_eq!(status, "applied"),
-                other => panic!("the applied result status is a string, got {other:?}"),
-            }
-            match payload.get("fence_generation") {
-                Some(QueryValue::Int(1)) => {}
-                other => panic!("ACQUIRED: expected 0, acquired 1, got {other:?}"),
-            }
-            RaceOutcome::Applied(AppliedResponse::Map(payload))
+            let applied = raw_apply_result(response);
+            assert_eq!(applied.migration_id, RACE_ID);
+            assert_eq!(applied.ordinal, 1);
+            assert_eq!(applied.status, "applied");
+            assert_eq!(
+                applied.fence_generation,
+                Some(1),
+                "ACQUIRED: expected 0, acquired 1"
+            );
+            RaceOutcome::Applied(AppliedResponse::Typed(applied.clone()))
         }
-        Err(ClientError::Db { code, .. }) | Err(ClientError::Server { code }) => {
-            // Typed refusal codes at the envelope level: ONLY the
-            // in-progress / stale-predecessor refusals are allowed. A raw
-            // send can never produce a `nothing_to_apply` (the ordinal is
-            // submitted explicitly), and any other code is a failure.
-            match code.as_str() {
-                "schema_migration_in_progress" | "schema_migration_predecessor_mismatch" => {
-                    RaceOutcome::Refused
-                }
-                other => panic!(
-                    "the raw loser must refuse with in_progress or \
-                     predecessor_mismatch only; got the error code {other:?}"
-                ),
-            }
+        Err(ClientError::Db { code, message, .. }) => {
+            // Typed refusal at the envelope level. The SDK renders the fault
+            // locally, so the exact label plus its fixed prose pin it.
+            assert_eq!(
+                code.as_str(),
+                "schema_migration_in_progress",
+                "the raw loser must refuse with the in-progress code"
+            );
+            assert_eq!(
+                message.as_str(),
+                "a schema migration is in progress; retry after it completes \
+                 (schema_migration_in_progress)",
+                "the client must render the typed in-progress fault"
+            );
+            RaceOutcome::Refused
+        }
+        Err(ClientError::Server { code, .. }) => {
+            assert_eq!(
+                code.as_str(),
+                "schema_migration_in_progress",
+                "the raw loser must refuse with the in-progress code"
+            );
+            RaceOutcome::Refused
         }
         Err(other) => panic!(
             "the raw apply must answer with a result record (an applied result or a \
@@ -750,14 +745,17 @@ async fn assert_race_durable_state(
     // table answers a typed builder query (a query against a missing
     // table errors) — not only the journal projection.
     let mut read_events = Batch::new();
-    read_events.id("read-raced-table");
-    read_events.query("sel-events", Query::from("events"));
+    read_events.id(1);
+    read_events.query(
+        "sel-events",
+        Query::from("events").build().expect("query build"),
+    );
     let events = tokio::time::timeout(REQUEST_TIMEOUT, client.execute(DB, read_events.build()))
         .await
         .expect("table read deadline")
         .expect("the migrated table must be queryable");
     assert!(
-        events.results.contains_key("sel-events"),
+        events.results.contains_key(&OpSlot(0)),
         "the raced migration physically created the `events` table"
     );
 

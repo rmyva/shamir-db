@@ -23,6 +23,7 @@
 //! through the engine's own repo handles (not this offline CLI, which has no access to any live
 //! handle). Not done here because it requires a wire-protocol change.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -42,6 +43,7 @@ use crate::format_stamp::{observe_stamp_for_backup, BackupStampObservation, Stam
 mod copy_gate;
 mod plain_open;
 mod source_lock;
+mod strict;
 #[cfg(test)]
 mod tests;
 mod timestamp;
@@ -67,9 +69,13 @@ const HASH_STREAM_BUFFER_SIZE: usize = 1024 * 1024;
 /// imports it inward.
 pub const SNAPSHOT_LEASE_FILE_NAME: &str = ".shamir-snapshot.lock";
 
-pub(crate) use copy_gate::{create_copy_output, stream_copy, CopyGateError, RestoreCopyLedger};
-use plain_open::open_plain_file;
+pub(crate) use copy_gate::{
+    copy_dir_recursive, describe_refusal, CopyGateError, RestoreCopyLedger,
+};
 pub(crate) use plain_open::open_plain_snapshot_file;
+pub use strict::open_source_file;
+use strict::{list_strict, EntryKind, OutputDir};
+pub(crate) use strict::{open_strict, resolve_source};
 pub use timestamp::{utc_timestamp, utc_timestamp_at};
 
 /// Stream `path`'s full contents through a fixed-size buffer into a running SHA-256 hasher,
@@ -79,7 +85,7 @@ pub use timestamp::{utc_timestamp, utc_timestamp_at};
 /// size. `cancel` is consulted once per chunk BEFORE that chunk is read; `true` aborts with
 /// `Interrupted` rather than hashing a whole large file out.
 fn hash_file_streaming(path: &Path, cancel: &dyn Fn() -> bool) -> std::io::Result<([u8; 32], u64)> {
-    let mut file = open_plain_file(path)?;
+    let mut file = open_strict(path)?;
     let mut buf = vec![0u8; HASH_STREAM_BUFFER_SIZE];
     let mut hasher = Sha256::new();
     let mut size_bytes = 0u64;
@@ -382,6 +388,8 @@ pub fn backup(from: &Path, to: &Path) -> Result<BackupReport, BackupError> {
         return Err(BackupError::SourceNotDir(from.to_path_buf()));
     }
     reject_destination_inside_source(from, to)?;
+    // Resolved once: everything below is read through directory handles.
+    let from = &resolve_source(from)?;
 
     // Refuse a live source (brief 47-r2a-3b2 §5, Q5) BEFORE the stamp
     // observation, the destination creation or any copy. The shared locks
@@ -396,13 +404,15 @@ pub fn backup(from: &Path, to: &Path) -> Result<BackupReport, BackupError> {
 
     let stamp = utc_timestamp();
     let dest_dir = to.join(stamp);
-    if dest_dir.exists() {
-        return Err(BackupError::Io(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
+    snapshot_lease::create_private_dir_all(to)?;
+    // Exclusively: whatever already holds the name is refused, not adopted.
+    snapshot_lease::create_private_dir(&dest_dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => std::io::Error::new(
+            e.kind(),
             format!("destination already exists: {}", dest_dir.display()),
-        )));
-    }
-    fs::create_dir_all(&dest_dir)?;
+        ),
+        _ => e,
+    })?;
 
     let mut bytes = 0u64;
     let mut files = 0u64;
@@ -515,7 +525,8 @@ fn canonicalize_nearest_existing_ancestor(path: &Path) -> Result<PathBuf, Backup
 /// `dest_dir/manifest.json`. Returns the manifest's path.
 fn write_manifest(dest_dir: &Path) -> Result<PathBuf, BackupError> {
     let mut entries = Vec::new();
-    collect_manifest_entries(dest_dir, dest_dir, &mut entries)?;
+    let real = fs::canonicalize(dest_dir)?;
+    collect_manifest_entries(&real, &real, &mut entries)?;
 
     let manifest = Manifest {
         format_version: MANIFEST_FORMAT_VERSION,
@@ -537,7 +548,8 @@ fn write_manifest(dest_dir: &Path) -> Result<PathBuf, BackupError> {
     // lists), so there is no accompanying directory-fsync here (unlike
     // restore's swap in `restore.rs`, which renames and fsyncs the parent).
     {
-        let mut f = fs::File::create(&manifest_path)?;
+        let out = OutputDir::open(dest_dir)?;
+        let mut f = out.create(OsStr::new(MANIFEST_FILE_NAME), None)?;
         f.write_all(&json)?;
         f.sync_all()?;
     }
@@ -699,7 +711,7 @@ pub fn verify_retention_candidate_cancellable(
         ));
     }
     // Online-kind only: the payload half verifies the ALREADY-decoded manifest — one parse.
-    v2_verify::verify_decoded_manifest_v2(dir, decoded, cancel)?;
+    v2_verify::verify_decoded_manifest_v2(&fs::canonicalize(dir)?, decoded, cancel)?;
     Ok(())
 }
 
@@ -711,7 +723,7 @@ pub fn verify_retention_candidate_cancellable(
 /// `run_online_backup` may call it. Unit return — the protocol only needs the refusal, never
 /// the report.
 pub(super) fn verify_writer_snapshot(snapshot_dir: &Path) -> Result<(), BackupError> {
-    verify_manifest_impl(snapshot_dir).map(drop)
+    verify_manifest_impl(&fs::canonicalize(snapshot_dir)?).map(drop)
 }
 
 /// Provision the lease marker ([`SNAPSHOT_LEASE_FILE_NAME`]) at the root of
@@ -741,7 +753,7 @@ fn verify_manifest_impl(
     snapshot_dir: &Path,
 ) -> Result<(ManifestVerifyReport, VerifiedManifest, String), BackupError> {
     let manifest_path = snapshot_dir.join(MANIFEST_FILE_NAME);
-    let mut file = open_plain_file(&manifest_path).map_err(|error| {
+    let mut file = open_strict(&manifest_path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             BackupError::ManifestMissing(manifest_path.clone())
         } else {
@@ -769,6 +781,7 @@ fn verify_manifest_raw(
     snapshot_dir: &Path,
     raw: &[u8],
 ) -> Result<(ManifestVerifyReport, VerifiedManifest), BackupError> {
+    v2_verify::require_snapshot_catalogue_directory(snapshot_dir)?;
     tracing::trace!(target: "shamir_sync::snapshot_verify", "snapshot manifest loaded");
     if v2_verify::peek_manifest_format_version(raw)
         == Some(online_manifest::MANIFEST_FORMAT_VERSION_V2)
@@ -883,117 +896,5 @@ fn reject_unsafe_manifest_path(entry_path: &str) -> Result<(), BackupError> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(BackupError::UnsafeManifestPath(entry_path.to_string()));
     }
-    Ok(())
-}
-
-/// `pub(crate)` — reused by `restore.rs` to copy a snapshot into a
-/// temporary sibling directory before the atomic swap into `data_dir`.
-///
-/// F-19 (#812): fsyncs `dst` once every entry this call added to it has been
-/// written (see the `fsync_dir(dst)` call at the end of this function) — so
-/// every directory this function writes into, at every recursion level,
-/// gets its own directory-entry fsync, not just the top-level destination a
-/// caller passes in. Cache exclusion applies only to the root invocation;
-/// nested directories named `cache` remain ordinary user data.
-///
-/// `ledger` binds the walk to the verified manifest (round-2 finding 1,
-/// `copy_gate.rs`): `Some` on the restore path (hash + entry comparison in
-/// the copy pass; unlisted regular files refuse), `None` on the backup path
-/// (backup WRITES the manifest after the walk — nothing to compare
-/// against, nothing may refuse).
-pub(crate) fn copy_dir_recursive(
-    src: &Path,
-    dst: &Path,
-    bytes: &mut u64,
-    files: &mut u64,
-    exclude_cache: bool,
-    top_level: bool,
-    ledger: Option<&RestoreCopyLedger>,
-) -> Result<(), CopyGateError> {
-    for entry in fs::read_dir(src).map_err(CopyGateError::Io)? {
-        let entry = entry.map_err(CopyGateError::Io)?;
-        let path = entry.path();
-        let file_name = entry.file_name();
-        if exclude_cache && top_level && file_name == "cache" {
-            continue;
-        }
-        // The verifiers reject non-Unicode names, and the ledger keys by the
-        // lossy relative form: a name that is not valid Unicode could alias a
-        // listed entry, so the restore walk refuses it before creating output.
-        if let Some(ledger) = ledger {
-            if file_name.to_str().is_none() {
-                return Err(CopyGateError::UnmanifestedFile(ledger.relative(&path)));
-            }
-        }
-        let target = dst.join(&file_name);
-        let ft = entry.file_type().map_err(CopyGateError::Io)?;
-        if ft.is_dir() {
-            fs::create_dir_all(&target).map_err(CopyGateError::Io)?;
-            copy_dir_recursive(&path, &target, bytes, files, exclude_cache, false, ledger)?;
-        } else if ft.is_file() {
-            // The opened source handle is the one copied and hashed.
-            // RESIDUAL WINDOW (round-2 finding 1e): a parent component
-            // swapped between this walk's `read_dir` and the leaf open
-            // below needs an openat-class (dirfd-relative) primitive this
-            // code base does not have — the leaf open is path-based, so the
-            // per-file binding covers the leaf's bytes, not the directory
-            // chain above it.
-            let mut input = open_plain_file(&path).map_err(|e| match (&ledger, e.kind()) {
-                // Truthful typed refusal where the ledger exists: the
-                // no-follow open refused the leaf as a non-regular object
-                // (symlink/reparse point/directory). The backup path has
-                // no ledger and no manifest-relative path — generic Io.
-                (Some(ledger), io::ErrorKind::InvalidData) => CopyGateError::NotARegularFile {
-                    path: ledger.relative(&path),
-                },
-                _ => CopyGateError::Io(e),
-            })?;
-            let input_metadata = input.metadata().map_err(CopyGateError::Io)?;
-            let opened_size = input_metadata.len();
-            // `fs::copy` kept the source permissions; the streamed copy must
-            // too (a 0600 key must not become 0644 under the umask).
-            let source_permissions = input_metadata.permissions();
-            let mut output =
-                create_copy_output(&target, &source_permissions).map_err(CopyGateError::Io)?;
-            // Finding 1a/1b: copy+hash in one pass, gate on the verified
-            // ledger entry before this file counts as copied (`copy_gate.rs`).
-            let gate = ledger.map(|ledger| (ledger, ledger.relative(&path)));
-            let (n, _staged_digest) = stream_copy(
-                &mut input,
-                &mut output,
-                opened_size,
-                gate.as_ref().map(|(ledger, rel)| (*ledger, rel.as_str())),
-            )?;
-            output
-                .set_permissions(source_permissions)
-                .map_err(CopyGateError::Io)?;
-            output.sync_all().map_err(CopyGateError::Io)?;
-            // F-12 (#812): the copy's own handle is synced in place, so the
-            // copied bytes are durable before this returns (both `backup()`
-            // and `restore()`'s step-3 copy share this function).
-            *bytes += n;
-            *files += 1;
-        } else {
-            // Symlinks / sockets / fifos: skip with a warning. A fjall
-            // database is a directory tree of journal (`*.jnl`) + LSM
-            // segment files — none of those should normally be one of these.
-            tracing::warn!(path = %path.display(), "backup: skipping non-regular file");
-        }
-    }
-    // F-19 (#812): fsync `dst` once every entry this invocation added to it
-    // (copied files, newly-created subdirectories) has been written — this
-    // makes those DIRECTORY ENTRIES durable, not just the copied files'
-    // CONTENT (handled above). A directory fsync flushes all of a
-    // directory's current entry metadata, not just recently-added entries,
-    // so one call after this loop is sufficient for `dst`'s own entries.
-    // Symmetric across recursion levels: each nested subdirectory gets its
-    // OWN entries (its children) made durable by ITS OWN invocation's fsync
-    // here — the top-level `dst` (`backup()`'s `dest_dir`) additionally gets
-    // a final fsync from `backup()` itself, after `write_manifest` adds
-    // `manifest.json` (which this function never sees). Log-only on
-    // failure, same contract as `fsync_dir`'s other call sites — does not
-    // change this function's error surface. Benefits `restore()`'s step-3
-    // copy too, since it shares this function.
-    fsync_dir(dst);
     Ok(())
 }

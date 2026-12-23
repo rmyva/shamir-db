@@ -19,6 +19,10 @@ Two top-level categories:
 - [Logic flow](guide-docs/architecture/LOGIC_FLOW.md) — how a request moves through the system.
 - [Protocol specification](guide-docs/client-server-protocol-spec/README.md) — authentication, sessions, subscriptions, and transports.
 - [Security and data protection](guide-docs/security/data-protection.md) — current guarantees and limitations.
+- [Compatibility policy](guide-docs/COMPATIBILITY_POLICY.md) — protocol, storage-format and proposed release policy, separated from observed facts.
+- [Hard limits reference](guide-docs/LIMITS_REFERENCE.md) — implementation caps, enforcement points and observed refusals.
+- [First-release boundaries](guide-docs/guide/first-release-boundaries.md) — operational scope of the first release.
+- [Operator facts](guide-docs/guide/operator-facts.md) — default row scan order and verified/unverified Linux baseline facts.
 - [Roadmap](dev-artifacts/roadmap/ROADMAP.md) — planned work and known gaps.
 
 ## By topic
@@ -27,6 +31,8 @@ Two top-level categories:
 - `guide-docs/architecture/` — DB internals (storage, types, indexes, transactions).
 - `guide-docs/client-server-protocol-spec/` — wire protocol specification.
 - `guide-docs/security/` — security model and data-protection guarantees.
+- `guide-docs/COMPATIBILITY_POLICY.md` and `guide-docs/LIMITS_REFERENCE.md` — compatibility facts/proposals and hard limits.
+- `guide-docs/guide/first-release-boundaries.md` and `operator-facts.md` — first-release and operator references.
 - `dev-artifacts/design/` — design decisions and implementation plans.
 - `dev-artifacts/ops/` — operating, capacity, and performance guidance.
 - `dev-artifacts/audits/` — security, performance, and architecture reviews.

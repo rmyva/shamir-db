@@ -111,10 +111,10 @@ fn rv_connect_0a42f42c_exact_60s_boundary_evicts_oldest() {
     let u = uid(2);
     let oldest_sid = sid(0);
     // Oldest session idle at exactly 60 s; others active (1 s old).
-    match store.admit(oldest_sid, sess(u, T - ACTIVE_WINDOW_NS), T, 16) {
-        Admission::Admitted { .. } => {}
+    let oldest = match store.admit(oldest_sid, sess(u, T - ACTIVE_WINDOW_NS), T, 16) {
+        Admission::Admitted { session, .. } => session,
         Admission::Rejected(r) => panic!("seeding must succeed: {r:?}"),
-    }
+    };
     for i in 1..16u8 {
         match store.admit(sid(i), sess(u, T - SECOND), T, 16) {
             Admission::Admitted { .. } => {}
@@ -129,6 +129,10 @@ fn rv_connect_0a42f42c_exact_60s_boundary_evicts_oldest() {
         Admission::Rejected(r) => panic!("exactly 60 s is idle, must evict: {r:?}"),
     };
     assert_eq!(evicted.as_slice(), &[oldest_sid], "LRU idle victim evicted");
+    assert!(
+        oldest.is_ended(),
+        "a request still holding the evicted session must see that it ended"
+    );
     assert!(store.lookup(&oldest_sid).is_none());
     assert_eq!(store.count_for_user(&u), 16);
     assert!(store.lookup(&new_sid).is_some());
@@ -523,4 +527,16 @@ fn rv_connect_0a42f42c_touch_ordering_and_monotonic_activity() {
         other => panic!("touched victim is active, got {:?}", other),
     }
     assert!(store.snapshot_by_user(&u).contains(&sid(0)));
+}
+
+#[test]
+fn ending_a_replacement_reaches_holders_of_the_predecessor() {
+    let store = SessionStore::new();
+    let held = store.insert(sid(9), sess(uid(9), T));
+    let replacement = store.insert(sid(9), sess(uid(9), T + 1));
+    assert!(!held.is_ended());
+
+    replacement.mark_ended();
+
+    assert!(held.is_ended(), "a request on the old row must see the end");
 }

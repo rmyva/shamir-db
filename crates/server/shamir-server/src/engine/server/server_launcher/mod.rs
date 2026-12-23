@@ -30,4 +30,5 @@ mod meta_port;
 mod tests;
 
 pub use audit::audit_store_b_vs_directory;
+pub(crate) use http::RestControl;
 pub use launch::ServerLauncher;

@@ -163,6 +163,14 @@ pub(crate) fn run_with<W: Write + Send + 'static>(
         integrity,
     )?;
 
+    // A restore of the older format left its audit entry for after this.
+    if let Err(why) = crate::restore::record_pending(data_dir, &policy) {
+        writeln!(
+            stderr,
+            "WARNING: the restore is not in the server audit log: {why}"
+        )?;
+    }
+
     let mut writer = output
         .lock()
         .map_err(|_| anyhow::anyhow!("format-migration progress output lock was poisoned"))?;

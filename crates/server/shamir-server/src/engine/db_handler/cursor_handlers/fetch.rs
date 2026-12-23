@@ -7,6 +7,8 @@ use shamir_db::engine::table::TableManager;
 use shamir_db::query::batch::BatchError;
 use shamir_db::query::read::{At, Pagination, QueryResult, ReadQuery, Temporal};
 use shamir_query_types::wire::CursorId;
+use shamir_query_types::write::DVal;
+use shamir_server_security::background::JobKind;
 use shamir_types::types::common::{new_map, TMap};
 
 use crate::byte_budget::stash_serialized_response;
@@ -22,6 +24,10 @@ use super::keyset::{
 use crate::db_handler::cursor_support::{authorize_cursor_read, resolve_repo};
 use crate::db_handler::handler::{error_code, session_actor, DbResponse, ShamirDbHandler};
 use crate::db_handler::operator_state::table_unavailable_response;
+use crate::db_handler::scope_fence::{dictionary_is, dictionary_mismatch};
+use crate::engine::db_handler::repo_audit::enqueue_refused_read_audit;
+use crate::engine::subscriptions::core::payload::dval_from_query_value;
+
 use crate::db_handler::visibility_handlers::quarantine_cursor_error;
 
 /// Outcome of [`fetch_offset_page`]: the up-to-`effective_page_size` rows
@@ -88,15 +94,86 @@ pub(super) async fn fetch_offset_page(
     })
 }
 
+fn is_seek_scalar(value: &DVal) -> bool {
+    match value {
+        DVal::Float(float) => !float.is_nan(),
+        DVal::Null
+        | DVal::Bool(_)
+        | DVal::Int(_)
+        | DVal::Uint(_)
+        | DVal::String(_)
+        | DVal::Binary(_) => true,
+        _ => false,
+    }
+}
+
 impl ShamirDbHandler {
     pub(in crate::engine::db_handler) async fn remove_cursor_identity(
         &self,
         id: u64,
         cursor: &std::sync::Arc<crate::cursor_registry::Cursor>,
-    ) {
+    ) -> bool {
+        self.remove_cursor_terminal(id, cursor, None).await
+    }
+
+    pub(in crate::engine::db_handler) async fn remove_cursor_activity_identity(
+        &self,
+        id: u64,
+        cursor: &std::sync::Arc<crate::cursor_registry::Cursor>,
+        activity: &std::sync::Arc<crate::cursor_registry::CursorActivity>,
+    ) -> bool {
+        self.remove_cursor_terminal(id, cursor, Some(activity))
+            .await
+    }
+
+    async fn remove_cursor_terminal(
+        &self,
+        id: u64,
+        cursor: &std::sync::Arc<crate::cursor_registry::Cursor>,
+        activity: Option<&std::sync::Arc<crate::cursor_registry::CursorActivity>>,
+    ) -> bool {
+        let arbitration = cursor.terminal_arbitration().lock().await;
+        if !cursor.begin_terminal_close() {
+            return false;
+        }
+        // Release publication arbitration before waiting on state: a fetch
+        // may hold state while waiting to observe this terminal claim.
+        drop(arbitration);
+        let cursor = std::sync::Arc::clone(cursor);
+        let registry = std::sync::Arc::clone(&self.cursor_registry);
+        let activity = activity.cloned();
+        // This owned cleanup task is deliberately detached on request cancellation;
+        // dropping the request's JoinHandle must not strand a claimed cursor.
+        // Shutdown waits for it through the job registry.
+        let job = self.background_jobs.start_cleanup(JobKind::CursorCleanup);
+        let cleanup = tokio::spawn(job.cover(async move {
+            let _state = cursor.state().lock().await;
+            #[cfg(test)]
+            registry.pause_before_remove(id).await;
+            #[cfg(test)]
+            cursor.note_terminal_cleanup_attempt();
+            match activity {
+                Some(activity) => registry.remove_activity_identity(id, &activity).is_some(),
+                None => registry.remove_identity(id, &cursor).is_some(),
+            }
+        }));
+        cleanup.await.unwrap_or(false)
+    }
+
+    async fn remove_cursor_identity_locked(
+        &self,
+        id: u64,
+        cursor: &std::sync::Arc<crate::cursor_registry::Cursor>,
+    ) -> bool {
+        let _arbitration = cursor.terminal_arbitration().lock().await;
+        if !cursor.begin_terminal_close() {
+            return false;
+        }
         #[cfg(test)]
         self.cursor_registry.pause_before_remove(id).await;
-        self.cursor_registry.remove_identity(id, cursor);
+        #[cfg(test)]
+        cursor.note_terminal_cleanup_attempt();
+        self.cursor_registry.remove_identity(id, cursor).is_some()
     }
 
     /// FG-5b FETCH_NEXT — look up the cursor, re-run the pinned read at the
@@ -144,6 +221,37 @@ impl ShamirDbHandler {
         cursor_id: CursorId,
         page_size: Option<u32>,
     ) -> DbResponse {
+        let mut scope = (
+            "unknown".to_owned(),
+            "unknown".to_owned(),
+            "unknown".to_owned(),
+        );
+        let response = self
+            .fetch_next_inner(session, cursor_id, page_size, &mut scope)
+            .await;
+        if let (Some(audit), DbResponse::Error { fault }) = (&self.audit, &response) {
+            let (code, _) = crate::db_handler::db_fault_parts(fault);
+            drop(enqueue_refused_read_audit(
+                &self.cancel_refusal_audit,
+                audit,
+                session,
+                "fetch_next",
+                (&scope.0, &scope.1, &scope.2),
+                &code,
+            ));
+        }
+        response
+    }
+
+    /// Refusal scope is captured from the original registry lookup, before any
+    /// authorization/table decision can close and remove this cursor.
+    async fn fetch_next_inner(
+        &self,
+        session: &Session,
+        cursor_id: CursorId,
+        page_size: Option<u32>,
+        scope: &mut (String, String, String),
+    ) -> DbResponse {
         let max_page_size = self.cursor_limits.max_cursor_page_size;
         if let Some(requested) = page_size {
             // CR-A3: validate an explicit page_size BEFORE the registry
@@ -174,6 +282,16 @@ impl ShamirDbHandler {
             Ok(pair) => pair,
             Err(e) => return cursor_registry_error_response(cursor_id, e),
         };
+        // Retain scope from the successful original lookup; a later refusal
+        // may remove the cursor before the wrapper emits its audit event.
+        *scope = (
+            cursor.db().to_owned(),
+            cursor.repo().to_owned(),
+            cursor
+                .activity()
+                .map(|meta| meta.table.clone())
+                .unwrap_or_default(),
+        );
 
         // CR-B3: resolve the effective page size now that the cursor is
         // known — `None` falls back to the stored `CreateCursor`-time
@@ -195,16 +313,19 @@ impl ShamirDbHandler {
             });
         }
 
+        // Test-only pause lets a close win after this lookup but before state lock acquisition.
+        #[cfg(test)]
+        self.fetch_before_state_lock_pause().await;
         let mut state = cursor.state().lock().await;
-        if state.exhausted {
+        if cursor.is_terminal() || state.exhausted {
             drop(state);
-            return DbResponse::Error {
-                code: "cursor_not_found".into(),
-                message: format!(
+            return crate::db_handler::db_error_response(
+                "cursor_not_found",
+                format!(
                     "cursor {} is already exhausted (no more pages) and has been closed",
                     cursor_id
                 ),
-            };
+            );
         }
 
         let table_name = state.query.from.table.clone();
@@ -219,23 +340,11 @@ impl ShamirDbHandler {
         // change from making the ORDER matter, so keeping the two handlers
         // consistent is worth the pure reshuffle.
         //
-        // W-6 (#790, Wave D review) + read-refusal parity: a db dropped
-        // between `CreateCursor` and this `FetchNext` still surfaces through
-        // the TABLE check (not `unknown_db`) for a non-admin actor, but that
-        // table-level refusal is now the SAME typed `unknown_table` every
-        // read path answers for an absent/forbidden table — NOT
-        // `access_denied`, which would tell the caller the table exists.
-        // Verified mechanism (NOT resource_meta's fail-closed path —
-        // `ShamirDb::remove_db` only deletes the db's own catalogue row,
-        // which `resource_meta` treats as a plain not-found default-open,
-        // not a storage error): the TARGET TABLE's own real, still-
-        // persisted ACL (untouched by `remove_db`) denies a non-owner
-        // directly, under the NEW order, before `resolve_repo` ever gets a
-        // chance to run and return `unknown_db` for the now-missing db.
-        // Either way this is a deliberate, accepted consequence of
-        // authorizing before resolving, documented here since it was not
-        // explicitly called out when the reorder landed (CR-D5/N-9) — see
-        // `fetch_next_after_db_dropped_mid_scroll_surfaces_unknown_table_not_unknown_db`.
+        // W-6 (#790) + read-refusal parity: a CLOSED table answers the same
+        // typed `unknown_table` an absent one does, never `access_denied`,
+        // which would tell the caller the table exists. A dropped database
+        // takes its table ACLs with it and ends at `resolve_repo` below
+        // (`unknown_db`).
         //
         // Re-authorize on every FetchNext, not just at CreateCursor time: a
         // pinned snapshot only bounds WHAT DATA a cursor can see, not
@@ -249,7 +358,8 @@ impl ShamirDbHandler {
         if let Err(e) =
             authorize_cursor_read(&self.db, &actor, cursor.db(), cursor.repo(), &table_name).await
         {
-            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                .await;
             drop(state);
             if error_code(&e) == "unknown_table" {
                 return table_unavailable_response();
@@ -267,18 +377,40 @@ impl ShamirDbHandler {
             Ok(repo) => repo,
             Err(parent) => return error_response(&parent),
         };
+        // A replaced repository has another dictionary: the cursor ends here,
+        // before anything of the replacement can be read.
+        if cursor
+            .dictionary()
+            .is_some_and(|bound| !dictionary_is(&repo, bound))
+        {
+            self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                .await;
+            drop(state);
+            return error_response(&dictionary_mismatch(cursor.repo()));
+        }
         let Some(authorized_config) = repo.table_config(&table_name) else {
-            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                .await;
             drop(state);
             return table_unavailable_response();
         };
         let Some(authorized_registration) = repo.table_registration(&table_name) else {
-            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                .await;
             drop(state);
             return table_unavailable_response();
         };
         if !repo.has_table(&table_name) {
-            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                .await;
+            drop(state);
+            return table_unavailable_response();
+        }
+        // The cursor's table was dropped or renamed and another took the name:
+        // the same refusal as for a name that holds none.
+        if !cursor.is_on_table(authorized_config.store_id, &authorized_registration) {
+            self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                .await;
             drop(state);
             return table_unavailable_response();
         }
@@ -289,7 +421,8 @@ impl ShamirDbHandler {
         // convention is the access-denied path above: the cursor is removed
         // (closed) before returning the error.
         if let Some(e) = quarantine_cursor_error(&self.db, cursor.db(), cursor.repo()) {
-            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                .await;
             drop(state);
             return error_response(&e);
         }
@@ -315,7 +448,8 @@ impl ShamirDbHandler {
             Err(e) => {
                 let wrapped = wrap_table_lookup_err(&self.db, cursor.db(), cursor.repo(), e);
                 if error_code(&wrapped) == "unknown_table" {
-                    self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+                    self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                        .await;
                     drop(state);
                     return table_unavailable_response();
                 }
@@ -323,31 +457,45 @@ impl ShamirDbHandler {
             }
         };
 
-        // Test-only pause after acquisition, before the identity re-check.
+        // Test-only pause after identity/table acquisition, before the registry re-check.
         #[cfg(test)]
         self.fetch_identity_pause().await;
         let repo = match resolve_repo(&self.db, cursor.db(), cursor.repo()) {
             Ok(repo) => repo,
             Err(_) => {
-                self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+                self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                    .await;
                 drop(state);
                 return table_unavailable_response();
             }
         };
+        // `get_table` resolved by name: the dictionary must still be the same.
+        if cursor
+            .dictionary()
+            .is_some_and(|bound| !dictionary_is(&repo, bound))
+        {
+            self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                .await;
+            drop(state);
+            return error_response(&dictionary_mismatch(cursor.repo()));
+        }
         let Some(current_config) = repo.table_config(&table_name) else {
-            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                .await;
             drop(state);
             return table_unavailable_response();
         };
         let Some(current_registration) = repo.table_registration(&table_name) else {
-            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                .await;
             drop(state);
             return table_unavailable_response();
         };
         if current_config.store_id != authorized_config.store_id
             || !authorized_registration.same_registration(&current_registration)
         {
-            self.cursor_registry.remove_identity(cursor_id.0, &cursor);
+            self.remove_cursor_identity_locked(cursor_id.0, &cursor)
+                .await;
             drop(state);
             return error_response(&BatchError::query_coded(
                 "",
@@ -356,10 +504,16 @@ impl ShamirDbHandler {
             ));
         }
 
-        let empty_refs: TMap<String, shamir_db::query::read::QueryResult> = new_map();
+        let empty_refs: TMap<shamir_query_types::read::OpSlot, QueryResult> = new_map();
         let ctx = match build_filter_context(&table, &empty_refs).await {
             Ok(c) => c,
             Err(e) => return error_response(&e),
+        };
+        let interner = match table.info_store_read_view().interner_read_view().await {
+            Ok(i) => i,
+            Err(e) => {
+                return error_response(&BatchError::query_coded("", "internal", e.to_string()))
+            }
         };
 
         let base_query = state.query.clone();
@@ -441,8 +595,15 @@ impl ShamirDbHandler {
                 // `fetch_offset_page`) already uses.
                 let internal_limit = (effective_page_size as u64).saturating_add(1);
                 let mut q = base_query.clone();
+                // A value the index cannot seek from (a list, a map, NaN)
+                // is left out: the engine refuses it as a key, while an empty
+                // key misses the seek arm and lands in the offset fallback.
                 q.pagination = Pagination::after_with_id(
-                    seek_key_opt.map(|v| vec![v]).unwrap_or_default(),
+                    seek_key_opt
+                        .map(|v| dval_from_query_value(&v, None))
+                        .filter(is_seek_scalar)
+                        .into_iter()
+                        .collect(),
                     Some(internal_limit),
                     state.after_id,
                 );
@@ -488,7 +649,7 @@ impl ShamirDbHandler {
                         result
                             .records
                             .last()
-                            .and_then(|r| order_by_field_value(&base_query, r))
+                            .and_then(|r| order_by_field_value(&base_query, r, &interner))
                     } else {
                         None
                     };
@@ -542,6 +703,7 @@ impl ShamirDbHandler {
                     effective_page_size,
                     cursor.pinned_version(),
                     max_page_size,
+                    &interner,
                 )
                 .await
                 {
@@ -628,7 +790,7 @@ impl ShamirDbHandler {
         // once it clears the budget gate below and wins that removal.
         let response = DbResponse::CursorPage {
             cursor_id,
-            page,
+            page: Box::new(page),
             has_more,
         };
 
@@ -653,59 +815,63 @@ impl ShamirDbHandler {
                 return error_response(&e);
             }
         };
-        // The ONLY early return after the stash below is the lost
-        // terminal-removal race, which discards the stash; this budget
-        // rejection runs BEFORE the stash. Safe to stash now: that lost
-        // race is the only way `response` is replaced from here on.
-        if let Some(bytes) = bytes {
-            stash_serialized_response(bytes);
+
+        // The test-only seam parks the fetch after page construction and budget
+        // enforcement, immediately before terminal arbitration.
+        #[cfg(test)]
+        self.fetch_before_publish_pause().await;
+        // Final-page tests can pause here while explicit close or replacement
+        // claims/removes the cursor; no terminal claim has been made yet.
+        #[cfg(test)]
+        if !has_more {
+            self.cursor_registry.pause_before_remove(cursor_id.0).await;
+        }
+        let _arbitration = cursor.terminal_arbitration().lock().await;
+        if cursor.is_terminal() {
+            drop(_arbitration);
+            drop(state);
+            return error_response(&BatchError::CursorNotFound { cursor_id });
+        }
+        if !has_more {
+            // A final-page fetch is itself a terminal transition. Claim under
+            // the same gate as explicit close, then remove before publishing.
+            // The state mutex remains held while waiting for publication
+            // arbitration; explicit closes claim before taking that mutex.
+            let won = cursor.begin_terminal_close();
+            if !won {
+                drop(_arbitration);
+                drop(state);
+                return error_response(&BatchError::CursorNotFound { cursor_id });
+            }
+            #[cfg(test)]
+            cursor.note_terminal_cleanup_attempt();
+            let removed = self
+                .cursor_registry
+                .remove_identity(cursor_id.0, &cursor)
+                .is_some();
+            if !removed {
+                drop(_arbitration);
+                drop(state);
+                return error_response(&BatchError::CursorNotFound { cursor_id });
+            }
         }
 
+        // Commit the bookmark only after terminal arbitration wins. The bytes
+        // remain local until this point, so losing pages cannot leak a stash.
         state.seek_key = new_seek_key;
         state.tie_skip = new_tie_skip;
         state.offset = new_offset;
         state.exhausted = !has_more;
         state.after_id = new_after_id;
-        // CR-D1 (#782): commit the permanent keyset->offset mode switch
-        // only now that the page has cleared the budget gate — see the
-        // dispatch match above for the exactly-once correctness argument.
-        // F-53b Step 4 (#880): the SAME flag/ordering also carries the
-        // IndexSeek -> Offset fallback (see the new dispatch arm above) —
-        // no second flag, no different commit-ordering rule.
         if force_offset_mode {
             state.mode = PaginationMode::Offset;
         }
-        drop(state);
-        cursor.bump_activity();
-
-        if !has_more {
-            #[cfg(test)]
-            self.cursor_registry.pause_before_remove(cursor_id.0).await;
-            // The terminal response is safe to expose only if this fetch
-            // wins removal of the exact cursor it just exhausted. A concurrent
-            // close/session cleanup may remove it after `exhausted` is
-            // published; in that case do not return the already-built page
-            // after the cursor has been closed.
-            if self
-                .cursor_registry
-                .remove_identity(cursor_id.0, &cursor)
-                .is_none()
-            {
-                // The page bytes were stashed for the wire path above; a lost removal
-                // race must not send them — `RequestHandler::handle` prefers stashed
-                // bytes over the returned error response.
-                drop(crate::byte_budget::take_stashed_serialized_response());
-                return error_response(&BatchError::CursorNotFound { cursor_id });
-            }
+        if let Some(bytes) = bytes {
+            stash_serialized_response(bytes);
         }
-
-        // The SAME value already serialized above — not rebuilt, so it can
-        // never accidentally diverge from what was stashed.
-        // NON-final pages have no removal gate by design (accepted linearization):
-        // a fetch that already holds its registry lease linearizes BEFORE a
-        // concurrent close/cleanup, and its page is data consistent with the
-        // pinned pre-close snapshot; the identity predicates protect id REUSE,
-        // not in-flight reads, and CancelCursor is idempotent `CursorClosed`.
+        drop(state);
+        drop(_arbitration);
+        cursor.bump_activity();
         response
     }
 
@@ -746,9 +912,8 @@ pub(super) fn cursor_registry_error_response(
         // R4b-1: the id is already held by a live cursor. Stable,
         // machine-readable code; the message carries no private data
         // (no filter values, credentials or token material).
-        CursorRegistryError::CursorIdAlreadyOpen => DbResponse::Error {
-            code: "cursor_id_conflict".into(),
-            message: "cursor id already open".into(),
-        },
+        CursorRegistryError::CursorIdAlreadyOpen => {
+            crate::db_handler::db_error_response("cursor_id_conflict", "cursor id already open")
+        }
     }
 }

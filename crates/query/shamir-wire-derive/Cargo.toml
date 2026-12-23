@@ -1,0 +1,19 @@
+[package]
+name = "shamir-wire-derive"
+version = "0.1.0-alpha.1"
+publish = false
+edition = "2021"
+description = "Derive macro for numeric tagged wire codecs."
+license = "MIT OR Apache-2.0"
+
+[lib]
+proc-macro = true
+doctest = false
+
+[dependencies]
+syn = { version = "2", features = ["full", "extra-traits"] }
+quote = "1"
+proc-macro2 = "1"
+
+[lints]
+workspace = true

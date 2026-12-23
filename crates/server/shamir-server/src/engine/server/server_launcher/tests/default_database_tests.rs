@@ -114,3 +114,42 @@ async fn rv_db_6540dc7b_bootstrap_default_database_success_is_idempotent() {
          returned (probe repo visible through the second handle)"
     );
 }
+
+/// Live dictionary resolver (`items` fields) and scope fence for
+/// `<db>.main`, built the public write-admission way.
+pub(super) async fn repo_scope(
+    db: &shamir_db::ShamirDb,
+    db_name: &str,
+    fields: &[&str],
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::{FieldId, ScopeTable};
+    let database = db.get_db(db_name).expect("db exists");
+    let repo = database.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("nonzero field id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    (
+        std::rc::Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
+}

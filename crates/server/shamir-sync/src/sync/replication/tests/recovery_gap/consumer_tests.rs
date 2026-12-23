@@ -13,23 +13,30 @@ use shamir_db::engine::tx::apply_replicated::apply_replicated_batch;
 use shamir_db::engine::tx::{ApplyOutcome, ApplyPolicy, ReplicatedEvent};
 use shamir_db::storage::storage_fjall::FjallRepo;
 use shamir_db::storage::types::{RecordKey, Repo};
+use shamir_db::types::record_id::RecordId;
 use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{
-    list_subscriptions, repl_scope, replication_profile, replication_status, subscription,
+    list_subscriptions, repl_scope, replication_profile, subscription,
 };
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
+use shamir_query_builder::response::BatchResponseExt;
+use shamir_query_builder::write::doc as doc_builder;
 use shamir_query_builder::write::insert;
-use shamir_query_types::admin::{ReplDirection, ReplMode};
+use shamir_query_types::admin::{ReplDirection, ReplMode, SeedStatusRow};
 use shamir_query_types::batch::BatchError;
+use shamir_query_types::read::filter::query_value_to_filter_value;
+use shamir_query_types::read::{QueryRecord, TypedReplyDto};
 use shamir_query_types::wire::repl::ReplResponse;
+use shamir_query_types::write::DVal;
 use shamir_tx::changefeed::{encode_gap_marker, gap_marker_key};
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::{field_scope, pull_body_events, status_rows};
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
@@ -60,21 +67,26 @@ fn on_big_stack(body: fn()) {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
+// A server restart reads the table's store id from its catalogue; this
+// fixture's catalogue is fresh on each boot, so it names the id.
+const ITEMS_STORE_ID: RecordId = RecordId([7; 16]);
+
 // The catalogue is fresh on each boot; the DATA repo is the same raw fjall
 // directory. This isolates certification from metadata/file-lock retry timing.
 async fn open(path: Option<&Path>) -> ShamirDb {
     let db = ShamirDb::init_memory().await.unwrap();
     db.create_db("app").await.expect("create_db");
-    let factory = match path {
-        Some(path) => BoxRepoFactory::fjall_raw(path),
-        None => BoxRepoFactory::in_memory(),
+    let items = TableConfig::new("items");
+    let (factory, items) = match path {
+        Some(path) => (
+            BoxRepoFactory::fjall_raw(path),
+            items.with_store_id(ITEMS_STORE_ID),
+        ),
+        None => (BoxRepoFactory::in_memory(), items),
     };
-    db.add_repo(
-        "app",
-        RepoConfig::new("main", factory).add_table(TableConfig::new("items")),
-    )
-    .await
-    .unwrap();
+    db.add_repo("app", RepoConfig::new("main", factory).add_table(items))
+        .await
+        .unwrap();
     db
 }
 
@@ -85,15 +97,20 @@ fn repo(db: &ShamirDb) -> RepoInstance {
 async fn write(db: &ShamirDb, id: &str) -> u64 {
     let mut batch = Batch::new();
     batch.transactional();
-    batch.insert(
-        "put",
-        insert("items").rows([doc! {
-            "id" => id,
-            "v" => 7,
-        }]),
-    );
+    let (resolver, scope) = field_scope(db, "app", "main", &["id", "v"]).await;
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "put",
+            insert("items").row(doc! {
+                "id" => id,
+                "v" => 7,
+            }),
+            resolver.as_ref(),
+        )
+        .expect("fixture insert lowers through the dictionary scope");
     let response = db.execute("app", &batch.build()).await.unwrap();
-    assert!(!response.results.contains_key("__error"), "{response:?}");
+    assert!(!response.results.is_empty(), "{response:?}");
     let repo = repo(db);
     let h = repo.current_commit_version().await.unwrap();
     repo.flush_buffers().await.unwrap();
@@ -105,15 +122,44 @@ async fn write(db: &ShamirDb, id: &str) -> u64 {
 
 async fn rows(db: &ShamirDb) -> Vec<QueryValue> {
     let mut batch = Batch::new();
-    batch.query("rows", Query::from("items"));
+    let handle = batch
+        .try_query("rows", Query::from("items"))
+        .expect("rows query builds");
     let response = db.execute("app", &batch.build()).await.unwrap();
-    let result = &response.results["rows"];
+    let result = response.result(&handle).expect("rows result");
     assert!(!result.skipped);
     assert!(result.corrupt_records.is_empty(), "{result:?}");
+    // Rows arrive ID-keyed under the numeric field-id wire (the name-keyed
+    // `as_value()` accessor only sees `Direct`/`Inserted` rows and would
+    // report `Null` here): translate each body map with this db's
+    // dictionary ids for the seeded `id`/`v` fields.
+    let (resolver, _) = field_scope(db, "app", "main", &["id", "v"]).await;
+    let id = resolver.field("id").expect("id interned");
+    let v = resolver.field("v").expect("v interned");
     let mut rows: Vec<_> = result
         .records
         .iter()
-        .map(|record| record.as_value().into_owned())
+        .map(|record| match record {
+            QueryRecord::Full(DVal::Map(map), _) => {
+                let mut row = shamir_db::types::common::new_map();
+                row.insert(
+                    "id".to_string(),
+                    dval_query_value(
+                        map.get(&id)
+                            .unwrap_or_else(|| panic!("row is missing the id field")),
+                    ),
+                );
+                row.insert(
+                    "v".to_string(),
+                    dval_query_value(
+                        map.get(&v)
+                            .unwrap_or_else(|| panic!("row is missing the v field")),
+                    ),
+                );
+                QueryValue::Map(row)
+            }
+            other => panic!("expected an id-keyed row, got {other:?}"),
+        })
         .collect();
     rows.sort_by(|left, right| {
         left.get("id")
@@ -121,6 +167,17 @@ async fn rows(db: &ShamirDb) -> Vec<QueryValue> {
             .cmp(&right.get("id").and_then(QueryValue::as_str))
     });
     rows
+}
+
+/// `DVal` cell → `QueryValue` for the scalar shapes this fixture stores.
+fn dval_query_value(value: &DVal) -> QueryValue {
+    match value {
+        DVal::Null => QueryValue::Null,
+        DVal::Bool(flag) => QueryValue::from(*flag),
+        DVal::Int(int) => QueryValue::from(*int),
+        DVal::String(text) => QueryValue::from(text.as_str()),
+        other => panic!("row value not representable in fixtures: {other:?}"),
+    }
 }
 
 async fn run(follower: &ShamirDb, leader: &ShamirDb) -> Result<(), ReplError> {
@@ -150,29 +207,47 @@ async fn create_subscription(follower: &ShamirDb) {
         subscription("sub", "tcp://leader:9000", "pub", "profile"),
     );
     let response = follower.execute("app", &batch.build()).await.unwrap();
-    assert!(!response.results.contains_key("__error"), "{response:?}");
+    assert!(!response.results.is_empty(), "{response:?}");
 }
 
 async fn assert_admin_state(follower: &ShamirDb, expected_state: &str) {
-    let mut batch = Batch::new();
-    batch.op("list", list_subscriptions());
-    batch.op("status", replication_status());
-    let response = follower.execute("app", &batch.build()).await.unwrap();
-    for alias in ["list", "status"] {
-        let value = response.results[alias].records[0].as_value();
-        let QueryValue::List(subscriptions) = value.get("subscriptions").unwrap() else {
-            panic!("expected subscription list: {value:?}");
-        };
-        assert_eq!(subscriptions.len(), 1);
-        assert_eq!(
-            subscriptions[0].get("name").and_then(QueryValue::as_str),
-            Some("sub"),
-        );
-        assert_eq!(
-            subscriptions[0].get("state").and_then(QueryValue::as_str),
-            Some(expected_state),
-        );
-    }
+    // `list_subscriptions` answers with its own typed reply record 11
+    // (`ListSubscriptionsReceipt`, reply id 11); the persisted catalogue
+    // state is echoed verbatim on the subscription row.
+    let mut list = Batch::new();
+    let handle = list.op("list", list_subscriptions());
+    let response = follower
+        .execute("app", &list.build())
+        .await
+        .expect("list_subscriptions returns its typed id-11 receipt");
+    let result = response.result(&handle).expect("list_subscriptions result");
+    let [record] = result.records.as_slice() else {
+        panic!("expected exactly one list_subscriptions record, got {result:?}");
+    };
+    let QueryRecord::TypedReply(reply) = record else {
+        panic!("list_subscriptions must be a typed reply row, got {record:?}");
+    };
+    let TypedReplyDto::ListSubscriptions(receipt) = reply.as_ref() else {
+        panic!("list_subscriptions must carry the id-11 receipt, got {reply:?}");
+    };
+    assert_eq!(
+        receipt.subscriptions.len(),
+        1,
+        "one subscription row expected: {:?}",
+        receipt.subscriptions
+    );
+    let listed = &receipt.subscriptions[0];
+    assert_eq!(listed.name, "sub");
+    assert_eq!(listed.state, expected_state);
+
+    let rows = status_rows(follower, "app").await;
+    assert_eq!(rows.len(), 1);
+    let SeedStatusRow::Repository(row) = &rows[0] else {
+        panic!("expected a repository status row: {:?}", rows[0]);
+    };
+    assert_eq!(row.name, "sub");
+    assert_eq!(row.state, expected_state);
+    assert_eq!(row.subscription_state, expected_state);
 }
 
 #[test]
@@ -196,7 +271,7 @@ fn cold_reopen_reconciles_events_for_consumer_and_supervisor() {
             panic!("expected real pull");
         };
         assert_eq!(gap_at, None);
-        let events: Vec<ReplicatedEvent> = rmp_serde::from_slice(&events).unwrap();
+        let events: Vec<ReplicatedEvent> = pull_body_events(&events);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event.commit_version, h);
         let journal = leader
@@ -277,7 +352,7 @@ fn explicit_persisted_gap_stops_consumer_and_supervisor_but_not_beyond_h_body() 
             panic!("expected real pull");
         };
         assert_eq!(gap_at, Some(1));
-        let events: Vec<ReplicatedEvent> = rmp_serde::from_slice(&events).unwrap();
+        let events: Vec<ReplicatedEvent> = pull_body_events(&events);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event.commit_version, h);
         let follower = open(None).await;
@@ -324,7 +399,9 @@ fn explicit_persisted_gap_stops_consumer_and_supervisor_but_not_beyond_h_body() 
         // semantics) are unchanged.
         let read_error = {
             let mut batch = Batch::new();
-            batch.query("rows", Query::from("items"));
+            batch
+                .try_query("rows", Query::from("items"))
+                .expect("rows query builds");
             follower
                 .execute("app", &batch.build())
                 .await
@@ -377,9 +454,29 @@ fn explicit_persisted_gap_stops_consumer_and_supervisor_but_not_beyond_h_body() 
         let authoritative = rows(&leader).await;
         let mut import = Batch::new();
         import.transactional();
-        import.insert("seed", insert("items").rows(authoritative.clone()));
+        let (seed_resolver, seed_scope) = field_scope(&rebuilt, "app", "main", &["id", "v"]).await;
+        import.scopes([seed_scope]);
+        let seed_rows: Vec<shamir_query_builder::write::Doc> = authoritative
+            .iter()
+            .map(|row| {
+                let mut seed_doc = doc_builder();
+                for (key, value) in row.as_object().expect("seed row is a map") {
+                    let fv = query_value_to_filter_value(value)
+                        .unwrap_or_else(|| panic!("seed value {key:?} lowers"));
+                    seed_doc = seed_doc.set(key, fv).expect("seed doc set");
+                }
+                seed_doc
+            })
+            .collect();
+        import
+            .try_insert(
+                "seed",
+                insert("items").rows(seed_rows),
+                seed_resolver.as_ref(),
+            )
+            .expect("seed insert lowers through the dictionary scope");
         let response = rebuilt.execute("app", &import.build()).await.unwrap();
-        assert!(!response.results.contains_key("__error"), "{response:?}");
+        assert!(!response.results.is_empty(), "{response:?}");
         let rebuilt_head = repo(&rebuilt).current_commit_version().await.unwrap();
         let journal = repo(&rebuilt).read_changelog_bounded(1, 100).await.unwrap();
         assert!(journal.confirmed, "rebuilt journal must confirm its prefix");
@@ -432,7 +529,7 @@ fn clean_reopen_allows_follower_at_head() {
             panic!("expected head pull: {reply:?}");
         };
         assert_eq!(gap_at, None);
-        let events: Vec<ReplicatedEvent> = rmp_serde::from_slice(&events).unwrap();
+        let events: Vec<ReplicatedEvent> = pull_body_events(&events);
         assert!(events.is_empty(), "head pull must contain no events");
         assert_eq!(repo(&follower).replication_bookmark().await.unwrap(), h);
     });

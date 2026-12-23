@@ -8,7 +8,7 @@ use std::sync::Arc;
 use shamir_transport_ipc::IpcListener;
 use shamir_transport_tcp::tls::extract_tls_exporter;
 use shamir_transport_ws::browser::BrowserOriginPolicy;
-use shamir_transport_ws::server::{accept_browser_ws, accept_native_ws};
+use shamir_transport_ws::server::{accept_browser_ws_with_origin, accept_native_ws};
 use shamir_transport_ws::tls_exporter::BROWSER_CHANNEL_BINDING;
 
 use tokio::net::TcpListener;
@@ -385,7 +385,7 @@ pub(super) async fn accept_loop_ws_native(
 }
 
 /// Browser WSS accept loop — origin-allowlist enforced inside
-/// `accept_browser_ws`. binding_mode = TlsNoExport (exporter = zeros per
+/// `accept_browser_ws_with_origin`. binding_mode = TlsNoExport (exporter = zeros per
 /// spec §6.4 because the JS environment can't access it).
 pub(super) async fn accept_loop_ws_browser(
     listener: TcpListener,
@@ -466,11 +466,11 @@ pub(super) async fn accept_loop_ws_browser(
                     };
                     // Browser binding mode: exporter MUST be zeros per spec.
                     let exporter = BROWSER_CHANNEL_BINDING;
-                    let ws = match tokio::time::timeout(
+                    let (ws, origin) = match tokio::time::timeout(
                         ctx.auth_init_timeout,
-                        accept_browser_ws(tls, &params.path, &params.policy),
+                        accept_browser_ws_with_origin(tls, &params.path, &params.policy),
                     ).await {
-                        Ok(Ok(ws)) => ws,
+                        Ok(Ok(accepted)) => accepted,
                         Ok(Err(e)) => {
                             tracing::debug!(?peer_addr, ?e, "ws browser upgrade failed");
                             return;
@@ -485,7 +485,12 @@ pub(super) async fn accept_loop_ws_browser(
                         }
                     };
                     let framer = WsFramer::new(ws);
-                    handle_connection(ctx, peer_addr, framer, exporter).await;
+                    handle_connection(
+                        Arc::new(ctx.with_origin(origin)),
+                        peer_addr,
+                        framer,
+                        exporter,
+                    ).await;
                 }));
             }
         }

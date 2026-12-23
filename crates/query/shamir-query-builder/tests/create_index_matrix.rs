@@ -15,15 +15,41 @@
 //! single source of truth — adding a case there automatically extends both the
 //! Rust and TS test surfaces.
 //!
-//! The wire round-trip test (Part B of the old file — builder bytes → QueryValue
-//! → BatchOp) is preserved here as a separate `#[test]` because it is about
+//! The wire round-trip test (Part B of the old file — builder bytes → strict
+//! numeric decode → BatchOp) is preserved here as a separate `#[test]` because it is about
 //! server decode-path compatibility, not about accept/reject validation.
 
 use shamir_query_builder::ddl::{create_index, CreateIndex, CreateIndexBuildError};
 use shamir_query_types::batch::BatchOp;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 
 use serde::Deserialize;
+
+/// Deterministic test dictionary (FNV-1a spelling → stable nonzero id).
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+fn fid(name: &str) -> shamir_query_types::read::FieldId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    shamir_query_types::read::FieldId::new(hash).expect("FNV-1a hash must be nonzero")
+}
+
+impl shamir_query_builder::dict::FieldResolver for TestDict {
+    fn field(
+        &self,
+        name: &str,
+    ) -> Result<shamir_query_types::read::FieldId, shamir_query_builder::dict::DictError> {
+        Ok(fid(name))
+    }
+}
+
+fn sc() -> &'static dyn shamir_query_builder::dict::FieldResolver {
+    &TestDict
+}
 
 // ============================================================================
 // Fixture schema + loader
@@ -158,7 +184,7 @@ fn build_from_input(input: &CaseInput) -> CreateIndex {
 
 /// Helper: serialize a BatchOp to hex.
 fn batch_op_to_hex(op: &BatchOp) -> String {
-    let bytes = rmp_serde::to_vec_named(op).expect("serialize op");
+    let bytes = wire_encode(op).expect("numeric wire encode");
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
@@ -175,7 +201,7 @@ fn matrix_all_accept_cases_build_and_match_wire_hex() {
             continue;
         };
         let builder = build_from_input(input);
-        let result = builder.try_build();
+        let result = builder.try_build(sc());
         let op = result.unwrap_or_else(|e| {
             panic!("case `{name}`: expected accept but try_build() returned Err: {e}")
         });
@@ -202,7 +228,7 @@ fn matrix_all_reject_cases_fail_with_reason() {
             continue;
         };
         let builder = build_from_input(input);
-        let result = builder.try_build();
+        let result = builder.try_build(sc());
         let err = match result {
             Ok(_) => panic!("case `{name}`: expected reject but try_build() returned Ok"),
             Err(e) => e,
@@ -242,6 +268,10 @@ fn variant_tag(e: &CreateIndexBuildError) -> &'static str {
         }
         CreateIndexBuildError::IncludeUnsupportedForType { .. } => "IncludeUnsupportedForType",
         CreateIndexBuildError::ConflictingBuilderState { .. } => "ConflictingBuilderState",
+        // Dictionary lookup failures are impossible for the all-accepting test
+        // dictionary used here, but the pattern must stay exhaustive; tag it
+        // so an unexpected Dictionary error would surface as an uncovered tag.
+        CreateIndexBuildError::Dictionary(_) => "Dictionary",
     }
 }
 
@@ -262,7 +292,7 @@ fn matrix_reject_cases_cover_all_error_variants() {
         };
         case_count += 1;
         let err = build_from_input(input)
-            .try_build()
+            .try_build(sc())
             .err()
             .unwrap_or_else(|| {
                 panic!("case `{name}`: expected reject but try_build() returned Ok")
@@ -307,7 +337,8 @@ fn build_remains_permissive_for_invalid_combos() {
         .field("email")
         .unique()
         .sorted()
-        .build();
+        .build(sc())
+        .expect("build() must remain permissive (infallible happy path)");
     assert!(
         matches!(op, BatchOp::CreateIndex(_)),
         "build() must remain permissive (not reject unique+sorted)"
@@ -318,12 +349,12 @@ fn build_remains_permissive_for_invalid_combos() {
             .field("email")
             .unique()
             .sorted()
-            .try_build(),
+            .try_build(sc()),
         Err(CreateIndexBuildError::UniqueAndSorted)
     ));
 }
 
-/// Wire round-trip: builder bytes → QueryValue → BatchOp (server decode path).
+/// Wire round-trip: builder bytes → strict numeric decode → BatchOp (server decode path).
 /// Preserved from the original create_index_try_build_msgpack.rs — proves the
 /// builder's serialized output is server-parseable.
 #[test]
@@ -334,23 +365,15 @@ fn try_build_output_round_trips_through_server_decode_path() {
             continue;
         };
         let op = build_from_input(input)
-            .try_build()
+            .try_build(sc())
             .unwrap_or_else(|e| panic!("case `{name}`: try_build() failed during round-trip: {e}"));
 
-        // 1. Builder → wire bytes.
-        let bytes =
-            rmp_serde::to_vec_named(&op).unwrap_or_else(|e| panic!("serialize {name}: {e}"));
-
-        // 2. Wire bytes → QueryValue (the intermediate map form the server
-        //    buffers in BatchOp::deserialize).
-        let qv: QueryValue = rmp_serde::from_slice(&bytes)
-            .unwrap_or_else(|e| panic!("decode {name} bytes → QueryValue: {e}"));
-
-        // 3. QueryValue → BatchOp via the server's discriminator dispatch.
-        let qv_bytes = rmp_serde::to_vec_named(&qv)
-            .unwrap_or_else(|e| panic!("re-encode {name} QueryValue: {e}"));
-        let decoded: BatchOp = rmp_serde::from_slice(&qv_bytes)
-            .unwrap_or_else(|e| panic!("decode {name} QueryValue → BatchOp: {e}"));
+        // 1. Builder → numeric wire bytes.
+        let bytes = wire_encode(&op).unwrap_or_else(|e| panic!("numeric encode {name}: {e}"));
+        // 2. Strict numeric decode: the server accepts only the numeric
+        //    grammar; the retired QueryValue hop cannot read numeric keys.
+        let decoded: BatchOp =
+            wire_decode(&bytes).unwrap_or_else(|e| panic!("numeric decode {name}: {e}"));
 
         assert_eq!(
             decoded, op,
@@ -368,7 +391,9 @@ fn generate_accept_case_hex() {
         let MatrixCase::Accept { name, input, .. } = case else {
             continue;
         };
-        let op = build_from_input(input).try_build().expect("accept case");
+        let op = build_from_input(input)
+            .try_build(sc())
+            .expect("accept case");
         let hex = batch_op_to_hex(&op);
         println!("GEN  \"{name}\": \"{hex}\",");
     }

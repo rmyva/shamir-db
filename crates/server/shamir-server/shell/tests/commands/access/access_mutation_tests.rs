@@ -20,6 +20,10 @@ fn mutation_targets_follow_the_selector_form() {
         Ok(ResourceRef::Database { database }) if database == "root"
     ));
     assert!(matches!(
+        mutation_resource(&Selector::Compiler),
+        Ok(ResourceRef::Compiler { compiler: true })
+    ));
+    assert!(matches!(
         mutation_resource(&Selector::Function(String::from("math/abs"))),
         Ok(ResourceRef::Function { function }) if function == "math/abs"
     ));

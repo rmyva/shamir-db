@@ -5,7 +5,7 @@
 > **Дата:** 2026-06-28. **Среда:** WSL2 Ubuntu 24.04 на Windows 10
 > (kernel 6.18-microsoft, perf 6.8.12). **Бенч:** `shamir-engine` /
 > `tx_pipeline` / `tx_overhead/batch_pipeline/indexed/tx/1000` × 30 s.
-> **SVG:** `D:\dev\rust\shamir-db\.flamegraphs\shamir-engine-tx_pipeline-symbols.svg`
+> **SVG:** `$REPO\.flamegraphs\shamir-engine-tx_pipeline-symbols.svg`
 > (1.1 MB). **perf.data:** `/tmp/perf-tx_pipeline.data` (16 MB, **3741 сэмплов**).
 
 > **Зачем:** первый targeted flamegraph-pass на write hot-path, чтобы понять,

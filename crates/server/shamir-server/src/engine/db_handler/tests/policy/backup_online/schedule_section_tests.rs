@@ -1,6 +1,7 @@
 //! BackupStatus schedule-section regressions through the real engine admin adapter.
 
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,8 +17,13 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::{ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::backup_status;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::write;
-use shamir_types::types::common::new_map;
+use shamir_query_builder::write::doc;
+use shamir_query_types::read::receipts::{
+    BackupReceiptDto, BackupScheduleLastRun, BackupScheduleRuns, StatusBackupReceipt, TypedReplyDto,
+};
+use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, ScopeTable};
 use shamir_types::types::value::QueryValue;
 use tokio_util::sync::CancellationToken;
 
@@ -28,6 +34,7 @@ use crate::boot::config::diagnostics::backup_online::metrics::{
 use crate::boot::config::diagnostics::backup_online::schedule::runner::spawn_for_test;
 use crate::boot::config::diagnostics::backup_online::OnlineBackupRegistry;
 use crate::config::{BackupRetentionConfig, ResolvedSchedule};
+use crate::db_handler::execute::ExecuteCtx;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
 use crate::sync::durability::backup::online::progress::BackupStage;
 use crate::sync::durability::backup::online::protocol::OnlineBackupError;
@@ -53,13 +60,16 @@ async fn fixture(root: &Path) -> (Arc<ShamirDb>, OnlineBackupRegistry) {
     )
     .await
     .expect("add repo");
+    let (resolver, scope) = seed_scope(&db).await;
     let mut batch = Batch::new();
+    batch.scopes([scope]);
     for (alias, n) in [("a", 1), ("b", 2)] {
-        let mut row = new_map();
-        row.insert("n".into(), QueryValue::Int(n));
-        batch.op(
+        batch.insert(
             alias,
-            write::Insert::with_repo("main", "rows").row(QueryValue::Map(row)),
+            write::Insert::with_repo("main", "rows")
+                .row(doc().set("n", n).expect("field n"))
+                .build(resolver.as_ref())
+                .expect("seed insert builds"),
         );
     }
     db.execute("app", &batch.build())
@@ -123,12 +133,12 @@ async fn status(
     handler: &ShamirDbHandler,
     superuser: bool,
     deadline: Instant,
-) -> std::result::Result<QueryValue, String> {
+) -> std::result::Result<StatusBackupReceipt, String> {
     let conn = ConnectionServices::without_push(0);
     let response = tokio::time::timeout(
         remaining(deadline),
-        handler.execute(
-            &session(superuser),
+        handler.execute_with_rid(
+            &ExecuteCtx::new(&session(superuser), &conn, None),
             CURRENT_QUERY_LANG_VERSION,
             "app",
             {
@@ -136,7 +146,6 @@ async fn status(
                 batch.op("status", backup_status());
                 batch.build()
             },
-            &conn,
         ),
     )
     .await
@@ -145,14 +154,20 @@ async fn status(
         DbResponse::Batch { mut response } => {
             let mut result = response
                 .results
-                .shift_remove("status")
+                .shift_remove(&OpSlot(0))
                 .expect("status alias");
             match result.records.pop() {
-                Some(shamir_query_types::read::QueryRecord::Direct(value)) => Ok(value),
-                other => panic!("expected direct record: {other:?}"),
+                Some(QueryRecord::TypedReply(reply)) => match *reply {
+                    TypedReplyDto::BackupReceipt(BackupReceiptDto::Status(status)) => Ok(*status),
+                    other => panic!("expected backup status receipt: {other:?}"),
+                },
+                other => panic!("expected single typed reply record: {other:?}"),
             }
         }
-        DbResponse::Error { code, .. } => Err(code),
+        DbResponse::Error { fault } => {
+            let (code, _) = crate::db_handler::db_fault_parts(&fault);
+            Err(code)
+        }
         other => panic!("unexpected response: {other:?}"),
     }
 }
@@ -190,58 +205,50 @@ async fn superuser_reply_through_real_adapter_lists_schedule_keys() {
     let h = tokio::time::timeout(remaining(deadline), handler(tmp.path(), registry))
         .await
         .expect("bounded handler fixture");
-    let value = status(&h, true, deadline).await.expect("superuser status");
-    let QueryValue::Map(reply) = value else {
-        panic!("status reply map expected")
-    };
-    let Some(QueryValue::Map(schedule)) = reply.get("schedule") else {
+    let receipt = status(&h, true, deadline).await.expect("superuser status");
+    // The strict `deny_unknown_fields` numeric-wire decode replaces the old
+    // exact member-set length checks (schedule.len()==8, last.len()==4,
+    // runs.len()==8): the typed structs admit exactly the required members,
+    // so any extra/renamed/missing member fails the decode itself.
+    let Some(Some(schedule)) = &receipt.schedule else {
         panic!("schedule map expected")
     };
-    for (key, expected) in [
-        ("enabled", QueryValue::Bool(true)),
-        ("interval_seconds", QueryValue::Int(731)),
-        ("window", QueryValue::Str("weekday-window".into())),
-        ("keep_last", QueryValue::Int(13)),
-        ("run_on_start", QueryValue::Bool(true)),
-        ("next_run_unix_ns", QueryValue::Str("1701234999".into())),
-    ] {
-        assert_eq!(schedule.get(key), Some(&expected), "schedule.{key}");
-    }
-    let Some(QueryValue::Map(last)) = schedule.get("last_run") else {
+    assert!(schedule.enabled);
+    assert_eq!(schedule.interval_seconds, 731);
+    assert_eq!(schedule.window, Some(Some("weekday-window".into())));
+    assert_eq!(schedule.keep_last, 13);
+    assert!(schedule.run_on_start);
+    assert_eq!(schedule.next_run_unix_ns, Some(Some("1701234999".into())));
+    let Some(Some(last)) = &schedule.last_run else {
         panic!("last_run map expected")
     };
-    for (key, expected) in [
-        (
-            "started_at_unix_ns",
-            QueryValue::Str("1701234567890123456".into()),
-        ),
-        ("result", QueryValue::Str("completed".into())),
-        ("stage", QueryValue::Str("Done".into())),
-        ("reason", QueryValue::Str("reported-reason".into())),
-    ] {
-        assert_eq!(last.get(key), Some(&expected), "last_run.{key}");
-    }
-    let Some(QueryValue::Map(runs)) = schedule.get("runs") else {
-        panic!("runs map expected")
-    };
-    for key in [
-        "scheduled_started",
-        "scheduled_skipped_busy",
-        "scheduled_skipped_window",
-        "scheduled_failed",
-        "scheduled_completed",
-        "failure_streak",
-        "retention_deleted",
-        "retention_failed",
-    ] {
-        assert!(
-            matches!(runs.get(key), Some(QueryValue::Int(_))),
-            "runs.{key} must be Int"
-        );
-    }
-    assert_eq!(schedule.len(), 8, "required schedule keys only");
-    assert_eq!(last.len(), 4);
-    assert_eq!(runs.len(), 8);
+    assert_eq!(last.started_at_unix_ns, "1701234567890123456");
+    assert_eq!(last.result, "completed");
+    assert_eq!(last.stage, "Done");
+    assert_eq!(last.reason, Some(Some("reported-reason".into())));
+    // The required u64 counters are proven present by the strict struct
+    // decode itself (all eight named fields are non-optional); naming them
+    // keeps the intent visible without inventing counter values.
+    let BackupScheduleRuns {
+        scheduled_started,
+        scheduled_skipped_busy,
+        scheduled_skipped_window,
+        scheduled_failed,
+        scheduled_completed,
+        failure_streak,
+        retention_deleted,
+        retention_failed,
+    } = &schedule.runs;
+    let _: [&u64; 8] = [
+        scheduled_started,
+        scheduled_skipped_busy,
+        scheduled_skipped_window,
+        scheduled_failed,
+        scheduled_completed,
+        failure_streak,
+        retention_deleted,
+        retention_failed,
+    ];
 }
 
 /// A configured scheduler's section disappears after its joined shutdown; kills a missing task-exit guard that leaves schedule cells installed on parent/round-2.
@@ -277,26 +284,25 @@ async fn scheduler_exit_removes_the_schedule_section() {
         shutdown.clone(),
         Duration::from_secs(3600),
         |_| {},
+        || {},
     );
-    let QueryValue::Map(reply) = status(&h, true, deadline).await.expect("status") else {
-        panic!("reply map")
-    };
-    let QueryValue::Map(schedule) = reply.get("schedule").expect("owned schedule") else {
-        panic!("schedule map")
-    };
+    let receipt = status(&h, true, deadline).await.expect("status");
+    assert!(matches!(receipt.schedule, Some(Some(_))), "owned schedule");
     assert_eq!(
-        schedule.get("interval_seconds"),
-        Some(&QueryValue::Int(3600))
+        receipt
+            .schedule
+            .as_ref()
+            .and_then(|s| s.as_ref())
+            .map(|s| s.interval_seconds),
+        Some(3600)
     );
     shutdown.cancel();
     tokio::time::timeout(WAIT, task)
         .await
         .expect("scheduler exit handshake")
         .expect("scheduler joins");
-    let QueryValue::Map(reply) = status(&h, true, deadline).await.expect("status") else {
-        panic!("reply map")
-    };
-    assert!(!reply.contains_key("schedule"));
+    let receipt = status(&h, true, deadline).await.expect("status");
+    assert!(receipt.schedule.is_none());
 }
 
 /// Newer-generation ownership survives an older scheduler exit; kills unconditional clear on any exit, which erases B's section when A exits on parent/round-2.
@@ -333,6 +339,7 @@ async fn two_scheduler_generations_are_independent() {
         shutdown_a.clone(),
         Duration::from_secs(731),
         |_| {},
+        || {},
     );
     let shutdown_b = CancellationToken::new();
     let task_b = spawn_for_test(
@@ -342,41 +349,39 @@ async fn two_scheduler_generations_are_independent() {
         shutdown_b.clone(),
         Duration::from_secs(900),
         |_| {},
+        || {},
     );
-    let QueryValue::Map(reply) = status(&h, true, deadline).await.expect("status") else {
-        panic!("reply map")
-    };
-    let QueryValue::Map(schedule) = reply.get("schedule").expect("schedule") else {
-        panic!("schedule map")
-    };
+    let receipt = status(&h, true, deadline).await.expect("status");
     assert_eq!(
-        schedule.get("interval_seconds"),
-        Some(&QueryValue::Int(900))
+        receipt
+            .schedule
+            .as_ref()
+            .and_then(|s| s.as_ref())
+            .map(|s| s.interval_seconds),
+        Some(900)
     );
     shutdown_a.cancel();
     tokio::time::timeout(WAIT, task_a)
         .await
         .expect("A exits")
         .expect("A joins");
-    let QueryValue::Map(reply) = status(&h, true, deadline).await.expect("status") else {
-        panic!("reply map")
-    };
-    let QueryValue::Map(schedule) = reply.get("schedule").expect("B schedule remains") else {
-        panic!("schedule map")
-    };
+    let receipt = status(&h, true, deadline).await.expect("status");
     assert_eq!(
-        schedule.get("interval_seconds"),
-        Some(&QueryValue::Int(900))
+        receipt
+            .schedule
+            .as_ref()
+            .and_then(|s| s.as_ref())
+            .map(|s| s.interval_seconds),
+        Some(900),
+        "B schedule remains"
     );
     shutdown_b.cancel();
     tokio::time::timeout(WAIT, task_b)
         .await
         .expect("B exits")
         .expect("B joins");
-    let QueryValue::Map(reply) = status(&h, true, deadline).await.expect("status") else {
-        panic!("reply map")
-    };
-    assert!(!reply.contains_key("schedule"));
+    let receipt = status(&h, true, deadline).await.expect("status");
+    assert!(receipt.schedule.is_none());
 }
 
 /// Abort drops the scheduler future without normal body completion; kills a body-end-only clear on parent/round-2, which cannot remove the key on task abort.
@@ -412,20 +417,17 @@ async fn aborting_the_scheduler_task_removes_the_section() {
         shutdown,
         Duration::from_secs(3600),
         |_| {},
+        || {},
     );
-    let QueryValue::Map(reply) = status(&h, true, deadline).await.expect("status") else {
-        panic!("reply map")
-    };
-    assert!(reply.contains_key("schedule"));
+    let receipt = status(&h, true, deadline).await.expect("status");
+    assert!(receipt.schedule.is_some());
     task.abort();
     let joined = tokio::time::timeout(WAIT, task)
         .await
         .expect("abort join handshake");
     assert!(joined.expect_err("abort must cancel task").is_cancelled());
-    let QueryValue::Map(reply) = status(&h, true, deadline).await.expect("status") else {
-        panic!("reply map")
-    };
-    assert!(!reply.contains_key("schedule"));
+    let receipt = status(&h, true, deadline).await.expect("status");
+    assert!(receipt.schedule.is_none());
 }
 
 /// Scheduled failure publication is stable through a successful manual run; kills early final publication and cancellation-as-result mutants not covered on parent/round-2.
@@ -466,6 +468,7 @@ async fn failed_scheduled_run_publishes_stable_last_run_and_survives_a_manual_ru
         move |ok| {
             let _ = tx.send(ok);
         },
+        || {},
     );
     let terminal = tokio::time::timeout(remaining(deadline), rx.recv())
         .await
@@ -491,35 +494,22 @@ async fn failed_scheduled_run_publishes_stable_last_run_and_survives_a_manual_ru
     let (stage, registry_reason) = error.split_once(": ").expect("stage and stable reason");
     assert_eq!(stage, "preparing");
     assert!(!registry_reason.contains('/') && !registry_reason.contains('\\'));
-    let expected_last = vec![
-        (
-            "started_at_unix_ns".to_string(),
-            QueryValue::Str(admitted_started),
-        ),
-        ("result".to_string(), QueryValue::Str("failed".into())),
-        ("stage".to_string(), QueryValue::Str("preparing".into())),
-        (
-            "reason".to_string(),
-            QueryValue::Str(registry_reason.to_string()),
-        ),
-    ];
-    let value = status(&h, true, deadline)
+    let expected_last = BackupScheduleLastRun {
+        started_at_unix_ns: admitted_started,
+        result: "failed".into(),
+        stage: "preparing".into(),
+        reason: Some(Some(registry_reason.to_string())),
+    };
+    let receipt = status(&h, true, deadline)
         .await
         .expect("status after scheduled run");
-    let QueryValue::Map(reply) = value else {
-        panic!("map")
-    };
-    let Some(QueryValue::Map(schedule)) = reply.get("schedule") else {
+    let Some(Some(schedule)) = receipt.schedule.as_ref() else {
         panic!("schedule installed")
     };
-    let Some(QueryValue::Map(last)) = schedule.get("last_run") else {
+    let Some(Some(last)) = schedule.last_run.as_ref() else {
         panic!("last run")
     };
-    assert_eq!(last.len(), 4);
-    for (key, expected) in &expected_last {
-        assert_eq!(last.get(key), Some(expected), "last_run.{key}");
-    }
-    assert_eq!(last.len(), 4);
+    assert_eq!(last, &expected_last);
     registry
         .start(manual_dest.path().to_path_buf())
         .expect("manual run start");
@@ -539,23 +529,16 @@ async fn failed_scheduled_run_publishes_stable_last_run_and_survives_a_manual_ru
     );
     assert!(after.last_error.is_none(), "manual run must have succeeded");
     assert!(after.dest_dir.expect("destination").exists());
-    let value = status(&h, true, deadline)
+    let receipt = status(&h, true, deadline)
         .await
         .expect("status after manual run");
-    let QueryValue::Map(reply) = value else {
-        panic!("map")
-    };
-    let Some(QueryValue::Map(schedule)) = reply.get("schedule") else {
+    let Some(Some(schedule)) = receipt.schedule.as_ref() else {
         panic!("schedule")
     };
-    let Some(QueryValue::Map(last)) = schedule.get("last_run") else {
+    let Some(Some(last)) = schedule.last_run.as_ref() else {
         panic!("last run")
     };
-    assert_eq!(last.len(), 4);
-    for (key, expected) in &expected_last {
-        assert_eq!(last.get(key), Some(expected), "last_run.{key}");
-    }
-    assert_eq!(last.len(), 4);
+    assert_eq!(last, &expected_last);
     // Cleanup: the scheduler is still alive here (its exit clears the section).
     shutdown.cancel();
     tokio::time::timeout(WAIT, task)
@@ -582,11 +565,11 @@ async fn status_read_leaves_the_exported_success_stamp_untouched() {
         .expect("bounded handler");
     let far_future = 4_000_000_000;
     set_export_last_success_for_test(far_future);
-    let value = status(&h, true, deadline).await.expect("status");
-    let QueryValue::Map(reply) = value else {
-        panic!("reply map")
-    };
-    assert!(reply.contains_key("schedule"));
+    let receipt = status(&h, true, deadline).await.expect("status");
+    assert!(
+        receipt.schedule.is_some(),
+        "one status read must leave the schedule section present"
+    );
     assert_eq!(
         export_last_success_seconds_for_test(),
         far_future,
@@ -645,4 +628,38 @@ fn typed_cancelled_outcome_is_labeled_cancelled() {
         .expect("cancel outcome");
     assert_eq!(run.result, "cancelled");
     assert_eq!(run.stage, "preparing");
+}
+
+/// Resolver + wire scope fence for `app/main` (field `n`), built the
+/// public way (see `cursor/get_record_tests.rs::repo_scope_named`): touch
+/// the field in the repo interner and mint the write-admission dictionary
+/// incarnation. Seed inserts must run in a batch carrying the scope.
+async fn seed_scope(db: &ShamirDb) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let instance = db
+        .get_db("app")
+        .expect("db exists")
+        .get_repo("main")
+        .expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let key = interner.touch_ind("n").expect("interner touch").into_key();
+    let id = FieldId::new(key.id()).expect("interner issued a zero id");
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("n", id).expect("dictionary touch");
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
 }

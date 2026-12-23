@@ -28,6 +28,9 @@ pub(super) struct SubHandle {
     /// spawned loop — a shared flag would wrongly mark the whole handle done
     /// when only one of several target loops finished.
     pub(super) dones: Vec<Arc<AtomicBool>>,
+    /// Set when a loop returned an error: its target is down although the
+    /// others run.
+    pub(super) failed: Arc<AtomicBool>,
     /// Set by the last exiting wrapper after it invalidated the lease and before
     /// it tries to deregister this handle: the lease teardown is complete and no
     /// further database work is admitted.
@@ -43,12 +46,13 @@ pub(super) struct SubHandle {
 
 impl SubHandle {
     /// Round-5 A1: `true` when the handle is stale — its lease went invalid
-    /// (superseded by a newer lease / invalidated by the loop's own exit) or
-    /// every loop's wrapper task has set its done flag (the loops returned).
+    /// (superseded by a newer lease / invalidated by the loop's own exit), one
+    /// loop ended in an error, or every loop's wrapper task has set its done flag (the loops returned).
     /// A stale handle's rows must be re-started through the normal
     /// start-barrier path instead of being kept as running.
     pub(super) fn stale(&self) -> bool {
         !self.lease.valid.load(Ordering::Acquire)
+            || self.failed.load(Ordering::Acquire)
             || self.dones.iter().all(|d| d.load(Ordering::Acquire))
     }
 

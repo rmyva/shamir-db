@@ -24,7 +24,27 @@ import { fixture } from '../../../../../visibility/__tests__/fixture.js';
 import { ApplicationMigrationClient } from '../client.js';
 import { MigrationError } from '../error.js';
 import { ApplicationMigrationSet } from '../../canonical/set.js';
+import { MigrationDictionaries, PinnedFieldDictionary } from '../../canonical/dictionary.js';
 import { schemaMigration, migrationDdl } from '../../model/index.js';
+import { encodeDbResponse } from '../../../../../support/wire-dict/root/response.js';
+
+/** Hash-based deterministic field id — mirrors the Rust test's `ddl_fid`. */
+function ddlFid(name: string): bigint {
+  let hash = 0xcbf2_9ce4_8422_2325n;
+  for (const byte of new TextEncoder().encode(name)) {
+    hash ^= BigInt(byte);
+    hash = (hash * 0x0000_0100_0000_01b3n) & 0xffff_ffff_ffff_ffffn;
+  }
+  return hash;
+}
+
+/** Pin the DDL path spellings used by `makeSet` for repo "main" (FK1 §11). */
+function pinnedDicts(...spellings: string[]): MigrationDictionaries {
+  return new MigrationDictionaries().pin(
+    'main',
+    PinnedFieldDictionary.fromPairs(spellings.map((s) => [ddlFid(s), s] as const)),
+  );
+}
 
 /**
  * Fixture wrapper that tracks every opened ShamirClient so `afterEach`
@@ -49,7 +69,7 @@ afterEach(async () => {
 
 // ── raw reply helpers (server-shaped result records ONLY) ───────────
 
-const IDENTITY = '2222222222222222';
+const IDENTITY = '1111111111111111';
 const M1 = 'ts-mig-create-items';
 const M2 = 'ts-mig-create-index';
 const OTHER = 'ts-mig-other-owner';
@@ -58,12 +78,21 @@ const STATUS_ALIAS = 'application_schema_status';
 const PLAN_ALIAS = 'application_schema_plan';
 const APPLY_ALIAS = 'apply_application_schema_migration';
 
-/** Base of every raw status record: protocol 1, valid verdict. */
+/**
+ * Adapter typed-reply envelope of a raw status record (reply kind 7 —
+ * `SchemaMigrationStatusResult`, see c4k/query-record.ts): the numeric
+ * producer writes `{typedReply: 7, ...wire members}`. The `error` member
+ * NOW has a numeric reader (`optErrorSkip` — the bare §5.3
+ * `SchemaMigrationErrorCode` declaration index decoded to the wire name),
+ * so these fixtures may carry a real `error`; classification still rides
+ * the in-flight entry's OWN status — exactly what these tests assert.
+ */
 function statusRecord(
   identity: string,
   fields: Record<string, unknown>,
 ): Record<string, unknown> {
   return {
+    typedReply: 7,
     protocol_version: 1,
     target: { database_identity: identity },
     last_applied_ordinal: 0,
@@ -97,44 +126,62 @@ function queriesOf(
     : {};
 }
 
-/** Count captured requests that carry a given alias in their `queries`. */
+/**
+ * Count captured requests that carry an op with the given alias. The sent
+ * batch keys queries by zero-based op slot, so match the inner
+ * `application_schema` variant rather than the wire key.
+ */
 function countAlias(
   requests: Record<string, unknown>[],
   alias: string,
 ): number {
-  return requests.filter((request) => alias in queriesOf(request)).length;
+  return requests.filter((request) =>
+    Object.values(queriesOf(request)).some((entry) => {
+      const op = (
+        entry as {
+          op?: { application_schema?: { variant?: unknown } };
+        }
+      ).op;
+      return op?.application_schema?.variant === alias;
+    }),
+  ).length;
 }
 
 /** Answer the oldest queued request with a single-record batch reply. */
 async function answer(
   f: Awaited<ReturnType<typeof fixture>>,
-  alias: string,
   record: unknown,
 ): Promise<void> {
   await f.nextRequest();
-  f.respond({
+  // Pre-encode: the typed-reply record must NOT pass through the named
+  // adapter (toAdapterResponse would re-key its members).
+  f.respondNumeric(encodeDbResponse({
     kind: 'batch',
     response: {
       id: 1,
-      results: { [alias]: { records: [record] } },
+      // Single-op batch: the numeric wire keys results by slot 0.
+      results: { 0: { records: [record] } },
       execution_plan: [],
       execution_time_us: 0,
     },
-  });
+  } as never));
 }
 
 // ── shared local fixtures ───────────────────────────────────────────
 
 /** The typed set under test: two ordered bodies. */
 function makeSet(): ApplicationMigrationSet {
-  return new ApplicationMigrationSet([
-    schemaMigration(M1, 1n, 'create items table', [
-      migrationDdl.createTable('mig_items'),
-    ]),
-    schemaMigration(M2, 2n, 'create items index', [
-      migrationDdl.createIndex('mig_items_idx', 'mig_items', [['id']]),
-    ]),
-  ]);
+  return new ApplicationMigrationSet(
+    [
+      schemaMigration(M1, 1n, 'create items table', [
+        migrationDdl.createTable('mig_items'),
+      ]),
+      schemaMigration(M2, 2n, 'create items index', [
+        migrationDdl.createIndex('mig_items_idx', 'mig_items', [['id']]),
+      ]),
+    ],
+    pinnedDicts('id'),
+  );
 }
 
 /** Runner over the fixture transport for THIS identity and set. */
@@ -206,11 +253,9 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     );
     await answer(
       f,
-      STATUS_ALIAS,
       statusRecord(IDENTITY, {
         last_applied_ordinal: 0,
         fence_generation: 7n,
-        error: 'schema_migration_in_doubt',
         in_flight: flight('started'),
       }),
     );
@@ -233,23 +278,21 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     );
     await answer(
       f2,
-      STATUS_ALIAS,
       statusRecord(IDENTITY, {
         last_applied_ordinal: 0,
         fence_generation: 7n,
-        error: 'schema_migration_in_doubt',
         in_flight: flight('failed', {
           operation_index: 2n,
-          in_doubt_reason: 'durability window closed',
+          in_doubt_reason: { code: 14 },
         }),
       }),
     );
     const doubtError = (await doubtPromise) as MigrationError;
     expect(doubtError.code).toBe('schema_migration_in_doubt');
     expect(doubtError.operationIndex).toBe(2n);
-    expect(doubtError.reason).toBe('durability window closed');
+    expect(doubtError.reason).toBe('wal_durability');
     expect(doubtError.message).toBe(
-      'migration is in doubt at operation 2: durability window closed',
+      'migration is in doubt at operation 2: wal_durability',
     );
     expectOnlyStatus(f2);
   });
@@ -269,11 +312,9 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     );
     await answer(
       f,
-      STATUS_ALIAS,
       statusRecord(IDENTITY, {
         last_applied_ordinal: 0,
         fence_generation: 7n,
-        error: 'schema_migration_in_doubt',
         in_flight: flight('started'),
       }),
     );
@@ -293,22 +334,20 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     );
     await answer(
       f2,
-      STATUS_ALIAS,
       statusRecord(IDENTITY, {
         last_applied_ordinal: 0,
         fence_generation: 7n,
-        error: 'schema_migration_in_doubt',
         in_flight: flight('in_doubt', {
           ordinal: 1n,
           operation_index: 1n,
-          in_doubt_reason: 'response lost mid-journal',
+          in_doubt_reason: { code: 18 },
         }),
       }),
     );
     const doubtError = (await doubtPromise) as MigrationError;
     expect(doubtError.code).toBe('schema_migration_in_doubt');
     expect(doubtError.operationIndex).toBe(1n);
-    expect(doubtError.reason).toBe('response lost mid-journal');
+    expect(doubtError.reason).toBe('wal_outcome_unknown');
     expectOnlyStatus(f2);
   });
 
@@ -328,7 +367,6 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     );
     await answer(
       f,
-      STATUS_ALIAS,
       statusRecord(IDENTITY, {
         last_applied_ordinal: 0,
         fence_generation: 7n,
@@ -352,21 +390,20 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     );
     await answer(
       f2,
-      STATUS_ALIAS,
       statusRecord(IDENTITY, {
         last_applied_ordinal: 0,
         fence_generation: 7n,
         in_flight: flight('failed', {
           migration_id: M1,
           operation_index: 3n,
-          in_doubt_reason: 'durable write unconfirmed',
+          in_doubt_reason: { code: 10 },
         }),
       }),
     );
     const doubtError = (await doubtPromise) as MigrationError;
     expect(doubtError.code).toBe('schema_migration_in_doubt');
     expect(doubtError.operationIndex).toBe(3n);
-    expect(doubtError.reason).toBe('durable write unconfirmed');
+    expect(doubtError.reason).toBe('internal');
     expect(doubtError.attempt).toEqual(attempt);
     expectOnlyStatus(f2);
   });
@@ -388,11 +425,9 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     );
     await answer(
       f,
-      STATUS_ALIAS,
       statusRecord(IDENTITY, {
         last_applied_ordinal: 0,
         fence_generation: 7n,
-        error: 'schema_migration_in_doubt',
         in_flight: flight('started'),
       }),
     );
@@ -407,7 +442,6 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     const unmatchedPromise = migrations2.resolveUnknownApply(attempt);
     await answer(
       f2,
-      STATUS_ALIAS,
       statusRecord(IDENTITY, {
         last_applied_ordinal: 0,
         fence_generation: 7n,
@@ -434,7 +468,6 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     );
     await answer(
       f3,
-      STATUS_ALIAS,
       statusRecord(IDENTITY, {
         last_applied_ordinal: 2n,
         last_applied_id: M2,
@@ -444,7 +477,6 @@ describe('unresolved journal classification (in_flight_error split)', () => {
           { id: M2, ordinal: 2n, checksum: checksum2 },
         ],
         fence_generation: 9n,
-        error: 'schema_migration_in_doubt',
         in_flight: flight('in_doubt', { ordinal: 3n }),
       }),
     );
@@ -456,5 +488,56 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     expect(f3.requests).toHaveLength(1);
     expect(countAlias(f3.requests, STATUS_ALIAS)).toBe(1);
     expect(countAlias(f3.requests, APPLY_ALIAS)).toBe(0);
+  });
+
+  it('a real error member classifies typed without shadowing the flight status', async () => {
+    // Sub-case 1: an empty journal reporting the journal-gap error —
+    // the real `error` member (key 7) now decodes and maps typed.
+    const f = await openFixture();
+    const set = makeSet();
+    const migrations = runner(f.client, set);
+    const gapPromise = migrations.resolveUnknownApply(attemptFor(set)).then(
+      () => {
+        throw new Error('resolve unexpectedly resolved');
+      },
+      (e: unknown) => e,
+    );
+    await answer(
+      f,
+      statusRecord(IDENTITY, {
+        last_applied_ordinal: 0,
+        fence_generation: 7n,
+        error: 'schema_migration_gap',
+      }),
+    );
+    const gapError = (await gapPromise) as MigrationError;
+    expect(gapError).toBeInstanceOf(MigrationError);
+    expect(gapError.code).toBe('schema_migration_gap');
+    expect(gapError.message).toContain('the server reported a journal error');
+    expectOnlyStatus(f);
+
+    // Sub-case 2: an in_doubt code reported beside a DIFFERENT
+    // migration's running flight — the flight's OWN status classifies,
+    // never the blanket in_doubt code.
+    const f2 = await openFixture();
+    const migrations2 = runner(f2.client, makeSet());
+    const doubtPromise = migrations2.resolveUnknownApply(attemptFor(set)).then(
+      () => {
+        throw new Error('resolve unexpectedly resolved');
+      },
+      (e: unknown) => e,
+    );
+    await answer(
+      f2,
+      statusRecord(IDENTITY, {
+        last_applied_ordinal: 0,
+        fence_generation: 7n,
+        error: 'schema_migration_in_doubt',
+        in_flight: flight('started'),
+      }),
+    );
+    const doubtError = (await doubtPromise) as MigrationError;
+    expect(doubtError.code).toBe('schema_migration_in_progress');
+    expectOnlyStatus(f2);
   });
 });

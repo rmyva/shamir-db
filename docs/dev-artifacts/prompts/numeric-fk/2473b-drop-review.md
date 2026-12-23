@@ -1,0 +1,25 @@
+# Brief 2473b: findings of the security review on DROP and shutdown
+
+Tasks #2473 and #2055, both part of landing #2476. Agent type: `sh`. Worktree: `drop-removes-data`, now at the head of `next-landing`: your lane is merged with table-publication, seed-retention, client-comfort and background-registry. In the merge `reclaim/claim.rs` was rewritten: a repository is opened privately and registered once its rows are saved. Read that first.
+
+1. **High. An online backup that overlaps `DROP REPO` or `DROP DATABASE` succeeds and cannot be restored.** A repository dropped after its seal stays in the captured set, while the system catalogue is copied again in the residual pass (`crates/server/shamir-sync/src/sync/durability/backup/online/protocol.rs`, near line 802) without its rows and with its pending removal. Restore then fails with `MissingTableRoute` (`crates/engine/shamir-engine/src/db_instance/replay_to/scope.rs`, near 156) or, with an empty journal, boot removes the directory and the restore refuses because it vanished (`crates/server/shamir-sync/src/sync/durability/backup/restore/catalogue.rs`, near 438). A drop and a new create of the same name in that window fail too. Fix: a captured repository with no row, or whose row points elsewhere, was dropped: leave it out of the replay and of the directory check. Decide the same for a table dropped inside a kept repository during a backup. The restored copy must open, hold everything that was not dropped, and lose nothing else silently: a missing row for any other reason still refuses. Check `backup-verify` and the offline restore for the same case. Tests: drop a repository, a database and a table during a backup, and drop with re-create, then restore and read.
+2. **Low. `DROP REPO` removes the table rows before it unregisters the repository** (`db_management/repository.rs`, near 256). In between, old tables without a store id count as open, and a crash brings the repository back without tables. Order: unregister, then the repository row, then the table rows; start-up finishes the rows of a repository that has no row. Check `DROP DATABASE` for the same order. The guide's promise (`03-storage.md`) must hold.
+3. **Low. Deletion tasks are not counted at shutdown** (`reclaim/reclaimer.rs`, `reclaim/claim.rs`). A clean stop releases the data directory lock while a deletion runs. At shutdown stop the reclaimer within the deadline: no new removal starts, a running one is awaited, one that outlasts the deadline is an unsettled job as in `BackgroundJobs`. What is left finishes at the next start.
+4. **Low. `drop_user`, `grant_role` and `revoke_role` turn the shutdown refusal into `query`** (`crates/engine/shamir-db/src/shamir_db/execute/admin_ddl/admin_users_roles.rs`, near 110, 152, 191). Map `PortErrorKind::ServerBusy` as `create_user` does.
+
+Sibling lanes: `journal-holds` (seed, retention, replication handlers), `table-identity` (table names in transactions and in the journal, `admin_access.rs`), `leftovers`, `shlang-strings`. Do not touch their subject.
+
+
+## Compile / build / test policy - MANDATORY, highest priority
+
+Compilation, builds and tests run on GitHub CI, not on this machine. BANNED: `cargo check`, `cargo clippy`, `cargo test`, `cargo nextest`, `./scripts/test.sh`, `cargo build`, `cargo run`, `cargo bench`, `cargo doc`, WASM builds, e2e and integration harnesses. ALLOWED: `cargo fmt -p <crate>` and its `-- --check`, `python -I scripts/ci/check_layout.py`, `tsc` and `vitest` without a server under `capc 80` in `crates/client/shamir-client-ts` (link `node_modules` from `worktrees/numeric-fk-int-2210`, then remove the link; install nothing). Because nothing compiles Rust here, re-read every file you edit for imports, signatures and visibility. If you believe a build or a test run is needed, say so in the report.
+
+NEVER run `git reset` / `checkout` / `clean` / `stash` / `restore` / `rm` / `merge` / `commit` / `push`, or any git command that mutates the working tree or index. Only edit files; the orchestrator commits. Read-only git is allowed. Do not start sub-agents. Never kill a process you did not start.
+
+Repository rules (`CLAUDE.md`) bind you: at most 7 entries per folder and 1000 lines per source file, `mod.rs` only re-exports, tests in `tests/` directories, imports at the top, no `#[allow]` added, terse comments, no private machine path in any file, no scratch files in the tree, no new dependency or version change, queries built only through the query builders. No test is deleted, ignored or weakened to make a gate pass.
+
+Report: one standalone message in English: design decisions, changes with file and line, tests and why they fail without the change, what you could not verify, open questions.
+Base: `next-landing`. Name every file you change outside your subject.
+
+Findings below come from reading code. Prove each with a test that fails today before you fix it; if one is wrong, say so and leave the code alone. The change covers every client (Rust, TypeScript, Node, shell) and the documentation wherever a user can see it. Then look for the same mistake nearby.
+

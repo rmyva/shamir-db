@@ -28,6 +28,7 @@ def matrix(*, rows=None, flags=None, scope=None, args=None):
         "engine": False,
         "ts": False,
         "node": False,
+        "live": False,
         "wasm32": False,
         "deny": False,
         "pipeline": False,
@@ -74,6 +75,8 @@ def needs(**results):
         job.replace("__", "-"): {"result": res, "outcome": res}
         for job, res in results.items()
     }
+    if "ts-e2e" in result:
+        result["ts-e2e"]["outputs"] = {"offline_account_switch": "passed"}
     result["affected"] = {
         "result": "success",
         "outcome": "success",
@@ -85,6 +88,7 @@ def needs(**results):
                         "engine": True,
                         "ts": True,
                         "node": True,
+                        "live": True,
                         "wasm32": True,
                         "deny": True,
                         "pipeline": False,
@@ -121,6 +125,10 @@ FULL_OK = NEEDS(
     engine__features="success",
     test__discovery="success",
     node__binding="success",
+    semver="success",
+    ts__e2e="success",
+    node__e2e="success",
+    recursion__release="success",
     matrix__self__check="success",
 )
 
@@ -144,6 +152,10 @@ DRAFT_OK = NEEDS(
     engine__features="skipped",
     test__discovery="success",
     node__binding="skipped",
+    semver="skipped",
+    ts__e2e="skipped",
+    node__e2e="skipped",
+    recursion__release="skipped",
     matrix__self__check="success",
 )
 
@@ -179,6 +191,7 @@ class EvaluateTests(unittest.TestCase):
                 "engine": True,
                 "ts": True,
                 "node": True,
+                "live": True,
                 "wasm32": True,
                 "deny": True,
                 "pipeline": False,
@@ -197,7 +210,7 @@ class EvaluateTests(unittest.TestCase):
             {
                 "fmt", "clippy", "wasm32-guest-check", "test-build", "test",
                 "integration", "ts-unit", "cooldown", "deny", "loom-model",
-                "rustdoc", "engine-features", "node-binding",
+                "rustdoc", "engine-features", "node-binding", "semver", "ts-e2e", "node-e2e",
             },
         )
         for job in ("source-integrity", "test-discovery", "rust-guard-selftest"):
@@ -348,7 +361,7 @@ class EvaluateTests(unittest.TestCase):
         self.assertNotIn("source-integrity", mgc.TREE_SKIP_JOBS)
         self.assertIn("test-discovery", mgc.TREE_SKIP_JOBS)
         self.assertIn("rust-guard-selftest", mgc.TREE_SKIP_JOBS)
-        for job in set(mgc.REQUIRED_JOBS) - mgc.TREE_SKIP_JOBS - {
+        for job in set(mgc.REQUIRED_JOBS) - mgc.TREE_SKIP_JOBS - mgc.SCHEDULED_ONLY_JOBS - {
             "plan", "affected", "fast", "fmt", "cooldown", "source-integrity", "matrix-self-check"
         }:
             outside = copy.deepcopy(FULL_OK)
@@ -394,6 +407,9 @@ class EvaluateTests(unittest.TestCase):
             "rustdoc",
             "engine-features",
             "node-binding",
+            "semver",
+            "ts-e2e",
+            "node-e2e",
         ):
             data[job] = {"result": "skipped", "outcome": "skipped"}
         notices = []
@@ -410,6 +426,9 @@ class EvaluateTests(unittest.TestCase):
             "matrix skip: job rustdoc (matrix engine flag is false)",
             "matrix skip: job engine-features (matrix engine flag is false)",
             "matrix skip: job node-binding (matrix node flag is false)",
+            "matrix skip: job semver (matrix selected no public API crate)",
+            "matrix skip: job ts-e2e (matrix live flag is false)",
+            "matrix skip: job node-e2e (matrix live flag is false)",
         }
         self.assertEqual(set(notices), expected_notices)
 
@@ -538,6 +557,18 @@ class EvaluateTests(unittest.TestCase):
         data["clippy"] = {"result": "skipped", "outcome": "skipped"}
         self.assertIn("job clippy unexpectedly skipped", mgc.evaluate(data, **READY))
 
+    def test_semver_skip_needs_a_matrix_without_public_crates(self):
+        data = copy.deepcopy(FULL_OK)
+        data["semver"] = {"result": "skipped", "outcome": "skipped"}
+        set_matrix(data, matrix(rows=[row("shamir-server", lib=True)]))
+        self.assertEqual(mgc.evaluate(data, **READY), [])
+        for selected in (
+            matrix(rows=[row("shamir-sdk", lib=True)]),
+            matrix(rows=[row("shamir-server", lib=True)], flags={"pipeline": True}),
+        ):
+            set_matrix(data, selected)
+            self.assertIn("job semver unexpectedly skipped", mgc.evaluate(data, **READY))
+
     def test_per_feature_flags_and_pipeline_canary_override(self):
         cases = [
             ("wasm32-guest-check", {"wasm32": True}),
@@ -546,6 +577,8 @@ class EvaluateTests(unittest.TestCase):
             ("loom-model", {"engine": True}),
             ("ts-unit", {"ts": True}),
             ("node-binding", {"node": True}),
+            ("ts-e2e", {"live": True}),
+            ("node-e2e", {"live": True}),
             ("deny", {"deny": True}),
         ]
         for job, flag in cases:
@@ -569,6 +602,8 @@ class EvaluateTests(unittest.TestCase):
             "rustdoc",
             "engine-features",
             "node-binding",
+            "ts-e2e",
+            "node-e2e",
         )
         for job in jobs:
             data[job] = {"result": "skipped", "outcome": "skipped"}
@@ -663,6 +698,35 @@ class EvaluateTests(unittest.TestCase):
         self.assertIn("job affected: failure", reasons)
         self.assertIn("job rustdoc unexpectedly skipped", reasons)
 
+    def test_selected_live_lanes_that_skip_fail_or_vanish_fail_the_gate(self):
+        for job in ("ts-e2e", "node-e2e"):
+            for result, expected in (
+                ("skipped", "job %s unexpectedly skipped"),
+                ("failure", "job %s: failure"),
+                ("cancelled", "job %s: cancelled"),
+            ):
+                with self.subTest(job=job, result=result):
+                    data = copy.deepcopy(FULL_OK)
+                    data[job] = {"result": result, "outcome": result}
+                    self.assertEqual(mgc.evaluate(data, **READY), [expected % job])
+            data = copy.deepcopy(FULL_OK)
+            del data[job]
+            self.assertEqual(mgc.evaluate(data, **READY), ["missing required job: %s" % job])
+
+    def test_a_live_lane_without_its_account_switch_check_fails(self):
+        self.assertEqual(
+            mgc.REQUIRED_OUTPUTS, {"ts-e2e": ("offline_account_switch", "passed")}
+        )
+        expected = ["job ts-e2e: offline_account_switch did not run"]
+        for outputs in (None, {}, {"offline_account_switch": ""},
+                        {"offline_account_switch": "failed"}):
+            with self.subTest(outputs=outputs):
+                data = copy.deepcopy(FULL_OK)
+                data["ts-e2e"] = {"result": "success", "outcome": "success"}
+                if outputs is not None:
+                    data["ts-e2e"]["outputs"] = outputs
+                self.assertEqual(mgc.evaluate(data, **READY), expected)
+
     def test_required_jobs_inventory_stays_explicit(self):
         self.assertEqual(
             set(mgc.REQUIRED_JOBS),
@@ -686,8 +750,39 @@ class EvaluateTests(unittest.TestCase):
                 "engine-features",
                 "test-discovery",
                 "node-binding",
+                "semver",
+                "ts-e2e",
+                "node-e2e",
+                "recursion-release",
                 "matrix-self-check",
             },
+        )
+
+    def test_the_release_recursion_job_is_judged_on_weekly_and_manual_runs(self):
+        self.assertEqual(mgc.SCHEDULED_ONLY_JOBS, {"recursion-release"})
+        data = copy.deepcopy(FULL_OK)
+        data["recursion-release"] = {"result": "skipped", "outcome": "skipped"}
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                self.assertEqual(mgc.evaluate(data, event=event, draft=False), [])
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.assertIn(
+                    "job recursion-release unexpectedly skipped",
+                    mgc.evaluate(data, event=event, draft=False),
+                )
+        # a leg that got no runner ends as a cancelled or failed job
+        for result in ("cancelled", "failure"):
+            with self.subTest(result=result):
+                data["recursion-release"] = {"result": result, "outcome": result}
+                self.assertIn(
+                    "job recursion-release: %s" % result,
+                    mgc.evaluate(data, event="schedule", draft=False),
+                )
+        del data["recursion-release"]
+        self.assertIn(
+            "missing required job: recursion-release",
+            mgc.evaluate(data, event="schedule", draft=False),
         )
 
 

@@ -60,6 +60,9 @@ fn derived_event_matches_projection_for_random_write_sets() {
         for t in 0..n_tables {
             let token = 100 + t;
             tx.table_tokens.insert(token, format!("table_{t}"));
+            if rng.below(3) != 0 {
+                tx.table_incarnations.insert(token, rid(200 + t as u8));
+            }
             let mut staging = StagingStore::new(Arc::new(InMemoryStore::new()));
             let n_ops = rng.below(7); // 0..=6 ops
             for o in 0..n_ops {
@@ -107,6 +110,12 @@ fn derived_event_matches_projection_for_random_write_sets() {
                     }
                 }
             }
+        }
+        for (table_id_interned, incarnation) in &tx.table_incarnations {
+            ops.push(WalOpV2::TableIncarnation {
+                table_id_interned: *table_id_interned,
+                incarnation: *incarnation,
+            });
         }
         let entry = WalEntryV2::new(tx.tx_id.0, 0, ops)
             .with_commit_version(case as u64 + 100)

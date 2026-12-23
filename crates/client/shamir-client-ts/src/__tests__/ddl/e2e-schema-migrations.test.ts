@@ -37,7 +37,11 @@
  *    `nothing_to_apply`. Nothing is faked: both outcomes are real server
  *    answers to real requests. Asserted as a SET of exactly two outcome
  *    codes (`applied` + `nothing_to_apply`) with exactly ONE durable prefix
- *    entry (exact id / ordinal / checksum, fence generation 2).
+ *    entry (exact id / ordinal / checksum, fence generation 2),
+ * 6. a step refused having changed nothing releases the fence, and a
+ *    corrected body continues,
+ * 7. a server killed in the middle of a run reports it unresolved after a
+ *    restart, refuses a plan and finishes the same body.
  *
  * Requires the release server binary:
  *   cargo build --release -p shamir-server
@@ -54,6 +58,8 @@ import {
   ApplicationMigrationSet,
   schemaMigration,
   migrationDdl,
+  applicationSchemaPlan,
+  schemaMigrationSubmission,
 } from '../../index.js';
 import type { BatchResponse, MigrationStatus } from '../../index.js';
 import {
@@ -74,6 +80,8 @@ const M1_ID = 'ts-mig-create-items';
 const M2_ID = 'ts-mig-create-audit';
 
 const REQUEST_TIMEOUT_MS = 30_000;
+/** Enough steps that the run is still going when its first one is seen. */
+const INTERRUPTED_TABLES = 100;
 const TEST_TIMEOUT_MS = 180_000;
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
@@ -618,6 +626,177 @@ describe.skipIf(!SERVER_AVAILABLE)(
               /* ok */
             }
           }
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a refused step ends the run and a corrected body continues',
+      async () => {
+        // The second step expects a schema version the table does not have:
+        // only its handler can tell, half way through the run.
+        const create = migrationDdl.createTable('mig_marker');
+        const setOf = (name: string, expectedVersion?: bigint) =>
+          new ApplicationMigrationSet([
+            schemaMigration('ts-mig-refused', 1n, name, [
+              create,
+              migrationDdl.setTableSchema(
+                'mig_marker',
+                [],
+                expectedVersion === undefined ? {} : { expectedVersion },
+              ),
+            ]),
+          ]);
+
+        const db = await setupDurableDb(client!, 'refused');
+        const { migrations, identity } = await discoverIdentity(
+          client!,
+          setOf('stale version', 99n),
+          db,
+        );
+        let refusal: unknown;
+        try {
+          await bounded(migrations.applyNext(db));
+        } catch (e) {
+          refusal = e;
+        }
+        expect(isMigrationError(refusal, 'server'), String(refusal)).toBe(true);
+        expect((refusal as MigrationError).serverCode).toBe('version_conflict');
+
+        const after = await bounded(migrations.status(db));
+        expect(after.server_error).toBeUndefined();
+        expect(after.in_flight ?? undefined).toBeUndefined();
+        expect(after.applied).toHaveLength(0);
+        // Writes are accepted again.
+        await bounded(
+          client!.execute(
+            db,
+            Batch.create(`w-${db}`).add('ct', ddl.createTable('mig_after')).build(),
+          ),
+        );
+
+        const corrected = new ApplicationMigrationClient(
+          client!,
+          { database_identity: identity },
+          setOf('current version'),
+        );
+        const applied = await bounded(corrected.applyNext(db));
+        expect(applied.status).toBe('applied');
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a run cut off by a server kill is in doubt and resumes',
+      async () => {
+        const set = new ApplicationMigrationSet([
+          schemaMigration(
+            'ts-mig-interrupted',
+            1n,
+            'many tables',
+            Array.from({ length: INTERRUPTED_TABLES }, (_, i) =>
+              migrationDdl.createTable(`mig_crash_${i}`),
+            ),
+          ),
+        ]);
+        let own = await bounded(startServer(), 60_000);
+        const connections: ShamirClient[] = [];
+        const connect = async (): Promise<ShamirClient> => {
+          const connection = await bounded(connectAdmin(HOST, own.port), 60_000);
+          connections.push(connection);
+          return connection;
+        };
+        try {
+          const watcher = await connect();
+          const db = await setupDurableDb(watcher, 'interrupted');
+          const { migrations, identity } = await discoverIdentity(watcher, set, db);
+          const applier = new ApplicationMigrationClient(
+            await connect(),
+            { database_identity: identity },
+            set,
+          );
+          let failure: unknown;
+          let settled = false;
+          const applying = applier
+            .applyNext(db)
+            .catch((e: unknown) => {
+              failure = e;
+            })
+            .finally(() => {
+              settled = true;
+            });
+
+          // Kill the server as soon as the journal names a step of the run.
+          const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+          for (;;) {
+            const running = await bounded(migrations.status(db));
+            if (running.in_flight?.operationIndex !== undefined) break;
+            expect(settled, `the run ended unseen: ${String(failure)}`).toBe(false);
+            expect(Date.now(), 'no step of the run was reported').toBeLessThan(deadline);
+          }
+          await bounded(own.kill());
+          await bounded(applying);
+          expect(failure, 'the apply of a killed server cannot succeed').toBeDefined();
+
+          own = await bounded(startServer({ dataDir: own.dataDir }), 60_000);
+          const restarted = await connect();
+          const resumed = new ApplicationMigrationClient(
+            restarted,
+            { database_identity: identity },
+            set,
+          );
+          const status = await bounded(resumed.status(db));
+          expect(status.server_error).toBe('schema_migration_in_doubt');
+          expect(status.in_flight?.migrationId).toBe('ts-mig-interrupted');
+          expect(status.in_flight?.ordinal).toBe(1n);
+          expect(['operation_intent', 'operation_complete']).toContain(
+            status.in_flight?.status,
+          );
+          expect(status.in_flight?.operationIndex).toBeDefined();
+          // A crash records no reason.
+          expect(status.in_flight?.inDoubtReason).toBeUndefined();
+          expect(status.applied).toHaveLength(0);
+
+          // The server refuses a plan while the run is unresolved.
+          let refused: unknown;
+          try {
+            await bounded(
+              restarted.execute(
+                db,
+                Batch.create('plan')
+                  .add(
+                    'plan',
+                    applicationSchemaPlan(
+                      { database_identity: identity },
+                      { ordinal: 0, checksum: new Array<number>(32).fill(0) },
+                      set.entries.map(({ body, checksum }) =>
+                        schemaMigrationSubmission(body, checksum),
+                      ),
+                    ),
+                  )
+                  .build(),
+              ),
+            );
+          } catch (e) {
+            refused = e;
+          }
+          expect((refused as { code?: string }).code).toBe('schema_migration_in_doubt');
+
+          const applied = await bounded(resumed.applyNext(db), 120_000);
+          expect(applied.status).toBe('applied');
+          const done = await bounded(resumed.status(db));
+          expect(done.server_error).toBeUndefined();
+          expect(done.applied).toHaveLength(1);
+        } finally {
+          for (const connection of connections) {
+            try {
+              await bounded(connection.close(), 5_000);
+            } catch {
+              /* the killed server's connections are already gone */
+            }
+          }
+          await bounded(own.stop());
         }
       },
       TEST_TIMEOUT_MS,

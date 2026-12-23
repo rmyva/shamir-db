@@ -1,11 +1,9 @@
-//! Byte/struct golden for the activity-view listing builder (R4b step 1).
+//! Wire golden for the activity-view listing builder (R4b step 1).
 //!
-//! Wire contract (matches the protocol DTO's hand-written `Serialize`):
-//! `BatchOp::ListActivity` flattens the request into a flat op map with a
-//! presence-only `list_activity: true` discriminator sitting NEXT TO the
-//! request fields — not nested under it. `limit` / `continuation` are
-//! omitted when absent. Assertions are key-set based, independent of the
-//! map ordering `serde_json` chooses.
+//! FK1: `BatchOp` travels only under the numeric wire codec (the named
+//! decode surface is removed); the golden asserts that every typed
+//! request member — including absent options — survives the numeric round
+//! trip, and that the old named frame is refused.
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::wire::admin::{
@@ -16,6 +14,7 @@ use shamir_query_types::admin::activity::{
     RequestExecId,
 };
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbResponse};
 
 fn populated_request() -> ListActivityReq {
@@ -30,30 +29,16 @@ fn populated_request() -> ListActivityReq {
 #[test]
 fn list_activity_golden_flat_discriminator_shape() {
     let op = list_activity(populated_request());
-    let bytes = rmp_serde::to_vec_named(&op).expect("operation encodes");
-    let value: serde_json::Value = rmp_serde::from_slice(&bytes).expect("golden decodes");
-    let map = value.as_object().expect("flat op map");
-
-    let mut expected = std::collections::BTreeSet::from([
-        "list_activity",
-        "scope",
-        "kind",
-        "limit",
-        "continuation",
-    ]);
-    for key in map.keys() {
-        assert!(
-            expected.remove(key.as_str()),
-            "unexpected key {key} in op map"
-        );
-    }
-    assert!(expected.is_empty(), "missing keys: {expected:?} in {map:?}");
-
-    assert_eq!(map["list_activity"], serde_json::Value::Bool(true));
-    assert_eq!(map["scope"], "all");
-    assert_eq!(map["kind"], "requests");
-    assert_eq!(map["limit"], 50);
-    assert_eq!(map["continuation"], "tok");
+    // FK1: the named BatchOp surface is removed; the golden travels only
+    // under the numeric wire codec. Every request member must survive the
+    // round trip (equivalent to the old flat-map key set).
+    let bytes = wire_encode(&op).expect("operation encodes");
+    assert_eq!(
+        rmp_serde::to_vec_named(&op).expect("BatchOp serializes numerically"),
+        bytes
+    );
+    let decoded: BatchOp = wire_decode(&bytes).expect("golden decodes");
+    assert_eq!(decoded, op, "every request member survives the round trip");
 }
 
 #[test]
@@ -65,17 +50,15 @@ fn list_activity_absent_options_are_omitted_not_null() {
         continuation: None,
     };
     let op = list_activity(request);
-    let bytes = rmp_serde::to_vec_named(&op).expect("operation encodes");
-    let value: serde_json::Value = rmp_serde::from_slice(&bytes).expect("golden decodes");
-    let map = value.as_object().expect("flat op map");
-
-    let keys: std::collections::BTreeSet<&str> = map.keys().map(String::as_str).collect();
-    let expected: std::collections::BTreeSet<&str> =
-        ["list_activity", "scope", "kind"].into_iter().collect();
-    assert_eq!(keys, expected, "no null placeholders, no extra fields");
-    assert_eq!(map["list_activity"], serde_json::Value::Bool(true));
-    assert_eq!(map["scope"], "own");
-    assert_eq!(map["kind"], "all");
+    // FK1: absence must survive as None after the numeric round trip —
+    // a null placeholder would decode as Some(None-shaped garbage).
+    let bytes = wire_encode(&op).expect("operation encodes");
+    assert_eq!(
+        rmp_serde::to_vec_named(&op).expect("BatchOp serializes numerically"),
+        bytes
+    );
+    let decoded: BatchOp = wire_decode(&bytes).expect("golden decodes");
+    assert_eq!(decoded, op, "absent options stay absent, not null");
 }
 
 #[test]
@@ -85,9 +68,7 @@ fn list_activity_round_trips_via_msgpack_batch() {
     b.op("activity", list_activity(request.clone()));
 
     let via_build = b.build();
-    let via_msgpack = b
-        .to_request_via_msgpack()
-        .expect("batch encodes and decodes");
+    let via_msgpack = b.try_build().expect("batch encodes and decodes");
     assert_eq!(via_build, via_msgpack, "round trip preserves the batch");
 
     let entry = via_msgpack
@@ -99,9 +80,9 @@ fn list_activity_round_trips_via_msgpack_batch() {
 }
 
 /// Golden for the REPLY side (the builder itself only produces the
-/// request): a `Request` row's `session_handle` renders as a plain number
-/// when present and is OMITTED entirely when absent (never null), matching
-/// the DTO's `skip_serializing_if` / `default` serde contract.
+/// request): a `Request` row's `session_handle` is member 1 when present and
+/// is OMITTED entirely when absent (never nil), matching the DTO's
+/// `skip_serializing_if` / `default` serde contract.
 fn request_row(session_handle: Option<u64>) -> ActivityRow {
     ActivityRow::Request {
         request_exec_id: RequestExecId(42),
@@ -114,31 +95,37 @@ fn request_row(session_handle: Option<u64>) -> ActivityRow {
     }
 }
 
-fn page_value(row: ActivityRow) -> serde_json::Value {
+/// The row's numeric bytes, after checking that its page reply round trips.
+fn row_bytes(row: ActivityRow) -> Vec<u8> {
     let response = DbResponse::ActivityPage {
-        page: ActivityPage::new(vec![row], None),
+        page: ActivityPage::new(vec![row.clone()], None),
     };
-    let bytes = rmp_serde::to_vec_named(&response).expect("response encodes");
-    rmp_serde::from_slice(&bytes).expect("golden decodes")
+    let bytes = wire_encode(&response).expect("response encodes");
+    let decoded: DbResponse = wire_decode(&bytes).expect("golden decodes");
+    let DbResponse::ActivityPage { page } = decoded else {
+        panic!("expected ActivityPage, got {decoded:?}");
+    };
+    assert_eq!(page.rows, std::slice::from_ref(&row));
+    wire_encode(&row).expect("row encodes")
 }
 
 #[test]
 fn activity_page_request_row_present_session_handle_is_rendered() {
-    let value = page_value(request_row(Some(1)));
-    let rows = value["page"]["rows"].as_array().expect("rows array");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["kind"], "request");
-    assert_eq!(rows[0]["session_handle"], 1);
+    // {Request: {0: exec id 42, 1: handle 1, 2: "alice", ..}}, seven members.
+    let bytes = row_bytes(request_row(Some(1)));
+    assert!(
+        bytes.starts_with(&[0x81, 0x01, 0x87, 0x00, 0x2a, 0x01, 0x01, 0x02, 0xa5]),
+        "{bytes:02x?}"
+    );
 }
 
 #[test]
 fn activity_page_request_row_absent_session_handle_is_omitted() {
-    let value = page_value(request_row(None));
-    let rows = value["page"]["rows"].as_array().expect("rows array");
-    assert_eq!(rows[0]["kind"], "request");
+    // Six members: member 1 is a hole, not nil.
+    let bytes = row_bytes(request_row(None));
     assert!(
-        rows[0].get("session_handle").is_none(),
-        "absent handle must be omitted, not null: {rows:?}"
+        bytes.starts_with(&[0x81, 0x01, 0x86, 0x00, 0x2a, 0x02, 0xa5]),
+        "{bytes:02x?}"
     );
 }
 
@@ -149,7 +136,7 @@ fn cancel_request_builds_one_typed_nontransactional_operation() {
     builder.op("cancel_request", cancel_request(id));
 
     let built = builder.build();
-    let decoded = builder.to_request_via_msgpack().expect("batch round trip");
+    let decoded = builder.try_build().expect("batch round trip");
     assert_eq!(built, decoded);
     assert!(!decoded.transactional);
     assert_eq!(decoded.queries.len(), 1);
@@ -160,27 +147,30 @@ fn cancel_request_builds_one_typed_nontransactional_operation() {
 #[test]
 fn cancel_tx_golden_flat_discriminator_shape() {
     let op = cancel_tx(42);
-    let bytes = rmp_serde::to_vec_named(&op).expect("operation encodes");
-    let value: serde_json::Value = rmp_serde::from_slice(&bytes).expect("golden decodes");
-    let map = value.as_object().expect("flat op map");
-
-    let keys: std::collections::BTreeSet<&str> = map.keys().map(String::as_str).collect();
-    let expected: std::collections::BTreeSet<&str> = ["cancel_tx"].into_iter().collect();
-    assert_eq!(keys, expected, "exactly one discriminator key");
-    assert_eq!(map["cancel_tx"], 42);
+    // FK1: numeric wire codec only; the named frame is refused on decode.
+    let bytes = wire_encode(&op).expect("operation encodes");
+    assert_eq!(
+        rmp_serde::to_vec_named(&op).expect("BatchOp serializes numerically"),
+        bytes
+    );
+    let decoded: BatchOp = wire_decode(&bytes).expect("golden decodes");
+    assert_eq!(decoded, op, "exactly the cancel_tx discriminator survives");
 }
 
 #[test]
 fn cancel_cursor_admin_golden_flat_discriminator_shape() {
     let op = cancel_cursor_admin(CursorId(9));
-    let bytes = rmp_serde::to_vec_named(&op).expect("operation encodes");
-    let value: serde_json::Value = rmp_serde::from_slice(&bytes).expect("golden decodes");
-    let map = value.as_object().expect("flat op map");
-
-    let keys: std::collections::BTreeSet<&str> = map.keys().map(String::as_str).collect();
-    let expected: std::collections::BTreeSet<&str> = ["cancel_cursor_admin"].into_iter().collect();
-    assert_eq!(keys, expected, "exactly one discriminator key");
-    assert_eq!(map["cancel_cursor_admin"], 9);
+    // FK1: numeric wire codec only; the named frame is refused on decode.
+    let bytes = wire_encode(&op).expect("operation encodes");
+    assert_eq!(
+        rmp_serde::to_vec_named(&op).expect("BatchOp serializes numerically"),
+        bytes
+    );
+    let decoded: BatchOp = wire_decode(&bytes).expect("golden decodes");
+    assert_eq!(
+        decoded, op,
+        "exactly the cancel_cursor_admin discriminator survives"
+    );
 }
 
 #[test]
@@ -189,7 +179,7 @@ fn cancel_tx_builds_one_typed_nontransactional_operation() {
     builder.op("cancel_tx", cancel_tx(42));
 
     let built = builder.build();
-    let decoded = builder.to_request_via_msgpack().expect("batch round trip");
+    let decoded = builder.try_build().expect("batch round trip");
     assert_eq!(built, decoded);
     assert!(!decoded.transactional);
     assert_eq!(decoded.queries.len(), 1);
@@ -203,7 +193,7 @@ fn cancel_cursor_admin_builds_one_typed_nontransactional_operation() {
     builder.op("cancel_cursor_admin", cancel_cursor_admin(CursorId(9)));
 
     let built = builder.build();
-    let decoded = builder.to_request_via_msgpack().expect("batch round trip");
+    let decoded = builder.try_build().expect("batch round trip");
     assert_eq!(built, decoded);
     assert!(!decoded.transactional);
     assert_eq!(decoded.queries.len(), 1);

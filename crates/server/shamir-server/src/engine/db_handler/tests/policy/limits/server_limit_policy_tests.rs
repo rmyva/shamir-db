@@ -14,9 +14,12 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::query::Query;
 use shamir_query_types::batch::{BatchLimits, BatchRequest};
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::wire::WireFaultCode;
 
 use crate::config::QueryLimitsConfig;
 use crate::db_handler::config::QueryLimitsCap;
+use crate::db_handler::declare_live_scopes;
+use crate::db_handler::execute::ExecuteCtx;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
@@ -71,7 +74,9 @@ async fn handler(cap: QueryLimitsCap) -> ShamirDbHandler {
 fn read() -> BatchRequest {
     let mut batch = Batch::new();
     batch.limits(BatchLimits::CEILING);
-    batch.query("r", Query::from("items"));
+    batch
+        .try_query("r", Query::from("items"))
+        .expect("query registers");
     batch.build()
 }
 
@@ -95,13 +100,14 @@ fn repeated() -> BatchRequest {
     batch.for_each(
         "loop",
         FilterValue::Array(vec![1.into(), 2.into(), 3.into()]),
-        "row",
+        0,
         read(),
     );
     batch.build()
 }
 
-async fn run(handler: &ShamirDbHandler, request: BatchRequest, tx: bool) -> DbResponse {
+async fn run(handler: &ShamirDbHandler, mut request: BatchRequest, tx: bool) -> DbResponse {
+    declare_live_scopes(handler.db(), "app", &mut request).await;
     let session = session();
     if tx {
         let opened = handler
@@ -119,12 +125,11 @@ async fn run(handler: &ShamirDbHandler, request: BatchRequest, tx: bool) -> DbRe
         response
     } else {
         handler
-            .execute(
-                &session,
+            .execute_with_rid(
+                &ExecuteCtx::new(&session, &ConnectionServices::without_push(0), None),
                 CURRENT_QUERY_LANG_VERSION,
                 "app",
                 request,
-                &ConnectionServices::without_push(0),
             )
             .await
     }
@@ -160,9 +165,19 @@ fn server_policy_rejects_total_queries_in_execute_and_tx_execute() {
     on_big_stack(server_policy_rejects_total_queries_body);
 }
 
+/// Iteration / pagination / work-budget refusals fold onto the shared
+/// caller-shape `Validation` fault; nesting has its own code.
+/// `expected` names the legacy classification only for diagnostics.
 fn assert_code(response: DbResponse, expected: &str) {
     match response {
-        DbResponse::Error { code, .. } => assert_eq!(code, expected),
+        DbResponse::Error { fault } => {
+            let (code, message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(
+                fault.code,
+                WireFaultCode::Validation,
+                "{expected} must fold onto Validation; got {code}: {message}"
+            );
+        }
         other => panic!("expected {expected}, got {other:?}"),
     }
 }
@@ -174,7 +189,17 @@ async fn server_policy_rejects_nesting_body() {
     })
     .await;
     for tx in [false, true] {
-        assert_code(run(&handler, nested(2), tx).await, "nesting_too_deep");
+        match run(&handler, nested(2), tx).await {
+            DbResponse::Error { fault } => {
+                assert_eq!(fault.code, WireFaultCode::NestingTooDeep, "tx={tx}");
+                assert_eq!(
+                    fault.numeric_limit,
+                    Some(1),
+                    "the operator's bound, tx={tx}"
+                );
+            }
+            other => panic!("expected nesting_too_deep, got {other:?}"),
+        }
     }
 }
 
@@ -203,7 +228,7 @@ async fn server_policy_rejects_pagination_body() {
         ] {
             let mut batch = Batch::new();
             batch.limits(BatchLimits::CEILING);
-            batch.query("r", query);
+            batch.try_query("r", query).expect("query registers");
             assert_code(
                 run(&handler, batch.build(), tx).await,
                 "pagination_too_large",
@@ -242,7 +267,9 @@ async fn default_config_keeps_client_raised_limits_body() {
     for tx in [false, true] {
         let mut pagination = Batch::new();
         pagination.limits(BatchLimits::CEILING);
-        pagination.query("r", Query::from("items").limit(100_000).offset(1_000_000));
+        pagination
+            .try_query("r", Query::from("items").limit(100_000).offset(1_000_000))
+            .expect("query registers");
         let mut iterations = Batch::new();
         iterations.limits(BatchLimits::CEILING);
         let mut body = Batch::new();
@@ -250,7 +277,7 @@ async fn default_config_keeps_client_raised_limits_body() {
         iterations.for_each(
             "loop",
             FilterValue::Array(vec![1.into(); 1001]),
-            "row",
+            0,
             body.build(),
         );
         for request in [

@@ -30,7 +30,7 @@
 //! ratio and peak delta should be interpreted with this instrumentation in mind.
 //!
 //! Run:
-//!   CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-index --bench create_index_streaming
+//!   CARGO_TARGET_DIR=../.cargo-target-bench cargo bench -p shamir-index --bench create_index_streaming
 //! First run / when counts drift, calibrate:
 //!   ... -- --calibrate 2
 //!

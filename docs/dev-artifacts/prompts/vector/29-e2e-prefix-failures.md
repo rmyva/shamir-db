@@ -2,7 +2,7 @@
 
 # e2e-fix — 6 pre-existing падений Node e2e (#421)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #421:
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #421:
 > `cd tests/e2e && npm test` даёт 122 passed / 6 failed. Все 6 — дрейф
 > тестов/инфры после репликационной кампании (Jun 23 → Jul), НЕ векторные.
 > Server-бинарь свежий: target/release/shamir-server.exe (Jul 5); харнесс

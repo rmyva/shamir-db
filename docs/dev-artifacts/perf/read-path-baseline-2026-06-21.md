@@ -100,16 +100,16 @@ AsOf queries. Это **часть Фазы 3** scope'а — заодно с ts-i
 
 ```sh
 # QUICK (baseline run, ~5 min):
-CARGO_TARGET_DIR='D:/dev/rust/.cargo-target-bench' \
+CARGO_TARGET_DIR='$DEV/.cargo-target-bench' \
   cargo bench -p shamir-engine --bench read_path_matrix -- \
   '(fast_path|s2_no_index|s2_s3_combo|s3_range_and)/'
 
 # FULL (sample=50, ~30 min):
-BENCH_FULL=1 CARGO_TARGET_DIR='D:/dev/rust/.cargo-target-bench' \
+BENCH_FULL=1 CARGO_TARGET_DIR='$DEV/.cargo-target-bench' \
   cargo bench -p shamir-engine --bench read_path_matrix
 
 # 10M opt-in (для верификации win):
-BENCH_READ_PATH_HUGE=1 CARGO_TARGET_DIR='D:/dev/rust/.cargo-target-bench' \
+BENCH_READ_PATH_HUGE=1 CARGO_TARGET_DIR='$DEV/.cargo-target-bench' \
   cargo bench -p shamir-engine --bench read_path_matrix
 ```
 

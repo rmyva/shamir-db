@@ -2,7 +2,7 @@
 
 # CRIT-4 — write-skew коммитится под Serializable в lock-free пути (#438)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #438 —
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #438 —
 > CRITICAL находка панельного ревью (`docs/dev-artifacts/audits/2026-07-06-concurrency-engine.md`
 > §A1, помечена автором аудита как "самая технически рискованная находка,
 > нужна тройная проверка"). Область: `crates/shamir-engine/src/tx/commit.rs`

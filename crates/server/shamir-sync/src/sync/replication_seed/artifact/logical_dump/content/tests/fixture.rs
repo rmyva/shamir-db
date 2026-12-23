@@ -190,6 +190,8 @@ pub fn fixture_items() -> Vec<(SectionKind, Vec<PortableItem>)> {
                 ]),
                 schema_validator: Some("v1".into()),
                 buffer_ttl_ms: Some(5_000),
+                buffer_settings: None,
+                retention: None,
                 owner: None,
                 group: None,
                 mode: 0o600,

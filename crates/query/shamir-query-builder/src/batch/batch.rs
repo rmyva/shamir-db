@@ -2,13 +2,12 @@ use shamir_collections::{new_map, TMap};
 use shamir_query_types::batch::{
     BatchLimits, BatchOp, BatchRequest, ForEachOp, IndexVisibility as WireIndexVisibility,
     IsolationLevel as WireIsolationLevel, QueryEntry, RequestDurability as WireRequestDurability,
-    ResultEncoding, SubBatchOp,
+    SubBatchOp,
 };
 use shamir_query_types::call::CallOp;
 use shamir_query_types::filter::FilterValue;
-use shamir_query_types::read::ReadQuery;
+use shamir_query_types::read::{BindingSlot, ReadQuery, ScopeTable};
 use shamir_query_types::subscribe::{SubscribeOp, UnsubscribeOp};
-use shamir_types::types::value::QueryValue;
 
 #[path = "op/into_batch_op/repo_admin.rs"]
 mod repo_admin;
@@ -20,7 +19,11 @@ use super::into_batch_op::IntoBatchOp;
 use super::isolation::Isolation;
 use super::try_into_batch_op::TryIntoBatchOp;
 use super::BuildError;
+use crate::dict::{Detached, FieldResolver};
 use crate::write::BuilderError;
+
+#[path = "op/ddl_entries.rs"]
+mod ddl_entries;
 
 #[path = "batch_refs.rs"]
 mod batch_refs;
@@ -31,7 +34,7 @@ mod batch_refs;
 /// [`BatchRequest`].
 #[derive(Debug, Clone)]
 pub struct Batch {
-    id: QueryValue,
+    id: u64,
     name: Option<String>,
     transactional: bool,
     isolation: Option<WireIsolationLevel>,
@@ -42,8 +45,10 @@ pub struct Batch {
     return_all: bool,
     return_only: Option<Vec<String>>,
     limits: BatchLimits,
-    result_encoding: ResultEncoding,
-    interner_epochs: TMap<String, u64>,
+    scopes: Vec<ScopeTable>,
+    /// Repos whose scope-table entry was set explicitly (`scopes` or
+    /// `scope_auto`); automatic attachment never overrides them.
+    explicit_scope_repos: Vec<String>,
     /// Deferred registration errors (duplicate aliases, unknown handles passed
     /// to `after`/`when`) — recorded at the call site and surfaced by
     /// [`Batch::try_build`] so a bad registration can never be silently lost.
@@ -60,7 +65,7 @@ impl Batch {
     /// Create an empty batch with default settings.
     pub fn new() -> Self {
         Self {
-            id: QueryValue::Null,
+            id: 0,
             name: None,
             transactional: false,
             isolation: None,
@@ -71,8 +76,8 @@ impl Batch {
             return_all: true,
             return_only: None,
             limits: BatchLimits::default(),
-            result_encoding: ResultEncoding::default(),
-            interner_epochs: new_map(),
+            scopes: Vec::new(),
+            explicit_scope_repos: Vec::new(),
             deferred_errors: Vec::new(),
         }
     }
@@ -92,9 +97,10 @@ impl Batch {
         self
     }
 
-    /// Set the client-provided request id.
-    pub fn id(&mut self, id: impl Into<QueryValue>) -> &mut Self {
-        self.id = id.into();
+    /// Set the client-provided request id (`u64`, echoed by the response;
+    /// FK1 row 7 — presentation correlation values are mapped locally).
+    pub fn id(&mut self, id: u64) -> &mut Self {
+        self.id = id;
         self
     }
 
@@ -176,28 +182,100 @@ impl Batch {
         self
     }
 
-    /// Set the result encoding (Name vs Id).
-    pub fn result_encoding(&mut self, enc: ResultEncoding) -> &mut Self {
-        self.result_encoding = enc;
+    /// Set the repo scope table (field-ID wire §B.6, BatchRequest member 13):
+    /// one `[repo, Inc]` entry per field/row-bearing repo, at the outermost
+    /// batch only; nested batches inherit. Inc is the server-issued 16-byte
+    /// dictionary-incarnation token.
+    pub fn scopes(&mut self, scopes: impl IntoIterator<Item = ScopeTable>) -> &mut Self {
+        self.scopes = scopes.into_iter().collect();
+        self.explicit_scope_repos = self.scopes.iter().map(|table| table.repo.clone()).collect();
         self
     }
 
-    /// Set the per-repo interner epochs the client has cached.
-    pub fn interner_epochs(&mut self, epochs: TMap<String, u64>) -> &mut Self {
-        self.interner_epochs = epochs;
+    /// FK1-D §B.6: attach the dictionary scope table for a builder-side
+    /// [`FieldResolver`] automatically — the caller no longer assembles
+    /// `scopes` by hand. Replaces (never duplicates) any prior entry for the
+    /// same repo; the Inc comes from the cached snapshot, never a placeholder.
+    pub fn scope_auto(&mut self, scope: &dyn FieldResolver) -> &mut Self {
+        for table in scope.scope_tables() {
+            let repo = table.repo.clone();
+            self.scopes.retain(|existing| existing.repo != repo);
+            if !self.explicit_scope_repos.contains(&repo) {
+                self.explicit_scope_repos.push(repo);
+            }
+            self.scopes.push(table);
+        }
         self
     }
+
+    /// Attach a dictionary scope's repo table entries (FK1 §B.6): one
+    /// `[repo, Inc]` entry per repo, replacing any previous *automatic*
+    /// entry for that repo. An explicit [`Batch::scopes`] / [`Batch::scope_auto`]
+    /// entry always wins and is never replaced here.
+    pub(crate) fn attach_scope_tables(&mut self, tables: impl IntoIterator<Item = ScopeTable>) {
+        for table in tables {
+            if self.explicit_scope_repos.contains(&table.repo) {
+                continue;
+            }
+            self.scopes.retain(|existing| existing.repo != table.repo);
+            self.scopes.push(table);
+        }
+    }
+
+    // FK1 §B tombstones: `result_encoding` (Name/Id selector) and
+    // `interner_epochs` (ambient delta channel) are retired; the builder
+    // always emits the numeric grammar with ID-keyed rows and no ambient
+    // delta request.
 
     // ── entry insertion ────────────────────────────────────────────
 
     /// Add a read query (returned in the response).
+    ///
+    /// Takes an already-built [`ReadQuery`]; to register a fluent
+    /// [`crate::query::Query`] — whose textual fields lower through a
+    /// dictionary scope at build time — use [`Batch::try_query`], which
+    /// surfaces a dictionary refusal as a typed error instead of panicking and
+    /// declares the scope. A [`ReadQuery`] carries none, so
+    /// [`crate::query::Query::build`] refuses a scope that declares a repo.
     pub fn query(&mut self, alias: impl Into<String>, q: impl Into<ReadQuery>) -> Handle {
         self.add_entry(alias, BatchOp::Read(q.into()), true)
+    }
+
+    /// Fallible mirror of [`Batch::query`] for the fluent
+    /// [`crate::query::Query`] builder.
+    ///
+    /// Consumes the query's own stored dictionary scope (bound via
+    /// [`crate::query::Query::with_scope`]); an unknown field spelling is a
+    /// typed [`QueryBuildError`] refusal — the builder never allocates an ID
+    /// or touches the network.
+    pub fn try_query(
+        &mut self,
+        alias: impl Into<String>,
+        q: crate::query::Query,
+    ) -> Result<Handle, crate::query::QueryBuildError> {
+        let scopes = q.scope().scope_tables();
+        let op = BatchOp::Read(q.detached().build()?);
+        let handle = self.add_entry(alias, op, true);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 
     /// Add a read query (silent — not returned in the response).
     pub fn query_silent(&mut self, alias: impl Into<String>, q: impl Into<ReadQuery>) -> Handle {
         self.add_entry(alias, BatchOp::Read(q.into()), false)
+    }
+
+    /// Fallible silent mirror of [`Batch::try_query`].
+    pub fn try_query_silent(
+        &mut self,
+        alias: impl Into<String>,
+        q: crate::query::Query,
+    ) -> Result<Handle, crate::query::QueryBuildError> {
+        let scopes = q.scope().scope_tables();
+        let op = BatchOp::Read(q.detached().build()?);
+        let handle = self.add_entry(alias, op, false);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 
     /// Add a read query with explicit ordering dependencies, in one call.
@@ -216,9 +294,64 @@ impl Batch {
         self.add_entry_after(alias, BatchOp::Read(q.into()), true, after)
     }
 
+    /// Fallible mirror of [`Batch::query_after`] for the fluent
+    /// [`crate::query::Query`] builder (query's own stored scope).
+    pub fn try_query_after(
+        &mut self,
+        alias: impl Into<String>,
+        q: crate::query::Query,
+        after: &[&Handle],
+    ) -> Result<Handle, crate::query::QueryBuildError> {
+        let scopes = q.scope().scope_tables();
+        let op = BatchOp::Read(q.detached().build()?);
+        let handle = self.add_entry_after(alias, op, true, after);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
+    }
+
     /// Add an insert operation.
+    ///
+    /// Takes a pre-built wire op ([`InsertOp`] or any other
+    /// [`IntoBatchOp`]). The scope-bearing fluent [`crate::write::Insert`]
+    /// builder has NO implicit conversion — lower its textual keys through
+    /// an explicit dictionary scope with [`Batch::try_insert`], or build it
+    /// yourself via [`crate::write::Insert::build`] and register the
+    /// resulting [`InsertOp`].
     pub fn insert(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
         self.add_entry(alias, op.into_batch_op(), true)
+    }
+
+    /// Fallible, explicitly scoped insert: lowers the fluent
+    /// [`crate::write::Insert`] builder's textual keys through `scope` and
+    /// registers the resulting op, returning a typed [`BuilderError`] for an
+    /// unknown spelling or a missing row. There is no scope-free shortcut:
+    /// refusals cannot be bypassed.
+    pub fn try_insert(
+        &mut self,
+        alias: impl Into<String>,
+        op: crate::write::Insert,
+        scope: &dyn crate::dict::FieldResolver,
+    ) -> Result<Handle, BuilderError> {
+        let scopes = scope.scope_tables();
+        let built = BatchOp::Insert(op.build(&Detached(scope))?);
+        let handle = self.add_entry(alias, built, true);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
+    }
+
+    /// Fallible, explicitly scoped mirror of [`Batch::insert_after`].
+    pub fn try_insert_after(
+        &mut self,
+        alias: impl Into<String>,
+        op: crate::write::Insert,
+        scope: &dyn crate::dict::FieldResolver,
+        after: &[&Handle],
+    ) -> Result<Handle, BuilderError> {
+        let scopes = scope.scope_tables();
+        let built = BatchOp::Insert(op.build(&Detached(scope))?);
+        let handle = self.add_entry_after(alias, built, true, after);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 
     /// Add an insert operation with explicit ordering dependencies.
@@ -298,7 +431,11 @@ impl Batch {
         alias: impl Into<String>,
         op: crate::write::Update,
     ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, BatchOp::Update(op.build()?), true))
+        let scopes = op.scope_tables();
+        let built = BatchOp::Update(op.detached().build()?);
+        let handle = self.add_entry(alias, built, true);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 
     /// Fallible mirror of [`Batch::update_after`].
@@ -308,7 +445,11 @@ impl Batch {
         op: crate::write::Update,
         after: &[&Handle],
     ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry_after(alias, BatchOp::Update(op.build()?), true, after))
+        let scopes = op.scope_tables();
+        let built = BatchOp::Update(op.detached().build()?);
+        let handle = self.add_entry_after(alias, built, true, after);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 
     /// Fallible mirror of [`Batch::upsert`]: build `op` and add it, returning a
@@ -319,7 +460,11 @@ impl Batch {
         alias: impl Into<String>,
         op: crate::write::Upsert,
     ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, BatchOp::Set(op.build()?), true))
+        let scopes = op.scope_tables();
+        let built = BatchOp::Set(op.detached().build()?);
+        let handle = self.add_entry(alias, built, true);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 
     /// Fallible mirror of [`Batch::upsert_after`].
@@ -329,7 +474,11 @@ impl Batch {
         op: crate::write::Upsert,
         after: &[&Handle],
     ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry_after(alias, BatchOp::Set(op.build()?), true, after))
+        let scopes = op.scope_tables();
+        let built = BatchOp::Set(op.detached().build()?);
+        let handle = self.add_entry_after(alias, built, true, after);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 
     /// Fallible mirror of [`Batch::delete`]: build `op` and add it, returning a
@@ -339,7 +488,11 @@ impl Batch {
         alias: impl Into<String>,
         op: crate::write::Delete,
     ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, BatchOp::Delete(op.build()?), true))
+        let scopes = op.scope_tables();
+        let built = BatchOp::Delete(op.detached().build()?);
+        let handle = self.add_entry(alias, built, true);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 
     /// Fallible mirror of [`Batch::delete_after`].
@@ -349,437 +502,11 @@ impl Batch {
         op: crate::write::Delete,
         after: &[&Handle],
     ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry_after(alias, BatchOp::Delete(op.build()?), true, after))
-    }
-
-    // ── DDL: database ──────────────────────────────────────────────
-
-    /// Create a new database.
-    pub fn create_db(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Drop a database.
-    pub fn drop_db(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: repository ───────────────────────────────────────────
-
-    /// Create a new repository.
-    pub fn create_repo(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Drop a repository.
-    pub fn drop_repo(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Rename a repository.
-    pub fn rename_repo(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Rename a database (pure catalogue re-key, no file move).
-    pub fn rename_db(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: table ────────────────────────────────────────────────
-
-    /// Create a table.
-    pub fn create_table(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Drop a table.
-    pub fn drop_table(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Fallible table-drop insertion; requires a valid HMAC-gated builder.
-    pub fn try_drop_table(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl TryIntoBatchOp,
-    ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, op.try_into_batch_op()?, true))
-    }
-
-    /// Rename a table.
-    pub fn rename_table(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: index ────────────────────────────────────────────────
-
-    /// Create an index on a table.
-    pub fn create_index(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Drop an index from a table.
-    pub fn drop_index(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Fallible index-drop insertion; requires a valid HMAC-gated builder.
-    pub fn try_drop_index(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl TryIntoBatchOp,
-    ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, op.try_into_batch_op()?, true))
-    }
-
-    /// Rename an index on a table (in-place rekey, no data loss).
-    pub fn rename_index(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: function ─────────────────────────────────────────────
-
-    /// Create (or replace) a stored function.
-    pub fn create_function(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Insert a gated operation after validating its HMAC tag.
-    pub fn try_create_function(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl TryIntoBatchOp,
-    ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, op.try_into_batch_op()?, true))
-    }
-
-    /// Drop a stored function.
-    pub fn drop_function(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Rename a stored function.
-    pub fn rename_function(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Describe a stored function.
-    pub fn describe_function(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Export a stored function's module bytes, source and hash.
-    pub fn export_function(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Fallible admission-check insertion; requires exactly one of
-    /// `wasm`/`source` on the builder.
-    pub fn try_check_function(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl TryIntoBatchOp,
-    ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, op.try_into_batch_op()?, true))
-    }
-
-    /// Change a stored function's optimization mode.
-    pub fn alter_function(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Create a function folder.
-    pub fn create_function_folder(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl IntoBatchOp,
-    ) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Rename a function folder (and its descendant subtree).
-    pub fn rename_function_folder(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl IntoBatchOp,
-    ) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: validator ────────────────────────────────────────────
-
-    /// Create (or replace) a validator.
-    pub fn create_validator(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Drop a validator.
-    pub fn drop_validator(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Rename a validator.
-    pub fn rename_validator(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Bind a validator to a table.
-    pub fn bind_validator(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Unbind a validator from a table.
-    pub fn unbind_validator(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// List validator bindings for a table.
-    pub fn list_validators(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: auth (users + roles) ─────────────────────────────────
-
-    /// Create a user.
-    pub fn create_user(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Fallible insertion for any gated builder.
-    pub fn try_create_user(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl TryIntoBatchOp,
-    ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, op.try_into_batch_op()?, true))
-    }
-
-    /// Drop a user.
-    pub fn drop_user(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Grant a role to a user.
-    pub fn grant_role(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Revoke a role from a user.
-    pub fn revoke_role(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: access control ───────────────────────────────────────
-
-    /// Change mode bits on a resource.
-    pub fn chmod(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Change owner on a resource.
-    pub fn chown(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Change group on a resource.
-    pub fn chgrp(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: groups ───────────────────────────────────────────────
-
-    /// Create a new group.
-    pub fn create_group(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Drop a group.
-    pub fn drop_group(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Rename a group.
-    pub fn rename_group(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Add a user to a group.
-    pub fn add_group_member(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Remove a user from a group.
-    pub fn remove_group_member(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl IntoBatchOp,
-    ) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: buffer config ────────────────────────────────────────
-
-    /// Set the full buffer config for a table.
-    pub fn set_buffer_config(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Get the buffer config for a table.
-    pub fn get_buffer_config(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Partially alter buffer config for a table.
-    pub fn alter_buffer_config(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl IntoBatchOp,
-    ) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: declarative schema ───────────────────────────────────
-
-    /// Whole-replace a table's declarative schema.
-    pub fn set_table_schema(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Add (or replace by path) a single rule in a table's schema.
-    pub fn add_schema_rule(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Fallible mirror of [`Batch::add_schema_rule`]: build `op` and add it,
-    /// returning a typed error if [`crate::ddl::AddSchemaRuleBuilder`] is
-    /// missing its `.rule(...)`.
-    pub fn try_add_schema_rule(
-        &mut self,
-        alias: impl Into<String>,
-        op: crate::ddl::AddSchemaRuleBuilder,
-    ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, op.build()?, true))
-    }
-
-    /// Remove a rule from a table's schema by path.
-    pub fn remove_schema_rule(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Read a table's declarative schema (introspection).
-    pub fn get_table_schema(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Describe a table — full introspection in one response.
-    pub fn describe_table(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: retention ─────────────────────────────────────────────
-
-    /// Change a live table's history-retention policy.
-    pub fn set_retention(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Fallible set-retention insertion.
-    pub fn try_set_retention(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl TryIntoBatchOp,
-    ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, op.try_into_batch_op()?, true))
-    }
-
-    /// Imperative one-shot history purge (temporal T4).
-    pub fn purge_history(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// One-shot "changes since version V" journal read (temporal T4-changes-since).
-    pub fn changes_since(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: list operations ──────────────────────────────────────
-
-    /// List databases.
-    pub fn list_databases(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// List repositories.
-    pub fn list_repos(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// List tables in a repository.
-    pub fn list_tables(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// List indexes on a table.
-    pub fn list_indexes(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// List users.
-    pub fn list_users(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// List all registered functions (catalogue-wide).
-    pub fn list_functions(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// List all registered validators (catalogue-wide).
-    pub fn list_all_validators(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl IntoBatchOp,
-    ) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// List explicitly created function folders.
-    pub fn list_function_folders(
-        &mut self,
-        alias: impl Into<String>,
-        op: impl IntoBatchOp,
-    ) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: access tree ──────────────────────────────────────────
-
-    /// Request the access-control tree.
-    pub fn access_tree(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: migration ────────────────────────────────────────────
-
-    /// Start an online table migration.
-    pub fn start_migration(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Commit a running migration.
-    pub fn commit_migration(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Rollback a running migration.
-    pub fn rollback_migration(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Query the status of a migration.
-    pub fn migration_status(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
+        let scopes = op.scope_tables();
+        let built = BatchOp::Delete(op.detached().build()?);
+        let handle = self.add_entry_after(alias, built, true, after);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 
     // ── stored procedure call ────────────────────────────────────
@@ -830,12 +557,14 @@ impl Batch {
         &mut self,
         alias: impl Into<String>,
         inner: impl Into<BatchRequest>,
-        bind: TMap<String, FilterValue>,
+        bind: TMap<BindingSlot, FilterValue>,
     ) -> Handle {
-        let op = SubBatchOp {
-            batch: inner.into(),
-            bind,
-        };
+        let mut inner = inner.into();
+        // Nested batches must not re-declare scopes (§B.6): lift the inner
+        // body's repo tables into this outer root and clear them on the wire.
+        let lifted = std::mem::take(&mut inner.scopes);
+        self.attach_scope_tables(lifted);
+        let op = SubBatchOp { batch: inner, bind };
         self.add_entry(alias, BatchOp::Batch(op), true)
     }
 
@@ -870,13 +599,18 @@ impl Batch {
         &mut self,
         alias: impl Into<String>,
         over: impl Into<FilterValue>,
-        bind_row: impl Into<String>,
+        bind_row: u64,
         inner: impl Into<BatchRequest>,
     ) -> Handle {
+        let mut inner = inner.into();
+        // Nested bodies must not re-declare scopes (§B.6): lift the loop
+        // body's repo tables into this outer root and clear them on the wire.
+        let lifted = std::mem::take(&mut inner.scopes);
+        self.attach_scope_tables(lifted);
         let op = ForEachOp {
             over: over.into(),
-            bind_row: bind_row.into(),
-            batch: inner.into(),
+            bind_row: BindingSlot(bind_row),
+            batch: inner,
         };
         self.add_entry(alias, BatchOp::ForEach(op), true)
     }
@@ -935,7 +669,10 @@ impl Batch {
         alias: impl Into<String>,
         op: impl TryIntoBatchOp,
     ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, op.try_into_batch_op()?, true))
+        let (op, scopes) = op.try_into_declared()?;
+        let handle = self.add_entry(alias, op, true);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 
     /// Fallible mirror of [`Batch::op_silent`]: build `op` via [`TryIntoBatchOp`]
@@ -946,7 +683,10 @@ impl Batch {
         alias: impl Into<String>,
         op: impl TryIntoBatchOp,
     ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry(alias, op.try_into_batch_op()?, false))
+        let (op, scopes) = op.try_into_declared()?;
+        let handle = self.add_entry(alias, op, false);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 
     /// Fallible mirror of [`Batch::op_after`]: build `op` via
@@ -957,6 +697,9 @@ impl Batch {
         op: impl TryIntoBatchOp,
         after: &[&Handle],
     ) -> Result<Handle, BuilderError> {
-        Ok(self.add_entry_after(alias, op.try_into_batch_op()?, true, after))
+        let (op, scopes) = op.try_into_declared()?;
+        let handle = self.add_entry_after(alias, op, true, after);
+        self.attach_scope_tables(scopes);
+        Ok(handle)
     }
 }

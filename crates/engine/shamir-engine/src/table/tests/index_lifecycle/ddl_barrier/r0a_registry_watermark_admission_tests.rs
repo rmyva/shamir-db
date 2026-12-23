@@ -34,10 +34,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shamir_query_builder::write;
+use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::{InternerKey, TouchInd};
-use shamir_types::mpack;
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::InnerValue;
 
@@ -61,6 +63,22 @@ async fn key_id(tbl: &TableManager, name: &str) -> u64 {
         TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
     }
 }
+/// One-segment `IdPath` over an interned field id (FK1).
+fn single_path(id: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(id).expect("nonzero id")]).expect("nonempty path")
+}
+
+/// Builder scope over the fixture dictionary (`name`), resolved from the
+/// table's actual interner ids (FK1).
+async fn scope(tbl: &TableManager) -> std::rc::Rc<dyn FieldResolver> {
+    let id = key_id(tbl, "name").await;
+    let dict = LocalFieldDictionary::from_pairs([(
+        "name",
+        FieldId::new(id).expect("nonzero fixture field id"),
+    )])
+    .unwrap();
+    std::rc::Rc::new(dict)
+}
 
 fn record_with_str(key: u64, val: &str) -> InnerValue {
     let mut m = new_map_wc(1);
@@ -68,11 +86,11 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
     InnerValue::Map(m)
 }
 
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![single_path(field)],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -130,9 +148,13 @@ async fn create_a_drop_a_stage_create_b_commit_indexes_b() {
 
     // CREATE A, then DROP A — establishes the pre-existing generation churn
     // (Part 1's "CREATE A -> DROP A" prefix) before B ever exists.
-    tbl.create_index_v2(&functional_lower_op("lower_a", "people", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_a",
+        "people",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
     assert!(
         tbl.drop_index2("lower_a", None).await.unwrap(),
         "DROP A must succeed"
@@ -144,9 +166,10 @@ async fn create_a_drop_a_stage_create_b_commit_indexes_b() {
     let hook = Arc::new(BackfillPauseHook::new());
     tbl.set_create_index2_backfill_hook(Some(Arc::clone(&hook)));
     let tbl_create = tbl.clone();
+    let create_b_name_id = key_id(&tbl, "name").await;
     let create_b = tokio::spawn(async move {
         tbl_create
-            .create_index_v2(&functional_lower_op("lower_b", "people", "name"))
+            .create_index_v2(&functional_lower_op("lower_b", "people", create_b_name_id))
             .await
     });
     hook.wait_until_parked().await;
@@ -158,8 +181,9 @@ async fn create_a_drop_a_stage_create_b_commit_indexes_b() {
     // the END of create_index_v2, which is still parked).
     let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let op = write::insert("people")
-        .rows([mpack!({ "name": "Carol" })])
-        .build();
+        .rows([doc().set("name", "Carol").unwrap()])
+        .build(scope(&tbl).await.as_ref())
+        .expect("insert lowers through scope");
     let result = tbl
         .execute_insert_tx(
             &op,
@@ -167,6 +191,7 @@ async fn create_a_drop_a_stage_create_b_commit_indexes_b() {
             true,
             None,
             &shamir_types::access::Actor::System,
+            0,
         )
         .await
         .unwrap();
@@ -270,9 +295,13 @@ async fn drop_index2_acquires_write_barrier() {
         .insert(&record_with_str(name_field, "Alice"))
         .await
         .unwrap();
-    tbl.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
 
     let guard = tbl.unique_write_lock().lock_owned().await;
 
@@ -344,9 +373,13 @@ async fn rename_index_index2_branch_acquires_write_barrier() {
         .insert(&record_with_str(name_field, "Alice"))
         .await
         .unwrap();
-    tbl.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
 
     let guard = tbl.unique_write_lock().lock_owned().await;
 
@@ -412,9 +445,13 @@ async fn two_ddls_on_index2_family_are_never_concurrently_inside_barrier() {
 
     // Pre-create "lower_b" (uncontended) so the DROP below has something
     // real to drop.
-    tbl.create_index_v2(&functional_lower_op("lower_b", "people", "name"))
-        .await
-        .unwrap();
+    tbl.create_index_v2(&functional_lower_op(
+        "lower_b",
+        "people",
+        key_id(&tbl, "name").await,
+    ))
+    .await
+    .unwrap();
 
     // Now install the pause hook and spawn CREATE ("lower_a") — it parks
     // mid-backfill, holding `ddl_admission` + `INDEX2_CREATE` +
@@ -422,9 +459,10 @@ async fn two_ddls_on_index2_family_are_never_concurrently_inside_barrier() {
     let hook = Arc::new(BackfillPauseHook::new());
     tbl.set_create_index2_backfill_hook(Some(Arc::clone(&hook)));
     let tbl_create = tbl.clone();
+    let create_a_name_id = key_id(&tbl, "name").await;
     let create_a = tokio::spawn(async move {
         tbl_create
-            .create_index_v2(&functional_lower_op("lower_a", "people", "name"))
+            .create_index_v2(&functional_lower_op("lower_a", "people", create_a_name_id))
             .await
     });
     hook.wait_until_parked().await;

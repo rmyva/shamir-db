@@ -65,14 +65,22 @@ impl<'a> ShadowKey<'a> {
         Bytes::from(k)
     }
 
-    /// Extract the LSN suffix from a physical key. Returns `None`
-    /// if the key is shorter than 8 bytes — does NOT validate the
-    /// prefix shape (caller already filtered by `scan_prefix`).
+    /// Extract the LSN from a complete physical key. The caller may have
+    /// prefix-scanned, but the full framing is validated before accepting it.
     pub fn parse_lsn(key: &[u8]) -> Option<u64> {
-        if key.len() < LSN_BYTES {
+        if !key.starts_with(PREFIX) {
             return None;
         }
-        let tail = &key[key.len() - LSN_BYTES..];
-        Some(u64::from_be_bytes(tail.try_into().ok()?))
+        let id_len_offset = PREFIX.len();
+        let id_len_end = id_len_offset.checked_add(ID_LEN_BYTES)?;
+        let id_len_bytes: [u8; 4] = key.get(id_len_offset..id_len_end)?.try_into().ok()?;
+        let id_len = usize::try_from(u32::from_be_bytes(id_len_bytes)).ok()?;
+        let lsn_offset = id_len_end.checked_add(id_len)?;
+        let expected_len = lsn_offset.checked_add(LSN_BYTES)?;
+        if key.len() != expected_len {
+            return None;
+        }
+        let lsn_bytes: [u8; 8] = key.get(lsn_offset..expected_len)?.try_into().ok()?;
+        Some(u64::from_be_bytes(lsn_bytes))
     }
 }

@@ -1,3 +1,4 @@
+use crate::tests::boot::config::ktav_edit::edit_value;
 use shamir_query_types::batch::VisibilityWait;
 
 use crate::config::{Config, TransactionsConfig};
@@ -13,23 +14,26 @@ fn transactions_full_example_and_custom_values_reach_config() {
     assert!(config.transactions.allow_strict_visibility_wait);
     assert_eq!(config.transactions.read_visibility_timeout_ms, 5000);
 
-    let custom = example
-        .replace(
-            "visibility_ack_timeout_ms: 5000",
-            "visibility_ack_timeout_ms: 17",
-        )
-        .replace(
-            "max_visibility_wait_ms: 30000",
-            "max_visibility_wait_ms: 29",
-        )
-        .replace(
-            "allow_strict_visibility_wait: true",
-            "allow_strict_visibility_wait: false",
-        )
-        .replace(
-            "read_visibility_timeout_ms: 5000",
-            "read_visibility_timeout_ms: 23",
-        );
+    let custom = edit_value(
+        example,
+        "transactions.visibility_ack_timeout_ms",
+        &ktav::Value::Integer("17".into()),
+    );
+    let custom = edit_value(
+        &custom,
+        "transactions.max_visibility_wait_ms",
+        &ktav::Value::Integer("29".into()),
+    );
+    let custom = edit_value(
+        &custom,
+        "transactions.allow_strict_visibility_wait",
+        &ktav::Value::Bool(false),
+    );
+    let custom = edit_value(
+        &custom,
+        "transactions.read_visibility_timeout_ms",
+        &ktav::Value::Integer("23".into()),
+    );
     let config: Config = ktav::from_str(&custom).unwrap();
     config.validate().unwrap();
     assert_eq!(config.transactions.visibility_ack_timeout_ms, 17);
@@ -37,9 +41,10 @@ fn transactions_full_example_and_custom_values_reach_config() {
     assert!(!config.transactions.allow_strict_visibility_wait);
     assert_eq!(config.transactions.read_visibility_timeout_ms, 23);
 
-    let bounded = custom.replace(
-        "visibility_ack_mode: strict",
-        "visibility_ack_mode: bounded",
+    let bounded = edit_value(
+        &custom,
+        "transactions.visibility_ack_mode",
+        &ktav::Value::String("bounded".into()),
     );
     let config: Config = ktav::from_str(&bounded).unwrap();
     assert_eq!(config.transactions.visibility_ack_mode, "bounded");

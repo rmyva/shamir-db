@@ -1,38 +1,65 @@
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::NavStep;
 
-use crate::val::{qref, qref_all, IntoFieldPath};
+use crate::dict::{DictError, FieldResolver};
+use crate::val::{qref_scoped, NavStepInput};
 
-/// A typed reference to a query registered in a [`super::Batch`].
+/// A typed reference to an op registered in a [`super::Batch`].
 ///
 /// Returned by `Batch::query`, `Batch::insert`, etc. Its methods produce
-/// `FilterValue::QueryRef` values that the engine's batch planner
-/// interprets as inter-query dependencies.
+/// [`FilterValue::QueryRef`] values carrying the op's **numeric slot**
+/// (FK1 row 7: aliases are presentation-only and never travel) plus typed
+/// [`NavStep`]s; field spellings resolve through the dictionary scope.
 #[derive(Debug, Clone)]
 pub struct Handle {
     pub(in crate::batch) alias: String,
+    /// Numeric op slot (declaration order), assigned at registration.
+    pub(in crate::batch) slot: u64,
 }
 
 impl Handle {
-    /// The bare alias (without `@` prefix).
+    /// The bare alias (presentation-only; never serialized).
     pub fn alias(&self) -> &str {
         &self.alias
     }
 
-    /// Reference a column across all result rows.
+    /// The numeric op slot of this op within its batch.
+    pub fn slot(&self) -> u64 {
+        self.slot
+    }
+
+    pub(in crate::batch) fn new(alias: impl Into<String>, slot: u64) -> Self {
+        Self {
+            alias: alias.into(),
+            slot,
+        }
+    }
+
+    /// Test-only handle for a numeric op slot, without a backing [`Batch`].
     ///
-    /// Produces a `$query` path like `"[].field"` (or `"[].a.b"` for
-    /// nested fields).
-    pub fn column(&self, field: impl IntoFieldPath) -> FilterValue {
-        let segments = field.into_field_path();
-        let dotted = segments.join(".");
-        let path = format!("[].{dotted}");
-        qref(&self.alias, path)
+    /// Response-side tests need to key lookups by [`Handle`] without
+    /// registering ops; production code must always use handles returned
+    /// by `Batch` registration.
+    #[cfg(test)]
+    pub(crate) fn for_slot(alias: impl Into<String>, slot: u64) -> Self {
+        Self::new(alias, slot)
+    }
+
+    /// Reference a column across all result rows.
+    pub fn column(
+        &self,
+        scope: &dyn FieldResolver,
+        field: impl IntoIterator<Item = NavStepInput>,
+    ) -> Result<FilterValue, DictError> {
+        let mut steps = vec![NavStepInput::All];
+        steps.extend(field);
+        qref_scoped(self.slot, scope, steps)
     }
 
     /// Reference a specific result row by index.
-    pub fn row(&self, index: usize) -> RowRef {
+    pub fn row(&self, index: u64) -> RowRef {
         RowRef {
-            alias: self.alias.clone(),
+            handle: self.clone(),
             index,
         }
     }
@@ -42,35 +69,40 @@ impl Handle {
         self.row(0)
     }
 
-    /// Reference the entire result (no path).
+    /// Reference the entire result (no steps).
     pub fn all(&self) -> FilterValue {
-        qref_all(&self.alias)
+        crate::val::qref_all(self.slot)
     }
 }
 
-/// A reference to a specific row of a query result.
+/// A reference to a specific row of an op's result.
 #[derive(Debug, Clone)]
 pub struct RowRef {
-    alias: String,
-    index: usize,
+    handle: Handle,
+    index: u64,
 }
 
 impl RowRef {
-    /// Reference a field on this row.
-    ///
-    /// Produces a `$query` path like `"[0].field"`.
-    pub fn field(&self, field: impl IntoFieldPath) -> FilterValue {
-        let segments = field.into_field_path();
-        let dotted = segments.join(".");
-        let path = format!("[{}].{dotted}", self.index);
-        qref(&self.alias, path)
+    /// Reference a field on this row (`Key` steps resolve through `scope`).
+    pub fn field(
+        &self,
+        scope: &dyn FieldResolver,
+        field: impl IntoIterator<Item = NavStepInput>,
+    ) -> Result<FilterValue, DictError> {
+        let mut steps = vec![NavStepInput::Index(self.index)];
+        steps.extend(field);
+        qref_scoped(self.handle.slot, scope, steps)
     }
 
-    /// Reference the whole row (no field).
-    ///
-    /// Produces a `$query` path like `"[0]"`.
+    /// Reference the whole row.
     pub fn get(&self) -> FilterValue {
-        let path = format!("[{}]", self.index);
-        qref(&self.alias, path)
+        // Index steps carry no dictionary resolution; construction cannot
+        // fail.
+        crate::val::qref_steps(self.handle.slot, vec![NavStep::Index(self.index)])
     }
+}
+
+/// Row-7 projected-column step helper.
+pub fn projected_column(slot: u64) -> NavStepInput {
+    NavStepInput::Output(slot)
 }

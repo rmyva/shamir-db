@@ -1,8 +1,6 @@
 //! FilterExpr — expression ($expr) for arithmetic and string operations.
 
-#[path = "../core/field_path.rs"]
-mod field_path;
-pub use field_path::FieldPath;
+pub use crate::read::core::field_path::IdPath;
 
 use serde::{Deserialize, Serialize};
 

@@ -10,6 +10,7 @@ use super::event::{
 };
 use super::history::{validate_history, MigrationHistory};
 use super::identity::DatabaseIdentity;
+use super::journal_records::{corrupt, decode_control, fence_conflict, validate_control_history};
 use super::step::SchemaMigrationStep;
 use crate::access::Actor;
 use crate::query::batch::BatchError;
@@ -17,11 +18,13 @@ use crate::query::filter::{Filter, FilterValue};
 use crate::query::read::ReadQuery;
 use crate::query::write::{InsertOp, UpdateOp};
 use crate::query::TableRef;
-use crate::shamir_db::system_store::store::TABLE_SCHEMA_MIGRATION_EVENTS;
+use crate::shamir_db::system_store::store::{
+    dval_from_qv, record_idmsgpack, TABLE_SCHEMA_MIGRATION_EVENTS,
+};
 use crate::shamir_db::system_store::SystemStore;
 use crate::{DbError, DbResult};
 use shamir_query_types::admin::types::schema_migration::{
-    canonical_body_checksum, SchemaMigrationBody, SchemaMigrationMetadata,
+    SchemaMigrationBody, SchemaMigrationMetadata,
 };
 
 /// Record kind proven by a `record_key` routing prefix, never `record_type`.
@@ -122,13 +125,13 @@ fn row_route(row_id: &str, value: &QueryValue) -> DbResult<RecordRoute> {
 }
 
 #[derive(Clone, Debug)]
-struct ControlRecord {
-    row_id: String,
-    generation: u64,
-    sequence: u64,
-    owner: Option<String>,
-    state: String,
-    version: u64,
+pub(super) struct ControlRecord {
+    pub(super) row_id: String,
+    pub(super) generation: u64,
+    pub(super) sequence: u64,
+    pub(super) owner: Option<String>,
+    pub(super) state: String,
+    pub(super) version: u64,
 }
 
 impl SystemStore {
@@ -259,12 +262,17 @@ impl SystemStore {
         Ok(history)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the boundary-computed checksum is a separate argument"
+    )]
     pub async fn acquire_schema_migration_fence(
         &self,
         identity: DatabaseIdentity,
         expected_generation: u64,
         metadata: SchemaMigrationMetadata,
         body: SchemaMigrationBody,
+        checksum: [u8; 32],
         recovery: bool,
         context: &SchemaMigrationContext,
     ) -> DbResult<u64> {
@@ -272,17 +280,23 @@ impl SystemStore {
             (identity, expected_generation),
             metadata,
             body,
+            checksum,
             recovery,
             context,
             &mut |_| {},
         ))
         .await
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the boundary-computed checksum is a separate argument"
+    )]
     pub(in crate::shamir_db) async fn acquire_schema_migration_fence_tracked(
         &self,
         (identity, expected_generation): (DatabaseIdentity, u64),
         metadata: SchemaMigrationMetadata,
         body: SchemaMigrationBody,
+        checksum: [u8; 32],
         recovery: bool,
         context: &SchemaMigrationContext,
         observe_commit: &mut (dyn FnMut(Option<u64>) + Send),
@@ -291,8 +305,9 @@ impl SystemStore {
         let _admin = self.schema_migration_admin_lock().await;
         self.flush_journal_tail().await?;
         let history = self.read_schema_migration_history(identity).await?;
-        let checksum = canonical_body_checksum(&body)
-            .map_err(|error| DbError::Validation(format!("invalid migration body: {error}")))?;
+        // The boundary (apply admission) computed this checksum over the
+        // operations' pinned dictionaries; the journal persists it verbatim
+        // (field-id wire §11: no catalogue/journal checksum rewrite).
         body.validate()
             .map_err(|error| DbError::Validation(error.to_string()))?;
         if body.metadata != metadata {
@@ -336,8 +351,15 @@ impl SystemStore {
                 metadata.id
             )));
         }
-        if history
+        // A refused run is forgotten: its id may come again with another body.
+        let recorded = history
             .events
+            .iter()
+            .rposition(|event| {
+                event.kind == JournalEventKind::Refused && event.migration.id == metadata.id
+            })
+            .map_or(0, |refused| refused + 1);
+        if history.events[recorded..]
             .iter()
             .any(|event| event.migration.id == metadata.id && event.checksum != checksum)
         {
@@ -498,6 +520,69 @@ impl SystemStore {
         .await?;
         Ok(event)
     }
+    /// End the run of `metadata` at operation `index`, which was refused and
+    /// changed nothing: one event records it and releases the fence. Returns
+    /// the released generation.
+    pub(in crate::shamir_db) async fn refuse_schema_migration_step(
+        &self,
+        (identity, expected_generation): (DatabaseIdentity, u64),
+        metadata: SchemaMigrationMetadata,
+        checksum: [u8; 32],
+        (index, evidence): (u32, String),
+        context: &SchemaMigrationContext,
+    ) -> DbResult<u64> {
+        self.require_durable_schema_migration_store()?;
+        let _admin = self.schema_migration_admin_lock().await;
+        self.flush_journal_tail().await?;
+        let history = self.read_schema_migration_history(identity).await?;
+        let control = self.load_control(identity).await?.ok_or_else(|| {
+            DbError::Validation(format!(
+                "schema migration fence for {identity} is not acquired"
+            ))
+        })?;
+        if control.generation != expected_generation
+            || control.owner.as_deref() != Some(metadata.id.as_str())
+            || control.state != "owned"
+        {
+            return Err(fence_conflict(
+                identity,
+                expected_generation,
+                control.generation,
+            ));
+        }
+        validate_control_history(&control, &history, &control.row_id)?;
+        let generation = expected_generation.checked_add(1).ok_or_else(|| {
+            DbError::Internal("schema migration fence generation overflow".into())
+        })?;
+        let event = JournalEvent::new(
+            JournalEventInput {
+                identity,
+                sequence: control.sequence,
+                migration: metadata,
+                checksum,
+                kind: JournalEventKind::Refused,
+                body: None,
+                operation_index: Some(index),
+                evidence: Some(evidence),
+                fence_generation: generation,
+            },
+            context,
+        );
+        validate_candidate(&history, event.clone())?;
+        let mut fields = control_fields(identity, Some(&control));
+        fields.insert("generation".into(), QueryValue::Str(generation.to_string()));
+        fields.insert("sequence".into(), next_sequence(control.sequence)?);
+        fields.insert("owner".into(), QueryValue::Null);
+        fields.insert("state".into(), QueryValue::Str("released".into()));
+        Box::pin(self.commit_transition(
+            Some(&control),
+            QueryValue::Map(fields),
+            &event,
+            &mut |_| {},
+        ))
+        .await?;
+        Ok(generation)
+    }
     pub async fn release_schema_migration_fence(
         &self,
         identity: DatabaseIdentity,
@@ -582,7 +667,8 @@ impl SystemStore {
     }
     /// Open-time fence snapshot after full journal and control validation.
     /// A terminal `Applied` proves effects, but only `FenceReleased` frees
-    /// the fence. Do not add `Applied` to the operation-recovery queue.
+    /// the fence; `Refused` frees it itself. Do not add `Applied` to the
+    /// operation-recovery queue.
     pub async fn owned_schema_migration_fence(
         &self,
         identity: DatabaseIdentity,
@@ -591,7 +677,12 @@ impl SystemStore {
         Ok(history
             .events
             .last()
-            .filter(|event| event.kind != JournalEventKind::FenceReleased)
+            .filter(|event| {
+                !matches!(
+                    event.kind,
+                    JournalEventKind::FenceReleased | JournalEventKind::Refused
+                )
+            })
             .map(|event| event.fence_generation))
     }
     /// The journal partition's explicit durable tail; also the retry's pre-ack tail (finding 1).
@@ -622,11 +713,11 @@ impl SystemStore {
         let mut query = ReadQuery::new(TABLE_SCHEMA_MIGRATION_EVENTS).filter(Filter::And {
             filters: vec![
                 Filter::Eq {
-                    field: vec!["record_key".into()],
+                    field: SystemStore::field_target(&table, "record_key").await?,
                     value: FilterValue::String(control_key(identity)),
                 },
                 Filter::Eq {
-                    field: vec!["database_identity".into()],
+                    field: SystemStore::field_target(&table, "database_identity").await?,
                     value: FilterValue::String(identity.to_string()),
                 },
             ],
@@ -677,38 +768,53 @@ impl SystemStore {
         self.catalogue_write_fault_gate()?;
         let table = self.table(TABLE_SCHEMA_MIGRATION_EVENTS).await?;
         let event_row = event_row(event)?;
-        let mut inserts = InsertOp {
-            insert_into: TableRef::new(TABLE_SCHEMA_MIGRATION_EVENTS),
-            values: vec![event_row.clone()],
-            records_idmsgpack: Vec::new(),
-            select: None,
-        };
+        let mut records = Vec::new();
         if prior.is_none() {
-            inserts.values.insert(0, control_row.clone());
+            records.push(record_idmsgpack(self, &table, &control_row).await?);
         }
-        let expected = if prior.is_none() { 2 } else { 1 };
-        let update = prior.map(|prior| UpdateOp {
-            update: TableRef::new(TABLE_SCHEMA_MIGRATION_EVENTS),
-            where_clause: Some(Filter::And {
-                filters: vec![
-                    Filter::Eq {
-                        field: vec!["record_key".into()],
-                        value: FilterValue::String(control_key(event.database_identity)),
-                    },
-                    Filter::Eq {
-                        field: vec!["database_identity".into()],
-                        value: FilterValue::String(event.database_identity.to_string()),
-                    },
-                    Filter::Eq {
-                        field: vec!["generation".into()],
-                        value: FilterValue::String(prior.generation.to_string()),
-                    },
-                ],
-            }),
-            set: control_row,
+        records.push(record_idmsgpack(self, &table, &event_row).await?);
+        let inserts = InsertOp {
+            insert_into: TableRef::new(TABLE_SCHEMA_MIGRATION_EVENTS),
+            records_idmsgpack: records,
             select: None,
-            expected_version: Some(prior.version),
-        });
+            on_conflict: None,
+        };
+        let expected = if prior.is_none() { 2 } else { 1 };
+        // First journal commit (`prior.is_none()`): the journal table has no
+        // rows yet, so the CAS-update filter targets are not even resolved —
+        // resolving them on a never-written table would read an un-interned
+        // spelling as an internal error instead of "nothing to update".
+        let update = match prior {
+            Some(prior) => {
+                let record_key_target = SystemStore::field_target(&table, "record_key").await?;
+                let database_identity_target =
+                    SystemStore::field_target(&table, "database_identity").await?;
+                let generation_target = SystemStore::field_target(&table, "generation").await?;
+                Some(UpdateOp {
+                    update: TableRef::new(TABLE_SCHEMA_MIGRATION_EVENTS),
+                    where_clause: Some(Filter::And {
+                        filters: vec![
+                            Filter::Eq {
+                                field: record_key_target,
+                                value: FilterValue::String(control_key(event.database_identity)),
+                            },
+                            Filter::Eq {
+                                field: database_identity_target,
+                                value: FilterValue::String(event.database_identity.to_string()),
+                            },
+                            Filter::Eq {
+                                field: generation_target,
+                                value: FilterValue::String(prior.generation.to_string()),
+                            },
+                        ],
+                    }),
+                    set: dval_from_qv(self, &table, &control_row).await?,
+                    select: None,
+                    expected_version: Some(prior.version),
+                })
+            }
+            None => None,
+        };
         let repo = self.system_repo()?;
         let alias = "schema_migration_transition";
         let (mut tx, snapshot) = Box::pin(repo.begin_implicit_batch_tx(Actor::System, alias))
@@ -719,7 +825,7 @@ impl SystemStore {
                 let refs = new_map();
                 let context = table.info_store_read_view().filter_context(&refs).await?;
                 let updated = table
-                    .execute_update_tx(&update, &context, &mut tx, None, &Actor::System)
+                    .execute_update_tx(&update, &context, &mut tx, None, &Actor::System, 0)
                     .await?;
                 if updated.affected != 1 {
                     return Err(DbError::Validation(
@@ -728,7 +834,7 @@ impl SystemStore {
                 }
             }
             let inserted = table
-                .execute_insert_tx(&inserts, &mut tx, false, None, &Actor::System)
+                .execute_insert_tx(&inserts, &mut tx, false, None, &Actor::System, 0)
                 .await?;
             if inserted.affected != expected {
                 return Err(DbError::Validation(if expected == 1 {
@@ -824,7 +930,7 @@ fn next_sequence(sequence: u64) -> DbResult<QueryValue> {
         .ok_or_else(|| DbError::Internal("schema migration event sequence overflow".into()))
 }
 
-fn control_key(identity: DatabaseIdentity) -> String {
+pub(super) fn control_key(identity: DatabaseIdentity) -> String {
     format!("control/{identity}")
 }
 
@@ -855,145 +961,4 @@ fn control_fields(
     let state = control.map_or("idle", |value| value.state.as_str());
     fields.insert("state".into(), QueryValue::Str(state.to_owned()));
     fields
-}
-
-fn decode_control(
-    row: &QueryValue,
-    row_id: &str,
-    identity: DatabaseIdentity,
-    version: u64,
-) -> DbResult<ControlRecord> {
-    let record_version = row
-        .get("record_version")
-        .and_then(QueryValue::as_str)
-        .ok_or_else(|| corrupt(row_id, "missing or non-string record_version"))?
-        .parse::<u16>()
-        .map_err(|error| corrupt(row_id, &format!("invalid record_version: {error}")))?;
-    if record_version != JOURNAL_RECORD_VERSION {
-        return Err(corrupt(
-            row_id,
-            &format!("unknown mandatory record version {record_version}"),
-        ));
-    }
-    let stored_identity = row
-        .get("database_identity")
-        .and_then(QueryValue::as_str)
-        .ok_or_else(|| corrupt(row_id, "missing or non-string database_identity"))?
-        .parse::<DatabaseIdentity>()
-        .map_err(|error| corrupt(row_id, &format!("invalid database_identity: {error}")))?;
-    let record_key = row.get("record_key").and_then(QueryValue::as_str);
-    if row.get("record_type").and_then(QueryValue::as_str) != Some("control")
-        || stored_identity != identity
-        || record_key != Some(control_key(identity).as_str())
-    {
-        return Err(corrupt(row_id, "control record envelope mismatch"));
-    }
-    let generation = parse_counter(
-        row.get("generation").and_then(QueryValue::as_str),
-        row_id,
-        "generation",
-    )?;
-    let sequence = parse_counter(
-        row.get("sequence").and_then(QueryValue::as_str),
-        row_id,
-        "sequence",
-    )?;
-    if generation == 0 || sequence == 0 {
-        return Err(corrupt(
-            row_id,
-            "control generation and sequence must be positive",
-        ));
-    }
-    let owner = match row.get("owner") {
-        Some(QueryValue::Str(owner)) if !owner.is_empty() => Some(owner.clone()),
-        Some(QueryValue::Null) => None,
-        _ => {
-            return Err(corrupt(
-                row_id,
-                "control owner must be a nonempty string or null",
-            ))
-        }
-    };
-    let state = row
-        .get("state")
-        .and_then(QueryValue::as_str)
-        .ok_or_else(|| corrupt(row_id, "missing or non-string state"))?
-        .to_owned();
-    match (state.as_str(), owner.as_ref()) {
-        ("owned", Some(_)) | ("released", None) => {}
-        _ => {
-            return Err(corrupt(
-                row_id,
-                "control state/owner combination is invalid",
-            ))
-        }
-    }
-    Ok(ControlRecord {
-        row_id: row_id.to_owned(),
-        generation,
-        sequence,
-        owner,
-        state,
-        version,
-    })
-}
-
-fn validate_control_history(
-    control: &ControlRecord,
-    history: &MigrationHistory,
-    row_id: &str,
-) -> DbResult<()> {
-    let expected_sequence = history
-        .last_sequence
-        .checked_add(1)
-        .ok_or_else(|| corrupt(row_id, "event sequence overflow"))?;
-    if control.sequence != expected_sequence {
-        return Err(corrupt(
-            row_id,
-            "control sequence does not follow journal tail",
-        ));
-    }
-    let latest = history.events.last();
-    if latest.is_some_and(|event| event.fence_generation != control.generation) {
-        return Err(corrupt(
-            row_id,
-            "control generation differs from latest event",
-        ));
-    }
-    match (
-        control.state.as_str(),
-        control.owner.as_deref(),
-        history.unresolved.last(),
-    ) {
-        ("owned", Some(owner), Some(event)) if owner == event.migration.id => {}
-        ("owned", Some(owner), None)
-            if latest.is_some_and(|event| {
-                event.kind == JournalEventKind::Applied && owner == event.migration.id
-            }) => {}
-        ("released", None, None)
-            if latest.is_some_and(|event| event.kind == JournalEventKind::FenceReleased) => {}
-        _ => {
-            return Err(corrupt(
-                row_id,
-                "control state/owner does not match journal state",
-            ))
-        }
-    }
-    Ok(())
-}
-
-fn parse_counter(value: Option<&str>, row_id: &str, field: &str) -> DbResult<u64> {
-    value
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(|| corrupt(row_id, &format!("invalid {field}")))
-}
-
-fn corrupt(row_id: &str, cause: &str) -> DbError {
-    DbError::SchemaMigrationJournalUnreadable(format!(
-        "corrupt schema migration journal record {row_id}: {cause}"
-    ))
-}
-
-fn fence_conflict(identity: DatabaseIdentity, expected: u64, actual: u64) -> DbError {
-    DbError::Validation(format!("schema migration fence CAS conflict for {identity}: expected generation {expected}, actual {actual}"))
 }

@@ -2,7 +2,7 @@ use wasm_encoder::{Encode, ValType};
 
 use super::super::decode::reject_message;
 use super::super::encode::{emit_encode_root, EncodeEmit, LOCAL_TYPES};
-use crate::back::runtime::layout::RuntimeCaps;
+use crate::back::runtime::mem::layout::RuntimeCaps;
 
 /// Stand-in indices; emission only encodes them into `call` operands.
 fn fixture() -> EncodeEmit {

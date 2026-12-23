@@ -31,8 +31,9 @@
  *     resume: the same stored body is submitted with the fence generation
  *     the status reported for that event — the server re-checks its
  *     persisted checksum before any effect.
- *   - Lost responses (§5.3): a transport failure, timeout, limit or
- *     undecodable reply after an apply was SENT throws the typed
+ *   - Lost responses (§5.3): a transport failure, timeout, limit,
+ *     malformed protocol reply (`protocol_violation`), or undecodable
+ *     reply after an apply was SENT throws the typed
  *     `unknown_outcome` error carrying an opaque frozen `UnknownApply`
  *     attempt token — the apply is NEVER resent, and no `retryable` flag
  *     on any transport error is honoured.
@@ -49,9 +50,14 @@
  *     `schema_migration_in_progress`. A DIFFERENT migration's flight is
  *     never treated as proof of this attempt: a reported `in_doubt` code
  *     beside a non-matching flight is classified by that flight's status,
- *     and without any reported error the established `unmatched_unresolved`
- *     verdict is returned (a later other-flight never shadows a PROVEN
- *     applied attempt — proof-first). Never resends.
+ *     and — because the TS typed status reader has no reader for the
+ *     record's `error` member (key 7; the server always sends it, so the
+ *     Rust client throws for an unmatched flight) — an ACTIVELY RUNNING unmatched flight (`started`,
+ *     `in_doubt`, `failed`, `operation_intent`, `operation_complete`)
+ *     throws the same typed refusal, while a settled unmatched flight
+ *     (`recovery_acquired`, …) keeps the established `unmatched_unresolved`
+ *     verdict (a later other-flight never shadows a PROVEN applied
+ *     attempt — proof-first). Never resends.
  *
  * There is no down/rollback API and no fallback to individual DDL calls.
  * Read-only failures (`status` / `plan` / `resolve`) are typed and thrown,
@@ -182,7 +188,9 @@ export type UnknownApplyResolution =
   /** Verified absence: proven coverage, no unresolved event, the head
    * being exactly the attempt's predecessor and the attempt being the
    * next local ordinal — safe to call `applyNext` again on the SAME set
-   * (the identical-body server resume re-checks the persisted checksum). */
+   * (the identical-body server resume re-checks the persisted checksum).
+   * A run the server ended at a refused step resolves so too: applying the
+   * unchanged body is refused again. */
   | { kind: 'ready_to_apply' }
   /** The journal moved past (or cannot prove) the attempt without
    * proving it applied: reconcile out of band. */
@@ -270,15 +278,19 @@ function dbErrorDetail(error: ShamirDbErrorShape): string {
  * Map a DEFINITIVE server rejection from the apply send (a `ShamirDbError`
  * from either runtime — see {@link isShamirDbError}) into the typed
  * migration error — EXCEPT for the non-definitive codes (`timeout`,
- * `limits`, `result_too_large`) and any non-`ShamirDbError` failure, which
- * stay unmapped so the caller types them as unknown-outcome.
+ * `limits`, `result_too_large`, and `protocol_violation` — a malformed
+ * or missing peer reply AFTER the apply was sent may already have taken
+ * effect, so it is uncertainty, never a known outcome) and any
+ * non-`ShamirDbError` failure, which stay unmapped so the caller types
+ * them as unknown-outcome.
  */
 function mapDefiniteServerError(error: unknown): MigrationError | undefined {
   if (!isShamirDbError(error)) return undefined;
   if (
     error.code === 'timeout' ||
     error.code === 'limits' ||
-    error.code === 'result_too_large'
+    error.code === 'result_too_large' ||
+    error.code === 'protocol_violation'
   ) {
     return undefined;
   }
@@ -486,12 +498,16 @@ export class ApplicationMigrationClient {
         'nothing to apply: every migration in the set is already applied',
       );
     }
+    // The server judges every unapplied body of the set.
+    for (let ordinal = next.ordinal; ordinal <= BigInt(this.set.length); ordinal++) {
+      this.set.requireApplicable(ordinal);
+    }
     const expectedPredecessor = checkedPredecessor(raw);
     // `SchemaMigrationSubmission::new` in wire form: metadata, operations
     // and (nonempty) function_dependencies copied, checksum as the fixed
     // 32-number wire array. One call per body of the WHOLE set.
     const migrations = this.set.entries.map(({ body, checksum }) =>
-      schemaMigrationSubmission(body, checksum),
+      schemaMigrationSubmission(body, checksum, this.set.dictionaries),
     );
     const record = await sendSingleRead(
       this.client,
@@ -592,6 +608,7 @@ export class ApplicationMigrationClient {
       // fence), never the blanket wire code.
       throw inFlightError(flight);
     } else {
+      this.set.requireApplicable(next.ordinal);
       if (raw.error !== undefined) {
         // An `in_doubt` code without an in-flight entry is an unknown
         // journal state; map it typed, never resume.
@@ -634,18 +651,21 @@ export class ApplicationMigrationClient {
           expectedFenceGeneration,
           // `SchemaMigrationSubmission::new` in wire form — the exact
           // shape the identical-body server resume re-checks.
-          schemaMigrationSubmission(next.body, next.checksum),
+          schemaMigrationSubmission(next.body, next.checksum, this.set.dictionaries),
         ),
       );
     } catch (error) {
       // A DEFINITIVE server rejection (a `ShamirDbError` of EITHER
       // runtime — the TS nominal class or the Node binding's own class,
       // see `isShamirDbError`) is mapped as-is with the verbatim detail
-      // — it is a known outcome, never uncertainty. Anything else
-      // (timeout, limit, close, transport failure) leaves the outcome
-      // UNKNOWN after the send: typed unknown_outcome with the frozen
-      // attempt token, no `cause` nesting, no retryable flag honoured,
-      // never a resend.
+      // — it is a known outcome, never uncertainty. `protocol_violation`
+      // is NOT definitive: a malformed or missing reply frame after the
+      // send may have taken effect, so it leaves the outcome UNKNOWN
+      // like any transport failure. Anything else non-definitive
+      // (timeout, limit, close, transport failure, a missing/empty reply
+      // payload from `sendSingle`) leaves the outcome UNKNOWN after the
+      // send: typed unknown_outcome with the frozen attempt token, no
+      // `cause` nesting, no retryable flag honoured, never a resend.
       throw (
         mapDefiniteServerError(error) ??
         new MigrationError(
@@ -803,11 +823,31 @@ export class ApplicationMigrationClient {
     }
     const journalOrdinal = asBigInt(raw.last_applied_ordinal);
     if (raw.in_flight !== undefined) {
-      // A DIFFERENT migration's unresolved event without any reported
-      // error: kept as the established RETURNED verdict (Rust parity,
+      // A DIFFERENT migration's unresolved event: the record's real `error`
+      // member (c4k STATUS_FIELDS key 7, `optErrorSkip`) now decodes and is
+      // classified by the error branch above exactly like Rust `resolve.rs`
+      // (an error reported beside an unmatched flight maps typed,
+      // `schema_migration_in_doubt` classified through the flight's own
+      // status); THIS status-based branch remains only as the fallback for a
+      // legacy server that omits the error member entirely. The
+      // "unmatched flight beside the in_doubt report" branch of the Rust
+      // resolve.rs is approximated through the
+      // flight's OWN actively-running status: an actively running or
+      // uncertain event THROWS the typed refusal (the migration holds the
+      // fence), while a settled one (`recovery_acquired`, …) keeps the
+      // established RETURNED verdict (Rust parity,
       // `resolve.rs::UnknownApplyResolution::UnmatchedUnresolved`) — a
-      // refusal here would strand callers that pattern-match it; the arm
-      // stays reachable and documented.
+      // refusal there would strand callers that pattern-match it.
+      const flightStatus = raw.in_flight.status;
+      if (
+        flightStatus === 'started' ||
+        flightStatus === 'in_doubt' ||
+        flightStatus === 'failed' ||
+        flightStatus === 'operation_intent' ||
+        flightStatus === 'operation_complete'
+      ) {
+        throw inFlightError(raw.in_flight);
+      }
       return { kind: 'unmatched_unresolved', journalOrdinal };
     }
     // Overtaken (or the same ordinal holds a different body, or the

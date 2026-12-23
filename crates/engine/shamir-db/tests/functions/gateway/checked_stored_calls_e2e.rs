@@ -590,9 +590,7 @@ async fn checked_definer_target_uses_owner_table_rights_not_invoker_caller_right
     );
     db.execute(
         "testdb",
-        &create_repo
-            .to_request_via_msgpack()
-            .expect("create repo request"),
+        &create_repo.try_build().expect("create repo request"),
     )
     .await
     .expect("create private table");

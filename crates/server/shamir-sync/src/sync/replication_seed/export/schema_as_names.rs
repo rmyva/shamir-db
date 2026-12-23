@@ -4,9 +4,38 @@ use shamir_types::types::value::QueryValue;
 use crate::replication_seed::error::invalid;
 use crate::replication_seed::SeedError;
 
+/// Rules that a seed cannot carry.
+const UNPORTABLE: [&str; 7] = [
+    "foreign_key",
+    "references",
+    "default",
+    "transform",
+    "scalar",
+    "auto_now",
+    "auto_now_add",
+];
+
+/// The schema a seed carries. A rule it cannot carry refuses the export.
+pub(crate) fn schema_as_names(
+    schema: &QueryValue,
+    interner: &Interner,
+) -> Result<QueryValue, SeedError> {
+    // Dependencies are not portable in R2-lite. Fail rather than omit.
+    let unportable = schema
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|rule| UNPORTABLE.iter().find(|key| rule.get(key).is_some()));
+    if let Some(key) = unportable {
+        return Err(invalid(format!("unsupported schema dependency: {key}")));
+    }
+    schema_for_digest(schema, interner)
+}
+
+/// Every stored rule with its path spelled by name, for the schema digest.
 /// Schema metadata, not a constructed query. Numeric path values need semantic
 /// conversion independently of record-map key translation.
-pub(crate) fn schema_as_names(
+pub(crate) fn schema_for_digest(
     schema: &QueryValue,
     interner: &Interner,
 ) -> Result<QueryValue, SeedError> {
@@ -22,20 +51,6 @@ pub(crate) fn schema_as_names(
             return Err(invalid("schema rule must be a map"));
         };
         let mut fields = fields.clone();
-        // Dependencies are not portable in R2-lite. Fail rather than omit.
-        for key in [
-            "foreign_key",
-            "references",
-            "default",
-            "transform",
-            "scalar",
-            "auto_now",
-            "auto_now_add",
-        ] {
-            if fields.contains_key(key) {
-                return Err(invalid(format!("unsupported schema dependency: {key}")));
-            }
-        }
         let path = fields
             .get("path")
             .and_then(QueryValue::as_array)

@@ -27,6 +27,7 @@ async fn close_discards_queued_feed_events_and_leaves_healthy_receiver() {
         actor: crate::access::Actor::System,
         timestamp_ns: 0,
         changes: Vec::new(),
+        table_incarnations: Vec::new(),
     });
     tx.send(event.clone()).unwrap();
     tx.send(event).unwrap();
@@ -74,9 +75,7 @@ async fn persisted_quarantine_flip_revokes_idle_receiver_without_post_flip_write
     );
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -231,9 +230,7 @@ async fn marking_after_profile_removal_quarantines_exactly_bound_destination() {
     );
     db.execute(
         "testdb",
-        &batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();
@@ -250,9 +247,7 @@ async fn marking_after_profile_removal_quarantines_exactly_bound_destination() {
         .unwrap();
     db.execute(
         "testdb",
-        &drop_batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
+        &drop_batch.try_build().expect("batch request encoding"),
     )
     .await
     .unwrap();

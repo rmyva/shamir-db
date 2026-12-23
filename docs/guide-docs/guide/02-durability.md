@@ -4,7 +4,7 @@
 
 ## Migration note
 
-For query protocol v4 changes and required client/server upgrades, see [PR1c migration](./PR1C-MIGRATION.md).
+For the current query protocol version and required client/server upgrades, see [PR1c migration](./PR1C-MIGRATION.md).
 
 На этажах 0–1 мы не касались durability — всё работало из коробки.
 По умолчанию `buffered` подтверждает запись после локального write в WAL
@@ -255,6 +255,10 @@ const resp = await Batch.create('drop')
 // Или через bound-handle:
 const qr = await db.dropTable('main', 'old_table');
 qr.records[0]; // { dropped_table: 'old_table', existed: true }
+
+// Любую операцию с меткой (в том числе во вложенном пакете) подписывает
+// signOp(db, op); canonicalBatchOp открыт для особых случаев.
+client.signOp('default', { drop_function: 'old_fn', if_exists: true });
 ```
 
 ### Три состояния
@@ -266,9 +270,17 @@ qr.records[0]; // { dropped_table: 'old_table', existed: true }
 | HMAC верный (через `ddl.*` / `db.dropTable(...)`) | успех, `records: [{ dropped_table: "...", existed: true }]` |
 
 **Без hmac-тега** работают: read-операции, `create_table`, `create_db`,
-`create_repo`, `create_index`. HMAC требуется для всех `drop_*`, а также для
-admin-операций доступа (`chmod`/`chown`/`chgrp`, группы, `grantRole`/
-`revokeRole`, `createUser`) и миграций; в TS-билдерах это первый аргумент `client`.
+`create_repo`, `create_index`. HMAC требуется для `drop_db`/`drop_repo`/
+`drop_table`/`drop_index`/`drop_user`/`drop_function`/`drop_validator`, для
+удаления публикаций, подписок и профилей репликации, для `set_retention` и
+`purge_history`, для операций доступа (`chmod`/`chown`/`chgrp`, группы,
+`grantRole`/`revokeRole`, `createUser`, `createScramUser`, `setSuperuser`,
+`setReplicator`, `kickSessions`) и миграций движка, а у `createFunction` и
+`createValidator` — при `replace`, `security: 'definer'` или `secret_grants`.
+
+В TS- и Node-билдерах подписант — первый аргумент `client`, у `dropFunction`,
+`dropValidator`, `createFunction` и `createValidator` — опция `signer: client`; в
+Rust — подписывающие билдеры и `Client::sign_op`.
 
 ### Тег привязан к цели
 

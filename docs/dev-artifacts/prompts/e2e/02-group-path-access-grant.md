@@ -58,11 +58,11 @@ e2e-permissions.test.ts после G.4c уже покрывает (enforced-де
 
 ## Гейт
 - Серверный код НЕ менялся (только TS-тест) → бинарь актуален:
-  `D:/dev/rust/.cargo-target/debug/shamir-server.exe`. Пересборка НЕ нужна.
+  `$DEV/.cargo-target/debug/shamir-server.exe`. Пересборка НЕ нужна.
 - Прогон:
   ```
   cd crates/shamir-client-ts && \
-  SHAMIR_SERVER_BIN=D:/dev/rust/.cargo-target/debug/shamir-server.exe \
+  SHAMIR_SERVER_BIN=$DEV/.cargo-target/debug/shamir-server.exe \
   npx vitest run e2e-permissions 2>&1 | tail -50
   ```
   Новый it() должен быть PASS (не SKIP). Затем для надёжности — полный

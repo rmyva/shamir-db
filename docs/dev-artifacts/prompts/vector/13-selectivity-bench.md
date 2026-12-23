@@ -2,7 +2,7 @@
 
 # V3.3 — selectivity-бенч filtered ANN (pre/co/post) + отчёт
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 3.3 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`
 > (фаза P3, третий/последний лист). V3.1 (post-filter, коммит dbc46b05) и V3.2
 > (pre-filter + co-filter + cost-based выбор, коммит 43c0b9cc) уже реализованы
@@ -65,7 +65,7 @@ post-filter. Это валидирует (или корректирует) по�
 ## Прогон бенча (изоляция кэша — ОБЯЗАТЕЛЬНО)
 
 ```
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench \
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench \
   cargo bench -p shamir-engine --bench filtered_vector_search
 ```
 QUICK-default (быстрый). Цифры для отчёта снимай этой командой; НЕ гоняй

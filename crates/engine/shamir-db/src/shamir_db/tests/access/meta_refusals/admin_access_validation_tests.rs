@@ -140,7 +140,7 @@ async fn chown_to_nonexistent_user_succeeds_without_resolver() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     shamir
         .execute("testdb", &req)
@@ -170,7 +170,7 @@ async fn chown_to_nonexistent_user_rejected_with_resolver() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     let err = shamir.execute("testdb", &req).await.expect_err(
         "chown to an unresolvable owner id must be rejected when a resolver is installed",
@@ -194,7 +194,7 @@ async fn chown_to_existing_user_succeeds_with_resolver() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     shamir
         .execute("testdb", &req)
@@ -250,7 +250,7 @@ async fn chown_to_system_by_non_system_actor_is_rejected() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     let err = shamir
         .execute_as(Actor::User(alice), "testdb", &req)
@@ -296,7 +296,7 @@ async fn chown_to_system_by_system_actor_succeeds() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     // `execute` = `execute_as(Actor::System, ...)`.
     shamir
@@ -343,7 +343,7 @@ async fn chown_to_system_by_admin_actor_succeeds() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     shamir
         .execute_as(Actor::Admin(999), "testdb", &req)
@@ -378,7 +378,7 @@ async fn chgrp_to_nonexistent_group_is_rejected() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     let err = shamir
         .execute("testdb", &req)
@@ -421,7 +421,7 @@ async fn chgrp_to_none_clears_unconditionally() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     shamir
         .execute("testdb", &req)
@@ -451,7 +451,7 @@ async fn chgrp_to_existing_group_succeeds() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     shamir
         .execute("testdb", &req)
@@ -490,7 +490,7 @@ async fn add_group_member_nonexistent_group_id_is_rejected() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     let err = shamir
         .execute("testdb", &req)
@@ -525,7 +525,7 @@ async fn add_group_member_nonexistent_user_succeeds_without_resolver() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     shamir
         .execute("testdb", &req)
@@ -553,7 +553,7 @@ async fn add_group_member_nonexistent_user_rejected_with_resolver() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     let err = shamir
         .execute("testdb", &req)
@@ -588,7 +588,7 @@ async fn add_group_member_existing_user_succeeds_with_resolver() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     shamir
         .execute("testdb", &req)
@@ -621,7 +621,7 @@ async fn remove_group_member_nonexistent_user_is_harmless_noop() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     shamir
         .execute("testdb", &req)
@@ -775,25 +775,39 @@ async fn access_tree_dispatch_admin_gate_denies_non_admin() {
     let mut b = Batch::new();
     b.id(1);
     b.access_tree("tree", ddl::access_tree());
-    let req: BatchRequest = b.to_request_via_msgpack().expect("batch request encoding");
+    let req: BatchRequest = b.try_build().expect("batch request encoding");
 
-    let tree_present = |res: &Result<BatchResponse, BatchError>| -> bool {
-        matches!(res, Ok(r) if r
-            .results
-            .get("tree")
-            .and_then(|q| q.records.first())
-            .and_then(|rec| rec.get_value("access_tree"))
-            .and_then(|t| t.get("resources"))
-            .is_some())
+    // The access_tree reply is now the typed id-16 receipt: System passes
+    // the ACL and gets the tree; a non-admin user is still stopped earlier
+    // by the ACL (`access_denied`).
+    let refused_code = |res: &Result<BatchResponse, BatchError>| -> Option<String> {
+        match res {
+            Err(BatchError::QueryError { code, .. }) => code.clone(),
+            _ => None,
+        }
     };
 
     let sys = shamir.execute_as(Actor::System, "testdb", &req).await;
-    assert!(tree_present(&sys), "System must receive the access tree");
+    let resp = sys
+        .unwrap_or_else(|e| panic!("System must pass the ACL and receive the typed tree, got {e}"));
+    let shamir_query_types::read::QueryRecord::TypedReply(dto) =
+        &resp.results[&shamir_query_types::read::OpSlot(0)].records[0]
+    else {
+        panic!(
+            "System gets a typed reply record, got {:?}",
+            resp.results[&shamir_query_types::read::OpSlot(0)].records[0]
+        )
+    };
+    let shamir_query_types::read::receipts::TypedReplyDto::AccessTree(receipt) = &**dto else {
+        panic!("the reply is the typed id-16 access tree, got {dto:?}")
+    };
+    assert_eq!(receipt.resources.kind, "root", "the tree root is carried");
 
     let bob = principal64_from_username("bob");
     let user = shamir.execute_as(Actor::User(bob), "testdb", &req).await;
-    assert!(
-        !tree_present(&user),
+    assert_eq!(
+        refused_code(&user).as_deref(),
+        Some("access_denied"),
         "a non-admin user must be denied the access tree"
     );
 }

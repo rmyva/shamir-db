@@ -10,6 +10,12 @@ pub(crate) mod repo_durability;
 #[allow(clippy::module_inception)]
 pub mod shamir_db;
 
+/// Shared test helper (included once; test modules import it via
+/// `crate::shamir_db::dict_scope`) — a `#[path]` include per test file
+/// compiles one dead-code-checking copy per include site.
+#[cfg(test)]
+pub(crate) use execute::dict_scope;
+
 pub use gateway::curl_gateway;
 pub use gateway::curl_gateway::CurlNetGateway;
 pub use gateway::online_backup::{OnlineBackupAdminError, OnlineBackupAdminPort};

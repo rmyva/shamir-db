@@ -3,6 +3,7 @@
 use crate::repo::durability_policy::{resolve, DurabilityMetricsSnapshot, DurabilityPolicy};
 use crate::repo::repo_types::BoxRepoFactory;
 use crate::table::TableConfig;
+use shamir_collections::TFxMap;
 use shamir_query_types::{DurabilityOverride, ReplicationServe};
 
 use super::super::RepoInstance;
@@ -11,7 +12,7 @@ use shamir_storage::types::Repo as _;
 use std::sync::Arc;
 
 #[cfg(all(test, feature = "fjall"))]
-use crate::tx::clean_horizon::tests::test_journal_seam;
+use crate::tx::tests::clean_horizon_tests::test_journal_seam;
 
 impl RepoInstance {
     #[cfg(all(test, feature = "fjall"))]
@@ -23,7 +24,7 @@ impl RepoInstance {
         segment_bytes: u64,
     ) -> DbResult<Self> {
         // Test-only seam: consume a handle the test registered BEFORE this
-        // open (`tx::clean_horizon::tests::test_journal_seam`); `name` is moved below.
+        // open (`tx::tests::clean_horizon_tests::test_journal_seam`); `name` is moved below.
         let pending_journal = test_journal_seam::take(&name);
         let mut instance = Self::from_factory_unrecovered(name, factory, configs).await?;
         let permit = instance
@@ -43,7 +44,9 @@ impl RepoInstance {
         if let Some(handle) = pending_journal {
             instance.install_journal_for_test(handle);
         }
+        Box::pin(instance.core.open_count_seal()).await?;
         instance.recover_v2_inflight_admitted(&permit).await?;
+        instance.core.write_domain().allow_count_probe();
         drop(permit);
         Ok(instance)
     }
@@ -55,6 +58,18 @@ impl RepoInstance {
         configs: Vec<TableConfig>,
         policy: DurabilityPolicy,
     ) -> DbResult<Self> {
+        Self::from_factory_retiring(name, factory, configs, TFxMap::default(), policy).await
+    }
+
+    /// As [`Self::from_factory_with_durability`], with the names that changed
+    /// hands (see `RepoCore::retire_names`) told to recovery.
+    pub(crate) async fn from_factory_retiring(
+        name: String,
+        factory: BoxRepoFactory,
+        configs: Vec<TableConfig>,
+        retired: TFxMap<u64, u64>,
+        policy: DurabilityPolicy,
+    ) -> DbResult<Self> {
         #[cfg(test)]
         let fixture = crate::repo::tests::recovery_gap_marker_tests::take_open_fixture(&name);
         #[cfg(test)]
@@ -64,6 +79,7 @@ impl RepoInstance {
         };
         #[cfg(not(test))]
         let instance = Self::from_factory_unrecovered(name, factory, configs).await?;
+        instance.core.retire_names(retired);
         instance.set_durability(policy)?;
         // PR6b-3: refuse unsupported durable follower state BEFORE any WAL
         // replay, floor persistence or journal publication.
@@ -75,7 +91,9 @@ impl RepoInstance {
             .await
             .map_err(|error| DbError::Internal(error.to_string()))?;
         instance.repo_identity_admitted(&permit).await?;
+        Box::pin(instance.core.open_count_seal()).await?;
         instance.recover_v2_inflight_admitted(&permit).await?;
+        instance.core.write_domain().allow_count_probe();
         drop(permit);
         Ok(instance)
     }
@@ -139,7 +157,7 @@ impl RepoInstance {
         .await;
         // Cold certification may have started a writer that holds the store
         // lock after instance drop. Join it even if replay failed.
-        let shutdown = match instance.core.durability_handle.changefeed.get() {
+        let shutdown = match instance.core.durability_handle().changefeed.get() {
             Some(handle) => Box::pin(handle.feed.shutdown_and_wait()).await,
             None => Ok(()),
         };
@@ -149,7 +167,7 @@ impl RepoInstance {
         // the WAL and can truncate it. Keep the instance alive for the barrier.
         instance
             .core
-            .repo
+            .repo()
             .persist_once()
             .await
             .map_err(after_open)?;
@@ -159,7 +177,7 @@ impl RepoInstance {
     /// Scrape initialized WAL and repo-owned pull observations; never opens stores.
     #[must_use]
     pub fn durability_metrics_snapshot(&self) -> DurabilityMetricsSnapshot {
-        self.core.durability_handle.durability_metrics_snapshot()
+        self.core.durability_handle().durability_metrics_snapshot()
     }
 
     /// Snapshot read of the shared policy; pins the value against concurrent stores.
@@ -187,14 +205,14 @@ impl RepoInstance {
         if self.durability_change_requires_reopen() {
             return Err(DbError::RepoRequiresReopen(self.name.clone()));
         }
-        resolve(server_default, Some(over), self.core.wal_segment_bytes)
+        resolve(server_default, Some(over), self.core.wal_segment_bytes())
     }
 
     /// Validate before storing; rejected policies leave every clone unchanged.
     /// Factory opens validate once and install before recovery/admission.
     /// Later setters use the same captured segment size as WAL rotation.
     pub fn set_durability(&self, policy: DurabilityPolicy) -> DbResult<()> {
-        let resolved = resolve(&policy, None, self.core.wal_segment_bytes)?;
+        let resolved = resolve(&policy, None, self.core.wal_segment_bytes())?;
         // `completed_reseed` on an ephemeral backend (in-memory / hybrid;
         // Mem WAL sink, `!has_persistent_wal()`) is ALLOWED: it is the only
         // honest serve mode when nothing survives a restart. `wal_commit`
@@ -204,9 +222,9 @@ impl RepoInstance {
         // here (durable mem repos are relied on by tests and legal at the
         // engine layer); durable-ephemeral publication-time validation lives
         // server-side.
-        let policy = resolved.for_wal_backend(self.core.durability_handle.wal_dir.is_some());
+        let policy = resolved.for_wal_backend(self.core.durability_handle().wal_dir.is_some());
         self.core
-            .durability_handle
+            .durability_handle()
             .durability
             .store(Arc::new(policy));
         Ok(())
@@ -255,7 +273,7 @@ impl RepoInstance {
             first,
             &group,
             mode,
-            &self.core.durability_handle.durability_metrics,
+            &self.core.durability_handle().durability_metrics,
             |clamp| self.read_changelog_bounded_impl(from_version, limit, false, clamp),
         )
         .await
@@ -268,7 +286,7 @@ impl RepoInstance {
     pub(crate) async fn ensure_replication_armed(&self) -> DbResult<()> {
         if self
             .core
-            .replication_armed
+            .replication_armed()
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return Ok(());
@@ -276,7 +294,7 @@ impl RepoInstance {
         let store = self.tx_info_store().await?;
         crate::meta::repo_identity::ensure_armed(&store).await?;
         self.core
-            .replication_armed
+            .replication_armed()
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
@@ -297,10 +315,12 @@ impl RepoInstance {
     ) -> DbResult<()> {
         let gate = self.tx_gate().await?;
         let h = gate.version_allocation_high_water_mark();
-        if gate.completion().watermark() != h {
-            return Err(DbError::Storage(
-                "unsettled versions at clean shutdown".into(),
-            ));
+        let settled = gate.completion().watermark();
+        if settled != h {
+            return Err(DbError::Storage(format!(
+                "unsettled versions at clean shutdown: settled through {settled}, \
+                 allocated through {h}"
+            )));
         }
         let handle = self.changefeed().await?;
         if tokio::time::Instant::now() >= deadline {
@@ -309,6 +329,10 @@ impl RepoInstance {
             ));
         }
         handle.feed.record_clean_horizon(h).await?;
+        // Best-effort: unsealed counts are only counted again.
+        if let Err(e) = Box::pin(self.core.seal_counts()).await {
+            log::warn!("repo '{}': counts not sealed: {e}", self.name);
+        }
         let mode: ReplicationServe = self.durability_policy().replication_serve();
         if mode != ReplicationServe::CompletedReseed {
             return Ok(());

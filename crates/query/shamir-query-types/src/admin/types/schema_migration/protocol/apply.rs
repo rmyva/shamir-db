@@ -18,6 +18,7 @@ pub struct SchemaMigrationApplyResult {
     pub protocol_version: u16,
     pub migration_id: String,
     pub ordinal: u64,
+    #[serde(with = "crate::wire::scalars::checksum32")]
     pub checksum: [u8; 32],
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

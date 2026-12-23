@@ -24,12 +24,13 @@ use bytes::Bytes;
 use futures::Stream;
 use tokio::sync::Notify;
 
-use crate::record_counter::RecordCounter;
+use crate::record_counter::{
+    decode_count, encode_count, RecordCounter, COUNT_MAGIC, COUNT_MAX_BYTES, COUNT_VERSION,
+};
 use shamir_engine_repo::meta::MetaKey;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
-use shamir_types::codecs::basic::bincode;
 
 type TestStream = Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbError>> + Send>>;
 
@@ -277,7 +278,7 @@ async fn genuine_read_error_propagates_and_does_not_clobber_durable_count() {
     // The durable count on the UNDERLYING (unwrapped) store must be
     // untouched — still 10_000, not clobbered with 0/near-zero.
     let raw = inner.get(count_key()).await.unwrap();
-    let durable: u64 = bincode::from_bytes(&raw).unwrap();
+    let durable = decode_count(&raw).expect("the durable count must still decode");
     assert_eq!(
         durable, 10_000,
         "the previously durable count must survive a failed re-init unclobbered"
@@ -291,9 +292,9 @@ async fn genuine_read_error_propagates_and_does_not_clobber_durable_count() {
 #[tokio::test]
 async fn corrupt_persisted_blob_propagates_and_does_not_reset_to_zero() {
     let inner: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-    // Too short to ever decode as a `u64` under any bincode int
-    // encoding scheme — guaranteed decode failure, not a coincidental
-    // valid-looking value.
+    // Empty: shorter than the `[COUNT_MAGIC][version]` header, so it can
+    // never decode as a count — guaranteed decode failure, not a
+    // coincidental valid-looking value.
     let garbage = Bytes::new();
     inner.set(count_key(), garbage.clone()).await.unwrap();
 
@@ -373,7 +374,7 @@ async fn concurrent_increment_during_persist_write_is_not_lost() {
     // NOT be stuck at the pre-race value of 15.
     counter.persist().await.unwrap();
     let raw = inner.get(count_key()).await.unwrap();
-    let durable: u64 = bincode::from_bytes(&raw).unwrap();
+    let durable = decode_count(&raw).expect("the durable count must decode");
     assert_eq!(
         durable, 22,
         "a concurrent increment() landing inside persist()'s write_through(..).await \
@@ -448,4 +449,117 @@ async fn concurrent_increments_at_the_boundary_never_exceed_u64_max() {
         "exactly the 10 increments that fit are accepted"
     );
     assert_eq!(c.get().await.unwrap(), u64::MAX);
+}
+
+// ---------------------------------------------------------------------------
+// Durable format generation: `[COUNT_MAGIC][COUNT_VERSION][postcard u64]`
+// (bincode-to-postcard migration, engine-table lane).
+// ---------------------------------------------------------------------------
+
+/// Structural pin: the production writer opens the record with the
+/// declared magic and version byte, and the payload after them decodes
+/// back to the same count through the same helper. Expected bytes are
+/// derived from the real encoder (`encode_count`) plus the family's own
+/// pinned header — never hand-typed payload hex.
+#[tokio::test]
+async fn durable_count_header_is_magic_and_version() {
+    let inner: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let counter = RecordCounter::new(Arc::clone(&inner));
+    counter.set(300).await.unwrap();
+
+    let raw = inner.get(count_key()).await.unwrap();
+    let mut expected_prefix = COUNT_MAGIC.to_vec();
+    expected_prefix.push(COUNT_VERSION);
+    assert!(
+        raw.starts_with(&expected_prefix),
+        "durable count header: actual={:02x?} expected={:02x?}",
+        &raw[..expected_prefix.len().min(raw.len())],
+        expected_prefix
+    );
+    assert_eq!(
+        decode_count(&raw).unwrap(),
+        300,
+        "the postcard payload after the header must round-trip"
+    );
+}
+
+/// Round-trip across the Postcard varint widths: a count below 128 is a
+/// one-byte payload, a large one is longer — both must decode to the
+/// value the writer was given.
+#[tokio::test]
+async fn durable_count_round_trips_across_varint_widths() {
+    for count in [0u64, 1, 127, 128, 300, u32::MAX as u64, u64::MAX] {
+        let bytes = encode_count(count).expect("encode count");
+        assert_eq!(
+            decode_count(&bytes).unwrap(),
+            count,
+            "count {count} must round-trip; bytes={:02x?}",
+            bytes.as_ref()
+        );
+    }
+}
+
+/// Old-file policy: the retired bincode generation of the count record is a
+/// bare 8-byte little-endian `u64`. It must be refused with a typed
+/// "unsupported old format" error and never mis-decoded as a Postcard count.
+#[tokio::test]
+async fn old_bincode_count_is_refused_not_misdecoded() {
+    let inner: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    // The exact retired bytes: bincode fixint `u64` = fixed-width LE.
+    let old_bytes = Bytes::copy_from_slice(&10_000u64.to_le_bytes());
+    inner.set(count_key(), old_bytes.clone()).await.unwrap();
+
+    let counter = RecordCounter::new(Arc::clone(&inner));
+    let error = counter
+        .get()
+        .await
+        .expect_err("a bincode-generation count must be refused");
+    let message = format!("{error}");
+    assert!(matches!(error, DbError::Codec(_)), "got {error:?}");
+    assert!(
+        message.contains("old record-counter format") && message.contains("export"),
+        "refusal must name the old format and the export/import path, got: {message}"
+    );
+    assert_eq!(
+        inner.get(count_key()).await.unwrap().as_ref(),
+        old_bytes.as_ref(),
+        "a refused old-format blob must not be rewritten"
+    );
+}
+
+/// Trailing bytes after a valid count are a typed refusal: the stored blob
+/// must be exactly the writer's output (bare `postcard::from_bytes` would
+/// silently ignore the suffix).
+#[tokio::test]
+async fn count_with_trailing_bytes_is_refused() {
+    let valid = encode_count(7).expect("encode count");
+    let mut trailing = valid.to_vec();
+    trailing.push(0xFF);
+
+    let error = decode_count(&trailing).expect_err("trailing byte must be refused");
+    assert!(matches!(error, DbError::Codec(_)), "got {error:?}");
+    assert!(
+        format!("{error}").contains("trailing"),
+        "refusal must name the trailing bytes, got: {error}"
+    );
+    assert_eq!(
+        decode_count(&valid).unwrap(),
+        7,
+        "the untampered record still decodes to the written count"
+    );
+}
+
+/// Oversize input is refused by the decode budget BEFORE decoding, so a
+/// hostile blob cannot drive an unbounded read.
+#[tokio::test]
+async fn oversize_count_blob_is_refused_before_decode() {
+    let mut huge = encode_count(1).expect("encode count").to_vec();
+    huge.resize(COUNT_MAX_BYTES + 1, 0);
+
+    let error = decode_count(&huge).expect_err("oversize input must be refused");
+    let message = format!("{error}");
+    assert!(
+        message.contains("exceeds") && message.contains("cap"),
+        "refusal must name the decode budget, got: {message}"
+    );
 }

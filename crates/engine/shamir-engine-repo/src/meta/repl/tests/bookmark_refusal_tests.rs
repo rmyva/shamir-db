@@ -4,6 +4,7 @@
 //! "fresh"; the floor-without-bookmark and fresh classifications behave.
 
 use crate::meta::recovery_marker::{load_last_committed, save_last_committed};
+use crate::meta::repl::tests::hostile_input::mutations::{envelope_of, envelope_with_generation};
 use crate::meta::repl::{
     classify_follower_bookmark, load_bookmark_v3, save_bookmark_v3, BookmarkV3,
     FollowerBookmarkState,
@@ -67,6 +68,34 @@ fn legacy_fixtures() -> Vec<(Vec<u8>, FollowerRefusalReason)> {
                 .unwrap(),
             FollowerRefusalReason::LegacyBookmarkFormat,
         ),
+        // The pre-Postcard v3 record: a typed tuple payload, no generation.
+        (
+            MetaEnvelope::new((
+                3u16,
+                BookmarkV3 {
+                    fence: Some(fence(10)),
+                    bookmark: 10,
+                    clean_through: None,
+                    outstanding_receipt: None,
+                },
+            ))
+            .encode()
+            .unwrap(),
+            FollowerRefusalReason::LegacyBookmarkFormat,
+        ),
+        // A Postcard payload under the previous generation byte.
+        (
+            envelope_with_generation(
+                1,
+                &BookmarkV3 {
+                    fence: Some(fence(10)),
+                    bookmark: 10,
+                    clean_through: None,
+                    outstanding_receipt: None,
+                },
+            ),
+            FollowerRefusalReason::LegacyBookmarkFormat,
+        ),
     ]
 }
 
@@ -116,11 +145,16 @@ async fn truncated_and_unknown_version_records_refuse_as_malformed() {
 }
 
 #[tokio::test]
-async fn truncated_v3_record_refuses_as_malformed() {
-    // Bytes that SNIFF as v3 (header intact) but fail the strict decode are
-    // a typed corruption refusal, not a generic internal error.
+async fn truncated_record_refuses_as_malformed() {
+    // A truncated CURRENT-generation record is a typed corruption refusal,
+    // not a generic internal error (and not a legacy one).
     let info = store();
-    let mut truncated = MetaEnvelope::new((3u16, fence(10))).encode().unwrap();
+    let mut truncated = envelope_of(&BookmarkV3 {
+        fence: Some(fence(10)),
+        bookmark: 10,
+        clean_through: None,
+        outstanding_receipt: None,
+    });
     assert!(truncated.len() > 16);
     truncated.truncate(truncated.len() - 2);
     info.set(bookmark_key(), Bytes::from(truncated))

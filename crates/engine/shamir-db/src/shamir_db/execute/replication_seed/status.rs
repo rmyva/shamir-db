@@ -1,16 +1,28 @@
-use shamir_engine::meta::repo_identity::RepoIdentity;
+use shamir_query_types::admin::{
+    SeedCatalogueLiveStatus, SeedInstallationState, SeedLineageIdentity, SeedRepositoryLiveStatus,
+    SeedStatusRow,
+};
 
 use crate::types::value::QueryValue;
-use crate::{DbResult, ShamirDb};
+use crate::{DbError, DbResult, ShamirDb};
 
 use super::catalogue::streams;
 
 impl ShamirDb {
-    pub(crate) async fn seed_status_entries(
+    /// The typed (reply-record ID 8) expansion of the subscription records:
+    /// identical stream resolution and identical engine reads (one pass, no
+    /// second catalogue read), but each row is the TYPED row with the variant
+    /// chosen at the point that generated it — [`SeedStatusRow::Repository`]
+    /// at expansion time, [`SeedStatusRow::Catalogue`] at the
+    /// per-subscription fallback. Both codecs answer this typed record; a
+    /// `u64` above `i64::MAX` rides the typed row exactly, and an
+    /// unrepresentable catalogue record (unmodelled key or unshaped leaf) is
+    /// an explicit refusal — never silently re-projected.
+    pub(crate) async fn seed_status_rows(
         &self,
         records: Vec<QueryValue>,
-    ) -> DbResult<Vec<QueryValue>> {
-        let mut entries = Vec::new();
+    ) -> DbResult<Vec<SeedStatusRow>> {
+        let mut rows = Vec::new();
         for record in records {
             let profile = record["profile"].as_str().unwrap_or("");
             let targets = streams(self, profile).await.unwrap_or_default();
@@ -25,127 +37,121 @@ impl ShamirDb {
                 else {
                     continue;
                 };
-                let mut fields = crate::types::common::new_map();
-                fields.insert("db".into(), QueryValue::Str(stream.scope.db));
-                fields.insert("repo".into(), QueryValue::Str(name));
-                fields.insert("name".into(), record["name"].clone());
-                fields.insert("state".into(), record["state"].clone());
-                fields.insert("subscription_state".into(), record["state"].clone());
-                fields.insert("status_message".into(), record["status_message"].clone());
-                fields.insert(
-                    "last_terminal_reason".into(),
-                    record["last_terminal_reason"].clone(),
-                );
-                let identity = shamir_engine::meta::repl_bookmark::load_fence_record(
-                    &repo.tx_info_store().await?,
-                )
-                .await?;
-                fields.insert(
-                    "recorded_identity".into(),
-                    super::super::helpers::to_qv(&identity.map(|record| RepoIdentity {
-                        lineage_id: record.lineage_id,
-                        history_epoch: record.history_epoch,
-                    }))
-                    .map_err(|error| crate::DbError::Internal(error.to_string()))?,
-                );
-                fields.insert(
-                    "observed_identity".into(),
-                    super::super::helpers::to_qv(
-                        &identity.and_then(|record| record.observed_identity),
-                    )
-                    .map_err(|error| crate::DbError::Internal(error.to_string()))?,
-                );
-                let bookmark = repo.replication_bookmark().await?;
-                fields.insert(
-                    "upstream_bookmark".into(),
-                    super::super::helpers::to_qv(&bookmark)
-                        .map_err(|error| crate::DbError::Internal(error.to_string()))?,
-                );
-                fields.insert(
-                    "next_pull_version".into(),
-                    super::super::helpers::to_qv(&bookmark.checked_add(1))
-                        .map_err(|error| crate::DbError::Internal(error.to_string()))?,
-                );
-                fields.insert(
-                    "local_consistent_version".into(),
-                    super::super::helpers::to_qv(&repo.consistent_version().await?)
-                        .map_err(|error| crate::DbError::Internal(error.to_string()))?,
-                );
-                let gap = repo.certified_gap_interval().await?;
-                fields.insert(
-                    "certified_gap_first".into(),
-                    super::super::helpers::to_qv(&gap.map(|(first, _)| first))
-                        .map_err(|error| crate::DbError::Internal(error.to_string()))?,
-                );
-                fields.insert(
-                    "certified_gap_through".into(),
-                    super::super::helpers::to_qv(&gap.map(|(_, through)| through))
-                        .map_err(|error| crate::DbError::Internal(error.to_string()))?,
-                );
-                for key in [
-                    "artifact_digest",
-                    "source_db",
-                    "source_repo",
-                    "source_lineage_id",
-                    "source_history_epoch",
-                    "seed_source_version",
-                    "local_baseline_version",
-                    "schema_digest",
-                ] {
-                    fields.insert(key.into(), QueryValue::Null);
-                }
-                let install =
-                    shamir_engine::repo::SeedInstallState::load(&repo.tx_info_store().await?)
-                        .await?;
-                let (state, receipt) = match install {
-                    Some(shamir_engine::repo::SeedInstallState::Complete(receipt)) => {
-                        ("complete", Some(receipt))
-                    }
-                    Some(shamir_engine::repo::SeedInstallState::Installing(receipt)) => {
-                        ("installing", Some(receipt))
-                    }
-                    None => ("ordinary", None),
-                };
-                fields.insert("installation_state".into(), QueryValue::Str(state.into()));
-                if let Some(receipt) = receipt {
-                    fields.insert(
-                        "artifact_digest".into(),
-                        QueryValue::Str(receipt.artifact_digest),
-                    );
-                    fields.insert("source_db".into(), QueryValue::Str(receipt.source_db));
-                    fields.insert("source_repo".into(), QueryValue::Str(receipt.source_repo));
-                    fields.insert(
-                        "source_lineage_id".into(),
-                        super::super::helpers::to_qv(&receipt.source_identity.lineage_id)
-                            .map_err(|error| crate::DbError::Internal(error.to_string()))?,
-                    );
-                    fields.insert(
-                        "source_history_epoch".into(),
-                        super::super::helpers::to_qv(&receipt.source_identity.history_epoch)
-                            .map_err(|error| crate::DbError::Internal(error.to_string()))?,
-                    );
-                    fields.insert(
-                        "seed_source_version".into(),
-                        super::super::helpers::to_qv(&receipt.source_version)
-                            .map_err(|error| crate::DbError::Internal(error.to_string()))?,
-                    );
-                    fields.insert(
-                        "local_baseline_version".into(),
-                        super::super::helpers::to_qv(&receipt.local_baseline)
-                            .map_err(|error| crate::DbError::Internal(error.to_string()))?,
-                    );
-                    fields.insert(
-                        "schema_digest".into(),
-                        QueryValue::Str(receipt.schema_digest),
-                    );
-                }
-                entries.push(QueryValue::Map(fields));
+                let row = self
+                    .repository_row(&record, &stream.scope.db, &name, &repo)
+                    .await?;
+                rows.push(SeedStatusRow::Repository(Box::new(row)));
                 emitted = true;
             }
             if !emitted {
-                entries.push(record);
+                let fallback = SeedCatalogueLiveStatus::from_record(record).ok_or_else(|| {
+                    DbError::Internal(
+                        "replication status: the catalogue fallback record is not \
+                         representable in the numeric form (unmodelled key or unshaped \
+                         leaf)"
+                            .to_owned(),
+                    )
+                })?;
+                rows.push(SeedStatusRow::Catalogue(fallback));
             }
         }
-        Ok(entries)
+        Ok(rows)
+    }
+
+    /// One typed repository row for a resolved stream: the same reads and
+    /// the same presence rules as the named arm (`present nil` for absent
+    /// facts, both state keys copying the catalogue state, next pull =
+    /// checked bookmark + 1), as typed fields. A `name`, `state`,
+    /// `status_message` or `last_terminal_reason` leaf that is not the
+    /// modelled shape is an explicit internal refusal — the numeric form
+    /// never guesses a scalar.
+    async fn repository_row(
+        &self,
+        record: &QueryValue,
+        db: &str,
+        repo_name: &str,
+        repo: &shamir_engine::repo::RepoInstance,
+    ) -> DbResult<SeedRepositoryLiveStatus> {
+        let name = scalar_text(record, "name")?;
+        let state = scalar_text(record, "state")?;
+        let status_message = optional_text(record, "status_message")?;
+        let last_terminal_reason = optional_text(record, "last_terminal_reason")?;
+        let identity =
+            shamir_engine::meta::repl_bookmark::load_fence_record(&repo.tx_info_store().await?)
+                .await?;
+        let recorded_identity = identity.map(|record| SeedLineageIdentity {
+            lineage_id: record.lineage_id,
+            history_epoch: record.history_epoch,
+        });
+        let observed_identity =
+            identity
+                .and_then(|record| record.observed_identity)
+                .map(|observed| SeedLineageIdentity {
+                    lineage_id: observed.lineage_id,
+                    history_epoch: observed.history_epoch,
+                });
+        let bookmark = repo.replication_bookmark().await?;
+        let gap = repo.certified_gap_interval().await?;
+        let install =
+            shamir_engine::repo::SeedInstallState::load(&repo.tx_info_store().await?).await?;
+        let (installation_state, receipt) = match install {
+            Some(shamir_engine::repo::SeedInstallState::Complete(receipt)) => {
+                (SeedInstallationState::Complete, Some(receipt))
+            }
+            Some(shamir_engine::repo::SeedInstallState::Installing(receipt)) => {
+                (SeedInstallationState::Installing, Some(receipt))
+            }
+            None => (SeedInstallationState::Ordinary, None),
+        };
+        Ok(SeedRepositoryLiveStatus {
+            db: db.to_owned(),
+            repo: repo_name.to_owned(),
+            name,
+            state: state.clone(),
+            subscription_state: state,
+            status_message,
+            last_terminal_reason,
+            recorded_identity,
+            observed_identity,
+            upstream_bookmark: Some(bookmark),
+            next_pull_version: bookmark.checked_add(1),
+            local_consistent_version: Some(repo.consistent_version().await?),
+            certified_gap_first: gap.map(|(first, _)| first),
+            certified_gap_through: gap.map(|(_, through)| through),
+            artifact_digest: receipt.as_ref().map(|r| r.artifact_digest.clone()),
+            source_db: receipt.as_ref().map(|r| r.source_db.clone()),
+            source_repo: receipt.as_ref().map(|r| r.source_repo.clone()),
+            source_lineage_id: receipt.as_ref().map(|r| r.source_identity.lineage_id),
+            source_history_epoch: receipt.as_ref().map(|r| r.source_identity.history_epoch),
+            seed_source_version: receipt.as_ref().map(|r| r.source_version),
+            local_baseline_version: receipt.as_ref().map(|r| r.local_baseline),
+            schema_digest: receipt.as_ref().map(|r| r.schema_digest.clone()),
+            installation_state,
+        })
+    }
+}
+
+/// A required `Str` leaf of the catalogue record, as owned text.
+fn scalar_text(record: &QueryValue, key: &str) -> DbResult<String> {
+    match &record[key] {
+        QueryValue::Str(text) => Ok(text.clone()),
+        other => Err(DbError::Internal(format!(
+            "replication status: catalogue key {key:?} is not a text leaf in the \
+             numeric form, got {other:?}"
+        ))),
+    }
+}
+
+/// An optional `Str` leaf: present nil (`QueryValue::Null`) and a missing
+/// key both decode to `None`, keeping missing distinct only on the named
+/// path where the raw record is carried unchanged.
+fn optional_text(record: &QueryValue, key: &str) -> DbResult<Option<String>> {
+    match &record[key] {
+        QueryValue::Null => Ok(None),
+        QueryValue::Str(text) => Ok(Some(text.clone())),
+        other => Err(DbError::Internal(format!(
+            "replication status: catalogue key {key:?} is not a text-or-nil leaf in \
+             the numeric form, got {other:?}"
+        ))),
     }
 }

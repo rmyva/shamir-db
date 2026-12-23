@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use fs4::fs_std::FileExt;
 
 use super::SNAPSHOT_LEASE_FILE_NAME;
+use crate::maintenance_lock::open_to_probe;
 
 /// The single canonical-source decision of [`resolve_source`]: `Missing` is
 /// a refusal (the caller must never fall back to the original pathname),
@@ -30,6 +31,29 @@ pub(super) enum SourceSnapshot {
     Missing,
     Unmanaged { canonical: PathBuf },
     Managed { canonical: PathBuf, lease: File },
+}
+
+/// A new directory only its owner can enter (Unix `0700`): a snapshot or a
+/// staged tree holds the server's secrets. Fails if `path` exists.
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    owner_only().create(path)
+}
+
+/// [`create_private_dir`] with the missing parents, accepting what exists.
+pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    owner_only().recursive(true).create(path)
+}
+
+#[cfg(unix)]
+fn owner_only() -> fs::DirBuilder {
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+}
+
+#[cfg(not(unix))]
+fn owner_only() -> fs::DirBuilder {
+    fs::DirBuilder::new()
 }
 
 /// Provision the stable marker in a managed root before retention can
@@ -135,9 +159,10 @@ fn resolve_source_with_lookup(
 }
 
 /// Open an ALREADY-EXISTING, validated plain marker read-only (the caller
-/// ran `marker_exists`, which fails closed on a non-plain/non-file leaf).
+/// ran `marker_exists`, which fails closed on a non-plain/non-file leaf). The
+/// open checks again: the leaf may have been swapped since.
 fn open_existing_marker_read_only(marker: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).open(marker)
+    open_to_probe(marker)
 }
 
 fn open_or_create(root: &Path) -> io::Result<File> {

@@ -40,8 +40,12 @@ name: release
 # integration/TS suites were never actually green against that exact commit,
 # or whose reported version silently mismatched the tag — this closes both
 # gaps. `node-e2e` (the napi native-binding suite from ts-e2e-nightly.yml) is
-# still intentionally NOT wired in here — it needs the MSVC-only
-# `shamir-client-node` binding excluded from this workspace.
+# WIRED IN by brief 478 lane A4: a tag may no longer ship a binding that never
+# spoke to a server on the tagged tree. Both live lanes (ts-e2e and node-e2e)
+# additionally run the fail-closed live-evidence contract
+# (scripts/ci/gates/merge_gate_check.py --live-evidence): a wrong candidate SHA,
+# a missing or unhashed server binary, a missing refusal fixture, zero executed
+# tests or an undeclared skipped test fails the release.
 #
 # F-62 (#888) added a release-blocking `perf-gate` job here (self-hosted
 # `shamir-bench` runner, `./scripts/bench/bench_gate.sh`) — REVERSED by explicit
@@ -159,16 +163,9 @@ jobs:
   # `serial_test::#[serial]` (already a dev-dependency) rather than
   # forcing `--test-threads=1` on the whole suite.
   #
-  # NOTE: the Node.js napi e2e suite under `tests/e2e/` AND the TS client
-  # e2e suite (`crates/client/shamir-client-ts/src/__tests__/**/e2e-*.test.ts`) are
-  # intentionally NOT wired into this per-PR gate — both require a release
-  # `shamir-server` build (and the napi one needs the MSVC-built
-  # `shamir-client-node` binding, a regular workspace member), too heavy
-  # for every PR. They now run on the scheduled nightly workflow
-  # `.github/workflows/ts-e2e-nightly.yml` (cron + `workflow_dispatch`).
-  # The pure-TS unit tests for `shamir-client-ts` ARE gated per-PR — see the
-  # `ts-unit` job below (the e2e-* suites self-skip there because no server
-  # binary is built in that job).
+  # NOTE: the live client suites (`tests/e2e/` and the TS `e2e-*.test.ts`)
+  # need a release `shamir-server`; they are the `ts-e2e` / `node-e2e` jobs
+  # below, not part of this one.
   # Matrixed across OSes — this is the suite that actually exercises sockets,
   # TLS+SCRAM, fsync-durability-across-restart, and the storage backends'
   # on-disk file locking, where OS differences bite hardest.
@@ -246,50 +243,30 @@ jobs:
       - run: npm ci && npm run typecheck && npm test
         working-directory: crates/client/shamir-client-ts
 
-  # TS client e2e against a freshly-built release binary (CR-B9). Mirrors
-  # `ts-e2e-nightly.yml`'s `ts-e2e` job recipe exactly: a self-contained
-  # release build (default target, NOT `--target <triple>`, so the binary
-  # lands at the DEFAULT `target/release/shamir-server` path that
-  # `e2e-harness.ts`'s `serverBinPath()` fallback resolves with no
-  # `SHAMIR_SERVER_BIN` override needed) followed by `npm test`, which now
-  # exercises the full `e2e-*.test.ts` suite (not just the unit subset
-  # `ts-unit` above covers) since `SERVER_AVAILABLE` becomes true. This is a
-  # SEPARATE, SELF-CONTAINED build from the matrixed `build` job below —
-  # that job builds to `target/<triple>/release/` paths, and
-  # downloading+renaming a cross-job artifact into the default path the
-  # harness expects is more complexity than a second straightforward build
-  # step costs. `needs: [fmt, clippy, test]` only (same as the other gates)
-  # — it doesn't need `integration`/`ts-unit` to have passed first, they're
-  # independent checks.
+  # TS client e2e against a freshly-built release binary (CR-B9): the steps and
+  # the fail-closed live-evidence contract are `.github/actions/live-ts`, shared
+  # with the pull request gate and `ts-e2e-nightly.yml`. A SEPARATE build from
+  # the matrixed `build` job below (that one writes `target/<triple>/release/`).
+  # `needs: [fmt, clippy, test]` only (same as the other gates).
   ts-e2e:
     name: ts client e2e (shamir-client-ts)
     needs: [fmt, clippy, test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
-      # Produce the release binary `e2e-harness.ts`'s `serverBinPath()` falls
-      # back to at `<repo>/target/release/shamir-server`. No workflow in this
-      # repo sets `CARGO_TARGET_DIR` (grep-confirmed), so the default
-      # `target/` dir is used and the harness's fallback path resolves the
-      # binary with no `SHAMIR_SERVER_BIN` override needed. `--locked` matches
-      # ci.yml's test/integration pinning discipline (no silent lockfile
-      # drift); a no-op when Cargo.lock is current.
-      - name: Build shamir-server (release)
-        run: cargo build --release --locked -p shamir-server
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: crates/client/shamir-client-ts/package-lock.json
-      # `SERVER_AVAILABLE` is now true (the binary exists at
-      # target/release/shamir-server), so the full `e2e-*.test.ts` suite
-      # executes instead of self-skipping. `npm test` = `vitest run`; a
-      # non-zero exit (any failed test) fails the job.
-      - name: TS client e2e (vitest)
-        run: npm ci && npm test
-        working-directory: crates/client/shamir-client-ts
+      - uses: ./.github/actions/live-ts
+
+  # Node napi binding e2e against a freshly-built release binary. This is the
+  # tag workflow's live addon cell: without it a release could ship a binding
+  # that never spoke to a server. Steps and contract are
+  # `.github/actions/live-node`, shared with the gate and the nightly.
+  node-e2e:
+    name: node napi e2e (tests/e2e)
+    needs: [fmt, clippy, test]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: ./.github/actions/live-node
 
   # --------------------------------------------------------------------------
   # tag <-> version consistency check (CR-B9)
@@ -373,8 +350,9 @@ jobs:
           # from the workspace's 0.1.0-alpha.1 and is OUT OF SCOPE here by
           # design — do NOT "fix" it by bumping the package.json version. There
           # is currently NO separate npm-publish workflow for it either: only
-          # ts-e2e-nightly.yml's node-e2e job touches it (builds + tests the
-          # .node binding locally; no npm publish step exists yet). Bringing the
+          # ts-e2e-nightly.yml's node-e2e job and this workflow's own node-e2e
+          # job touch it (build + test the .node binding locally; no npm
+          # publish step exists yet). Bringing the
           # node package into this consistency contract, or adding a real
           # publish pipeline, is a separate, larger task — see the matching note
           # in CHANGELOG.md's "Versioning scheme" section.
@@ -445,209 +423,11 @@ jobs:
   # zip per the brief.
 
   build:
-    name: build (${{ matrix.target }})
-    needs: [fmt, clippy, test, integration, ts-unit, ts-e2e, version-consistency]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
-      - name: Build release binary
-        run: cargo build --release --locked -p shamir-server --target ${{ matrix.target }}
-      - name: Stage binary
-        # Copy the built binary into a clean staging dir so the archive
-        # contains only the staged binary + the release docs staged below (not
-        # the whole target/ tree). Git Bash on Windows provides `cp`;
-        # RUNNER_OS distinguishes the .exe.
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p stage
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            cp "target/${{ matrix.target }}/release/shamir-server.exe" stage/shamir-server.exe
-          else
-            cp "target/${{ matrix.target }}/release/shamir-server" stage/shamir-server
-          fi
-      - name: Stage release docs
-        # Make the archive self-contained for an operator unpacking it on a host
-        # without the repo: the binary + the two license texts, a deploy/operator
-        # quickstart, a safe starting config, and short checksum-verification
-        # instructions. Flat layout — every file lands at the archive root next
-        # to the binary (the packaging steps below archive the whole stage/ dir).
-        # deploy/README.md (the self-contained systemd/Docker/config runbook) is
-        # staged as README.md: a better fit for a release archive than the
-        # dev-oriented root README.md (workspace layout, contributing, cargo
-        # commands). THIRD_PARTY_LICENSES is intentionally NOT staged here: no
-        # license-text generation tool (cargo-about or similar) exists in this
-        # workspace's CI today — adding one is a separate follow-up task.
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp LICENSE-MIT stage/LICENSE-MIT
-          cp LICENSE-APACHE stage/LICENSE-APACHE
-          cp deploy/README.md stage/README.md
-          cp deploy/server.example.ktav stage/server.example.ktav
-          cp deploy/VERIFY.md stage/VERIFY.md
-      - name: Package (tar.gz) + checksum
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          ARCHIVE="shamir-server-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
-          # Archive the whole flat stage/ dir (binary + LICENSE/README/config/VERIFY docs).
-          tar -C stage -czf "${ARCHIVE}" .
-          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-      - name: Package (zip)
-        # Windows: Compress-Archive (PowerShell) — Git Bash's `zip` is not
-        # guaranteed on windows-latest, and bsdtar-vs-GNU-tar ambiguity makes
-        # `tar -a -cf x.zip` unreliable across shells. Compress-Archive is the
-        # deterministic native option. `stage/*` glob = the whole flat stage
-        # dir (binary + LICENSE/README/config/VERIFY docs).
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $archive = "shamir-server-${{ github.ref_name }}-${{ matrix.target }}.zip"
-          Compress-Archive -Path stage/* -DestinationPath $archive
-      - name: Checksum (zip)
-        # sha256sum ships with Git for Windows (Git Bash), so the checksum
-        # step is uniform across all three OSes.
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          ARCHIVE="shamir-server-${{ github.ref_name }}-${{ matrix.target }}.zip"
-          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-      - name: Upload archive artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: binary-${{ matrix.target }}
-          path: |
-            shamir-server-${{ github.ref_name }}-${{ matrix.target }}.*
-          if-no-files-found: error
-
-  # --------------------------------------------------------------------------
-  # 3. DOCKER IMAGE BUILD + SMOKE TEST
-  # --------------------------------------------------------------------------
-  #
-  # Closes the P0#2 Docker-smoke gap. Builds the multi-stage image from
-  # deploy/Dockerfile (rust:1.95-bookworm builder → debian:bookworm-slim
-  # runtime, RI-2 fixes already in tree), boots a container with a minimal
-  # generated config, polls /healthz to 200, then gracefully stops and
-  # asserts the container exited cleanly (ExitCode 0) — proving the SIGTERM
-  # graceful-shutdown path (shamir-server's foreground_shutdown() handler)
-  # ran, not a forced SIGKILL (which would show ExitCode 137).
-  #
-  # Runs on ubuntu-latest where Docker is native. The minimal config uses the
-  # KDF floors (spec §3.7.2), a single loopback tls_exporter listener, and
-  # loopback observability on 9090. The TLS cert/key files need not exist —
-  # the boot path generates a self-signed pair on first start (see
-  # TlsConfig doc comment in config.rs). /healthz is polled via `docker exec`
-  # from INSIDE the container at 127.0.0.1:9090 — the exact same endpoint and
-  # topology as the Dockerfile's own HEALTHCHECK — so no public-metrics opt-in
-  # is required.
-
-  docker:
-    name: docker build + smoke test
-    needs: [fmt, clippy, test, integration, ts-unit, ts-e2e, version-consistency]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Build image
-        run: docker build -f deploy/Dockerfile -t shamir-db:${{ github.ref_name }} .
-      - name: Generate minimal smoke-test config
-        run: |
-          mkdir -p smoke
-          cat > smoke/server.ktav <<'KTAV'
-          data_dir: /var/lib/shamir-db
-
-          kdf_defaults: {
-              memory_kb: 19456
-              time: 2
-              parallelism: 1
-              argon2_version: 19
-          }
-
-          listeners: [
-              {
-                  kind: tcp
-                  addr: 127.0.0.1:7331
-                  profile: tls_exporter
-              }
-          ]
-
-          tls: {
-              cert_path: /var/lib/shamir-db/cert.pem
-              key_path:  /var/lib/shamir-db/key.pem
-          }
-
-          observability: {
-              addr: 127.0.0.1:9090
-          }
-          KTAV
-      - name: Run container + poll /healthz + graceful stop
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # Boot detached with a scratch named volume for the data dir and
-          # the generated config bind-mounted read-only at the path the
-          # Dockerfile's CMD expects.
-          docker run -d \
-            --name shamir-smoke \
-            -v shamir-smoke-data:/var/lib/shamir-db \
-            -v "$(pwd)/smoke/server.ktav:/etc/shamir/server.ktav:ro" \
-            shamir-db:${{ github.ref_name }} >/dev/null
-
-          # Poll /healthz (same endpoint as the Dockerfile HEALTHCHECK) until
-          # 200 or a 30s timeout. `docker exec` runs curl inside the
-          # container (curl + ca-certificates are installed by the Dockerfile).
-          ok=0
-          for i in $(seq 1 30); do
-            if docker exec shamir-smoke curl -fsS http://127.0.0.1:9090/healthz >/tmp/healthz.out 2>/dev/null; then
-              echo "/healthz -> 200: $(cat /tmp/healthz.out)"
-              ok=1
-              break
-            fi
-            sleep 1
-          done
-
-          if [ "$ok" != "1" ]; then
-            echo "::error::/healthz did not return 200 within 30s"
-            docker logs shamir-smoke || true
-            docker stop -t 5 shamir-smoke >/dev/null 2>&1 || true
-            docker rm -f shamir-smoke >/dev/null 2>&1 || true
-            exit 1
-          fi
-
-          # Graceful stop: `docker stop -t 30` sends SIGTERM and allows up to
-          # 30s for the server's graceful-shutdown path before SIGKILL. The
-          # container's real ExitCode (inspected below) is the signal: 0 =
-          # clean SIGTERM shutdown, 137 = SIGKILLed (graceful path failed).
-          docker stop -t 30 shamir-smoke >/dev/null
-          EXIT_CODE="$(docker inspect --format '{{.State.ExitCode}}' shamir-smoke)"
-
-          echo "--- container logs (tail) ---"
-          docker logs shamir-smoke --tail 50 || true
-          echo "container ExitCode=${EXIT_CODE}"
-
-          docker rm -f shamir-smoke >/dev/null 2>&1 || true
-
-          if [ "${EXIT_CODE}" != "0" ]; then
-            echo "::error::container did not shut down cleanly (ExitCode=${EXIT_CODE}, expected 0)"
-            exit 1
-          fi
+    name: package release archives, image, and notice artifacts
+    needs: [fmt, clippy, test, integration, ts-unit, ts-e2e, node-e2e, version-consistency]
+    uses: ./.github/workflows/package-artifacts.yml
+    with:
+      release-tag: ${{ github.ref_name }}
 
   # --------------------------------------------------------------------------
   # 4. SBOM (CycloneDX) — mirrors supply-chain.yml's `sbom` job recipe.
@@ -664,7 +444,7 @@ jobs:
 
   sbom:
     name: cargo cyclonedx (SBOM)
-    needs: [fmt, clippy, test, integration, ts-unit, ts-e2e, version-consistency]
+    needs: [fmt, clippy, test, integration, ts-unit, ts-e2e, node-e2e, version-consistency]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -698,7 +478,7 @@ jobs:
   # 5. ARTIFACT SIGNING (keyless sigstore/cosign via GitHub OIDC)
   # --------------------------------------------------------------------------
   #
-  # Signs every released archive. Keyless cosign uses the ambient OIDC token
+  # Signs every released archive, server and client. Keyless cosign uses the ambient OIDC token
   # (the `id-token: write` permission below) — no key material, no extra
   # secrets, no KMS — so per the brief's criterion this is the
   # "straightforward" path (not the "key management / extra secrets" path
@@ -709,7 +489,7 @@ jobs:
 
   sign:
     name: cosign sign (keyless)
-    needs: [fmt, clippy, test, integration, ts-unit, ts-e2e, version-consistency, build]
+    needs: [fmt, clippy, test, integration, ts-unit, ts-e2e, node-e2e, version-consistency, build]
     runs-on: ubuntu-latest
     permissions:
       id-token: write   # required for keyless cosign (GitHub OIDC)
@@ -719,6 +499,11 @@ jobs:
         with:
           pattern: binary-*
           merge-multiple: true
+      - name: Download client attachments
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: client-*
+          merge-multiple: true
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6  # v4.1.2
       - name: Sign archives (keyless)
@@ -727,7 +512,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           found=0
-          for f in *.tar.gz *.zip; do
+          for f in *.tar.gz *.tgz *.zip; do
             found=1
             echo "signing ${f}"
             cosign sign-blob --yes \
@@ -754,33 +539,13 @@ jobs:
   # 6. GITHUB RELEASE
   # --------------------------------------------------------------------------
   #
-  # Final job: downloads every artifact (archives, checksums, SBOM,
-  # signatures), extracts this tag's notes from CHANGELOG.md (heading-grep
-  # with an honest "see CHANGELOG.md" fallback — no fragile parser; the only
-  # section today is [Unreleased], so the first alpha release will use the
-  # fallback), and creates a GitHub Release for the tag marked PRERELEASE.
-
   github-release:
     name: create GitHub Release
     # Needs the full gate (fmt+clippy+test+integration+ts-unit+ts-e2e+
-    # version-consistency) explicitly AND build/docker/sbom/sign. The gate is
-    # also transitively required via the other four, but the brief specifies
-    # the final job `needs:` the gate directly — listing it makes a red
-    # gate's "block the whole release" semantics explicit, not implicit.
+    # node-e2e+version-consistency) explicitly AND the reusable packaging
+    # workflow, SBOM and signing.
     needs:
-      [
-        fmt,
-        clippy,
-        test,
-        integration,
-        ts-unit,
-        ts-e2e,
-        version-consistency,
-        build,
-        docker,
-        sbom,
-        sign,
-      ]
+      [fmt, clippy, test, integration, ts-unit, ts-e2e, node-e2e, version-consistency, build, sbom, sign]
     runs-on: ubuntu-latest
     permissions:
       contents: write   # required to create a release on the pushed tag
@@ -824,11 +589,19 @@ jobs:
           name: ${{ github.ref_name }}
           body_path: release-notes.md
           prerelease: true
+          # A missing attachment fails the release instead of being dropped.
+          fail_on_unmatched_files: true
           files: |
             artifacts/shamir-server-*.tar.gz
             artifacts/shamir-server-*.tar.gz.sha256
             artifacts/shamir-server-*.zip
             artifacts/shamir-server-*.zip.sha256
+            artifacts/shamir-client-bundle-*.tar.gz
+            artifacts/shamir-client-bundle-*.tar.gz.sha256
+            artifacts/shamir-client-ts-*.tgz
+            artifacts/shamir-client-ts-*.tgz.sha256
+            artifacts/shamir-client-node-*.tgz
+            artifacts/shamir-client-node-*.tgz.sha256
             artifacts/*.cdx.json
             artifacts/*.bundle
             artifacts/*.sig

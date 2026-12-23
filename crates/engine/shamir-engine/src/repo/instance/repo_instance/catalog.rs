@@ -2,6 +2,7 @@ use self::rename_attempt::RenameAttempt;
 use self::rename_freeze::RenameFreeze;
 pub use self::rename_freeze::{begin_migration_freeze, begin_migration_freeze_admitted};
 pub use self::rename_outcome::RenamePersistOutcome;
+pub use self::repo_membership_impl::ReleasedTable;
 use super::RepoInstance;
 use crate::meta::repo_identity::RepoIdentity;
 use crate::repo::changelog_store::write_domain::RepoWritePermit;
@@ -142,13 +143,13 @@ impl RepoInstance {
     /// Catalogue install; see `TableCatalog`.
     #[cfg(feature = "test-util")]
     pub fn install_table_for_test(&self, name: &str, table: TableManager) {
-        self.core.catalog.install_table_for_test(name, table)
+        self.core.catalog().install_table_for_test(name, table)
     }
 
     /// Test-only: direct cell-map size (cold-resolver retention probe).
     #[cfg(feature = "test-util")]
     pub fn table_cell_count(&self) -> usize {
-        self.core.catalog.table_cell_count()
+        self.core.catalog().table_cell_count()
     }
 
     /// Catalogue read; see `TableCatalog`.
@@ -175,7 +176,7 @@ impl RepoInstance {
         let Some((_data, info, _history)) = self.core.mapped_table_store_names(table_name) else {
             return Ok(None);
         };
-        let Some(store) = self.core.repo.store_get_existing(&info).await? else {
+        let Some(store) = self.core.repo().store_get_existing(&info).await? else {
             return Ok(None);
         };
         crate::validator::persistence::load_validators_metadata(&store).await
@@ -200,7 +201,7 @@ impl RepoInstance {
     /// refusals (schema activation, table rename).
     pub fn table_validator_bindings_in_doubt(&self, table_name: &str) -> bool {
         self.core
-            .catalog
+            .catalog()
             .initialized_table(table_name)
             .is_some_and(|table| table.validator_bindings_in_doubt())
     }
@@ -212,12 +213,12 @@ impl RepoInstance {
 
     /// Catalogue read; see `TableCatalog`.
     pub fn table_config(&self, name: &str) -> Option<TableConfig> {
-        self.core.catalog.table_config(name)
+        self.core.catalog().table_config(name)
     }
 
     /// Live registration identity; see `TableCatalog::table_registration`.
     pub fn table_registration(&self, name: &str) -> Option<TableRegistration> {
-        self.core.catalog.table_registration(name)
+        self.core.catalog().table_registration(name)
     }
 
     #[cfg(test)]
@@ -228,12 +229,12 @@ impl RepoInstance {
 
     /// Catalogue read; see `TableCatalog`.
     pub fn table_count(&self) -> usize {
-        self.core.catalog.table_count()
+        self.core.catalog().table_count()
     }
 
     /// Catalogue read; see `TableCatalog`.
     pub async fn degraded_index_count(&self) -> u64 {
-        self.core.catalog.degraded_index_count().await
+        self.core.catalog().degraded_index_count().await
     }
 
     /// Rename table stores using the repository's normal write admission.
@@ -256,7 +257,7 @@ impl RepoInstance {
     pub async fn rename_table_stores(&self, from: &str, to: &str) -> DbResult<bool> {
         let permit = self
             .core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .admit()
             .await
@@ -264,16 +265,51 @@ impl RepoInstance {
         self.rename_table_stores_admitted(from, to, &permit).await
     }
 
-    /// Load or create the persistent repository identity.
+    /// Load or create the persistent repository identity. A stored one is
+    /// read without write admission or a flush.
     pub async fn repo_identity(&self) -> DbResult<RepoIdentity> {
+        let store = self.tx_info_store().await?;
+        if let Some(identity) = RepoIdentity::load_stored(&store).await? {
+            return Ok(identity);
+        }
         let permit = self
             .core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .admit()
             .await
             .map_err(|error| DbError::Internal(error.to_string()))?;
         self.repo_identity_admitted(&permit).await
+    }
+
+    /// Load the durable identity and derive a process-lifetime dictionary fence under admission.
+    pub async fn dictionary_incarnation_admitted(
+        &self,
+        permit: &RepoWritePermit,
+    ) -> DbResult<crate::repo::meta::repo_identity::DictionaryFence> {
+        let identity = self.repo_identity_admitted(permit).await?;
+        let incarnation = self.write_domain().dictionary_incarnation(identity)?;
+        Ok(crate::repo::meta::repo_identity::DictionaryFence::new(
+            identity,
+            incarnation,
+        ))
+    }
+
+    /// The live dictionary incarnation. Write admission is taken only to mint
+    /// the first one.
+    pub async fn dictionary_incarnation(&self) -> DbResult<[u8; 16]> {
+        if let Some(incarnation) = self.write_domain().current_dictionary_incarnation() {
+            return Ok(incarnation);
+        }
+        let permit = self
+            .core
+            .durability_handle()
+            .write_domain
+            .admit()
+            .await
+            .map_err(|error| DbError::Internal(error.to_string()))?;
+        let fence = self.dictionary_incarnation_admitted(&permit).await?;
+        Ok(fence.incarnation)
     }
 
     /// Load or create the identity while holding repository write admission.
@@ -282,10 +318,15 @@ impl RepoInstance {
         permit: &RepoWritePermit,
     ) -> DbResult<RepoIdentity> {
         self.core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .debug_check_permit(permit);
-        let _guard = self.core.durability_handle.marker_write_mutex.lock().await;
+        let _guard = self
+            .core
+            .durability_handle()
+            .marker_write_mutex
+            .lock()
+            .await;
         let store = self.tx_info_store().await?;
         RepoIdentity::load_or_create(&store).await
     }
@@ -294,7 +335,7 @@ impl RepoInstance {
     pub async fn bump_history_epoch(&self) -> DbResult<RepoIdentity> {
         let permit = self
             .core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .admit()
             .await
@@ -308,7 +349,7 @@ impl RepoInstance {
     pub async fn apply_restore_operation(&self, operation: [u8; 16]) -> DbResult<RepoIdentity> {
         let permit = self
             .core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .admit()
             .await
@@ -324,12 +365,19 @@ impl RepoInstance {
         permit: &RepoWritePermit,
     ) -> DbResult<RepoIdentity> {
         self.core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .debug_check_permit(permit);
-        let _guard = self.core.durability_handle.marker_write_mutex.lock().await;
+        let _guard = self
+            .core
+            .durability_handle()
+            .marker_write_mutex
+            .lock()
+            .await;
         let store = self.tx_info_store().await?;
-        RepoIdentity::bump(&store, Some(operation)).await
+        let bumped = RepoIdentity::bump(&store, Some(operation)).await;
+        self.write_domain().forget_dictionary_incarnation();
+        bumped
     }
 
     /// Safe only with a persisted destination row; source registration is switched after the write.
@@ -354,7 +402,26 @@ impl RepoInstance {
         F: FnOnce(TableConfig) -> Fut,
         Fut: Future<Output = RenamePersistOutcome>,
     {
-        self.rename_table_transition(from, to, persist).await
+        let destination = super::table_store::new_table_store_id();
+        self.rename_table_transition(from, to, destination, persist)
+            .await
+    }
+
+    /// [`rename_table_stores_with`](Self::rename_table_stores_with) into the
+    /// stores of `destination`, so a caller can name them beforehand.
+    pub async fn rename_table_stores_into<F, Fut>(
+        &self,
+        from: &str,
+        to: &str,
+        destination: RecordId,
+        persist: F,
+    ) -> DbResult<bool>
+    where
+        F: FnOnce(TableConfig) -> Fut,
+        Fut: Future<Output = RenamePersistOutcome>,
+    {
+        self.rename_table_transition(from, to, destination, persist)
+            .await
     }
 
     /// Reconcile an already-recorded table rename.
@@ -376,7 +443,7 @@ impl RepoInstance {
     {
         let permit = self
             .core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .admit()
             .await
@@ -388,7 +455,7 @@ impl RepoInstance {
             ));
         }
         let (source, destination, destination_identity_matches) =
-            self.core.catalog.config_pair_matches(from, to, &config);
+            self.core.catalog().config_pair_matches(from, to, &config);
         let source_matches = source
             .as_ref()
             .is_some_and(|source| source.store_id.as_ref() == expected_source_id);
@@ -459,6 +526,7 @@ impl RepoInstance {
         &self,
         from: &str,
         to: &str,
+        destination: RecordId,
         persist: F,
     ) -> DbResult<bool>
     where
@@ -467,16 +535,16 @@ impl RepoInstance {
     {
         let permit = self
             .core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .admit()
             .await
             .map_err(|error| DbError::Internal(error.to_string()))?;
         self.check_rename_pair(from, to)?;
-        if !self.core.catalog.has_table(from) {
+        if !self.core.catalog().has_table(from) {
             return Ok(false);
         }
-        if self.core.catalog.has_table(to) {
+        if self.core.catalog().has_table(to) {
             return Err(DbError::Validation(format!("Table '{to}' already exists")));
         }
         let pair = self.take_rename_fence(from, to);
@@ -504,7 +572,7 @@ impl RepoInstance {
             });
         }
         let config = match self
-            .prepare_table_rename_admitted(from, to, &permit, attempt.freeze()?)
+            .prepare_table_rename_admitted(from, (to, destination), &permit, attempt.freeze()?)
             .await
         {
             Ok(Some(config)) => config,
@@ -554,7 +622,7 @@ impl RepoInstance {
         permit: &RepoWritePermit,
     ) -> DbResult<bool> {
         self.core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .debug_check_permit(permit);
         // F-68 (#895) cluster D / task #124 diagnostic instrumentation:
@@ -562,10 +630,10 @@ impl RepoInstance {
         let rts_started = std::time::Instant::now();
         log::debug!("rename_table_stores: enter from={from} to={to}");
         self.check_rename_pair(from, to)?;
-        if !self.core.catalog.has_table(from) {
+        if !self.core.catalog().has_table(from) {
             return Ok(false);
         }
-        if self.core.catalog.has_table(to) {
+        if self.core.catalog().has_table(to) {
             return Err(DbError::Validation(format!("Table '{to}' already exists")));
         }
         self.check_table_rename_fence(from)?;
@@ -573,8 +641,9 @@ impl RepoInstance {
         let source = self.core.get_table_admitted_unfenced(from, permit).await?;
         let freeze = RenameFreeze::begin(source, permit).await?;
         freeze.await_visible(self, from).await?;
+        let destination = super::table_store::new_table_store_id();
         let config = match self
-            .prepare_table_rename_admitted(from, to, permit, &freeze)
+            .prepare_table_rename_admitted(from, (to, destination), permit, &freeze)
             .await
         {
             Ok(Some(config)) => config,
@@ -606,18 +675,18 @@ impl RepoInstance {
     pub(crate) async fn prepare_table_rename_admitted(
         &self,
         from: &str,
-        to: &str,
+        (to, destination): (&str, RecordId),
         permit: &RepoWritePermit,
         freeze: &RenameFreeze,
     ) -> DbResult<Option<TableConfig>> {
         self.core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .debug_check_permit(permit);
-        let Some(config) = self.core.catalog.table_config(from) else {
+        let Some(config) = self.core.catalog().table_config(from) else {
             return Ok(None);
         };
-        if self.core.catalog.has_table(to) {
+        if self.core.catalog().has_table(to) {
             return Err(DbError::Validation(format!("Table '{to}' already exists")));
         }
         // 0. Force-drain the source table's MVCC overlay into
@@ -634,7 +703,7 @@ impl RepoInstance {
         // and the drainer's `iter_sync` over this map parks its thread on it,
         // so holding it across the awaits below wedges a current-thread
         // runtime (#589 class).
-        if let Some(mvcc) = self.core.catalog.mvcc_for_table(from) {
+        if let Some(mvcc) = self.core.catalog().mvcc_for_table(from) {
             // F-68 (#895) cluster D / task #124: timestamped before/after
             // around `drain_to_history` — this synchronously walks the overlay
             // and writes each drained version to `__history__`, the one
@@ -648,28 +717,29 @@ impl RepoInstance {
             );
         }
         freeze.source().counter().persist_admitted(permit).await?;
-        let config = self.copy_table_stores_for_rename(from, to, config).await?;
+        let config = self
+            .copy_table_stores_for_rename(from, (to, destination), config)
+            .await?;
         Ok(Some(config))
     }
 
     async fn copy_table_stores_for_rename(
         &self,
         from: &str,
-        to: &str,
+        (to, destination): (&str, RecordId),
         old_config: TableConfig,
     ) -> DbResult<TableConfig> {
         let source_names =
             super::table_store::table_store_names(from, old_config.store_id.as_ref());
-        let fresh_id = super::table_store::new_table_store_id();
         let new_config = TableConfig {
             name: to.into(),
             enable_indexes: old_config.enable_indexes,
-            store_id: Some(fresh_id),
+            store_id: Some(destination),
         };
         new_config.validate_store_name()?;
         let destination_names =
             super::table_store::table_store_names(to, new_config.store_id.as_ref());
-        let existing = self.core.repo.stores_list().await?;
+        let existing = self.core.repo().stores_list().await?;
         if existing.iter().any(|name| {
             [
                 destination_names.data.as_str(),
@@ -683,19 +753,19 @@ impl RepoInstance {
             )));
         }
         super::table_store::copy_table_store(
-            &self.core.repo,
+            self.core.repo(),
             &source_names.data,
             &destination_names.data,
         )
         .await?;
         super::table_store::copy_table_store(
-            &self.core.repo,
+            self.core.repo(),
             &source_names.info,
             &destination_names.info,
         )
         .await?;
         super::table_store::copy_table_store(
-            &self.core.repo,
+            self.core.repo(),
             &source_names.history,
             &destination_names.history,
         )
@@ -711,7 +781,7 @@ impl RepoInstance {
         permit: &RepoWritePermit,
     ) -> DbResult<()> {
         self.core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .debug_check_permit(permit);
         let to = config.name.clone();
@@ -720,10 +790,10 @@ impl RepoInstance {
                 "rename source and destination must differ".into(),
             ));
         }
-        if self.core.catalog.has_table(&to) {
+        if self.core.catalog().has_table(&to) {
             return Err(DbError::Validation(format!("Table '{to}' already exists")));
         }
-        if !self.core.catalog.has_table(from) {
+        if !self.core.catalog().has_table(from) {
             return Err(DbError::NotFound(format!("Table '{from}' not found")));
         }
         self.remove_table(from, permit);

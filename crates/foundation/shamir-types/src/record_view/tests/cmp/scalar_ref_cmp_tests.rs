@@ -258,17 +258,15 @@ fn bin_vs_mismatched_family_returns_none() {
 
 /// Mirror pin for the `InnerValue`-shaped comparison: the numeric_eq
 /// predicate itself is defined over `ScalarRef × QueryValue`; this pins the
-/// `scalar_ref_cmp` ordering: F64↔Big keeps the accepted lossy fallback
-/// while FK equality moved to the exact predicate — an Int field
-/// and a Big FK value beyond 2^53 stay equal in the equality predicate even
-/// though the F64↔Big ORDERING keeps the accepted f64 fallback.
+/// F64↔Big ordering is exact, like the sorted index and ORDER BY (#2479):
+/// `f64(2^53 + 1)` is `2^53`, which is below the Big `2^53 + 1`.
 #[test]
-fn rv_funclib_5fa455f7_scalar_ref_cmp_int_big_ordering_stays_lossy() {
+fn rv_funclib_5fa455f7_scalar_ref_cmp_f64_big_ordering_is_exact() {
     let i = 9007199254740993i64; // 2^53 + 1
-                                 // ORDERING: F64↔Big lossy fallback unchanged (rounds to f64(2^53)).
+                                 // ORDERING: the float rounded down to 2^53.
     assert_eq!(
         scalar_ref_cmp(ScalarRef::F64(i as f64), &InnerValue::Big(BigInt::from(i))),
-        Some(Ordering::Equal)
+        Some(Ordering::Less)
     );
     // EQUALITY (what FK matching now uses): exact.
     assert!(scalar_ref_numeric_eq(

@@ -49,7 +49,11 @@ export function createDb(
   return op;
 }
 
-/** Create a table in a repository. */
+/**
+ * Create a table in a repository. Rules in `schema` are in force from the
+ * table's creation: it appears with them or not at all. A new table has no
+ * index, so `unique` and a self-referencing `foreign_key` are refused.
+ */
 export function createTable(
   name: string,
   opts?: {

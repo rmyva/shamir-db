@@ -10,3 +10,4 @@ mod explain;
 mod versions;
 
 pub(in crate::shell) use command::MaintenanceCommand;
+pub(in crate::shell) use versions::database_id;

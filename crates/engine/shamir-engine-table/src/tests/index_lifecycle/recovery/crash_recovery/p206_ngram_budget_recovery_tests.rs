@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_builder::{ddl, filter as qf, Query};
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::FieldId;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
 use shamir_types::types::common::new_map;
@@ -31,11 +33,14 @@ async fn p206_ngram_budget_recovery_and_repair() {
         InnerValue::Str(format!("{} needle", "a".repeat(1_048_580))),
     );
     let rid = table.insert(&InnerValue::Map(row)).await.unwrap();
+    let scope =
+        LocalFieldDictionary::from_pairs([("body", FieldId::new(key.id()).unwrap())]).unwrap();
     let BatchOp::CreateIndex(op) = ddl::create_index("search", "docs")
         .field("body")
         .index_type("fts")
         .fts_tokenizer("ngram3")
-        .build()
+        .build(&scope)
+        .unwrap()
     else {
         panic!("expected CREATE INDEX")
     };
@@ -72,17 +77,18 @@ async fn p206_ngram_budget_recovery_and_repair() {
 
     // The scan fallback must not use the incomplete backend as an empty answer.
     let interner = table.interner().get().await.unwrap();
+    let scope = LocalFieldDictionary::from_pairs([(
+        "body",
+        FieldId::new(interner.get_ind("body").unwrap().id()).unwrap(),
+    )])
+    .unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    let result = table
-        .read(
-            &Query::from("docs")
-                .build()
-                .filter(qf::fts("body", "needle", "and")),
-            &ctx,
-        )
-        .await
-        .unwrap();
+    let query = Query::from("docs").build().unwrap();
+    let filter = qf::fts(&scope, "body", "needle", "and").unwrap();
+    let mut query = query;
+    query.r#where = Some(filter);
+    let result = table.read(&query, &ctx).await.unwrap();
     assert_eq!(result.records.len(), 1);
     drop(ctx);
     drop(backends);
@@ -131,13 +137,16 @@ async fn p206_nonbudget_backfill_error_propagates() {
     let key = interner.touch_ind("body").unwrap().into_key();
     table.interner().persist().await.unwrap();
     let mut row = new_map();
-    row.insert(key, InnerValue::Str("a".repeat(1_048_580)));
+    row.insert(key.clone(), InnerValue::Str("a".repeat(1_048_580)));
     let rid = table.insert(&InnerValue::Map(row)).await.unwrap();
+    let scope =
+        LocalFieldDictionary::from_pairs([("body", FieldId::new(key.id()).unwrap())]).unwrap();
     let BatchOp::CreateIndex(op) = ddl::create_index("search", "docs")
         .field("body")
         .index_type("fts")
         .fts_tokenizer("ngram3")
-        .build()
+        .build(&scope)
+        .unwrap()
     else {
         panic!("expected CREATE INDEX")
     };

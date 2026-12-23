@@ -11,10 +11,15 @@ use crate::{DbError, DbResult};
 
 use super::super::ShamirDb;
 
+/// The metadata of a live name whose catalogue row is missing.
+fn unpublished_meta() -> ResourceMeta {
+    ResourceMeta::owned_enforced(Actor::System)
+}
+
 /// Second-layer guard: decode `ResourceMeta` only from a `Map` record; a
 /// non-map row reaching this point (catalogue corruption that slipped past
 /// the read-level guards) is an Internal error, never default-open meta.
-fn checked_meta(record: &QueryValue, kind: &str) -> DbResult<ResourceMeta> {
+pub(super) fn checked_meta(record: &QueryValue, kind: &str) -> DbResult<ResourceMeta> {
     match record {
         QueryValue::Map(_) => Ok(ResourceMeta::from_record(record)),
         _ => Err(DbError::Internal(format!(
@@ -41,6 +46,39 @@ impl ShamirDb {
             })?;
         meta.inject_into(&mut record);
         self.system_store.save_table_meta(&record).await
+    }
+
+    /// Whether `table` is live without the catalogue row its creation writes:
+    /// between the two, or after a rename moved the row. Such a name is closed,
+    /// not open. Only the catalogue's creations mint a store id; a table
+    /// without one is closed only while a rename holds it frozen.
+    fn table_awaits_row(&self, db: &str, store: &str, table: &str) -> bool {
+        let Some(repo) = self.get_db(db).and_then(|db| db.get_repo(store)) else {
+            return false;
+        };
+        repo.table_config(table).is_some_and(|config| {
+            config.store_id.is_some()
+                || repo
+                    .core()
+                    .catalog()
+                    .initialized_table(table)
+                    .is_some_and(|open| open.needs_write_barrier())
+        })
+    }
+
+    /// The same for a repository being renamed or a migration destination. One
+    /// registered through the engine API (tables, none with a store id) never
+    /// had a row and stays open.
+    fn repo_awaits_row(&self, db: &str, store: &str) -> bool {
+        let Some(repo) = self.get_db(db).and_then(|db| db.get_repo(store)) else {
+            return false;
+        };
+        let tables = repo.list_table_names();
+        tables.is_empty()
+            || tables.iter().any(|table| {
+                repo.table_config(table)
+                    .is_some_and(|config| config.store_id.is_some())
+            })
     }
 
     // ========================================================================
@@ -99,6 +137,7 @@ impl ShamirDb {
             ResourcePathRef::Store { db, store } => {
                 match self.system_store.load_repository(db, store).await {
                     Ok(Some(r)) => checked_meta(&r, "repository"),
+                    Ok(None) if self.repo_awaits_row(db, store) => Ok(unpublished_meta()),
                     Ok(None) => Ok(ResourceMeta::default()), // genuinely absent — still open by design
                     Err(e) => {
                         log::warn!(
@@ -114,6 +153,7 @@ impl ShamirDb {
             ResourcePathRef::Table { db, store, table } => {
                 match self.system_store.load_table_record(db, store, table).await {
                     Ok(Some(r)) => checked_meta(&r, "table"),
+                    Ok(None) if self.table_awaits_row(db, store, table) => Ok(unpublished_meta()),
                     Ok(None) => Ok(ResourceMeta::default()), // genuinely absent — still open by design
                     Err(e) => {
                         log::warn!(
@@ -227,17 +267,16 @@ impl ShamirDb {
                 }
             },
             // WasmCompiler — persisted meta, settings key "wasm_compiler_meta".
-            // Absent key -> System-owned, 0o755 (task #607 — user's explicit
-            // directive: POSIX-style mode gate, not an OS sandbox). Distinct
-            // from Root's default (0o751, task #615/#620) — WasmCompiler's
-            // open-Other default is intentional and out of scope here.
+            // Absent key -> System-owned, 0o700: compiling source runs a host
+            // process, so only a superuser until an administrator opens it.
+            // A stored entry is honoured as written, whatever its mode.
             ResourcePathRef::WasmCompiler => {
                 match self.system_store.load_setting("wasm_compiler_meta").await {
                     Ok(Some(v)) => Ok(ResourceMeta::from_record(&v)),
                     Ok(None) => Ok(ResourceMeta {
                         owner: Actor::System,
                         group: None,
-                        mode: 0o755,
+                        mode: 0o700,
                     }),
                     Err(e) => {
                         log::warn!(

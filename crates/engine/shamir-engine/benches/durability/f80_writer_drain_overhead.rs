@@ -51,7 +51,7 @@
 //! instruction), confirming that cost stays flat.
 //!
 //! Run:
-//!   CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine --bench f80_writer_drain_overhead
+//!   CARGO_TARGET_DIR=../.cargo-target-bench cargo bench -p shamir-engine --bench f80_writer_drain_overhead
 //!   (calibrate first: ... -- --calibrate 4)
 
 use std::hint::black_box;

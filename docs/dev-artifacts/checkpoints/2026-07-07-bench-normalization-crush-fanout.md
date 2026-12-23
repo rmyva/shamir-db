@@ -5,7 +5,7 @@
 This session continued a long bench-tooling effort (see the earlier checkpoint
 `2026-07-07-bench-scale-tool-migration.md` for the morning's work: migrating
 all 47 workspace bench targets from Criterion to `bench-scale-tool`, a
-fixed-iteration harness in a sibling repo `D:/dev/rust/bench-scale-tool`).
+fixed-iteration harness in a sibling repo `$DEV/bench-scale-tool`).
 
 Today's session, after that migration was committed, focused on making the
 whole bench suite actually *fast* and *correct*. We chased a real problem the
@@ -212,7 +212,7 @@ themselves).
   compatibility (a `.sh` script needs Git Bash).
 - **Rejected** (for now, explicitly deferred) chasing down whether Windows
   Defender real-time scanning contributes measurable per-binary first-exec
-  overhead — the user confirmed `D:\dev` is already in the Defender
+  overhead — the user confirmed the development drive folder is already in the Defender
   exclusion list, closing that line of investigation.
 
 ## Open questions

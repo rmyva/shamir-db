@@ -8,13 +8,58 @@ use shamir_query_types::filter::{Filter, FilterValue};
 
 use crate::subscriptions::filter_eval::{filter_matches_bytes, filter_matches_inner};
 
-/// Build an `InnerValue::Map` from flat key-value pairs, serialize it to
-/// bytes, and return `(bytes, InnerValue, Arc<InternerReadView>)`.
-fn make_record(fields: &[(&str, InnerValue)]) -> (Vec<u8>, InnerValue, Arc<InternerReadView>) {
+// Build an `InnerValue::Map` from flat key-value pairs, serialize it to
+// bytes, and return `(bytes, InnerValue, Arc<InternerReadView>)`.
+
+// Deterministic test-local field-id space: within one test (one thread) the
+// same name always maps to the same numeric id, shared by the filter
+// targets and the record keys.
+thread_local! {
+    static FIELD_IDS: std::cell::RefCell<shamir_collections::TMap<String, u64>> =
+        std::cell::RefCell::new(shamir_collections::TMap::default());
+}
+
+fn field_id(name: &str) -> u64 {
+    FIELD_IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        if let Some(id) = ids.get(name) {
+            return *id;
+        }
+        let id = ids.len() as u64 + 1;
+        ids.insert(name.to_string(), id);
+        id
+    })
+}
+
+/// Build a `FieldTarget::Source` id path from textual test names.
+fn target(path: &[&str]) -> shamir_query_types::read::FieldTarget {
+    let segments = path
+        .iter()
+        .map(|name| shamir_query_types::read::FieldId::new(field_id(name)).expect("nonzero id"))
+        .collect();
+    shamir_query_types::read::FieldTarget::Source(
+        shamir_query_types::read::IdPath::new(segments).expect("nonempty path"),
+    )
+}
+
+/// A record interner whose ids mirror the test-local field-id space: names
+/// are touched in ascending field-id order.
+fn record_interner(names_in_id_order: &[&str]) -> Interner {
     let interner = Interner::new();
+    for name in names_in_id_order {
+        interner.touch_ind(name).expect("intern field");
+    }
+    interner
+}
+
+fn make_record(fields: &[(&str, InnerValue)]) -> (Vec<u8>, InnerValue, Arc<InternerReadView>) {
+    let mut order: Vec<(u64, &str)> = fields.iter().map(|(f, _)| (field_id(f), *f)).collect();
+    order.sort_by_key(|(id, _)| *id);
+    let names: Vec<&str> = order.iter().map(|(_, n)| *n).collect();
+    let interner = record_interner(&names);
     let mut map: TMap<_, InnerValue> = TMap::default();
     for (field, val) in fields {
-        let key = interner.touch_ind(*field).expect("intern field").into_key();
+        let key = shamir_db::core::interner::InternerKey::new(field_id(field));
         map.insert(key, val.clone());
     }
     let inner = InnerValue::Map(map);
@@ -26,7 +71,7 @@ fn make_record(fields: &[(&str, InnerValue)]) -> (Vec<u8>, InnerValue, Arc<Inter
 #[test]
 fn filter_matches_bytes_eq() {
     let filter = Filter::Eq {
-        field: vec!["name".to_string()],
+        field: target(&["name"]),
         value: FilterValue::String("alice".to_string()),
     };
     let (yes_bytes, _, cell) = make_record(&[("name", InnerValue::Str("alice".to_string()))]);
@@ -40,11 +85,11 @@ fn filter_matches_bytes_and() {
     let filter = Filter::And {
         filters: vec![
             Filter::Eq {
-                field: vec!["status".to_string()],
+                field: target(&["status"]),
                 value: FilterValue::String("active".to_string()),
             },
             Filter::Gt {
-                field: vec!["age".to_string()],
+                field: target(&["age"]),
                 value: FilterValue::Int(18),
             },
         ],
@@ -64,38 +109,31 @@ fn filter_matches_bytes_and() {
 #[test]
 fn filter_matches_bytes_nested_field() {
     let filter = Filter::Eq {
-        field: vec!["address".to_string(), "city".to_string()],
+        field: target(&["address", "city"]),
         value: FilterValue::String("Jerusalem".to_string()),
     };
 
-    // Build inner city map, then outer address map
-    let (yes_bytes, _, cell_yes) = {
-        let interner = Interner::new();
-        let city_key = interner.touch_ind("city").unwrap().into_key();
-        let addr_key = interner.touch_ind("address").unwrap().into_key();
+    // Nested record keyed through the SAME test-local field-id space as the
+    // filter target (`target` runs first, pinning address/city ids).
+    let build = |city: &str| {
+        let interner = record_interner(&["address", "city"]);
         let mut city_map: TMap<_, InnerValue> = TMap::default();
-        city_map.insert(city_key, InnerValue::Str("Jerusalem".to_string()));
+        city_map.insert(
+            shamir_db::core::interner::InternerKey::new(field_id("city")),
+            InnerValue::Str(city.to_string()),
+        );
         let mut root_map: TMap<_, InnerValue> = TMap::default();
-        root_map.insert(addr_key, InnerValue::Map(city_map));
+        root_map.insert(
+            shamir_db::core::interner::InternerKey::new(field_id("address")),
+            InnerValue::Map(city_map),
+        );
         let inner = InnerValue::Map(root_map);
-        let bytes = Vec::from(inner.to_bytes().unwrap().as_ref());
+        let bytes = Vec::from(inner.to_bytes().expect("serialize").as_ref());
         let cell = Arc::new(InternerReadView::from_interner_for_test(interner));
         (bytes, inner, cell)
     };
-
-    let (no_bytes, _, cell_no) = {
-        let interner = Interner::new();
-        let city_key = interner.touch_ind("city").unwrap().into_key();
-        let addr_key = interner.touch_ind("address").unwrap().into_key();
-        let mut city_map: TMap<_, InnerValue> = TMap::default();
-        city_map.insert(city_key, InnerValue::Str("Tel Aviv".to_string()));
-        let mut root_map: TMap<_, InnerValue> = TMap::default();
-        root_map.insert(addr_key, InnerValue::Map(city_map));
-        let inner = InnerValue::Map(root_map);
-        let bytes = Vec::from(inner.to_bytes().unwrap().as_ref());
-        let cell = Arc::new(InternerReadView::from_interner_for_test(interner));
-        (bytes, inner, cell)
-    };
+    let (yes_bytes, _, cell_yes) = build("Jerusalem");
+    let (no_bytes, _, cell_no) = build("Tel Aviv");
 
     assert!(filter_matches_bytes(&filter, &yes_bytes, &cell_yes));
     assert!(!filter_matches_bytes(&filter, &no_bytes, &cell_no));
@@ -106,7 +144,7 @@ fn filter_matches_bytes_nested_field() {
 #[test]
 fn filter_matches_inner_eq() {
     let filter = Filter::Eq {
-        field: vec!["name".to_string()],
+        field: target(&["name"]),
         value: FilterValue::String("alice".to_string()),
     };
     let (_, yes, cell) = make_record(&[("name", InnerValue::Str("alice".to_string()))]);
@@ -120,11 +158,11 @@ fn filter_matches_inner_and() {
     let filter = Filter::And {
         filters: vec![
             Filter::Eq {
-                field: vec!["status".to_string()],
+                field: target(&["status"]),
                 value: FilterValue::String("active".to_string()),
             },
             Filter::Gt {
-                field: vec!["age".to_string()],
+                field: target(&["age"]),
                 value: FilterValue::Int(18),
             },
         ],

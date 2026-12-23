@@ -95,8 +95,10 @@
 //! are collected or the fetch stops growing (true end of data).
 
 mod budget;
+mod error_code;
 mod fetch;
 mod handlers;
 mod keyset;
 
 pub(super) use budget::error_response;
+pub(super) use error_code::error_code;

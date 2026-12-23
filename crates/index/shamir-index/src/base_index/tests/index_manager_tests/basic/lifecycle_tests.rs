@@ -5,6 +5,7 @@ use crate::base_index::index_manager::IndexManager;
 use crate::base_index::tests::index_manager_tests::helpers::{
     create_manager, create_nested_value, create_test_value,
 };
+use bytes::Bytes;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::types::record_id::RecordId;
@@ -31,11 +32,8 @@ async fn test_has_indexes_true_after_load() {
     let index_def = IndexDefinition::new(1001, vec![IndexInfoItem::new(vec![1])]);
     let indexes = IndexInfo::from_definitions(vec![index_def]);
     let indexes_key = RecordId::system("indexes").to_bytes();
-    let bytes = bincode::serialize(&indexes).unwrap();
-    info_store
-        .set(indexes_key.into(), bytes.into())
-        .await
-        .unwrap();
+    let bytes = indexes.encode_bytes().unwrap();
+    info_store.set(indexes_key.into(), bytes).await.unwrap();
 
     let manager = IndexManager::new(data_store, info_store).await.unwrap();
 
@@ -51,9 +49,9 @@ async fn test_has_unique_indexes_true_after_load() {
     let index_def = IndexDefinition::new(1002, vec![IndexInfoItem::new(vec![1])]);
     let indexes = IndexInfo::from_definitions(vec![index_def]);
     let indexes_unique_key = RecordId::system("indexes_unique").to_bytes();
-    let bytes = bincode::serialize(&indexes).unwrap();
+    let bytes = indexes.encode_bytes().unwrap();
     info_store
-        .set(indexes_unique_key.into(), bytes.into())
+        .set(indexes_unique_key.into(), bytes)
         .await
         .unwrap();
 
@@ -107,6 +105,48 @@ async fn test_multiple_clones_share_state() {
     assert!(clone1.has_indexes());
     assert!(clone2.has_indexes());
     assert!(clone3.has_indexes());
+}
+
+#[tokio::test]
+async fn backfill_aborts_on_trailing_bytes_after_valid_msgpack() {
+    // Trailing-bytes lane #2203: a stored record whose value is valid
+    // MessagePack followed by ONE trailing byte must fail the
+    // `create_index` backfill with a typed `DbError::Codec` — the index must
+    // NOT be reported successfully created over a torn write.
+    let (data_store, _info_store, manager) = create_manager();
+
+    let good_value = create_test_value(&[(1, InnerValue::Str("Alice".to_string()))]);
+    let mut torn = good_value.to_bytes().unwrap().to_vec();
+    torn.push(0xAB); // exactly one trailing byte after a valid encoding
+    data_store
+        .set(RecordId::new().to_bytes().into(), Bytes::from(torn))
+        .await
+        .unwrap();
+
+    let index_def = IndexDefinition::new(1001, vec![IndexInfoItem::new(vec![1])]);
+    let result = manager.create_index(index_def).await;
+
+    assert!(
+        result.is_err(),
+        "trailing byte after a valid MessagePack record must abort the backfill, got {result:?}"
+    );
+    assert!(
+        matches!(
+            result.unwrap_err(),
+            shamir_storage::error::DbError::Codec(_)
+        ),
+        "expected a typed Codec error for the trailing-byte record"
+    );
+    assert_eq!(
+        manager.get_index_definition(1001).map(|d| d.state),
+        Some(crate::state::IndexState::Building)
+    );
+    assert!(
+        !manager
+            .iter_indexes_ready()
+            .any(|d| d.name_interned == 1001),
+        "failed backfill must remain invisible to planner-ready iteration"
+    );
 }
 
 // ============================================================================

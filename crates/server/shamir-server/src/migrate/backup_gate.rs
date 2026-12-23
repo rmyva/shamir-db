@@ -13,6 +13,12 @@ use shamir_sync::format_stamp::{decode, FormatStamp, STAMP_FILE_NAME};
 /// `migrate` modules consume it; `pub(super)` is as wide as it needs to be.
 pub(super) type VerifySnapshot = fn(&Path) -> Result<ManifestVerifyReport, BackupError>;
 
+/// Program-wide cap on one raw manifest read, mirroring `MAX_MANIFEST` of
+/// `boot::config::diagnostics::backup_online::schedule::retention_pass`
+/// (not visible at this depth). Enforced before the read so an oversized
+/// manifest is refused, never read into memory.
+const MAX_MANIFEST_BYTES: u64 = 16 << 20;
+
 /// Successful evidence from a verified, fresh, nonempty pre-migration backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BackupEvidence {
@@ -40,6 +46,15 @@ pub(crate) fn assess_backup(
         error => error.to_string(),
     })?;
     let manifest_path = backup_dir.join(MANIFEST_FILE_NAME);
+    let manifest_size = fs::metadata(&manifest_path)
+        .map_err(|error| format!("read {}: {error}", manifest_path.display()))?
+        .len();
+    if manifest_size > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "manifest.json is {} bytes, above the 16 MiB program-wide manifest cap",
+            manifest_size
+        ));
+    }
     let manifest_bytes = fs::read(&manifest_path)
         .map_err(|error| format!("read {}: {error}", manifest_path.display()))?;
     let manifest: Manifest = serde_json::from_slice(&manifest_bytes)

@@ -21,6 +21,8 @@ fn every_limit_clamps_oversized_values_to_its_hard_ceiling() {
         max_ir_nodes_per_function: usize::MAX,
         max_ir_nodes: usize::MAX,
         max_call_chain: usize::MAX,
+        max_recursive_frame_bytes: usize::MAX,
+        max_stack_bytes: usize::MAX,
         compile_fuel: u64::MAX,
     }
     .clamped()
@@ -46,6 +48,8 @@ fn every_limit_clamps_oversized_values_to_its_hard_ceiling() {
             max_ir_nodes_per_function: 500_000,
             max_ir_nodes: 200_000,
             max_call_chain: 64,
+            max_recursive_frame_bytes: 2_048,
+            max_stack_bytes: 458_752,
             compile_fuel: 20_000_000,
         }
     );
@@ -147,6 +151,14 @@ fn each_limit_field_rejects_zero_in_production_configuration() {
             ..defaults
         },
         CompileLimits {
+            max_recursive_frame_bytes: 0,
+            ..defaults
+        },
+        CompileLimits {
+            max_stack_bytes: 0,
+            ..defaults
+        },
+        CompileLimits {
             compile_fuel: 0,
             ..defaults
         },
@@ -159,4 +171,10 @@ fn each_limit_field_rejects_zero_in_production_configuration() {
             assert!(result.is_ok());
         }
     }
+}
+
+#[test]
+fn recursion_is_on_by_default_with_a_positive_frame_ceiling() {
+    assert!(crate::api::CompileOptions::default().allow_recursion);
+    assert_eq!(CompileLimits::default().max_recursive_frame_bytes, 2_048);
 }

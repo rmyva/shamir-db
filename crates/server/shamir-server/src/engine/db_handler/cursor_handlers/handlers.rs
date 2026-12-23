@@ -3,6 +3,7 @@
 use shamir_connect::server::session::Session;
 use shamir_db::query::batch::BatchError;
 use shamir_db::query::read::{At, Pagination, ReadQuery, Temporal};
+use shamir_query_types::read::ScopeTable;
 use shamir_query_types::wire::CursorId;
 use shamir_types::types::common::{new_map, TMap};
 
@@ -21,6 +22,7 @@ use super::keyset::{
 use crate::db_handler::cursor_support::{authorize_cursor_read, resolve_repo};
 use crate::db_handler::handler::{session_actor, DbResponse, ShamirDbHandler};
 use crate::db_handler::visibility_handlers::quarantine_cursor_error;
+use crate::engine::db_handler::repo_audit::enqueue_refused_read_audit;
 
 impl ShamirDbHandler {
     /// FG-5b CREATE — resolve the query's table, open an MVCC snapshot
@@ -33,12 +35,41 @@ impl ShamirDbHandler {
         db_name: &str,
         query: ReadQuery,
         page_size: u32,
+        scopes: Vec<ScopeTable>,
+    ) -> DbResponse {
+        let repo = query.from.repo.clone();
+        let table = query.from.table.clone();
+        let response = self
+            .create_cursor_inner(session, query_version, db_name, query, page_size, scopes)
+            .await;
+        if let (Some(audit), DbResponse::Error { fault }) = (&self.audit, &response) {
+            let (code, _) = crate::db_handler::db_fault_parts(fault);
+            drop(enqueue_refused_read_audit(
+                &self.cancel_refusal_audit,
+                audit,
+                session,
+                "create_cursor",
+                (db_name, &repo, &table),
+                &code,
+            ));
+        }
+        response
+    }
+
+    async fn create_cursor_inner(
+        &self,
+        session: &Session,
+        query_version: u32,
+        db_name: &str,
+        query: ReadQuery,
+        page_size: u32,
+        scopes: Vec<ScopeTable>,
     ) -> DbResponse {
         if let Err(e) = crate::version::check_query_lang(query_version) {
-            return DbResponse::Error {
-                code: "unsupported_query_version".into(),
-                message: e.to_string(),
-            };
+            return crate::db_handler::db_error_response(
+                "unsupported_query_version",
+                e.to_string(),
+            );
         }
 
         let repo_name = query.from.repo.clone();
@@ -68,6 +99,12 @@ impl ShamirDbHandler {
         let Some(authorized_config) = repo.table_config(&table_name) else {
             return error_response(&crate::db_handler::operator_state::table_unavailable_error());
         };
+        let dictionary = match crate::db_handler::cursor_support::validate_scope_fence(
+            &repo, &repo_name, &scopes,
+        ) {
+            Ok(incarnation) => incarnation,
+            Err(e) => return error_response(&e),
+        };
         let Some(authorized_registration) = repo.table_registration(&table_name) else {
             return error_response(&crate::db_handler::operator_state::table_unavailable_error());
         };
@@ -91,6 +128,14 @@ impl ShamirDbHandler {
         }
         if query.with_version {
             return error_response(&BatchError::CursorWithVersionNotSupported);
+        }
+        // Every page is an `AsOf` read, which has no plan to report.
+        if query.explain {
+            return error_response(&BatchError::query_coded(
+                "",
+                "validation",
+                "explain is not supported on a cursor",
+            ));
         }
 
         // S5c-X PR8b: quarantine is checked after target-dependent request
@@ -145,6 +190,11 @@ impl ShamirDbHandler {
                 "the authorized table registration changed during the request",
             ));
         }
+        if let Err(e) =
+            crate::db_handler::cursor_support::validate_scope_fence(&repo, &repo_name, &scopes)
+        {
+            return error_response(&e);
+        }
         let gate = match repo.tx_gate().await {
             Ok(g) => g,
             Err(e) => return error_response(&wrap_engine_err(e)),
@@ -182,10 +232,19 @@ impl ShamirDbHandler {
             tracing::warn!(?e, db = db_name, repo = %repo_name, "create_cursor: drain_all failed");
         }
 
-        let empty_refs: TMap<String, shamir_db::query::read::QueryResult> = new_map();
+        let empty_refs: TMap<
+            shamir_query_types::read::OpSlot,
+            shamir_db::query::read::QueryResult,
+        > = new_map();
         let ctx = match build_filter_context(&table, &empty_refs).await {
             Ok(c) => c,
             Err(e) => return error_response(&e),
+        };
+        let interner = match table.info_store_read_view().interner_read_view().await {
+            Ok(i) => i,
+            Err(e) => {
+                return error_response(&BatchError::query_coded("", "internal", e.to_string()))
+            }
         };
 
         // W-4 (#790, Wave D review): reserve the RI-15 upfront budget slice
@@ -364,7 +423,7 @@ impl ShamirDbHandler {
             match page
                 .records
                 .last()
-                .and_then(|r| order_by_field_value(&query, r))
+                .and_then(|r| order_by_field_value(&query, r, &interner))
             {
                 Some(last_value) => {
                     // CR-A4: how many rows in THIS page already share the
@@ -381,7 +440,7 @@ impl ShamirDbHandler {
                         .records
                         .iter()
                         .filter(|r| {
-                            order_by_field_value(&query, r)
+                            order_by_field_value(&query, r, &interner)
                                 .is_some_and(|v| same_boundary_value(&v, &last_value))
                         })
                         .count() as u64;
@@ -409,7 +468,7 @@ impl ShamirDbHandler {
             if has_more {
                 page.records
                     .last()
-                    .and_then(|r| order_by_field_value(&query, r))
+                    .and_then(|r| order_by_field_value(&query, r, &interner))
             } else {
                 None
             }
@@ -431,7 +490,7 @@ impl ShamirDbHandler {
         let cursor_id = self.next_cursor_id();
         let response = DbResponse::CursorPage {
             cursor_id: CursorId(cursor_id),
-            page,
+            page: Box::new(page),
             has_more,
         };
 
@@ -490,6 +549,8 @@ impl ShamirDbHandler {
         // construction so `CursorRegistry::register` mirrors it inside its
         // existing linearization point. Safe fields only — no bearer token,
         // prefix, query literal or row data ever enters `CursorActivity`.
+        .with_dictionary(dictionary)
+        .with_table(authorized_config.store_id, authorized_registration)
         .with_activity(CursorActivity {
             session_handle: session.activity_handle(),
             user_id: session.user_id,
@@ -514,6 +575,14 @@ impl ShamirDbHandler {
             cursor,
             self.cursor_limits.max_cursors_per_session as u32,
         ) {
+            // The session ended while the cursor was opening.
+            Ok(_) if session.is_ended() => {
+                drop(
+                    self.cursor_registry
+                        .remove_all_for_session(&session.session_id),
+                );
+                crate::db_handler::db_error_response("access_denied", "the session ended")
+            }
             Ok(_) => {
                 // `response` is now confirmed final — safe to stash.
                 if let Some(bytes) = bytes {
@@ -531,10 +600,9 @@ impl ShamirDbHandler {
                 // `RequestHandler::handle`, same as any other error response.
                 error_response(&BatchError::CursorLimitExceeded { limit })
             }
-            Err(_) => DbResponse::Error {
-                code: "cursor_error".into(),
-                message: "could not register cursor".into(),
-            },
+            Err(_) => {
+                crate::db_handler::db_error_response("cursor_error", "could not register cursor")
+            }
         }
     }
 }

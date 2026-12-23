@@ -1,7 +1,7 @@
-//! Model manifest: the low-level table, its config, and buffer configuration.
+//! Model manifest: the low-level table, its config, and persisted settings.
 
-pub mod buffer_config;
 pub mod names;
+pub mod settings;
 pub mod table;
 pub mod table_config;
 

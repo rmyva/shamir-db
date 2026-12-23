@@ -1,7 +1,7 @@
 //! The alert FAILURE inputs, on the real `/metrics` route: a forced failure
 //! followed by the repaired run.
 
-use std::fs;
+use std::time::Duration;
 
 use shamir_private_dir::create_private_dir;
 use shamir_test_diag::{try_install_global_tracing_ring, FlakeGuard};
@@ -15,7 +15,7 @@ use crate::sync::durability::backup::online::set_snapshot_name_base_seconds;
 
 use super::support::{
     await_outcome, metric_type, on_big_stack, optional_sample, sample, scheduled_config,
-    scrape_metrics, TerminalOutcome, BOUND, OUTER, SNAPSHOT_NAME_BASE, TICK, WATCHDOG,
+    scrape_metrics, TerminalOutcome, BOUND, OUTER, SNAPSHOT_NAME_BASE, TICK,
 };
 
 const ALERT_FAILURE_TEST: &str =
@@ -24,14 +24,14 @@ const ALERT_FAILURE_TEST: &str =
 #[test]
 fn live_alert_failure_streak_tracks_and_resets_on_the_real_metrics_route() {
     on_big_stack(|| async {
-        timeout(OUTER, run_alert_failure())
+        let guard = FlakeGuard::with_watchdog(ALERT_FAILURE_TEST, Duration::from_secs(170));
+        timeout(OUTER, run_alert_failure(&guard))
             .await
             .expect("live alert-failure acceptance timed out");
     });
 }
 
-async fn run_alert_failure() {
-    let guard = FlakeGuard::with_watchdog(ALERT_FAILURE_TEST, WATCHDOG);
+async fn run_alert_failure(guard: &FlakeGuard) {
     try_install_global_tracing_ring();
     set_snapshot_name_base_seconds(SNAPSHOT_NAME_BASE);
     let temp = tempfile::tempdir().expect("test root");
@@ -40,13 +40,6 @@ async fn run_alert_failure() {
     create_private_dir(&data_dir).expect("private data directory");
     create_private_dir(&backups).expect("private backup directory");
 
-    // Installed BEFORE the launch: run 1 is the forced failure. A top-level
-    // `manifest.json.tmp` DIRECTORY is materialised into the snapshot, so the
-    // manifest write fails.
-    let blocker = data_dir.join("manifest.json.tmp");
-    fs::create_dir(&blocker).expect("manifest blocker directory");
-    fs::write(blocker.join("blocker"), b"block").expect("manifest blocker");
-
     // Nextest gives this test its own process: the pre-run zero.
     assert_eq!(
         backup_metrics_snapshot().last_success_timestamp_seconds,
@@ -54,10 +47,16 @@ async fn run_alert_failure() {
         "a fresh test process must not have published a success yet"
     );
 
+    // Installed before the launcher starts the scheduled runner. Removing the
+    // canonical root forces that run to fail in preflight rather than copying
+    // the full data tree just to exercise the failure metric.
+    let failure_destination = backups.clone();
     let (send, mut receive) = mpsc::unbounded_channel::<TerminalOutcome>();
     let handle = ServerLauncher::new(scheduled_config(&data_dir, &backups, "1h", true, 2))
         .with_bootstrap(BootstrapMode::Skip)
         .launch_with_backup_test(move |resolved, registry, owner, shutdown| {
+            std::fs::remove_dir_all(&failure_destination)
+                .expect("remove scheduled destination before runner starts");
             let scheduler_shutdown = shutdown.child_token();
             spawn_for_test(
                 resolved,
@@ -68,20 +67,24 @@ async fn run_alert_failure() {
                 move |ok| {
                     let _ = send.send(ok);
                 },
+                || {},
             )
         })
         .await
         .expect("launch a real server with the scheduled worker");
-    guard.mark("server launched with a millisecond tick, manifest blocker installed");
+    guard.mark("server launched with scheduled preflight-failure fixture");
     let addr = handle
         .observability
         .as_ref()
         .expect("observability")
         .bound_addr;
 
+    guard.mark("waiting for forced scheduled failure outcome");
     await_outcome(&mut receive, false, "the forced scheduled failure").await;
     guard.mark("forced scheduled failure reported");
+    guard.mark("scraping metrics after forced failure");
     let failed_route = scrape_metrics(addr).await;
+    guard.mark("failure metrics scrape completed");
     let streak = sample(&failed_route, "shamir_backup_scheduled_failure_streak");
     assert!(
         streak >= 1,
@@ -100,12 +103,15 @@ async fn run_alert_failure() {
         "a failed copy must not export a duration series: {failed_route}"
     );
 
-    // The repair, then the streak must fall back to zero.
-    fs::remove_dir_all(&blocker).expect("manifest blocker removed");
-    guard.mark("manifest blocker removed");
+    guard.mark("failure metrics validated; restoring scheduled destination");
+    create_private_dir(&backups).expect("restore private backup directory");
+    guard.mark("private destination restored after preflight failure");
+    guard.mark("waiting for repaired scheduled success outcome");
     await_outcome(&mut receive, true, "the scheduled success after the repair").await;
     guard.mark("scheduled success after the repair reported");
+    guard.mark("scraping metrics after repaired success");
     let recovered_route = scrape_metrics(addr).await;
+    guard.mark("success metrics scrape completed");
     assert_eq!(
         sample(&recovered_route, "shamir_backup_scheduled_failure_streak"),
         0,
@@ -125,10 +131,11 @@ async fn run_alert_failure() {
          boot-seeded): {recovered_route}"
     );
 
+    guard.mark("scheduled success metrics validated; entering shutdown wait");
     let report = timeout(BOUND, handle.shutdown())
         .await
         .expect("shutdown must finish within the bound");
-    guard.mark("server stopped");
+    guard.mark("shutdown future completed; report available");
     assert!(
         report.is_clean(),
         "a server whose scheduled worker finished must shut down cleanly: {report:?}"

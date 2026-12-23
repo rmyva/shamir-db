@@ -2,7 +2,7 @@
 
 # V2.2 — startup-интеграция снапшота + fallback rebuild
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 2.2 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`
 > (фаза P2). Предыдущий лист V2.1 (коммит c80d99f9) дал кодек снапшота.
 

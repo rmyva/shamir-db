@@ -67,7 +67,7 @@ use std::sync::Arc;
 /// truncation included) rather than comparing strings directly.
 const ALLOWLIST: &[&str] = &[
     // MetaKey::BaseIndexIndexes / BaseIndexIndexesUnique / SortedIndexes /
-    // Validators / Internals / BufferConfig / Tables / Wal / Migrations
+    // Validators / Internals / BufferConfig / Retention / Tables / Wal / Migrations
     // / Indexes — static, hand-authored or admin-driven table
     // configuration. None of these are derived from row data, so they
     // are safe (and desirable) to survive a restart of a hybrid table.
@@ -78,6 +78,7 @@ const ALLOWLIST: &[&str] = &[
     // "_m.val" (`MetaKey::Validators`) is static table configuration;
     // binding metadata must remain available for existing-only reads.
     "_m.val",
+    "_m.ret",       // MetaKey::Retention — the table's history policy
     "buffer_confi", // MetaKey::BufferConfig, truncated from "buffer_config"
     "internals",
     "_m.tbl",
@@ -649,5 +650,19 @@ impl Store for MirroredStore {
     /// as honest capability metadata, not a mandatory gate.
     fn supports_atomic_transact(&self) -> bool {
         false
+    }
+
+    /// Forwarding only: `iter_range_stream` delegates the range bounds
+    /// unchanged to `primary`, so the capability is whatever the primary
+    /// backend natively provides (task #2200).
+    fn supports_native_range_scan(&self) -> bool {
+        self.primary.supports_native_range_scan()
+    }
+
+    /// Forwarding only: `iter_range_stream_reverse` delegates the range
+    /// bounds unchanged to `primary`, so the capability is whatever the
+    /// primary backend natively provides (task #2200).
+    fn supports_native_reverse_range_scan(&self) -> bool {
+        self.primary.supports_native_reverse_range_scan()
     }
 }

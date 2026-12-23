@@ -22,6 +22,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::ServerConfig;
 
 use zeroize::Zeroizing;
@@ -47,12 +51,78 @@ pub enum TlsError {
     Build(String),
 }
 
+/// Hard cap for one certificate/key file, checked before the read. A real PEM
+/// pair is a few KiB; anything larger is refused without reading it into
+/// memory. Local constant: the crate defines no shared tunable for this.
+const MAX_PEM_FILE_BYTES: u64 = 1024 * 1024;
+
 /// Result of the cert lifecycle: the loaded `ServerConfig` plus a marker
 /// telling the caller whether a new pair was generated (so the boot path
 /// can log a security-sensitive notice).
 pub struct LoadedTls {
     pub server_config: Arc<ServerConfig>,
     pub generated: bool,
+    /// DER of the served end-entity certificate.
+    pub leaf_certificate: Vec<u8>,
+}
+
+/// Reads and validates one PEM file: size cap before the read (so an
+/// attacker-chosen oversized file is never buffered), UTF-8 validation and
+/// BEGIN/END completeness with decodable base64 bodies after it. A hostile
+/// file content is a typed build refusal, not a raw I/O error.
+fn read_pem_file(path: &Path) -> Result<String, TlsError> {
+    let len = fs::metadata(path)?.len();
+    if len > MAX_PEM_FILE_BYTES {
+        return Err(TlsError::Build(format!(
+            "pem file size limit exceeded: {len} > {MAX_PEM_FILE_BYTES} bytes"
+        )));
+    }
+    let bytes = fs::read(path)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| TlsError::Build("pem file is not valid UTF-8".to_string()))?;
+    validate_pem_sections(&text)?;
+    Ok(text)
+}
+
+/// Refuses an unterminated `BEGIN` section and a section whose base64 body
+/// does not decode; bytes outside sections are ignored (PEM armor rules), so
+/// trailing data and CRLF endings stay accepted.
+fn validate_pem_sections(text: &str) -> Result<(), TlsError> {
+    let mut body = String::new();
+    let mut open = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(label) = line
+            .strip_prefix("-----BEGIN ")
+            .and_then(|l| l.strip_suffix("-----"))
+        {
+            if open {
+                return Err(TlsError::Build(format!(
+                    "pem section opened inside an open section: {label}"
+                )));
+            }
+            open = true;
+            body.clear();
+        } else if line.starts_with("-----END ") && line.ends_with("-----") {
+            if !open {
+                return Err(TlsError::Build(
+                    "pem END line without a matching BEGIN".to_string(),
+                ));
+            }
+            STANDARD
+                .decode(body.as_bytes())
+                .map_err(|_| TlsError::Build("pem section body is not valid base64".to_string()))?;
+            open = false;
+        } else if open {
+            body.push_str(line);
+        }
+    }
+    if open {
+        return Err(TlsError::Build(
+            "pem section is not terminated by an END line".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Load existing or generate a fresh PEM pair, then build the TLS 1.3
@@ -75,8 +145,8 @@ pub fn load_or_generate(
 
     let (cert_pem, key_pem, generated) = match (cert_exists, key_exists) {
         (true, true) => {
-            let cert = fs::read_to_string(cert_path)?;
-            let key = Zeroizing::new(fs::read_to_string(key_path)?);
+            let cert = read_pem_file(cert_path)?;
+            let key = Zeroizing::new(read_pem_file(key_path)?);
             (cert, key, false)
         }
         (false, false) => {
@@ -118,9 +188,14 @@ pub fn load_or_generate(
 
     let server_config = make_server_config_from_pem(&cert_pem, &key_pem)
         .map_err(|e| TlsError::Build(e.to_string()))?;
+    let leaf_certificate = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .next()
+        .and_then(Result::ok)
+        .ok_or_else(|| TlsError::Build("no certificate in the pem file".to_string()))?;
     Ok(LoadedTls {
         server_config,
         generated,
+        leaf_certificate: leaf_certificate.as_ref().to_vec(),
     })
 }
 

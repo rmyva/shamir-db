@@ -15,8 +15,14 @@
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
+use crate::record_names::record_field_names;
+use crate::record_util::record_doc;
+use crate::scope_util::field_scope;
 use shamir_query_builder::ddl;
 use shamir_query_builder::write::insert;
+use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::{BindingSlot, OpSlot};
 use shamir_types::mpack;
 use shamir_types::types::value::QueryValue;
 
@@ -58,31 +64,33 @@ async fn exec_set_schema(
     table: &str,
     rules: Vec<ddl::FieldBuilder>,
     expected_version: Option<u64>,
-) -> QueryValue {
-    let rules: Vec<_> = rules.into_iter().map(|b| b.build()).collect();
+    rule_fields: &[&str],
+) -> crate::record_names::SchemaMutationReceipt {
+    let scope = field_scope(db, db_name, "main", rule_fields).await;
+    let rules: Vec<_> = rules
+        .into_iter()
+        .map(|b| b.build(scope.resolver.as_ref()).expect("build field rule"))
+        .collect();
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     let mut builder = ddl::set_table_schema(table).rules(rules);
     if let Some(v) = expected_version {
         builder = builder.expected_version(v);
     }
     b.set_table_schema(alias, builder);
     let resp = db
-        .execute(
-            db_name,
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute(db_name, &b.try_build().expect("batch request encoding"))
         .await
         .expect("set_table_schema should succeed");
-    resp.results[alias].records[0].as_value().as_ref().clone()
+    crate::record_names::schema_mutation_receipt(&resp.results[&OpSlot(0)].records[0])
 }
 
-/// Field accessors on a response `QueryValue::Map`.
-fn r_bool(v: &QueryValue, k: &str) -> Option<bool> {
-    v.get(k).and_then(|x| x.as_bool())
+fn r_bool(receipt: &crate::record_names::SchemaMutationReceipt) -> Option<bool> {
+    crate::record_names::mutation_ok(receipt)
 }
-fn r_int(v: &QueryValue, k: &str) -> Option<i64> {
-    v.get(k).and_then(|x| x.as_i64())
+fn r_int(receipt: &crate::record_names::SchemaMutationReceipt) -> i64 {
+    receipt.schema_version as i64
 }
 
 /// Execute an insert into `table` (default repo "main") and return Ok/Err.
@@ -94,14 +102,18 @@ async fn try_insert(
 ) -> Result<(), String> {
     let mut b = Batch::new();
     b.id(1);
-    b.insert("ins", insert(table).row(record));
-    db.execute(
-        db_name,
-        &b.to_request_via_msgpack().expect("batch request encoding"),
+    let ins_scope = field_scope(db, db_name, "main", &record_field_names(&record)).await;
+    b.scopes([ins_scope.scope.clone()]);
+    b.try_insert(
+        "ins",
+        insert(table).row(record_doc(&record, ins_scope.resolver.as_ref())),
+        ins_scope.resolver.as_ref(),
     )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    .unwrap();
+    db.execute(db_name, &b.try_build().expect("batch request encoding"))
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -117,12 +129,9 @@ async fn ddl_set_table_schema_persists_and_validates() {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Set a schema: email required string, age int 0..=150.
     let result = exec_set_schema(
@@ -131,16 +140,17 @@ async fn ddl_set_table_schema_persists_and_validates() {
         "ss",
         "users",
         vec![
-            ddl::field(["email"]).string().max(255).required(),
+            ddl::field(["email"]).string().max_len(255).required(),
             ddl::field(["age"]).int().min(0).max(150),
         ],
         None,
+        &["email", "age"],
     )
     .await;
 
     // The response should include ok=true and schema_version=1.
-    assert_eq!(r_bool(&result, "ok"), Some(true));
-    assert_eq!(r_int(&result, "schema_version"), Some(1));
+    assert_eq!(r_bool(&result), Some(true));
+    assert_eq!(Some(r_int(&result)), Some(1));
 
     // Valid write — accepted.
     let ok = try_insert(
@@ -155,10 +165,7 @@ async fn ddl_set_table_schema_persists_and_validates() {
     // Invalid: missing required email.
     let bad = try_insert(&db, "testdb", "users", mpack!({"age": 25})).await;
     assert!(bad.is_err(), "missing required should be rejected");
-    assert!(
-        bad.unwrap_err().contains("missing_required"),
-        "error should mention missing_required"
-    );
+    crate::record_names::assert_validator_fault(&bad.unwrap_err(), 86);
 
     // Invalid: age out of range.
     let bad2 = try_insert(
@@ -169,7 +176,7 @@ async fn ddl_set_table_schema_persists_and_validates() {
     )
     .await;
     assert!(bad2.is_err(), "age > 150 should be rejected");
-    assert!(bad2.unwrap_err().contains("out_of_range"));
+    crate::record_names::assert_validator_fault(&bad2.unwrap_err(), 88);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -191,12 +198,9 @@ async fn ddl_schema_survives_reopen() {
         let mut b = Batch::new();
         b.id(1);
         b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
-        db.execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
-        .await
-        .unwrap();
+        db.execute("testdb", &b.try_build().expect("batch request encoding"))
+            .await
+            .unwrap();
 
         // Set schema: email required.
         let _ = exec_set_schema(
@@ -206,6 +210,7 @@ async fn ddl_schema_survives_reopen() {
             "users",
             vec![ddl::field(["email"]).string().required()],
             None,
+            &["email"],
         )
         .await;
 
@@ -232,10 +237,7 @@ async fn ddl_schema_survives_reopen() {
         bad.is_err(),
         "schema should survive reopen: missing email must still be rejected"
     );
-    assert!(
-        bad.unwrap_err().contains("missing_required"),
-        "error should mention missing_required after reopen"
-    );
+    crate::record_names::assert_validator_fault(&bad.unwrap_err(), 86);
 
     // A valid write should still succeed.
     let ok = try_insert(
@@ -260,12 +262,9 @@ async fn ddl_expected_version_conflict() {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // First set: version goes 0 → 1.
     let r1 = exec_set_schema(
@@ -275,24 +274,28 @@ async fn ddl_expected_version_conflict() {
         "users",
         vec![ddl::field(["email"]).string().required()],
         None,
+        &["email"],
     )
     .await;
-    assert_eq!(r_int(&r1, "schema_version"), Some(1));
+    assert_eq!(Some(r_int(&r1)), Some(1));
 
     // Stale expected_version=0 → conflict.
+    let scope = field_scope(&db, "testdb", "main", &["email"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.set_table_schema(
         "ss_stale",
         ddl::set_table_schema("users")
-            .rules(vec![ddl::field(["email"]).string().required().build()])
+            .rules(vec![ddl::field(["email"])
+                .string()
+                .required()
+                .build(scope.resolver.as_ref())
+                .expect("build field rule")])
             .expected_version(0),
     );
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await;
     assert!(resp.is_err(), "stale expected_version should error");
     let err = resp.unwrap_err().to_string();
@@ -312,9 +315,10 @@ async fn ddl_expected_version_conflict() {
             ddl::field(["age"]).int().min(0),
         ],
         Some(1),
+        &["email", "age"],
     )
     .await;
-    assert_eq!(r_int(&r2, "schema_version"), Some(2));
+    assert_eq!(Some(r_int(&r2)), Some(2));
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -329,12 +333,9 @@ async fn ddl_add_remove_get_schema() {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
-    db.execute(
-        "testdb",
-        &b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await
-    .unwrap();
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
 
     // Initial schema: email required.
     let _ = exec_set_schema(
@@ -344,27 +345,28 @@ async fn ddl_add_remove_get_schema() {
         "users",
         vec![ddl::field(["email"]).string().required()],
         None,
+        &["email"],
     )
     .await;
 
     // Add a rule: age int min 0.
+    let scope = field_scope(&db, "testdb", "main", &["age"]).await;
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.try_add_schema_rule(
         "ar",
         ddl::add_schema_rule("users").rule(ddl::field(["age"]).int().min(0).max(150)),
+        scope.resolver.as_ref(),
     )
     .unwrap();
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    let result = resp.results["ar"].records[0].as_value().as_ref().clone();
-    assert_eq!(r_bool(&result, "ok"), Some(true));
-    assert_eq!(r_int(&result, "schema_version"), Some(2));
+    let result = crate::record_names::schema_mutation_receipt(&resp.results[&OpSlot(0)].records[0]);
+    assert_eq!(r_bool(&result), Some(true));
+    assert_eq!(Some(r_int(&result)), Some(2));
 
     // Now age is required-ish: insert with age=-5 should fail.
     let neg_record = {
@@ -381,22 +383,24 @@ async fn ddl_add_remove_get_schema() {
     };
     let bad = try_insert(&db, "testdb", "users", neg_record).await;
     assert!(bad.is_err());
-    assert!(bad.unwrap_err().contains("out_of_range"));
+    crate::record_names::assert_validator_fault(&bad.unwrap_err(), 88);
 
     // Remove the age rule.
     let mut b = Batch::new();
     b.id(3);
-    b.remove_schema_rule("rr", ddl::remove_schema_rule("users", ["age"]));
+    b.remove_schema_rule(
+        "rr",
+        ddl::remove_schema_rule("users", ["age"])
+            .build(scope.resolver.as_ref())
+            .expect("build remove rule"),
+    );
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    let result = resp.results["rr"].records[0].as_value().as_ref().clone();
-    assert_eq!(r_bool(&result, "ok"), Some(true));
-    assert_eq!(r_bool(&result, "removed"), Some(true));
+    let result = crate::record_names::schema_mutation_receipt(&resp.results[&OpSlot(0)].records[0]);
+    assert_eq!(r_bool(&result), Some(true));
+    assert_eq!(crate::record_names::mutation_removed(&result), Some(true));
 
     // Now age=-5 should pass (rule removed).
     let neg_record = {
@@ -419,23 +423,22 @@ async fn ddl_add_remove_get_schema() {
     b.id(4);
     b.get_table_schema("gs", ddl::get_table_schema("users"));
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    let result = resp.results["gs"].records[0].as_value().as_ref().clone();
-    let schema = result.get("schema").and_then(|v| v.as_array()).unwrap();
+    let receipt = crate::record_names::schema_get_receipt(&resp.results[&OpSlot(0)].records[0]);
+    let schema = &receipt.schema;
     // Should have exactly 1 rule (email), age was removed.
-    let path_has = |r: &QueryValue, name: &str| {
-        r.get("path")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().any(|p| p.as_str() == Some(name)))
-            .unwrap_or(false)
+    let gs_scope = field_scope(&db, "testdb", "main", &["email", "age"]).await;
+    let path_has = |name: &str| {
+        let id = gs_scope
+            .resolver
+            .field(name)
+            .expect("fixture scope field id");
+        schema.iter().any(|r| r.path.segments().contains(&id))
     };
-    let has_email = schema.iter().any(|r| path_has(r, "email"));
-    let has_age = schema.iter().any(|r| path_has(r, "age"));
+    let has_email = path_has("email");
+    let has_age = path_has("age");
     assert!(has_email, "email rule should be present");
     assert!(!has_age, "age rule should have been removed");
 }
@@ -459,12 +462,9 @@ async fn ddl_phase_b_through_reopen() {
         let mut b = Batch::new();
         b.id(1);
         b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
-        db.execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
-        .await
-        .unwrap();
+        db.execute("testdb", &b.try_build().expect("batch request encoding"))
+            .await
+            .unwrap();
 
         // Schema: email format, start <= end (cross-field).
         let _ = exec_set_schema(
@@ -479,6 +479,7 @@ async fn ddl_phase_b_through_reopen() {
                     .compare(["start".to_string()], ">="),
             ],
             None,
+            &["email", "end", "start"],
         )
         .await;
 
@@ -501,7 +502,7 @@ async fn ddl_phase_b_through_reopen() {
         )
         .await;
         assert!(bad.is_err(), "bad format should be rejected");
-        assert!(bad.unwrap_err().contains("bad_format"));
+        crate::record_names::assert_validator_fault(&bad.unwrap_err(), 94);
     }
 
     // Session 2: reopen.
@@ -516,7 +517,7 @@ async fn ddl_phase_b_through_reopen() {
     )
     .await;
     assert!(bad.is_err(), "format check should survive reopen");
-    assert!(bad.unwrap_err().contains("bad_format"));
+    crate::record_names::assert_validator_fault(&bad.unwrap_err(), 94);
 
     // Valid write still works.
     let ok = try_insert(
@@ -527,4 +528,217 @@ async fn ddl_phase_b_through_reopen() {
     )
     .await;
     assert!(ok.is_ok(), "valid write after reopen should pass");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Test 6: legacy rule-catalogue projection compatibility (#2073, lane E)
+// ═══════════════════════════════════════════════════════════════════════
+
+/// The independently pinned legacy rule projection: the exact logical
+/// catalogue rule set a pre-conversion writer produced, in the flat
+/// (de-interned, string-path) projection the schema getter hands back.
+/// Hand-frozen from the current master writer's contract
+/// (`schema_codec::serialise_rules_flat` / `insert_constraint_fields`).
+///
+/// - paths are `List[Str]` (de-interned through the repo interner; a swapped
+///   or lost interner mapping changes a path and fails here);
+/// - flat constraints with numeric `Int` bounds (`max_len: 255`,
+///   `required: true`);
+/// - A binding-slot `Param` default persists in the historical named
+///   expression form with the numeric slot (`{"$param": <slot>}`): a writer or reader
+///   that drops the expression (degrades it to a literal, or to nothing)
+///   fails the exact comparison below;
+/// - `keyset_safe: true` is emitted for string rules (observed in the first
+///   CI run of the current writer); the other false flags (`auto_now`,
+///   `auto_now_add`, `nullable`, `unsigned`, `unique`) are absent: a writer
+///   that starts emitting false flags, or drops `keyset_safe`, fails here;
+/// - protocol keys are the named strings (`path`, `type`, `max_len`, ...):
+///   any numeric protocol key re-projection fails here.
+///
+/// This literal is NOT derived by calling today's serializer; it is a
+/// hand-pinned value the live projection must keep matching.
+fn legacy_rule_projection() -> QueryValue {
+    let email = {
+        let mut m = shamir_types::types::common::new_map();
+        m.insert(
+            "path".to_string(),
+            QueryValue::List(vec![QueryValue::Str("email".to_string())]),
+        );
+        m.insert("type".to_string(), QueryValue::Str("string".to_string()));
+        m.insert("max_len".to_string(), QueryValue::Int(255));
+        m.insert("required".to_string(), QueryValue::Bool(true));
+        m.insert("keyset_safe".to_string(), QueryValue::Bool(true));
+        QueryValue::Map(m)
+    };
+    let created_by = {
+        let mut m = shamir_types::types::common::new_map();
+        m.insert(
+            "path".to_string(),
+            QueryValue::List(vec![QueryValue::Str("created_by".to_string())]),
+        );
+        m.insert("type".to_string(), QueryValue::Str("string".to_string()));
+        let mut default = shamir_types::types::common::new_map();
+        // A binding-slot `Param` default persists in the historical named
+        // expression form with the numeric slot (`{"$param": <slot>}`).
+        default.insert("$param".to_string(), QueryValue::Int(0));
+        m.insert("default".to_string(), QueryValue::Map(default));
+        m.insert("keyset_safe".to_string(), QueryValue::Bool(true));
+        QueryValue::Map(m)
+    };
+    QueryValue::List(vec![email, created_by])
+}
+
+/// Give the second stored rule of `users` the `$param` default an earlier
+/// server accepted.
+async fn store_parameter_default(db: &ShamirDb) {
+    let mut row = db
+        .system_store()
+        .load_table_record("testdb", "main", "users")
+        .await
+        .expect("load the table row")
+        .expect("the table row");
+    let QueryValue::Map(fields) = &mut row else {
+        panic!("a table row is a map");
+    };
+    let Some(QueryValue::List(rules)) = fields.get_mut("schema") else {
+        panic!("a stored schema");
+    };
+    let QueryValue::Map(created_by) = &mut rules[1] else {
+        panic!("a stored rule is a map");
+    };
+    let mut parameter = shamir_types::types::common::new_map();
+    parameter.insert("$param".to_string(), QueryValue::Int(0));
+    created_by.insert("default".to_string(), QueryValue::Map(parameter));
+    db.system_store()
+        .save_table_meta(&row)
+        .await
+        .expect("store the table row");
+}
+
+#[tokio::test]
+async fn ddl_legacy_rule_projection_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys_path = dir.path().join("meta.redb");
+
+    // Session 1: install the rules whose projection is frozen above — an
+    // email rule with flat numeric constraints and a false-flag shape, plus
+    // the `$param` default on `created_by` that an earlier server stored.
+    {
+        let db = ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone()))
+            .await
+            .unwrap();
+        db.create_db("testdb").await.expect("create_db");
+
+        let mut b = Batch::new();
+        b.id(1);
+        b.create_repo("cr", ddl::create_repo("main").tables(["users"]));
+        db.execute("testdb", &b.try_build().expect("batch request encoding"))
+            .await
+            .unwrap();
+
+        // A parameter lives in one request: refused as a default.
+        let scope = field_scope(&db, "testdb", "main", &["email", "created_by"]).await;
+        let parameter = ddl::field(["created_by"])
+            .string()
+            .default(FilterValue::Param {
+                slot: BindingSlot(0),
+            })
+            .build(scope.resolver.as_ref())
+            .expect("build field rule");
+        let mut b = Batch::new();
+        b.id(3);
+        b.scopes([scope.scope.clone()]);
+        b.set_table_schema("ss", ddl::set_table_schema("users").rules(vec![parameter]));
+        let error = db
+            .execute("testdb", &b.try_build().expect("batch request encoding"))
+            .await
+            .expect_err("a parameter default");
+        assert_eq!(error.code(), Some("bad_schema"), "{error}");
+
+        let result = exec_set_schema(
+            &db,
+            "testdb",
+            "ss",
+            "users",
+            vec![
+                ddl::field(["email"]).string().max_len(255).required(),
+                ddl::field(["created_by"]).string(),
+            ],
+            None,
+            &["email", "created_by"],
+        )
+        .await;
+        assert_eq!(r_bool(&result), Some(true));
+        assert_eq!(Some(r_int(&result)), Some(1));
+        store_parameter_default(&db).await;
+    }
+
+    // Session 2: reopen and read through the schema getter. The getter's
+    // rule projection (the writer's stored rule projection, de-interned)
+    // must equal the pinned legacy fixture exactly.
+    let db = reopen_durable(sys_path).await;
+    let mut b = Batch::new();
+    b.id(2);
+    b.get_table_schema("gs", ddl::get_table_schema("users"));
+    let resp = db
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
+    let receipt = crate::record_names::schema_get_receipt(&resp.results[&OpSlot(0)].records[0]);
+    assert_eq!(receipt.table, "users");
+    assert_eq!(receipt.schema_version, 1);
+    // Typed projection check against the pinned legacy fixture (name,
+    // type, constraints, keyset flag, and the typed `default` member).
+    let legacy = legacy_rule_projection();
+    let legacy_rules = legacy.as_array().expect("legacy rules list");
+    assert_eq!(
+        receipt.schema.len(),
+        legacy_rules.len(),
+        "rule projection drifted from the pinned legacy catalogue bytes"
+    );
+    let reopen_scope = field_scope(&db, "testdb", "main", &["email", "created_by"]).await;
+    for (rule, legacy_rule) in receipt.schema.iter().zip(legacy_rules.iter()) {
+        let name = legacy_rule
+            .get("path")
+            .and_then(|v| v.as_array())
+            .and_then(|p| p.first())
+            .and_then(|p| p.as_str())
+            .expect("legacy rule path");
+        let id = reopen_scope
+            .resolver
+            .field(name)
+            .expect("fixture scope field id");
+        assert!(
+            rule.path.segments().contains(&id),
+            "rule path drifted for {name}"
+        );
+        assert_eq!(rule.r#type, "string", "rule type drifted for {name}");
+        assert!(rule.keyset_safe, "keyset_safe drifted for {name}");
+        if name == "email" {
+            assert_eq!(rule.constraints.max_len, Some(255));
+            assert_eq!(rule.constraints.required, Some(true));
+            assert_eq!(rule.constraints.default, None);
+        } else if name == "created_by" {
+            assert_eq!(
+                rule.constraints.default,
+                Some(FilterValue::Param {
+                    slot: BindingSlot(0)
+                })
+            );
+        }
+    }
+
+    // The rule is still enforced after the reopen: missing required email
+    // fails, a conforming record passes.
+    let bad = try_insert(&db, "testdb", "users", mpack!({"created_by": "system"})).await;
+    assert!(bad.is_err(), "missing required email must be rejected");
+    crate::record_names::assert_validator_fault(&bad.unwrap_err(), 86);
+    let ok = try_insert(
+        &db,
+        "testdb",
+        "users",
+        mpack!({"email": "alice@example.com", "created_by": "system"}),
+    )
+    .await;
+    assert!(ok.is_ok(), "conforming write must pass: {:?}", ok.err());
 }

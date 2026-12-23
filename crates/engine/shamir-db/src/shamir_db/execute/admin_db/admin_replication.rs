@@ -4,21 +4,40 @@
 //! (`Manage` on [`ResourcePath::Root`]); introspection requires `List`.
 
 use crate::access::{Action, Actor, ResourcePath};
+use crate::engine::table::TableManager;
 use crate::query::admin::{
     AlterSubscriptionOp, CreatePublicationOp, CreateReplicationProfileOp, CreateSubscriptionOp,
     DropPublicationOp, DropReplicationProfileOp, DropSubscriptionOp, ReplStream, SubAction,
 };
 use crate::query::batch::BatchError;
-use crate::query::read::QueryResult;
+use crate::query::read::{QueryRecord, QueryResult, QueryStats};
 use crate::repl_binding::pending::PENDING_STATE;
 use crate::repl_binding::{row_is_quarantined, SubscriptionBinding, SUBSCRIPTION_BINDING_VERSION};
 use crate::types::value::QueryValue;
-use shamir_query_types::admin::ReplDirection;
+use crate::DbError;
+use shamir_query_types::admin::{ReplDirection, ReplScope, SeedSubscriptionLiveStatus};
+use shamir_query_types::read::TypedReplyDto;
 use shamir_query_types::ReplicationServe;
+use shamir_types::codecs::basic::from_query_value;
 use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::helpers::{admin_result, db_error_to_batch, repl_guard_error_to_batch, to_qv};
+use super::helpers::{
+    admin_result, db_error_to_batch, repl_guard_error_to_batch, repl_publications_result,
+    repl_subscriptions_result, to_qv,
+};
+
+fn unnamed_holder_error(error: DbError) -> BatchError {
+    match error {
+        DbError::ReplicationDestinationBound { .. } => BatchError::query_coded(
+            "",
+            "replication_destination_bound",
+            "the replication configuration holds this; ask a global administrator which \
+             publication, profile or subscription, and to drop or change it",
+        ),
+        other => repl_guard_error_to_batch(other),
+    }
+}
 
 /// The uncoded [`BatchError`] mapper shared by this file's handlers.
 pub(super) fn batch_err(msg: String) -> BatchError {
@@ -40,6 +59,45 @@ impl ShamirAdminExecutor {
                 message: e.to_string(),
                 code: Some("access_denied".to_string()),
             })
+    }
+
+    /// Maps a refusal that something holds the target: publications, profiles
+    /// and subscriptions are named only to a caller who may list them.
+    pub(super) async fn holder_error_mapper(&self) -> fn(DbError) -> BatchError {
+        if self.authorize_repl_read().await.is_ok() {
+            repl_guard_error_to_batch
+        } else {
+            unnamed_holder_error
+        }
+    }
+
+    /// Refuse a scope naming one table while a migration holds its database: a
+    /// step of the run could rename that table and be refused half way. The
+    /// code is retryable once the run ends. The caller holds replication
+    /// control, under which a run reserves its fence.
+    fn refuse_table_scope_of_a_migration<'a>(
+        &self,
+        scopes: impl Iterator<Item = &'a ReplScope>,
+    ) -> Result<(), BatchError> {
+        for scope in scopes.filter(|scope| scope.table.is_some()) {
+            let code = self
+                .shamir
+                .database_identity_for_fence(&scope.db)
+                .and_then(|id| self.shamir.schema_migration_refusal_code(id));
+            if let Some(code) = code {
+                return Err(BatchError::query_coded(
+                    "",
+                    code,
+                    format!(
+                        "an application-schema migration holds the maintenance fence for \
+                         database '{}'; a scope naming a table of it is refused until it \
+                         completes",
+                        scope.db
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Authorize a replication read (List on root).
@@ -64,6 +122,7 @@ impl ShamirAdminExecutor {
         self.authorize_repl_mutation().await?;
         let _control = self.shamir.lock_replication_control().await;
 
+        self.refuse_table_scope_of_a_migration(op.streams.iter().map(|stream| &stream.scope))?;
         let name = op.create_replication_profile.clone();
         self.shamir
             .validate_seed_profile_change(&name, &op.streams)
@@ -105,8 +164,21 @@ impl ShamirAdminExecutor {
             .map_err(|e| err(e.to_string()))?;
         let set_op = crate::query::write::SetOp {
             set: crate::query::TableRef::new("replication_profiles"),
-            key: mpack!({"name": @(QueryValue::Str(name.clone()))}),
-            value: record,
+            key: crate::shamir_db::system_store::dval_map1(
+                self.shamir.system_store(),
+                &table,
+                "name",
+                QueryValue::Str(name.clone()),
+            )
+            .await
+            .map_err(|e| err(e.to_string()))?,
+            value: crate::shamir_db::system_store::dval_from_qv(
+                self.shamir.system_store(),
+                &table,
+                &record,
+            )
+            .await
+            .map_err(|e| err(e.to_string()))?,
         };
         self.shamir
             .system_store()
@@ -125,7 +197,7 @@ impl ShamirAdminExecutor {
             .map_err(|e| err(e.to_string()))?;
         Ok(admin_result(mpack!({
             "created_replication_profile": @(QueryValue::Str(name)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_drop_replication_profile(
@@ -146,7 +218,7 @@ impl ShamirAdminExecutor {
         let del_op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new("replication_profiles"),
             where_clause: crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
+                field: repl_field_target(&table, "name").await?,
                 value: crate::query::filter::FilterValue::String(name.clone()),
             },
             select: None,
@@ -161,7 +233,7 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "dropped_replication_profile": @(QueryValue::Str(name)),
             "existed": @(QueryValue::Bool(result)),
-        })))
+        })))?
     }
 
     // ------------------------- publications ---------------------------
@@ -179,6 +251,7 @@ impl ShamirAdminExecutor {
         self.authorize_repl_mutation().await?;
         let _control = self.shamir.lock_replication_control().await;
 
+        self.refuse_table_scope_of_a_migration(op.scopes.iter())?;
         let name = op.create_publication.clone();
 
         // S5c-X 2b: an ephemeral backend (no persistent WAL) may only be
@@ -228,8 +301,21 @@ impl ShamirAdminExecutor {
             .map_err(|e| err(e.to_string()))?;
         let set_op = crate::query::write::SetOp {
             set: crate::query::TableRef::new("publications"),
-            key: mpack!({"name": @(QueryValue::Str(name.clone()))}),
-            value: record,
+            key: crate::shamir_db::system_store::dval_map1(
+                self.shamir.system_store(),
+                &table,
+                "name",
+                QueryValue::Str(name.clone()),
+            )
+            .await
+            .map_err(|e| err(e.to_string()))?,
+            value: crate::shamir_db::system_store::dval_from_qv(
+                self.shamir.system_store(),
+                &table,
+                &record,
+            )
+            .await
+            .map_err(|e| err(e.to_string()))?,
         };
         self.shamir
             .system_store()
@@ -248,7 +334,7 @@ impl ShamirAdminExecutor {
             .map_err(|e| err(e.to_string()))?;
         Ok(admin_result(mpack!({
             "created_publication": @(QueryValue::Str(name)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_drop_publication(
@@ -269,7 +355,7 @@ impl ShamirAdminExecutor {
         let del_op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new("publications"),
             where_clause: crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
+                field: repl_field_target(&table, "name").await?,
                 value: crate::query::filter::FilterValue::String(name.clone()),
             },
             select: None,
@@ -284,7 +370,7 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "dropped_publication": @(QueryValue::Str(name)),
             "existed": @(QueryValue::Bool(result)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_list_publications(&self) -> Result<QueryResult, BatchError> {
@@ -300,9 +386,7 @@ impl ShamirAdminExecutor {
         let records = Self::read_all(&table, "publications")
             .await
             .map_err(|e| err(e.to_string()))?;
-        Ok(admin_result(mpack!({
-            "publications": @(QueryValue::List(records)),
-        })))
+        repl_publications_result(&records)
     }
 
     // ------------------------ subscriptions ---------------------------
@@ -408,7 +492,7 @@ impl ShamirAdminExecutor {
             .map_err(db_error_to_batch)?;
         Ok(admin_result(mpack!({
             "created_subscription": @(QueryValue::Str(name)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_drop_subscription(
@@ -440,7 +524,7 @@ impl ShamirAdminExecutor {
         let del_op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new("subscriptions"),
             where_clause: crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
+                field: repl_field_target(&table, "name").await?,
                 value: crate::query::filter::FilterValue::String(name.clone()),
             },
             select: None,
@@ -462,7 +546,7 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "dropped_subscription": @(QueryValue::Str(name)),
             "existed": @(QueryValue::Bool(result)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_alter_subscription(
@@ -493,7 +577,7 @@ impl ShamirAdminExecutor {
             .map_err(|e| err(e.to_string()))?;
         let lookup = crate::query::read::ReadQuery::new("subscriptions").filter(
             crate::query::filter::Filter::Eq {
-                field: vec!["name".to_string()],
+                field: repl_field_target(&table, "name").await?,
                 value: crate::query::filter::FilterValue::String(name.clone()),
             },
         );
@@ -640,9 +724,7 @@ impl ShamirAdminExecutor {
                             })
                             .and_then(|row| row.get("streams"));
                         if let Some(streams) = streams {
-                            let bytes = rmp_serde::to_vec_named(streams)
-                                .map_err(|error| err(error.to_string()))?;
-                            let streams: Vec<ReplStream> = rmp_serde::from_slice(&bytes)
+                            let streams: Vec<ReplStream> = from_query_value(streams)
                                 .map_err(|error| err(error.to_string()))?;
                             for stream in streams {
                                 if !matches!(stream.direction, ReplDirection::Pull) {
@@ -736,7 +818,7 @@ impl ShamirAdminExecutor {
         }
         Ok(admin_result(mpack!({
             "altered_subscription": @(QueryValue::Str(name)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_list_subscriptions(&self) -> Result<QueryResult, BatchError> {
@@ -752,17 +834,15 @@ impl ShamirAdminExecutor {
         let records = Self::read_all(&table, "subscriptions")
             .await
             .map_err(|e| err(e.to_string()))?;
-        Ok(admin_result(mpack!({
-            "subscriptions": @(QueryValue::List(records)),
-        })))
+        repl_subscriptions_result(&records)
     }
 
+    /// `replication_status` answers with the typed reply-record ID 8: the row
+    /// variant is chosen at expansion/fallback time (via
+    /// [`ShamirDb::seed_status_rows`]) BEFORE result sizing and stashing.
     pub(super) async fn handle_replication_status(&self) -> Result<QueryResult, BatchError> {
         let err = batch_err;
         self.authorize_repl_read().await?;
-
-        // 386-a: status is the set of subscriptions with their `state`.
-        // Runtime lag / applied-LSN is 386-b.
         let table = self
             .shamir
             .system_store()
@@ -772,14 +852,34 @@ impl ShamirAdminExecutor {
         let records = Self::read_all(&table, "subscriptions")
             .await
             .map_err(|e| err(e.to_string()))?;
-        let entries = self
+        let rows = self
             .shamir
-            .seed_status_entries(records)
+            .seed_status_rows(records)
             .await
-            .map_err(|e| err(e.to_string()))?;
-        Ok(admin_result(mpack!({
-            "subscriptions": @(QueryValue::List(entries)),
-        })))
+            .map_err(db_error_to_batch)?;
+        let envelope = SeedSubscriptionLiveStatus {
+            subscriptions: rows,
+        };
+        Ok(QueryResult {
+            receipt: None,
+            records: vec![QueryRecord::TypedReply(Box::new(
+                TypedReplyDto::SeedRepositoryStatusLive(envelope),
+            ))],
+            stats: Some(QueryStats {
+                index_used: None,
+                records_scanned: 0,
+                records_returned: 1,
+                execution_time_us: 0,
+            }),
+            pagination: None,
+            value: None,
+            explain: None,
+            skipped: false,
+            versions: None,
+            corrupt_records: Vec::new(),
+            op_id: None,
+            ddl_status: None,
+        })
     }
 
     // -------------------- internal storage helpers --------------------
@@ -823,11 +923,32 @@ impl ShamirAdminExecutor {
                         .filter_context(&refs)
                         .await?;
                     owned_table
-                        .execute_delete_tx(&owned_op, &ctx, tx, None, &Actor::System)
+                        .execute_delete_tx(&owned_op, &ctx, tx, None, &Actor::System, 0)
                         .await
                 })
             })
             .await?;
         Ok(result.affected > 0)
     }
+}
+
+/// Interned `FieldTarget` for one replication-catalogue field spelling
+/// (FK1 §A: the numeric wire carries field ids only, never spellings).
+/// Lookup-only against the table's published dictionary — the catalogue
+/// field names are fixed — and never mints an id.
+async fn repl_field_target(
+    table: &TableManager,
+    field: &str,
+) -> Result<shamir_query_types::read::FieldTarget, BatchError> {
+    let id = table
+        .info_store_read_view()
+        .interned_field_id(field)
+        .await
+        .map_err(|e| batch_err(e.to_string()))?
+        .ok_or_else(|| batch_err(format!("replication field {field:?} is not interned")))?;
+    let id = shamir_query_types::read::FieldId::new(id)
+        .ok_or_else(|| batch_err(format!("interned id for {field:?} is zero")))?;
+    shamir_query_types::read::IdPath::new(vec![id])
+        .map(shamir_query_types::read::FieldTarget::Source)
+        .ok_or_else(|| batch_err(format!("empty field path for {field:?}")))
 }

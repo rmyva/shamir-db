@@ -2,7 +2,7 @@
 
 # flake-hunt — crash_at_mid_delete_recovers_all (#419)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #419:
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #419:
 > редкий флейк `crash_at_mid_delete_recovers_all` в
 > `crates/shamir-engine/tests/crash_recovery.rs` (подозрение: WAL
 > crash-recovery child sidecar race). Принцип проекта: флейк = БАГ со

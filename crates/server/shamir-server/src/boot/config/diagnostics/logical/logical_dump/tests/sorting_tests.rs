@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use shamir_sync::replication_seed::{LogicalValue, PortableItem, RecordItem};
 use tokio_util::sync::CancellationToken;
@@ -168,6 +170,14 @@ fn stored_strings_and_lists_convert_recursively_but_ambiguous_kinds_refuse() {
 }
 
 #[test]
+fn a_stored_uint64_is_exported_as_big() {
+    assert_eq!(
+        record_value(&QueryValue::from(u64::MAX)).unwrap(),
+        LogicalValue::Big("18446744073709551615".into())
+    );
+}
+
+#[test]
 fn record_budget_still_refuses_deep_or_oversized_stored_values() {
     let mut deep = QueryValue::Int(0);
     for _ in 0..64 {
@@ -179,4 +189,14 @@ fn record_budget_still_refuses_deep_or_oversized_stored_values() {
     let mut outer = new_map();
     outer.insert("bin".to_string(), QueryValue::Bin(vec![7; 512 * 1024 + 1]));
     assert!(record_value(&QueryValue::Map(outer)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_stage_can_be_entered_by_its_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = Stage::new(&dir.path().join("dump")).unwrap();
+
+    let mode = fs::metadata(stage.path()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
 }

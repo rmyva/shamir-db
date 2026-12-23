@@ -5,7 +5,7 @@
 # (6.18-microsoft, для которого Microsoft не публикует linux-tools).
 # Реальный бинарь — linux-tools-6.8 (Ubuntu); kernel ABI совместима для record/report.
 set -u
-cd /mnt/d/dev/rust/shamir-db
+cd "$(dirname "$0")/../.." || exit 1
 PERF_DIR=$(ls -d /usr/lib/linux-tools-*-generic 2>/dev/null | head -1)
 [ -z "$PERF_DIR" ] && PERF_DIR=$(ls -d /usr/lib/linux-tools-* 2>/dev/null | grep -v generic | head -1)
 export PATH="$PERF_DIR:$PATH"

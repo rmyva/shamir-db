@@ -45,21 +45,22 @@ use std::time::{Duration, Instant};
 
 use shamir_client::builder::batch::{Batch, Durability};
 use shamir_client::builder::ddl::{self, RepoEngine};
+use shamir_client::builder::doc;
 use shamir_client::builder::query::Query;
 use shamir_client::builder::write;
 use shamir_query_types::admin::activity::{
     ActivityKind, ActivityRow, ActivityScope, CancelOutcome, ListActivityReq, RequestExecId,
 };
 use shamir_query_types::batch::{BatchRequest, BatchResponse};
-use shamir_query_types::read::query_record::QueryRecord;
+use shamir_query_types::read::receipts::StatusBackupReceipt;
+use shamir_query_types::read::OpSlot;
 use shamir_test_diag::FlakeGuard;
-use shamir_types::types::value::QueryValue;
 use tempfile::TempDir;
 use tokio::time::timeout;
 
 use super::copy_observation::{active_seal_copy, CopyProgress};
 use super::fixture::{self, paced_execute, DB, REPO, REQUEST_TIMEOUT, TABLE};
-use super::gate_tests::STATUS_PACE;
+use super::gate_tests::{expect_start_reply, expect_status_reply, row_i64, STATUS_PACE};
 
 /// The second, mid-copy repository (Q9's created-after-capture repo).
 const CHURN_REPO: &str = "churn";
@@ -68,9 +69,9 @@ const CHURN_TABLE: &str = "churn_rows";
 
 /// Churn row payload columns; the value is derived so a torn record is
 /// detectable.
-const CHURN_WRITER: u64 = 1;
-const CHURN_SEQ: u64 = 1;
-const CHURN_VALUE: u64 = 42;
+const CHURN_WRITER: i64 = 1;
+const CHURN_SEQ: i64 = 1;
+const CHURN_VALUE: i64 = 42;
 
 /// Total wall-clock budget for the whole test — the ONE overall scenario
 /// bound (watchdog + scenario timeout + every in-scenario deadline),
@@ -84,20 +85,14 @@ const BIG_STACK: usize = 64 * 1024 * 1024;
 /// Stack for the runtime's worker threads.
 const WORKER_STACK: usize = 16 * 1024 * 1024;
 
-/// A `BackupStatus` record's stage name (`Debug` of `BackupStage`).
-fn stage_of(status: &QueryRecord) -> String {
-    status
-        .get_value_str("stage")
-        .unwrap_or_else(|| panic!("backup status: record missing 'stage'"))
-        .to_owned()
+/// A `BackupStatus` status receipt's stage name (`Debug` of `BackupStage`).
+fn stage_of(status: &StatusBackupReceipt) -> String {
+    status.stage.clone()
 }
 
-/// The `running` bool of a status record.
-fn running_of(status: &QueryRecord) -> bool {
-    status
-        .get_value("running")
-        .and_then(QueryValue::as_bool)
-        .unwrap_or_else(|| panic!("backup status: 'running' must be a bool"))
+/// The `running` bool of a status receipt.
+fn running_of(status: &StatusBackupReceipt) -> bool {
+    status.running
 }
 
 /// Bounded `execute` of a typed batch; panics on transport failure or
@@ -118,16 +113,16 @@ async fn bounded_execute(
 /// [`fixture::paced_execute`]; returns the send `Instant` (captured after
 /// the pacing sleep, immediately before the SUCCESSFUL wire request —
 /// after any `rate_limited` retry) and the raw record.
-async fn poll_backup_status(client: &shamir_client::Client) -> (Instant, QueryRecord) {
+async fn poll_backup_status(client: &shamir_client::Client) -> (Instant, StatusBackupReceipt) {
     let mut batch = Batch::new();
-    batch.id("churn-backup-status");
+    batch.id(0);
     batch.op("backup-status", ddl::backup_status());
     let (sent_at, result) = paced_execute(client, "default", batch.build(), STATUS_PACE).await;
     let mut response =
         result.unwrap_or_else(|e| panic!("churn backup status: execute failed: {e}"));
     let result = response
         .results
-        .shift_remove("backup-status")
+        .shift_remove(&OpSlot(0))
         .unwrap_or_else(|| panic!("churn backup status: missing 'backup-status' alias"));
     assert!(
         !result.skipped,
@@ -138,7 +133,7 @@ async fn poll_backup_status(client: &shamir_client::Client) -> (Instant, QueryRe
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("churn backup status: no records"));
-    (sent_at, record)
+    (sent_at, expect_status_reply(record, "churn backup status"))
 }
 
 /// One bounded, verified typed batch (single alias; DDL batches carry no
@@ -148,7 +143,7 @@ async fn run_step(client: &shamir_client::Client, what: &'static str, batch: Bat
     let mut response = bounded_execute(client, DB, batch.build(), what).await;
     let result = response
         .results
-        .shift_remove(what)
+        .shift_remove(&OpSlot(0))
         .unwrap_or_else(|| panic!("{what}: missing alias"));
     assert!(!result.skipped, "{what}: cascade-skipped");
 }
@@ -183,21 +178,27 @@ async fn churn_scenario(guard: FlakeGuard) {
     // also "restore" from an empty capture) while staying far below the
     // 200 MB directory budget.
     {
-        let doc = write::doc()
-            .set_value("writer", 1_u64)
-            .set_value("seq", 1_u64)
-            .set_value("value", 7_u64)
-            .build();
+        let dict = fixture::field_dict(&admin, DB, REPO, &["writer", "seq", "value"]).await;
         let mut batch = Batch::new();
-        batch.id("seed-main-row");
+        batch.id(1);
         batch.transactional();
         batch.durability(Durability::Synced);
-        batch.insert(TABLE, write::Insert::with_repo(REPO, TABLE).row(doc));
+        batch
+            .try_insert(
+                "seed-main-row",
+                write::insert(TABLE).row(doc! {
+                    "writer" => 1_i64,
+                    "seq" => 1_i64,
+                    "value" => 7_i64,
+                }),
+                &dict,
+            )
+            .expect("seed insert build");
         let mut response = bounded_execute(&admin, DB, batch.build(), "seed-main-row").await;
         let result = response
             .results
-            .shift_remove(TABLE)
-            .unwrap_or_else(|| panic!("seed-main-row: missing '{TABLE}' alias"));
+            .shift_remove(&OpSlot(0))
+            .unwrap_or_else(|| panic!("seed-main-row: missing insert result"));
         assert!(!result.skipped, "seed-main-row: cascade-skipped");
         match response.transaction {
             Some(tx) if tx.is_committed() && tx.commit_version.is_some() => {}
@@ -208,7 +209,7 @@ async fn churn_scenario(guard: FlakeGuard) {
 
     // ── StartBackup (typed admin op, bounded) ──
     let mut start = Batch::new();
-    start.id("churn-start-backup");
+    start.id(2);
     start.op(
         "churn-start",
         ddl::start_backup(backup_root.path().display().to_string()),
@@ -217,7 +218,7 @@ async fn churn_scenario(guard: FlakeGuard) {
         bounded_execute(&admin, "default", start.build(), "churn start backup").await;
     let mut started_result = start_response
         .results
-        .shift_remove("churn-start")
+        .shift_remove(&OpSlot(0))
         .unwrap_or_else(|| panic!("churn start backup: missing 'churn-start' alias"));
     assert!(
         !started_result.skipped,
@@ -228,10 +229,8 @@ async fn churn_scenario(guard: FlakeGuard) {
         .pop()
         .unwrap_or_else(|| panic!("churn start backup: no records"));
     // The backup id up-front: every later window proof must match THIS run.
-    let backup_id = started_record
-        .get_value_str("backup_id")
-        .unwrap_or_else(|| panic!("churn start backup: record missing 'backup_id'"))
-        .to_owned();
+    let started = expect_start_reply(started_record, "churn start backup");
+    let backup_id = started.backup_id;
     guard.mark("StartBackup sent");
 
     // (a-window) Wait for the FIRST ACTIVE SEAL COPY: from here the
@@ -254,9 +253,9 @@ async fn churn_scenario(guard: FlakeGuard) {
             "online backup reported stage Failed; status record: {status:?}"
         );
         assert!(
-            status.get_value("last_error").is_none(),
+            status.last_error.is_none(),
             "online backup reported last_error: {:?}",
-            status.get_value_str("last_error")
+            status.last_error
         );
         // The progress is captured only AFTER the response arrived.
         if let Some(progress) = active_seal_copy(&status, &backup_id) {
@@ -278,7 +277,7 @@ async fn churn_scenario(guard: FlakeGuard) {
     // (a-churn) The mid-copy catalogue churn, through the real typed
     // client: a SECOND PERSISTENT repo → its table → one durable write.
     let mut mk_repo = Batch::new();
-    mk_repo.id("churn-mk-repo");
+    mk_repo.id(3);
     mk_repo.create_repo(
         "churn-create-repo",
         ddl::create_repo(CHURN_REPO).engine(RepoEngine::Fjall),
@@ -287,7 +286,7 @@ async fn churn_scenario(guard: FlakeGuard) {
     guard.mark("churn repo created during the live window");
 
     let mut mk_table = Batch::new();
-    mk_table.id("churn-mk-table");
+    mk_table.id(4);
     mk_table.create_table(
         "churn-create-table",
         ddl::create_table(CHURN_TABLE).repo(CHURN_REPO),
@@ -297,24 +296,27 @@ async fn churn_scenario(guard: FlakeGuard) {
 
     let churn_acked_at;
     {
-        let doc = write::doc()
-            .set_value("writer", CHURN_WRITER)
-            .set_value("seq", CHURN_SEQ)
-            .set_value("value", CHURN_VALUE)
-            .build();
+        let dict = fixture::field_dict(&admin, DB, CHURN_REPO, &["writer", "seq", "value"]).await;
         let mut batch = Batch::new();
-        batch.id("churn-write");
+        batch.id(5);
         batch.transactional();
         batch.durability(Durability::Synced);
-        batch.insert(
-            CHURN_TABLE,
-            write::Insert::with_repo(CHURN_REPO, CHURN_TABLE).row(doc),
-        );
+        batch
+            .try_insert(
+                "churn-write",
+                write::Insert::with_repo(CHURN_REPO, CHURN_TABLE).row(doc! {
+                    "writer" => CHURN_WRITER,
+                    "seq" => CHURN_SEQ,
+                    "value" => CHURN_VALUE,
+                }),
+                &dict,
+            )
+            .expect("churn insert build");
         let mut response = bounded_execute(&admin, DB, batch.build(), "churn-write").await;
         let result = response
             .results
-            .shift_remove(CHURN_TABLE)
-            .unwrap_or_else(|| panic!("churn-write: missing '{CHURN_TABLE}' alias"));
+            .shift_remove(&OpSlot(0))
+            .unwrap_or_else(|| panic!("churn-write: missing insert result"));
         assert!(!result.skipped, "churn-write: cascade-skipped");
         match response.transaction {
             Some(tx) if tx.is_committed() && tx.commit_version.is_some() => {}
@@ -349,9 +351,9 @@ async fn churn_scenario(guard: FlakeGuard) {
             "online backup reported stage Failed; status record: {status:?}"
         );
         assert!(
-            status.get_value("last_error").is_none(),
+            status.last_error.is_none(),
             "online backup reported last_error: {:?}",
-            status.get_value_str("last_error")
+            status.last_error
         );
         // The request must have STARTED strictly after the churn ack.
         if sent_at > churn_acked_at {
@@ -390,17 +392,14 @@ async fn churn_scenario(guard: FlakeGuard) {
     last_progress.assert_before_final(final_progress);
 
     let dest_dir_str = final_status
-        .get_value_str("dest_dir")
+        .dest_dir
+        .as_ref()
+        .and_then(|dir| dir.as_ref())
         .unwrap_or_else(|| panic!("final status: record missing 'dest_dir'"))
         .to_owned();
     let dest_dir = std::path::PathBuf::from(&dest_dir_str);
     assert_eq!(
-        final_status
-            .get_value_str("backup_id")
-            .unwrap_or_else(|| panic!("final status: record missing 'backup_id'")),
-        started_record
-            .get_value_str("backup_id")
-            .unwrap_or_else(|| panic!("start record missing 'backup_id'")),
+        final_status.backup_id, backup_id,
         "final BackupStatus must report the started backup's id"
     );
 
@@ -499,23 +498,27 @@ async fn churn_scenario(guard: FlakeGuard) {
     // value (the captured repo is consistent), the boot itself is clean —
     // and the mid-copy churn repo/table are INACCESSIBLE: a typed query
     // against them must fail with the server's not-found error.
+    fixture::release_admin(&restored_data_dir);
     let restored_boot = fixture::boot(&restored_data_dir, false).await;
     let restored_client =
         fixture::connect(restored_boot.addr(), &restored_boot.password, "restored").await;
     let mut scan = Batch::new();
-    scan.id("churn-restored-scan");
-    scan.query(
+    scan.id(0);
+    let scan_dict =
+        fixture::field_dict(&restored_client, DB, REPO, &["writer", "seq", "value"]).await;
+    scan.try_query(
         "churn-scan",
         Query::with_repo(REPO, TABLE)
-            .select(["writer", "seq", "value"])
-            .build(),
-    );
+            .with_scope(scan_dict)
+            .select(["writer", "seq", "value"]),
+    )
+    .expect("restored scan build");
     let mut response =
         bounded_execute(&restored_client, DB, scan.build(), "restored 'main' scan").await;
     let mut result = response
         .results
-        .shift_remove("churn-scan")
-        .unwrap_or_else(|| panic!("restored 'main' scan: missing 'churn-scan' alias"));
+        .shift_remove(&OpSlot(0))
+        .unwrap_or_else(|| panic!("restored 'main' scan: missing scan result"));
     assert!(!result.skipped, "restored 'main' scan: cascade-skipped");
     assert_eq!(
         result.records.len(),
@@ -527,24 +530,37 @@ async fn churn_scenario(guard: FlakeGuard) {
         .records
         .pop()
         .expect("exactly one row (just checked)");
-    assert_eq!(row.get_value_i64("writer"), Some(1), "seeded 'writer'");
-    assert_eq!(row.get_value_i64("seq"), Some(1), "seeded 'seq'");
-    assert_eq!(row.get_value_i64("value"), Some(7), "seeded 'value'");
+    assert_eq!(
+        row_i64(&row, "restored 'main' scan", "writer"),
+        1,
+        "seeded 'writer'"
+    );
+    assert_eq!(
+        row_i64(&row, "restored 'main' scan", "seq"),
+        1,
+        "seeded 'seq'"
+    );
+    assert_eq!(
+        row_i64(&row, "restored 'main' scan", "value"),
+        7,
+        "seeded 'value'"
+    );
 
     // The created-after-capture repo must NOT be registered by the restored
     // boot: a typed read of its table fails (server 'not found' error).
     let mut ghost = Batch::new();
-    ghost.id("churn-ghost-query");
+    ghost.id(1);
     ghost.query(
         "ghost",
         Query::with_repo(CHURN_REPO, CHURN_TABLE)
-            .select(["writer", "seq", "value"])
-            .build(),
+            .build()
+            .expect("ghost query build"),
     );
     match tokio::time::timeout(REQUEST_TIMEOUT, restored_client.execute(DB, ghost.build())).await {
-        Ok(Err(shamir_client::ClientError::Db { message, .. })) => assert!(
-            message.contains("not found"),
-            "ghost churn repo query must fail as not-found, got: {message}"
+        Ok(Err(shamir_client::ClientError::Db { code, .. })) => assert_eq!(
+            code, "invalid_request",
+            "ghost churn repo query must be refused (the numeric wire folds the \
+             missing-repo/table classification onto invalid_request)"
         ),
         Ok(Err(other)) => {
             panic!("ghost churn repo query failed with an unexpected error kind: {other}")
@@ -664,12 +680,18 @@ fn typed_cancel_unknown_request_over_tls_scram() {
                     assert_eq!(outcome, CancelOutcome::AlreadyFinished);
 
                     let mut scan = Batch::new();
-                    scan.query("scan", Query::with_repo(REPO, TABLE).build());
+                    scan.id(0);
+                    scan.query(
+                        "scan",
+                        Query::with_repo(REPO, TABLE)
+                            .build()
+                            .expect("scan query build"),
+                    );
                     let response = timeout(REQUEST_TIMEOUT, reader.execute(DB, scan.build()))
                         .await
                         .expect("control read deadline")
                         .expect("second session can still read the persistent table");
-                    let result = response.results.get("scan").expect("scan result");
+                    let result = response.results.get(&OpSlot(0)).expect("scan result");
                     assert!(!result.skipped);
                     assert!(result.records.is_empty(), "fixture table is empty");
 

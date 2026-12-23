@@ -28,8 +28,8 @@ use shamir_query_builder::ddl::migration::{
 };
 use shamir_query_types::admin::{ExportCancelReceipt, ExportStartReceipt, ExportStatusReceipt};
 use shamir_query_types::batch::{BatchOp, BatchResponse};
-use shamir_query_types::read::QueryRecord;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
+use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
 
 use crate::client::Client;
 use crate::error::ClientError;
@@ -84,10 +84,10 @@ impl Client {
         db: &str,
         start: shamir_query_builder::ddl::migration::StartExport,
     ) -> Result<ExportStartReceipt, ClientError> {
-        let response = self
+        let (response, slot) = self
             .execute_export_op(db, START_EXPORT_ALIAS, start.build())
             .await?;
-        export_receipt(&response, START_EXPORT_ALIAS)
+        export_receipt(&response, slot, START_EXPORT_ALIAS)
     }
 
     /// Query the status of this session's logical-export job (read-only;
@@ -101,10 +101,10 @@ impl Client {
     /// sanctioned resolution path for an uncertain
     /// [`Client::start_export`] — see its lost-response contract.
     pub async fn export_status(&self, db: &str) -> Result<ExportStatusReceipt, ClientError> {
-        let response = self
+        let (response, slot) = self
             .execute_export_op(db, EXPORT_STATUS_ALIAS, export_status_op())
             .await?;
-        export_receipt(&response, EXPORT_STATUS_ALIAS)
+        export_receipt(&response, slot, EXPORT_STATUS_ALIAS)
     }
 
     /// Cancel this session's logical-export job.
@@ -125,50 +125,47 @@ impl Client {
     /// resolve the session-bound job at all (no later session can observe
     /// it).
     pub async fn cancel_export(&self, db: &str) -> Result<ExportCancelReceipt, ClientError> {
-        let response = self
+        let (response, slot) = self
             .execute_export_op(db, CANCEL_EXPORT_ALIAS, cancel_export_op())
             .await?;
-        export_receipt(&response, CANCEL_EXPORT_ALIAS)
+        export_receipt(&response, slot, CANCEL_EXPORT_ALIAS)
     }
 
-    /// Send ONE typed export admin operation as a single-op batch through
-    /// the ordinary `execute` path (interner/epoch handling untouched).
     async fn execute_export_op(
         &self,
         db: &str,
         alias: &str,
         op: BatchOp,
-    ) -> Result<BatchResponse, ClientError> {
+    ) -> Result<(BatchResponse, OpSlot), ClientError> {
         let mut batch = Batch::new();
-        batch.op(alias, op);
-        self.execute(
-            db,
-            batch
-                .try_build()
-                .map_err(crate::error::client_batch_error)?,
-        )
-        .await
+        let slot = OpSlot(batch.op(alias, op).slot());
+        let batch = batch
+            .try_build()
+            .map_err(crate::error::client_batch_error)?;
+        let response = self
+            .roundtrip(&DbRequest::Execute {
+                query_version: CURRENT_QUERY_LANG_VERSION,
+                db: db.to_string(),
+                batch,
+            })
+            .await?;
+        match response {
+            DbResponse::Batch { response } => Ok((response, slot)),
+            _ => Err(ClientError::Protocol("expected Batch response".into())),
+        }
     }
 }
 
-/// Decode a typed export receipt out of the response's single direct
-/// record under the EXACT operation alias — the same wire convention as
-/// the schema-migration receipt decode: the server answers one
-/// [`shamir_query_types::read::QueryResult`] whose sole record is a
-/// direct [`shamir_types::types::value::QueryValue::Map`] with named serde
-/// fields; it is re-encoded with `rmp_serde::to_vec_named` and decoded into
-/// the typed DTO. Exactly one result under exactly the sent alias and
-/// exactly one direct MAP record are accepted — anything else (missing
-/// alias, extra result aliases, several records, non-direct or non-map
-/// record, undecodable payload) fails CLOSED with a STATIC message that
-/// carries only the local operation alias; serde decode detail is dropped
-/// because rmp-serde error text can embed untrusted wire values.
-fn export_receipt<T: DeserializeOwned>(
+fn export_receipt<T: DeserializeOwned + ExportReceiptDto>(
     response: &BatchResponse,
+    slot: OpSlot,
     alias: &str,
 ) -> Result<T, ClientError> {
-    let result = response.results.get(alias).ok_or_else(|| {
-        ClientError::Protocol(format!("{alias} result missing from batch response"))
+    let result = response.results.get(&slot).ok_or_else(|| {
+        ClientError::Protocol(format!(
+            "op slot {} ({alias}) result missing from batch response",
+            slot.0
+        ))
     })?;
     if response.results.len() != 1 {
         return Err(ClientError::Protocol(format!(
@@ -180,18 +177,58 @@ fn export_receipt<T: DeserializeOwned>(
             "{alias} must carry exactly one record"
         )));
     };
-    let QueryRecord::Direct(payload) = record else {
-        return Err(ClientError::Protocol(format!(
-            "{alias} payload is not a direct record"
-        )));
-    };
-    let QueryValue::Map(payload) = payload else {
-        return Err(ClientError::Protocol(format!(
-            "{alias} payload is not a direct map record"
-        )));
-    };
-    let bytes = rmp_serde::to_vec_named(payload)
-        .map_err(|_| ClientError::Protocol(format!("{alias} payload encode failed")))?;
-    rmp_serde::from_slice(&bytes)
-        .map_err(|_| ClientError::Protocol(format!("{alias} payload decode failed")))
+    match record {
+        QueryRecord::Direct(_) => Err(ClientError::Protocol(format!(
+            "{alias} numeric payload is not a typed receipt record"
+        ))),
+        QueryRecord::TypedReply(reply) => T::from_typed_reply((**reply).clone()),
+        QueryRecord::IdBytes(_) | QueryRecord::Inserted(_) => Err(ClientError::Protocol(format!(
+            "{alias} payload is not a typed receipt record"
+        ))),
+        // Numeric row tags 22/23/25 carry application rows, never a
+        // receipt DTO — the typed record-slot envelope is the only
+        // sanctioned carrier, so refuse these without guessing.
+        QueryRecord::Full(..) | QueryRecord::Projection(..) | QueryRecord::Result(..) => {
+            Err(ClientError::Protocol(format!(
+                "{alias} numeric row record is not a typed receipt record"
+            )))
+        }
+    }
+}
+
+trait ExportReceiptDto: DeserializeOwned {
+    fn from_typed_reply(reply: TypedReplyDto) -> Result<Self, ClientError>;
+}
+
+impl ExportReceiptDto for ExportStartReceipt {
+    fn from_typed_reply(reply: TypedReplyDto) -> Result<Self, ClientError> {
+        match reply {
+            TypedReplyDto::ExportStartReceipt(value) => Ok(value),
+            _ => Err(ClientError::Protocol(
+                "start_export reply type mismatch".to_string(),
+            )),
+        }
+    }
+}
+
+impl ExportReceiptDto for ExportStatusReceipt {
+    fn from_typed_reply(reply: TypedReplyDto) -> Result<Self, ClientError> {
+        match reply {
+            TypedReplyDto::ExportStatusReceipt(value) => Ok(value),
+            _ => Err(ClientError::Protocol(
+                "export_status reply type mismatch".to_string(),
+            )),
+        }
+    }
+}
+
+impl ExportReceiptDto for ExportCancelReceipt {
+    fn from_typed_reply(reply: TypedReplyDto) -> Result<Self, ClientError> {
+        match reply {
+            TypedReplyDto::ExportCancelReceipt(value) => Ok(value),
+            _ => Err(ClientError::Protocol(
+                "cancel_export reply type mismatch".to_string(),
+            )),
+        }
+    }
 }

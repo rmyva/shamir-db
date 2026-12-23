@@ -28,6 +28,10 @@ pub struct ChangesSinceRecordChange {
     /// [`ChangeOpKind::Delete`].
     #[serde(with = "opt_bytes_as_bin")]
     pub value: Option<Vec<u8>>,
+    /// Which table of this name was written; only when the request set
+    /// `incarnations`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<[u8; 16]>,
 }
 
 /// The mutation kind of a [`ChangesSinceRecordChange`]. Mirrors

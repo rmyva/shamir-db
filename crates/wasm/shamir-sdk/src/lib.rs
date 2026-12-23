@@ -61,5 +61,13 @@ pub use shamir_query_builder as builder;
 #[cfg(feature = "query-builder")]
 pub use shamir_query_builder::{doc, filter, q};
 
+/// Guest field dictionary on the numeric wire (feature `query-builder`):
+/// [`FieldScope`] for snapshot/scope/touch/refresh, plus the flat numeric
+/// fault mapping for `db_execute` replies.
+#[cfg(feature = "query-builder")]
+pub mod dictionary {
+    pub use crate::api::dictionary::{fault_error, FieldScope};
+}
+
 #[cfg(test)]
 mod tests;

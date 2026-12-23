@@ -8,4 +8,5 @@ pub(crate) mod harness;
 pub mod lost_apply_tests;
 pub mod refusal_tests;
 pub mod set_tests;
+pub mod typed_slot_tests;
 pub mod wire_ops_tests;

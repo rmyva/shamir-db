@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::{KvOp, RecordKey, Store};
 use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
+use shamir_types::codecs::basic::postcard;
 use shamir_types::time::unix_nanos;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -11,6 +12,9 @@ use tokio::sync::Mutex;
 use super::shadow_log::{MigrationShadowLog, ShadowEntry, ShadowOp};
 use crate::MigrationFreezeGuard;
 use shamir_engine_repo::{RepoWriteDomain, RepoWritePermit};
+
+#[cfg(test)]
+mod hostile_input;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MigrationPhase {
@@ -74,6 +78,71 @@ impl MigrationState {
             records_copied: 0,
         }
     }
+}
+
+/// Magic that opens the current (Postcard) generation of the persisted
+/// [`MigrationState`] record (`__migration_state_<id>` in the source info
+/// store).
+///
+/// The previous generation was a bare `bincode::serialize` of the same type
+/// — an unversioned struct blob, so a leading magic is what tells the two
+/// generations apart instead of mis-decoding an old state as a new one (the
+/// `0x81` lesson, `bincode-to-postcard.md` §1.2).
+const STATE_MAGIC: [u8; 4] = *b"SHMS";
+
+/// Layout version of the `[STATE_MAGIC][version][postcard MigrationState]`
+/// record.
+const STATE_VERSION: u8 = 1;
+
+/// Decode budget for the persisted migration state, enforced BEFORE any
+/// decoding. The payload is a handful of short identifiers, three `u64`s and
+/// an optional destination path — 8 KiB is generous for that shape while
+/// still refusing an oversized blob outright.
+const STATE_MAX_BYTES: usize = 8 * 1024;
+
+/// Encode a migration state as `[STATE_MAGIC][STATE_VERSION][postcard]`.
+///
+/// Private to this module (its `hostile_input` grandchildren read it as the
+/// producer for their seeds): the writer below and the crash-recovery reader
+/// must never disagree on the framing.
+fn encode_state(state: &MigrationState) -> DbResult<Bytes> {
+    let body = postcard::to_bytes(state)
+        .map_err(|e| DbError::Codec(format!("migration state encode failed: {e}")))?;
+    let mut bytes = Vec::with_capacity(STATE_MAGIC.len() + 1 + body.len());
+    bytes.extend_from_slice(&STATE_MAGIC);
+    bytes.push(STATE_VERSION);
+    bytes.extend_from_slice(&body);
+    Ok(Bytes::from(bytes))
+}
+
+/// Decode a migration state written by [`encode_state`].
+///
+/// Refused with a coded [`DbError::Codec`]: a blob without the current magic
+/// (the pre-Postcard bincode generation — unsupported old format, export and
+/// import), an unknown version byte, an input over [`STATE_MAX_BYTES`], a
+/// truncated body and trailing bytes after the value. Crash recovery must
+/// fail closed here rather than resume from a misparsed state.
+fn decode_state(bytes: &[u8]) -> DbResult<MigrationState> {
+    let Some(rest) = bytes.strip_prefix(STATE_MAGIC.as_slice()) else {
+        return Err(DbError::Codec(format!(
+            "migration state: unsupported old format ({} bytes without the current \
+             {STATE_MAGIC:?} magic) — pre-Postcard bincode data is not read, export the \
+             repository with the previous release and import it into this one",
+            bytes.len()
+        )));
+    };
+    let Some((&version, body)) = rest.split_first() else {
+        return Err(DbError::Codec(
+            "migration state: record ends after its magic (missing version byte)".to_string(),
+        ));
+    };
+    if version != STATE_VERSION {
+        return Err(DbError::Codec(format!(
+            "migration state: unsupported version {version:#04x} (expected {STATE_VERSION:#04x})"
+        )));
+    }
+    postcard::from_bytes(body, STATE_MAX_BYTES)
+        .map_err(|e| DbError::Codec(format!("migration state: decode failed: {e}")))
 }
 
 /// Outcome of a bounded `MigrationCoordinator::drain_until_caught_up` run.
@@ -240,17 +309,15 @@ impl MigrationCoordinator {
         self.state.lock().await.phase
     }
 
-    /// Persist the unchanged bincode state layout under a separate keyspace.
+    /// Persist the state under a separate keyspace as
+    /// `[STATE_MAGIC][STATE_VERSION][postcard]`.
     /// S5c-X F3: crate-internal; the facade goes through
     /// [`Self::persist_state_admitted`].
     pub(crate) async fn persist_state(&self) -> DbResult<()> {
         let state = self.state().await;
-        let bytes = bincode::serialize(&state)
-            .map_err(|e| DbError::Codec(format!("migration state: {e}")))?;
+        let bytes = encode_state(&state)?;
         let store = self.shadow_log.store();
-        store
-            .set(Self::state_key(&state.id), Bytes::from(bytes))
-            .await?;
+        store.set(Self::state_key(&state.id), bytes).await?;
         store.flush().await
     }
 
@@ -260,9 +327,7 @@ impl MigrationCoordinator {
 
     pub async fn load_state(store: &Arc<dyn Store>, id: &str) -> DbResult<Option<MigrationState>> {
         match store.get(Self::state_key(id)).await {
-            Ok(bytes) => bincode::deserialize(&bytes)
-                .map(Some)
-                .map_err(|e| DbError::Codec(format!("migration state: {e}"))),
+            Ok(bytes) => decode_state(&bytes).map(Some),
             Err(DbError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }

@@ -30,12 +30,11 @@ set -euo pipefail
 [ -r "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 # Isolated target dir — benches MUST NOT clobber the workspace target/
-# (invalidates the test/clippy incremental cache). Forward-slash form so
-# both Git-Bash on Windows and bash on Linux/WSL accept it.
-export CARGO_TARGET_DIR="D:/dev/rust/.cargo-target-bench"
+# (invalidates the test/clippy incremental cache). A sibling of the checkout.
+export CARGO_TARGET_DIR="$(dirname "$PWD")/.cargo-target-bench"
 mkdir -p "$CARGO_TARGET_DIR"
 
 DATE="$(date -u +%Y-%m-%d)"

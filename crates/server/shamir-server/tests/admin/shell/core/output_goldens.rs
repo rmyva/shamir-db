@@ -5,7 +5,7 @@ use std::path::Path;
 #[test]
 fn catalogue_command_ids_have_frozen_payload_field_sets() {
     let source = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("shell/commands/catalogue.rs"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("shell/commands/views/catalogue.rs"),
     )
     .expect("read catalogue source");
     // Parse only the id() region, excluding the separate op() match.
@@ -66,13 +66,16 @@ fn catalogue_command_ids_have_frozen_payload_field_sets() {
     );
     let fixture = harness::boot("catalogue_command_ids_have_frozen_payload_field_sets");
     harness::seed_catalogue(&fixture);
-    let profile = harness::profile_text(
-        "tls-tcp",
-        &fixture.tls_addr.to_string(),
-        Some("localhost"),
-        Some(harness::DB_NAME),
-    )
-    .replace("pin: <PIN>\n", &format!("pin: {}\n", fixture.pin_hex()));
+    let profile = crate::shell_tests::ktav_edit::set_string(
+        &harness::profile_text(
+            "tls-tcp",
+            &fixture.tls_addr.to_string(),
+            Some("localhost"),
+            Some(harness::DB_NAME),
+        ),
+        "pin",
+        &fixture.pin_hex(),
+    );
     assert!(
         !profile.contains("<PIN>"),
         "profile pin placeholder was not replaced"
@@ -115,13 +118,16 @@ fn catalogue_command_ids_have_frozen_payload_field_sets() {
 fn schedule_result_field_set_is_frozen() {
     let fixture = harness::boot_scheduled_backup("schedule_result_field_set_is_frozen");
     harness::seed_catalogue(&fixture);
-    let profile = harness::profile_text(
-        "tls-tcp",
-        &fixture.tls_addr.to_string(),
-        Some("localhost"),
-        Some(harness::DB_NAME),
-    )
-    .replace("pin: <PIN>\n", &format!("pin: {}\n", fixture.pin_hex()));
+    let profile = crate::shell_tests::ktav_edit::set_string(
+        &harness::profile_text(
+            "tls-tcp",
+            &fixture.tls_addr.to_string(),
+            Some("localhost"),
+            Some(harness::DB_NAME),
+        ),
+        "pin",
+        &fixture.pin_hex(),
+    );
     assert!(
         !profile.contains("<PIN>"),
         "profile pin placeholder was not replaced"
@@ -165,13 +171,16 @@ fn assert_payload_fields(record: &Json, command: &str, fields: &[&str]) {
 fn maintenance_new_command_result_field_sets_are_frozen() {
     let fixture = harness::boot_export("maintenance_new_command_result_field_sets_are_frozen");
     harness::seed_catalogue(&fixture);
-    let profile = harness::profile_text(
-        "tls-tcp",
-        &fixture.tls_addr.to_string(),
-        Some("localhost"),
-        Some(harness::DB_NAME),
-    )
-    .replace("pin: <PIN>\n", &format!("pin: {}\n", fixture.pin_hex()));
+    let profile = crate::shell_tests::ktav_edit::set_string(
+        &harness::profile_text(
+            "tls-tcp",
+            &fixture.tls_addr.to_string(),
+            Some("localhost"),
+            Some(harness::DB_NAME),
+        ),
+        "pin",
+        &fixture.pin_hex(),
+    );
     assert!(
         !profile.contains("<PIN>"),
         "profile pin placeholder was not replaced"
@@ -181,7 +190,6 @@ fn maintenance_new_command_result_field_sets_are_frozen() {
     let start = harness::secure_fixture::run_secret_process_timeout(
         &fixture,
         Some(fixture.canary.clone()),
-        false,
         None,
         &[],
         &["--", "export", "online", "start", harness::DB_NAME, "--yes"],
@@ -216,7 +224,6 @@ fn maintenance_new_command_result_field_sets_are_frozen() {
         let run = harness::secure_fixture::run_secret_process_timeout(
             &fixture,
             Some(fixture.canary.clone()),
-            false,
             None,
             &[],
             args,
@@ -270,7 +277,7 @@ fn assert_export_guide_examples(fixture: &harness::ShellFixture) {
         .split_once("### 11. Онлайн-экспорт")
         .expect("export guide section")
         .1
-        .split_once("### 12. Токен-сессии")
+        .split_once("### 12. Коды завершения")
         .expect("end export guide section")
         .0;
     let mut fences = section.split("```");

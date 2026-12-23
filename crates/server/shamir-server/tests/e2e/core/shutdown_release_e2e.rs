@@ -27,7 +27,7 @@ fn make_config(data_dir: &Path) -> Config {
     Config {
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         data_dir: data_dir.to_path_buf(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -49,7 +49,7 @@ fn make_config(data_dir: &Path) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -132,14 +132,18 @@ async fn relaunch_right_after_shutdown_never_hits_a_held_store() {
 
         // A buffered (write-behind) write right before shutdown: the
         // flusher of the buffered store is still alive when shutdown runs.
+        let dict = crate::common::repo_field_dict(&client, "default", "main", &["cycle"]).await;
         let mut batch = shamir_query_builder::batch::Batch::new();
-        batch.id("wr");
-        batch.insert(
-            "ins",
-            shamir_query_builder::write::insert("items").rows([shamir_query_builder::doc! {
-                "cycle" => cycle as i64
-            }]),
-        );
+        batch.id(2);
+        batch
+            .try_insert(
+                "ins",
+                shamir_query_builder::write::insert("items").rows([shamir_query_builder::doc! {
+                    "cycle" => cycle as i64
+                }]),
+                dict.as_ref(),
+            )
+            .expect("insert builder");
         client
             .execute("default", batch.build())
             .await
@@ -154,13 +158,23 @@ async fn relaunch_right_after_shutdown_never_hits_a_held_store() {
     let handle = launch(&data_dir).await;
     let client = connect(&handle).await;
     let mut batch = shamir_query_builder::batch::Batch::new();
-    batch.id("rd");
-    batch.query("rd", shamir_query_builder::Query::from("items"));
+    batch.id(3);
+    batch.query(
+        "rd",
+        shamir_query_builder::Query::from("items")
+            .build()
+            .expect("query build"),
+    );
     let resp = client
         .execute("default", batch.build())
         .await
         .expect("read back");
-    let rows = resp.results.get("rd").expect("rd alias").records.len();
+    let rows = resp
+        .results
+        .get(&shamir_query_types::read::OpSlot(0))
+        .expect("rd alias")
+        .records
+        .len();
     assert_eq!(
         rows, CYCLES,
         "every cycle's row must survive the relaunches"

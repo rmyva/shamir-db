@@ -5,10 +5,7 @@ impl RepoInstance {
     /// the worker was never installed.
     #[cfg(all(test, feature = "fjall"))]
     pub(crate) async fn receipt_worker_parked_guards(&self) -> Option<usize> {
-        self.core
-            .receipt_worker
-            .get()
-            .map(|lease| lease.parked_count())
+        self.core.receipt_worker().map(|lease| lease.parked_count())
     }
 
     /// Deterministic test wait: no receipt job is in flight on this repo's

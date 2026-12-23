@@ -40,10 +40,16 @@ use shamir_types::types::value::InnerValue;
 use crate::index2_backfill_hook::BackfillPauseHook;
 use crate::TableManager;
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 
 // ============================================================================
 // Helpers
 // ============================================================================
+
+fn id_path(key: u64) -> IdPath {
+    IdPath::new(vec![FieldId::new(key).expect("interned field id")])
+        .expect("single-segment field path")
+}
 
 fn make_stores() -> (Arc<dyn Store>, Arc<dyn Store>) {
     let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
@@ -58,11 +64,11 @@ fn record_with_str(key: u64, val: &str) -> InnerValue {
 }
 
 /// A functional `lower(<field>)` index create op (mirrors p1048's own helper).
-fn functional_lower_op(name: &str, table: &str, field: &str) -> CreateIndexOp {
+fn functional_lower_op(name: &str, table: &str, field: IdPath) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
-        fields: vec![vec![field.into()]],
+        fields: vec![field],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -133,9 +139,13 @@ async fn p1066_tombstone_written_before_rename_entry_mutates() {
         .await
         .unwrap();
     mgr.interner().persist().await.unwrap();
-    mgr.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    mgr.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        id_path(key_id(&mgr, "name").await),
+    ))
+    .await
+    .unwrap();
 
     // Install the EARLY pause hook: fires after the tombstone is written,
     // before rename_entry mutates the registry.
@@ -197,9 +207,13 @@ async fn p1066_crash_between_tombstone_and_rename_entry_reverts_to_old() {
             .await
             .unwrap();
         mgr.interner().persist().await.unwrap();
-        mgr.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-            .await
-            .unwrap();
+        mgr.create_index_v2(&functional_lower_op(
+            "lower_name",
+            "people",
+            id_path(key_id(&mgr, "name").await),
+        ))
+        .await
+        .unwrap();
 
         let hook = Arc::new(BackfillPauseHook::new());
         mgr.set_rename_index2_early_pause_hook(Some(Arc::clone(&hook)));
@@ -289,9 +303,13 @@ async fn p1066_crash_between_rename_entry_and_persist_completes_via_recovery() {
             .await
             .unwrap();
         mgr.interner().persist().await.unwrap();
-        mgr.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-            .await
-            .unwrap();
+        mgr.create_index_v2(&functional_lower_op(
+            "lower_name",
+            "people",
+            id_path(key_id(&mgr, "name").await),
+        ))
+        .await
+        .unwrap();
 
         // Install the MID pause hook: fires after rename_entry mutates the
         // registry, before save_index2_metadata persists it.
@@ -382,9 +400,13 @@ async fn p1066_crash_between_persist_and_clear_just_clears_tombstone() {
             .await
             .unwrap();
         mgr.interner().persist().await.unwrap();
-        mgr.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-            .await
-            .unwrap();
+        mgr.create_index_v2(&functional_lower_op(
+            "lower_name",
+            "people",
+            id_path(key_id(&mgr, "name").await),
+        ))
+        .await
+        .unwrap();
 
         // Run the rename to full, normal completion (no crash injected) —
         // by the time this returns, save_index2_metadata already succeeded
@@ -472,9 +494,13 @@ async fn p1066_happy_path_no_crash_regression() {
         .await
         .unwrap();
     mgr.interner().persist().await.unwrap();
-    mgr.create_index_v2(&functional_lower_op("lower_name", "people", "name"))
-        .await
-        .unwrap();
+    mgr.create_index_v2(&functional_lower_op(
+        "lower_name",
+        "people",
+        id_path(key_id(&mgr, "name").await),
+    ))
+    .await
+    .unwrap();
 
     mgr.rename_index("lower_name", "lower_name_new", None)
         .await

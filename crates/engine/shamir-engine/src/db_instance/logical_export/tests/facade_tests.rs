@@ -67,7 +67,14 @@ async fn fixture_pages_preserve_names_keys_order_binary_and_live_rows() {
 #[tokio::test]
 async fn settings_only_exports_namespace_metadata() {
     let table = table("settings").await;
-    for key in ["root_meta", "fn_namespace_meta", "next_group_id", "secret"] {
+    for key in [
+        "root_meta",
+        "fn_namespace_meta",
+        "wasm_compiler_meta",
+        "activity_view_meta",
+        "next_group_id",
+        "secret",
+    ] {
         let mut fields = new_map();
         fields.insert("key".into(), QueryValue::Str(key.into()));
         fields.insert("value".into(), QueryValue::Int(7));
@@ -82,7 +89,15 @@ async fn settings_only_exports_namespace_metadata() {
                     names.push(page[0].1.get("key").unwrap().as_str().unwrap().to_string());
                 }
                 names.sort();
-                assert_eq!(names, ["fn_namespace_meta", "root_meta"]);
+                assert_eq!(
+                    names,
+                    [
+                        "activity_view_meta",
+                        "fn_namespace_meta",
+                        "root_meta",
+                        "wasm_compiler_meta"
+                    ]
+                );
                 Ok(())
             }
             .boxed()

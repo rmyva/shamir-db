@@ -4,15 +4,20 @@
 //! later reused by load and validate.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
+use shamir_db::access::ResourcePath;
+use shamir_sync::backup::open_source_file;
 use shamir_sync::replication_seed::{
-    verify_dump_file, AclItem, DatabaseItem, DumpReader, DumpReport, IdentityItem, IdentityKind,
-    LogicalDumpHeader, LogicalValue, PortableItem, RecordItem, RepositoryItem, SettingItem,
-    SettingKey, TableItem,
+    verify_dump_file_with_diagnostics, AclItem, DatabaseItem, DumpReader, DumpReport, IdentityItem,
+    IdentityKind, LogicalDumpHeader, LogicalValue, PortableItem, RecordItem, RecordOrderViolation,
+    RecordOrderViolationKind, RepositoryItem, SettingItem, SettingKey, TableItem,
 };
+use shamir_types::access::{Mode, Perm, PermClass};
 use tokio_util::sync::CancellationToken;
 
+use super::super::super::buffer_settings;
 use super::super::error::LogicalImportError;
 use super::super::reader::CancelledRead;
 use super::super::LogicalImportArgs;
@@ -24,8 +29,46 @@ pub(crate) struct Preflight {
     pub(crate) repos: BTreeMap<String, RepositoryItem>,
     pub(crate) tables: BTreeMap<String, TableItem>,
     pub(crate) identities: BTreeMap<String, IdentityItem>,
-    /// Settings are carried inside the DatabaseItem (no standalone section).
-    pub(crate) settings: Vec<SettingItem>,
+    /// Server-wide access entries to restore (carried inside the
+    /// `DatabaseItem`; only those the source changed).
+    pub(crate) access: Vec<AccessSetting>,
+}
+
+pub(crate) struct AccessSetting {
+    pub(crate) kind: SettingKey,
+    pub(crate) owner: Option<String>,
+    pub(crate) mode: u16,
+}
+
+impl AccessSetting {
+    pub(crate) fn path(&self) -> ResourcePath {
+        match self.kind {
+            SettingKey::RootMeta => ResourcePath::Root,
+            SettingKey::FunctionNamespaceMeta => ResourcePath::FunctionNamespace,
+            SettingKey::CompilerMeta => ResourcePath::WasmCompiler,
+        }
+    }
+
+    pub(crate) fn resource(&self) -> &'static str {
+        resource_name(self.kind)
+    }
+
+    /// Key of the row in the system settings table.
+    pub(crate) fn stored_key(&self) -> &'static str {
+        match self.kind {
+            SettingKey::RootMeta => "root_meta",
+            SettingKey::FunctionNamespaceMeta => "fn_namespace_meta",
+            SettingKey::CompilerMeta => "wasm_compiler_meta",
+        }
+    }
+}
+
+fn resource_name(kind: SettingKey) -> &'static str {
+    match kind {
+        SettingKey::RootMeta => "root://",
+        SettingKey::FunctionNamespaceMeta => "fn://",
+        SettingKey::CompilerMeta => "compiler://",
+    }
 }
 
 impl Preflight {
@@ -38,10 +81,11 @@ impl Preflight {
         args: &LogicalImportArgs,
         cancel: &CancellationToken,
     ) -> Result<Self, LogicalImportError> {
-        let report = verify_dump_file(input).map_err(|e| artifact(e, cancel))?;
+        let report = verify_dump_file_with_diagnostics(input)
+            .map_err(|error| verification_error(error, cancel))?;
         check_header(&report.header, args)?;
         let mut inventory = Inventory::default();
-        let file = std::fs::File::open(input)?;
+        let file = open_source_file(input)?;
         let mut reader = DumpReader::new(CancelledRead::new(file, cancel.clone()))
             .map_err(|e| artifact(e, cancel))?;
         let mut records = 0u64;
@@ -110,6 +154,10 @@ impl Inventory {
     }
 
     fn database(&mut self, database: DatabaseItem) -> Result<(), LogicalImportError> {
+        if database.group.is_some() {
+            return Err(refuse("database has group ACL metadata (unsupported)"));
+        }
+        check_mode("database", database.mode)?;
         if self.database.replace(database).is_some() {
             return Err(refuse("duplicate database item in artifact"));
         }
@@ -123,6 +171,7 @@ impl Inventory {
                 repo.name
             )));
         }
+        check_mode(&repo.name, repo.mode)?;
         if self.repos.insert(repo.name.clone(), repo).is_some() {
             return Err(refuse("duplicate repository in artifact"));
         }
@@ -137,6 +186,14 @@ impl Inventory {
             )));
         }
         let key = format!("{}/{}", table.repository, table.name);
+        check_mode(&key, table.mode)?;
+        buffer_settings::from_dump(table.buffer_ttl_ms, table.buffer_settings)
+            .map_err(|e| refuse(format!("table '{key}': {e}")))?;
+        if let Some(retention) = &table.retention {
+            retention
+                .validate()
+                .map_err(|e| refuse(format!("table '{key}': {e}")))?;
+        }
         if self.tables.insert(key.clone(), table).is_some() {
             return Err(refuse("duplicate table in artifact"));
         }
@@ -187,13 +244,12 @@ impl Inventory {
     }
 
     /// Cross-section coherence: every table's repository is exported, every
-    /// ownership/ACL owner name resolves to an exported identity, and the
-    /// unsupported setting families are refused.
+    /// ownership/ACL owner name resolves to an exported identity, and every
+    /// access setting can be restored.
     fn finish(self, report: DumpReport) -> Result<Preflight, LogicalImportError> {
         let database = self
             .database
             .ok_or_else(|| refuse("artifact has no database item"))?;
-        let settings = database.settings.clone();
         for table in self.tables.values() {
             if !self.repos.contains_key(&table.repository) {
                 return Err(refuse(format!(
@@ -202,8 +258,12 @@ impl Inventory {
                 )));
             }
         }
+        let access = access_settings(&database.settings)?;
         let mut owners = BTreeSet::new();
         push_owner(&mut owners, database.owner.as_deref());
+        for setting in &access {
+            push_owner(&mut owners, setting.owner.as_deref());
+        }
         for repo in self.repos.values() {
             push_owner(&mut owners, repo.owner.as_deref());
         }
@@ -220,21 +280,75 @@ impl Inventory {
                 )));
             }
         }
-        for setting in settings.iter() {
-            if setting.key == SettingKey::FunctionNamespaceMeta {
-                return Err(refuse(
-                    "function namespace settings are unsupported (functions are refused)",
-                ));
-            }
-        }
         Ok(Preflight {
             report,
             database,
             repos: self.repos,
             tables: self.tables,
             identities: self.identities,
-            settings,
+            access,
         })
+    }
+}
+
+/// Refuses, before any mutation, a duplicate entry, a shape the exporter
+/// does not emit and a value the server would not store.
+fn access_settings(settings: &[SettingItem]) -> Result<Vec<AccessSetting>, LogicalImportError> {
+    let mut access: Vec<AccessSetting> = Vec::new();
+    for entry in settings {
+        let resource = resource_name(entry.key);
+        let malformed = || refuse(format!("malformed or duplicate {resource} setting"));
+        let LogicalValue::Map(fields) = &entry.value else {
+            return Err(malformed());
+        };
+        let member = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value)
+        };
+        let owner = match member("owner") {
+            Some(LogicalValue::Null) => None,
+            Some(LogicalValue::Str(name)) => Some(name.clone()),
+            _ => return Err(malformed()),
+        };
+        let mode = match member("mode") {
+            Some(LogicalValue::Int(mode)) => u16::try_from(*mode).map_err(|_| malformed())?,
+            _ => return Err(malformed()),
+        };
+        check_mode(resource, mode)?;
+        if member("group") != Some(&LogicalValue::Null)
+            || fields.len() != 3
+            || access.iter().any(|seen| seen.kind == entry.key)
+        {
+            return Err(malformed());
+        }
+        // The server refuses to store such a root entry.
+        if entry.key == SettingKey::RootMeta
+            && owner.is_some()
+            && !Mode::is_set(mode, PermClass::Owner, Perm::Execute)
+        {
+            return Err(refuse(
+                "root:// setting would leave its owner without the execute bit (unrestorable)",
+            ));
+        }
+        access.push(AccessSetting {
+            kind: entry.key,
+            owner,
+            mode,
+        });
+    }
+    Ok(access)
+}
+
+/// The same bound the exporter applies.
+fn check_mode(what: &str, mode: u16) -> Result<(), LogicalImportError> {
+    if mode <= 0o7777 {
+        Ok(())
+    } else {
+        Err(refuse(format!(
+            "'{what}' carries an unsupported mode {mode:#o}"
+        )))
     }
 }
 
@@ -271,6 +385,58 @@ fn check_header(
         )));
     }
     Ok(())
+}
+
+fn verification_error(
+    error: shamir_sync::replication_seed::DumpVerificationError,
+    cancel: &CancellationToken,
+) -> LogicalImportError {
+    if cancel.is_cancelled() {
+        return LogicalImportError::Cancelled;
+    }
+    if let Some(violation) = error.record_order_violation {
+        return order_refusal(*violation);
+    }
+    LogicalImportError::Artifact(error.source)
+}
+
+fn order_refusal(violation: RecordOrderViolation) -> LogicalImportError {
+    match violation.kind {
+        RecordOrderViolationKind::Duplicate => LogicalImportError::DuplicateRecordKey {
+            repository: escape_diagnostic(&violation.repository),
+            table: escape_diagnostic(&violation.table),
+            key_preview: escape_key(&violation.raw_key_preview),
+            raw_key_len: violation.raw_key_len,
+        },
+        RecordOrderViolationKind::OutOfOrder => LogicalImportError::OutOfOrderRecordKey {
+            repository: escape_diagnostic(&violation.repository),
+            table: escape_diagnostic(&violation.table),
+            key_preview: escape_key(&violation.raw_key_preview),
+            raw_key_len: violation.raw_key_len,
+        },
+    }
+}
+
+fn escape_key(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut preview, byte| {
+        let _ = write!(preview, "\\x{byte:02x}");
+        preview
+    })
+}
+
+fn escape_diagnostic(value: &str) -> String {
+    let mut escaped = String::new();
+    for character in value.chars().take(128) {
+        if character.is_control() {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    if value.chars().count() > 128 {
+        escaped.push_str("...");
+    }
+    escaped
 }
 
 fn refuse(reason: impl std::fmt::Display) -> LogicalImportError {

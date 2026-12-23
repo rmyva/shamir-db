@@ -1,16 +1,22 @@
 use std::time::Duration;
 
+use crate::shamir_db::dict_scope::field_scope;
+
 use crate::engine::query::batch::BatchError;
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
 use crate::engine::table::TableConfig;
+use crate::storage::storage_membuffer::MemBufferConfig;
 use crate::ShamirDb;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_types::read::receipts::{
+    BufferConfigOpKind, BufferConfigReceipt, FunctionValidatorReceiptDto, ListValidatorsReceipt,
+    TypedReplyDto,
+};
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
-use shamir_types::types::value::QueryValue;
 
 const DB: &str = "testdb";
 const REPO: &str = "main";
@@ -59,7 +65,7 @@ fn request(
     op: impl shamir_query_builder::batch::IntoBatchOp,
 ) -> shamir_query_types::batch::BatchRequest {
     let mut batch = Batch::new();
-    batch.id("oracle");
+    batch.id(0);
     batch.op("read", op);
     batch.build()
 }
@@ -139,37 +145,42 @@ async fn list_indexes_unreadable_existing_and_missing_are_distinguishable() {
 #[tokio::test]
 async fn list_indexes_owner_sees_seeded_index() {
     let db = setup().await;
+    let scope = field_scope(&db, DB, REPO, &["id"]).await;
     let mut seed = Batch::new();
-    seed.id("seed-index");
+    seed.id(0);
     seed.op(
         "create",
         ddl::create_index("oracle_idx", TABLE)
             .field("id")
-            .repo(REPO),
+            .repo(REPO)
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    let req = seed.to_request_via_msgpack().unwrap();
+    seed.scopes([scope.scope.clone()]);
+    let req = seed.try_build().unwrap();
     tokio::time::timeout(Duration::from_secs(10), db.execute(DB, &req))
         .await
         .unwrap()
         .unwrap();
     table_acl(&db, TABLE).await;
-    let response = tokio::time::timeout(
+    let resp = tokio::time::timeout(
         Duration::from_secs(10),
         db.execute_as(Actor::User(OWNER), DB, &index_req(TABLE)),
     )
     .await
     .unwrap()
     .unwrap();
-    let crate::query::read::QueryRecord::Direct(payload) = &response.results["read"].records[0]
-    else {
-        panic!("expected direct payload")
+    let record = &resp.results[&shamir_query_types::read::OpSlot(0)].records[0];
+    let shamir_query_types::read::QueryRecord::TypedReply(dto) = record else {
+        panic!("list_indexes must be a typed reply row, got {record:?}")
     };
-    let Some(QueryValue::List(indexes)) = payload.get("indexes") else {
-        panic!("expected indexes list")
+    let shamir_query_types::read::TypedReplyDto::ListIndexes(receipt) = &**dto else {
+        panic!("the typed reply is the list-indexes receipt, got {dto:?}")
     };
-    assert!(indexes
-        .iter()
-        .any(|entry| entry.get("name") == Some(&QueryValue::Str("oracle_idx".to_owned()))));
+    assert_eq!(receipt.target, 3);
+    assert_eq!(receipt.indexes.len(), 1);
+    assert_eq!(receipt.indexes[0].name, "oracle_idx");
+    assert!(!receipt.indexes[0].unique);
 }
 
 #[tokio::test]
@@ -216,29 +227,53 @@ async fn get_buffer_config_owner_sees_seeded_config() {
         flush_interval_ms: 456,
         flush_batch_size: 23,
     };
-    let mut seed = Batch::new();
-    seed.id("seed-config");
-    seed.set_buffer_config("set", ddl::set_buffer_config(TABLE, cfg).repo(REPO));
-    let req = seed.to_request_via_msgpack().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), db.execute(DB, &req))
+    // Seeded through the engine: the DDL op refuses a table with no write
+    // buffer, and this test is about the read.
+    let table = db.get_table(DB, REPO, TABLE).await.unwrap();
+    table
+        .set_buffer_config(&MemBufferConfig {
+            max_bytes: cfg.max_bytes,
+            max_entries: cfg.max_entries,
+            ttl_ms: cfg.ttl_ms,
+            flush_interval_ms: cfg.flush_interval_ms,
+            flush_batch_size: cfg.flush_batch_size,
+        })
         .await
-        .unwrap()
         .unwrap();
     table_acl(&db, TABLE).await;
-    let response = tokio::time::timeout(
+    // The authorized owner now reads the typed id-20 receipt built from the
+    // post-mutation in-memory state (no map refusal any more).
+    let resp = tokio::time::timeout(
         Duration::from_secs(10),
         db.execute_as(Actor::User(OWNER), DB, &buffer_req(TABLE)),
     )
     .await
-    .unwrap()
-    .unwrap();
-    let crate::query::read::QueryRecord::Direct(payload) = &response.results["read"].records[0]
+    .expect("the owner read must finish in time")
+    .unwrap_or_else(|e| panic!("the owner must read the typed receipt, got {e}"));
+    let shamir_query_types::read::QueryRecord::TypedReply(dto) =
+        &resp.results[&shamir_query_types::read::OpSlot(0)].records[0]
     else {
-        panic!("expected direct payload")
+        panic!(
+            "the owner gets a typed reply record, got {:?}",
+            resp.results[&shamir_query_types::read::OpSlot(0)].records[0]
+        )
     };
+    let TypedReplyDto::BufferConfig(BufferConfigReceipt {
+        config,
+        op_kind,
+        table,
+        repo,
+    }) = &**dto
+    else {
+        panic!("the reply is the typed id-20 buffer-config receipt, got {dto:?}")
+    };
+    assert_eq!(*op_kind, BufferConfigOpKind::Get);
+    assert_eq!(table, TABLE);
+    assert_eq!(repo, REPO);
     assert_eq!(
-        payload.get("config").and_then(|v| v.get("max_bytes")),
-        Some(&QueryValue::Int(123456))
+        config.as_ref().and_then(|c| c.as_ref()),
+        Some(&cfg),
+        "the seeded config round-trips verbatim"
     );
 }
 
@@ -289,35 +324,43 @@ async fn list_validators_owner_sees_seeded_binding() {
         .ops([shamir_query_types::WriteOp::Insert])
         .build();
     let mut seed = Batch::new();
-    seed.id("seed-validator");
+    seed.id(0);
     seed.op("create", create);
     seed.op("bind", bind);
-    let req = seed.to_request_via_msgpack().unwrap();
+    let req = seed.try_build().unwrap();
     tokio::time::timeout(Duration::from_secs(10), db.execute(DB, &req))
         .await
         .unwrap()
         .unwrap();
     table_acl(&db, TABLE).await;
-    let response = tokio::time::timeout(
+    // The authorized owner now reads the typed id-17 receipt carrying the
+    // bound validator (no map refusal any more).
+    let resp = tokio::time::timeout(
         Duration::from_secs(10),
         db.execute_as(Actor::User(OWNER), DB, &validators_req(TABLE)),
     )
     .await
-    .unwrap()
-    .unwrap();
-    let crate::query::read::QueryRecord::Direct(payload) = &response.results["read"].records[0]
+    .expect("the owner read must finish in time")
+    .unwrap_or_else(|e| panic!("the owner must read the typed receipt, got {e}"));
+    let shamir_query_types::read::QueryRecord::TypedReply(dto) =
+        &resp.results[&shamir_query_types::read::OpSlot(0)].records[0]
     else {
-        panic!("expected direct payload")
+        panic!(
+            "the owner gets a typed reply record, got {:?}",
+            resp.results[&shamir_query_types::read::OpSlot(0)].records[0]
+        )
     };
-    let Some(QueryValue::List(validators)) = payload.get("validators") else {
-        panic!("expected validators list")
+    let TypedReplyDto::FunctionValidatorReceipt(FunctionValidatorReceiptDto::ListValidators(
+        ListValidatorsReceipt { validators, table },
+    )) = &**dto
+    else {
+        panic!("the reply is the typed id-17 list-validators receipt, got {dto:?}")
     };
-    assert!(!validators.is_empty());
-    assert!(
-        matches!(validators[0].get("validator_id"), Some(QueryValue::Str(id)) if !id.is_empty())
-    );
-    assert_eq!(
-        payload.get("table"),
-        Some(&QueryValue::Str(TABLE.to_owned()))
-    );
+    assert_eq!(table, TABLE);
+    assert_eq!(validators.len(), 1, "the seeded binding is listed");
+    let expected_id = db
+        .validator_id("oracle_validator")
+        .expect("seeded validator must be registered")
+        .to_string();
+    assert_eq!(validators[0].validator_id, expected_id);
 }

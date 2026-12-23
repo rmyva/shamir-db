@@ -49,6 +49,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use shamir_query_types::admin::FkAction;
+use shamir_query_types::read::{FieldId, IdPath};
 use tokio::sync::Mutex;
 
 /// Test-only pause/resume handshake, installed via
@@ -160,10 +161,12 @@ async fn fire_post_publish_pre_return_test_hook() {
 pub struct ReverseFkEntry {
     /// The child table name (same repo as the parent).
     pub child_table: String,
-    /// The child field path (dot-joined) that holds the FK value.
-    pub child_field: String,
-    /// The parent field the child references (`ref_field`).
-    pub parent_ref_field: String,
+    /// The child field path (numeric `FieldId` segments, outermost first)
+    /// that holds the FK value. Compiled-FK probes compare these ids
+    /// directly (design §C) — no string de-interning.
+    pub child_field: IdPath,
+    /// The parent field id the child references (`ref_field`).
+    pub parent_ref_field: FieldId,
     /// The `on_delete` referential action declared on this FK.
     pub on_delete: FkAction,
     /// The `on_update` referential action declared on this FK.

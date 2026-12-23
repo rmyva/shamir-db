@@ -144,7 +144,7 @@ remains super-linear (if anything) after THIS fix.
 cargo fmt -p shamir-engine -p shamir-tx -- --check
 cargo clippy -p shamir-engine -p shamir-tx --all-targets -- -D warnings
 ./scripts/test.sh -p shamir-engine -p shamir-tx --full
-CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench -p shamir-engine --bench p1108_released_unique_growth
+CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench -p shamir-engine --bench p1108_released_unique_growth
 ```
 
 (Use forward slashes for `CARGO_TARGET_DIR` on this system — backslashes get

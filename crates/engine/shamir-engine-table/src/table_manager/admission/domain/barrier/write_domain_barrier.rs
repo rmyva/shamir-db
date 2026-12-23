@@ -19,6 +19,7 @@
 use std::sync::Arc;
 
 use crate::buffer_config;
+use crate::retention_config;
 use crate::support::model::table::Table;
 use crate::{InternerManager, PersistRegistry, RecordCounter};
 use shamir_engine_repo::{RepoWriteDomain, RepoWritePermit};
@@ -76,6 +77,15 @@ impl TableManager {
         // the manual `Drop::drop` clears the bit first, then the
         // `admission` field is dropped, releasing the mutex).
         let admission = self.ddl_admission.clone().lock_owned().await;
+        self.raise_write_barrier(bit, admission).await
+    }
+
+    /// Steps 1-3 of the barrier, under an already held `ddl_admission`.
+    pub(crate) async fn raise_write_barrier(
+        &self,
+        bit: u8,
+        admission: tokio::sync::OwnedMutexGuard<()>,
+    ) -> (WriteBarrierGuard, tokio::sync::OwnedMutexGuard<()>) {
         // Step 1: raise the intent bit FIRST — new writers now take the slow
         // (locked) path.
         let guard = WriteBarrierGuard::set(self.write_barrier_flags.clone(), bit, admission, None);
@@ -142,6 +152,12 @@ impl TableManager {
         mvcc: Option<Arc<shamir_tx::MvccStore>>,
     ) -> DbResult<Self> {
         write_domain.debug_check_permit(permit);
+        // The stored retention goes in first: nothing may purge under the default.
+        if let Some(mvcc) = &mvcc {
+            if let Some(policy) = retention_config::load(&info_store).await? {
+                mvcc.set_retention(policy).map_err(DbError::Validation)?;
+            }
+        }
         let interner = InternerManager::new(Arc::clone(&info_store));
         let counter = Arc::new(RecordCounter::new_with_domain(
             Arc::clone(&info_store),
@@ -290,11 +306,10 @@ impl TableManager {
         }
 
         // Hot-load persisted buffer config (if any) and apply
-        // it to both stores. If no DDL has set one, the stores
-        // keep whatever default the factory wrapped them with.
+        // it to the records store and `__info__`. If no DDL has set one, the
+        // stores keep whatever default the factory wrapped them with.
         if let Some(cfg) = buffer_config::load(&mgr.info_store).await? {
-            mgr.table.data_store().apply_buffer_config(&cfg).await?;
-            mgr.info_store.apply_buffer_config(&cfg).await?;
+            mgr.apply_buffer_config_to_stores(&cfg).await?;
         }
 
         // Restore index2 backends from persisted metadata.

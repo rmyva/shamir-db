@@ -10,23 +10,18 @@
 //! ordinal order), and — when an unresolved journal event exists —
 //! `in_flight` with `migration_id`, `ordinal`, optional `operation_index`,
 //! `fence_generation`, `status` and (for in-doubt/failed events)
-//! `in_doubt_reason`, plus an optional typed `error` code. On a server
-//! older than R1c step 3a the two additive top-level keys are absent: a
-//! nonempty journal (or an unresolved event without a usable fence) is
-//! then typed [`MigrationError::UnsupportedServer`] — this client never
-//! guesses a fence or compares a prefix it cannot see — while a truly
-//! empty baseline and an in-flight entry that itself reports the actual
-//! fence generation remain usable.
+//! `in_doubt_reason`, plus an optional typed `error` code. The reply is a
+//! single typed reply record decoded at the builder-assigned op slot.
 
-use serde::de::DeserializeOwned;
 use shamir_query_builder::application_schema_status;
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::types::schema_migration::{
-    SchemaMigrationAppliedEntry, SchemaMigrationChecksumValidation, SchemaMigrationErrorCode,
-    SchemaMigrationStatusRequest, SchemaMigrationStatusResult, SchemaMigrationTarget,
+    SchemaMigrationAppliedEntry, SchemaMigrationApplyResult, SchemaMigrationChecksumValidation,
+    SchemaMigrationErrorCode, SchemaMigrationPlanResult, SchemaMigrationStatusRequest,
+    SchemaMigrationStatusResult, SchemaMigrationTarget,
 };
 use shamir_query_types::batch::{BatchOp, BatchResponse};
-use shamir_query_types::read::QueryRecord;
+use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
 
 use crate::error::ClientError;
 use crate::Client;
@@ -74,10 +69,11 @@ pub(super) async fn query_status_raw(
         protocol_version: PROTOCOL_VERSION,
         target,
     };
-    let response = execute_admin(client, db, STATUS_ALIAS, application_schema_status(request))
-        .await
-        .map_err(MigrationError::from_read)?;
-    let decoded = decode_status(&response).map_err(MigrationError::from_read)?;
+    let (response, slot) =
+        execute_admin(client, db, STATUS_ALIAS, application_schema_status(request))
+            .await
+            .map_err(MigrationError::from_read)?;
+    let decoded = decode_status(&response, slot).map_err(MigrationError::from_read)?;
     // Fail closed on a shape this client does not understand: an
     // unexpected protocol version, or a target echo that is neither the
     // requested identity nor a documented mismatch (the mismatch path
@@ -100,86 +96,66 @@ pub(super) async fn query_status_raw(
                 .to_string(),
         });
     }
-    // Fail closed on a server older than R1c step 3a whenever the applied
-    // prefix or the durable fence generation would be needed: a nonempty
-    // journal cannot be verified head-only, and its fence generation is
-    // never guessed. A truly empty baseline is tolerated, and an unresolved
-    // event that itself REPORTS the actual in-flight fence generation stays
-    // resumable through the identical-body path.
-    if decoded.legacy_wire {
-        let resolvable_in_flight = decoded
-            .raw
-            .in_flight
-            .as_ref()
-            .is_some_and(|flight| flight.fence_generation != 0);
-        if decoded.raw.last_applied_ordinal != 0
-            || (decoded.raw.in_flight.is_some() && !resolvable_in_flight)
-        {
-            return Err(MigrationError::UnsupportedServer {
-                message: String::from(
-                    "server predates R1c step 3a: the applied prefix and top-level fence \
-                     generation are missing from the status wire, too old to verify the \
-                     full applied prefix",
-                ),
-            });
-        }
-    }
     Ok(decoded)
 }
 
 /// A decoded status record plus the additive `in_flight.in_doubt_reason`
 /// evidence key the server attaches for in-doubt/failed unresolved events
-/// (observed in the handler's `applied_fields`), and the R1c step 3a
-/// presence flags for the two additive top-level keys (`fence_generation`,
-/// `applied`) — the typed DTO fills their absence with defaults, so the
-/// raw payload map is inspected to tell an old server from a genuinely
-/// empty/fence-0 one.
+/// (observed in the handler's `applied_fields`).
 pub(super) struct DecodedStatus {
     pub raw: SchemaMigrationStatusResult,
     pub in_doubt_reason: Option<String>,
-    /// True when `fence_generation` or `applied` is absent from the wire
-    /// record (a server older than R1c step 3a).
-    pub legacy_wire: bool,
 }
 
-/// The payload map of the status record, when it is a direct map value.
-fn status_payload(response: &BatchResponse) -> Option<&shamir_types::types::value::QueryValue> {
-    response
+/// Local prose rendering of a typed `in_doubt_reason` fault: the wire DTO's
+/// additive step-3a field became a typed `WireFault`; the client-facing
+/// `InFlightMigration` keeps the legacy `Option<String>` shape, so the
+/// structured fault is rendered here through the shared FK1 §15 prose
+/// renderer (stable code + structured detail, no persisted server text).
+fn fault_text(fault: &shamir_query_types::wire::WireFault) -> String {
+    let (code, detail) = crate::error::render_fault(fault);
+    if detail.is_empty() {
+        code
+    } else {
+        format!("{code}:{detail}")
+    }
+}
+
+pub(super) fn decode_status(
+    response: &BatchResponse,
+    slot: OpSlot,
+) -> Result<DecodedStatus, ClientError> {
+    let record = response
         .results
-        .get(STATUS_ALIAS)
-        .and_then(|result| result.records.first())
-        .and_then(|record| match record {
-            QueryRecord::Direct(value) => Some(value),
-            _ => None,
-        })
-}
-
-pub(super) fn decode_status(response: &BatchResponse) -> Result<DecodedStatus, ClientError> {
-    let raw: SchemaMigrationStatusResult = admin_record(response, STATUS_ALIAS)?;
-    let payload = status_payload(response);
-    let in_doubt_reason = payload
-        .and_then(|value| value.get("in_flight"))
-        .and_then(|flight| flight.get("in_doubt_reason"))
-        .and_then(|reason| match reason {
-            shamir_types::types::value::QueryValue::Str(text) => Some(text.clone()),
-            _ => None,
-        });
-    // The typed DTO defaults a missing `fence_generation` to 0 and skips an
-    // empty `applied` vec entirely, so only the RAW payload map tells an
-    // R1c-step-3a server from an older one: `fence_generation` absent is
-    // always legacy; `applied` absent is legacy only when the head is
-    // nonempty (an empty journal deliberately omits it).
-    let legacy_wire = payload
-        .map(|value| {
-            value.get("fence_generation").is_none()
-                || (raw.last_applied_ordinal != 0 && value.get("applied").is_none())
-        })
-        .unwrap_or(true);
-    Ok(DecodedStatus {
-        raw,
-        in_doubt_reason,
-        legacy_wire,
-    })
+        .get(&slot)
+        .ok_or_else(|| {
+            ClientError::Protocol(format!(
+                "result for op slot {} ({STATUS_ALIAS}) missing from batch response",
+                slot.0
+            ))
+        })?
+        .records
+        .first()
+        .ok_or_else(|| {
+            ClientError::Protocol(format!("{STATUS_ALIAS} result carries no payload record"))
+        })?;
+    match record {
+        QueryRecord::TypedReply(reply) => match &**reply {
+            TypedReplyDto::SchemaMigrationStatusResult(raw) => Ok(DecodedStatus {
+                in_doubt_reason: raw
+                    .in_flight
+                    .as_ref()
+                    .and_then(|flight| flight.in_doubt_reason.as_ref().map(fault_text)),
+                raw: raw.clone(),
+            }),
+            _ => Err(ClientError::Protocol(
+                "status numeric payload is not the expected typed reply record".into(),
+            )),
+        },
+        _ => Err(ClientError::Protocol(
+            "status numeric payload is not the expected typed reply record".into(),
+        )),
+    }
 }
 
 /// Build and send one typed admin batch operation through the normal
@@ -189,46 +165,90 @@ pub(super) async fn execute_admin(
     db: &str,
     alias: &str,
     op: BatchOp,
-) -> Result<BatchResponse, ClientError> {
+) -> Result<(BatchResponse, OpSlot), ClientError> {
     let mut batch = Batch::new();
-    batch.op(alias, op);
-    client
+    let handle = batch.op(alias, op);
+    // FK1 row 7: the assigned numeric op slot is the ONLY result key the
+    // server may answer under; the alias never travels. The slot is carried
+    // to every decode site so a result at ANY other slot is refused.
+    let slot = OpSlot(handle.slot());
+    let response = client
         .execute(
             db,
             batch
                 .try_build()
                 .map_err(crate::error::client_batch_error)?,
         )
-        .await
+        .await?;
+    Ok((response, slot))
 }
 
-/// Decode the typed admin payload out of the response's single direct
-/// record — the same wire convention as the server's `admin_result`
-/// (`QueryRecord::Direct(QueryValue)`) and the receipts crate's
-/// `decode_changes_since`: re-encode the buffered `QueryValue` with
-/// `rmp_serde::to_vec_named` and decode the typed DTO. MessagePack `bin`
-/// payloads (e.g. checksums) decode through the sequence-shaped visitor of
-/// fixed-size arrays, exactly as `rmp-serde` 1.3.1 presents bin in
-/// `deserialize_tuple`.
-pub(super) fn admin_record<T: DeserializeOwned>(
+pub(super) trait AdminTypedReply: Sized {
+    fn from_typed_reply(reply: &TypedReplyDto) -> Option<Self>;
+}
+
+impl AdminTypedReply for SchemaMigrationApplyResult {
+    fn from_typed_reply(reply: &TypedReplyDto) -> Option<Self> {
+        match reply {
+            TypedReplyDto::SchemaMigrationApplyResult(value) => Some(value.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl AdminTypedReply for SchemaMigrationPlanResult {
+    fn from_typed_reply(reply: &TypedReplyDto) -> Option<Self> {
+        match reply {
+            TypedReplyDto::SchemaMigrationPlanResult(value) => Some(value.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl AdminTypedReply for SchemaMigrationStatusResult {
+    fn from_typed_reply(reply: &TypedReplyDto) -> Option<Self> {
+        match reply {
+            TypedReplyDto::SchemaMigrationStatusResult(value) => Some(value.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Decode the typed admin payload out of the response's single record.
+///
+/// The reply must carry the expected typed reply record at the slot: any
+/// other typed reply id, or a generic direct record, is refused (the
+/// `decode_changes_since` convention) so a body never silently decodes as
+/// generic data.
+pub(super) fn admin_record<T: AdminTypedReply>(
     response: &BatchResponse,
     alias: &str,
+    slot: OpSlot,
 ) -> Result<T, ClientError> {
-    let result = response.results.get(alias).ok_or_else(|| {
-        ClientError::Protocol(format!("{alias} result missing from batch response"))
+    // `execute_admin` always sends a SINGLE-op batch and carries the
+    // builder-assigned `OpSlot` of that one entry here; results are keyed
+    // by numeric op slot (FK1 row 7: aliases never travel). A result at
+    // ANY other slot is refused — never accepted by position.
+    let result = response.results.get(&slot).ok_or_else(|| {
+        ClientError::Protocol(format!(
+            "result for op slot {} ({alias}) missing from batch response",
+            slot.0
+        ))
     })?;
+    let label = format!("op slot {} ({alias})", slot.0);
     let record = result.records.first().ok_or_else(|| {
-        ClientError::Protocol(format!("{alias} result carries no payload record"))
+        ClientError::Protocol(format!("{label} result carries no payload record"))
     })?;
-    let QueryRecord::Direct(payload) = record else {
-        return Err(ClientError::Protocol(format!(
-            "{alias} payload is not a direct record"
-        )));
-    };
-    let bytes = rmp_serde::to_vec_named(payload)
-        .map_err(|error| ClientError::Protocol(format!("{alias} payload encode: {error}")))?;
-    rmp_serde::from_slice(&bytes)
-        .map_err(|error| ClientError::Protocol(format!("{alias} payload decode: {error}")))
+    if let QueryRecord::TypedReply(reply) = record {
+        return T::from_typed_reply(reply).ok_or_else(|| {
+            ClientError::Protocol(format!(
+                "{label} numeric payload is not the expected typed reply record"
+            ))
+        });
+    }
+    Err(ClientError::Protocol(format!(
+        "{label} numeric payload is not the expected typed reply record"
+    )))
 }
 
 /// Journal-head in-flight diagnostic as reported by the server.
@@ -294,10 +314,9 @@ pub(super) fn verify_reported_prefix(raw: &SchemaMigrationStatusResult) -> Prefi
     if raw.applied.is_empty() {
         // No full prefix on the wire: only a truly blank journal (ordinal
         // 0 with NO head tuple) is a verified statement; a nonempty head
-        // without a prefix proves nothing here (an old server is already
-        // typed UnsupportedServer before this runs), and an empty journal
-        // that still reports a head id/checksum is contradictory — fail
-        // closed either way.
+        // without a prefix proves nothing here, and an empty journal that
+        // still reports a head id/checksum is contradictory — fail closed
+        // either way.
         return if raw.last_applied_ordinal == 0
             && raw.last_applied_id.is_none()
             && raw.last_applied_checksum.is_none()
@@ -335,8 +354,7 @@ pub(super) fn verify_reported_prefix(raw: &SchemaMigrationStatusResult) -> Prefi
         };
     }
     // A NONEMPTY journal must report a real durable fence generation: a 0
-    // there is a contradictory shape (missing field on an old server was
-    // already typed UnsupportedServer before this runs).
+    // there is a contradictory shape.
     if raw.last_applied_ordinal != 0 && raw.fence_generation == 0 {
         return PrefixCoverage::Unverified {
             ordinal: raw.last_applied_ordinal,

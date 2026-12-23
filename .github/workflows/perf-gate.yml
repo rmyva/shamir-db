@@ -51,7 +51,48 @@ name: perf-gate
 # not implemented here.
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Which job to run
+        type: choice
+        options: [perf-gate, scale-envelope]
+        default: perf-gate
+      scale_rows:
+        description: SCALE-ENVELOPE row count (small value = smoke run)
+        type: string
+        required: false
+        default: '1000000'
+      scale_phase_secs:
+        description: SCALE-ENVELOPE per-phase bound in seconds
+        type: string
+        required: false
+        default: '1800'
+      scale_mode:
+        description: SCALE-ENVELOPE harness mode
+        type: choice
+        options: [all, indexed, scaling]
+        default: all
+      scale_scaling_rows:
+        description: SCALE-ENVELOPE scaling-mode comma-separated row counts
+        type: string
+        required: false
+        default: '50000,100000,200000,400000'
+      scale_scaling_gc:
+        description: SCALE-ENVELOPE scaling-mode opt-in MVCC overlay GC (only exact '1' enables)
+        type: string
+        required: false
+        default: ''
+      scale_scaling_gc_max_rows:
+        description: SCALE-ENVELOPE scaling-mode GC row-count cutoff (empty = harness default 100000)
+        type: string
+        required: false
+        default: ''
+      scale_loader:
+        description: SCALE-ENVELOPE load route (empty = table; batch / batch_tx use the production batch routes)
+        type: choice
+        options: ['', table, batch, batch_tx]
+        default: ''
 
 env:
   CARGO_TERM_COLOR: always
@@ -65,6 +106,7 @@ permissions:
 jobs:
   perf-gate:
     name: performance gate (self-hosted)
+    if: github.event_name == 'workflow_dispatch' && inputs.job != 'scale-envelope'
     # See the header comment above: this label has no runner registered
     # against it yet in this environment. That is expected until the
     # runbook's manual registration step is completed by a human operator.
@@ -78,4 +120,30 @@ jobs:
       # is a bash script, same convention as `./scripts/test.sh` in ci.yml.
       - name: run performance gate
         run: ./scripts/bench/bench_gate.sh
+        shell: bash
+
+  # #2134 SCALE-ENVELOPE-1M: measured 1M-row envelope, dispatch-only.
+  # Hosted Linux only; never on a PR; hard job timeout.
+  scale-envelope:
+    name: scale envelope (hosted)
+    if: github.event_name == 'workflow_dispatch' && inputs.job == 'scale-envelope'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      SHAMIR_SCALE_ENVELOPE: '1'
+      SHAMIR_SCALE_ENVELOPE_ROWS: ${{ inputs.scale_rows }}
+      SHAMIR_SCALE_ENVELOPE_PHASE_SECS: ${{ inputs.scale_phase_secs }}
+      SHAMIR_SCALE_ENVELOPE_MODE: ${{ inputs.scale_mode }}
+      SHAMIR_SCALE_ENVELOPE_SCALING_ROWS: ${{ inputs.scale_scaling_rows }}
+      SHAMIR_SCALE_ENVELOPE_SCALING_GC: ${{ inputs.scale_scaling_gc }}
+      SHAMIR_SCALE_ENVELOPE_SCALING_GC_MAX_ROWS: ${{ inputs.scale_scaling_gc_max_rows }}
+      SHAMIR_SCALE_ENVELOPE_LOADER: ${{ inputs.scale_loader }}
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+      - name: run scale-envelope harness
+        run: cargo bench -p shamir-engine --bench scale_envelope
         shell: bash

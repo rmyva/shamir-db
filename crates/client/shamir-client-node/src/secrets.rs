@@ -1,29 +1,23 @@
 use zeroize::{Zeroize, Zeroizing};
 
-pub(crate) struct Snapshots<T: Zeroize> {
-    session: Option<Zeroizing<T>>,
-    ticket: Option<Zeroizing<T>>,
+/// Owned secret copy kept for synchronous JS reads until `clear` or drop.
+pub(crate) struct Snapshot<T: Zeroize> {
+    value: Option<Zeroizing<T>>,
 }
 
-impl<T: Zeroize> Snapshots<T> {
-    pub(crate) fn new(session: T, ticket: Option<T>) -> Self {
+impl<T: Zeroize> Snapshot<T> {
+    pub(crate) fn new(value: T) -> Self {
         Self {
-            session: Some(Zeroizing::new(session)),
-            ticket: ticket.map(Zeroizing::new),
+            value: Some(Zeroizing::new(value)),
         }
     }
 
-    pub(crate) fn session(&self) -> Option<&T> {
-        self.session.as_deref()
-    }
-
-    pub(crate) fn ticket(&self) -> Option<&T> {
-        self.ticket.as_deref()
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.value.as_deref()
     }
 
     pub(crate) fn clear(&mut self) {
-        self.session = None;
-        self.ticket = None;
+        self.value = None;
     }
 }
 

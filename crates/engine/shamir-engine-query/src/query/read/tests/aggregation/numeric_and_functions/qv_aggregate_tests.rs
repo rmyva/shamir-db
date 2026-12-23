@@ -3,25 +3,29 @@
 
 use rust_decimal::Decimal;
 use shamir_funclib::scalar_resolver::ScalarResolver;
-use shamir_types::types::common::new_map_wc;
-use shamir_types::types::value::QueryValue;
 
 use crate::query::filter::eval_context::FilterContext;
 
 use crate::query::read::order::{apply_order_by_qv, apply_order_by_topk};
-use crate::query::read::tests::query_results::select_order_page::helpers::to_bytes_records;
+use crate::query::read::tests::query_results::select_order_page::helpers::{
+    empty_slot_keys, field_path, to_bytes_records,
+};
+use crate::query::read::tests::query_results::select_order_page::helpers::{
+    order_asc, order_desc, sel_agg, sel_count_all, sel_field,
+};
 use crate::query::read::tests::query_results::select_order_page::qv_order_tests::qv_map;
 use crate::query::read::tests::query_results::select_order_page::qv_select_tests::{
     intern, make_test_records,
 };
 use crate::query::read::{
-    aggregate::AggAccum, apply_aggregate_all, apply_group_by, AggFunc, AggregateField, GroupBy,
-    OrderBy, OrderByItem, OrderDirection, Select,
+    aggregation::accumulator::AggAccum, apply_aggregate_all, apply_group_by, AggFunc,
+    AggregateField, GroupBy, OrderBy, OrderByItem, OrderDirection, Select,
 };
-use shamir_query_builder::select;
+use shamir_query_types::filter::{Filter, FilterValue, ValueCompareOp};
+use shamir_query_types::read::{FieldTarget, OutputSlot};
 use shamir_types::core::interner::{Interner, InternerKey};
-use shamir_types::types::common::new_map;
-use shamir_types::types::value::InnerValue;
+use shamir_types::types::common::{new_map, new_map_wc};
+use shamir_types::types::value::{InnerValue, QueryValue};
 
 // ── Stage E: aggregate pipeline QueryValue assertions ───────────────────────
 
@@ -33,17 +37,21 @@ fn aggregate_group_by_all_funcs() {
     let refs = new_map();
     let ctx = FilterContext::new(&interner, &refs);
 
-    let group_by = GroupBy::new(["city"]);
+    let group_by = GroupBy {
+        fields: vec![field_path(&interner, &["city"])],
+        having: None,
+        output_slots: vec![OutputSlot(0)],
+    };
     let select = Select {
         items: vec![
-            select::field("city"),
-            select::count_all("cnt"),
-            select::sum("age", "sum_age"),
-            select::avg("age", "avg_age"),
-            select::min("age", "min_age"),
-            select::max("age", "max_age"),
-            select::sum("score", "sum_score"),
-            select::avg("score", "avg_score"),
+            sel_field(intern(&interner, "city"), 101),
+            sel_count_all(103),
+            sel_agg(AggFunc::Sum, intern(&interner, "age"), 106),
+            sel_agg(AggFunc::Avg, intern(&interner, "age"), 107),
+            sel_agg(AggFunc::Min, intern(&interner, "age"), 108),
+            sel_agg(AggFunc::Max, intern(&interner, "age"), 109),
+            sel_agg(AggFunc::Sum, intern(&interner, "score"), 110),
+            sel_agg(AggFunc::Avg, intern(&interner, "score"), 111),
         ],
         distinct: false,
     };
@@ -60,13 +68,13 @@ fn aggregate_group_by_all_funcs() {
     // Groups sorted alphabetically: LA, NYC.
     assert_eq!(result.len(), 2);
     assert_eq!(result[0]["city"], QueryValue::Str("LA".into()));
-    assert_eq!(result[0]["cnt"], QueryValue::Int(2));
+    assert_eq!(result[0]["count"], QueryValue::Int(2));
     assert_eq!(result[0]["sum_age"], QueryValue::Int(50));
     assert_eq!(result[0]["avg_age"], QueryValue::F64(25.0));
     assert_eq!(result[0]["min_age"], QueryValue::Int(25));
     assert_eq!(result[0]["max_age"], QueryValue::Int(25));
     assert_eq!(result[1]["city"], QueryValue::Str("NYC".into()));
-    assert_eq!(result[1]["cnt"], QueryValue::Int(2));
+    assert_eq!(result[1]["count"], QueryValue::Int(2));
     assert_eq!(result[1]["sum_age"], QueryValue::Int(65));
     assert_eq!(result[1]["avg_age"], QueryValue::F64(32.5));
     assert_eq!(result[1]["min_age"], QueryValue::Int(30));
@@ -81,7 +89,7 @@ fn aggregate_sum_float_serialisation() {
     let records = make_test_records(&interner);
 
     let select = Select {
-        items: vec![select::sum("score", "total_score")],
+        items: vec![sel_agg(AggFunc::Sum, intern(&interner, "score"), 112)],
         distinct: false,
     };
 
@@ -97,9 +105,10 @@ fn aggregate_sum_float_serialisation() {
     let qv_bytes = rmp_serde::to_vec_named(&result[0]).unwrap();
 
     let total = 1.5 + 2.5 + 3.5 + 0.5; // = 8.0
+                                       // Derived label of a field SUM: func + "_" + field spelling.
     let expected_map = QueryValue::Map({
         let mut m = new_map_wc(1);
-        m.insert("total_score".to_string(), QueryValue::F64(total));
+        m.insert("sum_score".to_string(), QueryValue::F64(total));
         m
     });
     let expected_bytes = rmp_serde::to_vec_named(&expected_map).unwrap();
@@ -119,11 +128,21 @@ fn aggregate_having_filters_correctly() {
     let ctx = FilterContext::new(&interner, &refs);
 
     let group_by = GroupBy {
-        fields: vec![vec!["city".into()]],
-        having: Some(shamir_query_builder::filter::gt("sum_age", 55)),
+        fields: vec![field_path(&interner, &["city"])],
+        output_slots: vec![OutputSlot(0)],
+        having: Some(Filter::ValueCompare {
+            left: FilterValue::FieldRef {
+                path: FieldTarget::Output(OutputSlot(1)),
+            },
+            cmp: ValueCompareOp::Gt,
+            right: FilterValue::Int(55),
+        }),
     };
     let select = Select {
-        items: vec![select::field("city"), select::sum("age", "sum_age")],
+        items: vec![
+            sel_field(intern(&interner, "city"), 0),
+            sel_agg(AggFunc::Sum, intern(&interner, "age"), 1),
+        ],
         distinct: false,
     };
 
@@ -149,7 +168,7 @@ fn aggregate_avg_float_serialisation() {
     let records = make_test_records(&interner);
 
     let select = Select {
-        items: vec![select::avg("score", "avg_score")],
+        items: vec![sel_agg(AggFunc::Avg, intern(&interner, "score"), 114)],
         distinct: false,
     };
 
@@ -185,7 +204,7 @@ fn aggregate_count_as_int() {
     let records = make_test_records(&interner);
 
     let select = Select {
-        items: vec![select::count_all("cnt")],
+        items: vec![sel_count_all(104)],
         distinct: false,
     };
 
@@ -200,7 +219,7 @@ fn aggregate_count_as_int() {
 
     let expected_map = QueryValue::Map({
         let mut m = new_map_wc(1);
-        m.insert("cnt".to_string(), QueryValue::Int(4));
+        m.insert("count".to_string(), QueryValue::Int(4));
         m
     });
     let expected_bytes = rmp_serde::to_vec_named(&expected_map).unwrap();
@@ -219,11 +238,11 @@ fn aggregate_all_no_group() {
 
     let select = Select {
         items: vec![
-            select::count_all("cnt"),
-            select::sum("age", "sum_age"),
-            select::avg("age", "avg_age"),
-            select::min("age", "min_age"),
-            select::max("age", "max_age"),
+            sel_count_all(105),
+            sel_agg(AggFunc::Sum, intern(&interner, "age"), 115),
+            sel_agg(AggFunc::Avg, intern(&interner, "age"), 116),
+            sel_agg(AggFunc::Min, intern(&interner, "age"), 117),
+            sel_agg(AggFunc::Max, intern(&interner, "age"), 118),
         ],
         distinct: false,
     };
@@ -237,7 +256,7 @@ fn aggregate_all_no_group() {
     .unwrap();
 
     assert_eq!(result.len(), 1);
-    assert_eq!(result[0]["cnt"], QueryValue::Int(4));
+    assert_eq!(result[0]["count"], QueryValue::Int(4));
     assert_eq!(result[0]["sum_age"], QueryValue::Int(115));
     // avg_age = 115/4 = 28.75
     assert_eq!(result[0]["avg_age"], QueryValue::F64(28.75));
@@ -267,10 +286,11 @@ fn apply_order_by_topk_byte_identical() {
     }
 
     // Test both ASC and DESC
+    let interner = Interner::default();
     for direction in [OrderDirection::Asc, OrderDirection::Desc] {
         let order = OrderBy {
             items: vec![OrderByItem {
-                field: vec!["v".to_string()],
+                field: shamir_query_types::read::FieldTarget::Source(field_path(&interner, &["v"])),
                 direction,
                 nulls: None,
             }],
@@ -278,11 +298,12 @@ fn apply_order_by_topk_byte_identical() {
 
         // Reference: full sort + skip/take
         let mut full_sorted = records.clone();
-        apply_order_by_qv(&mut full_sorted, &order);
+        apply_order_by_qv(&mut full_sorted, &order, &interner, &empty_slot_keys());
         let expected: Vec<QueryValue> = full_sorted.into_iter().take(k).collect();
 
         // Top-K path
-        let topk_result = apply_order_by_topk(records.clone(), &order, 0, k);
+        let topk_result =
+            apply_order_by_topk(records.clone(), &order, &interner, &empty_slot_keys(), 0, k);
 
         // Byte-identical comparison via msgpack serialisation
         let expected_bytes = rmp_serde::to_vec_named(&expected).unwrap();
@@ -295,15 +316,22 @@ fn apply_order_by_topk_byte_identical() {
     }
 
     // Test with skip > 0
-    let order = OrderBy::asc("v");
+    let order = order_asc(&interner, "v");
     let skip = 5usize;
     let take = 10usize;
 
     let mut full_sorted = records.clone();
-    apply_order_by_qv(&mut full_sorted, &order);
+    apply_order_by_qv(&mut full_sorted, &order, &interner, &empty_slot_keys());
     let expected: Vec<QueryValue> = full_sorted.into_iter().skip(skip).take(take).collect();
 
-    let topk_result = apply_order_by_topk(records.clone(), &order, skip, take);
+    let topk_result = apply_order_by_topk(
+        records.clone(),
+        &order,
+        &interner,
+        &empty_slot_keys(),
+        skip,
+        take,
+    );
 
     let expected_bytes = rmp_serde::to_vec_named(&expected).unwrap();
     let topk_bytes = rmp_serde::to_vec_named(&topk_result).unwrap();
@@ -355,8 +383,8 @@ fn make_dec_test_records(interner: &Interner) -> Vec<InnerValue> {
 fn aggregate_sum_over_dec_column() {
     let interner = Interner::default();
     let records = make_dec_test_records(&interner);
-    let field = AggregateField::Field(vec!["price".into()]);
-    let mut acc = AggAccum::new(AggFunc::Sum, &field, &interner);
+    let field = AggregateField::Field(field_path(&interner, &["price"]));
+    let mut acc = AggAccum::new(AggFunc::Sum, &field);
     for rec in &records {
         acc.step(rec);
     }
@@ -370,8 +398,8 @@ fn aggregate_sum_over_dec_column() {
 fn aggregate_avg_over_dec_column() {
     let interner = Interner::default();
     let records = make_dec_test_records(&interner);
-    let field = AggregateField::Field(vec!["price".into()]);
-    let mut acc = AggAccum::new(AggFunc::Avg, &field, &interner);
+    let field = AggregateField::Field(field_path(&interner, &["price"]));
+    let mut acc = AggAccum::new(AggFunc::Avg, &field);
     for rec in &records {
         acc.step(rec);
     }
@@ -386,8 +414,8 @@ fn aggregate_avg_over_dec_column() {
 fn aggregate_min_over_dec_column() {
     let interner = Interner::default();
     let records = make_dec_test_records(&interner);
-    let field = AggregateField::Field(vec!["price".into()]);
-    let mut acc = AggAccum::new(AggFunc::Min, &field, &interner);
+    let field = AggregateField::Field(field_path(&interner, &["price"]));
+    let mut acc = AggAccum::new(AggFunc::Min, &field);
     for rec in &records {
         acc.step(rec);
     }
@@ -402,8 +430,8 @@ fn aggregate_min_over_dec_column() {
 fn aggregate_max_over_dec_column() {
     let interner = Interner::default();
     let records = make_dec_test_records(&interner);
-    let field = AggregateField::Field(vec!["price".into()]);
-    let mut acc = AggAccum::new(AggFunc::Max, &field, &interner);
+    let field = AggregateField::Field(field_path(&interner, &["price"]));
+    let mut acc = AggAccum::new(AggFunc::Max, &field);
     for rec in &records {
         acc.step(rec);
     }
@@ -423,7 +451,13 @@ fn order_by_dec_numeric_not_lexicographic() {
         qv_map(&[("v", QueryValue::Dec("2.0".parse().unwrap()))]),
     ];
 
-    apply_order_by_qv(&mut qvs, &OrderBy::asc("v"));
+    let interner = Interner::default();
+    apply_order_by_qv(
+        &mut qvs,
+        &order_asc(&interner, "v"),
+        &interner,
+        &empty_slot_keys(),
+    );
 
     // Numeric ascending: 2.0, 9.5, 10.5.
     assert_eq!(qvs[0]["v"], QueryValue::Dec("2.0".parse().unwrap()));
@@ -440,7 +474,13 @@ fn order_by_dec_desc() {
         qv_map(&[("v", QueryValue::Dec("2.0".parse().unwrap()))]),
     ];
 
-    apply_order_by_qv(&mut qvs, &OrderBy::desc("v"));
+    let interner = Interner::default();
+    apply_order_by_qv(
+        &mut qvs,
+        &order_desc(&interner, "v"),
+        &interner,
+        &empty_slot_keys(),
+    );
 
     assert_eq!(qvs[0]["v"], QueryValue::Dec("10.5".parse().unwrap()));
     assert_eq!(qvs[1]["v"], QueryValue::Dec("9.5".parse().unwrap()));
@@ -459,7 +499,13 @@ fn order_by_cross_type_dec_int_f64() {
         qv_map(&[("v", QueryValue::Dec("5.0".parse().unwrap()))]),
     ];
 
-    apply_order_by_qv(&mut qvs, &OrderBy::asc("v"));
+    let interner = Interner::default();
+    apply_order_by_qv(
+        &mut qvs,
+        &order_asc(&interner, "v"),
+        &interner,
+        &empty_slot_keys(),
+    );
 
     // Numeric ascending: Int(2), Dec(5.0), Dec(9.5), F64(10.5).
     assert_eq!(qvs[0]["v"], QueryValue::Int(2));
@@ -536,7 +582,13 @@ fn order_by_mixed_int_and_big_sorts_numerically() {
         qv_map(&[("v", QueryValue::Int(50))]),
     ];
 
-    apply_order_by_qv(&mut qvs, &OrderBy::asc("v"));
+    let interner = Interner::default();
+    apply_order_by_qv(
+        &mut qvs,
+        &order_asc(&interner, "v"),
+        &interner,
+        &empty_slot_keys(),
+    );
 
     // Numeric ascending: Int(50) < Int(100) < Big(i64::MAX+1) < Big(u64::MAX).
     assert_eq!(qvs[0]["v"], QueryValue::Int(50));
@@ -564,7 +616,13 @@ fn order_by_big_vs_big_desc_exact() {
         qv_map(&[("v", QueryValue::Big(huge.clone()))]),
     ];
 
-    apply_order_by_qv(&mut qvs, &OrderBy::desc("v"));
+    let interner = Interner::default();
+    apply_order_by_qv(
+        &mut qvs,
+        &order_desc(&interner, "v"),
+        &interner,
+        &empty_slot_keys(),
+    );
 
     assert_eq!(qvs[0]["v"], QueryValue::Big(bigger));
     assert_eq!(qvs[1]["v"], QueryValue::Big(huge));

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { CursorIterator, type SendCursorRequest } from '../cursor-iterator.js';
 import type { ReadQuery } from '../../types/read/query.js';
+import { ShamirDbError } from '../../support/errors.js';
 
 /** Minimal `ReadQuery` fixture — the iterator never inspects its shape. */
 const query = { from: { repo: 'main', table: 'items' } } as unknown as ReadQuery;
@@ -287,5 +288,26 @@ describe('CursorIterator', () => {
     expect(last.done).toBe(true);
 
     expect(collected).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  // M1: cursor_not_found (41) is its own kind, distinct from cursor_expired (34).
+  it('discards the cursor handle after cursor_not_found and propagates the typed error', async () => {
+    let fetchCalls = 0;
+    const sendRequest: SendCursorRequest = vi.fn(async (req: object) => {
+      const r = req as { op: string };
+      if (r.op === 'create_cursor') return page(7, [{ id: 'a' }], true);
+      if (r.op === 'fetch_next') {
+        fetchCalls += 1;
+        throw new ShamirDbError('cursor_not_found', 'Cursor not found');
+      }
+      throw new Error(`unexpected op in test: ${r.op}`);
+    });
+
+    const iter = new CursorIterator(sendRequest, 'app', query, 10);
+    await expect(iter.next()).resolves.toEqual({ done: false, value: { id: 'a' } });
+    await expect(iter.next()).rejects.toMatchObject({ code: 'cursor_not_found', retryable: false });
+    expect(iter.cursorId).toBeUndefined();
+    await expect(iter.next()).resolves.toEqual({ done: true, value: undefined });
+    expect(fetchCalls).toBe(1);
   });
 });

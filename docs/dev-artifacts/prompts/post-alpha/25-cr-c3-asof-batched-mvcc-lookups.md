@@ -148,7 +148,7 @@ already prove.
 
 Per this codebase's `/opti` discipline (`CLAUDE.md`'s bench-cache-isolation
 section): if you want to demonstrate the speedup, use
-`CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p
+`CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p
 shamir-engine --bench <name>` against an EXISTING bench target that
 exercises `read_as_of`/AsOf reads (check `crates/shamir-engine/benches/`
 for one) — do NOT invent a new Criterion-style bench (this workspace

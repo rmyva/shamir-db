@@ -60,7 +60,7 @@ supply-chain-гейта — главный комплаенс-пробел.
 **Фикс.** Добавить `deny.toml` (секции `[advisories]`, `[licenses]` с allow-листом
 `MIT`/`Apache-2.0`/`BSD-*`/`Unicode-*`/`ISC`/`Zlib`, `[bans]` на дубликаты), установить
 `cargo-deny`, завести CI-шаг `cargo deny check` + периодический `cargo audit`. Приложить
-SHA-пиннинг для `captrack` (сейчас `path = "D:/dev/rust/captrack"` — абсолютный локальный
+SHA-пиннинг для `captrack` (сейчас `path = "$DEV/captrack"` — абсолютный локальный
 путь, невоспроизводимый вне машины автора; для релиза заменить на git-rev или crates.io-версию).
 
 ### C5 (MEDIUM) — Устаревший wasmtime, исполнитель недоверенного кода

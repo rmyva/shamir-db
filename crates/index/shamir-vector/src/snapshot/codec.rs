@@ -4,13 +4,13 @@
 
 use super::manifest::{integrity_bytes, integrity_key, sweep_orphan_generations};
 use crate::hnsw_adapter::HnswAdapter;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use hnsw_rs::api::AnnT;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use shamir_index_core::kind::VectorMetric;
-use shamir_index_core::meta_envelope::{MetaEnvelope, MetaError};
 use shamir_storage::error::DbError;
 use shamir_storage::types::{KvOp, RecordKey, Store};
+use shamir_types::codecs::basic::postcard as postcard_codec;
 use shamir_types::types::record_id::RecordId;
 use std::fs::File;
 use std::io::{Read, Seek};
@@ -25,22 +25,30 @@ use thiserror::Error;
 const CHUNK_SIZE: usize = 1 << 20; // 1 MiB
 
 /// Format version stamped into the sidecar and manifest. Bumped only on a
-/// breaking layout change. The envelope ALSO carries a version (for the
-/// outer wrapper); this one is the inner snapshot-layout version.
+/// breaking layout change of the payload. The record frame ALSO carries a
+/// format generation (the fourth byte of each record magic, see
+/// `RECORD_FORMAT_GENERATION`); this constant is the inner snapshot-layout
+/// version the payload itself starts with.
 ///
 /// V5.3 (#412): bumped 1 → 2. A v2 sidecar MAY carry a `quantization:
-/// Some(bincode(QuantMeta))` field; the u8 graph (if quantized) is stored
-/// as additional chunks under the same generation. A v2 sidecar with
-/// `quantization == None` uses the non-quantized f32 path. The v1 and v2
-/// metadata layouts decode separately; loading either also requires a supported
-/// `hnsw_rs` graph version.
-pub(crate) const SNAPSHOT_FORMAT_VERSION: u16 = 2;
+/// Some(QuantMeta)` blob; the u8 graph (if quantized) is stored as additional
+/// chunks under the same generation. A v2 sidecar with `quantization == None`
+/// uses the non-quantized f32 path.
+///
+/// Postcard migration: bumped 2 → 3. Every snapshot record (manifest, sidecar,
+/// chunk, quantizer blob, delta chunk) is now framed by `encode`/`decode` and
+/// no longer bincode; the bincode layouts of versions 1 and 2 are removed, so
+/// an old snapshot is refused with
+/// [`SnapshotError::UnsupportedOldFormat`] (export from the previous release,
+/// import into this one) instead of being mis-decoded.
+pub(crate) const SNAPSHOT_FORMAT_VERSION: u16 = 3;
 
-/// Metadata layout versions decoded by this build. Graph loading additionally
-/// requires the supported `hnsw_rs` version; 0.3.4 is rejected with
-/// `VersionMismatch`, allowing the backend to rebuild from source. Future
-/// unsupported metadata versions are also rejected.
-pub(crate) const SNAPSHOT_SUPPORTED_VERSIONS: &[u16] = &[1, 2];
+/// Metadata layout versions decoded by this build. Only the postcard layout
+/// exists: the v1/v2 bincode layouts were removed with the migration. Graph
+/// loading additionally requires the supported `hnsw_rs` version; 0.3.4 is
+/// rejected with `VersionMismatch`, allowing the backend to rebuild from
+/// source. Future unsupported metadata versions are also rejected.
+pub(crate) const SNAPSHOT_SUPPORTED_VERSIONS: &[u16] = &[SNAPSHOT_FORMAT_VERSION];
 
 /// The V5.3 (#412) marker stamped into `QuantMeta::method` for the SQ8
 /// quantizer. A future method (PQ, BQ) would use a different string and a
@@ -75,7 +83,7 @@ const CHUNK_IDX_WIDTH: usize = 6;
 /// so the manifest writer below can populate `qgraph_chunks`/`qdata_chunks`/
 /// `qbasename` without re-reading the sidecar.
 struct QuantDumpInfo {
-    /// The `QuantMeta` to be bincode-encoded into the sidecar's
+    /// The `QuantMeta` to be postcard-encoded into the sidecar's
     /// `quantization` field.
     meta: super::QuantMeta,
     /// Basename returned by `file_dump` for the u8 graph.
@@ -131,7 +139,304 @@ pub(crate) fn manifest_key_for_test(keyspace: &str) -> RecordKey {
 }
 
 // ============================================================================
-// On-wire types (bincode inside a MetaEnvelope)
+// Record framing (postcard inside a magic-tagged record)
+// ============================================================================
+//
+// Every record this codec persists is `[magic: 4][postcard payload]`. The magic
+// names the record kind (third byte) and the record-format generation (fourth
+// byte), so a stale bincode record is refused by its first four bytes with a
+// typed error instead of being handed to a decoder that could mis-read it. The
+// payload's own leading field stays the inner snapshot-layout version
+// (`SNAPSHOT_FORMAT_VERSION`), which the legacy probe reads before the full
+// payload is decoded.
+//
+// No timestamp is written: nothing in the snapshot path consumes one, and
+// dropping it makes an identical adapter dump to identical bytes (the parity
+// suite compares the stored key/value set against an independent reference).
+
+/// Length of the record magic that prefixes every record (`[magic][payload]`).
+pub(super) const RECORD_MAGIC_LEN: usize = 4;
+
+/// First two bytes of every record magic.
+const RECORD_MAGIC_TAG: [u8; 2] = *b"SV";
+
+/// Record-format generation, the fourth byte of every record magic. Bumped
+/// when the FRAME changes (not the payload layout, which is
+/// `SNAPSHOT_FORMAT_VERSION`). A record carrying another generation is refused
+/// with `VersionMismatch`.
+pub(super) const RECORD_FORMAT_GENERATION: u8 = b'1';
+
+/// Record kind: the third magic byte plus the label used in error messages.
+#[derive(Clone, Copy)]
+pub(super) struct RecordKind {
+    label: &'static str,
+    tag: u8,
+}
+
+impl RecordKind {
+    pub(super) const MANIFEST: Self = Self {
+        label: "manifest",
+        tag: b'M',
+    };
+    pub(super) const SIDECAR: Self = Self {
+        label: "sidecar",
+        tag: b'S',
+    };
+    pub(super) const CHUNK: Self = Self {
+        label: "chunk",
+        tag: b'C',
+    };
+    pub(super) const QUANT_META: Self = Self {
+        label: "quantizer metadata",
+        tag: b'Q',
+    };
+    pub(super) const DELTA: Self = Self {
+        label: "delta chunk",
+        tag: b'D',
+    };
+
+    pub(super) fn label(self) -> &'static str {
+        self.label
+    }
+
+    fn magic(self) -> [u8; 4] {
+        [
+            RECORD_MAGIC_TAG[0],
+            RECORD_MAGIC_TAG[1],
+            self.tag,
+            RECORD_FORMAT_GENERATION,
+        ]
+    }
+}
+
+/// The bincode `MetaEnvelope` magic every pre-postcard snapshot record began
+/// with (`[magic "SDB2"][version u16][written_at_nanos u64][payload]`).
+const OLD_ENVELOPE_MAGIC: [u8; 4] = *b"SDB2";
+
+/// Pre-decode byte budget for a manifest record. A manifest is three chunk
+/// counts, two basenames and the absorption boundary.
+pub(super) const MANIFEST_RECORD_MAX_BYTES: usize = 64 * 1024;
+
+/// Pre-decode byte budget for a sidecar record. The sidecar carries every
+/// `internal -> vector` body, so it scales with the index (a 1M-point,
+/// 128-dim f32 index is ~512 MiB); 1 GiB leaves headroom while still refusing
+/// a corrupt length before any payload byte is decoded.
+pub(super) const SIDECAR_RECORD_MAX_BYTES: usize = 1 << 30;
+
+/// Pre-decode byte budget for one chunk record: a full chunk body plus its
+/// header fields.
+pub(super) const CHUNK_RECORD_MAX_BYTES: usize = CHUNK_SIZE + 64;
+
+/// Pre-decode byte budget for the `QuantMeta` blob (two `dim`-sized f32
+/// arrays, so a dim up to ~65k fits).
+pub(super) const QUANT_META_RECORD_MAX_BYTES: usize = 1 << 20;
+
+/// Pre-decode byte budget for one delta-chunk record (one transaction's worth
+/// of vector mutations: 64 MiB ≈ 16M f32 coordinates).
+pub(super) const DELTA_RECORD_MAX_BYTES: usize = 64 << 20;
+
+/// Seal a payload into `[magic][postcard payload]`.
+pub(super) fn encode<T>(kind: RecordKind, payload: &T) -> Result<Bytes, SnapshotError>
+where
+    T: Serialize + ?Sized,
+{
+    let body = postcard_codec::to_bytes(payload).map_err(|error| {
+        SnapshotError::Serde(format!("{} record encode: {error}", kind.label()))
+    })?;
+    let mut record = BytesMut::with_capacity(body.len() + RECORD_MAGIC_LEN);
+    record.put_slice(&kind.magic());
+    record.put_slice(&body);
+    Ok(record.freeze())
+}
+
+/// Open a sealed record, verifying the framing first and then decoding the
+/// whole payload with the strict helper (byte cap, truncation and trailing
+/// bytes refused).
+pub(super) fn decode<T>(
+    kind: RecordKind,
+    record: &[u8],
+    max_bytes: usize,
+) -> Result<T, SnapshotError>
+where
+    T: DeserializeOwned,
+{
+    verify_framing(kind, record)?;
+    let payload_budget = max_bytes.saturating_sub(RECORD_MAGIC_LEN);
+    postcard_codec::from_bytes::<T>(&record[RECORD_MAGIC_LEN..], payload_budget)
+        .map_err(|error| SnapshotError::Corrupt(format!("{} record decode: {error}", kind.label())))
+}
+
+/// Decode only the LEADING fields of a payload, tolerating the rest.
+///
+/// Postcard's `take_from_bytes` is used directly here (not the strict helper)
+/// because a version probe must not consume - and therefore must not require -
+/// the whole payload: that is exactly how a record written by a future layout
+/// is refused as `VersionMismatch` instead of as a payload decode error.
+pub(super) fn decode_prefix<T>(kind: RecordKind, record: &[u8]) -> Result<T, SnapshotError>
+where
+    T: DeserializeOwned,
+{
+    verify_framing(kind, record)?;
+    postcard::take_from_bytes::<([u8; 4], T)>(record)
+        .map(|((_, value), _rest)| value)
+        .map_err(|error| {
+            SnapshotError::Corrupt(format!("{} record header decode: {error}", kind.label()))
+        })
+}
+
+fn verify_framing(kind: RecordKind, record: &[u8]) -> Result<(), SnapshotError> {
+    let Some(head) = record.get(..RECORD_MAGIC_LEN) else {
+        return Err(SnapshotError::Corrupt(format!(
+            "{} record is shorter than the 4-byte record magic",
+            kind.label()
+        )));
+    };
+    if head == &OLD_ENVELOPE_MAGIC[..] {
+        return Err(SnapshotError::UnsupportedOldFormat(format!(
+            "{} record starts with the removed bincode MetaEnvelope magic \"SDB2\"",
+            kind.label()
+        )));
+    }
+    if head == &kind.magic()[..] {
+        return Ok(());
+    }
+    if head.starts_with(&RECORD_MAGIC_TAG) && head[3] != RECORD_FORMAT_GENERATION {
+        return Err(SnapshotError::VersionMismatch(format!(
+            "{} record format generation {:#04x} is not the supported generation {:#04x}",
+            kind.label(),
+            head[3],
+            RECORD_FORMAT_GENERATION
+        )));
+    }
+    Err(SnapshotError::Corrupt(format!(
+        "{} record magic {head:02x?} is not the expected {:02x?}",
+        kind.label(),
+        kind.magic()
+    )))
+}
+
+/// Recognize the removed bincode chunk framing
+/// (`[idx u32 LE][crc32 u32 LE][body_len u64 LE][body]`, crc over the body) so
+/// an old chunk record is refused as such rather than as generic garbage. The
+/// shape is only CLASSIFIED here - the record is refused either way.
+fn is_bincode_chunk_record(record: &[u8]) -> bool {
+    let Some(body_len) = record.len().checked_sub(16) else {
+        return false;
+    };
+    let declared = u64::from_le_bytes(record[8..16].try_into().unwrap_or_default());
+    let crc32 = u32::from_le_bytes(record[4..8].try_into().unwrap_or_default());
+    usize::try_from(declared).is_ok_and(|len| len == body_len)
+        && crc32 == crc32fast::hash(&record[16..])
+}
+
+pub(super) fn encode_manifest(manifest: &SnapshotManifest) -> Result<Vec<u8>, SnapshotError> {
+    encode(RecordKind::MANIFEST, manifest).map(|record| record.to_vec())
+}
+
+pub(super) fn encode_sidecar(sidecar: &SnapshotSidecar) -> Result<Vec<u8>, SnapshotError> {
+    encode(RecordKind::SIDECAR, sidecar).map(|record| record.to_vec())
+}
+
+/// Largest space `ChunkHeader`'s field varints can occupy on their own: `idx`
+/// and `crc32` are `u32` (at most 5 bytes each), the body length a `usize`
+/// (at most 10).
+const CHUNK_HEADER_VARINT_MAX_BYTES: usize = 5 + 5 + 10;
+
+/// Seal one chunk into `[magic][postcard payload]` in a single buffer of the
+/// record's own size.
+///
+/// A chunk body is up to [`CHUNK_SIZE`] bytes and Postcard's alloc flavour
+/// grows its `Vec` by DOUBLING, so encoding a full 1 MiB body would double the
+/// buffer to 2 MiB mid-encode — twice the chunk, which is exactly what the
+/// dump's allocation oracle refuses (the bincode writer this replaced sized
+/// its buffer from an exact `serialized_size`). The body length is known
+/// here, so the record fits one pre-sized buffer with no growth.
+pub(super) fn encode_chunk_record(header: &ChunkHeader) -> Result<Bytes, SnapshotError> {
+    let mut record =
+        Vec::with_capacity(RECORD_MAGIC_LEN + CHUNK_HEADER_VARINT_MAX_BYTES + header.bytes.len());
+    record.extend_from_slice(&RecordKind::CHUNK.magic());
+    let record = postcard::to_extend(header, record).map_err(|error| {
+        SnapshotError::Serde(format!(
+            "{} record encode: {error}",
+            RecordKind::CHUNK.label()
+        ))
+    })?;
+    Ok(Bytes::from(record))
+}
+
+pub(super) fn decode_chunk_record(record: &[u8]) -> Result<ChunkHeader, SnapshotError> {
+    decode(RecordKind::CHUNK, record, CHUNK_RECORD_MAX_BYTES).map_err(|error| match error {
+        SnapshotError::Corrupt(_) if is_bincode_chunk_record(record) => {
+            SnapshotError::UnsupportedOldFormat(
+                "chunk record carries the removed bincode framing \
+                 ([idx u32 LE][crc32 u32 LE][body_len u64 LE][body])"
+                    .into(),
+            )
+        }
+        other => other,
+    })
+}
+
+pub(super) fn encode_quant_meta(meta: &super::QuantMeta) -> Result<Vec<u8>, SnapshotError> {
+    encode(RecordKind::QUANT_META, meta).map(|record| record.to_vec())
+}
+
+pub(super) fn decode_quant_meta(blob: &[u8]) -> Result<super::QuantMeta, SnapshotError> {
+    decode(RecordKind::QUANT_META, blob, QUANT_META_RECORD_MAX_BYTES)
+}
+
+// `pub(crate)` test hooks for the module's own encoders/decoders. They exist so
+// the codec contract tests that live OUTSIDE this module (lifecycle, quant) can
+// build and read records through the production framing instead of a mirror
+// struct, and so they can reach `ChunkHeader` as plain parts (the type is
+// module-private).
+
+#[cfg(test)]
+pub(crate) fn chunk_record_for_test(idx: u32, crc32: u32, bytes: &[u8]) -> Bytes {
+    let header = ChunkHeader {
+        idx,
+        crc32,
+        bytes: bytes.to_vec(),
+    };
+    encode_chunk_record(&header).expect("chunk header serializable")
+}
+
+#[cfg(test)]
+pub(crate) fn chunk_record_parts_for_test(
+    record: &[u8],
+) -> Result<(u32, u32, Vec<u8>), SnapshotError> {
+    decode_chunk_record(record).map(|header| (header.idx, header.crc32, header.bytes))
+}
+
+#[cfg(test)]
+pub(crate) fn manifest_record_for_test(manifest: &SnapshotManifest) -> Vec<u8> {
+    encode_manifest(manifest).expect("snapshot manifest serializable")
+}
+
+#[cfg(test)]
+pub(crate) fn sidecar_record_for_test(sidecar: &SnapshotSidecar) -> Vec<u8> {
+    encode_sidecar(sidecar).expect("snapshot sidecar serializable")
+}
+
+#[cfg(test)]
+pub(crate) fn sidecar_from_record_for_test(bytes: &[u8]) -> Result<SnapshotSidecar, SnapshotError> {
+    super::legacy::decode_sidecar(bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn quant_meta_record_for_test(meta: &super::QuantMeta) -> Vec<u8> {
+    encode_quant_meta(meta).expect("quantizer metadata serializable")
+}
+
+#[cfg(test)]
+pub(crate) fn quant_meta_from_record_for_test(
+    blob: &[u8],
+) -> Result<super::QuantMeta, SnapshotError> {
+    decode_quant_meta(blob)
+}
+
+// ============================================================================
+// On-wire types (postcard payloads)
 // ============================================================================
 
 /// crc32-checked chunk payload.
@@ -181,8 +486,8 @@ pub struct SnapshotSidecar {
     pub hnsw_rs_version: String,
     /// RESERVED (P5 quantization). Always `None` in V2.1.
     ///
-    /// V5.3 (#412): `Some(bincode(QuantMeta))` for a quantized v2 snapshot;
-    /// `None` for a non-quantized (or v1) snapshot.
+    /// V5.3 (#412): `Some(postcard(QuantMeta))` (a `SVQ1` tagged record) for a
+    /// quantized snapshot; `None` for a non-quantized one.
     #[serde(default)]
     pub quantization: Option<Vec<u8>>,
     /// V5.3 (#412): `internal -> u8 codes` for a fitted quantized adapter.
@@ -261,14 +566,24 @@ pub struct SnapshotManifest {
 // ============================================================================
 
 /// All snapshot codec failures. `Corrupt` is the crc32 mismatch;
-/// `VersionMismatch` is either the envelope version or the inner snapshot
-/// layout version disagreeing with what this build understands.
+/// `VersionMismatch` is either the record format generation or the inner
+/// snapshot layout version disagreeing with what this build understands;
+/// `UnsupportedOldFormat` is a record written by the removed bincode format.
 #[derive(Debug, Error)]
 pub enum SnapshotError {
     #[error("snapshot corrupt: {0}")]
     Corrupt(String),
     #[error("snapshot version mismatch: {0}")]
     VersionMismatch(String),
+    /// The record on disk was written by the removed bincode format. Alpha has
+    /// no in-place upgrade path: the snapshot has to be exported by the
+    /// previous release and imported into this one (or rebuilt from the data
+    /// store, which the vector backend does on its own).
+    #[error(
+        "snapshot uses an unsupported old format ({0}); export it with the previous release and \
+         import it into this one"
+    )]
+    UnsupportedOldFormat(String),
     #[error("snapshot I/O error: {0}")]
     Io(String),
     #[error("snapshot serde error: {0}")]
@@ -293,12 +608,6 @@ impl From<DbError> for SnapshotError {
             DbError::NotFound(_) => SnapshotError::NotFound,
             other => SnapshotError::Db(Box::new(other)),
         }
-    }
-}
-
-impl From<bincode::Error> for SnapshotError {
-    fn from(e: bincode::Error) -> Self {
-        SnapshotError::Serde(e.to_string())
     }
 }
 
@@ -328,7 +637,7 @@ pub async fn dump_snapshot(
 /// V5.3 (#412): For a fitted quantized adapter (`adapter.is_quantized()`),
 /// this dumps the u8 graph into a SECOND pair of chunk sections
 /// (`qgraph`/`qdata`) under the same generation AND stamps the quantizer
-/// params into the sidecar (`quantization = Some(bincode(QuantMeta))`). For
+/// params into the sidecar (`quantization = Some(postcard(QuantMeta))`). For
 /// a non-quantized adapter, the dump is identical to the pre-#412 codec
 /// (only `graph`/`data` sections, `quantization = None`).
 pub async fn dump_snapshot_with_gen(
@@ -340,7 +649,10 @@ pub async fn dump_snapshot_with_gen(
     let verified_active = match super::load::read_manifest(store, keyspace).await {
         Ok(active) => Some(active),
         Err(
-            SnapshotError::NotFound | SnapshotError::Corrupt(_) | SnapshotError::VersionMismatch(_),
+            SnapshotError::NotFound
+            | SnapshotError::Corrupt(_)
+            | SnapshotError::VersionMismatch(_)
+            | SnapshotError::UnsupportedOldFormat(_),
         ) => None,
         Err(error) => return Err(error),
     };
@@ -493,7 +805,7 @@ pub async fn dump_snapshot_with_gen(
 
     // Encode the quantization sidecar blob (if any).
     let quantization_blob: Option<Vec<u8>> = match &quant_dump {
-        Some(info) => Some(bincode::serialize(&info.meta)?),
+        Some(info) => Some(encode_quant_meta(&info.meta)?),
         None => None,
     };
 
@@ -553,16 +865,11 @@ pub async fn dump_snapshot_with_gen(
         // with the index of the last delta chunk it just absorbed + pruned.
         delta_applied_upto: 0,
     };
-    let manifest_env = MetaEnvelope::new(manifest);
-    let manifest_bytes = manifest_env
-        .encode()
-        .map_err(|e| SnapshotError::Serde(e.to_string()))?;
+    let manifest_bytes = encode_manifest(&manifest)?;
 
-    let sidecar_env = MetaEnvelope::new(sidecar);
-    let sidecar_bytes = tokio::task::spawn_blocking(move || sidecar_env.encode())
+    let sidecar_bytes = tokio::task::spawn_blocking(move || encode_sidecar(&sidecar))
         .await
-        .map_err(|e| SnapshotError::Io(format!("spawn_blocking join error: {e}")))?
-        .map_err(|e| SnapshotError::Serde(e.to_string()))?;
+        .map_err(|e| SnapshotError::Io(format!("spawn_blocking join error: {e}")))??;
     let integrity = integrity_bytes(&manifest_bytes, &sidecar_bytes);
     ops.push(KvOp::Set(
         sidecar_key(keyspace, gen),
@@ -587,19 +894,14 @@ async fn stream_section(
     mut hasher: crc32fast::Hasher,
 ) -> Result<(u32, u64, crc32fast::Hasher), SnapshotError> {
     let Some(path) = path else {
-        let encoded = tokio::task::spawn_blocking(|| {
-            let header = ChunkHeader {
-                idx: 0,
-                crc32: crc32fast::hash(&[]),
-                bytes: Vec::new(),
-            };
-            bincode::serialize(&header).expect("chunk header serializable")
-        })
-        .await
-        .map_err(|e| SnapshotError::Io(format!("spawn_blocking join error: {e}")))?;
+        let header = ChunkHeader {
+            idx: 0,
+            crc32: crc32fast::hash(&[]),
+            bytes: Vec::new(),
+        };
         ops.push(KvOp::Set(
             chunk_key(keyspace, gen, section, 0),
-            Bytes::from(encoded),
+            encode_chunk_record(&header)?,
         ));
         return Ok((1, 0, hasher));
     };
@@ -626,7 +928,7 @@ async fn stream_section(
                         Ok(0) => break,
                         Ok(count) => used += count,
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(error) => return Err(error),
+                        Err(error) => return Err(error.into()),
                     }
                 }
                 if used == 0 {
@@ -640,32 +942,27 @@ async fn stream_section(
                     crc32: crc32fast::hash(&bytes),
                     bytes,
                 };
-                let encoded = bincode::serialize(&header).expect("chunk header serializable");
-                records.push((start + offset, Bytes::from(encoded)));
+                let encoded = encode_chunk_record(&header)?;
+                records.push((start + offset, encoded));
                 if used < CHUNK_SIZE {
                     break;
                 }
             }
-            Ok::<_, std::io::Error>((records, batch_hasher, batch_bytes))
+            Ok::<_, SnapshotError>((records, batch_hasher, batch_bytes))
         })
         .await
         .map_err(|e| SnapshotError::Io(format!("spawn_blocking join error: {e}")))??;
 
         if batch.is_empty() {
             if idx == 0 {
-                let encoded = tokio::task::spawn_blocking(|| {
-                    let header = ChunkHeader {
-                        idx: 0,
-                        crc32: crc32fast::hash(&[]),
-                        bytes: Vec::new(),
-                    };
-                    bincode::serialize(&header).expect("chunk header serializable")
-                })
-                .await
-                .map_err(|e| SnapshotError::Io(format!("spawn_blocking join error: {e}")))?;
+                let header = ChunkHeader {
+                    idx: 0,
+                    crc32: crc32fast::hash(&[]),
+                    bytes: Vec::new(),
+                };
                 ops.push(KvOp::Set(
                     chunk_key(keyspace, gen, section, 0),
-                    Bytes::from(encoded),
+                    encode_chunk_record(&header)?,
                 ));
                 return Ok((1, 0, hasher));
             }
@@ -689,17 +986,4 @@ async fn stream_section(
         }
     }
     Ok((idx, total, hasher))
-}
-
-/// Map a `MetaEnvelope::open` failure to the right snapshot error. An
-/// unsupported format version is a genuine `VersionMismatch`; bad magic or a
-/// decode failure means the manifest/sidecar bytes themselves are corrupt
-/// (they carry no crc of their own, unlike the chunk bodies).
-pub(super) fn map_meta_err(e: shamir_index_core::meta_envelope::MetaError) -> SnapshotError {
-    match e {
-        MetaError::UnsupportedVersion(v) => {
-            SnapshotError::VersionMismatch(format!("envelope version {v} unsupported"))
-        }
-        other => SnapshotError::Corrupt(format!("envelope decode: {other}")),
-    }
 }

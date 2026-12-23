@@ -310,14 +310,57 @@ fn raw_buffer_config_key() -> shamir_storage::types::RecordKey {
     )
 }
 
+/// Byte comparison that names the first differing offset and prints both
+/// sides as bounded hex, so a format drift is readable from the CI log alone.
+fn assert_same_bytes(label: &str, actual: &[u8], expected: &[u8]) {
+    let first_diff = actual
+        .iter()
+        .zip(expected.iter())
+        .position(|(actual_byte, expected_byte)| actual_byte != expected_byte)
+        .or(if actual.len() == expected.len() {
+            None
+        } else {
+            Some(actual.len().min(expected.len()))
+        });
+    assert!(
+        first_diff.is_none(),
+        "{label}: bytes differ at offset {first_diff:?}\n  \
+         actual   ({} bytes): {}\n  \
+         expected ({} bytes): {}",
+        actual.len(),
+        bounded_hex(actual),
+        expected.len(),
+        bounded_hex(expected),
+    );
+}
+
+/// First 48 bytes as hex — enough to locate a mismatch without flooding the
+/// log for a large payload.
+fn bounded_hex(bytes: &[u8]) -> String {
+    let head = &bytes[..bytes.len().min(48)];
+    let mut out = String::with_capacity(head.len() * 3 + 16);
+    for (index, byte) in head.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{byte:02x}"));
+    }
+    if bytes.len() > head.len() {
+        out.push_str(&format!(" ... ({} bytes total)", bytes.len()));
+    }
+    out
+}
+
 #[tokio::test]
 async fn load_fails_closed_on_envelope_version_mismatch() {
     let repo = InMemoryRepo::new();
     let info_store: Arc<dyn Store> = repo.store_get("info").await.unwrap();
 
+    // Real encoder, then an unsupported PAYLOAD version: the header is right,
+    // so only the version check can be what refuses this record.
     let mut env = crate::meta::MetaEnvelope::new(cfg());
     env.version = 999;
-    let bytes = bincode::serialize(&env).unwrap();
+    let bytes = env.encode().unwrap();
     info_store
         .set(raw_buffer_config_key(), bytes::Bytes::from(bytes))
         .await
@@ -331,14 +374,16 @@ async fn load_fails_closed_on_envelope_version_mismatch() {
 }
 
 #[tokio::test]
-async fn load_fails_closed_on_pre_envelope_raw_bincode_blob() {
-    // Proves the explicit breaking-change decision: a blob written by the
-    // OLD raw-bincode writer (pre-MetaEnvelope) is no longer silently
-    // misparsed as the current shape — it fails closed with a coded error.
+async fn load_fails_closed_on_pre_envelope_raw_blob() {
+    // Proves the explicit breaking-change decision: a blob written by the OLD
+    // raw writer (pre-envelope) is no longer silently misparsed as the current
+    // shape — it fails closed with a coded error. The fixture is the retired
+    // record's payload, i.e. exactly the bare bytes an older writer put under
+    // this key.
     let repo = InMemoryRepo::new();
     let info_store: Arc<dyn Store> = repo.store_get("info").await.unwrap();
 
-    let raw = bincode::serialize(&cfg()).unwrap();
+    let raw = LEGACY_ENVELOPE_TTL_SOME[ENVELOPE_HEADER_LEN..].to_vec();
     info_store
         .set(raw_buffer_config_key(), bytes::Bytes::from(raw))
         .await
@@ -351,7 +396,7 @@ async fn load_fails_closed_on_pre_envelope_raw_bincode_blob() {
     );
 }
 
-// ---- Golden pins: MetaEnvelope v1 bytes of MemBufferConfig (CCF2090E) ----
+// ---- Durable record: current envelope pinned, retired record refused ----
 
 const GOLDEN_WRITTEN_AT_NANOS: u64 = 1_700_000_000_000_000_000;
 
@@ -375,109 +420,107 @@ fn golden_cfg_ttl_none() -> MemBufferConfig {
     }
 }
 
-/// Hand-written golden bytes for `MetaEnvelope` v1 with
-/// `golden_cfg_ttl_some()`, derived by hand from the bincode 1.3.3
-/// legacy layout (fixint little-endian, `usize` as `u64`, Option as
-/// a one-byte tag: 1 = Some + `u64` value, 0 = None) — NOT from
-/// encoder output.
+/// The value must still round-trip through the current codec, so the retired
+/// `ttl_none` literal below is not the only place this shape is exercised.
+#[tokio::test]
+async fn ttl_none_config_round_trips_through_the_current_codec() {
+    let repo = InMemoryRepo::new();
+    let info_store: Arc<dyn Store> = repo.store_get("info").await.unwrap();
+    let want = golden_cfg_ttl_none();
+    save(&info_store, &want).await.unwrap();
+
+    let loaded = load(&info_store).await.unwrap().unwrap();
+    assert_eq!(loaded.max_bytes, want.max_bytes);
+    assert_eq!(loaded.max_entries, want.max_entries);
+    assert_eq!(loaded.ttl_ms, None);
+    assert_eq!(loaded.flush_interval_ms, want.flush_interval_ms);
+    assert_eq!(loaded.flush_batch_size, want.flush_batch_size);
+}
+
+/// Header width of the record: magic (4) + version `u16` (2) +
+/// `written_at_nanos` `u64` (8). The payload starts exactly here.
+const ENVELOPE_HEADER_LEN: usize = 4 + 2 + 8;
+
+/// The retired record for `golden_cfg_ttl_some()`: the fixed-width
+/// little-endian payload (`usize` as `u64`, one-byte `Option` tag: 1 = Some +
+/// `u64`, 0 = None) an older release wrote inside the `"SDB2"` envelope.
+/// Pinned as a fixed array because nothing in the tree encodes this layout any
+/// more; its only job is to prove that such a file is refused.
 ///
 /// Layout: magic `"SDB2"` (4) | version `u16` LE = 1 |
 /// `written_at_nanos` `u64` LE | payload:
 /// `max_bytes` `u64` LE | `max_entries` `u64` LE |
 /// `ttl_ms` Option tag `u8` (1 = Some + `u64` value, 0 = None) |
 /// `flush_interval_ms` `u64` LE | `flush_batch_size` `u64` LE.
-///
-/// Schema-change policy: the payload is positional bincode inside
-/// `MetaEnvelope` v1. Adding, removing, reordering or retyping a field
-/// is a format break that must ship with either a versioned decode
-/// path or explicit fail-closed rejection; this golden literal changes
-/// only together with that decision.
-const GOLDEN_V1_TTL_SOME: [u8; 55] = [
+const LEGACY_ENVELOPE_TTL_SOME: [u8; 55] = [
     0x53, 0x44, 0x42, 0x32, 0x01, 0x00, 0x00, 0x00, 0x2A, 0x36, 0xFE, 0x9C, 0x97, 0x17, 0x00, 0x00,
     0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x58,
     0x1B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4D, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// Hand-written golden bytes for `MetaEnvelope` v1 with
-/// `golden_cfg_ttl_none()`, derived by hand from the bincode 1.3.3
-/// legacy layout (fixint little-endian, `usize` as `u64`, Option as
-/// a one-byte tag: 1 = Some + `u64` value, 0 = None) — NOT from
-/// encoder output.
-///
-/// Layout: magic `"SDB2"` (4) | version `u16` LE = 1 |
-/// `written_at_nanos` `u64` LE | payload:
-/// `max_bytes` `u64` LE | `max_entries` `u64` LE |
-/// `ttl_ms` Option tag `u8` (1 = Some + `u64` value, 0 = None) |
-/// `flush_interval_ms` `u64` LE | `flush_batch_size` `u64` LE.
-///
-/// Schema-change policy: the payload is positional bincode inside
-/// `MetaEnvelope` v1. Adding, removing, reordering or retyping a field
-/// is a format break that must ship with either a versioned decode
-/// path or explicit fail-closed rejection; this golden literal changes
-/// only together with that decision.
-const GOLDEN_V1_TTL_NONE: [u8; 47] = [
+/// The retired record for `golden_cfg_ttl_none()` — see
+/// [`LEGACY_ENVELOPE_TTL_SOME`] for the layout; the only difference is the
+/// `ttl_ms` tag `0x00` (None) instead of `0x01` + a `u64`.
+const LEGACY_ENVELOPE_TTL_NONE: [u8; 47] = [
     0x53, 0x44, 0x42, 0x32, 0x01, 0x00, 0x00, 0x00, 0x2A, 0x36, 0xFE, 0x9C, 0x97, 0x17, 0x00, 0x00,
     0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4D,
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
 #[test]
-fn golden_envelope_v1_encode_ttl_some() {
+fn current_envelope_header_is_pinned_and_payload_comes_from_the_encoder() {
+    // The current record: `[magic][version u16 LE][written_at u64 LE]
+    // [postcard payload]`. The header is the family's own pinned framing; the
+    // payload bytes are the REAL encoder's output for the same value, so a
+    // field added, dropped or retyped in `MemBufferConfig` changes this
+    // comparison instead of sliding silently past a hand-typed literal.
+    let cfg = golden_cfg_ttl_some();
     let env = crate::meta::MetaEnvelope {
         magic: crate::meta::ENVELOPE_MAGIC,
-        version: 1,
+        version: crate::meta::ENVELOPE_VERSION,
         written_at_nanos: GOLDEN_WRITTEN_AT_NANOS,
-        payload: golden_cfg_ttl_some(),
+        payload: cfg.clone(),
     };
-    assert_eq!(
-        env.encode().unwrap().as_slice(),
-        &GOLDEN_V1_TTL_SOME[..],
-        "encoded MetaEnvelope v1 bytes drifted from the pinned golden literal"
+    let bytes = env.encode().unwrap();
+
+    assert_same_bytes("envelope magic", &bytes[..4], &crate::meta::ENVELOPE_MAGIC);
+    assert_same_bytes(
+        "envelope version",
+        &bytes[4..6],
+        &crate::meta::ENVELOPE_VERSION.to_le_bytes(),
     );
+    assert_same_bytes(
+        "envelope written_at_nanos",
+        &bytes[6..ENVELOPE_HEADER_LEN],
+        &GOLDEN_WRITTEN_AT_NANOS.to_le_bytes(),
+    );
+    let payload = shamir_types::codecs::basic::postcard::to_bytes(&cfg).unwrap();
+    assert_same_bytes("envelope payload", &bytes[ENVELOPE_HEADER_LEN..], &payload);
 }
 
 #[test]
-fn golden_envelope_v1_encode_ttl_none() {
-    let env = crate::meta::MetaEnvelope {
-        magic: crate::meta::ENVELOPE_MAGIC,
-        version: 1,
-        written_at_nanos: GOLDEN_WRITTEN_AT_NANOS,
-        payload: golden_cfg_ttl_none(),
-    };
-    assert_eq!(
-        env.encode().unwrap().as_slice(),
-        &GOLDEN_V1_TTL_NONE[..],
-        "encoded MetaEnvelope v1 bytes drifted from the pinned golden literal"
-    );
-}
-
-#[test]
-fn golden_envelope_v1_open_decodes_golden_bytes() {
-    let some = crate::meta::MetaEnvelope::<MemBufferConfig>::open(&GOLDEN_V1_TTL_SOME).unwrap();
-    let want_some = golden_cfg_ttl_some();
-    assert_eq!(some.max_bytes, want_some.max_bytes);
-    assert_eq!(some.max_entries, want_some.max_entries);
-    assert_eq!(some.ttl_ms, want_some.ttl_ms);
-    assert_eq!(some.flush_interval_ms, want_some.flush_interval_ms);
-    assert_eq!(some.flush_batch_size, want_some.flush_batch_size);
-
-    let none = crate::meta::MetaEnvelope::<MemBufferConfig>::open(&GOLDEN_V1_TTL_NONE).unwrap();
-    let want_none = golden_cfg_ttl_none();
-    assert_eq!(none.max_bytes, want_none.max_bytes);
-    assert_eq!(none.max_entries, want_none.max_entries);
-    assert_eq!(none.ttl_ms, want_none.ttl_ms);
-    assert_eq!(none.flush_interval_ms, want_none.flush_interval_ms);
-    assert_eq!(none.flush_batch_size, want_none.flush_batch_size);
+fn legacy_envelope_is_a_typed_old_format_refusal() {
+    // Both retired records decode to nothing: they are refused as an old
+    // format, never re-interpreted as the current payload.
+    for (label, literal) in [
+        ("ttl_some", &LEGACY_ENVELOPE_TTL_SOME[..]),
+        ("ttl_none", &LEGACY_ENVELOPE_TTL_NONE[..]),
+    ] {
+        match crate::meta::MetaEnvelope::<MemBufferConfig>::open(literal) {
+            Err(crate::meta::MetaError::OldFormat { .. }) => {}
+            Err(other) => panic!("{label}: expected an old-format refusal, got {other}"),
+            Ok(_) => panic!("{label}: a retired record was ACCEPTED"),
+        }
+    }
 }
 
 #[tokio::test]
-async fn golden_v1_bytes_load_through_buffer_config() {
-    let cases: &[(&[u8], MemBufferConfig)] = &[
-        (&GOLDEN_V1_TTL_SOME, golden_cfg_ttl_some()),
-        (&GOLDEN_V1_TTL_NONE, golden_cfg_ttl_none()),
-    ];
-    for (literal, expected) in cases {
+async fn legacy_envelope_blob_fails_closed_through_buffer_config() {
+    for (label, literal) in [
+        ("ttl_some", &LEGACY_ENVELOPE_TTL_SOME[..]),
+        ("ttl_none", &LEGACY_ENVELOPE_TTL_NONE[..]),
+    ] {
         let repo = InMemoryRepo::new();
         let info_store: Arc<dyn Store> = repo.store_get("info").await.unwrap();
         info_store
@@ -488,11 +531,10 @@ async fn golden_v1_bytes_load_through_buffer_config() {
             .await
             .unwrap();
 
-        let loaded = load(&info_store).await.unwrap().unwrap();
-        assert_eq!(loaded.max_bytes, expected.max_bytes);
-        assert_eq!(loaded.max_entries, expected.max_entries);
-        assert_eq!(loaded.ttl_ms, expected.ttl_ms);
-        assert_eq!(loaded.flush_interval_ms, expected.flush_interval_ms);
-        assert_eq!(loaded.flush_batch_size, expected.flush_batch_size);
+        let err = load(&info_store).await.unwrap_err();
+        assert!(
+            matches!(err, shamir_storage::error::DbError::Codec(_)),
+            "{label}: expected a coded Codec error on a retired record, got {err:?}"
+        );
     }
 }

@@ -69,7 +69,7 @@ The three cross-checks confirm the converging findings: (1) the drainer loop at 
 ## 4. Рекомендованная последовательность
 
 **Фаза 0 — research-spike (до любого кода, измерить):**
-1. **Воспроизвести bench-snapshot** на текущем HEAD: `store_raw` (single/batch/100 для in_memory/sled/redb), `tx_pipeline` (single_insert, batch/100, indexed vs non). Через `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-storage --bench store_raw` (quick-режим дефолт). Без этого все µs-доли — reasoned-оценки.
+1. **Воспроизвести bench-snapshot** на текущем HEAD: `store_raw` (single/batch/100 для in_memory/sled/redb), `tx_pipeline` (single_insert, batch/100, indexed vs non). Через `CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-storage --bench store_raw` (quick-режим дефолт). Без этого все µs-доли — reasoned-оценки.
 2. **redb 3.1 API-spike (для L7):** что разрешено кэшировать — TableDefinition тривиален, реальный вопрос: можно ли переиспользовать open-table / read-snapshot вне lifetime одной txn. Если нет — L7 субсумируется L1/L3 и не стоит отдельно.
 
 **Фаза 1 — high-gain / low-risk, без durability-чекпоинта (делать первыми):**

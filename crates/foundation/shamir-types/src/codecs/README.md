@@ -1,6 +1,6 @@
 # Codecs Module
 
-The `shamir-types` crate exposes generic serde codecs through `Codec<T>` and `MessagePackCodec`. The `interned/` module provides conversion helpers between external values and interned storage values. Bincode is available through standalone helper functions.
+The `shamir-types` crate exposes generic serde codecs through `Codec<T>` and `MessagePackCodec`. The `interned/` module provides conversion helpers between external values and interned storage values. Postcard is available through standalone helper functions.
 
 ## Module layout
 
@@ -12,7 +12,7 @@ crates/foundation/shamir-types/src/codecs/
 ├── basic/
 │   ├── mod.rs
 │   ├── messagepack.rs
-│   └── bincode.rs
+│   └── postcard.rs
 ├── interned/
 │   ├── mod.rs
 │   ├── codec.rs
@@ -23,7 +23,7 @@ crates/foundation/shamir-types/src/codecs/
 └── tests/
 ```
 
-`basic/` provides `MessagePackCodec` (which implements `Codec<T>`) and bincode's `to_bytes`/`from_bytes` helpers (which do not implement `Codec<T>`). `interned/` provides value conversion/projection helpers. Key helpers are exported from `shamir_types::codecs::interned::common`, not directly from `interned`.
+`basic/` provides `MessagePackCodec` (which implements `Codec<T>`) and Postcard's `to_bytes`/`from_bytes` helpers (which do not implement `Codec<T>`). `interned/` provides value conversion/projection helpers. Key helpers are exported from `shamir_types::codecs::interned::common`, not directly from `interned`.
 
 ## MessagePack
 
@@ -44,17 +44,17 @@ fn convert(bytes: &[u8]) -> Result<Vec<u8>, shamir_types::codecs::CodecError> {
 
 Key interning helpers are accessed through `shamir_types::codecs::interned::common::{intern_string_key, deintern_key}`.
 
-## Bincode helpers
+## Postcard helpers
 
-The helpers are exported as `shamir_types::codecs::basic::{to_bytes, from_bytes}`. They use the shared `shamir_types::codecs::CodecError`: encoding failures are `Encode`, and decoding failures are `Decode`.
+The binary codec is Postcard. The helpers are exported as `shamir_types::codecs::basic::postcard::{to_bytes, from_bytes}` and use their own strict `PostcardError`: encoding failures are `Encode`, decoding refusals are `TooLarge` (input above the caller's `max_bytes` budget, checked before any decoding), `Truncated`, `Decode`, or `TrailingBytes` (the value did not consume every byte).
 
 ```rust,ignore
-fn main() -> Result<(), shamir_types::codecs::CodecError> {
-    use shamir_types::codecs::basic::{from_bytes, to_bytes};
+fn main() -> Result<(), shamir_types::codecs::basic::postcard::PostcardError> {
+    use shamir_types::codecs::basic::postcard::{from_bytes, to_bytes};
 
     let value = 42i32;
     let bytes = to_bytes(&value)?;
-    let decoded: i32 = from_bytes(&bytes)?;
+    let decoded: i32 = from_bytes(&bytes, 64)?;
     assert_eq!(decoded, value);
     Ok(())
 }
@@ -64,7 +64,7 @@ fn main() -> Result<(), shamir_types::codecs::CodecError> {
 
 `shamir_types::codecs::interned::messagepack` exports MessagePack conversion helpers (`msgpack_to_inner`, `inner_to_msgpack`). `shamir_types::codecs::interned::common` provides `intern_string_key` and `deintern_key`. `deintern_key` returns an error when no string is registered for a key; it does not panic.
 
-MessagePack map keys must be strings and are interned on decode. The v1 projection is intentionally lossy: `Dec` and `Big` encode as decimal strings and decode as `Str`; `Set` encodes as an array in iteration order and decodes as `List`. There is no type tag in the current format. A typed round trip would require a separately versioned wire format.
+MessagePack map keys must be strings and are interned on decode. The v1 projection is intentionally lossy: `Dec` and `Big` encode as decimal strings and decode as `Str`, except a `Big` above `i64::MAX` that fits `u64`, which encodes as uint64 and decodes as `Big`; `Set` encodes as an array in iteration order and decodes as `List`. There is no type tag in the current format. A typed round trip would require a separately versioned wire format.
 
 ## Errors
 

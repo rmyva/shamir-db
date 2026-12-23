@@ -20,6 +20,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::wire::admin::{cancel_request, cancel_tx};
 use shamir_query_types::admin::activity::CancelOutcome;
 use shamir_query_types::read::ReadQuery;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
 use shamir_sync::durability::tx_cancel::TxParkedState;
 use shamir_test_diag::FlakeGuard;
@@ -76,7 +77,7 @@ async fn fixture() -> (Arc<ShamirDb>, ShamirDbHandler, Actor) {
 }
 
 async fn parked(handler: &ShamirDbHandler, db: &ShamirDb, owner: &Actor, who: &Session) -> u64 {
-    let (ctx, snapshot) = db
+    let (ctx, snapshot, _) = db
         .tx_begin_as(owner.clone(), "app", "main", "snapshot")
         .await
         .unwrap();
@@ -107,7 +108,7 @@ async fn wire_request(
     caller: &Session,
     request: DbRequest,
 ) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(&request).unwrap();
+    let bytes = wire_encode(&request).unwrap();
     let result = tokio::time::timeout(
         TIMEOUT,
         handler.handle(caller, &bytes, &ConnectionServices::without_push(0)),
@@ -115,7 +116,7 @@ async fn wire_request(
     .await
     .expect("request dispatch timed out")
     .unwrap();
-    rmp_serde::from_slice(&result).unwrap()
+    wire_decode(&result).unwrap()
 }
 
 async fn wire_cancel(handler: &ShamirDbHandler, caller: &Session, id: u64) -> DbResponse {
@@ -126,15 +127,7 @@ async fn wire_cancel(handler: &ShamirDbHandler, caller: &Session, id: u64) -> Db
         db: "app".into(),
         batch: batch.build(),
     };
-    let bytes = rmp_serde::to_vec_named(&request).unwrap();
-    let result = tokio::time::timeout(
-        TIMEOUT,
-        handler.handle(caller, &bytes, &ConnectionServices::without_push(0)),
-    )
-    .await
-    .expect("cancel dispatch timed out")
-    .unwrap();
-    rmp_serde::from_slice(&result).unwrap()
+    wire_request(handler, caller, request).await
 }
 
 /// Commit took the parked context to the commit facade handoff, not yet engine
@@ -176,7 +169,7 @@ async fn cancel_during_facade_handoff_answers_already_committing() {
 }
 
 async fn wire_commit(handler: &ShamirDbHandler, caller: &Session, id: u64) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(&DbRequest::TxCommit {
+    let bytes = wire_encode(&DbRequest::TxCommit {
         query_version: CURRENT_QUERY_LANG_VERSION,
         visibility_wait: None,
         db: "app".into(),
@@ -190,7 +183,7 @@ async fn wire_commit(handler: &ShamirDbHandler, caller: &Session, id: u64) -> Db
     .await
     .expect("commit dispatch timed out")
     .unwrap();
-    rmp_serde::from_slice(&result).unwrap()
+    wire_decode(&result).unwrap()
 }
 
 /// Raw-native-path decoded-request accounting (token REST/WS decode separately and are not counted). The cursor case, busy CancelTx case, successful CancelRequest case, and permission denial are all native-path assertions. A denial is still a successfully decoded request and must not be hidden from this counter.
@@ -346,7 +339,7 @@ async fn decoded_request_counter_covers_cancellation_dispatches() {
             },
         )
         .await;
-        assert!(matches!(denied, DbResponse::Error { code, .. } if code == "permission_denied"));
+        assert!(matches!(denied, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::PermissionDenied));
         assert_eq!(
             handler.decoded_request_count(),
             decoded_before_denial + 1,
@@ -563,7 +556,7 @@ async fn foreign_cancel_tx_removed_committing_reservation_answers_finished() {
         reached.wait().await;
         drop(committing);
         drop(tx);
-        let (replacement_ctx, replacement_snapshot) = db
+        let (replacement_ctx, replacement_snapshot, _) = db
             .tx_begin_as(owner_actor.clone(), "app", "main", "snapshot")
             .await
             .unwrap();
@@ -746,7 +739,7 @@ async fn wire_cursor_cancel(handler: &ShamirDbHandler, caller: &Session, id: u64
         db: "app".into(),
         batch: batch.build(),
     };
-    let bytes = rmp_serde::to_vec_named(&request).unwrap();
+    let bytes = wire_encode(&request).unwrap();
     let result = tokio::time::timeout(
         TIMEOUT,
         handler.handle(caller, &bytes, &ConnectionServices::without_push(0)),
@@ -754,7 +747,7 @@ async fn wire_cursor_cancel(handler: &ShamirDbHandler, caller: &Session, id: u64
     .await
     .expect("cursor cancel dispatch timed out")
     .unwrap();
-    rmp_serde::from_slice(&result).unwrap()
+    wire_decode(&result).unwrap()
 }
 
 /// Kills mutant `busy_gone_reports_not_cancellable`: a cross-user cancel
@@ -783,7 +776,7 @@ async fn stale_cancel_does_not_remove_reused_handle() {
         reached.wait().await;
         let removed = base.tx_registry().remove(id).expect("remove busy tx");
         let replacement_owner = session(3, 3, false);
-        let (replacement_ctx, replacement_snapshot) = db
+        let (replacement_ctx, replacement_snapshot, _) = db
             .tx_begin_as(owner_actor.clone(), "app", "main", "snapshot")
             .await
             .unwrap();
@@ -914,7 +907,7 @@ async fn cancel_release_survives_the_abort_of_the_cancel_dispatch() {
                 let _ = finished.send(());
             })
         });
-        let (ctx, snapshot) = db
+        let (ctx, snapshot, _) = db
             .tx_begin_as(owner_actor, "app", "main", "snapshot")
             .await
             .unwrap();
@@ -990,11 +983,11 @@ async fn tx_execute_with_taken_context_returns_typed_tx_not_found() {
             tx_handle: id,
             batch: Batch::new().build(),
         };
-        let bytes = rmp_serde::to_vec_named(&request).unwrap();
+        let bytes = wire_encode(&request).unwrap();
         let result = tokio::time::timeout(
             TIMEOUT,
             handler.handle(&owner, &bytes, &ConnectionServices::without_push(0)),
         ).await.expect("TxExecute dispatch timed out").unwrap();
-        assert!(matches!(rmp_serde::from_slice::<DbResponse>(&result).unwrap(), DbResponse::Error { code, .. } if code == "tx_not_found"));
+        assert!(matches!(shamir_query_types::wire::codec::wire_decode::<DbResponse>(&result).unwrap(), DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::TxNotFound));
     }).await.expect("taken-context scenario timed out");
 }

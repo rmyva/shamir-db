@@ -5,7 +5,7 @@ publish = false
 edition = "2021"
 description = "ShamirDB connection protocol — SCRAM-Argon2id auth + Ed25519 server identity. Server and client modules in one library."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/PHPCraftdream/shamir-db"
+repository = "https://github.com/shamir-db/shamir-db"
 
 [lib]
 name = "shamir_connect"
@@ -16,8 +16,10 @@ doctest = false
 [features]
 default = ["client", "server"]
 client = []
-server = ["dashmap", "parking_lot", "rustc-hash", "arc-swap"]
+server = ["dashmap", "parking_lot", "rustc-hash", "arc-swap", "scc", "shamir-collections"]
 durable-fjall = ["server", "fjall"]
+# Test seams of a running server; no production build enables it.
+test-util = ["server"]
 
 [dependencies]
 # Crypto primitives (per spec §18)
@@ -25,7 +27,7 @@ argon2 = "0.5"
 hmac = "0.13"
 hkdf = "0.13"
 sha2 = "0.11"
-ed25519-dalek = { version = "2.1", features = ["zeroize"] }
+ed25519-dalek = { version = "3", features = ["zeroize"] }
 aes-gcm = "0.11"
 subtle = "2.5"
 zeroize = { version = "1.7", features = ["derive"] }
@@ -34,6 +36,7 @@ rand = "0.9"
 # Encoding
 base64 = "0.22"
 rmp-serde = "1.3"
+rmpv = { version = "1.3", features = ["with-serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
 
@@ -63,6 +66,9 @@ smallvec = "1.11"
 # enforced upstream (rate limiter, auth). fxhash is unmaintained
 # (RUSTSEC-2025-0057); rustc-hash is the actively maintained continuation.
 rustc-hash = { version = "2.1", optional = true }
+# Concurrent session-index containers for the key-based login lane.
+scc = { version = "3.8", optional = true }
+shamir-collections = { path = "../../foundation/shamir-collections", optional = true }
 # Durable counter store (optional: durable-fjall feature)
 fjall = { version = "3.0.1", optional = true }
 

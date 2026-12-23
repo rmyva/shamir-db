@@ -22,9 +22,28 @@ pub enum LogicalImportError {
     /// The target data directory exists and cannot be used.
     #[error("logical-import target: {0}")]
     Target(String),
-    /// The artifact is verifiable but incoherent or unsupported.
     #[error("logical-import preflight: {0}")]
     Preflight(String),
+    /// A logical dump repeats the same raw key in one table.
+    #[error(
+        "logical-import preflight: duplicate record key in '{repository}/{table}': {key_preview} ({raw_key_len} bytes)"
+    )]
+    DuplicateRecordKey {
+        repository: String,
+        table: String,
+        key_preview: String,
+        raw_key_len: usize,
+    },
+    /// Record raw keys in one table are not strictly increasing.
+    #[error(
+        "logical-import preflight: out-of-order record key in '{repository}/{table}': {key_preview} ({raw_key_len} bytes)"
+    )]
+    OutOfOrderRecordKey {
+        repository: String,
+        table: String,
+        key_preview: String,
+        raw_key_len: usize,
+    },
     /// The staging directory could not be created, cleaned or published.
     #[error("logical-import stage: {0}")]
     Stage(String),
@@ -38,9 +57,28 @@ pub enum LogicalImportError {
     /// match the artifact and effective options.
     #[error("logical-import receipt: {0}")]
     Receipt(String),
+    /// The target was published, but syncing its parent directory failed.
+    #[error("logical-import published target {target}, but parent directory sync failed; target retained: {source}")]
+    PublishedButNotDurable {
+        target: String,
+        #[source]
+        source: std::io::Error,
+    },
     /// The final same-volume rename of the stage onto the target failed.
     #[error("logical-import publish: {0}")]
     Publish(String),
+    /// One dump record cannot fit any transaction even with an empty batch:
+    /// the complete-entry bound exceeds the per-transaction WAL budget after
+    /// persisting the interner delta. Fires BEFORE any WAL submission.
+    /// (A dump row's body is capped at 16 MiB — codec FRAME_LIMIT — so with
+    /// small interner deltas this refusal is unreachable in practice; it
+    /// guards the invariant.)
+    #[error("logical-import record {position} exceeds the per-transaction WAL budget: complete entry bound {bound_bytes} bytes > {cap_bytes} even after persisting the interner delta")]
+    RecordTooLarge {
+        position: u64,
+        bound_bytes: u64,
+        cap_bytes: u64,
+    },
     /// The artifact file changed between preflight and post-load re-hash.
     #[error("logical-import: input file changed after preflight verification")]
     InputChanged,

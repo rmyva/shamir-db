@@ -114,3 +114,48 @@ fn validated_origin_patterns_reject_malformed_and_preserve_matching() {
         assert!(!BrowserOriginPolicy::allow([bad]).allows(bad), "{bad}");
     }
 }
+
+#[test]
+fn never_safe_patterns_are_refused() {
+    for bad in [
+        "http://app.example.com",
+        "http://198.51.100.7:8080",
+        "http://[2001:db8::1]",
+        "http://*.example.com",
+        "http://localhost.example.com",
+        "https://*.com",
+        "https://*.org:8443",
+    ] {
+        let error = BrowserOriginPolicy::try_allow([bad]).expect_err(bad);
+        assert!(error.contains("unsafe origin pattern"), "{error}");
+        assert_eq!(
+            BrowserOriginPolicy::allow([bad]).allowed_count(),
+            0,
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn loopback_http_and_wildcards_are_accepted_with_a_warning() {
+    let risky = [
+        "http://localhost:8080",
+        "http://app.localhost",
+        "http://127.0.0.1:3000",
+        "http://[::1]",
+        "http://*.localhost",
+        "https://*.example.com",
+        "https://*.internal",
+    ];
+    let quiet = [
+        "https://app.example.com",
+        "https://localhost",
+        "https://*.localhost",
+        "https://[::1]:443",
+    ];
+    let policy =
+        BrowserOriginPolicy::try_allow(risky.iter().chain(&quiet).copied()).expect("all accepted");
+    assert_eq!(policy.allowed_count(), risky.len() + quiet.len());
+    let warned: Vec<&str> = policy.warnings().map(|(pattern, _)| pattern).collect();
+    assert_eq!(warned, risky);
+}

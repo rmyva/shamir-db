@@ -24,7 +24,9 @@
 //!
 //!   Type-decay caveats (same limitations as this codebase's msgpack
 //!   round-trip — documented behavior, not bugs):
-//!   - `Dec`/`Big` → JSON string → `Str` (not `Dec`/`Big`).
+//!   - `Dec`, and a `Big` outside `(i64::MAX, u64::MAX]`, → JSON string →
+//!     `Str`. A `Big` inside that range is a JSON number and parses back as
+//!     `Big`.
 //!   - `Set` → JSON array → `List` (not `Set`).
 //!   - `Bin` → JSON array of byte numbers → `List` of `Int` (not `Bin`).
 //!   - `Null`/`Bool`/`Int`/finite `F64`/`Str`/`List`/`Map` round-trip losslessly.

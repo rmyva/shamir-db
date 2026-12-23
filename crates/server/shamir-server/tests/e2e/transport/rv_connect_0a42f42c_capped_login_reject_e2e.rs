@@ -1,8 +1,11 @@
 //! E2E regression test for RV-CONNECT-0A42F42C (spec §7.4 overflow):
 //! with 16 active sessions for a user, the 17th full login must be
-//! REJECTED — the connection is closed with NO `auth_ok`, externally
-//! indistinguishable from any other authentication failure (the old code
-//! unconditionally evicted the LRU session and granted the login).
+//! REJECTED — admission runs after the activation exchange, so the
+//! connection is closed with NO activation grant and no session is opened
+//! (the old code unconditionally evicted the LRU session and granted the
+//! login).
+
+use crate::common;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,10 +17,11 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerChallenge};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::client::handshake::HandshakeBuilder;
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
+
+use shamir_scram_test_support::{decode_auth_ok, Activation, Binding};
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 use shamir_transport_tcp::tls::{
@@ -40,52 +44,9 @@ struct WireAuthInit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WireChallenge {
-    #[serde(with = "serde_bytes")]
-    salt: Vec<u8>,
-    memory_kb: u32,
-    time: u32,
-    parallelism: u32,
-    argon2_version: u8,
-    #[serde(with = "serde_bytes")]
-    server_nonce: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
 struct WireClientProof {
     #[serde(with = "serde_bytes")]
     client_proof: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireAuthOk {
-    #[serde(with = "serde_bytes")]
-    #[allow(dead_code)]
-    server_signature: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    #[allow(dead_code)]
-    server_pub_key: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    #[allow(dead_code)]
-    identity_sig: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    #[allow(dead_code)]
-    session_id: Vec<u8>,
-    #[allow(dead_code)]
-    pub expires_at_ns: u64,
-    #[serde(default, with = "serde_bytes")]
-    #[allow(dead_code)]
-    pub resumption_ticket: Vec<u8>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub resumption_expires_at_ns: u64,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub server_query_version: u8,
-    #[serde(default)]
-    pub _rotation_in_progress: Option<shamir_connect::common::wire::RotationInProgressWire>,
-    #[serde(default)]
-    pub _kdf_upgrade_required: Option<bool>,
 }
 
 fn fast_kdf() -> KdfConfig {
@@ -103,7 +64,7 @@ fn make_test_config(temp: &TempDir) -> Config {
     Config {
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         data_dir: data_dir_clone,
         logging: LoggingConfig {
             level: "warn".into(),
@@ -120,7 +81,7 @@ fn make_test_config(temp: &TempDir) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -130,7 +91,6 @@ fn make_test_config(temp: &TempDir) -> Config {
         // 10/s auth_init bucket would close some before the challenge.
         security: SecurityConfig {
             auth_init_rate_per_second: 1000,
-            login_enumeration_hardening: true,
             ..Default::default()
         },
         audit: Default::default(),
@@ -162,9 +122,9 @@ async fn new_tls_conn(
     (r, w, exporter)
 }
 
-/// Run the client side of a full SCRAM login. `expect_ok == true` asserts
-/// the server answers with a decodable `auth_ok`; `expect_ok == false`
-/// asserts the server NEVER sends `auth_ok` (closure / garbage instead).
+/// Run the client side of a full SCRAM login with activation.
+/// `expect_ok == true` asserts the server opens a session with a decodable
+/// grant; `expect_ok == false` asserts it closes without any grant frame.
 async fn full_login(
     addr: std::net::SocketAddr,
     username: &NormalizedUsername,
@@ -183,7 +143,7 @@ async fn full_login(
     .build()
     .expect("handshake builder");
 
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
     write_frame(
         &mut w,
         &rmp_serde::to_vec(&WireAuthInit {
@@ -204,25 +164,11 @@ async fn full_login(
     .await
     .expect("challenge within 30s")
     .expect("read challenge");
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    let challenge = common::decode_signed_challenge(&ch_bytes, &hs);
 
     let mut password_buf = password.to_vec();
-    let (proof, _derived, _am) = hs
-        .process_challenge(&challenge, &mut password_buf)
+    let (proof, derived, am) = hs
+        .process_challenge_version(&challenge, &mut password_buf, ProtocolVersion(2))
         .expect("process challenge");
     write_frame(
         &mut w,
@@ -234,25 +180,57 @@ async fn full_login(
     .await
     .expect("send proof");
 
+    let ok_bytes = tokio::time::timeout(
+        Duration::from_secs(30),
+        read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT),
+    )
+    .await
+    .expect("auth_ok within 30s")
+    .expect("read auth_ok");
+    let ok = decode_auth_ok(&ok_bytes).expect("decode auth_ok");
+    let session_id = ok
+        .session_id
+        .as_slice()
+        .try_into()
+        .expect("32-byte session id");
+    let activation = Activation::new(
+        &derived.client_key,
+        &am,
+        session_id,
+        Binding {
+            transport: TransportKind::Tcp,
+            mode: BindingMode::TlsExporter,
+            exporter,
+        },
+    );
+    let challenge = tokio::time::timeout(
+        Duration::from_secs(30),
+        read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT),
+    )
+    .await
+    .expect("activation challenge within 30s")
+    .expect("read activation challenge");
+    write_frame(&mut w, &activation.confirm(&challenge))
+        .await
+        .expect("send activation confirm");
+
     let resp = tokio::time::timeout(
         Duration::from_secs(30),
         read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT),
     )
     .await;
     if expect_ok {
-        let ok_bytes = resp
-            .expect("auth_ok within 30s")
+        let grant = resp
+            .expect("activation grant within 30s")
             .expect("server must not close a valid login");
-        let ok: WireAuthOk = rmp_serde::from_slice(&ok_bytes).expect("decode auth_ok");
-        assert_eq!(ok.session_id.len(), 32, "auth_ok must carry a session id");
+        activation.grant(&grant);
     } else {
         match resp {
-            // Connection closed (EOF) with NO auth_ok frame: the required
-            // generic-failure behaviour.
+            // Connection closed (EOF) with NO grant frame: no session opened.
             Err(_) => panic!("17th login timed out instead of closing"),
             Ok(Err(_)) => {}
             Ok(Ok(bytes)) => panic!(
-                "17th login must be closed without any frame, got {} bytes",
+                "17th login must be closed without a grant, got {} bytes",
                 bytes.len()
             ),
         }
@@ -264,8 +242,8 @@ async fn full_login(
 /// RV-CONNECT-0A42F42C — 16 ACTIVE sessions exist for the user (each of
 /// the 16 successful logins created one moments ago, well inside the 60 s
 /// activity window); the 17th login must be rejected: connection closed,
-/// NO `auth_ok` (spec §7.4 all-active rejection; internal audit reason
-/// `max_sessions`, wire-generic failure).
+/// NO activation grant (spec §7.4 all-active rejection; internal audit
+/// reason `max_sessions`, wire-generic closure).
 ///
 /// AUDIT CAPTURE LIMITATION (explicit, not faked): the internal audit chain
 /// is written by `FjallAuditAppender` into the server's Fjall keyspace
@@ -279,7 +257,7 @@ async fn full_login(
 ///
 /// Fails if ONLY the all-active rejection fix is reverted (old
 /// `insert_with_per_user_cap` evicts the LRU session without any activity
-/// threshold): the 17th login receives `auth_ok` and succeeds.
+/// threshold): the 17th login receives a grant and succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rv_connect_0a42f42c_capped_login_rejected_when_all_active() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -309,7 +287,7 @@ async fn rv_connect_0a42f42c_capped_login_rejected_when_all_active() {
     }
 
     // 17th login while ALL 16 sessions are active → rejected, closed, no
-    // auth_ok.
+    // grant.
     full_login(server_addr, &username, &password, false).await;
 
     handle.shutdown().await;

@@ -3,5 +3,6 @@
 //! driven cursor walks. Declarations/re-exports only; fixtures live in
 //! `super::common`.
 
+pub mod db_dropped_mid_scroll_tests;
 pub mod index_seek_tests;
 pub mod lifecycle_permission_tests;

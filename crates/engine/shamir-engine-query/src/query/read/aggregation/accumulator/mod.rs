@@ -22,9 +22,7 @@ mod extreme;
 mod group_key;
 mod params;
 
-pub(in crate::query::read::aggregation) use accum::{
-    intern_field_path_keys_with_overlay, step_aggregate_input,
-};
+pub(in crate::query::read::aggregation) use accum::{aggregate_field_keys, step_aggregate_input};
 pub(in crate::query::read) use accum::{AggAccum, AggState};
 pub(in crate::query::read) use group_key::{
     group_key_item_complex, group_key_item_scalar, GroupKeyItem,

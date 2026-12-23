@@ -26,15 +26,22 @@ use shamir_query_builder::{
     application_schema_plan, apply_application_schema_migration, ddl, doc, filter::computed,
     write::insert, FilterValue, Query, SchemaMigration,
 };
+use shamir_query_types::admin::types::schema_migration::canonical::{
+    canonical_body_checksum_with, MigrationDictionaries, PinnedFieldDictionary,
+};
 use shamir_query_types::admin::types::schema_migration::{
-    canonical_body_checksum, SchemaMigrationApplyRequest, SchemaMigrationBody, SchemaMigrationOp,
+    SchemaMigrationApplyRequest, SchemaMigrationBody, SchemaMigrationOp,
     SchemaMigrationPlanRequest, SchemaMigrationPredecessor, SchemaMigrationSubmission,
     SchemaMigrationTarget,
 };
 use shamir_query_types::admin::CreateIndexOp;
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::read::{OpSlot, QueryRecord};
+use shamir_query_types::write::DVal;
 
 use super::super::admin_dispatch::ShamirAdminExecutor;
+use super::dict_scope::{field_scope, RepoScope};
+use shamir_query_builder::dict::FieldResolver;
 
 /// Hard cap on every await in these tests (nextest's own kill is 180s; a
 /// handler that never settles fails the test well before that).
@@ -63,6 +70,11 @@ const ARGS_NOT_ADMITTED: &str =
 /// length directly and sends everything else to the user-scalar arm
 /// (`resolver.get(bare_name)` misses library-qualified registrations).
 const UNBUILDABLE_OPS: [&str; 4] = ["substring", "mod", "coalesce", "concat"];
+
+/// The fields the fixture publishes in the repo's live dictionary; the
+/// server-side pinned dictionary and the builder-side reverse dictionary
+/// must agree on exactly these pairs.
+const FIELDS: [&str; 4] = ["name", "loud", "pad", "label"];
 
 // ── private harness (the contract-suite helpers are not visible here) ─────
 
@@ -124,6 +136,8 @@ fn executor(db: &ShamirDb) -> ShamirAdminExecutor {
         db_name: "testdb".into(),
         actor: Actor::System,
         repo_admin_observer: None,
+        pinned: Default::default(),
+        claim: Default::default(),
     }
 }
 
@@ -137,8 +151,24 @@ async fn target_of(db: &ShamirDb) -> SchemaMigrationTarget {
     }
 }
 
-fn checksum(body: &SchemaMigrationBody) -> [u8; 32] {
-    canonical_body_checksum(body).expect("test migration body canonicalizes")
+/// The builder-side REVERSE dictionary checksum: pin the (id → spelling)
+/// pairs the fixture's field scope published and hash the body through them
+/// (field-id wire §11). This is the value the server boundary must
+/// independently reproduce from its own live repository dictionary.
+fn checksum(body: &SchemaMigrationBody, scope: &RepoScope, fields: &[&str]) -> [u8; 32] {
+    let mut pinned = PinnedFieldDictionary::new();
+    for name in fields {
+        let id = scope
+            .resolver
+            .field(name)
+            .expect("fixture field resolves through the scope dictionary");
+        pinned
+            .insert(id, name)
+            .expect("fixture dictionary pin succeeds");
+    }
+    let mut dictionaries = MigrationDictionaries::new();
+    dictionaries.pin("main", pinned);
+    canonical_body_checksum_with(body, &dictionaries).expect("test migration body canonicalizes")
 }
 
 /// A builder-built admission body carrying the given index operation(s);
@@ -291,10 +321,10 @@ async fn migration_history(db: &ShamirDb) -> crate::shamir_db::system_store::Mig
 
 /// Preinsert the mixed string rows through the NORMAL typed batch write path
 /// (data DML is never admitted inside a migration body).
-async fn preinsert_rows(db: &ShamirDb) {
+async fn preinsert_rows(db: &ShamirDb, scope: &RepoScope) {
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.try_insert(
         "w1",
         insert("posts").row(doc! {
             "name" => "Alice@FOO.com",
@@ -302,8 +332,10 @@ async fn preinsert_rows(db: &ShamirDb) {
             "pad" => "  hi  ",
             "label" => "héllo",
         }),
-    );
-    b.insert(
+        scope.resolver.as_ref(),
+    )
+    .expect("insert build");
+    b.try_insert(
         "w2",
         insert("posts").row(doc! {
             "name" => "BOB@bar.org",
@@ -311,8 +343,11 @@ async fn preinsert_rows(db: &ShamirDb) {
             "pad" => "padded",
             "label" => "xyz",
         }),
-    );
-    let request = b.to_request_via_msgpack().expect("batch request encoding");
+        scope.resolver.as_ref(),
+    )
+    .expect("insert build");
+    b.scopes([scope.scope.clone()]);
+    let request = b.try_build().expect("batch request encoding");
     bounded(db.execute_as(Actor::System, "testdb", &request))
         .await
         .expect("typed insert batch succeeds");
@@ -321,26 +356,50 @@ async fn preinsert_rows(db: &ShamirDb) {
 /// One computed-equality query on the normal typed read path.
 async fn query_computed(
     db: &ShamirDb,
+    scope: &RepoScope,
     expr_op: &str,
     field: &str,
     value: FilterValue,
 ) -> BatchResponse {
-    let query = Query::from("posts").where_(computed(expr_op, field, "eq", value));
+    let query = Query::from("posts")
+        .where_(computed(scope.resolver.as_ref(), expr_op, field, "eq", value).unwrap());
     let mut b = Batch::new();
     b.id(2);
-    b.query("q", query);
-    let request = b.to_request_via_msgpack().expect("batch request encoding");
+    b.try_query("q", query.with_scope(scope.resolver.clone()))
+        .expect("query build");
+    let request = b.try_build().expect("batch request encoding");
     bounded(db.execute_as(Actor::System, "testdb", &request))
         .await
         .expect("computed-equality query succeeds")
 }
 
-fn assert_served_by_functional_index(response: &BatchResponse, field: &str, expected: &str) {
-    let result = &response.results["q"];
+/// Read a string field from a numeric wire row by field id. `Full` rows
+/// carry a `DVal` map keyed by `FieldId`; other row kinds carry no field
+/// to address.
+fn row_field_str<'a>(rec: &'a QueryRecord, scope: &RepoScope, field: &str) -> Option<&'a str> {
+    match rec {
+        QueryRecord::Full(DVal::Map(fields), _) => {
+            let id = scope.resolver.field(field).ok()?;
+            match fields.get(&id) {
+                Some(DVal::String(value)) => Some(value.as_str()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn assert_served_by_functional_index(
+    response: &BatchResponse,
+    scope: &RepoScope,
+    field: &str,
+    expected: &str,
+) {
+    let result = &response.results[&OpSlot(0)];
     let records = &result.records;
     assert_eq!(records.len(), 1, "expected exactly one row for {field}");
     assert_eq!(
-        records[0].get_value_str(field),
+        row_field_str(&records[0], scope, field),
         Some(expected),
         "exact row data for {field}"
     );
@@ -366,8 +425,8 @@ fn mutated_with(
     body
 }
 
-fn int_arg() -> shamir_types::types::value::QueryValue {
-    shamir_types::types::value::QueryValue::Int(1)
+fn int_arg() -> shamir_query_types::write::DVal {
+    shamir_query_types::write::DVal::Int(1)
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────
@@ -384,7 +443,8 @@ fn migration_applies_all_four_admitted_ops_and_serves_lookups() {
         let (_dir, db) = persistent_db().await;
         let exec = executor(&db);
         let target = target_of(&db).await;
-        preinsert_rows(&db).await;
+        let scope = field_scope(&db, "testdb", "main", &FIELDS).await;
+        preinsert_rows(&db, &scope).await;
 
         // Four create_index ops, distinct field per kind so each (kind,
         // path) lease is unique on the shared `posts` table.
@@ -400,7 +460,8 @@ fn migration_applies_all_four_admitted_ops_and_serves_lookups() {
                 .field(field)
                 .index_type("functional")
                 .functional_op(kind)
-                .build()
+                .build(scope.resolver.as_ref())
+                .unwrap()
         })
         .collect::<Vec<BatchOp>>();
         let body = {
@@ -416,7 +477,11 @@ fn migration_applies_all_four_admitted_ops_and_serves_lookups() {
         // The plan arm admits the whole body (read-only; writes nothing).
         run_admin_op(
             &exec,
-            application_schema_plan(plan_request(target, &body, checksum(&body))),
+            application_schema_plan(plan_request(
+                target,
+                &body,
+                checksum(&body, &scope, &FIELDS),
+            )),
         )
         .await
         .expect("the all-four-op body is plannable");
@@ -425,7 +490,11 @@ fn migration_applies_all_four_admitted_ops_and_serves_lookups() {
         // The REAL apply path: journaled, fenced, DDL executed, applied.
         run_admin_op(
             &exec,
-            apply_application_schema_migration(apply_request(target, &body, checksum(&body))),
+            apply_application_schema_migration(apply_request(
+                target,
+                &body,
+                checksum(&body, &scope, &FIELDS),
+            )),
         )
         .await
         .expect("the all-four-op migration applies");
@@ -433,22 +502,26 @@ fn migration_applies_all_four_admitted_ops_and_serves_lookups() {
 
         // `length` counts UTF-8 bytes: "héllo" is 6 bytes (é = 2), "xyz" 3.
         assert_served_by_functional_index(
-            &query_computed(&db, "lower", "name", "alice@foo.com".into()).await,
+            &query_computed(&db, &scope, "lower", "name", "alice@foo.com".into()).await,
+            &scope,
             "name",
             "Alice@FOO.com",
         );
         assert_served_by_functional_index(
-            &query_computed(&db, "upper", "loud", "ÉCOLE".into()).await,
+            &query_computed(&db, &scope, "upper", "loud", "ÉCOLE".into()).await,
+            &scope,
             "loud",
             "école",
         );
         assert_served_by_functional_index(
-            &query_computed(&db, "trim", "pad", "hi".into()).await,
+            &query_computed(&db, &scope, "trim", "pad", "hi".into()).await,
+            &scope,
             "pad",
             "  hi  ",
         );
         assert_served_by_functional_index(
-            &query_computed(&db, "length", "label", 6_i64.into()).await,
+            &query_computed(&db, &scope, "length", "label", 6_i64.into()).await,
+            &scope,
             "label",
             "héllo",
         );
@@ -464,6 +537,7 @@ fn every_refused_form_is_refused_before_checksum_and_before_journaling() {
         let (_dir, db) = persistent_db().await;
         let exec = executor(&db);
         let target = target_of(&db).await;
+        let scope = field_scope(&db, "testdb", "main", &["name"]).await;
 
         // Valid baseline: builder-built functional `lower` index body.
         let valid = index_body(
@@ -473,7 +547,8 @@ fn every_refused_form_is_refused_before_checksum_and_before_journaling() {
                 .field("name")
                 .index_type("functional")
                 .functional_op("lower")
-                .build(),
+                .build(scope.resolver.as_ref())
+                .unwrap(),
         );
         // Positive control: the valid body passes the model validation the
         // handlers call (the builder already proved the same thing).
@@ -526,7 +601,7 @@ fn every_refused_form_is_refused_before_checksum_and_before_journaling() {
         for admitted in ["lower", "upper", "trim", "length"] {
             for args in [
                 Vec::new(),
-                vec![shamir_types::types::value::QueryValue::Str("x".into())],
+                vec![shamir_query_types::write::DVal::String("x".into())],
             ] {
                 let body = mutated_with(&valid, |op| {
                     op.functional_op = Some(admitted.to_string());
@@ -536,5 +611,40 @@ fn every_refused_form_is_refused_before_checksum_and_before_journaling() {
                     .await;
             }
         }
+    });
+}
+/// The server boundary computes the SAME semantic checksum the builder-side
+/// reverse dictionary computes (field-id wire §11): a migration carrying a
+/// CreateIndex over a dictionary-resolved field applies through the REAL
+/// apply path with the checksum derived purely from the pinned
+/// (id -> spelling) pairs — never from the wire bytes or a client hash.
+#[test]
+fn migration_checksum_matches_builder_reverse_dictionary() {
+    on_big_stack(|| async move {
+        let (_dir, db) = persistent_db().await;
+        let exec = executor(&db);
+        let target = target_of(&db).await;
+        let scope = field_scope(&db, "testdb", "main", &FIELDS).await;
+        preinsert_rows(&db, &scope).await;
+
+        let body = index_body(
+            "func-200",
+            1,
+            ddl::create_index("idx_reverse", "posts")
+                .field("name")
+                .build(scope.resolver.as_ref())
+                .unwrap(),
+        );
+        let expected = checksum(&body, &scope, &["name"]);
+
+        // Server side: the REAL apply admission recomputes over its own LIVE
+        // repository dictionary and must land on the identical value.
+        run_admin_op(
+            &exec,
+            apply_application_schema_migration(apply_request(target, &body, expected)),
+        )
+        .await
+        .expect("the migration applies with the builder-side reverse dictionary checksum");
+        assert_journal_applied_once(&db, "func-200").await;
     });
 }

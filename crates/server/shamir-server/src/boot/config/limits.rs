@@ -2,6 +2,7 @@
 //! per-batch query limits.
 
 use serde::Deserialize;
+use shamir_db::storage::storage_membuffer::DEFAULT_READ_CACHE_MAX_BYTES;
 use shamir_query_types::batch::BatchLimits;
 
 /// Server-side hard cap on per-interactive-tx staged bytes.
@@ -256,4 +257,26 @@ fn default_max_inflight_response_bytes() -> Option<usize> {
 /// and the per-connection transport semaphore start in lockstep.
 fn default_max_in_flight_requests_per_session() -> usize {
     shamir_tunables::instance_defaults::CONN_MAX_IN_FLIGHT
+}
+
+/// One ceiling over the read caches of every table and repository. The limits
+/// of a table's buffer configuration apply under it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadCacheConfig {
+    /// Default 512 MiB; `0` turns read caching off.
+    #[serde(default = "default_read_cache_max_bytes")]
+    pub max_bytes: usize,
+}
+
+impl Default for ReadCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: default_read_cache_max_bytes(),
+        }
+    }
+}
+
+fn default_read_cache_max_bytes() -> usize {
+    DEFAULT_READ_CACHE_MAX_BYTES
 }

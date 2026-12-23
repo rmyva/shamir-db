@@ -180,12 +180,11 @@ impl ShamirDbHandler {
                 .await
                 .is_err()
         {
-            return DbResponse::Error {
-                code: "permission_denied".to_owned(),
-                message:
-                    "cancelling another user's request requires ActivityView manage permission"
-                        .to_owned(),
-            };
+            return crate::db_handler::db_error_response(
+                "permission_denied".to_owned(),
+                "cancelling another user's request requires ActivityView manage permission"
+                    .to_owned(),
+            );
         }
 
         let outcome = cancel_entry(&entry);
@@ -234,12 +233,10 @@ impl ShamirDbHandler {
     /// `target` is only ever a fixed literal (`"transaction"` or `"cursor"`),
     /// so the message stays free of caller-supplied text.
     fn cancel_permission_denied(target: &'static str) -> DbResponse {
-        DbResponse::Error {
-            code: "permission_denied".to_owned(),
-            message: format!(
-                "cancelling another user's {target} requires ActivityView manage permission"
-            ),
-        }
+        crate::db_handler::db_error_response(
+            "permission_denied".to_owned(),
+            format!("cancelling another user's {target} requires ActivityView manage permission"),
+        )
     }
 
     /// Best-effort, detached audit for an operator-driven cancel: appends for
@@ -489,15 +486,22 @@ impl ShamirDbHandler {
             self.pause_cancel_after_authorization(CancelPauseTarget::Cursor, cursor_id.0)
                 .await;
         }
-        // `remove` frees the session slot and detaches the pinned snapshot;
-        // dropping the returned `Arc` is what releases that snapshot.
+        // Resolve the exact cursor represented by the authorized activity row,
+        // then claim terminal under its publication gate before waiting on state.
         let outcome = match self
             .cursor_registry
-            .remove_activity_identity(cursor_id.0, &row.meta)
+            .get_activity_cursor_identity(cursor_id.0, &row.meta)
         {
             Some(cursor) => {
-                drop(cursor);
-                CancelOutcome::Cancelled
+                if self
+                    .remove_cursor_activity_identity(cursor_id.0, &cursor, &row.meta)
+                    .await
+                {
+                    drop(cursor);
+                    CancelOutcome::Cancelled
+                } else {
+                    CancelOutcome::AlreadyFinished
+                }
             }
             None => CancelOutcome::AlreadyFinished,
         };

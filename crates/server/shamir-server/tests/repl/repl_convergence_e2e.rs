@@ -48,6 +48,7 @@
 //! 4. **Idempotent re-pull:** after catch-up, re-run the loop → every event
 //!    is `Skipped`, the bookmark and the row count do not change.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use shamir_connect::common::time::UnixNanos;
@@ -59,16 +60,19 @@ use shamir_db::access::{principal64_from_username, Actor};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
+use std::rc::Rc;
+
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{DictError, FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
+use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, ScopeTable};
 use shamir_server::db_handler::{DbRequest, DbResponse, NodeMode, ShamirDbHandler};
 use shamir_server::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use shamir_server::replication::in_process::InProcessReplSource;
 use shamir_server::replication::ReplSource;
 use shamir_server::version::CURRENT_QUERY_LANG_VERSION;
-use shamir_types::mpack;
 use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------------
@@ -110,22 +114,25 @@ async fn write_rows(leader: &ShamirDb, n: usize) {
     let owner = Actor::User(principal64_from_username(OWNER));
     for i in 0..n {
         let key_str = format!("k{i}");
+        let (resolver, scope) = repo_scope(leader, &["id", "v"]).await;
         let mut batch = Batch::named("ins");
-        batch.id("ins");
+        batch.id(i as u64);
         batch.transactional();
-        batch.insert(
-            "i",
-            insert(TABLE).rows([doc! {
+        batch.scopes([scope]);
+        let op = insert(TABLE)
+            .rows([doc! {
                 "id" => key_str,
                 "v" => i as i64,
-            }]),
-        );
+            }])
+            .build(resolver.as_ref())
+            .expect("insert builder");
+        batch.insert("i", op);
         let resp = leader
             .execute_as(owner.clone(), DB, &batch.build())
             .await
             .expect("fixture write should succeed");
         assert!(
-            !resp.results.contains_key("__error"),
+            resp.results.contains_key(&OpSlot(0)),
             "write failed: {resp:?}",
         );
     }
@@ -147,22 +154,88 @@ async fn write_rows(leader: &ShamirDb, n: usize) {
 }
 
 /// Count the rows readable in `app/main/items` on `db` (as `alice`). Used to
-/// prove DATA convergence — not just changefeed convergence. A read batch
-/// (SELECT *) is built through the query builder.
+/// prove DATA convergence — not just changefeed convergence.
 async fn count_rows(db: &ShamirDb) -> usize {
+    read_items(db).await.len()
+}
+
+/// The record ids of `app/main/items` as `db` serves them.
+async fn record_ids(db: &ShamirDb) -> BTreeSet<String> {
+    read_items(db)
+        .await
+        .into_iter()
+        .map(|record| match record {
+            QueryRecord::Full(_, Some(id)) => id.to_string(),
+            other => panic!("row carries no record id: {other:?}"),
+        })
+        .collect()
+}
+
+/// `SELECT *` on `app/main/items`, built through the query builder.
+async fn read_items(db: &ShamirDb) -> Vec<QueryRecord> {
     let owner = Actor::User(principal64_from_username(OWNER));
+    let (resolver, scope) = repo_scope(db, &["id", "v"]).await;
     let mut batch = Batch::new();
-    batch.id("count");
-    batch.query("q", Query::from(TABLE));
+    batch.id(1);
+    batch.scopes([scope]);
+    let q = Query::from(TABLE).with_scope(resolver);
+    let h = batch.try_query("q", q).expect("query registers");
     let resp = db
         .execute_as(owner, DB, &batch.build())
         .await
         .expect("count read should succeed");
     assert!(
-        !resp.results.contains_key("__error"),
+        resp.results.contains_key(&OpSlot(h.slot())),
         "count read failed: {resp:?}",
     );
-    resp.results["q"].records.len()
+    resp.results[&OpSlot(h.slot())].records.clone()
+}
+
+/// The live dictionary resolver and scope fence for `{DB}/{REPO}`, built the
+/// public way (`shamir-db/tests/rename_repo_e2e/scope_util.rs`): touch the
+/// fixture fields in the repo interner and mint the write-admission
+/// dictionary incarnation. Without the fence the engine refuses the batch
+/// with a dictionary-mismatch fault.
+async fn repo_scope(shamir: &ShamirDb, fields: &[&str]) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let db = shamir.get_db(DB).expect("db exists");
+    let repo = db.get_repo(REPO).expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = ScopeTable {
+        repo: REPO.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (Rc::new(dict), scope)
+}
+
+/// Deterministic stub dictionary for batches that never reach the engine
+/// (the ReadOnly gate refuses them before admission), so their textual field
+/// spellings can still lower at build time.
+struct StubDict;
+
+impl FieldResolver for StubDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in name.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        FieldId::new(hash).ok_or(DictError::UnknownField(name.to_string()))
+    }
 }
 
 /// The follower's durable replication bookmark for `app/main` — the strict
@@ -268,22 +341,24 @@ async fn build_readonly_handler(follower: Arc<ShamirDb>) -> ShamirDbHandler {
 async fn dispatch(handler: &ShamirDbHandler, req: &DbRequest) -> DbResponse {
     let session = alice_session();
     let conn = ConnectionServices::without_push(0);
-    let req_bytes = rmp_serde::to_vec_named(req).expect("encode req");
+    let req_bytes = shamir_query_types::wire::codec::wire_encode(req).expect("encode req");
     let resp_bytes = handler
         .handle(&session, &req_bytes, &conn)
         .await
         .expect("handler returns Ok(bytes) even for DB errors");
-    rmp_serde::from_slice(&resp_bytes).expect("decode DbResponse")
+    shamir_query_types::wire::codec::wire_decode(&resp_bytes).expect("decode DbResponse")
 }
 
 /// A client write batch: a single upsert of key `client-write` into `items`.
 fn client_write_batch() -> DbRequest {
     let mut b = Batch::new();
-    b.id("w");
+    b.id(7);
+    let scope: Rc<dyn FieldResolver> = Rc::new(StubDict);
     b.try_upsert(
         "w1",
         shamir_query_builder::write::upsert(TABLE)
-            .key(mpack!({ "id": "client-write" }))
+            .scoped(scope)
+            .key(doc! { "id" => "client-write" })
             .value(doc! { "id" => "client-write", "v" => 999_i64 }),
     )
     .unwrap();
@@ -337,6 +412,11 @@ async fn repl_convergence_s1_follower_catches_up_to_leader() {
         follower_rows, N,
         "follower should have converged to {N} rows, got {follower_rows}",
     );
+    assert_eq!(
+        record_ids(&follower).await,
+        record_ids(&leader).await,
+        "the follower holds the leader's records",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -376,7 +456,7 @@ async fn repl_convergence_s2_incremental_append_catches_up() {
     // Re-run the loop. The source wraps the SAME leader (its journal now
     // carries N+M events). The follower's bookmark is at leader_v1, so the
     // loop pulls from leader_v1+1 onwards.
-    run_loop_until_caught_up(Arc::new(follower.clone()), leader, leader_v2).await;
+    run_loop_until_caught_up(Arc::new(follower.clone()), leader.clone(), leader_v2).await;
 
     let bookmark = follower_bookmark(&follower).await;
     assert!(
@@ -388,6 +468,11 @@ async fn repl_convergence_s2_incremental_append_catches_up() {
         N + M,
         "incremental: follower should have N+M = {} rows",
         N + M,
+    );
+    assert_eq!(
+        record_ids(&follower).await,
+        record_ids(&leader).await,
+        "incremental: the follower holds the leader's records",
     );
 }
 
@@ -417,7 +502,8 @@ async fn repl_convergence_s3_readonly_gate_rejects_client_writes_but_allows_repl
     // 3a. BEFORE replication: the gate already fires. A client write is
     //     rejected even on an empty follower.
     match dispatch(&handler, &client_write_batch()).await {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = shamir_server::db_handler::db_fault_parts(&fault);
             assert_eq!(code, "read_only_replica", "wrong code; message: {message}");
         }
         other => panic!("read-only follower should reject client write, got: {other:?}"),
@@ -436,7 +522,8 @@ async fn repl_convergence_s3_readonly_gate_rejects_client_writes_but_allows_repl
     // 3c. AFTER replication: the gate STILL fires. Replication did not
     //     weaken it.
     match dispatch(&handler, &client_write_batch()).await {
-        DbResponse::Error { code, message } => {
+        DbResponse::Error { fault } => {
+            let (code, message) = shamir_server::db_handler::db_fault_parts(&fault);
             assert_eq!(code, "read_only_replica", "wrong code; message: {message}");
         }
         other => panic!(

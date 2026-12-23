@@ -6,6 +6,7 @@ use shamir_engine::function::{
     compile_rust_source_blocking, create_shamir_source, CompileOptions, FunctionError, ModuleHash,
     ModuleReport, ShamirStage, TierMode, WasmFunction, WasmLimits,
 };
+use shamir_types::core::own_frame::on_heap;
 use shamir_types::types::value::QueryValue;
 use std::collections::BTreeMap;
 
@@ -152,14 +153,17 @@ impl ShamirDb {
                     stage: ShamirStage::Procedures,
                     ..CompileOptions::default()
                 };
-                options.callable_catalog = self.callable_catalog_snapshot(actor, src).await?;
-                let (wf, wasm, report, signature) = create_shamir_source(
-                    self.wasm_engine.clone(),
-                    src.to_string(),
-                    options,
-                    WasmLimits::default(),
-                    optimize,
-                )
+                options.callable_catalog =
+                    on_heap(|| self.callable_catalog_snapshot(actor, src)).await?;
+                let (wf, wasm, report, signature) = on_heap(|| {
+                    create_shamir_source(
+                        self.wasm_engine.clone(),
+                        src.to_string(),
+                        options,
+                        WasmLimits::default(),
+                        optimize,
+                    )
+                })
                 .await
                 .map_err(|e| DbError::Function(e.to_string()))?;
                 Ok((

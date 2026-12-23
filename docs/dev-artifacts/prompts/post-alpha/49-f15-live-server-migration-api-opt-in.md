@@ -140,7 +140,7 @@ them.
 3. **TS**: re-run the FULL `crates/shamir-client-ts` test suite (`npx
    vitest run`, with `SHAMIR_SERVER_BIN` pointed at a freshly-built debug
    binary — see this repo's `CARGO_TARGET_DIR` env var, likely
-   `D:\dev\rust\.cargo-target\debug\shamir-server.exe`) and confirm BOTH
+   `$DEV\.cargo-target\debug\shamir-server.exe`) and confirm BOTH
    previously-failing `e2e-ddl.test.ts` migration tests now pass with their
    ORIGINAL assertions intact, and confirm no other test in the suite
    regressed (should stay at "53 files / 1005 tests" or grow by the new

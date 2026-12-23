@@ -780,6 +780,7 @@ impl Scanner<'_> {
             (Some(b'|'), Some(b'|')) => (TokenKind::Operator(Operator::OrOr), 2),
             (Some(b'.'), Some(b'.')) => (TokenKind::Operator(Operator::Range), 2),
             (Some(b'-'), Some(b'>')) => (TokenKind::Operator(Operator::Arrow), 2),
+            (Some(b':'), Some(b':')) => (TokenKind::Punctuation(Punctuation::DoubleColon), 2),
             _ => match self.byte_at(start) {
                 Some(b'=') => (TokenKind::Operator(Operator::Assign), 1),
                 Some(b'+') => (TokenKind::Operator(Operator::Plus), 1),
@@ -788,6 +789,7 @@ impl Scanner<'_> {
                 Some(b'/') => (TokenKind::Operator(Operator::Slash), 1),
                 Some(b'%') => (TokenKind::Operator(Operator::Percent), 1),
                 Some(b'!') => (TokenKind::Operator(Operator::Bang), 1),
+                Some(b'|') => (TokenKind::Operator(Operator::Pipe), 1),
                 Some(b'<') => (TokenKind::Operator(Operator::Less), 1),
                 Some(b'>') => (TokenKind::Operator(Operator::Greater), 1),
                 Some(b'(') => (TokenKind::Punctuation(Punctuation::LeftParen), 1),

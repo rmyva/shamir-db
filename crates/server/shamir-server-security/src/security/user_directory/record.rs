@@ -27,6 +27,23 @@ pub(crate) const USER_ID_INDEX_KEYSPACE: &str = "user_id_to_name_v1";
 /// maintained incrementally by `insert()`/`remove()`.
 pub(crate) const PRINCIPAL64_INDEX_KEYSPACE: &str = "principal64_to_name_v1";
 
+/// Strictly decodes one persisted `PersistedUser` from `blob`, refusing
+/// trailing bytes after the complete MessagePack record. Every production
+/// reader of the `users_v1` keyspace MUST go through this strict decoder:
+/// appended or truncated store bytes are hostile, never silently dropped.
+pub(crate) fn strict_decode_user(
+    blob: &[u8],
+) -> StdResult<PersistedUser, rmp_serde::decode::Error> {
+    let mut de = rmp_serde::Deserializer::new(std::io::Cursor::new(blob));
+    let user: PersistedUser = serde::Deserialize::deserialize(&mut de)?;
+    if de.position() != blob.len() as u64 {
+        return Err(rmp_serde::decode::Error::Syntax(
+            "trailing bytes after the persisted user record".to_string(),
+        ));
+    }
+    Ok(user)
+}
+
 // ----------------------------------------------------------------------------
 // Persisted blob format
 // ----------------------------------------------------------------------------
@@ -117,6 +134,28 @@ pub(crate) struct PersistedUser {
     /// until an operator provisions credentials in a later shell command).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) disabled: bool,
+    /// Account credential epoch (`#[serde(default)]`: old records decode as
+    /// 0). Bumped on every account-wide credential/privilege change.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub(crate) credential_epoch: u64,
+    /// Key-only account marker: password (SCRAM) login is disabled.
+    /// `#[serde(default)]`: old records decode as false = enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) password_login_disabled: bool,
+    /// Restored-backup quarantine marker. `#[serde(default)]`: old records
+    /// decode as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) credentials_quarantined: bool,
+    /// The password was set by a password change or a quarantine release,
+    /// not by account creation. Once set it stays; it ends the one chance of
+    /// a bootstrap-token session to choose a password, and keeps a token
+    /// rotation from replacing a chosen one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) password_chosen: bool,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 impl PersistedUser {
@@ -139,6 +178,10 @@ impl PersistedUser {
             replicator: false,
             disabled: false,
             database,
+            credential_epoch: 0,
+            password_login_disabled: false,
+            credentials_quarantined: false,
+            password_chosen: false,
         }
     }
 
@@ -168,7 +211,19 @@ impl PersistedUser {
             replicator: false,
             disabled: true,
             database,
+            credential_epoch: 0,
+            password_login_disabled: false,
+            credentials_quarantined: false,
+            password_chosen: false,
         })
+    }
+
+    /// Overwrite the SCRAM verifier and nothing else.
+    pub(crate) fn set_verifier(&mut self, verifier: &UserRecord) {
+        self.salt = verifier.salt.to_vec();
+        self.stored_key = verifier.stored_key.0.to_vec();
+        self.server_key = verifier.server_key.as_slice().to_vec();
+        self.kdf_params = (&verifier.kdf_params).into();
     }
 
     pub(crate) fn to_record(&self) -> Option<UserRecord> {
@@ -239,6 +294,15 @@ pub struct UserDirectoryState {
     /// callers (`PrincipalResolver::resolve`/`list`) don't need a second
     /// `user_id()` lookup on top of an already-decoded record.
     pub user_id: [u8; 16],
+    /// Account credential epoch (0 on old records).
+    pub credential_epoch: u64,
+    /// Whether password (SCRAM) login is explicitly disabled for this
+    /// account.
+    pub password_login_disabled: bool,
+    /// Whether credentials are quarantined after a restore.
+    pub credentials_quarantined: bool,
+    /// Imported-identity disabled marker.
+    pub disabled: bool,
 }
 
 // ----------------------------------------------------------------------------

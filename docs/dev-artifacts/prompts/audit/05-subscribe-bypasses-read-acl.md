@@ -2,7 +2,7 @@
 
 # CRIT-5 — Subscribe обходит per-table read-ACL (#439)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #439 —
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #439 —
 > CRITICAL находка панельного ревью (`docs/dev-artifacts/audits/2026-07-06-security-network-surface.md`,
 > Топ-5 #1 + §1a). Область: `crates/shamir-server/src/subscriptions/bridge.rs`,
 > `crates/shamir-server/src/db_handler/subscribe_handler.rs`.

@@ -1,7 +1,21 @@
 [workspace]
 # `vendor/hnsw_rs` is a patched copy of the crates.io crate (see its VENDORED.md);
 # it is a member so its own unit tests (incl. the lock-order regression) run in CI.
-members = ["crates/*/*", "vendor/hnsw_rs"]
+# One line per group: Dependabot expands a single `*` only and finds no crate
+# behind `crates/*/*`. A new group needs a line here.
+members = [
+    "crates/client/*",
+    "crates/devtools/*",
+    "crates/engine/*",
+    "crates/foundation/*",
+    "crates/index/*",
+    "crates/net/*",
+    "crates/query/*",
+    "crates/server/*",
+    "crates/storage/*",
+    "crates/wasm/*",
+    "vendor/hnsw_rs",
+]
 resolver = "2"
 
 # `shamir-client-node` (napi-rs cdylib) needs the MSVC toolchain on Windows
@@ -10,7 +24,7 @@ resolver = "2"
 # running the `windows-gnu` toolchain, build it explicitly via
 # `cargo build -p shamir-client-node` or `napi build` from `npm`.
 # `shamir-client-ts` is a pure-TypeScript package (no Cargo.toml); exclude it
-# so the `crates/*/*` glob does not try to load it as a workspace member.
+# so the `crates/client/*` glob does not try to load it as a workspace member.
 exclude = ["crates/client/shamir-client-ts", "tools/rust-guard"]
 
 [workspace.dependencies]

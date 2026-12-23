@@ -8,6 +8,9 @@
 
 use std::sync::Arc;
 
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::conn_services::ConnectionServices;
@@ -24,15 +27,51 @@ use shamir_query_builder::ddl;
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::hmac::{canonical_batch_op, compute_tag_hex};
 use shamir_query_types::read::DdlOpState;
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 
 use crate::db_handler::handler::ShamirDbHandler;
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
-/// Non-Rust-typed mirror of `QueryResult` — only the poll token matters.
-#[derive(serde::Deserialize)]
+/// Wire member 9 of a numeric `QueryResult` (`op_id`).
+const QUERY_RESULT_OP_ID_MEMBER: u64 = 9;
+
+/// Non-Rust-typed mirror of the numeric `QueryResult` map — only the poll
+/// token matters, and it must arrive as a plain STRING (how the TS client
+/// sees it) under its numeric member key.
 struct OpIdMirror {
     op_id: String,
+}
+
+impl<'de> Deserialize<'de> for OpIdMirror {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OpIdMirrorVisitor;
+
+        impl<'de> Visitor<'de> for OpIdMirrorVisitor {
+            type Value = OpIdMirror;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a numeric QueryResult map whose member 9 (op_id) is a string")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OpIdMirror, A::Error> {
+                let mut op_id = None;
+                while let Some(member) = map.next_key::<u64>()? {
+                    if member == QUERY_RESULT_OP_ID_MEMBER {
+                        op_id = Some(map.next_value::<String>()?);
+                    } else {
+                        let _: de::IgnoredAny = map.next_value()?;
+                    }
+                }
+                op_id
+                    .map(|op_id| OpIdMirror { op_id })
+                    .ok_or_else(|| <A::Error as de::Error>::missing_field("op_id"))
+            }
+        }
+
+        deserializer.deserialize_map(OpIdMirrorVisitor)
+    }
 }
 
 async fn mint_dropped_index_op_id() -> (ShamirDbHandler, String) {
@@ -94,8 +133,8 @@ async fn mint_dropped_index_op_id() -> (ShamirDbHandler, String) {
     let DbResponse::Batch { response } = resp else {
         panic!("expected batch response: {resp:?}");
     };
-    let bytes = rmp_serde::to_vec_named(&response.results["d"]).expect("encode response");
-    let mirror: OpIdMirror = rmp_serde::from_slice(&bytes).expect("mirror decode");
+    let bytes = wire_encode(&response.results[&OpSlot(0)]).expect("encode response");
+    let mirror: OpIdMirror = wire_decode(&bytes).expect("mirror decode");
     assert_eq!(mirror.op_id, request_id.to_string());
     assert!(
         mirror
@@ -124,13 +163,13 @@ fn owner_session() -> shamir_connect::server::session::Session {
 }
 
 async fn send(handler: &ShamirDbHandler, req: DbRequest) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(&req).expect("encode request");
+    let bytes = wire_encode(&req).expect("encode request");
     let conn = ConnectionServices::without_push(0);
     let resp_bytes = handler
         .handle(&owner_session(), &bytes, &conn)
         .await
         .expect("handle must not error at the protocol level");
-    rmp_serde::from_slice(&resp_bytes).expect("decode response")
+    wire_decode(&resp_bytes).expect("decode response")
 }
 
 #[tokio::test]

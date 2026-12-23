@@ -46,7 +46,7 @@ impl Session {
     /// counter is shared with a same-bearer replacement generation (`admit` swaps it in under the
     /// occupied guard before publication), so a re-login cannot raise the
     /// effective concurrency while old requests still run; a fresh session
-    /// (token origin, stateless REST with no stored handle) starts empty.
+    /// (stateless REST with no stored handle) starts empty.
     pub fn try_acquire_request_slot(&self, cap: usize) -> Option<SessionRequestSlot> {
         let counter = &self.in_flight_requests;
         if cap == 0 {

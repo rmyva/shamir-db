@@ -17,21 +17,23 @@
 
 use std::sync::Arc;
 
-use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
 use shamir_connect::server::conn_services::{PushRejected, PushSink};
 use shamir_db::access::{principal64, Actor, ResourceMeta, ResourcePath};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
-use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::subscribe::SourceBuilder;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{repl_scope, replication_profile, subscription};
 use shamir_query_builder::doc;
-use shamir_query_builder::write::insert;
+use shamir_query_builder::write::Insert;
 use shamir_query_types::admin::types::repl_ops::{ReplDirection, ReplMode};
 use shamir_query_types::batch::BatchLimits;
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
+use shamir_query_types::subscription_wire::{
+    decode_push, decode_subscription_data, PushKind, SubscriptionData, SubscriptionPush,
+};
+use shamir_query_types::write::DVal;
 use tokio::sync::mpsc;
 
 use super::super::super::bridge::bridge_task;
@@ -111,33 +113,29 @@ async fn journal_drain_read_fails_closed_after_quarantine_flip() {
 // resource-meta opening are module-private there).
 // ---------------------------------------------------------------------------
 
-struct Sink(mpsc::Sender<PushEnvelope>);
+struct Sink(mpsc::Sender<SubscriptionPush>);
 
 impl PushSink for Sink {
     fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
         self.0
-            .try_send(rmp_serde::from_slice(&frame).unwrap())
+            .try_send(decode_push(&frame).unwrap())
             .map_err(|_| PushRejected)
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct Row {
-    #[allow(dead_code)]
-    table: String,
-    #[allow(dead_code)]
-    commit_version: u64,
-    value: Option<QueryValue>,
-}
-
-fn row_id(frame: &PushEnvelope) -> String {
-    assert_eq!(frame.push, PushKind::Event);
-    let decoded: Row = rmp_serde::from_slice(frame.data.as_deref().unwrap()).unwrap();
-    let value = decoded.value.expect("Records delivery includes the row");
-    let Some(QueryValue::Str(key)) = value.get("_id") else {
-        panic!("row must contain its string _id");
+/// Snapshot and journal rows both carry the row's actual storage key — the
+/// 16-byte RecordId — as `DVal::Binary` (not the `_id` string, not hex).
+fn row_id(frame: &SubscriptionPush) -> Vec<u8> {
+    assert_eq!(frame.kind, PushKind::Event);
+    let SubscriptionData::Records(record) =
+        decode_subscription_data(frame.data.as_deref().unwrap()).unwrap()
+    else {
+        panic!("numeric records payload must be the tagged Records variant");
     };
-    key.clone()
+    let DVal::Binary(id) = &record.key else {
+        panic!("row key must be the storage key as DVal::Binary");
+    };
+    id.clone()
 }
 
 /// Same shape as `bridge_snapshot_cut_tests.rs::database`, but for the
@@ -168,13 +166,70 @@ pub(super) async fn bridge_database() -> Arc<ShamirDb> {
     db
 }
 
-pub(super) async fn write_user(db: &Arc<ShamirDb>, key: &str) {
+/// Insert one `_id`-keyed user row and return the row's 16-byte RecordId
+/// bytes — the storage key the snapshot and journal payloads carry for it.
+pub(super) async fn write_user(db: &Arc<ShamirDb>, key: &str) -> Vec<u8> {
+    write_row(db, "main", "users", key).await
+}
+
+/// [`write_user`] into any table of `app`.
+pub(super) async fn write_row(
+    db: &Arc<ShamirDb>,
+    repo_name: &str,
+    table: &str,
+    key: &str,
+) -> Vec<u8> {
+    let database = db.get_db("app").expect("db exists");
+    let repo = database.get_repo(repo_name).expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = shamir_query_builder::dict::LocalFieldDictionary::new();
+    let id_key = interner.touch_ind("_id").expect("intern _id").into_key();
+    let id = shamir_query_types::read::FieldId::new(id_key.id()).expect("nonzero id");
+    dict.touch("_id", id).expect("dictionary touch");
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: repo_name.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    // Resolving the cold table in `execute_as` below admits this same
+    // non-reentrant write domain (`RepoCore::get_table`), so release the
+    // permit before the batch executes.
+    drop(permit);
     let mut b = Batch::new();
     b.id(key.len() as u64);
-    b.insert("u", insert("users").row(doc! { "_id" => key }));
-    db.execute_as(Actor::System, "app", &b.build())
+    b.scopes([scope]);
+    b.try_insert(
+        "u",
+        Insert::with_repo(repo_name, table).row(doc! { "_id" => key }),
+        &dict,
+    )
+    .expect("insert builder");
+    let response = db
+        .execute_as(Actor::System, "app", &b.build())
         .await
         .unwrap();
+    let record = response.results[&shamir_query_types::read::OpSlot(0)]
+        .records
+        .first()
+        .expect("insert returned a row")
+        .clone();
+    match record {
+        // Numeric DML rows arrive as tag-22 map rows carrying the id; the
+        // in-memory producer may still carry `Inserted`.
+        shamir_query_types::read::QueryRecord::Full(_, Some(id)) => id.as_bytes().to_vec(),
+        shamir_query_types::read::QueryRecord::Inserted(inserted) => inserted
+            .id
+            .as_ref()
+            .expect("inserted row carries its id")
+            .as_bytes()
+            .to_vec(),
+        other => panic!("insert must report its record id: {other:?}"),
+    }
 }
 
 /// The original implementation only probed at event entry: this test also
@@ -186,7 +241,7 @@ pub(super) async fn write_user(db: &Arc<ShamirDb>, key: &str) {
 #[tokio::test]
 async fn live_bridge_terminates_on_quarantine_and_stops_delivery() {
     let db = bridge_database().await;
-    write_user(&db, "seed").await;
+    let seed_id = write_user(&db, "seed").await;
 
     let registry = Arc::new(SubscriptionRegistry::new());
     registry.try_reserve().unwrap();
@@ -211,25 +266,27 @@ async fn live_bridge_terminates_on_quarantine_and_stops_delivery() {
         .await
         .expect("snapshot event must arrive")
         .expect("sender alive");
-    assert_eq!(first.push, PushKind::Event);
-    assert_eq!(row_id(&first), "seed");
+    assert_eq!(first.kind, PushKind::Event);
+    assert_eq!(row_id(&first), seed_id, "snapshot key is the storage key");
     let ready = tokio::time::timeout(std::time::Duration::from_secs(5), observed.recv())
         .await
         .expect("Ready must arrive")
         .expect("sender alive");
-    assert_eq!(ready.push, PushKind::Ready);
+    assert_eq!(ready.kind, PushKind::Ready);
 
     // Create the active subscription and wait for the Ready handshake before
     // writing live data, so the test observes a genuinely live event.
-    write_user(&db, "live").await;
+    let live_id = write_user(&db, "live").await;
 
     // Exactly ONE live event (the "live" row) — the bridge is now attached.
     let live = tokio::time::timeout(std::time::Duration::from_secs(5), observed.recv())
         .await
         .expect("live event must arrive")
         .expect("sender alive");
-    assert_eq!(live.push, PushKind::Event);
-    assert_eq!(row_id(&live), "live");
+    assert_eq!(live.kind, PushKind::Event);
+    // Snapshot and journal rows carry the same identity: the storage key
+    // (record id bytes) as DVal::Binary — the snapshot ignores `_id` text.
+    assert_eq!(row_id(&live), live_id);
 
     // Quarantine through the real persisted path (profile + subscription
     // creation batch as Actor::System, then mark resync_required).
@@ -244,7 +301,7 @@ async fn live_bridge_terminates_on_quarantine_and_stops_delivery() {
         .expect("bridge must emit Closed after quarantine")
         .expect("sender alive");
     assert_eq!(
-        closed.push,
+        closed.kind,
         PushKind::Closed,
         "first frame after the quarantine write must be Closed"
     );
@@ -253,7 +310,7 @@ async fn live_bridge_terminates_on_quarantine_and_stops_delivery() {
     // Closed was pushed) — nothing may carry the post-quarantine row.
     while let Ok(frame) = observed.try_recv() {
         assert_ne!(
-            frame.push,
+            frame.kind,
             PushKind::Event,
             "no event may follow the quarantine"
         );

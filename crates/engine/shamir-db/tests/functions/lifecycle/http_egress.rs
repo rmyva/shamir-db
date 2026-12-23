@@ -275,7 +275,7 @@ async fn create_function_with_empty_net_grants_via_wire_gets_no_egress() {
     db.set_net_allowlist(vec!["allowed.example.com".to_string()]);
 
     let mut b = Batch::new();
-    b.id("cf");
+    b.id(0);
     b.create_function(
         "op",
         BatchOp::CreateFunction(CreateFunctionOp {
@@ -292,7 +292,7 @@ async fn create_function_with_empty_net_grants_via_wire_gets_no_egress() {
             hmac: None,
         }),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     match db.execute("testdb", &req).await {
         Ok(_) => {}
         Err(e) if e.to_string().contains("toolchain unavailable") => {

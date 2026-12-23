@@ -305,7 +305,7 @@ impl MvccStore {
     ///
     /// The body lives in `write_receipt::cell_publish`.
     pub(crate) async fn publish_cell(&self, key: RecordKey, version: u64) {
-        self.publish_cell_sync(key, version);
+        self.publish_cell_sync(key, version, false);
     }
 
     /// A10 vacuum anchor deferral: atomically set the cell's `vacuum_anchor`
@@ -392,6 +392,7 @@ impl MvccStore {
                     version: 0,
                     vacuum_anchor: 0,
                     reserved_by: txn_id,
+                    removed: false,
                 });
                 true
             }
@@ -414,20 +415,41 @@ impl MvccStore {
     /// S2 wires this into the publish path (`apply_committed_visible`,
     /// Phase 5a) in place of the prior `publish_cell_sync` — it is a strict
     /// superset (sets `version` AND clears `reserved_by`).
-    pub(crate) fn finalize_reservation(&self, key: RecordKey, version: u64) {
+    ///
+    /// The return value says the writer's record count delta is one short.
+    /// The writer read at `snapshot_version` and counted the record as live.
+    /// That is wrong when a removal committed after its snapshot (the delete
+    /// of a gone record subtracts again, an update brings it back), and when a
+    /// removal lands behind a later version that already stands. Deciding it
+    /// under the cell's entry lock orders the writers of one key.
+    pub(crate) fn finalize_reservation(
+        &self,
+        key: RecordKey,
+        version: u64,
+        removes: bool,
+        snapshot_version: u64,
+    ) -> bool {
         match self.cells.entry_sync(key) {
             scc::hash_map::Entry::Occupied(mut e) => {
-                if version > e.get().version {
-                    e.get_mut().version = version;
+                let cell = e.get_mut();
+                cell.reserved_by = 0;
+                if version > cell.version {
+                    let gone = cell.removed && cell.version > snapshot_version;
+                    cell.version = version;
+                    cell.removed = removes;
+                    gone
+                } else {
+                    removes && version < cell.version
                 }
-                e.get_mut().reserved_by = 0;
             }
             scc::hash_map::Entry::Vacant(e) => {
                 e.insert_entry(RecordCell {
                     version,
                     vacuum_anchor: 0,
                     reserved_by: 0,
+                    removed: removes,
                 });
+                false
             }
         }
     }

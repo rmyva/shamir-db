@@ -2,7 +2,7 @@
 
 # V1.1 — per-query ef_search (+ oversample поле) — wire + адаптер + билдеры Rust/TS
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 1.1 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`
 > (фаза P1). Это ЕДИНСТВЕННЫЙ лист P1 ($score удалён — см. отдельный трек
 > docs/dev-artifacts/design/where-select-binds.md).

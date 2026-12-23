@@ -37,7 +37,7 @@ async fn rv_client_150f9230_request_scratch_empty_after_secret_send() {
     let (result, ()) = tokio::join!(send, receive);
     assert!(matches!(
         result,
-        Err(crate::ClientError::ConnectionClosed(_))
+        Err(crate::ClientError::ConnectionClosed(_, _))
     ));
     assert_eq!(client.request_scratch_len_for_test(), 0);
     client.close().await;
@@ -73,7 +73,7 @@ async fn rv_client_150f9230_request_scratch_capacity_wiped_after_secret_send() {
     let (result, ()) = tokio::join!(send, receive);
     assert!(matches!(
         result,
-        Err(crate::ClientError::ConnectionClosed(_))
+        Err(crate::ClientError::ConnectionClosed(_, _))
     ));
     // SAFETY: on this current-thread runtime the fill helper initialized every
     // capacity byte. Roundtrip may grow the Vec, but the reader checks capacity

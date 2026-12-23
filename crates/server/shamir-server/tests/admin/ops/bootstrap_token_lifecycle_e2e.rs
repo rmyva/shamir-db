@@ -27,7 +27,7 @@ use crate::common;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
-use shamir_client::{Client, ConnectOptions};
+use shamir_client::{Client, ConnectOptions, CredentialKey, KeyConnectOptions};
 use shamir_server::server_meta::ServerMetaStore;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -406,4 +406,78 @@ async fn login_rejected_when_outstanding_bootstrap_token_has_already_expired() {
         "F-25: the rejected login must not have touched the outstanding \
          bootstrap token row (the rotation attempt must not have run)"
     );
+}
+
+fn password_options(addr: std::net::SocketAddr, password: &str) -> ConnectOptions {
+    ConnectOptions {
+        addr,
+        server_name: "localhost".to_string(),
+        username: "admin".to_string(),
+        password: Zeroizing::new(password.as_bytes().to_vec()),
+        accept_new_host: true,
+        trusted_pin: None,
+        connect_timeout: None,
+        handshake_timeout: None,
+        request_timeout: None,
+    }
+}
+
+/// The session opened by the token survives the rotation the login triggers:
+/// it can set a lasting credential, after which the token is dead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn token_session_sets_a_lasting_credential() {
+    let temp = TempDir::new().expect("tempdir");
+    let (handle, token) = common::spawn_with_random_token(&temp, "127.0.0.1:0").await;
+    let addr = handle.first_tls_exporter_addr().expect("bound");
+
+    let first = Client::connect(password_options(addr, &token))
+        .await
+        .expect("login with the token");
+    first
+        .list_auth_keys(None)
+        .await
+        .expect("a signed request after the login");
+
+    let credential = CredentialKey::from_seed([7; 32]);
+    let challenge = first
+        .begin_auth_key_enrollment(None, &credential, "admin key")
+        .await
+        .expect("begin enrollment");
+    let transcript = first
+        .auth_key_enrollment_transcript(None, &credential.public_key(), &challenge)
+        .expect("transcript");
+    let signature = credential.sign(&transcript).await.expect("sign").to_vec();
+    let key = first
+        .add_auth_key(None, &challenge.challenge_id, &credential, signature)
+        .await
+        .expect("enroll a key");
+
+    let second = Client::connect_key(KeyConnectOptions {
+        addr,
+        server_name: "localhost".to_string(),
+        username: "admin".to_string(),
+        kid: key.kid,
+        credential,
+        trusted_pin: first.server_pub_key_pin(),
+        // The loopback default: the listener's bound address.
+        canonical_authority: String::new(),
+        origin: None,
+        connect_timeout: None,
+        handshake_timeout: None,
+        request_timeout: None,
+    })
+    .await
+    .expect("log in with the new key");
+    second.ping().await.expect("ping");
+
+    assert!(
+        Client::connect(password_options(addr, &token))
+            .await
+            .is_err(),
+        "the token must not work a second time"
+    );
+
+    drop(first);
+    drop(second);
+    handle.shutdown().await;
 }

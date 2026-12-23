@@ -17,6 +17,7 @@ use shamir_query_types::read::{DdlOpKind, DdlOpState, DdlOpStatus};
 use shamir_storage::error::DbError;
 use shamir_storage::types::{RecordKey, Store};
 use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
+use shamir_types::codecs::basic::postcard;
 use shamir_types::types::record_id::RecordId;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -59,10 +60,25 @@ static DDL_OP_LOG_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Prefix for all DDL operation status keys (7 ASCII bytes: "ddl_op:").
 const DDL_OP_KEY_PREFIX: &[u8] = b"ddl_op:";
 
-/// Current version byte for the DdlOpStatus serialization format.
-/// When we change the DdlOpStatus struct in a breaking way, we bump this
-/// and add migration logic in `read_op_status`.
-const DDL_OP_LOG_VERSION: u8 = 0x01;
+/// Current version byte for the DdlOpStatus serialization format:
+/// `[VERSION_BYTE | postcard(DiskDdlOpStatus)]`.
+///
+/// Bumped from `0x01` (the `bincode` payload) to `0x02` (postcard) by the
+/// bincode-to-postcard migration. The version byte is the ONLY discriminator
+/// for this family, so every other value — `0x01` included — is a typed
+/// refusal that names the unsupported old format instead of decoding it as the
+/// current shape (design §3: dispatch by version, never "try new then old").
+const DDL_OP_LOG_VERSION: u8 = 0x02;
+
+/// Version byte of the retired `bincode` payload, refused by name so an
+/// operator sees "export and import" instead of a generic mismatch.
+const DDL_OP_LOG_VERSION_BINCODE: u8 = 0x01;
+
+/// Decode budget for one status record: `op_id` (16 B) plus the kind/state
+/// payload. The index/table names in the kind are the variable-size fields;
+/// 64 KiB is far above any name a DDL dispatch writes, and it
+/// bounds the decode of a corrupt record before a byte is parsed.
+const MAX_OP_STATUS_BYTES: usize = 64 * 1024;
 
 pub(in crate::base_index) fn timestamp_millis(time: std::time::SystemTime) -> u64 {
     time.duration_since(std::time::UNIX_EPOCH)
@@ -111,15 +127,16 @@ impl From<DiskDdlOpStatus> for DdlOpStatus {
 }
 
 fn encode_status(status: &DdlOpStatus) -> Result<Vec<u8>, DbError> {
-    bincode::serialize(&DiskDdlOpStatus::from(status))
+    postcard::to_bytes(&DiskDdlOpStatus::from(status))
+        .map(|bytes| bytes.to_vec())
         .map_err(|e| DbError::Codec(format!("DdlOpStatus encode failed: {e}")))
 }
 
 /// Produces the exact on-disk bytes for a status record — the single
-/// encode path: `[VERSION_BYTE | bincode(DiskDdlOpStatus)]`.
-/// `pub(crate)` so the `tests/` submodule can assert the disk format
-/// against a hand-derived fixture. `write_op_status_with_cap` and every
-/// golden test go through here (or `decode_op_status` for the inverse).
+/// encode path: `[VERSION_BYTE | postcard(DiskDdlOpStatus)]`.
+/// `pub(crate)` so the `tests/` submodule can assert the disk format against
+/// the same encoder. `write_op_status_with_cap` and every golden test go
+/// through here (or `decode_op_status` for the inverse).
 pub(crate) fn encode_disk_status(status: &DdlOpStatus) -> Result<Vec<u8>, DbError> {
     let mut bytes = Vec::with_capacity(1 + 64);
     bytes.push(DDL_OP_LOG_VERSION);
@@ -132,13 +149,21 @@ pub(crate) fn decode_op_status(bytes: &Bytes) -> Result<Option<DdlOpStatus>, DbE
         return Ok(None);
     }
     let version = bytes[0];
+    if version == DDL_OP_LOG_VERSION_BINCODE {
+        return Err(DbError::Codec(format!(
+            "DdlOpStatus decode failed: record holds the unsupported old format \
+             (version {DDL_OP_LOG_VERSION_BINCODE:#02x}, bincode payload); this build reads \
+             only the postcard layout (version {DDL_OP_LOG_VERSION:#02x}) — export the data \
+             with the previous release and re-import it, alpha has no in-place upgrade"
+        )));
+    }
     if version != DDL_OP_LOG_VERSION {
         return Err(DbError::Codec(format!(
             "DdlOpStatus decode failed: unrecognized version {version:#02x} (expected {:#02x})",
             DDL_OP_LOG_VERSION
         )));
     }
-    bincode::deserialize::<DiskDdlOpStatus>(&bytes[1..])
+    postcard::from_bytes::<DiskDdlOpStatus>(&bytes[1..], MAX_OP_STATUS_BYTES)
         .map(|status| Some(status.into()))
         .map_err(|e| DbError::Codec(format!("DdlOpStatus decode failed: {e}")))
 }
@@ -149,7 +174,7 @@ pub(crate) fn decode_op_status(bytes: &Bytes) -> Result<Option<DdlOpStatus>, DbE
 /// the state transitions are monotonic (InProgress → Succeeded/Failed →
 /// SucceededViaCrashRecovery) and the latest write is authoritative.
 ///
-/// The value is stored with a version envelope: [VERSION_BYTE | bincode(status)].
+/// The value is stored with a version envelope: [VERSION_BYTE | postcard(status)].
 ///
 /// #1068: every write of a TERMINAL state (`Succeeded` / `Failed` /
 /// `SucceededViaCrashRecovery`) bumps a process-wide write counter; every
@@ -201,7 +226,7 @@ pub(crate) async fn write_op_status_with_cap(
 ///
 /// Returns `Ok(None)` if the key is absent (Unknown operation).
 ///
-/// The value is expected to have a version envelope: [VERSION_BYTE | bincode(status)].
+/// The value is expected to have a version envelope: [VERSION_BYTE | postcard(status)].
 /// If the version byte is not recognized, this returns a Codec error rather than
 /// attempting to decode it as the current shape (which would produce garbage).
 pub async fn read_op_status(

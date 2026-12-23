@@ -19,7 +19,7 @@ Keep the gate logic in a focused helper (new file under query/batch/ or table/, 
 - 🔴 Edge: NoAction FK → delete parent succeeds even with a child (no gate). Parent with NO referencers → deletes fine.
 - 🟢 implement until green.
 - TS e2e (crates/shamir-client-ts/src/__tests__/e2e-fk-ondelete.test.ts NEW, use the harness): createTable parent+child, schema with `.foreignKey('parent','id',{onDelete:'restrict'})` on child + required indexes; insert parent+child; delete parent via builder → expect error containing fk_restrict; delete child → delete parent OK.
-- Run: ./scripts/test.sh -p shamir-engine ; then rebuild server `cargo build --release -p shamir-server` (CARGO_TARGET_DIR is already set in env to D:\dev\rust\.cargo-target — the e2e harness resolves the binary there); then npx vitest run src/__tests__/e2e-fk-ondelete.test.ts inside crates/shamir-client-ts.
+- Run: ./scripts/test.sh -p shamir-engine ; then rebuild server `cargo build --release -p shamir-server` (CARGO_TARGET_DIR is already set in env to $DEV\.cargo-target — the e2e harness resolves the binary there); then npx vitest run src/__tests__/e2e-fk-ondelete.test.ts inside crates/shamir-client-ts.
 
 End with a final message: where you put the gate + helper, how you enumerate referencing tables, the TOCTOU caveat, and pass counts.
 

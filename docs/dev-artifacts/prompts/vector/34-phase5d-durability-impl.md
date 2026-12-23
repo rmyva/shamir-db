@@ -2,7 +2,7 @@
 
 # VR-4 — реализация durability Phase 5d, вариант A (#426)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #426:
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #426:
 > реализовать УТВЕРЖДЁННЫЙ вариант A из
 > `docs/dev-artifacts/design/vector-phase5d-durability.md` (коммит 8d67a710). Прочитай
 > дизайн ЦЕЛИКОМ — эскиз реализации (§5) и тестов (§6) обязательны к

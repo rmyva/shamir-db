@@ -12,7 +12,13 @@
 use std::time::Duration;
 
 use num_bigint::BigInt;
-use shamir_query_types::read::{PaginationInfo, QueryRecord, QueryResult, QueryStats};
+use shamir_query_types::admin::{
+    SeedCatalogueLiveStatus, SeedInstallationState, SeedLineageIdentity, SeedRepositoryLiveStatus,
+    SeedSubscriptionLiveStatus,
+};
+use shamir_query_types::read::{
+    PaginationInfo, QueryRecord, QueryResult, QueryStats, TypedReplyDto,
+};
 use shamir_types::types::value::QueryValue;
 
 use super::super::state::{
@@ -266,8 +272,9 @@ fn head_row_markers_follow_request_cap_and_pagination() {
 #[test]
 fn count_path_follows_query_stats() {
     let row = || {
+        // The engine labels the COUNT(*) cell `count` in the row map.
         let mut fields = shamir_collections::new_map();
-        fields.insert(String::from("result"), QueryValue::Int(7));
+        fields.insert(String::from("count"), QueryValue::Int(7));
         result_with(vec![QueryRecord::Direct(QueryValue::Map(fields))])
     };
 
@@ -412,8 +419,10 @@ fn subscriptions_render_a_present_but_empty_identity() {
 }
 
 /// A `u64` identity epoch above `i64::MAX` is `QueryValue::Big` in-process
-/// and canonical decimal TEXT on the wire; the real named codec round trip
-/// must keep it projectable and exact (no float, no wraparound).
+/// and canonical decimal TEXT on the wire; the `to_qv`-equivalent named
+/// msgpack encode/decode round trip must keep it projectable and exact (no
+/// float, no wraparound). The record stays a local `Direct` row (not
+/// wire-serializable).
 #[test]
 fn subscriptions_project_a_large_unsigned_identity_through_the_wire_codec() {
     // The SAME two calls the engine's `to_qv` runs
@@ -438,11 +447,7 @@ fn subscriptions_project_a_large_unsigned_identity_through_the_wire_codec() {
     );
     let result = subscriptions_result(recorded_identity);
 
-    let record = result.records.into_iter().next().expect("one record");
-    let bytes = rmp_serde::to_vec_named(&record).expect("encode");
-    let decoded: QueryRecord = rmp_serde::from_slice(&bytes).expect("decode");
-    let out = project_subscriptions(&result_with(vec![decoded]))
-        .expect("the wire-decoded identity renders");
+    let out = project_subscriptions(&result).expect("the decoded identity renders");
     let recorded = &out["subscriptions"][0]["recorded_identity"];
     assert_eq!(
         recorded["history_epoch"].as_str(),
@@ -564,5 +569,132 @@ fn optional_version_accepts_only_encoder_shapes() {
     assert!(
         !is_optional_version(&QueryValue::Str(String::from("18446744073709551616"))),
         "text above u64::MAX is not a version"
+    );
+}
+
+// ── Typed ID 8 projection: only the reply representation supported by the
+// ── numeric response protocol is exercised here.
+
+fn typed_result(envelope: SeedSubscriptionLiveStatus) -> QueryResult {
+    result_with(vec![QueryRecord::TypedReply(Box::new(
+        TypedReplyDto::SeedRepositoryStatusLive(envelope),
+    ))])
+}
+
+fn one_repository_envelope() -> SeedSubscriptionLiveStatus {
+    SeedSubscriptionLiveStatus {
+        subscriptions: vec![shamir_query_types::admin::SeedStatusRow::Repository(
+            Box::new(SeedRepositoryLiveStatus {
+                db: String::from("main"),
+                repo: String::from("orders"),
+                name: String::from("sub"),
+                state: String::from("paused"),
+                subscription_state: String::from("paused"),
+                status_message: None,
+                last_terminal_reason: None,
+                recorded_identity: Some(SeedLineageIdentity {
+                    lineage_id: [0x5A; 16],
+                    history_epoch: u64::MAX,
+                }),
+                observed_identity: None,
+                upstream_bookmark: Some(7),
+                next_pull_version: Some(8),
+                local_consistent_version: Some(7),
+                certified_gap_first: None,
+                certified_gap_through: None,
+                artifact_digest: None,
+                source_db: None,
+                source_repo: None,
+                source_lineage_id: None,
+                source_history_epoch: None,
+                seed_source_version: None,
+                local_baseline_version: None,
+                schema_digest: None,
+                installation_state: SeedInstallationState::Ordinary,
+            }),
+        )],
+    }
+}
+
+/// Typed ID 8 empty, enriched repository and catalogue fallback rows render.
+#[test]
+fn typed_id8_subscription_output_projection() {
+    let empty = SeedSubscriptionLiveStatus {
+        subscriptions: Vec::new(),
+    };
+    assert!(
+        project_subscriptions(&typed_result(empty)).expect("typed empty renders")["subscriptions"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+
+    let enriched = one_repository_envelope();
+    let enriched_out = project_subscriptions(&typed_result(enriched)).expect("typed row renders");
+    assert_eq!(
+        enriched_out["subscriptions"][0]["name"].as_str(),
+        Some("sub")
+    );
+    assert_eq!(
+        enriched_out["subscriptions"][0]["recorded_identity"]["history_epoch"].as_str(),
+        Some("18446744073709551615")
+    );
+
+    let mut record = shamir_collections::new_map();
+    record.insert(String::from("name"), QueryValue::Str(String::from("sub2")));
+    record.insert(
+        String::from("upstream"),
+        QueryValue::Str(String::from("peer")),
+    );
+    record.insert(
+        String::from("publication"),
+        QueryValue::Str(String::from("pub")),
+    );
+    record.insert(
+        String::from("profile"),
+        QueryValue::Str(String::from("prof")),
+    );
+    record.insert(String::from("binding_version"), QueryValue::Int(1));
+    record.insert(String::from("binding_generation"), QueryValue::Int(1));
+    record.insert(
+        String::from("binding_destinations"),
+        QueryValue::List(vec![{
+            let mut pair = shamir_collections::new_map();
+            pair.insert(String::from("db"), QueryValue::Str(String::from("main")));
+            pair.insert(
+                String::from("repo"),
+                QueryValue::Str(String::from("orders")),
+            );
+            QueryValue::Map(pair)
+        }]),
+    );
+    record.insert(
+        String::from("state"),
+        QueryValue::Str(String::from("paused")),
+    );
+    let fallback = SeedSubscriptionLiveStatus {
+        subscriptions: vec![shamir_query_types::admin::SeedStatusRow::Catalogue(
+            SeedCatalogueLiveStatus::from_record(QueryValue::Map(record)).expect("modelled record"),
+        )],
+    };
+    let fallback_out =
+        project_subscriptions(&typed_result(fallback)).expect("typed fallback renders");
+    assert_eq!(
+        fallback_out["subscriptions"][0]["name"].as_str(),
+        Some("sub2")
+    );
+}
+
+/// A typed record that is NOT the ID 8 slot is the typed `Server` refusal —
+/// never silently read as status data.
+#[test]
+fn a_foreign_typed_record_is_not_the_subscription_slot() {
+    let foreign = result_with(vec![QueryRecord::TypedReply(Box::new(
+        TypedReplyDto::ExportStartReceipt(shamir_query_types::admin::ExportStartReceipt {
+            export_id: String::from("e"),
+        }),
+    ))]);
+    assert_eq!(
+        project_subscriptions(&foreign).expect_err("a foreign typed record is refused"),
+        ShellError::Server
     );
 }

@@ -156,7 +156,7 @@ There is no existing bench file targeting `resolve_filter_query`'s
    `select_projection` / `FieldRef` / similar in
    `crates/shamir-engine/benches/*.rs`). If one exists, run it before and
    after your change
-   (`CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench -p
+   (`CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench -p
    shamir-engine --bench <name>`, forward slashes only) and report the
    before/after numbers honestly — if the cache doesn't measurably help
    (e.g. because `materialize_at`/`inner_value_to_query_value` dominate the

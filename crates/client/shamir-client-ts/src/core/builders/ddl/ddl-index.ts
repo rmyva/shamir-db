@@ -21,12 +21,9 @@ import { canonicalBatchOp } from '../../protocol/hmac.js';
  * **`CREATE INDEX` holds a table-wide write lock for the ENTIRE backfill
  * scan** (every other writer queues for the full duration). On a
  * medium-to-large table this is a write OUTAGE, not a brief pause — see
- * KNOWN_LIMITATIONS.md §3. Because there is no server-side per-DDL timeout,
- * the request is bounded only by the client's `requestTimeoutMs`. For a
- * `createIndex` call against a large table, pass a generous
- * `requestTimeoutMs` (or `0` to disable it) on the `execute`/`Batch.execute`
- * call that carries this op, so the client does not abort a legitimately
- * long-running build.
+ * KNOWN_LIMITATIONS.md §3. There is no server-side per-DDL timeout, and a
+ * request carrying this op has no default client deadline; a
+ * `requestTimeoutMs` set on the connection does apply to it.
  */
 export function createIndex(
   name: string,
@@ -492,7 +489,7 @@ export function renameIndex(
   table: string,
   from: string,
   to: string,
-  opts?: { repo?: string; if_exists?: boolean },
+  opts?: { repo?: string; if_exists?: boolean; requestId?: string },
 ): RenameIndexOp {
   const op: RenameIndexOp = {
     rename_index: from,
@@ -501,6 +498,7 @@ export function renameIndex(
   };
   if (opts?.repo !== undefined) op.repo = opts.repo;
   if (opts?.if_exists) op.if_exists = true;
+  if (opts?.requestId !== undefined) op.request_id = opts.requestId;
   return op;
 }
 
@@ -513,7 +511,7 @@ export function dropIndex(
   repo: string,
   table: string,
   index: string,
-  opts?: { if_exists?: boolean },
+  opts?: { if_exists?: boolean; requestId?: string },
 ): DropIndexOp {
   const canonical = canonicalBatchOp(dbInUse, { drop_index: index, repo, table, if_exists: opts?.if_exists ?? false });
   const op: DropIndexOp = {
@@ -523,6 +521,7 @@ export function dropIndex(
     hmac: signer.hmacTagHex(canonical),
   };
   if (opts?.if_exists) op.if_exists = true;
+  if (opts?.requestId !== undefined) op.request_id = opts.requestId;
   return op;
 }
 

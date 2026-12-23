@@ -24,6 +24,11 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::{ShamirDb, SystemStoreConfig};
 
+use crate::byte_budget::ByteBudget;
+use crate::db_handler::config::{NodeMode, QueryLimitsCap};
+use crate::db_handler::declare_live_scopes;
+use crate::db_handler::{DbRequest, DbResponse, ShamirDbHandler};
+use crate::version::CURRENT_QUERY_LANG_VERSION;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::query::Query;
 use shamir_query_types::admin::activity::{
@@ -31,11 +36,7 @@ use shamir_query_types::admin::activity::{
     RequestExecId,
 };
 use shamir_query_types::batch::BatchLimits;
-
-use crate::byte_budget::ByteBudget;
-use crate::db_handler::config::{NodeMode, QueryLimitsCap};
-use crate::db_handler::{DbRequest, DbResponse, ShamirDbHandler};
-use crate::version::CURRENT_QUERY_LANG_VERSION;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 
 /// Existing server fixture convention: deep engine futures need a roomy
 /// stack; one runner per test, no runtime-inside-runtime. The test body
@@ -145,13 +146,13 @@ fn list_req(scope: ActivityScope) -> DbRequest {
 }
 
 async fn call(handler: &ShamirDbHandler, session: &Session, req: &DbRequest) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(req).expect("encode req");
+    let bytes = wire_encode(req).expect("encode req");
     let conn = ConnectionServices::without_push(0);
     let raw = tokio::time::timeout(CALL_TIMEOUT, handler.handle(session, &bytes, &conn))
         .await
         .expect("handle request within the per-call timeout")
         .expect("handle request");
-    rmp_serde::from_slice(&raw).expect("decode DbResponse")
+    wire_decode(&raw).expect("decode DbResponse")
 }
 
 /// `scope: Own` is open to any authenticated user on a follower: allowed,
@@ -199,7 +200,7 @@ fn follower_all_scope_follows_the_permission_split() {
 
         assert!(matches!(
             call(&handler, &alice, &list_req(ActivityScope::All)).await,
-            DbResponse::Error { ref code, .. } if code == "permission_denied"
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::PermissionDenied
         ));
     });
 }
@@ -250,11 +251,15 @@ fn follower_allows_unsigned_cancel_request() {
             max_result_size: 1,
             ..BatchLimits::default()
         });
-        batch.query("read", Query::with_repo("main", "items"));
+        batch
+            .try_query("read", Query::with_repo("main", "items"))
+            .expect("query registers");
+        let mut batch = batch.build();
+        declare_live_scopes(handler.db(), "app", &mut batch).await;
         let req = DbRequest::Execute {
             query_version: CURRENT_QUERY_LANG_VERSION,
             db: "app".into(),
-            batch: batch.build(),
+            batch,
         };
         // The live read owns Alice's only slot and parks on the held budget.
         let mut target = Box::pin(call(&handler, &alice, &req));
@@ -298,7 +303,7 @@ fn follower_allows_unsigned_cancel_request() {
         ));
         assert!(matches!(
             target.await,
-            DbResponse::Error { code, .. } if code == "cancelled"
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::Cancelled
         ));
         assert!(alice.try_acquire_request_slot(1).is_some());
         drop(reservation);

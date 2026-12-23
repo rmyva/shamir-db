@@ -14,7 +14,7 @@ fn default_repo() -> String {
 /// `Default` = all-`None` = Forever; the engine treats "table created
 /// without retention" as CurrentOnly — that default lives at the table
 /// layer in T3, not here.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Retention {
     /// CAP by age (seconds). `None` = no age cap.
@@ -104,13 +104,19 @@ pub struct ChangesSinceOp {
     pub repo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
+    /// Ask for the table incarnation on every record change. Older servers
+    /// refuse the member.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incarnations: bool,
 }
 
 /// Change a live table's history-retention policy on the fly (T3).
 ///
-/// The discriminator key `set_retention` holds the table name. The
-/// policy is applied via a lock-free `ArcSwap` swap — no data migration,
-/// no reshape; subsequent writes are governed by the new policy.
+/// The discriminator key `set_retention` holds the table name. The policy is
+/// stored with the table (it survives a restart, rename, backup and logical
+/// export; a replication follower keeps its own) and applied via a lock-free
+/// `ArcSwap` swap — no data migration, no reshape; subsequent writes are
+/// governed by the new policy.
 ///
 /// ```text
 /// { "set_retention": "users", "repo": "main", "retention": { "max_count": 5 } }

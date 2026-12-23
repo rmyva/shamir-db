@@ -17,10 +17,12 @@ use zeroize::Zeroizing;
 use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl;
 use shamir_client::builder::doc;
+use shamir_client::builder::val::NavStepInput;
 use shamir_client::builder::write::{insert, update};
 use shamir_client::builder::Query;
 use shamir_client::{Client, ClientError, ConnectOptions};
 use shamir_query_types::batch::EdgeKind;
+use shamir_query_types::read::OpSlot;
 
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
@@ -39,7 +41,6 @@ fn fast_kdf() -> KdfConfig {
 fn make_config(temp: &TempDir) -> Config {
     let data_dir: PathBuf = temp.path().to_path_buf();
     Config {
-        tokens: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -49,6 +50,7 @@ fn make_config(temp: &TempDir) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: fast_kdf(),
         argon2_concurrent_max: 4,
         listeners: vec![ListenerConfig {
@@ -58,7 +60,7 @@ fn make_config(temp: &TempDir) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -121,7 +123,7 @@ async fn boot() -> (
 /// Creates db `seqdb` with repo `main` / table `items`, ready for DML.
 async fn make_db(client: &Client) {
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(0);
     mk_db.create_db("mk", ddl::create_db("seqdb"));
     client
         .execute("default", mk_db.build())
@@ -148,33 +150,49 @@ async fn batch_mixed_after_and_query_edges_report_expected_provenance() {
     make_db(&client).await;
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(0);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     client
         .execute("seqdb", mk_table.build())
         .await
         .expect("create repo+table");
+    let dict = crate::util::field_dict(&client, "seqdb", "main", &["sku", "qty"]).await;
 
     let mut b = Batch::new();
-    b.id("chain");
+    b.id(0);
 
     // 1. insert — pure `after` on nothing (first op in this batch); we
     //    instead chain it after a no-op silent marker query to guarantee at
     //    least one pure-`after` (Explicit) edge in THIS batch, since
     //    create_table already ran in a prior batch.
-    let marker = b.query_silent("marker", Query::from("items").limit(0));
-    let ins = b.insert_after(
-        "ins",
-        insert("items").rows([doc! { "sku" => "A1", "qty" => 1_i64 }]),
-        &[&marker],
-    );
+    let marker = b
+        .try_query_silent(
+            "marker",
+            Query::from("items").with_scope(dict.clone()).limit(0),
+        )
+        .unwrap();
+    let ins = b
+        .try_insert_after(
+            "ins",
+            insert("items").rows([doc! { "sku" => "A1", "qty" => 1_i64 }]),
+            &dict,
+            &[&marker],
+        )
+        .unwrap();
 
     // 2. read — pure `$query` data-flow dependency on `ins` (no `after`).
-    let rd1 = b.query(
-        "rd1",
-        Query::from("items").where_eq("sku", ins.first().field("sku")),
-    );
+    let rd1 = b
+        .try_query(
+            "rd1",
+            Query::from("items").with_scope(dict.clone()).where_eq(
+                "sku",
+                ins.first()
+                    .field(&dict, [NavStepInput::Key("sku".into())])
+                    .expect("sku resolves"),
+            ),
+        )
+        .unwrap();
 
     // 3. update — BOTH an explicit `after` on `ins` AND a `$query` ref on
     //    `rd1` => EdgeKind::Both for the rd1 edge, EdgeKind::Explicit for
@@ -183,10 +201,17 @@ async fn batch_mixed_after_and_query_edges_report_expected_provenance() {
         .try_update_after(
             "upd",
             update("items")
-                .where_(shamir_client::builder::filter::eq(
-                    "sku",
-                    rd1.first().field("sku"),
-                ))
+                .scoped(dict.clone())
+                .where_(
+                    shamir_client::builder::filter::eq(
+                        &dict,
+                        "sku",
+                        rd1.first()
+                            .field(&dict, [NavStepInput::Key("sku".into())])
+                            .expect("sku resolves"),
+                    )
+                    .expect("filter resolves"),
+                )
                 .set(doc! { "qty" => 2_i64 })
                 .returning(shamir_client::builder::write::UpdateReturnMode::All),
             &[&ins],
@@ -195,22 +220,29 @@ async fn batch_mixed_after_and_query_edges_report_expected_provenance() {
     b.after(&upd, &rd1); // add the $query-independent explicit edge too
 
     // 4. read2 — pure `$query` data-flow dependency on `upd`.
-    let _rd2 = b.query(
-        "rd2",
-        Query::from("items").where_eq("sku", upd.first().field("sku")),
-    );
+    let _rd2 = b
+        .try_query(
+            "rd2",
+            Query::from("items").with_scope(dict.clone()).where_eq(
+                "sku",
+                upd.first()
+                    .field(&dict, [NavStepInput::Key("sku".into())])
+                    .expect("sku resolves"),
+            ),
+        )
+        .unwrap();
 
     let resp = client
-        .execute("seqdb", b.build())
+        .execute_with_touch("seqdb", b.build())
         .await
         .expect("mixed chain batch");
 
     // ---- data correctness ----
-    let rd1_res = resp.results.get("rd1").expect("rd1 alias");
+    let rd1_res = resp.results.get(&OpSlot(rd1.slot())).expect("rd1 slot");
     assert_eq!(rd1_res.records.len(), 1);
     assert_eq!(rd1_res.records[0].get_value_i64("qty"), Some(1));
 
-    let rd2_res = resp.results.get("rd2").expect("rd2 alias");
+    let rd2_res = resp.results.get(&OpSlot(_rd2.slot())).expect("rd2 slot");
     assert_eq!(rd2_res.records.len(), 1);
     assert_eq!(rd2_res.records[0].get_value_i64("qty"), Some(2));
 
@@ -218,26 +250,32 @@ async fn batch_mixed_after_and_query_edges_report_expected_provenance() {
     let prov = &resp.edge_provenance;
 
     // ins -> marker: pure `after`, no data flow => Explicit.
-    let ins_prov = prov.get("ins").expect("ins must have provenance entry");
+    let ins_prov = prov
+        .get(&OpSlot(ins.slot()))
+        .expect("ins must have provenance entry");
     assert_eq!(
-        ins_prov.get("marker"),
+        ins_prov.get(&OpSlot(marker.slot())),
         Some(&EdgeKind::Explicit),
         "ins->marker must be Explicit (pure `after`, no $query): {ins_prov:?}"
     );
 
     // rd1 -> ins: pure `$query`, no `after` => DataFlow.
-    let rd1_prov = prov.get("rd1").expect("rd1 must have provenance entry");
+    let rd1_prov = prov
+        .get(&OpSlot(rd1.slot()))
+        .expect("rd1 must have provenance entry");
     assert_eq!(
-        rd1_prov.get("ins"),
+        rd1_prov.get(&OpSlot(ins.slot())),
         Some(&EdgeKind::DataFlow),
         "rd1->ins must be DataFlow (pure $query, no after): {rd1_prov:?}"
     );
 
     // upd -> rd1: both `after` (added explicitly) AND `$query` (via
     // rd1.first().field("sku")) => Both.
-    let upd_prov = prov.get("upd").expect("upd must have provenance entry");
+    let upd_prov = prov
+        .get(&OpSlot(upd.slot()))
+        .expect("upd must have provenance entry");
     assert_eq!(
-        upd_prov.get("rd1"),
+        upd_prov.get(&OpSlot(rd1.slot())),
         Some(&EdgeKind::Both),
         "upd->rd1 must be Both (after + $query on same alias): {upd_prov:?}"
     );
@@ -245,15 +283,17 @@ async fn batch_mixed_after_and_query_edges_report_expected_provenance() {
     // upd -> ins: pure `after` (insert_after), no $query ref from upd to ins
     // directly => Explicit.
     assert_eq!(
-        upd_prov.get("ins"),
+        upd_prov.get(&OpSlot(ins.slot())),
         Some(&EdgeKind::Explicit),
         "upd->ins must be Explicit (pure `after`, no direct $query): {upd_prov:?}"
     );
 
     // rd2 -> upd: pure `$query` => DataFlow.
-    let rd2_prov = prov.get("rd2").expect("rd2 must have provenance entry");
+    let rd2_prov = prov
+        .get(&OpSlot(_rd2.slot()))
+        .expect("rd2 must have provenance entry");
     assert_eq!(
-        rd2_prov.get("upd"),
+        rd2_prov.get(&OpSlot(upd.slot())),
         Some(&EdgeKind::DataFlow),
         "rd2->upd must be DataFlow (pure $query, no after): {rd2_prov:?}"
     );
@@ -282,30 +322,36 @@ async fn pure_after_dependency_does_not_open_data_flow_over_real_wire() {
     make_db(&client).await;
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(0);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     client
         .execute("seqdb", mk_table.build())
         .await
         .expect("create repo+table");
+    let dict = crate::util::field_dict(&client, "seqdb", "main", &["sku", "qty"]).await;
 
     let mut b = Batch::new();
-    b.id("after-only");
-    let ins = b.insert(
-        "ins",
-        insert("items").rows([doc! { "sku" => "B1", "qty" => 7_i64 }]),
-    );
+    b.id(0);
+    let ins = b
+        .try_insert(
+            "ins",
+            insert("items").rows([doc! { "sku" => "B1", "qty" => 7_i64 }]),
+            &dict,
+        )
+        .unwrap();
     // `rd` is ordered after `ins` but has NO `$query` reference to `ins` at
     // all — it just re-reads the table unconditionally.
-    let _rd = b.query_after("rd", Query::from("items"), &[&ins]);
+    let rd = b
+        .try_query_after("rd", Query::from("items").with_scope(dict.clone()), &[&ins])
+        .unwrap();
 
     let resp = client
-        .execute("seqdb", b.build())
+        .execute_with_touch("seqdb", b.build())
         .await
         .expect("after-only batch");
 
-    let rd_res = resp.results.get("rd").expect("rd alias");
+    let rd_res = resp.results.get(&OpSlot(rd.slot())).expect("rd slot");
     // rd sees the row because it independently re-read the table after
     // `ins` committed (real data on disk) — NOT because `after` opened any
     // data channel. This is the observable behavior a fully-in-process unit
@@ -316,10 +362,10 @@ async fn pure_after_dependency_does_not_open_data_flow_over_real_wire() {
 
     let prov = resp
         .edge_provenance
-        .get("rd")
+        .get(&OpSlot(rd.slot()))
         .expect("rd must have a provenance entry for its after-dependency");
     assert_eq!(
-        prov.get("ins"),
+        prov.get(&OpSlot(ins.slot())),
         Some(&EdgeKind::Explicit),
         "rd->ins must be Explicit-only: an `after`-only edge must never be \
          reported as DataFlow/Both, proving `after` carries no data \
@@ -340,13 +386,14 @@ async fn batch_with_after_query_cycle_returns_circular_dependency_over_wire() {
     make_db(&client).await;
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(0);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     client
         .execute("seqdb", mk_table.build())
         .await
         .expect("create repo+table");
+    let dict = crate::util::field_dict(&client, "seqdb", "main", &["sku", "qty"]).await;
 
     // Build a genuine cycle: `b2` depends on `a2` via `$query`
     // (EdgeKind::DataFlow), and `a2` is made `after` `b2` (EdgeKind::Explicit)
@@ -356,21 +403,33 @@ async fn batch_with_after_query_cycle_returns_circular_dependency_over_wire() {
     // through the ordinary `build()` (no client-side cycle check) to prove
     // the SERVER rejects it over the wire.
     let mut b2 = Batch::new();
-    b2.id("cycle2");
-    let a2 = b2.query("a2", Query::from("items"));
-    let b2h = b2.query(
-        "b2",
-        Query::from("items").where_eq("sku", a2.first().field("sku")),
-    );
+    b2.id(0);
+    let a2 = b2
+        .try_query("a2", Query::from("items").with_scope(dict.clone()))
+        .unwrap();
+    let b2h = b2
+        .try_query(
+            "b2",
+            Query::from("items").with_scope(dict.clone()).where_eq(
+                "sku",
+                a2.first()
+                    .field(&dict, [NavStepInput::Key("sku".into())])
+                    .expect("sku resolves"),
+            ),
+        )
+        .unwrap();
     b2.after(&a2, &b2h);
 
-    let resp = client.execute("seqdb", b2.build()).await;
+    let resp = client.execute_with_touch("seqdb", b2.build()).await;
     match resp {
-        Err(ClientError::Db { code, message }) => {
+        Err(ClientError::Db { code, message, .. }) => {
             assert_eq!(code, "validation", "unexpected error code: {message}");
+            // FK1 §15: the numeric wire carries the stable classification
+            // only (free-text messages are not transmitted); the cycle is
+            // refused under the planner "validation" classification.
             assert!(
-                message.contains("Circular") || message.contains("circular"),
-                "expected a circular-dependency message, got: {message}"
+                message.contains("validation"),
+                "expected the validation classification for the cycle, got: {message}"
             );
         }
         other => panic!(

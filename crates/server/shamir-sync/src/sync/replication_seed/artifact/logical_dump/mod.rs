@@ -15,8 +15,8 @@ pub use content::{
     FunctionMetadata, FunctionSecurity, GuestWasmModuleItem, IdentityItem, IdentityKind,
     IndexDescriptorItem, IndexDescriptorKind, IndexOptions, LogicalValue, PortableItem,
     PortableSchemaItem, RecordItem, RepositoryEngine, RepositoryItem, ResourceRef, SchemaCompare,
-    SchemaNumber, SchemaRule, SchemaValueKind, SettingItem, SettingKey, TableItem, ValidatorItem,
-    ValidatorKind, VectorBackend, VectorMetric, Visibility,
+    SchemaNumber, SchemaRule, SchemaValueKind, SettingItem, SettingKey, TableBufferSettings,
+    TableItem, ValidatorItem, ValidatorKind, VectorBackend, VectorMetric, Visibility,
 };
 pub use header::{DumpScope, EncryptionMode, LogicalDumpHeader, RepositoryVersion};
 pub use section::{SectionInventory, SectionKind, SectionRecord};

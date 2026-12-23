@@ -78,7 +78,9 @@ impl super::inner::SortedIndexManager {
         let defs = self.snapshot();
         let mut ops = Vec::with_capacity(4);
         for def in defs.iter() {
-            if let Some(encoded) = extract_and_encode(record, &def.field_path)? {
+            let encoded = extract_and_encode(record, &def.field_path)?;
+            self.note_row(def.name_interned, encoded.as_deref());
+            if let Some(encoded) = encoded {
                 let key = self.build_entry_key(def.name_interned, &encoded, record_id);
                 let value = if def.is_covering() {
                     build_covering_projection(record, def, version)
@@ -121,7 +123,9 @@ impl super::inner::SortedIndexManager {
         for def in defs.iter() {
             let provenance = def.provenance();
             for (rid, value) in items.clone() {
-                if let Some(encoded) = extract_and_encode(value, &def.field_path)? {
+                let encoded = extract_and_encode(value, &def.field_path)?;
+                self.note_row(def.name_interned, encoded.as_deref());
+                if let Some(encoded) = encoded {
                     let key = self.build_entry_key(def.name_interned, &encoded, rid);
                     let pv = if def.is_covering() {
                         build_covering_projection(value, def, version)
@@ -161,6 +165,7 @@ impl super::inner::SortedIndexManager {
             let provenance = def.provenance();
             let old_enc = extract_and_encode(old, &def.field_path)?;
             let new_enc = extract_and_encode(new, &def.field_path)?;
+            self.note_row(def.name_interned, new_enc.as_deref());
             // For covering indexes, also rewrite the posting when the
             // projected values changed even if the indexed key did not.
             // Both old and new are built with the same `version` so that
@@ -386,7 +391,9 @@ impl super::inner::SortedIndexManager {
         for def in defs.iter() {
             let mut touched = false;
             for (rid, value) in items.clone() {
-                if let Some(encoded) = extract_and_encode(value, &def.field_path)? {
+                let encoded = extract_and_encode(value, &def.field_path)?;
+                self.note_row(def.name_interned, encoded.as_deref());
+                if let Some(encoded) = encoded {
                     let key = self.build_entry_key(def.name_interned, &encoded, rid);
                     let pv = if def.is_covering() {
                         build_covering_projection(value, def, version)

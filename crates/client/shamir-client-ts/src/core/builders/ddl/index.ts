@@ -44,6 +44,12 @@ import {
   listTables,
   listIndexes,
   listUsers,
+  startBackup,
+  backupStatus,
+  cancelBackup,
+  startExport,
+  exportStatus,
+  cancelExport,
 } from './ddl-misc.js';
 import {
   createFunction,
@@ -146,6 +152,12 @@ export {
   listTables,
   listIndexes,
   listUsers,
+  startBackup,
+  backupStatus,
+  cancelBackup,
+  startExport,
+  exportStatus,
+  cancelExport,
 } from './ddl-misc.js';
 
 export { FieldBuilder, field } from './field-builder.js';
@@ -213,4 +225,10 @@ export const ddl = {
   startMigration,
   commitMigration,
   rollbackMigration,
+  startBackup,
+  backupStatus,
+  cancelBackup,
+  startExport,
+  exportStatus,
+  cancelExport,
 };

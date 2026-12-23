@@ -12,12 +12,8 @@
 //!
 //! Rendering order and sources (D1 — no new source of truth):
 //! sessions → requests → transactions → cursors;
-//! - sessions from [`SessionStore::activity_snapshot`] PLUS the token
-//!   service's `TokenSessionStore::activity_snapshot` (both global, all
-//!   dbs; both store `Arc<Session>` under the shared handle mint, so
-//!   handles are unique across the union). Stateless REST never holds a
-//!   store session, so its handle-0 sentinel entries are skipped —
-//!   stateless REST is NOT enumerated as sessions;
+//! - sessions from [`SessionStore::activity_snapshot`] (global, all dbs;
+//!   it stores `Arc<Session>` under the shared handle mint).
 //! - requests from a key pass over [`ActivityRequests::for_each`] plus ONE
 //!   indexed lock-free [`ActivityRequests::get`] (`u64` key) lookup per
 //!   SELECTED id (no duplicate second scan), with a filter recheck on
@@ -75,7 +71,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use shamir_collections::TFxMap;
 use shamir_connect::common::TransportKind;
 use shamir_connect::server::session::Session;
-use shamir_connect::server::TokenSessionStore;
 use shamir_query_types::admin::activity::{
     ActivityKind, ActivityPage, ActivityRequestState, ActivityRow, ActivityScope, ActivityTxState,
     ListActivityReq, RequestExecId,
@@ -114,10 +109,7 @@ fn unix_now_ns() -> u64 {
 }
 
 fn error(code: &str, message: &str) -> DbResponse {
-    DbResponse::Error {
-        code: code.to_owned(),
-        message: message.to_owned(),
-    }
+    crate::db_handler::db_error_response(code.to_owned(), message.to_owned())
 }
 
 /// Resolve the effective page cap; `None` = the requested limit is zero
@@ -326,28 +318,17 @@ impl ShamirDbHandler {
     /// Exact mirrors — never `len()` on an scc map. Installed as the
     /// per-server observability source at boot (weak handle; after
     /// shutdown the gauges render zeros). Sessions count BOTH the
-    /// dispatch session store and the token session store (stateless REST
-    /// holds no store session, so it contributes nothing). The
+    /// dispatch session store. The
     /// `cancellations` family counts every cancel outcome, one fixed slot
     /// per `CancelOutcome` (`shamir_cancellations_total{result=...}`).
     pub(crate) fn activity_counts(&self) -> crate::observability::ActivityMetricsSnapshot {
         crate::observability::ActivityMetricsSnapshot {
             requests: self.activity_requests.in_flight() as u64,
-            sessions: (self.session_store.as_ref().map_or(0, |s| s.len())
-                + self.token_service_sessions().map_or(0, |s| s.len()))
-                as u64,
+            sessions: self.session_store.as_ref().map_or(0, |s| s.len()) as u64,
             transactions: self.tx_registry.activity_count() as u64,
             cursors: self.cursor_registry.len() as u64,
             cancellations: self.cancel_counters.snapshot(),
         }
-    }
-
-    /// The token service's session store, when one is attached.
-    /// `None` in handlers constructed without token administration.
-    fn token_service_sessions(&self) -> Option<&TokenSessionStore> {
-        self.token_service
-            .as_ref()
-            .map(|svc| svc.sessions().as_ref())
     }
 
     // ----- sessions ------------------------------------------------------
@@ -366,11 +347,6 @@ impl ShamirDbHandler {
             .as_ref()
             .map(|store| store.activity_snapshot())
             .unwrap_or_default();
-        let tokens = self
-            .token_service_sessions()
-            .map(|store| store.activity_snapshot())
-            .unwrap_or_default();
-        sessions.extend(tokens);
 
         // Sort by the minted handle, deduplicate (handles are unique by
         // the shared mint; the dedup guards torn-snapshot double visits),

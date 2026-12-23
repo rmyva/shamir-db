@@ -52,3 +52,8 @@ pub fn function_namespace() -> ResourceRef {
         function_namespace: true,
     }
 }
+
+/// Reference the source compiler singleton (`compiler://`).
+pub fn compiler() -> ResourceRef {
+    ResourceRef::Compiler { compiler: true }
+}

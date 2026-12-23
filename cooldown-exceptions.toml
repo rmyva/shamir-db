@@ -1,8 +1,12 @@
 # Cooldown exceptions (DEC-3 Q4). Policy: cooldown.toml. Checked by
 # scripts/ci/gates/dependency_admission_check.py.
 #
-# One entry per admitted registry version younger than the 3-day cooldown,
-# only for a security fix: `advisories` names the RUSTSEC ids a primary entry
-# fixes; `companion_of = "name@version"` marks a lockstep companion that the
-# primary requires. Each entry expires on the version's 3-day maturity date;
-# at maturity delete it in a reconciliation PR.
+# One entry per admitted registry version younger than the 3-day cooldown.
+# Security entries use `advisories` for RUSTSEC ids fixed by a primary entry or
+# `companion_of = "name@version"` for a required lockstep companion. A
+# first-party entry uses `kind = "first_party"` and `first_party = true` only
+# for a package allowlisted in cooldown.toml `[first-party].packages`. All
+# entries name the exact package, source, version, checksum and registry
+# publication time, include reason and approval fields, and expire on the
+# version's 3-day maturity date. Exceptions waive publication age only; at
+# maturity delete the entry in a reconciliation PR.

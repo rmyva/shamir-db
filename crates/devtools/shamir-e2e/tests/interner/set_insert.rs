@@ -6,16 +6,18 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use shamir_collections::TMap;
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::ddl;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
-use shamir_types::mpack;
-use shamir_types::types::common::TSet;
-use shamir_types::types::value::{QueryValue, Value};
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::write::DVal;
+use shamir_types::types::value::QueryValue;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
+use shamir_client::builder::ddl;
+use shamir_client::builder::dict::FieldResolver;
 use shamir_client::{Client, ConnectOptions};
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
@@ -31,10 +33,9 @@ fn fast_kdf() -> KdfConfig {
     }
 }
 
-fn make_config(temp: &TempDir) -> Config {
+pub(super) fn make_config(temp: &TempDir) -> Config {
     let data_dir: PathBuf = temp.path().to_path_buf();
     Config {
-        tokens: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -44,6 +45,7 @@ fn make_config(temp: &TempDir) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: fast_kdf(),
         argon2_concurrent_max: 4,
         listeners: vec![ListenerConfig {
@@ -53,7 +55,7 @@ fn make_config(temp: &TempDir) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -110,7 +112,7 @@ where
 
     // Provision a db + repo + table so write/interner ops have a target.
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(1);
     mk_db.create_db("ic", ddl::create_db("ic"));
     client
         .execute("default", mk_db.build())
@@ -118,7 +120,7 @@ where
         .expect("create db");
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(2);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     client
@@ -136,27 +138,37 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_set_of_maps_insert_and_read() {
     with_client(|client: Client| async move {
-        let mut set = TSet::<QueryValue>::default();
-        set.insert(mpack!({ "cold_nested": 37 }));
+        // The set-of-maps value is built as a pre-lowered DVal row: the
+        // nested map keys are the dictionary ids the server issued for
+        // "group" and "cold_nested" (explicit touch first).
+        let dict = crate::field_dict(&client, "ic", "main", &["group", "cold_nested"]).await;
+        let group_id = dict.field("group").expect("group interned");
+        let nested_id = dict.field("cold_nested").expect("cold_nested interned");
+        let mut nested = TMap::default();
+        nested.insert(nested_id, DVal::Int(37));
+        let mut row = TMap::default();
+        row.insert(group_id, DVal::Array(vec![DVal::Map(nested)]));
         let mut batch = Batch::new();
-        batch.insert(
-            "inserted",
-            insert("items").row(mpack!({ "group": @(Value::Set(set)) })),
-        );
+        batch.id(0);
+        batch
+            .try_insert("inserted", insert("items").row_dval(DVal::Map(row)), &dict)
+            .expect("insert build");
         client
             .execute_with_touch("ic", batch.build())
             .await
             .expect("insert set of maps");
         assert!(client.resolve_field("ic", "main", "cold_nested").is_some());
         let mut read = Batch::new();
-        read.query("rows", Query::from("items"));
+        read.id(1);
+        read.try_query("rows", Query::from("items").with_scope(dict.clone()))
+            .expect("read query build");
         let response = client
-            .execute("ic", read.build())
+            .execute_with_touch("ic", read.build())
             .await
             .expect("read inserted row");
-        let row = response.results["rows"].records[0].as_value();
+        let row = response.results[&OpSlot(0)].records[0].as_value();
         let items = row.get("group").unwrap().as_array().unwrap();
-        assert_eq!(items[0].get("cold_nested"), Some(&Value::Int(37)));
+        assert_eq!(items[0].get("cold_nested"), Some(&QueryValue::Int(37)));
         client
     })
     .await;

@@ -15,17 +15,45 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use shamir_connect::server::session::{Session, SessionStore};
+use shamir_db::engine::table::writer_drain_barrier::WriterDrainGuard;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
 use shamir_tx::CancelHandle;
 
+use crate::subscriptions::bridge::BridgeLiveness;
+
+/// What one writing batch holds while it runs.
+pub(in crate::engine::db_handler) struct WriteAdmission {
+    pub(in crate::engine::db_handler) _running: OwnedSemaphorePermit,
+    pub(in crate::engine::db_handler) _maintenance: Option<WriterDrainGuard>,
+}
+
+/// Count the batch of `cancel` abandoned once `session` leaves the store:
+/// logout, kick or revocation.
+pub(in crate::engine::db_handler) fn abandon_with_session(
+    cancel: &CancelHandle,
+    store: Option<&Arc<SessionStore>>,
+    session: &Session,
+) {
+    let Some(store) = store else {
+        return;
+    };
+    // A session the store never held cannot be seen to end.
+    let liveness = BridgeLiveness::new(Arc::clone(store), session);
+    if liveness.is_live() {
+        cancel.abandon_when(move || !liveness.is_live());
+    }
+}
+
 /// Explicit disconnect cancellation for a detached mutation worker that owns
 /// the in-flight activity guard: the awaiting request future belongs to the
 /// connection task, so if it is dropped mid-execution (disconnect, drain
-/// abort) nobody else cancels the worker. Dropping an ARMED guard cancels the
-/// worker through the shared [`CancelHandle`]; every refusal state
-/// (`Committing`/`Done`/`Cancelled`) is already terminal and ignored.
+/// abort) nobody else cancels the worker. Dropping an ARMED guard marks the
+/// shared [`CancelHandle`] abandoned, so the worker starts no further operation,
+/// and cancels it unless the commit is already claimed.
 ///
 /// The guard MUST be disarmed on normal worker completion: the engine does
 /// not necessarily leave the handle terminal — a batch REJECTED during
@@ -59,6 +87,7 @@ impl DisconnectCancel {
 impl Drop for DisconnectCancel {
     fn drop(&mut self) {
         if self.armed.load(Ordering::Acquire) {
+            self.cancel.abandon();
             let _ = self.cancel.try_cancel();
         }
     }

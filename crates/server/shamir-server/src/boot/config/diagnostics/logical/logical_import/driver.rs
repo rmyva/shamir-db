@@ -6,11 +6,12 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::Digest;
-use shamir_db::{ShamirDb, SystemStoreConfig};
+use shamir_db::{database_name_refusal_rule, DbError, ShamirDb, SystemStoreConfig};
 use shamir_server_security::user_directory::FjallUserDirectory;
+use shamir_sync::backup::open_source_file;
 use shamir_sync::format_stamp::{inspect, StampState};
 use std::io::Read;
 use tokio_util::sync::CancellationToken;
@@ -25,33 +26,97 @@ use super::stage::lock::ImportLock;
 use super::stage::receipt::{Receipt, RECEIPT_NAME};
 use crate::engine::server::wait_stores_released;
 
+/// Attempt-local boundary, re-exported only for deterministic integration tests.
+#[doc(hidden)]
+pub use super::load::record::CommitBoundary;
+
 /// Same bound as the server's shutdown barrier
 /// (`engine::server::server_handle::STORE_RELEASE_TIMEOUT`, private there, so
 /// mirrored here): how long we poll for every fjall store under a directory
 /// to drop its lock before failing closed.
 const STORE_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn reject_reserved_name(name: &str) -> Result<(), LogicalImportError> {
+    if let Some(rule) = database_name_refusal_rule(name) {
+        return Err(LogicalImportError::Engine(DbError::Validation(format!(
+            "database name '{name}' {rule}"
+        ))));
+    }
+    Ok(())
+}
+
 /// Summary of a completed (or idempotently accepted) import.
 #[derive(Clone, Debug)]
 pub struct ImportReport {
     /// Effective imported database name (after `--as-db`).
     pub database: String,
+    /// Server-wide access entries the artifact carries, restored and
+    /// verified (`root://`, `fn://`, `compiler://`).
+    pub access_settings: Vec<String>,
     /// Portable items observed in the artifact.
     pub items: u64,
     /// Artifact size in bytes.
     pub bytes: u64,
     /// False for an idempotent retry of an already-published target.
     pub published: bool,
+    /// `commit_tx` batch commits issued by the record-load stage (0 for an
+    /// idempotent retry, which does not load records).
+    pub tx_commits: u64,
+    /// Highest staged bytes observed at any flush decision point (0 for
+    /// an idempotent retry).
+    pub peak_staged_bytes: u64,
+    /// Peak projected bytes buffered before sending chunks to workers.
+    pub peak_unsent_bytes: u64,
 }
 
 /// Offline import. Not cancel-safe as a future: the caller must retain and
 /// join this future (the CLI does), signalling cancellation with the token.
 /// The lock is held for the whole run and removed only after the stage
 /// discard/publish outcome is resolved (RAII drop at function exit).
+///
+/// New imports require an absent or empty target. Non-empty targets are handled
+/// only by `retry_existing`, which verifies the existing import receipt rather
+/// than merging a second database catalog. Thus there is no pre-existing
+/// destination namespace to compare with an incoming `--as-db` name.
 pub async fn import(
     args: LogicalImportArgs,
     cancel: CancellationToken,
 ) -> Result<ImportReport, LogicalImportError> {
+    import_inner(args, cancel, None, None).await
+}
+
+#[doc(hidden)]
+pub async fn import_with_boundary(
+    args: LogicalImportArgs,
+    cancel: CancellationToken,
+    boundary: CommitBoundary,
+) -> Result<ImportReport, LogicalImportError> {
+    import_inner(args, cancel, Some(boundary), None).await
+}
+
+/// Test-only parallel-load fault injection: the repository named here fails
+/// its chunk load after its stream is consumed; the whole import must abort,
+/// nothing is published, and the stage is discarded exactly as today.
+#[doc(hidden)]
+pub async fn import_with_parallel_fault(
+    args: LogicalImportArgs,
+    cancel: CancellationToken,
+    fault_repo: String,
+) -> Result<ImportReport, LogicalImportError> {
+    import_inner(args, cancel, None, Some(fault_repo)).await
+}
+
+async fn import_inner(
+    args: LogicalImportArgs,
+    cancel: CancellationToken,
+    boundary: Option<CommitBoundary>,
+    fault: Option<String>,
+) -> Result<ImportReport, LogicalImportError> {
+    // Reject the reserved-name override before acquiring the sibling lock;
+    // the broken ordering leaves a stale lock behind.
+    if let Some(name) = args.as_db.as_deref() {
+        reject_reserved_name(name)?;
+    }
     // Exclusive ownership BEFORE the target is inspected.
     let lock = ImportLock::acquire(&args.target)?;
     progress("lock acquired");
@@ -59,31 +124,66 @@ pub async fn import(
         drop(lock);
         return Ok(report);
     }
-    prepare_target_name(&args.target)?;
-    let preflight = Preflight::run(&args.input, &args, &cancel)?;
+    let preflight_started = Instant::now();
+    let preflight_result = Preflight::run(&args.input, &args, &cancel);
+    let preflight_outcome = outcome_of(preflight_result.as_ref().err());
+    let preflight = match preflight_result {
+        Ok(preflight) => preflight,
+        Err(error) => {
+            phase(
+                "preflight",
+                preflight_started,
+                &format!("outcome={preflight_outcome}"),
+            );
+            return Err(error);
+        }
+    };
+    phase(
+        "preflight",
+        preflight_started,
+        &format!("outcome={preflight_outcome}"),
+    );
+    // Reject the effective destination name (override or artifact source)
+    // before any stage is created.
+    reject_reserved_name(args.as_db.as_deref().unwrap_or(&preflight.database.name))?;
     progress(&format!(
         "preflight verified: {} identities, {} repositories, {} tables",
         preflight.identities.len(),
         preflight.repos.len(),
         preflight.tables.len()
     ));
+    prepare_target_name(&args.target)?;
     let stage = ImportStage::prepare(&args.target)?;
-    let outcome = import_into_stage(&stage, &args, &preflight, &cancel).await;
+    let outcome = import_into_stage(&stage, &args, &preflight, &cancel, boundary, fault).await;
     match outcome {
-        Ok(report) => match stage.publish(&args.target, &cancel).await {
-            Ok(()) => {
-                drop(lock);
-                progress(&format!("published {}", args.target.display()));
-                Ok(report)
+        Ok(report) => {
+            let publish_started = Instant::now();
+            let published = stage.publish(&args.target, &cancel).await;
+            phase(
+                "publish",
+                publish_started,
+                &format!(
+                    "outcome={} {}",
+                    outcome_of(published.as_ref().err()),
+                    args.target.display()
+                ),
+            );
+            match published {
+                Ok(()) => {
+                    drop(lock);
+                    progress(&format!("published {}", args.target.display()));
+                    Ok(report)
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
-        },
+        }
         Err(e) => {
             // The staged engines were dropped on the error path (and flushed
             // before that); wait for their detached flusher tasks to release
             // the stage's fjall locks so the discard's remove cannot hit a
             // locked file on Windows. Fail closed: discard aborted on timeout.
-            wait_stores_released(stage.path(), STORE_RELEASE_TIMEOUT)
+            let close_started = Instant::now();
+            let released = wait_stores_released(stage.path(), STORE_RELEASE_TIMEOUT)
                 .await
                 .map_err(|locked| {
                     LogicalImportError::Stage(format!(
@@ -94,7 +194,16 @@ pub async fn import(
                             .collect::<Vec<_>>()
                             .join(", ")
                     ))
-                })?;
+                });
+            phase(
+                "close_wait",
+                close_started,
+                &format!(
+                    "stage=discard outcome={}",
+                    outcome_of(released.as_ref().err())
+                ),
+            );
+            released?;
             stage.discard()?;
             Err(e)
         }
@@ -106,8 +215,19 @@ async fn import_into_stage(
     args: &LogicalImportArgs,
     preflight: &Preflight,
     cancel: &CancellationToken,
+    boundary: Option<super::load::record::CommitBoundary>,
+    fault: Option<String>,
 ) -> Result<ImportReport, LogicalImportError> {
-    let loaded = stage_load::run(stage.path(), &args.input, preflight, args, cancel).await?;
+    let loaded = stage_load::run(
+        stage.path(),
+        &args.input,
+        preflight,
+        args,
+        cancel,
+        boundary,
+        fault,
+    )
+    .await?;
     let db_name = loaded.db_name.clone();
     progress(&format!("loaded into stage as database '{db_name}'"));
     // Durability invariant (design §4.2): every repository's buffers — all
@@ -116,11 +236,21 @@ async fn import_into_stage(
     // stage is published. Records that only lived in a membuffer would
     // otherwise vanish with the engine's memory and the published directory
     // would silently miss them.
-    loaded
-        .home
-        .flush_all_waiting()
-        .await
-        .map_err(|e| LogicalImportError::Stage(format!("cannot flush the staged database: {e}")))?;
+    let flush_started = Instant::now();
+    let flushed =
+        loaded.home.flush_all_waiting().await.map_err(|e| {
+            LogicalImportError::Stage(format!("cannot flush the staged database: {e}"))
+        });
+    phase(
+        "final_flush",
+        flush_started,
+        &format!(
+            "records={} outcome={}",
+            loaded.records,
+            outcome_of(flushed.as_ref().err())
+        ),
+    );
+    flushed?;
     // Handle-lifecycle invariant: every handle the import opened (the staged
     // engine, its repositories and the user directory) is closed and dropped
     // BEFORE the publish rename, exactly once per instance — no database may
@@ -130,7 +260,8 @@ async fn import_into_stage(
     // still hold the stage's fjall locks (users subdir included); wait until
     // every store is lock-free BEFORE the fresh validation open, so the open
     // can never race a live store. Fail closed on timeout.
-    wait_stores_released(stage.path(), STORE_RELEASE_TIMEOUT)
+    let close_started = Instant::now();
+    let released = wait_stores_released(stage.path(), STORE_RELEASE_TIMEOUT)
         .await
         .map_err(|locked| {
             LogicalImportError::Stage(format!(
@@ -141,16 +272,33 @@ async fn import_into_stage(
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
-        })?;
+        });
+    phase(
+        "close_wait",
+        close_started,
+        &format!(
+            "stage=validation outcome={}",
+            outcome_of(released.as_ref().err())
+        ),
+    );
+    released?;
     // Stage validation reads from a FRESH open of the staged directory, so
     // "validation passed" can never again mean "the loading engine still had
     // the records in memory".
-    let reopened = ShamirDb::init(SystemStoreConfig::Fjall(
+    let reopen_started = Instant::now();
+    let reopen = ShamirDb::init(SystemStoreConfig::Fjall(
         stage.path().join("shamir_db_meta.redb"),
     ))
     .await
-    .map_err(|e| LogicalImportError::Stage(format!("cannot re-open the staged engine: {e}")))?;
-    validate::run(
+    .map_err(|e| LogicalImportError::Stage(format!("cannot re-open the staged engine: {e}")));
+    phase(
+        "staging_reopen",
+        reopen_started,
+        &format!("outcome={}", outcome_of(reopen.as_ref().err())),
+    );
+    let reopened = reopen?;
+    let validate_started = Instant::now();
+    let validated = validate::run(
         &reopened,
         preflight,
         &db_name,
@@ -158,12 +306,23 @@ async fn import_into_stage(
         &args.input,
         cancel,
     )
-    .await?;
+    .await;
+    phase(
+        "validate",
+        validate_started,
+        &format!(
+            "records={} outcome={}",
+            loaded.records,
+            outcome_of(validated.as_ref().err())
+        ),
+    );
+    validated?;
     drop(reopened);
     // Deterministic close (root-cause fix for the Windows rename): wait until
     // every staged store (shamir_db + users) is lock-free BEFORE the stamp,
     // receipt and publish — the rename below can never hit a locked file.
-    wait_stores_released(stage.path(), STORE_RELEASE_TIMEOUT)
+    let close_started = Instant::now();
+    let released = wait_stores_released(stage.path(), STORE_RELEASE_TIMEOUT)
         .await
         .map_err(|locked| {
             LogicalImportError::Stage(format!(
@@ -174,8 +333,20 @@ async fn import_into_stage(
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
-        })?;
-    progress("validated against the artifact");
+        });
+    phase(
+        "close_wait",
+        close_started,
+        &format!(
+            "stage=receipt outcome={}",
+            outcome_of(released.as_ref().err())
+        ),
+    );
+    released?;
+    progress(&format!(
+        "validated against the artifact; server-wide access settings restored: [{}]",
+        access_names(preflight).join(", ")
+    ));
     let epoch = match inspect(stage.path()) {
         StampState::Valid(stamp) => stamp.format_epoch(),
         _ => {
@@ -184,8 +355,20 @@ async fn import_into_stage(
             ))
         }
     };
+    let hash_started = Instant::now();
+    let hashed = artifact_sha256(&args.input, cancel);
+    phase(
+        "receipt_hash",
+        hash_started,
+        &format!(
+            "bytes={} outcome={}",
+            preflight.report.bytes,
+            outcome_of(hashed.as_ref().err())
+        ),
+    );
+    let artifact_digest = hashed?;
     let receipt = Receipt {
-        artifact_sha256: artifact_sha256(&args.input, cancel)?,
+        artifact_sha256: artifact_digest,
         source_db: preflight.database.name.clone(),
         imported_db: loaded.db_name.clone(),
         schema_only: args.schema_only,
@@ -202,9 +385,13 @@ async fn import_into_stage(
     // (The flush-and-drop above already ran: see the durability invariant.)
     Ok(ImportReport {
         database: db_name,
+        access_settings: access_names(preflight),
         items: preflight.report.items,
         bytes: preflight.report.bytes,
         published: true,
+        tx_commits: loaded.tx_commits,
+        peak_staged_bytes: loaded.peak_staged_bytes,
+        peak_unsent_bytes: loaded.peak_unsent_bytes,
     })
 }
 
@@ -226,7 +413,47 @@ async fn retry_existing(
             args.target.display()
         )));
     }
-    let preflight = Preflight::run(&args.input, args, cancel)?;
+    let mut entries = std::fs::read_dir(&args.target).map_err(|e| {
+        LogicalImportError::Target(format!(
+            "cannot inspect existing target {}: {e}",
+            args.target.display()
+        ))
+    })?;
+    match entries.next() {
+        Some(entry) => {
+            entry.map_err(|e| {
+                LogicalImportError::Target(format!(
+                    "cannot inspect existing target {}: {e}",
+                    args.target.display()
+                ))
+            })?;
+        }
+        None => return Ok(None),
+    }
+    let preflight_started = Instant::now();
+    let preflight_result = Preflight::run(&args.input, args, cancel);
+    let preflight_outcome = outcome_of(preflight_result.as_ref().err());
+    let preflight = match preflight_result {
+        Ok(preflight) => preflight,
+        Err(error) => {
+            phase(
+                "preflight",
+                preflight_started,
+                &format!("stage=retry outcome={preflight_outcome}"),
+            );
+            return Err(error);
+        }
+    };
+    phase(
+        "preflight",
+        preflight_started,
+        &format!("stage=retry outcome={preflight_outcome}"),
+    );
+    let db_name = args
+        .as_db
+        .clone()
+        .unwrap_or_else(|| preflight.database.name.clone());
+    reject_reserved_name(&db_name)?;
     let receipt = match Receipt::read(&args.target)? {
         Some(receipt) => receipt,
         None => {
@@ -236,12 +463,20 @@ async fn retry_existing(
             )))
         }
     };
-    let db_name = args
-        .as_db
-        .clone()
-        .unwrap_or_else(|| preflight.database.name.clone());
+    let hash_started = Instant::now();
+    let hashed = artifact_sha256(&args.input, cancel);
+    phase(
+        "receipt_hash",
+        hash_started,
+        &format!(
+            "stage=retry bytes={} outcome={}",
+            preflight.report.bytes,
+            outcome_of(hashed.as_ref().err())
+        ),
+    );
+    let artifact_digest = hashed?;
     if !receipt.matches(
-        &artifact_sha256(&args.input, cancel)?,
+        &artifact_digest,
         &preflight.database.name,
         &db_name,
         args.schema_only,
@@ -287,11 +522,16 @@ async fn retry_existing(
                     .join(", ")
             ))
         })?;
+    ImportStage::sync_existing_target(&args.target)?;
     Ok(Some(ImportReport {
         database: db_name,
+        access_settings: access_names(&preflight),
         items: preflight.report.items,
         bytes: preflight.report.bytes,
         published: false,
+        tx_commits: 0,
+        peak_staged_bytes: 0,
+        peak_unsent_bytes: 0,
     }))
 }
 
@@ -324,7 +564,7 @@ fn target_owner_ids(
 /// Lowercase hex SHA-256 over the whole artifact file (streamed, bounded by
 /// the cancellation reader).
 fn artifact_sha256(input: &Path, cancel: &CancellationToken) -> Result<String, LogicalImportError> {
-    let file = std::fs::File::open(input)?;
+    let file = open_source_file(input)?;
     let mut hasher = sha2::Sha256::new();
     let mut reader = CancelledRead::new(file, cancel.clone());
     let mut chunk = [0u8; 64 * 1024];
@@ -342,6 +582,37 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn access_names(preflight: &Preflight) -> Vec<String> {
+    preflight
+        .access
+        .iter()
+        .map(|setting| setting.resource().to_owned())
+        .collect()
+}
+
 fn progress(message: &str) {
     eprintln!("logical-import: {message}");
+}
+
+/// `outcome=ok|error|cancelled` for a fallible phase line: a
+/// `LogicalImportError::Cancelled` maps to `cancelled`, any other `Err` to
+/// `error`, `None` to `ok`. Printed BEFORE the result propagates.
+fn outcome_of(err: Option<&LogicalImportError>) -> &'static str {
+    match err {
+        None => "ok",
+        Some(LogicalImportError::Cancelled) => "cancelled",
+        Some(_) => "error",
+    }
+}
+
+/// Phase timing line: single-line, no secrets. Mirrors `progress` but with
+/// a machine-readable `LOGICAL_IMPORT_PHASE phase=<name> elapsed_ms=<ms>
+/// <extras>` shape so CI logs can pin per-phase budgets.
+pub(super) fn phase(phase: &str, started: Instant, extras: &str) {
+    let elapsed_ms = started.elapsed().as_millis();
+    if extras.is_empty() {
+        eprintln!("LOGICAL_IMPORT_PHASE phase={phase} elapsed_ms={elapsed_ms}");
+    } else {
+        eprintln!("LOGICAL_IMPORT_PHASE phase={phase} elapsed_ms={elapsed_ms} {extras}");
+    }
 }

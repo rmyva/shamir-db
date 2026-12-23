@@ -51,10 +51,7 @@ const MANAGE_REQUIRED: &str =
      required";
 
 fn error(code: &str, message: &str) -> DbResponse {
-    DbResponse::Error {
-        code: code.to_owned(),
-        message: message.to_owned(),
-    }
+    crate::db_handler::db_error_response(code.to_owned(), message.to_owned())
 }
 
 /// Fixed, path-free refusal for a failed repository resolution.

@@ -16,6 +16,18 @@ ShamirDB живёт в проде.
 
 Server configuration is strict: unknown top-level sections are rejected, and `logging.level` is validated against supported levels. Correct section/key names and log-level values before startup; these mistakes are not silently ignored. See [PR1c migration](./PR1C-MIGRATION.md).
 
+## Границы первого релиза
+
+- **Высокой доступности нет: один пишущий лидер; нет выбора лидера, кворума или автоматического переключения.** Это восстановление, не promotion. После сбоя: остановите replication и writes; снимите offline backups лидера и followers; не считайте `Resume` или поднятый bookmark ремонтом; для полного replay выгрузите проверенные authoritative logical data в новую независимую lineage с той же schema и загрузите данные обычными writes; создайте пустые followers с той же schema и без secondary indexes; пересоздайте profiles/subscriptions; переподключите их к новому upstream и запустите replay; проверьте достижение нового head до возврата writes. Путь через seed — другой: установите seed в НОВЫЙ follower data directory (installer отказывает на существующем обычном destination), затем `Resume` свежей подписки, созданной installer'ом на этой директории (`guide/09-seed-recovery.md:28–42`). Альтернатива — проверенный образ follower с matching upstream bookmark, требующий отдельного проверенного tooling. Не реализованы: изоляция/fencing старого лидера, promotion, проверка готовности продвинутого лидера и перенаправление клиентов/сервиса ([инструкция после сбоя](#after-a-leader-crash); [восстановление из seed](./09-seed-recovery.md)).
+- **Шифрования данных при хранении нет.** Оператор шифрует тома с данными, WAL, резервными копиями и экспортами, ограничивает доступ к данным и родительским каталогам и защищает seed-артефакты ([защита данных](../security/data-protection.md)).
+- **Откат** — восстановление проверенной копии до обновления.
+- **Для обновления сервис нужно остановить** на время резервного копирования и переноса формата ([процедура format epoch](#штамп-формата-и-обновление-версии-format-epoch)).
+- **Совместимость данных от эпохи первого релиза** — это граница совместимости, а не обещание открыть произвольный каталог до выпуска. Данные прежних сборок переносите логическим экспортом и импортом ([политика совместимости](../COMPATIBILITY_POLICY.md)).
+- **Процедуры не полностью транзакционны:** отдельные вызовы `db_*` и обычные batch не отменяют завершённые операции; атомарен только транзакционный `db_execute` batch ([требование релиза](../../dev-artifacts/release-1/06-deferred-and-non-goals.md#4-что-записать-в-руководство-к-первому-релизу)).
+- **Нет длительного теста памяти и теста на полностью заполненном томе.** Память измерена только разовыми прогонами (до 4,7 ГиБ после загрузки 1 000 000 строк со всеми шестью семействами индексов), не длительной нагрузкой: неограниченный рост за дни не исключён. Отказы диска покрыты внедрёнными ошибками (WAL, контрольная точка, онлайн-копия) и одной реальной ошибкой ввода-вывода, но ни один тест не заполняет настоящий том: поведение сервера при `ENOSPC` не проверено. Держите свободное место на диске и следите за памятью.
+
+[Подробные границы первого релиза](./first-release-boundaries.md).
+
 ## 1. Один бинарник — все режимы
 определяется подкомандой:
 
@@ -36,6 +48,20 @@ SCM Stop (Windows), `systemctl stop` (systemd). Drain-логика одинак�
 прекратить приём → доработать in-flight (30 s deadline) → долить буферы
 → fsync → отпустить блокировки.
 
+Прерванная shutdown-ом online-копия ведёт себя так, и только так: прерывание
+до публикации манифеста (`manifest.json`) не оставляет ничего, что приняли бы
+verify, restore или retention — прогона как результата не существует. Если же
+манифест уже переименован, а сайдкар `backup.meta.json` ещё не создан, ПОЛНАЯ
+копия может пройти verify и restore: это завершённая копия, но сам прогон не
+дошёл до собственного `Done`. Больше ничего про такие прогоны не утверждается.
+
+Блокировка каталога данных (`<data_dir>/.shamir.lock`) освобождается ТОЛЬКО
+завершённой чистой остановкой; полный операторский контракт остановки —
+что именно считается доказательством завершения, что происходит при внешнем
+тайм-ауте и при истёкших ожиданиях владельца — собран в одном месте, в разделе
+«Остановка сервера» ниже (см. также запись отчёта `shutdown owner wait expired`,
+код выхода 70).
+
 ### Foreground
 
 ```bash
@@ -45,6 +71,35 @@ printf '%s\n' "$PW" | shamir-server --config /etc/shamir/server.ktav --bootstrap
 
 Остановка: `Ctrl+C` (везде) или `SIGTERM` (unix). Процесс доливает все
 буферы и выходит.
+
+## Имена баз данных и обновление
+
+На верхнем уровне `data_root` сервер резервирует имена `__system__`,
+`shamir_db_meta.redb`, `shamir_db_default_main.redb`, `users`, `server_meta`,
+`cache`, `counters`, `audit`, `audit_checkpoint`, `audit.log`,
+`bootstrap_token.txt`, `format.stamp`, `.logical-import-receipt.json`,
+`.shamir.lock`, `wire_tables.mpack`, `format.stamp.tmp`,
+`shamir_db_meta.redb.shamirwal` и `shamir_db_default_main.redb.shamirwal`.
+Сравнение платформонезависимо: ASCII-регистр сворачивается; Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, в том числе с расширением) и имена, оканчивающиеся точкой или пробелом, запрещены; точное имя `system` разрешено.
+Имя базы допускается, только если оно не зарезервировано при таком сравнении
+и проходит проверку имени для WIRE DDL; это требование относится только к WIRE DDL,
+а не к embedder или offline import.
+
+Создать или переименовать базу **в** такое имя нельзя. Для уже сохранённого дома
+только бинарник предыдущего выпуска может переименовать существующую базу **из**
+такого имени; это операционное следствие того, что новый сервер не загрузит такой
+каталог. Но переименование меняет лишь имя в каталоге и не восстанавливает
+физический путь репозитория. Восстановление: остановите старый сервер и выполните
+offline export существующей базы с её точным зарезервированным именем старым бинарником,
+например `shamir-server --config old.ktav logical-export --db users --output /backup/users.dump`;
+импортируйте новым бинарником в отсутствующую цель `--target`, расположенную
+под уже существующим родительским каталогом, указав
+`--as-db <незарезервированное имя>`, например
+`shamir-server --config new.ktav logical-import --input /backup/users.dump --target /data/restored --as-db app2`;
+затем запускайте новый сервер на `/data/restored`. Обычный export может завершиться
+ошибкой, если в том же доме другая база имеет зарезервированное имя: maintenance open
+сначала выполняет полную инициализацию seed-каталога, ещё до поиска выбранной базы.
+Если export отказывается обрабатывать неподдерживаемое содержимое, [оставайтесь на предыдущем выпуске](#что-отказывается-сегодня-и-почему).
 
 ### systemd (Linux)
 
@@ -141,7 +196,11 @@ identity запрещает даже первый контакт; отключе
    пустые followers с тем же schema и без secondary indexes; пересоздайте
    profiles/subscriptions на новый upstream и запустите replay. Старую lineage
    сохраните offline, не удаляйте GAP metadata вручную. Проверяйте данные и
-   достижение нового head, прежде чем вернуть writes.
+   достижение нового head, прежде чем вернуть writes. Путь через seed — другой:
+   установите seed в НОВЫЙ follower data directory, затем `Resume` свежей
+   подписки, созданной installer'ом (`guide/09-seed-recovery.md:28–42`); это
+   восстановление quarantined-подписки, а не `Resume` как попытка закрыть
+   старый GAP (см. шаг 2).
 4. Альтернатива — проверенный follower image с данными **и его matching upstream
    bookmark** через H. Произвольный старый backup недостаточен. Встроенного
    snapshot-plus-bookmark seed command и автоматического reseed нет; такой
@@ -153,55 +212,131 @@ identity запрещает даже первый контакт; отключе
 `crates/engine/shamir-db/src/shamir_db/execute/admin_replication.rs:413-467`,
 `crates/server/shamir-server/src/backup.rs:3-32`.
 
-## API token listener operations
+## Session-only authentication
 
-Bearer APIs and HTTP password login are served by the configured HTTP listener. See [the TypeScript token guide](../../../crates/client/shamir-client-ts/docs/TOKENS.md) for client usage. The examples there assume an HTTPS endpoint at `https://db.example.test`, port 443, with the UI served same-origin (or through a same-origin reverse proxy); token requests do not provide CORS headers.
+Authentication is session-only: SCRAM-PIN v2 over TCP/TCP+TLS, native WSS, local IPC and the browser WSS profile `/shamir/v1/browser` (a `kind: ws` listener). Obsolete token, `kind: http` listener and `admin_ui` configuration is rejected at startup; old persisted `api_tokens` keyspaces and `server_meta.token_key` rows are ignored silently.
 
-A minimal illustrative example of **one `listeners[]` entry** for that deployment is:
+The optional HTTPS REST listener serves stateless requests of a session that is already logged in. It is off by default:
 
 ```ktav
-{
-    kind: http
-    addr: 0.0.0.0:443
-    tls: true
-    host_authority_allowlist: [db.example.test]
-    browser_origin_allowlist: [https://db.example.test]
-    trusted_proxies: []
-    external_tls: false
-    max_request_body_bytes: 16777216
-    body_timeout_ms: 30000
-    request_timeout_ms: 120000
-    login: {
+security: {
+    rest_listener: {
         enabled: true
-        authority_allowlist: [db.example.test]
-        ## Optional explicit stable identity; if omitted, generated identity is persisted in server metadata.
-        listener_id: 0123456789abcdef0123456789abcdef
+        addr: 0.0.0.0:7443
+        authority: db.example.com:7443
     }
 }
 ```
 
-A `kind: http` listener requires `tls: true` or `tls: false`; this example uses direct TLS termination and assumes a valid TLS 1.3 certificate. Login configuration contains only `enabled`, `authority_allowlist`, and optional `listener_id`; `external_tls` is a flattened listener-level field. `login.authority_allowlist` defaults to loopback aliases; the example sets the exact HTTPS authority. A supplied listener ID must be stable and exactly 32 lowercase hex characters. `browser_origin_allowlist` is listener-level, separate from `login`. Login BEGIN input is capped at 4096 bytes and FINISH at 256 bytes (not a 4 KiB cap on both messages).
+`authority` is the canonical lowercase `host[:port]` clients dial; a port of `0` stands for the bound port. It serves the `tls` certificate over TLS 1.3, and `nonce_ttl_ms` (1..=30000, default 30000) shortens the life of a one-use request nonce. A client opens a REST session over its authenticated connection and keeps that connection open; closing it, or reconnecting, ends the REST session. REST shares the connection caps, the session's rate and in-flight limits and its login time. Transactions, cursors, subscriptions, replication and credential administration are refused there. Wire contract: [TRANSPORT_HTTP.md](../client-server-protocol-spec/TRANSPORT_HTTP.md). The shell checks it with `rest ping --authority db.example.com:7443` and `rest count <db> <repo> <table> --authority db.example.com:7443`.
 
-| Key | Type | Default | Scope | Validation / semantics |
-|---|---|---|---|---|
-| `login.enabled` | bool | `false` | per listener | Disabled routes return 404; enabled wrong method returns 405. |
-| `login.authority_allowlist` | array | loopback aliases | per listener | Exact canonical Host authority allowlist. |
-| `login.listener_id` | string | generated once | per logical listener | Optional stable 16-byte identity, configured as exactly 32 lowercase hex characters; a generated ID persists in server metadata keyed by the configured listener `addr` (two listeners with the same `addr` share it; changing `addr` generates a new one). |
-| `tokens.login_ttl` | u32 seconds | 86400 | global | Range 1–86400, additionally capped by `tokens.max_ttl_days`; invalid configuration fails startup. |
-| `tokens.login_allow_read_write` | bool | `false` | global | Opt-in required for read-write login issuance; ordinary rights still apply. |
-| `security.login_enumeration_hardening` | bool | `true` | global | HTTP login only; mismatching stored KDF tuples make accounts individually ineligible. Raising defaults may affect existing users; preflight and disclose impact. |
+Key login signs the authority the client dialled, the canonical lowercase `host:port` (IPv6 in brackets), and the listener accepts it only if it answers to it. A listener's `authority` is then the only accepted value. Unset, a loopback listener accepts its bound address and `localhost` with the same port, and local IPC its endpoint; on any other address, `0.0.0.0` included, key login is refused and the server warns at start. Set `authority` to the `host:port` clients dial:
 
-`login.authority_allowlist` is optional in configuration; when omitted on loopback, the launcher derives bound-port loopback aliases. Direct non-loopback TLS and proxy TLS require an explicit nonempty authority list. `login.listener_id` can be generated and persisted if omitted. Listener defaults: `max_request_body_bytes` 16 MiB, body/request timeouts 30 s/120 s, head timeout inherited from `security.connection.auth_init_timeout_ms` (typically 5 s); remote plaintext login must stay disabled.
+```ktav
+listeners: [
+    {
+        kind: tcp
+        addr: 0.0.0.0:7331
+        profile: tls_exporter
+        authority: db.example.com:7331
+    }
+]
+```
 
-Shared token policy: `tokens.max_per_user` is 20, `tokens.max_sockets_per_token` is 8, `tokens.max_sockets_per_owner` is 32, `tokens.session_max_age_hours` is 24, `tokens.default_ttl_days` is 30, and `tokens.max_ttl_days` is 365. These are global shared token settings, not login-only defaults.
+### Смена пароля и ключи входа
 
-During shutdown, login workers receive `min(request_timeout_ms, 7s)` and the audit consumer gets up to 2s within the outer 10s shutdown deadline. Detached workers may outlive the listener; runtime stop may interrupt issuance or compensation, leaving a token live until its TTL. Audit is best-effort; events abandoned on abort are not counted as dropped.
+Ключи входа переживают смену пароля, поэтому меняющий пароль **обязан сказать**, что с ними сделать. Значения по умолчанию нет ни в протоколе, ни в клиентах: запрос без выбора отклоняется и ничего не меняет.
 
-`login_enumeration_hardening` is under the actual `security` namespace, not a top-level key. `kdf_override` is forbidden on login-enabled listeners. Login's BEGIN/FINISH body caps (4096/256 bytes) and admission/store capacities are fixed, not tunable; server request body and timeout settings are separate. Actual proxy TLS requires `tls: false`, loopback bind, nonempty `trusted_proxies`, nonempty authority, and nonempty canonical HTTPS origins; combining actual TLS with `external_tls` is invalid. Login head timeout must be <=5000 ms. HSTS is enabled for login over direct TLS; with proxy TLS the external HTTPS edge must provide HSTS. The internal HTTP backend does not itself establish browser HTTPS security.
+| Выбор | Что происходит |
+|---|---|
+| `keep_active` | Все действующие ключи продолжают работать. |
+| `revoke_all` | Все действующие ключи отзываются; вернуть их нельзя, нужна новая регистрация. |
 
-These names/defaults and profile constraints are defined by `crates/server/shamir-server/src/boot/config/login_listener.rs`, `http_listener.rs`, `boot/config.rs`, `boot/config/tokens.rs`, and enforced by `engine/server/server_launcher/http/launcher.rs`.
+При любом выборе все сессии пользователя завершаются, включая ту, из которой менялся пароль. Пароль и ключи меняются одной атомарной записью: при сбое остаётся как было. В аудите ключей записывается выбор и, для `revoke_all`, число отозванных ключей.
 
-For full listener setup, token administration, browser constraints, limits and troubleshooting, see the [token API operator guide](./token-api.md).
+- **Подозрение на взлом:** `revoke_all`. Тот, кто с украденной сессией добавил свой ключ, иначе сохранил бы доступ и после смены пароля, и ничто бы об этом не сообщило.
+- **Плановая смена:** `keep_active`, после чего просмотрите `key list` и отзовите (`key revoke KID`) незнакомые ключи.
+
+Пароль меняется из любого клиента:
+
+| Клиент | Вызов | Что он сообщает после успеха |
+|---|---|---|
+| Rust `shamir-client` | `client.change_password(old, new, ActiveKeysChoice::KeepActive \| RevokeAll)` | клиент закрыт; дальнейшие вызовы — `ConnectionClosed(CloseCause::PasswordChanged)` |
+| Node `shamir-client` | `client.changePassword(old, new, 'keep_active' \| 'revoke_all')` | дальнейшие вызовы — `PasswordChangedError` |
+| TypeScript `@shamir/client` | `client.changePassword(old, new, 'keep_active' \| 'revoke_all')` | дальнейшие вызовы — `PasswordChangedError` |
+| Административная оболочка | `password change --active-keys keep_active\|revoke_all` | `sessions_ended: true`; следующая команда — `primary_login_required` |
+
+Дальше всегда одно и то же: войти заново с новым паролем. Неверный старый пароль — отказ сервера `access_denied`. Новый пароль клиент проверяет до отправки: от 12 до 1024 символов, не одни пробелы и не один повторённый символ. Если ответ на проверочный запрос не получен (таймаут, обрыв), исход неизвестен: войдите и выясните, какой пароль действует.
+
+Команда `release-quarantine` после восстановления всегда отзывает ключи, выбора там нет.
+
+### Первый пароль администратора после входа по токену
+
+Токен перестаёт действовать при первом входе, но сессия, открытая им, может один раз задать пароль учётной записи: это обычная смена пароля любым клиентом из таблицы выше, где старый пароль — токен. Выбор `keep_active`/`revoke_all` обязателен и здесь, все сессии завершаются, в аудит ключей пишется `set_initial_password_kept_keys` или `set_initial_password_revoked_keys`, в аудит сервера — `bootstrap_password_set`.
+
+- Только сессия, открытая самим токеном: после обрыва и `reconnect` или в любой другой сессии нужен действующий пароль.
+- Только пока учётной записи не задавали пароль (`changePassword` или `release-quarantine`): ни разу либо после `recover-superuser`. Повтор отклоняется, в том числе после перезапуска.
+
+Если сессию потеряли, не задав пароль и не зарегистрировав ключ, работающий сервер токен повторно не выдаст: остаётся другой администратор или команда ниже.
+
+### Суперпользователь потерял доступ
+
+Если утрачены и пароль, и ключ входа, а другого суперпользователя нет, на машине с `data_dir` при остановленном сервере запускается:
+
+```
+shamir-server --config db.ktav recover-superuser --user <имя> --actor <кто восстановил>
+```
+
+Только от root (Unix) или из консоли с повышенными правами Administrator (Windows). Команда печатает новый одноразовый токен (24 часа, показывается один раз), отзывает ключи и сессии этой учётной записи и позволяет ей снова задать свой пароль; остальные учётные записи не меняются, событие `recover_superuser` пишется в аудит ключей и в аудит сервера (`audit.log`, записи `intent` до изменений и `ok` после); если цепочка аудита сервера не проходит проверку, команда отказывает, не меняя учётную запись. На Unix после проверки прав команда работает уже не от root, а от владельца данных; через симлинки (на Windows — reparse points, на любой глубине `users/` и `server_meta/`) она не ходит. Условия и ограничения: IMPLEMENTATION_GUIDE.md §5.6 в `client-server-protocol-spec`.
+
+Bootstrap создаёт только первого суперпользователя. Если в каталоге уже есть суперпользователь, а учётной записи с именем `--bootstrap-user` (по умолчанию `admin`) нет, сервер ничего не создаёт и пишет в WARN имена существующих.
+
+### Офлайн-команды, запущенные от root или Administrator
+
+Каталогом данных управляет учётная запись службы: все имена внутри него — её. Поэтому офлайн-команда, запущенная с большими правами, в нём с этими правами не работает.
+
+**Как читается источник.** `backup`, `restore` и `logical-import` разрешают путь источника один раз, а дальше открывают каждый файл и каталог через дескриптор родителя и не проходят по ссылке ни на какой глубине: подмена каталога на ссылку во время копирования даёт отказ. Так же пишет копия `backup` и `restore`: каждый файл создаётся заново через дескриптор каталога назначения, а всё, что уже лежит под этим именем (в том числе ссылка), даёт отказ; каталог снимка `<timestamp>` создаётся только если его ещё нет. На самом пути источника симлинк проходится, только если положить его мог лишь root или запустивший команду. На Windows источник не должен быть reparse point, а всё внутри проверяется по фактическому пути открытого объекта.
+
+**Unix, запуск от root.** До открытия чего-либо в каталоге данных процесс безвозвратно переходит на учётную запись владельца и пишет об этом в stderr. Все файлы, названные в командной строке, открываются уже с её правами. Путь разбирается один раз: команда получает разрешённый путь без симлинков, а каждый каталог над данными обязан принадлежать root или той самой учётной записи.
+
+| Команда | С чьими правами | Что нужно учётной записи службы |
+|---|---|---|
+| `doctor`, `access-tree` (без `--connect`), `release-quarantine`, `recover-superuser` | владелец `users/` (иначе владелец `data_dir`) | ничего сверх самих данных |
+| `format-migrate` (и `--plan`) | то же | читать снимок `--from-backup` |
+| `logical-export`, `replication-seed-export` | то же | создать `--output` / `--out` |
+| `replication-seed-install` | то же; для ещё не созданного `data_dir` — тот, кто управляет родительским каталогом | читать `--artifact` |
+| `logical-import` | кто управляет родителем `--target`; в непустой `--target` — владелец данных | читать `--input` |
+| `restore` | кто управляет родителем `data_dir` | читать `--from` |
+| `backup` | владелец данных | создать и записать `--to` |
+
+**Задания `backup` от root меняются.** Раньше `backup` из cron или systemd писал в каталог, доступный только root. Теперь он работает как учётная запись службы, и `--to` должен быть ей доступен, например `install -d -o shamir -g shamir -m 0700 /backup/shamir`; иначе команда отказывает и называет uid и gid. Снимки принадлежат учётной записи службы: копии, которые она не должна менять, уносите в другое место.
+
+- Если всё, что выше данных, изменить может только root, `restore` и `logical-import` остаются root (чтобы читать источник, недоступный службе). `restore` затем отдаёт новый `data_dir` владельцу прежнего. Когда прежнего владельца нет, результат принадлежит root: команда предупреждает, выполните `chown -R` на учётную запись службы.
+- Отказ, а не догадка: каталоги на пути принадлежат разным учётным записям или открыты на запись посторонним; данные root лежат внутри чужого каталога; на пути стоит симлинк, положенный не root и не той учётной записью, на которую переходит команда; `users/` — симлинк.
+- Ни `backup`, ни `restore` не переносят set-uid, set-gid и sticky: у копий остаются только биты `0o777`. Каталог снимка, staging-каталоги и каталог, восстановленный `restore` или созданный `logical-import`, имеют права `0700`.
+- Старые снимки, сделанные от root, принадлежат root. Для `format-migrate --from-backup` они должны читаться учётной записью службы.
+
+- Данные root (`users/` принадлежит root), при которых команда остаётся root: проверяется каждый объект в `data_dir` на любой глубине — чужой владелец или запись для посторонних дают отказ. Проверка ограничена 64 уровнями вложенности и 4 194 304 объектами; сверх этого — отказ, а не пропуск. Назначение `backup --to`, `logical-export --output` и `replication-seed-export --out` тогда тоже должно лежать там, где путь может менять только root.
+
+**Windows, консоль с повышенными правами.** Права не понижаются. Команды из таблицы отказывают, если сам `data_dir` или что-либо внутри него — reparse point (симлинк, junction); `data_dir`, `users/` и `server_meta/` на время работы нельзя переименовать или заменить. `restore` и `logical-import` отказывают, если сама цель — reparse point или если в родительский каталог цели может писать кто-то кроме Administrators, SYSTEM и запустившей учётной записи (так настроены, например, подкаталоги `C:\ProgramData` и корень несистемного диска по умолчанию). То же требование к каталогу `backup --to` (или ближайшему существующему над ним) и к каталогу, где `logical-export` и `replication-seed-export` создают результат; подготовить его: `icacls D:\backups /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"`. Новый `data_dir` получает права родителя: после `restore` заново выдайте доступ учётной записи службы (`icacls`). Остаётся окно, которое так не закрыть: учётная запись службы может добавить ссылку уже после проверки, поэтому для `data_dir`, чьему содержимому вы не доверяете, запускайте команду от самой учётной записи службы (`recover-superuser` требует Administrator).
+
+### Завершение сессий
+
+Пользователь завершает свою сессию (`logout`), superuser — сессии другого пользователя (`kick`). Завершаются соединение, подписки, курсоры и открытая транзакция; переподключиться такой сессией нельзя, уже зафиксированные записи остаются. Протокол: AUTH_PROTOCOL.md §12.4.
+
+Так же, сразу и без отдельной команды, сессии завершает отзыв: смена пароля, отзыв ключа (только сессии этого ключа), смена флага superuser или replicator, выдача и отзыв роли, удаление пользователя.
+
+`chmod`, `chown`, `chgrp` и изменения состава групп сессий не завершают: запросы проверяют права каждый раз, а подписка, потерявшая право на чтение, закрывается раньше, чем доставит следующее изменение. После удаления или переименования таблицы проверять это право не по чему, поэтому не-суперпользователь не получает из неё больше ничего (`SUBSCRIPTIONS.md`, §1).
+
+| Клиент | Свои сессии | Сессии пользователя |
+|---|---|---|
+| Rust `shamir-client` | `client.logout(false \| true)` | `client.kick_sessions(user, None \| Some(handle))` |
+| Node и TypeScript | `client.logout({ otherSessions })` | `client.kickSessions(user, handle?)` |
+| Административная оболочка | `logout [--others] [--yes]` | `kick USER [--session HANDLE] [--yes]` |
+
+- **Предел 16 сессий на пользователя.** Сессия без соединения занимает место до простоя или вытеснения, а вытесняется только простоявшая больше минуты: программа, входящая на каждую операцию, после 16 входов за минуту получает отказ. Такой программе нужен `logout` вместо простого закрытия. Административная оболочка сама завершает свою сессию после пакетной команды и при выходе из интерактивного режима.
+- **Украли handle и ключ сессии:** `logout --others` из новой сессии или `kick USER`. Простое закрытие соединения сессию не завершает.
+- **Одна сессия:** `activity sessions --all` показывает `session_handle` подключённых сессий; `kick USER --session HANDLE` завершает выбранную. Сессию без соединения в списке не видно: её завершает только `kick USER` без `--session`.
 
 ## 2. Конфиг: `.ktav`
 
@@ -248,8 +383,11 @@ Production-конфиг — `deploy/server.example.ktav` (все поля с
 || `listeners[]` | Сетевые endpoints (TCP / WebSocket, TLS-профили) |
 || `tls` | Пути к сертификату и ключу |
 || `security` | Таймауты, лимиты соединений, query limits |
+|| `read_cache` | `max_bytes` — общий предел памяти всех кешей чтения (по умолчанию 536870912, `0` выключает); настройки буфера таблицы действуют под ним |
 || `audit` | Audit log с ротацией (audit-line-формат файла) |
 || `observability` | Адрес HTTP-сервера метрик |
+
+Сертификат и ключ из `tls` читает rustls на aws-lc-rs; сертификат оператора с RSA-ключом принимается. Протокол рукопожатия RSA не использует, а самоподписанный сертификат, который сервер создаёт сам, ECDSA P-256. RSA-сертификаты оператора тестами не проверялись.
 
 ### Лимиты выполнения запросов
 
@@ -276,6 +414,15 @@ Production-конфиг — `deploy/server.example.ktav` (все поля с
 
 Defaults и startup validation: `crates/server/shamir-server/src/config.rs:456-487,768-777`;
 engine caps: `crates/query/shamir-query-types/src/batch/batch_limits.rs:109-120`.
+
+Requests are additionally gated at every entrance (native dispatch and session WebSocket)
+by an iterative MessagePack scanner with a round protocol limit of 448 container levels — a
+policy-aware ceiling, not a measured frame cost (no frame measurement exists); the
+default-limited request surface (~16 wrappers + 3×4 nested-batch + 3×64 filter/expression
+recursion ≈ 220 container levels, at client defaults `max_nesting_depth` 4 / filter depth 64)
+stays far below it (~228 headroom), while the recursive `QueryValue` echoed as
+`BatchRequest.id` has no filter-depth bound, so this cap is its limit
+(`crates/net/shamir-connect/src/common/primitives/msgpack_extent.rs`).
 
 `max_total_queries` ограничивает число узлов всего дерева батча;
 `max_total_work` ограничивает и статическую оценку вложенных батчей/циклов,
@@ -332,7 +479,6 @@ storage/tx visibility types. Implicit batch propagation — VIS-4b; bounded serv
 default / SDK rollout всё ещё gated. Полный контракт:
 [Transaction outcomes](../client-server-protocol-spec/TRANSACTION_OUTCOMES.md).
 
-
 При включённом enforcement (`ExecPolicy { enforce_result_size: true, … }`) общий root
 budget означает **«bytes materialized by this execution»**, а не длину
 MessagePack, allocator capacity или live RSS. `ResultSize` детерминированно
@@ -344,6 +490,22 @@ MessagePack, allocator capacity или live RSS. `ResultSize` детермини
 операции этим не откатываются. Источники:
 `crates/engine/shamir-engine/src/query/batch/exec_scope.rs::charge_bytes`,
 `result_size.rs`, `batch_execute.rs`, `query_runner.rs`.
+
+### Пишущие батчи: обрыв соединения, отзыв сессии, пределы
+
+Пишущий батч выполняется на задаче сервера, а не на соединении. Обрыв
+соединения, отменённое ожидание ответа, `logout`, `kick` и отзыв сессии не
+прерывают начатую операцию: она доходит до конца, а следующие операции батча не
+начинаются. То же в интерактивной транзакции. Применённое остаётся и попадает в
+аудит как есть; остановка сервера дожидается этих задач.
+
+Построение индекса, начатое таким батчем, отменить нечем: `cancel_request`
+действует только до первой записи. `DROP TABLE` с `cascade` во время онлайн-копии
+получает `tx_conflict` и не удаляет ничего.
+
+Одновременно сервер выполняет не более 1024 пишущих батчей. Пока онлайн-экспорт
+замораживает записи, в очереди за заморозкой ждут не более 32. Сверх любого из
+пределов — `server_busy` до любых изменений.
 
 ### Время TxExecute и string_agg
 
@@ -399,7 +561,12 @@ retry, дождитесь завершения/отмены и заново ра
 Pending is **committed**, never an instruction to resend. Rust exposes
 `CommitResult::Committed { transaction, visibility }` from `tx_commit` and
 `execute_transactional`; TS `db.tx()` returns `{ status: 'committed', state,
-value, transaction, visibility }`. Published `wal_durability` warnings remain
+value, transaction, visibility }`. `commit` is a success only for a committed
+transaction in every SDK: Rust `tx_commit` returns
+`ClientError::TransactionOutcome`, TypeScript and Node `txCommit` reject with a
+`ShamirDbError` whose `transaction` holds the `aborted` or `indeterminate`
+outcome. A transactional batch sent through `execute` still resolves: read
+`transaction.status`. Published `wal_durability` warnings remain
 in `transaction.error`, independently of pending/visible. Aborts and
 `wal_requires_reopen` remain errors with their original reason, and an abort
 exposes the failing op's stable code in `transaction.abort_code` when one
@@ -452,7 +619,11 @@ if (receipt.state === 'pending') {
 
 Rust reconciliation is `client.wait_for_visibility(db, repo, version,
 VisibilityWait::Bounded { timeout_ms: 0 }).await?`. Zero is an immediate
-predicate check, not infinity. Strict is explicit and may wait indefinitely.
+predicate check, not infinity. Strict is explicit and waits on the server
+without a bound; the client's request deadline (35 s by default, `0` for none)
+still ends the wait, with an unknown acknowledgement. A long operation (index
+build, migration, history purge) has no default deadline: see
+[client-matrix](./client-matrix.md#дедлайны-и-исход-commit).
 Use the SAME repository incarnation; names cannot detect deletion/recreation.
 Observation proves settlement through a position, not whether an unknown write
 committed, and upgrades neither durability nor `async` index visibility.
@@ -503,7 +674,11 @@ for (const r of pending) {
 `changes_since` теперь типизирован: Rust `client.changes_since(db, repo,
 cursor, limit)` (запрос строит query-builder) и TS
 `client.changesSince(db, repo, cursor, limit?)` возвращают
-`{ changes_since, events, gap_at, visible_through }`. Клиент декодирует u64
+`{ changes_since, events, gap_at, visible_through }`. Изменение называет
+таблицу по имени; чтобы заметить, что под тем же именем создана другая, нужна
+инкарнация: Rust `client.changes_since_with_incarnations`, TS пятый аргумент
+`true`, shell `changes REPO FROM --incarnations` (сервер прежней сборки такой
+запрос отклоняет). Клиент декодирует u64
 точно (`u64` в Rust DTO — включая десятично-строковую форму
 `QueryValue::Big`; `bigint` в TS; курсор принимает `number | bigint`,
 значения выше 2^53 — только `bigint`). ОГОВОРКА: сервер сегодня семплирует
@@ -682,6 +857,11 @@ browser-профиля, `plain` — только loopback); лимиты кур�
 создаётся, а отсутствующие cert/key генерируются (self-signed) при старте.
 Ошибка → процесс не стартует.
 
+В `browser_origin_allowlist` отклоняются `http://` с не-loopback хостом и
+wildcard над доменом верхнего уровня (`https://*.com`). `http://` с loopback
+хостом и остальные wildcard принимаются с одним предупреждением при старте
+(TRANSPORT_WS §9.3).
+
 `security.query_limits.max_inflight_response_bytes` (RI-15) — если задан,
 должен быть `>= max_result_size_bytes`: иначе ни один максимально большой
 батч-ответ не смог бы пройти глобальный бюджет памяти. Если бюджет не задан,
@@ -767,37 +947,19 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_active_cursors` | gauge | нет | Открытые курсоры | по числу активных чтений | Проверить закрытие курсоров |
 | `shutdown_unclean_total` | counter | нет | Некорректные завершения процесса | прирост 0 | Проверить ошибки shutdown, flush и deadline |
 
-#### Аутентификация и токены
+#### Аутентификация
 
 | Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
 |---|---|---|---|---|---|
 | `auth_attempts_total{result}` | counter | `result=success\|bad_proof\|locked_out\|unknown_user\|rate_limited\|unsupported_version\|policy\|io_or_decode` | Результаты native-аутентификации | ошибки редки | Разбить по результату, проверить трафик и credentials |
-| `shamir_token_auth_total{channel,result}` | counter | `channel=rest\|ws`; `result=success\|invalid\|forbidden\|rate_limited\|unavailable` | Результаты token-аутентификации | отказы редки | Проверить token gate и клиентские токены |
-| `shamir_token_request_denied_total{endpoint}` | counter | `endpoint` | Отказы по scope/policy | прирост 0 | Проверить scope и политику endpoint |
-| `shamir_token_active_ws` | gauge | нет | Сумма активных token-WS сокетов по всем токенам и владельцам; нет глобального лимита. На токен — не более `tokens.max_sockets_per_token` (по умолчанию 8), на владельца — не более `tokens.max_sockets_per_owner` (по умолчанию 32); верхняя граница gauge — число активных токенов × `max_sockets_per_token` | зависит от числа активных токенов | Проверить число WS-подключений и лимиты на токен/владельца |
-| `shamir_token_listener_plaintext_remote` | gauge | нет | Включён ли удалённый plaintext token listener | обычно серия отсутствует или 0 | Наличие серии означает неверную конфигурацию удалённого plaintext listener; проверить конфигурацию listener |
-| `shamir_token_request_duration_seconds{endpoint,quantile}` | gauge (summary-квантиль) | `endpoint`; `quantile=0.0|0.5|0.9|0.95|0.99|0.999|1.0` | Квантили длительности token-запросов (rolling summary экспортёра) | суб-секунды обычно | Рост p95/0.99 — проверить обработчик и хранилище |
-| `shamir_token_request_duration_seconds_count{endpoint}` | counter | `endpoint` | Число наблюдений длительности | соразмерно запросам | Сверить с потоком запросов |
-| `shamir_token_request_duration_seconds_sum{endpoint}` | gauge | `endpoint` | Сумма длительностей, секунды | пропорционально count | Сверить среднее время |
-
-Экспортёр (pinned 0.18.3) для этой серии рендерит summary, а не histogram, поэтому серии `_bucket` нет; источник — 0.16.2 `recorder.rs` (0.18.3 локально недоступен, поведение подтверждается живым scrape в CI).
-| `shamir_login_http_total{endpoint,result}` | counter | `endpoint=begin\|finish`; `result=challenge\|issued\|authentication_failed\|policy_denied\|rate_limited\|server_busy\|invalid_request` | Исходы HTTP login | ошибки и отказы редки | Проверить TLS/authority, клиентский поток и логи |
-| `shamir_login_http_begin_duration_seconds_bucket{le}` | gauge, кумулятивный bucket | `le`; границы 0.05, 0.055, 0.06, 0.065, 0.07, 0.075, 0.1, 0.25, 0.5, 1, 5, 120 секунд и `+Inf` | Время BEGIN login, кумулятивные bucket | сверять p95 с границами | Рост — проверить KDF и нагрузку |
-| `shamir_login_http_begin_duration_seconds_count` | counter | нет | Число наблюдений BEGIN | соразмерно запросам | Сверить с `result` BEGIN |
-| `shamir_login_http_begin_duration_seconds_sum` | gauge | нет | Сумма длительностей BEGIN, секунды | пропорционально count | Проверить p95 и нагрузку KDF |
-| `shamir_login_http_finish_duration_seconds_bucket{le}` | gauge, кумулятивный bucket | `le`; те же границы в секундах, что BEGIN, и `+Inf` | Время FINISH login | сверять p95 с границами | Рост — проверить proof и хранилище |
-| `shamir_login_http_finish_duration_seconds_count` | counter | нет | Число наблюдений FINISH | соразмерно запросам | Сверить с `result` FINISH |
-| `shamir_login_http_finish_duration_seconds_sum` | gauge | нет | Сумма длительностей FINISH, секунды | пропорционально count | Проверить p95 и нагрузку |
-| `shamir_login_http_pending` | gauge | нет | Текущие ожидающие записи | кратковременно ненулевое | Проверить завершение login и истечение записей |
-| `shamir_login_http_kdf_ineligible_users` | gauge | нет | Число пользователей, не подходящих для KDF | соответствует политике | Проверить состояние учётных записей |
-| `shamir_login_http_pair_slots` | gauge | нет | Занятые парные слоты | ниже ёмкости | Проверить bounded pair state |
-| `shamir_login_http_evictions{reason}` | counter | `reason=fair_share\|expired` | Вытеснения pending-записей | обычно 0 | Проверить лимиты и срок жизни записей |
-| `shamir_login_http_accounting_dropped{reason}` | counter | `reason=arrival_table_full\|credit_table_full\|pin_budget\|pair_quota\|pair_table_full` | Потерянный учёт запросов | прирост 0 | Проверить capacity таблиц и pair quota |
-| `shamir_login_http_audit_dropped` | counter | нет | Потерянные audit-события | прирост 0 | Проверить audit consumer и storage |
+| `shamir_auth_pair_slots` | gauge | нет | Занятые слоты таблицы пар (пользователь, источник) счётчика блокировок | ниже лимита таблицы | Проверить поток неудачных входов и лимиты блокировки |
+| `shamir_auth_pair_accounting_dropped{reason}` | counter | `reason=pair_quota\|pair_table_full` | Учёт неудачных входов отброшен из-за квоты пары или переполнения таблицы | прирост 0 | Проверить источник перебора и размер таблицы блокировок |
 | `shamir_post_auth_rate_limit_rejected_total` | counter | нет | Отказы посессионного лимита после auth | прирост 0 | Проверить паттерны запросов сессии |
 | `shamir_argon2_busy_refusals_total` | counter | нет | Отказы Argon2 admission/ожидания permit/часов | прирост 0 | Сначала проверить часы, затем capacity и blocking pool |
 | `shamir_argon2_permits_capacity` | gauge | нет | Ёмкость пула permit Argon2 | равна конфигурации | Проверить `argon2_concurrent_max` |
 | `shamir_argon2_permits_available` | gauge | нет | Свободные permit Argon2 | `0..capacity` | Устойчивый ноль — проверить admission и нагрузку |
+
+Экспортёр (pinned 0.18.3) для этой серии рендерит summary, а не histogram, поэтому серии `_bucket` нет; источник — 0.16.2 `recorder.rs` (0.18.3 локально недоступен, поведение подтверждается живым scrape в CI).
 
 #### Транзакции и GC
 
@@ -884,10 +1046,22 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_journal_retention_refusals_total{db,repo}` | counter | `db,repo` | Отказы записи enforcement retention | 0 | Проверить журнал и лимит |
 | `shamir_journal_retention_gaps_total{db,repo}` | counter | `db,repo` | Durable retention GAP записи | 0 | Проверить recovery/fencing |
 | `shamir_journal_channel_dropped_total{db,repo}` | counter | `db,repo` | События journal, потерянные из-за переполнения канала | 0 | Проверить consumer и нагрузку |
+| `shamir_journal_holds_given_up_total{db,repo}` | counter | `db,repo` | Journal holds, снятые из-за превышения лимита байт WAL | 0 | Проверить отстающего follower и checkpoint (09-seed-recovery §3.2) |
 
 #### Хранилище
 
 Нет экспортируемой метрики дискового объёма репозитория/таблицы или свободного filesystem. `shamir_wal_size_bytes{db,repo}` и `shamir_wal_segments{db,repo}` описывают WAL, а не свободное место на диске.
+
+| Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
+|---|---|---|---|---|---|
+| `shamir_read_cache_bytes` | gauge | нет | Учтённый объём всех кешей чтения процесса | не выше `_max_bytes` | У предела растут чтения с диска: увеличить `read_cache.max_bytes` |
+| `shamir_read_cache_max_bytes` | gauge | нет | Настроенный общий предел | константа конфигурации | — |
+
+`doctor` о счётчике записей: `counter: consistent` — сохранённое число совпало;
+`INCONSISTENT` — сохранённому числу должны верить, но оно не совпало (`--apply`
+исправляет); `not trusted` — значение не заверено (нечистая остановка или
+каталог прежнего выпуска), это не поломка: `count(*)` пересчитает таблицу сам.
+В JSON это поле `verify.counter_exact`. Doctor закрывает базу штатно.
 
 #### Запросы и нагрузка
 
@@ -922,6 +1096,12 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_index_rebuild_seconds_sum{db,repo,kind}` | gauge | `db,repo,kind=regular|sorted|fts` | Сумма времени rebuild, секунды | пропорционально count | Проверить среднее и размер данных |
 | `shamir_interner_names{db,repo}` | gauge | `db,repo` | Число интернированных имён полей | рост с новыми именами | Проверить бесконтрольную генерацию схемы |
 | `shamir_interner_high_water{db,repo}` | gauge | `db,repo` | Персистентный high-water интернера | монотонен | Сопоставить с числом полей |
+| `shamir_interner_process_names` | gauge | нет | Принятые имена полей по всему процессу | рост с новыми именами | Сопоставить с суммой `shamir_interner_names` |
+| `shamir_interner_process_logical_bytes` | gauge | нет | Принятые логические UTF-8 байты имён по процессу | пропорционален числу имён | Сравнить с лимитом `_max_bytes` |
+| `shamir_interner_process_resident_bytes` | gauge | нет | Оценка резидентных байтов принятых имён (только телеметрия, не лимит) | порядка logical bytes | Не алертить как лимит; смотреть `_max_bytes` |
+| `shamir_interner_process_max_names` | gauge | нет | Настроенный процессный лимит на число имён | константа конфигурации | При приближении `_names` к лимиту расширять квоту |
+| `shamir_interner_process_max_bytes` | gauge | нет | Настроенный процессный лимит на логические байты имён | константа конфигурации | При приближении `_logical_bytes` к лимиту расширять квоту |
+| `shamir_interner_process_rejected_total` | counter | нет | Отказы добавления имён по процессному бюджету | 0 | Рост — исчерпание словаря; проверить `_max_*` и генерацию имён |
 | `shamir_export_tables_truncated{db,repo}` | gauge | `db,repo`, значение 0/1 | Усечение метрик по лимиту cardinality | 0 | При 1 использовать агрегат `(other)` |
 | `shamir_export_tables_known{db,repo}` | gauge | `db,repo` | Известные открытые таблицы | соответствует открытым таблицам | Сверить с truncated и open registry |
 
@@ -1055,6 +1235,16 @@ intent для алерта — неограниченный рост без но
 известных репозиторию; вместе с `_truncated` показывает, сколько осталось за
 лимитом (`_known`, не `_total` — суффикс `_total` зарезервирован за counter'ами).
 
+Семейство `shamir_interner_process_*` — немаркированные процессные gauge,
+читаемые при каждом scrape атомарно из `process_interner_budget().usage()`
+(без меток репозиториев и написаний полей). `_names` и `_logical_bytes` —
+принятые имена и их логические UTF-8 байты; `_resident_bytes` — оценка
+резидентных байтов (две копии плюс 128 Б на запись), только телеметрия, не
+лимит; `_max_names` и `_max_bytes` — настроенные процессные лимиты.
+`shamir_interner_process_rejected_total` — монотонный counter отказов
+добавления по бюджету. Значения публикуются абсолютно: каждый scrape читает
+текущее состояние и выставляет его напрямую (для counter'а — absolute).
+
 Версии, ожидающие GC, уже экспортируются как `shamir_gate_pending_versions` —
 отдельная серия `shamir_gc_pending_versions` не создаётся.
 
@@ -1080,20 +1270,18 @@ intent для алерта — неограниченный рост без но
 
 | Метрика | Тип | Метки | Единицы и смысл | Норма | Что означает отклонение |
 |---|---|---|---|---|---|
-| `shamir_connections_active` | gauge | — | Число соединений, удерживающих guard `ConnLimiter`, даже при лимите `0`. Включает начальный handshake и HTTP-сокеты с guard, но не listener observability. | `0..limit` при конечном лимите; иначе от `0`, по нагрузке. | Устойчивое приближение к конечному лимиту означает риск отказов при новых подключениях. |
+| `shamir_connections_active` | gauge | — | Число соединений, удерживающих guard `ConnLimiter`, даже при лимите `0`. Включает начальный handshake, но не listener observability. | `0..limit` при конечном лимите; иначе от `0`, по нагрузке. | Устойчивое приближение к конечному лимиту означает риск отказов при новых подключениях. |
 | `shamir_connections_limit` | gauge | — | Соединения: единый глобальный лимит для всех listeners, обслуживающих данные; `0` — без ограничения. | Настроенное значение, постоянное в рамках запуска. | Неожиданное значение, в том числе `0`, — повод проверить конфигурацию. |
 | `shamir_connections_rejected_total` | counter | — | Отказы: по одному на неудачную попытку получить guard из-за глобального лимита; отказы по лимиту на IP не входят. Сбрасывается при перезапуске. | Прирост и скорость прироста обычно равны `0`. | Положительный прирост означает, что глобальный лимит уже отсекает подключения. |
 | `shamir_inflight_response_bytes_used` | gauge | — | Зарезервированные байты бюджета ответов, не фактический RSS. `0`, если бюджет не ограничен или не отслеживается. | `0..cap` при конечном бюджете. | Близость к `cap` вместе с устойчивым ожиданием указывает на нехватку бюджета. Возможно временное превышение: небольшое при уточнении резерва либо при резервировании сверх `cap` на пустом бюджете. |
 | `shamir_inflight_response_bytes_cap` | gauge | — | Байты: настроенный предел бюджета ответов; `-1` — бюджет не ограничен или отсутствует. | Настроенное значение, постоянное в рамках запуска. | Неожиданное значение, в том числе `-1`, — повод проверить конфигурацию. |
 | `shamir_response_budget_waiters` | gauge | — | Число одновременных попыток резервирования, перешедших на путь ожидания. Доступность бюджета проверяется повторно; порядок не FIFO. | `0`. | Устойчивое ненулевое значение означает, что запросы регулярно ждут освобождения бюджета. |
-| `shamir_post_auth_rate_limit_rejected_total` | counter | — | Запросы нативного протокола и токенных REST/WS, отклонённые посессионным лимитом частоты после аутентификации. Не включает отказы на входном gate, при аутентификации или по scope/политике. | Прирост и скорость прироста обычно равны `0`. | Положительный прирост означает, что запросы упираются в посессионный лимит. |
+| `shamir_post_auth_rate_limit_rejected_total` | counter | — | Запросы нативного протокола, отклонённые посессионным лимитом частоты после аутентификации. Не включает отказы на входном gate, при аутентификации или по scope/политике. | Прирост и скорость прироста обычно равны `0`. | Положительный прирост означает, что запросы упираются в посессионный лимит. |
 | `shamir_argon2_permits_capacity` | gauge | — | Ёмкость boot-семафора серверного Argon2id-KDF; равна настроенному `argon2_concurrent_max`, без меток, постоянна в рамках запуска. | Настроенное `argon2_concurrent_max`. | Значение ниже ожидаемого — проверить конфигурацию. |
 | `shamir_argon2_permits_available` | gauge | — | Число свободных разрешений boot-семафора на момент scrape; значение может быть неточным на коротком промежутке из-за optimistic acquire и клампинга. | `0..argon2_concurrent_max`. | Устойчивый `0` указывает на давление на capacity. Новые запросы ожидают разрешение только после успешного admission; остальные отклоняются сразу. |
 | `shamir_argon2_busy_refusals_total` | counter | — | Отказы при admission сверх `2 × capacity`, истечение трёхсекундного ожидания разрешения с момента admission, сбои чтения часов и расчёта deadline (включая сбой при получении permit). Один инкремент на отказ. Post-auth отказ получить per-session in-flight slot в Argon2 counter не входит. | Прирост и скорость прироста обычно равны `0`. | Устойчивый рост не обязательно означает давление capacity: тот же счётчик растёт и от сбоя чтения часов либо невозможности вычислить deadline. Сначала проверьте, читаются ли часы на хосте (NTP/виртуализация), и только потом сверяйте admission/permit с конфигурацией и нагрузкой. |
 
 `shamir_sessions_active{db}` не экспортируется: на доступном пути наблюдения сессия не привязана к БД. Глобальная `shamir_active_sessions` не изменилась. `shamir_admission_queue_depth` нет, поскольку общей очереди допуска нет.
-
-
 
 `argon2_concurrent_max` задаёт предел работающих серверных Argon2id derivations при создании пользователей; обычный login (проверка proof) и self-service смена пароля на сервере KDF не запускают. Исключение — первый вход по bootstrap-токену: успешный login под bootstrap-пользователем запускает ротацию credential (`handshake.rs:580-589`; `boot/bootstrap.rs:229-249`), и этот KDF идёт вне гейта. Сначала действует ограниченный admission: одновременно допускаются не более `2 × capacity` задач, включая работающие и ожидающие permit. Превысившие этот предел запросы сразу получают отказ `server_busy` и не отправляются в blocking pool. Билет admission закреплён за blocking-задачей и освобождается после её завершения, даже если запрос отменён. Блокирующий пул при этом общий и не изолирован: при `argon2_concurrent_max` выше 256 собственный backlog гейта (`2 × capacity`) больше дефолтных 512 потоков пула и может занять его целиком, поставив несвязанную блокирующую работу (WAL sync, HTTP-lookup verifier/snapshot — это не вычисление proof) в очередь за задачами деривации. Максимум допущенных задач — `2 048` (capacity `1 024` × 2); сверх него отказ приходит сразу, до blocking pool. Отдельного пула для дериваций нет, и этот предел не настраивается.
 
@@ -1101,7 +1289,7 @@ intent для алерта — неограниченный рост без но
 
 Разность `capacity` − `available` — оценка числа работающих дериваций, а не точное число держателей разрешений. Счётчик учитывает отказы, а не доставленные ответы. Тот же код `server_busy` возвращается при исчерпании посессионных слотов запросов после аутентификации, но такой отказ не увеличивает счётчик Argon2.
 
-Флаг `retryable` в SDK TypeScript и Node.js лишь классифицирует ошибку. SDK не повторяют запросы автоматически, и этот флаг не делает безопасным повтор смешанного батча.
+Флаг `retryable` в SDK TypeScript и Node.js лишь классифицирует ошибку. SDK не повторяют запросы по нему, и этот флаг не делает безопасным повтор смешанного батча. Единственный автоматический повтор — один раз после `dictionary_mismatch`, когда сервер ничего не выполнил.
 
 Известные ограничения (ни одно не обходит гейт):
 
@@ -1120,7 +1308,7 @@ intent для алерта — неограниченный рост без но
 
 Если создание было отклонено до записи, повторите после паузы только обычный нетранзакционный `CreateScramUser`, не весь батч. Стабильный код теперь и есть ответ гейта, но он не обещает, что повтор пройдёт: `server_busy` утверждает занятость, а не успех, и клиент не может вывести из кода ничего сверх того, что код сам утверждает.
 
-Отказы native auth-init в синхронном handshake уже учитывает `auth_attempts_total{result="rate_limited"}`, а отказы входного токенного gate по частоте — `shamir_token_auth_total{channel,result="rate_limited"}`; дублирующих счётчиков нет. `shamir_token_request_denied_total{endpoint}` учитывает отказы по scope/политике, а не посессионный лимит частоты после аутентификации.
+Отказы native auth-init в синхронном handshake уже учитывает `auth_attempts_total{result="rate_limited"}`; дублирующих счётчиков нет.
 
 `process_*` опрашиваются каждые 5 секунд (crate `metrics-process`).
 
@@ -1263,7 +1451,12 @@ security: {
 ```
 
 * Default: 10 tokens/sec per subnet.
-* Warmup: ÷4 в первые 60 секунд после boot (spec §8.6).
+* Warmup: ÷4 в первые 60 секунд после boot (spec §8.6); деление целочисленное,
+  запас равен одной секунде: при значении по умолчанию это 2 входа сразу и
+  2 в секунду на всю подсеть (все клиенты за одним NAT).
+* Отказ молчаливый: соединение закрывается до первого кадра, клиент сообщает о
+  закрытии до challenge (оболочка — `connection_failed`); в аудите и в
+  `auth_attempts_total` — `rate_limited`.
 * GC: idle buckets удаляются через 5 минут.
 * Persistence: `RateLimitSnapshotSink` — durable rehydration при restart.
 
@@ -1345,39 +1538,10 @@ Audit-лог в audit-line-формате с HMAC-chain (каждая запис
 и при пустом (или отсутствующем) активном файле оставьте новейший архив. Ключ и оба якорных
 хранилища (`audit_checkpoint` и `server_meta`) нельзя редактировать или удалять.
 
-Правила offline CLI (`token list`, `token create` и другие offline token-команды): каждая
-сначала захватывает блокировку `data_dir`; при занятой блокировке (живой сервер
-или другой CLI) команда отказывает немедленно, а ошибка
-доступа к каталогу (permission) сообщается отдельно, не как «требуется остановленный
-сервер». Секретный файл вывода создаёт только `token create`, и он отвергает `--out-file`,
-который разрешается в `audit.log`, в любой из его архивов или в путь, первый компонент
-которого внутри `data_dir` начинается с `audit.log`; префикс `audit.log` сопоставляется
-без учёта регистра ASCII (зарезервированы и варианты вроде `Audit.log`). Отказ происходит
-**до** создания файла: в файл вывода и в аудит ничего не записывается (при захвате
-блокировки может обновиться PID в файле блокировки). Проверка опирается прежде всего на
-идентичность каталога: каталог назначения сравнивается с `data_dir` по паре «устройство и
-inode» (на Windows — по серийному номеру тома и идентификатору файла), поэтому псевдоним
-каталога через bind-mount распознаётся и отвергается; сравнение компонентов пути остаётся
-только резервным вариантом, когда идентичность недоступна. Защиты от одновременных
-изменений каталога (состояние гонки с другим процессом) она не обещает. Захват блокировки при необходимости создаёт сам `data_dir` и файл
-блокировки. Файл диагностического лога проверяется отдельно: если он лежит непосредственно
-в `data_dir` и его имя зарезервировано (`audit.log` или `audit.log.<цифры>`, без учёта
-регистра ASCII), сервер **отказывается запускаться** с типизированной ошибкой — и в обычном
-режиме, и при запуске как служба Windows; offline-команды файловый sink вообще не открывают,
-поэтому такой файл не создают и не проверяют.
+Оставшиеся offline-команды захватывают блокировку `data_dir` и при занятой блокировке отказывают немедленно.
 
-Если `token create` отказывает со ссылкой на аудит — событие аудита не записано либо
-контрольная точка не может заверить журнал, — запись токена уже существует и действует, но
-секрет так и не был выдан: команда не доставляет секрет ни в stdout, ни в файл. В сообщении
-указан id токена: оператор должен выполнить `token revoke <id>`, и эта команда работает
-offline под той же блокировкой обслуживания. Созданный файл вывода команда удаляет, если
-может подтвердить его идентичность; на файловой системе без идентичности файла (например,
-FAT/exFAT) пустой файл вывода может остаться, но секрета в нём нет. Использовать токен не
-может никто: секрет не был записан никуда, а в хранилище остаётся только
-`mac = HMAC(key, id, secret)`, из которого секрет не восстановить.
-
-Покрытие (состояние реализации): durable-записи пишут события аутентификации рукопожатия и возобновления `shamir-sync`, создание и отзыв токенов сервисом токенов (включая user-wide) и агрегированные ошибки HTTP-аутентификации; отказы операций отмены `cancel_request`, `cancel_tx` и `cancel_cursor_admin` (исходы `AlreadyCommitting` и `NotCancellable`) и каждая успешная отмена чужой работы (`cancel_tx` и `cancel_cursor_admin`) аудируются по принципу
-«лучшее из возможного»: при заполненной очереди запись может быть пропущена, а в деталях только целевой дескриптор или id и исход. `alter_repo` аудируется как успешное событие (`result="ok"`, `repo_audit.rs`), а не как отказ. Полное покрытие DDL и ACL-изменений **не** заявляется — для части таких операций durable-следа пока нет; приведённый список не является исчерпывающим обещанием.
+Покрытие (состояние реализации): durable-записи пишут события аутентификации рукопожатия и возобновления `shamir-sync`; отказы операций отмены `cancel_request`, `cancel_tx` и `cancel_cursor_admin` (исходы `AlreadyCommitting` и `NotCancellable`) и каждая успешная отмена чужой работы (`cancel_tx` и `cancel_cursor_admin`) аудируются по принципу
+«лучшее из возможного»: при заполненной очереди запись может быть пропущена, а в деталях только целевой дескриптор или id и исход. `GetRecord`, отказы создания курсора и получения страницы курсора также записываются как события класса Security: только имена базы, репозитория и таблицы, операция и код исхода; ключи, значения, фильтры и секреты не записываются. Очередь ограничивает один принципал максимум 32 одновременно ожидающими задачами из общей ёмкости 256; отдельный счётчик имени не позволяет чужому потоку занять его долю. Это предел ожидающей нагрузки, не временное окно и не гарантия записи при заполнении очереди. Для отказов чтения действует объединение по принципалу и ключу (operation, db, repo, table, outcome): одинаковый ключ одного принципала использует окно 3 секунды; первая запись попадает в журнал, повторы увеличивают счётчик, а первое событие после окна содержит repeated: n. Разные принципалы независимы. Неудачный приём в audit queue оставляет состояние объединения без изменений. На принципал хранится максимум 64 ключа; LRU-вытеснение позволяет вытесненному ключу повторно записаться до окончания исходного окна. Всего хранится не более 256 принципалов с LRU-вытеснением, поэтому циклы уникальных ключей или принципалов могут повторно создавать записи. Конкуренция за состояние одного принципала не блокирует другие; неудача неблокирующего доступа может направить событие прямо в ограниченную очередь без изменения состояния, а очередь может отклонить его. Успешное чтение не создаёт событий отказа; пакетное чтение пока не покрыто. alter_repo аудируется как успешное событие result=ok, а не как отказ; полное покрытие DDL и ACL-изменений не заявляется.
 
 **Счётчик отброшенных отказов `cancel_request` — это отказы и потери в этом процессе, а не «записи, пропавшие с диска».** Он увеличивается на каждый отказ в приёме задачи аудита (очередь заполнена, приём закрыт, ожидающая задача сброшена при остановке) и на каждый отказ самой записи, а не на расхождение между ответом клиенту и содержимым `audit.log`. Ответ на `cancel_request` корректен независимо от того, попал ли отказ в аудит, и повторная запись не выполняется. Число отброшенных — диагностика давления на очередь и на диск, а не обещание полноты аудита. Кроме общего предела очереди в 256 задач действует доля одного принципала — 32 задачи (восьмая часть общего предела). Это потолок, а не резерв: он не даёт одному имени занять все 256 слотов в одиночку, но не гарантирует конкретным восьми принципалам по полной доле, если очередь уже занята другими именами. Доля считается точно по имени пользователя: у каждого имени свой счётчик, имена никогда не делят один счётчик. Если обе квоты свободны, но другой submitter удерживает spawn-gate реестра, событие аудита немедленно отбрасывается — caller не ждёт завершения этого отказа. Конкуренция за map-bucket обрабатывается ограниченными неблокирующими повторами `try_entry`, а не синхронным ожиданием писателя bucket. Отказанный admission не публикует счётчик принципала: он принадлежит первой принятой задаче аудита и удаляется, когда её число возвращается к нулю. Освобождение при уничтожении задачи — блокирующий доступ к bucket на audit worker, а при остановке runtime может выполняться на submitter. Запись в реестре создаётся только после успешного резервирования общего слота, поэтому каждая опубликованная запись удерживает живой слот, а превышения предела 256 нет. На пути ответа нет ожидания записи аудита, гейта персистентности или сброса; резервирование выполняется под коротким мьютексом spawn-gate. Обновление счётчика (операции записи `scc`) и короткий замок реестра задач при постановке могут кратко ждать другой отказ, который их удерживает. Отказ, не нашедший свободного места по доле, учитывается как отброшенный ровно так же, как отказ при заполненной общей очереди.
 
@@ -1398,7 +1562,7 @@ FAT/exFAT) пустой файл вывода может остаться, но 
 и файлах ротации сохранённым ключом, а также непрерывность номеров и HMAC-связей.
 Запись продолжается с проверенного хвоста (следующий номер — номер последней
 записи плюс один, предыдущий HMAC — её HMAC), а не с контрольной точки.
-Проверки при запуске и в offline CLI (`token list`/`token create`) — одни и те
+Проверки при запуске и в offline CLI — одни и те
 же, общая процедура восстановления; при любой ошибке CLI отказывается
 продолжать. Файлы ротации — это имена ровно вида `audit.log.` плюс 20
 ASCII-десятичных цифр; любой другой файл с этим префиксом игнорируется
@@ -1504,6 +1668,8 @@ shamir-server --config db.ktav backup --to /backup/shamir
 # 3) Перезапустить сервер
 ```
 
+Запущенный от root, `backup` работает как учётная запись службы, и `<to>` должен быть ей доступен на запись (см. «Офлайн-команды, запущенные от root или Administrator»).
+
 Offline-команда рекурсивно копирует `data_dir` (хранилище, WAL, реестры
 таблиц, audit-лог и его ротации, TLS PEM) в каталог
 `<to>/YYYYMMDD_HHMMSS/`, исключая производные данные (`cache/`); существующий целевой каталог перезаписываться
@@ -1524,6 +1690,10 @@ Offline-команда рекурсивно копирует `data_dir` (хра�
   `online_backup_follower_read_only`; `BackupStatus` на follower разрешён.
 - **Одна копия за раз** на сервер (in-process permit; второй `StartBackup`
   получает отказ).
+- **Schema-миграции и копия исключают друг друга целиком**: пока копия идёт,
+  `apply` получает `tx_conflict`; копия, запущенная во время миграции, ждёт её
+  конца в стадии `Preparing`, не дольше 600 с (см. «A migration and an online
+  backup»).
 - Операция node-local: копируется локальный `data_dir` этого узла.
 
 Процедура через типизированный клиент и builder (только builder, без сырого
@@ -1616,6 +1786,10 @@ restore он именуется в отчёте только если его с�
 durable-удаляется из staged-каталога и репозиторий попадает в список
 исключённых. Если строки в копии нет, репозиторий в снимке и в отчёте
 просто отсутствует.
+
+`repos_in_snapshot` и `repos_created_during` считают один и тот же набор:
+репозитории с файлами и живым экземпляром. Репозитории в памяти не входят ни в
+одно из чисел.
 
 **Lock-файлы в снимке.** Online-снимок не содержит `.shamir.lock`
 (maintenance-lock сервера) и вложенных Fjall-артефактов `lock` — это
@@ -1947,7 +2121,8 @@ backup: {
 
 `last_error` планового прогона не содержит ни путей, ни текста ОС: это `<стадия>: <причина>`
 (`OnlineBackupError::stage_and_reason`). Стадии — `preparing`, `captured`, `copying`, `sealing`,
-`verifying`, `done` и `failed`; причины — `busy`, `cancelled`, `port-failed`, `manifest-failed`,
+`verifying`, `done` и `failed`; причины — `busy`, `cancelled`, `port-failed`, `changes-running`,
+`rename-unfinished`, `manifest-failed`,
 `verify-failed`, `recopy-cap-exceeded`, `io-<kind>`, `destination-io-<kind>` (ошибка подготовки или
 публикации каталога назначения), `copy-cancelled`, `copy-io-<kind>` (ошибка
 чтения источника, в том числе отказ перечисления каталога аудита),
@@ -1995,6 +2170,46 @@ backup: {
 отметить остановку как нештатную, но работник и блокировка каталога данных дожидаются уже после дедлайна,
 и сервер принудительно не завершается; принудительное убийство процесса оператором может оставить
 недописанную или частично удалённую копию. При внешнем дедлайне ранние этапы разделяют фиксированную границу `outer deadline − LATE_RESERVE` (1 с): тайм-аут раннего этапа записывается в отчёт и дренаж переходит дальше, но сам по себе не запускает очистку, которая ещё не начиналась. Каждый поздний WAIT заканчивается на более раннем из `stage start + cap` и `outer deadline − reserve`: для присоединения задачи метаданных cap равен 5 с, reserve — 500 ms; для освобождения хранилищ cap равен 10 с, reserve — 250 ms. Это ограничивает только ожидания (bounded waits), синхронная работа не прерывается cutoff. Истечение ожидания прекращает только ожидание — задача стадии может продолжить работу, она не останавливается ровно у резерва.
+
+**Если истекло одно из ожиданий самого владельца остановки (фоновая копия, workers мутаций, дренаж
+онлайн-экспорта, reaper, хвосты релизов или реестр фоновых задач).** После дедлайна владелец остановки (`ShutdownOwner::drain`)
+ждёт фоновую копию ещё раз с щедрой границей — 120 с (`BACKUP_JOIN_FALLBACK_TIMEOUT`: 4× внешний дедлайн 30 с
+и 2× дренаж экспорта 60 с), остальные стадии — своими константами. Если ЛЮБОЕ из этих ожиданий истекает,
+отчёт получает запись с фиксированным префиксом `shutdown owner wait expired (` с именем стадии (например
+`scheduled backup worker join`), текст прямо говорит, что блокировка каталога данных УДЕРЖИВАЕТСЯ до выхода
+процесса (`KEPT until the process exits`), и код возврата остаётся штатным для нештатного отчёта **70**:
+блокировка не отдаётся другому процессу поверх ещё работающей стадии. Оператору: проверить, не идёт ли ещё
+резервное копирование или экспорт (процесс/журнал), дождаться либо перезапустить сервер — файл блокировки
+освобождает ядро при завершении процесса, поэтому повторный запуск в тот же `data_dir` возможен только после
+его смерти. Чистый дренаж по-прежнему освобождает блокировку как раньше.
+
+**Как владелец остановки связан с inline-фазой и что НЕ является отменой.**
+Владелец остановки (`ShutdownOwner`) стартует СРАЗУ после inline-фазы
+ограниченного teardown — не только после того, как внешний дедлайн истёк:
+на чистой остановке он лишь довершает то, что inline-фаза уже сделала.
+Bounded runtime shutdown — это НЕ отмена выполняемой работы: он ограничивает
+только ожидания; синхронная работа (системный вызов, блокирующая задача в
+пуле) не прерывается и продолжается после истечения границы. ОС освобождает
+САМУ advisory-блокировку каталога данных при завершении процесса, но ФАЙЛ
+блокировки (`.shamir.lock`) остаётся на диске — его никто не удаляет и не
+«разблокирует», повторный запуск возможен только после смерти процесса,
+державшего дескриптор. Наконец, 120-секундное ожидание владельца покрывает
+ПЛАНОВЫЙ запуск резервного копирования (его финальную очистку и публикацию
+манифеста); ручной (админский) запуск дожидается тем же образом через реестр
+фоновых задач.
+
+**Реестр фоновых задач.** Работа, которую запрос может пережить (деривация
+пароля, поток online-копии — ручной и плановый, запись каталога пользователей,
+освобождение record-блокировок транзакции, удаление закрытого курсора),
+учитывается в реестре до окончания самой задачи, а не ожидающего её запроса.
+С началом остановки новые задачи не принимаются (клиент получает
+`server_busy`, `StartBackup` отказывает), идущая копия сначала отменяется,
+затем дожидается. Ожидание укладывается в общий дедлайн (не более 15 с внутри
+него), после дедлайна владелец ждёт ещё раз, до 120 с. Если задача не
+кончилась, отчёт нечистый, блокировка каталога данных удерживается, а в отчёте
+есть строка `background jobs still running after …:` с видами и числом задач,
+без имён пользователей и секретов. Репозиторный flush это не отменяет: эти
+задачи в репозитории не пишут.
 
 Удаление снимков запускается только после успешной плановой копии. При этом начальный проход, уже после
 проверки и пометки новой копии, может убрать подходящий аварийный staging-файл из корня; отказ позже не
@@ -2204,7 +2419,7 @@ tar-архиву каталога); никогда не редактируйте
   запускать внешним планировщиком без остановки сервера; остановка
   нужна только offline-CLI-команде `backup --to`. Пример обёртки для systemd: один `.service` с
   `ExecStartPre=systemctl stop shamir-server`,
-  `ExecStart=shamir-server ... backup --to ...`,
+  `ExecStart=shamir-server ... backup --to ...` (каталог `--to` доступен на запись учётной записи службы),
   `ExecStopPost=systemctl start shamir-server`; либо wrapper-скрипт
   `stop → backup → restart`. Наивный cron, запускающий `backup --to` против
   ещё живого сервера, получит отказ — так и задумано.
@@ -2213,7 +2428,35 @@ tar-архиву каталога); никогда не редактируйте
 — только при остановленном сервере (проверяется блокировка `data_dir`;
 `--force` её пропускает). Команда сверяет `manifest.json` (sha256 каждого
 файла), атомарно подменяет `data_dir` (прежний сохраняется как
-`.pre_restore_backup_<timestamp>`) и инвалидирует все resumption-тикеты.
+`.pre_restore_backup_<timestamp>`) и завершает прежние сессии.
+Все восстановленные учётные записи попадают в карантин: ключ или пароль,
+отозванный после снимка, не должен вернуться вместе с ним. Пароли и ключи из
+снимка **не заработают снова**. До запуска сервера снимите карантин с каждой
+проверенной записи:
+`shamir-server --config db.ktav release-quarantine --user <имя> --actor <кто снял>`.
+
+- Команда требует **новый пароль** (не короче 12 символов): на терминале —
+  скрытый ввод дважды, иначе одна строка со стандартного ввода. Аргументом
+  командной строки пароль не передаётся.
+- Одной атомарной записью ставится новый пароль, включается вход по паролю (в
+  том числе у записи, которая входила только по ключу), снимается карантин и
+  отзываются ключи. Прерванная команда оставляет запись в карантине.
+- **Ключи нужно зарегистрировать заново** после входа с новым паролем. В списке
+  они видны как отозванные и не занимают лимит в восемь ключей.
+- Запись неиспользованного bootstrap-токена этого пользователя, вернувшаяся из
+  снимка, удаляется: иначе следующий запуск сервера заменил бы новый пароль
+  случайным.
+- Отключённая (`disabled`) импортированная запись остаётся отключённой.
+
+**Запись `restore` в аудите сервера.** После подмены каталога restore добавляет в восстановленный `audit.log` событие `restore` (transport `offline`; в details — имя снимка, число файлов и учётных записей в карантине), продолжая цепочку снимка. Если в снимке лога ещё не было и якоря это подтверждают, цепочка начинается с этой записи. Восстановление при этом не отменяется и не блокируется: когда записать нельзя, команда завершается успешно и пишет в stderr `warning: the restore is not in the server audit log: …`.
+
+- В снимке нет `server_meta/`: нет ключа цепочки.
+- Лог в снимке повреждён, обрезан или отсутствует, хотя якоря указывают на записи: лог остаётся таким, каким был в снимке. Сервер с таким логом не запустится; порядок действий — в разделе про восстановление аудита.
+- Формат восстановленных данных старее этого бинарника: запись откладывается в файл `.shamir_restore_audit` в `data_dir`, и её добавляет `format-migrate` или первый запуск сервера.
+
+Liveness-проверка открывает файлы блокировок только для чтения, не проходит по ссылке, не ждёт на FIFO и принимает лишь обычный файл; иначе restore отказывает до подмены. Так же открывает их `backup`.
+
+Снятие пишется в аудит ключей и в аудит сервера (`release_quarantine`): сначала запись о намерении (`result: intent`), после снятия — `ok`. Если процесс умер между ними, в логе остаётся намерение без результата: проверьте учётную запись и повторите команду. Остальные записи войти не смогут.
 Копирование в staging привязано к тому, что проверила верификация: каждый
 файл читается один раз с открытого дескриптора источника и хешируется в том
 же проходе, в котором записывается, и до подсчёта скопированным сверяется с
@@ -2221,12 +2464,10 @@ tar-архиву каталога); никогда не редактируйте
 перечисляет (кроме служебных файлов формата), отвергается; скопированный
 корневой `manifest.json` сверяется по sha256 с теми байтами, которые
 потребила проверка. Файл, подменённый или добавленный между проверкой и
-копированием, отказывает restore до подмены `data_dir`; несовпадение
-называется своим именем (файл есть, но отличается от манифеста), а не
-«файл отсутствует». Имя файла, не являющееся корректным Unicode, при restore
-отвергается (оно не может совпасть с записью манифеста). Не закрыто: подмена родительского каталога между обходом
-и открытием файла (нужен примитив уровня `openat`, которого в коде нет),
-поэтому держи снимок в каталоге, в который пишет только оператор.
+копированием, отказывает restore до подмены `data_dir`. Сообщение называет вид
+отказа (отличается от манифеста, не перечислен в нём, не обычный файл), но не
+имя, размер и хеш отвергнутого файла. Имя файла, не являющееся корректным Unicode, при restore
+отвергается (оно не может совпасть с записью манифеста). До начала публикации отказ оставляет live `data_dir` байт-в-байт неизменным для production read-only lock probe; callback probe, переданный вызывающим sync API, может сам записать туда. Production probe проверяет только `.shamir.lock`, `server_meta/lock` и `shamir_db_meta.redb/lock` и не открывает live `server_meta`, не обновляет `last_started_at`; `--force` пропускает проверку liveness, но не staged catalogue scan. Ошибки swap `SwapFailedRollbackSucceeded` и `SwapPartialFailure` возникают отдельно, после начала подмены, и последний вариант может оставить путь `data_dir` отсутствующим.
 Счётчики lockout не сбрасываются. Не восстанавливай простым `cp -r`: так
 пропускаются проверка манифеста и инвалидация тикетов. Известное ограничение
 копирования: на регистронезависимой файловой системе Windows два имени
@@ -2235,6 +2476,24 @@ tar-архиву каталога); никогда не редактируйте
 
 **Проверка целостности.** `shamir-server --config db.ktav doctor [--apply]`
 (offline) — диагностика индексов и счётчиков, с `--apply` — перестройка.
+
+**Репозиторий без базы.** Если в каталоге есть репозиторий, а записи его базы
+нет, сервер стартует, пишет ошибку с именами и такой репозиторий не открывает.
+Создать базу с этим именем или переименовать в него нельзя: репозитории не
+должны достаться новому владельцу. `doctor` перечисляет их, а
+`doctor --db <имя> --apply` восстанавливает запись базы с владельцем `System`;
+после старта репозитории открыты суперпользователю, ненужную базу удаляет
+`DROP DATABASE`. Online-копия, снятая до восстановления, строк таких
+репозиториев не содержит и перечисляет их среди исключённых.
+
+**Прерванное переименование.** `RENAME DATABASE` и `RENAME REPO`, оборванные
+падением или ошибкой записи каталога, доделываются при старте, а ничего не
+изменившие забываются. Пока это не удалось, создание и удаление баз,
+репозиториев и таблиц, следующие переименования и установка seed отказываются
+(`tx_conflict`), а online backup падает с `preparing: rename-unfinished`.
+Переименование или удаление, принятое сервером, выполняется до конца, даже если
+соединение клиента за это время закрылось. Привязки валидаторов и имена
+валидаторов схем переходят вместе с таблицей, репозиторием и базой.
 
 ### Durability (fsync) гарантии backup/restore (F-12, #802)
 
@@ -2414,22 +2673,32 @@ CI копирует эту фикстуру, проверяет штамп, за
 named-MessagePack стриме с контрольными суммами. Это плоскость для переноса
 между машинами и для fallback «старый бинарник export → новый бинарник import»,
 когда in-place format migration невозможна. История, удалённые записи,
-replication-конфигурация (`profiles`/`publications`/`subscriptions`), токены и
+replication-конфигурация (`profiles`/`publications`/`subscriptions`) и
 секреты в дамп не попадают никогда; импортированная база получает новую,
 независимую lineage.
 
-**Stored shapes, не исходные типы.** Storage codec сохраняет `Dec`/`Big` как
-строки и `Set` как список, поэтому дамп фиксирует то, что реально хранится:
-сохранённая строка возвращается как `str`, сохранённый список — как `list`
-(рекурсивно внутри вложенных map/list). Round trip байт-в-байт воспроизводит
-сохранённые байты; `Dec`/`Big` приходят обратно как `str`, `Set` — как `list`.
+**Stored shapes, не исходные типы.** Целое больше `i64::MAX` (до `u64::MAX`)
+хранится числом и выгружается с тегом `big`. `Dec` и прочие `Big` Storage codec
+сохраняет как строки, а `Set` как список, поэтому дамп фиксирует то, что реально
+хранится: сохранённая строка возвращается как `str`, сохранённый список — как
+`list` (рекурсивно внутри вложенных map/list). Round trip байт-в-байт
+воспроизводит сохранённые байты; `Dec` приходит обратно как `str`, `Set` — как
+`list`.
 Импорт принимает все теги value envelope (`dec`, `big`, `set` включительно),
 поэтому будущий экспортёр с явной типизацией не потребует изменений импорта.
 
-**TTL.** Per-table `buffer.ttl_ms` — это настройка memory buffer'а, а не
-срок жизни записи: длительность переносится verbatim в конфигурации таблицы,
-содержимое buffer'а пересоздаётся при импорте. Per-record expiry в системе нет,
-сроки не переводятся и записи как «истёкшие» не отбрасываются.
+**Конфигурация буфера.** Сохранённая конфигурация буфера таблицы переносится
+целиком: `ttl_ms`, `max_bytes`, `max_entries`, `flush_interval_ms`,
+`flush_batch_size`; у таблицы без неё на цели конфигурации тоже нет. Содержимое
+буфера пересоздаётся при импорте. `ttl_ms` — настройка буфера, а не срок жизни
+записи: per-record expiry в системе нет, сроки не переводятся и записи как
+«истёкшие» не отбрасываются. Поле `buffer_settings` появляется в дампе, только
+когда одного `ttl_ms` недостаточно; дамп без него читают и прежние версии.
+
+**Retention.** Политика хранения истории таблицы переносится в её конфигурации и
+задаётся на цели до загрузки записей; у таблицы без заданной политики поля в
+дампе нет. Сами версии истории не переносятся. Физический backup и restore
+сохраняют и политику, и историю.
 
 ### logical-export
 
@@ -2491,7 +2760,7 @@ join'ится, а не отсоединяется; до публикации э�
 ### Security: идентичности и ACL
 
 В дамп попадают только логические имена владельцев и их kind, никогда —
-учётные данные: salt/stored/server key/KDF-параметры, токены, ticket-счётчики,
+учётные данные: salt/stored/server key/KDF-параметры, ticket-счётчики,
 roles, superuser/replicator-состояние и user ID не экспортируются. Импортированные
 identity создаются **disabled и passwordless** (`insert_disabled_import`):
 авторизация для них закрыта, как для неизвестного пользователя, но имя
@@ -2501,6 +2770,35 @@ identity создаются **disabled и passwordless** (`insert_disabled_impor
 экспортированных identity, — типизированный отказ, никогда молчаливый `System`
 grant. Уже существующие chown/chgrp работают с импортированными владельцами как
 обычно.
+
+### Настройки доступа: что переносится
+
+Переносятся, восстанавливаются, проверяются после загрузки и перечисляются в
+итоговой строке `logical-import` (`access settings [...]`):
+
+* владелец и mode базы, каждого repository и каждой таблицы из области дампа;
+* записи `root://`, `fn://` и `compiler://`, изменённые через
+  `chmod`/`chown`/`chgrp` (для `root://` на проводе ссылки нет: запись появляется
+  только через встраиваемый API). Они серверные и входят в дамп любой базы, в том
+  числе суженный `--repo`/`--table`; нетронутые записи не переносятся, действуют
+  значения по умолчанию.
+
+Настройка, которую нельзя восстановить как есть (группа, `root://` с владельцем
+без бита execute, mode больше `7777`, повтор записи), — отказ импорта в preflight,
+до любой записи на диск. Экспорт отказывает на сохранённой записи `activity://`
+и на любой другой настройке доступа, для которой нет переноса.
+
+Не переносится намеренно (каждый экспорт перечисляет это в своём логе строкой
+`logical-export not exported by design: ...`): учётные данные, роли и
+superuser-флаги (владельцы идут как disabled identity, остальные пользователи не
+идут вовсе), replication profiles/publications/subscriptions, история записей,
+время создания и identity базы, счётчик id групп. Журнал миграций схемы:
+live-экспорт отказывает, офлайн-экспорт не переносит его и пишет об этом в лог.
+
+Импортируйте той же или более новой версией: более ранняя не восстанавливает
+`root://` и mode (всё создаётся как `0700`) и отклоняет дамп с `fn://`,
+`compiler://`, политикой retention таблицы или `buffer_settings`. Повторный `logical-import` в каталог, опубликованный такой
+версией, отклоняется как не совпадающий с артефактом.
 
 ### Шифрование дампа и онлайн-экспорта своими средствами
 
@@ -2544,12 +2842,16 @@ Fail-closed: неподдерживаемое содержимое вызыва�
   ссылается: анализ замыкания ссылок — будущая работа.
 * **Группы** — group identities, membership, group ACL и расширенные grants —
   будущая работа; group-метаданные в repository/table/ACL-элементах — отказ.
+* **Неизвестные настройки доступа** (в том числе `activity://`) — отказ.
 * **Guest modules** — `--include-artifacts` всегда отказ; артефакт с
   guest-artifact scope на импорте отклоняется.
 * Также отказываются: in-memory/hybrid repositories, non-default durability
-  overrides, non-default buffer sizing/flusher (кроме `ttl_ms`), quarantined
+  overrides, quarantined
   (`resync_required`) и rename-in-doubt repositories, application-schema
   version в заголовке артефакта, required features, unknown поля каталога.
+* Импорт отклоняет raw key, повторяющий ключ предыдущей записи той же таблицы.
+* Импорт также отклоняет ключи, не строго возрастающие внутри одной таблицы:
+  порядок является частью канонического формата дампа.
 
 ### Ограничения и бюджеты
 
@@ -2651,7 +2953,8 @@ owner-private каталогу артефактов:
 Отказ «не там» зависит от того, установлен ли сервис задания при загрузке.
 На сервере **без настроенного корня** `security.export_root` сервиса нет
 вовсе, и все три операции отказывают одним стабильным кодом
-`online_export_not_configured` (конфигурация клиенту не раскрывается).
+`online_export_not_configured` (конфигурация клиенту не раскрывается; по
+проводу это код `unsupported_operation`).
 При настроенном корне корректный `StartExport` от SCRAM-суперпользователя
 возвращает `online_export_unavailable` в режиме только для чтения, при
 включённых экспериментальных миграциях хранилища или если транспорт не
@@ -2740,7 +3043,7 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 || Код | Когда |
 ||---|---|
 || `permission_denied` | Не SCRAM-сессия или не суперюзер (проверяется до всего остального). |
-|| `online_export_not_configured` | Экспортный корень не настроен. |
+|| `online_export_not_configured` | Экспортный корень не настроен (по проводу — `unsupported_operation`). |
 || `online_export_invalid_form` | Не standalone/нетранзакционный/одно-операционный батч или несовпадение `database` с конвертом. |
 || `online_export_already_running` | На сервере уже живёт задание (любой владелец), уже поднят freeze intent или другой старт ещё в фазе подготовки (слот подготовки занят до резервации задания в реестре). |
 || `export_scope_denied` | Текущее состояние каталога не подтверждает суперюзера или включённый объект не прошёл Read/Manage ACL. |
@@ -2759,8 +3062,12 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 К онлайн-заданию применяются перечисленные выше ограничения формата, в том
 числе отказ для функций и их исходников. Дополнительно live-экспорт явно
 отклоняет **любую строку журнала миграций схемы на всём сервере**, даже вне
-выбранной базы, и сохранённые `fn_namespace_meta`. Офлайн-экспорт может записать
-`fn_namespace_meta`, но неизменённый импортёр пока отклоняет такой дамп.
+выбранной базы. Изменённые `root://`, `fn://` и `compiler://` переносят и live-,
+и офлайн-экспорт (см. «Настройки доступа: что переносится»). Права на эти три
+записи даёт само требование суперюзера: ужесточение корня или `fn://` не делает
+базу неэкспортируемой. На базе, repository и таблицах области Read/Manage
+проверяются по ACL: объект, переданный через `chown` другому пользователю,
+даёт `export_scope_denied`; используйте офлайн-экспорт.
 Режима data-only нет; импорт только офлайн в новый или пустой каталог,
 без слияния или перезаписи.
 
@@ -2859,6 +3166,124 @@ scrape_configs:
 * **Logging — non-blocking.** Никогда не блокирует горячий путь. Overflow
   — lossy (лучше потерять лог, чем запрос).
 
+## Schema rules: what is stored
+
+A rule is stored as it was sent, or refused with `bad_schema` before anything
+changes. This holds for `set_table_schema`, `add_schema_rule`, the `schema` of
+`create_table`, every client and the shell. What the server accepts, it
+enforces; a rule it could not enforce is refused. The message names the field
+and the constraint; over the network only the `Validation` fault code arrives.
+
+A constraint is accepted on these types only (`required`, `nullable` and
+`default` on every type):
+
+| Constraint | Types |
+|---|---|
+| `min`, `max` | `int`, `f64`, `any` |
+| `len`, `min_len`, `max_len` | `string`, `list`, `map`, `set`, `any` |
+| `unsigned`, `auto_now`, `auto_now_add` | `int`, `any` |
+| `array_of` | `list` |
+| `format` (`email`, `url`, `uuid`, `date`) | `string`, `any` |
+| `compare` | `string`, `int`, `f64`, `bool`, `any` |
+| `one_of`, `scalar`, `unique`, `foreign_key` | every type but `null` |
+
+* A path, nested ones too, takes the constraints of its `type`. A union of types
+  has no form: use `any`. Under `any` a constraint judges the values of its kind:
+  `min` / `max` numbers (big integers included), lengths strings and containers,
+  `unsigned` integers. `format` refuses every value that is not a string.
+* A string has `min_len` / `max_len`; `min` / `max` on it are refused.
+* `scalar` calls a registered function per write; an unknown name refuses every
+  value.
+* `compare` refuses a value it cannot order against the other field: another
+  kind, a list or a map. An absent field is not compared.
+* The types `dec` and `set`, also as `array_of`, are refused: a record holds
+  neither (a decimal is stored as a string, a set as a list), so such a rule
+  could only refuse every value but null. Keep a decimal as a string or as a
+  scaled `int`, a set as a `list`.
+
+* `one_of` takes literals: null, booleans, integers up to `u64`, floats,
+  strings, binary, lists and maps, nested freely. A map member is compared key
+  by key, and its keys are field names: on the wire their field ids, in
+  `shamir-client-ts` (`oneOf([{ kind: 'a' }])`) and the shell
+  (`"one_of": [{"kind": "a"}]`) names. `shamir-client-ts` refuses a `Date`,
+  `Map` or `Set`.
+* `one_of: []` is refused: omit `one_of` to allow any value.
+* `default` takes a literal (no map), or `$fn` naming a built-in function, with
+  its number of arguments, over scalar literals or other such calls. `$param`
+  (a parameter lives in one request), `$expr` (not evaluated on a write),
+  `$ref`, `$query`, `$cond` and a list holding an expression are refused.
+  A default applies to a top-level field.
+* `min` and `max` are signed 64-bit integers or floats, not NaN. A bound holds
+  whether the value is an integer or a float.
+* `compare.other` and `foreign_key.ref_field` name fields of the repository.
+
+**Rules stored by an earlier version.** A map member of `one_of` was stored as
+null, and a `default` without a stored form was dropped. The server does not
+change stored rules. At start it logs a warning naming the table and the field
+for every rule whose `one_of` holds null, and for every rule with a constraint,
+`one_of` or `default` it would refuse now, with the reason. Such a rule keeps
+working as before: a constraint that did not fit its type stays without effect,
+an empty `one_of` allows any value, a `$param` or `$expr` default is not applied.
+Two things are judged now that were skipped before: bounds on a big integer in
+an `any` field, and `compare` where either value is a big integer, a list or a
+map (except on a `list`, `map` or `set` field). Read the rule with
+`get_table_schema` and set it again. A null in `one_of` refuses every map now:
+set the rule again if a map was meant; a resumed migration that names the maps
+stores them.
+
+* A migration journaled before the upgrade resumes with such rules. A new one is
+  refused before anything is journaled; so is an old migration file applied to a
+  database that has not run it.
+* A replica takes the schema of its source as it is and names such rules when it
+  restarts. A restored copy behaves as the upgraded server does.
+* A logical import refuses an artifact that carries any schema.
+
+A stored `dec` or `set` rule is reported the same way and keeps refusing every
+value but null.
+
+## Integers above `i64::MAX`
+
+Every write stores an integer from `i64::MAX + 1` to `u64::MAX` as a number:
+`insert`, `update`, `set`, upsert, `on_conflict`, `for_each` over a query
+result, stored procedure writes, cascades, logical import and replication.
+Filters, `ORDER BY`, indexes and `unique` read it as that number. A schema type
+`int` means a signed 64-bit integer and refuses it; use `any`.
+
+A literal in an operand position (a filter, a `for_each` list, a `$fn`
+argument, a `$cond` branch, a schema `default`) has no unsigned form: the
+builders send it as a decimal string (`lit_u64`, `litU64`), and a shell filter
+takes it as a string. A filter compares that string with a stored number by
+value. A write that takes such a literal stores a string. TypeScript `litU64`
+in a written value stores the number; outside filters and written values it is
+refused.
+
+A filter whose bound is such a string can use a sorted index; it answers what a
+scan would.
+
+**Data written by an earlier version.**
+
+* `update` and `set`/upsert stored such an integer as a string. So could other
+  fields of a row those versions rewrote whole (an update that found the row
+  through an index, a cascade), and rows of a replica whose field ids differ
+  from its source's. Nothing converts them: the row keeps the string until a
+  write replaces the value. An index, a `unique` check and an upsert key take
+  the string and the number for two different values, so a unique column may
+  already hold both.
+* To find the strings, filter the field by the pattern `^[0-9]{19,20}$`
+  (`regex` in the builders and the shell). Numbers match no pattern. Then write
+  each value back as a number with `update`.
+* A sorted index built before the upgrade has no entry for the numbers it
+  skipped. If a column holds integers above `i64::MAX`, drop its sorted index
+  and create it again.
+
+**Values in `shamir-client-ts` and the Node package.** A record, filter,
+parameter or schema value is a scalar, a `Uint8Array`, an array or a plain
+object. A `Date`, `Map`, `Set`, another built-in, an object with `toJSON` or a
+class instance without own members is refused before anything is sent; convert
+it first (`date.toISOString()`, `Object.fromEntries(map)`, `[...set]`,
+`value.toJSON()`). A class instance with own members is sent as those members.
+The Rust client takes typed values, and the shell takes JSON.
+
 ## Application schema migrations (Rust client)
 
 Schema changes ship as an **ordered, checksummed migration set compiled into
@@ -2922,12 +3347,123 @@ for a wrong identity. Permissions (design §5.2): all three operations need
 `Read` on the database — the preflight read before a write — while `plan` and
 `apply` additionally need `Manage`, and apply still passes every underlying
 operation's normal DDL authorization (that server-side `Manage` separation is
-the server's, not the client's). The journal, fence generation and stored
+the server's, not the client's). Schema rules, server-global code and validator
+bindings keep the rule they have outside a migration. Rules in the `schema` of
+`create_table` are in force from the table's creation, and rules that cannot be
+stored are refused before anything is journaled; a new migration body cannot
+carry `foreign_key`, `unique` or `one_of`. `set_table_schema`,
+`add_schema_rule` and `remove_schema_rule` need `Manage` on the table (its
+owner, or a superuser); `plan` and `apply` (fresh or resumed) refuse anyone
+else with `access_denied` before anything is journaled, and the rules of a table the
+migration itself creates belong to its author. A migration that creates, checks,
+renames or alters a function, or creates, renames, binds or unbinds a
+validator, needs a **superuser** — except that creating or checking a function
+from `lang = "shamir"` source also passes with `Execute` on `compiler://`
+(without `net_grants`; `secret_grants` and replacement need an HMAC tag, which a
+migration cannot carry). A `foreign_key` needs `Manage` on the referenced table
+too; names are followed through the body's renames, and a table that is absent
+is refused like one that is closed. `plan` and `apply` (fresh, resumed or repeated) refuse anyone
+else with `permission_denied` before anything is compiled, written or
+journaled; a database manager's migrations without such operations are
+unaffected. The journal, fence generation and stored
 bodies live in the server's durable system catalogue and survive restart;
 `status` and `plan` perform **no migration journal or DDL changes** — they
 are read-only with respect to migrations (the server's own legacy identity
 backfill/persistence tail may run, but it never migrates anything on their
 behalf).
+
+### Refused before anything is journaled
+
+A migration that fails while it runs stops half way, and may leave the database
+fenced (see "A step refused half way"), so `plan` and a fresh `apply` refuse what
+the catalogue already decides, with the code the same DDL returns outside a migration.
+Operations are judged in order, so a table or index the body creates or renames
+is followed:
+
+| Operation | Refused | Code |
+|---|---|---|
+| any drop, or another HMAC-gated step | always | `hmac_required` |
+| `rename_table` | the table is referenced by a foreign key, carries a schema, or the new name is taken | `validation` |
+| `rename_table` | a publication or replication profile names the table (named only to a caller who may list replication) | `replication_destination_bound` |
+| `rename_table`, `create_index` | the table does not exist | none (message `not found`) |
+| `create_table`, `create_index` | the object exists, with `if_not_exists` too | `exists` |
+| `create_function`, `create_validator`, `rename_function`, `rename_validator` | the name is taken | `exists` |
+| `create_table`, `rename_table` | the store name is too long | `validation` |
+| `create_index` | the options contradict each other | none |
+| `alter_function`, `rename_function`, `rename_validator`, `unbind_validator` | the function or validator does not exist | none (message `not found`) |
+| `rename_index` | the index is missing, or the new name is taken | `rename_index_failed` |
+| `rename_index` | two index kinds share the old name (made by an early release) | `cross_family_collision` |
+| schema rules | the rules cannot be parsed or enforced | `bad_schema` |
+| schema rules | the table does not exist | `not_found` |
+| `set_table_schema` | `expected_version` is not the stored one | `version_conflict` |
+| schema rules | a nested path carries a default | `nested_path_transform_not_supported` |
+
+A resumed run is not judged this way: part of its effects is in place already.
+`if_not_exists` does not pass, nor does `if_exists` of `rename_index`: a
+migration's create must create the object, and its rename must rename it.
+
+A later step may rename, alter or rewrite what an earlier step of the body made:
+the check at the end of a run (and of a resumed run) looks for each effect where
+the later steps left it, so `create_table` followed by `rename_table`, or
+`set_table_schema` followed by `add_schema_rule`, applies.
+
+### A step refused half way
+
+Some refusals only the step itself can give: a unique index over duplicate
+values, `expected_version` that an earlier step of the body moved. When the
+refused step is proven to have changed nothing, the run ends:
+
+* The journal records the refusal and the fence is released in the same write.
+  The database accepts writes, and `status` reports no error and nothing in
+  flight.
+* The operations before it are applied and stay.
+* `apply` answers with the code the step was refused with (`validation` when it
+  has none). The wire carries the code only; which step failed and why is in the
+  server log and in the journal.
+* A corrected body for the same ordinal continues the run. It must start with
+  the applied operations unchanged; they are checked, not run again. `plan` and
+  `apply` judge only the operations after them. A body that changes an applied
+  operation is judged from its start, so a create of what exists is refused.
+  `apply_next` sends the corrected set as usual. A response lost after a refusal
+  resolves as `ReadyToApply`, and applying the unchanged body is refused again.
+* A corrected run that is stopped while it records the applied operations is
+  resumed like any other: apply the same body again. The applied operations are
+  not run a second time. This also resumes a database that an earlier server
+  left in `schema_migration_in_doubt` at such a stop; an object such a server
+  created a second time stays and has to be removed by hand.
+
+"Changed nothing" means that what the step may write reads the same before and
+after it: for a table, index or schema-rule step, the tables and indexes it names
+and the table's catalogue record; for a function or validator step, its
+registration. A step that may have written something, an unknown write outcome,
+a journal that cannot be written and a server stopped in the middle leave the
+run unresolved: `status` and `plan` report `schema_migration_in_doubt`, writes
+stay refused, and applying the same body resumes it.
+
+A journal holding such a refusal cannot be read by an earlier server.
+
+While a migration holds a database, creating a publication or a replication
+profile that names a table of that database is refused with
+`schema_migration_in_progress`; repeat it when the run ends.
+
+### A migration and an online backup
+
+The two exclude each other for the whole run: a copy taken in the middle would
+record a migration without its effects, and a step the backup refused would
+leave the database fenced.
+
+* While a backup copies, `apply` (fresh or resumed) is refused with
+  `tx_conflict` before anything is journaled. Repeat it when the backup ends.
+* A backup started while a migration, a catalogue change or a removal of
+  dropped data runs waits for it.
+  `backup_status` shows `running: true` and the stage `Preparing`, with no
+  per-repository progress and no error; after 5 s the server log says what it
+  waits for. Further migrations are refused meanwhile. `cancel_backup` ends the
+  wait.
+* The wait is limited to 600 s. Then the backup fails: `last_error` contains
+  `a schema migration, catalogue change or removal of dropped data was still
+  running after 600 s; start the backup again once it ends` (a scheduled run
+  records `preparing: changes-running`).
 
 ### `status`, `plan`, `apply_next`
 
@@ -3010,8 +3546,9 @@ match client.apply_next(db, target, &set).await {
 The server's stable codes (`schema_migration_in_progress`, `_in_doubt`,
 `_checksum_mismatch`, `_gap`, `_predecessor_mismatch`, `_follower_read_only`,
 `_durability_unavailable`, `_postcondition_failed`, `_identity_mismatch`,
-`schema_migration_operation_deferred:`) map onto typed variants without
-losing the server message.
+`_operation_deferred`; wire codes 60–69, see the table below) map one-to-one
+onto typed variants. No server prose travels: the message is rendered by the
+client from the code. `table_migrating` (22) is the table freeze only.
 
 `resolve_unknown_apply` checks the attempted id / ordinal / canonical
 checksum against the **whole verified reported `applied` list**, not only
@@ -3077,6 +3614,23 @@ assert_eq!(s1.fence_generation, 2);                    // next expected
 client.apply_next(db, target, &set).await?;            // acquires generation 3
 // Fully applied: a repeat call applies nothing and returns NothingToApply.
 ```
+
+### Migrations applied before field ids
+
+The canonical form changed with the numeric field ids: `default` literals that
+are a string, binary or list got other tags, and `foreign_key`, `unique` and
+`one_of` have no current form. A journal written before keeps the checksums of
+that time. Keep the migration files unchanged; nothing is rewritten on disk.
+
+* The server verifies the stored checksum against the stored body in the older
+  form. `status` then reports `valid` and the checksum your set computes, and an
+  interrupted run resumes with the same file.
+* A file with `foreign_key`, `unique` or `one_of` keeps the older checksum.
+  `ApplicationMigrationSet` accepts it as applied history; `plan` / `apply_next`
+  refuse it as a new migration with `MigrationError::Canonical` before any send.
+* A body that really differs is drift, as before.
+
+The server uses the older form only for journal rows written before field ids.
 
 ### Порядок эксплуатации: backup → status → plan → apply
 
@@ -3267,7 +3821,7 @@ ShamirDb/сервера прерывается** с отказом того же
 Три окна остаются известными ограничениями, а не обещаниями забора. Их устранение (повторная проверка забора в точке эффекта либо резервирование базы на всё время выполнения DDL, атомарная публикация строки каталога, забор пути pull-применения) вынесено за пределы этого релиза; поведение продукта здесь не меняется.
 
 1. **Обычный DDL, допущенный до захвата забора, может создать объект с другим определением.** Проверка забора выполняется один раз на входе батча (`crates/engine/shamir-db/src/shamir_db/execute/repo_admin/db_execute.rs:136-150`); дальше обработчик индексов только разрешает таблицу и проверяет существование семейства индексов, не резервируя базу и не перепроверяя забор (`crates/engine/shamir-db/src/shamir_db/execute/admin_ddl/admin_table_index.rs:349-378`). Поэтому обычный `CREATE INDEX i`, прошедший вход до захвата, может выполниться уже после того, как операция `Apply` записала свой `pre_state=absent`, и создать **другой** индекс с тем же именем. Возобновление считает существование объекта эффектом операции и проверяет только наличие, а не определение (`crates/engine/shamir-db/src/shamir_db/execute/admin_db/schema_migration/apply/apply_operations.rs:628-640,707-735`; `crates/engine/shamir-db/src/shamir_db/execute/admin_db/schema_migration/apply/ddl_postconditions.rs:120-148`). Расхождение не обнаруживается автоматически: перед возобновлением сверьте объекты из `status`/`plan` с фактическим каталогом и при расхождении действуйте по процедуре из раздела [In-doubt: что читать из status и кто reconcile](#in-doubt-что-читать-из-status-и-кто-reconcile).
-2. **`RENAME DATABASE` публикует новую строку каталога и удаляет старую отдельным шагом.** Между записью новой строки (`crates/engine/shamir-db/src/shamir_db/shamir_db/db/db_management.rs:361`) и удалением старой (`:363`) падение оставляет два имени с одной идентичностью; при открытии `ensure_database_identity` отвергает повторное назначение идентичности (`crates/engine/shamir-db/src/shamir_db/system_store/catalogue/schema_migrations/identity.rs:83-89,149-181`), и открытие `ShamirDb` завершается ошибкой. Отдельной процедуры ремонта такой пары имён в руководстве нет: восстанавливайте `data_dir` из резервной копии, снятой до переименования (см. [Restore до/вместо обновления схемы](#restore-до-вместо-обновления-схемы)).
+2. **`RENAME DATABASE` публикует новую строку каталога и удаляет старую отдельным шагом.** Между записью новой строки (`rename_db_locked` в `crates/engine/shamir-db/src/shamir_db/shamir_db/db/db_management/database.rs`) и удалением старой падение оставляет два имени с одной идентичностью; при открытии `ensure_database_identity` отвергает повторное назначение идентичности (`crates/engine/shamir-db/src/shamir_db/system_store/catalogue/schema_migrations/identity.rs:83-89,149-181`), и открытие `ShamirDb` завершается ошибкой. Отдельной процедуры ремонта такой пары имён в руководстве нет: восстанавливайте `data_dir` из резервной копии, снятой до переименования (см. [Restore до/вместо обновления схемы](#restore-до-вместо-обновления-схемы)).
 3. **Pull-применение репликации пишет назначение вне забора.** Цикл follower применяет пачку прямо к репозиторию (`crates/server/shamir-sync/src/sync/replication/follower_loop/loop_body.rs:676-682`), не проходя ни входную проверку обслуживаемой базы, ни резервирование цели; активация подписки публикует строку подписки, сбрасывает интернер и каталог и обновляет кэш карантина (сам путь применения к назначению она не заборит) (`crates/engine/shamir-db/src/shamir_db/execute/admin_db/admin_replication.rs:468-742`). Забор не останавливает репликацию сам: перед `apply` остановите её на целевых базах (см. [Maintenance fence: что блокируется и что видит писатель](#maintenance-fence-что-блокируется-и-что-видит-писатель)).
 
 Двойные сбои, описанные выше в том же разделе о заборе, остаются ограничениями и здесь: привязка-сирота после перезапуска устраняется только пересозданием таблицы, а расхождение `bound_in` после миграционного UNBIND — только согласованием через доверенный офлайн-встраиватель; штатной процедуры ни для одного из них нет; восстановление привязки-сироты из резервной копии, снятой до этой DDL, — операция над всем `data_dir`, а не восстановление одной таблицы на месте.
@@ -3310,8 +3864,9 @@ checksum тела в журнале**, поэтому такой дрейф `sta
 (запись `in_flight`), а **не** в статусном коде верхнего уровня — читайте
 причину и индекс операции именно оттуда, не гадайте. Поле
 `in_doubt_reason` необязательное: оно появляется только для записей
-`InDoubt`/`Failed`, у которых есть зафиксированное свидетельство; при
-его отсутствии ориентируйтесь на статусный код верхнего уровня и поле
+`InDoubt`/`Failed`, у которых есть зафиксированное свидетельство. По
+проводу это код отказа (`internal`), а не текст: само свидетельство
+остаётся в журнале сервера. При его отсутствии ориентируйтесь на статусный код верхнего уровня и поле
 `in_flight.status`.
 
 Если история не позволяет установить исход коммита (например, маркер
@@ -3453,7 +4008,7 @@ schema: журнал application-schema миграций R1c и durable-иден
 `hmac_required`; каждая операция также проходит обычную авторизацию цели
 (`BindValidator` обязан целиться в ограждённую базу). `BindValidator`
 допущен моделью, но на рантайме **всегда откладывается** с
-`schema_migration_operation_deferred:` — зафиксировать существующие
+`schema_migration_operation_deferred` — зафиксировать существующие
 строки до бинда безопасно нельзя. `AlterFunction` меняет **только**
 режим optimize (замены тела/кода нет).
 
@@ -3466,18 +4021,24 @@ schema: журнал application-schema миграций R1c и durable-иден
 
 ### Таблица стабильных кодов ошибок
 
+Каждый отказ приходит своим числовым проводным кодом (в скобках). Текста сервера
+и номера ординала в отказе нет: позицию (`ordinal`, `operation_index`,
+`fence_generation`, применённый префикс) читайте из `status`. Повторять тот же
+запрос имеет смысл только для `schema_migration_in_progress` (60); клиент
+миграций сам не повторяет ничего.
+
 | Код | Значение | Действие оператора |
 |---|---|---|
-| `schema_migration_in_progress` | Обычная запись, DDL или `CallOp`: целевая база в `reserved` или `live` (как и прежде; `Lifecycle` само по себе это правило не меняет). Для `STATUS`/`PLAN` и свежего валидного `APPLY` на новую миграцию `Lifecycle` также даёт этот код; тот же отказ даёт удерживаемый live-раннер или резерв. Специальный повтор уже применённого ordinal обрабатывается отдельно; пока поколение закреплено за живым раннером/резервом, повтор также отказывается с этим кодом | Дождитесь завершения apply; затем повторите запрос |
-| `schema_migration_in_doubt` | Обычная запись, DDL или `CallOp`: у цели маркер `in_doubt` (как и прежде). Для `STATUS`/`PLAN` vacant-слот с собственным хвостом `Applied` без `FenceReleased` также означает `in_doubt`: fence всё ещё принадлежит применённой миграции. Свежий `APPLY` новой миграции при таком хвосте получает тот же код; идентичный повтор уже применённого ordinal идёт отдельным путём подтверждения/освобождения. Для неразрешённой миграции несовпадающий `APPLY` может быть отклонён раньше как `predecessor_mismatch` или `checksum_mismatch`; совпадающий resume не обходит валидацию и foreign preflight. Для `PLAN` отказ также возможен при консервативной гонке, когда освобождение завершилось между чтением журнала и снимком слота: повторите `status`/`plan`. Исключение жизненного цикла — только чужая диспетчеризация: `RENAME`/`DROP` ограждённой цели, отличной от обслуживающей базы, возвращает этот код и при `reserved`/`live`; если цель — сама обслуживающая база, отказ приходит раньше, на входе в батч, с её текущим кодом состояния (`in_progress` при `reserved`/`live`, тот же `in_doubt` при маркере) | Дождитесь активного apply; иначе проверьте `status`. Если исход коммита не доказан или маркер сохраняется после неподтверждённого освобождения, выполните контролируемое переоткрытие и сравните `status`. Следуйте процедуре восстановления выше |
-| `schema_migration_checksum_mismatch` | Тело применённой миграции изменилось (drift) | Forward-миграция вперёд; тела не править; при дрейфе данных — restore |
-| `schema_migration_gap` | В применённых ординалах дыра | Локальная ошибка множества; пересоберите set, проверьте ординалы |
-| `schema_migration_predecessor_mismatch` | Ожидаемый predecessor не совпал с журналом | `status`, сверить префикс; apply не повторять вслепую |
-| `schema_migration_follower_read_only` | Любая application-schema операция (status/plan/apply) на follower/replica | Выполнять на primary |
-| `schema_migration_durability_unavailable` | При открытии: повреждение durable-журнала миграций, обнаруженное валидацией истории при старте — как отнесённое к базе, так и неатрибутируемое, либо физический ключ строки журнала не является 16-байтовым record id (строгий скан раздела журнала) — прерывает открытие всего ShamirDb/сервера; код виден в диагностике старта, не как wire-ответ. В рантайме: тот же код от `status`/`plan`/`apply` при повреждении, маршрутизируемом на одну базу (конверт с пригодным ключом), при неатрибутируемом конверте (могут отказать все читатели), а также при обычных отказах чтения/записи/синхронизации хранилища — сам по себе он не означает повреждение | При открытии: полный restore `data_dir` из верифицированного консистентного backup (журнал, схема и данные восстанавливаются вместе) и повторный запуск; каталог вручную не править. В рантайме: не спешите с restore — диагностируйте доступность хранилища, затем заново прочитайте `status`; apply не повторять вслепую; при незавершённых durable-намерениях состояние может вместо этого быть in-doubt |
-| `schema_migration_postcondition_failed` | Постусловие операции не подтвердилось | Вмешательство оператора: диагностика, restore при расхождении |
-| `schema_migration_identity_mismatch` | Присланная целевая идентичность базы не совпала с обслуживаемой базой | Проверьте, в ту ли базу подключены (`reported_target`); import/restore смешанных состояний каталога |
-| `schema_migration_operation_deferred:` | Операция отложена сервером (см. сообщение) | Читать серверное сообщение, действовать по нему |
+| `schema_migration_in_progress` (60) | Обычная запись, DDL или `CallOp`: целевая база в `reserved` или `live` (как и прежде; `Lifecycle` само по себе это правило не меняет). Для `STATUS`/`PLAN` и свежего валидного `APPLY` на новую миграцию `Lifecycle` также даёт этот код; тот же отказ даёт удерживаемый live-раннер или резерв. Специальный повтор уже применённого ordinal обрабатывается отдельно; пока поколение закреплено за живым раннером/резервом, повтор также отказывается с этим кодом | Дождитесь завершения apply; затем повторите запрос |
+| `schema_migration_in_doubt` (61) | Обычная запись, DDL или `CallOp`: у цели маркер `in_doubt` (как и прежде). Для `STATUS`/`PLAN` vacant-слот с собственным хвостом `Applied` без `FenceReleased` также означает `in_doubt`: fence всё ещё принадлежит применённой миграции. Свежий `APPLY` новой миграции при таком хвосте получает тот же код; идентичный повтор уже применённого ordinal идёт отдельным путём подтверждения/освобождения. Для неразрешённой миграции несовпадающий `APPLY` может быть отклонён раньше как `predecessor_mismatch` или `checksum_mismatch`; совпадающий resume не обходит валидацию и foreign preflight. Для `PLAN` отказ также возможен при консервативной гонке, когда освобождение завершилось между чтением журнала и снимком слота: повторите `status`/`plan`. Исключение жизненного цикла — только чужая диспетчеризация: `RENAME`/`DROP` ограждённой цели, отличной от обслуживающей базы, возвращает этот код и при `reserved`/`live`; если цель — сама обслуживающая база, отказ приходит раньше, на входе в батч, с её текущим кодом состояния (`in_progress` при `reserved`/`live`, тот же `in_doubt` при маркере) | Дождитесь активного apply; иначе проверьте `status`. Если исход коммита не доказан или маркер сохраняется после неподтверждённого освобождения, выполните контролируемое переоткрытие и сравните `status`. Следуйте процедуре восстановления выше |
+| `schema_migration_checksum_mismatch` (62) | Тело применённой миграции изменилось (drift) | Forward-миграция вперёд; тела не править; при дрейфе данных — restore |
+| `schema_migration_gap` (63) | В применённых ординалах дыра | Локальная ошибка множества; пересоберите set, проверьте ординалы |
+| `schema_migration_predecessor_mismatch` (64) | Ожидаемый predecessor не совпал с журналом | `status`, сверить префикс; apply не повторять вслепую |
+| `schema_migration_follower_read_only` (65) | Любая application-schema операция (status/plan/apply) на follower/replica | Выполнять на primary |
+| `schema_migration_durability_unavailable` (66) | При открытии: повреждение durable-журнала миграций, обнаруженное валидацией истории при старте — как отнесённое к базе, так и неатрибутируемое, либо физический ключ строки журнала не является 16-байтовым record id (строгий скан раздела журнала) — прерывает открытие всего ShamirDb/сервера; код виден в диагностике старта, не как wire-ответ. В рантайме: тот же код от `status`/`plan`/`apply` при повреждении, маршрутизируемом на одну базу (конверт с пригодным ключом), при неатрибутируемом конверте (могут отказать все читатели), а также при обычных отказах чтения/записи/синхронизации хранилища — сам по себе он не означает повреждение | При открытии: полный restore `data_dir` из верифицированного консистентного backup (журнал, схема и данные восстанавливаются вместе) и повторный запуск; каталог вручную не править. В рантайме: не спешите с restore — диагностируйте доступность хранилища, затем заново прочитайте `status`; apply не повторять вслепую; при незавершённых durable-намерениях состояние может вместо этого быть in-doubt |
+| `schema_migration_postcondition_failed` (67) | Постусловие операции не подтвердилось | Вмешательство оператора: диагностика, restore при расхождении |
+| `schema_migration_identity_mismatch` (68) | Присланная целевая идентичность базы не совпала с обслуживаемой базой | Проверьте, в ту ли базу подключены (`reported_target`); import/restore смешанных состояний каталога |
+| `schema_migration_operation_deferred` (69) | Сервер не может выполнить операцию безопасно (сейчас это `BindValidator`) | Убрать операцию из тела ещё не применённой миграции; причина — в журнале сервера (warn `request refused`) |
 
 ### Старый сервер / новый клиент
 
@@ -3500,7 +4061,9 @@ schema: журнал application-schema миграций R1c и durable-иден
 
 ### 1. Профиль и проверка pin
 
-Профили создаются оператором вручную как строгие `.ktav` файлы в каталоге профилей оболочки. Разрешены только адрес, транспорт, имя пользователя, pin, SNI/CA и база маршрутизации; секреты в профиль не помещаются. В первом выпуске оболочка не создаёт профиль и не захватывает pin: профиль provisioning — отдельная локальная операция, а pin `SHA256(server_pub_key)` нужно получить и сверить через доверенный внеполосный канал. Отсутствующий или несовпадающий pin — отказ; режима принятия нового хоста нет. `profile list` и `profile show` локальны и не показывают сам pin (только наличие).
+Профили создаются оператором вручную как строгие `.ktav` файлы в каталоге профилей оболочки. Разрешены только адрес, транспорт, имя пользователя, pin, SNI/CA и база маршрутизации; секреты в профиль не помещаются. В первом выпуске оболочка не создаёт профиль и не сохраняет pin: профиль provisioning — отдельная локальная операция, а pin `SHA256(server_pub_key)` нужно сверить через доверенный внеполосный канал. Отсутствующий или несовпадающий pin — отказ; режима принятия нового хоста нет. Если pin в профиле отсутствует, оболочка отказывает (`missing_pin`, код 6), а перед этим подключается до проверенного challenge — секрет не читается и не отправляется — и пишет в stderr `server presented pin: <64 hex>`. Чтобы принять сервер, сверьте это значение по доверенному каналу и добавьте в профиль строку `pin: <64 hex>`. `profile list` и `profile show` локальны и не показывают сам pin (только наличие).
+
+Для TLS-TCP/WSS SCRAM и IPC используется версия 2 протокола рукопожатия. Сервер отклоняет приветствие версии 1 до поиска пользователя или запуска Argon2id, а затем закрывает соединение после `auth_init`, не отправляя challenge или другие байты приложения. До запуска Argon2id и отправки `client_proof` клиент проверяет подпись challenge и ограничения KDF. Если pin настроен, ключ подписанта должен совпадать с pin либо подтверждаться закреплённой цепочкой ротации; проверка выполняется до отправки proof. Несовпадение подписи или идентичности прекращает аутентификацию до отправки прикладных данных, производных от пароля. При TOFU подпись challenge проверяется до Argon2id, а pin сохраняется только после окончательной проверки идентичности. При замене pin остановитесь и проверьте его через доверенный канал; автоматически принимать новое значение нельзя. При несовпадении pin оболочка показывает точное сообщение `server identity pin does not match the verified pin in the profile` (код ошибки `pin_mismatch`). В пакетном режиме команда завершается с кодом 6; в интерактивном режиме оболочка выводит ошибку и остаётся в цикле ввода.
 
 ```sh
 shamir-server shell -- profile list
@@ -3509,15 +4072,24 @@ shamir-server shell -- profile show prod
 
 ### 2. Подключение
 
-Укажите профиль и используйте свежую аутентификацию. Для переключения профиля в уже работающей интерактивной сессии используйте `connect NAME` (для токена — `connect NAME --auth token`); `connect` без имени использует текущий профиль. Поддерживаются TLS-TCP + SCRAM, native WSS + SCRAM, локальный IPC + SCRAM; для заранее выданного токена — HTTPS REST или native token WSS. TLS-TCP/WSS SCRAM проверяет прикладной pin; IPC опирается на границу ОС плюс SCRAM и pin. Токены используют проверку CA (WebPKI либо указанный в профиле CA PEM). Нет plaintext-сетевого режима, token-over-IPC, HTTP password login, browser-профиля или возобновления сессии. Никакого автоматического переподключения с повтором операции нет.
+Укажите профиль и используйте свежую аутентификацию. Для переключения профиля в уже работающей интерактивной сессии используйте `connect NAME`; `connect` без имени использует текущий профиль. Поддерживаются TLS-TCP + SCRAM, native WSS + SCRAM и локальный IPC + SCRAM. TLS-TCP/WSS SCRAM проверяет прикладной pin; IPC опирается на границу ОС плюс SCRAM и pin. API-токены, HTTP password login, token-транспорты и browser-профиль удалены; plaintext-сетевого режима и возобновления сессии нет. Никакого автоматического переподключения с повтором операции нет.
 
 ```sh
 shamir-server shell --profile prod --secret-prompt -- connect
-shamir-server shell --profile prod --auth token --secret-env SHAMIR_SHELL_TOKEN -- connect
 shamir-server shell --profile prod --secret-prompt -- ping
 ```
 
-Секреты передаются только одним источником за запуск: интерактивный скрытый prompt (без эха), `--secret-stdin`, Unix-only `--secret-fd N` или `--secret-env` (`SHAMIR_SHELL_PASSWORD` для SCRAM, `SHAMIR_SHELL_TOKEN` для токена). Batch не спрашивает секрет без явного `--secret-prompt`. `--secret-stdin` читает stdin; TTY нельзя использовать как stdin/fd вместо prompt. `--secret-fd` на Windows отвергается, используйте `--secret-stdin`. Значение env может быть видно процессам того же пользователя. `--password` и `--token` в argv запрещены. Секреты не печатаются ни в stdout, ни в stderr; источники ограничены общим пределом чтения.
+Секреты передаются только одним источником за запуск: интерактивный скрытый prompt (без эха), `--secret-stdin`, Unix-only `--secret-fd N` или `--secret-env` (`SHAMIR_SHELL_PASSWORD`). Batch не спрашивает секрет без явного `--secret-prompt`. `--secret-stdin` читает stdin; TTY нельзя использовать как stdin/fd вместо prompt. `--secret-fd` на Windows отвергается, используйте `--secret-stdin`. Значение env может быть видно процессам того же пользователя. `--password` в argv запрещён. Секреты не печатаются ни в stdout, ни в stderr; источники ограничены общим пределом чтения.
+
+Файл `--key-file` должен быть доступен только владельцу: на Unix без прав группы и остальных (`0600`/`0400`), на Windows — только учётной записи владельца, SYSTEM и Administrators. Иначе оболочка не читает файл, отвечает `insecure_key_file` и пишет в stderr команду исправления (`chmod 600 …` или две команды `icacls …`).
+
+### 2.1. Смена пароля
+
+```sh
+shamir-server shell --profile prod --secret-prompt -- password change --active-keys keep_active --yes
+```
+
+`--active-keys` обязателен, значения по умолчанию нет: `keep_active` оставляет ключи входа действующими, `revoke_all` отзывает все; без флага или с другим значением — `active_keys_required` (6), ничего не читается и не отправляется. Нужно подтверждение (`yes` интерактивно, `--yes` в batch). Пароли читаются только скрытым prompt (текущий, новый и новый повторно; несовпадение — `password_mismatch`) или, в batch, из `--secret-stdin`: три строки — пароль входа, текущий пароль, новый пароль. `--secret-env`, `--secret-fd` и argv для них не принимаются (`password_source_required`, `secret_on_argv_refused`). С `--auth key` используйте prompt. Сервер завершает все сессии учётной записи, включая эту: в интерактивном режиме следующая команда отвечает `primary_login_required`, выполните `connect` и введите новый пароль.
 
 ### 3. Ping и каталог
 
@@ -3535,7 +4107,7 @@ shamir-server shell --profile prod --secret-prompt -- function list
 
 ### 4. Состояние и репликация
 
-`status` показывает состояние сервера, наблюдённую при загрузке эпоху и исход штампа, uptime, роль и телеметрию с оговорками; `version show` — версию и состояние штампа. `replication subscriptions` показывает записи подписок, а не живой лаг. Эти команды недоступны токен-сессии.
+`status` показывает состояние сервера, наблюдённую при загрузке эпоху и исход штампа, uptime, роль и телеметрию с оговорками; `version show` — версию и состояние штампа. `replication subscriptions` показывает записи подписок, а не живой лаг.
 
 ```sh
 shamir-server shell --profile prod --secret-prompt -- status
@@ -3544,7 +4116,7 @@ shamir-server shell --profile prod --secret-prompt -- replication subscriptions
 
 ### 5. Просмотр данных
 
-`data head DB REPO TABLE N` возвращает ограниченный первый набор в порядке серверного сканирования — порядок не гарантирован. `data count DB REPO TABLE` возвращает число и доступный признак пути подсчёта. `data get DB REPO TABLE KEY` делает точное чтение по Base58 RecordId. Для всех трёх сервер применяет ACL; незнакомые/закрытые таблицы не раскрывают существование. Токену разрешены только `data head` и `data count`, но не `data get`.
+`data head DB REPO TABLE N` возвращает ограниченный первый набор в порядке серверного сканирования — порядок не гарантирован. `data count DB REPO TABLE` возвращает число и доступный признак пути подсчёта. `data get DB REPO TABLE KEY [SCOPE]` делает точное чтение по Base58 RecordId; `SCOPE` (32 шестнадцатеричные цифры, инкарнация словаря хранилища) можно не указывать — клиент узнаёт его сам. Для всех трёх сервер применяет ACL; незнакомые/закрытые таблицы не раскрывают существование.
 
 ```sh
 shamir-server shell --profile prod --secret-prompt -- data head billing main invoices 10
@@ -3554,7 +4126,7 @@ shamir-server shell --profile prod --secret-prompt -- data get billing main invo
 
 ### 6. Права (только SCRAM)
 
-`user list`, `group tree [--db DB]`, `group members` и `rights show PATH` — просмотр; точное право просмотра (серверное `Manage` на корне ресурсов) и права изменений (superuser, `Manage` на цели, подпись текущей SCRAM-сессии) перечислены в [справочнике](#справочник-команд-оболочки). Изменения `chmod PATH MODE`, `chown PATH OWNER`, `chgrp PATH GROUP` требуют подтверждения: интерактивно `yes`, в пакетном режиме `--yes`; без подтверждения запрос не отправляется. Синтетический `root` изменять нельзя.
+`user list`, `group tree [--db DB]`, `group members` и `rights show PATH` — просмотр; точное право просмотра (серверное `Manage` на корне ресурсов) и права изменений (superuser, `Manage` на цели, подпись текущей SCRAM-сессии) перечислены в [справочнике](#справочник-команд-оболочки). Изменения `chmod PATH MODE`, `chown PATH OWNER`, `chgrp PATH GROUP` требуют подтверждения: интерактивно `yes`, в пакетном режиме `--yes`; без подтверждения запрос не отправляется. Синтетический `root` изменять нельзя. Владение таблицей открывает изменение правил её схемы (группе это не выдаётся: `chgrp` и биты mode дают только доступ к данным), право на `compiler://` — компиляцию исходников ([этаж 4](./04-access.md)).
 
 ```sh
 shamir-server shell --profile prod --secret-prompt -- user list
@@ -3637,27 +4209,116 @@ export online cancel --yes
 shamir-server shell --profile prod --secret-prompt -- export online start billing --yes
 ```
 
-Стабильные типизированные отказы оболочки: `online_export_already_running` (код 5), `permission_denied` для серверного `export_scope_denied` (код 4), `online_export_unavailable` (включая ненастроенный экспорт; код 5), `online_export_not_found` (код 5), `export_session_only` (только пакетные `status`/`cancel`; код 1) и `token_request_denied` (код 4, до отправки запроса). Причину и фиксированное сообщение выбирает оболочка; текст сервера не воспроизводится. Конкурирующий запуск получает `online_export_already_running`. Полный контракт областей, квитанций и серверных ошибок приведён выше в разделе «Online export job». Онлайн-импорта нет: импорт выполняется только офлайн командами `import logical`/`logical-import`.
+Стабильные типизированные отказы оболочки: `online_export_already_running` (код 5), `permission_denied` для серверного `export_scope_denied` (код 4), `online_export_unavailable` (включая ненастроенный экспорт; код 5), `online_export_not_found` (код 5), `export_session_only` (только пакетные `status`/`cancel`; код 1). Причину и фиксированное сообщение выбирает оболочка; текст сервера не воспроизводится. Конкурирующий запуск получает `online_export_already_running`. Полный контракт областей, квитанций и серверных ошибок приведён выше в разделе «Online export job». Онлайн-импорта нет: импорт выполняется только офлайн командами `import logical`/`logical-import`.
 
-### 12. Токен-сессии
-
-Токен-сессия получает только read-only подмножество команд; точный список и границу (в том числе что `connect` — управление сессией, а интерактивные `help`/`exit` идут вне командного шлюза) см. в [справочнике](#справочник-команд-оболочки). Команда из разрешённого набора всё равно подчинена серверной ACL; клиентских привилегий нет.
-
-### 13. Коды завершения
+### 12. Коды завершения
 
 Коды завершения и их слои (локальный отказ, проводной код и его типизация) сведены в [справочнике](#справочник-команд-оболочки). Две оговорки: код 6 — отказ политики оболочки или неподдерживаемая комбинация, он **не доказывает**, что запрос не был отправлен (сервер может ответить `not_supported` на отправленный запрос); код 7 — таймаут с неизвестным исходом, он не доказывает и того, что запрос был отправлен (бюджет `data head` может истечь до записи кадра), а дедлайн не вытесняет синхронную работу — проекция одной записи и финальная проверка вывода доводятся до конца.
 
-### 14. Что делать, если…
+### 13. Что делать, если…
 
 * **Не подключается:** проверьте адрес, транспорт, доступность сервера и соответствие транспорта профилю; не переключайтесь на plaintext.
 * **Pin mismatch:** остановитесь и сверяйте pin с доверенным каналом; не принимайте новый ключ автоматически.
-* **Permission denied:** проверьте личность/ACL и требуемое право на целевой ресурс; токен не расширяет полномочия.
+* **Permission denied:** проверьте личность/ACL и требуемое право на целевой ресурс.
 * **Копия отклонена на follower:** запускайте `backup start`/`backup cancel` на лидере, не повторяйте их на follower; `backup status` остаётся чтением локального узла.
 * **Export busy:** в интерактивной работе проверьте `export online status` в той же сессии. Повторный `start` в batch всё равно ждёт завершения вызова; второй конкурентный запуск получает `online_export_already_running`.
 
+### 14. Изменения, подтверждения и документы
+
+Всякая команда, меняющая состояние, требует подтверждения: интерактивно `yes`, в пакетном режиме `--yes`; без него запрос не отправляется (`confirmation_required`, 6). Команда, уничтожающая данные, до вопроса пишет в stderr, что именно будет потеряно (`this destroys …`); с `--yes` вопроса нет. Подпись HMAC, которую сервер требует у разрушительных операций, оболочка ставит сама. Сервер остаётся единственным источником решения о правах.
+
+Запрос, запись, пакет и миграция читаются как один JSON-документ из `--file PATH` или, в пакетном режиме, из stdin (после строки пароля при `--secret-stdin`); интерактивно — только из `--file` (`document_required`). Предел документа — 16 МиБ. Неизвестный ключ или неверная форма — `invalid_document` с причиной в stderr, до подключения. Имена полей и таблиц пишутся как есть: клиент сам переводит их в идентификаторы сервера. `repo` в документе по умолчанию `main`.
+
+Путь к полю — строка `"a.b"` или список `["a", "b"]`. Значения — JSON-скаляры и списки; двоичное значение — `{"$hex": "0a1b"}`; в записи допустимы и вложенные объекты.
+
+Фильтр — объект с одним оператором: `eq`, `ne`, `gt`, `gte`, `lt`, `lte` (`[поле, значение]`); `in`, `not_in`, `contains_any`, `contains_all` (`[поле, [значения]]`); `contains` (`[поле, значение]`); `like`, `ilike`, `regex` (`[поле, шаблон]`); `is_null`, `is_not_null`, `exists`, `not_exists` (`поле`); `between` (`[поле, от, до]`); `fts` (`[поле, запрос, режим]`); `vector` (`[поле, [числа], k]`); `and`, `or` (`[фильтры]`); `not` (`фильтр`).
+
+| Команда | Ключи документа |
+|---|---|
+| `data query` | `table`, `repo`, `where`, `select` (поля или агрегаты `{"count": "*"}`, `{"sum": "price", "as": "total"}`, также `avg`, `min`, `max`), `distinct`, `group_by`, `having`, `order` (поле или `{"field": …, "desc": true}`), `limit`, `offset`, `count_total`, `with_version`, `explain`, `as_of_version`, `as_of_timestamp`, `history` |
+| `data insert` | `table`, `repo`, `rows` (список объектов) |
+| `data update` | `table`, `repo`, `set`, `where` (без него — все записи), `returning` (`all`/`changed`/`unchanged`), `expected_version` |
+| `data delete` | `table`, `repo`, `where` (обязателен), `returning`, `expected_version` |
+| `data upsert` | `table`, `repo`, `key` (поля, по которым ищется запись), `value` |
+| `data apply` | `ops` — список `{"query": …}`, `{"insert": …}`, `{"update": …}`, `{"delete": …}`, `{"upsert": …}`, `{"call": {"function", "repo", "args"}}`; `transaction`, `isolation` (`snapshot`/`serializable`/`pessimistic`), `durability` (`buffered`/`synced`), `index_visibility` (`sync`/`async`), `limits` |
+
+```json
+{
+  "table": "invoices",
+  "where": {"and": [{"gt": ["total", 100]}, {"eq": ["state", "open"]}]},
+  "order": [{"field": "total", "desc": true}],
+  "limit": 20
+}
+```
+
+### 15. Данные, транзакции и изменения
+
+```sh
+shamir-server shell --profile prod --secret-prompt -- data query billing --file query.json
+shamir-server shell --profile prod --secret-prompt -- data query billing --file query.json --page-size 500
+shamir-server shell --profile prod --secret-prompt -- data delete billing --file delete.json --yes
+shamir-server shell --profile prod --secret-prompt -- data watch billing main invoices --events 5 --seconds 30
+shamir-server shell --profile prod --secret-prompt -- changes main 0 --limit 100
+shamir-server shell --profile prod --secret-prompt -- wait main 42 --timeout-ms 5000
+```
+
+`--page-size` читает один запрос через серверный курсор, не более 10 000 строк (`rows_truncated`). `data watch` подписывается на одну таблицу, собирает до `--events` изменений (не более 1000) за `--seconds` (не более 50) и отписывается; `--initial` сначала отдаёт имеющиеся записи. Если таблицу источника, её репозиторий или базу удалили или переименовали, наблюдение заканчивается сразу, изменения для этого не нужны, и в ответе есть `"ended": "unknown_table"`; изменения таблицы, сделанные до удаления, приходят раньше. `"ended": "dictionary_mismatch"` означает, что под тем же именем репозитория оказался другой экземпляр или другой словарь. `--incarnations` добавляет к каждому изменению инкарнацию таблицы (hex). Если соединение с сервером потеряно во время наблюдения, команда заканчивается ошибкой `connection_lost` (код 2). `changes` и `wait` работают с хранилищем базы профиля.
+
+Целое в документе команды, которое не помещается в 64 бита (больше `u64::MAX` или меньше `i64::MIN`), отклоняется как `invalid_document`, а не округляется; число, записанное как вещественное (`1e30`), допустимо.
+
+Интерактивная транзакция: `tx begin DB REPO [--isolation LEVEL]`, затем команды `data` той же базы идут внутри неё (`in_transaction: true`), затем `tx commit --yes` или `tx rollback --yes`. В пакетном режиме сессии нет, поэтому `tx` отвечает `interactive_only`; атомарный пакет там — `data apply` с `"transaction": true`. Неизвестный исход фиксации — код 7, отказ фиксации — `transaction_aborted` (5). Если отклонённый пакет успел что-то накопить, следующие пакеты и `tx commit` отвечают `tx_rollback_only` (5): выполните `tx rollback` и начните заново.
+
+### 16. Каталог, схемы, функции и валидаторы
+
+```sh
+shamir-server shell --profile prod --secret-prompt -- db create billing --yes
+shamir-server shell --profile prod --secret-prompt -- repo create main --engine fjall --yes
+shamir-server shell --profile prod --secret-prompt -- table create main invoices --file table.json --yes
+shamir-server shell --profile prod --secret-prompt -- index create main invoices by_total --field total --sorted --yes
+shamir-server shell --profile prod --secret-prompt -- schema set main invoices --file rules.json --yes
+shamir-server shell --profile prod --secret-prompt -- table retention main invoices --max-count 10 --yes
+shamir-server shell --profile prod --secret-prompt -- function create price --file price.wasm --yes
+shamir-server shell --profile prod --secret-prompt -- validator bind guard main invoices --on insert,update --yes
+```
+
+Кроме `db`, все команды действуют в базе профиля. `db drop` и `repo drop` без `--cascade` сервер отклоняет, пока внутри есть хранилища или таблицы; у `table drop` `--cascade` вместе с таблицей убирает привязки валидаторов, схему и индексы, а внешний ключ другой таблицы блокирует удаление в любом случае. Документ схемы — `{"rules": [{"path": "email", "type": "string", "required": true}], "expected_version": 1}`; `schema add` читает одно правило; `table create --file` — `{"schema": [правила], "retention": {"max_count": 10}}`; правила из `create_table` действуют с самого создания: таблица появляется вместе с ними или не появляется вовсе. Проверки те же, что у `schema set`; у новой таблицы нет индексов, поэтому `unique` и `foreign_key` на саму себя отклоняются — добавьте их после индекса. Для `foreign_key` на другую таблицу нужны владение ею и индекс по полю. Таблицу с правилами, как и после `schema set`, нельзя переименовать, и `logical-export` её не выгружает; таблицу, на которую ссылается `foreign_key`, нельзя ни переименовать, ни удалить. Ключи правила: `path`, `type`, `required`, `nullable`, `unsigned`, `unique`, `auto_now`, `auto_now_add`, `min`, `max`, `len`, `min_len`, `max_len`, `array_of`, `format`, `scalar`, `one_of`, `default`, `foreign_key` (`table`, `field`, `on_delete`, `on_update`), `compare` (`other`, `op`). `table buffer-set` читает `max_bytes`, `max_entries`, `ttl_ms`, `flush_interval_ms`, `flush_batch_size`, `buffer-alter` — любое их подмножество (действуют только на репозиторий с буфером, `flush_*` — только значения по умолчанию, [Этаж 3](./03-storage.md)); `repo alter --file` и `repo create --durability-file` — переопределение долговечности.
+
+Модуль функции или валидатора берётся из `--file`; `function check` и `validator check` проверяют его без сохранения; `--replace` заменяет существующий. `function export` пишет модуль в `--out` и исходник в `--source-out` только в новые файлы (`output_file_refused`). Экспорта валидатора сервер не предлагает.
+
+### 17. Учётные записи, роли и группы
+
+`user create NAME [--role ROLE] [--database DB]` читает новый пароль скрытым prompt (дважды) или, при `--secret-stdin`, отдельной строкой после пароля входа; в argv паролей нет. `user drop`, `user superuser NAME on|off`, `user replicator NAME on|off`, `role grant`/`revoke ROLE USER`, `group create`/`drop`/`rename`/`add`/`remove` — по тому же правилу подтверждения.
+
+### 18. Эксплуатация и репликация
+
+`activity transactions` и `activity cursors` показывают открытые транзакции и курсоры, `activity cancel-tx HANDLE` и `activity cancel-cursor ID` их отменяют. `shapes list REPO` и `shapes reset REPO` — статистика форм запросов. `holds list REPO` и `holds cancel REPO ID` — удержания журнала для первой загрузки реплик (superuser; отмена пишется в аудит, [Этаж 9](./09-seed-recovery.md) §3.2). `ddl status REPO TABLE OP_ID` — состояние DDL-операции по `op_id` из ответа. `engine-migration start REPO TABLE --to-repo REPO --to-engine ENGINE`, затем `status`, `commit` или `rollback` по идентификатору; сервер отвечает отказом (`unsupported`, выход 6), пока миграция движка не включена в его конфигурации (`security.enable_experimental_migration_api`).
+
+Репликация: `replication publications`, `status`, `hello --node-id ID`, `pull DB REPO FROM`; `profile-create NAME --file profile.json` (`{"streams": [{"db": "billing", "repo": "main", "direction": …, "mode": …}]}`), `publication-create NAME --scope DB[/REPO[/TABLE]]`, `subscription-create NAME UPSTREAM PUBLICATION PROFILE [--paused]`, `subscription-pause`/`resume`/`set-profile`, и соответствующие `drop`.
+
+### 19. Миграции схемы приложения из файла
+
+`schema-migration plan --database-id ID --file migrations.json` показывает, что будет применено, `apply … --yes` применяет следующую миграцию, `status … --file` сверяет применённое с файлом (`coverage`).
+
+```json
+{
+  "migrations": [
+    {
+      "id": "0001-notes",
+      "ordinal": 1,
+      "name": "notes",
+      "operations": [
+        {"create_table": {"table": "notes", "schema": [{"path": "title", "type": "string"}]}}
+      ]
+    }
+  ]
+}
+```
+
+Операции: `create_table`, `drop_table`, `rename_table`, `create_index`, `drop_index`, `rename_index`, `set_schema`, `add_rule`, `remove_rule`, `create_function`, `drop_function`, `rename_function`, `check_function`, `alter_function`, `create_validator`, `drop_validator`, `rename_validator`, `bind_validator`, `unbind_validator`. Операции, которые сервер подтверждает подписью (удаления и замены), он внутри миграции отклоняет (`hmac_required`) — выполняйте их отдельными командами.
+
 ## Справочник команд оболочки
 
-Краткий маршрут выше — операторский walkthrough; ниже собраны точные поля и ограничения. Пакетный вызов выполняет одну типизированную команду после `--`. Для разобранной команды, дошедшей до вывода, печатается одна LF-завершённая запись JSON Lines v1 — **если запись на stdout удалась**: неудачная запись оставляет без полной записи и даёт код выхода 1; `data` есть в каждой записи (`null` при ошибке). `op` — метка команды, не индикатор отправки: токенный отказ после разбора несёт `token_request_denied` с `op: null`, а локальный отказ с профилем может нести непустой `op` (например, `op: "Status"` у `status`, отказавшего до подключения). `node` (наблюдённые роль и id) заполняется только в **успешной** записи (`kind: result`) трёх команд с op `Status` — `status`, `version show` и `version stamp`; во всех остальных случаях `node: null`. Внутри `node` поле `node_id` может быть `null` (узел без присвоенного id). Команда и `op` — стабильные идентификаторы; код и фиксированное сообщение включаются только в запись ошибки. Серверные свободные тексты ошибок не воспроизводятся. `-- help` и `--help` печатают справку только в stderr и завершаются с кодом 0 без записи на stdout; команда, не разобранная как таковая, записи на stdout не даёт вовсе. См. [маршрут оператора](#административный-шелл-рабочий-маршрут-оператора).
+Краткий маршрут выше — операторский walkthrough; ниже собраны точные поля и ограничения. Пакетный вызов выполняет одну типизированную команду после `--`. Для разобранной команды, дошедшей до вывода, печатается одна LF-завершённая запись JSON Lines v1 — **если запись на stdout удалась**: неудачная запись оставляет без полной записи и даёт код выхода 1; `data` есть в каждой записи (`null` при ошибке). `op` — метка команды, не индикатор отправки: локальный отказ с профилем может нести непустой `op` (например, `op: "Status"` у `status`, отказавшего до подключения). `node` (наблюдённые роль и id) заполняется только в **успешной** записи (`kind: result`) трёх команд с op `Status` — `status`, `version show` и `version stamp`; во всех остальных случаях `node: null`. Внутри `node` поле `node_id` может быть `null` (узел без присвоенного id). Команда и `op` — стабильные идентификаторы; код и фиксированное сообщение включаются только в запись ошибки. Серверные свободные тексты ошибок не воспроизводятся. `-- help` и `--help` печатают справку только в stderr и завершаются с кодом 0 без записи на stdout; команда, не разобранная как таковая, записи на stdout не даёт вовсе. См. [маршрут оператора](#административный-шелл-рабочий-маршрут-оператора).
 
 ### Состояние, подписки и просмотр данных
 
@@ -3668,7 +4329,7 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 | `replication subscriptions` | `subscriptions[]`, только поля allowlist: `db`, `repo`, `name`, `state`, `installation_state` — строки; `recorded_identity`/`observed_identity` — `null` либо `{lineage_id, history_epoch}`, где lineage — ровно 16 байтов (в выводе массив из 16 десятичных строк), а `history_epoch` обязан присутствовать и не быть `null`; версии `upstream_bookmark`, `next_pull_version`, `local_consistent_version`, `certified_gap_first`, `certified_gap_through`, `seed_source_version`, `local_baseline_version`, `source_history_epoch` — `null` или версия (десятичная строка); `source_lineage_id` — `null` или 16 байтов (десятичные строки); `artifact_digest` — `null` или строка. Правила по уровням: поле, **отсутствующее** в серверной карте, опускается целиком (ключа нет — это не `null`); **присутствующий `null`** версии печатается как `null` (на обычной связанной репо сервер явно возвращает null для seed/version листьев); неизвестные поля **записи** отбрасываются; лишнее поле **верхнего уровня** или вложенное поле идентичности — `server_error` (5), не данные. | SCRAM; сервер требует суперпользователя; у суперпользователя проверка права `List` на корне и ACL базы маршрутизации проходит через admin-обход; база маршрутизации профиля обязательна (batch-путь). Показывает записи, не живой лаг. |
 | `data count DB REPO TABLE` | `count` — десятичная строка; `count_path` — `counter` (метка `__record_counter__` в статистике ответа, O(1)-счётчик), `scan` (статистика показала просканированные записи) или `unknown`; фиксированный `caveat` — только при `unknown`. | Серверный Read на базе и таблице; база профиля не нужна, потому что DB задана командой. |
 | `data head DB REPO TABLE N` | `rows` — массив спроецированных записей; `rows_requested`, `rows_returned` — десятичные строки; `rows_truncated` — `true`, только когда сервер сообщил, что записи продолжаются (`has_next`), И запрос превысил жёсткий предел 100; `bytes_truncated` — проекцию остановил байтовый бюджет массива записей (бюджет выдачи, не ответа сервера); `rows_capped` — присутствует только при N > 100, фиксирует сам факт усечения запроса (N=150 даёт `rows_capped: true` при `rows_truncated: false` на последней странице); `caveat` — фиксированная оговорка о порядке. | Серверный Read. Порядок строк не гарантирован. Лимиты оболочки: не более 100 записей, 256 КиБ сериализованного массива спроецированных строк, дедлайн 5 секунд по монотонным часам на ожидание ответа и локальную проекцию. Дедлайн не вытесняет синхронную работу: одна запись проецируется целиком (стоимость одной записи ограничена только серверным лимитом результата), финальная проверка вывода доводится до конца, после чего дедлайн перепроверяется. N=0 — локальная ошибка использования. Исход при истечении — `head_wall_time` (код 7), неизвестен; повтор автоматически небезопасен. |
-| `data get DB REPO TABLE KEY` | Тело одной записи в схеме v1 (целые и Big/Dec — десятичные строки, байты — hex, строки санитизированы) либо `not_found` (5); не обёртка `record`. | Точный Base58 RecordId проверяется до соединения, 16–22 символа. Лимит имён `db`/`repo`/`table` — **физический** предел имени ключевого пространства хранилища (1..=255 UTF-8 байт, серверный), не логический предел DDL: имя длиннее существует, но не адресуется (проводной `invalid_request` → печатается как `server_error`, 5). Ответ ограничен **полным закодированным MessagePack-ответом** (`max_result_size_bytes` → `result_too_large`, 5), не только телом записи; **упреждающее** резервирование байтового бюджета ответа (до чтения, с ожиданием, которое может припарковать запрос) происходит только когда **включены и общий бюджет, и конечный лимит результата**; если включён лишь общий бюджет, записи резервируются после чтения по размеру закодированного ответа и ожидание бюджета возможно перед возвратом, а проверка полного MessagePack-размера против лимита результата выполняется только при конечном лимите и успешном измерении (это ожидание бюджета, не видимости). Карантин проверяется повторно и при получении handle таблицы, закрывая гонку probe→lookup. Два этапа Database Read → Table Read выполняются повторно после ожидания бюджета ответа; отказ Database Read — `permission_denied` (4), отказ Table Read — `unknown_table` (5), закрытая и отсутствующая таблица неразличимы. Порядок шлюзов: absent/closed таблица получает фиксированный отказ **до** шлюза слота; таблица в карантинной repo может получить `server_busy` шлюза слота раньше, карантин (`resync_required`, 5, фиксированный текст без идентичностей) проверяется после шлюза слота. После второй проверки сервер заново разрешает родителей и сравнивает регистрацию **только если таблица ещё доступна**: обнаруженная замена — проводной `access_denied` → `permission_denied` (4); если таблица к этому моменту уже закрыта или отсутствует, вернётся `unknown_table` (5), а не отказ замены; отсутствующий родитель (после прохождения авторизации) — `unknown_db`/`unknown_repo`; переполненный шлюз слота даёт проводной `server_busy` → `server_error` (5). DDL-окно между последней проверкой и получением handle не закрыто. Курсор не создаётся; припаркованный запрос не виден в activity requests и не отменяем оттуда. |
+| `data get DB REPO TABLE KEY [SCOPE]` | Тело одной записи в схеме v1 (целые и Big/Dec — десятичные строки, байты — hex, строки санитизированы) либо `not_found` (5); не обёртка `record`. | Точный Base58 RecordId проверяется до соединения, 16–22 символа. Лимит имён `db`/`repo`/`table` — **физический** предел имени ключевого пространства хранилища (1..=255 UTF-8 байт, серверный), не логический предел DDL: имя длиннее существует, но не адресуется (проводной `invalid_request` → печатается как `server_error`, 5). Ответ ограничен **полным закодированным MessagePack-ответом** (`max_result_size_bytes` → `result_too_large`, 5), не только телом записи; **упреждающее** резервирование байтового бюджета ответа (до чтения, с ожиданием, которое может припарковать запрос) происходит только когда **включены и общий бюджет, и конечный лимит результата**; если включён лишь общий бюджет, записи резервируются после чтения по размеру закодированного ответа и ожидание бюджета возможно перед возвратом, а проверка полного MessagePack-размера против лимита результата выполняется только при конечном лимите и успешном измерении (это ожидание бюджета, не видимости). Карантин проверяется повторно и при получении handle таблицы, закрывая гонку probe→lookup. Два этапа Database Read → Table Read выполняются повторно после ожидания бюджета ответа; отказ Database Read — `permission_denied` (4), отказ Table Read — `unknown_table` (5), закрытая и отсутствующая таблица неразличимы. Порядок шлюзов: absent/closed таблица получает фиксированный отказ **до** шлюза слота; таблица в карантинной repo может получить `server_busy` шлюза слота раньше, карантин (`resync_required`, 5, фиксированный текст без идентичностей) проверяется после шлюза слота. После второй проверки сервер заново разрешает родителей и сравнивает регистрацию **только если таблица ещё доступна**: обнаруженная замена — проводной `access_denied` → `permission_denied` (4); если таблица к этому моменту уже закрыта или отсутствует, вернётся `unknown_table` (5), а не отказ замены; отсутствующий родитель (после прохождения авторизации) — `unknown_db`/`unknown_repo`; переполненный шлюз слота даёт проводной `server_busy` → `server_error` (5). DDL-окно между последней проверкой и получением handle не закрыто. Курсор не создаётся; припаркованный запрос не виден в activity requests и не отменяем оттуда. |
 
 Порядок проверок и лимиты `data get` — в таблице выше; эти гарантии относятся к чтению данных, не ко всем операциям чтения: например, batch-admission может вернуть `server_busy` раньше проверки доступности.
 
@@ -3682,7 +4343,7 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 | `rights show PATH` | SCRAM, база маршрутизации; `Manage` на корне (как у `user list`) | Выбирает локально один узел из ответа AccessTree; поля: `path` (нормализованная форма селектора), `name`, `kind`, `owner`, `owner_name`, `group`, `group_name`, `mode`, `setuid`, у функции также `builtin`; `owner` — десятичная строка; `group` — десятичная строка или `null` (ресурс без группы); `owner_name`/`group_name` — строка или `null`; `mode` — восьмеричная строка, дополненная до **не менее** четырёх цифр (`0o4755` печатается как `"4755"`, `0o750` — как `"0750"`). Путь не отправляется как ссылка на ресурс. |
 | `chmod PATH MODE`, `chown PATH OWNER`, `chgrp PATH GROUP` | SCRAM, подтверждение (`--yes` пакетно) до вычисления подписи и до отправки; сервер проверяет superuser, `Manage` на цели и HMAC-подпись сессии | Изменяют один ресурс; синтетический root запрещён локально (`root_mutation_refused`, 6, запрос не отправляется). Аргументы owner/group — точные имена: оболочка ищет точное совпадение имени в списке пользователей (`chown`) или групп (`chgrp`) и не разбирает аргумент как числовой ID (группа с именем `123` ищется как имя `123`); имя, которого нет в списке, — `unknown_principal` (5); пустое имя, имя длиннее 256 байт или с управляющими байтами отклоняется локально (`usage`, 1). MODE — 1–4 восьмеричные цифры, максимум 7777 (`invalid_mode`, 1). Результат: `path` + `mode` (та же восьмеричная строка, не менее четырёх цифр), или `path` + `owner` + `owner_id`, или `path` + `group` + `group_id` (id — десятичные строки). |
 
-Селектор `root` или `/` означает синтетический корень; `db:NAME` адресует базу даже с именем root; `function:NAME` — функцию, имя которой может содержать `/` и не длиннее 1024 байт; голые пути адресуют базу, хранилище или таблицу по числу компонентов, компонент таблицы — не длиннее 244 байт (предел физического имени хранилища минус суффикс `__history__`; созданная сегодня таблица несёт ещё суффикс идентификатора, поэтому реальный предел движка ниже). Селектор, не проходящий эти локальные правила, отклоняется с `usage` (1) до любого подключения; у правила имён базы/хранилища предела длины нет. `rights show` проецирует только выбранный узел (потомки не входят в локальный предел узлов), хотя запрашивает всё дерево. Подпись прав — HMAC-SHA256 над каноническими байтами операции: дискриминатор, типизированная цель и новое значение. **База маршрутизации в подпись не входит и одноразового nonce нет**: тот же запрос тем же ключом сессии даёт тот же тег. Подпись вычисляется после подтверждения из ключа живой SCRAM-сессии и не выводится.
+Селектор `root` или `/` означает синтетический корень; `db:NAME` адресует базу даже с именем root; `function:NAME` — функцию, имя которой может содержать `/` и не длиннее 1024 байт; `compiler://` — компилятор исходников (только для `chmod`/`chown`/`chgrp`: в дереве доступа такого узла нет, `rights show compiler://` — `usage`); голые пути адресуют базу, хранилище или таблицу по числу компонентов, компонент таблицы — не длиннее 244 байт (предел физического имени хранилища минус суффикс `__history__`; созданная сегодня таблица несёт ещё суффикс идентификатора, поэтому реальный предел движка ниже). Селектор, не проходящий эти локальные правила, отклоняется с `usage` (1) до любого подключения; у правила имён базы/хранилища предела длины нет. `rights show` проецирует только выбранный узел (потомки не входят в локальный предел узлов), хотя запрашивает всё дерево. Подпись прав — HMAC-SHA256 над каноническими байтами операции: дискриминатор, типизированная цель и новое значение. **База маршрутизации в подпись не входит и одноразового nonce нет**: тот же запрос тем же ключом сессии даёт тот же тег. Подпись вычисляется после подтверждения из ключа живой SCRAM-сессии и не выводится.
 
 ### Активность
 
@@ -3691,22 +4352,22 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 | `activity sessions [--all] [--limit N]` | Только SCRAM и база маршрутизации. По умолчанию `own`; `--all` требует серверного `ActivityView` с действием `Manage`. **Сессии узловые**: с `--all` видны сессии всех баз узла. `--limit` задаёт **размер страницы** (по умолчанию 50, максимум 50), всего максимум 100 строк и 10 страниц; обход прекращается при исчерпании любого предела, и `rows_truncated: true` означает отброшенные строки или невыбранное продолжение (например, `--limit 1` при 11 подходящих строках и неизменном листинге вернёт не больше `"10"` с `rows_truncated: true` — там усекает предел страниц, а не предел строк; запись может исчезнуть до показа, поэтому точное число строк не гарантируется). `--limit 0` — usage (1). | `kind`, `scope`, `rows[]`, `rows_returned`, `rows_truncated`. Строка session: `kind`, `session_handle`, `user`, `transport`, `created_at_ns`, `idle_ns`, `open_transactions`, `open_cursors` (счётчики и тайминги — десятичные строки). |
 | `activity requests [--all] [--limit N]` | Те же правила области/пагинации. **Запросы ограничены базой**: даже с `--all` показываются только запросы базы маршрутизации. | Строка request: `kind`, `request_exec_id`, `user`, `db`, `op_kind`, `state`, `elapsed_ns` (id и тайминги — десятичные строки), `session_handle` — десятичная строка **или `null`** (у запроса без сессии). |
 | `activity cancel REQUEST_ID [--yes]` | Только SCRAM и **база маршрутизации профиля** (все команды активности несут этот floor); подтверждение обязательно (без него — `confirmation_required`, 6, запрос не отправляется); для чужого запроса сервер требует `ActivityView:Manage`, сравнивая принципала отменяющего с принципалом цели. Отмена кооперативная, успех не означает, что цель уже остановилась. | `{outcome}`: `cancelled` — сервер принял переход в отмену (переход цели может ещё идти; побочные эффекты могли уже начаться); `already_finished` — цель завершилась, не существовала или уже отменена; `already_committing` — цель в фиксации и не отменяется; `not_cancellable` — состояние цели не допускает отмены. |
+| `logout [--others] [--yes]` | Только SCRAM; подтверждение обязательно. Завершает сессию оболочки, с `--others` — и все остальные сессии учётной записи. После этого нужен новый `connect`. | `{sessions_ended}` |
+| `kick USER [--session HANDLE] [--yes]` | Только SCRAM и superuser; подтверждение обязательно; запрос подписывается HMAC. `HANDLE` — `session_handle` из `activity sessions`; без него завершаются все сессии пользователя. | `{sessions_ended}` |
 
-Поля активности — типизированы; каждое свободное поле (`user`, `db`, `transport`, `op_kind`) проходит собственный список разрешённой формы оболочки (`user` — каноническое имя логина: проходит PRECIS `UsernameCaseMapped` и совпадает со своей нормальной формой (имя `Alice` нормализуется в `alice` и поэтому заменяется), до 255 байт, без управляющих символов, а подстрока `shk1.` недопустима в любом месте значения, не только в начале; `db` — `[A-Za-z0-9_-]` до 255 байт; `transport` — закрытый набор `tcp`/`ws`/`ipc`; `op_kind` — `[a-z0-9_:]` до 64 байт), значение вне списка заменяется фиксированной строкой `<invalid>` — это правило показа, а не правило движка. В интерактивном REPL листинг печатается по строке на запись (`rows[0]`, `rows[1]`, …) с обрезкой значения до 200 символов плюс `...` (метка — до 32); пакетный вывод — прежние JSON Lines. `activity cancel` принимает только ASCII-десятичный ID: без знака, пробелов и префикса, не больше 20 цифр, в пределах u64 (`usage`, 1). Отменяемая работа может уже иметь частичные эффекты; timeout после отправки не доказывает, что операция не выполняется. Интерактивно отклонённое подтверждение (`confirmation_required`) запоминается на время сессии: обычное завершение (`exit`/`quit`/EOF) даст код 6. Прерывание (Ctrl+C, код 130) и ошибка чтения терминала возвращают свой код и запомненное 6 не отменяют, но и не обязаны воспроизводить.
+Поля активности — типизированы; каждое свободное поле (`user`, `db`, `transport`, `op_kind`) проходит собственный список разрешённой формы оболочки (`user` — каноническое имя логина: проходит PRECIS `UsernameCaseMapped` и совпадает со своей нормальной формой (имя `Alice` нормализуется в `alice` и поэтому заменяется), до 255 байт, без управляющих символов; `db` — `[A-Za-z0-9_-]` до 255 байт; `transport` — закрытый набор `tcp`/`ws`/`ipc`; `op_kind` — `[a-z0-9_:]` до 64 байт), значение вне списка заменяется фиксированной строкой `<invalid>` — это правило показа, а не правило движка. В интерактивном REPL листинг печатается по строке на запись (`rows[0]`, `rows[1]`, …) с обрезкой значения до 200 символов плюс `...` (метка — до 32); пакетный вывод — прежние JSON Lines. `activity cancel` принимает только ASCII-десятичный ID: без знака, пробелов и префикса, не больше 20 цифр, в пределах u64 (`usage`, 1). Отменяемая работа может уже иметь частичные эффекты; timeout после отправки не доказывает, что операция не выполняется. Интерактивно отклонённое подтверждение (`confirmation_required`) запоминается на время сессии: обычное завершение (`exit`/`quit`/EOF) даст код 6. Прерывание (Ctrl+C, код 130) и ошибка чтения терминала возвращают свой код и запомненное 6 не отменяют, но и не обязаны воспроизводить.
 
-Права-команды: база маршрутизации — floor; право `Manage` на корне ресурсов проверяет **сервер**; грубый шлюз суперпользователя их не блокирует. Детали — в таблице прав выше.
+Права-команды: база маршрутизации — floor; право `Manage` на корне ресурсов проверяет **сервер**; грубый шлюз суперпользователя их не блокирует. Детали — в таблице прав выше. API-токены удалены; все команды оболочки требуют SCRAM-сессию и проходят серверную ACL.
 
-### Токен-сессии
-
-Токен разрешает только `ping`, `db list`, `repo list`, `table list`, `table describe`, `table schema`, `index list`, `function list`, `data count` и `data head`; кроме этого, `connect` является управлением сессией, а интерактивные `help`/`quit`/`exit` идут вне командного шлюза. В частности, `status`, `version show`, `replication subscriptions`, точечный `data get`, права и активность запрещены политикой токенного подмножества и получают `token_request_denied` до отправки запроса. Это ограничение оболочки; разрешённая команда всё равно проходит серверную ACL. Серверный периметр при этом уже клиентского набора: **само наличие** у токена области баз запрещает глобальные `db list` и `user list` (проводной `token_database_denied`, печатается как `permission_denied`, 4), даже если база маршрутизации входит в область.
+### Коды завершения
 
 | Код | Значение |
 |---:|---|
 | 0 | Команда выполнена, либо выведена справка, либо REPL завершён обычным `exit`/`quit`/EOF. Сам по себе код 0 не доказывает, что результат записан: справка игнорирует ошибки записи в stderr, а REPL может завершиться без результата. |
-| 1 | Локальная ошибка использования, включая `invalid_record_id`, `export_session_only`. |
+| 1 | Локальная ошибка использования, включая `invalid_record_id`, `export_session_only`, `invalid_document`, `document_required`, `interactive_only`, `transaction_state`. |
 | 2 | Ошибка соединения/транспорта. |
 | 3 | Ошибка аутентификации. |
-| 4 | Отказ прав или токенной политики. Оболочка печатает ровно два кода: `permission_denied` (в него сворачиваются проводные `access_denied` — в том числе отказ смены регистрации `data get`, — `token_database_denied`, `token_read_only`, `token_channel_denied` и `export_scope_denied`) и `token_request_denied`. |
+| 4 | Отказ прав. Оболочка печатает `permission_denied` (в него сворачиваются проводные `access_denied` — в том числе отказ смены регистрации `data get`, — и `export_scope_denied`). |
 | 5 | Типизированная ошибка сервера или операции; в том числе `unknown_table`, `not_found`, `server_error`, `tree_too_large`. Неизвестные оболочке серверные коды сворачиваются в `server_error`. |
 | 6 | Отказ политики оболочки или неподдерживаемая комбинация: неподтверждённая команда, root-мутация, `not_supported` (неверный MODE — это выход 1). Код 6 **не доказывает**, что запрос не был отправлен: сервер может ответить `not_supported` на отправленный запрос. |
 | 7 | Таймаут с неизвестным исходом (`timeout_outcome_unknown` / `head_wall_time`): неизвестно даже, был ли запрос отправен; повтор автоматически небезопасен. |
@@ -3720,15 +4381,24 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 |---|---|---:|
 | Некорректный KEY у `data get` | `invalid_record_id` | 1 |
 | Неверный MODE у `chmod` | `invalid_mode` | **1** |
+| Документ не читается или не той формы | `invalid_document` | 1 |
+| Команде нужен `--file` (интерактивный режим) | `document_required` | 1 |
+| `tx` в пакетном режиме | `interactive_only` | 1 |
+| `tx commit`/`rollback` без открытой транзакции, повторный `begin`, команда другой базы внутри транзакции | `transaction_state` | 1 |
+| Файл вывода `function export` уже есть или не пишется | `output_file_refused` | 6 |
 | Неизвестное имя владельца/группы при мутации | `unknown_principal` | 5 |
 | Селектор `rights`/мутации не разбирается; `--limit 0`; мутация прав или команда активности при профиле без базы маршрутизации | `usage` | 1 |
 | Узел, выбранный `rights show`, отсутствует в полученном дереве | `not_found` | 5 |
 | Подтверждение не получено | `confirmation_required` | 6 |
+| Файл `--key-file` могут прочитать или изменить другие пользователи | `insecure_key_file` | 6 |
+| `password change` без `--active-keys keep_active\|revoke_all` | `active_keys_required` | 6 |
+| `password change` без prompt и без `--secret-stdin` | `password_source_required` | 6 |
+| Новый пароль повторён иначе | `password_mismatch` | 6 |
+| Новый пароль не проходит правила | `password_policy` | 6 |
 | Мутация адресует корень ресурсов | `root_mutation_refused` | 6 |
 | Локальный предел `group tree` превышен | `tree_too_large` | 5 |
 | Проекция записи глубже 32 уровней (отказ после получения ответа) | `projection_limit` | 5 |
 | Таймаут с неизвестным исходом / `data head` deadline | `timeout_outcome_unknown` / `head_wall_time` | 7 |
-| Токенная сессия вызывает запрещённую команду | `token_request_denied` | 4; до запроса |
 
 **Проводной код → код оболочки** (код выхода — по коду оболочки, см. первую таблицу):
 
@@ -3740,20 +4410,21 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 | `unknown_repo` | **`server_error`** (в списке типизаций нет) | 5 |
 | `resync_required` | `resync_required` | 5 |
 | `result_too_large` | `result_too_large` (кроме `projection_limit` — это локальный код выше) | 5 |
-| `permission_denied`, `access_denied`, `token_database_denied`, `token_read_only`, `token_channel_denied`, `export_scope_denied` | `permission_denied` | 4 |
-| `token_request_denied` (оболочка печатает его и локально, до отправки) | `token_request_denied` | 4 |
+| `permission_denied`, `access_denied`, `export_scope_denied` | `permission_denied` | 4 |
 | `invalid_owner`, `hmac_mismatch`, `hmac_required` | те же | 5 |
 | `read_only_replica` | `read_only_replica` | 5 |
+| `nesting_too_deep` (вложенность сверх предела сервера; команду нужно упростить) | `nesting_too_deep` | 5 |
 | `cancelled` (целевой запрос был отменён другим оператором — не путать с успешным ответом отмены `data.outcome: cancelled`) | `cancelled` | 5 |
-| `session_expired`, `session_invalidated`, `token_revoked`, `token_expired` | `authentication_failed` | 3 |
-| `not_supported` | `unsupported` | **6** |
-| `backup_already_running`, `backup_invalid_destination`, `backup_unavailable`, `backup_io_error`, `online_backup_follower_read_only`, `schema_migration_follower_read_only`, `online_export_already_running` → `online_export_already_running`, `online_export_unavailable`, `online_export_not_found` (и `online_export_not_configured` → `online_export_unavailable`) | те же | 5 |
+| `session_expired`, `session_invalidated` | `authentication_failed` | 3 |
+| `not_supported`, `unsupported_operation` (в том числе ненастроенный экспорт, `online_export_unsupported` и выключенная миграция движка: по проводу они приходят этим кодом) | `unsupported` | **6** |
+| `backup_already_running`, `backup_invalid_destination`, `backup_unavailable`, `backup_io_error`, `online_backup_follower_read_only`, `schema_migration_follower_read_only`, `online_export_already_running` → `online_export_already_running`, `online_export_unavailable`, `online_export_not_found` | те же | 5 |
+| `schema_migration_in_progress`, `_in_doubt`, `_checksum_mismatch`, `_gap`, `_predecessor_mismatch`, `_durability_unavailable`, `_postcondition_failed`, `_identity_mismatch`, `_operation_deferred` | те же | 5 |
 | `invalid_request` (например, имя `db`/`repo`/`table` не 1..=255 байт у `data get`) | **`server_error`** | 5 |
-| `online_export_invalid_scope`, `online_export_unsupported`, `online_export_scope_unavailable`, `online_export_invalid_form`, `internal_error` | `server_error` (сопоставлены явно) | 5 |
+| `online_export_invalid_scope`, `online_export_scope_unavailable`, `online_export_invalid_form`, `internal_error` | `server_error` (сопоставлены явно) | 5 |
 | `server_busy` | **`server_error`** | 5 |
 | Любой прочий проводной код | **`server_error`** (список типизаций закрытый) | 5 |
 
-**Сводка по выходам.** Выход 4 — `permission_denied` (включая токенные и ACL-отказы) и `token_request_denied`; выход 3 — отказ аутентификации, включая истёкшую/отозванную сессию; выход 6 — политика оболочки и `unsupported`; выход 7 — таймаут с неизвестным исходом; выход 5 — все остальные типизированные и схлопнутые отказы; выход 1 — локальные ошибки использования (`usage`, `invalid_record_id`, `invalid_mode`, `export_session_only`).
+**Сводка по выходам.** Выход 4 — `permission_denied` (ACL-отказы); выход 3 — отказ аутентификации, включая истёкшую/отозванную сессию; выход 6 — политика оболочки и `unsupported`; выход 7 — таймаут с неизвестным исходом; выход 5 — все остальные типизированные и схлопнутые отказы; выход 1 — локальные ошибки использования (`usage`, `invalid_record_id`, `invalid_mode`, `export_session_only`).
 
 ## Поиск и отмена зависшего запроса
 
@@ -3886,7 +4557,6 @@ wire-команда `DbRequest::CancelCursor` не изменилась и за�
 `crates/server/shamir-server/src/boot/config.rs:295-327`,
 `crates/foundation/shamir-tunables/src/lib.rs:46-53`,
 `crates/server/shamir-server/src/engine/server/server_launcher/support/helpers.rs:164-185`,
-`crates/server/shamir-server/src/engine/server/server_launcher/http/launcher.rs:402`,
 `crates/client/shamir-client/src/client/api/request.rs:815-875`.
 
 Порядок для управляющего соединения и работы, выполняющейся на другом:
@@ -4074,7 +4744,6 @@ runtime), пока вызов отмены ещё ожидает задачу; �
 раскрывает. Транзакционные и курсорные дескрипторы — не секреты: владелец получает
 `tx_handle` в `TxOpened`, а `cursor_id` — в `CursorPage`; активность — не единственный возможный источник их знания. Дескрипторы транзакций — не секреты: это не секретные счётчики на репозиторий, и клиент, видевший предыдущий `TxOpened`, может знать форму счётчика и угадывать следующий. У курсора `CursorPage` может содержать `cursor_id`, которого нет в зеркале активности: если все строки помещаются на первую страницу, `CreateCursor` возвращает id, не регистрируя курсор. Кроме того, `AlreadyFinished` от `CancelCursorAdmin` может означать, что курсор заменён под тем же id: удаление с проверкой идентичности возвращает `AlreadyFinished` при несовпадении строки активности. Для чужой работы дескриптор можно узнать из активности с правом `ActivityView:Manage`; однако знание дескриптора не даёт права отмены. Метаданные активности курсора фиксируются при `CreateCursor`.
 
-
 Если аудит включён, сервер по принципу «лучшее из возможного» пытается
 записать в аудит отказы `already_committing` и `not_cancellable` всех трёх
 операций, а для `cancel_tx` и `cancel_cursor_admin` — успешную отмену
@@ -4084,7 +4753,7 @@ runtime), пока вызов отмены ещё ожидает задачу; �
 чужой. Имена операций в записи — `cancel_tx` и `cancel_cursor_admin`; для
 отказов самой `cancel_request` используется `cancel_request`. Детали
 содержат только целевой дескриптор или id и исход — никогда
-пользовательский текст, литералы или материал токена. Очередь ограничена
+пользовательский текст или литералы. Очередь ограничена
 256 незавершёнными заданиями глобально и 32 заданиями на principal; отказ
 в приёме не задерживает отмену: возвращается тот же типизированный
 `CancelOutcome`, а задание аудита отбрасывается и учитывается. Если
@@ -4177,9 +4846,13 @@ persistence gate писателя, не прерывается.
 больше 256; при живом трафике конкретный снимок может быть меньше:
 исполнение, добавленное в строку — прежнюю или новую — уже после того,
 как снимок её скопировал, не попадает ни в строки, ни в `(other)`.
-Гарантирует снимок другое: ни один счётчик не учитывается дважды через
-вытеснение — счётчики вытесненной строки переезжают в `(other)` и не
-дублируются.
+Снимок best-effort, а не гарантия: если снимку удалось захватить guard
+уборки, счётчики вытесненной строки переезжают в `(other)` и не
+дублируются; если guard не захвачен за ограниченное число попыток,
+копия делается без него, и счётчик может быть учтён и в перечисленной
+строке, и в `(other)`: `(other)` держит агрегированные счётчики, а не
+ключи форм, поэтому EXECUTIONS может попасть и в строку формы, и в
+`(other)`.
 
 Практическое следствие: клиент с правом на запросы может «крутить»
 реестр — каждая различимая форма это отдельная строка, пока её не
@@ -4211,7 +4884,14 @@ persistence gate писателя, не прерывается.
 убыванию, затем `shape_hex` по возрастанию; рядом `other` (`(other)`),
 `tracked` и `truncated`. `limit` по умолчанию 50 и усекается до 256, а
 `limit: 0` — типизированный отказ `invalid_request`; продолжения нет, а
-`truncated` истинен, когда предел вызывающего обрезал страницу.
+`truncated` истинен, когда предел вызывающего обрезал страницу. Страница
+best-effort: при конкурентной записи одно и то же исполнение может
+быть учтено и в перечисленной строке, и в `(other)` либо не попасть ни
+туда, ни туда (`(other)` хранит агрегатные счётчики, а не ключи форм).
+`truncated` говорит только о том, что собственный `limit` вызывающего
+отбросил строки из этой выдачи, и ничего не утверждает о согласованности
+снимка: страница без `truncated` всё равно может учитывать исполнение
+дважды или пропустить его.
 
 ```rust
 use shamir_client::{Client, ClientError};
@@ -4236,10 +4916,6 @@ async fn clear_shapes(control: &Client, db: &str, repo: &str) -> Result<(), Clie
 
 ### Права, аудит и границы
 
-* Только SCRAM-сессия. В токенной сессии обе операции отклоняются на
-  сервере фиксированным `token_request_denied`, stateless REST-вызовы —
-  тем же правилом периметра, что и просмотр активности; клиентский метод
-  требует SCRAM ещё до отправки.
 * Обе операции требуют право `ActivityView` с действием `Manage`,
   проверяемое обычным путём авторизации; из грубого superuser-гейта они
   исключены, и это исключение само по себе ничего не разрешает. Своей
@@ -4257,8 +4933,9 @@ async fn clear_shapes(control: &Client, db: &str, repo: &str) -> Result<(), Clie
   перезапуск узла её обнуляет, каждый узел показывает только свой трафик.
   Обе операции классифицированы как read-only, поэтому грубый гейт реплики
   их не отклоняет — но реплика покажет и сбросит только свои счётчики.
-* TypeScript-клиента и команд `shapes ls` / `shapes reset` в
-  административной оболочке пока нет: они вне этой версии.
+* В TypeScript-клиенте это `listShapeStats` и `resetShapeStats`. Команд
+  `shapes ls` / `shapes reset` в административной оболочке пока нет: они вне
+  этой версии.
 
 ## Куда дальше
 
@@ -4290,7 +4967,7 @@ The budget excludes inner commit (including asynchronous index-visibility durabi
 awaits), admission and network backpressure; post-ack soft pressure is not a
 hard memory admission guarantee. Reconcile Pending with WaitForVisibility and
 open a new snapshot for reads. Materialization is independent of visibility.
-Protocol v4 gating is current; query-v3 requests are rejected. See [PR1c migration](./PR1C-MIGRATION.md). Supported SDK adoption remains VIS-5 work.
+Query protocol v5 gating is current; v4 and older requests are rejected. See [PR1c migration](./PR1C-MIGRATION.md). Supported SDK adoption remains VIS-5 work.
 Ktav uses `transactions: { visibility_ack_mode: strict ... }` with the same keys.
 
 VIS-4c exposes this policy as metrics: acknowledgement duration histograms

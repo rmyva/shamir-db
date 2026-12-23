@@ -51,3 +51,7 @@ pub(crate) fn read_password(mut input: impl BufRead) -> anyhow::Result<Zeroizing
     }
     Ok(password)
 }
+
+#[cfg(test)]
+#[path = "bootstrap_stdin/hostile_input_tests.rs"]
+mod hostile_input_tests;

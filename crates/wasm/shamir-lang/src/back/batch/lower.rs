@@ -4,16 +4,19 @@
 //!
 //! Every argument is lowered, boxed to a cell pointer and spilled into a
 //! fresh local (a later argument may open blocks), then reloaded in the
-//! block the lowering ends in. The plan values are the `BatchRequest`
-//! record itself, so `request` is the identity and `db_execute` encodes the
-//! plan as it is.
+//! block the lowering ends in. The plan values are the in-memory `Batch`
+//! cell (tag 11) whose plan root encodes as the numeric `BatchRequest`, so
+//! `request` is the identity and `db_execute` encodes the plan as it is.
 
 use crate::api::Span;
 use crate::back::batch::guard_cell;
+use crate::back::batch::numeric::{
+    and_filter, dynamic_map, eq_filter, i64_cell_of, list_cells, query_ref_value, static_i64_cell,
+};
 use crate::back::batch::template::BatchStatics;
-use crate::back::ir::{cell_tag, InstId, InstKind, IrError, ValueKind};
+use crate::back::ir::{InstId, InstKind, IrError, ValueKind};
 use crate::back::lower::{lower_expr, result_node, to_slot, LowerCtx};
-use crate::front::ExprId;
+use crate::front::{ExprId, ExprKind};
 use crate::sem::{BuiltinId, TypeData, TypeId};
 
 /// True iff `builtin` belongs to the typed builder family.
@@ -96,7 +99,13 @@ pub(crate) fn lower_batch_builtin(
             let batch_cell = statics.transactional_batch_cell(&mut ctx.builder)?;
             ctx.builder.append(InstKind::StaticCell(batch_cell), span)
         }
-        BuiltinId::BatchId => with_id(ctx, arg(0)?, arg(1)?, span),
+        BuiltinId::BatchId => ctx.builder.append(
+            InstKind::BatchId {
+                batch: arg(0)?,
+                id: arg(1)?,
+            },
+            span,
+        ),
         BuiltinId::Request => ctx.builder.append(InstKind::CellPass(arg(0)?), span),
         BuiltinId::DbExecute => ctx
             .builder
@@ -117,14 +126,7 @@ pub(crate) fn lower_batch_builtin(
             let filter_ty = *types
                 .get(3)
                 .ok_or(IrError::Internal("lower: builder intrinsic arity mismatch"))?;
-            let guard = if markers.is_empty() {
-                None
-            } else {
-                let address = guard_cell(&mut ctx.builder, &markers)?;
-                let cell = ctx.builder.append(InstKind::StaticCell(address), span)?;
-                ctx.builder.mark_reference_guard();
-                Some(cell)
-            };
+            let guard = guard_of(ctx, arg(0)?, &markers, span)?;
             let transactional = markers.iter().any(|marker| marker.transactional);
             let entry = read_entry(ctx, arg(2)?, arg(3)?, filter_ty, guard, transactional, span)?;
             ctx.builder.append(
@@ -137,14 +139,7 @@ pub(crate) fn lower_batch_builtin(
             )
         }
         BuiltinId::BatchInsert => {
-            let guard = if markers.is_empty() {
-                None
-            } else {
-                let address = guard_cell(&mut ctx.builder, &markers)?;
-                let cell = ctx.builder.append(InstKind::StaticCell(address), span)?;
-                ctx.builder.mark_reference_guard();
-                Some(cell)
-            };
+            let guard = guard_of(ctx, arg(0)?, &markers, span)?;
             let transactional = markers.iter().any(|marker| marker.transactional);
             let entry = insert_entry(ctx, arg(2)?, arg(3)?, guard, transactional, span)?;
             ctx.builder.append(
@@ -207,123 +202,29 @@ fn statics<'a>(ctx: &'a LowerCtx) -> Result<&'a BatchStatics, IrError> {
         .ok_or(IrError::Internal("lower: missing builder templates"))
 }
 
-fn constant(ctx: &mut LowerCtx, value: i32, span: Span) -> Result<InstId, IrError> {
-    ctx.builder.append(InstKind::ConstI32(value), span)
-}
-
-fn region_of(ctx: &mut LowerCtx, count: i32, span: Span) -> Result<InstId, IrError> {
-    let count_inst = constant(ctx, count, span)?;
-    ctx.builder.append(InstKind::CellsAlloc(count_inst), span)
-}
-
-/// Copies the cell at `source` into slot `index` of `region`.
-fn set_slot(
+/// The guard filter of a reference sink, or `None` without markers.
+fn guard_of(
     ctx: &mut LowerCtx,
-    region: InstId,
-    index: i32,
-    source: InstId,
+    batch: InstId,
+    markers: &[crate::sem::ReferenceMarker],
     span: Span,
-) -> Result<(), IrError> {
-    let index_inst = constant(ctx, index, span)?;
-    let dest = ctx.builder.append(
-        InstKind::CellSlot {
-            base: region,
-            index: index_inst,
-        },
-        span,
-    )?;
-    ctx.builder
-        .append(InstKind::CellCopyTo { dest, source }, span)?;
-    Ok(())
+) -> Result<Option<InstId>, IrError> {
+    if markers.is_empty() {
+        return Ok(None);
+    }
+    let guard = guard_cell(ctx, batch, markers, span)?;
+    ctx.builder.mark_reference_guard();
+    Ok(Some(guard))
 }
 
+/// A static cell pointer of a baked template address.
 fn static_cell(ctx: &mut LowerCtx, address: u32, span: Span) -> Result<InstId, IrError> {
     ctx.builder.append(InstKind::StaticCell(address), span)
 }
 
-/// A record cell over `region` with the static `descriptor`.
-fn record(
-    ctx: &mut LowerCtx,
-    region: InstId,
-    descriptor: u32,
-    fields: u32,
-    span: Span,
-) -> Result<InstId, IrError> {
-    let cell = ctx.builder.append(
-        InstKind::RecordCell {
-            region,
-            descriptor,
-            field_count: fields,
-        },
-        span,
-    )?;
-    ctx.builder.append(InstKind::CellPass(cell), span)
-}
-
-/// A list cell over `region` with `count` elements.
-fn list(ctx: &mut LowerCtx, region: InstId, count: i32, span: Span) -> Result<InstId, IrError> {
-    let cell = ctx.builder.append(
-        InstKind::CellAlloc {
-            tag: cell_tag::LIST,
-        },
-        span,
-    )?;
-    let aux = constant(ctx, count, span)?;
-    ctx.builder
-        .append(InstKind::CellStoreAux { cell, value: aux }, span)?;
-    let payload = ctx.builder.append(InstKind::SExtend64(region), span)?;
-    ctx.builder.append(
-        InstKind::CellStorePayload {
-            cell,
-            value: payload,
-        },
-        span,
-    )?;
-    ctx.builder.append(InstKind::CellPass(cell), span)
-}
-
-/// `batch_id`: a copy of the six plan cells with slot 0 (`id`) replaced.
-fn with_id(ctx: &mut LowerCtx, batch: InstId, id: InstId, span: Span) -> Result<InstId, IrError> {
-    let descriptor = statics(ctx)?.request_descriptor;
-    let payload = ctx.builder.append(InstKind::CellLoadPayload(batch), span)?;
-    let old_region = ctx.builder.append(InstKind::I32WrapI64(payload), span)?;
-    let six = constant(ctx, 6, span)?;
-    let region = ctx.builder.append(InstKind::CellsAlloc(six), span)?;
-    ctx.builder.append(
-        InstKind::CellsCopy {
-            dest: region,
-            source: old_region,
-            count: six,
-        },
-        span,
-    )?;
-    set_slot(ctx, region, 0, id, span)?;
-    record(ctx, region, descriptor, 6, span)
-}
-
-/// One `eq` filter record over the static field path of `name`.
-fn eq_filter(ctx: &mut LowerCtx, name: &str, value: InstId, span: Span) -> Result<InstId, IrError> {
-    let eq_op = statics(ctx)?.eq_op;
-    let eq_descriptor = statics(ctx)?.eq_descriptor;
-    let path = {
-        let st = ctx
-            .batch_statics
-            .as_mut()
-            .ok_or(IrError::Internal("lower: missing builder templates"))?;
-        st.path(&mut ctx.builder, name)?
-    };
-    let region = region_of(ctx, 3, span)?;
-    let op = static_cell(ctx, eq_op, span)?;
-    set_slot(ctx, region, 0, op, span)?;
-    let path_cell = static_cell(ctx, path, span)?;
-    set_slot(ctx, region, 1, path_cell, span)?;
-    set_slot(ctx, region, 2, value, span)?;
-    record(ctx, region, eq_descriptor, 3, span)
-}
-
 /// The `where` filter of one read: nothing for `null` or an empty record,
 /// `eq` on `id` for a scalar, an `eq` (or an `and` of `eq`s) over the sorted
-/// fields of a scalar record.
+/// fields of a record.
 fn read_filter(
     ctx: &mut LowerCtx,
     filter: InstId,
@@ -349,11 +250,11 @@ fn read_filter(
                 .builder
                 .append(InstKind::CellLoadPayload(filter), span)?;
             let fields = ctx.builder.append(InstKind::I32WrapI64(payload), span)?;
-            let mut eqs = Vec::with_capacity(names.len());
+            let mut filters = Vec::with_capacity(names.len());
             for (position, name) in names.iter().enumerate() {
                 let index = i32::try_from(position)
                     .map_err(|_| IrError::Internal("lower: filter field index overflow"))?;
-                let index_inst = constant(ctx, index, span)?;
+                let index_inst = ctx.builder.append(InstKind::ConstI32(index), span)?;
                 let value = ctx.builder.append(
                     InstKind::CellSlot {
                         base: fields,
@@ -361,34 +262,20 @@ fn read_filter(
                     },
                     span,
                 )?;
-                eqs.push(eq_filter(ctx, name, value, span)?);
+                filters.push(eq_filter(ctx, span, name, value)?);
             }
-            if let [single] = eqs.as_slice() {
+            if let [single] = filters.as_slice() {
                 return Ok(Some(*single));
             }
-            let count = i32::try_from(eqs.len())
-                .map_err(|_| IrError::Internal("lower: filter field count overflow"))?;
-            let region = region_of(ctx, count, span)?;
-            for (position, eq) in eqs.iter().enumerate() {
-                let index = i32::try_from(position)
-                    .map_err(|_| IrError::Internal("lower: filter field index overflow"))?;
-                set_slot(ctx, region, index, *eq, span)?;
-            }
-            let filters = list(ctx, region, count, span)?;
-            let and_op = statics(ctx)?.and_op;
-            let and_descriptor = statics(ctx)?.and_descriptor;
-            let and_region = region_of(ctx, 2, span)?;
-            let op = static_cell(ctx, and_op, span)?;
-            set_slot(ctx, and_region, 0, op, span)?;
-            set_slot(ctx, and_region, 1, filters, span)?;
-            Ok(Some(record(ctx, and_region, and_descriptor, 2, span)?))
+            Ok(Some(and_filter(ctx, span, &filters)?))
         }
         // a scalar key selects by the default `id` field
-        _ => Ok(Some(eq_filter(ctx, "id", filter, span)?)),
+        _ => Ok(Some(eq_filter(ctx, span, "id", filter)?)),
     }
 }
 
-/// The read entry record: `from`, `select`, optional `where`, `return_result`.
+/// The read QueryEntry: `{0: {0: from, 1: select, 2: where?}, 1: true, 3:
+/// when?, 4: abort_on_skip?}`.
 fn read_entry(
     ctx: &mut LowerCtx,
     table: InstId,
@@ -398,103 +285,28 @@ fn read_entry(
     transactional: bool,
     span: Span,
 ) -> Result<InstId, IrError> {
-    let select_cell = statics(ctx)?.select_cell;
-    let true_cell = statics(ctx)?.true_cell;
-    let read_descriptor = statics(ctx)?.read_descriptor;
-    let read_where_descriptor = statics(ctx)?.read_where_descriptor;
     let where_filter = read_filter(ctx, filter, filter_ty, span)?;
-    if let Some(when_cell) = when {
-        let where_filter =
-            where_filter.ok_or(IrError::Internal("lower: guarded read has no where filter"))?;
-        let (descriptor, fields, abort_cell) = if transactional {
-            let statics = ctx
-                .batch_statics
-                .as_mut()
-                .ok_or(IrError::Internal("lower: missing builder templates"))?;
-            let (descriptor, _) = statics.transactional_guarded_descriptors(&mut ctx.builder)?;
-            let abort_cell = statics.transactional_true_cell(&mut ctx.builder)?;
-            (descriptor, 6, Some(abort_cell))
-        } else {
-            let descriptor = ctx
-                .batch_statics
-                .as_mut()
-                .ok_or(IrError::Internal("lower: missing builder templates"))?
-                .guarded_descriptors(&mut ctx.builder)?
-                .0;
-            (descriptor, 5, None)
-        };
-        let region = region_of(ctx, fields, span)?;
-        set_slot(ctx, region, 0, table, span)?;
-        let select = static_cell(ctx, select_cell, span)?;
-        set_slot(ctx, region, 1, select, span)?;
-        set_slot(ctx, region, 2, where_filter, span)?;
-        let flag = static_cell(ctx, true_cell, span)?;
-        set_slot(ctx, region, 3, flag, span)?;
-        set_slot(ctx, region, 4, when_cell, span)?;
-        if let Some(abort_cell) = abort_cell {
-            let abort_flag = static_cell(ctx, abort_cell, span)?;
-            set_slot(ctx, region, 5, abort_flag, span)?;
-        }
-        return record(ctx, region, descriptor, fields as u32, span);
+    if when.is_some() && where_filter.is_none() {
+        return Err(IrError::Internal("lower: guarded read has no where filter"));
     }
-    let fields = if where_filter.is_some() { 4 } else { 3 };
-    let region = region_of(ctx, fields, span)?;
-    set_slot(ctx, region, 0, table, span)?;
-    let select = static_cell(ctx, select_cell, span)?;
-    set_slot(ctx, region, 1, select, span)?;
-    let mut next = 2;
-    let descriptor = match where_filter {
-        Some(filter_cell) => {
-            set_slot(ctx, region, next, filter_cell, span)?;
-            next += 1;
-            read_where_descriptor
-        }
-        None => read_descriptor,
-    };
-    let flag = static_cell(ctx, true_cell, span)?;
-    set_slot(ctx, region, next, flag, span)?;
-    record(ctx, region, descriptor, fields as u32, span)
+    let select_cell = statics(ctx)?.select_cell;
+    let mut read_pairs = vec![
+        (static_i64_cell(ctx, span, 0)?, table),
+        (
+            static_i64_cell(ctx, span, 1)?,
+            static_cell(ctx, select_cell, span)?,
+        ),
+    ];
+    if let Some(where_cell) = where_filter {
+        read_pairs.push((static_i64_cell(ctx, span, 2)?, where_cell));
+    }
+    let read_query = dynamic_map(ctx, span, &read_pairs)?;
+    let batch_key = static_i64_cell(ctx, span, 0)?;
+    let batch_op = dynamic_map(ctx, span, &[(batch_key, read_query)])?;
+    entry_of(ctx, span, batch_op, when, transactional)
 }
 
-/// Update entry: `update`, `where`, `set`, `return_result`.
-fn update_entry(
-    ctx: &mut LowerCtx,
-    table: InstId,
-    filter: InstId,
-    set: InstId,
-    span: Span,
-) -> Result<InstId, IrError> {
-    let descriptor = ctx
-        .builder
-        .record_descriptor(&["update", "where", "set", "return_result"].map(str::to_string))?;
-    let region = region_of(ctx, 4, span)?;
-    set_slot(ctx, region, 0, table, span)?;
-    set_slot(ctx, region, 1, filter, span)?;
-    set_slot(ctx, region, 2, set, span)?;
-    let flag = static_cell(ctx, statics(ctx)?.true_cell, span)?;
-    set_slot(ctx, region, 3, flag, span)?;
-    record(ctx, region, descriptor, 4, span)
-}
-
-fn delete_entry(
-    ctx: &mut LowerCtx,
-    table: InstId,
-    filter: InstId,
-    span: Span,
-) -> Result<InstId, IrError> {
-    let descriptor = ctx
-        .builder
-        .record_descriptor(&["delete_from", "where", "return_result"].map(str::to_string))?;
-    let region = region_of(ctx, 3, span)?;
-    set_slot(ctx, region, 0, table, span)?;
-    set_slot(ctx, region, 1, filter, span)?;
-    let flag = static_cell(ctx, statics(ctx)?.true_cell, span)?;
-    set_slot(ctx, region, 2, flag, span)?;
-    record(ctx, region, descriptor, 3, span)
-}
-
-/// The insert entry record: `insert_into`, a one-element `values`,
-/// `return_result`.
+/// The insert QueryEntry: `{1: {0: insert_into, 2: records}, 1: true, ...}`.
 fn insert_entry(
     ctx: &mut LowerCtx,
     table: InstId,
@@ -503,51 +315,110 @@ fn insert_entry(
     transactional: bool,
     span: Span,
 ) -> Result<InstId, IrError> {
+    let bytes = ctx
+        .builder
+        .append(InstKind::EncodeDocument { value: document }, span)?;
+    let records = list_cells(ctx, span, &[bytes])?;
+    let ins_key0 = static_i64_cell(ctx, span, 0)?;
+    let ins_key2 = static_i64_cell(ctx, span, 2)?;
+    let insert_op = dynamic_map(ctx, span, &[(ins_key0, table), (ins_key2, records)])?;
+    let batch_key = static_i64_cell(ctx, span, 1)?;
+    let batch_op = dynamic_map(ctx, span, &[(batch_key, insert_op)])?;
+    entry_of(ctx, span, batch_op, when, transactional)
+}
+
+/// The update QueryEntry: `{2: {0: update, 1: where, 2: set}, 1: true}`.
+fn update_entry(
+    ctx: &mut LowerCtx,
+    table: InstId,
+    filter: InstId,
+    set: InstId,
+    span: Span,
+) -> Result<InstId, IrError> {
+    let normalized = ctx
+        .builder
+        .append(InstKind::NormalizeDocument { value: set }, span)?;
+    let upd_key0 = static_i64_cell(ctx, span, 0)?;
+    let upd_key1 = static_i64_cell(ctx, span, 1)?;
+    let upd_key2 = static_i64_cell(ctx, span, 2)?;
+    let update_op = dynamic_map(
+        ctx,
+        span,
+        &[
+            (upd_key0, table),
+            (upd_key1, filter),
+            (upd_key2, normalized),
+        ],
+    )?;
+    let batch_key = static_i64_cell(ctx, span, 2)?;
+    let batch_op = dynamic_map(ctx, span, &[(batch_key, update_op)])?;
+    entry_of(ctx, span, batch_op, None, false)
+}
+
+/// The delete QueryEntry: `{4: {0: delete_from, 1: where}, 1: true}`.
+fn delete_entry(
+    ctx: &mut LowerCtx,
+    table: InstId,
+    filter: InstId,
+    span: Span,
+) -> Result<InstId, IrError> {
+    let del_key0 = static_i64_cell(ctx, span, 0)?;
+    let del_key1 = static_i64_cell(ctx, span, 1)?;
+    let delete_op = dynamic_map(ctx, span, &[(del_key0, table), (del_key1, filter)])?;
+    let batch_key = static_i64_cell(ctx, span, 4)?;
+    let batch_op = dynamic_map(ctx, span, &[(batch_key, delete_op)])?;
+    entry_of(ctx, span, batch_op, None, false)
+}
+
+/// The QueryEntry map around one `BatchOp` (`{0: op, 1: true, 3: when?, 4:
+/// abort_on_skip?}`).
+fn entry_of(
+    ctx: &mut LowerCtx,
+    span: Span,
+    batch_op: InstId,
+    when: Option<InstId>,
+    transactional: bool,
+) -> Result<InstId, IrError> {
     let true_cell = statics(ctx)?.true_cell;
-    let insert_descriptor = statics(ctx)?.insert_descriptor;
+    let mut pairs = vec![
+        (static_i64_cell(ctx, span, 0)?, batch_op),
+        (
+            static_i64_cell(ctx, span, 1)?,
+            static_cell(ctx, true_cell, span)?,
+        ),
+    ];
     if let Some(when_cell) = when {
-        let (descriptor, fields, abort_cell) = if transactional {
-            let statics = ctx
-                .batch_statics
-                .as_mut()
-                .ok_or(IrError::Internal("lower: missing builder templates"))?;
-            let (_, descriptor) = statics.transactional_guarded_descriptors(&mut ctx.builder)?;
-            let abort_cell = statics.transactional_true_cell(&mut ctx.builder)?;
-            (descriptor, 5, Some(abort_cell))
-        } else {
-            let descriptor = ctx
-                .batch_statics
-                .as_mut()
-                .ok_or(IrError::Internal("lower: missing builder templates"))?
-                .guarded_descriptors(&mut ctx.builder)?
-                .1;
-            (descriptor, 4, None)
-        };
-        let abort_flag = match abort_cell {
-            Some(cell) => Some(static_cell(ctx, cell, span)?),
-            None => None,
-        };
-        let values_region = region_of(ctx, 1, span)?;
-        set_slot(ctx, values_region, 0, document, span)?;
-        let values = list(ctx, values_region, 1, span)?;
-        let region = region_of(ctx, fields, span)?;
-        set_slot(ctx, region, 0, table, span)?;
-        set_slot(ctx, region, 1, values, span)?;
-        let flag = static_cell(ctx, true_cell, span)?;
-        set_slot(ctx, region, 2, flag, span)?;
-        set_slot(ctx, region, 3, when_cell, span)?;
-        if let Some(abort_flag) = abort_flag {
-            set_slot(ctx, region, 4, abort_flag, span)?;
+        pairs.push((static_i64_cell(ctx, span, 3)?, when_cell));
+        if transactional {
+            pairs.push((
+                static_i64_cell(ctx, span, 4)?,
+                static_cell(ctx, true_cell, span)?,
+            ));
         }
-        return record(ctx, region, descriptor, fields as u32, span);
     }
-    let values_region = region_of(ctx, 1, span)?;
-    set_slot(ctx, values_region, 0, document, span)?;
-    let values = list(ctx, values_region, 1, span)?;
-    let region = region_of(ctx, 3, span)?;
-    set_slot(ctx, region, 0, table, span)?;
-    set_slot(ctx, region, 1, values, span)?;
-    let flag = static_cell(ctx, true_cell, span)?;
-    set_slot(ctx, region, 2, flag, span)?;
-    record(ctx, region, insert_descriptor, 3, span)
+    dynamic_map(ctx, span, &pairs)
+}
+
+/// Lowers one `query_ref_field(batch, alias, index, field)` call into a
+/// runtime `FilterValue::QueryRef` cell; the checker guarantees the shape.
+pub(crate) fn lower_query_ref_field_call(
+    ctx: &mut LowerCtx,
+    call_id: ExprId,
+    span: Span,
+) -> Result<InstId, IrError> {
+    let arguments = match ctx.module.expression(call_id).map(|node| node.kind.clone()) {
+        Some(ExprKind::Call { arguments, .. }) if arguments.len() == 4 => arguments,
+        _ => return Err(IrError::Internal("lower: query reference call shape")),
+    };
+    let batch = lower_expr(ctx, arguments[0])?;
+    let alias_cell = lower_expr(ctx, arguments[1])?;
+    let index = lower_expr(ctx, arguments[2])?;
+    let index = if matches!(ctx.type_data(ctx.expr_type(arguments[2])?)?, TypeData::I32) {
+        ctx.builder.append(InstKind::SExtend64(index), span)?
+    } else {
+        index
+    };
+    let index_cell = i64_cell_of(ctx, span, index)?;
+    let field_cell = lower_expr(ctx, arguments[3])?;
+    query_ref_value(ctx, span, batch, alias_cell, index_cell, field_cell)
 }

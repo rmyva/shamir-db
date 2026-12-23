@@ -7,7 +7,7 @@
 - The `windows-sys` 0.60 dependency is approved, as a `[target.'cfg(windows)'.dependencies]` entry of `shamir-proc-tree` only. Use the features needed for JobObjects, Threading, ToolHelp and Foundation. No other new dependency. On Unix use `rustix` with the features `shamir-wasm-host` already enables; if an extra rustix feature is needed, say so in the final message.
 - Add the crate to the CLAUDE.md "Workspace" list and change "26 crates" to "27 crates". `members = ["crates/*"]` picks it up automatically.
 
-Card text: `### RV-WASM-HOST-58C052B0` in `docs/dev-artifacts/audits/2026-08-14-cross-crate-rush-review/P1.md`. A previous failed attempt is at `D:/system_artefact/orch/g5c_backup_r1/full.diff`. It is for reference only and its teardown code is NOT acceptable.
+Card text: `### RV-WASM-HOST-58C052B0` in `docs/dev-artifacts/audits/2026-08-14-cross-crate-rush-review/P1.md`. A previous failed attempt is at `$ARTIFACTS/orch/g5c_backup_r1/full.diff`. It is for reference only and its teardown code is NOT acceptable.
 
 ## What is wrong today (`crates/shamir-wasm-host/src/compile.rs`)
 

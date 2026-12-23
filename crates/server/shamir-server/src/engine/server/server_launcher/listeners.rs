@@ -6,13 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shamir_transport_http::BodyBudget;
-
 use crate::db_handler::ShamirDbHandler;
-use crate::http_rest::RestGate;
-use crate::http_ws::{PreAuthAdmission, TokenWsCancelRegistry};
-use crate::tokens::TokenService;
-
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::argon2_semaphore::Argon2Semaphore;
@@ -21,7 +15,6 @@ use shamir_connect::server::config::ServerSecrets;
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_connect::server::lockout::InMemoryLockoutStore;
 use shamir_connect::server::rate_limit::InMemoryRateLimiter;
-use shamir_connect::server::resume::ResumeConfig;
 use shamir_connect::server::rotation::ServerIdentityState;
 use shamir_connect::server::session::SessionStore;
 
@@ -34,6 +27,28 @@ use shamir_transport_ws::server::{BROWSER_WS_PATH, NATIVE_WS_PATH};
 use shamir_transport_ws::BrowserOriginPolicy;
 
 use tokio::task::JoinHandle;
+
+use crate::server::server_handle::HttpListenerOutcome;
+
+/// A plain listener task always proves settled; a future typed-outcome
+/// listener would report its own outcome instead.
+pub(super) fn spawn_settled<F>(fut: F) -> JoinHandle<HttpListenerOutcome>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        fut.await;
+        HttpListenerOutcome::settled()
+    })
+}
+
+/// One warning per accepted-but-limited origin pattern of a listener.
+fn warn_risky_origins(addr: SocketAddr, policy: &BrowserOriginPolicy) {
+    for (pattern, reason) in policy.warnings() {
+        tracing::warn!(%addr, pattern, reason, "browser_origin_allowlist entry");
+    }
+}
+
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
@@ -50,31 +65,31 @@ use super::accept_loops::{
     accept_loop_ws_native, WsAcceptParams,
 };
 use super::helpers::{browser_origin_policy_from, build_ctx, kdf_from_config, AcceptPath};
-use super::http::{start_http_listener, LoginResources};
+use super::http::{spawn_rest_listener, RestTls};
+
+/// Session audience for all listeners (stream frames carry no per-listener
+/// audience; the process-wide constant matches the client side).
+pub(super) const STREAM_AUDIENCE: &str = "shamir-db";
 
 /// Everything a listener needs to build its per-connection context, borrowed
 /// from the launcher's locals.
 pub(super) struct ListenerEnv<'a> {
     pub(super) config: &'a Config,
     pub(super) identity: &'a Arc<ServerIdentityState>,
-    pub(super) identity_seed: [u8; 32],
     pub(super) secrets: &'a Arc<ServerSecrets>,
     pub(super) kdf: KdfParams,
     pub(super) session_store: &'a Arc<SessionStore>,
+    pub(super) family_store: &'a Arc<shamir_connect::server::family::store::SessionFamilyStore>,
+    pub(super) rest_nonces: &'a Arc<shamir_connect::server::rest_nonce::store::RestNonceStore>,
     pub(super) user_dir: &'a Arc<FjallUserDirectory>,
     pub(super) lockout: &'a Arc<InMemoryLockoutStore>,
     pub(super) rate_limit: &'a Arc<InMemoryRateLimiter>,
     pub(super) argon2_sem: &'a Arc<Argon2Semaphore>,
     pub(super) audit_writer: &'a Arc<AuditChainWriter>,
-    pub(super) resume_config: &'a Arc<ResumeConfig>,
     pub(super) handler: &'a Arc<dyn RequestHandler>,
     pub(super) meta: &'a Arc<ServerMetaStore>,
-    pub(super) token_service: &'a Arc<TokenService>,
-    pub(super) token_ws_cancel_registry: &'a Arc<TokenWsCancelRegistry>,
-    pub(super) pre_auth_admission: &'a Arc<PreAuthAdmission>,
     pub(super) handler_concrete: &'a Arc<ShamirDbHandler>,
     pub(super) conn_tasks: &'a ConnTasks,
-    pub(super) read_only: bool,
 }
 
 /// Listener results (in listener order) and their shared connection limiter.
@@ -82,24 +97,45 @@ pub(super) struct SpawnedListeners {
     pub(super) conn_limiter: ConnLimiter,
     pub(super) bound_addrs: Vec<Option<SocketAddr>>,
     pub(super) bound_ipc_paths: Vec<Option<String>>,
-    pub(super) listener_tasks: Vec<JoinHandle<()>>,
-    pub(super) http_gates: Vec<Arc<RestGate>>,
+    /// Address of the REST listener, when one is enabled.
+    pub(super) rest_addr: Option<SocketAddr>,
+    pub(super) listener_tasks: Vec<JoinHandle<HttpListenerOutcome>>,
 }
 
 impl ListenerEnv<'_> {
-    /// Per-connection context for one listener.
+    /// Per-connection context for one listener bound at `bound` (`None` for
+    /// local IPC).
     fn context(
         &self,
         binding_mode: BindingMode,
         transport_kind: TransportKind,
         l: &ListenerConfig,
+        bound: Option<SocketAddr>,
     ) -> Arc<ConnectionContext> {
         // Connection-level security knobs from config (slow-loris timeout, etc.)
         let auth_init_timeout =
             Duration::from_millis(self.config.security.connection.auth_init_timeout_ms);
+        let canonical_authorities = l.key_login_authorities(bound);
+        if canonical_authorities.is_empty() {
+            tracing::warn!(
+                addr = %l.addr,
+                "key login is refused on this listener: set its `authority` to the \
+                 host:port clients dial"
+            );
+        }
+        let session = crate::connection::SessionSettings {
+            family_store: Arc::clone(self.family_store),
+            audience: STREAM_AUDIENCE.to_owned(),
+            canonical_authorities,
+            // The browser accept loop sets the origin of each connection.
+            origin: None,
+            listener_profile: shamir_connect::frames::session::listener_profile_name(
+                transport_kind,
+            )
+            .to_owned(),
+        };
         build_ctx(
             self.identity,
-            self.identity_seed,
             self.secrets,
             self.kdf,
             self.session_store,
@@ -108,13 +144,14 @@ impl ListenerEnv<'_> {
             self.rate_limit.clone(),
             self.argon2_sem,
             self.audit_writer,
-            self.resume_config,
+            session,
             self.handler,
             binding_mode,
             transport_kind,
             l.kdf_override.as_ref().map(kdf_from_config),
             auth_init_timeout,
             self.meta,
+            self.handler_concrete.db(),
             self.conn_tasks.clone(),
         )
     }
@@ -125,7 +162,7 @@ impl ListenerEnv<'_> {
 pub(super) async fn spawn_listeners(
     env: &ListenerEnv<'_>,
     shutdown_token: &CancellationToken,
-) -> Result<SpawnedListeners, BootError> {
+) -> Result<SpawnedListeners, (BootError, bool, bool)> {
     let config = env.config;
     // 9. TLS material — load or generate before binding any TCP+TLS
     //    listener so we can fail fast on missing PEMs.
@@ -142,11 +179,13 @@ pub(super) async fn spawn_listeners(
     let LoadedTls {
         server_config: tls_server,
         generated,
+        leaf_certificate,
     } = load_or_generate(
         &config.tls.cert_path,
         &config.tls.key_path,
         subject_alts_from_addrs(&parsed_addrs),
-    )?;
+    )
+    .map_err(|error| (BootError::Tls(error), true, true))?;
     if generated {
         tracing::warn!(
             cert_path = ?config.tls.cert_path,
@@ -154,6 +193,7 @@ pub(super) async fn spawn_listeners(
              identity, the X.509 chain is informational only",
         );
     }
+    let tls_base = Arc::clone(&tls_server);
     let tls_acceptor = TlsAcceptor::from(tls_server);
 
     // 10. Spawn accept loops. They share the root `shutdown_token`
@@ -166,7 +206,7 @@ pub(super) async fn spawn_listeners(
     // branch below), so they get `None` in `bound_addrs` and `Some(path)`
     // here instead. Every other listener kind pushes `None` here.
     let mut bound_ipc_paths: Vec<Option<String>> = Vec::with_capacity(config.listeners.len());
-    let mut listener_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut listener_tasks: Vec<JoinHandle<HttpListenerOutcome>> = Vec::new();
 
     // Global cap on simultaneously-active connections — shared across
     // every listener.
@@ -175,43 +215,22 @@ pub(super) async fn spawn_listeners(
     // fraction of the global cap (audit §2a / top-5 #4). `0` = off.
     let per_ip_limiter =
         PerIpLimiter::new(config.security.connection.max_active_connections_per_ip);
-    let body_budget = Arc::new(BodyBudget::new(
-        config
-            .listeners
-            .iter()
-            .filter(|l| l.kind == ListenerKind::Http)
-            .map(|l| l.http.max_request_body_bytes)
-            .max()
-            .unwrap_or(0)
-            .saturating_mul(16),
-    ));
-    let mut http_gates = Vec::new();
-
-    let login_resources = config
-        .listeners
-        .iter()
-        .any(|listener| listener.kind == ListenerKind::Http && listener.http.login.enabled)
-        .then(LoginResources::new);
-
+    let mut rest_addr: Option<SocketAddr> = None;
     let result = async {
+        // Before the stream listeners: a control connection must find the
+        // REST side already attached.
+        if let Some(rest) = config.security.rest_listener.as_ref().filter(|r| r.enabled) {
+            let tls = RestTls {
+                config: tls_base,
+                certificate: &leaf_certificate,
+            };
+            let limits = (conn_limiter.clone(), per_ip_limiter.clone());
+            let (addr, task) =
+                spawn_rest_listener(env, rest, tls, limits, shutdown_token.clone()).await?;
+            rest_addr = Some(addr);
+            listener_tasks.push(task);
+        }
         for l in &config.listeners {
-            if l.kind == ListenerKind::Http {
-                let (address, task, gate) = start_http_listener(
-                    env,
-                    l,
-                    &conn_limiter,
-                    &per_ip_limiter,
-                    Arc::clone(&body_budget),
-                    login_resources.as_ref(),
-                    shutdown_token,
-                )
-                .await?;
-                bound_addrs.push(Some(address));
-                bound_ipc_paths.push(None);
-                listener_tasks.push(task);
-                http_gates.push(gate);
-                continue;
-            }
             // Local IPC (`kind: unix`) addresses a filesystem path / pipe
             // name, not a `SocketAddr` — handled entirely on its own path,
             // separate from the TCP/WS SocketAddr-based dispatch below
@@ -222,11 +241,11 @@ pub(super) async fn spawn_listeners(
                     .await
                     .map_err(|e| BootError::Bind(format!("unix {}: {e}", l.addr)))?;
                 tracing::info!(path = %l.addr, kind = ?l.kind, profile = ?l.profile, "listener bound");
-                let ctx = env.context(BindingMode::None, TransportKind::Unix, l);
+                let ctx = env.context(BindingMode::None, TransportKind::Unix, l, None);
                 let token = shutdown_token.clone();
                 let limiter = conn_limiter.clone();
                 let per_ip = per_ip_limiter.clone();
-                listener_tasks.push(tokio::spawn(accept_loop_ipc(
+                listener_tasks.push(spawn_settled(accept_loop_ipc(
                     listener, ctx, token, limiter, per_ip,
                 )));
                 bound_addrs.push(None);
@@ -262,13 +281,13 @@ pub(super) async fn spawn_listeners(
                 ),
                 (ListenerKind::Ws, Some(ProfileKind::TlsNoExport)) => {
                     let policy = browser_origin_policy_from(&l.browser_origin_allowlist)?;
+                    warn_risky_origins(addr, &policy);
                     (
                         TransportKind::WebSocket,
                         BindingMode::TlsNoExport,
                         AcceptPath::WsBrowser(policy),
                     )
                 }
-                (ListenerKind::Http, _) => unreachable!("HTTP handled at loop entry"),
                 (kind, profile) => {
                     tracing::warn!(
                         addr = %addr,
@@ -290,12 +309,12 @@ pub(super) async fn spawn_listeners(
                         .local_addr()
                         .map_err(|e| BootError::Bind(format!("local_addr: {e}")))?;
                     tracing::info!(local_addr = %local_addr, kind = ?l.kind, profile = ?l.profile, "listener bound");
-                    let ctx = env.context(binding_mode, transport_kind, l);
+                    let ctx = env.context(binding_mode, transport_kind, l, Some(local_addr));
                     let acceptor = tls_acceptor.clone();
                     let token = shutdown_token.clone();
                     let limiter = conn_limiter.clone();
                     let per_ip = per_ip_limiter.clone();
-                    listener_tasks.push(tokio::spawn(accept_loop_tcp(
+                    listener_tasks.push(spawn_settled(accept_loop_tcp(
                         listener, acceptor, ctx, token, limiter, per_ip,
                     )));
                     local_addr
@@ -308,11 +327,11 @@ pub(super) async fn spawn_listeners(
                         .local_addr()
                         .map_err(|e| BootError::Bind(format!("local_addr: {e}")))?;
                     tracing::info!(local_addr = %local_addr, kind = ?l.kind, profile = ?l.profile, "listener bound");
-                    let ctx = env.context(binding_mode, transport_kind, l);
+                    let ctx = env.context(binding_mode, transport_kind, l, Some(local_addr));
                     let token = shutdown_token.clone();
                     let limiter = conn_limiter.clone();
                     let per_ip = per_ip_limiter.clone();
-                    listener_tasks.push(tokio::spawn(accept_loop_plain(
+                    listener_tasks.push(spawn_settled(accept_loop_plain(
                         listener, ctx, token, limiter, per_ip,
                     )));
                     local_addr
@@ -325,7 +344,7 @@ pub(super) async fn spawn_listeners(
                         .local_addr()
                         .map_err(|e| BootError::Bind(format!("local_addr: {e}")))?;
                     tracing::info!(local_addr = %local_addr, kind = ?l.kind, profile = ?l.profile, "listener bound");
-                    let ctx = env.context(binding_mode, transport_kind, l);
+                    let ctx = env.context(binding_mode, transport_kind, l, Some(local_addr));
                     let acceptor = tls_acceptor.clone();
                     let token = shutdown_token.clone();
                     let limiter = conn_limiter.clone();
@@ -335,7 +354,8 @@ pub(super) async fn spawn_listeners(
                         BrowserOriginPolicy::try_allow(l.browser_origin_allowlist.iter().cloned())
                             .map_err(BootError::Bind)?,
                     );
-                    listener_tasks.push(tokio::spawn(accept_loop_ws_native(
+                    warn_risky_origins(addr, &policy);
+                    listener_tasks.push(spawn_settled(accept_loop_ws_native(
                         listener,
                         acceptor,
                         ctx,
@@ -354,7 +374,7 @@ pub(super) async fn spawn_listeners(
                         .local_addr()
                         .map_err(|e| BootError::Bind(format!("local_addr: {e}")))?;
                     tracing::info!(local_addr = %local_addr, kind = ?l.kind, profile = ?l.profile, "listener bound");
-                    let ctx = env.context(binding_mode, transport_kind, l);
+                    let ctx = env.context(binding_mode, transport_kind, l, Some(local_addr));
                     let acceptor = tls_acceptor.clone();
                     let token = shutdown_token.clone();
                     let limiter = conn_limiter.clone();
@@ -363,7 +383,7 @@ pub(super) async fn spawn_listeners(
                         .path
                         .clone()
                         .unwrap_or_else(|| BROWSER_WS_PATH.to_string());
-                    listener_tasks.push(tokio::spawn(accept_loop_ws_browser(
+                    listener_tasks.push(spawn_settled(accept_loop_ws_browser(
                         listener,
                         acceptor,
                         ctx,
@@ -385,52 +405,73 @@ pub(super) async fn spawn_listeners(
     }
     .await;
 
-    if let Err(error) = result {
-        env.handler_concrete.cancel_refusal_audit().close();
-        shutdown_token.cancel();
-        let listener_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        for mut task in listener_tasks.drain(..) {
-            let abort = task.abort_handle();
-            match tokio::time::timeout_at(listener_deadline, &mut task).await {
-                Ok(Ok(())) => {}
-                Ok(Err(join_error)) => {
-                    tracing::error!(%join_error, "listener task failed during boot rollback");
-                }
-                Err(_) => {
-                    tracing::error!("HTTP listener drain exceeded during boot rollback; aborting");
-                    abort.abort();
-                    if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                        .await
-                        .is_err()
-                    {
-                        tracing::error!("listener task did not stop after boot rollback abort");
-                    }
-                }
-            }
+    match result {
+        Err(error) => {
+            // The accept loops stop only on this token: without the cancel the
+            // drain below waits out its whole bound for every spawned listener.
+            shutdown_token.cancel();
+            let (connections_settled, listeners_settled) =
+                drain_listener_producers(listener_tasks, env.conn_tasks).await;
+            Err((error, connections_settled, listeners_settled))
         }
-        if tokio::time::timeout(Duration::from_secs(10), env.conn_tasks.wait_idle())
-            .await
-            .is_err()
-        {
-            env.conn_tasks.abort_all();
-            if tokio::time::timeout(Duration::from_secs(2), env.conn_tasks.wait_idle())
-                .await
-                .is_err()
-            {
-                tracing::error!("connection tasks did not quiesce after boot rollback abort");
-            }
-        }
-        for gate in http_gates.drain(..) {
-            gate.shutdown().await;
-        }
-        return Err(error);
+        Ok(()) => Ok(SpawnedListeners {
+            conn_limiter,
+            bound_addrs,
+            bound_ipc_paths,
+            rest_addr,
+            listener_tasks,
+        }),
     }
+}
 
-    Ok(SpawnedListeners {
-        conn_limiter,
-        bound_addrs,
-        bound_ipc_paths,
-        listener_tasks,
-        http_gates,
-    })
+/// Stop listener and accepted-connection producers during either launch rollback.
+pub(super) async fn drain_listener_producers(
+    listener_tasks: Vec<JoinHandle<HttpListenerOutcome>>,
+    conn_tasks: &ConnTasks,
+) -> (bool, bool) {
+    let listeners_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut listeners_settled = true;
+    for mut task in listener_tasks {
+        let abort = task.abort_handle();
+        match tokio::time::timeout_at(listeners_deadline, &mut task).await {
+            Ok(Ok(outcome)) => {
+                listeners_settled &=
+                    outcome.login_workers_settled && outcome.audit_consumer_settled;
+            }
+            Ok(Err(join_error)) => {
+                tracing::error!(%join_error, "listener task failed during launch rollback");
+                listeners_settled = false;
+            }
+            Err(_) => {
+                tracing::error!("HTTP listener drain exceeded during launch rollback; aborting");
+                abort.abort();
+                let abort_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                if !matches!(
+                    tokio::time::timeout_at(abort_deadline, &mut task).await,
+                    Ok(Ok(_))
+                ) {
+                    tracing::error!("listener task did not stop after launch rollback abort");
+                    listeners_settled = false;
+                }
+            }
+        }
+    }
+    let connections_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let connections_settled =
+        if tokio::time::timeout_at(connections_deadline, conn_tasks.wait_idle())
+            .await
+            .is_ok()
+        {
+            true
+        } else {
+            conn_tasks.abort_all();
+            let abort_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            tokio::time::timeout_at(abort_deadline, conn_tasks.wait_idle())
+                .await
+                .is_ok()
+        };
+    if !connections_settled {
+        tracing::error!("connection tasks did not quiesce after launch rollback abort");
+    }
+    (connections_settled, listeners_settled)
 }

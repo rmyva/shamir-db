@@ -7,7 +7,7 @@
 
 use crate::common;
 
-use shamir_types::mpack;
+use shamir_query_types::read::OpSlot;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -37,22 +37,24 @@ async fn quickstart_kv_in_default_store() {
 
     // Step 3 — create a table in the pre-existing default/main store.
     let mut mk_batch = shamir_query_builder::batch::Batch::new();
-    mk_batch.id("mk");
+    mk_batch.id(1);
     mk_batch.create_table("t", shamir_query_builder::ddl::create_table("kv"));
     let resp = client
         .execute("default", mk_batch.build())
         .await
         .expect("create_table");
-    assert!(resp.results.contains_key("t"), "create_table ok");
+    assert!(resp.results.contains_key(&OpSlot(0)), "create_table ok");
 
     // Step 4a — PUT.
+    let dict = common::repo_field_dict(&client, "default", "main", &["id", "name", "score"]).await;
     let mut put_b = shamir_query_builder::batch::Batch::new();
-    put_b.id("put");
+    put_b.id(2);
     put_b
         .try_upsert(
             "p",
             shamir_query_builder::write::upsert("kv")
-                .key(mpack!({"id": "user:42"}))
+                .scoped(dict.clone())
+                .key(shamir_query_builder::doc! { "id" => "user:42" })
                 .value(shamir_query_builder::doc! {
                     "id" => "user:42",
                     "name" => "Alice",
@@ -64,13 +66,20 @@ async fn quickstart_kv_in_default_store() {
 
     // Step 4b — GET by key.
     let mut get_b = shamir_query_builder::batch::Batch::new();
-    get_b.id("get");
-    get_b.query(
-        "g",
-        shamir_query_builder::Query::from("kv").where_eq("id", "user:42"),
-    );
-    let resp = client.execute("default", get_b.build()).await.expect("get");
-    let rows = &resp.results["g"].records;
+    get_b.id(3);
+    get_b
+        .try_query(
+            "g",
+            shamir_query_builder::Query::from("kv")
+                .with_scope(dict.clone())
+                .where_eq("id", "user:42"),
+        )
+        .expect("query build");
+    let resp = client
+        .execute_with_touch("default", get_b.build())
+        .await
+        .expect("get");
+    let rows = &resp.results[&OpSlot(0)].records;
     assert_eq!(rows.len(), 1, "one row for user:42");
     assert_eq!(rows[0].get_value_str("name"), Some("Alice"));
     assert_eq!(rows[0].get_value_i64("score"), Some(7));

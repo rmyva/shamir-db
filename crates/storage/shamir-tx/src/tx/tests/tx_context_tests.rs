@@ -569,3 +569,39 @@ proptest! {
         );
     }
 }
+
+// A batch that was dropped mid-way (no `finish_batch`) still counts: without
+// the mark the commit would store the writes it had staged.
+#[test]
+fn abandoned_batch_with_staged_writes_is_rollback_only() {
+    let base: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let mut tx = TxContext::new(TxId::new(1), 0, 0, IsolationLevel::Snapshot);
+    tx.begin_batch();
+    assert!(!tx.is_rollback_only(), "nothing staged yet");
+    tx.ensure_table_staging(1, "t", base)
+        .set(RecordKey::from(vec![1u8; 16]), Bytes::from_static(b"v"));
+    assert!(tx.is_rollback_only());
+    tx.begin_batch();
+    tx.finish_batch(true);
+    assert!(tx.is_rollback_only(), "a later batch cannot clear it");
+}
+
+// An overwrite keeps the key count, so only the mutation count sees it.
+#[test]
+fn refused_batch_dooms_only_when_it_staged() {
+    let base: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let key = RecordKey::from(vec![1u8; 16]);
+    let mut tx = TxContext::new(TxId::new(1), 0, 0, IsolationLevel::Snapshot);
+    tx.ensure_table_staging(1, "t", base.clone())
+        .set(key.clone(), Bytes::from_static(b"a"));
+
+    tx.begin_batch();
+    tx.finish_batch(false);
+    assert!(!tx.is_rollback_only(), "refused before staging");
+
+    tx.begin_batch();
+    tx.ensure_table_staging(1, "t", base)
+        .set(key, Bytes::from_static(b"b"));
+    tx.finish_batch(false);
+    assert!(tx.is_rollback_only());
+}

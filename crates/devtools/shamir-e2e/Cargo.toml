@@ -16,16 +16,23 @@ shamir-connect       = { path = "../../net/shamir-connect" }
 shamir-db            = { path = "../../engine/shamir-db" }
 shamir-query-builder = { path = "../../query/shamir-query-builder" }
 shamir-query-types   = { path = "../../query/shamir-query-types" }
-shamir-server        = { path = "../../server/shamir-server" }
+shamir-server        = { path = "../../server/shamir-server", features = ["test-util"] }
+shamir-server-security = { path = "../../server/shamir-server-security" }
+shamir-scram-test-support = { path = "../shamir-scram-test-support" }
+shamir-transport-tcp = { path = "../../net/shamir-transport-tcp" }
 shamir-types         = { path = "../../foundation/shamir-types" }
 # Failure-only flake diagnostics (design: docs/dev-artifacts/design/flake-failure-logs.md)
 # — dev-only crate; the `tracing` feature enables the tracing ring layer.
 shamir-test-diag = { path = "../shamir-test-diag", features = ["tracing"] }
 
+base64 = "0.22"
 futures = "0.3"
+tokio-rustls = "0.26"
+tokio-util = "0.7"
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-util", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-util", "time", "net"] }
+wat = "1.226"
 zeroize = "1.8"
 
 [lib]

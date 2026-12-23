@@ -55,7 +55,7 @@ in-flight, две активные pending-таски (#365, #366).
 - `deps: sefer-alloc local path → crates.io 0.2.1` (коммит `f22edd62`) —
   0.2.1 опубликован на crates.io (0.2.0 yanked), переключил оба места
   (shamir-server production + shamir-db optional bench-dep) с
-  `path = "D:/dev/rust/sefer-alloc"` на registry. Cargo.lock подтверждает
+  `path = "$DEV/sefer-alloc"` на registry. Cargo.lock подтверждает
   `source = registry`. Заодно снят устаревший perf-каваэт «mimalloc
   лидирует +22%» — измерение было на opt-0 (debug); на release (opt-1 и
   opt-3, engine_perf --test) sefer-alloc 17-22× БЫСТРЕЕ mimalloc.

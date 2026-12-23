@@ -52,6 +52,7 @@ fn event(version: u64) -> Arc<ChangelogEvent> {
         actor: Actor::System,
         timestamp_ns: 0,
         changes: Vec::new(),
+        table_incarnations: Vec::new(),
     })
 }
 

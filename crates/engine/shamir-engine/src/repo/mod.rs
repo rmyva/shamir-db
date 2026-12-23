@@ -29,10 +29,11 @@ pub use shamir_engine_repo::seed::install as seed_install;
 
 pub use crate::repo::instance::seed::install::{SeedImageWriter, SeedTable};
 pub use repo_config::RepoConfig;
+pub use repo_instance::catalog::ReleasedTable;
 pub use repo_instance::catalog::RenamePersistOutcome;
 pub use repo_instance::catalog::{begin_migration_freeze, begin_migration_freeze_admitted};
 pub use repo_instance::RepoInstance;
-pub use repo_types::{BoxRepo, BoxRepoFactory, RepoFactory};
+pub use repo_types::{BoxRepo, BoxRepoFactory, ReleaseProbe, RepoFactory};
 pub use seed_install::{SeedInstallState, SeedReceipt};
 pub use shamir_engine_repo::changelog_store::write_domain::{
     RepoWriteDomain, RepoWriteError, RepoWritePermit, RepoWriteReservation,
@@ -42,8 +43,9 @@ pub use shamir_engine_repo::durability_policy::{
 };
 pub use shamir_engine_repo::BoundedJournalRead;
 pub(crate) use shamir_engine_repo::DurabilityHandle;
+pub use shamir_engine_repo::{HoldPull, SeedFollower, SeedHold};
 pub use version_provider::repo_token;
-pub use version_provider::to_mvcc_retention;
+pub use version_provider::{from_mvcc_retention, to_mvcc_retention};
 
 /// Re-export the engine-internal retention policy so downstream crates
 /// (e.g. `shamir-db`) can reference it without a direct `shamir-tx` dep.

@@ -1,3 +1,4 @@
+use shamir_types::core::own_frame::on_heap;
 use std::hash::BuildHasher;
 
 use dashmap::DashMap;
@@ -51,6 +52,7 @@ impl AclMemo {
 struct BatchAccessGate<'a> {
     db: &'a ShamirDb,
     memo: AclMemo,
+    observe: &'a (dyn Fn(&ResourcePath, Action) + Send + Sync),
 }
 
 #[async_trait::async_trait]
@@ -61,6 +63,7 @@ impl shamir_engine::query::batch::AccessGate for BatchAccessGate<'_> {
         path: &ResourcePath,
         action: Action,
     ) -> Result<(), crate::access::AccessError> {
+        (self.observe)(path, action);
         self.db
             .authorize_access_in(actor, path, action, Some(&self.memo))
             .await
@@ -101,11 +104,25 @@ impl ShamirDb {
         actor: Actor,
         db_name: &'r str,
     ) -> Result<Authorized<'r>, BatchError> {
+        self.authorize_batch_observed(request, actor, db_name, &|_, _| {})
+            .await
+    }
+
+    /// [`Self::authorize_batch`], with `observe` told of every ACL check
+    /// BEFORE it runs.
+    pub(crate) async fn authorize_batch_observed<'r>(
+        &self,
+        request: &'r BatchRequest,
+        actor: Actor,
+        db_name: &'r str,
+        observe: &(dyn Fn(&ResourcePath, Action) + Send + Sync),
+    ) -> Result<Authorized<'r>, BatchError> {
         let gate = BatchAccessGate {
             db: self,
             memo: AclMemo::default(),
+            observe,
         };
-        Box::pin(Authorized::authorize(request, actor, db_name, &gate)).await
+        on_heap(|| Authorized::authorize(request, actor, db_name, &gate)).await
     }
 }
 

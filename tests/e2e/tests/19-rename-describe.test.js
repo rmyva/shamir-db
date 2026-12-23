@@ -80,8 +80,9 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq, ass
   // ── describe_table ───────────────────────────────────────────────────
 
   test('describe_table: all 11 fields reflect configured state', async () => {
-    const dbName = await fixtures.setupDb(client, 'desc_tbl', ['sensor']);
-    const tbl = 'sensor';
+    // `default.main` has a buffer to describe.
+    const dbName = 'default';
+    const [tbl] = await fixtures.setupBufferedTables(client, ['desc_tbl']);
     const repo = 'main';
 
     // 1. Set a declarative schema.
@@ -105,8 +106,8 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq, ass
       max_bytes: 2097152,
       max_entries: 1000,
       ttl_ms: 5000,
-      flush_interval_ms: 250,
-      flush_batch_size: 64,
+      flush_interval_ms: 500,
+      flush_batch_size: 256,
     };
     await client.execute(dbName, {
       id: 'set-buf',
@@ -154,8 +155,8 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq, ass
     assertEq(r.buffer.max_bytes, 2097152);
     assertEq(r.buffer.max_entries, 1000);
     assertEq(r.buffer.ttl_ms, 5000);
-    assertEq(r.buffer.flush_interval_ms, 250);
-    assertEq(r.buffer.flush_batch_size, 64);
+    assertEq(r.buffer.flush_interval_ms, 500);
+    assertEq(r.buffer.flush_batch_size, 256);
     // owner — present
     assert(r.owner !== undefined, 'owner must be present');
     assert(r.owner !== null, 'owner must not be null');

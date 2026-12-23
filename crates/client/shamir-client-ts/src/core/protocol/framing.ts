@@ -12,6 +12,7 @@
 
 import { encode as rawEncode, decode as rawDecode } from '@msgpack/msgpack';
 import { isMigrationFloat } from '../builders/admin/schema-migration/model/float.js';
+import { LoginRefusedError } from '../support/errors.js';
 import type { Socket } from '../support/platform.js';
 
 /** Largest integer that `useBigInt64` still encodes as a msgpack int (uint32). */
@@ -219,7 +220,11 @@ export function decode(buffer: Uint8Array): unknown {
   return rawDecode(buffer, { useBigInt64: true });
 }
 
-/** Default post-auth frame ceiling — matches MAX_FRAME_SIZE_DEFAULT (16 MiB). */
+export class CleanReceiveCloseError extends Error {
+  constructor() { super('connection closed cleanly'); this.name = 'CleanReceiveCloseError'; Object.setPrototypeOf(this, CleanReceiveCloseError.prototype); }
+}
+
+
 export const MAX_FRAME_SIZE_DEFAULT = 16 * 1024 * 1024;
 
 /**
@@ -236,6 +241,7 @@ export class WsFramer {
   }> = [];
   private closed = false;
   private closeErr: Error | null = null;
+  private sawPartialFrame = false;
 
   constructor(socket: Socket) {
     this.socket = socket;
@@ -249,18 +255,21 @@ export class WsFramer {
     });
 
     socket.onClose((err?: Error) => {
-      this.fail(err ?? new Error('connection closed'));
+      const receiveErr = err ?? (this.sawPartialFrame ? new Error('truncated frame at close') : new CleanReceiveCloseError());
+      this.fail(receiveErr);
     });
   }
 
   private onBinary(bytes: Uint8Array): void {
     if (bytes.length < 4) {
+      this.sawPartialFrame = true;
       throw new Error(`frame too short: ${bytes.length} bytes`);
     }
     const declared =
       ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
     const body = bytes.subarray(4);
     if (declared !== body.length) {
+      this.sawPartialFrame = true;
       throw new Error(
         `length prefix mismatch: declared=${declared} actual=${body.length}`,
       );
@@ -281,6 +290,16 @@ export class WsFramer {
     this.closeErr = err;
     while (this.waiters.length > 0) {
       this.waiters.shift()!.reject(err);
+    }
+  }
+
+  /** The next login reply; a clean close there is the server refusing it. */
+  async recvLoginReply(stage: string): Promise<Uint8Array> {
+    try {
+      return await this.recv();
+    } catch (error) {
+      if (error instanceof CleanReceiveCloseError) throw new LoginRefusedError(stage);
+      throw error;
     }
   }
 

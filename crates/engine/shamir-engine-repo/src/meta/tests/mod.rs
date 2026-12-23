@@ -1,3 +1,4 @@
+pub mod dictionary_fence_tests;
 pub mod envelope_tests;
 pub mod follower_durability_tests;
 pub mod lifecycle;

@@ -6,11 +6,10 @@ use std::sync::{Arc, Mutex};
 use shamir_query_types::batch::{TransactionInfo, VisibilityPendingReason, VisibilityState};
 
 use crate::builder::batch::Batch;
-use crate::builder::write::insert;
-use crate::builder::write::Insert;
-use shamir_types::types::value::QueryValue;
+use crate::builder::write::{doc, insert, Insert};
+use shamir_query_types::write::DVal;
 
-use crate::{extract_receipts, reconcile_receipts, AliasReceipt, ClientError};
+use crate::{extract_receipts, reconcile_receipts, AliasReceipt, ClientError, LostOutcome};
 
 fn pending_receipt(alias: &str, repo: Option<&str>, commit_version: u64) -> AliasReceipt {
     AliasReceipt {
@@ -28,6 +27,26 @@ fn pending_receipt(alias: &str, repo: Option<&str>, commit_version: u64) -> Alia
             reason: VisibilityPendingReason::Timeout,
         },
         repo: repo.map(str::to_string),
+    }
+}
+
+/// Always-resolving dictionary scope (FNV-1a of the spelling, mirroring the
+/// query-builder test dictionary): these inserts are structural fixtures,
+/// not dictionary-semantics probes.
+struct FixtureDict;
+
+impl shamir_query_builder::dict::FieldResolver for FixtureDict {
+    fn field(
+        &self,
+        name: &str,
+    ) -> Result<shamir_query_types::read::FieldId, shamir_query_builder::dict::DictError> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in name.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        shamir_query_types::read::FieldId::new(hash)
+            .ok_or(shamir_query_builder::dict::DictError::InvalidFieldId(hash))
     }
 }
 
@@ -110,12 +129,13 @@ async fn transport_failure_propagates_without_a_second_request() {
             *counter.lock().unwrap() += 1;
             Err::<VisibilityState, ClientError>(ClientError::RequestTimeout(
                 std::time::Duration::from_millis(50),
+                LostOutcome::Unknown,
             ))
         }
     })
     .await;
     assert!(
-        matches!(result, Err(ClientError::RequestTimeout(_))),
+        matches!(result, Err(ClientError::RequestTimeout(_, _))),
         "{result:?}"
     );
     // No retry loop, no resend: exactly one observation attempt.
@@ -126,17 +146,27 @@ async fn transport_failure_propagates_without_a_second_request() {
 async fn end_to_end_receipts_feed_reconcile() {
     // Extraction output (repo derivation included) drives reconcile.
     let mut batch = Batch::new();
-    batch.insert("w1", insert("items").row(QueryValue::Null));
-    batch.insert(
-        "w2",
-        Insert::with_repo("hot", "sessions").row(QueryValue::Null),
-    );
+    let scope = FixtureDict;
+    batch
+        .try_insert(
+            "w1",
+            insert("items").row(doc().set_dval("f", DVal::Null)),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
+    batch
+        .try_insert(
+            "w2",
+            Insert::with_repo("hot", "sessions").row(doc().set_dval("f", DVal::Null)),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
     let request = batch.build();
     let mut results = shamir_collections::TMap::default();
     // BOTH repositories' results are present, so two observations are
     // really produced: w1 (main, pending 43) and w2 (hot, pending 44).
     results.insert(
-        "w1".to_string(),
+        shamir_query_types::read::OpSlot(0),
         shamir_query_types::read::QueryResult {
             receipt: Some(TransactionInfo::committed(7, 40, 43, true).with_visibility(
                 VisibilityState::Pending {
@@ -149,7 +179,7 @@ async fn end_to_end_receipts_feed_reconcile() {
         },
     );
     results.insert(
-        "w2".to_string(),
+        shamir_query_types::read::OpSlot(1),
         shamir_query_types::read::QueryResult {
             receipt: Some(TransactionInfo::committed(8, 40, 44, true).with_visibility(
                 VisibilityState::Pending {
@@ -162,7 +192,7 @@ async fn end_to_end_receipts_feed_reconcile() {
         },
     );
     let response = shamir_query_types::batch::BatchResponse {
-        id: QueryValue::Null,
+        id: 0,
         results,
         execution_plan: Vec::new(),
         edge_provenance: shamir_collections::TMap::default(),

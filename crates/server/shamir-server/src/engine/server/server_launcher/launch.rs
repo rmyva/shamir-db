@@ -1,9 +1,9 @@
 //! [`ServerLauncher`]: builds the server runtime from a
 //! [`Config`](crate::config::Config) + bootstrap policy in `launch()`.
 
+use shamir_types::core::own_frame::on_heap;
 use std::sync::Arc;
 use std::time::Duration;
-use zeroize::Zeroizing;
 
 use shamir_connect::server::argon2_semaphore::Argon2Semaphore;
 use shamir_connect::server::audit_chain::{AuditAppender, AuditChainWriter};
@@ -12,7 +12,6 @@ use shamir_connect::server::lockout::{
     InMemoryLockoutStore, LockoutSnapshotSink, PairDropReason, PairStoreObserver,
 };
 use shamir_connect::server::rate_limit::{InMemoryRateLimiter, RateLimitSnapshotSink};
-use shamir_connect::server::resume::ResumeConfig;
 use shamir_connect::server::session::SessionStore;
 
 use shamir_tunables::runtime::RuntimeTunables;
@@ -20,6 +19,7 @@ use shamir_tunables::runtime::RuntimeTunables;
 use shamir_db::engine::db_instance::logical_export::MaintenanceGate;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::shamir_db::SystemStoreConfig;
+use shamir_db::storage::storage_membuffer::ReadCacheBudget;
 use shamir_db::ShamirDb;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -32,14 +32,12 @@ use crate::connection::ConnTasks;
 use crate::db_handler::{
     AdminGlue, CursorLimitsCap, QueryLimitsCap, ShamirDbHandler, SlowQueryConfig, TxLimitsCap,
 };
-use crate::http_ws::{PreAuthAdmission, TokenWsCancelRegistry};
 use crate::ports::DirectoryPorts;
 use crate::scheduler::{Scheduler, SchedulerConfig, SchedulerInputs};
 use crate::server::boot_error::BootError;
 use crate::server::bootstrap_mode::BootstrapMode;
 use crate::server::meta_sinks::{spawn_meta_snapshot_task, MetaLockoutSink, MetaRateLimitSink};
 use crate::server::server_handle::ServerHandle;
-use crate::server::server_launcher::audit_teardown::{teardown_audit, AuditTeardown};
 use crate::tables_registry::TablesRegistry;
 use crate::user_directory::ScramDerivationGate;
 
@@ -47,15 +45,16 @@ use super::helpers::{boot_now_ns, default_node_id, REPL_RECONCILE_INTERVAL};
 
 /// Bound for draining the detached mutation workers and the online-export
 /// service in a launch rollback arm (the boot error still wins afterwards).
-const ROLLBACK_WORKER_DRAIN: Duration = Duration::from_secs(10);
-use super::http::BootGuard;
-use super::listeners::{spawn_listeners, ListenerEnv, SpawnedListeners};
+use super::http::{rest_nonce_store, BootGuard};
+use super::listeners::{drain_listener_producers, spawn_listeners, ListenerEnv, SpawnedListeners};
 use super::load_metrics::bind_load_source;
 
 #[path = "support/rollback_cleanup.rs"]
 mod rollback_cleanup;
+#[path = "support/boot/rollback_settlement.rs"]
+mod rollback_settlement;
 
-use rollback_cleanup::{join_meta_snapshot, log_rollback_cleanup};
+use rollback_settlement::{complete_rollback, settle_rollback, LaunchFailure};
 
 // `log_rollback_cleanup` is `pub(super)` inside the private `rollback_cleanup`
 // module, so only a child of THIS module can call it: the shutdown-folder test
@@ -96,7 +95,7 @@ impl ServerLauncher {
     /// "spawn the accept loops". Returns when all listeners are bound but
     /// before any connection arrives.
     pub async fn launch(self) -> Result<ServerHandle, BootError> {
-        self.launch_inner(schedule::runner::spawn).await
+        on_heap(|| self.launch_outer(schedule::runner::spawn)).await
     }
 
     #[cfg(test)]
@@ -109,10 +108,10 @@ impl ServerLauncher {
             CancellationToken,
         ) -> JoinHandle<()>,
     ) -> Result<ServerHandle, BootError> {
-        self.launch_inner(spawn_backup).await
+        self.launch_outer(spawn_backup).await
     }
 
-    async fn launch_inner(
+    async fn launch_outer(
         self,
         spawn_backup: impl FnOnce(
             ResolvedSchedule,
@@ -121,17 +120,46 @@ impl ServerLauncher {
             CancellationToken,
         ) -> JoinHandle<()>,
     ) -> Result<ServerHandle, BootError> {
+        match on_heap(|| self.launch_inner(spawn_backup)).await {
+            Ok(handle) => Ok(handle),
+            Err(failure) => {
+                if let Some(tail) = failure.tail {
+                    on_heap(|| complete_rollback(tail)).await;
+                }
+                Err(failure.error)
+            }
+        }
+    }
+
+    // Child futures are built through `on_heap`: an unoptimized build would
+    // otherwise reserve all of them in this poll frame, on the 1 MiB Windows
+    // main thread.
+    async fn launch_inner(
+        self,
+        spawn_backup: impl FnOnce(
+            ResolvedSchedule,
+            Arc<OnlineBackupRegistry>,
+            String,
+            CancellationToken,
+        ) -> JoinHandle<()>,
+    ) -> Result<ServerHandle, LaunchFailure> {
         let ServerLauncher {
             config,
             bootstrap,
             node_mode,
         } = self;
-        config.validate_for_launch()?;
+        config.validate_for_launch().map_err(BootError::from)?;
         // Operator boot diagnostics: wall-clock origin of this launch, used
         // with the observed format epoch for the with_operator_boot call.
         let started_at = std::time::Instant::now();
-        let durability = config.durability.resolve_policy()?;
+        let durability = config
+            .durability
+            .resolve_policy()
+            .map_err(BootError::from)?;
         config.durability.warn_unimplemented_retention();
+        // Resolved BEFORE any store opens: a fallible boot step that fails
+        // here has no stores and no tasks to roll back.
+        let now_ns = boot_now_ns()?;
 
         // Root shutdown token — the single source of truth for "the server
         // is stopping". Every long-lived task (accept loops, meta-snapshot,
@@ -149,17 +177,25 @@ impl ServerLauncher {
         let conn_tasks = ConnTasks::new(shutdown_token.clone());
 
         let super::durable_stores::DurableStores {
-            data_dir_lock,
+            data_dir_lock: raw_data_dir_lock,
             format_stamp,
             meta,
             backup,
             user_dir,
-            counters,
             audit_appender,
             audit_chain,
             kdf_for_bootstrap,
             observed_format_epoch,
-        } = super::durable_stores::open(&config, &bootstrap).await?;
+        } = on_heap(|| super::durable_stores::open(&config, &bootstrap)).await?;
+        // The lock is held by the leak-on-drop guard from the moment it is
+        // taken until the end of the launch: a rollback that PROVES
+        // settlement releases it (`release_clean`); a rollback that expired
+        // or could not prove settlement LEAKS it (the OS holds the advisory
+        // lock until the process exits). The original boot error is returned
+        // unchanged either way.
+        let mut data_dir_lock = Some(crate::server::server_handle::DataDirLock::new(
+            raw_data_dir_lock,
+        ));
 
         // 3. In-memory stores.
         //
@@ -173,13 +209,13 @@ impl ServerLauncher {
         let lockout_sink: Arc<dyn LockoutSnapshotSink> =
             Arc::new(MetaLockoutSink::new(meta.clone()));
         let lockout_observer: Arc<PairStoreObserver> = Arc::new(|occupied, reason| {
-            metrics::gauge!("shamir_login_http_pair_slots").set(occupied as f64);
+            metrics::gauge!("shamir_auth_pair_slots").set(occupied as f64);
             match reason {
                 Some(PairDropReason::PairQuota) => {
-                    metrics::counter!("shamir_login_http_accounting_dropped", "reason" => "pair_quota").increment(1);
+                    metrics::counter!("shamir_auth_pair_accounting_dropped", "reason" => "pair_quota").increment(1);
                 }
                 Some(PairDropReason::TableFull) => {
-                    metrics::counter!("shamir_login_http_accounting_dropped", "reason" => "pair_table_full").increment(1);
+                    metrics::counter!("shamir_auth_pair_accounting_dropped", "reason" => "pair_table_full").increment(1);
                 }
                 None => {}
             }
@@ -188,7 +224,6 @@ impl ServerLauncher {
             lockout_sink,
             Some(lockout_observer),
         ));
-        let now_ns = boot_now_ns()?;
         // Rate-limit buckets are persisted by the SAME periodic task as
         // lockout (one 60s tick writes both). On boot the depleted-bucket
         // state is rehydrated conservatively: token levels survive but each
@@ -204,8 +239,16 @@ impl ServerLauncher {
             config.security.auth_init_rate_per_second,
         ));
         let argon2_sem = Arc::new(Argon2Semaphore::with_capacity(config.argon2_concurrent_max));
-        let derivation_gate = Arc::new(ScramDerivationGate::new(Arc::clone(&argon2_sem)));
+        // One registry for every detached job: shutdown waits on it.
+        let background_jobs = Arc::clone(user_dir.background_jobs());
+        let derivation_gate = Arc::new(
+            ScramDerivationGate::new(Arc::clone(&argon2_sem))
+                .with_background_jobs(Arc::clone(&background_jobs)),
+        );
         let session_store = Arc::new(SessionStore::new());
+        let family_store =
+            Arc::new(shamir_connect::server::family::store::SessionFamilyStore::new());
+        let rest_nonces = Arc::new(rest_nonce_store(&config));
 
         // Spawn the periodic meta-snapshot task. One 60s tick persists
         // BOTH the lockout store and the rate-limiter buckets. Errors are
@@ -215,7 +258,7 @@ impl ServerLauncher {
         // `ServerHandle` so `shutdown()` can join it (otherwise it would
         // hold the redb file lock past shutdown and block any
         // same-data-dir restart).
-        let meta_snapshot_task = Some(spawn_meta_snapshot_task(
+        let mut meta_snapshot_task = Some(spawn_meta_snapshot_task(
             lockout.clone(),
             rate_limit.clone(),
             shutdown_token.clone(),
@@ -271,19 +314,34 @@ impl ServerLauncher {
         let (port, resolver) =
             DirectoryPorts::new(user_dir.clone(), kdf_for_bootstrap, derivation_gate.clone())
                 .into_trait_objects();
+        ReadCacheBudget::process().set_max_bytes(config.read_cache.max_bytes);
         let shamir = Arc::new(
-            ShamirDb::init_with_durability(SystemStoreConfig::Fjall(meta_path), durability)
-                .await
-                .map_err(|e| BootError::ShamirDbInit(e.to_string()))?
-                .with_user_admin_port(port)
-                .with_principal_resolver(resolver),
+            on_heap(|| {
+                ShamirDb::init_holding_orphans(SystemStoreConfig::Fjall(meta_path), durability)
+            })
+            .await
+            .map_err(|e| {
+                LaunchFailure::after_lock(
+                    BootError::ShamirDbInit(e.to_string()),
+                    &config.data_dir,
+                    &mut data_dir_lock,
+                )
+            })?
+            .with_user_admin_port(port)
+            .with_principal_resolver(resolver),
         );
 
         // Consume only repos loaded from the restored catalogue, before new
         // default repos, handlers, listeners, or replication tasks can exist.
-        crate::restore::consume_restore_marker(&config.data_dir, &shamir)
+        on_heap(|| crate::restore::consume_restore_marker(&config.data_dir, &shamir))
             .await
-            .map_err(|e| BootError::ShamirDbInit(format!("restore history epoch: {e}")))?;
+            .map_err(|e| {
+                LaunchFailure::after_lock(
+                    BootError::ShamirDbInit(format!("restore history epoch: {e}")),
+                    &config.data_dir,
+                    &mut data_dir_lock,
+                )
+            })?;
 
         // R2a step 3a (design D6): construct the per-server online-backup
         // registry over this process's data dir and install it as the
@@ -314,7 +372,8 @@ impl ServerLauncher {
                 config.data_dir.clone(),
                 tokio::runtime::Handle::current(),
                 shutdown_token.clone(),
-            );
+            )
+            .with_background_jobs(Arc::clone(&background_jobs));
             Arc::new(match maintenance_gate.as_ref() {
                 Some(gate) => registry.with_maintenance_gate(gate.clone()),
                 None => registry,
@@ -336,7 +395,8 @@ impl ServerLauncher {
             shutdown_token.clone(),
             node_mode,
             Arc::clone(&session_store),
-        )?;
+        )
+        .map_err(|e| LaunchFailure::after_lock(e, &config.data_dir, &mut data_dir_lock))?;
 
         // F-15: opt into the experimental online storage-migration API when
         // the operator explicitly set `security.enable_experimental_migration_api`
@@ -358,19 +418,52 @@ impl ServerLauncher {
         // auto-apply). Diffs shamir-db's Store B against the directory and
         // logs WARN lines for usernames/roles/superuser grants that were
         // never live. Removable after one release.
-        super::audit_store_b_vs_directory(&shamir, user_dir.as_ref()).await;
+        on_heap(|| super::audit_store_b_vs_directory(&shamir, user_dir.as_ref())).await;
 
         // Idempotent: on the first boot the database+repo are created; on
         // every subsequent boot `ShamirDb::init` already loaded them from
         // the system store, so we skip and just use them.
-        let default_db = super::helpers::ensure_default_database(&shamir).await?;
-        if !default_db.has_repo("main") {
-            let factory = BoxRepoFactory::fjall(&default_main_path);
-            shamir
-                .add_repo("default", RepoConfig::new("main", factory))
+        // Creating `default` over repositories left without it would take
+        // them over: they wait for `doctor`, and the server starts without it.
+        let default_held = shamir
+            .held_out_repositories()
+            .await
+            .map_err(|e| {
+                LaunchFailure::after_lock(
+                    BootError::ShamirDbInit(format!("catalogue: {e}")),
+                    &config.data_dir,
+                    &mut data_dir_lock,
+                )
+            })?
+            .iter()
+            .any(|(db, _)| db.eq_ignore_ascii_case("default"));
+        if !default_held {
+            let default_db = on_heap(|| super::helpers::ensure_default_database(&shamir))
                 .await
-                .map_err(|e| BootError::ShamirDbInit(format!("add_repo default.main: {e}")))?;
-            tracing::info!(path = ?default_main_path, "created durable default.main repo");
+                .map_err(|e| LaunchFailure::after_lock(e, &config.data_dir, &mut data_dir_lock))?;
+            if !default_db.has_repo("main") {
+                // A dropped `default.main` may have left a directory behind.
+                let path = on_heap(|| shamir.unused_repository_dir(&default_main_path))
+                    .await
+                    .map_err(|e| {
+                        LaunchFailure::after_lock(
+                            BootError::ShamirDbInit(format!("default.main directory: {e}")),
+                            &config.data_dir,
+                            &mut data_dir_lock,
+                        )
+                    })?;
+                let factory = BoxRepoFactory::fjall(&path);
+                on_heap(|| shamir.add_repo("default", RepoConfig::new("main", factory)))
+                    .await
+                    .map_err(|e| {
+                        LaunchFailure::after_lock(
+                            BootError::ShamirDbInit(format!("add_repo default.main: {e}")),
+                            &config.data_dir,
+                            &mut data_dir_lock,
+                        )
+                    })?;
+                tracing::info!(?path, "created durable default.main repo");
+            }
         }
 
         // Replay the wire-tables registry: re-register every table that a
@@ -378,25 +471,10 @@ impl ServerLauncher {
         // re-attached to the in-memory `RepoInstance`. Without this step
         // the redb file on disk still exists but the running server has no
         // table config pointing at it, so reads return "table not found".
-        let tables_registry = Arc::new(TablesRegistry::open(&config.data_dir)?);
-        {
-            let snap = tables_registry.snapshot();
-            for (db_name, repo_name, table_name) in snap.iter_entries() {
-                if let Some(db) = shamir.get_db(db_name) {
-                    if !db.has_table(repo_name, table_name) {
-                        if let Err(e) = db.create_table_checked(repo_name, table_name).await {
-                            tracing::warn!(
-                                db = db_name,
-                                repo = repo_name,
-                                table = table_name,
-                                ?e,
-                                "tables_registry replay: create_table failed"
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        let tables_registry = Arc::new(TablesRegistry::open(&config.data_dir).map_err(|e| {
+            LaunchFailure::after_lock(BootError::from(e), &config.data_dir, &mut data_dir_lock)
+        })?);
+        on_heap(|| tables_registry.replay(&shamir)).await;
         // RI-15 — global in-flight response-byte budget. F-29 (#822): the
         // code-level default is now finite
         // (`default_max_inflight_response_bytes`, 4x `max_result_size_bytes`'s
@@ -418,38 +496,6 @@ impl ServerLauncher {
             );
         }
         let byte_budget = ByteBudget::new(inflight_cap);
-
-        let token_key = Zeroizing::new(
-            *meta
-                .token_key()
-                .map_err(|e| BootError::ServerMeta(e.to_string()))?
-                .as_bytes(),
-        );
-        let token_ws_cancel_registry = Arc::new(TokenWsCancelRegistry::default());
-        let pre_auth_admission = Arc::new(PreAuthAdmission::default());
-        let token_service = Arc::new(
-            crate::security::tokens::TokenService::open(
-                crate::security::tokens::TokenServiceOptions {
-                    data_dir: config.data_dir.clone(),
-                    token_key,
-                    owners: Arc::new(crate::security::tokens::DirectoryOwnerFloors::new(
-                        user_dir.clone(),
-                    )),
-                    sessions: Arc::new(shamir_connect::server::TokenSessionStore::new()),
-                    audit: audit_writer.clone(),
-                    config: config.tokens.clone(),
-                    read_only_node: node_mode == crate::db_handler::NodeMode::ReadOnly,
-                    clock: Arc::new(|| {
-                        shamir_connect::common::time::UnixNanos::try_now()
-                            .ok()
-                            .map(|v| v.as_u64())
-                    }),
-                },
-            )
-            .await
-            .map_err(|e| BootError::TokenService(e.to_string()))?
-            .with_canceller(token_ws_cancel_registry.clone()),
-        );
 
         // R1c §4.5: lower the node mode into the engine so application-schema
         // apply also fails closed engine-side; the server gate above stays
@@ -481,8 +527,8 @@ impl ServerLauncher {
         })
         .with_byte_budget(byte_budget.clone())
         .with_session_store(session_store.clone())
+        .with_session_family_store(family_store.clone())
         .with_node_mode(node_mode)
-        .with_token_service(token_service.clone(), config.tokens.allow_self_service)
         .with_operator_boot(
             started_at,
             observed_format_epoch,
@@ -498,7 +544,9 @@ impl ServerLauncher {
         let cancel_refusal_audit = handler_concrete.cancel_refusal_audit();
         let handler_owned_tracker = handler_concrete.owned_mutation_tasks();
         let tx_registry_for_reaper = handler_concrete.tx_registry();
+        let tx_registry_for_rollback = Arc::clone(&tx_registry_for_reaper); // for the rollback arms
         let cursor_registry_for_reaper = handler_concrete.cursor_registry();
+        handler_concrete.drop_state_of_expired_sessions(&family_store);
         let handler: Arc<dyn RequestHandler> = handler_concrete.clone();
 
         // 5b. Follower-replication supervisor (386-c). Constructed here where
@@ -536,20 +584,34 @@ impl ServerLauncher {
             None => supervisor_builder,
         });
 
-        // Phase B Stage 6 — background reaper for interactive txs that
-        // outlive their idle TTL or absolute deadline. Shares the root
-        // shutdown token: `ServerHandle::shutdown` cancels it once and this
-        // task observes the cancel on its next `select!` poll.
-        let interactive_tx_reaper = Some(crate::tx_registry::spawn_reaper_task(
+        // 6. Identity material.
+        let identity = Arc::new(meta.identity_state().map_err(|e| {
+            LaunchFailure::after_lock(
+                BootError::ServerMeta(e.to_string()),
+                &config.data_dir,
+                &mut data_dir_lock,
+            )
+        })?);
+        tracing::info!(pin = %hex::encode(shamir_connect::common::crypto::sha256(&identity.current_pub())), "server Ed25519 identity SHA-256 pin");
+        handler_concrete.bind_server_identity(Arc::clone(&identity));
+        let secrets = Arc::new(meta.server_secrets().map_err(|e| {
+            LaunchFailure::after_lock(
+                BootError::ServerMeta(e.to_string()),
+                &config.data_dir,
+                &mut data_dir_lock,
+            )
+        })?);
+
+        // Phase B Stage 6 / FG-5b — the background reapers are spawned ONLY
+        // after the fallible metadata (ticket keys, identity, secrets) has
+        // been resolved: a metadata failure here must not bypass the rollback
+        // arms with a producer already running.
+        let mut interactive_tx_reaper = Some(crate::tx_registry::spawn_reaper_task(
             tx_registry_for_reaper,
             crate::tx_registry::DEFAULT_INTERACTIVE_TX_IDLE_TTL,
             crate::tx_registry::DEFAULT_REAPER_INTERVAL,
             shutdown_token.clone(),
         ));
-
-        // FG-5b — background reaper for result cursors that outlive their
-        // idle TTL. Shares the root shutdown token, same pattern as the
-        // interactive-tx reaper above.
         let cursor_reaper = Some(crate::cursor_registry::spawn_reaper_task(
             cursor_registry_for_reaper,
             Duration::from_secs(config.security.cursors.idle_timeout_secs),
@@ -557,38 +619,13 @@ impl ServerLauncher {
             shutdown_token.clone(),
         ));
 
-        // 6. ResumeConfig.
-        let (current_key, previous_key) = meta
-            .ticket_keys()
-            .map_err(|e| BootError::ServerMeta(e.to_string()))?;
-        let resume_config = Arc::new(ResumeConfig::new(
-            current_key,
-            previous_key,
-            true,  // allow_browser_ticket_upgrade
-            false, // disable_plain_ticket_upgrade
-        ));
-
-        // 7. Identity material.
-        let identity = Arc::new(
-            meta.identity_state()
-                .map_err(|e| BootError::ServerMeta(e.to_string()))?,
-        );
-        tracing::info!(pin = %hex::encode(shamir_connect::common::crypto::sha256(&identity.current_pub())), "server Ed25519 identity SHA-256 pin");
-        let identity_seed = meta
-            .current_identity_seed()
-            .map_err(|e| BootError::ServerMeta(e.to_string()))?;
-        let secrets = Arc::new(
-            meta.server_secrets()
-                .map_err(|e| BootError::ServerMeta(e.to_string()))?,
-        );
-
-        // 8. Scheduler.
+        // 7. Scheduler.
         let scheduler = Scheduler::spawn_with_maintenance(
             SchedulerInputs {
-                counters: counters.clone(),
                 lockout: lockout.clone(),
                 rate_limit: rate_limit.clone(),
                 session_store: session_store.clone(),
+                family_store: family_store.clone(),
                 session_max_age_ns: 24 * shamir_connect::common::time::ns::HOUR,
                 session_idle_ttl_ns: 30 * shamir_connect::common::time::ns::MINUTE,
                 audit_chain: audit_chain.clone(),
@@ -599,104 +636,96 @@ impl ServerLauncher {
             maintenance_gate.clone(),
         );
 
-        // 9-10. TLS material, then bind every listener and spawn its accept
+        // 8-9. TLS material, then bind every listener and spawn its accept
         //       loop. They share the root `shutdown_token` created at the top
         //       of `launch()` — `shutdown()` cancels it once and every accept
         //       loop observes the cancel on its next `select!` poll.
+        let listener_env = ListenerEnv {
+            config: &config,
+            identity: &identity,
+            secrets: &secrets,
+            kdf: kdf_for_bootstrap,
+            session_store: &session_store,
+            user_dir: &user_dir,
+            lockout: &lockout,
+            rate_limit: &rate_limit,
+            argon2_sem: &argon2_sem,
+            audit_writer: &audit_writer,
+            family_store: &family_store,
+            rest_nonces: &rest_nonces,
+            handler: &handler,
+            meta: &meta,
+            handler_concrete: &handler_concrete,
+            conn_tasks: &conn_tasks,
+        };
+        let spawned = on_heap(|| spawn_listeners(&listener_env, &shutdown_token)).await;
         let SpawnedListeners {
             conn_limiter,
             bound_addrs,
             bound_ipc_paths,
+            rest_addr,
             listener_tasks,
-            http_gates,
-        } = match spawn_listeners(
-            &ListenerEnv {
-                config: &config,
-                identity: &identity,
-                identity_seed,
-                secrets: &secrets,
-                kdf: kdf_for_bootstrap,
-                session_store: &session_store,
-                user_dir: &user_dir,
-                lockout: &lockout,
-                rate_limit: &rate_limit,
-                argon2_sem: &argon2_sem,
-                audit_writer: &audit_writer,
-                resume_config: &resume_config,
-                handler: &handler,
-                meta: &meta,
-                token_service: &token_service,
-                token_ws_cancel_registry: &token_ws_cancel_registry,
-                pre_auth_admission: &pre_auth_admission,
-                handler_concrete: &handler_concrete,
-                conn_tasks: &conn_tasks,
-                read_only: node_mode == crate::db_handler::NodeMode::ReadOnly,
-            },
-            &shutdown_token,
-        )
-        .await
-        {
+        } = match spawned {
             Ok(listeners) => listeners,
-            Err(error) => {
-                let mut cleanup = shamir_db::ShutdownReport::default();
-                cancel_refusal_audit.close();
+            Err((error, connections_settled, listeners_settled)) => {
+                // Every task of this boot (the reapers, the metadata snapshot
+                // task) stops on the root token: the settlement joins them.
                 shutdown_token.cancel();
-                teardown_audit(
-                    AuditTeardown {
+                let cleanup = shamir_db::ShutdownReport::default();
+                let tail = on_heap(|| {
+                    settle_rollback(rollback_settlement::RollbackSettlement {
+                        stage: "listener bind",
+                        data_dir: config.data_dir.clone(),
                         cancel_refusal_audit: &cancel_refusal_audit,
-                        appender: &audit_appender,
                         scheduler,
-                        #[cfg(test)]
-                        drain_probe: None,
-                    },
-                    &mut cleanup,
-                )
+                        reaper: interactive_tx_reaper.take(),
+                        reaper_started: true,
+                        schedule_started: false,
+                        registry: &tx_registry_for_rollback,
+                        meta_snapshot_task: meta_snapshot_task.take(),
+                        cursor_reaper,
+                        owned_tracker: Arc::clone(&handler_owned_tracker),
+                        background_jobs: Arc::clone(&background_jobs),
+                        drops: rollback_settlement::RollbackDrops {
+                            handler,
+                            handler_concrete,
+                            shamir,
+                            supervisor,
+                            audit_writer,
+                            audit_appender,
+                            audit_chain,
+                            online_backup_registry,
+                            online_export,
+                            meta,
+                            user_dir,
+                            lockout,
+                            rate_limit,
+                        },
+                        lock: data_dir_lock
+                            .take()
+                            .expect("rollback retains the data-dir lock"),
+                        connections_settled,
+                        listeners_settled,
+                        cleanup,
+                    })
+                })
                 .await;
-                // The boot error wins: cleanup failures are logged, never
-                // returned in its place.
-                // Bounded drain of the detached workers the failed boot already
-                // owns: the handler's mutation workers and the online-export
-                // service (its `start` refuses after the cancel above). The
-                // boot error still wins: drain failures are logged, never
-                // returned in its place.
-                handler_owned_tracker.close();
-                if tokio::time::timeout(ROLLBACK_WORKER_DRAIN, handler_owned_tracker.wait())
-                    .await
-                    .is_err()
-                {
-                    tracing::error!(
-                        "launch rollback: mutation workers still running after the drain bound"
-                    );
-                }
-                if let Some(export) = online_export.as_ref() {
-                    if !tokio::time::timeout(ROLLBACK_WORKER_DRAIN, export.wait_idle())
-                        .await
-                        .unwrap_or(false)
-                    {
-                        tracing::error!(
-                            "launch rollback: the online export worker is still draining"
-                        );
-                    }
-                }
-                log_rollback_cleanup("listener bind", &cleanup);
-                join_meta_snapshot("listener bind", meta_snapshot_task).await;
-                if let Some(reaper) = interactive_tx_reaper {
-                    let _ = reaper.handle.await;
-                }
-                if let Some(reaper) = cursor_reaper {
-                    let _ = reaper.handle.await;
-                }
-                return Err(error);
+                return Err(LaunchFailure {
+                    error,
+                    tail: Some(tail),
+                });
             }
         };
-        // 11. Optional observability HTTP server. Spawned LAST so its
+        // 10. Optional observability HTTP server. Spawned LAST so its
         //     `/readyz` flips to 200 only after every listener is bound.
+        #[cfg(test)]
+        crate::server::fire_pre_observability_registry_probe(&tx_registry_for_rollback).await;
         let observability_result: Result<
             Option<crate::observability::ObservabilityHandle>,
             BootError,
-        > = async {
+        > = on_heap(|| async {
             if config.observability.addr.is_empty() {
-                return Ok(None);
+                return Ok::<_, BootError>(None);
             }
             let addr: std::net::SocketAddr = config.observability.addr.parse().map_err(|e| {
                 BootError::Bind(format!(
@@ -722,13 +751,7 @@ impl ServerLauncher {
                     .upgrade()
                     .map_or_else(Default::default, |handler| handler.activity_counts())
             }));
-            bind_load_source(
-                &state,
-                conn_limiter,
-                &session_store,
-                token_service.counters(),
-                &derivation_gate,
-            );
+            bind_load_source(&state, conn_limiter, &session_store, &derivation_gate);
             // Record what the data-path bound to — `/info` surfaces this.
             state.set_bound_addrs(bound_addrs.iter().filter_map(|a| *a).collect());
             // A duplicate global recorder must not stop boot; the fallback
@@ -768,98 +791,60 @@ impl ServerLauncher {
                 Err(e) => return Err(BootError::Bind(format!("observability: {e}"))),
             };
             Ok(Some(handle))
-        }
+        })
         .await;
         let observability = match observability_result {
             Ok(handle) => handle,
             Err(error) => {
                 cancel_refusal_audit.close();
                 shutdown_token.cancel();
-                let listener_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                for mut task in listener_tasks {
-                    let abort = task.abort_handle();
-                    match tokio::time::timeout_at(listener_deadline, &mut task).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(join_error)) => {
-                            tracing::error!(%join_error, "listener task failed during launch rollback");
-                        }
-                        Err(_) => {
-                            tracing::error!(
-                                "HTTP listener drain exceeded during launch rollback; aborting"
-                            );
-                            abort.abort();
-                            if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                                .await
-                                .is_err()
-                            {
-                                tracing::error!(
-                                    "listener task did not stop after launch rollback abort"
-                                );
-                            }
-                        }
-                    }
-                }
-                if tokio::time::timeout(Duration::from_secs(10), conn_tasks.wait_idle())
-                    .await
-                    .is_err()
-                {
-                    conn_tasks.abort_all();
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(2), conn_tasks.wait_idle()).await;
-                }
-                for gate in http_gates {
-                    gate.shutdown().await;
-                }
-                token_service.shutdown_gc().await;
-                let mut cleanup = shamir_db::ShutdownReport::default();
-                teardown_audit(
-                    AuditTeardown {
+                let (connections_settled, listeners_settled) =
+                    on_heap(|| drain_listener_producers(listener_tasks, &conn_tasks)).await;
+                let cleanup = shamir_db::ShutdownReport::default();
+                let tail = on_heap(|| {
+                    settle_rollback(rollback_settlement::RollbackSettlement {
+                        stage: "observability bind",
+                        data_dir: config.data_dir.clone(),
                         cancel_refusal_audit: &cancel_refusal_audit,
-                        appender: &audit_appender,
                         scheduler,
-                        #[cfg(test)]
-                        drain_probe: None,
-                    },
-                    &mut cleanup,
-                )
+                        reaper: interactive_tx_reaper.take(),
+                        reaper_started: true,
+                        schedule_started: false,
+                        registry: &tx_registry_for_rollback,
+                        meta_snapshot_task: meta_snapshot_task.take(),
+                        cursor_reaper,
+                        owned_tracker: Arc::clone(&handler_owned_tracker),
+                        background_jobs: Arc::clone(&background_jobs),
+                        drops: rollback_settlement::RollbackDrops {
+                            handler,
+                            handler_concrete,
+                            shamir,
+                            supervisor,
+                            audit_writer,
+                            audit_appender,
+                            audit_chain,
+                            online_backup_registry,
+                            online_export,
+                            meta,
+                            user_dir,
+                            lockout,
+                            rate_limit,
+                        },
+                        lock: data_dir_lock
+                            .take()
+                            .expect("rollback retains the data-dir lock"),
+                        connections_settled,
+                        listeners_settled,
+                        cleanup,
+                    })
+                })
                 .await;
-                // Bounded drain of the detached workers the failed boot already
-                // owns: the handler's mutation workers and the online-export
-                // service (its `start` refuses after the cancel above). The
-                // boot error still wins: drain failures are logged, never
-                // returned in its place.
-                handler_owned_tracker.close();
-                if tokio::time::timeout(ROLLBACK_WORKER_DRAIN, handler_owned_tracker.wait())
-                    .await
-                    .is_err()
-                {
-                    tracing::error!(
-                        "launch rollback: mutation workers still running after the drain bound"
-                    );
-                }
-                if let Some(export) = online_export.as_ref() {
-                    if !tokio::time::timeout(ROLLBACK_WORKER_DRAIN, export.wait_idle())
-                        .await
-                        .unwrap_or(false)
-                    {
-                        tracing::error!(
-                            "launch rollback: the online export worker is still draining"
-                        );
-                    }
-                }
-                log_rollback_cleanup("observability bind", &cleanup);
-                join_meta_snapshot("observability bind", meta_snapshot_task).await;
-                if let Some(reaper) = interactive_tx_reaper {
-                    let _ = reaper.handle.await;
-                }
-                if let Some(reaper) = cursor_reaper {
-                    let _ = reaper.handle.await;
-                }
-                return Err(error);
+                return Err(LaunchFailure {
+                    error,
+                    tail: Some(tail),
+                });
             }
         };
-        token_service.start_gc(shutdown_token.clone()).await;
-
         // 10b. Now that every listener is bound, converge the follower loops
         //      to the declarative `system/subscriptions` catalogue and spawn a
         //      periodic reconcile-tick so a subscription added/paused/dropped
@@ -869,7 +854,7 @@ impl ServerLauncher {
         //      TODO(386-c): replace the fixed-interval tick with an
         //      event-driven watch on the `system` repo changelog (table
         //      `subscriptions`) → `supervisor.notify_changed()` on each event.
-        supervisor.reconcile().await;
+        on_heap(|| supervisor.reconcile()).await;
         let repl_supervisor_task = {
             let sup = supervisor.clone();
             let token = shutdown_token.clone();
@@ -901,11 +886,10 @@ impl ServerLauncher {
         boot_guard.disarm();
         Ok(ServerHandle {
             backup_schedule_task,
-            token_service,
             bound_addrs,
             bound_ipc_paths,
+            rest_addr,
             listener_tasks,
-            http_gates,
             scheduler,
             audit_appender,
             cancel_refusal_audit,
@@ -925,8 +909,17 @@ impl ServerLauncher {
             shamir,
             data_dir: config.data_dir.clone(),
             conn_tasks: conn_tasks.clone(),
+            background_jobs,
+            #[cfg(feature = "test-util")]
+            session_families: family_store.clone(),
+            #[cfg(feature = "test-util")]
+            session_rows: session_store.clone(),
             format_stamp,
-            data_dir_lock: Some(data_dir_lock),
+            data_dir_lock: Some(
+                data_dir_lock
+                    .take()
+                    .expect("launch retains the data-dir lock"),
+            ),
             tunables: Arc::new(RuntimeTunables::new()),
             // Tests drive the real handler and scrape the actual bound metrics address.
             #[cfg(test)]

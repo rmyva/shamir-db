@@ -32,6 +32,7 @@ fn table(reverse: bool) -> TableRecord {
         schema: QueryValue::List(vec![QueryValue::Map(rule)]),
         excluded_indexes: vec![],
         live_records: 0,
+        source_incarnation: None,
     }
 }
 
@@ -323,4 +324,42 @@ fn conflicting_binding_and_unsafe_file_path_fail_even_with_matching_digest() {
     manifest.files[1].path = "../outside".into();
     publish(dir.path(), &manifest);
     assert!(verify(dir.path()).unwrap_err().to_string().contains("path"));
+}
+
+#[test]
+fn a_newer_format_is_refused_by_name_and_version_one_still_verifies() {
+    /// What a later build might write: a member this one does not know.
+    #[derive(serde::Serialize)]
+    struct Newer<'a> {
+        format_version: u32,
+        later_member: bool,
+        source_db: &'a str,
+    }
+    let dir = TempDir::new().unwrap();
+    let mut manifest = artifact(dir.path());
+    publish(dir.path(), &manifest);
+    assert!(verify(dir.path()).is_ok(), "version 1 is still read");
+
+    let newer = encode(&Newer {
+        format_version: Manifest::FORMAT_VERSION + 1,
+        later_member: true,
+        source_db: "app",
+    })
+    .unwrap();
+    fs::write(dir.path().join("manifest.mpack"), &newer).unwrap();
+    fs::write(dir.path().join("Complete"), digest(&newer)).unwrap();
+    let error = verify(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("is newer than this build reads"), "{error}");
+
+    // Version 1 never carried incarnations.
+    manifest.tables[0].source_incarnation = Some([9; 16]);
+    let schema = encode(&manifest.tables).unwrap();
+    fs::write(dir.path().join("schema.mpack"), &schema).unwrap();
+    manifest.files[0].bytes = schema.len() as u64;
+    manifest.files[0].sha256 = digest(&schema);
+    publish(dir.path(), &manifest);
+    assert!(verify(dir.path()).is_err());
+    manifest.format_version = Manifest::FORMAT_VERSION;
+    publish(dir.path(), &manifest);
+    assert!(verify(dir.path()).is_ok(), "version 2 carries them");
 }

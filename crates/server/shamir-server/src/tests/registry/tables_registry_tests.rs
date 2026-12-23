@@ -1,3 +1,4 @@
+use shamir_db::ShamirDb;
 use tempfile::TempDir;
 
 use crate::tables_registry::TablesRegistry;
@@ -58,4 +59,31 @@ fn remove_persists() {
         r2.snapshot().tables_by_repo.get("d.r").unwrap(),
         &vec!["t2".to_string()]
     );
+}
+
+/// An entry left behind (its removal failed, or a repository was dropped) must
+/// not bring the table back: the catalogue does not name it.
+#[tokio::test]
+async fn replay_does_not_bring_back_a_table_the_catalogue_does_not_name() {
+    let tmp = TempDir::new().unwrap();
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    shamir.create_db("app").await.unwrap();
+    shamir
+        .add_repo(
+            "app",
+            shamir_db::engine::repo::RepoConfig::new(
+                "main",
+                shamir_db::engine::repo::BoxRepoFactory::in_memory(),
+            ),
+        )
+        .await
+        .unwrap();
+    let registry = TablesRegistry::open(tmp.path()).unwrap();
+    registry.add("app", "main", "dropped").unwrap();
+
+    registry.replay(&shamir).await;
+
+    assert!(!shamir.get_db("app").unwrap().has_table("main", "dropped"));
+    let reopened = TablesRegistry::open(tmp.path()).unwrap();
+    assert!(reopened.snapshot().iter_entries().next().is_none());
 }

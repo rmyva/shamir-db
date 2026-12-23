@@ -34,12 +34,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use once_cell::sync::Lazy;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::layer::Filter;
 use tracing_subscriber::prelude::*;
@@ -159,8 +158,8 @@ impl LogMask {
 /// Process-global mask. Reads on the log path are one `ArcSwap::load` (single
 /// atomic load, no lock). Writes (`set_mask` / `set_namespace_level`) do a
 /// lock-free RCU `store`.
-static GLOBAL_MASK: Lazy<ArcSwap<LogMask>> =
-    Lazy::new(|| ArcSwap::from_pointee(LogMask::new(LevelFilter::INFO)));
+static GLOBAL_MASK: LazyLock<ArcSwap<LogMask>> =
+    LazyLock::new(|| ArcSwap::from_pointee(LogMask::new(LevelFilter::INFO)));
 
 /// Replace the entire runtime mask. Lock-free RCU swap.
 pub fn set_mask(mask: LogMask) {

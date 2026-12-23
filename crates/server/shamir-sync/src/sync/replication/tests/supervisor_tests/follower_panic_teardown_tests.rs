@@ -159,10 +159,7 @@ async fn create_two_target_subscription(follower: &ShamirDb) {
         subscription("sub_a", "tcp://leader:9000", "pub_a", "prof_ab"),
     );
     follower
-        .execute(
-            "app",
-            &batch.to_request_via_msgpack().expect("encode batch"),
-        )
+        .execute("app", &batch.try_build().expect("encode batch"))
         .await
         .expect("create two-target subscription");
 }

@@ -1,5 +1,6 @@
 //! [`BatchPlan`] — topological execution plan with parallel stages.
 
+use crate::read::OpSlot;
 use shamir_collections::{TMap, TSet};
 
 use super::edge_kind::EdgeKind;
@@ -25,24 +26,24 @@ use crate::filter::{Filter, FilterValue};
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchPlan {
-    /// Stages: each stage contains queries that can run in parallel.
-    pub stages: Vec<Vec<String>>,
+    /// Stages: each stage contains operation slots in one dependency stage.
+    pub stages: Vec<Vec<OpSlot>>,
 
     /// All aliases in order.
-    pub aliases: Vec<String>,
+    pub aliases: Vec<OpSlot>,
 
-    /// Dependency graph (alias -> dependencies).
-    pub dependencies: TMap<String, TSet<String>>,
+    /// Dependency graph (operation slot -> dependencies).
+    pub dependencies: TMap<OpSlot, TSet<OpSlot>>,
 
-    /// Provenance of each dependency edge: alias -> dep_alias -> how the
-    /// edge was declared (`after`, `$query`, or both).
+    /// Provenance of each dependency edge: operation slot -> dependency slot -> how the
+    /// edge was declared (`after`, query reference, or both).
     ///
     /// Kept alongside `dependencies` (rather than folded into a richer
     /// value type) so existing consumers of `dependencies` keep working
     /// unchanged — provenance is purely additive. Every entry in
-    /// `dependencies[alias]` has a matching entry in
-    /// `edge_provenance[alias]` for the same `dep_alias`.
-    pub edge_provenance: TMap<String, TMap<String, EdgeKind>>,
+    /// `dependencies[slot]` has a matching entry in
+    /// `edge_provenance[slot]` for the same dependency slot.
+    pub edge_provenance: TMap<OpSlot, TMap<OpSlot, EdgeKind>>,
 }
 
 impl BatchPlanner {

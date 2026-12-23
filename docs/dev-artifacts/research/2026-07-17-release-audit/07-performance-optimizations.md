@@ -44,7 +44,7 @@ HNSW search loops. Both have clear, local fix directions.
 
 ## F1 — `resolve_filter_query` has no compiled IR: `$ref` paths re-interned per row (the un-generalised #643)
 
-**Location:** `D:\dev\rust\shamir-db\crates\shamir-engine\src\query\filter\resolve.rs:182-191`
+**Location:** `$REPO\crates\shamir-engine\src\query\filter\resolve.rs:182-191`
 
 ```rust
 FilterValue::FieldRef { path } => {
@@ -88,7 +88,7 @@ threaded through `FilterContext` next to `cond_cache`.
 
 ## F2 — `$query`/`$param` operands are record-independent but re-resolved per row (path re-parse + deep clone)
 
-**Location:** `D:\dev\rust\shamir-db\crates\shamir-engine\src\query\filter\resolve.rs:192-195` and `resolve_query_ref_value` at `resolve.rs:535-557`.
+**Location:** `$REPO\crates\shamir-engine\src\query\filter\resolve.rs:192-195` and `resolve_query_ref_value` at `resolve.rs:535-557`.
 
 A `FilterValue::QueryRef` in a WHERE clause (e.g. `age > @stats[0].avg`) is
 resolved on **every row** via `FilterNode::Compare`'s dynamic arm
@@ -115,7 +115,7 @@ per-row deep clone.
 
 ## F3 — HNSW search loops clone each candidate's vector out of the scc map
 
-**Location:** `D:\dev\rust\shamir-db\crates\shamir-index\src\vector\hnsw_adapter.rs`
+**Location:** `$REPO\crates\shamir-index\src\vector\hnsw_adapter.rs`
 
 - `search_quantized_graph` (line 1790): `self.vectors_u8.read_async(&n.d_id, |_, c| c.clone())` — clones a `Vec<u8>` of `dim` bytes for **each of the overscan = 16k+64 candidates** per query, only to call `ctx.score(&codes)` and drop it.
 - `search_cofilter_quantized` (line 1841): same pattern.
@@ -135,7 +135,7 @@ by the caller would remove it.
 
 ## F4 — SQ8 Cosine: two O(dim) scalar norm passes per graph hop; L2/norm loops not SIMD-ised
 
-**Location:** `D:\dev\rust\shamir-db\crates\shamir-index\src\vector\quantized_dist.rs:217-226` (Cosine arm), `:173-185` (`dequant_norm_sq`), and `sq8.rs:295-325` (`approx_l2_sq`).
+**Location:** `$REPO\crates\shamir-index\src\vector\quantized_dist.rs:217-226` (Cosine arm), `:173-185` (`dequant_norm_sq`), and `sq8.rs:295-325` (`approx_l2_sq`).
 
 The module's own VR-7 (#429) analysis documents that the Cosine arm of
 `ShamirDistU8::eval` recomputes `dequant_norm_sq` for **both** operands on
@@ -162,7 +162,7 @@ copies through them.
 
 ## F5 — ForEach: per-iteration msgpack round-trip + full recompile of a static body
 
-**Location:** `D:\dev\rust\shamir-db\crates\shamir-engine\src\query\batch\query_runner.rs:671-674`
+**Location:** `$REPO\crates\shamir-engine\src\query\batch\query_runner.rs:671-674`
 
 ```rust
 let value = rmp_serde::to_vec_named(&inner_results)
@@ -194,7 +194,7 @@ the iteration loop and thread it through the recursion, invalidated by nothing
 
 ## F6 — `In` filter per-row allocations in the membership probes
 
-**Location:** `D:\dev\rust\shamir-db\crates\shamir-engine\src\query\filter\filter_node.rs`
+**Location:** `$REPO\crates\shamir-engine\src\query\filter\filter_node.rs`
 
 - `set_contains_coercing` (lines 73-74): `ScalarRef::Str(s) => set.contains(&QueryValue::Str(s.to_string()))` and `Bin(b) => ... b.to_vec()` — a heap `String`/`Vec` allocated **per row** just to probe the hash set, on the column-query-ref `In` path (called from line 452). The O(1) set probe was the point of the optimisation; the per-probe alloc gives some of it back.
 - `InSet::matches` (lines 373-375): uses `record.materialize_at(...)` (owned `InnerValue`, clones the leaf — `String` alloc for str fields) + `inner_value_to_query_value` per row, where the sibling `In` node uses the borrow-based `scalar_at` → `ScalarRef`. The all-literal fast path is thus *more* allocation-heavy per row than the slow path's field access.
@@ -208,7 +208,7 @@ lookup so a `&str` can probe a `TSet<QueryValue>` without an owned key
 
 ## F7 — `search_quantized_bruteforce` snapshots the whole codes map per query
 
-**Location:** `D:\dev\rust\shamir-db\crates\shamir-index\src\vector\hnsw_adapter.rs:1731-1735`
+**Location:** `$REPO\crates\shamir-index\src\vector\hnsw_adapter.rs:1731-1735`
 
 ```rust
 let mut pairs: Vec<(usize, Vec<u8>)> = Vec::with_capacity(256);
@@ -227,7 +227,7 @@ second (async) pass over the small score list.
 
 ## F8 — Storage: fjall `set` double point-lookup; per-op `spawn_blocking`
 
-**Location:** `D:\dev\rust\shamir-db\crates\shamir-storage\src\storage_fjall.rs:337-360` (set), `:405-424` (get)
+**Location:** `$REPO\crates\shamir-storage\src\storage_fjall.rs:337-360` (set), `:405-424` (get)
 
 Already flagged in-code (§1.2, audit 2026-07-06): `set` performs
 `contains_key` + `insert` — doubling the LSM point-lookup cost of **every
@@ -249,7 +249,7 @@ fjall exposes one.
 
 ## F9 — ORDER BY clones every string sort key
 
-**Location:** `D:\dev\rust\shamir-db\crates\shamir-engine\src\query\read\order.rs:180`
+**Location:** `$REPO\crates\shamir-engine\src\query\read\order.rs:180`
 
 `QvSortKey::from_query_value` does `QueryValue::Str(s) =>
 QvSortKey::Str(s.clone())` — one `String` alloc per row per string ORDER BY
@@ -261,7 +261,7 @@ both call shapes.
 
 ## F10 — `CompactPath` re-wrapped into `SmallVec<InternerKey>` on every `matches()`
 
-**Location:** `D:\dev\rust\shamir-db\crates\shamir-engine\src\query\filter\filter_node.rs:294-295` (and the same 2-line preamble in ~14 other arms: 352-353, 357-358, 367-368, 394-395, 474-475, 487-488, 528-529, 557-558, 575-576, 603-604, 634-635, 670-671, 675-676, 685-686), plus `select_projection.rs:113-115`.
+**Location:** `$REPO\crates\shamir-engine\src\query\filter\filter_node.rs:294-295` (and the same 2-line preamble in ~14 other arms: 352-353, 357-358, 367-368, 394-395, 474-475, 487-488, 528-529, 557-558, 575-576, 603-604, 634-635, 670-671, 675-676, 685-686), plus `select_projection.rs:113-115`.
 
 Every compiled node stores `field_path: SmallVec<[u64; 4]>` and rebuilds a
 `SmallVec<[InternerKey; 4]>` per row per node. It is stack-only (no heap for
@@ -273,7 +273,7 @@ change in `intern_field_path_compact`, `resolve.rs:60-70`) and pass
 
 ## F11 — Write-value marker resolution: fast-path deep clone + per-marker serde round-trip
 
-**Location:** `D:\dev\rust\shamir-db\crates\shamir-engine\src\query\batch\param_subst.rs:199-201, 224-226`; callers `query_runner.rs:972-975, 1213-1219`
+**Location:** `$REPO\crates\shamir-engine\src\query\batch\param_subst.rs:199-201, 224-226`; callers `query_runner.rs:972-975, 1213-1219`
 
 - Fast path (`param_subst.rs:200`): `return Ok(value.clone())` deep-clones the whole write document even when nothing needs substitution; the Update/Set callers then run a **deep equality compare** (`subst_set == op.set`, `query_runner.rs:975`) to detect the no-op. A `Cow<'_, QueryValue>` return (Borrowed on the fast path) removes both the clone and the compare.
 - Marker resolution (`:224-226`): each `$query`/`$fn`/`$cond`/`$expr` marker is converted `QueryValue → msgpack bytes → FilterValue` per occurrence, per op — and per iteration under ForEach. A pointer-keyed decoded-marker cache (CondCache precedent) or a direct `QueryValue → FilterValue` structural conversion would remove the serde round-trip.

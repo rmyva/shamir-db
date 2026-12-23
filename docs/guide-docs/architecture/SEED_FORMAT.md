@@ -5,13 +5,13 @@
 Normative description of the on-disk artifact produced by
 `replication-seed-export` and consumed by `replication-seed-verify` /
 `replication-seed-install`, as implemented in
-`crates/server/shamir-server/src/replication_seed/`. The structs of record are
+`crates/server/shamir-sync/src/sync/replication_seed/`. The structs of record are
 `Manifest`, `TableRecord` and `FileRecord` in that module; this document
 describes what is there, not aspirations.
 
 ## Layout
 
-A seed artifact is a DIRECTORY (version 1):
+A seed artifact is a DIRECTORY (format 2; format 1 has the same layout):
 
 ```text
 manifest.mpack            # written LAST; its SHA-256 is the artifact digest
@@ -34,7 +34,7 @@ tables/<ordinal>/rows-<ordinal>.mpack
 
 | Field | Type | Meaning |
 |---|---|---|
-| `format_version` | u32 | artifact layout version (1) |
+| `format_version` | u32 | artifact format version: 2; verify and install also read 1 and refuse a newer one by name |
 | `codec_version` | u32 | record frame codec version |
 | `requirements` | Vec<String> | feature requirements the installer must satisfy |
 | `source_db`, `source_repo` | String | exported `(db, repo)`; must equal the install destination names |
@@ -48,11 +48,7 @@ tables/<ordinal>/rows-<ordinal>.mpack
 | `tables` | Vec<TableRecord> | ordered table inventory (includes EMPTY tables) |
 | `files` | Vec<FileRecord> | strict file inventory: path, bytes, sha256, owning table ordinal, row count |
 
-The **artifact digest** is `SHA-256(manifest.mpack bytes)`. It is the
-value printed by export, checked by verify/install via the operator's
-trusted `--manifest-digest`, and stored in the installation receipt.
-SHA-256 gives INTEGRITY relative to a trusted digest — not
-authentication; the digest must travel out-of-band.
+The digest detects mismatch against a trusted value; it is not an origin signature, and it cannot detect a well-formed substituted artifact if an attacker also controls the trusted digest channel. Keep the digest out-of-band and verify its source.
 
 ## Table record
 
@@ -66,6 +62,7 @@ authentication; the digest must travel out-of-band.
 | `schema` | declarative schema with paths expressed as field NAMES (recompiled against the destination interner at install) |
 | `excluded_indexes` | source index inventory, explicitly marked excluded, for operator visibility |
 | `live_records` | live-record count at `V`, independently recomputed during export AND install |
+| `source_incarnation` | format 2: the 16 bytes identifying the source table that was copied. The installer records it, so a follower refuses the changes of a table later created under the same name. Absent in format 1 |
 
 ## Records
 

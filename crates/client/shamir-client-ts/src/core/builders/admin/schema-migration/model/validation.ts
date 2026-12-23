@@ -318,7 +318,7 @@ function validateDefault(value: unknown, depth: number, budget: ValueBudget): vo
   }
   // A schema default must be a LITERAL: no plain-object maps (this also
   // covers the `$`-tagged dynamic expression forms), nothing else.
-  fail('schema defaults must be literal values; maps and dynamic expressions are not admitted');
+  fail('schema defaults must be literal values; dynamic expressions are not admitted');
 }
 
 // ── Schema rules (`model/admission.rs`) ─────────────────────────────

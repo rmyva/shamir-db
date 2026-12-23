@@ -2,7 +2,7 @@ use bytes::Bytes;
 use shamir_collections::{TFxMap, TFxSet};
 use shamir_types::core::interner::InternerKey;
 use shamir_types::record_view::{ProbeKey, RecordRef};
-use shamir_types::types::value::InnerValue;
+use shamir_types::types::value::{InnerValue, QueryValue};
 
 #[derive(Default)]
 pub(crate) struct StagedFieldIndex {
@@ -46,6 +46,7 @@ impl StagedFieldIndex {
             value
                 .scalar_at(std::slice::from_ref(field))
                 .map(ProbeKey::for_scalar)
+                .or_else(|| big_integer_keys(&value, field))
         });
         match decoded {
             Ok(Some(keys)) => {
@@ -69,6 +70,20 @@ impl StagedFieldIndex {
         }
         out
     }
+}
+
+/// Candidate keys of a big integer, which is no borrowed scalar: its number
+/// and its text.
+fn big_integer_keys(record: &InnerValue, field: &InternerKey) -> Option<Vec<ProbeKey>> {
+    let InnerValue::Map(fields) = record else {
+        return None;
+    };
+    let InnerValue::Big(big) = fields.get(field)? else {
+        return None;
+    };
+    let mut keys = ProbeKey::for_query(&QueryValue::Big(big.clone()));
+    keys.push(ProbeKey::String(big.to_string()));
+    Some(keys)
 }
 
 #[cfg(test)]

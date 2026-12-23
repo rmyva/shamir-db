@@ -1,5 +1,7 @@
 use std::time::Instant;
 
+use shamir_types::core::own_frame::on_heap;
+
 use crate::query::batch::authorized::Authorized;
 use crate::query::batch::batch_execute::{execute_plan_tx, filter_results};
 use crate::query::batch::batch_validate::{
@@ -49,6 +51,16 @@ pub async fn open_interactive_tx(
     repo.begin_tx(iso).await
 }
 
+/// The refusal of a batch or commit on a transaction that a refused batch left
+/// with part of its writes staged (`tx_rollback_only`).
+pub fn rollback_only_error() -> BatchError {
+    BatchError::query_coded(
+        "",
+        "tx_rollback_only",
+        "an earlier batch was refused after staging writes; roll back and start again",
+    )
+}
+
 /// EXECUTE one batch inside an already-open interactive tx, WITHOUT
 /// committing.
 ///
@@ -60,6 +72,10 @@ pub async fn open_interactive_tx(
 /// The single-repo guard is enforced here exactly as in `execute_batch`;
 /// the caller additionally asserts that the batch targets the SAME repo the
 /// handle is pinned to (the engine tx is committed against one repo).
+///
+/// A refused batch that had staged anything dooms the tx: every later batch and
+/// the commit answer [`rollback_only_error`]. One that staged nothing leaves it
+/// usable.
 ///
 /// Each call has a cooperative `max_execution_time_secs` budget, just like
 /// `execute_batch` (30 seconds by default). This replaces the former
@@ -82,7 +98,7 @@ pub async fn execute_in_open_tx(
     tx: &mut shamir_tx::TxContext,
 ) -> Result<BatchResponse, BatchError> {
     let scope = auth.root_scope();
-    execute_in_open_tx_with_scope(auth, resolver, admin, invoker, tx, &scope).await
+    on_heap(|| execute_in_open_tx_with_scope(auth, resolver, admin, invoker, tx, &scope)).await
 }
 
 // Share the entire entry implementation so tests can inject an already-expired
@@ -98,6 +114,9 @@ pub(in crate::query::batch) async fn execute_in_open_tx_with_scope(
     tx: &mut shamir_tx::TxContext,
     scope: &ExecScope,
 ) -> Result<BatchResponse, BatchError> {
+    if tx.is_rollback_only() {
+        return Err(rollback_only_error());
+    }
     let repos = &auth.metadata().repos;
     validate_abort_on_skip_scope(&auth.request().queries)?;
     if repos.len() > 1 {
@@ -117,24 +136,30 @@ pub(in crate::query::batch) async fn execute_in_open_tx_with_scope(
     // interactive-tx client submit arbitrarily deeply nested filters.
     validate_executable_guards(&request.queries)?;
 
-    let all_results = execute_plan_tx(
-        &mut plan,
-        &request.queries,
-        resolver,
-        admin,
-        invoker,
-        actor,
-        db_name,
-        tx,
-        scope,
-    )
-    .await?;
+    // A dropped or panicked batch leaves the mark, so it still counts.
+    tx.begin_batch();
+    let all_results = on_heap(|| {
+        execute_plan_tx(
+            &mut plan,
+            &request.queries,
+            resolver,
+            admin,
+            invoker,
+            actor,
+            db_name,
+            tx,
+            scope,
+        )
+    })
+    .await;
+    tx.finish_batch(all_results.is_ok());
+    let all_results = all_results?;
 
     let results = filter_results(all_results, request);
     let elapsed = start.elapsed();
 
     Ok(BatchResponse {
-        id: request.id.clone(),
+        id: request.id,
         results,
         execution_plan: std::mem::take(&mut plan.stages),
         edge_provenance: std::mem::take(&mut plan.edge_provenance),

@@ -27,11 +27,6 @@ impl ShamirAdminExecutor {
             message: msg,
             code: Some(code.to_string()),
         };
-        let err_validation = |message: String| BatchError::QueryError {
-            alias: String::new(),
-            message,
-            code: None,
-        };
         let err_access =
             |e: shamir_types::access::AccessError| err_code("access_denied", e.to_string());
 
@@ -66,7 +61,7 @@ impl ShamirAdminExecutor {
                     "created": false,
                     "existed": true,
                     "db": @(QueryValue::Str(op.create_db.clone()))
-                })));
+                })))?;
             }
             return Err(err_code(
                 "exists",
@@ -77,9 +72,9 @@ impl ShamirAdminExecutor {
             .create_db_as_checked(&op.create_db, self.actor.clone())
             .await
             .map_err(|error| match error {
-                crate::DbError::Validation(message) => err_validation(message),
+                crate::DbError::Validation(message) => err_code("validation", message),
                 other => err_code(
-                    "persist_failed",
+                    other.code().unwrap_or("persist_failed"),
                     format!("failed to persist database '{}': {}", op.create_db, other),
                 ),
             })?;
@@ -87,7 +82,7 @@ impl ShamirAdminExecutor {
             "created": true,
             "existed": false,
             "db": @(QueryValue::Str(op.create_db.clone()))
-        })))
+        })))?
     }
 
     pub(super) async fn handle_drop_db(
@@ -101,6 +96,16 @@ impl ShamirAdminExecutor {
         };
         let err_access =
             |e: shamir_types::access::AccessError| err_code("access_denied", e.to_string());
+
+        // Refused before queueing for the locks; asked again under them.
+        self.shamir
+            .authorize_access(
+                &self.actor,
+                &ResourcePath::database(op.drop_db.clone()),
+                Action::Delete,
+            )
+            .await
+            .map_err(err_access)?;
 
         // Lock order: namespace -> replication control -> migration slot.
         // Keep the authorized name stable through child enumeration and DROP.
@@ -121,6 +126,7 @@ impl ShamirAdminExecutor {
             )
             .await
             .map_err(err_access)?;
+        self.claim.claim()?;
 
         // if_exists early-exit: missing db → no-op (a missing database cannot
         // carry a marker, so no in-doubt check is skipped here).
@@ -128,7 +134,7 @@ impl ShamirAdminExecutor {
             return Ok(admin_result(mpack!({
                 "dropped": @(QueryValue::Str(op.drop_db.clone())),
                 "existed": false,
-            })));
+            })))?;
         }
 
         // Preserve the initial fence refusal before checking bindings. This
@@ -156,7 +162,7 @@ impl ShamirAdminExecutor {
                 },
             )
             .await
-            .map_err(repl_guard_error_to_batch)?;
+            .map_err(self.holder_error_mapper().await)?;
 
         // Round-5 T6 test seam: parked INSIDE the interlock after the
         // binding check — a moved lock acquisition turns the T6 assertions
@@ -231,17 +237,17 @@ impl ShamirAdminExecutor {
             self.shamir
                 .remove_repo_locked(&op.drop_db, repo_name, &control)
                 .await
-                .map_err(repl_guard_error_to_batch)?;
+                .map_err(self.holder_error_mapper().await)?;
         }
         let removed = self
             .shamir
             .remove_db_locked(&op.drop_db, &control, reservation)
             .await
-            .map_err(repl_guard_error_to_batch)?;
+            .map_err(self.holder_error_mapper().await)?;
         Ok(admin_result(mpack!({
             "dropped": @(QueryValue::Str(op.drop_db.clone())),
             "existed": @(QueryValue::Bool(removed)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_create_repo(
@@ -263,7 +269,7 @@ impl ShamirAdminExecutor {
 
         // F-43 (#851): the wire DTO exposes `path`, but the server ALWAYS
         // computes the on-disk repo directory itself (`data_root/<db>/<repo>`,
-        // see the engine arms below). Silently discarding a client-supplied
+        // numbered while that is taken; see the engine arms below). Silently discarding a client-supplied
         // path is an API-honesty bug — a caller that sets `.path(...)` believes
         // it chose the storage location while the server would use a different
         // one and return success with no warning. Reject it loudly instead.
@@ -308,24 +314,21 @@ impl ShamirAdminExecutor {
         // create. Keyed by `db_name` (not globally) so repo creation in
         // unrelated databases doesn't serialise against each other — mirrors
         // `admin_user_locks`'s per-key get-or-insert-then-lock pattern.
-        let repo_lock = self
-            .shamir
-            .repo_create_locks()
-            .entry(self.db_name.clone())
-            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
+        let repo_lock = self.shamir.repo_create_lock(&self.db_name);
         let _create_guard = repo_lock.lock().await;
 
         let _control = self.shamir.lock_replication_control().await;
-        // Check existence for if_not_exists / duplicate guard.
+        // Check existence for if_not_exists / duplicate guard. A missing
+        // parent database must surface as a structured unknown_db error —
+        // never silently skip the probe and let add_repo fail untagged.
         if let Some(db) = self.shamir.get_db(&self.db_name) {
             if db.has_repo(&op.create_repo) {
                 if op.if_not_exists {
                     return Ok(admin_result(mpack!({
+                        "created_repo": @(QueryValue::Str(op.create_repo.clone())),
                         "created": false,
                         "existed": true,
-                        "repo": @(QueryValue::Str(op.create_repo.clone()))
-                    })));
+                    })))?;
                 }
                 return Err(err_code(
                     "exists",
@@ -335,6 +338,11 @@ impl ShamirAdminExecutor {
                     ),
                 ));
             }
+        } else {
+            return Err(err_code(
+                "unknown_db",
+                format!("Database '{}' not found", self.db_name),
+            ));
         }
 
         // S5c-X PR1b part 2: validate the durability override EARLY —
@@ -366,8 +374,12 @@ impl ShamirAdminExecutor {
                                 e
                             ))
                         })?;
-                        let path = db_dir.join(&op.create_repo);
-                        BoxRepoFactory::fjall_raw(path)
+                        let path = self
+                            .shamir
+                            .fresh_repo_dir(&db_dir, &op.create_repo)
+                            .await
+                            .map_err(|e| err(e.to_string()))?;
+                        BoxRepoFactory::fjall(path)
                     }
                     None => BoxRepoFactory::in_memory(),
                 }
@@ -391,7 +403,11 @@ impl ShamirAdminExecutor {
                                 e
                             ))
                         })?;
-                        let path = db_dir.join(&op.create_repo);
+                        let path = self
+                            .shamir
+                            .fresh_repo_dir(&db_dir, &op.create_repo)
+                            .await
+                            .map_err(|e| err(e.to_string()))?;
                         BoxRepoFactory::hybrid(path)
                     }
                     None => {
@@ -439,12 +455,12 @@ impl ShamirAdminExecutor {
                 &_control,
             )
             .await
-            .map_err(|e| err(e.to_string()))?;
+            .map_err(|e| err_code(e.code().unwrap_or("persist_failed"), e.to_string()))?;
         Ok(admin_result(mpack!({
             "created_repo": @(QueryValue::Str(op.create_repo.clone())),
             "created": true,
             "existed": false,
-        })))
+        })))?
     }
 
     pub(super) async fn handle_drop_repo(
@@ -484,7 +500,7 @@ impl ShamirAdminExecutor {
                 return Ok(admin_result(mpack!({
                     "dropped_repo": @(QueryValue::Str(op.drop_repo.clone())),
                     "existed": false,
-                })));
+                })))?;
             }
         }
 
@@ -493,6 +509,7 @@ impl ShamirAdminExecutor {
         // concurrent CREATE SUBSCRIPTION can never bind the destination
         // mid-cascade.
         let _control = self.shamir.lock_replication_control().await;
+        self.claim.claim()?;
 
         // Round 2 (A6): hoist the binding guard BEFORE the child-table
         // cascade loop — a `DROP REPO … CASCADE` over a bound destination is
@@ -509,7 +526,7 @@ impl ShamirAdminExecutor {
                 },
             )
             .await
-            .map_err(repl_guard_error_to_batch)?;
+            .map_err(self.holder_error_mapper().await)?;
 
         // Round-5 T6 test seam: parked INSIDE the interlock after the
         // binding check — a moved lock acquisition turns the T6 assertions
@@ -576,11 +593,11 @@ impl ShamirAdminExecutor {
             .shamir
             .remove_repo_locked(&self.db_name, &op.drop_repo, &_control)
             .await
-            .map_err(repl_guard_error_to_batch)?;
+            .map_err(self.holder_error_mapper().await)?;
         Ok(admin_result(mpack!({
             "dropped_repo": @(QueryValue::Str(op.drop_repo.clone())),
             "existed": @(QueryValue::Bool(removed)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_rename_repo(
@@ -609,15 +626,42 @@ impl ShamirAdminExecutor {
             .await
             .map_err(err_access)?;
 
+        // Structured missing-entity guards: a missing parent db or source
+        // repo must be a typed unknown_db/unknown_repo fault, not an
+        // untagged lower-layer error. Booleans only — no DbInstance Arc is
+        // held across the rename await below.
+        let db_present = self.shamir.get_db(&self.db_name).is_some();
+        let repo_present = db_present
+            && self
+                .shamir
+                .get_db(&self.db_name)
+                .is_some_and(|db| db.has_repo(&op.rename_repo));
+        if !db_present {
+            return Err(err_code(
+                "unknown_db",
+                format!("Database '{}' not found", self.db_name),
+            ));
+        }
+        if !repo_present {
+            return Err(err_code(
+                "unknown_repo",
+                format!("Repository '{}' not found", op.rename_repo),
+            ));
+        }
+
+        let repo_lock = self.shamir.repo_create_lock(&self.db_name);
+        let _create_guard = repo_lock.lock().await;
+        let control = self.shamir.lock_replication_control().await;
+        self.claim.claim()?;
         self.shamir
-            .rename_repo_as(&self.db_name, &op.rename_repo, &op.to, self.actor.clone())
+            .rename_repo_locked(&self.db_name, &op.rename_repo, &op.to, &control)
             .await
-            .map_err(repl_guard_error_to_batch)?;
+            .map_err(self.holder_error_mapper().await)?;
 
         Ok(admin_result(mpack!({
             "renamed_repo": @(QueryValue::Str(op.rename_repo.clone())),
             "to": @(QueryValue::Str(op.to.clone())),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_rename_db(
@@ -634,6 +678,15 @@ impl ShamirAdminExecutor {
 
         validate_name_component(&op.rename_db, "db_name")?;
         validate_name_component(&op.to, "db_name")?;
+        // Refused before queueing for the locks; asked again under them.
+        self.shamir
+            .authorize_access(
+                &self.actor,
+                &ResourcePath::database(op.rename_db.clone()),
+                Action::Write,
+            )
+            .await
+            .map_err(err_access)?;
         // Match direct RENAME's lock order and authorize the name that will
         // actually be re-keyed, not a previous registration of that name.
         let _create_guard = self.shamir.db_create_lock().lock().await;
@@ -651,16 +704,25 @@ impl ShamirAdminExecutor {
             .await
             .map_err(err_access)?;
 
+        // Structured missing-entity guard: the source db must exist before
+        // the rename is attempted.
+        if self.shamir.get_db(&op.rename_db).is_none() {
+            return Err(err_code(
+                "unknown_db",
+                format!("Database '{}' not found", op.rename_db),
+            ));
+        }
+
+        self.claim.claim()?;
+        let holder_error = self.holder_error_mapper().await;
         self.shamir
             .rename_db_locked(&op.rename_db, &op.to, &control)
             .await
-            .map_err(|error| {
-                error.into_batch_error("rename", &op.rename_db, repl_guard_error_to_batch)
-            })?;
+            .map_err(|error| error.into_batch_error("rename", &op.rename_db, holder_error))?;
 
         Ok(admin_result(mpack!({
             "renamed_db": @(QueryValue::Str(op.rename_db.clone())),
             "to": @(QueryValue::Str(op.to.clone())),
-        })))
+        })))?
     }
 }

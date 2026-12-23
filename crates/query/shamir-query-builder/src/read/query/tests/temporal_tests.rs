@@ -4,23 +4,49 @@
 //! confirms that serialised msgpack omits keys that should remain off the
 //! wire when default values are used.
 
-use shamir_query_types::read::{At, OrderDirection, ReadQuery, Temporal};
-use shamir_types::mpack;
+use shamir_query_types::read::{At, FieldId, OrderDirection, ReadQuery, Temporal};
 
+use crate::dict::{DictError, FieldResolver};
 use crate::query::Query;
 
 // ── helpers ────────────────────────────────────────────────────────
 
-fn wire(rq: &ReadQuery) -> shamir_types::types::value::QueryValue {
-    let bytes = rmp_serde::to_vec_named(rq).expect("serialize");
-    rmp_serde::from_slice(&bytes).expect("decode QueryValue")
+/// Deterministic test dictionary: every spelling maps to a stable nonzero
+/// `FieldId` (FNV-1a), mirroring a repo-published dump without network I/O.
+#[derive(Debug, Clone, Copy, Default)]
+struct TestDict;
+
+impl FieldResolver for TestDict {
+    fn field(&self, name: &str) -> Result<FieldId, DictError> {
+        // FNV-1a — stable, nonzero for every spelling.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in name.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        FieldId::new(hash).ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
+
+fn scope() -> std::rc::Rc<dyn FieldResolver> {
+    std::rc::Rc::new(TestDict)
+}
+
+fn q(table: &str) -> Query {
+    Query::from(table).with_scope(scope())
+}
+
+/// Canonical numeric wire round trip (FK1: named msgpack is refused).
+fn wire_round_trip(rq: &ReadQuery) -> ReadQuery {
+    let bytes = shamir_query_types::wire::codec::wire_encode(rq).expect("wire encode");
+    shamir_query_types::wire::codec::wire_decode(&bytes).expect("wire decode")
 }
 
 // ── as_of_version ─────────────────────────────────────────────────
 
 #[test]
 fn builder_as_of_version_sets_temporal() {
-    let rq = Query::from("logs").as_of_version(5).build();
+    let rq = q("logs").as_of_version(5).build().unwrap();
 
     assert_eq!(
         rq.temporal,
@@ -28,15 +54,8 @@ fn builder_as_of_version_sets_temporal() {
         "temporal should be AsOf {{ at: Version(5) }}"
     );
 
-    // Wire: temporal key present with the expected shape.
-    let qv = wire(&rq);
-    assert_eq!(
-        qv["temporal"],
-        mpack!({
-            "kind": "as_of",
-            "at": {"version": 5}
-        }),
-    );
+    // Wire: the temporal selector survives the canonical codec unchanged.
+    assert_eq!(wire_round_trip(&rq).temporal, rq.temporal);
 }
 
 // ── as_of_timestamp ───────────────────────────────────────────────
@@ -44,7 +63,7 @@ fn builder_as_of_version_sets_temporal() {
 #[test]
 fn builder_as_of_timestamp_sets_temporal() {
     let ts: u64 = 1_700_000_000_000;
-    let rq = Query::from("logs").as_of_timestamp(ts).build();
+    let rq = q("logs").as_of_timestamp(ts).build().unwrap();
 
     assert_eq!(
         rq.temporal,
@@ -54,21 +73,14 @@ fn builder_as_of_timestamp_sets_temporal() {
         "temporal should be AsOf {{ at: Timestamp({ts}) }}"
     );
 
-    let qv = wire(&rq);
-    assert_eq!(
-        qv["temporal"],
-        mpack!({
-            "kind": "as_of",
-            "at": {"timestamp": 1700000000000i64}
-        }),
-    );
+    assert_eq!(wire_round_trip(&rq).temporal, rq.temporal);
 }
 
 // ── history (full timeline) ────────────────────────────────────────
 
 #[test]
 fn builder_history_sets_temporal() {
-    let rq = Query::from("events").history().build();
+    let rq = q("events").history().build().unwrap();
 
     assert_eq!(
         rq.temporal,
@@ -82,29 +94,23 @@ fn builder_history_sets_temporal() {
     );
 
     // Wire: from/to/limit are omitted (skip_serializing_if = None),
-    // order defaults to "asc".
-    let qv = wire(&rq);
-    assert_eq!(
-        qv["temporal"],
-        mpack!({
-            "kind": "history",
-            "order": "asc"
-        }),
-    );
+    // order defaults to Asc — the round trip reproduces the same DTO.
+    assert_eq!(wire_round_trip(&rq).temporal, rq.temporal);
 }
 
 // ── history_range (bounded) ───────────────────────────────────────
 
 #[test]
 fn builder_history_range_sets_temporal() {
-    let rq = Query::from("events")
+    let rq = q("events")
         .history_range(
             Some(At::Version(10)),
             Some(At::Version(50)),
             Some(100),
             OrderDirection::Desc,
         )
-        .build();
+        .build()
+        .unwrap();
 
     assert_eq!(
         rq.temporal,
@@ -117,55 +123,35 @@ fn builder_history_range_sets_temporal() {
         "history_range should set all provided fields"
     );
 
-    let qv = wire(&rq);
-    assert_eq!(
-        qv["temporal"],
-        mpack!({
-            "kind": "history",
-            "from": {"version": 10},
-            "to":   {"version": 50},
-            "limit": 100,
-            "order": "desc"
-        }),
-    );
+    assert_eq!(wire_round_trip(&rq).temporal, rq.temporal);
 }
 
 // ── with_version ───────────────────────────────────────────────────
 
 #[test]
 fn builder_with_version_sets_flag() {
-    let rq = Query::from("docs").with_version().build();
+    let rq = q("docs").with_version().build().unwrap();
 
     assert!(rq.with_version, "with_version should be true");
 
-    // Wire: with_version key present.
-    let qv = wire(&rq);
-    assert_eq!(qv["with_version"], true);
+    // Wire: the flag survives the canonical codec unchanged.
+    assert!(wire_round_trip(&rq).with_version);
 }
 
 // ── default (no temporal call) is Latest ─────────────────────────
 
 #[test]
 fn builder_without_temporal_is_latest() {
-    let rq = Query::from("users").where_eq("active", true).build();
+    let rq = q("users").where_eq("active", true).build().unwrap();
 
     // DTO: temporal == Latest, with_version == false.
     assert_eq!(rq.temporal, Temporal::Latest);
     assert!(!rq.with_version);
 
-    // Wire: temporal and with_version keys are absent (skip_serialized).
-    let qv = wire(&rq);
-    assert!(
-        qv.get("temporal").is_none(),
-        "temporal key must be absent from wire for Latest"
-    );
-    assert!(
-        qv.get("with_version").is_none(),
-        "with_version key must be absent from wire when false"
-    );
-
-    // Round-trip: deserialising without those keys reproduces the same DTO.
-    let bytes = rmp_serde::to_vec_named(&rq).expect("serialize");
-    let back: ReadQuery = rmp_serde::from_slice(&bytes).expect("deserialize");
+    // Wire: temporal and with_version are skipped for defaults, so the
+    // canonical round trip reproduces the identical default-carrying DTO.
+    let back = wire_round_trip(&rq);
+    assert_eq!(back.temporal, Temporal::Latest);
+    assert!(!back.with_version);
     assert_eq!(back, rq, "round-trip must be identical");
 }

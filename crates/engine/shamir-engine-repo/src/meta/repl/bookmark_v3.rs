@@ -7,7 +7,8 @@
 
 use crate::meta::repl::fence_record::FenceRecord;
 use crate::meta::repl::receipt::{decode_receipt, receipt_key};
-use crate::meta::{MetaEnvelope, MetaError, MetaKey, ENVELOPE_MAGIC, ENVELOPE_VERSION};
+use crate::meta::{MetaEnvelope, MetaKey};
+use crate::record_blob;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use shamir_storage::error::{DbError, DbResult, FollowerRefusalReason};
@@ -44,34 +45,56 @@ fn key() -> RecordKey {
     RecordKey::from_slice(MetaKey::ReplicationBookmark.as_record_id().as_bytes())
 }
 
-fn codec_error(e: crate::meta::MetaError) -> DbError {
-    DbError::Storage(format!("replication bookmark codec: {e}"))
+/// Name every bookmark-codec refusal carries.
+const BOOKMARK_RECORD: &str = "replication bookmark";
+
+/// Byte budget of the bookmark record, enforced before decoding.
+const MAX_BOOKMARK_RECORD_BYTES: usize = 256;
+
+/// Whole-record length of the pre-v1 fixed-width `u64` bookmark record (a
+/// property of the OLD format's own framing, so it keeps identifying those
+/// records whatever the current envelope does).
+const LEGACY_FIXED_WIDTH_LEN: usize = 22;
+
+/// Leading tuple versions of the retired typed payloads (pre-v1 `u64` aside:
+/// v1 was `(u16, FenceRecord)`, v2 `(u16, (Option<FenceRecord>, u64,
+/// Option<u64>))`, v3 the pre-Postcard record).
+const LEGACY_TUPLE_VERSIONS: [u16; 3] = [1, 2, 3];
+
+fn codec_error(error: record_blob::RecordBlobError) -> DbError {
+    record_blob::storage_error(BOOKMARK_RECORD, error)
 }
 
-/// Sniff the tuple version from the encoded envelope, if the header is
-/// present. Bytes shorter than the header are unreadable (`None`).
-fn sniff_version(bytes: &[u8]) -> Option<u16> {
-    if bytes.len() >= 16 {
-        Some(u16::from_le_bytes([bytes[14], bytes[15]]))
-    } else {
-        None
-    }
-}
-
-/// Why these non-v3 bytes are refused. Legacy encodings (fixed-width u64
-/// envelope of length 22, tuple versions 1 and 2) are a legacy-format
-/// refusal; everything else is malformed/unknown.
+/// Why these bytes are refused. A record that still decrypts to one of the
+/// retired shapes is a legacy-format refusal (re-seed from the leader);
+/// anything else is malformed/unknown.
+///
+/// Every probe below asks only about facts of the OLD formats — a whole-record
+/// length, a retired leading tuple version, an earlier payload generation — so
+/// the verdict does not depend on the current envelope's framing. None of them
+/// can produce a value: classification runs only after the strict decode has
+/// already refused the record.
 fn refusal_reason(bytes: &[u8]) -> FollowerRefusalReason {
-    let version = sniff_version(bytes);
-    if bytes.len() == 22 || version == Some(1) || version == Some(2) {
+    let bare_u64 = MetaEnvelope::<u64>::open_exact(bytes).is_ok();
+    let retired_version = MetaEnvelope::<u16>::open(bytes)
+        .is_ok_and(|version| LEGACY_TUPLE_VERSIONS.contains(&version));
+    let retired_generation = record_blob::generation_of(bytes)
+        .is_some_and(|generation| generation < record_blob::GENERATION);
+    if bare_u64 || retired_version || retired_generation || bytes.len() == LEGACY_FIXED_WIDTH_LEN {
         FollowerRefusalReason::LegacyBookmarkFormat
     } else {
         FollowerRefusalReason::MalformedBookmark
     }
 }
 
-/// Encode a bookmark v3 record under tuple version 3.
+/// Encode a bookmark v3 record as one versioned Postcard payload
+/// (crate::record_blob) inside the metadata envelope.
 pub fn encode_bookmark_v3(record: &BookmarkV3) -> DbResult<Vec<u8>> {
+    check_fence_agrees(record)?;
+    record_blob::encode(record).map_err(codec_error)
+}
+
+fn check_fence_agrees(record: &BookmarkV3) -> DbResult<()> {
     if record
         .fence
         .as_ref()
@@ -81,47 +104,16 @@ pub fn encode_bookmark_v3(record: &BookmarkV3) -> DbResult<Vec<u8>> {
             "bookmark v3: fence.bookmark disagrees with the flat bookmark".into(),
         ));
     }
-    MetaEnvelope::new((3u16, record.clone()))
-        .encode()
-        .map_err(codec_error)
+    Ok(())
 }
 
-/// Decode a bookmark v3 record. Records whose sniffed tuple version is not
-/// 3 fail closed; so do records whose fence bookmark disagrees with the
-/// flat bookmark (mirroring the v2 consistency check). Trailing bytes
-/// after the envelope are rejected (strict length check).
+/// Decode a bookmark v3 record. Only a postcard-era payload decodes: an
+/// earlier typed record, a torn record and any byte after the payload are
+/// typed refusals, and the fence/bookmark consistency invariant is re-checked.
 pub fn decode_bookmark_v3(bytes: &[u8]) -> DbResult<BookmarkV3> {
-    if sniff_version(bytes) != Some(3) {
-        return Err(DbError::Storage("not a v3 bookmark record".into()));
-    }
-    let envelope: MetaEnvelope<(u16, BookmarkV3)> =
-        bincode::deserialize(bytes).map_err(|e| codec_error(MetaError::Decode(e.to_string())))?;
-    if envelope.magic != ENVELOPE_MAGIC {
-        return Err(codec_error(MetaError::BadMagic {
-            expected: ENVELOPE_MAGIC,
-            got: envelope.magic,
-        }));
-    }
-    if envelope.version != ENVELOPE_VERSION {
-        return Err(codec_error(MetaError::UnsupportedVersion(envelope.version)));
-    }
-    // bincode::deserialize allows trailing bytes (bincode 1.3 default
-    // options); re-encoding the decoded envelope is deterministic, so it
-    // reproduces the input length IFF nothing trailed.
-    if envelope.encode().map_err(codec_error)?.len() != bytes.len() {
-        return Err(DbError::Storage(
-            "replication bookmark codec: trailing bytes".into(),
-        ));
-    }
-    let (version, record) = envelope.payload;
-    if version != 3
-        || record
-            .fence
-            .as_ref()
-            .is_some_and(|f| f.bookmark != record.bookmark)
-    {
-        return Err(DbError::Storage("not a v3 bookmark record".into()));
-    }
+    let record: BookmarkV3 =
+        record_blob::decode(bytes, MAX_BOOKMARK_RECORD_BYTES).map_err(codec_error)?;
+    check_fence_agrees(&record)?;
     Ok(record)
 }
 
@@ -137,21 +129,15 @@ pub(crate) async fn read_strict_record(info: &Arc<dyn Store>) -> DbResult<Option
         Err(DbError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    if sniff_version(&bytes) == Some(3) {
-        // Bytes that SNIFF as v3 but fail the strict decode are truncated,
-        // trailed, or internally inconsistent — a typed format/corruption
-        // refusal (state-table row "malformed, truncated or unknown-version"),
-        // never a generic internal error. `decode_bookmark_v3`'s own Storage
-        // errors remain internal invariants.
-        return decode_bookmark_v3(&bytes)
-            .map(Some)
-            .map_err(|_| DbError::FollowerStateRefused {
-                reason: FollowerRefusalReason::MalformedBookmark,
-            });
-    }
-    Err(DbError::FollowerStateRefused {
-        reason: refusal_reason(&bytes),
-    })
+    // A record that does not decode is never treated as absent: it is a typed
+    // format/corruption refusal (state-table row "malformed, truncated or
+    // unknown-version"), classified as legacy or malformed from the bytes
+    // alone.
+    decode_bookmark_v3(&bytes)
+        .map(Some)
+        .map_err(|_| DbError::FollowerStateRefused {
+            reason: refusal_reason(&bytes),
+        })
 }
 
 /// Strict v3-only loader. `Ok(None)` on an absent key; anything that is not

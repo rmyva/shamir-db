@@ -19,7 +19,10 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
+use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
 use shamir_types::types::value::QueryValue;
+
+use crate::scope_util::{field_scope, RepoScope};
 
 /// Standard in-memory test fixture: database `testdb`, repo `main`, table
 /// `users`. Mirrors the `purge_history.rs` / `retention_ddl.rs` setup.
@@ -35,23 +38,29 @@ async fn setup_shamir() -> ShamirDb {
 /// Insert a single named user inside its own transactional batch (each call
 /// is its own commit → one changefeed event).
 async fn insert_user(shamir: &ShamirDb, name: &str) {
+    let scope = users_scope(shamir).await;
     let mut b = Batch::new();
     b.id(1);
     b.transactional();
-    b.insert(
+    b.scopes([scope.scope.clone()]);
+    b.try_insert(
         "i",
         insert("users").rows([doc! {
             "name" => name,
             "age"  => 30_i64,
         }]),
-    );
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
+}
+
+/// Resolver + wire scope for the `users` fields (FK1 numeric wire).
+async fn users_scope(shamir: &ShamirDb) -> RepoScope {
+    field_scope(shamir, "testdb", "main", &["name", "age"]).await
 }
 
 /// Run `ChangesSince { changes_since: cursor }` against `(testdb, main)` and
@@ -61,18 +70,18 @@ async fn run_changes_since(shamir: &ShamirDb, cursor: u64) -> QueryValue {
     b.id(2);
     b.changes_since("cs", ddl::changes_since(cursor));
     let resp = shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .expect("ChangesSince execute");
-    resp.results["cs"].records[0].as_value().into_owned()
+    let QueryRecord::TypedReply(dto) = &resp.results[&OpSlot(0)].records[0] else {
+        panic!("ChangesSince result is a typed response record");
+    };
+    let TypedReplyDto::ChangesSinceResponse(response) = dto.as_ref() else {
+        panic!("typed reply is a ChangesSinceResponse");
+    };
+    let bytes = rmp_serde::to_vec_named(response).expect("ChangesSince response encoding");
+    rmp_serde::from_slice(&bytes).expect("ChangesSince named response value")
 }
-
-// ---------------------------------------------------------------------------
-// Test 1: changes_since: 0 returns the committed events, ascending
-// ---------------------------------------------------------------------------
 
 /// After three transactional inserts, `ChangesSince { changes_since: 0 }`
 /// returns at least three events whose `commit_version`s strictly ascend.
@@ -233,10 +242,7 @@ async fn changes_since_denied_without_read() {
     );
     b.after(&chmod_h, &chown_h);
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 
@@ -248,7 +254,7 @@ async fn changes_since_denied_without_read() {
         .execute_as(
             Actor::User(999),
             "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
+            &b.try_build().expect("batch request encoding"),
         )
         .await
         .expect_err("User(999) must be denied ChangesSince");
@@ -259,4 +265,61 @@ async fn changes_since_denied_without_read() {
         err.code(),
         err
     );
+}
+
+/// The incarnations of the `users` changes since 0, one per change.
+async fn users_incarnations(shamir: &ShamirDb, ask: bool) -> Vec<Option<[u8; 16]>> {
+    let mut b = Batch::new();
+    b.id(3);
+    let op = ddl::changes_since(0);
+    b.changes_since("cs", if ask { op.incarnations() } else { op });
+    let resp = shamir
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .expect("ChangesSince execute");
+    let QueryRecord::TypedReply(dto) = &resp.results[&OpSlot(0)].records[0] else {
+        panic!("ChangesSince result is a typed response record");
+    };
+    let TypedReplyDto::ChangesSinceResponse(response) = dto.as_ref() else {
+        panic!("typed reply is a ChangesSinceResponse");
+    };
+    response
+        .events
+        .iter()
+        .flat_map(|event| &event.changes)
+        .filter(|change| change.table == "users")
+        .map(|change| change.incarnation)
+        .collect()
+}
+
+/// A table dropped and created again under its name is another incarnation,
+/// named only to a caller that asks.
+#[tokio::test]
+async fn a_recreated_table_shows_as_another_incarnation_when_asked() {
+    // Through `ShamirDb`, which gives the table its incarnation.
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    shamir.create_db("testdb").await.expect("create_db");
+    let repo_config =
+        RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("users"));
+    shamir.add_repo("testdb", repo_config).await.unwrap();
+    insert_user(&shamir, "alice").await;
+    assert!(shamir.drop_table("testdb", "main", "users").await.unwrap());
+    shamir
+        .add_table("testdb", "main", "users", false)
+        .await
+        .unwrap();
+    insert_user(&shamir, "bob").await;
+
+    let mut named = Vec::new();
+    for _ in 0..100 {
+        named = users_incarnations(&shamir, true).await;
+        if named.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(named.len(), 2, "{named:?}");
+    assert!(named.iter().all(Option::is_some), "{named:?}");
+    assert_ne!(named[0], named[1]);
+    assert_eq!(users_incarnations(&shamir, false).await, vec![None, None]);
 }

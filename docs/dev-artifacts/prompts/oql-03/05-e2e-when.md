@@ -43,7 +43,7 @@ when })`/`switchCase`), по образцу `e2e-cond.test.ts` (Epic02/D) — и
 - Rust e2e: `./scripts/test.sh -p shamir-client --full`.
 - TS e2e: проверь mtime release-бинарника сервера (может быть уже свежий
   после предыдущих фаз этой сессии); если stale — пересобери
-  `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target cargo build --release -p
+  `CARGO_TARGET_DIR=$DEV\.cargo-target cargo build --release -p
   shamir-server` (может занять несколько минут).
 - `cargo fmt`/`cargo clippy --all-targets -- -D warnings` на затронутых
   Rust-крейтах.

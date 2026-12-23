@@ -103,7 +103,8 @@ pub(super) async fn execute(
             let selector = parse_selector(path)?;
             let resource = mutation_resource(&selector)?;
             let result = run_tree(client, db, None).await?;
-            let qv = tree_value(single_direct_value(&result)?)?;
+            let value = single_direct_value(&result)?;
+            let qv = tree_value(&value)?;
             let group_id = group_id(qv, group)?;
             client.chgrp(db, resource, Some(group_id)).await?;
             Ok(json!({
@@ -116,9 +117,9 @@ pub(super) async fn execute(
 }
 
 /// The `ResourceRef` addressed by an already-parsed mutation selector. The
-/// root is the fixed `RootMutation` refusal; a function is `Function`; one,
-/// two or three segments are `Database`, `Store` and `Table`. Any other
-/// selector shape is the fixed `Usage` refusal.
+/// root is the fixed `RootMutation` refusal; a function is `Function`,
+/// `compiler://` is `Compiler`; one, two or three segments are `Database`,
+/// `Store` and `Table`. Any other selector shape is the fixed `Usage` refusal.
 fn mutation_resource(selector: &Selector) -> Result<ResourceRef, ShellError> {
     match selector {
         Selector::Root => Err(ShellError::RootMutation),
@@ -128,6 +129,7 @@ fn mutation_resource(selector: &Selector) -> Result<ResourceRef, ShellError> {
         Selector::Function(function) => Ok(ResourceRef::Function {
             function: function.clone(),
         }),
+        Selector::Compiler => Ok(ResourceRef::Compiler { compiler: true }),
         Selector::Resource(segments) => match segments.as_slice() {
             [database] => Ok(ResourceRef::Database {
                 database: database.clone(),
@@ -172,7 +174,8 @@ fn valid_principal(text: &str) -> bool {
 /// `user list` result. An unknown name is `UnknownPrincipal`; a malformed
 /// result is the typed `Server` refusal.
 fn user_id(result: &QueryResult, name: &str) -> Result<u64, ShellError> {
-    let QueryValue::Map(fields) = single_direct_value(result)? else {
+    let value = single_direct_value(result)?;
+    let QueryValue::Map(fields) = &value else {
         return Err(ShellError::Server);
     };
     if fields.len() != 1 {

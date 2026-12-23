@@ -162,6 +162,11 @@ Wire shape and semantics live in
   `vacuum_key` calls (which run inline on each write/update/delete). Old
   versions that are now over-retention are reclaimed lazily on the next
   write to the same key, or by an explicit `PurgeHistory`.
+* **Persistence:** the policy is stored with the table and loaded before the
+  table accepts writes; it survives a restart, a table rename, backup/restore
+  and logical export/import. An `in_memory` repository keeps nothing across a
+  restart, the policy included. A replication follower does not take the
+  leader's policy: set it on each node.
 * **The three knobs** (`retention.rs:18-28`): `max_age_secs` (age cap),
   `max_count` (version-count cap), `min_count` (always-keep floor). Caps
   intersect (tighter prunes); the floor overrides `max_age`.
@@ -212,13 +217,17 @@ the prevailing retention policy) or an explicit `PurgeHistory` reclaims it.
 
 #### `DropTable` / `store_delete` — remove an entire table
 
-`DropTable` (wire op) → `ShamirDb::drop_table` → eventually
-`Repo::store_delete(name)` (`crates/storage/shamir-storage/src/types.rs:348-…`,
-`storage_fjall.rs:50-65`) → `fjall::Database::delete_keyspace`. This removes
-the keyspace (LSM tree) from the catalogue; the underlying SST files are
-deleted by fjall. This is the strongest per-table erasure primitive — but it
-destroys the entire table, not a single subject, and (per §2.4 below) the
-field-name interner still survives.
+`DropTable` (wire op) → `ShamirDb::drop_table` records the table's three stores
+for removal, drops the table and, once nothing holds it, calls
+`Repo::store_delete` on each (`fjall::Database::delete_keyspace`; the SST files
+are deleted by fjall). The record is durable, so an interrupted removal finishes
+at the next start. This destroys the entire table, not a single subject, and
+(per §2.4 below) the repository's field-name interner still survives, as do the
+copies still in the repository's WAL and changefeed journal.
+
+`DROP REPO` and `DROP DATABASE` remove the whole repository directory and its
+`.shamirwal` journal, interner included. Exactly what each `DROP` promises is in
+[the storage guide](../guide/03-storage.md).
 
 ### 2.2 How to satisfy a "right to erasure" (GDPR Art. 17) request
 
@@ -308,7 +317,8 @@ records reference them by id. The interner is:
 * **Not purged per-record or per-table.** `purge_below_ts`, `vacuum_key`,
   `gc_overlay_to`, and `DropTable`/`store_delete` operate on the data stores;
   none of them touch the interner. Even `DropTable` (which deletes the
-  keyspace) leaves the interner intact.
+  keyspace) leaves the interner intact. `DROP REPO` removes it together with
+  the repository directory.
 
 **Consequence:** after a full erasure of a data subject's records (Delete +
 PurgeHistory + WAL truncation + LSM compaction), the **field names** the

@@ -9,14 +9,15 @@ fn rv_storage_ccf2090e_open_reports_unsupported_version_before_payload_decode() 
         .encode()
         .expect("encode");
 
-    // Corrupt payload region (tail) so full-struct decode cannot succeed
-    // under the current schema: bincode String is u64 len + bytes.
+    // Corrupt payload region (tail) so a payload decode cannot succeed under
+    // the current schema: a Postcard `String` is a varint length followed by
+    // UTF-8 bytes, and 0xFF is not valid UTF-8.
     let tail_start = bytes.len() - 3;
     for b in &mut bytes[tail_start..] {
         *b = 0xFF;
     }
 
-    // Flip version bytes (offset: magic 4 + version 2, little-endian u16).
+    // Flip the version field (offset: magic 4, then a little-endian u16).
     bytes[4] = 0xFF;
     bytes[5] = 0xFF;
 

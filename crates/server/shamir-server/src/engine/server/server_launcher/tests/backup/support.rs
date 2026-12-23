@@ -17,8 +17,7 @@ use tokio::time::timeout;
 
 use crate::boot::config::diagnostics::backup_online::registry::arm_scheduled_retention_end;
 use crate::boot::config::diagnostics::backup_online::OnlineBackupRegistry;
-use crate::boot::config::HttpListenerSettings;
-use crate::config::{Config, ListenerConfig, ListenerKind, TlsConfig};
+use crate::config::{Config, ListenerConfig, ListenerKind, ProfileKind, TlsConfig};
 
 /// Injected tick spacing: MILLISECONDS, so no assertion waits on a second.
 pub(super) const TICK: Duration = Duration::from_millis(40);
@@ -138,16 +137,13 @@ pub(super) fn scheduled_config(
     };
     config.data_dir = data_dir.to_path_buf();
     config.listeners = vec![ListenerConfig {
-        kind: ListenerKind::Http,
+        kind: ListenerKind::Tcp,
         addr: "127.0.0.1:0".into(),
-        profile: None,
-        http: HttpListenerSettings {
-            tls: Some(false),
-            ..Default::default()
-        },
+        profile: Some(ProfileKind::TlsExporter),
         path: None,
         kdf_override: None,
         browser_origin_allowlist: Vec::new(),
+        authority: None,
     }];
     config.observability.addr = "127.0.0.1:0".into();
     config.observability.allow_public_metrics = false;

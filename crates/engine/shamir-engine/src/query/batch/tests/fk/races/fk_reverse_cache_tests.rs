@@ -23,6 +23,7 @@
 //! — this crate has no direct access to `ShamirDb::compile_table_schema`
 //! (it is `pub(crate)` to `shamir-db`).
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -30,8 +31,11 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::filter;
 use shamir_query_builder::write;
 use shamir_query_builder::write::doc;
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_types::admin::FkAction;
+use shamir_query_types::read::{FieldId, IdPath, OpSlot};
 use shamir_types::access::Actor;
+use shamir_types::core::interner::TouchInd;
 use shamir_types::types::record_id::RecordId;
 use smallvec::smallvec;
 
@@ -40,10 +44,11 @@ use crate::query::batch::execute_batch_unchecked as execute_batch;
 use crate::query::batch::query_runner::{
     FkRoleDecisionHook, TEST_CHILD_PRE_ROLE_DECISION_HOOK, TEST_PARENT_PRE_ROLE_DECISION_HOOK,
 };
+use crate::query::batch::tests::executor::common::default_repo_scope;
 use crate::query::batch::{
     implicit_tx_isolation_for_fk_parent, require_footprint_if_fk_child, FkParentOpKind,
 };
-use crate::query::batch::{BatchResolver, TableResolver};
+use crate::query::batch::{BatchError, BatchResolver, TableResolver};
 use crate::query::TableRef;
 use crate::repo::fk_reverse_cache::{ReverseFkEntry, TaggedReverseFkEntry};
 use crate::repo::repo_types::BoxRepoFactory;
@@ -59,14 +64,16 @@ use crate::validator::{ValidatorBinding, ValidatorRegistry, WriteOp};
 // B06: seed the graph directly so fixture writes cannot consume the role hook.
 async fn seed_role_graph(resolver: &FkTestResolver) -> crate::repo::RepoInstance {
     let repo = resolver.db.get_repo(&resolver.repo).unwrap();
+    // [0] = parent's referenced `id`, [1] = child's `parent_id`.
+    let fk_ids = super::support::intern_field_ids(&repo, "child", &["id", "parent_id"]).await;
     repo.fk_reverse_cache()
         .get_or_build_by_parent("parent", || async {
             Ok::<_, std::convert::Infallible>(vec![TaggedReverseFkEntry {
                 parent_table: "parent".to_string(),
                 entry: ReverseFkEntry {
                     child_table: "child".to_string(),
-                    child_field: "parent_id".to_string(),
-                    parent_ref_field: "id".to_string(),
+                    child_field: IdPath::new(vec![fk_ids[1]]).unwrap(),
+                    parent_ref_field: fk_ids[0],
                     on_delete: FkAction::Restrict,
                     on_update: FkAction::Restrict,
                 },
@@ -82,6 +89,7 @@ async fn seed_role_graph(resolver: &FkTestResolver) -> crate::repo::RepoInstance
 #[tokio::test]
 async fn parent_role_decision_survives_invalidation() {
     let resolver = setup_no_fk().await;
+    let _wire_scope = default_repo_scope(&resolver.db).await;
     let hook = Arc::new(FkRoleDecisionHook::new());
     TEST_PARENT_PRE_ROLE_DECISION_HOOK
         .set(Arc::clone(&hook))
@@ -109,6 +117,7 @@ async fn parent_role_decision_survives_invalidation() {
 #[tokio::test]
 async fn child_role_decision_survives_invalidation() {
     let resolver = setup_no_fk().await;
+    let _wire_scope = default_repo_scope(&resolver.db).await;
     let repo = seed_role_graph(&resolver).await;
     let hook = Arc::new(FkRoleDecisionHook::new());
     TEST_CHILD_PRE_ROLE_DECISION_HOOK
@@ -192,14 +201,19 @@ async fn setup_no_fk() -> FkTestResolver {
 
 /// Bind (or replace, via a fresh validator_id) a SchemaValidator with a
 /// single `foreign_key` field on the child table.
-fn bind_restrict_fk(resolver: &FkTestResolver, validator_id: RecordId) {
+async fn bind_restrict_fk(resolver: &FkTestResolver, validator_id: RecordId) {
+    let repo = resolver.db.get_repo(&resolver.repo).unwrap();
+    // Same repo-shared interner as `super::support::intern_field_ids`; reuse
+    // that helper directly — [0] = parent's referenced `id`, [1] = child's
+    // `parent_id`.
+    let fk_ids = super::support::intern_field_ids(&repo, "child", &["id", "parent_id"]).await;
     let schema = SchemaValidator::new(vec![FieldRule {
-        path: vec!["parent_id".to_string()],
+        path: IdPath::new(vec![fk_ids[1]]).unwrap(),
         ty: TypeTag::Int,
         constraints: Constraints {
             foreign_key: Some(ForeignKeyRef::with_on_delete(
                 "parent",
-                "id",
+                fk_ids[0],
                 FkAction::Restrict,
             )),
             required: true,
@@ -219,29 +233,59 @@ fn bind_restrict_fk(resolver: &FkTestResolver, validator_id: RecordId) {
         priority: 1000,
     };
 
-    let mut child_table =
-        futures::executor::block_on(resolver.db.get_table("default", "child")).unwrap();
+    let mut child_table = resolver.db.get_table("default", "child").await.unwrap();
     child_table.set_validator_registry(Arc::clone(&resolver.registry));
-    futures::executor::block_on(child_table.add_validator_binding(binding)).unwrap();
+    child_table.add_validator_binding(binding).await.unwrap();
+}
+
+/// Touch `fields` into `table`'s interner (idempotent) and build a
+/// dictionary scope for lowering textual doc/filter keys to FK1 field IDs
+/// (mirrors `support.rs::make_scope` / `actions/support.rs::make_scope`, but
+/// against this file's call-counting `FkTestResolver`).
+async fn make_scope(
+    resolver: &FkTestResolver,
+    table: &str,
+    fields: &[&str],
+) -> Rc<LocalFieldDictionary> {
+    let tbl = resolver.db.get_table(&resolver.repo, table).await.unwrap();
+    let interner = tbl.interner().get().await.unwrap();
+    let mut pairs = Vec::with_capacity(fields.len());
+    for name in fields {
+        let id = match interner.touch_ind(*name).unwrap() {
+            TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+        };
+        pairs.push((*name, FieldId::new(id).expect("nonzero field id")));
+    }
+    tbl.interner().persist().await.unwrap();
+    Rc::new(LocalFieldDictionary::from_pairs(pairs).unwrap())
 }
 
 async fn insert_parent(resolver: &FkTestResolver, id: i64) {
+    let wire_scope = default_repo_scope(&resolver.db).await;
+    let scope = make_scope(resolver, "parent", &["id", "name"]).await;
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.try_insert(
         "ins",
         write::insert("parent").row(doc().set("id", id).unwrap().set("name", "Alice").unwrap()),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     execute_batch(&req, resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 }
 
 async fn insert_child(resolver: &FkTestResolver, parent_id: i64) {
+    let wire_scope = default_repo_scope(&resolver.db).await;
+    let scope = make_scope(resolver, "child", &["parent_id", "label"]).await;
     let mut b = Batch::new();
     b.id(2);
-    b.insert(
+    b.try_insert(
         "ins",
         write::insert("child").row(
             doc()
@@ -250,31 +294,41 @@ async fn insert_child(resolver: &FkTestResolver, parent_id: i64) {
                 .set("label", "x")
                 .unwrap(),
         ),
-    );
-    let req = b.build();
+        scope.as_ref(),
+    )
+    .unwrap();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     execute_batch(&req, resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
 }
 
-async fn try_delete_parent(resolver: &FkTestResolver, id: i64) -> Result<(), String> {
+async fn try_delete_parent(resolver: &FkTestResolver, id: i64) -> Result<(), BatchError> {
+    let wire_scope = default_repo_scope(&resolver.db).await;
+    let scope = make_scope(resolver, "parent", &["id"]).await;
     let mut b = Batch::new();
     b.id(3);
     b.try_delete(
         "del_parent",
-        write::delete("parent").where_(filter::eq("id", id)),
+        write::delete("parent").where_(filter::eq(scope.as_ref(), "id", id).unwrap()),
     )
     .unwrap();
-    let req = b.build();
+    let req = {
+        b.scopes([wire_scope.clone()]);
+        b.build()
+    };
     match execute_batch(&req, resolver, None, None, Actor::System, "test").await {
         Ok(resp) => {
-            if resp.results.contains_key("del_parent") {
-                Ok(())
-            } else {
-                Err("del_parent missing from results".to_string())
-            }
+            assert!(
+                resp.results.contains_key(&OpSlot(0)),
+                "del_parent missing from results"
+            );
+            Ok(())
         }
-        Err(e) => Err(format!("{e:?}")),
+        Err(e) => Err(e),
     }
 }
 
@@ -287,6 +341,7 @@ async fn try_delete_parent(resolver: &FkTestResolver, id: i64) -> Result<(), Str
 #[tokio::test]
 async fn cache_reflects_newly_added_fk_reference() {
     let resolver = setup_no_fk().await;
+    let _wire_scope = default_repo_scope(&resolver.db).await;
 
     insert_parent(&resolver, 1).await;
 
@@ -304,7 +359,7 @@ async fn cache_reflects_newly_added_fk_reference() {
     // mutation happening after the cache was already warmed empty.
     insert_parent(&resolver, 2).await;
     insert_child(&resolver, 2).await;
-    bind_restrict_fk(&resolver, RecordId::from_ts(9101));
+    bind_restrict_fk(&resolver, RecordId::from_ts(9101)).await;
 
     // The cache is NOT invalidated by directly mutating validator bindings
     // in this test harness (only `ShamirDb::compile_table_schema` calls
@@ -323,13 +378,15 @@ async fn cache_reflects_newly_added_fk_reference() {
         .invalidate();
 
     let post = try_delete_parent(&resolver, 2).await;
+    let e = post.expect_err("delete must be rejected once the FK reference is live");
+    let diag = format!("{e:?}");
     assert!(
-        post.is_err(),
-        "delete must be rejected once the FK reference is live: {post:?}"
+        e.code() == Some("fk_restrict"),
+        "rejection must carry the stable fk_restrict code, got: {diag}"
     );
     assert!(
-        post.unwrap_err().contains("fk_restrict"),
-        "rejection must be fk_restrict"
+        diag.contains("row is still referenced"),
+        "rejection must carry the RESTRICT diagnostic, got: {diag}"
     );
 }
 
@@ -342,17 +399,21 @@ async fn cache_reflects_newly_added_fk_reference() {
 #[tokio::test]
 async fn cache_reflects_removed_fk_reference() {
     let resolver = setup_no_fk().await;
+    let _wire_scope = default_repo_scope(&resolver.db).await;
     let validator_id = RecordId::from_ts(9102);
-    bind_restrict_fk(&resolver, validator_id);
+    bind_restrict_fk(&resolver, validator_id).await;
 
     insert_parent(&resolver, 1).await;
     insert_child(&resolver, 1).await;
 
     // Warm the cache while the FK is still live: delete must be rejected.
     let with_fk = try_delete_parent(&resolver, 1).await;
+    let e = with_fk.expect_err("delete must be rejected while FK is live");
+    let diag = format!("{e:?}");
     assert!(
-        with_fk.is_err(),
-        "delete must be rejected while FK is live: {with_fk:?}"
+        e.code() == Some("fk_restrict") && diag.contains("row is still referenced"),
+        "rejection must be the real RESTRICT rejection (fk_restrict code plus \
+         the 'row is still referenced' diagnostic), got: {diag}"
     );
 
     // Remove the binding (simulating an ALTER that drops the foreign_key
@@ -395,7 +456,8 @@ async fn cache_reflects_removed_fk_reference() {
 #[tokio::test]
 async fn repeated_deletes_do_not_rerun_discovery_scan() {
     let resolver = setup_no_fk().await;
-    bind_restrict_fk(&resolver, RecordId::from_ts(9103));
+    let _wire_scope = default_repo_scope(&resolver.db).await;
+    bind_restrict_fk(&resolver, RecordId::from_ts(9103)).await;
 
     // Seed 3 parent rows, each with a referencing child, so 3 independent
     // deletes can each hit the RESTRICT gate without running out of rows.
@@ -442,7 +504,12 @@ async fn repeated_deletes_do_not_rerun_discovery_scan() {
     // total resolve count for the miss delete is unaffected either way.
     let before_first = resolver.resolve_calls.load(Ordering::SeqCst);
     let r1 = try_delete_parent(&resolver, 1).await;
-    assert!(r1.is_err(), "first delete must be rejected: {r1:?}");
+    let e1 = r1.expect_err("first delete must be rejected");
+    let diag1 = format!("{e1:?}");
+    assert!(
+        e1.code() == Some("fk_restrict") && diag1.contains("row is still referenced"),
+        "first delete must be a real RESTRICT rejection, got: {diag1}"
+    );
     let delta_first = resolver.resolve_calls.load(Ordering::SeqCst) - before_first;
     assert!(
         delta_first > 0,
@@ -457,7 +524,12 @@ async fn repeated_deletes_do_not_rerun_discovery_scan() {
     // that a hit skips entirely.
     let before_second = resolver.resolve_calls.load(Ordering::SeqCst);
     let r2 = try_delete_parent(&resolver, 2).await;
-    assert!(r2.is_err(), "second delete must be rejected: {r2:?}");
+    let e2 = r2.expect_err("second delete must be rejected");
+    let diag2 = format!("{e2:?}");
+    assert!(
+        e2.code() == Some("fk_restrict") && diag2.contains("row is still referenced"),
+        "second delete must be a real RESTRICT rejection, got: {diag2}"
+    );
     let delta_second = resolver.resolve_calls.load(Ordering::SeqCst) - before_second;
     assert!(
         delta_second < delta_first,
@@ -470,7 +542,12 @@ async fn repeated_deletes_do_not_rerun_discovery_scan() {
     // serves a STABLE hit count rather than degrading/rebuilding piecemeal.
     let before_third = resolver.resolve_calls.load(Ordering::SeqCst);
     let r3 = try_delete_parent(&resolver, 3).await;
-    assert!(r3.is_err(), "third delete must be rejected: {r3:?}");
+    let e3 = r3.expect_err("third delete must be rejected");
+    let diag3 = format!("{e3:?}");
+    assert!(
+        e3.code() == Some("fk_restrict") && diag3.contains("row is still referenced"),
+        "third delete must be a real RESTRICT rejection, got: {diag3}"
+    );
     let delta_third = resolver.resolve_calls.load(Ordering::SeqCst) - before_third;
     assert_eq!(
         delta_third, delta_second,

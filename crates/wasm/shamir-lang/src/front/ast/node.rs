@@ -19,6 +19,8 @@ pub struct Module {
     pub types: Vec<Type>,
     pub type_fields: Vec<super::ty::TypeField>,
     pub type_field_ids: Vec<TypeFieldId>,
+    pub declarations: Vec<TypeId>,
+    pub named_records: Vec<(ExprId, String)>,
     pub span: Span,
 }
 
@@ -37,6 +39,8 @@ impl Module {
             types: Vec::new(),
             type_fields: Vec::new(),
             type_field_ids: Vec::new(),
+            declarations: Vec::new(),
+            named_records: Vec::new(),
             span,
         }
     }
@@ -86,5 +90,12 @@ impl Module {
     /// Looks up one type field without unchecked arena access.
     pub fn type_field(&self, id: TypeFieldId) -> Option<&super::ty::TypeField> {
         self.type_fields.get(id.0 as usize)
+    }
+
+    /// Looks up the named-type construction name for one record literal.
+    pub fn record_name(&self, id: ExprId) -> Option<&str> {
+        self.named_records
+            .iter()
+            .find_map(|(expr, name)| (*expr == id).then_some(name.as_str()))
     }
 }

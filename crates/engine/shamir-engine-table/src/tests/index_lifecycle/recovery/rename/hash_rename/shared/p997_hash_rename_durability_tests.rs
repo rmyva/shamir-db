@@ -26,7 +26,8 @@ use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::InnerValue;
 
 use crate::TableManager;
-use shamir_index::base_index::index_manager::HashRenameTombstone;
+use shamir_index::base_index::index_manager::{HashRenameTombstone, IndexManager};
+use shamir_types::codecs::basic::postcard;
 use shamir_types::types::record_id::RecordId;
 
 // ============================================================================
@@ -107,13 +108,40 @@ pub(crate) async fn seed_table_with_unique_index(
     (data_store, info_store)
 }
 
+/// Framing of a `system:idx_ren` / `system:uidx_ren` record:
+/// `[magic "SDBI"][family][format version][postcard payload]`.
+///
+/// The single source of truth is `shamir_index::durable_family`, which is
+/// crate-private, so a crash state that must exist BEFORE a manager is opened
+/// cannot be produced through a public writer. These three bytes are pinned
+/// here and the read-backs below go through the production
+/// `IndexManager::load_renaming_list`, which refuses a frame this helper built
+/// wrong — a drift fails the test instead of passing silently.
+const RENAME_FRAME_MAGIC: [u8; 4] = *b"SDBI";
+/// `durable_family::FAMILY_HASH_RENAME`.
+const RENAME_FRAME_FAMILY: u8 = 0x03;
+/// `durable_family::FAMILY_FORMAT_VERSION`.
+const RENAME_FRAME_VERSION: u8 = 0x01;
+
+/// Frame `entries` exactly as the production writer does (the payload comes
+/// from the real Postcard encoder, the header is the family's pinned framing).
+pub(crate) fn rename_tombstone_frame(entries: &[HashRenameTombstone]) -> Vec<u8> {
+    let payload = postcard::to_bytes(&entries).expect("rename tombstone fixture encodes");
+    let mut framed = Vec::with_capacity(RENAME_FRAME_MAGIC.len() + 2 + payload.len());
+    framed.extend_from_slice(&RENAME_FRAME_MAGIC);
+    framed.push(RENAME_FRAME_FAMILY);
+    framed.push(RENAME_FRAME_VERSION);
+    framed.extend_from_slice(&payload);
+    framed
+}
+
 /// Write a regular rename tombstone directly into info_store.
 pub(crate) async fn seed_regular_rename_tombstone(
     info_store: &Arc<dyn Store>,
     entry: &HashRenameTombstone,
 ) {
     let key = RecordId::system("idx_ren").to_bytes();
-    let bytes = bincode::serialize(&vec![entry.clone()]).unwrap();
+    let bytes = rename_tombstone_frame(std::slice::from_ref(entry));
     info_store.set(key.into(), bytes.into()).await.unwrap();
 }
 
@@ -123,32 +151,40 @@ pub(crate) async fn seed_unique_rename_tombstone(
     entry: &HashRenameTombstone,
 ) {
     let key = RecordId::system("uidx_ren").to_bytes();
-    let bytes = bincode::serialize(&vec![entry.clone()]).unwrap();
+    let bytes = rename_tombstone_frame(std::slice::from_ref(entry));
     info_store.set(key.into(), bytes.into()).await.unwrap();
+}
+
+/// Decode a persisted rename tombstone list through the PRODUCTION reader.
+///
+/// A throwaway `IndexManager` supplies the reader without disturbing the
+/// managers under test: `IndexManager::new` only re-reads metadata, and its
+/// in-progress-DROP recovery returns early when no drop tombstone is present.
+async fn read_rename_tombstone(
+    info_store: &Arc<dyn Store>,
+    is_unique: bool,
+) -> Vec<HashRenameTombstone> {
+    let data_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    IndexManager::new(data_store, Arc::clone(info_store))
+        .await
+        .expect("read-back index manager")
+        .load_renaming_list(is_unique)
+        .await
+        .expect("rename tombstone must decode through the production reader")
 }
 
 /// Read back the persisted regular rename tombstone.
 pub(crate) async fn load_regular_rename_tombstone(
     info_store: &Arc<dyn Store>,
 ) -> Vec<HashRenameTombstone> {
-    let key = RecordId::system("idx_ren").to_bytes();
-    match info_store.get(key.into()).await {
-        Ok(bytes) if bytes.is_empty() => Vec::new(),
-        Ok(bytes) => bincode::deserialize(&bytes).unwrap(),
-        Err(_) => Vec::new(),
-    }
+    read_rename_tombstone(info_store, false).await
 }
 
 /// Read back the persisted unique rename tombstone.
 pub(crate) async fn load_unique_rename_tombstone(
     info_store: &Arc<dyn Store>,
 ) -> Vec<HashRenameTombstone> {
-    let key = RecordId::system("uidx_ren").to_bytes();
-    match info_store.get(key.into()).await {
-        Ok(bytes) if bytes.is_empty() => Vec::new(),
-        Ok(bytes) => bincode::deserialize(&bytes).unwrap(),
-        Err(_) => Vec::new(),
-    }
+    read_rename_tombstone(info_store, true).await
 }
 
 pub(crate) fn rename_entry(old: &str, new: &str) -> HashRenameTombstone {

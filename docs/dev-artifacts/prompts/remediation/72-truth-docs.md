@@ -19,7 +19,7 @@ If a file outside the FILE SCOPE is strictly required to make the change compile
 ## FILE SCOPE (only these paths may be edited)
 
 - docs ONLY: `docs/guide-docs/KNOWN_LIMITATIONS.md`, `docs/guide-docs/client-server-protocol-spec/TRANSACTION_OUTCOMES.md`, `vendor/hnsw_rs/VENDORED.md`, `docs/checkpoints/2026-10-10-1847.md`, `docs/checkpoints/2026-08-12-1420.md`, `docs/checkpoints/2026-08-12-1730.md`
-- private-path sanitization in comments ONLY (no code/semantic change): root `Cargo.toml` comments (~:24-29), `deny.toml` comment (~:129), `crates/shamir-bench-utils/src/lib.rs` doc comment, and the bench doc comments in `crates/shamir-engine/benches/{cond_expr_eval,f78_writer_latency,for_each_eval,when_skip_eval}.rs` and `crates/shamir-index/benches/reader_drain_gate.rs` (replace workstation paths such as `D:/dev/rust/...` with neutral wording like `<dedicated bench target dir>`; keep the measured numbers)
+- private-path sanitization in comments ONLY (no code/semantic change): root `Cargo.toml` comments (~:24-29), `deny.toml` comment (~:129), `crates/shamir-bench-utils/src/lib.rs` doc comment, and the bench doc comments in `crates/shamir-engine/benches/{cond_expr_eval,f78_writer_latency,for_each_eval,when_skip_eval}.rs` and `crates/shamir-index/benches/reader_drain_gate.rs` (replace workstation paths such as `$DEV/...` with neutral wording like `<dedicated bench target dir>`; keep the measured numbers)
 - NOT in scope (list them in your report as owner decisions): `CLAUDE.md` files, the `bench-tool` alias in `.cargo/config.toml`, everything under `docs/dev-artifacts/**` (historical records)
 - NO code changes
 

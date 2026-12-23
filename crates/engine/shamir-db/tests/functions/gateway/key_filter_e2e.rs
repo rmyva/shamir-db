@@ -11,7 +11,26 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::OpSlot;
+use shamir_query_types::write::DVal;
 use shamir_types::types::value::QueryValue;
+
+use crate::scope_util::field_scope;
+
+/// Extract the outcome strings from a CALL result (`DVal::Array` of strings).
+fn call_text(value: &QueryResultValue) -> Vec<String> {
+    match value {
+        QueryResultValue::Call(DVal::Array(items)) => items
+            .iter()
+            .map(|d| match d {
+                DVal::String(s) => s.clone(),
+                other => panic!("unexpected outcome {other:?}"),
+            })
+            .collect(),
+        other => panic!("probe must return a call result, got {other:?}"),
+    }
+}
 
 /// Probes `get` with a fixed key list and returns one outcome string per key.
 struct KeyProbe;
@@ -136,27 +155,31 @@ async fn rv_sdk_f956c637_unsupported_key_shapes_fail_closed() {
     let db = ShamirDb::init_memory().await.unwrap();
     db.create_db("testdb").await.unwrap();
     let mut setup = Batch::new();
-    setup.id("setup");
+    setup.id(0);
     setup.create_repo(
         "repo",
         ddl::create_repo("main")
             .engine("in_memory")
             .tables(["items"]),
     );
-    db.execute("testdb", &setup.to_request_via_msgpack().unwrap())
+    db.execute("testdb", &setup.try_build().unwrap())
         .await
         .unwrap();
 
+    let scope = field_scope(&db, "testdb", "main", &["id", "tag"]).await;
     let mut seed = Batch::new();
-    seed.id("seed");
-    seed.insert(
+    seed.id(1);
+    seed.scopes([scope.scope.clone()]);
+    seed.try_insert(
         "rows",
         insert("items").rows([
             doc! { "id" => QueryValue::Int(1), "tag" => QueryValue::Null },
             doc! { "id" => QueryValue::Int(2), "tag" => "x" },
         ]),
-    );
-    db.execute("testdb", &seed.to_request_via_msgpack().unwrap())
+        scope.resolver.as_ref(),
+    )
+    .unwrap();
+    db.execute("testdb", &seed.try_build().unwrap())
         .await
         .unwrap();
 
@@ -179,22 +202,18 @@ async fn rv_sdk_f956c637_unsupported_key_shapes_fail_closed() {
     db.functions().replace("query_probe", Arc::new(QueryProbe));
 
     let mut call = Batch::new();
-    call.id("invoke");
+    call.id(2);
     call.call("result", "key_probe", [] as [FilterValue; 0]);
     let response = db
-        .execute("testdb", &call.to_request_via_msgpack().unwrap())
+        .execute("testdb", &call.try_build().unwrap())
         .await
         .unwrap();
-    let Some(QueryValue::List(outcomes)) = response.results["result"].value.as_ref() else {
-        panic!("probe must return a list of outcomes");
-    };
-    let text: Vec<String> = outcomes
-        .iter()
-        .map(|o| match o {
-            QueryValue::Str(s) => s.clone(),
-            other => panic!("unexpected outcome {other:?}"),
-        })
-        .collect();
+    let text: Vec<String> = call_text(
+        response.results[&OpSlot(0)]
+            .value
+            .as_ref()
+            .expect("probe must return a call result"),
+    );
 
     assert!(
         text[0].starts_with("err:") && text[0].contains("unsupported key value List for field tag")
@@ -221,23 +240,19 @@ async fn rv_sdk_f956c637_unsupported_key_shapes_fail_closed() {
     );
 
     let mut query_call = Batch::new();
-    query_call.id("query-invoke");
+    query_call.id(3);
     query_call.call("result", "query_probe", [] as [FilterValue; 0]);
     let query_response = db
-        .execute("testdb", &query_call.to_request_via_msgpack().unwrap())
+        .execute("testdb", &query_call.try_build().unwrap())
         .await
         .unwrap();
-    let Some(QueryValue::List(query_outcomes)) = query_response.results["result"].value.as_ref()
-    else {
-        panic!("query probe must return a list of outcomes");
-    };
-    let query_text: Vec<String> = query_outcomes
-        .iter()
-        .map(|outcome| match outcome {
-            QueryValue::Str(value) => value.clone(),
-            other => panic!("unexpected query outcome {other:?}"),
-        })
-        .collect();
+    let query_outcomes = call_text(
+        query_response.results[&OpSlot(0)]
+            .value
+            .as_ref()
+            .expect("query probe must return a call result"),
+    );
+    let query_text: Vec<String> = query_outcomes;
     assert!(
         query_text[0].starts_with("err:")
             && query_text[0].contains("unsupported key value List for field tag")

@@ -22,6 +22,78 @@ fn rv_transport_tcp_a38c5274_certificate_key_mismatch_is_rejected() {
     }
 }
 
+fn assert_pem_refused<T>(result: Result<T, TlsConfigError>) {
+    assert!(
+        matches!(
+            result,
+            Err(TlsConfigError::Pem(_)
+                | TlsConfigError::InvalidPemStructure
+                | TlsConfigError::NoKeyInPem
+                | TlsConfigError::Rustls(_))
+        ),
+        "malformed PEM must be refused with a typed error"
+    );
+}
+
+#[test]
+fn server_config_accepts_complete_pem_line_endings() {
+    let (cert, key) = generate_self_signed_server_cert(vec!["localhost".into()]).unwrap();
+    assert!(make_server_config_from_pem(&cert, &key).is_ok());
+
+    let crlf_cert = cert.replace('\n', "\r\n");
+    let crlf_key = key.replace('\n', "\r\n");
+    assert!(make_server_config_from_pem(&crlf_cert, &crlf_key).is_ok());
+
+    let no_lf_cert = cert.trim_end_matches('\n').trim_end_matches('\r');
+    let no_lf_key = key.trim_end_matches('\n').trim_end_matches('\r');
+    assert!(make_server_config_from_pem(no_lf_cert, no_lf_key).is_ok());
+}
+
+#[test]
+fn server_config_rejects_cut_pem_body_and_footer() {
+    let (cert, key) = generate_self_signed_server_cert(vec!["localhost".into()]).unwrap();
+    let body_start = cert.find('\n').expect("certificate has a PEM header") + 1;
+    let body_end = cert[body_start..]
+        .find(['\r', '\n'])
+        .map(|offset| body_start + offset)
+        .expect("certificate has a PEM body line");
+    let mut cut_body = cert.clone();
+    cut_body.remove(body_end - 1);
+    assert_pem_refused(make_server_config_from_pem(&cut_body, &key));
+
+    let cut_footer = cert.replacen("-----END CERTIFICATE-----", "-----END CERTIFICATE----", 1);
+    assert!(matches!(
+        make_server_config_from_pem(&cut_footer, &key),
+        Err(TlsConfigError::InvalidPemStructure)
+    ));
+}
+
+#[test]
+fn server_config_rejects_mismatched_pem_delimiter() {
+    let (cert, key) = generate_self_signed_server_cert(vec!["localhost".into()]).unwrap();
+    let mismatched = cert.replacen("-----END CERTIFICATE-----", "-----END PRIVATE KEY-----", 1);
+    assert!(matches!(
+        make_server_config_from_pem(&mismatched, &key),
+        Err(TlsConfigError::InvalidPemStructure)
+    ));
+}
+
+#[test]
+fn server_config_rejects_unfinished_later_pem_sections() {
+    let (cert, key) = generate_self_signed_server_cert(vec!["localhost".into()]).unwrap();
+    let incomplete_later_cert = format!("{cert}-----BEGIN CERTIFICATE-----\nAAAA");
+    assert!(matches!(
+        make_server_config_from_pem(&incomplete_later_cert, &key),
+        Err(TlsConfigError::InvalidPemStructure)
+    ));
+
+    let incomplete_later_key = format!("{}-----BEGIN PRIVATE KEY-----\nAAAA", key.as_str());
+    assert!(matches!(
+        make_server_config_from_pem(&cert, &incomplete_later_key),
+        Err(TlsConfigError::InvalidPemStructure)
+    ));
+}
+
 /// The client config must build Ok WITHOUT installing (or consulting) the
 /// process-default provider: with the old implicit
 /// `builder_with_protocol_versions` path, the first build auto-installed the
@@ -43,18 +115,23 @@ fn rv_transport_tcp_0a23323d_client_config_builds_without_global_provider() {
 }
 
 /// Garbage PEM with a `-----BEGIN` line but no well-formed section must yield
-/// the typed `Pem` parse error (rustls-pki-types reports MissingSectionEnd at
-/// EOF), not an opaque `Box<dyn Error>` or a stringly error.
+/// a typed refusal (the PEM parser's `MissingSectionEnd` cause), not an opaque
+/// `Box<dyn Error>` or a stringly error.
 #[test]
 fn rv_transport_tcp_0a23323d_server_config_rejects_malformed_pem() {
     let err = match make_server_config_from_pem("-----BEGIN CERTIFICATE-----\nAAAA", "AAAA") {
         Err(e) => e,
         Ok(_) => panic!("malformed pem must be rejected"),
     };
-    assert!(matches!(err, TlsConfigError::Pem(_)), "got: {err:?}");
+    assert!(
+        matches!(
+            err,
+            TlsConfigError::Pem(_) | TlsConfigError::InvalidPemStructure
+        ),
+        "got: {err:?}"
+    );
 }
 
-/// A valid certificate PEM with no PKCS8 key must yield `NoKeyInPem`.
 #[test]
 fn rv_transport_tcp_0a23323d_server_config_rejects_cert_only_pem() {
     let (cert_pem, _key_pem) = generate_self_signed_server_cert(vec!["localhost".into()]).unwrap();

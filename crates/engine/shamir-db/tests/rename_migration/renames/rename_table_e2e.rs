@@ -14,6 +14,7 @@
 //! through MessagePack to mirror the real wire path (same harness as
 //! `query_admin.rs`).
 
+use crate::row_util::ScopeFieldIds;
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
 use shamir_db::engine::repo::RepoConfig;
 use shamir_db::query::batch::{BatchError, BatchRequest, BatchResponse};
@@ -23,6 +24,25 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_builder::Query;
+use shamir_query_types::read::{OpSlot, QueryRecord};
+use shamir_query_types::write::DVal;
+
+/// Read a string-list member of an admin reply array (declaration order).
+fn admin_str_list(rec: &QueryRecord, index: usize) -> Vec<String> {
+    match rec {
+        QueryRecord::Result(DVal::Array(values), _) => match values.get(index) {
+            Some(DVal::Array(items)) => items
+                .iter()
+                .filter_map(|item| match item {
+                    DVal::String(value) => Some(value.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
 
 /// Boot an in-memory ShamirDb with an empty `main` repo. Tables are
 /// created via DDL inside each test so the catalogue row is written
@@ -43,11 +63,7 @@ async fn create_table(shamir: &ShamirDb, name: &str) {
     let mut b = Batch::new();
     b.id(1);
     b.create_table("ct", ddl::create_table(name).repo("main"));
-    let _ = exec(
-        shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    let _ = exec(shamir, b.try_build().expect("batch request encoding")).await;
 }
 
 async fn exec(shamir: &ShamirDb, req: BatchRequest) -> BatchResponse {
@@ -64,35 +80,35 @@ async fn exec_err(shamir: &ShamirDb, req: BatchRequest) -> BatchError {
 #[tokio::test]
 async fn rename_table_migrates_empty_table() {
     let shamir = setup_shamir().await;
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "main", &["name"]).await;
     create_table(&shamir, "users").await;
 
     // Rename users → people.
     let mut b = Batch::new();
     b.id(1);
     b.rename_table("rn", ddl::rename_table("users", "people").repo("main"));
-    let resp = exec(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    let resp = exec(&shamir, b.try_build().expect("batch request encoding")).await;
     assert_eq!(
-        resp.results["rn"].records[0].get_value_str("renamed_table"),
+        crate::admin_str::admin_get_str(&resp.results[&OpSlot(0)].records[0], 0),
         Some("users")
     );
     assert_eq!(
-        resp.results["rn"].records[0].get_value_str("to"),
+        crate::admin_str::admin_get_str(&resp.results[&OpSlot(0)].records[0], 1),
         Some("people")
     );
 
     // Old name is gone: insert into `users` must fail.
     let mut b = Batch::new();
     b.id(2);
-    b.insert("ins", insert("users").row(doc! { "name" => "Carol" }));
-    let err = exec_err(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    b.scopes([scope.scope.clone()]);
+    b.insert(
+        "ins",
+        insert("users")
+            .row(doc! { "name" => "Carol" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
+    let err = exec_err(&shamir, b.try_build().expect("batch request encoding")).await;
     assert!(
         matches!(err, BatchError::QueryError { .. }),
         "expected QueryError, got {:?}",
@@ -102,36 +118,39 @@ async fn rename_table_migrates_empty_table() {
     // New name resolves — a fresh row can be inserted and read back.
     let mut b = Batch::new();
     b.id(3);
-    b.insert("ins", insert("people").row(doc! { "name" => "Dave" }));
-    let _ = exec(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    b.scopes([scope.scope.clone()]);
+    b.insert(
+        "ins",
+        insert("people")
+            .row(doc! { "name" => "Dave" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
+    let _ = exec(&shamir, b.try_build().expect("batch request encoding")).await;
 
     let mut b = Batch::new();
     b.id(4);
-    b.query("all", Query::from("people"));
-    let resp = exec(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::from("people").with_scope(std::rc::Rc::clone(&scope.resolver)),
     )
-    .await;
-    let records = &resp.results["all"].records;
+    .unwrap();
+    let resp = exec(&shamir, b.try_build().expect("batch request encoding")).await;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].get_value_str("name"), Some("Dave"));
+    assert_eq!(
+        crate::row_util::row_get_str(&records[0], scope.field_id("name")),
+        Some("Dave")
+    );
 
     // Catalogue reflects the new name only.
     let mut b = Batch::new();
     b.id(5);
     b.list_tables("tables", ddl::list_tables().repo("main"));
-    let resp = exec(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
-    let rec = resp.results["tables"].records[0].as_value().into_owned();
-    let tables = rec["tables"].as_array().unwrap();
+    let resp = exec(&shamir, b.try_build().expect("batch request encoding")).await;
+    let rec = &resp.results[&OpSlot(0)].records[0];
+    let tables = admin_str_list(rec, 0);
     assert!(tables.iter().any(|v| v == "people"));
     assert!(!tables.iter().any(|v| v == "users"));
 }
@@ -146,21 +165,13 @@ async fn rename_table_refuses_destination_exists() {
     let mut b = Batch::new();
     b.id(1);
     b.create_table("ct", ddl::create_table("other").repo("main"));
-    let _ = exec(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    let _ = exec(&shamir, b.try_build().expect("batch request encoding")).await;
 
     // users → other must fail.
     let mut b = Batch::new();
     b.id(2);
     b.rename_table("rn", ddl::rename_table("users", "other").repo("main"));
-    let err = exec_err(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    let err = exec_err(&shamir, b.try_build().expect("batch request encoding")).await;
     assert!(
         matches!(err, BatchError::QueryError { .. }),
         "expected QueryError, got {:?}",
@@ -176,6 +187,7 @@ async fn rename_table_refuses_destination_exists() {
 async fn rename_table_refuses_schema_bearing() {
     let shamir = setup_shamir().await;
     create_table(&shamir, "users").await;
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "main", &["name"]).await;
 
     // Attach a declarative schema to `users`.
     let mut b = Batch::new();
@@ -184,23 +196,19 @@ async fn rename_table_refuses_schema_bearing() {
         "sc",
         ddl::set_table_schema("users")
             .repo("main")
-            .rules(vec![ddl::field(["name"]).string().required().build()]),
+            .rules(vec![ddl::field(["name"])
+                .string()
+                .required()
+                .build(scope.resolver.as_ref())
+                .unwrap()]),
     );
-    let _ = exec(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    let _ = exec(&shamir, b.try_build().expect("batch request encoding")).await;
 
     // users → accounts must fail with a QueryError mentioning schema.
     let mut b = Batch::new();
     b.id(2);
     b.rename_table("rn", ddl::rename_table("users", "accounts").repo("main"));
-    let err = exec_err(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    let err = exec_err(&shamir, b.try_build().expect("batch request encoding")).await;
     match err {
         BatchError::QueryError { message, .. } => {
             assert!(
@@ -224,43 +232,46 @@ async fn rename_table_refuses_schema_bearing() {
 #[tokio::test]
 async fn rename_table_migrates_populated() {
     let shamir = setup_shamir().await;
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "main", &["name"]).await;
     create_table(&shamir, "users").await;
 
     // Insert 3 rows so the MVCC overlay is non-empty.
     for name in ["Alice", "Bob", "Carol"] {
         let mut b = Batch::new();
         b.id(1);
-        b.insert("ins", insert("users").row(doc! { "name" => name }));
-        let _ = exec(
-            &shamir,
-            b.to_request_via_msgpack().expect("batch request encoding"),
-        )
-        .await;
+        b.scopes([scope.scope.clone()]);
+        b.insert(
+            "ins",
+            insert("users")
+                .row(doc! { "name" => name })
+                .build(scope.resolver.as_ref())
+                .unwrap(),
+        );
+        let _ = exec(&shamir, b.try_build().expect("batch request encoding")).await;
     }
 
     // Rename users → people (must succeed — F.2 force-drains the overlay).
     let mut b = Batch::new();
     b.id(2);
     b.rename_table("rn", ddl::rename_table("users", "people").repo("main"));
-    let resp = exec(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    let resp = exec(&shamir, b.try_build().expect("batch request encoding")).await;
     assert_eq!(
-        resp.results["rn"].records[0].get_value_str("renamed_table"),
+        crate::admin_str::admin_get_str(&resp.results[&OpSlot(0)].records[0], 0),
         Some("users")
     );
 
     // Old name no longer resolves — insert into `users` must fail.
     let mut b = Batch::new();
     b.id(3);
-    b.insert("ins", insert("users").row(doc! { "name" => "Ghost" }));
-    let err = exec_err(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    b.scopes([scope.scope.clone()]);
+    b.insert(
+        "ins",
+        insert("users")
+            .row(doc! { "name" => "Ghost" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
+    let err = exec_err(&shamir, b.try_build().expect("batch request encoding")).await;
     assert!(
         matches!(err, BatchError::QueryError { .. }),
         "expected QueryError for old name, got {:?}",
@@ -270,13 +281,14 @@ async fn rename_table_migrates_populated() {
     // New name resolves — query ALL rows back (data migrated via drain).
     let mut b = Batch::new();
     b.id(4);
-    b.query("all", Query::from("people"));
-    let resp = exec(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::from("people").with_scope(std::rc::Rc::clone(&scope.resolver)),
     )
-    .await;
-    let records = &resp.results["all"].records;
+    .unwrap();
+    let resp = exec(&shamir, b.try_build().expect("batch request encoding")).await;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         3,
@@ -284,7 +296,9 @@ async fn rename_table_migrates_populated() {
     );
     let names: shamir_collections::TFxSet<_> = records
         .iter()
-        .filter_map(|r| r.get_value_str("name").map(|s| s.to_string()))
+        .filter_map(|r| {
+            crate::row_util::row_get_str(r, scope.field_id("name")).map(|s| s.to_string())
+        })
         .collect();
     assert!(names.contains("Alice"), "Alice must be in renamed table");
     assert!(names.contains("Bob"), "Bob must be in renamed table");
@@ -293,22 +307,26 @@ async fn rename_table_migrates_populated() {
     // Append a new row into the renamed table — new MvccStore overlay is live.
     let mut b = Batch::new();
     b.id(5);
-    b.insert("ins", insert("people").row(doc! { "name" => "Dave" }));
-    let _ = exec(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    b.scopes([scope.scope.clone()]);
+    b.insert(
+        "ins",
+        insert("people")
+            .row(doc! { "name" => "Dave" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
+    let _ = exec(&shamir, b.try_build().expect("batch request encoding")).await;
 
     let mut b = Batch::new();
     b.id(6);
-    b.query("all2", Query::from("people"));
-    let resp = exec(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "all2",
+        Query::from("people").with_scope(std::rc::Rc::clone(&scope.resolver)),
     )
-    .await;
-    let records = &resp.results["all2"].records;
+    .unwrap();
+    let resp = exec(&shamir, b.try_build().expect("batch request encoding")).await;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         4,
@@ -317,7 +335,7 @@ async fn rename_table_migrates_populated() {
     assert!(
         records
             .iter()
-            .any(|r| r.get_value_str("name") == Some("Dave")),
+            .any(|r| { crate::row_util::row_get_str(r, scope.field_id("name")) == Some("Dave") }),
         "appended row must be readable"
     );
 }

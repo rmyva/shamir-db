@@ -1,0 +1,21 @@
+name: 'Enable sccache'
+description: >
+  Turn the compiler cache on for the rest of the job, if it answers. The cache
+  lives in a GitHub service: when it does not answer, the job compiles without
+  it instead of failing. Needs the toolchain and `mozilla-actions/sccache-action`.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        # The first command cargo gives the wrapper; it starts the server.
+        for attempt in 1 2 3; do
+          if SCCACHE_GHA_ENABLED=true sccache rustc -vV; then
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+            echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "sccache did not start (attempt $attempt of 3)" >&2
+        done
+        echo "::warning::the compiler cache does not answer; compiling without it"

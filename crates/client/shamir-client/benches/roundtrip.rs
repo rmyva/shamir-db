@@ -7,11 +7,11 @@
 //! Compares the two client request-encode paths over a real `duplex` pipe
 //! (the write must be actual I/O or the optimizer could drop it):
 //!
-//! - `client/envelope/preframed/<size>` — **new path**: serialize
-//!   `RequestEnvelopeRef` (borrowed body) with
-//!   `rmp_serde::encode::write_named` directly into a scratch `Vec<u8>`
-//!   whose first 4 bytes are a placeholder, patch the BE length prefix in
-//!   place, then `write_frame_prereserved` (no payload memcpy).
+//! - `client/envelope/preframed/<size>` — **new path**: sign a real
+//!   proof-carrying request frame over the authenticated envelope, msgpack
+//!   encode it into a scratch `Vec<u8>` whose first 4 bytes are a
+//!   placeholder, patch the BE length prefix in place, then
+//!   `write_frame_prereserved` (no payload memcpy).
 //! - `client/envelope/to_msgpack_baseline/<size>` — **old path**:
 //!   `RequestEnvelopeRef::to_msgpack()` allocates its own buffer, then
 //!   `write_frame` copies length + payload into the socket.
@@ -31,13 +31,23 @@
 use std::hint::black_box;
 
 use bench_scale_tool::Harness;
+use shamir_connect::common::credential::HolderSigner;
 use shamir_connect::common::envelope::RequestEnvelopeRef;
+use shamir_connect::common::handle::SessionHandle;
+use shamir_connect::common::proof_envelope::{AuthenticatedRequestEnvelope, ProofRequestFrame};
+use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::DbRequest;
 use shamir_transport_tcp::framing::{write_frame, write_frame_prereserved};
 use tokio::io::duplex;
+use zeroize::Zeroizing;
 
 /// Dummy bearer session id (all zeros — length is what matters on the wire).
 const SESSION_ID: [u8; 32] = [0u8; 32];
+
+/// Deterministic bench handle and holder MAC key (matches the client's
+/// proof-frame construction shape; only the encoded size matters here).
+const HANDLE: [u8; 32] = [0x42; 32];
+const HOLDER_KEY: [u8; 32] = [0x45; 32];
 
 /// Sizes spanning the typical request-payload range: small point-reads up
 /// to large batch inserts.
@@ -50,7 +60,7 @@ fn make_body(size: usize) -> Vec<u8> {
     let req = DbRequest::ChangePasswordChallenge {
         client_nonce_cp: vec![0xaau8; size],
     };
-    rmp_serde::to_vec_named(&req).expect("DbRequest encodes")
+    wire_encode(&req).expect("DbRequest encodes")
 }
 
 fn main() {
@@ -73,18 +83,22 @@ fn main() {
                 let buf_cap = size + 1024;
                 let (mut w, r) = duplex(buf_cap);
                 buf.clear();
+                let envelope = AuthenticatedRequestEnvelope {
+                    handle_digest: SessionHandle::from_bytes(HANDLE).digest(),
+                    generation: 1,
+                    connection_nonce: [0x44; 32],
+                    generation_nonce: [0x43; 32],
+                    sequence: 0,
+                    request_id: Some(1),
+                    body,
+                };
+                let signer = HolderSigner::Mac(Zeroizing::new(HOLDER_KEY));
+                let frame = ProofRequestFrame::sign(envelope, &signer).expect("proof frame signs");
+                let payload = frame.to_msgpack().expect("proof frame encodes");
                 buf.extend_from_slice(&[0; 4]); // placeholder length prefix
-                rmp_serde::encode::write_named(
-                    &mut buf,
-                    &RequestEnvelopeRef {
-                        session_id: &SESSION_ID,
-                        request_id: Some(1),
-                        req: &body,
-                    },
-                )
-                .expect("envelope encodes into Vec");
-                let inner = (buf.len() - 4) as u32;
-                buf[..4].copy_from_slice(&inner.to_be_bytes());
+                buf.extend_from_slice(&payload);
+                let len = payload.len() as u32;
+                buf[..4].copy_from_slice(&len.to_be_bytes());
                 write_frame_prereserved(&mut w, &buf).await.unwrap();
                 black_box(&buf);
                 black_box(&r);

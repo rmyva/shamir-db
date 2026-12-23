@@ -1,12 +1,12 @@
 use super::allocation_counter::LargestWindow;
 use crate::adapter::VectorAdapter;
 use crate::hnsw_adapter::{HnswAdapter, HnswConfig, ShamirDist};
-use crate::snapshot::codec::{chunk_key, manifest_key, sidecar_key, ChunkHeader};
+use crate::snapshot::codec::{chunk_key, decode_chunk_record, manifest_key, sidecar_key};
+use crate::snapshot::legacy::decode_manifest;
 use crate::snapshot::SnapshotManifest;
 use crate::snapshot::{dump_snapshot_with_gen, load_snapshot};
 use hnsw_rs::api::AnnT;
 use shamir_index_core::kind::VectorMetric;
-use shamir_index_core::meta_envelope::MetaEnvelope;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::types::record_id::RecordId;
@@ -99,7 +99,7 @@ fn old_whole_file_allocation(graph_path: &Path, data_path: &Path) -> usize {
 
 async fn persisted_sidecar_size(store: &Arc<dyn Store>, keyspace: &str) -> usize {
     let manifest_bytes = store.get(manifest_key(keyspace)).await.unwrap();
-    let manifest: SnapshotManifest = MetaEnvelope::open(&manifest_bytes).unwrap();
+    let manifest: SnapshotManifest = decode_manifest(&manifest_bytes).unwrap();
     store
         .get(sidecar_key(keyspace, manifest.gen))
         .await
@@ -114,7 +114,7 @@ async fn assert_section_chunks_match_file_sizes(
     data_len: u64,
 ) {
     let manifest_bytes = store.get(manifest_key(keyspace)).await.unwrap();
-    let manifest: SnapshotManifest = MetaEnvelope::open(&manifest_bytes).unwrap();
+    let manifest: SnapshotManifest = decode_manifest(&manifest_bytes).unwrap();
     for (name, count, expected) in [
         ("graph", manifest.graph_chunks, graph_len),
         ("data", manifest.data_chunks, data_len),
@@ -125,7 +125,7 @@ async fn assert_section_chunks_match_file_sizes(
                 .get(chunk_key(keyspace, manifest.gen, name, index as usize))
                 .await
                 .unwrap();
-            let header: ChunkHeader = bincode::deserialize(&encoded).unwrap();
+            let header = decode_chunk_record(&encoded).unwrap();
             actual += header.bytes.len() as u64;
         }
         assert_eq!(actual, expected, "{name} chunk total");

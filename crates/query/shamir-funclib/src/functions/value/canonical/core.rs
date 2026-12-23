@@ -71,10 +71,10 @@ impl std::error::Error for CanonicalError {}
 // ever colliding on their payloads (e.g. the empty string vs. an empty list).
 //
 // NOTE: 0x04 (formerly T_DEC) and 0x05 (formerly T_BIG) are intentionally
-// absent. Dec and Big are both wire-serialised as plain strings (Serialize
-// emits `d.to_string()` / `b.to_string()`), so they are hashed with T_STR.
-// This preserves round-trip invariance: after a msgpack round-trip,
-// Value::Dec(d) becomes Value::Str(d.to_string()), and the hash is unchanged.
+// absent. Dec and Big are both hashed with T_STR over their decimal text.
+// This preserves round-trip invariance: Value::Dec(d) reads back as
+// Value::Str(d.to_string()), and a row of an earlier version may hold a large
+// integer as text; the hash is the same either way.
 // The 0x04/0x05 values are reserved and must NOT be reused.
 const T_NULL: u8 = 0x00;
 const T_BOOL: u8 = 0x01;
@@ -125,7 +125,7 @@ where
             write_bytes(out, d.to_string().as_bytes());
         }
         Value::Big(b) => {
-            // Same invariant as Dec: BigInt survives the wire as Value::Str.
+            // The same text as a row that holds this integer as a string.
             out.push(T_STR);
             write_bytes(out, b.to_string().as_bytes());
         }

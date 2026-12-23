@@ -44,13 +44,16 @@ fn assert_decimal(value: &Value, context: &str) -> String {
 /// Point the shell's profile at the bootstrap admin over TLS-TCP with the
 /// boot-created [`ROUTING_DB`] routing database and the fixture's pin.
 fn use_routing_profile(fixture: &ShellFixture) {
-    let text = profile_text(
-        "tls-tcp",
-        &fixture.tls_addr.to_string(),
-        Some("localhost"),
-        Some(ROUTING_DB),
-    )
-    .replacen("pin: <PIN>\n", &format!("pin: {}\n", fixture.pin_hex()), 1);
+    let text = super::ktav_edit::set_string(
+        &profile_text(
+            "tls-tcp",
+            &fixture.tls_addr.to_string(),
+            Some("localhost"),
+            Some(ROUTING_DB),
+        ),
+        "pin",
+        &fixture.pin_hex(),
+    );
     overwrite_profile(fixture, &text);
 }
 
@@ -170,8 +173,7 @@ fn identity_mismatch_is_not_an_empty_journal() {
 }
 
 /// A follower has no consistent journal+schema view, so the status READ is
-/// refused on the server with the stable
-/// `schema_migration_follower_read_only` code and §5 exit 5.
+/// refused on the server; the shell reports the specific refusal (exit 5).
 #[test]
 fn follower_refuses_the_status_read() {
     let fixture = boot_follower("follower_refuses_the_status_read");

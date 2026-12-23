@@ -5,7 +5,7 @@
 Targeted baselines for Phase 1 ops. Captured manually after o46l agent failed prompt discipline (twice) — see #154 for the bench-infra bug that caused the original livelock.
 
 Mode: `BENCH_SMOKE=1` (note: `store_raw` uses raw Criterion defaults, not `shamir_bench_utils::tune_tiered` — SMOKE env is ignored. Sample size shown reflects this).
-Target dir: `D:/dev/rust/.cargo-target-bench`.
+Target dir: `$DEV/.cargo-target-bench`.
 read_path_matrix intentionally skipped — known hard cell `s3_range_and/1M` would hang (~3h), tracked in #154.
 
 ---
@@ -57,4 +57,4 @@ The bench only has 2 cells. Op B agent should ADD scaling cells at N={20_000, 50
 
 Source raw logs:
 - `/tmp/baseline-store-raw.log`
-- `C:/Users/Computer/AppData/Local/Temp/.../bcqpebo1w.output`
+- `$HOME/AppData/Local/Temp/.../bcqpebo1w.output`

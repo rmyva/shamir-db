@@ -3,6 +3,8 @@
 
 use super::*;
 
+use std::io::Write;
+
 // ---------------------------------------------------------------------------
 // CRIT-1 (#435): a history-write failure during cold recovery is FATAL.
 //
@@ -68,7 +70,6 @@ async fn run_child_scenario_crit1(path: PathBuf) {
     let sidecar = path.with_extension("crit1_txid");
     let tmp = sidecar.with_extension("tmp");
     {
-        use std::io::Write;
         let mut f = std::fs::File::create(&tmp).expect("create crit1 sidecar temp");
         write!(f, "{}", outcome.tx_id).expect("write crit1 sidecar temp");
         f.sync_all().expect("fsync crit1 sidecar temp");

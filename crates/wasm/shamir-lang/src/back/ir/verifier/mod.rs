@@ -4,6 +4,7 @@ use thiserror::Error;
 
 mod flow;
 mod kinds;
+mod structure;
 
 pub(super) use flow::check_branch_directions;
 pub(super) use flow::check_local_domination;
@@ -11,6 +12,7 @@ pub(super) use flow::check_reachable;
 pub(super) use flow::check_regions;
 pub(super) use flow::check_tiling;
 pub(super) use kinds::verify_block;
+pub(crate) use structure::{structure, Step};
 
 /// Verification failure; every variant names the offending function, block
 /// and instruction where applicable. Maps to `CompileError::InternalInvariant`.
@@ -78,6 +80,12 @@ pub enum VerifierError {
         inst: u32,
         slot: u32,
     },
+    #[error("function {function} block {block}: unstructured control flow: {detail}")]
+    Unstructured {
+        function: u32,
+        block: u32,
+        detail: &'static str,
+    },
     #[error("function {function}: verifier work ceiling exceeded: {detail}")]
     Internal { function: u32, detail: String },
 }
@@ -116,6 +124,12 @@ fn verify_function(
     check_regions(index, function)?;
     // Rule 6: reachability from block 0.
     check_reachable(index, function)?;
+    // Rule 9: the graph has a structured form the emitter can express.
+    structure(function).map_err(|error| VerifierError::Unstructured {
+        function: index,
+        block: error.block,
+        detail: error.detail,
+    })?;
     // Rule 8: definite-initialization dataflow over an iterative fixpoint.
     check_local_domination(index, function)
 }

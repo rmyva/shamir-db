@@ -2,7 +2,7 @@
 
 # VR-3 — дизайн durability Phase 5d (Б-2/П-2) (#425)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #425:
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #425:
 > ТОЛЬКО дизайн-док `docs/dev-artifacts/design/vector-phase5d-durability.md`. Кода НЕ менять.
 
 ## Проблема (HIGH design, подтверждена ревью)

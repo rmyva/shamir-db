@@ -1,8 +1,8 @@
 use shamir_query_types::admin::FkAction;
 
 use super::support::{
-    arm_child_writer, assert_on_update_parent_flagged, read_first_i64, rekey_parent, row_count,
-    seed_parent, setup_race_test_on_update,
+    arm_child_writer, assert_on_update_parent_flagged, make_scope, read_first_i64, rekey_parent,
+    row_count, seed_parent, setup_race_test_on_update,
 };
 
 // The tests above exercise the on_delete path exclusively (every FK is built
@@ -31,15 +31,16 @@ use super::support::{
 #[tokio::test]
 async fn on_update_restrict_race_closed_end_to_end_via_execute_batch() {
     let (resolver, repo) = setup_race_test_on_update(FkAction::Restrict).await;
-    seed_parent(&resolver, 1).await;
+    let (scope, _) = make_scope(&resolver, "parent", &["id", "name", "parent_id", "label"]).await;
+    seed_parent(&resolver, scope.as_ref(), 1).await;
 
     // F-35 proof #1 — the upgrade DECISION: pre-F-35 the UPDATE arm consulted
     // the single cached `on_delete` field (NoAction for this FK) and opened at
     // Snapshot; now it consults the `on_update` flag and upgrades.
     assert_on_update_parent_flagged(&repo);
 
-    arm_child_writer(&resolver, &repo, 1).await;
-    let resp = rekey_parent(&resolver, 1, 2).await;
+    arm_child_writer(&resolver, &repo, scope.as_ref(), 1).await;
+    let resp = rekey_parent(&resolver, &scope, 1, 2).await;
 
     assert!(
         resolver.writer.lock().await.is_none(),
@@ -95,13 +96,14 @@ async fn on_update_restrict_race_closed_end_to_end_via_execute_batch() {
 #[tokio::test]
 async fn on_update_cascade_race_closed_end_to_end_via_execute_batch() {
     let (resolver, repo) = setup_race_test_on_update(FkAction::Cascade).await;
-    seed_parent(&resolver, 1).await;
+    let (scope, _) = make_scope(&resolver, "parent", &["id", "name", "parent_id", "label"]).await;
+    seed_parent(&resolver, scope.as_ref(), 1).await;
 
     // F-35 proof #1 — the upgrade DECISION (see `assert_on_update_parent_flagged`).
     assert_on_update_parent_flagged(&repo);
 
-    arm_child_writer(&resolver, &repo, 1).await;
-    let resp = rekey_parent(&resolver, 1, 2).await;
+    arm_child_writer(&resolver, &repo, scope.as_ref(), 1).await;
+    let resp = rekey_parent(&resolver, &scope, 1, 2).await;
 
     assert!(
         resolver.writer.lock().await.is_none(),
@@ -183,13 +185,14 @@ async fn on_update_cascade_race_closed_end_to_end_via_execute_batch() {
 #[tokio::test]
 async fn on_update_set_null_race_closed_end_to_end_via_execute_batch() {
     let (resolver, repo) = setup_race_test_on_update(FkAction::SetNull).await;
-    seed_parent(&resolver, 1).await;
+    let (scope, _) = make_scope(&resolver, "parent", &["id", "name", "parent_id", "label"]).await;
+    seed_parent(&resolver, scope.as_ref(), 1).await;
 
     // F-35 proof #1 — the upgrade DECISION (see `assert_on_update_parent_flagged`).
     assert_on_update_parent_flagged(&repo);
 
-    arm_child_writer(&resolver, &repo, 1).await;
-    let resp = rekey_parent(&resolver, 1, 2).await;
+    arm_child_writer(&resolver, &repo, scope.as_ref(), 1).await;
+    let resp = rekey_parent(&resolver, &scope, 1, 2).await;
 
     assert!(
         resolver.writer.lock().await.is_none(),
@@ -206,7 +209,7 @@ async fn on_update_set_null_race_closed_end_to_end_via_execute_batch() {
     );
 
     let parent_id = read_first_i64(&resolver, "parent", "id").await;
-    // Null reads back as `None` via `get_value_i64`.
+    // Null reads back as `None` via the FK1 field-id record read.
     let child_parent_id = read_first_i64(&resolver, "child", "parent_id").await;
 
     match resp {
@@ -261,7 +264,8 @@ async fn on_update_set_null_race_closed_end_to_end_via_execute_batch() {
 #[tokio::test]
 async fn on_update_no_action_does_not_upgrade_to_serializable() {
     let (resolver, repo) = setup_race_test_on_update(FkAction::NoAction).await;
-    seed_parent(&resolver, 1).await;
+    let (scope, _) = make_scope(&resolver, "parent", &["id", "name", "parent_id", "label"]).await;
+    seed_parent(&resolver, scope.as_ref(), 1).await;
 
     // The seed insert warmed the cache (its `require_footprint_if_fk_child`
     // hook builds the whole-repo reverse-FK map on the first touch).
@@ -277,7 +281,7 @@ async fn on_update_no_action_does_not_upgrade_to_serializable() {
 
     // Behavioral confirmation: the implicit UPDATE commits cleanly (no
     // spurious Serializable abort) and re-keys the parent as requested.
-    let resp = rekey_parent(&resolver, 1, 2).await;
+    let resp = rekey_parent(&resolver, &scope, 1, 2).await;
     assert!(
         resp.is_ok(),
         "NoAction/NoAction parent UPDATE must commit cleanly (no spurious abort): {resp:?}"

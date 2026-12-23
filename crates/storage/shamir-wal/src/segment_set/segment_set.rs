@@ -844,6 +844,18 @@ impl SegmentSet {
         super::sealed_retained_bytes::measure(self).await
     }
 
+    /// Bytes of the reclaimable sealed segments whose highest version lies in
+    /// `from..=through`.
+    pub fn sealed_bytes_between(&self, from: u64, through: u64) -> u64 {
+        let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
+        g.sealed
+            .iter()
+            .filter(|m| !m.pinned && m.max_version > 0)
+            .filter(|m| (from..=through).contains(&m.max_version))
+            .map(|m| m.bytes)
+            .sum()
+    }
+
     /// Test-only (task #531): clone the active segment's `Arc<WalSegment>` so
     /// a test can drive the poison path — e.g. `mark_poisoned()` it, then call
     /// `append_batch` to trigger `rotate_after_poison`. Not compiled into a

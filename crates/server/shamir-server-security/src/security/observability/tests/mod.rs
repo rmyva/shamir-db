@@ -1,5 +1,7 @@
 mod durability_export_tests;
 mod engine_export_tests;
+#[path = "lifecycle/entry_fuzz/mod.rs"]
+mod entry_fuzz;
 mod functions_replication_export_tests;
 #[path = "lifecycle/gate_tests.rs"]
 mod gate_tests;

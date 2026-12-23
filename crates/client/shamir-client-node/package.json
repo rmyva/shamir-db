@@ -5,11 +5,16 @@
   "main": "js/wrapper.js",
   "types": "js/wrapper.d.ts",
   "files": [
-    "js/wrapper.js",
+    "js/*.js",
+    "js/facade/*.js",
+    "js/facade/*.d.ts",
     "js/wrapper.d.ts",
     "native/index.js",
     "native/index.d.ts",
-    "native/shamir-client.*.node"
+    "native/shamir-client.*.node",
+    "THIRD-PARTY-LICENSES",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "license": "MIT OR Apache-2.0",
   "engines": {
@@ -27,14 +32,24 @@
   },
   "scripts": {
     "build": "napi build --platform --release --output-dir native --js index.js --dts index.d.ts",
-    "prebuild:debug": "tsc --target ES2022 --module commonjs --moduleResolution bundler --skipLibCheck --rootDir .. --outDir node_modules/.builder-test src/tests/builder-example.ts && node --test src/tests/wrapper.test.js",
-    "build:debug": "napi build --platform --output-dir native --js index.js --dts index.d.ts"
+    "prebuild:debug": "npm --prefix ../shamir-client-ts run build && tsc --target ES2022 --module commonjs --moduleResolution bundler --skipLibCheck --rootDir .. --outDir node_modules/.builder-test src/tests/builder-example.ts && node --test src/tests/wrapper.test.js src/tests/execute.test.js",
+    "build:debug": "napi build --platform --output-dir native --js index.js --dts index.d.ts",
+    "prepack": "python -I ../../../packaging/licenses/collect.py --profile binding --output THIRD-PARTY-LICENSES --project-licenses"
   },
   "dependencies": {
     "@msgpack/msgpack": "3.1.3"
   },
+  "peerDependencies": {
+    "@shamir/client": "0.1.0-alpha.1"
+  },
+  "peerDependenciesMeta": {
+    "@shamir/client": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@napi-rs/cli": "3.10.4",
+    "@shamir/client": "file:../shamir-client-ts",
     "typescript": "7.0.2"
   }
 }

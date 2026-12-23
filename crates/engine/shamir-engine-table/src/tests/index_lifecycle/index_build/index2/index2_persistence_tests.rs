@@ -10,6 +10,7 @@ use crate::table_manager::TableManager;
 use shamir_index::backend::{FtsMode, IndexQuery, IndexResult};
 use shamir_index::tokenizer::token_identity;
 use shamir_query_types::admin::types::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_types::core::interner::{InternerKey, TouchInd};
@@ -38,10 +39,16 @@ async fn vector_index_survives_reopen() {
     .unwrap();
 
     // Create vector index via create_index_v2.
+    let embedding_id = {
+        let interner = mgr1.interner().get().await.unwrap();
+        match interner.touch_ind("embedding").unwrap() {
+            TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+        }
+    };
     let op = CreateIndexOp {
         create_index: "vec_idx".into(),
         table: "vecs".into(),
-        fields: vec![vec!["embedding".into()]],
+        fields: vec![IdPath::new(vec![FieldId::new(embedding_id).unwrap()]).unwrap()],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -213,11 +220,16 @@ async fn fts_ranked_index_survives_reopen() {
     .await
     .unwrap();
 
-    // Create FTS index on "body" field.
+    let body_id = {
+        let interner = mgr1.interner().get().await.unwrap();
+        match interner.touch_ind("body").unwrap() {
+            TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+        }
+    };
     let op = CreateIndexOp {
         create_index: "body_fts".into(),
         table: "docs".into(),
-        fields: vec![vec!["body".into()]],
+        fields: vec![IdPath::new(vec![FieldId::new(body_id).unwrap()]).unwrap()],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -385,10 +397,16 @@ async fn sq8_index_intent_survives_reopen() {
     let manager = TableManager::create("sq8_table".into(), Arc::clone(&data), Arc::clone(&info))
         .await
         .unwrap();
+    let embedding_id = {
+        let interner = manager.interner().get().await.unwrap();
+        match interner.touch_ind("embedding").unwrap() {
+            TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+        }
+    };
     let op = CreateIndexOp {
         create_index: "sq8_idx".into(),
         table: "sq8_table".into(),
-        fields: vec![vec!["embedding".into()]],
+        fields: vec![IdPath::new(vec![FieldId::new(embedding_id).unwrap()]).unwrap()],
         unique: false,
         sorted: false,
         repo: "main".into(),

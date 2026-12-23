@@ -1,4 +1,5 @@
 use base64::Engine;
+use shamir_types::core::own_frame::on_heap;
 use std::sync::Arc;
 
 use crate::access::{Action, Actor, ResourceMeta, ResourcePath};
@@ -168,18 +169,19 @@ impl ShamirDb {
         // `ready` is Some for shamir sources: the service already built and
         // gate-checked the function, so rebuild from bytes would compile
         // twice under two gate acquisitions.
-        let (wasm, lang_tag, source_str, ready, call_signature) = self
-            .materialize_function_source(source, &actor, opts.optimize)
-            .await?;
+        let (wasm, lang_tag, source_str, ready, call_signature) =
+            on_heap(|| self.materialize_function_source(source, &actor, opts.optimize)).await?;
         let (wf, report) = match ready {
             Some((wf, report)) => (wf, report),
-            None => WasmFunction::from_binary_admitted_blocking(
-                self.wasm_engine.clone(),
-                &wasm,
-                WasmLimits::default(),
-                opts.optimize,
-                AdmissionPolicy::Admission(*self.wasm_engine.admission_limits()),
-            )
+            None => on_heap(|| {
+                WasmFunction::from_binary_admitted_blocking(
+                    self.wasm_engine.clone(),
+                    &wasm,
+                    WasmLimits::default(),
+                    opts.optimize,
+                    AdmissionPolicy::Admission(*self.wasm_engine.admission_limits()),
+                )
+            })
             .await
             .map_err(|e| DbError::Function(e.to_string()))?,
         };

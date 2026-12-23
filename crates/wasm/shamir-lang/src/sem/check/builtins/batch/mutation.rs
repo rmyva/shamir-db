@@ -3,9 +3,12 @@ use crate::front::{ExprId, ExprKind};
 use crate::sem::effects::{builtin_name, BuiltinId};
 use crate::sem::types::{TypeData, TypeId};
 
-use super::super::super::entry::{expr_span, report, Checker, PlanFact, PlanOperation};
-use super::super::super::expression::{assignable, check_expression, report_mismatch};
-use super::super::super::statement::FunctionFrame;
+use super::super::super::pass::entry::{
+    expr_span, primitive_type, report, Checker, PlanFact, PlanOperation,
+};
+use super::super::super::pass::expression::{assignable, check_expression, report_mismatch};
+use super::super::super::pass::statement::FunctionFrame;
+use super::super::literal::{literal_string, require_literal};
 
 pub(in crate::sem::check::builtins) fn check_batch_mutation(
     c: &mut Checker,
@@ -26,8 +29,8 @@ pub(in crate::sem::check::builtins) fn check_batch_mutation(
         );
         return c.types.error();
     }
-    let batch = crate::sem::check::entry::primitive_type(c, "batch");
-    let string = crate::sem::check::entry::primitive_type(c, "string");
+    let batch = primitive_type(c, "batch");
+    let string = primitive_type(c, "string");
     let batch_expr = args[0];
     let alias_expr = args[1];
     let table_expr = args[2];
@@ -45,16 +48,14 @@ pub(in crate::sem::check::builtins) fn check_batch_mutation(
     }
     for (expr, label) in [(alias_expr, "alias"), (table_expr, "table")] {
         let actual = check_expression(c, frame, Some(string), expr, depth);
-        if !c.types.is_error(actual) && !assignable(c, string, actual) {
-            report_mismatch(c, string, actual, expr, expr_span(c, expr), "argument");
+        if c.types.is_error(actual) {
+            continue;
         }
-        if literal_string(c, expr).is_none() {
-            report(
-                c,
-                "T001",
-                format!("builtin {name} requires a literal {label}"),
-                expr_span(c, expr),
-            );
+        if !assignable(c, string, actual) {
+            report_mismatch(c, string, actual, expr, expr_span(c, expr), "argument");
+        } else {
+            let message = format!("builtin {name} requires a literal {label}");
+            require_literal(c, expr, message);
         }
     }
     let filter_ty = check_record_argument(c, frame, filter_expr, depth);
@@ -239,14 +240,6 @@ fn is_scalar(c: &Checker, ty: TypeId) -> bool {
                 | TypeData::Bytes
         )
     )
-}
-
-fn literal_string(c: &Checker, expr: ExprId) -> Option<String> {
-    match c.module.expression(expr).map(|node| node.kind.clone()) {
-        Some(ExprKind::String(value)) => Some(value),
-        Some(ExprKind::Group(inner)) => literal_string(c, inner),
-        _ => None,
-    }
 }
 
 pub(super) fn append_mutation_fact(

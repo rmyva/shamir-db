@@ -5,19 +5,19 @@
 //! wire encoding. Admission lives in `apply.rs`; the fenced runner and the
 //! per-operation postconditions live in `apply_operations.rs`.
 
-use shamir_query_types::admin::types::schema_migration::SchemaMigrationMetadata;
+use shamir_query_types::admin::types::schema_migration::{
+    SchemaMigrationApplyResult, SchemaMigrationMetadata,
+};
+use shamir_types::core::own_frame::on_heap;
 
 use crate::query::batch::BatchError;
-use crate::query::read::QueryResult;
+use crate::query::read::{QueryRecord, QueryResult};
 use crate::shamir_db::shamir_db::ValidatorRenameMigration;
 use crate::shamir_db::system_store::{
     DatabaseIdentity, JournalEvent, JournalEventKind, SchemaMigrationContext, SchemaMigrationStep,
 };
-use crate::types::value::QueryValue;
-use shamir_types::types::common::new_map;
 
 use super::super::super::admin_dispatch::ShamirAdminExecutor;
-use super::super::super::helpers::admin_result;
 use super::super::plan::{coded, map_store_error};
 
 /// Journal identity bundle for one fenced run: everything `append_step` and
@@ -49,10 +49,9 @@ pub(super) async fn append_step(
         context,
         ..
     } = journal;
-    executor
-        .shamir
-        .system_store()
-        .append_schema_migration_event(
+    let store = executor.shamir.system_store();
+    on_heap(|| {
+        store.append_schema_migration_event(
             *serving,
             *generation,
             (*metadata).clone(),
@@ -60,7 +59,8 @@ pub(super) async fn append_step(
             step,
             context,
         )
-        .await
+    })
+    .await
 }
 
 /// Best-effort durable `in_doubt` marker after an uncertain window, then the
@@ -72,16 +72,12 @@ pub(super) async fn record_in_doubt(
     index: u32,
     evidence: String,
 ) -> BatchError {
-    let _ = append_step(
-        executor,
-        journal,
-        SchemaMigrationStep {
-            kind: JournalEventKind::InDoubt,
-            operation_index: Some(index),
-            evidence: Some(evidence.clone()),
-        },
-    )
-    .await;
+    let step = SchemaMigrationStep {
+        kind: JournalEventKind::InDoubt,
+        operation_index: Some(index),
+        evidence: Some(evidence.clone()),
+    };
+    let _ = on_heap(|| append_step(executor, journal, step)).await;
     coded(
         "schema_migration_in_doubt",
         format!(
@@ -103,16 +99,12 @@ pub(super) async fn record_postcondition_failure(
     index: u32,
     evidence: String,
 ) -> BatchError {
-    let _ = append_step(
-        executor,
-        journal,
-        SchemaMigrationStep {
-            kind: JournalEventKind::InDoubt,
-            operation_index: Some(index),
-            evidence: Some(evidence.clone()),
-        },
-    )
-    .await;
+    let step = SchemaMigrationStep {
+        kind: JournalEventKind::InDoubt,
+        operation_index: Some(index),
+        evidence: Some(evidence.clone()),
+    };
+    let _ = on_heap(|| append_step(executor, journal, step)).await;
     coded(
         "schema_migration_postcondition_failed",
         format!(
@@ -184,11 +176,11 @@ pub(super) fn plain(message: String) -> BatchError {
     }
 }
 
-/// Encode `SchemaMigrationApplyResult` with its serde field names — the same
-/// admin-record wire convention as the status and plan arms. Everything
-/// trusted (actor, time, binary version, format epoch) was derived
-/// server-side when the journal events were written; nothing comes from the
-/// request beyond the echoed migration identity.
+/// Wrap the confirmed apply outcome as the typed reply-record DTO (reply
+/// id 5); it serializes as the numeric `{reply_type_id: payload}` envelope.
+/// Everything trusted (actor, time, binary version, format
+/// epoch) was derived server-side when the journal events were written;
+/// nothing comes from the request beyond the echoed migration identity.
 pub(super) fn applied_value(
     protocol_version: u16,
     migration_id: String,
@@ -197,22 +189,21 @@ pub(super) fn applied_value(
     applied_at_unix_micros: u64,
     fence_generation: u64,
 ) -> QueryResult {
-    let mut value = new_map();
-    value.insert(
-        "protocol_version".to_string(),
-        QueryValue::Int(protocol_version as i64),
-    );
-    value.insert("migration_id".to_string(), QueryValue::Str(migration_id));
-    value.insert("ordinal".to_string(), QueryValue::Int(ordinal as i64));
-    value.insert("checksum".to_string(), QueryValue::Bin(checksum.to_vec()));
-    value.insert("status".to_string(), QueryValue::Str("applied".to_string()));
-    value.insert(
-        "applied_at_unix_micros".to_string(),
-        QueryValue::Int(applied_at_unix_micros as i64),
-    );
-    value.insert(
-        "fence_generation".to_string(),
-        QueryValue::Int(fence_generation as i64),
-    );
-    admin_result(QueryValue::Map(value))
+    QueryResult {
+        records: vec![QueryRecord::TypedReply(Box::new(
+            shamir_query_types::read::TypedReplyDto::SchemaMigrationApplyResult(
+                SchemaMigrationApplyResult {
+                    protocol_version,
+                    migration_id,
+                    ordinal,
+                    checksum,
+                    status: String::from("applied"),
+                    applied_at_unix_micros: Some(applied_at_unix_micros),
+                    fence_generation: Some(fence_generation),
+                    error: None,
+                },
+            ),
+        ))],
+        ..QueryResult::default()
+    }
 }

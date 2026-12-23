@@ -22,11 +22,11 @@ pub(crate) use shamir_server_security as security;
 pub(crate) use shamir_sync as sync;
 
 pub(crate) use boot::maintenance_lock;
-pub use boot::tokens;
 pub(crate) use boot::transactions_config;
 pub use boot::{
     access_tree, backup_online, bootstrap, config, logical_dump, logical_import, observability,
-    restore, runtime, scheduler, service, version,
+    offline_access, quarantine_release, restore, runtime, scheduler, service, superuser_recovery,
+    version,
 };
 pub use connection::conn_limiter;
 pub use durability::{backup, tx_registry};
@@ -36,7 +36,7 @@ pub use engine::{
 pub use logging::audit_appender;
 pub use observability::doctor;
 pub use observability::logging;
-pub use security::{byte_budget, http_login, http_rest, http_ws, tls, user_directory};
+pub use security::{byte_budget, tls, user_directory};
 #[cfg(windows)]
 pub use service::windows_service;
 pub use sync::{connection, framer, ports, replication, replication_seed};

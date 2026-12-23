@@ -2,17 +2,22 @@
 //! responses. Wire fixtures are named-msgpack shapes the server emits
 //! (`QueryResult.receipt`, row-less shells included).
 
+use std::collections::BTreeMap;
+
 use shamir_collections::TMap;
 use shamir_query_types::batch::{
-    BatchOp, BatchRequest, BatchResponse, ForEachOp, QueryEntry, ResultEncoding, TransactionInfo,
-    VisibilityPendingReason, VisibilityState,
+    BatchOp, BatchRequest, BatchResponse, ForEachOp, QueryEntry, TransactionInfo,
+    TransactionStatus, VisibilityPendingReason, VisibilityState,
 };
 use shamir_query_types::filter::FilterValue;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::BindingSlot;
+use shamir_query_types::read::OpSlot;
+
+use shamir_query_types::write::DVal;
 
 use crate::builder::batch::Batch;
-use crate::builder::write::insert;
-use crate::builder::write::Insert;
+use crate::builder::write::{doc, insert, Insert};
 use crate::{extract_receipts, ClientError};
 
 const BIG: u64 = 9_007_199_254_740_993; // 2^53 + 1
@@ -25,28 +30,55 @@ fn pending(visible_through: u64, reason: VisibilityPendingReason) -> VisibilityS
     }
 }
 
+/// Always-resolving dictionary scope (FNV-1a of the spelling, mirroring the
+/// query-builder test dictionary): these inserts are structural fixtures,
+/// not dictionary-semantics probes.
+struct FixtureDict;
+
+impl shamir_query_builder::dict::FieldResolver for FixtureDict {
+    fn field(
+        &self,
+        name: &str,
+    ) -> Result<shamir_query_types::read::FieldId, shamir_query_builder::dict::DictError> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in name.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        shamir_query_types::read::FieldId::new(hash)
+            .ok_or(shamir_query_builder::dict::DictError::InvalidFieldId(hash))
+    }
+}
+
 fn two_write_batch() -> BatchRequest {
     let mut batch = Batch::new();
-    batch.insert("w1", insert("items").row(QueryValue::Null));
-    batch.insert(
-        "w2",
-        Insert::with_repo("hot", "sessions").row(QueryValue::Null),
-    );
+    let scope = FixtureDict;
+    batch
+        .try_insert(
+            "w1",
+            insert("items").row(doc().set_dval("f", DVal::Null)),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
+    batch
+        .try_insert(
+            "w2",
+            Insert::with_repo("hot", "sessions").row(doc().set_dval("f", DVal::Null)),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
     batch.build()
 }
 
 fn response_with(
-    results: impl IntoIterator<Item = (&'static str, Option<TransactionInfo>)>,
+    results: impl IntoIterator<Item = (u64, Option<TransactionInfo>)>,
 ) -> BatchResponse {
     let mut map = TMap::default();
-    for (alias, receipt) in results {
-        map.insert(
-            alias.to_string(),
-            QueryResultShell { receipt }.into_result(),
-        );
+    for (slot, receipt) in results {
+        map.insert(OpSlot(slot), QueryResultShell { receipt }.into_result());
     }
     BatchResponse {
-        id: QueryValue::Null,
+        id: 0,
         results: map,
         execution_plan: Vec::new(),
         edge_provenance: TMap::default(),
@@ -74,9 +106,9 @@ impl QueryResultShell {
 fn visible_and_pending_aliases_yield_receipts_in_their_own_repos() {
     let request = two_write_batch();
     let response = response_with([
-        ("w1", Some(TransactionInfo::committed(7, 40, 43, true))),
+        (0, Some(TransactionInfo::committed(7, 40, 43, true))),
         (
-            "w2",
+            1,
             Some(
                 TransactionInfo::committed(8, 40, 44, true)
                     .with_visibility(pending(42, VisibilityPendingReason::Timeout)),
@@ -85,8 +117,8 @@ fn visible_and_pending_aliases_yield_receipts_in_their_own_repos() {
     ]);
     let receipts = extract_receipts(&request, &response).unwrap();
     assert_eq!(receipts.len(), 2);
-    let w1 = receipts.iter().find(|r| r.alias == "w1").unwrap();
-    let w2 = receipts.iter().find(|r| r.alias == "w2").unwrap();
+    let w1 = receipts.iter().find(|r| r.alias == "op0").unwrap();
+    let w2 = receipts.iter().find(|r| r.alias == "op1").unwrap();
     assert_eq!(w1.visibility, VisibilityState::Visible);
     assert_eq!(w1.repo.as_deref(), Some("main"));
     assert_eq!(w1.transaction.commit_version, Some(43));
@@ -98,10 +130,10 @@ fn visible_and_pending_aliases_yield_receipts_in_their_own_repos() {
 #[test]
 fn suppressed_write_alias_still_yields_its_receipt() {
     let mut request = two_write_batch();
-    request.queries.get_mut("w2").unwrap().return_result = false;
+    request.queries.get_mut(&OpSlot(1)).unwrap().return_result = false;
     // The server keeps a row-less shell carrying the receipt.
     let response = response_with([(
-        "w2",
+        1,
         Some(
             TransactionInfo::committed(8, 40, 44, true)
                 .with_visibility(pending(43, VisibilityPendingReason::ReopenRequired)),
@@ -113,7 +145,7 @@ fn suppressed_write_alias_still_yields_its_receipt() {
         1,
         "receipt must be read from the shell, not rows"
     );
-    assert_eq!(receipts[0].alias, "w2");
+    assert_eq!(receipts[0].alias, "op1");
     assert_eq!(
         receipts[0].visibility,
         pending(43, VisibilityPendingReason::ReopenRequired)
@@ -130,7 +162,7 @@ fn malformed_receipt_metadata_is_rejected_as_protocol() {
             blocking_version: 7,
             reason: VisibilityPendingReason::Timeout,
         });
-    let response = response_with([("w1", Some(malformed))]);
+    let response = response_with([(0, Some(malformed))]);
     let result = extract_receipts(&request, &response);
     assert!(
         matches!(result, Err(ClientError::Protocol(_))),
@@ -141,42 +173,54 @@ fn malformed_receipt_metadata_is_rejected_as_protocol() {
 #[test]
 fn aborted_receipts_stay_typed_outcomes() {
     let request = two_write_batch();
-    let response = response_with([("w1", Some(TransactionInfo::aborted(9, "tx_conflict")))]);
+    let response = response_with([(0, Some(aborted_info()))]);
     let result = extract_receipts(&request, &response);
     let Err(ClientError::TransactionOutcome(info)) = result else {
         panic!("expected typed outcome: {result:?}");
     };
-    assert_eq!(info.status, "aborted");
+    assert_eq!(info.status, TransactionStatus::Aborted);
 }
 
-/// The REAL server shape for a nested result: a serialized QueryResult
-/// map (row-less receipt shell) exactly like `query_runner.rs` puts into
-/// a container's `value` (sub-batch: map of alias -> QueryResult;
-/// for-each: LIST of iteration maps).
-fn nested_shell(alias: &str, receipt: &TransactionInfo) -> (String, QueryValue) {
-    let mut inner = TMap::default();
-    inner.insert("receipt".to_string(), qv(receipt));
-    inner.insert("records".to_string(), QueryValue::List(Vec::new()));
-    (alias.to_string(), QueryValue::Map(inner))
+/// Typed abort with a real classification fault.
+fn aborted_info() -> TransactionInfo {
+    TransactionInfo::aborted(
+        9,
+        shamir_query_types::wire::WireFault::code(
+            shamir_query_types::wire::WireFaultCode::TxConflict,
+        ),
+    )
 }
 
-/// Reverse of the server's `to_qv`: typed struct -> msgpack -> QueryValue.
-/// Values above `i64::MAX` land here as `QueryValue::Big` (decimal
-/// string), exactly like the server's `QueryValueSerializer`.
-fn qv<T: serde::Serialize>(v: &T) -> QueryValue {
-    let bytes = rmp_serde::to_vec_named(v).unwrap();
-    rmp_serde::from_slice(&bytes).unwrap()
+/// The typed nested result shape: a row-less `QueryResult` shell carrying
+/// only its receipt, keyed by the inner request's op slot.
+fn nested_shell(
+    slot: u64,
+    receipt: TransactionInfo,
+) -> (OpSlot, shamir_query_types::read::QueryResult) {
+    (
+        OpSlot(slot),
+        shamir_query_types::read::QueryResult {
+            receipt: Some(receipt),
+            ..Default::default()
+        },
+    )
 }
 
 fn inner_batch_with(alias: &str) -> shamir_query_types::batch::BatchRequest {
     let mut batch = Batch::new();
-    batch.insert(alias, insert("items").row(QueryValue::Null));
+    batch
+        .try_insert(
+            alias,
+            insert("items").row(doc().set_dval("f", DVal::Null)),
+            &FixtureDict,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
     batch.build()
 }
 
-fn request_with(queries: TMap<String, QueryEntry>) -> BatchRequest {
+fn request_with(queries: TMap<OpSlot, QueryEntry>) -> BatchRequest {
     BatchRequest {
-        id: QueryValue::Null,
+        id: 0,
         name: None,
         transactional: false,
         isolation: None,
@@ -187,8 +231,8 @@ fn request_with(queries: TMap<String, QueryEntry>) -> BatchRequest {
         return_all: true,
         return_only: None,
         limits: Default::default(),
-        result_encoding: ResultEncoding::Name,
         interner_epochs: TMap::default(),
+        scopes: Vec::new(),
     }
 }
 
@@ -202,7 +246,7 @@ fn entry(op: BatchOp) -> QueryEntry {
     }
 }
 
-fn container_result(value: QueryValue) -> shamir_query_types::read::QueryResult {
+fn container_result(value: QueryResultValue) -> shamir_query_types::read::QueryResult {
     shamir_query_types::read::QueryResult {
         records: Vec::new(),
         value: Some(value),
@@ -210,11 +254,11 @@ fn container_result(value: QueryValue) -> shamir_query_types::read::QueryResult 
     }
 }
 
-fn single_response(alias: &str, result: shamir_query_types::read::QueryResult) -> BatchResponse {
+fn single_response(slot: OpSlot, result: shamir_query_types::read::QueryResult) -> BatchResponse {
     let mut map = TMap::default();
-    map.insert(alias.to_string(), result);
+    map.insert(slot, result);
     BatchResponse {
-        id: QueryValue::Null,
+        id: 0,
         results: map,
         execution_plan: Vec::new(),
         edge_provenance: TMap::default(),
@@ -233,23 +277,26 @@ fn sub_batch_nested_receipts_surface_with_path_aliases_and_no_repo() {
     // a repository.
     let mut queries = TMap::default();
     queries.insert(
-        "outer".to_string(),
+        OpSlot(0),
         entry(BatchOp::Batch(shamir_query_types::batch::SubBatchOp {
             batch: inner_batch_with("inner"),
             bind: TMap::default(),
         })),
     );
     let request = request_with(queries);
-    let mut value = TMap::default();
-    let (alias, shell) = nested_shell("inner", &TransactionInfo::committed(3, 1, 2, true));
-    value.insert(alias, shell);
+    let mut value = BTreeMap::new();
+    let (slot, shell) = nested_shell(0, TransactionInfo::committed(3, 1, 2, true));
+    value.insert(slot, shell);
     let receipts = extract_receipts(
         &request,
-        &single_response("outer", container_result(QueryValue::Map(value))),
+        &single_response(
+            OpSlot(0),
+            container_result(QueryResultValue::SubBatch(value)),
+        ),
     )
     .unwrap();
     assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0].alias, "outer.inner");
+    assert_eq!(receipts[0].alias, "op0.op0");
     assert_eq!(receipts[0].repo, None);
     assert_eq!(receipts[0].transaction.commit_version, Some(2));
 }
@@ -262,27 +309,27 @@ fn for_each_nested_receipts_surface_with_iteration_paths_and_no_repo() {
     // (query_runner.rs:1065-1080).
     let mut queries = TMap::default();
     queries.insert(
-        "loop".to_string(),
+        OpSlot(0),
         entry(BatchOp::ForEach(ForEachOp {
             over: FilterValue::Array(vec![FilterValue::Int(1), FilterValue::Int(2)]),
-            bind_row: "row".into(),
+            bind_row: BindingSlot(0),
             batch: inner_batch_with("w"),
         })),
     );
     let request = request_with(queries);
-    let iteration = |receipt: &TransactionInfo| {
-        let mut iter = TMap::default();
-        let (alias, shell) = nested_shell("w", receipt);
-        iter.insert(alias, shell);
-        QueryValue::Map(iter)
+    let iteration = |receipt: TransactionInfo| {
+        let mut iter = BTreeMap::new();
+        let (slot, shell) = nested_shell(0, receipt);
+        iter.insert(slot, shell);
+        iter
     };
     let receipts = extract_receipts(
         &request,
         &single_response(
-            "loop",
-            container_result(QueryValue::List(vec![
-                iteration(&TransactionInfo::committed(1, 0, 2, true)),
-                iteration(&TransactionInfo::committed(3, 0, 4, true).with_visibility(
+            OpSlot(0),
+            container_result(QueryResultValue::Loop(vec![
+                iteration(TransactionInfo::committed(1, 0, 2, true)),
+                iteration(TransactionInfo::committed(3, 0, 4, true).with_visibility(
                     VisibilityState::Pending {
                         visible_through: 3,
                         blocking_version: 4,
@@ -294,7 +341,7 @@ fn for_each_nested_receipts_surface_with_iteration_paths_and_no_repo() {
     )
     .unwrap();
     let aliases: Vec<&str> = receipts.iter().map(|r| r.alias.as_str()).collect();
-    assert_eq!(aliases, vec!["loop[0].w", "loop[1].w"]);
+    assert_eq!(aliases, vec!["op0[0].op0", "op0[1].op0"]);
     assert!(receipts.iter().all(|r| r.repo.is_none()));
     assert_eq!(
         receipts[1].visibility,
@@ -308,39 +355,55 @@ fn nested_positions_above_i64_max_decode_from_decimal_strings() {
     // QueryValue::Big — a decimal string on the wire. The tolerant nested
     // decoder must accept them (u64::MAX and 2^53+1).
     let mut inner = Batch::new();
-    inner.insert("max", insert("items").row(QueryValue::Null));
-    inner.insert("big", insert("items").row(QueryValue::Null));
+    let scope = FixtureDict;
+    inner
+        .try_insert(
+            "max",
+            insert("items").row(doc().set_dval("f", DVal::Null)),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
+    inner
+        .try_insert(
+            "big",
+            insert("items").row(doc().set_dval("f", DVal::Null)),
+            &scope,
+        )
+        .expect("literal fixture insert lowers through the fixture dictionary");
     let mut queries = TMap::default();
     queries.insert(
-        "outer".to_string(),
+        OpSlot(0),
         entry(BatchOp::Batch(shamir_query_types::batch::SubBatchOp {
             batch: inner.build(),
             bind: TMap::default(),
         })),
     );
     let request = request_with(queries);
-    let mut value = TMap::default();
-    let (max_alias, max_shell) = nested_shell(
-        "max",
-        &TransactionInfo::committed(1, 0, u64::MAX, true)
+    let mut value = BTreeMap::new();
+    let (max_slot, max_shell) = nested_shell(
+        0,
+        TransactionInfo::committed(1, 0, u64::MAX, true)
             .with_visibility(pending(u64::MAX - 1, VisibilityPendingReason::Timeout)),
     );
-    value.insert(max_alias, max_shell);
-    let (big_alias, big_shell) = nested_shell("big", &TransactionInfo::committed(2, 0, BIG, true));
-    value.insert(big_alias, big_shell);
+    value.insert(max_slot, max_shell);
+    let (big_slot, big_shell) = nested_shell(1, TransactionInfo::committed(2, 0, BIG, true));
+    value.insert(big_slot, big_shell);
     let receipts = extract_receipts(
         &request,
-        &single_response("outer", container_result(QueryValue::Map(value))),
+        &single_response(
+            OpSlot(0),
+            container_result(QueryResultValue::SubBatch(value)),
+        ),
     )
     .unwrap();
     assert_eq!(receipts.len(), 2);
-    assert_eq!(receipts[0].alias, "outer.max");
+    assert_eq!(receipts[0].alias, "op0.op0");
     assert_eq!(receipts[0].transaction.commit_version, Some(u64::MAX));
     assert_eq!(
         receipts[0].visibility,
         pending(u64::MAX - 1, VisibilityPendingReason::Timeout)
     );
-    assert_eq!(receipts[1].alias, "outer.big");
+    assert_eq!(receipts[1].alias, "op0.op1");
     assert_eq!(receipts[1].transaction.commit_version, Some(BIG));
 }
 
@@ -351,30 +414,29 @@ fn application_value_maps_are_never_treated_as_receipts() {
     // yield NOTHING (descent only happens under container request ops).
     // Non-container READ entry (a real query op through the builder).
     let mut batch = Batch::new();
-    batch.query("w1", crate::builder::Query::from("items"));
+    batch.query("w1", crate::builder::Query::from("items").unwrap_build());
     let request = batch.build();
-    // Application data shaped like the old walker's target: a value MAP
-    // whose MEMBER carries its own valid-looking receipt. Non-container
-    // ops are never inspected, so this must fabricate NOTHING.
-    let mut phantom = TMap::default();
-    phantom.insert(
-        "receipt".to_string(),
-        qv(&TransactionInfo::committed(9, 0, 1, true)),
-    );
-    phantom.insert("records".to_string(), QueryValue::List(Vec::new()));
-    let mut app_value = TMap::default();
-    app_value.insert("phantom".to_string(), QueryValue::Map(phantom));
+    // Application data shaped like the old walker's target: an unresolved
+    // value MAP whose MEMBER carries its own valid-looking receipt.
+    // Non-container ops are never inspected, so this must fabricate NOTHING.
+    let receipt_bytes =
+        rmp_serde::to_vec_named(&TransactionInfo::committed(9, 0, 1, true)).unwrap();
+    let phantom = rmpv::Value::Map(vec![(
+        rmpv::Value::String("receipt".into()),
+        rmp_serde::from_slice::<rmpv::Value>(&receipt_bytes).unwrap(),
+    )]);
+    let app_value = rmpv::Value::Map(vec![(rmpv::Value::String("phantom".into()), phantom)]);
     let mut map = TMap::default();
     map.insert(
-        "w1".to_string(),
+        OpSlot(0),
         shamir_query_types::read::QueryResult {
             records: Vec::new(),
-            value: Some(QueryValue::Map(app_value)),
+            value: Some(QueryResultValue::Unresolved(app_value)),
             ..Default::default()
         },
     );
     let response = BatchResponse {
-        id: QueryValue::Null,
+        id: 0,
         results: map,
         execution_plan: Vec::new(),
         edge_provenance: TMap::default(),

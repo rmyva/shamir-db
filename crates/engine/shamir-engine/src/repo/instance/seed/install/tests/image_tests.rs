@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use shamir_collections::TMap;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_storage::types::Repo;
+use shamir_types::core::interner::InternerKey;
 use shamir_types::types::value::InnerValue;
 
 use crate::meta::recovery_marker::load_next_tx_id_snapshot;
@@ -188,4 +190,95 @@ async fn exact_retry_and_ordinary_repository_admission_are_distinct() {
     assert!(SeedImageWriter::begin(bookmarked, receipt(), inventory())
         .await
         .is_err());
+}
+
+// Counterfactual: a writer that trusted present rows keeps the altered value;
+// one that only counted its own rows publishes the stray one.
+#[tokio::test]
+async fn resumed_image_checks_every_row_already_there() {
+    let backing = Arc::new(InMemoryRepo::new());
+    let mut writer =
+        SeedImageWriter::begin(repo(backing.clone(), Vec::new()), receipt(), inventory())
+            .await
+            .unwrap();
+    writer.binding(700, "outer").await.unwrap();
+    writer.binding(900, "inner").await.unwrap();
+    writer
+        .row(0, Bytes::from_static(b"opaque-key"), altered_payload())
+        .await
+        .unwrap();
+    drop(writer);
+
+    let mut other = receipt();
+    other.artifact_digest = "c".repeat(64);
+    assert!(
+        SeedImageWriter::resume(repo(backing.clone(), Vec::new()), other, inventory())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let image = repo(backing.clone(), Vec::new());
+    let mut writer = SeedImageWriter::resume(image.clone(), receipt(), inventory())
+        .await
+        .unwrap()
+        .expect("an image with its tables is resumable");
+    writer.binding(700, "outer").await.unwrap();
+    writer.binding(900, "inner").await.unwrap();
+    writer
+        .row(0, Bytes::from_static(b"opaque-key"), payload())
+        .await
+        .unwrap();
+    assert!(writer.rows_match().await.unwrap());
+    assert_eq!(writer.finish(&[]).await.unwrap(), receipt());
+    assert_eq!(image.replication_bookmark().await.unwrap(), 73);
+    let table = image.get_table("items").await.unwrap();
+    let bytes = table
+        .mvcc_store()
+        .unwrap()
+        .get_at(b"opaque-key", 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let InnerValue::Map(root) = InnerValue::from_bytes(bytes).unwrap() else {
+        panic!("not a record");
+    };
+    let manager = image.repo_interner().await.unwrap();
+    let outer = manager.get().await.unwrap().get_ind("outer").unwrap();
+    assert!(matches!(root.get(&outer), Some(InnerValue::List(_))));
+}
+
+#[tokio::test]
+async fn resumed_image_with_a_stray_row_does_not_match() {
+    let backing = Arc::new(InMemoryRepo::new());
+    let mut writer =
+        SeedImageWriter::begin(repo(backing.clone(), Vec::new()), receipt(), inventory())
+            .await
+            .unwrap();
+    writer.binding(700, "outer").await.unwrap();
+    writer.binding(900, "inner").await.unwrap();
+    writer
+        .row(0, Bytes::from_static(b"stray-key"), payload())
+        .await
+        .unwrap();
+    drop(writer);
+
+    let image = repo(backing, Vec::new());
+    let mut writer = SeedImageWriter::resume(image, receipt(), inventory())
+        .await
+        .unwrap()
+        .expect("resumable");
+    writer.binding(700, "outer").await.unwrap();
+    writer.binding(900, "inner").await.unwrap();
+    writer
+        .row(0, Bytes::from_static(b"opaque-key"), payload())
+        .await
+        .unwrap();
+    assert!(!writer.rows_match().await.unwrap());
+}
+
+fn altered_payload() -> Bytes {
+    let mut root = TMap::default();
+    root.insert(InternerKey::new(700), InnerValue::Int(5));
+    InnerValue::Map(root).to_bytes().unwrap()
 }

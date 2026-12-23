@@ -114,8 +114,10 @@ ${replicationBlock}`.trim();
 }
 
 /**
- * Start a server. Returns `{ host, port, user, password, stop, logs }`.
- * `stop()` is async — kills the subprocess and removes the tempdir.
+ * Start a server. Returns `{ host, port, user, password, dataDir, kill, stop,
+ * logs }`. `stop()` is async — kills the subprocess and removes the tempdir;
+ * `kill()` only kills it, so that a server started with the same `dataDir`
+ * finds what a crash leaves.
  *
  * `replication` (optional) — follower-side `[replication]` ktav block
  * (`crates/server/shamir-server/src/config.rs::ReplicationConfig`):
@@ -129,6 +131,7 @@ async function startServer({
   host = DEFAULT_HOST,
   port = DEFAULT_PORT,
   replication,
+  dataDir = undefined,
 } = {}) {
   if (!fs.existsSync(SERVER_BIN)) {
     throw new Error(
@@ -137,7 +140,7 @@ async function startServer({
     );
   }
 
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shamir-e2e-'));
+  dataDir = dataDir || fs.mkdtempSync(path.join(os.tmpdir(), 'shamir-e2e-'));
   const configPath = writeKtavConfig(dataDir, host, port, { replication });
 
   const child = spawn(
@@ -188,6 +191,13 @@ async function startServer({
   });
   if (!ready) throw new Error('Unreachable');
 
+  async function kill() {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise((r) => child.once('exit', r));
+    child.kill('SIGKILL');
+    await exited;
+  }
+
   async function stop() {
     if (!child.killed) {
       child.kill(process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM');
@@ -205,6 +215,8 @@ async function startServer({
     port,
     user: ADMIN_USER,
     password: ADMIN_PASSWORD,
+    dataDir,
+    kill,
     stop,
     logs: () => logBuf,
   };

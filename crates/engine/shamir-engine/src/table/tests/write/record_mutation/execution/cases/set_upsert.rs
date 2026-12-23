@@ -1,4 +1,7 @@
+use std::rc::Rc;
+
 use crate::table::tests::write::record_mutation::execution::shared::write_exec_tests::*;
+use crate::table::tests::write::support::dict_scope;
 use shamir_query_builder::write::{self, doc};
 
 // ============================================================================
@@ -9,7 +12,9 @@ use shamir_query_builder::write::{self, doc};
 async fn test_execute_set_insert_new() {
     let (table, repo) = setup_empty_table().await;
 
+    let scope = dict_scope(&table, &["email", "name"]).await;
     let op = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("email", "alice@example.com").unwrap())
         .value(
             doc()
@@ -43,7 +48,9 @@ async fn test_execute_set_update_existing() {
     let _interner = table.interner().get().await.unwrap();
 
     // Alice exists with status=active. Upsert by name.
+    let scope = dict_scope(&table, &["name", "status", "score"]).await;
     let op = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("name", "Alice").unwrap())
         .value(
             doc()
@@ -82,7 +89,9 @@ async fn test_execute_set_update_existing() {
 async fn test_execute_set_no_match_inserts() {
     let (table, repo) = setup_table_with_users().await;
 
+    let scope = dict_scope(&table, &["name", "age"]).await;
     let op = write::upsert("users")
+        .scoped(Rc::clone(&scope))
         .key(doc().set("name", "Zara").unwrap())
         .value(
             doc()

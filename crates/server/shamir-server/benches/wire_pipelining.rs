@@ -38,11 +38,10 @@
 //!   the spawned tasks.
 
 use std::hint::black_box;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bench_scale_tool::Harness;
-use shamir_types::mpack;
-use shamir_types::types::value::QueryValue;
 
 use futures_util::future::join_all;
 
@@ -58,8 +57,11 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::doc;
 use shamir_query_builder::write::upsert;
+use shamir_query_types::read::{FieldId, ScopeTable};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 
 use shamir_server::db_handler::{DbRequest, DbResponse, ShamirDbHandler};
 
@@ -81,7 +83,7 @@ fn fixture_session() -> Session {
     )
 }
 
-async fn build_handler() -> Arc<ShamirDbHandler> {
+async fn build_handler() -> (Arc<ShamirDbHandler>, Rc<dyn FieldResolver>, ScopeTable) {
     let shamir = ShamirDb::init_memory().await.expect("init shamir");
     // `create_db`/`add_repo` (System-owned) persist ResourceMeta::owned_enforced
     // (owner-only 0o700) rather than the old open 0o777 default. `fixture_session()`
@@ -98,16 +100,27 @@ async fn build_handler() -> Arc<ShamirDbHandler> {
         .add_repo_as("app", cfg, bench_user)
         .await
         .expect("add repo");
-    Arc::new(ShamirDbHandler::new(Arc::new(shamir)))
+    let (resolver, scope) = live_scope(&shamir, &["id", "v"]).await;
+    (
+        Arc::new(ShamirDbHandler::new(Arc::new(shamir))),
+        resolver,
+        scope,
+    )
 }
 
 /// Encode a one-shot transactional `Execute` carrying a single upsert of
 /// key `k{i}`. Each call produces a fully independent payload so N callers
 /// can dispatch in parallel without sharing a hot row.
-fn execute_bytes_with_durability(i: usize, durability: Option<&str>) -> Vec<u8> {
+fn execute_bytes_with_durability(
+    i: usize,
+    durability: Option<&str>,
+    resolver: &Rc<dyn FieldResolver>,
+    scope: &ScopeTable,
+) -> Vec<u8> {
     let id = format!("k{i}");
     let mut b = Batch::new();
     b.transactional();
+    b.scopes([scope.clone()]);
     if let Some(d) = durability {
         match d {
             "async_index" => {
@@ -122,7 +135,8 @@ fn execute_bytes_with_durability(i: usize, durability: Option<&str>) -> Vec<u8> 
     b.try_upsert(
         format!("w{i}"),
         upsert("items")
-            .key(mpack!({ "id": @(QueryValue::from(id.as_str())) }))
+            .scoped(resolver.clone())
+            .key(doc! { "id" => id.as_str() })
             .value(doc! { "id" => id.clone(), "v" => i as i64 }),
     )
     .unwrap();
@@ -131,7 +145,7 @@ fn execute_bytes_with_durability(i: usize, durability: Option<&str>) -> Vec<u8> 
         db: "app".into(),
         batch: b.build(),
     };
-    rmp_serde::to_vec_named(&req).expect("encode execute")
+    wire_encode(&req).expect("encode execute")
 }
 
 /// Assert that a decoded `DbResponse` is `Batch` (i.e. the Execute succeeded).
@@ -163,7 +177,7 @@ async fn run_concurrent_burst(handler: &ShamirDbHandler, session: &Session, payl
                     .handle(session, bytes, &conn)
                     .await
                     .unwrap_or_else(|e| panic!("Execute {i} handle error: {e}"));
-                let resp: DbResponse = rmp_serde::from_slice(&raw).expect("decode response");
+                let resp: DbResponse = wire_decode(&raw).expect("decode response");
                 assert_batch_ok(resp, i);
             }
         })
@@ -185,7 +199,7 @@ fn setup_block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
 fn main() {
     let mut h = Harness::new("wire_pipelining", env!("CARGO_MANIFEST_DIR"));
 
-    let handler = setup_block_on(build_handler());
+    let (handler, resolver, scope) = setup_block_on(build_handler());
     let session = Arc::new(fixture_session());
 
     // Two groups: default (Synchronous commit visibility) and async_index
@@ -208,7 +222,7 @@ fn main() {
     for (mode_label, durability_str) in [("sync", None), ("async_index", Some("async_index"))] {
         for &n in ns {
             let payloads: Vec<Vec<u8>> = (0..n)
-                .map(|i| execute_bytes_with_durability(i, durability_str))
+                .map(|i| execute_bytes_with_durability(i, durability_str, &resolver, &scope))
                 .collect();
             let payloads = Arc::new(payloads);
 
@@ -228,4 +242,32 @@ fn main() {
     }
 
     h.run();
+}
+
+async fn live_scope(shamir: &ShamirDb, fields: &[&str]) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let db = shamir.get_db("app").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
 }

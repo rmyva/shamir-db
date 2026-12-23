@@ -1,7 +1,32 @@
 import { describe, it, expect } from 'vitest';
 import { SubscriptionRouter } from '../subscription-router.js';
-import type { PushEnvelope } from '../../types/stream/subscribe.js';
+import { SubscriptionHandle } from '../subscription-handle.js';
+import type { PushEnvelope, SubId } from '../../types/stream/subscribe.js';
 import type { SubscriptionEvent } from '../subscription-router.js';
+import { decodePush } from '../../support/wire-dict/adapters/impl/c4k/subscription/push.js';
+
+const hexToBytes = (s: string): Uint8Array =>
+  Uint8Array.from((s.match(/.{2}/g) as string[]).map((h) => parseInt(h, 16)));
+
+// Shared lane-1 vector literals (envelope_tests.rs, mirrored in
+// push.test.ts): Event / Gap / Closed-same-seq / routing width (sub
+// 2^53+1, seq u64::MAX).
+const EVENT_HEX = '8400000101020203c403010203';
+const GAP_HEX = '840001010102640432';
+const CLOSED_SAME_SEQ_HEX = '83000401010264';
+const ROUTING_WIDTH_HEX = '83000301cf002000000000000102cfffffffffffffffff';
+
+/** Decode a shared vector literal into the router's named envelope. */
+function pushFromLiteral(hexStr: string): PushEnvelope {
+  const push = decodePush(hexToBytes(hexStr));
+  return {
+    push: push.kind,
+    sub: push.sub,
+    seq: push.seq,
+    ...(push.data !== undefined ? { data: push.data } : {}),
+    ...(push.gapAt !== undefined ? { gap_at: push.gapAt } : {}),
+  };
+}
 
 describe('SubscriptionRouter', () => {
   it('routes event to registered handler', () => {
@@ -117,5 +142,89 @@ describe('SubscriptionRouter', () => {
     const received2: SubscriptionEvent[] = [];
     router.register(2, (ev) => received2.push(ev));
     expect(received2).toHaveLength(0);
+  });
+});
+
+
+describe('SubscriptionRouter — numeric routing and bounds (report 451 §3)', () => {
+  it('routes the routing-width oracle with exact bigint ids and FIFO preserved', () => {
+    const router = new SubscriptionRouter();
+    const bigSub: SubId = 9007199254740993n; // 2^53 + 1
+    const received: SubscriptionEvent[] = [];
+    router.register(bigSub, (ev) => received.push(ev));
+
+    // A safe-number sub interleaved with the bigint one: no Number collision.
+    router.route(pushFromLiteral(EVENT_HEX)); // sub 1
+    router.route(pushFromLiteral(ROUTING_WIDTH_HEX)); // sub 2^53+1, seq u64::MAX
+    router.route({ push: 'event', sub: bigSub, seq: 0n });
+
+    expect(received).toHaveLength(2);
+    expect(received[0].seq).toBe(0xffff_ffff_ffff_ffffn);
+    // seq 0n normalizes to the safe number 0 (the shared normalizer keeps
+    // the bigint width ONLY past Number.MAX_SAFE_INTEGER).
+    expect(received[1].seq).toBe(0);
+    expect(router.has(bigSub)).toBe(true);
+    // A lossy Number projection is REFUSED, never silently aliased
+    // (report 451 §2: the unsafe 2^53+1 number throws, it does not match).
+    expect(() => router.has(9007199254740993)).toThrow(RangeError);
+  });
+
+  it('caps the AGGREGATE early buffer at 1024 (drop NEW, observable)', () => {
+    const router = new SubscriptionRouter();
+    const dropped: Array<[SubId, number]> = [];
+    router.onOverflow = (sub, total) => dropped.push([sub, total]);
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      // 5 subs x 205 = 1025 frames; each per-sub buffer stays under 256.
+      for (let sub = 0; sub < 5; sub++) {
+        for (let i = 0; i < 205; i++) {
+          router.route({ push: 'event', sub, seq: i });
+        }
+      }
+    } finally {
+      console.warn = origWarn;
+    }
+    expect(router.earlyDropped).toBe(1);
+    expect(dropped).toHaveLength(1);
+    // FIFO kept for the retained frames.
+    const received: SubscriptionEvent[] = [];
+    router.register(4, (ev) => received.push(ev));
+    expect(received).toHaveLength(204);
+    expect(received[0].seq).toBe(0);
+    expect(received[203].seq).toBe(203);
+  });
+
+  it('delivers the queued Gap before the terminal and never resurrects the sub', async () => {
+    const router = new SubscriptionRouter();
+    // Gap then Closed buffered before registration (report 451 §3).
+    router.route(pushFromLiteral(GAP_HEX)); // sub 1 seq100 gap_at50
+    router.route(pushFromLiteral(CLOSED_SAME_SEQ_HEX)); // sub 1 seq100 closed
+    const seen: string[] = [];
+    const handle = new SubscriptionHandle(1, router);
+    void (async () => {
+      for await (const ev of handle) seen.push(ev.kind);
+    })();
+    // The first registration flushes the queue into the handle; a SECOND
+    // registration of the same sub afterwards must not resurrect it.
+    router.register(1, (ev) => seen.push('router:' + ev.kind));
+    await new Promise((r) => setTimeout(r, 10));
+    // The terminal Closed is NOT delivered as an event; the queued Gap
+    // was delivered first (not erased), then the stream ended.
+    expect(seen).toEqual(['gap']);
+    expect(await handle.next().then((r) => r.done)).toBe(true);
+  });
+
+  it('stops flushing when the handler detaches itself mid-queue', () => {
+    const router = new SubscriptionRouter();
+    router.route({ push: 'closed', sub: 9, seq: 0 });
+    router.route({ push: 'event', sub: 9, seq: 1 });
+    const seen: SubscriptionEvent[] = [];
+    router.register(9, (ev) => {
+      seen.push(ev);
+      router.unregister(9); // self-detach inside the flush
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0].kind).toBe('closed');
   });
 });

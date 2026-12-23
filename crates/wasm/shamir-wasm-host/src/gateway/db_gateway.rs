@@ -134,4 +134,41 @@ pub trait DbGateway: Send + Sync {
     /// client uses, AS the function's effective actor. Inherits the
     /// autocommit-per-call semantics documented above.
     async fn execute(&self, request: &[u8]) -> Result<Vec<u8>, DbGatewayError>;
+
+    // ── Field dictionary imports (fkw4, design field-id-wasm-guest §2) ──
+    //
+    // Every method returns the encoded reply PAYLOAD bytes: the
+    // BatchOp-60 snapshot shape `{1: Inc(BIN16), 2: W, 3: [[F, name]…]}`.
+    // The import bindings wrap failures as flat numeric `WireFault`
+    // replies (member `{0: code}`), so the guest never sees trap text on
+    // the dictionary path. Defaults fail closed so a gateway that does
+    // not implement the dictionary path fails only at its first
+    // dictionary call (lane 7 mocks implement all three).
+
+    /// Encoded dictionary snapshot of `repo` (read sufficient; never mints).
+    async fn dictionary(&self, _repo: &str) -> Result<Vec<u8>, DbGatewayError> {
+        Err(DbGatewayError::Execution(
+            "db_dictionary: dictionary snapshot not supported by this gateway".into(),
+        ))
+    }
+
+    /// Mint ids for the new field spellings in `names_blob` (msgpack array
+    /// of UTF-8 names, deduplicated by the caller). Only the server mints;
+    /// read-only principals fail closed.
+    async fn touch_fields(
+        &self,
+        _repo: &str,
+        _names_blob: &[u8],
+    ) -> Result<Vec<u8>, DbGatewayError> {
+        Err(DbGatewayError::Execution(
+            "db_touch_fields: field touch not supported by this gateway".into(),
+        ))
+    }
+
+    /// Encoded snapshot entries with id > `since` from the live dictionary.
+    async fn refresh(&self, _repo: &str, _since: u64) -> Result<Vec<u8>, DbGatewayError> {
+        Err(DbGatewayError::Execution(
+            "db_refresh: dictionary refresh not supported by this gateway".into(),
+        ))
+    }
 }

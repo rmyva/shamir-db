@@ -246,3 +246,20 @@ fn comments_crlf_lone_cr_and_unicode_positions_are_exact() {
     let eof = tokens.get(1).expect("EOF token");
     assert_eq!(eof.span.start, Position { line: 4, column: 4 });
 }
+
+#[test]
+fn a_double_colon_is_one_token_and_spaced_colons_stay_two() {
+    assert_eq!(
+        kinds("strings::lower a: :b"),
+        vec![
+            TokenKind::Identifier("strings".to_owned()),
+            TokenKind::Punctuation(Punctuation::DoubleColon),
+            TokenKind::Identifier("lower".to_owned()),
+            TokenKind::Identifier("a".to_owned()),
+            TokenKind::Punctuation(Punctuation::Colon),
+            TokenKind::Punctuation(Punctuation::Colon),
+            TokenKind::Identifier("b".to_owned()),
+            TokenKind::Eof,
+        ]
+    );
+}

@@ -43,6 +43,8 @@ export {
   dropDb, dropRepo, dropTable, dropIndex,
   startMigration, commitMigration, rollbackMigration,
   renameRepo, renameDb,
+  startBackup, backupStatus, cancelBackup,
+  startExport, exportStatus, cancelExport,
   ddl,
   // `field` is NOT re-exported here — it collides with select.field.
   // Use `ddl.field(...)` or import directly from './ddl/index.js'.
@@ -52,6 +54,7 @@ export * from './stream/replication.js';
 export * from './read/query.js';
 export * from './write/call.js';
 export * from './write/batch.js';
+export { BatchAliasError } from './write/batch-alias-error.js';
 export * from './handle.js';
 export * from './stream/subscribe.js';
 export * from './read/cursor.js';

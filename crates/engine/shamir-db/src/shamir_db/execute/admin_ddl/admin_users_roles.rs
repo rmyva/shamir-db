@@ -67,7 +67,7 @@ impl ShamirAdminExecutor {
         })?;
         Ok(admin_result(mpack!({
             "created_user": @(QueryValue::Str(op.create_user.clone())),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_drop_user(
@@ -107,11 +107,14 @@ impl ShamirAdminExecutor {
         let existed = port
             .drop_user(&op.drop_user)
             .await
-            .map_err(|e| err_code("query", e.to_string()))?;
+            .map_err(|e| match e.kind() {
+                PortErrorKind::ServerBusy => err_code("server_busy", e.to_string()),
+                _ => err_code("query", e.to_string()),
+            })?;
         Ok(admin_result(mpack!({
             "dropped_user": @(QueryValue::Str(op.drop_user.clone())),
             "existed": @(QueryValue::Bool(existed)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_grant_role(
@@ -145,21 +148,22 @@ impl ShamirAdminExecutor {
         // but dead weight).
         //
         // Surface `not_found` for an unknown target user (mirrors the
-        // pre-#559 handler's explicit code + `set_superuser`'s precedent);
-        // any other directory error falls back to the generic `query`.
+        // pre-#559 handler's explicit code + `set_superuser`'s precedent) and
+        // `server_busy` for a retryable refusal; any other directory error
+        // falls back to the generic `query`.
         if let Err(e) = port.grant_role(&op.user, &op.grant_role).await {
             let msg = e.to_string();
-            let code = if e.kind() == PortErrorKind::UserNotFound {
-                "not_found"
-            } else {
-                "query"
+            let code = match e.kind() {
+                PortErrorKind::UserNotFound => "not_found",
+                PortErrorKind::ServerBusy => "server_busy",
+                PortErrorKind::Other => "query",
             };
             return Err(err_code(code, msg));
         }
         Ok(admin_result(mpack!({
             "granted_role": @(QueryValue::Str(op.grant_role.clone())),
             "user": @(QueryValue::Str(op.user.clone())),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_revoke_role(
@@ -188,16 +192,16 @@ impl ShamirAdminExecutor {
         };
         if let Err(e) = port.revoke_role(&op.user, &op.revoke_role).await {
             let msg = e.to_string();
-            let code = if e.kind() == PortErrorKind::UserNotFound {
-                "not_found"
-            } else {
-                "query"
+            let code = match e.kind() {
+                PortErrorKind::UserNotFound => "not_found",
+                PortErrorKind::ServerBusy => "server_busy",
+                PortErrorKind::Other => "query",
             };
             return Err(err_code(code, msg));
         }
         Ok(admin_result(mpack!({
             "revoked_role": @(QueryValue::Str(op.revoke_role.clone())),
             "user": @(QueryValue::Str(op.user.clone())),
-        })))
+        })))?
     }
 }

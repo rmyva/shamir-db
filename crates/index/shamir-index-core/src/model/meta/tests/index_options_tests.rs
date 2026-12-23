@@ -7,7 +7,11 @@ use crate::state::IndexState;
 use crate::IndexDescriptor;
 use serde::{Deserialize, Serialize};
 use shamir_storage::error::DbError;
+use shamir_types::codecs::basic::postcard::{from_bytes, to_bytes};
 use smallvec::SmallVec;
+
+/// Decode ceiling for the descriptor-shape oracle; the fixture is smaller.
+const MAX_BYTES: usize = 4096;
 
 #[test]
 fn empty_round_trip_and_unknown_version() {
@@ -82,13 +86,7 @@ struct OldVector {
 }
 
 #[test]
-fn golden_descriptor_is_readable_and_writable_by_old_shape() {
-    const GOLDEN: &[u8] = &[
-        7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 120, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
-        0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 0, 0, 0, 16, 0, 0, 0, 11, 0, 0, 0, 0, 0,
-        0, 0, 26, 0, 0, 0, 0, 0, 0, 0, 1, 129, 179, 118, 101, 99, 116, 111, 114, 95, 113, 117, 97,
-        110, 116, 105, 122, 97, 116, 105, 111, 110, 163, 115, 113, 56, 0, 0, 0, 0,
-    ];
+fn descriptor_serializes_exactly_as_the_pre_carrier_shape() {
     let mut options = Vec::new();
     write(&mut options, Some(VectorQuantization::Sq8)).unwrap();
     let descriptor = IndexDescriptor {
@@ -109,9 +107,39 @@ fn golden_descriptor_is_readable_and_writable_by_old_shape() {
         options,
         state: IndexState::Ready,
     };
-    assert_eq!(bincode::serialize(&descriptor).unwrap(), GOLDEN);
-    let old: OldDescriptor = bincode::deserialize(GOLDEN).unwrap();
-    assert_eq!(old.id, 7);
-    assert_eq!(decode(&old.options).unwrap(), Some(VectorQuantization::Sq8));
-    assert_eq!(bincode::serialize(&old).unwrap(), GOLDEN);
+    // Expected bytes come from the real encoder applied to the pre-carrier
+    // mirror shape: the current descriptor must serialize to EXACTLY those
+    // bytes, which pins both the field order and `#[serde(skip)]` on
+    // `VectorConfig.quantization` (the mode rides in the options blob).
+    let old = OldDescriptor {
+        id: 7,
+        name: "x".into(),
+        name_interned: 9,
+        paths: SmallVec::new(),
+        kind: OldKind::Vector(Box::new(OldVector {
+            dim: 3,
+            metric: VectorMetric::L2,
+            backend: VectorBackendRef::InProcessHnsw {
+                ef_construct: 200,
+                m: 16,
+            },
+        })),
+        created_at_nanos: 11,
+        options: descriptor.options.clone(),
+        state: IndexState::Ready,
+    };
+    let current_bytes = to_bytes(&descriptor).expect("current shape");
+    assert_eq!(
+        current_bytes,
+        to_bytes(&old).expect("pre-carrier shape"),
+        "the persisted descriptor bytes must equal the pre-carrier mirror shape"
+    );
+
+    let read_back: OldDescriptor = from_bytes(&current_bytes, MAX_BYTES).expect("mirror decode");
+    assert_eq!(read_back.id, 7);
+    assert_eq!(
+        decode(&read_back.options).unwrap(),
+        Some(VectorQuantization::Sq8)
+    );
+    assert_eq!(to_bytes(&read_back).expect("mirror encode"), current_bytes);
 }

@@ -52,7 +52,7 @@ use shamir_engine::index2::vector::snapshot;
 use shamir_engine::index2::vector::vector_backend::VectorBackend;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, Store};
-use shamir_types::core::interner::{Interner, TouchInd};
+use shamir_types::core::interner::{Interner, InternerKey, TouchInd};
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
@@ -163,7 +163,6 @@ fn make_backend(interner: &Interner, id: u32, dim: u32, metric: VectorMetric) ->
 /// Encode a vector as the `{embedding: [f64; dim]}` record shape that
 /// `VectorBackend::rebuild`'s `extract_vec` pulls out of the data store.
 fn encode_rec(interner: &Interner, v: &[f32]) -> bytes::Bytes {
-    use shamir_types::core::interner::InternerKey;
     let mut m = new_map_wc(1);
     m.insert(
         InternerKey::new(intern(interner, "embedding")),

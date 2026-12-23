@@ -90,7 +90,7 @@ jobs:
       # one `<crate-name>.cdx.json` per workspace member (per-crate
       # dependency trees), placed adjacent to each crate's `Cargo.toml` —
       # verified locally against this workspace: 23 files, one per member
-      # crate declared in the root Cargo.toml's `members = ["crates/*/*"]`.
+      # crate declared in the root Cargo.toml's `members`.
       - name: Generate CycloneDX SBOM
         run: cargo cyclonedx -f json --spec-version 1.5
       - name: Upload SBOM artifact

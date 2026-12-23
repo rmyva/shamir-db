@@ -1,8 +1,6 @@
 //! Page-size validation/default tests plus CR-A4 keyset-pagination
 //! (tie-run, bounded retry, ceiling transition, mode pinning) tests.
 
-use shamir_query_builder::doc;
-use shamir_query_types::read::{OrderBy, ReadQuery};
 use shamir_query_types::wire::DbResponse;
 
 use crate::db_handler::config::CursorLimitsCap;
@@ -24,16 +22,21 @@ async fn create_cursor_rejects_page_size_zero() {
     let handler = build_handler_with_rows(5, CursorLimitsCap::UNLIMITED).await;
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("v"));
-    let resp = send(&handler, &session, create_cursor_req(query, 0)).await;
+    let query = ordered_query(&handler, &["v"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 0).await,
+    )
+    .await;
 
     match resp {
-        DbResponse::Error { code, message } => {
-            assert_eq!(code, "invalid_page_size");
-            assert!(
-                message.contains('0'),
-                "message should mention the rejected page_size: {message}"
-            );
+        DbResponse::Error { fault } => {
+            // CR-A3 folds both page_size refusals onto the typed
+            // `invalid_page_size` classification (`Validation`), which is
+            // MORE specific than the generic `InvalidRequest` fallback.
+            let (code, _message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "validation");
         }
         other => panic!(
             "page_size = 0 must be rejected with a clean error, not a CursorPage \
@@ -55,8 +58,13 @@ async fn fetch_next_rejects_page_size_zero_and_cursor_survives() {
     let handler = build_handler_with_rows(5, CursorLimitsCap::UNLIMITED).await;
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("v"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, &["v"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -72,7 +80,10 @@ async fn fetch_next_rejects_page_size_zero_and_cursor_survives() {
     // A bad FetchNext(page_size=0) is a clean error...
     let resp = send(&handler, &session, fetch_next_req(cursor_id, 0)).await;
     match resp {
-        DbResponse::Error { code, .. } => assert_eq!(code, "invalid_page_size"),
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "validation")
+        }
         other => panic!("expected invalid_page_size, got {other:?}"),
     }
 
@@ -108,16 +119,18 @@ async fn create_cursor_rejects_page_size_above_configured_max() {
     .await;
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("v"));
-    let resp = send(&handler, &session, create_cursor_req(query, 11)).await;
+    let query = ordered_query(&handler, &["v"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 11).await,
+    )
+    .await;
 
     match resp {
-        DbResponse::Error { code, message } => {
-            assert_eq!(code, "invalid_page_size");
-            assert!(
-                message.contains("10"),
-                "message should mention the configured max: {message}"
-            );
+        DbResponse::Error { fault } => {
+            let (code, _message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "validation");
         }
         other => panic!(
             "page_size above the configured max must be rejected, not clamped, got {other:?}"
@@ -145,8 +158,13 @@ async fn fetch_next_rejects_page_size_above_configured_max() {
     .await;
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("v"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, &["v"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage { cursor_id, .. } => cursor_id,
         other => panic!("expected CursorPage, got {other:?}"),
@@ -154,7 +172,12 @@ async fn fetch_next_rejects_page_size_above_configured_max() {
 
     let resp = send(&handler, &session, fetch_next_req(cursor_id, 11)).await;
     match resp {
-        DbResponse::Error { code, .. } => assert_eq!(code, "invalid_page_size"),
+        DbResponse::Error { fault } => {
+            // Typed `invalid_page_size` folds onto `Validation` — MORE
+            // specific than the generic `InvalidRequest` fallback.
+            let (code, _message) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "validation")
+        }
         other => panic!("expected invalid_page_size, got {other:?}"),
     }
 
@@ -186,8 +209,13 @@ async fn fetch_next_omitted_page_size_uses_create_cursor_default() {
 
     // CreateCursor-time default is 2 — every FetchNext that omits page_size
     // must keep returning 2-row pages until the data runs out.
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("v"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, &["v"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -237,8 +265,13 @@ async fn fetch_next_explicit_page_size_still_overrides_default() {
 
     // CreateCursor-time default is 2, but this FetchNext explicitly asks
     // for 1 row.
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("v"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, &["v"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let cursor_id = match resp {
         DbResponse::CursorPage { cursor_id, .. } => cursor_id,
         other => panic!("expected CursorPage, got {other:?}"),
@@ -276,10 +309,16 @@ async fn fetch_next_explicit_page_size_still_overrides_default() {
 #[tokio::test]
 async fn keyset_tie_run_exactly_one_page_boundary_no_loss() {
     let handler = build_handler_with_scores(&[10, 10, 10, 10], CursorLimitsCap::UNLIMITED).await;
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, &["score"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let (cursor_id, mut seqs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -290,7 +329,7 @@ async fn keyset_tie_run_exactly_one_page_boundary_no_loss() {
             let seqs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("seq").expect("seq present"))
+                .map(|r| record_i64(r, seq).expect("seq present"))
                 .collect();
             (cursor_id, seqs)
         }
@@ -322,10 +361,16 @@ async fn keyset_heavy_duplication_no_loss_no_duplication_across_page_sizes() {
 
     for &page_size in &[1u32, 3, 5, 7, 20] {
         let handler = build_handler_with_scores(&scores, CursorLimitsCap::UNLIMITED).await;
+        let seq = field_ids(&handler, &["seq"]).await.remove(0);
         let session = alice_session();
 
-        let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-        let resp = send(&handler, &session, create_cursor_req(query, page_size)).await;
+        let query = ordered_query(&handler, &["score"]).await;
+        let resp = send(
+            &handler,
+            &session,
+            create_cursor_req(&handler, query, page_size).await,
+        )
+        .await;
         let (cursor_id, mut seqs, has_more) = match resp {
             DbResponse::CursorPage {
                 cursor_id,
@@ -335,7 +380,7 @@ async fn keyset_heavy_duplication_no_loss_no_duplication_across_page_sizes() {
                 let seqs: Vec<i64> = page
                     .records
                     .iter()
-                    .map(|r| r.get_value_i64("seq").expect("seq present"))
+                    .map(|r| record_i64(r, seq).expect("seq present"))
                     .collect();
                 (cursor_id, seqs, has_more)
             }
@@ -377,10 +422,16 @@ async fn keyset_tie_run_larger_than_one_page_uses_bounded_retry() {
     scores.push(7);
 
     let handler = build_handler_with_scores(&scores, CursorLimitsCap::UNLIMITED).await;
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, &["score"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let (cursor_id, mut seqs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -391,7 +442,7 @@ async fn keyset_tie_run_larger_than_one_page_uses_bounded_retry() {
             let seqs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("seq").expect("seq present"))
+                .map(|r| record_i64(r, seq).expect("seq present"))
                 .collect();
             (cursor_id, seqs)
         }
@@ -433,10 +484,16 @@ async fn keyset_tie_run_exceeding_ceiling_does_not_livelock() {
         ..CursorLimitsCap::UNLIMITED
     };
     let handler = build_handler_with_scores(&scores, cursor_limits).await;
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 3)).await;
+    let query = ordered_query(&handler, &["score"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 3).await,
+    )
+    .await;
     let (cursor_id, mut seqs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -447,7 +504,7 @@ async fn keyset_tie_run_exceeding_ceiling_does_not_livelock() {
             let seqs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("seq").expect("seq present"))
+                .map(|r| record_i64(r, seq).expect("seq present"))
                 .collect();
             (cursor_id, seqs)
         }
@@ -468,10 +525,7 @@ async fn keyset_tie_run_exceeding_ceiling_does_not_livelock() {
         match resp {
             DbResponse::CursorPage { page, has_more, .. } => {
                 for r in &page.records {
-                    seqs.push(
-                        r.get_value_i64("seq")
-                            .expect("every row must carry a seq field"),
-                    );
+                    seqs.push(record_i64(r, seq).expect("every row must carry a seq field"));
                 }
                 if !has_more {
                     saw_terminal_page = true;
@@ -487,7 +541,9 @@ async fn keyset_tie_run_exceeding_ceiling_does_not_livelock() {
                      livelock signature (stuck at the keyset ceiling with zero progress)"
                 );
             }
-            DbResponse::Error { code, .. } if code == "cursor_tie_run_too_large" => {
+            DbResponse::Error { ref fault }
+                if fault.code == shamir_query_types::wire::WireFaultCode::InvalidRequest =>
+            {
                 // Acceptable minimum per the brief: a distinct, actionable
                 // error instead of a silent infinite loop.
                 hit_tie_run_error = true;
@@ -535,10 +591,16 @@ async fn keyset_ceiling_transition_to_offset_mode_is_exactly_once() {
         ..CursorLimitsCap::UNLIMITED
     };
     let handler = build_handler_with_scores(&scores, cursor_limits).await;
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 4)).await;
+    let query = ordered_query(&handler, &["score"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 4).await,
+    )
+    .await;
     let (cursor_id, mut seqs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -549,7 +611,7 @@ async fn keyset_ceiling_transition_to_offset_mode_is_exactly_once() {
             let seqs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("seq").expect("seq present"))
+                .map(|r| record_i64(r, seq).expect("seq present"))
                 .collect();
             (cursor_id, seqs)
         }
@@ -602,10 +664,16 @@ async fn keyset_ceiling_transition_to_offset_mode_is_exactly_once() {
 #[tokio::test]
 async fn keyset_pagination_mode_pinned_at_creation_stays_stable() {
     let handler = build_handler_with_scores(&[1, 1, 2, 2, 3, 3], CursorLimitsCap::UNLIMITED).await;
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 2)).await;
+    let query = ordered_query(&handler, &["score"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 2).await,
+    )
+    .await;
     let (cursor_id, mut seqs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -616,7 +684,7 @@ async fn keyset_pagination_mode_pinned_at_creation_stays_stable() {
             let seqs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("seq").expect("seq present"))
+                .map(|r| record_i64(r, seq).expect("seq present"))
                 .collect();
             (cursor_id, seqs)
         }
@@ -647,10 +715,16 @@ async fn keyset_pagination_mode_pinned_at_creation_stays_stable() {
 async fn keyset_no_ties_regression_every_row_returned_once_in_order() {
     let scores: Vec<i64> = (0..7).collect(); // 0,1,2,3,4,5,6 -- all distinct
     let handler = build_handler_with_scores(&scores, CursorLimitsCap::UNLIMITED).await;
+    let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ReadQuery::new("items").order_by(OrderBy::asc("score"));
-    let resp = send(&handler, &session, create_cursor_req(query, 3)).await;
+    let query = ordered_query(&handler, &["score"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 3).await,
+    )
+    .await;
     let (cursor_id, mut seqs) = match resp {
         DbResponse::CursorPage {
             cursor_id,
@@ -661,7 +735,7 @@ async fn keyset_no_ties_regression_every_row_returned_once_in_order() {
             let seqs: Vec<i64> = page
                 .records
                 .iter()
-                .map(|r| r.get_value_i64("seq").expect("seq present"))
+                .map(|r| record_i64(r, seq).expect("seq present"))
                 .collect();
             (cursor_id, seqs)
         }

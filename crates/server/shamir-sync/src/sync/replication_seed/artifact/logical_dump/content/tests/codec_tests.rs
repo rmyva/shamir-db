@@ -1,10 +1,13 @@
+use serde::{Deserialize, Serialize};
 use shamir_types::types::common::new_map;
 
 use super::super::super::codec::{
     decode_canonical, decode_header, decode_value, encode_canonical, encode_header, encode_value,
     validate_item_section,
 };
-use super::super::super::content::{LogicalValue, PortableItem, RecordItem};
+use super::super::super::content::{
+    LogicalValue, PortableItem, RecordItem, TableBufferSettings, TableItem,
+};
 use super::super::super::header::{
     DumpScope, EncryptionMode, LogicalDumpHeader, RepositoryVersion,
 };
@@ -106,4 +109,54 @@ fn header_and_section_typing_fail_closed() {
     });
     assert!(validate_item_section(SectionKind::Records, &item).is_ok());
     assert!(validate_item_section(SectionKind::Tables, &item).is_err());
+}
+
+/// The table item as readers before `buffer_settings` declare it, for a table
+/// without a stored retention.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EarlierTable {
+    repository: String,
+    name: String,
+    enable_indexes: bool,
+    schema_version: u64,
+    schema: LogicalValue,
+    schema_validator: Option<String>,
+    buffer_ttl_ms: Option<u64>,
+    owner: Option<String>,
+    group: Option<String>,
+    mode: u16,
+}
+
+#[test]
+fn buffer_settings_change_the_bytes_only_of_an_item_that_has_them() {
+    let table = |buffer_settings| TableItem {
+        repository: "main".into(),
+        name: "rows".into(),
+        enable_indexes: false,
+        schema_version: 0,
+        schema: LogicalValue::Null,
+        schema_validator: None,
+        buffer_ttl_ms: Some(5_000),
+        buffer_settings,
+        retention: None,
+        owner: None,
+        group: None,
+        mode: 0o600,
+    };
+    let settings = TableBufferSettings {
+        max_bytes: 1 << 20,
+        max_entries: 7,
+        flush_interval_ms: 500,
+        flush_batch_size: 256,
+    };
+    let plain = encode_canonical(&table(None)).expect("item encodes");
+    let sized = encode_canonical(&table(Some(settings))).expect("item encodes");
+    assert_eq!(
+        decode_canonical::<TableItem>(&sized).expect("item decodes"),
+        table(Some(settings))
+    );
+    let earlier = decode_canonical::<EarlierTable>(&plain).expect("an earlier reader accepts it");
+    assert_eq!(encode_canonical(&earlier).expect("item encodes"), plain);
+    assert!(decode_canonical::<EarlierTable>(&sized).is_err());
 }

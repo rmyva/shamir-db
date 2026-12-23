@@ -58,6 +58,7 @@ struct VerifyReportJson {
     pub records_in_data: u64,
     pub counter_value: u64,
     pub counter_consistent: bool,
+    pub counter_exact: bool,
     pub regular_indexes: Vec<NamedIndexHealth>,
     pub unique_indexes: Vec<NamedIndexHealth>,
     pub sorted_indexes: Vec<NamedIndexHealth>,
@@ -80,6 +81,7 @@ impl VerifyReportJson {
             records_in_data: report.records_in_data,
             counter_value: report.counter_value,
             counter_consistent: report.counter_consistent,
+            counter_exact: report.counter_exact,
             regular_indexes: report.regular_indexes.iter().map(resolve).collect(),
             unique_indexes: report.unique_indexes.iter().map(resolve).collect(),
             sorted_indexes: report.sorted_indexes.iter().map(resolve).collect(),
@@ -233,7 +235,8 @@ pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorRep
         let mut last_err = None;
         let mut opened = None;
         for _ in 0..20 {
-            match ShamirDb::init(SystemStoreConfig::Fjall(meta_path.clone())).await {
+            let store = SystemStoreConfig::Fjall(meta_path.clone());
+            match ShamirDb::init_holding_orphans(store, Default::default()).await {
                 Ok(db) => {
                     opened = Some(db);
                     break;
@@ -255,30 +258,46 @@ pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorRep
         }
     };
 
+    // Repositories left without their database are not opened; `--db NAME
+    // --apply` restores the database record they wait for.
+    let held = shamir
+        .held_out_repositories()
+        .await
+        .context("read the catalogue")?;
+    for (db, repo) in &held {
+        eprintln!(
+            "repository '{db}/{repo}' has no parent database and is not opened; \
+             `doctor --db {db} --apply` restores the database record"
+        );
+    }
+    if let Some(name) = args.db.as_deref() {
+        if args.apply && held.iter().any(|(db, _)| db == name) {
+            shamir
+                .adopt_database(name)
+                .await
+                .with_context(|| format!("restore database '{name}'"))?;
+            shamir.flush_all().await.context("flush the catalogue")?;
+            eprintln!(
+                "database '{name}' restored, owned by the system: its repositories open at the \
+                 next start. DROP DATABASE removes them if they are not wanted."
+            );
+            return Ok(DoctorReport {
+                tables: Vec::new(),
+                healthy: true,
+                total_tables: 0,
+                unhealthy_before: 0,
+                repaired: 0,
+            });
+        }
+    }
+
     // Replay the wire-tables registry: re-register every table that a wire
     // client created in a previous boot so its data file is re-attached to
     // the in-memory `RepoInstance`. Without this step the table exists on
     // disk but doctor cannot see it (mirrors server_launcher/launch.rs boot path).
     let tables_registry =
         TablesRegistry::open(&config.data_dir).context("open wire_tables registry")?;
-    {
-        let snap = tables_registry.snapshot();
-        for (db_name, repo_name, table_name) in snap.iter_entries() {
-            if let Some(db) = shamir.get_db(db_name) {
-                if !db.has_table(repo_name, table_name) {
-                    if let Err(e) = db.create_table_checked(repo_name, table_name).await {
-                        tracing::warn!(
-                            db = db_name,
-                            repo = repo_name,
-                            table = table_name,
-                            ?e,
-                            "tables_registry replay: create_table failed"
-                        );
-                    }
-                }
-            }
-        }
-    }
+    tables_registry.replay(&shamir).await;
 
     // Collect all matching tables.
     let mut table_reports: Vec<TableReport> = Vec::new();
@@ -363,6 +382,11 @@ pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorRep
                 });
             }
         }
+    }
+
+    // Close cleanly: a drop would make the next start count every table again.
+    if let Err(error) = shamir.flush_all().await {
+        eprintln!("close: {error}");
     }
 
     // No tables matched. An explicit filter matching nothing is an error
@@ -478,7 +502,12 @@ fn print_human_report(report: &DoctorReport) {
         );
 
         // Counter consistency.
-        if table_report.verify.counter_consistent {
+        if !table_report.verify.counter_exact {
+            println!(
+                "  - counter: not trusted (stored={}, records={}), counted on first use",
+                table_report.verify.counter_value, table_report.verify.records_in_data
+            );
+        } else if table_report.verify.counter_consistent {
             println!(
                 "  ✓ counter: consistent ({}/{} records)",
                 table_report.verify.counter_value, table_report.verify.records_in_data

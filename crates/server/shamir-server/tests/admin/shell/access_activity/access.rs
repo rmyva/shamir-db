@@ -1,20 +1,15 @@
 //! R5 PR4 shell rights tests: the principal directory, the access tree and
-//! the `rights show` selector, plus the SCRAM-only token refusal for the
-//! rights commands. Drives the REAL production shell through the shared
-//! helpers of [`super::state_data_common`].
+//! the `rights show` selector. Drives the REAL production shell through the
+//! shared helpers of [`super::state_data_common`].
 
 use serde_json::Value;
-use shamir_query_builder::token_admin;
-use shamir_query_types::wire::token_admin::{ApiTokenChannels, ApiTokenMode};
 
 use super::harness::{
     overwrite_profile, run_shell, seed_catalogue, seed_shell_user, ShellFixture, DB_NAME,
     PLAIN_TABLE, SHELL_USER,
 };
-use super::secure_fixture::{
-    boot_secure, provision_token, run_token_shell, run_with_secret, write_secure_profile,
-};
-use super::state_data_common::{data, leaf_u64, refusal, scram_profile, Relay, TOKEN_SUBSET};
+use super::secure_fixture::{boot_secure, run_with_secret};
+use super::state_data_common::{data, leaf_u64, refusal, scram_profile, Relay};
 
 // ── Local shape helpers ──────────────────────────────────────────────
 
@@ -211,8 +206,11 @@ fn group_tree_db_filter_does_not_narrow_permission() {
 
     // The restricted profile replaces admin credentials; both probes run on
     // the SAME server as the admin controls below.
-    let restricted = scram_profile(fixture, "tls-tcp", &fixture.tls_addr.to_string())
-        .replace("username: admin\n", &format!("username: {SHELL_USER}\n"));
+    let restricted = super::ktav_edit::set_string(
+        &scram_profile(fixture, "tls-tcp", &fixture.tls_addr.to_string()),
+        "username",
+        SHELL_USER,
+    );
     overwrite_profile(fixture, &restricted);
     for args in [
         &["group", "tree"][..],
@@ -221,7 +219,7 @@ fn group_tree_db_filter_does_not_narrow_permission() {
         fixture
             .guard
             .mark(format!("restricted: {}", args.join(" ")));
-        let run = run_with_secret(fixture, user_password.clone(), false, args);
+        let run = run_with_secret(fixture, user_password.clone(), args);
         assert!(
             !run.contains_canary(user_password.as_str()),
             "the restricted user's secret leaked"
@@ -378,58 +376,5 @@ fn rights_show_root_sends_one_tree_fetch_and_projects_only_the_root() {
         relay.finish(fixture),
         1,
         "`rights show root` must send exactly one AccessTree fetch"
-    );
-}
-
-/// §3.3: the rights commands are SCRAM only — every one of them is refused
-/// in a token session with the fixed subset message and exit 4, and the
-/// counting relay in front of the HTTPS listener observes ZERO accepted
-/// connections for the whole set.
-///
-/// Mutants caught: a rights command that re-entered the token allowlist (its
-/// dial is counted), and a refusal that dials first and discards the result
-/// (the same counter). The relay's positive control — it reports `1` for a
-/// real token dial — lives in
-/// `state_data::token_subset::token_subset_zero_dial_proven_by_relay_counter`.
-#[test]
-fn token_session_refuses_rights_commands() {
-    let secure = boot_secure("token_session_refuses_rights_commands");
-    let fixture = &secure.shell;
-    seed_catalogue(fixture);
-    seed_shell_user(fixture);
-    let token = provision_token(
-        fixture,
-        token_admin::create_api_token("https")
-            .for_user(SHELL_USER)
-            .databases([DB_NAME])
-            .mode(ApiTokenMode::ReadOnly)
-            .channels(ApiTokenChannels::Both),
-    );
-    let relay = Relay::start(fixture, secure.http_addr);
-    write_secure_profile(fixture, "https", relay.addr, DB_NAME, Some(&secure.ca_path));
-    for args in [
-        &["user", "list"][..],
-        &["group", "tree"][..],
-        &["group", "members"][..],
-        &["rights", "show", DB_NAME][..],
-    ] {
-        fixture.guard.mark(format!("token: {}", args.join(" ")));
-        let run = run_token_shell(fixture, &token, args);
-        let command_part = match args[0] {
-            "user" => "user",
-            "rights" => "rights",
-            _ => "group",
-        };
-        let value = refusal(&run, command_part, "token_request_denied", 4);
-        assert!(
-            value["message"].as_str() == Some(TOKEN_SUBSET),
-            "wrong fixed token-subset message for `{}`",
-            args.join(" ")
-        );
-    }
-    assert_eq!(
-        relay.finish(fixture),
-        0,
-        "a refused rights command must not open a downstream connection"
     );
 }

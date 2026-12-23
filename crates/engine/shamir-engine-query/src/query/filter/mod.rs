@@ -9,11 +9,12 @@
 
 pub mod caches;
 pub mod evaluation;
+mod result_names;
 
 // Module-path aliases preserving the historical `filter::*` module paths.
 pub use caches::{cond_cache, field_path_cache, query_ref_cache};
 pub use evaluation::filter_node;
-pub use evaluation::planning::{compile, index_range};
+pub use evaluation::planning::{compile, index_range, row_form};
 pub use evaluation::runtime::core::{eval, eval_bytes, eval_context, read_budget};
 pub use evaluation::semantics::{fts, pattern_guard, resolve};
 // Crate-internal module (kept at the historical `filter::numeric_cmp` path).
@@ -34,8 +35,12 @@ pub use pattern_guard::{
 };
 pub use query_ref_cache::{prescan_query_ref_cache, QueryRefCache};
 pub use resolve::{
-    compare_values, filter_value_to_inner, filter_value_to_query, intern_field_path, resolve_field,
-    resolve_field_ref, resolve_filter_query, resolve_filter_value,
+    compare_values, filter_value_to_inner, filter_value_to_query, id_path_keys, id_path_keys_vec,
+    resolve_field, resolve_field_ref, resolve_filter_query, resolve_filter_value,
+};
+pub use result_names::{Names, Producers, ResultNames};
+pub use row_form::{
+    check_having_filter, check_row_filter, check_rowless_value, check_value_row_forms,
 };
 // Crate-internal only (used by the ForEach executor to detect/resolve the
 // "whole column" `@alias[].field` form of `over` — Epic04/B, #653).

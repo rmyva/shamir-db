@@ -13,6 +13,7 @@
 //! ```
 
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_types::types::value::QueryValue;
 
 use super::constraints::{Constraints, Num};
@@ -21,17 +22,16 @@ use super::field_rule::FieldRule;
 use super::format::FormatKind;
 use super::type_tag::TypeTag;
 
-/// Start building a field rule for the given path.
+/// Start building a field rule for the given numeric path.
 ///
-/// `path` accepts anything that can be converted into a `Vec<String>` of
-/// path segments — typically a fixed-size array of `&str`.
-pub fn rule<I, S>(path: I) -> RuleBuilder
+/// `path` is a structured segment list of repository-published [`FieldId`]s
+/// (root to leaf); a single literal-key argument is never split (§A).
+pub fn rule<I>(path: I) -> RuleBuilder
 where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
+    I: IntoIterator<Item = FieldId>,
 {
     RuleBuilder {
-        path: path.into_iter().map(Into::into).collect(),
+        path: IdPath::new(path.into_iter().collect()),
         ty: TypeTag::Any,
         constraints: Constraints::default(),
     }
@@ -44,7 +44,7 @@ where
 /// [`Constraints`].  The builder converts to [`FieldRule`] via `Into` /
 /// `build()`.
 pub struct RuleBuilder {
-    path: Vec<String>,
+    path: Option<IdPath>,
     ty: TypeTag,
     constraints: Constraints,
 }
@@ -237,7 +237,7 @@ impl RuleBuilder {
     }
 
     /// Phase B — cross-field comparison: `self.path  op  other_path`.
-    pub fn compare(mut self, other_path: Vec<String>, op: CompareOp) -> Self {
+    pub fn compare(mut self, other_path: IdPath, op: CompareOp) -> Self {
         self.constraints.compare = Some(CrossFieldCompare::new(other_path, op));
         self
     }
@@ -263,9 +263,17 @@ impl RuleBuilder {
     }
 
     /// Consume the builder and produce a [`FieldRule`].
+    ///
+    /// # Panics
+    /// Panics if the path was empty — an empty field path is not a valid
+    /// rule target (`IdPath` is nonempty by construction; the builder accepts
+    /// an iterator, so the refusal lands here).
     pub fn build(self) -> FieldRule {
+        let Some(path) = self.path else {
+            panic!("field rule path must not be empty");
+        };
         FieldRule {
-            path: self.path,
+            path,
             ty: self.ty,
             constraints: self.constraints,
             keyset_safe: false,

@@ -173,18 +173,19 @@ async fn truncate_never_drops_active() {
 #[tokio::test]
 async fn truncate_keeps_active_with_sealed_present() {
     let dir = TempDir::new().unwrap();
-    // Threshold admits one ~entry but rotates on the next, so a sealed
-    // segment forms while the trailing record stays in a fresh active.
-    let set = SegmentSet::open(dir.path().to_path_buf(), 100)
+    // Threshold admits one frame but rotates on the next, so a sealed segment
+    // forms while the trailing record stays in a fresh active. Both ends come
+    // from the REAL frame size — `[u32 len LE][payload][u32 crc32 LE]` is the
+    // encoder payload plus 8 bytes — because the rotated-on boundary is
+    // `bytes_written >= max_bytes`: two frames must reach it, one must not.
+    let frame_len = entry(0, 0).encode().unwrap().len() as u64 + 8;
+    let max_bytes = frame_len * 2 - 1;
+    let set = SegmentSet::open(dir.path().to_path_buf(), max_bytes)
         .await
         .unwrap();
-
-    // Probe one frame's size to confirm the threshold straddles a single
-    // record (so the active tail genuinely holds an un-rotated record).
-    let probe_len = entry(0, 0).encode().unwrap().len() as u64 + 8;
     assert!(
-        probe_len < 100 && probe_len * 2 >= 100,
-        "test threshold assumption broke: frame={probe_len}"
+        frame_len < max_bytes && frame_len * 2 > max_bytes,
+        "test threshold assumption broke: frame={frame_len}, max_bytes={max_bytes}"
     );
 
     for k in 1..=3u64 {
@@ -193,7 +194,8 @@ async fn truncate_keeps_active_with_sealed_present() {
             .await
             .unwrap();
     }
-    // After 3 appends at threshold 100: records 1+2 sealed, record 3 active.
+    // After 3 appends the first two frames crossed the threshold: records 1+2
+    // are sealed, record 3 is the active tail.
     assert!(
         seg_file_count(dir.path()) >= 2,
         "expected a sealed + active split"
@@ -398,23 +400,24 @@ fn active_seg_path(dir: &std::path::Path) -> std::path::PathBuf {
 #[tokio::test]
 async fn torn_tail_only_on_active_sealed_intact() {
     let dir = TempDir::new().unwrap();
-    // Cap 100 straddles a single frame (one record does NOT cross it, two do),
-    // so records seal in pairs and the LAST record stays in a non-empty active
-    // segment — the torn frame then coexists with a genuine valid record in
-    // active, the realistic crash shape.
-    let set = SegmentSet::open(dir.path().to_path_buf(), 100)
+    // The cap must straddle a single frame (one record does NOT cross it, two
+    // do), so records seal in pairs and the LAST record stays in a non-empty
+    // active segment — the torn frame then coexists with a genuine valid record
+    // in active, the realistic crash shape. Both ends come from the REAL frame
+    // size (`[u32 len LE][payload][u32 crc32 LE]` = encoder payload + 8) and the
+    // rotate-on boundary `bytes_written >= max_bytes` (same derivation as
+    // `truncate_keeps_active_with_sealed_present`).
+    let frame_len = entry(0, 0).encode().unwrap().len() as u64 + 8;
+    let max_bytes = frame_len * 2 - 1;
+    let set = SegmentSet::open(dir.path().to_path_buf(), max_bytes)
         .await
         .unwrap();
-
-    // Confirm the cap straddles one frame (same assumption as
-    // `truncate_keeps_active_with_sealed_present`).
-    let probe_len = entry(0, 0).encode().unwrap().len() as u64 + 8;
     assert!(
-        probe_len < 100 && probe_len * 2 >= 100,
-        "test threshold assumption broke: frame={probe_len}"
+        frame_len < max_bytes && frame_len * 2 > max_bytes,
+        "test threshold assumption broke: frame={frame_len}, max_bytes={max_bytes}"
     );
 
-    // 7 strictly-versioned records: with the cap-100 pairing, records 1..=6 seal
+    // 7 strictly-versioned records: with that pairing, records 1..=6 seal
     // (3 sealed segments) and record 7 (v=70) lives in the active segment.
     let entries: Vec<WalEntryV2> = (1..=7u64).map(|i| entry(i, i * 10)).collect();
     for e in &entries {
@@ -459,7 +462,7 @@ async fn torn_tail_only_on_active_sealed_intact() {
 
     // Reopen and replay: the torn tail in active is discarded, but EVERY sealed
     // record AND the valid active record (v=70) survive. Zero errors.
-    let reopened = SegmentSet::open(dir.path().to_path_buf(), 100)
+    let reopened = SegmentSet::open(dir.path().to_path_buf(), max_bytes)
         .await
         .unwrap();
     let replayed = reopened.replay().await.unwrap();

@@ -16,6 +16,7 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::alter_subscription;
 use shamir_query_builder::ddl::{drop_subscription, subscription};
+use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::repl::ReplResponse;
 
 use crate::replication::error::ReplError;
@@ -186,7 +187,8 @@ async fn legacy_bookmark_gate_refusal_marks_typed_terminal() {
 
     let events = single_insert_event();
     let source = Arc::new(PartialSource {
-        events: rmp_serde::to_vec_named(&events).unwrap(),
+        events: wire_encode(&crate::replication::follower_loop::test_support::wire_events(&events))
+            .unwrap(),
         pulls: AtomicUsize::new(0),
     });
     let shared = source.clone();
@@ -287,7 +289,8 @@ async fn initial_pipeline_trip_marks_terminal_then_resume_refused_at_admission()
 
     let events = single_insert_event();
     let source = Arc::new(SeedingSource {
-        events: rmp_serde::to_vec_named(&events).unwrap(),
+        events: wire_encode(&crate::replication::follower_loop::test_support::wire_events(&events))
+            .unwrap(),
         pulls: AtomicUsize::new(0),
         follower: follower.clone(),
         seeded: AtomicBool::new(false),
@@ -379,7 +382,8 @@ async fn malformed_receipt_bytes_stop_supervisor_and_refuse_resume() {
 
     let events = single_insert_event();
     let source = Arc::new(PartialSource {
-        events: rmp_serde::to_vec_named(&events).unwrap(),
+        events: wire_encode(&crate::replication::follower_loop::test_support::wire_events(&events))
+            .unwrap(),
         pulls: AtomicUsize::new(0),
     });
     let shared = source.clone();
@@ -522,10 +526,7 @@ async fn replacement_generation_blocks_old_task_callback() {
             .expect("build drop subscription"),
     );
     follower
-        .execute(
-            "app",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("app", &b.try_build().expect("batch request encoding"))
         .await
         .expect("drop active subscription");
     assert_eq!(
@@ -542,10 +543,7 @@ async fn replacement_generation_blocks_old_task_callback() {
         subscription("sub_a", "tcp://leader:9000", "pub_a", "prof_a"),
     );
     follower
-        .execute(
-            "app",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("app", &b.try_build().expect("batch request encoding"))
         .await
         .expect("re-create subscription");
     let gen_after = sub_binding_generation(&follower, "sub_a")

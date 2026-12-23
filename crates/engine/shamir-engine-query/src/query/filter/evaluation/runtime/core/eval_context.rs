@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use shamir_funclib::scalar_resolver::ScalarResolver;
 use shamir_query_types::batch::{BatchLimits, VisibilityWait};
+use shamir_query_types::read::OpSlot;
 use shamir_tx::{CancelHandle, OVERLAY_ID_BASE};
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::common::TMap;
@@ -14,6 +15,7 @@ use crate::query::filter::caches::cond_cache::{new_local_cond_cache, CondCache, 
 use crate::query::filter::caches::field_path_cache::FieldPathCache;
 use crate::query::filter::caches::query_ref_cache::QueryRefCache;
 use crate::query::filter::read_budget::{ReadByteMeter, ReadVisibilityScope};
+use crate::query::filter::{Names, Producers};
 use crate::query::read::QueryResult;
 
 /// Context passed to filter callbacks during evaluation.
@@ -39,7 +41,7 @@ use crate::query::read::QueryResult;
 /// `params` is the injected sub-batch parameter scope — populated when
 /// this context belongs to a nested `BatchOp::Batch` execution. At the
 /// top level it is an empty shared map (zero allocation on the common
-/// path). Used to resolve `FilterValue::Param { name }` references.
+/// path). Used to resolve `FilterValue::Param { slot }` references.
 pub struct FilterContext<'a> {
     pub(crate) read_visibility_budget: Option<Duration>,
     pub(crate) read_visibility_scope: Option<&'a dyn ReadVisibilityScope>,
@@ -50,17 +52,43 @@ pub struct FilterContext<'a> {
     /// `pub` field would let read-view holders mutate through it.
     /// shamir-engine reads it only through `predicate_to_index_range_in_ctx`; no accessor by design.
     pub(crate) interner: &'a Interner,
+    /// Dictionary of the PRODUCER repo referenced by `$query` results, when
+    /// it differs from the consumer interner above. Document refs resolve
+    /// their `FieldId` map keys through the producer dictionary (the IDs
+    /// belong to the producer's scope, §C); the string-keyed presentation map
+    /// keyed by equal registered spellings is the validated destination
+    /// mapping. `None` (default) means producer == consumer; the batch
+    /// executor injects the producing repo's interner via
+    /// [`with_producer_interner`](Self::with_producer_interner).
+    pub producer_interner: Option<&'a Interner>,
+    /// Dictionaries of the repositories that produced `resolved_refs`, by
+    /// operation slot; consulted before `producer_interner`.
+    pub(crate) producers: Option<Arc<Producers>>,
     /// O(1) reverse resolver snapshot for this transaction's overlay names.
     pub(crate) interner_overlay: Option<Arc<shamir_collections::TFxMap<u64, String>>>,
     pub interner_overlay_ids: Option<Arc<shamir_collections::TFxMap<String, u64>>>,
-    pub resolved_refs: &'a TMap<String, QueryResult>,
+    /// Resolved batch query results, keyed by the referenced operation slot
+    /// (`RefStep.op`). Query references are slot-native: there is no alias
+    /// spelling anywhere on this path. Typed `OpSlot` key — callers pass
+    /// their slot-keyed results map directly, no re-keying clone.
+    pub resolved_refs: &'a TMap<OpSlot, QueryResult>,
+    /// Derived output-column labels, keyed by output slot (`OutputSlot::get()`).
+    /// Populated by projection build (SELECT/GROUP BY item ordinals) so HAVING
+    /// and ORDER BY can resolve a visible output slot. WHERE never sees slots:
+    /// this map stays empty there and `FieldTarget::Output` resolves to absent.
+    pub output_keys: &'a TMap<u64, String>,
     /// Scalar function resolver for `FnCall` dispatch. Defaults to
     /// built-ins only ([`ScalarResolver::builtins_only`]); a per-DB
     /// resolver with user scalars is injected via [`with_scalars`](Self::with_scalars).
     pub scalars: ScalarResolver,
-    /// Injected sub-batch parameters (`$param` bindings). Empty at the
-    /// top level; populated by the recursive sub-batch executor (P3).
-    pub params: &'a TMap<String, QueryValue>,
+    /// Injected sub-batch parameters (`$param` bindings), keyed by binding
+    /// slot (`BindingSlot::get()`). Empty at the top level; populated by the
+    /// recursive sub-batch executor (P3).
+    pub params: &'a TMap<u64, QueryValue>,
+    /// Per-row output-slot values used by HAVING evaluation: the projected
+    /// group row's slot → resolved value. Empty outside HAVING; filled per
+    /// row by the grouped executor via [`with_slot_values`](Self::with_slot_values).
+    pub slot_values: &'a TMap<u64, QueryValue>,
     /// Optional condition cache. Keys are content-derived to remain valid
     /// across independently allocated equivalent filters and cache lifetimes.
     pub cond_cache: Option<&'a CondCache>,
@@ -114,8 +142,20 @@ pub struct FilterContext<'a> {
 
 /// A permanently empty params map, shared across all top-level contexts
 /// so `FilterContext::new` never allocates.
-fn empty_params() -> &'static TMap<String, QueryValue> {
-    static EMPTY: OnceLock<TMap<String, QueryValue>> = OnceLock::new();
+fn empty_params() -> &'static TMap<u64, QueryValue> {
+    static EMPTY: OnceLock<TMap<u64, QueryValue>> = OnceLock::new();
+    EMPTY.get_or_init(shamir_types::types::common::new_map)
+}
+
+/// A permanently empty output-key map (`WHERE` sees no output slots).
+fn empty_output_keys() -> &'static TMap<u64, String> {
+    static EMPTY: OnceLock<TMap<u64, String>> = OnceLock::new();
+    EMPTY.get_or_init(shamir_types::types::common::new_map)
+}
+
+/// A permanently empty per-row slot-value map (non-HAVING evaluation).
+fn empty_slot_values() -> &'static TMap<u64, QueryValue> {
+    static EMPTY: OnceLock<TMap<u64, QueryValue>> = OnceLock::new();
     EMPTY.get_or_init(shamir_types::types::common::new_map)
 }
 
@@ -126,6 +166,11 @@ fn builtins_only_resolver() -> ScalarResolver {
 }
 
 impl<'a> FilterContext<'a> {
+    /// Reverse overlay (id -> spelling) of the transaction-local interner.
+    pub fn interner_overlay_reverse(&self) -> Option<&shamir_collections::TFxMap<u64, String>> {
+        self.interner_overlay.as_deref()
+    }
+
     pub(crate) fn resolve_query_value(
         &self,
         value: &shamir_types::types::value::InnerValue,
@@ -190,6 +235,8 @@ impl<'a> FilterContext<'a> {
         let mut cloned = Self::new(self.interner, self.resolved_refs)
             .with_scalars(self.scalars.clone())
             .with_params(self.params);
+        cloned.producer_interner = self.producer_interner;
+        cloned.producers = self.producers.clone();
         cloned.max_accumulator_bytes = self.max_accumulator_bytes;
         cloned.read_visibility_budget = self.read_visibility_budget;
         cloned.read_visibility_scope = self.read_visibility_scope;
@@ -207,23 +254,87 @@ impl<'a> FilterContext<'a> {
             .or_else(|| self.interner_overlay_ids.as_ref()?.get(name).copied())
     }
 
-    pub fn new(interner: &'a Interner, resolved_refs: &'a TMap<String, QueryResult>) -> Self {
+    pub fn new(interner: &'a Interner, resolved_refs: &'a TMap<OpSlot, QueryResult>) -> Self {
         Self {
             read_visibility_budget: Some(Duration::from_millis(5000)),
             read_visibility_scope: None,
             row_byte_meter: None,
             max_accumulator_bytes: None,
             interner,
+            producer_interner: None,
+            producers: None,
             interner_overlay: None,
             interner_overlay_ids: None,
             resolved_refs,
+            output_keys: empty_output_keys(),
             scalars: builtins_only_resolver(),
             params: empty_params(),
+            slot_values: empty_slot_values(),
             cond_cache: None,
             field_path_cache: None,
             query_ref_cache: None,
             local_cond_cache: new_local_cond_cache(),
         }
+    }
+
+    /// Builder: inject the PRODUCER repo's dictionary for `$query` document
+    /// resolution (see the `producer_interner` field doc).
+    pub fn with_producer_interner(mut self, interner: Option<&'a Interner>) -> Self {
+        self.producer_interner = interner;
+        self
+    }
+
+    /// Builder: inject the per-slot producer dictionaries.
+    pub fn with_producers(mut self, producers: Option<Arc<Producers>>) -> Self {
+        self.producers = producers;
+        self
+    }
+
+    /// The dictionaries the field ids of `op`'s result belong to.
+    pub fn ref_names(&self, op: &OpSlot) -> Names<'_> {
+        match self
+            .producers
+            .as_ref()
+            .and_then(|producers| producers.get(op))
+        {
+            Some(result) => result.names(),
+            None => Names::of(self.producer_interner.unwrap_or(self.interner)),
+        }
+    }
+
+    /// Builder: inject derived output-slot labels (SELECT/GROUP BY build).
+    pub fn with_output_keys(mut self, keys: &'a TMap<u64, String>) -> Self {
+        self.output_keys = keys;
+        self
+    }
+
+    /// Builder: inject per-row output-slot values (HAVING evaluation).
+    /// Returns a fresh context; callers rebuild per row from a base context.
+    pub fn with_slot_values(mut self, values: &'a TMap<u64, QueryValue>) -> Self {
+        self.slot_values = values;
+        self
+    }
+
+    /// Rebuild this context against one row's output-slot values (HAVING).
+    /// Cheap: every field is a borrow or an `Arc` clone. The returned
+    /// context borrows the row's slot-value map for the row's lifetime.
+    pub fn row_context<'s>(&'s self, values: &'s TMap<u64, QueryValue>) -> FilterContext<'s> {
+        let mut cloned = Self::new(self.interner, self.resolved_refs)
+            .with_scalars(self.scalars.clone())
+            .with_params(self.params)
+            .with_output_keys(self.output_keys)
+            .with_slot_values(values);
+        cloned.producer_interner = self.producer_interner;
+        cloned.producers = self.producers.clone();
+        cloned.max_accumulator_bytes = self.max_accumulator_bytes;
+        cloned.read_visibility_budget = self.read_visibility_budget;
+        cloned.read_visibility_scope = self.read_visibility_scope;
+        cloned.row_byte_meter = self.row_byte_meter;
+        cloned.cond_cache = self.cond_cache;
+        cloned.field_path_cache = self.field_path_cache;
+        cloned.query_ref_cache = self.query_ref_cache;
+        cloned.local_cond_cache = new_local_cond_cache();
+        cloned
     }
 
     pub fn with_row_byte_meter(mut self, meter: Option<&'a dyn ReadByteMeter>) -> Self {
@@ -280,8 +391,9 @@ impl<'a> FilterContext<'a> {
         self
     }
 
-    /// Builder: inject sub-batch params for `$param` resolution.
-    pub fn with_params(mut self, params: &'a TMap<String, QueryValue>) -> Self {
+    /// Builder: inject sub-batch params for `$param` resolution (keyed by
+    /// `BindingSlot::get()`).
+    pub fn with_params(mut self, params: &'a TMap<u64, QueryValue>) -> Self {
         self.params = params;
         self
     }

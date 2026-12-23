@@ -5,18 +5,32 @@ use std::sync::Arc;
 use shamir_query_types::batch::tree_visitor::BatchTreeVisitor;
 use shamir_query_types::batch::{BatchOp, ExecPolicy};
 use shamir_tx::CancelHandle;
+use shamir_types::core::own_frame::on_heap;
 
-use crate::access::Actor;
+use crate::access::{Action, Actor, ResourcePath};
 use crate::query::batch::{execute_batch, BatchError, BatchRequest, BatchResponse};
 use crate::shamir_db::ports::RepoAdminObserver;
 
 use super::super::shamir_db::ShamirDb;
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::ambient_interner::attach_interner_delta;
 use super::db_tx::tx_read_quarantine_refusal_for_request;
 use super::function_invoker::ShamirFunctionInvoker;
 use super::quarantine_cache::QuarantineSnapshot;
+use super::scope_pin::{NamePins, PinnedRepos};
 use super::table_resolver::DbTableResolver;
+
+/// Per-request admin execution options (S8): the server-owned resource
+/// policy, the optional repo-durability observer and the optional cancellation
+/// handle travel as ONE small immutable value, so the network entry points
+/// stay within the argument budget.
+pub struct AdminExecOptions {
+    /// The server-owned resource policy.
+    pub policy: ExecPolicy,
+    /// Successful-repo-durability observer (audit).
+    pub repo_admin_observer: Option<Arc<dyn RepoAdminObserver>>,
+    /// Disconnect/cancellation handle.
+    pub cancel: Option<Arc<CancelHandle>>,
+}
 
 impl ShamirDb {
     /// Execute a batch request against a specific database.
@@ -72,14 +86,16 @@ impl ShamirDb {
         policy: ExecPolicy,
         repo_admin_observer: Option<std::sync::Arc<dyn RepoAdminObserver>>,
     ) -> Result<BatchResponse, BatchError> {
-        Box::pin(self.execute_with_policy_and_repo_observer_and_cancel(
-            actor,
-            db_name,
-            request,
-            policy,
-            repo_admin_observer,
-            None,
-        ))
+        on_heap(|| {
+            self.execute_with_policy_and_repo_observer_and_cancel(
+                actor,
+                db_name,
+                request,
+                policy,
+                repo_admin_observer,
+                None,
+            )
+        })
         .await
     }
 
@@ -93,27 +109,32 @@ impl ShamirDb {
         repo_admin_observer: Option<Arc<dyn RepoAdminObserver>>,
         cancel: Option<Arc<CancelHandle>>,
     ) -> Result<BatchResponse, BatchError> {
-        let auth = self
-            .authorize_batch(request, actor, db_name)
-            .await?
-            .with_policy(policy)
-            .with_cancel_handle(cancel);
-        let ambient_actor = auth.actor().clone();
-        let mut authorized_interner_repos = Vec::new();
-        for repo_name in request.interner_epochs.keys() {
-            // Boxed: keeps this rarely-taken await out of the batch future's inline state.
-            if Box::pin(self.authorize_access(
-                &ambient_actor,
-                &crate::access::ResourcePath::store(db_name, repo_name),
-                crate::access::Action::Read,
-            ))
-            .await
-            .is_ok()
-            {
-                authorized_interner_repos.push(repo_name.clone());
-            }
-        }
+        let options = AdminExecOptions {
+            policy,
+            repo_admin_observer,
+            cancel,
+        };
+        on_heap(|| self.execute_with_admin_options(actor, db_name, request, options)).await
+    }
 
+    /// Execute with per-request [`AdminExecOptions`] (the network entry).
+    pub async fn execute_with_admin_options(
+        &self,
+        actor: Actor,
+        db_name: &str,
+        request: &BatchRequest,
+        options: AdminExecOptions,
+    ) -> Result<BatchResponse, BatchError> {
+        // The declared dictionaries are checked and pinned before anything
+        // else runs: every later resolution stays on these instances.
+        let pinned = PinnedRepos::bind(self.get_db(db_name).as_ref(), &request.scopes)?;
+        let names = NamePins::new(self, &actor, db_name, &pinned, request);
+        let observe = |path: &ResourcePath, action: Action| names.capture(path, action);
+        let auth = self
+            .authorize_batch_observed(request, actor, db_name, &observe)
+            .await?
+            .with_policy(options.policy)
+            .with_cancel_handle(options.cancel);
         // S5c-X PR8b: ordinary READS of a quarantined (`resync_required`)
         // repo fail closed. Fast path is one `Relaxed` load (empty cache ⇒
         // no ops are touched, no allocation). Writes and admin ops are NOT
@@ -148,37 +169,31 @@ impl ShamirDb {
         let db = self.get_db(db_name).ok_or_else(|| BatchError::QueryError {
             alias: String::new(),
             message: format!("Database '{}' not found", db_name),
-            code: None,
+            code: Some("unknown_db".to_string()),
         })?;
 
         let resolver = DbTableResolver {
             db: db.clone(),
             validators: self.validators().clone(),
+            pinned: pinned.clone(),
+            names,
         };
         let admin = ShamirAdminExecutor {
             shamir: self.clone(),
             db_name: db_name.to_string(),
             actor: auth.actor().clone(),
-            repo_admin_observer,
+            repo_admin_observer: options.repo_admin_observer,
+            pinned: pinned.clone(),
+            claim: Default::default(),
         };
 
         let invoker = ShamirFunctionInvoker {
             shamir: self.clone(),
             db_name: db_name.to_string(),
+            pinned,
         };
-        let mut response = execute_batch(auth, &resolver, Some(&admin), Some(&invoker)).await?;
-
-        // Interner access has already been pre-authorized; deltas attach only
-        // after execution, so a denied repository cannot cause batch side effects.
-        if !request.interner_epochs.is_empty() {
-            Box::pin(attach_interner_delta(
-                &mut response,
-                &authorized_interner_repos,
-                request,
-                &db,
-            ))
-            .await;
-        }
+        let response =
+            on_heap(|| execute_batch(auth, &resolver, Some(&admin), Some(&invoker))).await?;
 
         Ok(response)
     }
@@ -206,7 +221,7 @@ pub(crate) fn quarantined_read_hit(
             .get(db_name)
             .and_then(|repos| repos.get(repo))
         {
-            return Some((visit.alias.to_string(), repo.clone(), reason.to_string()));
+            return Some((visit.op.0.to_string(), repo.clone(), reason.to_string()));
         }
     }
     None

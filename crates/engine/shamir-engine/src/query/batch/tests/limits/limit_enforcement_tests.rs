@@ -1,10 +1,14 @@
 //! W3 regressions: request/body limits may lower, but never raise root caps.
 
+use std::rc::Rc;
+
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
+use shamir_query_builder::query::Query;
 use shamir_query_builder::write::{doc, insert};
-use shamir_query_builder::Query;
 use shamir_query_types::batch::{BatchLimits, BatchRequest, ExecPolicy, LimitKind};
 use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::{FieldId, OpSlot};
 use shamir_types::access::Actor;
 
 use crate::query::batch::{
@@ -15,6 +19,14 @@ use crate::query::TableRef;
 use crate::repo::repo_types::BoxRepoFactory;
 use crate::repo::RepoInstance;
 use crate::table::{TableConfig, TableManager};
+
+/// Test dictionary scope for the fluent builders: every textual spelling
+/// used in this module is the seeded `name` column.
+fn scope() -> Rc<dyn FieldResolver> {
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("name", FieldId::new(1).unwrap()).unwrap();
+    Rc::new(dict)
+}
 
 struct Resolver {
     repo: RepoInstance,
@@ -71,7 +83,9 @@ fn reads(count: usize, limits: BatchLimits) -> BatchRequest {
     let mut batch = Batch::new();
     batch.limits(limits);
     for i in 0..count {
-        batch.query(format!("r{i}"), Query::from("users"));
+        batch
+            .try_query(format!("r{i}"), Query::from("users").with_scope(scope()))
+            .unwrap();
     }
     batch.build()
 }
@@ -108,10 +122,12 @@ async fn limit_enforcement_loop_rejects_before_first_iteration() {
         max_iterations: usize::MAX,
         ..BatchLimits::default()
     });
-    body.insert(
+    body.try_insert(
         "ins",
         insert("users").row(doc().set("name", "unexpected").unwrap()),
-    );
+        scope().as_ref(),
+    )
+    .unwrap();
     let mut batch = Batch::new();
     batch.limits(BatchLimits {
         max_iterations: 2,
@@ -120,19 +136,23 @@ async fn limit_enforcement_loop_rejects_before_first_iteration() {
     batch.for_each(
         "loop",
         FilterValue::Array(vec![1.into(), 2.into(), 3.into()]),
-        "row",
+        0,
         body.build(),
     );
     for mode in 0..3 {
-        assert_eq!(
-            run(&batch.build(), &resolver, ExecPolicy::EMBEDDED, mode)
-                .await
-                .unwrap_err(),
-            BatchError::TooManyIterations {
-                alias: "loop".into(),
-                actual: 3,
-                max: 2,
-            },
+        let error = run(&batch.build(), &resolver, ExecPolicy::EMBEDDED, mode)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BatchError::TooManyIterations {
+                    actual: 3,
+                    max: 2,
+                    ..
+                }
+            ),
+            "expected TooManyIterations{{actual:3,max:2}}, got {error:?}"
         );
     }
     let response = run(
@@ -144,7 +164,7 @@ async fn limit_enforcement_loop_rejects_before_first_iteration() {
     .await
     .unwrap();
     assert!(
-        response.results["r0"].records.is_empty(),
+        response.results[&OpSlot(0)].records.is_empty(),
         "no iteration may write",
     );
 }
@@ -164,7 +184,9 @@ async fn limit_enforcement_policy_page_size_boundary() {
     for mode in 0..3 {
         for limit in [11, 10] {
             let mut batch = Batch::new();
-            batch.query("r", Query::from("users").limit(limit));
+            batch
+                .try_query("r", Query::from("users").with_scope(scope()).limit(limit))
+                .unwrap();
             let result = run(&batch.build(), &resolver, policy.clone(), mode).await;
             if limit == 11 {
                 assert_eq!(
@@ -178,7 +200,7 @@ async fn limit_enforcement_policy_page_size_boundary() {
             } else {
                 let response = result.unwrap();
                 assert_eq!(response.results.len(), 1);
-                assert!(response.results["r"].records.is_empty());
+                assert!(response.results[&OpSlot(0)].records.is_empty());
             }
         }
     }
@@ -193,7 +215,9 @@ async fn limit_enforcement_offset_boundary() {
             max_offset: 7,
             ..BatchLimits::default()
         });
-        batch.query("r", Query::from("users").offset(8));
+        batch
+            .try_query("r", Query::from("users").with_scope(scope()).offset(8))
+            .unwrap();
         assert_eq!(
             run(&batch.build(), &resolver, ExecPolicy::EMBEDDED, mode)
                 .await
@@ -218,10 +242,11 @@ async fn limit_enforcement_nested_pagination_respects_lower_body_caps() {
                 max_page_size: 3,
                 ..BatchLimits::default()
             });
-            body.query("r", Query::from("users").limit(4));
+            body.try_query("r", Query::from("users").with_scope(scope()).limit(4))
+                .unwrap();
             let mut batch = Batch::new();
             if empty_loop {
-                batch.for_each("loop", FilterValue::Array(Vec::new()), "row", body.build());
+                batch.for_each("loop", FilterValue::Array(Vec::new()), 0, body.build());
             } else {
                 batch.sub_batch_no_bind("nested", body.build());
             }
@@ -243,13 +268,21 @@ async fn limit_enforcement_nested_pagination_respects_lower_body_caps() {
 async fn limit_enforcement_defaults_accept_existing_pagination_maxima() {
     let resolver = setup().await;
     let mut batch = Batch::new();
-    batch.query("r", Query::from("users").limit(100_000).offset(1_000_000));
+    batch
+        .try_query(
+            "r",
+            Query::from("users")
+                .with_scope(scope())
+                .limit(100_000)
+                .offset(1_000_000),
+        )
+        .unwrap();
     for mode in 0..3 {
         let response = run(&batch.build(), &resolver, ExecPolicy::EMBEDDED, mode)
             .await
             .unwrap();
         assert_eq!(response.results.len(), 1);
-        assert!(response.results["r"].records.is_empty());
+        assert!(response.results[&OpSlot(0)].records.is_empty());
     }
 }
 

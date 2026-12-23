@@ -12,6 +12,7 @@
 //! pins/seals of the previous run were released).
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,10 +20,11 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::{ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::write;
+use shamir_query_builder::write::doc;
+use shamir_query_types::read::{FieldId, ScopeTable};
 use shamir_test_diag::{try_install_global_tracing_ring, FlakeGuard};
-use shamir_types::types::common::new_map;
-use shamir_types::types::value::QueryValue;
 
 use crate::backup_online::metrics::backup_metrics_snapshot;
 use crate::backup_online::{
@@ -66,18 +68,22 @@ async fn fixture(root: &Path) -> (Arc<ShamirDb>, OnlineBackupRegistry) {
     )
     .await
     .expect("add_repo");
+    let (resolver, scope) = seed_scope(&db).await;
     let mut batch = Batch::new();
-    let mut row_a = new_map();
-    row_a.insert("n".to_string(), QueryValue::Int(1));
-    batch.op(
+    batch.scopes([scope]);
+    batch.insert(
         "ins_a",
-        write::Insert::with_repo("main", "rows").row(QueryValue::Map(row_a)),
+        write::Insert::with_repo("main", "rows")
+            .row(doc().set("n", 1).expect("field n"))
+            .build(resolver.as_ref())
+            .expect("ins_a builds"),
     );
-    let mut row_b = new_map();
-    row_b.insert("n".to_string(), QueryValue::Int(2));
-    batch.op(
+    batch.insert(
         "ins_b",
-        write::Insert::with_repo("main", "rows").row(QueryValue::Map(row_b)),
+        write::Insert::with_repo("main", "rows")
+            .row(doc().set("n", 2).expect("field n"))
+            .build(resolver.as_ref())
+            .expect("ins_b builds"),
     );
     db.execute("app", &batch.build())
         .await
@@ -335,12 +341,15 @@ async fn async_failure_then_second_start_succeeds_and_engine_stays_usable() {
     // fixture's db, not a new one), a fresh run passes the whole protocol
     // and reaches `Done` with a manifest that `verify_manifest` accepts.
     std::fs::remove_dir_all(root.join("manifest.json.tmp")).expect("remove blocker");
+    let (resolver, scope) = seed_scope(&db).await;
     let mut batch = Batch::new();
-    let mut row_c = new_map();
-    row_c.insert("n".to_string(), QueryValue::Int(3));
-    batch.op(
+    batch.scopes([scope]);
+    batch.insert(
         "ins_c",
-        write::Insert::with_repo("main", "rows").row(QueryValue::Map(row_c)),
+        write::Insert::with_repo("main", "rows")
+            .row(doc().set("n", 3).expect("field n"))
+            .build(resolver.as_ref())
+            .expect("ins_c builds"),
     );
     tokio::time::timeout(remaining(deadline), db.execute("app", &batch.build()))
         .await
@@ -759,12 +768,15 @@ async fn runner_panic_publishes_failed_idle_and_second_start_succeeds() {
 
     // The source is usable: a bounded write through the SAME engine (the
     // seal barrier's pause/gate RAII was released on the unwind).
+    let (resolver, scope) = seed_scope(&db).await;
     let mut batch = Batch::new();
-    let mut row = new_map();
-    row.insert("n".to_string(), QueryValue::Int(7));
-    batch.op(
+    batch.scopes([scope]);
+    batch.insert(
         "ins_after_panic",
-        write::Insert::with_repo("main", "rows").row(QueryValue::Map(row)),
+        write::Insert::with_repo("main", "rows")
+            .row(doc().set("n", 7).expect("field n"))
+            .build(resolver.as_ref())
+            .expect("ins_after_panic builds"),
     );
     tokio::time::timeout(remaining(deadline), db.execute("app", &batch.build()))
         .await
@@ -802,4 +814,64 @@ async fn runner_panic_publishes_failed_idle_and_second_start_succeeds() {
     );
     verify_manifest(&dest_dir).expect("second snapshot must verify");
     guard.note("second-run", "Done + verified after panic recovery");
+}
+
+/// Resolver + wire scope fence for `app/main` (field `n`), built the
+/// public way (see `cursor/get_record_tests.rs::repo_scope_named`): touch
+/// the field in the repo interner and mint the write-admission dictionary
+/// incarnation. Seed inserts must run in a batch carrying the scope.
+async fn seed_scope(db: &ShamirDb) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let instance = db
+        .get_db("app")
+        .expect("db exists")
+        .get_repo("main")
+        .expect("repo exists");
+    let permit = instance
+        .write_domain()
+        .admit()
+        .await
+        .expect("write admission");
+    let fence = instance
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = instance.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let key = interner.touch_ind("n").expect("interner touch").into_key();
+    let id = FieldId::new(key.id()).expect("interner issued a zero id");
+    let mut dict = LocalFieldDictionary::new();
+    dict.touch("n", id).expect("dictionary touch");
+    (
+        Rc::new(dict),
+        ScopeTable {
+            repo: "main".to_string(),
+            incarnation: fence.incarnation.to_vec(),
+        },
+    )
+}
+
+/// The count of repos created during a run compares file-backed repos with
+/// file-backed repos: an in-memory one that was there all along is not new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_in_memory_repository_is_not_counted_as_created_during_a_backup() {
+    let root_dir = tempfile::tempdir().expect("tempdir");
+    let to_dir = tempfile::tempdir().expect("tempdir");
+    let deadline = Instant::now() + OVERALL;
+    let (db, registry) = tokio::time::timeout(remaining(deadline), fixture(root_dir.path()))
+        .await
+        .expect("fixture within deadline");
+    db.add_repo("app", RepoConfig::new("cache", BoxRepoFactory::in_memory()))
+        .await
+        .expect("add in-memory repo");
+
+    registry.start(to_dir.path().to_path_buf()).expect("start");
+    assert!(
+        wait_until(|| !registry.status().running, deadline),
+        "the run must end on its own"
+    );
+
+    let status = registry.status();
+    assert_eq!(status.last_error, None);
+    assert_eq!(status.repos_in_snapshot, 1);
+    assert_eq!(status.repos_created_during, 0);
 }

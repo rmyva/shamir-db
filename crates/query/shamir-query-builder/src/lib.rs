@@ -28,10 +28,6 @@
 //! no query to construct at all — see that module's doc comment for the
 //! full rationale.
 //!
-//! `token_admin` is a second narrow exception: it prevents callers from
-//! hand-assembling API-token administration `DbRequest` variants, as forbidden
-//! by the builder-only rule.
-//!
 //! See `docs/dev-artifacts/roadmap/QUERY_BUILDER.md` for the full design.
 //!
 //! Modules are wired in here phase by phase as they land:
@@ -42,7 +38,7 @@
 //! - `write`    — Insert / Update / Upsert / Delete + the `Doc` value builder.
 //! - `batch`    — `Batch` + typed `Handle` dependency references.
 //! - `cursor`   — `DbRequest::{CreateCursor,FetchNext,CancelCursor}` constructors (FG-5a).
-//! - `admin`   — grouped top-level administration builders (former `token_admin`, kept alive as a re-export; a narrow `DbRequest`/`BatchOp` exception), including the R4b activity-view listing.
+//! - `admin`   — grouped top-level administration builders (a narrow `DbRequest`/`BatchOp` exception), including the R4b activity-view listing.
 //! - `response` — `BatchResponse` extraction helpers.
 //! - `macros`   — `doc!` / `vals!` declarative macros; `filter!` / `q!` DSL macros.
 
@@ -51,15 +47,18 @@
 #[cfg(test)]
 extern crate self as shamir_query_builder;
 
-#[cfg(test)]
-#[path = "batch/tests/op/allocation_counter.rs"]
-mod testing_alloc;
-
 pub mod batch;
 #[doc(hidden)]
 pub use shamir_collections;
 #[doc(hidden)]
 pub use shamir_query_types;
+/// Legacy `dict` module path — the implementation lives in
+/// `write::field_dictionary`; the old empty `src/dict.rs` is pending
+/// deletion by the orchestrator (layout: src folder limit).
+pub use write::field_dictionary as dict;
+// FK1-D §4: top-level re-export so the SDK (shamir-client) and SDK users
+// reach the delivered-dictionary scope without the `write::` prefix.
+pub use write::dict::repo_scope::{lower_with_touch_retry, DictionaryTouch, RepoDictionaryScope};
 
 pub mod ddl;
 #[macro_use]
@@ -73,15 +72,15 @@ mod read;
 pub use batch::visibility;
 pub use read::{cursor, filter, query, select, val};
 pub use wire::admin::{
-    cancel_cursor_admin, cancel_request, cancel_tx, list_activity, list_shape_stats,
-    reset_shape_stats,
+    cancel_cursor_admin, cancel_request, cancel_tx, kick_sessions, list_activity, list_shape_stats,
+    logout, reset_shape_stats, KickSessions,
 };
+pub use wire::auth_key;
 pub use wire::response;
 pub use wire::schema_migration::{
     application_schema_plan, application_schema_status, apply_application_schema_migration,
     SchemaMigration, SchemaMigrationSet,
 };
-pub use wire::token_admin;
 
 // Re-export the headline type for convenience.
 pub use query::{Conds, IntoSelectItem, Query};
@@ -146,12 +145,31 @@ pub use shamir_query_builder_macros as __macros;
 /// ```ignore
 /// use shamir_query_builder::{filter, val::*};
 ///
-/// let f = filter!(status == "active" && (role == "admin" || vip == true) && age > 18);
-/// let g = filter!(like(name, "Al%") && !is_null(email) && between(age, 18, 65));
+/// let f = filter!(sc(); status == "active" && (role == "admin" || vip == true) && age > 18);
+/// let g = filter!(sc(); like(name, "Al%") && !is_null(email) && between(age, 18, 65));
 /// ```
+/// Build a `Result<Filter, _>` from a natural boolean expression.
+///
+/// FK1: the first argument is the **dictionary scope** expression (anything
+/// deref-coercible to `&dyn FieldResolver`, e.g. `&dict` or an
+/// `Rc<dyn FieldResolver>`); every textual field spelling in the body is
+/// lowered through it. An unresolved spelling is a typed refusal (`?`) —
+/// use the macro only where a fallible result can propagate; builders never
+/// mint an ID.
 #[macro_export]
 macro_rules! filter {
-    ($($t:tt)*) => { $crate::__macros::__filter!($crate; $($t)*) };
+    ($scope:expr; $($t:tt)*) => {
+        // FK1: every scoped leaf in the lowered body carries a `?`, so the
+        // expansion must sit in a fallible context; the closure converts via
+        // `From<DictError>` and yields `Result<Filter, DictError>`.
+        (|| -> ::core::result::Result<
+            $crate::shamir_query_types::filter::Filter,
+            $crate::dict::DictError,
+        > {
+            let __built = $crate::__macros::__filter!($crate; $scope; $($t)*);
+            ::core::result::Result::Ok(__built)
+        })()
+    };
 }
 
 /// Build a query or write operation from a SQL-like DSL.
@@ -257,27 +275,37 @@ macro_rules! filter {
 /// use shamir_query_builder::{q, val::*};
 ///
 /// // Read
-/// let query = q!(from users where age > 18 select id, name order_by age desc limit 20);
+/// let query = q!(sc(); from users where age > 18 select id, name order_by age desc limit 20);
 ///
 /// // Insert
-/// let ins = q!(insert into users values { "name" => "Alice", "age" => 30 });
+/// let ins = q!(sc(); insert into users values { "name" => "Alice", "age" => 30 });
 ///
 /// // Update with complex where (F-13, #803: q!(update/delete/upsert ...)
 /// // now yields a Result, mirroring Update::build()/Delete::build()/
 /// // Upsert::build())
-/// let upd = q!(update users set { "tier" => "gold" } where total > 1000 && !is_null(email)).unwrap();
+/// let upd = q!(sc(); update users set { "tier" => "gold" } where total > 1000 && !is_null(email)).unwrap();
 ///
 /// // Delete with complex where
-/// let del = q!(delete from users where status == "deleted" && age < 18).unwrap();
+/// let del = q!(sc(); delete from users where status == "deleted" && age < 18).unwrap();
 ///
 /// // Upsert
-/// let ups = q!(upsert cache key { "id" => "k1" } value { "v" => 42 }).unwrap();
+/// let ups = q!(sc(); upsert cache key { "id" => "k1" } value { "v" => 42 }).unwrap();
 ///
 /// // Call stored procedure
-/// let res = q!(call my_proc(1, "hello"));
-/// let res = q!(call "reports/daily"(2024, "Q1"));
+/// let res = q!(sc(); call my_proc(1, "hello"));
+/// let res = q!(sc(); call "reports/daily"(2024, "Q1"));
 /// ```
+/// Build a query or write operation from a SQL-like DSL.
+///
+/// FK1: the first argument is the **dictionary scope** expression (an
+/// `Rc<dyn FieldResolver>`; textual field spellings lower through it, an
+/// unresolved spelling refuses). Read/insert/update/delete/upsert evaluate
+/// to `Result`s; call returns its DTO.
+///
+/// The results are bare wire values, so a scope that declares a repository is
+/// refused: use the builders with a `Batch::try_*` entry, or wrap the scope in
+/// [`dict::Detached`] and declare the repository yourself.
 #[macro_export]
 macro_rules! q {
-    ($($t:tt)*) => { $crate::__macros::__q!($crate; $($t)*) };
+    ($scope:expr; $($t:tt)*) => { $crate::__macros::__q!($crate; $scope; $($t)*) };
 }

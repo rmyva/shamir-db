@@ -1,12 +1,12 @@
-//! Round-trip tests for the `server_query_version` field added to
-//! [`WireAuthOk`] and [`WireResumeOk`].
+//! Round-trip tests for the `server_query_version` field (and the hint
+//! slots) of [`WireAuthOk`].
 //!
 //! Key backward-compat property: a payload produced by an *old* server
 //! (without `server_query_version`) must deserialise with the field
 //! defaulting to `0`, so new clients treat the connection as v1.
 
-use crate::client::transport::{WireAuthOk, WireResumeOk};
-use shamir_connect::common::wire::RotationInProgressWire;
+use crate::client::transport::WireAuthOk;
+use shamir_connect::common::wire::{RepoDictionarySnapshot, RotationInProgressWire};
 
 // ── WireAuthOk ────────────────────────────────────────────────────────────────
 
@@ -79,55 +79,6 @@ fn wire_auth_ok_old_payload_defaults_server_query_version_to_zero() {
     );
 }
 
-// ── WireResumeOk ─────────────────────────────────────────────────────────────
-
-/// Helper: old ResumeOk without `server_query_version`.
-#[derive(serde::Serialize)]
-struct OldServerResumeOk {
-    #[serde(with = "serde_bytes")]
-    session_id: Vec<u8>,
-    expires_at_ns: u64,
-}
-
-/// Helper: new ResumeOk with `server_query_version`.
-#[derive(serde::Serialize)]
-struct NewServerResumeOk {
-    #[serde(with = "serde_bytes")]
-    session_id: Vec<u8>,
-    expires_at_ns: u64,
-    server_query_version: u8,
-}
-
-#[test]
-fn wire_resume_ok_carries_server_query_version() {
-    let helper = NewServerResumeOk {
-        session_id: vec![0xAB; 32],
-        expires_at_ns: 999,
-        server_query_version: 2,
-    };
-    let bytes = rmp_serde::to_vec_named(&helper).expect("serialize NewServerResumeOk");
-    let ok: WireResumeOk = rmp_serde::from_slice(&bytes).expect("deserialize WireResumeOk");
-
-    assert_eq!(ok.server_query_version, 2);
-    assert_eq!(ok.expires_at_ns, 999);
-}
-
-#[test]
-fn wire_resume_ok_old_payload_defaults_server_query_version_to_zero() {
-    // Old server omits the field — client must read 0 (treat as v1).
-    let old = OldServerResumeOk {
-        session_id: vec![0xCD; 32],
-        expires_at_ns: 123,
-    };
-    let bytes = rmp_serde::to_vec_named(&old).expect("serialize OldServerResumeOk");
-    let ok: WireResumeOk = rmp_serde::from_slice(&bytes).expect("deserialize WireResumeOk");
-
-    assert_eq!(
-        ok.server_query_version, 0,
-        "absent server_query_version must default to 0"
-    );
-}
-
 #[test]
 fn rv_client_f20c09bf_auth_ok_hints_survive_wire_decode() {
     #[derive(serde::Serialize)]
@@ -147,6 +98,7 @@ fn rv_client_f20c09bf_auth_ok_hints_survive_wire_decode() {
         server_query_version: u8,
         rotation_in_progress: Option<RotationInProgressWire>,
         kdf_upgrade_required: Option<bool>,
+        dictionaries: Vec<RepoDictionarySnapshot>,
     }
 
     let expected = RotationInProgressWire {
@@ -168,6 +120,7 @@ fn rv_client_f20c09bf_auth_ok_hints_survive_wire_decode() {
         server_query_version: 2,
         rotation_in_progress: Some(invalid),
         kdf_upgrade_required: Some(false),
+        dictionaries: Vec::new(),
     })
     .expect("encode malformed rotation hint");
     let invalid_decoded: WireAuthOk =
@@ -189,6 +142,7 @@ fn rv_client_f20c09bf_auth_ok_hints_survive_wire_decode() {
         server_query_version: 2,
         rotation_in_progress: Some(expected.clone()),
         kdf_upgrade_required: Some(true),
+        dictionaries: Vec::new(),
     })
     .expect("encode auth_ok hints");
     let decoded: WireAuthOk = rmp_serde::from_slice(&encoded).expect("decode auth_ok hints");
@@ -208,10 +162,9 @@ fn rv_client_f20c09bf_auth_ok_hints_survive_wire_decode() {
 //
 // The committed msgpack bytes under crates/net/shamir-connect/test-vectors/ are
 // the same bytes the server tests decode through the production
-// `AuthOk` / `ResumeOkWire` DTOs (crates/server/shamir-server/src/tests/engine/
+// `AuthOk` DTO (crates/server/shamir-server/src/tests/engine/
 // auth_ok_hint_tests.rs). Here they are decoded through the production
-// client DTOs `WireAuthOk` / `WireResumeOk` to prove one wire shape serves
-// both sides.
+// client DTO `WireAuthOk` to prove one wire shape serves both sides.
 
 #[test]
 fn rv_server_8999f6b7_shared_fixtures_decode_production_client_dtos() {
@@ -224,8 +177,6 @@ fn rv_server_8999f6b7_shared_fixtures_decode_production_client_dtos() {
     assert_eq!(base.identity_sig, vec![3; 64]);
     assert_eq!(base.session_id, vec![4; 32]);
     assert_eq!(base.expires_at_ns, 7);
-    assert!(base.resumption_ticket.is_empty());
-    assert_eq!(base.resumption_expires_at_ns, 0);
     assert_eq!(base.server_query_version, 1);
     assert!(base.rotation_in_progress.is_none());
     assert_eq!(base.kdf_upgrade_required, None);
@@ -238,13 +189,4 @@ fn rv_server_8999f6b7_shared_fixtures_decode_production_client_dtos() {
     assert_eq!(hinted.server_query_version, 1);
     assert!(hinted.rotation_in_progress.is_none());
     assert_eq!(hinted.kdf_upgrade_required, Some(true));
-
-    let resume: WireResumeOk = rmp_serde::from_slice(include_bytes!(
-        "../../../../../net/shamir-connect/test-vectors/resume_ok.msgpack"
-    ))
-    .expect("decode shared resume fixture into production WireResumeOk");
-    assert_eq!(resume.session_id, vec![0xAB; 32]);
-    assert_eq!(resume.expires_at_ns, 99);
-    assert_eq!(resume.resumption_expires_at_ns, 0);
-    assert_eq!(resume.server_query_version, 2);
 }

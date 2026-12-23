@@ -5,8 +5,8 @@
 //! `crate::query::write::*` paths inside the engine resolve unchanged.
 
 pub use shamir_query_types::write::{
-    DeleteOp, InsertOp, InsertSelect, InsertedRecord, SetOp, UpdateOp, UpdateReturnMode,
-    UpdateSelect, WriteResult,
+    ConflictAction, DeleteOp, InsertConflict, InsertOp, InsertSelect, InsertedRecord, SetOp,
+    UpdateOp, UpdateReturnMode, UpdateSelect, WriteResult,
 };
 
 #[cfg(test)]

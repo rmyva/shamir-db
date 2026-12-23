@@ -10,7 +10,7 @@ use shamir_storage::types::{RecordKey, Store};
 use shamir_types::types::value::QueryValue;
 
 use crate::access::{Actor, ResourceMeta};
-use crate::shamir_db::shamir_db::SYSTEM_DB_NAME;
+use crate::shamir_db::shamir_db::{database_name_duplicate_refusal, database_name_refusal_rule};
 use crate::{DbError, DbResult, ShamirDb};
 
 use super::records_codec::decode_schema_records;
@@ -38,11 +38,23 @@ impl ShamirDb {
         #[cfg(not(feature = "fjall"))]
         let _ = image;
         receipt.validate()?;
-        // The reserved internal name must never become a user database, on
-        // this catalogue-writing path as on create and rename.
-        if db == SYSTEM_DB_NAME || receipt.source_db == SYSTEM_DB_NAME {
-            return Err(DbError::Validation(
-                "database name '__system__' is reserved".into(),
+        if let Some(rule) = database_name_refusal_rule(db) {
+            return Err(DbError::Validation(format!("database name '{db}' {rule}")));
+        }
+        if let Some(rule) = database_name_refusal_rule(&receipt.source_db) {
+            return Err(DbError::Validation(format!(
+                "database name '{}' {rule}",
+                receipt.source_db
+            )));
+        }
+        {
+            let _control = self.lock_replication_control().await;
+            self.finish_renames().await?;
+        }
+        // Its row would take over repositories left without a database.
+        if self.holds_database(db).await? {
+            return Err(DbError::Storage(
+                "destination database name is held by repositories without a database".into(),
             ));
         }
         // R1c-4 follow-up defect 2: refuse seed publication onto a database
@@ -73,6 +85,13 @@ impl ShamirDb {
             }
         }
         let databases = self.system_store.load_databases().await?;
+        if let Some(existing_name) = databases
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .find(|existing| *existing != db && existing.eq_ignore_ascii_case(db))
+        {
+            return Err(database_name_duplicate_refusal(existing_name));
+        }
         let database = databases
             .iter()
             .find(|row| row["name"].as_str() == Some(db));
@@ -221,11 +240,8 @@ impl ShamirDb {
                 &receipt.source_db,
                 &receipt.source_repo,
                 // S5c-X PR6b-3: the staged image is RAW Fjall — record the
-                // raw kind so the boot path re-attaches it UNBUFFERED via
-                // `factory_from_meta`. Kind `"fjall"` maps to the
-                // MemBuffer-wrapped factory, whose repos report
-                // `supports_atomic_batch() == false` and stall seeded
-                // followers on the admission capability check forever.
+                // raw kind so the boot path re-attaches it as it was made
+                // (unbuffered) via `factory_from_meta`.
                 "fjall_raw",
                 Some(path),
                 &meta,

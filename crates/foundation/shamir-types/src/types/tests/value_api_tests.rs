@@ -1,4 +1,5 @@
 use crate::types::common::{new_map, TMap};
+use crate::types::value::LegacyPrefixed;
 use crate::types::value::QueryValue;
 use crate::types::value_error::ValueError;
 
@@ -346,4 +347,96 @@ fn legacy_walked_prefix(path: &str) {
         walked.push_str(segment);
         std::hint::black_box(&walked);
     }
+}
+
+// ── strict MessagePack decoding ──────────────────────────────────────────────
+//
+// Wire-shape tests (documented exception): mutated bytes of the real
+// producer encoding pin the STRICT decode contract — trailing bytes and
+// duplicate map keys must be typed decode refusals, never accepted.
+
+/// One complete encoded value appended after the canonical encoding must be
+/// a typed decode refusal, never accepted with trailing bytes ignored.
+#[test]
+fn query_value_trailing_bytes_are_refused() {
+    let value = map(&[("stop", QueryValue::Bool(true))]);
+    let bytes = QueryValue::to_bytes(&value).expect("encode");
+    let trailer = QueryValue::to_bytes(&QueryValue::Null).expect("encode trailer");
+    let mut mutated = bytes.to_vec();
+    mutated.extend_from_slice(&trailer);
+    assert!(
+        QueryValue::from_bytes(&mutated).is_err(),
+        "trailing bytes after a complete value were accepted"
+    );
+    // Control: the unmutated encoding still decodes.
+    assert!(
+        QueryValue::from_bytes(&bytes).is_ok(),
+        "control: canonical encoding must keep decoding"
+    );
+}
+
+/// A duplicated root map member, built by bumping the real fixmap header
+/// and re-appending the producer-encoded pair, must be a typed decode
+/// refusal; duplicates must never silently collapse or override.
+#[test]
+fn query_value_duplicate_root_member_is_refused() {
+    let value = map(&[("a", QueryValue::Int(1)), ("b", QueryValue::Int(2))]);
+    let bytes = QueryValue::to_bytes(&value).expect("encode");
+    assert_eq!(bytes[0], 0x82, "producer map of 2 entries is a fixmap-2");
+    // The last member pair is the fixstr-keyed ("b", 2) pair; copy it.
+    let pair_start = bytes.len() - 3;
+    assert_eq!(bytes[pair_start], 0xa1, "member key is a fixstr-1");
+    assert_eq!(&bytes[pair_start + 1..pair_start + 2], b"b");
+    let mut mutated = bytes.to_vec();
+    mutated[0] = 0x83; // declare three members
+    let pair = bytes[pair_start..].to_vec();
+    mutated.extend_from_slice(&pair);
+    assert!(
+        QueryValue::from_bytes(&mutated).is_err(),
+        "duplicate root map member was accepted"
+    );
+    // Control: the two-member encoding still decodes.
+    assert!(
+        QueryValue::from_bytes(&bytes).is_ok(),
+        "control: canonical encoding must keep decoding"
+    );
+}
+
+/// The legacy prefixed boundary is strict too: bytes appended after the
+/// complete value are a typed decode refusal.
+#[test]
+fn legacy_prefixed_trailing_bytes_are_refused() {
+    let value = map(&[("i:count", QueryValue::Int(7))]);
+    let bytes = QueryValue::to_bytes(&value).expect("encode");
+    let mut mutated = bytes.to_vec();
+    mutated.push(0xc0); // complete standalone nil as trailing data
+    assert!(
+        LegacyPrefixed::from_bytes(&mutated).is_err(),
+        "legacy boundary accepted trailing bytes"
+    );
+    // Control: the unmutated encoding still decodes.
+    assert!(
+        LegacyPrefixed::from_bytes(&bytes).is_ok(),
+        "control: canonical encoding must keep decoding"
+    );
+}
+
+/// The legacy prefixed boundary refuses duplicate real keys: two distinct
+/// wire keys ("i:a", "u:a") whose typed prefixes strip to the same real
+/// key "a" are a duplicate member and a typed decode refusal.
+#[test]
+fn legacy_prefixed_duplicate_real_key_is_refused() {
+    let value = map(&[("i:a", QueryValue::Int(1)), ("u:a", QueryValue::Int(2))]);
+    let bytes = QueryValue::to_bytes(&value).expect("encode");
+    assert!(
+        LegacyPrefixed::from_bytes(&bytes).is_err(),
+        "legacy boundary accepted two members stripping to the same real key"
+    );
+    // Control: distinct real keys still decode.
+    let distinct = map(&[("i:a", QueryValue::Int(1)), ("u:b", QueryValue::Int(2))]);
+    let distinct_bytes = QueryValue::to_bytes(&distinct).expect("encode");
+    assert!(
+        LegacyPrefixed::from_bytes(&distinct_bytes).is_ok(),
+        "control: distinct real keys must keep decoding"
+    );
 }

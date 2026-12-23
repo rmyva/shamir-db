@@ -4,7 +4,6 @@
 //! survive a `ShamirDb` restart when the system store is durable, and that
 //! explicit `engine: "in_memory"` remains ephemeral even in a durable home.
 
-#[cfg(feature = "fjall")]
 use shamir_query_builder::batch::Batch;
 #[cfg(feature = "fjall")]
 use shamir_query_builder::ddl;
@@ -14,6 +13,12 @@ use shamir_query_builder::doc;
 use shamir_query_builder::write;
 #[cfg(feature = "fjall")]
 use shamir_query_builder::Query;
+#[cfg(feature = "fjall")]
+use shamir_query_types::read::OpSlot;
+
+#[cfg(feature = "fjall")]
+#[cfg(feature = "fjall")]
+use crate::shamir_db::dict_scope::field_scope;
 
 #[cfg(feature = "fjall")]
 use crate::shamir_db::SystemStoreConfig;
@@ -61,7 +66,7 @@ async fn boot_groups_tables_by_database_and_repository() {
                     .tables([table]),
             );
             shamir
-                .execute(db, &batch.to_request_via_msgpack().unwrap())
+                .execute(db, &batch.try_build().unwrap())
                 .await
                 .unwrap();
         }
@@ -90,25 +95,37 @@ async fn wire_created_repo_is_durable_across_reopen() {
         let mut b = Batch::new();
         b.id(1);
         b.create_repo("cr", ddl::create_repo("data").tables(["items"]));
-        let create = b.to_request_via_msgpack().expect("batch request encoding");
+        let create = b.try_build().expect("batch request encoding");
         let resp = shamir.execute("appdb", &create).await.unwrap();
+        // create_repo payload order: created_repo, created, existed
+        let shamir_query_types::read::QueryRecord::Result(
+            shamir_query_types::write::DVal::Array(vals),
+            None,
+        ) = &resp.results[&OpSlot(0)].records[0]
+        else {
+            panic!("expected admin result array");
+        };
         assert_eq!(
-            resp.results["cr"].records[0].get_value_str("created_repo"),
-            Some("data")
+            vals.first(),
+            Some(&shamir_query_types::write::DVal::String("data".to_owned()))
         );
 
         let mut b = Batch::new();
         b.id(2);
-        b.insert(
+        let rs = field_scope(&shamir, "appdb", "data", &["name", "qty"]).await;
+        b.scopes([rs.scope]);
+        b.try_insert(
             "ins",
             write::Insert::with_repo("data", "items").row(doc! {
                 "name" => "widget",
                 "qty" => 42,
             }),
-        );
-        let insert = b.to_request_via_msgpack().expect("batch request encoding");
+            &*rs.resolver,
+        )
+        .expect("fixture insert build");
+        let insert = b.try_build().expect("batch request encoding");
         let resp = shamir.execute("appdb", &insert).await.unwrap();
-        assert_eq!(resp.results["ins"].records.len(), 1);
+        assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
     }
 
     // === Session 2: reopen on the SAME meta path, read back ===
@@ -121,16 +138,22 @@ async fn wire_created_repo_is_durable_across_reopen() {
 
     let mut b = Batch::new();
     b.id(3);
-    b.query("r", Query::with_repo("data", "items"));
-    let read = b.to_request_via_msgpack().expect("batch request encoding");
+    let rs = field_scope(&shamir, "appdb", "data", &["name", "qty"]).await;
+    b.scopes([rs.scope]);
+    b.try_query(
+        "r",
+        Query::with_repo("data", "items").with_scope(std::rc::Rc::clone(&rs.resolver)),
+    )
+    .expect("fixture query build");
+    let read = b.try_build().expect("batch request encoding");
     let resp = shamir.execute("appdb", &read).await.unwrap();
-    let records = &resp.results["r"].records;
+    let records = &resp.results[&OpSlot(0)].records;
     assert_eq!(
         records.len(),
         1,
         "data must survive restart in a durable repo"
     );
-    let r0 = records[0].as_value();
+    let r0 = crate::shamir_db::dict_scope::served_row(&records[0], &*rs.resolver, &["name", "qty"]);
     assert_eq!(r0.get("name").and_then(|v| v.as_str()), Some("widget"));
     assert_eq!(r0.get("qty").and_then(|v| v.as_i64()), Some(42));
 }
@@ -159,20 +182,24 @@ async fn explicit_in_memory_repo_is_ephemeral() {
                 .engine("in_memory")
                 .tables(["tmp"]),
         );
-        let create = b.to_request_via_msgpack().expect("batch request encoding");
+        let create = b.try_build().expect("batch request encoding");
         shamir.execute("appdb", &create).await.unwrap();
 
         let mut b = Batch::new();
         b.id(2);
-        b.insert(
+        let rs = field_scope(&shamir, "appdb", "scratch", &["val"]).await;
+        b.scopes([rs.scope]);
+        b.try_insert(
             "ins",
             write::Insert::with_repo("scratch", "tmp").row(doc! {
                 "val" => "gone",
             }),
-        );
-        let insert = b.to_request_via_msgpack().expect("batch request encoding");
+            &*rs.resolver,
+        )
+        .expect("fixture insert build");
+        let insert = b.try_build().expect("batch request encoding");
         let resp = shamir.execute("appdb", &insert).await.unwrap();
-        assert_eq!(resp.results["ins"].records.len(), 1);
+        assert_eq!(resp.results[&OpSlot(0)].records.len(), 1);
     }
 
     // === Session 2: repo is re-attached (catalogue persisted), but data is gone ===
@@ -185,11 +212,17 @@ async fn explicit_in_memory_repo_is_ephemeral() {
 
     let mut b = Batch::new();
     b.id(3);
-    b.query("r", Query::with_repo("scratch", "tmp"));
-    let read = b.to_request_via_msgpack().expect("batch request encoding");
+    let rs = field_scope(&shamir, "appdb", "scratch", &["val"]).await;
+    b.scopes([rs.scope]);
+    b.try_query(
+        "r",
+        Query::with_repo("scratch", "tmp").with_scope(std::rc::Rc::clone(&rs.resolver)),
+    )
+    .expect("fixture query build");
+    let read = b.try_build().expect("batch request encoding");
     let resp = shamir.execute("appdb", &read).await.unwrap();
     assert_eq!(
-        resp.results["r"].records.len(),
+        resp.results[&OpSlot(0)].records.len(),
         0,
         "in_memory repo data must NOT survive restart"
     );
@@ -212,7 +245,7 @@ async fn durable_repo_file_mirrors_db_repo_tree() {
     let mut b = Batch::new();
     b.id(1);
     b.create_repo("cr", ddl::create_repo("data").tables(["items"]));
-    let create = b.to_request_via_msgpack().expect("batch request encoding");
+    let create = b.try_build().expect("batch request encoding");
     shamir.execute("appdb", &create).await.unwrap();
 
     let expected = dir.path().join("appdb").join("data");

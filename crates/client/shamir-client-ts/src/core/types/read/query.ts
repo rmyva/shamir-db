@@ -151,7 +151,7 @@ export type Pagination =
  * `{ version }` is exact and cheap; `{ timestamp }` (epoch-millis) is
  * resolved to a version by the engine.
  */
-export type At = { version: number } | { timestamp: number };
+export type At = { version: number | bigint } | { timestamp: number };
 
 /**
  * Temporal selector (`Temporal`, `#[serde(tag = "kind",

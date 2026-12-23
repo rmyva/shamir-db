@@ -79,6 +79,15 @@ class ConsumeTests(unittest.TestCase):
                          "--test shamir-server_other --test shamir-server_tests")
         self.assertNotIn("shamir-e2e", result["integration_filter"])
 
+    def test_live_lanes_follow_their_flag_and_the_pipeline_override(self):
+        for name, expected in (("live", True), ("pipeline", True), ("node", False), (None, False)):
+            with self.subTest(flag=name):
+                flags = {flag: flag == name for flag in filterset.FLAG_NAMES}
+                result = filterset.consume(matrix([row("shamir-lib", lib=True)], flags=flags), metadata())
+                self.assertEqual(result["run_live"], expected)
+                self.assertIn("run_live=%s" % str(expected).lower(),
+                              filterset.github_output(result).splitlines())
+
     def test_check_only_has_no_test_jobs_even_with_all_targets(self):
         result = filterset.consume(matrix([row("shamir-check", check_only=True)]), metadata())
         self.assertEqual(result["lib_args"], "")
@@ -147,6 +156,19 @@ class ConsumeTests(unittest.TestCase):
         data["workspace_members"] = [name for name in NAMES]
         with self.assertRaisesRegex(ValueError, "unknown workspace crate"):
             filterset.consume(matrix([row("external-pkg", lib=True)]), data)
+
+    def test_semver_runs_only_for_public_crates_or_the_pipeline(self):
+        data = metadata()
+        data["packages"].append({"id": "shamir-sdk", "name": "shamir-sdk",
+                                 "targets": [{"name": "shamir_sdk", "kind": ["lib"]}]})
+        private = matrix([row("shamir-lib", lib=True)])
+        self.assertFalse(filterset.consume(private, data)["run_semver"])
+        public = matrix([row("shamir-sdk", lib=True)])
+        result = {"matrix_data": public, **filterset.consume(public, data)}
+        self.assertTrue(result["run_semver"])
+        self.assertIn("run_semver=true", filterset.github_output(result).splitlines())
+        private["flags"]["pipeline"] = True
+        self.assertTrue(filterset.consume(private, data)["run_semver"])
 
     def test_github_output_is_canonical_and_complete(self):
         source = matrix([row("shamir-lib", lib=True)])
@@ -225,8 +247,9 @@ class PlanTests(unittest.TestCase):
         all_result = filterset.plan("workflow_dispatch", {"inputs": {"scope": "workspace"}},
                                     workspace_metadata, runner=never_run)
         self.assertEqual(all_result["args"], " ".join("-p " + name for name in sorted(NAMES)))
-        for key in ("run_pipeline", "run_engine", "run_ts", "run_node", "run_wasm32", "run_deny"):
+        for key in ("run_pipeline", "run_engine", "run_ts", "run_node", "run_wasm32", "run_deny", "run_live"):
             self.assertTrue(all_result[key])
+        self.assertFalse(result["run_live"])
 
     def test_dispatch_rejects_untrusted_and_unknown_crates(self):
         for name in ("shamir-lib;echo", "not-a-package"):

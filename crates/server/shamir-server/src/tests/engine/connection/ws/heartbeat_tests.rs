@@ -2,17 +2,140 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use shamir_connect::common::credential::HolderSigner;
+use shamir_connect::common::handle::SessionHandle;
+use shamir_connect::common::kdf_params::KdfParams;
+use shamir_connect::common::proof_envelope::{AuthenticatedRequestEnvelope, ProofRequestFrame};
+use shamir_connect::common::scram::DerivedKeys;
+use shamir_connect::common::time::UnixNanos;
+use shamir_connect::common::transcript::SessionBindingProfile;
+use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::server::family::snapshot::NewFamily;
+use shamir_connect::server::family::store::SessionFamilyStore;
+use shamir_connect::server::user_record::UserRecord;
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore};
 use tokio_tungstenite::tungstenite::{protocol::Role, Message};
 use tokio_tungstenite::WebSocketStream;
+use zeroize::Zeroizing;
 
+use crate::connection::ConnectionSession;
 use crate::framer::{Framer, TcpFramer, WsFramer};
 use crate::tests::engine::connection::handshake_e2e_tests::heartbeat_test_context;
-use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::{HandlerFuture, RequestHandler};
 use shamir_connect::server::session::{Session, SessionPermissions};
+
+/// Open one session family on the context's process-local store, insert the
+/// matching `Session` row keyed by the family's internal identity, and return
+/// the grant the tests need to sign request frames.
+struct FixtureGrant {
+    context: crate::connection::ConnectionContext,
+    session: Arc<ConnectionSession>,
+    handle: SessionHandle,
+    generation: u64,
+    generation_nonce: [u8; 32],
+    connection_nonce: [u8; 32],
+    holder: HolderSigner,
+    next_sequence: u64,
+}
+
+impl FixtureGrant {
+    /// Sign and encode one request frame with the next sequence number.
+    fn frame(&mut self, request_id: u32, body: Vec<u8>) -> Vec<u8> {
+        let envelope = AuthenticatedRequestEnvelope {
+            handle_digest: self.handle.digest(),
+            generation: self.generation,
+            connection_nonce: self.connection_nonce,
+            generation_nonce: self.generation_nonce,
+            sequence: self.next_sequence,
+            request_id: Some(request_id),
+            body,
+        };
+        self.next_sequence += 1;
+        ProofRequestFrame::sign(envelope, &self.holder)
+            .expect("sign request frame")
+            .to_msgpack()
+            .expect("encode request frame")
+    }
+}
+
+fn heartbeat_fixture(context: crate::connection::ConnectionContext) -> FixtureGrant {
+    let kdf = KdfParams {
+        memory_kb: 19_456,
+        time: 2,
+        parallelism: 1,
+        argon2_version: 0x13,
+    };
+    let derived =
+        DerivedKeys::derive(b"heartbeat-password", &[0x42u8; 16], &kdf).expect("derive scram keys");
+    let user_id = context
+        .user_dir
+        .insert_with_scope(
+            "heartbeat-test".to_string(),
+            UserRecord {
+                salt: [0x42u8; 16],
+                stored_key: derived.stored_key,
+                server_key: derived.server_key,
+                kdf_params: kdf,
+                tickets_invalid_before_ns: 0,
+            },
+            None,
+        )
+        .expect("insert fixture user");
+    let holder = HolderSigner::Mac(Zeroizing::new([0x5cu8; 32]));
+    let now = UnixNanos::try_now().expect("fixture clock").as_u64();
+    let family_store: Arc<SessionFamilyStore> = Arc::clone(&context.session.family_store);
+    let opened = family_store
+        .open_family(
+            NewFamily {
+                user_id,
+                // Empty credential id = SCRAM (password) family.
+                credential_id: String::new(),
+                credential_epoch: 0,
+                audience: "shamir-db".to_owned(),
+                origin: None,
+                binding: SessionBindingProfile::new(
+                    "tcp".to_owned(),
+                    TransportKind::WebSocket,
+                    BindingMode::TlsExporter,
+                    [0u8; 32],
+                ),
+                holder: holder.verifying(),
+            },
+            now,
+        )
+        .expect("open fixture session family");
+    let snapshot = family_store
+        .snapshot_for_handle(&opened.handle)
+        .expect("fixture family snapshot");
+    let sid = *snapshot.internal_identity.as_bytes();
+    context.session_store.insert(
+        sid,
+        Session::new(
+            user_id,
+            "heartbeat-test".into(),
+            SessionPermissions::from_roles(vec!["read_write".into()]),
+            TransportKind::WebSocket,
+            BindingMode::TlsExporter,
+            [0; 32],
+            now,
+        ),
+    );
+    FixtureGrant {
+        session: Arc::new(ConnectionSession::new(
+            opened.handle,
+            *snapshot.connection_nonce.as_bytes(),
+        )),
+        handle: opened.handle,
+        generation: snapshot.generation.as_u64(),
+        generation_nonce: *snapshot.generation_nonce.as_bytes(),
+        connection_nonce: *snapshot.connection_nonce.as_bytes(),
+        holder,
+        next_sequence: 0,
+        context,
+    }
+}
 
 /// Lets the spawned loop and its reader/writer tasks run to quiescence
 /// without advancing the paused clock.
@@ -106,15 +229,17 @@ async fn rv_transport_ws_a3b8161a_request_loop_ping_and_matched_pongs() {
     let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
     let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
     let (reader, writer) = WsFramer::new(server).split();
-    let mut context = Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
-        .ok()
-        .unwrap();
-    context.idle_timeout = Duration::from_secs(600);
+    let mut fixture = heartbeat_fixture(
+        Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
+            .ok()
+            .unwrap(),
+    );
+    fixture.context.idle_timeout = Duration::from_secs(600);
     let task = tokio::spawn(crate::connection::request_loop(
-        Arc::new(context),
+        Arc::new(fixture.context),
         reader,
         writer,
-        [0; 32],
+        fixture.session,
     ));
     settle().await;
     let mut now = 0;
@@ -140,15 +265,17 @@ async fn rv_transport_ws_a3b8161a_unanswered_ping_closes_4003() {
     let (server_io, mut client_io) = duplex(64 * 1024);
     let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
     let (reader, writer) = WsFramer::new(server).split();
-    let mut context = Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
-        .ok()
-        .unwrap();
-    context.idle_timeout = Duration::from_secs(600);
+    let mut fixture = heartbeat_fixture(
+        Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
+            .ok()
+            .unwrap(),
+    );
+    fixture.context.idle_timeout = Duration::from_secs(600);
     let task = tokio::spawn(crate::connection::request_loop(
-        Arc::new(context),
+        Arc::new(fixture.context),
         reader,
         writer,
-        [0; 32],
+        fixture.session,
     ));
     settle().await;
     tokio::time::advance(Duration::from_secs(30)).await;
@@ -170,11 +297,16 @@ async fn rv_transport_ws_a3b8161a_mismatched_pong_times_out() {
     let (server_io, mut client_io) = duplex(64 * 1024);
     let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
     let (reader, writer) = WsFramer::new(server).split();
+    let fixture = heartbeat_fixture(
+        Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
+            .ok()
+            .unwrap(),
+    );
     let task = tokio::spawn(crate::connection::request_loop(
-        heartbeat_test_context(Duration::from_secs(2)),
+        Arc::new(fixture.context),
         reader,
         writer,
-        [0; 32],
+        fixture.session,
     ));
     settle().await;
     tokio::time::advance(Duration::from_secs(30)).await;
@@ -204,15 +336,17 @@ async fn rv_transport_ws_a3b8161a_matched_pongs_do_not_reset_idle_timeout() {
     let (server_io, mut client_io) = duplex(64 * 1024);
     let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
     let (reader, writer) = WsFramer::new(server).split();
-    let mut context = Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
-        .ok()
-        .unwrap();
-    context.idle_timeout = Duration::from_secs(600);
+    let mut fixture = heartbeat_fixture(
+        Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
+            .ok()
+            .unwrap(),
+    );
+    fixture.context.idle_timeout = Duration::from_secs(600);
     let task = tokio::spawn(crate::connection::request_loop(
-        Arc::new(context),
+        Arc::new(fixture.context),
         reader,
         writer,
-        [0; 32],
+        fixture.session,
     ));
     settle().await;
     let mut now = 0u64;
@@ -281,37 +415,26 @@ async fn rv_transport_ws_a3b8161a_parked_reader_not_heartbeat_closed() {
     let (reader, writer) = WsFramer::new(server).split();
     let started = Arc::new(Notify::new());
     let release = Arc::new(Semaphore::new(0));
+    let mut fixture = heartbeat_fixture(
+        Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
+            .ok()
+            .unwrap(),
+    );
     let handler: Arc<dyn RequestHandler> = Arc::new(HeldHandler {
         started: started.clone(),
         release: release.clone(),
     });
-    let mut context = Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
-        .ok()
-        .unwrap();
-    context.handler = handler;
-    context.max_in_flight = 1;
-    context.idle_timeout = Duration::from_secs(600);
-    context.session_store.insert(
-        [0x42; 32],
-        Session::new(
-            [0x11; 16],
-            "heartbeat-test".into(),
-            SessionPermissions::from_roles(vec!["read_write".into()]),
-            TransportKind::WebSocket,
-            BindingMode::TlsExporter,
-            [0; 32],
-            1,
-        ),
-    );
+    fixture.context.handler = handler;
+    fixture.context.max_in_flight = 1;
+    fixture.context.idle_timeout = Duration::from_secs(600);
+    let request = fixture.frame(1, Vec::new());
     let task = tokio::spawn(crate::connection::request_loop(
-        Arc::new(context),
+        Arc::new(fixture.context),
         reader,
         writer,
-        [0; 32],
+        fixture.session,
     ));
-    let request =
-        shamir_connect::common::envelope::RequestEnvelope::new([0x42; 32], Some(1), Vec::new());
-    let payload = request.to_msgpack().unwrap();
+    let payload = request;
     client
         .send(Message::Binary(wire_frame(&payload).into()))
         .await
@@ -353,27 +476,18 @@ async fn rv_transport_ws_b8ed1366_matched_heartbeat_pong_exempt_during_request_l
     let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
     let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
     let (reader, writer) = WsFramer::new(server).split();
-    let mut context = Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
-        .ok()
-        .unwrap();
-    context.idle_timeout = Duration::from_secs(600);
-    context.session_store.insert(
-        [0x42; 32],
-        Session::new(
-            [0x11; 16],
-            "heartbeat-test".into(),
-            SessionPermissions::from_roles(vec!["read_write".into()]),
-            TransportKind::WebSocket,
-            BindingMode::TlsExporter,
-            [0; 32],
-            1,
-        ),
+    let mut fixture = heartbeat_fixture(
+        Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
+            .ok()
+            .unwrap(),
     );
+    fixture.context.idle_timeout = Duration::from_secs(600);
+    let request = fixture.frame(7, Vec::new());
     let task = tokio::spawn(crate::connection::request_loop(
-        Arc::new(context),
+        Arc::new(fixture.context),
         reader,
         writer,
-        [0; 32],
+        fixture.session,
     ));
     settle().await;
     tokio::time::advance(Duration::from_secs(30)).await;
@@ -384,12 +498,8 @@ async fn rv_transport_ws_b8ed1366_matched_heartbeat_pong_exempt_during_request_l
         client.send(Message::Ping(vec![0x5a].into())).await.unwrap();
     }
     settle().await;
-    let request =
-        shamir_connect::common::envelope::RequestEnvelope::new([0x42; 32], Some(7), Vec::new());
     client
-        .send(Message::Binary(
-            wire_frame(&request.to_msgpack().unwrap()).into(),
-        ))
+        .send(Message::Binary(wire_frame(&request).into()))
         .await
         .unwrap();
     settle().await;
@@ -461,15 +571,17 @@ async fn rv_transport_ws_b8ed1366_sixty_five_peer_pings_still_hit_control_budget
 async fn rv_transport_ws_a3b8161a_tcp_does_not_send_heartbeat() {
     let (stream, mut peer) = duplex(64);
     let (reader, writer) = TcpFramer::new(stream).split();
-    let mut context = Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
-        .ok()
-        .unwrap();
-    context.idle_timeout = Duration::from_secs(30);
+    let mut fixture = heartbeat_fixture(
+        Arc::try_unwrap(heartbeat_test_context(Duration::from_secs(2)))
+            .ok()
+            .unwrap(),
+    );
+    fixture.context.idle_timeout = Duration::from_secs(30);
     let task = tokio::spawn(crate::connection::request_loop(
-        Arc::new(context),
+        Arc::new(fixture.context),
         reader,
         writer,
-        [0; 32],
+        fixture.session,
     ));
     settle().await;
     tokio::time::advance(Duration::from_secs(30)).await;

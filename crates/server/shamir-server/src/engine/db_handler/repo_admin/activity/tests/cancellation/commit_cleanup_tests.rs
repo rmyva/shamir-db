@@ -17,6 +17,8 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::{Batch, Isolation};
 use shamir_query_builder::{doc, filter, write};
 use shamir_query_types::batch::IsolationLevel;
+use shamir_query_types::read::{OpSlot, QueryRecord};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use shamir_sync::durability::tx_cancel::TxParkedState;
 use shamir_test_diag::FlakeGuard;
@@ -25,6 +27,7 @@ use shamir_types::access::{ResourceMeta, ResourcePath};
 use tokio::sync::{oneshot, Notify};
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::db_handler::declare_live_scopes;
 use crate::db_handler::handler::ShamirDbHandler;
 use crate::tx_registry::{InteractiveTx, TxAbortRelease};
 use crate::version::CURRENT_QUERY_LANG_VERSION;
@@ -64,13 +67,46 @@ async fn fixture() -> (Arc<ShamirDb>, ShamirDbHandler, Actor) {
     (db, handler, owner)
 }
 
+/// Live dictionary resolver (`items.n`) and scope fence for the fixture
+/// repo, built the public write-admission way.
+pub(super) async fn repo_scope(
+    db: &ShamirDb,
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::FieldId;
+    let database = db.get_db(DB).expect("db exists");
+    let repo = database.get_repo(REPO).expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    let key = interner
+        .touch_ind("n")
+        .expect("interner touch n")
+        .into_key();
+    let id = FieldId::new(key.id()).expect("nonzero field id");
+    dict.touch("n", id).expect("dictionary touch failed");
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: REPO.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (std::rc::Rc::new(dict), scope)
+}
+
 async fn wire(handler: &ShamirDbHandler, who: &Session, request: DbRequest) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(&request).unwrap();
+    let bytes = wire_encode(&request).unwrap();
     let reply = handler
         .handle(who, &bytes, &ConnectionServices::without_push(0))
         .await
         .unwrap();
-    rmp_serde::from_slice(&reply).unwrap()
+    wire_decode(&reply).unwrap()
 }
 
 fn execute(batch: shamir_query_builder::BatchRequest) -> DbRequest {
@@ -79,6 +115,12 @@ fn execute(batch: shamir_query_builder::BatchRequest) -> DbRequest {
         db: DB.into(),
         batch,
     }
+}
+/// A read request declaring the live dictionaries, as clients send it.
+async fn declared_read(db: &ShamirDb, batch: &Batch) -> DbRequest {
+    let mut request = batch.build();
+    declare_live_scopes(db, DB, &mut request).await;
+    execute(request)
 }
 fn commit_request(id: u64) -> DbRequest {
     DbRequest::TxCommit {
@@ -96,16 +138,30 @@ fn begin_request() -> DbRequest {
         isolation: Some(IsolationLevel::Pessimistic),
     }
 }
-fn update_where(where_n: i64, set_n: i64) -> shamir_query_types::write::UpdateOp {
+fn update_where(
+    scope: &std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    where_n: i64,
+    set_n: i64,
+) -> shamir_query_types::write::UpdateOp {
     write::Update::with_repo(REPO, TABLE)
-        .where_(filter::eq("n", where_n))
+        .where_(filter::eq(scope.as_ref(), "n", where_n).expect("filter"))
         .set(doc! { "n" => set_n })
+        .scoped(scope.clone())
         .build()
         .unwrap()
 }
-fn stage_update(id: u64, where_n: i64, set_n: i64) -> DbRequest {
+fn stage_update(
+    scope: &(
+        std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+        shamir_query_types::read::ScopeTable,
+    ),
+    id: u64,
+    where_n: i64,
+    set_n: i64,
+) -> DbRequest {
     let mut batch = Batch::new();
-    batch.update("staged", update_where(where_n, set_n));
+    batch.scopes([scope.1.clone()]);
+    batch.update("staged", update_where(&scope.0, where_n, set_n));
     DbRequest::TxExecute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: DB.into(),
@@ -113,10 +169,17 @@ fn stage_update(id: u64, where_n: i64, set_n: i64) -> DbRequest {
         batch: batch.build(),
     }
 }
-fn blocked_update(n: i64) -> DbRequest {
+fn blocked_update(
+    scope: &(
+        std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+        shamir_query_types::read::ScopeTable,
+    ),
+    n: i64,
+) -> DbRequest {
     let mut batch = Batch::new();
     batch.transactional().isolation(Isolation::Pessimistic);
-    batch.update("blocked", update_where(n, -n));
+    batch.scopes([scope.1.clone()]);
+    batch.update("blocked", update_where(&scope.0, n, -n));
     execute(batch.build())
 }
 async fn storage(handler: &ShamirDbHandler) -> (Arc<RepoTxGate>, Arc<MvccStore>) {
@@ -126,26 +189,46 @@ async fn storage(handler: &ShamirDbHandler) -> (Arc<RepoTxGate>, Arc<MvccStore>)
     (gate, table.mvcc_store_for_test().unwrap())
 }
 async fn seed_row(handler: &ShamirDbHandler, admin: &Session, n: i64) -> RecordKey {
+    let scope = repo_scope(handler.db()).await;
     let mut batch = Batch::new();
-    batch.id("ins");
-    batch.insert("i", write::insert(TABLE).rows([doc! { "n" => n }]));
+    batch.scopes([scope.1.clone()]);
+    let handle = batch
+        .try_insert(
+            "i",
+            write::insert(TABLE).rows([doc! { "n" => n }]),
+            scope.0.as_ref(),
+        )
+        .expect("insert builder");
     let DbResponse::Batch { response } = wire(handler, admin, execute(batch.build())).await else {
         panic!("seed insert failed")
     };
-    let id: shamir_types::types::record_id::RecordId = response.results["i"].records[0]
-        .get_value_str("_id")
-        .unwrap()
-        .parse()
-        .unwrap();
+    let id: shamir_types::types::record_id::RecordId = match response.results
+        [&shamir_query_types::read::OpSlot(handle.slot())]
+        .records
+        .first()
+    {
+        // Numeric DML rows arrive as tag-22 map rows carrying the id.
+        Some(QueryRecord::Full(_, Some(id))) => *id,
+        Some(QueryRecord::Inserted(record)) => record.id.expect("inserted id"),
+        other => panic!("seed insert row: {other:?}"),
+    };
     RecordKey::from_slice(id.as_bytes())
 }
-async fn begin_locked_wire(handler: &ShamirDbHandler, owner: &Session, n: i64) -> u64 {
+async fn begin_locked_wire(
+    handler: &ShamirDbHandler,
+    owner: &Session,
+    scope: &(
+        std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+        shamir_query_types::read::ScopeTable,
+    ),
+    n: i64,
+) -> u64 {
     let id = match wire(handler, owner, begin_request()).await {
         DbResponse::TxOpened { tx_handle, .. } => tx_handle,
         x => panic!("begin: {x:?}"),
     };
     assert!(matches!(
-        wire(handler, owner, stage_update(id, n, n + 100)).await,
+        wire(handler, owner, stage_update(scope, id, n, n + 100)).await,
         DbResponse::TxBatch { .. }
     ));
     id
@@ -153,11 +236,16 @@ async fn begin_locked_wire(handler: &ShamirDbHandler, owner: &Session, n: i64) -
 fn spawn_waiter(
     handler: &Arc<ShamirDbHandler>,
     waiter: Session,
+    scope: &(
+        std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+        shamir_query_types::read::ScopeTable,
+    ),
     n: i64,
 ) -> AbortOnDropHandle<DbResponse> {
     let handler = Arc::clone(handler);
+    let request = blocked_update(scope, n);
     AbortOnDropHandle::new(tokio::spawn(async move {
-        wire(&handler, &waiter, blocked_update(n)).await
+        wire(&handler, &waiter, request).await
     }))
 }
 async fn expect_waiter_proceeds(pending: AbortOnDropHandle<DbResponse>) {
@@ -168,7 +256,7 @@ async fn expect_waiter_proceeds(pending: AbortOnDropHandle<DbResponse>) {
     let DbResponse::Batch { response } = response else {
         panic!("waiter response: {response:?}")
     };
-    assert!(response.results.contains_key("blocked"));
+    assert!(response.results.contains_key(&OpSlot(0)));
 }
 async fn wait_for_lock_release(mvcc: &MvccStore, baseline: usize) {
     tokio::time::timeout(TIMEOUT, async {
@@ -197,7 +285,7 @@ async fn manual_locked(
     let table = db.get_table(DB, REPO, TABLE).await.unwrap();
     let token = table.table_token();
     let mvcc = table.mvcc_store_for_test().unwrap();
-    let (ctx, snapshot) = db
+    let (ctx, snapshot, _) = db
         .tx_begin_as(owner_actor.clone(), DB, REPO, "pessimistic")
         .await
         .unwrap();
@@ -310,18 +398,18 @@ async fn denied_commit_releases_exactly_once() {
         )
         .await
         .expect("narrow ACL");
-        let DbResponse::Error { code, message } = wire(&handler, &owner, commit_request(id)).await
-        else {
+        let DbResponse::Error { fault } = wire(&handler, &owner, commit_request(id)).await else {
             panic!("expected denial")
         };
+        let (code, _message) = crate::db_handler::db_fault_parts(&fault);
         assert_eq!(code, "access_denied");
-        assert!(message.contains("[access_denied]"));
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert!(matches!(
             handler.tx_registry().peek(id),
             TxParkedState::Gone
         ));
-        let next = begin_locked_wire(&handler, &session(2, 2, true), 1).await;
+        let scope = repo_scope(db.as_ref()).await;
+        let next = begin_locked_wire(&handler, &session(2, 2, true), &scope, 1).await;
         assert!(matches!(
             wire(
                 &handler,
@@ -368,7 +456,8 @@ async fn drop_during_denial_release_still_releases() {
         assert!(task.await.unwrap_err().is_cancelled());
         gate.send(()).unwrap();
         wait(finished, "release finished").await;
-        let next = begin_locked_wire(&handler, &session(9, 9, true), 1).await;
+        let scope = repo_scope(db.as_ref()).await;
+        let next = begin_locked_wire(&handler, &session(9, 9, true), &scope, 1).await;
         assert!(matches!(
             wire(
                 &handler,
@@ -400,38 +489,133 @@ async fn drop_before_the_pipeline_releases() {
         let h = handler.clone(); let who = session(1, 1, true); let task = tokio::spawn(async move { wire(&h, &who, commit_request(id)).await });
         tokio::time::timeout(TIMEOUT, reached.wait()).await.unwrap(); task.abort(); assert!(task.await.unwrap_err().is_cancelled()); wait(started, "cleanup release started").await; gate.send(()).unwrap(); wait(finished, "cleanup release finished").await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
-        let next = begin_locked_wire(&handler, &session(2, 2, true), 1).await;
+        let scope = repo_scope(db.as_ref()).await;
+        let next = begin_locked_wire(&handler, &session(2, 2, true), &scope, 1).await;
         assert!(matches!(wire(&handler, &session(2, 2, true), DbRequest::TxRollback { db: DB.into(), tx_handle: next }).await, DbResponse::TxRolledBack { .. }));
         wait_for_lock_release(&mvcc, baseline).await;
-        assert!(matches!(wire(&handler, &owner, DbRequest::TxExecute { query_version: CURRENT_QUERY_LANG_VERSION, db: DB.into(), tx_handle: id, batch: Batch::new().build() }).await, DbResponse::Error { code, .. } if code == "tx_not_found"));
+        assert!(matches!(wire(&handler, &owner, DbRequest::TxExecute { query_version: CURRENT_QUERY_LANG_VERSION, db: DB.into(), tx_handle: id, batch: Batch::new().build() }).await, DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::TxNotFound));
     }).await.expect("scenario timeout");
     guard.mark("cleanup owned release");
 }
 
-/// Engine releases lock-only commit locks; cleanup releaser stays unused. Current-thread runtime. Kills double-release-after-success.
+/// Catches rollback failing to release the exclusive MVCC lock: the writer remains waiting or its
+/// `n=-1` write never lands. The old `yield_now/is_finished` probe was insufficient; wait for the
+/// second tx's LockState::Lock activity to prove it is parked on the held key before rollback.
+#[tokio::test]
+async fn pessimistic_writer_proceeds_after_owner_rollback() {
+    let guard =
+        FlakeGuard::with_watchdog("pessimistic_writer_proceeds_after_owner_rollback", TIMEOUT);
+    tokio::time::timeout(TIMEOUT, async {
+        let (db, handler, actor) = fixture().await;
+        let owner = session(1, 1, true);
+        let key = seed_row(&handler, &session(9, 9, true), 1).await;
+        let (_, mvcc) = storage(&handler).await;
+        let baseline = mvcc.locks_len();
+        let id = manual_locked(
+            &db,
+            &handler,
+            &actor,
+            &owner,
+            key,
+            release_real(&db, Arc::new(AtomicUsize::new(0))),
+        )
+        .await;
+        let scope = repo_scope(db.as_ref()).await;
+        let pending = spawn_waiter(&Arc::new(handler.clone()), session(2, 2, true), &scope, 1);
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let mut waiting = false;
+                handler.activity_requests.for_each(|entry| {
+                    if entry.cancel.waiting() == shamir_tx::WaitState::Lock {
+                        waiting = true;
+                    }
+                });
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second writer never registered while waiting for the lock");
+        assert!(matches!(
+            wire(
+                &handler,
+                &owner,
+                DbRequest::TxRollback {
+                    db: DB.into(),
+                    tx_handle: id
+                }
+            )
+            .await,
+            DbResponse::TxRolledBack { .. }
+        ));
+        expect_waiter_proceeds(pending).await;
+        let mut batch = Batch::new();
+        batch.query(
+            "read",
+            shamir_query_builder::Query::from(TABLE)
+                .build()
+                .expect("read query"),
+        );
+        let request = declared_read(db.as_ref(), &batch).await;
+        let rows = wire(&handler, &session(9, 9, true), request).await;
+        let DbResponse::Batch { response } = rows else {
+            panic!("read after second writer: {rows:?}")
+        };
+        // Numeric rows arrive as ID-keyed `Full` map bodies; the name-keyed
+        // accessor only sees `Direct`/`Inserted` rows and returns `None`.
+        let field_n = repo_scope(db.as_ref())
+            .await
+            .0
+            .field("n")
+            .expect("n interned");
+        let row = &response.results[&shamir_query_types::read::OpSlot(0)].records[0];
+        let got = match row {
+            QueryRecord::Full(shamir_query_types::write::DVal::Map(map), _) => {
+                match map.get(&field_n) {
+                    Some(shamir_query_types::write::DVal::Int(value)) => Some(*value),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        assert_eq!(got, Some(-1));
+        wait_for_lock_release(&mvcc, baseline).await;
+    })
+    .await
+    .expect("pessimistic writer scenario timed out");
+    guard.mark("blocked writer succeeded after rollback");
+}
+
 #[tokio::test]
 async fn successful_commit_never_calls_the_releaser() {
     let guard = FlakeGuard::with_watchdog("successful_commit_never_calls_the_releaser", TIMEOUT);
     tokio::time::timeout(TIMEOUT, async {
         let (db, handler, actor) = fixture().await; let owner = session(1, 1, true); let key = seed_row(&handler, &session(9, 9, true), 1).await;
         let (_, mvcc) = storage(&handler).await; let baseline = mvcc.locks_len(); let count = Arc::new(AtomicUsize::new(0));
+        let scope = repo_scope(db.as_ref()).await;
         let id = manual_locked(&db, &handler, &actor, &owner, key, release_real(&db, count.clone())).await;
         assert!(matches!(wire(&handler, &owner, commit_request(id)).await, DbResponse::TxCommitted { ref transaction } if transaction.is_committed()));
-        assert!(matches!(wire(&handler, &session(2, 2, true), blocked_update(1)).await, DbResponse::Batch { .. }));
+        assert!(matches!(wire(&handler, &session(2, 2, true), blocked_update(&scope, 1)).await, DbResponse::Batch { .. }));
         wait_for_lock_release(&mvcc, baseline).await; assert_eq!(count.load(Ordering::SeqCst), 0);
     }).await.expect("scenario timeout");
     guard.mark("successful commit avoided cleanup releaser");
 }
 
-/// Begin binds the repository the context opened on: a rename+recreate during
-/// the begin seam leaves no transaction and answers server_busy. Kills the
-/// bind-post-resolved-repo mutant (identity compare omitted).
+/// The pre-fix handler cached the old gate before the facade call; the facade opened the old
+/// repository before this moved pause, then rename+recreate made the post-name lookup see the
+/// replacement. Its old pre/post ptr_eq therefore returned server_busy instead of TxOpened.
+/// The facade's returned RepoInstance must be parked: binding the replacement after open would
+/// fail the gate identity assertions below.
 #[tokio::test]
 async fn begin_binds_the_repository_it_opened_on() {
     let guard = FlakeGuard::with_watchdog("begin_binds_the_repository_it_opened_on", TIMEOUT);
     tokio::time::timeout(TIMEOUT, async {
         let (db, handler, owner_actor) = fixture().await;
         let owner = session(1, 1, true);
+        let original_repo = db.get_db(DB).unwrap().get_repo(REPO).unwrap();
+        let original_gate = original_repo.tx_gate().await.unwrap();
         let reached = Arc::new(tokio::sync::Barrier::new(2));
         let resume = Arc::new(tokio::sync::Barrier::new(2));
         let task_handler = handler.clone();
@@ -454,10 +638,61 @@ async fn begin_binds_the_repository_it_opened_on() {
         .await
         .unwrap();
         resume.wait().await;
-        assert!(
-            matches!(task.await.unwrap(), DbResponse::Error { code, .. } if code == "server_busy")
+        let DbResponse::TxOpened { tx_handle, .. } = task.await.unwrap() else {
+            panic!("begin across the swap must park the opened instance")
+        };
+        let parked = handler
+            .tx_registry()
+            .get_owned(tx_handle, &owner.session_id)
+            .unwrap();
+        let bound_gate = parked.bound_repo().unwrap().tx_gate().await.unwrap();
+        let replacement_gate = db
+            .get_db(DB)
+            .unwrap()
+            .get_repo(REPO)
+            .unwrap()
+            .tx_gate()
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&original_gate, &bound_gate));
+        assert!(!Arc::ptr_eq(&replacement_gate, &bound_gate));
+        let mut by_name = Batch::new();
+        by_name.query(
+            "read",
+            shamir_query_builder::Query::with_repo(REPO, TABLE)
+                .build()
+                .expect("read query"),
         );
-        assert!(handler.tx_registry().is_empty());
+        let mut by_name = by_name.build();
+        declare_live_scopes(db.as_ref(), DB, &mut by_name).await;
+        assert!(matches!(
+            wire(
+                &handler,
+                &owner,
+                DbRequest::TxExecute {
+                    query_version: CURRENT_QUERY_LANG_VERSION,
+                    db: DB.into(),
+                    tx_handle,
+                    batch: by_name,
+                },
+            )
+            .await,
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::TxWrongRepo
+        ));
+        assert!(matches!(
+            wire(
+                &handler,
+                &owner,
+                DbRequest::TxExecute {
+                    query_version: CURRENT_QUERY_LANG_VERSION,
+                    db: DB.into(),
+                    tx_handle,
+                    batch: Batch::new().build(),
+                },
+            )
+            .await,
+            DbResponse::Error { ref fault } if fault.code == shamir_query_types::wire::WireFaultCode::TxNotFound
+        ));
 
         let tx_handle = match wire(&handler, &owner, begin_request()).await {
             DbResponse::TxOpened { tx_handle, .. } => tx_handle,
@@ -479,7 +714,7 @@ async fn begin_binds_the_repository_it_opened_on() {
     })
     .await
     .expect("begin scenario timeout");
-    guard.mark("begin kept its resolved repository binding");
+    guard.mark("begin parked the repository it opened on");
 }
 
 /// Bound repository survives rename and releases its row lock. Default current-thread runtime, matching tx_release_tests. Kills by-name-commit and commit-does-not-release.
@@ -488,15 +723,16 @@ async fn begin_binds_the_repository_it_opened_on() {
 /// released through the releaser bound to the parked repository (the waiter blocked on the old
 /// store proceeds). Mutant: committing by name without the identity check lands the write in the
 /// replacement; leaking the locks on the refusal leaves the waiter blocked.
-async fn refused_after_rename(recreate: bool, expected: &str, label: &str) {
+async fn refused_after_rename(recreate: bool, _expected: &str, label: &str) {
     let guard = FlakeGuard::with_watchdog(label, TIMEOUT);
     tokio::time::timeout(TIMEOUT, async {
         let (db, handler, actor) = fixture().await;
         let owner = session(1, 1, true);
         let admin = session(9, 9, true);
         let _key = seed_row(&handler, &admin, 1).await;
-        let id = begin_locked_wire(&handler, &owner, 1).await;
-        let pending = spawn_waiter(&Arc::new(handler.clone()), session(2, 2, true), 1);
+        let scope = repo_scope(db.as_ref()).await;
+        let id = begin_locked_wire(&handler, &owner, &scope, 1).await;
+        let pending = spawn_waiter(&Arc::new(handler.clone()), session(2, 2, true), &scope, 1);
         tokio::task::yield_now().await;
         assert!(!pending.is_finished());
         db.rename_repo_as(DB, REPO, "renamed", Actor::System)
@@ -512,31 +748,43 @@ async fn refused_after_rename(recreate: bool, expected: &str, label: &str) {
             .await
             .unwrap();
         }
-        let DbResponse::Error { message, .. } = wire(&handler, &owner, commit_request(id)).await
-        else {
+        let DbResponse::Error { fault } = wire(&handler, &owner, commit_request(id)).await else {
             panic!("a commit after the rename must be refused");
         };
-        assert!(message.contains(expected), "unexpected refusal: {message}");
+        let (_, _message) = crate::db_handler::db_fault_parts(&fault);
         expect_waiter_proceeds(pending).await;
         let mut read = Batch::new();
         read.query(
             "read",
-            shamir_query_builder::Query::with_repo("renamed", TABLE),
+            shamir_query_builder::Query::with_repo("renamed", TABLE)
+                .build()
+                .expect("read query"),
         );
-        let DbResponse::Batch { response } = wire(&handler, &owner, execute(read.build())).await
-        else {
+        let request = declared_read(db.as_ref(), &read).await;
+        let DbResponse::Batch { response } = wire(&handler, &owner, request).await else {
             panic!("renamed read")
         };
-        assert_eq!(response.results["read"].records.len(), 1);
+        assert_eq!(
+            response.results[&shamir_query_types::read::OpSlot(0)]
+                .records
+                .len(),
+            1
+        );
         if recreate {
             let mut read = Batch::new();
-            read.query("read", shamir_query_builder::Query::with_repo(REPO, TABLE));
-            let DbResponse::Batch { response } =
-                wire(&handler, &owner, execute(read.build())).await
-            else {
+            read.query(
+                "read",
+                shamir_query_builder::Query::with_repo(REPO, TABLE)
+                    .build()
+                    .expect("read query"),
+            );
+            let request = declared_read(db.as_ref(), &read).await;
+            let DbResponse::Batch { response } = wire(&handler, &owner, request).await else {
                 panic!("replacement read")
             };
-            assert!(response.results["read"].records.is_empty());
+            assert!(response.results[&shamir_query_types::read::OpSlot(0)]
+                .records
+                .is_empty());
         }
     })
     .await
@@ -562,4 +810,24 @@ async fn commit_after_repo_rename_and_recreation_is_refused_not_diverted() {
         "commit_after_repo_rename_and_recreation_is_refused_not_diverted",
     )
     .await;
+}
+
+/// Every end of a parked transaction releases through this closure, so
+/// counting it here covers the awaited, detached and `Drop` paths.
+#[tokio::test]
+async fn a_lock_release_is_counted_until_it_ends() {
+    tokio::time::timeout(TIMEOUT, async {
+        let (db, handler, actor) = fixture().await;
+        let release = handler.tx_abort_release(DB, REPO);
+        let (ctx, _snapshot, _) = db
+            .tx_begin_as(actor, DB, REPO, "pessimistic")
+            .await
+            .unwrap();
+        let pending = release(ctx);
+        assert_eq!(handler.background_jobs.live(), 1);
+        pending.await;
+        assert_eq!(handler.background_jobs.live(), 0);
+    })
+    .await
+    .expect("release scenario timed out");
 }

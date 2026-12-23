@@ -130,7 +130,9 @@ impl BatchOp {
             | BatchOp::CancelTx(_)
             | BatchOp::CancelCursorAdmin(_)
             | BatchOp::ListShapeStats(_)
-            | BatchOp::ResetShapeStats(_) => return None,
+            | BatchOp::ResetShapeStats(_)
+            | BatchOp::ListJournalHolds(_)
+            | BatchOp::CancelJournalHold(_) => return None,
         };
         let tref = self.table_ref()?;
         Some((
@@ -141,6 +143,37 @@ impl BatchOp {
                 table: tref.table.clone(),
             },
         ))
+    }
+
+    /// ADDITIONAL `(Action, ResourcePath)` requirements beyond
+    /// [`required_access`](Self::required_access) — the smallest additive
+    /// mechanism for ops that need MORE than their primary action (#2196).
+    ///
+    /// An `Insert` with `on_conflict` (atomic get-or-create) RETURNS the
+    /// existing row's contents when the unique key matches, so the caller
+    /// effectively READS records they may not have inserted. Authorization
+    /// must therefore require BOTH `Create` (from `required_access`, which
+    /// stays untouched so plain inserts keep today's semantics) and `Read`
+    /// (from this method, appended by `RequestMetadata::collect` /
+    /// `collect_required_access`). Never a downgrade: this only ADDS
+    /// requirements.
+    pub fn additional_required_access(&self, db: &str) -> Vec<(Action, ResourcePath)> {
+        match self {
+            BatchOp::Insert(i) if i.on_conflict.is_some() => {
+                let Some(tref) = self.table_ref() else {
+                    return Vec::new();
+                };
+                vec![(
+                    Action::Read,
+                    ResourcePath::Table {
+                        db: db.to_string(),
+                        store: tref.repo.clone(),
+                        table: tref.table.clone(),
+                    },
+                )]
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Returns the table reference for data operations, None for admin ops.
@@ -253,6 +286,8 @@ impl BatchOp {
                 | BatchOp::CancelCursorAdmin(_)
                 | BatchOp::ListShapeStats(_)
                 | BatchOp::ResetShapeStats(_)
+                | BatchOp::ListJournalHolds(_)
+                | BatchOp::CancelJournalHold(_)
         )
     }
 
@@ -315,6 +350,9 @@ impl BatchOp {
             // The reset destroys local statistics only, never stored data
             // (audited as an admin op, see the server handler).
             BatchOp::ResetShapeStats(_) => false,
+            // Journal holds are node-local operator state: a follower serving
+            // its own followers cancels their holds itself.
+            BatchOp::ListJournalHolds(_) | BatchOp::CancelJournalHold(_) => false,
             BatchOp::StartBackup(_) => true,
             BatchOp::CancelBackup(_) => true,
             // Application-schema migrations: the read-only status and plan

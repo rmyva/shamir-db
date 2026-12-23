@@ -26,7 +26,8 @@ use shamir_connect::common::scram::DerivedKeys;
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::{limits, BindingMode, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
-use shamir_connect::server::admin::UserDirectory;
+use shamir_connect::server::admin::{ActiveKeys, UserDirectory};
+use shamir_connect::server::changepw::ChangePwApply;
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::{dispatch_request_view, DispatchOutcome};
 use shamir_connect::server::session::{Session, SessionPermissions, SessionStore};
@@ -34,7 +35,8 @@ use shamir_connect::server::user_record::UserRecord;
 
 use shamir_db::ShamirDb;
 
-use shamir_query_types::wire::{ChangePasswordSecrets, DbRequest, DbResponse};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_types::wire::{ActiveKeysChoice, ChangePasswordSecrets, DbRequest, DbResponse};
 
 use zeroize::Zeroizing;
 
@@ -101,6 +103,7 @@ fn insert_session(
     user_id: [u8; 16],
     username: &str,
     sid_byte: u8,
+    opened_at_ns: u64,
 ) -> [u8; limits::SESSION_ID_BYTES] {
     let sid = [sid_byte; limits::SESSION_ID_BYTES];
     let session = Session::new(
@@ -110,7 +113,7 @@ fn insert_session(
         TransportKind::Tcp,
         BindingMode::TlsExporter,
         [0u8; 32],
-        1_000_000,
+        opened_at_ns,
     );
     store.insert(sid, session);
     sid
@@ -123,7 +126,7 @@ async fn dispatch(
     req: &DbRequest,
     tickets_invalid_before_ns: u64,
 ) -> DbResponse {
-    let envelope = RequestEnvelope::new(*sid, Some(1), rmp_serde::to_vec_named(req).unwrap());
+    let envelope = RequestEnvelope::new(*sid, Some(1), wire_encode(req).unwrap());
     let bytes = envelope.to_msgpack().unwrap();
     let view = RequestEnvelopeView::from_msgpack(&bytes).unwrap();
     let conn = ConnectionServices::without_push(0);
@@ -139,7 +142,7 @@ async fn dispatch(
     .expect("dispatch_request_view protocol-level ok");
 
     match outcome {
-        DispatchOutcome::Response(resp) => rmp_serde::from_slice(&resp.res).expect("decode resp"),
+        DispatchOutcome::Response(resp) => wire_decode(&resp.res).expect("decode numeric resp"),
         DispatchOutcome::Error(err) => panic!("expected Response, got dispatch error: {:?}", err),
     }
 }
@@ -165,7 +168,7 @@ async fn change_password_still_works_after_bootstrap_rotation() {
     // Standing in for the session a real client still holds immediately
     // after its first (token) login — rotation swaps the credential but
     // does not kill the session that just authenticated.
-    let sid_a = insert_session(&store, user_id, "admin", 0xA1);
+    let sid_a = insert_session(&store, user_id, "admin", 0xA1, 1_000_000);
 
     // Step 1: challenge — must echo the ROTATED salt.
     let client_nonce_cp = vec![0x33u8; 32];
@@ -227,12 +230,16 @@ async fn change_password_still_works_after_bootstrap_rotation() {
             new_salt: new_salt.to_vec(),
             new_stored_key: new_derived.stored_key.0.to_vec(),
             new_server_key: new_derived.server_key.to_vec(),
+            active_keys: ActiveKeysChoice::KeepActive,
         }),
         0,
     )
     .await;
     match verify_resp {
-        DbResponse::Error { code, .. } => assert_eq!(code, "auth_failed"),
+        DbResponse::Error { fault } => {
+            let (code, _) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "access_denied")
+        }
         other => panic!("expected auth_failed error, got {:?}", other),
     }
     assert_eq!(
@@ -249,22 +256,28 @@ async fn change_password_still_works_after_bootstrap_rotation() {
     let known_password = b"known-password-after-bootstrap-rotation";
     let known_salt: [u8; 16] = [0xCC; 16];
     let known_derived = DerivedKeys::derive(known_password, &known_salt, &kdf).unwrap();
+    let known = ChangePwApply {
+        salt: known_salt,
+        stored_key: known_derived.stored_key,
+        server_key: known_derived.server_key.clone(),
+        kdf_params: kdf,
+    };
     user_dir
-        .update_credentials(
-            "admin",
-            known_salt,
-            known_derived.stored_key,
-            *known_derived.server_key,
-            kdf,
-            now_ns,
-        )
+        .update_credentials("admin", known, ActiveKeys::Keep, now_ns)
         .expect("seed a known password to drive the accept path");
+    // A password write ends the sessions opened before it (only the rotation
+    // above spares one), so the owner logs in again.
+    assert!(
+        store.peek(&sid_a).is_none(),
+        "the password write ends the older session"
+    );
+    let sid_b = insert_session(&store, user_id, "admin", 0xB2, now_ns + 1);
 
     let client_nonce_cp2 = vec![0x44u8; 32];
     let challenge_resp2 = dispatch(
         &handler,
         &store,
-        &sid_a,
+        &sid_b,
         &DbRequest::ChangePasswordChallenge {
             client_nonce_cp: client_nonce_cp2.clone(),
         },
@@ -281,7 +294,7 @@ async fn change_password_still_works_after_bootstrap_rotation() {
     let client_nonce_arr2: [u8; 32] = client_nonce_cp2.try_into().unwrap();
     let auth_message_cp2 = build_auth_message_cp(ChangePwAuthMessageInputs {
         username: &NormalizedUsername::from_normalized_unchecked("admin".to_string()),
-        session_id: &sid_a,
+        session_id: &sid_b,
         client_nonce_cp: &client_nonce_arr2,
         server_nonce_cp: &server_nonce_arr2,
         salt: &known_salt,
@@ -301,12 +314,13 @@ async fn change_password_still_works_after_bootstrap_rotation() {
     let verify_resp2 = dispatch(
         &handler,
         &store,
-        &sid_a,
+        &sid_b,
         &DbRequest::ChangePasswordVerify(ChangePasswordSecrets {
             client_proof_old: client_proof_old.to_vec(),
             new_salt: final_salt.to_vec(),
             new_stored_key: final_derived.stored_key.0.to_vec(),
             new_server_key: final_derived.server_key.to_vec(),
+            active_keys: ActiveKeysChoice::KeepActive,
         }),
         0,
     )

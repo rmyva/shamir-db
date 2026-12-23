@@ -2,7 +2,7 @@
 
 # fail-hunt — bounded_segment_count_under_append_truncate_loop (#422)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #422:
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #422:
 > `./scripts/test.sh -p shamir-wal --full` — тест
 > `bounded_segment_count_under_append_truncate_loop` падает СТАБИЛЬНО
 > (3/3 прогона, зафиксировано при #419). Это может быть прод-дефект

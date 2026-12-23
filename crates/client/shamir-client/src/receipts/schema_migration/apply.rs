@@ -149,6 +149,7 @@ impl Client {
                 ));
             }
             None => {
+                set.require_applicable(ordinal)?;
                 if let Some(code) = raw.error {
                     // An `in_doubt` code without an in-flight entry is an
                     // unknown journal state; map it typed, never resume.
@@ -190,7 +191,7 @@ impl Client {
             checksum,
         };
         let op: BatchOp = apply_application_schema_migration(request);
-        let response = match execute_admin(self, db, APPLY_ALIAS, op).await {
+        let (response, slot) = match execute_admin(self, db, APPLY_ALIAS, op).await {
             Ok(response) => response,
             Err(error) => {
                 // Any error whose outcome is not a definitive server
@@ -198,7 +199,7 @@ impl Client {
                 return Err(MigrationError::from_apply_send_error(error, attempt));
             }
         };
-        let result: SchemaMigrationApplyResult = admin_record(&response, APPLY_ALIAS)
+        let result: SchemaMigrationApplyResult = admin_record(&response, APPLY_ALIAS, slot)
             .map_err(|error| MigrationError::from_apply_send_error(error, attempt.clone()))?;
         // Identity/protocol echo FIRST: a reply that does not describe the
         // body we sent, or speaks another protocol version, is UNKNOWN —

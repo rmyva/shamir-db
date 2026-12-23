@@ -4,9 +4,11 @@ use crate::sem::effects::{builtin_category, builtin_name, BuiltinCategory, Built
 
 use crate::sem::types::{TypeData, TypeId};
 
-use super::super::entry::{error_type, expr_span, intern_list, primitive_type, report, Checker};
-use super::super::expression::{assignable, check_expression, report_mismatch};
-use super::super::statement::FunctionFrame;
+use super::super::pass::entry::{
+    error_type, expr_span, intern_list, primitive_type, report, Checker,
+};
+use super::super::pass::expression::{assignable, check_expression, report_mismatch};
+use super::super::pass::statement::FunctionFrame;
 use super::batch::{
     check_mutation_call, check_response_affected, check_row_projection, record_plan_fact,
 };
@@ -22,6 +24,12 @@ pub(in crate::sem::check) fn check_builtin_call(
     depth: u32,
 ) -> TypeId {
     let call_span = expr_span(c, call_id);
+    if frame.lambda_depth > 0 && builtin_category(bid) != BuiltinCategory::Pure {
+        let name = builtin_name(bid);
+        let message = format!("a lambda may not call {name}, which has effects");
+        report(c, "T007", message, call_span);
+        return error_type(c);
+    }
     let result = match builtin_category(bid) {
         BuiltinCategory::Stage2 => match bid {
             BuiltinId::DbGet | BuiltinId::DbInsert | BuiltinId::DbQuery => {
@@ -50,7 +58,20 @@ pub(in crate::sem::check) fn check_builtin_call(
                 primitive_type(c, "validation")
             }
         }
-        BuiltinCategory::Pure => check_pure(c, frame, bid, call_span, args, depth),
+        BuiltinCategory::Pure => match bid {
+            BuiltinId::Push
+            | BuiltinId::SetAt
+            | BuiltinId::Slice
+            | BuiltinId::Reverse
+            | BuiltinId::Sort
+            | BuiltinId::Keys => super::sequence::check_sequence_call(
+                c, frame, bid, call_span, args, expected, depth,
+            ),
+            BuiltinId::Map | BuiltinId::Filter | BuiltinId::Fold | BuiltinId::SortBy => {
+                super::sequence::check_combinator(c, frame, bid, call_span, args, expected, depth)
+            }
+            _ => check_pure(c, frame, bid, call_span, args, depth),
+        },
     };
     let plan = if c.types.is_error(result) {
         None
@@ -345,8 +366,13 @@ fn check_direct_db(
     let second = args.get(1).copied().unwrap_or(ExprId(u32::MAX));
     let string = primitive_type(c, "string");
     let table_ty = check_arg(c, frame, Some(string), table, depth);
-    if !c.types.is_error(table_ty) && !assignable(c, string, table_ty) {
-        report_mismatch(c, string, table_ty, table, expr_span(c, table), "argument");
+    if !c.types.is_error(table_ty) {
+        if !assignable(c, string, table_ty) {
+            report_mismatch(c, string, table_ty, table, expr_span(c, table), "argument");
+        } else {
+            let message = format!("builtin {name} requires a literal table");
+            super::literal::require_literal(c, table, message);
+        }
     }
     let second_ty = check_db_second(c, frame, second, depth);
     let second_span = expr_span(c, second);
@@ -555,8 +581,13 @@ fn check_batch_family(
         match param {
             Some(want) => {
                 let actual = check_arg(c, frame, Some(*want), arg, depth);
-                if !c.types.is_error(actual) && !assignable(c, *want, actual) {
-                    report_mismatch(c, *want, actual, arg, expr_span(c, arg), "argument");
+                if !c.types.is_error(actual) {
+                    if !assignable(c, *want, actual) {
+                        report_mismatch(c, *want, actual, arg, expr_span(c, arg), "argument");
+                    } else if let Some(label) = literal_label(bid, position) {
+                        let message = format!("builtin {name} requires a literal {label}");
+                        super::literal::require_literal(c, arg, message);
+                    }
                 }
             }
             None => {
@@ -587,6 +618,17 @@ fn check_batch_family(
     match result {
         Some(ty) => ty,
         None => response_projection_result(c, bid, call_span, expected),
+    }
+}
+
+/// Literal position label for a batch builtin argument, if that position is
+/// restricted to a direct string literal.
+fn literal_label(bid: BuiltinId, position: usize) -> Option<&'static str> {
+    match (bid, position) {
+        (BuiltinId::BatchId | BuiltinId::BatchRead | BuiltinId::BatchInsert, 1) => Some("alias"),
+        (BuiltinId::BatchRead | BuiltinId::BatchInsert, 2) => Some("table"),
+        (BuiltinId::ResponseRows | BuiltinId::ResponseInserted, 1) => Some("alias"),
+        _ => None,
     }
 }
 

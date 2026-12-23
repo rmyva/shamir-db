@@ -42,10 +42,37 @@ const LITERALS: &str = r#"@entry scalar s(x: i64) -> string {
     return "";
 }"#;
 
-const CORPUS: [&str; 5] = [SCALAR, VALIDATOR, PROCEDURE, BUILDER, LITERALS];
+const STRINGS: &str = r#"@entry scalar s(x: string, y: bytes, i: i32) -> string {
+    let t = x + "é\u{301}" + slice(x, i, 2) + x[i];
+    let parts = strings::split(t, ",");
+    for (part in parts) { t = t + strings::concat(part, strings::upper(part)); }
+    if (len(y + y) > len(t) && validate::is_uuid(t)) { return parts[i]; }
+    return strings::pad_left(t, to_i64(i), "🦀");
+}"#;
+
+const LISTS: &str = r#"@entry scalar s(x: [i64], w: [string], i: i32) -> [string] {
+    let a = push(x, 1) + slice(x, i, 2) + set_at(x, i, 3);
+    let b = sort(reverse(a));
+    for (n in b) { if (n > 0) { return reverse(sort(w)); } }
+    const r: { q: i64 } = { q: 1 };
+    return keys(r) + push(w, reverse("ab"));
+}"#;
+
+const LAMBDAS: &str = r#"@entry scalar s(x: [i64], w: [string], i: i32) -> [string] {
+    let a: [i64] = [];
+    for (n in x) { a = push(a, n); }
+    const k = to_i64(i);
+    let b = sort_by(filter(map(a, |v| v + k), |v| v > 0 || v < k), |l, r| l < r ? -1 : 1);
+    let t = fold(b, "", |acc, v| fold(w, acc, |a, s| a + s));
+    return push(map(w, |s| s + t), t);
+}"#;
+
+const CORPUS: [&str; 8] = [
+    SCALAR, VALIDATOR, PROCEDURE, BUILDER, LITERALS, STRINGS, LISTS, LAMBDAS,
+];
 
 /// Fragments that steer mutations toward the grammar's sharp edges.
-const SPLICES: [&str; 32] = [
+const SPLICES: [&str; 40] = [
     "{",
     "}",
     "(",
@@ -78,6 +105,14 @@ const SPLICES: [&str; 32] = [
     "\u{0}",
     "-",
     "!",
+    " + ",
+    "[0]",
+    "::",
+    "slice(",
+    "|",
+    "|a|",
+    "map(",
+    "fold(",
 ];
 
 /// xorshift64*: a fixed seed gives the same mutation sequence on every run.

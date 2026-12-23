@@ -24,6 +24,7 @@ use bench_scale_tool::Harness;
 use shamir_engine::query::read::exec::apply_select_value;
 use shamir_engine::query::read::{Select, SelectItem};
 use shamir_funclib::scalar_resolver::ScalarResolver;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OutputSlot};
 use shamir_types::core::interner::{Interner, InternerKey, TouchInd};
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::record_id::RecordId;
@@ -33,6 +34,15 @@ fn touch(interner: &Interner, s: &str) -> InternerKey {
     match interner.touch_ind(s).unwrap() {
         TouchInd::Exists(k) | TouchInd::New(k) => k,
     }
+}
+
+fn fid(interner: &Interner, name: &str) -> FieldId {
+    FieldId::new(interner.touch_ind(name).unwrap().into_key().id())
+        .expect("interner ids are nonzero")
+}
+
+fn field(interner: &Interner, name: &str) -> FieldTarget {
+    FieldTarget::Source(IdPath::new(vec![fid(interner, name)]).expect("paths are nonempty"))
 }
 
 /// Realistic 6-field record (matches the order_by_pipeline fixture so
@@ -88,12 +98,12 @@ fn main() {
     let select_few = Select {
         items: vec![
             SelectItem::Field {
-                path: vec!["email".to_string()],
-                alias: None,
+                path: field(&interner, "email"),
+                alias: OutputSlot(0),
             },
             SelectItem::Field {
-                path: vec!["score".to_string()],
-                alias: None,
+                path: field(&interner, "score"),
+                alias: OutputSlot(1),
             },
         ],
         distinct: false,

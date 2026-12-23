@@ -5,14 +5,123 @@
 //! mutated through `TableCatalog` while FK invalidation stays on `RepoCore`.
 
 use crate::repo::changelog_store::write_domain::RepoWritePermit;
-use crate::table::{TableConfig, TableManager};
-use shamir_storage::error::DbResult;
+use crate::repo::repo_types::ReleaseProbe;
+use crate::table::{TableConfig, TableManager, WriteBarrierGuard};
+use shamir_collections::TFxSet;
+use shamir_storage::error::{DbError, DbResult};
+use shamir_storage::types::Repo;
 use std::sync::Arc;
 
 use super::super::RepoInstance;
 use crate::repo::instance::support::metrics::wire_table_index_metrics;
 
+/// What a dropped table leaves behind: its stores and whoever still uses them.
+pub struct ReleasedTable {
+    pub stores: Vec<String>,
+    pub probes: Vec<ReleaseProbe>,
+}
+
 impl RepoInstance {
+    /// Users of the backing database; `None` when nothing is kept on disk.
+    pub fn release_probe(&self) -> Option<ReleaseProbe> {
+        self.core.repo().release_probe()
+    }
+
+    /// Users of an open table's stores; empty for a table that is not open.
+    pub fn table_release_probes(&self, table_name: &str) -> Vec<ReleaseProbe> {
+        self.core
+            .catalog()
+            .initialized_table(table_name)
+            .map(|table| table.release_probes())
+            .unwrap_or_default()
+    }
+
+    /// Store names a configured table maps to; empty for an unknown table.
+    pub fn table_stores(&self, table_name: &str) -> Vec<String> {
+        self.core
+            .mapped_table_store_names(table_name)
+            .map(|(data, info, history)| vec![data, info, history])
+            .unwrap_or_default()
+    }
+
+    /// Admitted removal that also reports what the table leaves behind.
+    pub(crate) fn release_table_admitted(
+        &self,
+        table_name: &str,
+        permit: &RepoWritePermit,
+    ) -> DbResult<Option<ReleasedTable>> {
+        self.core
+            .durability_handle()
+            .write_domain
+            .debug_check_permit(permit);
+        self.check_table_rename_fence(table_name)?;
+        let stores = self.table_stores(table_name);
+        let probes = self
+            .core
+            .catalog()
+            .initialized_table(table_name)
+            .map(|table| table.release_probes())
+            .unwrap_or_default();
+        Ok(self
+            .remove_table(table_name, permit)
+            .then_some(ReleasedTable { stores, probes }))
+    }
+
+    /// Wait out the commits and writes already on an open table and hold new
+    /// ones off while the guards live: a drop must not be overtaken by a commit
+    /// that passed its identity check and has yet to apply by name.
+    pub(crate) async fn quiesce_table(
+        &self,
+        table_name: &str,
+        permit: &RepoWritePermit,
+    ) -> Option<(WriteBarrierGuard, tokio::sync::OwnedMutexGuard<()>)> {
+        let table = self.core.catalog().initialized_table(table_name)?;
+        Some(
+            table
+                .begin_write_barrier_admitted(
+                    crate::index::write_barrier_flags::SCHEMA_ACTIVATION,
+                    permit,
+                )
+                .await,
+        )
+    }
+
+    fn configured_stores(&self) -> TFxSet<String> {
+        self.list_table_names()
+            .iter()
+            .flat_map(|table| self.table_stores(table))
+            .collect()
+    }
+
+    /// Delete a dropped table's store unless a table configured now maps to it.
+    pub async fn delete_unused_store(&self, store: &str) -> DbResult<()> {
+        let _permit = self
+            .write_domain()
+            .admit()
+            .await
+            .map_err(|error| DbError::Internal(error.to_string()))?;
+        if self.configured_stores().contains(store) {
+            return Ok(());
+        }
+        self.core.repo().store_delete(store).await?;
+        self.core.repo().persist_once().await
+    }
+
+    /// Table stores no configured table owns: left by an earlier drop or rename.
+    pub async fn unowned_table_stores(&self) -> DbResult<Vec<String>> {
+        let owned = self.configured_stores();
+        let stores = self.core.repo().stores_list().await?;
+        Ok(stores
+            .into_iter()
+            .filter(|store| {
+                ["__data__", "__info__", "__history__"]
+                    .iter()
+                    .any(|prefix| store.starts_with(prefix))
+                    && !owned.contains(store)
+            })
+            .collect())
+    }
+
     #[cfg(test)]
     pub(crate) fn add_table_for_test(&self, config: TableConfig) {
         self.add_table_inner(config);
@@ -94,15 +203,15 @@ impl RepoInstance {
     /// S5c-X PR6b-2a: callers must pass a permit for this repository.
     pub(crate) fn add_table(&self, config: TableConfig, permit: &RepoWritePermit) {
         self.core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .debug_check_permit(permit);
         self.add_table_inner(config);
     }
 
     fn add_table_inner(&self, config: TableConfig) {
-        self.core.catalog.register_table_with(config, || {
-            self.core.fk_reverse_cache.invalidate();
+        self.core.catalog().register_table_with(config, || {
+            self.core.fk_reverse_cache().invalidate();
         });
     }
 
@@ -116,15 +225,20 @@ impl RepoInstance {
     /// S5c-X PR6b-2a: callers must pass a permit for this repository.
     pub(crate) fn remove_table(&self, table_name: &str, permit: &RepoWritePermit) -> bool {
         self.core
-            .durability_handle
+            .durability_handle()
             .write_domain
             .debug_check_permit(permit);
         self.remove_table_inner(table_name)
     }
 
     fn remove_table_inner(&self, table_name: &str) -> bool {
-        self.core.catalog.remove_table_with(table_name, || {
-            self.core.fk_reverse_cache.invalidate();
-        })
+        let removed = self.core.catalog().remove_table_with(table_name, || {
+            self.core.fk_reverse_cache().invalidate();
+        });
+        // After the removal, so that whoever is woken finds the name free.
+        if removed {
+            self.write_domain().announce_table_removed();
+        }
+        removed
     }
 }

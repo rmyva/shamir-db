@@ -52,8 +52,9 @@
 //!   is fully automatic (index2) or operator-invoked `doctor::repair()`
 //!   (base_index). See the per-family crash rows below.
 //!
-//! Persisted enum variants have append-only bincode ordinals; compatibility
-//! with older readers must be considered before adding any new variant.
+//! Persisted enum variants have append-only ordinals (codec-independent);
+//! compatibility with older readers must be considered before adding any new
+//! variant.
 //!
 //! ## The four families
 //!

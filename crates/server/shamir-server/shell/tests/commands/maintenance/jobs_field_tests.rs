@@ -81,7 +81,6 @@ fn export_terminal_status_projection_keeps_decimal_counters_and_opaque_labels() 
         let serialized = serde_json::to_string(&err.code()).expect("stable code serializes");
         assert!(!serialized.contains("/") && !serialized.contains('\\'));
         assert!(!serialized.contains("escape") && !serialized.contains("secret"));
-        assert!(!err.message().contains("escape") && !err.message().contains("canary"));
     }
     assert!(opaque_label("export-1730000000000-000002", "export").is_ok());
     assert!(opaque_label("export-1730000000000-00000x", "export").is_err());

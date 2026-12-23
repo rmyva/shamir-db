@@ -101,6 +101,16 @@ impl FieldMap {
         self.advance_epoch(id);
     }
 
+    /// Discard both directions, the completeness watermark and the observed
+    /// high (field-id-wire §B.7): a dictionary-incarnation change invalidates
+    /// everything cached for the previous Inc; the next dump repopulates.
+    pub fn clear(&self) {
+        self.name_to_id.clear_sync();
+        self.id_to_name.clear_sync();
+        self.epoch.store(0, Ordering::Release);
+        self.complete_epoch.store(0, Ordering::Release);
+    }
+
     /// Insert a pair from a sparse server response without advancing the epoch.
     pub fn insert_sparse_entry(&self, name: &str, id: u64) {
         let _ = self.name_to_id.insert_sync(name.to_string(), id);
@@ -162,6 +172,27 @@ impl FieldMap {
     /// `true` once the first full dump has completed.
     pub fn is_populated(&self) -> bool {
         self.populated.initialized()
+    }
+
+    /// Mark the map populated without running a dump (FK1-D §4): used by
+    /// the authorization-delivered dictionary path, where a complete
+    /// snapshot IS the full dump. Setting an already-set cell is a no-op
+    /// (the sync `set` result is intentionally ignored).
+    pub(crate) fn mark_populated(&self) {
+        let _ = self.populated.set(());
+    }
+
+    /// Export the current `(id, name)` pairs (FK1-D §4: feeding a builder
+    /// scope). Off the hot path — a full O(N) lock-free scan; intentionally
+    /// avoids `scc` cardinality helpers. Sorted by id for stable output.
+    pub fn entries(&self) -> Vec<(u64, String)> {
+        let mut out: Vec<(u64, String)> = Vec::new();
+        self.id_to_name.iter_sync(|id, name| {
+            out.push((*id, name.clone()));
+            true
+        });
+        out.sort_by_key(|(id, _)| *id);
+        out
     }
 
     /// Run a full dump, coalescing concurrent first callers while allowing
@@ -227,6 +258,17 @@ impl InternerCacheRegistry {
                     .unwrap_or(new_fm)
             }
         }
+    }
+
+    /// Forget `(db, repo)`. Holders of the old map keep it unchanged.
+    pub(crate) fn remove(&self, db: &str, repo: &str) {
+        let key = (db.to_string(), repo.to_string());
+        let _ = self.maps.remove_sync(&key);
+    }
+
+    /// Forget every repository of `db`.
+    pub(crate) fn remove_database(&self, db: &str) {
+        self.maps.retain_sync(|key, _| key.0 != db);
     }
 
     /// Test-only observation (L4-RV-CLIENT-1C219006): look up `(db, repo)`

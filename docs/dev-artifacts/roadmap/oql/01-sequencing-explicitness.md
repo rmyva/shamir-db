@@ -67,7 +67,7 @@
 
 ## Фаза E — Бенчмарки
 
-- `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine --bench <batch-bench>`:
+- `CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-engine --bench <batch-bench>`:
   бейзлайн батча 10/50 независимых read-op ДО решения A3; если выбран (a) —
   подтвердить выигрыш ≥20% на независимых стадиях, иначе оставить (b).
 - Новый bench обязан вызывать `shamir_bench_utils::tune(...)`.

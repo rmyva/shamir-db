@@ -14,7 +14,7 @@ pub use bookmark_v3::{
 pub use receipt::{
     decode_receipt, encode_receipt, receipt_id, ReceiptBinding, ReceiptCounterDelta, ReceiptOp,
     ReceiptPhase, ReceiptTimestamp, ReceiptVersionMapping, ReplicationReceipt, MAX_RECEIPT_EVENTS,
-    MAX_RECEIPT_OPS,
+    MAX_RECEIPT_OPS, TARGET_RECEIPT_BYTES,
 };
 
 #[cfg(test)]

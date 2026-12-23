@@ -17,6 +17,10 @@ fn q_err(src: &str) -> String {
     }
 }
 
+fn scope_ts() -> TokenStream2 {
+    quote::quote! { ::dict_scope }
+}
+
 fn render_q(src: &str) -> String {
     let qm = parse_q(src).expect("parse should succeed");
     query_parse_lower::render(&qm).expect("lowering should succeed")
@@ -34,7 +38,7 @@ fn rv_query_builder_macros_02993b77_all_forms_use_supplied_root() {
     ] {
         let qm = parse_q(form).unwrap();
         let rendered = qm
-            .to_tokens(&quote::quote! { ::alternate_root })
+            .to_tokens(&quote::quote! { ::alternate_root }, &scope_ts())
             .unwrap()
             .to_string();
         assert!(rendered.contains("alternate_root"), "{form}: {rendered}");
@@ -84,9 +88,13 @@ fn rv_query_builder_macros_002c0148_raw_select_function_matches_plain_count() {
 fn rv_query_builder_macros_002c0148_raw_filter_identifier_normalizes() {
     let ts: TokenStream2 = "r#type == 1".parse().unwrap();
     let expr: syn::Expr = parse2(ts).unwrap();
-    let rendered = filter_lower::lower_expr(&expr, &quote::quote! { ::shamir_query_builder })
-        .unwrap()
-        .to_string();
+    let rendered = filter_lower::lower_expr_scoped(
+        &expr,
+        &quote::quote! { ::shamir_query_builder },
+        &scope_ts(),
+    )
+    .unwrap()
+    .to_string();
     assert!(rendered.contains("\"type\""));
     assert!(!rendered.contains("r#type"));
 }
@@ -129,7 +137,7 @@ fn rv_query_builder_macros_eee42189_loop_accumulates_fragments_without_reinterpo
     );
     assert!(insert_lowering.contains(".docs\n            .iter()"));
     assert!(insert_lowering.contains("quote! { .row(#doc_ts) }"));
-    assert!(insert_lowering.contains("#chain #(#rows)* .build()"));
+    assert!(insert_lowering.contains("#chain #(#rows)* .build(&*(#scope))?"));
 
     let order_loop = source
         .split_once("for (field, dir) in &self.order_by_items {")
@@ -158,10 +166,28 @@ fn rv_query_builder_macros_36328515_expansion_has_no_query_types_paths() {
     ];
     for form in forms {
         let rendered = render_q(form);
-        assert!(
-            !rendered.contains("shamir_query_types"),
-            "expansion of `{form}` references shamir_query_types: {rendered}"
-        );
+        if form.starts_with("call") {
+            // Call expansion names no query-types item at all.
+            assert!(
+                !rendered.contains("shamir_query_types"),
+                "expansion of `{form}` references shamir_query_types: {rendered}"
+            );
+            continue;
+        }
+        // Read/write expansions are fallible (FK1): the ONLY permitted
+        // query-types references are the terminal op/result types of the
+        // fallible closure (`read :: ReadQuery` / `write :: …Op`).
+        let flat = rendered.split_whitespace().collect::<String>();
+        let mut rest = flat.as_str();
+        while let Some(pos) = rest.find("shamir_query_types") {
+            rest = &rest[pos..];
+            assert!(
+                rest.starts_with("shamir_query_types::read::")
+                    || rest.starts_with("shamir_query_types::write::"),
+                "expansion of `{form}` references a non-op shamir_query_types item: {rendered}"
+            );
+            rest = &rest["shamir_query_types".len()..];
+        }
     }
 }
 
@@ -250,8 +276,12 @@ fn rv_query_builder_macros_30da1ac8_clause_named_field_at_expr_start_rejected() 
 fn rv_query_builder_macros_7e797992_predicate_field_arg_wording() {
     let ts: TokenStream2 = "like(1, \"x\")".parse().unwrap();
     let expr: syn::Expr = parse2(ts).unwrap();
-    let err =
-        filter_lower::lower_expr(&expr, &quote::quote! { ::shamir_query_builder }).unwrap_err();
+    let err = filter_lower::lower_expr_scoped(
+        &expr,
+        &quote::quote! { ::shamir_query_builder },
+        &scope_ts(),
+    )
+    .unwrap_err();
     assert_eq!(
         err.to_string(),
         "filter!: expected a field name (ident) or dotted field path (e.g. `address.city`)"

@@ -80,9 +80,9 @@ or `crates/shamir-client-ts/src/core/builders/batch.ts`).
 - `./scripts/test.sh -p shamir-query-types --full` green.
 - The new/extended e2e test passes against a real server — you will need
   a fresh release build if the current one is stale relative to your
-  changes (`CARGO_TARGET_DIR=D:/dev/rust/.cargo-target cargo build
+  changes (`CARGO_TARGET_DIR=$DEV/.cargo-target cargo build
   --release -p shamir-server`, forward slashes only; check first whether
-  the existing binary at `D:/dev/rust/.cargo-target/release/shamir-server.exe`
+  the existing binary at `$DEV/.cargo-target/release/shamir-server.exe`
   is already fresh enough — if you only touched `shamir-query-types` and
   the server binary already embeds a rebuilt `shamir-query-types`, you may
   not need a full rebuild; verify via the e2e harness's own staleness

@@ -3,8 +3,6 @@
 //! Moved out of `validator_db_tests.rs` to satisfy the 1000-line layout
 //! ratchet; reuses the shared fixtures from that module.
 
-use std::sync::Arc;
-
 use shamir_tx::IsolationLevel;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::{InnerValue, QueryValue};
@@ -12,7 +10,9 @@ use shamir_types::types::value::{InnerValue, QueryValue};
 use crate::table::TableResolver;
 use shamir_query_types::TableRef;
 
-use super::super::validator_db_tests::{setup_with_validator, FinalStateFkValidator};
+use shamir_query_types::read::FieldId;
+
+use super::super::validator_db_tests::{dict_for, setup_final_state};
 
 // ── L4-RV-ENGINE-3C71057D — batch-scoped FK parent-membership cache ────────
 
@@ -28,13 +28,14 @@ use super::super::validator_db_tests::{setup_with_validator, FinalStateFkValidat
 /// * A second distinct value gets its own cache entry and its own scan.
 #[tokio::test]
 async fn fk_batch_cache_amortizes_parent_scans_and_keeps_staged_visibility() {
-    let (resolver, child) = setup_with_validator(Arc::new(FinalStateFkValidator)).await;
+    let (resolver, child) = setup_final_state().await;
     let parent = resolver.resolve(&TableRef::new("parent")).await.unwrap();
     // Seed ONE committed parent row, uid = 1. No index is created on uid on
     // purpose: the committed probe must take the full-scan fallback path.
     let interner = parent.interner().get().await.unwrap();
     let key = interner.touch_ind("uid").unwrap().into_key();
     parent.interner().persist().await.unwrap();
+    let uid_id: FieldId = FieldId::new(key.id()).unwrap();
     let mut fields = new_map();
     fields.insert(key, InnerValue::Int(1));
     parent.insert(&InnerValue::Map(fields)).await.unwrap();
@@ -58,7 +59,7 @@ async fn fk_batch_cache_amortizes_parent_scans_and_keeps_staged_visibility() {
         );
         for _ in 0..8 {
             assert!(
-                db.exists_in(&TableRef::new("parent"), "uid", &QueryValue::Int(1))
+                db.exists_in(&TableRef::new("parent"), uid_id, &QueryValue::Int(1))
                     .await
                     .unwrap(),
                 "committed parent uid=1 must be found"
@@ -83,7 +84,7 @@ async fn fk_batch_cache_amortizes_parent_scans_and_keeps_staged_visibility() {
             &cache,
         );
         assert!(
-            !db.exists_in(&TableRef::new("parent"), "uid", &QueryValue::Int(2))
+            !db.exists_in(&TableRef::new("parent"), uid_id, &QueryValue::Int(2))
                 .await
                 .unwrap(),
             "no committed or staged parent uid=2 exists yet"
@@ -94,7 +95,8 @@ async fn fk_batch_cache_amortizes_parent_scans_and_keeps_staged_visibility() {
     // staged-overlay probe runs on every call (FG-3).
     let staged_op = shamir_query_builder::write::insert("parent")
         .row(shamir_query_builder::write::doc().set("uid", 2i64).unwrap())
-        .build();
+        .build(&dict_for(&parent, &["uid"]).await)
+        .unwrap();
     let owned_parent = parent.clone();
     owned_parent
         .execute_insert_tx(
@@ -103,6 +105,7 @@ async fn fk_batch_cache_amortizes_parent_scans_and_keeps_staged_visibility() {
             true,
             Some(&resolver),
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();
@@ -113,7 +116,7 @@ async fn fk_batch_cache_amortizes_parent_scans_and_keeps_staged_visibility() {
         &cache,
     );
     assert!(
-        db.exists_in(&TableRef::new("parent"), "uid", &QueryValue::Int(2))
+        db.exists_in(&TableRef::new("parent"), uid_id, &QueryValue::Int(2))
             .await
             .unwrap(),
         "a parent row staged into the SAME tx must be found through the \
@@ -133,11 +136,12 @@ async fn fk_batch_cache_amortizes_parent_scans_and_keeps_staged_visibility() {
 /// workload performs 8 committed full scans (the pre-fix behavior).
 #[tokio::test]
 async fn fk_without_batch_cache_scans_per_probe() {
-    let (resolver, child) = setup_with_validator(Arc::new(FinalStateFkValidator)).await;
+    let (resolver, child) = setup_final_state().await;
     let parent = resolver.resolve(&TableRef::new("parent")).await.unwrap();
     let interner = parent.interner().get().await.unwrap();
     let key = interner.touch_ind("uid").unwrap().into_key();
     parent.interner().persist().await.unwrap();
+    let uid_id: FieldId = FieldId::new(key.id()).unwrap();
     let mut fields = new_map();
     fields.insert(key, InnerValue::Int(1));
     parent.insert(&InnerValue::Map(fields)).await.unwrap();
@@ -155,7 +159,7 @@ async fn fk_without_batch_cache_scans_per_probe() {
     shamir_engine_table::validator_bound::validator_db::reset_fk_full_scans();
     for _ in 0..8 {
         assert!(db
-            .exists_in(&TableRef::new("parent"), "uid", &QueryValue::Int(1))
+            .exists_in(&TableRef::new("parent"), uid_id, &QueryValue::Int(1))
             .await
             .unwrap());
     }
@@ -174,7 +178,7 @@ async fn fk_without_batch_cache_scans_per_probe() {
 /// would pay its own scan.
 #[tokio::test]
 async fn fk_batch_insert_through_execute_insert_tx_scans_parent_once() {
-    let (resolver, child) = setup_with_validator(Arc::new(FinalStateFkValidator)).await;
+    let (resolver, child) = setup_final_state().await;
     let parent = resolver.resolve(&TableRef::new("parent")).await.unwrap();
     let interner = parent.interner().get().await.unwrap();
     let key = interner.touch_ind("uid").unwrap().into_key();
@@ -195,11 +199,12 @@ async fn fk_batch_insert_through_execute_insert_tx_scans_parent_once() {
     shamir_engine_table::validator_bound::validator_db::reset_fk_full_scans();
     child
         .execute_insert_tx(
-            &op.build(),
+            &op.build(&dict_for(&child, &["uid"]).await).unwrap(),
             &mut tx,
             true,
             Some(&resolver),
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();

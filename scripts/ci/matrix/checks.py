@@ -335,8 +335,13 @@ def run_checks(root, metadata, edge_text, content_provider=None, source_paths=No
     for edge in edges:
         unknown = set(edge.get("crates", ())) - members
         findings.extend(f"edges.toml names unknown workspace crate {name}" for name in sorted(unknown))
-        unsupported = set(edge.get("flags", ())) - {"ts", "node"}
+        unsupported = set(edge.get("flags", ())) - {"ts", "node", "live"}
         findings.extend(f"edges.toml has unsupported edge flag {flag}" for flag in sorted(unsupported))
+        # An edge with no crates and no flags changes no job: the reader it
+        # was written to protect is silently unselected, so it must not stay.
+        if not edge.get("crates") and not edge.get("flags"):
+            findings.append("edges.toml edge selects neither crates nor flags: " +
+                            ", ".join(edge.get("paths", ())))
     sources = source_paths if source_paths is not None else _tracked_rust(root)
     if content_provider is None:
         def content_provider(path):
@@ -346,7 +351,7 @@ def run_checks(root, metadata, edge_text, content_provider=None, source_paths=No
     findings.extend(_ts_external_refs(root, edges))
     guard, _ = unit_path_audit(root, metadata, sources, content_provider, config)
     findings.extend(guard)
-    known = {".cargo", ".config", ".github", ".rust-guard", "crates", "deploy", "docs", "scripts", "vendor", ".githooks", ".gitignore", ".gitattributes", ".git-blame-ignore-revs", "Cargo.lock", "Cargo.toml", "CLAUDE.md", "AGENTS.md", "README.md", "CHANGELOG.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "LICENSE-APACHE", "LICENSE-MIT", "SECURITY.md", "deny.toml", "clippy.toml", "bench-iters.txt", "cooldown.toml", "cooldown-exceptions.toml", "rust-toolchain.toml", "rust-toolchain", ".claude", ".crush", "examples", "tests", "tools"}
+    known = {".cargo", ".config", ".github", ".rust-guard", "crates", "deploy", "docs", "scripts", "vendor", ".githooks", ".gitignore", ".gitattributes", ".git-blame-ignore-revs", "Cargo.lock", "Cargo.toml", "CLAUDE.md", "AGENTS.md", "README.md", "CHANGELOG.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "LICENSE-APACHE", "LICENSE-MIT", "SECURITY.md", "deny.toml", "clippy.toml", "bench-iters.txt", "cooldown.toml", "cooldown-exceptions.toml", "rust-toolchain.toml", "rust-toolchain", ".claude", ".crush", "examples", "tests", "tools", "packaging"}
     for entry in _top_entries(root):
         if entry not in known:
             findings.append(f"unclassified tracked top-level entry; selector must use all: {entry}")

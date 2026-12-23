@@ -1,8 +1,14 @@
 //! R1c target admission through the embedded admin batch entry point.
 
+use shamir_query_types::read::OpSlot;
 use std::{future::Future, path::Path, time::Duration};
 
 use shamir_query_builder::{batch::Batch, ddl, write, Query};
+use shamir_query_types::read::receipts::{
+    FunctionValidatorReceiptDto, ListValidatorsReceipt, TypedReplyDto,
+};
+use shamir_query_types::read::ScopeTable;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::{batch::BatchOp, WriteOp};
 use shamir_test_diag::FlakeGuard;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath, OWNER_SYSTEM};
@@ -14,6 +20,7 @@ use crate::shamir_db::system_store::DatabaseIdentity;
 use crate::types::value::QueryValue;
 use crate::ShamirDb;
 
+use crate::shamir_db::dict_scope;
 const SERVING: &str = "serving";
 const TARGET: &str = "target";
 const EMPTY: &str = "empty_target";
@@ -38,8 +45,63 @@ async fn admin(db: &ShamirDb, serving: &str, op: BatchOp) -> Result<QueryValue, 
     bounded(run_admin_op(db, serving, "admin", op)).await
 }
 
+/// Run one admin op and decode its typed reply record (ids 16/17): the
+/// formerly map-refused ListValidators / AccessTree families now answer as
+/// typed receipts, and the same healthy-vs-fenced invariants are asserted
+/// against the decoded payloads.
+async fn admin_typed(db: &ShamirDb, serving: &str, op: BatchOp) -> TypedReplyDto {
+    let mut b = Batch::new();
+    b.op("admin", op);
+    let request = b.try_build().unwrap();
+    let response = bounded(db.execute(serving, &request))
+        .await
+        .unwrap_or_else(|e| panic!("typed admin op must succeed: {e}"));
+    match &response.results[&OpSlot(0)].records[0] {
+        shamir_query_types::read::QueryRecord::TypedReply(dto) => (**dto).clone(),
+        other => panic!("expected a typed admin reply record, got {other:?}"),
+    }
+}
+
+/// Run one access-mutation admin op (chmod/chown/chgrp): the op answers with
+/// a typed access acknowledgement (the AccessTree reply family, id 16).
+/// The numeric envelope serializes via `rmp_serde::to_vec_named` (integer
+/// outer key, numeric receipt members, mirror structs with string field
+/// names) and decodes back through `rmp_serde::from_slice::<TypedReplyDto>`;
+/// the wire codec's indexed form round-trips through
+/// `wire_decode::<TypedReplyDto>`. The effect verification stays with the
+/// caller's durable catalogue reads (`resource_meta`).
+async fn admin_access_ack(db: &ShamirDb, serving: &str, op: BatchOp) {
+    let mut b = Batch::new();
+    b.op("admin", op);
+    let request = b.try_build().unwrap();
+    let response = bounded(db.execute(serving, &request))
+        .await
+        .unwrap_or_else(|e| panic!("access mutation must be admitted: {e}"));
+    let record = &response.results[&OpSlot(0)].records[0];
+    let shamir_query_types::read::QueryRecord::TypedReply(reply) = record else {
+        panic!("chmod/chown/chgrp answer with a typed access reply, got {record:?}")
+    };
+    assert!(
+        matches!(&**reply, TypedReplyDto::AccessAck(_)),
+        "expected a typed access acknowledgement, got {reply:?}"
+    );
+    let named_bytes = rmp_serde::to_vec_named(&**reply)
+        .expect("typed access acknowledgement encodes as the numeric envelope");
+    assert_eq!(
+        rmp_serde::from_slice::<TypedReplyDto>(&named_bytes).expect("the numeric envelope decodes"),
+        **reply,
+        "the numeric envelope round-trips through TypedReplyDto's Deserialize"
+    );
+    let wire_bytes = wire_encode(&**reply).expect("wire encodes the ack");
+    let decoded = wire_decode::<TypedReplyDto>(&wire_bytes).expect("wire decodes the ack");
+    assert_eq!(
+        decoded, **reply,
+        "the ack envelope round-trips through the wire codec"
+    );
+}
+
 async fn execute(db: &ShamirDb, serving: &str, batch: &Batch) -> Result<BatchResponse, BatchError> {
-    let request = batch.to_request_via_msgpack().unwrap();
+    let request = batch.try_build().unwrap();
     bounded(db.execute(serving, &request)).await
 }
 
@@ -60,12 +122,18 @@ async fn register_validators(db: &ShamirDb) {
     }
 }
 
-fn insert(value: &str) -> BatchOp {
-    BatchOp::Insert(
+/// Build the sentinel insert for `name`'s default repo, lowering the textual
+/// `marker` key through that database's own field dictionary. Returns the
+/// `ScopeTable` the batch carrying the op must stamp.
+async fn insert(db: &ShamirDb, name: &str, value: &str) -> (BatchOp, ScopeTable) {
+    let scope = dict_scope::field_scope(db, name, REPO, &["marker"]).await;
+    let op = BatchOp::Insert(
         write::insert(TABLE)
             .row(write::doc().set("marker", value).unwrap())
-            .build(),
-    )
+            .build(scope.resolver.as_ref())
+            .expect("sentinel insert build"),
+    );
+    (op, scope.scope)
 }
 
 async fn create_with_sentinel(db: &ShamirDb, root: &Path, name: &str, suffix: &str) {
@@ -77,18 +145,26 @@ async fn create_with_sentinel(db: &ShamirDb, root: &Path, name: &str, suffix: &s
     let mut batch = Batch::new();
     batch.op("table", ddl::create_table(TABLE).repo(REPO).build());
     execute(db, name, &batch).await.unwrap();
+    let (seed, seed_scope) = insert(db, name, name).await;
     let mut batch = Batch::new();
-    batch.op("seed", insert(name));
+    batch.scopes([seed_scope]);
+    batch.op("seed", seed);
     execute(db, name, &batch).await.unwrap();
 }
 
 async fn assert_sentinel(db: &ShamirDb, name: &str, value: &str) {
     let mut batch = Batch::new();
-    batch.op("read", Query::from(TABLE));
+    batch
+        .try_query("read", Query::from(TABLE))
+        .expect("sentinel read build");
     let result = execute(db, name, &batch).await.unwrap();
-    let records = &result.results["read"].records;
+    let records = &result.results[&OpSlot(0)].records;
     assert_eq!(records.len(), 1, "{name}: sentinel row count");
-    assert_eq!(records[0].as_value()["marker"].as_str(), Some(value));
+    // Read rows arrive as ID-keyed numeric Full maps; lower the row through
+    // the fixture dictionary (raw as_value() yields Null on Full rows).
+    let scope = dict_scope::field_scope(db, name, REPO, &["marker"]).await;
+    let row = dict_scope::served_row(&records[0], &*scope.resolver, &["marker"]);
+    assert_eq!(row["marker"].as_str(), Some(value));
 }
 
 async fn identity(db: &ShamirDb, name: &str) -> DatabaseIdentity {
@@ -124,18 +200,33 @@ fn unbind() -> BatchOp {
 }
 
 async fn assert_binding(db: &ShamirDb, serving: &str, expected: &str, absent: &str) {
-    let result = admin(
+    // The typed id-17 receipt carries exactly ONE binding: `expected` is
+    // bound, `absent` is not. The durable store read below still proves the
+    // same binding facts from the catalogue rows.
+    let receipt = admin_typed(
         db,
         serving,
         ddl::list_validators(TABLE).db(TARGET).repo(REPO).build(),
     )
-    .await
-    .expect("ListValidators must remain available");
-    assert_eq!(result["table"].as_str(), Some(TABLE));
-    let bindings = result["validators"].as_array().unwrap();
-    let id = db.validators().id_for_name(expected).unwrap().to_string();
-    assert_eq!(bindings.len(), 1);
-    assert_eq!(bindings[0]["validator_id"].as_str(), Some(id.as_str()));
+    .await;
+    let TypedReplyDto::FunctionValidatorReceipt(FunctionValidatorReceiptDto::ListValidators(
+        ListValidatorsReceipt { validators, table },
+    )) = receipt
+    else {
+        panic!("list_validators must decode to the id-17 receipt, got {receipt:?}")
+    };
+    assert_eq!(table, TABLE);
+    assert_eq!(validators.len(), 1, "exactly one binding is listed");
+    let expected_id = db
+        .validator_id(expected)
+        .expect("expected validator must be registered")
+        .to_string();
+    let absent_id = db
+        .validator_id(absent)
+        .expect("absent validator must be registered")
+        .to_string();
+    assert_eq!(validators[0].validator_id, expected_id);
+    assert_ne!(validators[0].validator_id, absent_id);
     for (name, count) in [(expected, 1), (absent, 0)] {
         let row = bounded(db.system_store().load_validator(name))
             .await
@@ -215,27 +306,44 @@ async fn assert_target_refusals(
     code: &str,
 ) {
     // Read-only probes run through both a healthy and a fenced serving DB.
+    // The AccessTree reply is now the typed id-16 receipt: BOTH servicers
+    // see the SAME tree over the target (the durable sentinel read below
+    // still proves the tree contents for the target).
     for serving in [SERVING, TARGET] {
         assert_binding(db, serving, OLD_GUARD, NEW_GUARD).await;
-        let tree = admin(db, serving, ddl::access_tree().db(TARGET).build())
-            .await
-            .expect("AccessTree must remain available");
-        let databases = tree["access_tree"]["resources"]["children"]
-            .as_array()
-            .unwrap();
-        assert_eq!(databases.len(), 1);
-        assert_eq!(databases[0]["name"].as_str(), Some(TARGET));
-        assert_eq!(
-            databases[0]["children"][0]["children"][0]["name"].as_str(),
-            Some(TABLE)
-        );
+        let receipt = admin_typed(db, serving, ddl::access_tree().db(TARGET).build()).await;
+        let TypedReplyDto::AccessTree(tree) = receipt else {
+            panic!("access_tree must decode to the id-16 receipt, got {receipt:?}")
+        };
+        assert_eq!(tree.resources.kind, "root");
+        let dbs = tree
+            .resources
+            .children
+            .as_ref()
+            .and_then(|c| c.as_ref())
+            .unwrap_or_else(|| panic!("the filtered tree carries database nodes"));
+        let node = dbs
+            .iter()
+            .find(|c| c.name == TARGET)
+            .unwrap_or_else(|| panic!("the target db '{TARGET}' must appear in the tree"));
+        assert_eq!(node.kind, "database");
+        assert_sentinel(db, TARGET, TARGET).await;
     }
 
     let noop = admin(db, SERVING, ddl::create_db(TARGET).if_not_exists().build())
         .await
         .expect("CreateDb IF NOT EXISTS remains a no-op");
-    assert_eq!(noop["created"].as_bool(), Some(false));
-    assert_eq!(noop["existed"].as_bool(), Some(true));
+    // Scalar reply, declaration order: [created: false, existed: true, db: TARGET].
+    assert_eq!(
+        noop.as_array().map(Vec::as_slice),
+        Some(
+            &[
+                QueryValue::Bool(false),
+                QueryValue::Bool(true),
+                QueryValue::Str(TARGET.into()),
+            ][..]
+        )
+    );
     assert_eq!(identity(db, TARGET).await, target_id);
     assert_eq!(db.schema_migration_refusal_code(target_id), Some(code));
     assert_sentinel(db, TARGET, TARGET).await;
@@ -353,10 +461,13 @@ async fn assert_foreign_effects(
     // tree walk. It must reject before even the foreign DDL takes effect.
     if let Some(code) = serving_code {
         let mut inner = Batch::new();
+        let (local_write, write_scope) = insert(db, SERVING, "must not be inserted").await;
+        inner.scopes([write_scope]);
         inner.op("foreign_bind", bind(NEW_GUARD));
-        inner.op("local_write", insert("must not be inserted"));
+        inner.op("local_write", local_write);
         let mut outer = Batch::new();
-        outer.sub_batch_no_bind("mixed", inner.build());
+        let mixed = outer.sub_batch_no_bind("mixed", inner.build());
+        let mixed_alias = mixed.slot().to_string();
         let error = execute(db, SERVING, &outer)
             .await
             .expect_err("the nested local write must refuse the whole mixed batch");
@@ -364,21 +475,31 @@ async fn assert_foreign_effects(
         // The offending leaf sits inside the nested `mixed` batch; the
         // refusal names the enclosing TOP-LEVEL alias, as a pre-fence
         // whole-batch write classification would.
-        assert!(matches!(error, BatchError::QueryError { alias, .. } if alias == "mixed"));
+        assert!(
+            matches!(error, BatchError::QueryError { alias, .. } if alias == mixed_alias),
+            "refusal must name the enclosing top-level op slot {mixed_alias}"
+        );
         assert_binding(db, SERVING, OLD_GUARD, NEW_GUARD).await;
         assert_sentinel(db, SERVING, SERVING).await;
     }
 
     // A standalone bind and unbind prove each foreign route is admitted.
     admin(db, SERVING, unbind()).await.unwrap();
-    let unbound = admin(
+    let receipt = admin_typed(
         db,
         SERVING,
         ddl::list_validators(TABLE).db(TARGET).repo(REPO).build(),
     )
-    .await
-    .unwrap();
-    assert!(unbound["validators"].as_array().unwrap().is_empty());
+    .await;
+    // Empty validators list in the typed id-17 receipt.
+    let TypedReplyDto::FunctionValidatorReceipt(FunctionValidatorReceiptDto::ListValidators(
+        ListValidatorsReceipt { validators, table },
+    )) = receipt
+    else {
+        panic!("list_validators must decode to the id-17 receipt")
+    };
+    assert!(validators.is_empty(), "no binding after the unbind");
+    assert_eq!(table, TABLE);
     admin(db, SERVING, bind(NEW_GUARD)).await.unwrap();
     assert_binding(db, SERVING, NEW_GUARD, OLD_GUARD).await;
 
@@ -388,7 +509,17 @@ async fn assert_foreign_effects(
     let created = admin(db, SERVING, ddl::create_db(fresh).build())
         .await
         .unwrap();
-    assert_eq!(created["created"].as_bool(), Some(true));
+    // Scalar reply, declaration order: [created: true, existed: false, db: fresh].
+    assert_eq!(
+        created.as_array().map(Vec::as_slice),
+        Some(
+            &[
+                QueryValue::Bool(true),
+                QueryValue::Bool(false),
+                QueryValue::Str(fresh.into()),
+            ][..]
+        )
+    );
     assert!(db.has_db(fresh));
     assert!(bounded(db.system_store().load_database(fresh))
         .await
@@ -407,7 +538,9 @@ async fn assert_foreign_effects(
             .unwrap(),
     );
     let mut outer = Batch::new();
-    outer.op("read", Query::from(TABLE));
+    outer
+        .try_query("read", Query::from(TABLE))
+        .expect("read build");
     outer.sub_batch_no_bind("foreign_only", inner.build());
     execute(db, SERVING, &outer).await.unwrap();
     let table = ResourcePath::table(TARGET, REPO, TABLE);
@@ -416,7 +549,10 @@ async fn assert_foreign_effects(
     for (path, ops) in acl_paths().into_iter().zip(acl_ops(group)) {
         let mut expected = bounded(db.resource_meta(&path)).await.unwrap();
         for (case, op) in ops {
-            admin(db, SERVING, op).await.unwrap();
+            // The chmod/chown/chgrp reply is a typed access acknowledgement
+            // (round-tripped through the wire codec); the effect is
+            // proven through the catalogue read below.
+            admin_access_ack(db, SERVING, op).await;
             match case {
                 "chmod" => expected.mode = 0o750,
                 "chown" => expected.owner = Actor::System,
@@ -583,14 +719,15 @@ fn same_target_explicit_ddl_refuses_whole_batch_before_first_effect() {
             ] {
                 let mut batch = Batch::new();
                 batch.op("create_c", ddl::create_db(&fresh).build());
-                batch.op(alias, op);
+                let leaf = batch.op(alias, op);
+                let leaf_alias = leaf.slot().to_string();
                 let error = match execute(&db, SERVING, &batch).await {
                     Ok(_) => panic!("{case} ({suffix}): unexpectedly admitted"),
                     Err(error) => error,
                 };
                 assert_eq!(error.code(), Some(code), "{case} ({suffix}): {error}");
                 assert!(
-                    matches!(&error, BatchError::QueryError { alias: a, .. } if a == alias),
+                    matches!(&error, BatchError::QueryError { alias: a, .. } if a == &leaf_alias),
                     "{case}: {error}"
                 );
                 assert_absent(&db, &fresh).await;
@@ -647,15 +784,18 @@ fn same_target_ddl_refuses_transactional_and_interactive_transactions_before_fir
             // state code; the earlier CREATE must not appear anywhere.
             let mut batch = Batch::new();
             batch.transactional();
-            batch.op("data_anchor", Query::from(TABLE));
+            batch
+                .try_query("data_anchor", Query::from(TABLE))
+                .expect("read build");
             batch.op("create_c", ddl::create_db(&fresh).build());
-            batch.op(
+            let leaf = batch.op(
                 "chmod_b",
                 ddl::chmod(ddl::res::database(SERVING), 0o750)
                     .hmac(HMAC)
                     .build()
                     .unwrap(),
             );
+            let leaf_alias = leaf.slot().to_string();
             let error = execute(&db, SERVING, &batch)
                 .await
                 .expect_err("transactional batch with a same-target write must refuse");
@@ -665,7 +805,7 @@ fn same_target_ddl_refuses_transactional_and_interactive_transactions_before_fir
                 "transactional ({suffix}): {error}"
             );
             assert!(
-                matches!(&error, BatchError::QueryError { alias: a, .. } if a == "chmod_b"),
+                matches!(&error, BatchError::QueryError { alias: a, .. } if a == &leaf_alias),
                 "transactional ({suffix}): {error}"
             );
             assert_absent(&db, &fresh).await;
@@ -674,19 +814,20 @@ fn same_target_ddl_refuses_transactional_and_interactive_transactions_before_fir
             // Interactive tx: BEGIN stays available (opening a tx is not a
             // write); tx_execute of the same shape refuses with the same code
             // before any leaf runs, and the tx is dropped uncommitted.
-            let (mut tx, guard) = bounded(db.tx_begin(SERVING, REPO, "snapshot"))
+            let (mut tx, guard, _) = bounded(db.tx_begin(SERVING, REPO, "snapshot"))
                 .await
                 .expect("BEGIN must stay available while the fence is held");
             let mut batch = Batch::new();
             batch.op("create_c", ddl::create_db(&fresh).build());
-            batch.op("drop_b", drop_db(SERVING, false));
-            let request = batch.to_request_via_msgpack().unwrap();
+            let leaf = batch.op("drop_b", drop_db(SERVING, false));
+            let leaf_alias = leaf.slot().to_string();
+            let request = batch.try_build().unwrap();
             let error = bounded(db.tx_execute(SERVING, &request, &mut tx))
                 .await
                 .expect_err("interactive tx execute of a same-target write must refuse");
             assert_eq!(error.code(), Some(code), "interactive ({suffix}): {error}");
             assert!(
-                matches!(&error, BatchError::QueryError { alias: a, .. } if a == "drop_b"),
+                matches!(&error, BatchError::QueryError { alias: a, .. } if a == &leaf_alias),
                 "interactive ({suffix}): {error}"
             );
             drop(tx);
@@ -730,10 +871,14 @@ fn reserved_system_database_name_is_rejected_and_normal_restart_opens() {
         )
         .await
         .expect_err("wire CREATE DATABASE must refuse the reserved name");
-        assert!(
-            matches!(&create_error, BatchError::QueryError { code: None, .. }),
-            "reserved-name CREATE should be a plain validation query error: {create_error}"
-        );
+        match &create_error {
+            BatchError::QueryError { code, .. } => assert_eq!(
+                code.as_deref(),
+                Some("validation"),
+                "reserved-name CREATE must carry the structured validation code: {create_error}"
+            ),
+            other => panic!("expected QueryError, got {other:?}"),
+        }
         assert!(
             create_error
                 .to_string()

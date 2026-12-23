@@ -41,7 +41,10 @@
 use std::num::NonZeroU32;
 
 use shamir_query_types::admin::CreateIndexOp;
-use shamir_types::types::value::QueryValue;
+use shamir_query_types::write::DVal;
+
+use crate::ddl::CreateIndexBuildError;
+use crate::dict::{self, require_detached, FieldResolver};
 
 /// A validated index-kind specification.
 ///
@@ -85,7 +88,7 @@ pub(crate) enum IndexSpec {
     Functional {
         fields: Vec<Vec<String>>,
         op: Option<String>,
-        args: Option<Vec<QueryValue>>,
+        args: Option<Vec<DVal>>,
     },
     /// Vector (ANN) index. `index_type` is always `Some("vector")`; `dim` is
     /// [`NonZeroU32`] so a zero/absent dimension is unrepresentable.
@@ -102,19 +105,32 @@ impl IndexSpec {
     /// orthogonal metadata (`name` / `table` / `repo` / `if_not_exists`) that
     /// does not depend on index kind.
     ///
-    /// Infallible: every field this sets is either a variant slot (already
-    /// validated by the [`TryFrom`](TryFrom@super::CreateIndex) construction)
-    /// or one of the four orthogonal parameters. Because this reproduces the
-    /// exact same field values in the exact same [`CreateIndexOp`] struct, the
-    /// msgpack wire bytes are unchanged by construction — which is what keeps
-    /// the `wire_hex` assertions in `create_index_matrix.json` byte-identical.
+    /// Fallible only on dictionary resolution of the textual field paths
+    /// (FK1: `fields`/`include` lower to `[P…]` through the scope). Every
+    /// other field this sets is either a variant slot (already validated by
+    /// the [`TryFrom`](TryFrom@super::CreateIndex) construction) or one of
+    /// the four orthogonal parameters.
     pub(crate) fn into_op(
         self,
         name: String,
         table: String,
         repo: String,
         if_not_exists: bool,
-    ) -> CreateIndexOp {
+        scope: &dyn FieldResolver,
+    ) -> Result<CreateIndexOp, CreateIndexBuildError> {
+        require_detached(scope)?;
+        // Textual field paths resolve through the dictionary scope here —
+        // the only place lowering happens (FK1 row 11: `fields`/`include`
+        // are `[P…]`, column and segment order preserved).
+        fn resolve(
+            scope: &dyn FieldResolver,
+            paths: &[Vec<String>],
+        ) -> Result<Vec<shamir_query_types::read::IdPath>, CreateIndexBuildError> {
+            paths
+                .iter()
+                .map(|path| Ok(dict::id_path(scope, path.clone())?))
+                .collect()
+        }
         // Decompose once, then build the struct. `index_type` / family-specific
         // fields default to `None` / empty for every variant that does not own
         // them, matching the builder's infallible `build()` output exactly.
@@ -221,7 +237,9 @@ impl IndexSpec {
             ),
         };
 
-        CreateIndexOp {
+        let fields = resolve(scope, &fields)?;
+        let include = resolve(scope, &include)?;
+        Ok(CreateIndexOp {
             create_index: name,
             table,
             fields,
@@ -238,6 +256,6 @@ impl IndexSpec {
             vector_quantization,
             include,
             if_not_exists,
-        }
+        })
     }
 }

@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use shamir_query_types::wire::WireFaultCode;
 use shamir_types::types::value::QueryValue;
 use shamir_wasm_host::{FnBatch, FnCtx, Params, ShamirFunction};
 
@@ -59,11 +60,12 @@ impl RecordValidator for WasmRecordValidator {
         //    only WASM pays this cost).
         let qv_new = match new.map(|f| f.to_query_value()).transpose() {
             Ok(qv) => qv.unwrap_or(QueryValue::Null),
-            Err(e) => return wasm_invocation_error(e.to_string()),
+            // Materialisation failure — typed numeric code only (§15).
+            Err(_) => return wasm_invocation_error(WireFaultCode::Validation),
         };
         let qv_old = match old.map(|f| f.to_query_value()).transpose() {
             Ok(qv) => qv.unwrap_or(QueryValue::Null),
-            Err(e) => return wasm_invocation_error(e.to_string()),
+            Err(_) => return wasm_invocation_error(WireFaultCode::Validation),
         };
 
         // 3. Build Params — mirrors table_manager_validators.rs:245-255.
@@ -76,29 +78,49 @@ impl RecordValidator for WasmRecordValidator {
             Ok(v) => v,
             Err(e) => {
                 // Invocation failure — surface as a stop-rejection with a
-                // sentinel code so `run_validators_loop` can detect it.
-                return wasm_invocation_error(e.to_string());
+                // numeric code so `run_validators_loop` can detect it.
+                log::warn!("validator guest invocation failed: {e}");
+                return wasm_invocation_error(WireFaultCode::Validation);
             }
         };
 
-        // 5. Decode the guest's return value.
-        match decode_validation_result(&result) {
+        // 5. Decode the guest's return value. Guest field names resolve
+        // through the repo interner (ctx.resolve_field); known guest code
+        // spellings ("unique_violation" / "fk_violation") map back to their
+        // typed codes, everything else folds to the fixed Validation code
+        // (§13/§15 — no stringified or hashed guest codes).
+        match decode_validation_result(&result, ctx.repo, &|name| ctx.resolve_field(name)) {
             Ok(outcome) => Validation {
                 errors: outcome.errors,
                 stop: outcome.stop,
             },
-            Err(e) => wasm_invocation_error(e.to_string()),
+            // Unknown guest field names and malformed answers fail closed
+            // with a code — never an echo of the guest's names or text.
+            Err(crate::validator::ValidatorDecodeError::UnresolvedField) => {
+                wasm_invocation_error(shamir_query_types::wire::WireFaultCode::UnknownFieldId)
+            }
+            Err(e) => {
+                log::warn!("validator guest return undecodable: {e}");
+                wasm_invocation_error(shamir_query_types::wire::WireFaultCode::Validation)
+            }
         }
     }
 }
 
-fn wasm_invocation_error(reason: String) -> Validation {
+/// Sentinel repo scope marking a bridge-synthesized invocation-failure fault
+/// so the engine's validator loop can tell it apart from a genuine
+/// record-level guest fault (which is never repo-stamped without a path).
+pub const INVOCATION_FAULT_REPO: u64 = u64::MAX;
+
+/// Stop-rejection fault for invocation failures — a fixed numeric code only.
+/// The engine-side reason stays in structured logs and
+/// `ValidatorFailure::Invocation`, never in the typed fault (§15).
+fn wasm_invocation_error(code: shamir_query_types::wire::WireFaultCode) -> Validation {
+    let mut fault = shamir_query_types::wire::WireFault::code(code);
+    fault.repo = Some(INVOCATION_FAULT_REPO);
     let mut v = Validation::default();
     v.errors
-        .push(shamir_query_types::validator::ValidationError {
-            field: None,
-            code: format!("__wasm_err:{reason}"),
-        });
+        .push(shamir_query_types::validator::ValidationError(fault));
     v.stop = true;
     v
 }

@@ -12,6 +12,15 @@ pub fn to_mvcc_retention(r: &shamir_query_types::admin::Retention) -> shamir_tx:
     }
 }
 
+/// The reverse of [`to_mvcc_retention`].
+pub fn from_mvcc_retention(r: &shamir_tx::Retention) -> shamir_query_types::admin::Retention {
+    shamir_query_types::admin::Retention {
+        max_age_secs: r.max_age_secs,
+        max_count: r.max_count,
+        min_count: r.min_count,
+    }
+}
+
 /// ENGINE-LAYERING R2d: the implementation moved DOWN to the repo layer
 /// (`crate::repo::meta::repo_identity::repo_token` — the identity token of a
 /// repository); re-exported so `crate::repo::version_provider::repo_token`

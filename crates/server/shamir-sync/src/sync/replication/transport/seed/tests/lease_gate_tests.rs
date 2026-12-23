@@ -39,6 +39,7 @@ type BoxedBatch =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<BatchResponse, BatchError>> + Send>>;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
 use crate::replication::supervisor::{ReplSourceFactory, Subscription, SubscriptionSupervisor};
@@ -74,23 +75,22 @@ pub(crate) async fn write_rows(leader: &ShamirDb, base: usize, n: usize) {
     let owner = Actor::User(principal64_from_username("alice"));
     for i in base..(base + n) {
         let mut batch = Batch::named("ins");
-        batch.id("ins");
+        batch.id(1);
         batch.transactional();
-        batch.insert(
-            "i",
-            insert("items").rows([doc! {
-                "id" => format!("k{i}"),
-                "v" => i as i64,
-            }]),
-        );
+        let (resolver, scope) = field_scope(leader, "app", "main", &["id", "v"]).await;
+        batch.scopes([scope]);
+        batch
+            .try_insert(
+                "i",
+                insert("items").row(doc! { "id" => format!("k{i}"), "v" => i as i64 }),
+                resolver.as_ref(),
+            )
+            .expect("fixture insert lowers");
         let resp = leader
             .execute_as(owner.clone(), "app", &batch.build())
             .await
             .expect("fixture write");
-        assert!(
-            !resp.results.contains_key("__error"),
-            "write failed: {resp:?}"
-        );
+        assert!(!resp.results.is_empty(), "write failed: {resp:?}");
     }
 }
 
@@ -145,7 +145,7 @@ pub(crate) async fn create_profile_and_subscription(follower: &ShamirDb) {
         subscription("sub_a", "tcp://leader:9000", "pub_a", "prof_a"),
     );
     follower
-        .execute("app", &b.to_request_via_msgpack().unwrap())
+        .execute("app", &b.try_build().unwrap())
         .await
         .expect("create profile+subscription");
 }
@@ -163,7 +163,7 @@ async fn create_profile_b(follower: &ShamirDb) {
         ),
     );
     follower
-        .execute("app", &b.to_request_via_msgpack().unwrap())
+        .execute("app", &b.try_build().unwrap())
         .await
         .expect("create profile prof_b");
 }
@@ -171,13 +171,13 @@ async fn create_profile_b(follower: &ShamirDb) {
 /// Re-create ACTIVE `sub_a` over `prof_b` (the G2 replacement in T4/T5).
 async fn recreate_sub_a_over_prof_b(follower: &ShamirDb, id: u32) {
     let mut b = Batch::new();
-    b.id(id);
+    b.id(u64::from(id));
     b.op(
         "cs",
         subscription("sub_a", "tcp://leader:9000", "pub_a", "prof_b"),
     );
     follower
-        .execute("app", &b.to_request_via_msgpack().unwrap())
+        .execute("app", &b.try_build().unwrap())
         .await
         .expect("re-create sub_a over prof_b");
 }
@@ -188,7 +188,7 @@ pub(crate) async fn run_op(follower: &ShamirDb, op: BatchOp) {
     b.id(1);
     b.op("op", op);
     follower
-        .execute("app", &b.to_request_via_msgpack().unwrap())
+        .execute("app", &b.try_build().unwrap())
         .await
         .expect("catalogue batch");
 }
@@ -199,7 +199,7 @@ fn op_future(follower: Arc<ShamirDb>, op: BatchOp) -> BoxedBatch {
     let mut b = Batch::new();
     b.id(1);
     b.op("op", op);
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     Box::pin(async move { follower.execute("app", &request).await })
 }
 
@@ -946,7 +946,7 @@ async fn dropped_creation_pending_row_is_never_started_by_reconcile() {
         "cs",
         subscription("sub_b", "tcp://leader:9000", "pub_a", "prof_a"),
     );
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     let follower_for_create = follower.clone();
     let mut create = Box::pin(async move { follower_for_create.execute("app", &request).await });
     let mut wait = Box::pin(async { seam.arrived().notified().await });

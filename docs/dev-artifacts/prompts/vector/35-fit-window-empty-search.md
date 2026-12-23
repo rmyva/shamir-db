@@ -2,7 +2,7 @@
 
 # VR-2 — транзиентно пустой search в окне fit (Б-4) (#424)
 
-> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db. Задача #424 —
+> Ты — суб-агент в S.H.A.M.I.R. (Rust DB), $REPO. Задача #424 —
 > MEDIUM находка ревью кампании. Файл:
 > `crates/shamir-index/src/vector/hnsw_adapter.rs`.
 

@@ -2,7 +2,7 @@
 
 # V0.4 — vector_report (recall/RSS/build) + scripts/bench-vector.sh
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 0.4 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`
 > (раздел «Бенч-фундамент (P0)»).
 
@@ -43,7 +43,7 @@
 
 ### 3. `scripts/bench-vector.sh`
 Единый вход: гоняет criterion-бенч (V0.3) в QUICK + vector_report, собирает в
-отчёт-заготовку. ОБЯЗАТЕЛЬНО `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench`
+отчёт-заготовку. ОБЯЗАТЕЛЬНО `CARGO_TARGET_DIR=$DEV\.cargo-target-bench`
 (изоляция кэша — CLAUDE.md). Пробрасывать `BENCH_SMOKE`/`BENCH_VECTOR_1M`.
 Скрипт должен быть исполняемым (chmod +x или shebang) и работать в bash.
 

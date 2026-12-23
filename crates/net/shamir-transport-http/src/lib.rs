@@ -1,26 +1,31 @@
-//! HTTP/1.1 server transport for generic request authentication and execution.
+//! Session-authenticated HTTPS REST transport for ShamirDB.
+//!
+//! Serves two fixed routes over TLS 1.3 (`http/1.1` ALPN):
+//! an unauthenticated `ping` liveness endpoint and a
+//! stateless `request` endpoint guarded by session handle,
+//! holder proof and one-use nonce headers.
+//!
+//! The crate is transport-only: session verification and operation dispatch
+//! are injected via the `RestSessionVerifier` and
+//! `RestDispatcher` traits.
 
-/// Shared request-body byte budget and reservations.
-pub mod budget;
-/// Listener configuration and endpoint limits.
-pub mod config;
-/// HTTP request framing validation.
-pub mod framing;
-/// Authentication, execution, and connection-admission interfaces.
-pub mod gate;
-/// HTTP connection acceptance and serving.
-pub mod server;
+#![forbid(unsafe_code)]
+
+mod config;
+mod dispatch;
+mod framing;
+mod route;
+mod server;
+
 #[cfg(test)]
 mod tests;
 
-pub use budget::{BodyBudget, BodyReservation};
-pub use config::{Endpoint, EndpointSet, HttpLimits, HttpServerConfig};
-pub use gate::{
-    AuthHeader, ConnAdmission, ExecOutcome, ExecStatus, GateDecision, PeerInfo, RestExecutor,
-    TokenGate,
+pub use config::{RestConfigError, RestLimits, RestServerConfig};
+pub use dispatch::{
+    RestConnectionGate, RestDispatchError, RestDispatchFuture, RestDispatcher, RestHeld,
+    RestPendingRequest, RestReply, RestRequestHead, RestSessionVerifier, RestUnsupportedOperation,
+    RestVerifyError, VerifiedRestSession,
 };
-pub use server::accept::{serve, serve_with_login, serve_with_routes, serve_with_ws, ServeError};
-pub use server::routes::ws::{
-    HeadOk, UpgradeHead, UpgradedIo, WsAdmission, WsReject, WsRoute, WsUpgrade,
-};
-pub use server::routes::{LoginHead, LoginResponse, LoginRoutes, NoLogin, RouteServices};
+pub use framing::{HeadParseError, RequestHead};
+pub use route::{resolve_route, Route, RouteError};
+pub use server::{serve, tls13_http_config, RestServeError};

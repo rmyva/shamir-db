@@ -10,15 +10,19 @@
 //!    (already covered by pre-existing `ValidatorDb::exists_in_self` RYOW
 //!    logic — this test proves it, it required no new fix).
 
+use std::rc::Rc;
 use std::sync::Arc;
 
-use shamir_query_builder::{filter, write};
+use shamir_query_builder::filter;
+use shamir_query_builder::write::{self, doc};
+use shamir_query_types::read::{FieldId, IdPath, OpSlot, QueryResult};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
-use shamir_types::types::common::new_map;
+use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::QueryValue;
 
 use crate::repo::RepoInstance;
+use crate::table::tests::write::support::{dict_scope, touch_id};
 use crate::table::TableConfig;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_repo::repo_types::BoxRepo;
@@ -68,12 +72,17 @@ async fn update_matches_staged_insert_fallback_arm() {
     tx.set_implicit(true);
 
     // Insert row A — staged, uncommitted.
+    let scope = dict_scope(&table, &["name", "status"]).await;
     let insert_op = write::insert("t")
-        .row(row(vec![
-            ("name", QueryValue::Str("Alice".into())),
-            ("status", QueryValue::Str("pending".into())),
-        ]))
-        .build();
+        .row(
+            doc()
+                .set("name", "Alice")
+                .unwrap()
+                .set("status", "pending")
+                .unwrap(),
+        )
+        .build(scope.as_ref())
+        .unwrap();
     table
         .execute_insert_tx(
             &insert_op,
@@ -81,6 +90,7 @@ async fn update_matches_staged_insert_fallback_arm() {
             false,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();
@@ -88,11 +98,12 @@ async fn update_matches_staged_insert_fallback_arm() {
     // UPDATE ... WHERE name == "Alice" — no index on "name", so this is the
     // list_stream-fallback arm. Must match the staged-only row in the SAME tx.
     let interner = table.interner().get().await.unwrap();
-    let refs = new_map();
+    let refs: TMap<OpSlot, QueryResult> = new_map();
     let ctx = FilterContext::new(interner, &refs);
     let update_op = write::update("t")
-        .where_(filter::eq("name", "Alice"))
-        .set(row(vec![("status", QueryValue::Str("active".into()))]))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "name", "Alice").unwrap())
+        .set(doc().set("status", "active").unwrap())
         .build()
         .unwrap();
     let result = table
@@ -102,6 +113,7 @@ async fn update_matches_staged_insert_fallback_arm() {
             &mut tx,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();
@@ -150,12 +162,17 @@ async fn update_matches_staged_insert_index_arm() {
 
     // Insert row A with status="pending" — staged, uncommitted. Never
     // reaches the index (indexing happens at commit).
+    let scope = dict_scope(&table, &["name", "status"]).await;
     let insert_op = write::insert("t")
-        .row(row(vec![
-            ("name", QueryValue::Str("Alice".into())),
-            ("status", QueryValue::Str("pending".into())),
-        ]))
-        .build();
+        .row(
+            doc()
+                .set("name", "Alice")
+                .unwrap()
+                .set("status", "pending")
+                .unwrap(),
+        )
+        .build(scope.as_ref())
+        .unwrap();
     table
         .execute_insert_tx(
             &insert_op,
@@ -163,6 +180,7 @@ async fn update_matches_staged_insert_index_arm() {
             false,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();
@@ -172,11 +190,12 @@ async fn update_matches_staged_insert_index_arm() {
     // arm). The index itself has no entry for the staged row (never
     // committed), so the index lookup alone would return empty — the
     // staged-only fold-in must still find and match it.
-    let refs = new_map();
+    let refs: TMap<OpSlot, QueryResult> = new_map();
     let ctx = FilterContext::new(interner, &refs);
     let update_op = write::update("t")
-        .where_(filter::eq("status", "pending"))
-        .set(row(vec![("status", QueryValue::Str("active".into()))]))
+        .scoped(Rc::clone(&scope))
+        .where_(filter::eq(scope.as_ref(), "status", "pending").unwrap())
+        .set(doc().set("status", "active").unwrap())
         .build()
         .unwrap();
     let result = table
@@ -186,6 +205,7 @@ async fn update_matches_staged_insert_index_arm() {
             &mut tx,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();
@@ -218,9 +238,11 @@ async fn delete_matches_staged_insert_fallback_arm() {
     // constraint unrelated to the FG-3 overlay-merge fix under test here.
     tx.set_implicit(true);
 
+    let scope = dict_scope(&table, &["name"]).await;
     let insert_op = write::insert("t")
-        .row(row(vec![("name", QueryValue::Str("Alice".into()))]))
-        .build();
+        .row(doc().set("name", "Alice").unwrap())
+        .build(scope.as_ref())
+        .unwrap();
     table
         .execute_insert_tx(
             &insert_op,
@@ -228,15 +250,16 @@ async fn delete_matches_staged_insert_fallback_arm() {
             false,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();
 
     let interner = table.interner().get().await.unwrap();
-    let refs = new_map();
+    let refs: TMap<OpSlot, QueryResult> = new_map();
     let ctx = FilterContext::new(interner, &refs);
     let delete_op = write::delete("t")
-        .where_(filter::eq("name", "Alice"))
+        .where_(filter::eq(scope.as_ref(), "name", "Alice").unwrap())
         .build()
         .unwrap();
     let result = table
@@ -246,6 +269,7 @@ async fn delete_matches_staged_insert_fallback_arm() {
             &mut tx,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();
@@ -285,12 +309,17 @@ async fn delete_matches_staged_insert_index_arm() {
     // constraint unrelated to the FG-3 overlay-merge fix under test here.
     tx.set_implicit(true);
 
+    let scope = dict_scope(&table, &["name", "status"]).await;
     let insert_op = write::insert("t")
-        .row(row(vec![
-            ("name", QueryValue::Str("Alice".into())),
-            ("status", QueryValue::Str("pending".into())),
-        ]))
-        .build();
+        .row(
+            doc()
+                .set("name", "Alice")
+                .unwrap()
+                .set("status", "pending")
+                .unwrap(),
+        )
+        .build(scope.as_ref())
+        .unwrap();
     table
         .execute_insert_tx(
             &insert_op,
@@ -298,14 +327,15 @@ async fn delete_matches_staged_insert_index_arm() {
             false,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();
 
-    let refs = new_map();
+    let refs: TMap<OpSlot, QueryResult> = new_map();
     let ctx = FilterContext::new(interner, &refs);
     let delete_op = write::delete("t")
-        .where_(filter::eq("status", "pending"))
+        .where_(filter::eq(scope.as_ref(), "status", "pending").unwrap())
         .build()
         .unwrap();
     let result = table
@@ -315,6 +345,7 @@ async fn delete_matches_staged_insert_index_arm() {
             &mut tx,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await
         .unwrap();
@@ -348,8 +379,13 @@ async fn unique_validator_sees_staged_row_in_same_tx() {
     repo.add_table_for_test(TableConfig::new("t"));
     let mut table = repo.get_table("t").await.unwrap();
 
+    let email_id = touch_id(&table, "email")
+        .await
+        .expect("fixture interner touch");
+    table.interner().persist().await.unwrap();
+    let email_fid = FieldId::new(email_id).expect("nonzero fixture field id");
     let rule = FieldRule {
-        path: vec!["email".to_string()],
+        path: IdPath::new(vec![email_fid]).expect("nonempty field path"),
         ty: TypeTag::String,
         constraints: Constraints {
             unique: true,
@@ -382,12 +418,11 @@ async fn unique_validator_sees_staged_row_in_same_tx() {
     tx.set_implicit(true);
 
     // Row A — accepted (no prior committed or staged duplicate).
+    let scope = dict_scope(&table, &["email"]).await;
     let insert_a = write::insert("t")
-        .row(row(vec![(
-            "email",
-            QueryValue::Str("x@example.com".into()),
-        )]))
-        .build();
+        .row(doc().set("email", "x@example.com").unwrap())
+        .build(scope.as_ref())
+        .unwrap();
     let res_a = table
         .execute_insert_tx(
             &insert_a,
@@ -395,6 +430,7 @@ async fn unique_validator_sees_staged_row_in_same_tx() {
             false,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await;
     assert!(res_a.is_ok(), "row A must be accepted: {res_a:?}");
@@ -403,11 +439,9 @@ async fn unique_validator_sees_staged_row_in_same_tx() {
     // because `exists_in_self` probes `tx.write_set` (row A's staged Set)
     // in addition to the committed snapshot.
     let insert_b = write::insert("t")
-        .row(row(vec![(
-            "email",
-            QueryValue::Str("x@example.com".into()),
-        )]))
-        .build();
+        .row(doc().set("email", "x@example.com").unwrap())
+        .build(scope.as_ref())
+        .unwrap();
     let res_b = table
         .execute_insert_tx(
             &insert_b,
@@ -415,6 +449,7 @@ async fn unique_validator_sees_staged_row_in_same_tx() {
             false,
             None,
             &shamir_types::access::Actor::System,
+            0u64,
         )
         .await;
     assert!(

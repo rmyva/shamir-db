@@ -527,7 +527,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
     // ═══════════════════════════════════════════════════════════════════
     // 22. DISTINCT ON AGGREGATE SELECT ITEMS (Cluster G #4)
     // Min/Max with distinct:true → accepted no-op; Sum/Avg/Count with
-    // distinct:true → REJECTED (distinct_not_supported_for_fast_path_agg).
+    // distinct:true → REJECTED (`validation` on the wire).
     // ═══════════════════════════════════════════════════════════════════
 
     it('distinct aggregate: min with distinct:true is accepted (correct no-op)', async () => {
@@ -564,7 +564,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
               },
             ]))
           .execute(client!, fDb),
-      ).rejects.toThrow(/distinct_not_supported_for_fast_path_agg/);
+      ).rejects.toThrow(/\[validation\]/);
     });
 
     // ═══════════════════════════════════════════════════════════════════

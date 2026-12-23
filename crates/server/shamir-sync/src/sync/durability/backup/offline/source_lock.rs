@@ -8,8 +8,8 @@
 //! shared advisory lock taken here conflicts with any live holder:
 //! [`File::try_lock_shared`] succeeds only where no writer holds it.
 //!
-//! Per artifact, `File::open` READ-ONLY (the source is never written):
-//! NotFound ⇒ that writer never ran, skipped without an `exists()`
+//! Per artifact, a READ-ONLY open that follows no link, does not block and
+//! takes a regular file only (the source is never written): NotFound ⇒ that writer never ran, skipped without an `exists()`
 //! pre-check; `TryLockError::WouldBlock` ⇒ live holder ⇒ refusal; anything
 //! else ⇒ [`BackupError::Io`]. Shared locks still copy as plain bytes and
 //! keep a starting server blocked for as long as the returned handles are
@@ -19,6 +19,7 @@ use std::fs::{File, TryLockError};
 use std::path::Path;
 
 use super::BackupError;
+use crate::maintenance_lock::open_to_probe;
 
 /// Lock artifacts probed for a live server, relative to the source
 /// `data_dir` root. Order is irrelevant; all are probed.
@@ -37,7 +38,7 @@ pub(super) fn lock_backup_source(root: &Path) -> Result<Vec<File>, BackupError> 
     let mut held = Vec::new();
     for rel in LOCK_ARTIFACTS {
         let path = root.join(rel);
-        let file = match File::open(&path) {
+        let file = match open_to_probe(&path) {
             Ok(file) => file,
             // Absent artifact: that writer never ran; nothing to probe.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,

@@ -1,0 +1,46 @@
+# 223 - WIRE-DICT-OPERAND-BYPASS: tests that prove or refute that INSERT rows carrying an operand marker are diverted to `records_idmsgpack` (task #2081)
+
+Strategy: a NEW rush executor session on branch `wire-dict-2-opbypass` (the integration line `wire-dict-2-integ` at `d7a265dc3`). TESTS AND A TRACE REPORT ONLY: this round changes NO production file. Siblings running at the same time in other worktrees edit `wire/db_message.rs`, `wire/preflight/**` and server reply files: do not touch them and do not touch anything the list below does not name.
+
+## Why this round exists
+
+Design `docs/dev-artifacts/design/wire-dict-2-operands-preflight.md`, section 3 ("Classification before an id-keyed INSERT"; read the whole section and section 1, the slot registry). The Rust client `Client::execute_with_touch` (`crates/client/shamir-client/src/interner_cache/ops.rs`, around lines 389 to 526 and 637 to 657) and its TypeScript twin (`crates/client/shamir-client-ts`, `executeWithTouch` in `client-internals.ts`, marker predicate `qvHasFnMarker` in `interner-ops.ts`) drain INSERT `values` rows into `records_idmsgpack` (id-keyed storage MessagePack) unless a row contains the `$fn` marker. The engine resolver knows FIVE marker names (`$param`, `$query` with an optional `path`, `$fn`, `$cond`, `$expr`: `crates/engine/shamir-engine/src/query/batch/runner/param_subst.rs`) and the server id-keyed insert branch stages those bytes verbatim without the computed-value pass (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_write.rs`, `crates/engine/shamir-engine-table/src/write/insert.rs`). The design INFERS from reading that a marker other than `$fn` in an INSERT row is diverted and then stored as literal data (a `$param` that is never substituted). Nobody has reproduced it. This round settles it by tracing and by tests that CI will run.
+
+Decisions already taken: the desired behaviour is that a row containing ANY of the five markers at ANY depth (inside nested maps, lists and sets) is NOT diverted to `records_idmsgpack` and stays in `values`, so the server resolves the marker; a row without any marker (including a map whose key merely looks like a marker in a position that is data, and digit-looking keys such as `"42"`) IS still diverted exactly as today (no performance regression: the control). Do not change the optimizer; do not change visibility of anything.
+
+## What must be true afterwards (acceptance, observed in CI, never run locally)
+
+Work the items in order and stop at the first one you cannot finish.
+
+1. TRACE (no edit), written in the report: for each of the five markers, and for the shapes bare value, nested in a map, nested in a list, nested in a set, `$query` with `path`, and a record whose `$param` key is the only key of a nested map, answer for BOTH the Rust and the TypeScript client: is the row diverted to `records_idmsgpack` (yes or no), and which exact predicate decides (file and line). Then trace what the SERVER does with a diverted row that contains the marker as a key (file and line): stored as a literal field named like the marker, rejected, or resolved. Mark each statement OBSERVED (read in code) or INFERRED. If the trace proves that a marker row IS diverted, write the minimal fix (file, lines, exact replacement code) in the report but do NOT apply it.
+2. RUST TESTS: in the existing test layout of the client's interner-cache module (find where the existing tests of `execute_with_touch` or of the marker predicate live and add a new file beside them, one `mod` line in the existing manifest, files at most 1000 lines, folders at most 7 entries: count them), one test per marker (five), each asserting that the batch the client would send keeps the row in `values` and leaves `records_idmsgpack` empty for that row; plus controls: a literal row IS diverted; a row with a nested dollar-prefixed key that is not one of the five markers IS diverted; a digit-looking key is looked up by its string name. Find the lowest seam that observes the outgoing `BatchRequest` WITHOUT widening any visibility and without a running server (a mock transport or an existing test helper of that module); if no such seam exists, do not widen anything: write the tests that are possible and say in the report exactly which seam is missing. Build every row from typed values (`QueryValue` constructors) and the query builder, never from `serde_json::json!` (the repository forbids hand-assembled wire JSON; the one exception is a test whose subject is the wire format itself, and then say so in a one-line comment).
+3. TYPESCRIPT TESTS: the same matrix for `qvHasFnMarker` and for the INSERT drain of `executeWithTouch`, in the existing vitest folder next to the current tests of `interner-ops` or `client-internals` (copy the style of the nearest one; do not invent a harness).
+4. DO NOT write a test of a forged `records_idmsgpack` at the server in this round: whether the server should reject it is an owner decision (design section 3, "Failure modes"); describe in the report what the server does today with such a row (OBSERVED, file and line) and which existing server tests cover the id-keyed branch.
+
+The tests assert the DESIRED behaviour, so a failing marker test on CI is the finding, not a defect of the round; the controls must pass.
+
+## What this round does NOT do
+
+No production file at all, no fix, no visibility change, no Cargo manifest, no version, no dependency, no change in `shamir-query-types`, no server or engine file, no design document.
+
+## Rules (verbatim from the repository policy, binding)
+
+**Compile / build / test policy.** Compilation, builds and tests run on GitHub CI, not on this machine. NEVER run `cargo test`, `cargo nextest`, `./scripts/test.sh`, `cargo t` / `cargo tl`, `cargo build`, `cargo run`, `cargo bench`, `cargo doc`, any `npm` / `tsc` / `vitest` build or test, WASM builds, e2e or integration harnesses. A worker that ran a build or a test had its result rejected. Allowed locally, scoped to the crates you touched: `cargo check -p <crate> --all-targets`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo fmt -p <crate>` and `cargo fmt -p <crate> -- --check`, `python -I scripts/ci/check_layout.py`. Every cargo command goes through the machine-wide cargo FIFO exactly as the launch message shows.
+
+⛔ NEVER run `git reset` / `checkout` / `clean` / `stash` / `restore` / `rm`, or any git command that mutates the working tree or index. Only edit files; the orchestrator commits.
+
+Use only ABSOLUTE paths (from the launch message) for anything outside the worktree and never create a relative directory (an empty `crates/<group>/...` tree breaks the workspace for cargo). Write no machine path, user name or drive letter into any repository file.
+
+The cargo FIFO is shared by all parallel sessions of the orchestrator; a wait without output is the queue, not a hang. Use LOCAL CLIPPY as your type-check loop, as often as you need, ALWAYS from inside your worktree directory: `cargo clippy -p shamir-client --all-targets -j 1 -- -D warnings`, each time with its real exit code printed inside the same command (`; echo rc=$?`; a pipe to `tail` hides the code). Local clippy does NOT show code-generation-time errors (a recursion-limit E0275 appears only when the test target is built); CI is the compiler, so read the generated shape of every converted enum for that class of error yourself, and read each new test once for the E0382 and private-import class of error. Do NOT start internal workers or sub-agents: earlier rounds of sibling tasks hit the 150 minute limit waiting on them. Work the items strictly one after another and stop at the first one you cannot finish; write the report as soon as the gates are in.
+
+## Gates after your LAST edit, each with its real exit code
+
+`cargo fmt -p shamir-client` (check the rc; a file that does not parse is silently skipped), local clippy as above, the vis gate (`python -I <ORCH>/vis_widen_base.py <WORKTREE> HEAD`; `<ORCH>` and `<WORKTREE>` are absolute paths given in the launch message, never written into the repository). `python -I scripts/ci/check_layout.py` reads only Git-listed files: the orchestrator stages everything before its own run; count the entries of every folder you added a file to yourself (7 at most) and say which new files layout could not see. Your own review of the round, if you run one, must be finished and its findings fixed BEFORE the gates: earlier rounds ended with a review verdict FAIL that was never acted on.
+
+## Report (fourteen lines at most)
+
+Per item: done or not, and if not the exact reason; the traced verdict per marker with file and line; every open question; the real gate outputs, each with its exit code printed on its own line after your LAST edit (`fmt_rc=`, `clippy_rc=`, `vis_rc=`). List every file you touched. A claim you did not observe is not a result.
+
+## TypeScript files in this round
+
+You may NOT run `npm`, `tsc`, `vitest` or any TypeScript build or test (CI runs them). Read every TypeScript test you write twice for syntax, imports, types and the exact exported names it uses; mirror the style, helpers and folder of the nearest existing test in the same folder, and list the existing test file you copied the pattern from.

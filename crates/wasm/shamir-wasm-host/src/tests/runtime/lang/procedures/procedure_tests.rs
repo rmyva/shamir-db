@@ -125,8 +125,13 @@ fn users() -> Arc<MemoryDb> {
 }
 
 async fn compiled(source: &str) -> WasmFunction {
+    compiled_with(source, false).await
+}
+
+async fn compiled_with(source: &str, allow_recursion: bool) -> WasmFunction {
     let options = CompileOptions {
         stage: ShamirStage::Procedures,
+        allow_recursion,
         ..CompileOptions::default()
     };
     let module = compile(source, &options).expect("procedure source compiles");
@@ -365,4 +370,219 @@ async fn a_wrongly_typed_field_in_the_answer_is_a_codec_error() {
         .await
         .expect_err("wrong type must fail");
     assert_codec(&error, "arg");
+}
+
+// Memory life of entry arguments and earlier replies: every host reply is
+// decoded into the cell window the argument envelope was first decoded into.
+
+fn list(items: &[QueryValue]) -> QueryValue {
+    QueryValue::List(items.to_vec())
+}
+
+#[tokio::test]
+async fn cell_parameters_keep_their_values_across_database_replies() {
+    let calls = [
+        "let r: { id: i64 }? = db_get(\"users\", 1);",
+        "let r: [{ id: i64 }] = db_query(\"users\", null);",
+        "let r: { id: i64 } = db_insert(\"users\", { name: \"Zed\" });",
+    ];
+    let arguments = [
+        ("s", text("keep-s")),
+        ("b", QueryValue::Bin(vec![0xca, 0xfe])),
+        ("i", int(42)),
+        ("f", QueryValue::F64(2.5)),
+        ("flag", QueryValue::Bool(true)),
+        ("t", text("keep-t")),
+    ];
+    // both envelope forms point the parameters into the decoder window
+    let positional = list(&arguments.clone().map(|(_, value)| value));
+    for call in calls {
+        let function = compiled(&format!(
+            "@entry procedure keep(s: string, b: bytes, i: i64?, f: f64?, flag: bool?, t: string?) \
+             -> {{ b: bytes, f: f64?, flag: bool?, i: i64?, s: string, t: string? }} {{\n\
+             let early: string = s;\n\
+             {call}\n\
+             return {{ b: b, f: f, flag: flag, i: i, s: early, t: t }};\n\
+             }}\n"
+        ))
+        .await;
+        for envelope in [
+            params_from(&arguments),
+            params_from(&[("args", positional.clone())]),
+        ] {
+            assert_eq!(
+                call_with(&function, users(), &envelope)
+                    .await
+                    .expect("parameters and a reply"),
+                map_of(&arguments),
+                "{call}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn parameters_keep_their_values_through_helpers_recursion_and_loops() {
+    let function = compiled_with(
+        "fn after_call(s: string) -> string {\n\
+         let r: { id: i64 }? = db_get(\"users\", 1);\n\
+         return s;\n\
+         }\n\
+         fn dig(s: string, depth: i64) -> string {\n\
+         if (depth <= 0) { return s; }\n\
+         let r: { id: i64 }? = db_get(\"users\", depth);\n\
+         return dig(s, depth - 1);\n\
+         }\n\
+         @entry procedure walk(a: string, b: string, c: string) \
+         -> { a: string, b: string, c: string, looped: string } {\n\
+         let first: string = after_call(a);\n\
+         let deep: string = dig(b, 3);\n\
+         let looped: string = \"none\";\n\
+         let rows: [{ id: i64 }] = db_query(\"users\", null);\n\
+         for (row in rows) {\n\
+         let r: { id: i64 }? = db_get(\"users\", row.id);\n\
+         looped = c;\n\
+         }\n\
+         return { a: first, b: deep, c: c, looped: looped };\n\
+         }\n",
+        true,
+    )
+    .await;
+    let params = params_from(&[
+        ("a", text("keep-a")),
+        ("b", text("keep-b")),
+        ("c", text("keep-c")),
+    ]);
+    assert_eq!(
+        call_with(&function, users(), &params)
+            .await
+            .expect("nested calls"),
+        map_of(&[
+            ("a", text("keep-a")),
+            ("b", text("keep-b")),
+            ("c", text("keep-c")),
+            ("looped", text("keep-c")),
+        ])
+    );
+}
+
+/// The database host call under 128 recursive frames, on both tiers with half
+/// the production Wasm stack.
+#[tokio::test]
+async fn a_database_call_under_a_full_recursion_fits_half_the_stack() {
+    let options = CompileOptions {
+        stage: ShamirStage::Procedures,
+        allow_recursion: true,
+        ..CompileOptions::default()
+    };
+    let module = compile(
+        "fn lookup(key: i64) -> i64 {\n\
+         let user: { id: i64 }? = db_get(\"users\", key);\n\
+         return unwrap(user).id;\n\
+         }\n\
+         fn dig(n: i64, key: i64) -> i64 {\n\
+         if (n <= 0) { return lookup(key); }\n\
+         return dig(n - 1, key) + 0;\n\
+         }\n\
+         @entry procedure walk(n: i64) -> i64 { return dig(n, 2); }\n",
+        &options,
+    )
+    .expect("procedure source compiles");
+    let stack = WasmEngine::MAX_WASM_STACK_BYTES / 2;
+    let engine = Arc::new(WasmEngine::build_with_wasm_stack(stack).expect("engine"));
+    for mode in [TierMode::Never, TierMode::Now] {
+        let function = WasmFunction::from_binary_with_mode(
+            Arc::clone(&engine),
+            &module.wasm,
+            WasmLimits::default(),
+            mode,
+        )
+        .expect("procedure module loads");
+        let value = call_with(&function, users(), &params_from(&[("n", int(127))]))
+            .await
+            .unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+        assert_eq!(value, int(2), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_parameter_sent_after_a_reply_reaches_the_database_unchanged() {
+    let function = compiled(
+        "@entry procedure add(name: string, note: string?, role: string) -> i64 {\n\
+         let before: [{ id: i64 }] = db_query(\"users\", null);\n\
+         let stored: { id: i64 } = db_insert(\"users\", { name: name, note: note });\n\
+         let admins: [{ id: i64 }] = db_query(\"users\", { role: role });\n\
+         return stored.id * 10 + to_i64(len(admins));\n\
+         }\n",
+    )
+    .await;
+    let db = users();
+    let params = params_from(&[
+        ("name", text("Zed")),
+        ("note", text("kept")),
+        ("role", text("admin")),
+    ]);
+    // derivation: the fourth row gets id 4 and two rows are admins.
+    assert_eq!(
+        call_with(&function, Arc::clone(&db), &params)
+            .await
+            .expect("insert after a reply"),
+        int(42)
+    );
+    assert_eq!(
+        db.rows.lock().expect("rows lock")[3],
+        map_of(&[
+            ("id", int(4)),
+            ("name", text("Zed")),
+            ("note", text("kept"))
+        ])
+    );
+}
+
+#[tokio::test]
+async fn earlier_replies_and_aggregate_parameters_survive_later_replies() {
+    let function = compiled(
+        "@entry procedure keep(who: { name: string }, maybe: { name: string }?, \
+         tags: [string], nested: [[string?]]) \
+         -> { last: string, maybe: { name: string }?, name: string, nested: [[string?]], \
+         role: string, second: string, tags: [string], who: { name: string } } {\n\
+         let one: { name: string, role: string }? = db_get(\"users\", 1);\n\
+         let name: string = unwrap(one).name;\n\
+         let rows: [{ name: string }] = db_query(\"users\", null);\n\
+         let second: string = rows[1].name;\n\
+         let last: string = \"none\";\n\
+         for (row in rows) {\n\
+         let other: { name: string }? = db_get(\"users\", 2);\n\
+         last = row.name;\n\
+         }\n\
+         return { last: last, maybe: maybe, name: name, nested: nested, \
+         role: unwrap(one).role, second: second, tags: tags, who: who };\n\
+         }\n",
+    )
+    .await;
+    let who = map_of(&[("name", text("keep-who"))]);
+    let maybe = map_of(&[("name", text("keep-maybe"))]);
+    let tags = list(&[text("x"), text("y")]);
+    let nested = list(&[list(&[text("deep"), QueryValue::Null]), list(&[text("er")])]);
+    let params = params_from(&[
+        ("who", who.clone()),
+        ("maybe", maybe.clone()),
+        ("tags", tags.clone()),
+        ("nested", nested.clone()),
+    ]);
+    assert_eq!(
+        call_with(&function, users(), &params)
+            .await
+            .expect("aggregates and replies"),
+        map_of(&[
+            ("last", text("Eve")),
+            ("maybe", maybe),
+            ("name", text("Ada")),
+            ("nested", nested),
+            ("role", text("admin")),
+            ("second", text("Bob")),
+            ("tags", tags),
+            ("who", who),
+        ])
+    );
 }

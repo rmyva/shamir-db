@@ -7,9 +7,9 @@
 //! arguments.
 
 use shamir_query_types::admin::{
-    AlterSubscriptionOp, CreatePublicationOp, CreateReplicationProfileOp, CreateSubscriptionOp,
-    DropPublicationOp, DropReplicationProfileOp, DropSubscriptionOp, ListPublicationsOp,
-    ListSubscriptionsOp, ReplicationStatusOp, SubAction,
+    AlterSubscriptionOp, CancelJournalHoldOp, CreatePublicationOp, CreateReplicationProfileOp,
+    CreateSubscriptionOp, DropPublicationOp, DropReplicationProfileOp, DropSubscriptionOp,
+    ListJournalHoldsOp, ListPublicationsOp, ListSubscriptionsOp, ReplicationStatusOp, SubAction,
 };
 use shamir_query_types::admin::{ReplDirection, ReplMode, ReplScope, ReplStream};
 use shamir_query_types::batch::BatchOp;
@@ -418,5 +418,24 @@ pub fn list_subscriptions() -> BatchOp {
 pub fn replication_status() -> BatchOp {
     BatchOp::ReplicationStatus(ReplicationStatusOp {
         replication_status: true,
+    })
+}
+
+// ============================================================================
+// journal holds
+// ============================================================================
+
+/// List the journal holds of `repo` in the request's database (superuser).
+pub fn list_journal_holds(repo: impl Into<String>) -> BatchOp {
+    BatchOp::ListJournalHolds(ListJournalHoldsOp {
+        list_journal_holds: repo.into(),
+    })
+}
+
+/// Cancel journal hold `id`, as listed, of `repo` (superuser).
+pub fn cancel_journal_hold(repo: impl Into<String>, id: impl Into<String>) -> BatchOp {
+    BatchOp::CancelJournalHold(CancelJournalHoldOp {
+        cancel_journal_hold: id.into(),
+        repo: repo.into(),
     })
 }

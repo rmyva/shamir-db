@@ -40,6 +40,8 @@ export interface ChangesSinceRecordChange {
   key: Uint8Array;
   op: 'Put' | 'Delete';
   value: Uint8Array | null;
+  /** 16 bytes naming the table's incarnation; only when asked for. */
+  incarnation?: Uint8Array;
 }
 
 /** One committed transaction projected for the changelog journal. */

@@ -1,14 +1,20 @@
 //! Open-time typed validation of the subscription catalogue + the binding
 //! lifecycle guards (S5c-X PR8b-2): destination DROP/RENAME, same-name
 //! subscription overwrite, quarantined-subscription DROP, and the
-//! destination-preserving profile mutation guards.
+//! destination-preserving profile mutation guards. DROP/RENAME is also
+//! refused while a publication or replication profile names the target, and
+//! DROP/RENAME TABLE while one names that table.
 
+use crate::engine::table::TableManager;
 use crate::query::admin::ReplStream;
 use crate::repl_binding::binding::SubscriptionBinding;
 use crate::repl_binding::coverage::row_is_quarantined;
 use crate::repl_binding::pending::PENDING_STATE;
 use crate::types::value::QueryValue;
 use crate::{DbError, DbResult, ShamirDb};
+use serde::de::DeserializeOwned;
+use shamir_query_types::admin::ReplScope;
+use shamir_types::codecs::basic::from_query_value;
 
 /// One blocking subscription row, materialised while the binding guard
 /// scans the catalogue so ONE typed error can name them ALL (round 5 B4).
@@ -61,16 +67,45 @@ pub(crate) fn quarantined_error(name: &str, db: &str, repo: &str) -> DbError {
 /// `admin_replication.rs::read_all`).
 pub(crate) async fn read_subscription_rows(shamir: &ShamirDb) -> DbResult<Vec<QueryValue>> {
     let table = shamir.system_store().subscriptions_table().await?;
+    read_catalogue_rows(&table, "subscriptions").await
+}
+
+/// Every row of one replication catalogue table.
+async fn read_catalogue_rows(table: &TableManager, name: &str) -> DbResult<Vec<QueryValue>> {
     let refs = crate::types::common::new_map();
     let ctx = table.info_store_read_view().filter_context(&refs).await?;
     let result = table
-        .read(&crate::query::read::ReadQuery::new("subscriptions"), &ctx)
+        .read(&crate::query::read::ReadQuery::new(name), &ctx)
         .await?;
     Ok(result
         .records
         .into_iter()
         .map(|record| record.as_value().into_owned())
         .collect())
+}
+
+/// A named catalogue row's `field`, decoded. An unreadable row is an error:
+/// it cannot be shown not to name the target.
+fn decode_row<T: DeserializeOwned>(
+    row: &QueryValue,
+    kind: &str,
+    field: &str,
+) -> DbResult<(String, T)> {
+    let name = row
+        .get("name")
+        .and_then(|value| value.as_str())
+        .unwrap_or("<unnamed>")
+        .to_string();
+    let invalid = |reason: String| {
+        DbError::Validation(format!(
+            "{kind} '{name}' has an invalid '{field}': {reason}"
+        ))
+    };
+    let value = row
+        .get(field)
+        .ok_or_else(|| invalid("missing".to_string()))?;
+    let decoded = from_query_value(value).map_err(|e| invalid(e.to_string()))?;
+    Ok((name, decoded))
 }
 
 /// Validate EVERY subscription row — active, paused, quarantined alike —:
@@ -193,19 +228,111 @@ impl ShamirDb {
                 ),
             });
         }
-        Ok(())
+        self.ensure_unnamed_by_replication_config(db, repo, operation)
+            .await
+    }
+
+    /// Publications and replication profiles hold databases and repositories
+    /// by name, so one left behind would apply to a new one of that name. A
+    /// scope covering a whole database names none of its repositories.
+    async fn ensure_unnamed_by_replication_config(
+        &self,
+        db: &str,
+        repo: Option<&str>,
+        operation: &str,
+    ) -> DbResult<()> {
+        let holders = self
+            .replication_config_naming(|scope| {
+                scope.db == db && repo.is_none_or(|wanted| scope.repo.as_deref() == Some(wanted))
+            })
+            .await?;
+        if holders.is_empty() {
+            return Ok(());
+        }
+        Err(DbError::ReplicationDestinationBound {
+            detail: format!(
+                "cannot {operation} '{db}/{}': named by {}\nremedy: drop them, or recreate \
+                 them without this scope, first",
+                repo.unwrap_or("*"),
+                holders.join(", ")
+            ),
+        })
+    }
+
+    /// Publications and replication profiles naming one table: dropped or
+    /// renamed, they would apply to a new table of that name.
+    pub(crate) async fn ensure_table_unnamed(
+        &self,
+        db: &str,
+        repo: &str,
+        table: &str,
+        operation: &str,
+    ) -> DbResult<()> {
+        let holders = self
+            .replication_config_naming(|scope| {
+                scope.db == db
+                    && scope.repo.as_deref() == Some(repo)
+                    && scope.table.as_deref() == Some(table)
+            })
+            .await?;
+        if holders.is_empty() {
+            return Ok(());
+        }
+        Err(DbError::ReplicationDestinationBound {
+            detail: format!(
+                "cannot {operation} '{db}/{repo}/{table}': named by {}\nremedy: drop them, or \
+                 recreate them without this scope, first",
+                holders.join(", ")
+            ),
+        })
+    }
+
+    /// `publication 'x'` and `replication profile 'y'` of every one with a
+    /// scope `names` accepts.
+    async fn replication_config_naming(
+        &self,
+        names: impl Fn(&ReplScope) -> bool,
+    ) -> DbResult<Vec<String>> {
+        let mut holders = Vec::new();
+        let publications = self.system_store().publications_table().await?;
+        for row in read_catalogue_rows(&publications, "publications").await? {
+            let (name, scopes) = decode_row::<Vec<ReplScope>>(&row, "publication", "scopes")?;
+            if scopes.iter().any(&names) {
+                holders.push(format!("publication '{name}'"));
+            }
+        }
+        let profiles = self.system_store().replication_profiles_table().await?;
+        for row in read_catalogue_rows(&profiles, "replication_profiles").await? {
+            let (name, streams) =
+                decode_row::<Vec<ReplStream>>(&row, "replication profile", "streams")?;
+            if streams.iter().any(|stream| names(&stream.scope)) {
+                holders.push(format!("replication profile '{name}'"));
+            }
+        }
+        Ok(holders)
     }
 
     /// Read the single subscription row named `name`, if any.
     pub(crate) async fn read_subscription_row(&self, name: &str) -> DbResult<Option<QueryValue>> {
         let table = self.system_store().subscriptions_table().await?;
+        // Existence check on a possibly never-written catalogue: an
+        // un-interned `name` spelling means no row was ever persisted —
+        // absent, not a boot failure.
+        if table
+            .info_store_read_view()
+            .interned_field_id("name")
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
         let refs = crate::types::common::new_map();
         let ctx = table.info_store_read_view().filter_context(&refs).await?;
         let existing = table
             .read(
                 &crate::query::read::ReadQuery::new("subscriptions").filter(
                     crate::query::filter::Filter::Eq {
-                        field: vec!["name".to_string()],
+                        field: subscription_field_target(&table, "name").await?,
                         value: crate::query::filter::FilterValue::String(name.to_string()),
                     },
                 ),
@@ -328,4 +455,26 @@ impl ShamirDb {
         }
         Ok(())
     }
+}
+
+/// Interned `FieldTarget` for one subscription-catalogue field spelling
+/// (FK1 §A: the numeric wire carries field ids only, never spellings).
+/// Lookup-only against the table's published dictionary — the catalogue
+/// field names are fixed — and never mints an id.
+async fn subscription_field_target(
+    table: &TableManager,
+    field: &str,
+) -> DbResult<shamir_query_types::read::FieldTarget> {
+    let id = table
+        .info_store_read_view()
+        .interned_field_id(field)
+        .await?
+        .ok_or_else(|| {
+            DbError::Internal(format!("subscription field {field:?} is not interned"))
+        })?;
+    let id = shamir_query_types::read::FieldId::new(id)
+        .ok_or_else(|| DbError::Internal(format!("interned id for {field:?} is zero")))?;
+    shamir_query_types::read::IdPath::new(vec![id])
+        .map(shamir_query_types::read::FieldTarget::Source)
+        .ok_or_else(|| DbError::Internal(format!("empty field path for {field:?}")))
 }

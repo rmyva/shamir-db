@@ -25,7 +25,34 @@ impl TableManager {
         self.ensure_attached()?;
         let index_type = op.index_type.as_deref().unwrap_or("btree");
         if index_type == "btree" {
-            let paths: Vec<String> = op.fields.iter().map(|segs| segs.join(".")).collect();
+            // Spell each IdPath segment through the LIVE dictionary
+            // (`get_str` — a no-mint read): the btree create path below
+            // re-interns the same registered spellings, so ids resolve but
+            // nothing new is minted, and an unregistered id is a typed
+            // validation error, never a synthesized name.
+            let interner = self.interner.get().await?;
+            let mut paths = Vec::with_capacity(op.fields.len());
+            for path in &op.fields {
+                let mut dotted = String::new();
+                for (i, seg) in path.segments().iter().enumerate() {
+                    if i > 0 {
+                        dotted.push('.');
+                    }
+                    match interner
+                        .get_str(&shamir_types::core::interner::InternerKey::new(seg.get()))
+                    {
+                        Some(spelling) => dotted.push_str(&spelling),
+                        None => {
+                            return Err(shamir_storage::error::DbError::Validation(format!(
+                                "create_index '{}': field id {} is not registered in this repo",
+                                op.create_index,
+                                seg.get()
+                            )));
+                        }
+                    }
+                }
+                paths.push(dotted);
+            }
             let path_refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
             return if op.unique {
                 self.create_unique_index_admitted(&op.create_index, &path_refs, permit)
@@ -145,19 +172,11 @@ impl TableManager {
         }
 
         let interner = self.interner.get().await?;
+        // Index fields are ID-native IdPaths (FK1 §11): the segment ids ARE
+        // the published field ids — no touch, no mint, no spelling here.
         let mut interned_paths: SmallVec<[Vec<u64>; 2]> = SmallVec::new();
         for field_path in &op.fields {
-            let mut seg_ids = Vec::with_capacity(field_path.len());
-            for seg in field_path {
-                let key = match interner
-                    .touch_ind(seg)
-                    .map_err(|e| shamir_storage::error::DbError::Internal(e.to_string()))?
-                {
-                    TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
-                };
-                seg_ids.push(key);
-            }
-            interned_paths.push(seg_ids);
+            interned_paths.push(field_path.segments().iter().map(|id| id.get()).collect());
         }
 
         let id = self.index2_registry.allocate_id();
@@ -182,6 +201,16 @@ impl TableManager {
         // be a harmless refcount bump on an identity already covered, but
         // this call site never reaches here for a btree index anyway).
         let _in_flight = self.in_flight_creates.enter(name_key);
+
+        // F-42 (#850): persist the interner's newly-touched ids BEFORE the
+        // index is durably published. `name_key` above (and any field-path
+        // ids the caller touched in this process) are stored in the
+        // descriptor persisted by `save_index2_metadata_with_pending` below;
+        // without a durable flush, a crash between that save and the final
+        // persist leaves a descriptor whose `name_interned` is unknown to the
+        // reopened dictionary, which then mints the same id for a different
+        // index name and collides in the registry's `by_name` map.
+        self.interner.persist().await?;
 
         let first_path = interned_paths.first().cloned().unwrap_or_default();
 

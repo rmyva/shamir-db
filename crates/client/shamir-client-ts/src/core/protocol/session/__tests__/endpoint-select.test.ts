@@ -8,6 +8,7 @@ import {
   dialEndpoint,
   endpointFromOptions,
   isLoopbackHost,
+  openScramSession,
 } from '../open.js';
 import { tlsExporterBinding } from '../binding.js';
 import type {
@@ -42,6 +43,30 @@ describe('endpointFromOptions', () => {
       url: 'wss://db.example:7333/shamir/v1/browser',
       origin: 'https://app.example',
       tls: { rejectUnauthorized: false },
+    });
+  });
+
+  it("defaults the Origin to the page's origin in a browser", () => {
+    vi.stubGlobal('location', { origin: 'https://app.example:8443' });
+    try {
+      expect(endpointFromOptions({ host: 'db.example', port: 7333 })).toMatchObject({
+        origin: 'https://app.example:8443',
+      });
+      expect(
+        endpointFromOptions({ host: 'db.example', port: 7333, origin: 'https://other.example' }),
+      ).toMatchObject({ origin: 'https://other.example' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('brackets an IPv6 host in the browser URL and default origin', () => {
+    expect(endpointFromOptions({ host: '::1', port: 7333 })).toMatchObject({
+      url: 'wss://[::1]:7333/shamir/v1/browser',
+      origin: 'https://[::1]',
+    });
+    expect(endpointFromOptions({ host: '[::1]', port: 7333 })).toMatchObject({
+      url: 'wss://[::1]:7333/shamir/v1/browser',
     });
   });
 
@@ -259,4 +284,27 @@ describe('dialEndpoint', () => {
       dialEndpoint(platform, { kind: 'ipc', addr: 'x' }, 1000),
     ).rejects.toThrow(/openLocalSession/);
   });
+});
+
+describe('handshakeTimeoutMs', () => {
+  it('fails a login whose server stops answering, and closes the socket', async () => {
+    const close = vi.fn(async () => {});
+    const silent: Socket = { send: () => {}, onMessage: () => {}, onClose: () => {}, close };
+    const platform = {
+      openSocket: async () => silent,
+      randomBytes: (n: number) => new Uint8Array(n),
+    } as unknown as Platform;
+
+    const login = openScramSession(platform, {
+      host: 'db.example',
+      port: 1,
+      username: 'alice',
+      password: 'pw',
+      acceptNewHost: true,
+      handshakeTimeoutMs: 20,
+    });
+
+    await expect(login).rejects.toMatchObject({ name: 'ShamirTimeoutError', phase: 'handshake' });
+    expect(close).toHaveBeenCalled();
+  }, 5_000);
 });

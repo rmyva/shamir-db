@@ -154,14 +154,20 @@ pub(super) struct Parser<'a> {
 impl Parser<'_> {
     fn run(mut self) -> Result<Module, Diagnostic> {
         while !self.at_eof() {
-            if self.module.functions.len() >= self.limits.max_functions {
-                return Err(self.bound_error(
-                    "function count",
-                    self.limits.max_functions,
-                    self.current_span(),
-                ));
+            if declarations::starts_struct_declaration(&self) {
+                declarations::parse_struct_declaration(&mut self)?;
+            } else if declarations::starts_alias_declaration(&self) {
+                declarations::parse_alias_declaration(&mut self)?;
+            } else {
+                if self.module.functions.len() >= self.limits.max_functions {
+                    return Err(self.bound_error(
+                        "function count",
+                        self.limits.max_functions,
+                        self.current_span(),
+                    ));
+                }
+                declarations::parse_function(&mut self)?;
             }
-            declarations::parse_function(&mut self)?;
         }
         if self.entry_span.is_none() {
             return Err(Diagnostic::new(
@@ -574,6 +580,7 @@ fn punctuation_name(value: Punctuation) -> &'static str {
         Punctuation::RightBracket => "]",
         Punctuation::Comma => ",",
         Punctuation::Colon => ":",
+        Punctuation::DoubleColon => "::",
         Punctuation::Semicolon => ";",
         Punctuation::Dot => ".",
         Punctuation::Question => "?",
@@ -597,6 +604,7 @@ fn operator_name(value: Operator) -> &'static str {
         Operator::GreaterEqual => ">=",
         Operator::AndAnd => "&&",
         Operator::OrOr => "||",
+        Operator::Pipe => "|",
         Operator::Range => "..",
         Operator::Arrow => "->",
     }

@@ -83,6 +83,10 @@ for a consumer deciding between a cursor and a single large `Read` with
 many round-trips, but it does not make any individual `FetchNext` cheaper or
 lighter on the server than the equivalent one-shot read over the same data.
 
+A cursor belongs to the table its name held at `CreateCursor`. Once that table
+is dropped or renamed, the next `FetchNext` answers `unknown_table` and closes
+the cursor, also when another table holds the name by then.
+
 ### 1.1. Keyset pagination mode: data-dependent fallback and residual limitations
 
 A cursor over a query with a single, simple (top-level-field) `ORDER BY` column
@@ -181,22 +185,9 @@ checks (and does not check) before committing to keyset mode.
   already-documented and accepted duplicate-row tradeoff under concurrent
   writes (unrelated to this mechanism) — see the cost-model note above.
 
----
-
 ## 2. `CreateCursor`
 
-Wire discriminator: `"op": "create_cursor"` (`DbRequest`, `#[serde(tag = "op",
-rename_all = "snake_case")]`).
-
-```msgpack
-{
-  "op": "create_cursor",
-  "query_version": 3,
-  "db": "app",
-  "query": { "from": "users", "where": { "op": "eq", "field": ["active"], "value": true } },
-  "page_size": 500
-}
-```
+The SDK exposes cursor creation through its named API; on the wire it uses only the numeric encoding specified by the `DbRequest` entries in [wire-dictionary.json](wire-dictionary.json). SDK consumers do not construct numeric maps. Query construction uses the SDK query builder. The dictionary is authoritative for variant and field ids.
 
 | Field           | Type        | Required | Default                       | Description                                                             |
 |-----------------|-------------|----------|--------------------------------|---------------------------------------------------------------------------|
@@ -208,24 +199,13 @@ rename_all = "snake_case")]`).
 On success the server replies with the first page as `CursorPage` (§4). Rejections
 (query-language version mismatch, unknown db, permission, per-session cursor cap —
 enforced via `security.cursors.max_cursors_per_session`, default 16) surface through
-the normal `DbResponse::Error` path.
+numeric `DbResponse::Error`.
 
 ---
 
 ## 3. `FetchNext`
 
-Wire discriminator: `"op": "fetch_next"`.
-
-```msgpack
-{ "op": "fetch_next", "cursor_id": 7, "page_size": 200 }
-```
-
-`page_size` is OPTIONAL (CR-B3, #769) — a request that omits it entirely still
-decodes cleanly:
-
-```msgpack
-{ "op": "fetch_next", "cursor_id": 7 }
-```
+The SDK encodes `FetchNext` using its numeric `DbRequest` variant and field ids from [wire-dictionary.json](wire-dictionary.json); the named API remains what SDK consumers use. `page_size` is optional: when omitted, the server uses the size supplied at `CreateCursor` time. The `cursor_id` and optional `page_size` positions are defined by the dictionary.
 
 | Field       | Type             | Required | Description                                                                 |
 |-------------|------------------|----------|------------------------------------------------------------------------------|
@@ -241,11 +221,7 @@ tell "that id was never valid" apart from "you waited too long".
 
 ## 4. `CancelCursor`
 
-Wire discriminator: `"op": "cancel_cursor"`.
-
-```msgpack
-{ "op": "cancel_cursor", "cursor_id": 7 }
-```
+The SDK encodes `CancelCursor` using its numeric `DbRequest` variant and field ids from [wire-dictionary.json](wire-dictionary.json); SDK consumers continue to use the named API. The dictionary defines the `cursor_id` field position.
 
 | Field       | Type  | Required | Description                          |
 |-------------|-------|----------|---------------------------------------|
@@ -259,23 +235,11 @@ server replies with the same `CursorClosed` envelope either way (mirrors
 
 ## 5. Responses
 
+The response variants described here are encoded on the numeric-only database wire. Variant ids and field positions are defined by [wire-dictionary.json](wire-dictionary.json); the SDK maps these to named APIs for consumers.
+
 ### 5.1. `CursorPage`
 
-Wire discriminator: `"kind": "cursor_page"` (`DbResponse`, `#[serde(tag = "kind",
-rename_all = "snake_case")]`). Returned by BOTH `CreateCursor` (first page) and
-`FetchNext` (subsequent pages).
-
-```msgpack
-{
-  "kind": "cursor_page",
-  "cursor_id": 7,
-  "page": {
-    "records": [ { "id": "u1", "active": true }, { "id": "u2", "active": true } ],
-    "stats": { "index_used": null, "records_scanned": 2, "records_returned": 2, "execution_time_us": 140 }
-  },
-  "has_more": true
-}
-```
+The response variants described here are encoded on the numeric-only database wire. Variant ids and field positions are defined by [wire-dictionary.json](wire-dictionary.json); the SDK maps these to named APIs for consumers.
 
 | Field       | Type          | Description                                                                 |
 |-------------|---------------|-------------------------------------------------------------------------------|
@@ -285,12 +249,6 @@ rename_all = "snake_case")]`). Returned by BOTH `CreateCursor` (first page) and
 
 ### 5.2. `CursorClosed`
 
-Wire discriminator: `"kind": "cursor_closed"`. Returned by `CancelCursor`.
-
-```msgpack
-{ "kind": "cursor_closed", "cursor_id": 7 }
-```
-
 | Field       | Type  | Description                                     |
 |-------------|-------|--------------------------------------------------|
 | `cursor_id` | `u64` | The cursor id that is now (or already was) closed. |
@@ -299,13 +257,11 @@ Wire discriminator: `"kind": "cursor_closed"`. Returned by `CancelCursor`.
 
 ## 6. Errors
 
-`BatchError` variants (surfaced as `DbResponse::Error { code, message }`,
-same envelope every other DB-layer failure uses). All error codes in this table are
-LIVE — every one is actually enforced by the engine/session cursor state today, not
-a placeholder:
+`BatchError` variants are encoded in the numeric `DbResponse::Error` form; ids/fields are in the dictionary. The code values listed below are decoded SDK-level values.
 
 | Code                        | Condition                                                                                          |
 |------------------------------|------------------------------------------------------------------------------------------------------|
+| `dictionary_mismatch`       | The scope incarnation of `CreateCursor` is not the live repository dictionary, or the repository was replaced while the cursor was open (the next `FetchNext` closes it). See the fence in [WIRE_BODY_CODEC.md](WIRE_BODY_CODEC.md#repository-dictionary-fence-normative). |
 | `cursor_not_found`          | `FetchNext` against a cursor id the server never issued (`CancelCursor` is idempotent instead — see §4). |
 | `cursor_expired`            | `FetchNext` against a cursor the server evicted after an idle-timeout. Wire-distinguishable from `cursor_not_found` via a short-lived server-side tombstone. |
 | `cursor_limit_exceeded`     | `CreateCursor` rejected because the session already has `security.cursors.max_cursors_per_session` cursors open. |

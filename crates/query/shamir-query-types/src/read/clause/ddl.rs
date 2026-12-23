@@ -90,10 +90,7 @@ pub enum DdlOpKind {
     },
     /// Placeholder for other DDL operations not yet wired in this slice
     /// (e.g., CREATE/DROP TABLE, CREATE/DROP DATABASE, etc.).
-    Other {
-        /// Human-readable description of the operation.
-        description: String,
-    },
+    Other,
 }
 
 /// State of a DDL operation.
@@ -133,8 +130,8 @@ pub enum DdlOpState {
     /// `DbError::Internal` workaround from #967). The client may need to
     /// call `TableManager::verify()`/`repair()` to recover.
     Failed {
-        /// Human-readable failure detail.
-        detail: String,
+        /// Typed failure only; prose is intentionally not sent on the wire.
+        fault: crate::wire::WireFault,
     },
     /// Operation ID not found (GC'd, never existed, or a pre-RFC op).
     ///

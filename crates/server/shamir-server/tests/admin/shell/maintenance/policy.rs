@@ -33,7 +33,6 @@ fn help_lists_every_command_family() {
         .arg("shell")
         .arg("--help")
         .env_remove("SHAMIR_SHELL_PASSWORD")
-        .env_remove("SHAMIR_SHELL_TOKEN")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("HOME")
         .env_remove("LOCALAPPDATA")

@@ -13,10 +13,13 @@ use shamir_query_builder::ddl::{repl_scope, replication_profile, subscription};
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
+use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::repl::ReplResponse;
+use shamir_query_types::wire::replicated::ReplicatedEvent as WireReplicatedEvent;
 use tokio_util::sync::CancellationToken;
 
 use crate::replication::error::ReplError;
+use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
@@ -257,8 +260,8 @@ impl ReplSource for IdleSource {
             gap_first: None,
             gap_through: None,
             leader_epoch: 1,
-            events: rmp_serde::to_vec_named(&Vec::<shamir_db::engine::tx::ReplicatedEvent>::new())
-                .expect("encode empty event list"),
+            events: wire_encode(&Vec::<WireReplicatedEvent>::new())
+                .expect("encode empty numeric event list"),
             gap_at: None,
             current_version: 9,
         })
@@ -306,10 +309,8 @@ impl ReplSource for RetryThenDecodeErrorSource {
                 gap_first: None,
                 gap_through: None,
                 leader_epoch: 1,
-                events: rmp_serde::to_vec_named(
-                    &Vec::<shamir_db::engine::tx::ReplicatedEvent>::new(),
-                )
-                .expect("encode empty event list"),
+                events: wire_encode(&Vec::<WireReplicatedEvent>::new())
+                    .expect("encode empty numeric event list"),
                 gap_at: None,
                 current_version: 0,
             }),
@@ -357,21 +358,26 @@ async fn real_follower_apply_records_durable_receipt_and_converges_metrics() {
     let follower = Arc::new(follower_db().await);
     let owner = Actor::User(principal64_from_username("metrics-test"));
     let mut batch = Batch::named("metrics-write");
-    batch.id("metrics-write");
+    batch.id(1);
     batch.transactional();
-    batch.insert(
-        "i",
-        insert("items").rows([doc! {
-            "id" => "receipt-event",
-            "value" => 1i64,
-        }]),
-    );
+    let (resolver, scope) = field_scope(&leader, "metrics", "main", &["id", "value"]).await;
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "i",
+            insert("items").row(doc! {
+                "id" => "receipt-event",
+                "value" => 1i64,
+            }),
+            resolver.as_ref(),
+        )
+        .expect("fixture insert lowers through the dictionary scope");
     let response = leader
         .execute_as(owner, "metrics", &batch.build())
         .await
         .expect("leader write succeeds");
     assert!(
-        !response.results.contains_key("__error"),
+        !response.results.is_empty(),
         "leader write failed: {response:?}"
     );
 
@@ -385,8 +391,8 @@ async fn real_follower_apply_records_durable_receipt_and_converges_metrics() {
     let ReplResponse::Pull { events, .. } = barrier else {
         panic!("expected leader pull reply, got {barrier:?}");
     };
-    let decoded: Vec<shamir_db::engine::tx::ReplicatedEvent> =
-        rmp_serde::from_slice(&events).expect("decode committed leader event");
+    let decoded: Vec<WireReplicatedEvent> = shamir_query_types::wire::codec::wire_decode(&events)
+        .expect("decode committed leader event");
     assert!(
         !decoded.is_empty(),
         "leader pull must contain the committed write"
@@ -544,7 +550,7 @@ async fn supervisor_source_recreation_counts_only_factory_restarts() {
         .execute(
             DB,
             &catalogue
-                .to_request_via_msgpack()
+                .try_build()
                 .expect("encode source recreation catalogue"),
         )
         .await

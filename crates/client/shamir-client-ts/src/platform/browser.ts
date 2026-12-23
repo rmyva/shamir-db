@@ -19,14 +19,6 @@ import { hmac } from '@noble/hashes/hmac';
 import argon2 from 'argon2-browser';
 import type { Platform, Socket, Argon2Params } from '../core/support/platform.js';
 import { ARGON2_VERSION_13 } from '../core/protocol/scram.js';
-import { createBrowserTokenPlatform as createTokenPlatform } from './token/http-browser.js';
-import type { BrowserTokenHttpConnectOptions, BrowserTokenWsConnectOptions } from '../core/types/connection.js';
-import type { TokenPlatform } from './token/types.js';
-
-export function createBrowserTokenPlatform(options: BrowserTokenHttpConnectOptions | BrowserTokenWsConnectOptions): TokenPlatform {
-  return createTokenPlatform(options);
-}
-
 
 class BrowserSocket implements Socket {
   private readonly ws: WebSocket;
@@ -40,8 +32,10 @@ class BrowserSocket implements Socket {
       const bytes = new Uint8Array(ev.data as ArrayBuffer);
       for (const h of this.messageHandlers) h(bytes);
     });
-    ws.addEventListener('close', () => {
-      for (const h of this.closeHandlers) h(undefined);
+    ws.addEventListener('close', (event: { wasClean: boolean; code: number }) => {
+      const clean = event.wasClean || event.code === 1000 || event.code === 1001;
+      const error = clean ? undefined : new Error(`abnormal WebSocket close (${event.code})`);
+      for (const h of this.closeHandlers) h(error);
     });
     ws.addEventListener('error', () => {
       for (const h of this.closeHandlers) h(new Error('WebSocket error'));

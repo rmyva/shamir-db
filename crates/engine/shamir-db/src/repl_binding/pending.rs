@@ -11,7 +11,6 @@ use crate::repl_binding::binding::SubscriptionBinding;
 use crate::repl_binding::validate::read_subscription_rows;
 use crate::types::value::QueryValue;
 use crate::{DbError, DbResult, ShamirDb};
-use shamir_types::mpack;
 
 /// The intermediate durable state of a subscription row between its first
 /// flush and the final-state flip. `ensure_subscription_absent` refuses any
@@ -49,8 +48,15 @@ async fn write_row(shamir: &ShamirDb, name: &str, record: QueryValue) -> DbResul
     let table = shamir.system_store().subscriptions_table().await?;
     let op = SetOp {
         set: TableRef::new("subscriptions"),
-        key: mpack!({"name": @(QueryValue::Str(name.to_string()))}),
-        value: record,
+        key: crate::shamir_db::system_store::dval_map1(
+            shamir.system_store(),
+            &table,
+            "name",
+            QueryValue::Str(name.to_string()),
+        )
+        .await?,
+        value: crate::shamir_db::system_store::dval_from_qv(shamir.system_store(), &table, &record)
+            .await?,
     };
     shamir
         .system_store()

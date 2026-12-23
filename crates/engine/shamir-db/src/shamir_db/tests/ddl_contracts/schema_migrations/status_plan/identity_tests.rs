@@ -7,12 +7,13 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationStatusRequest, SchemaMigrationTarget,
 };
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::value::QueryValue;
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::runtime::Builder;
 
-use super::helpers::{body, checksum, context};
+use super::helpers::{body, checksum, checksum_value, context};
 
 /// Every phase of the touched scenario is bounded well above the 120 s
 /// floor (the Windows CI runner can be up to 10x slower) and `Box::pin`s
@@ -66,11 +67,9 @@ async fn run_status_batch(
             },
         }),
     );
-    let request = b.to_request_via_msgpack().unwrap();
+    let request = b.try_build().unwrap();
     let response = bounded(db.execute(database_name, &request)).await.unwrap();
-    response.results["status"].records[0]
-        .as_value()
-        .into_owned()
+    super::super::helpers::reply_value(&response.results[&OpSlot(0)].records[0])
 }
 
 fn field<'a>(value: &'a QueryValue, key: &str) -> &'a QueryValue {
@@ -94,7 +93,7 @@ fn assert_applied_prefix_via_status(value: &QueryValue, digest: [u8; 32]) {
     assert_eq!(field(value, "last_applied_ordinal").as_i64(), Some(1));
     assert_eq!(
         field(value, "last_applied_checksum"),
-        &QueryValue::Bin(digest.to_vec())
+        &checksum_value(digest)
     );
     assert_eq!(str_field(value, "checksum_validation"), "valid");
     assert!(value.get("in_flight").is_none());
@@ -105,10 +104,7 @@ fn assert_applied_prefix_via_status(value: &QueryValue, digest: [u8; 32]) {
     assert_eq!(entries.len(), 1);
     assert_eq!(str_field(&entries[0], "id"), "alpha-001");
     assert_eq!(field(&entries[0], "ordinal").as_i64(), Some(1));
-    assert_eq!(
-        field(&entries[0], "checksum"),
-        &QueryValue::Bin(digest.to_vec())
-    );
+    assert_eq!(field(&entries[0], "checksum"), &checksum_value(digest));
 }
 
 #[test]
@@ -139,6 +135,7 @@ fn database_identity_survives_cold_restart_and_rename() {
                 0,
                 metadata.clone(),
                 migration.clone(),
+                checksum(&migration),
                 false,
                 &context(),
             )

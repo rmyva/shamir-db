@@ -22,6 +22,8 @@ use shamir_storage::types::Store;
 // resolution (`table_manager/<name>.rs`) would look for them.
 #[path = "table_manager/admission/domain/barrier/admitted_ops.rs"]
 mod admitted_ops;
+#[path = "table_manager/admission/domain/index_admission/backfill_record_scan.rs"]
+pub(crate) mod backfill_record_scan;
 #[path = "table_manager/admission/domain/barrier/identity_migration.rs"]
 mod identity_migration;
 #[path = "table_manager/admission/views/read_only_views.rs"]

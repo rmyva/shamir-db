@@ -29,9 +29,14 @@ fn scan_prefix_length_prefixes_id() {
 }
 
 #[test]
-fn parse_lsn_extracts_be_suffix() {
-    let k = ShadowKey::new("x", 0xdead_beef_cafe_babe).to_bytes();
-    assert_eq!(ShadowKey::parse_lsn(&k), Some(0xdead_beef_cafe_babe));
+fn parse_lsn_rejects_one_byte_length_changes() {
+    let valid = ShadowKey::new("mig-001", 42).to_bytes();
+    let mut appended = valid.to_vec();
+    appended.push(0);
+    assert_eq!(ShadowKey::parse_lsn(&appended), None);
+
+    let removed = &valid[..valid.len() - 1];
+    assert_eq!(ShadowKey::parse_lsn(removed), None);
 }
 
 /// Defect 5 (2026-08-14 cross-crate rush review, shamir-engine group 24):

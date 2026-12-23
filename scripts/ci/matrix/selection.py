@@ -19,6 +19,9 @@ DEPENDENCY_INPUTS = {"Cargo.toml", "Cargo.lock", "deny.toml", "package.json", "p
 DEPENDENCY_SCRIPTS = {"scripts/ci/gates/npm_licenses_check.py", "scripts/ci/gates/native_code_check.py",
                       "scripts/ci/gates/dependency_admission_check.py"}
 WASM_GUESTS = {"shamir-sdk", "shamir-query-builder", "shamir-query-types", "shamir-types"}
+# The two builds the live client lanes run: whatever is compiled into them
+# reaches them through the normal/build dependency closure.
+LIVE_BUILDS = {"shamir-server", "shamir-client-node"}
 
 
 def norm(path: str) -> str:
@@ -361,7 +364,7 @@ def _explicit_classification(path: str) -> str | None:
         return "special"
     if path.startswith("rust-toolchain") or path.startswith(".cargo/") or path == "scripts/test.sh":
         return "all"
-    if path.startswith((".github/", "scripts/", ".rust-guard/", "tools/rust-guard/", ".githooks/", ".claude/", ".crush/", "docs/")) or path in {"bench-iters.txt", ".gitignore", ".gitattributes", ".git-blame-ignore-revs"} or path.startswith("LICENSE") or path.endswith(".md"):
+    if path.startswith((".github/", "scripts/", ".rust-guard/", "tools/rust-guard/", ".githooks/", ".claude/", ".crush/", "docs/", "packaging/licenses/")) or path in {"bench-iters.txt", ".gitignore", ".gitattributes", ".git-blame-ignore-revs"} or path.startswith("LICENSE") or path.endswith(".md"):
         return "none"
     if path.startswith(TS_DIR + "/"):
         return "ts"
@@ -386,7 +389,8 @@ def select_matrix(changed: list[str], metadata: dict, root: str, content_provide
     source_paths = source_paths or []
     changed = sorted({norm(path) for path in changed if path})
     jobs, all_reasons = {}, []
-    flags = {key: False for key in ("engine", "ts", "node", "wasm32", "deny", "pipeline", "docs_only")}
+    flags = {key: False for key in ("engine", "ts", "node", "live", "wasm32", "deny", "pipeline", "docs_only")}
+    shipped: set[str] = set()
 
     def add(name, mode, reason, target=None):
         if name not in members:
@@ -424,6 +428,7 @@ def select_matrix(changed: list[str], metadata: dict, root: str, content_provide
                         closure.add(reader)
                         pending.append(reader)
                         add(reader, "all_tests", f"depends on {target} ({kind})")
+        shipped.update(closure)
         for target in sorted(closure):
             for reader in reverse["dev"].get(target, ()):
                 if reader not in closure:
@@ -508,6 +513,7 @@ def select_matrix(changed: list[str], metadata: dict, root: str, content_provide
             continue
         if classification == "ts":
             flags["ts"] = True
+            flags["live"] = True
             continue
         if classification == "none":
             continue
@@ -566,6 +572,7 @@ def select_matrix(changed: list[str], metadata: dict, root: str, content_provide
     flags["ts"] |= scope == "all" or "shamir-query-types" in names
     flags["node"] |= scope == "all" or bool(names & {"shamir-client", "shamir-client-node"})
     flags["wasm32"] = scope == "all" or bool(names & WASM_GUESTS)
+    flags["live"] |= scope == "all" or bool(shipped & LIVE_BUILDS)
     flags["docs_only"] = scope == "none" and bool(changed) and not flags["ts"] and not flags["deny"] and not flags["pipeline"]
     args = WORKSPACE if scope == "all" else " ".join(f"-p {name}" for name in sorted(names))
     return {"version": 1, "base": None, "head": None, "scope": scope,

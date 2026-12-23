@@ -1,7 +1,8 @@
 use crate::adapter::VectorAdapter;
 use crate::hnsw_adapter::{await_fitted, HnswAdapter, HnswConfig};
 use crate::snapshot::codec::{
-    chunk_key, manifest_key, sidecar_key, ChunkHeader, SNAPSHOT_FORMAT_VERSION,
+    chunk_key, decode_chunk_record, encode_chunk_record, encode_manifest, encode_quant_meta,
+    encode_sidecar, manifest_key, sidecar_key, ChunkHeader, SNAPSHOT_FORMAT_VERSION,
 };
 use crate::snapshot::manifest::{integrity_bytes, integrity_key};
 use crate::snapshot::HNSW_RS_VERSION;
@@ -10,7 +11,6 @@ use bytes::Bytes;
 use futures::StreamExt;
 use hnsw_rs::api::AnnT;
 use shamir_index_core::kind::{VectorMetric, VectorQuantization};
-use shamir_index_core::meta_envelope::MetaEnvelope;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
 use shamir_types::types::record_id::RecordId;
@@ -79,9 +79,9 @@ async fn expected_old(adapter: &HnswAdapter, keyspace: &str, gen: u32) -> Vec<(R
         adapter.for_each_vector_u8(|i, v| vectors_u8.push((i, v.to_vec())));
     }
     let quantization = if adapter.is_quantized() {
-        adapter
-            .quantizer()
-            .map(|q| bincode::serialize(&QuantMeta::from_quantizer(q)).unwrap())
+        adapter.quantizer().map(|q| {
+            encode_quant_meta(&QuantMeta::from_quantizer(q)).expect("quantizer metadata encodes")
+        })
     } else {
         None
     };
@@ -106,7 +106,7 @@ async fn expected_old(adapter: &HnswAdapter, keyspace: &str, gen: u32) -> Vec<(R
         graph_len,
         data_len,
     };
-    let sidecar_bytes = MetaEnvelope::new(sidecar).encode().unwrap();
+    let sidecar_bytes = encode_sidecar(&sidecar).expect("sidecar record encodes");
     expected.push((sidecar_key(keyspace, gen), sidecar_bytes.clone().into()));
     let manifest = SnapshotManifest {
         format_version: SNAPSHOT_FORMAT_VERSION,
@@ -119,7 +119,7 @@ async fn expected_old(adapter: &HnswAdapter, keyspace: &str, gen: u32) -> Vec<(R
         qbasename,
         delta_applied_upto: 0,
     };
-    let manifest_bytes = MetaEnvelope::new(manifest).encode().unwrap();
+    let manifest_bytes = encode_manifest(&manifest).expect("manifest record encodes");
     expected.push((
         integrity_key(keyspace),
         integrity_bytes(&manifest_bytes, &sidecar_bytes),
@@ -148,7 +148,7 @@ fn reference_section(
         };
         records.push((
             chunk_key(keyspace, gen, section, idx),
-            bincode::serialize(&header).unwrap().into(),
+            encode_chunk_record(&header).expect("chunk record encodes"),
         ));
     }
     (chunks.len() as u32, data.len() as u64)
@@ -165,18 +165,6 @@ async fn assert_complete_parity(adapter: &HnswAdapter, keyspace: &str) {
     let mut stream = store.iter_stream(128);
     while let Some(batch) = stream.next().await {
         actual.extend(batch.unwrap());
-    }
-    // Envelope creation time is intentionally nondeterministic; substitute only
-    // those 8 timestamp bytes in the independent reference before exact set comparison.
-    for key in [sidecar_key(keyspace, gen), manifest_key(keyspace)] {
-        let actual_bytes = store.get(key.clone()).await.unwrap();
-        let expected_bytes = expected
-            .iter_mut()
-            .find(|(candidate, _)| *candidate == key)
-            .unwrap();
-        let mut normalized = expected_bytes.1.to_vec();
-        normalized[6..14].copy_from_slice(&actual_bytes[6..14]);
-        expected_bytes.1 = normalized.into();
     }
     let expected_manifest = expected
         .iter()
@@ -203,9 +191,11 @@ async fn assert_complete_parity(adapter: &HnswAdapter, keyspace: &str) {
         .1 = expected_integrity;
     expected.sort_by(|a, b| a.0.cmp(&b.0));
     actual.sort_by(|a, b| a.0.cmp(&b.0));
+    // No record carries a timestamp, so the writer's bytes are fully
+    // deterministic and the reference is compared exactly.
     assert_eq!(
         actual, expected,
-        "full snapshot key/value set differs from old reference"
+        "full snapshot key/value set differs from the independent reference"
     );
 }
 
@@ -225,7 +215,7 @@ async fn streamed_nonquantized_multichunk_matches_old_reference_full_set() {
                 .any(|window| window == b".graph.")
         })
         .map(|(_, bytes)| {
-            let chunk: ChunkHeader = bincode::deserialize(bytes).unwrap();
+            let chunk = decode_chunk_record(bytes).unwrap();
             chunk.bytes.len()
         })
         .sum();
@@ -237,7 +227,7 @@ async fn streamed_nonquantized_multichunk_matches_old_reference_full_set() {
                 .any(|window| window == b".data.")
         })
         .map(|(_, bytes)| {
-            let chunk: ChunkHeader = bincode::deserialize(bytes).unwrap();
+            let chunk = decode_chunk_record(bytes).unwrap();
             chunk.bytes.len()
         })
         .sum();

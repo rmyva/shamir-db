@@ -122,7 +122,7 @@ export interface MigrationInFlight {
   fence_generation: bigint;
   /** Journal event kind string (`started`, `in_doubt`, `failed`, ...). */
   status: string;
-  /** Recorded evidence of an in-doubt or failed event, when returned. */
+  /** A fault code, present when the event has recorded evidence; its text stays on the server. */
   inDoubtReason?: string;
 }
 

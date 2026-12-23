@@ -1,269 +1,134 @@
 /**
- * RU6 golden/contract tests — `RecordId` on the wire is a canonical base58
- * string (RV-QUERY-TYPES-A984DFED), applied to `QueryResult::op_id`,
- * `DdlOpStatus.op_id`, `DropIndexOp.request_id` and `RenameIndexOp.request_id`.
- *
- * Mirrors crates/query/shamir-query-types/src/wire/tests/record_id_string_tests.rs.
- * The byte oracle is derived transparently from the rmp_serde named-map
- * encoding rules (fixmap header `0x80 + n`, fixstr `0xa0 + len`) — no runtime
- * capture was possible (tests are CI-only per the repo's compile/build
- * policy), so the expected byte strings are built field-by-field with local
- * helpers instead of hard-coded hex.
- *
- * The TS side decodes those goldens with `@msgpack/msgpack` and asserts the
- * op/request id arrives as a plain JS **string** (msgpack str — never bin8),
- * and drives the real `client.getDdlOpStatus()` against a fake transport to
- * prove the poll request encodes `op_id` as a msgpack str too.
- *
- * Fixed RecordId used everywhere: raw bytes `0x01..=0x10`;
- * base58btc → `8DfbjXLth7APvt3qQPgtf`.
+ * RecordId wire tests against the numeric OQL/DDL root codec.
+ * RecordId is a canonical base58 string in the numeric wire schema; ordinary
+ * DB payloads are numeric positional values (not named MessagePack maps).
  */
 
 import { describe, it, expect } from 'vitest';
-import { decode as msgpackDecode } from '@msgpack/msgpack';
-import { encode, WsFramer } from '../framing.js';
-import type { Socket } from '../../support/platform.js';
-import { ShamirClient } from '../../client/client.js';
+import { decodeProofRequestFrame } from '../../../session-wire/proof.js';
+import { numericResponseEnvelope } from '../../support/wire-dict/__tests__/numeric-envelope.js';
+import { openFakeSessionClient, waitFor, type FakeClientSession } from '../../../__tests__/connection/session-wire/session-peer.js';
+import { encodeDbRequest, decodeDbRequest } from '../../support/wire-dict/root/request.js';
+import { encodeDbResponse, decodeDbResponse } from '../../support/wire-dict/root/response.js';
 
-// ─── byte oracle helpers (mirror the Rust test's fixstr/fixmap) ──────────────
-
-/** The canonical base58 rendering of raw bytes 0x01..=0x10. */
 const OP_ID = '8DfbjXLth7APvt3qQPgtf';
 const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]{16,22}$/;
 
-function fixstr(s: string): number[] {
-  const out = [0xa0 + s.length];
-  for (let i = 0; i < s.length; i++) out.push(s.charCodeAt(i));
-  return out;
-}
-
-function fixmap(entries: Array<[string, number[]]>): Uint8Array {
-  const out: number[] = [0x80 + entries.length];
-  for (const [key, value] of entries) {
-    out.push(...fixstr(key), ...value);
-  }
-  return new Uint8Array(out);
-}
-
-// ─── golden byte arrays (same values the Rust tests assert byte-for-byte) ────
-
-/** `QueryResult { records: [], op_id: Some(fixed_id()) }` — named map. */
-const QUERY_RESULT_GOLDEN: Uint8Array = fixmap([
-  ['records', [0x90]],
-  ['op_id', fixstr(OP_ID)],
-]);
-
-/**
- * `DbResponse::DdlOpStatus { status: Some(DdlOpStatus {
- *   op_id: fixed_id(), kind: Other { description: "x" }, state: InProgress }) }`.
- */
-const DDL_OP_STATUS_GOLDEN: Uint8Array = fixmap([
-  ['kind', fixstr('ddl_op_status')],
-  [
-    'status',
-    Array.from(
-      fixmap([
-        ['op_id', fixstr(OP_ID)],
-        ['kind', Array.from(fixmap([['other', Array.from(fixmap([['description', fixstr('x')]]))]]))],
-        ['state', fixstr('in_progress')],
-      ]),
-    ),
-  ],
-]);
-
-/** `DropIndexOp { drop_index:"idx", table:"t", repo:"main", request_id: Some(id) }`. */
-const DROP_INDEX_GOLDEN: Uint8Array = fixmap([
-  ['drop_index', fixstr('idx')],
-  ['table', fixstr('t')],
-  ['repo', fixstr('main')],
-  ['request_id', fixstr(OP_ID)],
-]);
-
-/** `RenameIndexOp { rename_index:"old", to:"new", table:"t", repo:"main", request_id: Some(id) }`. */
-const RENAME_INDEX_GOLDEN: Uint8Array = fixmap([
-  ['rename_index', fixstr('old')],
-  ['to', fixstr('new')],
-  ['table', fixstr('t')],
-  ['repo', fixstr('main')],
-  ['request_id', fixstr(OP_ID)],
-]);
-
-/**
- * Assert the byte immediately preceding the id bytes is a fixstr marker
- * (0xa0..=0xbf), never bin8 (0xc4) — the wire-level str assertion that
- * survives even if someone swaps the decoder.
- */
-function assertFixstrMarker(bytes: Uint8Array, key: string, id: string): void {
-  const keyBytes = Array.from(fixstr(key));
-  for (let i = 0; i + keyBytes.length + 1 <= bytes.length; i++) {
+/** Assert that the canonical id occurs as MessagePack str, never bin. */
+function assertIdIsMsgpackString(bytes: Uint8Array, id: string): void {
+  const text = new TextEncoder().encode(id);
+  for (let i = 1; i + text.length <= bytes.length; i++) {
     let match = true;
-    for (let j = 0; j < keyBytes.length; j++) {
-      if (bytes[i + j] !== keyBytes[j]) {
-        match = false;
-        break;
-      }
+    for (let j = 0; j < text.length; j++) {
+      if (bytes[i + j] !== text[j]) { match = false; break; }
     }
     if (match) {
-      const marker = bytes[i + keyBytes.length];
-      expect(marker).toBeGreaterThanOrEqual(0xa0);
-      expect(marker).toBeLessThanOrEqual(0xbf);
-      expect(marker).not.toBe(0xc4);
-      expect(marker - 0xa0).toBe(id.length);
+      expect(bytes[i - 1]).toBe(0xa0 + text.length);
       return;
     }
   }
-  throw new Error(`key "${key}" not found in golden bytes`);
+  throw new Error(`RecordId string not found in numeric bytes`);
 }
 
-// ─── fake transport (mirrors protocol.test.ts / framing.test.ts) ─────────────
-
-class FakeSocket implements Socket {
-  sent: Uint8Array[] = [];
-  messageHandler: (_data: Uint8Array) => void = () => {};
-  closeHandler: (_err?: Error) => void = () => {};
-  closed = false;
-
-  send(data: Uint8Array): void {
-    if (this.closed) throw new Error('connection closed');
-    this.sent.push(data);
-  }
-  onMessage(h: (data: Uint8Array) => void): void {
-    this.messageHandler = h;
-  }
-  onClose(h: (err?: Error) => void): void {
-    this.closeHandler = h;
-  }
-  close(): Promise<void> {
-    this.closed = true;
-    return Promise.resolve();
-  }
-  /** Push a body, wrapping it in the [u32_be length][payload] framing. */
-  pushFrame(body: Uint8Array): void {
-    const buf = new Uint8Array(4 + body.length);
-    const len = body.length >>> 0;
-    buf[0] = (len >>> 24) & 0xff;
-    buf[1] = (len >>> 16) & 0xff;
-    buf[2] = (len >>> 8) & 0xff;
-    buf[3] = len & 0xff;
-    buf.set(body, 4);
-    this.messageHandler(buf);
-  }
+async function makeClient(): Promise<FakeClientSession> {
+  return openFakeSessionClient({ requestTimeoutMs: 0 });
 }
 
-/**
- * Build a ShamirClient over a fake socket/framer without a real handshake
- * (the constructor is private — invoked through an any-cast, exactly like
- * the values it stores are only `platform` + `framer` + session metadata).
- */
-function makeClient(): { client: ShamirClient; socket: FakeSocket } {
-  const socket = new FakeSocket();
-  const framer = new WsFramer(socket);
-  const Ctor = ShamirClient as unknown as new (...args: unknown[]) => ShamirClient;
-  const client = new Ctor(
-    {}, // platform — not touched by getDdlOpStatus/sendDbRequest/readLoop
-    framer,
-    new Uint8Array(32).fill(0x01), // sessionId
-    new Uint8Array(32).fill(0x02), // serverPubKey
-    BigInt('1830000000000000000'), // expiresAtNs
-    undefined,
-    undefined,
-    0, // serverQueryVersion
-    0, // requestTimeoutMs — disable the pending-request deadline timer
-  );
-  return { client, socket };
-}
-
-// ─── tests ───────────────────────────────────────────────────────────────────
-
-describe('RecordId wire goldens — decode as base58 str (RV-QUERY-TYPES-A984DFED)', () => {
-  it('QueryResult golden: op_id decodes to a base58 string, fixstr not bin8', () => {
-    assertFixstrMarker(QUERY_RESULT_GOLDEN, 'op_id', OP_ID);
-    const decoded = msgpackDecode(QUERY_RESULT_GOLDEN) as { op_id: unknown };
-    expect(typeof decoded.op_id).toBe('string');
-    expect(decoded.op_id).toMatch(BASE58_RE);
-    expect(decoded.op_id).toBe(OP_ID);
+describe('RecordId in numeric DB payloads', () => {
+  it('round-trips QueryResult.op_id through the cursor-page response codec', () => {
+    const bytes = encodeDbResponse({
+      kind: 'cursor_page',
+      cursor_id: 1,
+      page: { records: [], op_id: OP_ID },
+      has_more: false,
+    });
+    assertIdIsMsgpackString(bytes, OP_ID);
+    const response = decodeDbResponse(bytes);
+    const page = response.page as { records: unknown[]; op_id: unknown };
+    expect(page.records).toEqual([]);
+    expect(typeof page.op_id).toBe('string');
+    expect(page.op_id).toMatch(BASE58_RE);
+    expect(page.op_id).toBe(OP_ID);
   });
 
-  it('DbResponse::DdlOpStatus golden: status.op_id decodes to a base58 string', () => {
-    assertFixstrMarker(DDL_OP_STATUS_GOLDEN, 'op_id', OP_ID);
-    const decoded = msgpackDecode(DDL_OP_STATUS_GOLDEN) as {
-      kind: string;
-      status: { op_id: unknown };
-    };
-    expect(decoded.kind).toBe('ddl_op_status');
-    expect(typeof decoded.status.op_id).toBe('string');
-    expect(decoded.status.op_id).toMatch(BASE58_RE);
-    expect(decoded.status.op_id).toBe(OP_ID);
+  it('round-trips DdlOpStatus.op_id through its numeric DbResponse variant', () => {
+    const statusBytes = encodeDbResponse({
+      kind: 'ddl_op_status',
+      // `DdlOpKind::Other` is a UNIT variant (read/clause/ddl.rs 89-91;
+      // oracle ddl_op_kind_tests.rs 196: the bare id 0x0a) — the named
+      // form of a unit variant is the bare wire string, never a
+      // discriminated object.
+      status: { op_id: OP_ID, kind: 'other', state: 'in_progress' },
+    });
+    assertIdIsMsgpackString(statusBytes, OP_ID);
+    const status = decodeDbResponse(statusBytes);
+    const statusId = (status.status as { op_id: unknown }).op_id;
+    expect(typeof statusId).toBe('string');
+    expect(statusId).toMatch(BASE58_RE);
+    expect(statusId).toBe(OP_ID);
   });
 
-  it('DropIndexOp golden: request_id decodes to a base58 string', () => {
-    assertFixstrMarker(DROP_INDEX_GOLDEN, 'request_id', OP_ID);
-    const decoded = msgpackDecode(DROP_INDEX_GOLDEN) as { request_id: unknown };
-    expect(typeof decoded.request_id).toBe('string');
-    expect(decoded.request_id).toMatch(BASE58_RE);
-    expect(decoded.request_id).toBe(OP_ID);
-  });
-
-  it('RenameIndexOp golden: request_id decodes to a base58 string', () => {
-    assertFixstrMarker(RENAME_INDEX_GOLDEN, 'request_id', OP_ID);
-    const decoded = msgpackDecode(RENAME_INDEX_GOLDEN) as { request_id: unknown };
-    expect(typeof decoded.request_id).toBe('string');
-    expect(decoded.request_id).toMatch(BASE58_RE);
-    expect(decoded.request_id).toBe(OP_ID);
+  it('round-trips DropIndexOp and RenameIndexOp through the Execute BatchOp path', () => {
+    // Execute payload: {query_version, db, batch}; BatchRequest id is a
+    // QueryValue (the raw Int named form is the bare number); each
+    // QueryEntry carries the always-written op + return_result pair and
+    // its BatchOp discriminated object { variant, ...payload fields }.
+    const bytes = encodeDbRequest({
+      op: 'execute',
+      query_version: 4,
+      db: 'db',
+      batch: {
+        id: 1,
+        queries: {
+          '0': { op: { variant: 'drop_index', drop_index: 'idx', table: 't', repo: 'main', request_id: OP_ID }, return_result: true },
+          '1': { op: { variant: 'rename_index', rename_index: 'old', to: 'new', table: 't', repo: 'main', request_id: OP_ID }, return_result: true },
+        },
+      },
+    });
+    assertIdIsMsgpackString(bytes, OP_ID);
+    const decoded = decodeDbRequest(bytes);
+    expect(decoded.op).toBe('execute');
+    expect(decoded.query_version).toBe(4);
+    expect(decoded.db).toBe('db');
+    const batch = decoded.batch as { id: unknown; queries: Record<string, { return_result: boolean; op: Record<string, unknown> }> };
+    expect(batch.id).toBe(1);
+    expect(batch.queries['0']?.return_result).toBe(true);
+    expect(batch.queries['1']?.return_result).toBe(true);
+    expect(batch.queries['0']?.op).toMatchObject({ variant: 'drop_index', drop_index: 'idx', table: 't', repo: 'main', request_id: OP_ID });
+    expect(batch.queries['1']?.op).toMatchObject({ variant: 'rename_index', rename_index: 'old', to: 'new', table: 't', repo: 'main', request_id: OP_ID });
+    for (const entry of Object.values(batch.queries)) {
+      const id = entry.op.request_id;
+      expect(typeof id).toBe('string');
+      expect(id).toMatch(BASE58_RE);
+      expect(id).toBe(OP_ID);
+    }
   });
 });
 
-describe('getDdlOpStatus over a fake transport encodes op_id as a msgpack str', () => {
-  it('poll request carries op_id as fixstr bytes; response string round-trips', async () => {
-    const { client, socket } = makeClient();
-
-    const pending = client.getDdlOpStatus('db', 'main', 't', OP_ID);
-
-    // Let sendDbRequest's synchronous body run, then inspect the sent frame.
-    await Promise.resolve();
-    expect(socket.sent.length).toBe(1);
-    const envelope = msgpackDecode(socket.sent[0].subarray(4)) as {
-      rid: number;
-      req: Uint8Array;
-    };
-    expect(typeof envelope.rid).toBe('number');
-
-    // Inner DbRequest bytes: op_id must be encoded as a msgpack str (fixstr
-    // marker 0xb5 = 0xa0 + 21), never bin8 (0xc4).
-    const reqBytes = envelope.req;
-    assertFixstrMarker(reqBytes, 'op_id', OP_ID);
-    const req = msgpackDecode(reqBytes) as {
-      op: string;
-      db: string;
-      repo: string;
-      table: string;
-      op_id: unknown;
-    };
+describe('getDdlOpStatus over a fake transport', () => {
+  it('poll request carries op_id as a string in the numeric DB payload', async () => {
+    const session = await makeClient();
+    const pending = session.client.getDdlOpStatus('db', 'main', 't', OP_ID);
+    await waitFor(() => session.requestFrames().length >= 1);
+    const frame = session.requestFrames()[0]!;
+    expect(typeof frame.envelope.requestId).toBe('number');
+    const reqBytes = frame.envelope.body;
+    assertIdIsMsgpackString(reqBytes, OP_ID);
+    const req = decodeDbRequest(reqBytes);
     expect(req.op).toBe('get_ddl_op_status');
     expect(req.db).toBe('db');
     expect(req.repo).toBe('main');
     expect(req.table).toBe('t');
-    expect(typeof req.op_id).toBe('string');
-    expect(req.op_id).toMatch(BASE58_RE);
     expect(req.op_id).toBe(OP_ID);
 
-    // Respond so the pending request resolves (mirrors the Rust
-    // `poll_by_response_string_round_trip` test): decode the response as an
-    // untyped `{ kind, status: { op_id: String } }` and hand it back.
-    socket.pushFrame(
-      encode({
-        rid: envelope.rid,
-        res: encode({
-          kind: 'ddl_op_status',
-          status: {
-            op_id: OP_ID,
-            kind: { other: { description: 'x' } },
-            state: 'in_progress',
-          },
-        }),
-      }),
-    );
-
+    session.socket.pushFrame(numericResponseEnvelope(frame.envelope.requestId, encodeDbResponse({
+      kind: 'ddl_op_status',
+      // `DdlOpKind::Other` is a UNIT variant (read/clause/ddl.rs 89-91;
+      // oracle ddl_op_kind_tests.rs 196: the bare id 0x0a) — the named
+      // form of a unit variant is the bare wire string, never a
+      // discriminated object.
+      status: { op_id: OP_ID, kind: 'other', state: 'in_progress' },
+    })));
     const status = await pending;
     expect(status).not.toBeNull();
     expect(status?.op_id).toBe(OP_ID);
@@ -271,18 +136,24 @@ describe('getDdlOpStatus over a fake transport encodes op_id as a msgpack str', 
   });
 
   it('returns null when the server reports the op as unknown', async () => {
-    const { client, socket } = makeClient();
-
-    const pending = client.getDdlOpStatus('db', 'main', 't', OP_ID);
-    await Promise.resolve();
-
-    const envelope = msgpackDecode(socket.sent[0].subarray(4)) as {
-      rid: number;
-    };
-    socket.pushFrame(
-      encode({ rid: envelope.rid, res: encode({ kind: 'ddl_op_status', status: null }) }),
-    );
-
+    const session = await makeClient();
+    const pending = session.client.getDdlOpStatus('db', 'main', 't', OP_ID);
+    await waitFor(() => session.requestFrames().length >= 1);
+    const requestId = session.requestFrames()[0]!.envelope.requestId;
+    session.socket.pushFrame(numericResponseEnvelope(requestId, encodeDbResponse({ kind: 'ddl_op_status', status: null })));
     expect(await pending).toBeNull();
+  });
+});
+
+describe('the RecordId of a numeric row', () => {
+  const row = (id: string) => ({ kind: 'record', record: { rowKind: 'result', value: 7, id } });
+
+  it('accepts every base58 character, "i" and "o" among them', () => {
+    const id = '8C2kCzsB2fJy9MiZos1mS';
+    expect(decodeDbResponse(encodeDbResponse(row(id))).record).toMatchObject({ id });
+  });
+
+  it('refuses "l", which base58 does not have', () => {
+    expect(() => decodeDbResponse(encodeDbResponse(row('8C2kCzsB2fJy9Ml')))).toThrow(/base58/);
   });
 });

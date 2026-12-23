@@ -1,8 +1,21 @@
 mod admin;
+mod codec;
 mod request;
+mod typed_replies;
 
 #[cfg(test)]
-pub(crate) use admin::admin_request_tag_for_test;
+mod hostile_peer;
+
+pub use admin::{KeyEnrollmentChallenge, RestPreparedRequest, RestSession, Signable};
+
 #[cfg(test)]
-pub(crate) use request::encode_named_into;
-pub(crate) use request::should_advertise_interner_epochs;
+pub(crate) use codec::TestRequestFrame;
+
+#[cfg(test)]
+pub(crate) use codec::decode_db_response;
+pub(crate) use codec::{decode_db_response_checked, encode_request_into, validate_records_for_ops};
+
+#[cfg(test)]
+pub(crate) use request::replication_status_slot::{
+    decode_replication_status, replication_status_via,
+};

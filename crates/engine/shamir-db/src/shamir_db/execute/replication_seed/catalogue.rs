@@ -7,7 +7,7 @@ use crate::types::value::QueryValue;
 use crate::{DbResult, ShamirDb};
 use shamir_engine::repo::{RepoInstance, SeedInstallState, SeedReceipt};
 use shamir_query_types::admin::{ReplDirection, ReplMode};
-use shamir_types::mpack;
+use shamir_types::codecs::basic::from_query_value;
 
 use super::SeedRefusal;
 
@@ -45,8 +45,7 @@ pub(in crate::shamir_db::execute) async fn streams(
         .find(|row| row["name"].as_str() == Some(profile))
         .and_then(|row| row.get("streams"))
         .ok_or(SeedRefusal::WrongScope)?;
-    let bytes = rmp_serde::to_vec_named(value).map_err(|_| SeedRefusal::WrongScope)?;
-    rmp_serde::from_slice(&bytes).map_err(|_| SeedRefusal::WrongScope)
+    from_query_value(value).map_err(|_| SeedRefusal::WrongScope)
 }
 
 pub(super) fn matches_scope(streams: &[ReplStream], receipt: &SeedReceipt) -> bool {
@@ -86,8 +85,15 @@ pub(super) async fn persist(home: &ShamirDb, record: QueryValue) -> DbResult<()>
     let table = home.system_store().subscriptions_table().await?;
     let op = SetOp {
         set: crate::query::TableRef::new("subscriptions"),
-        key: mpack!({"name": @(QueryValue::Str(name))}),
-        value: record,
+        key: crate::shamir_db::system_store::dval_map1(
+            home.system_store(),
+            &table,
+            "name",
+            QueryValue::Str(name),
+        )
+        .await?,
+        value: crate::shamir_db::system_store::dval_from_qv(home.system_store(), &table, &record)
+            .await?,
     };
     home.system_store().set_via_implicit_tx(&table, &op).await?;
     home.system_store()
@@ -130,8 +136,19 @@ impl ShamirDb {
         let table = self.system_store().replication_profiles_table().await?;
         let op = SetOp {
             set: crate::query::TableRef::new("replication_profiles"),
-            key: mpack!({"name": @(QueryValue::Str(name.to_owned()))}),
-            value: QueryValue::Map(fields),
+            key: crate::shamir_db::system_store::dval_map1(
+                self.system_store(),
+                &table,
+                "name",
+                QueryValue::Str(name.to_owned()),
+            )
+            .await?,
+            value: crate::shamir_db::system_store::dval_from_qv(
+                self.system_store(),
+                &table,
+                &QueryValue::Map(fields),
+            )
+            .await?,
         };
         self.system_store().set_via_implicit_tx(&table, &op).await?;
         self.system_store()

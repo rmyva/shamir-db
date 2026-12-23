@@ -1,5 +1,6 @@
 use crate::config::{Config, ConfigError, DurabilityConfig};
 use crate::server::{BootError, ServerLauncher};
+use crate::tests::boot::config::ktav_edit::{edit_value, remove_value, rename_key};
 use shamir_query_types::{ReplicationServe, RetentionOverflow, WalCommitTier};
 
 const EXAMPLE: &str = include_str!("../../../../../../../deploy/server.example.ktav");
@@ -14,10 +15,7 @@ fn defaults_and_omitted_block_inherit_server_policy() {
         RetentionOverflow::RefuseWrites
     );
     assert_eq!(cfg.replication_serve, ReplicationServe::Durable);
-    let legacy = EXAMPLE.replace("\r\n", "\n").replace(
-        "durability: {\n    wal_commit: buffered\n    wal_retention_max_bytes: 1073741824\n    on_wal_retention_exceeded: refuse_writes\n    replication_serve: durable\n}",
-        "",
-    );
+    let legacy = remove_value(EXAMPLE, "durability");
     assert!(!legacy.contains("durability: {"));
     let parsed: Config = ktav::from_str(&legacy).unwrap();
     assert_eq!(parsed.durability.wal_commit, WalCommitTier::Buffered);
@@ -37,7 +35,7 @@ fn unknown_nested_key_and_bad_enums_fail_real_ktav_parsing() {
             "accepted {input}"
         );
     }
-    let typo = EXAMPLE.replace("wal_commit: buffered", "wal_commmit: synced");
+    let typo = rename_key(EXAMPLE, "durability.wal_commit", "wal_commmit");
     assert!(ktav::from_str::<Config>(&typo).is_err());
 }
 
@@ -71,9 +69,10 @@ fn custom_values_and_effective_segment_floor_use_engine_resolver() {
 /// resolves to `ReplicationServe::CompletedReseed`.
 #[test]
 fn completed_reseed_parses_and_resolves_to_completed_reseed_policy() {
-    let input = EXAMPLE.replace(
-        "replication_serve: durable",
-        "replication_serve: completed_reseed",
+    let input = edit_value(
+        EXAMPLE,
+        "durability.replication_serve",
+        &ktav::Value::String("completed_reseed".into()),
     );
     let cfg: Config = ktav::from_str(&input).unwrap();
     cfg.validate().unwrap();
@@ -92,9 +91,10 @@ fn completed_reseed_parses_and_resolves_to_completed_reseed_policy() {
 async fn invalid_durability_is_rejected_before_boot_creates_storage() {
     // completed_reseed is VALID since PR8 chunk 1; an invalid durability that
     // still parses is a zero retention budget (under the 2× segment floor).
-    let input = EXAMPLE.replace(
-        "wal_retention_max_bytes: 1073741824",
-        "wal_retention_max_bytes: 0",
+    let input = edit_value(
+        EXAMPLE,
+        "durability.wal_retention_max_bytes",
+        &ktav::Value::Integer("0".into()),
     );
     let mut cfg: Config = ktav::from_str(&input).unwrap();
     let dir = tempfile::TempDir::new().unwrap();

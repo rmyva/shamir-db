@@ -63,7 +63,8 @@ const UNSANCTIONED_NAME_UNDER_SANCTIONED_MODULE_WAT: &str = r#"
 /// and the two-`(ptr,len)`-argument imports (`db_execute`, `http_fetch`)
 /// take `(i32,i32,i32,i32) -> i64`/`(i32,i32) -> i64` respectively;
 /// `db_get`/`db_insert`/`db_query` take `(i32,i32,i32,i32) -> i64`.
-/// `call_checked` takes six i32 parameters and returns i64. Only the import
+/// `call_checked` takes six i32 parameters and returns i64; `scalar_call`
+/// takes four and returns i64. Only the import
 /// section shape matters for this test — the functions are never actually called.
 const ALL_SANCTIONED_IMPORTS_WAT: &str = r#"
 (module
@@ -73,6 +74,7 @@ const ALL_SANCTIONED_IMPORTS_WAT: &str = r#"
   (import "shamir_host" "global_get" (func $global_get (param i32 i32) (result i64)))
   (import "shamir_host" "call" (func $call (param i32 i32 i32 i32) (result i64)))
   (import "shamir_host" "call_checked" (func $call_checked (param i32 i32 i32 i32 i32 i32) (result i64)))
+  (import "shamir_host" "scalar_call" (func $scalar_call (param i32 i32 i32 i32) (result i64)))
   (import "shamir_host" "db_get" (func $db_get (param i32 i32 i32 i32) (result i64)))
   (import "shamir_host" "db_insert" (func $db_insert (param i32 i32 i32 i32) (result i64)))
   (import "shamir_host" "db_query" (func $db_query (param i32 i32 i32 i32) (result i64)))

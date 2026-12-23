@@ -3,6 +3,7 @@
 use crate::query::auth::{Action, Effect, Resource, Role};
 use crate::query::filter::Filter;
 use shamir_query_types::batch::{BatchOp, QueryEntry};
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::common::TMap;
 
 // ============================================================================
@@ -215,13 +216,13 @@ impl SessionPermissions {
     /// `Resource::Table` from `TableRef` (which lacks a database field).
     pub fn check_batch(
         &self,
-        queries: &TMap<String, QueryEntry>,
+        queries: &TMap<OpSlot, QueryEntry>,
         db_name: &str,
-    ) -> Result<(), (String, Action, Resource)> {
-        for (alias, entry) in queries {
+    ) -> Result<(), (OpSlot, Action, Resource)> {
+        for (slot, entry) in queries {
             let (action, resource) = Self::extract_action_resource(&entry.op, db_name);
             if self.check(action, &resource) == Effect::Deny {
-                return Err((alias.clone(), action, resource));
+                return Err((*slot, action, resource));
             }
         }
         Ok(())
@@ -608,6 +609,8 @@ impl SessionPermissions {
             // read-only and the reset is a handler-authorized local wipe.
             BatchOp::ListShapeStats(_) => (Action::Read, Resource::Global),
             BatchOp::ResetShapeStats(_) => (Action::Alter, Resource::Global),
+            BatchOp::ListJournalHolds(_) => (Action::Read, Resource::Global),
+            BatchOp::CancelJournalHold(_) => (Action::Alter, Resource::Global),
 
             // Online export job — same split as the backup arms: the export
             // job mutates server-side job state (gate held, temp file under

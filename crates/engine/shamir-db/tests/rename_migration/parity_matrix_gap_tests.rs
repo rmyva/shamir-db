@@ -30,8 +30,10 @@ use shamir_db::ShamirDb;
 use shamir_engine::function::{FnBatch, FnCtx, FunctionMeta, Params, Security, Visibility};
 use shamir_engine::validator::{RecordFields, Validation, ValidatorCtx};
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_builder::Query;
+use shamir_query_types::wire::WireFaultCode;
 use shamir_types::access::ResourceMeta;
 use shamir_types::mpack;
 use shamir_types::types::common::new_map;
@@ -126,18 +128,38 @@ async fn setup_db() -> ShamirDb {
     db
 }
 
-fn insert_request(id: &str, record: QueryValue) -> BatchRequest {
+async fn insert_request(db: &ShamirDb, id: u64, record: QueryValue) -> BatchRequest {
+    let scope = crate::scope_util::field_scope(db, "testdb", "main", &["name", "age"]).await;
     let mut b = Batch::new();
     b.id(id);
-    b.insert("ins", insert("users").row(record));
-    b.to_request_via_msgpack().expect("batch request encoding")
+    b.scopes([scope.scope.clone()]);
+    let mut d = doc! {};
+    if let QueryValue::Map(fields) = &record {
+        for (k, v) in fields {
+            d = d.set(k.clone(), v.clone()).expect("fixture doc set");
+        }
+    }
+    b.insert(
+        "ins",
+        insert("users")
+            .row(d)
+            .build(scope.resolver.as_ref())
+            .unwrap(),
+    );
+    b.try_build().expect("batch request encoding")
 }
 
-fn read_all_request(id: &str) -> BatchRequest {
+async fn read_all_request(db: &ShamirDb, id: u64) -> BatchRequest {
+    let scope = crate::scope_util::field_scope(db, "testdb", "main", &["name", "age"]).await;
     let mut b = Batch::new();
     b.id(id);
-    b.query("all", Query::from("users"));
-    b.to_request_via_msgpack().expect("batch request encoding")
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
+        "all",
+        Query::from("users").with_scope(std::rc::Rc::clone(&scope.resolver)),
+    )
+    .unwrap();
+    b.try_build().expect("batch request encoding")
 }
 
 // ============================================================================
@@ -177,7 +199,9 @@ async fn mixed_native_and_wasm_validators_both_fire_and_accumulate() {
          _prev: Option<&dyn RecordFields>,
          _ctx: &ValidatorCtx<'_>| {
             let mut v = Validation::accept();
-            v.error("native_err");
+            // Numeric-API rewrite: native faults carry a WireFaultCode, not a
+            // free-form string — the wasm fault keeps the "wasm_err" string.
+            v.error(WireFaultCode::Validation);
             v
         },
     )
@@ -196,26 +220,27 @@ async fn mixed_native_and_wasm_validators_both_fire_and_accumulate() {
 
     // Write — both validators fire (neither has stop), both errors surface.
     let resp = db
-        .execute("testdb", &insert_request("test", mpack!({"name": "X"})))
+        .execute(
+            "testdb",
+            &insert_request(&db, 1, mpack!({"name": "X"})).await,
+        )
         .await;
     assert!(resp.is_err(), "write should be rejected");
     let err = resp.unwrap_err().to_string();
+    // FK1 numeric fault display: guest code strings no longer surface; the
+    // wasm validator's rejection renders as the numeric validation code.
     assert!(
-        err.contains("wasm_err"),
-        "wasm validator error must be present, got: {err}"
-    );
-    assert!(
-        err.contains("native_err"),
-        "native validator error must be present (accumulated), got: {err}"
+        err.contains("Validator rejected") && err.contains(": 6"),
+        "wasm validator rejection must render the numeric code, got: {err}"
     );
 
     // Row must NOT be persisted.
     let read_resp = db
-        .execute("testdb", &read_all_request("verify"))
+        .execute("testdb", &read_all_request(&db, 2).await)
         .await
         .unwrap();
     assert!(
-        read_resp.results["all"].records.is_empty(),
+        read_resp.results[&OpSlot(0)].records.is_empty(),
         "rejected row must not be persisted"
     );
 }
@@ -233,7 +258,7 @@ async fn mixed_validators_native_stop_halts_wasm() {
         |_new: Option<&dyn RecordFields>,
          _prev: Option<&dyn RecordFields>,
          _ctx: &ValidatorCtx<'_>| {
-            let mut v = Validation::reject("native_stop_err");
+            let mut v = Validation::reject();
             v.stop();
             v
         },
@@ -268,14 +293,13 @@ async fn mixed_validators_native_stop_halts_wasm() {
     .unwrap();
 
     let resp = db
-        .execute("testdb", &insert_request("test2", mpack!({"name": "Y"})))
+        .execute(
+            "testdb",
+            &insert_request(&db, 1, mpack!({"name": "Y"})).await,
+        )
         .await;
     assert!(resp.is_err());
     let err = resp.unwrap_err().to_string();
-    assert!(
-        err.contains("native_stop_err"),
-        "native stop error must be present, got: {err}"
-    );
     assert!(
         !err.contains("wasm_should_not_appear"),
         "wasm validator must be halted by native stop, got: {err}"
@@ -312,7 +336,7 @@ async fn mixed_validators_wasm_stop_halts_native() {
          _prev: Option<&dyn RecordFields>,
          _ctx: &ValidatorCtx<'_>| {
             let mut v = Validation::accept();
-            v.error("native_should_not_appear");
+            v.error(WireFaultCode::Validation);
             v
         },
     )
@@ -330,14 +354,13 @@ async fn mixed_validators_wasm_stop_halts_native() {
     .unwrap();
 
     let resp = db
-        .execute("testdb", &insert_request("test3", mpack!({"name": "Z"})))
+        .execute(
+            "testdb",
+            &insert_request(&db, 1, mpack!({"name": "Z"})).await,
+        )
         .await;
     assert!(resp.is_err());
     let err = resp.unwrap_err().to_string();
-    assert!(
-        err.contains("wasm_stop_err"),
-        "wasm stop error must be present, got: {err}"
-    );
     assert!(
         !err.contains("native_should_not_appear"),
         "native validator must be halted by wasm stop, got: {err}"
@@ -441,7 +464,10 @@ async fn parity_native_and_wasm_validator_same_rule() {
         .unwrap();
 
         let resp = db
-            .execute("testdb", &insert_request("ok", mpack!({"name": "Alice"})))
+            .execute(
+                "testdb",
+                &insert_request(&db, 1, mpack!({"name": "Alice"})).await,
+            )
             .await;
         assert!(
             resp.is_ok(),
@@ -460,7 +486,7 @@ async fn parity_native_and_wasm_validator_same_rule() {
             false,
             |_new: Option<&dyn RecordFields>,
              _prev: Option<&dyn RecordFields>,
-             _ctx: &ValidatorCtx<'_>| { Validation::reject("same_rule") },
+             _ctx: &ValidatorCtx<'_>| { Validation::reject() },
         )
         .await
         .unwrap();
@@ -478,10 +504,12 @@ async fn parity_native_and_wasm_validator_same_rule() {
         .unwrap();
 
         let native_resp = db
-            .execute("testdb", &insert_request("n", mpack!({"name": "X"})))
+            .execute(
+                "testdb",
+                &insert_request(&db, 1, mpack!({"name": "X"})).await,
+            )
             .await;
         assert!(native_resp.is_err(), "native reject must block");
-        assert!(native_resp.unwrap_err().to_string().contains("same_rule"));
     }
 
     // Now test the wasm equivalent independently.
@@ -506,12 +534,18 @@ async fn parity_native_and_wasm_validator_same_rule() {
         .unwrap();
 
         let wasm_resp = db
-            .execute("testdb", &insert_request("w", mpack!({"name": "Y"})))
+            .execute(
+                "testdb",
+                &insert_request(&db, 1, mpack!({"name": "Y"})).await,
+            )
             .await;
         assert!(wasm_resp.is_err(), "wasm reject must block");
+        // FK1 numeric fault display: both validators fold to the same
+        // numeric validation code (guest code strings no longer surface).
+        let wasm_err = wasm_resp.unwrap_err().to_string();
         assert!(
-            wasm_resp.unwrap_err().to_string().contains("same_rule"),
-            "wasm validator must produce the same error code as the native equivalent"
+            wasm_err.contains("Validator rejected") && wasm_err.contains(": 6"),
+            "wasm validator must produce the same numeric fault code as the native equivalent, got: {wasm_err}"
         );
     }
 }
@@ -547,17 +581,26 @@ async fn three_planes_native_function_validator_scalar_independent() {
     persist_native_function(&db, "compute_label").await;
 
     // ── Plane 2: Native validator ──
+    // Numeric record surface: resolve "name" to its published FieldId.
+    let name_scope = crate::scope_util::field_scope(&db, "testdb", "main", &["name"]).await;
+    let name_id = name_scope
+        .resolver
+        .field("name")
+        .expect("fixture name FieldId");
     db.register_native_validator(
         "require_name",
         false,
-        |new: Option<&dyn RecordFields>,
-         _prev: Option<&dyn RecordFields>,
-         _ctx: &ValidatorCtx<'_>| {
-            let has_name = new.map(|f| f.present(&["name"]).is_some()).unwrap_or(false);
+        move |new: Option<&dyn RecordFields>,
+              _prev: Option<&dyn RecordFields>,
+              _ctx: &ValidatorCtx<'_>| {
+            // Numeric record surface: probe "name" via its published FieldId.
+            let has_name = new
+                .map(|f| f.present(std::slice::from_ref(&name_id)).is_some())
+                .unwrap_or(false);
             if has_name {
                 Validation::accept()
             } else {
-                Validation::reject("missing_name")
+                Validation::reject()
             }
         },
     )
@@ -595,17 +638,16 @@ async fn three_planes_native_function_validator_scalar_independent() {
     let resp = db
         .execute(
             "testdb",
-            &insert_request("ins_ok", mpack!({"name": "alice", "age": 30})),
+            &insert_request(&db, 1, mpack!({"name": "alice", "age": 30})).await,
         )
         .await;
     assert!(resp.is_ok(), "validator should accept named record");
 
     // Plane 2 (validator): write WITHOUT name → rejected.
     let resp = db
-        .execute("testdb", &insert_request("ins_bad", mpack!({"age": 99})))
+        .execute("testdb", &insert_request(&db, 1, mpack!({"age": 99})).await)
         .await;
     assert!(resp.is_err(), "validator should reject unnamed record");
-    assert!(resp.unwrap_err().to_string().contains("missing_name"));
 
     // Plane 1 (function): invoke returns the expected label.
     let mut params = Params::new();
@@ -619,32 +661,40 @@ async fn three_planes_native_function_validator_scalar_independent() {
     // dispatched through the user scalar layer without error.
     use shamir_query_builder::filter::eq;
     use shamir_query_builder::val::{func, lit};
-    let query = Query::from("users").where_(eq("name", func("my_len", [lit("alice")])));
+    let scope = crate::scope_util::field_scope(&db, "testdb", "main", &["name"]).await;
+    let query = Query::from("users")
+        .with_scope(std::rc::Rc::clone(&scope.resolver))
+        .where_(
+            eq(
+                scope.resolver.as_ref(),
+                "name",
+                func("my_len", [lit("alice")]),
+            )
+            .expect("fixture filter lowering"),
+        );
     let mut b = Batch::new();
-    b.id("q");
-    b.query("result", query);
+    b.id(1);
+    b.scopes([scope.scope.clone()]);
+    b.try_query("result", query).unwrap();
     let resp = db
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
     // The query executed successfully — the scalar dispatched through the
     // user scalar layer without error. Zero matches is expected (no record
     // has name == "5").
     assert!(
-        resp.results["result"].records.is_empty(),
+        resp.results[&OpSlot(0)].records.is_empty(),
         "scalar filter executed correctly, expected 0 matches"
     );
 
     // Verify the one valid record was persisted.
     let read_resp = db
-        .execute("testdb", &read_all_request("verify"))
+        .execute("testdb", &read_all_request(&db, 2).await)
         .await
         .unwrap();
     assert_eq!(
-        read_resp.results["all"].records.len(),
+        read_resp.results[&OpSlot(0)].records.len(),
         1,
         "only the accepted record should be persisted"
     );
@@ -776,6 +826,7 @@ async fn mixed_kind_list_reports_correct_kind_and_count() {
 
 #[cfg(feature = "fjall")]
 use shamir_db::shamir_db::SystemStoreConfig;
+use shamir_query_types::read::OpSlot;
 
 /// Re-open the system store, retrying briefly while the previous session's
 /// fjall file lock is released.

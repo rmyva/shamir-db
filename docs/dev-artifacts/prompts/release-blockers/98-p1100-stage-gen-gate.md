@@ -125,7 +125,7 @@ before/after numbers.
 cargo fmt -p shamir-engine -- --check
 cargo clippy -p shamir-engine --all-targets -- -D warnings
 ./scripts/test.sh -p shamir-engine --full
-CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench cargo bench -p shamir-engine --bench <your new/extended bench>
+CARGO_TARGET_DIR=$DEV\.cargo-target-bench cargo bench -p shamir-engine --bench <your new/extended bench>
 ```
 
 All must pass clean. Report: what signal did you land on (per-table,

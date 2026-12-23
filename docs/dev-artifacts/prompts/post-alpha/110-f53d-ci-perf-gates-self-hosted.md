@@ -45,7 +45,7 @@ step happens — this is expected and correct, not a bug to work around.
    format (a plain-text `bin::id = N` manifest — confirmed by this
    session's research: it is an iteration-count cache, NOT a timing
    baseline store).
-2. Read `D:\dev\rust\bench-scale-tool`'s `bench-cli` binary (`history-diff`
+2. Read `$DEV\bench-scale-tool`'s `bench-cli` binary (`history-diff`
    command) — it already renders before/after comparison tables from
    `bench-history.log` (plain-text `ns/op` + git commit + timestamp per
    line) but has NO machine-readable (JSON) output and NO automatic

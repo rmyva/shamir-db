@@ -43,16 +43,20 @@ export interface CondValue {
   else: FilterValue;
 }
 
+/** A member of the event behind a subscription delivery. */
+export type EventField = 'table' | 'op' | 'key' | 'commit_version';
+
 /**
  * Scalar / composite value accepted in filter positions.
  * Mirrors `FilterValue` in `filter_value.rs` (`#[serde(untagged)]`):
  * Null / Bool / Int / Float / String / Binary / Array / FieldRef /
- * QueryRef / FnCall / Expr / Cond.
+ * QueryRef / FnCall / Expr / Cond / Param / Reactive.
  */
 export type FilterValue =
   | null
   | boolean
   | number
+  | bigint
   | string
   | Uint8Array
   | FilterValue[]
@@ -61,7 +65,8 @@ export type FilterValue =
   | { $fn: FnCall }
   | { $expr: FilterExprValue }
   | { $cond: CondValue }
-  | { $param: string };
+  | { $param: string }
+  | { $event: EventField };
 
 // ── Filter ───────────────────────────────────────────────────────────
 

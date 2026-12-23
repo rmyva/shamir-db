@@ -3,14 +3,17 @@
 //! by `list_table_names()` but is fenced (`get_table` returns `Conflict`),
 //! so walkers resolve through the unfenced accessors instead.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::dict::{DictError, FieldResolver};
 use shamir_query_builder::filter;
 use shamir_query_builder::write;
 use shamir_query_builder::write::doc;
 use shamir_query_builder::write::UpdateReturnMode;
 use shamir_query_types::admin::FkAction;
+use shamir_query_types::read::{FieldId, IdPath, OpSlot, ScopeTable};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_types::access::Actor;
@@ -71,15 +74,67 @@ impl BatchResolver for WalkResolver {
     }
 }
 
+/// Owned dictionary scope for the scope-aware FK1 builder/filter API:
+/// snapshots the given spellings' ids from a table's interner. The scope
+/// itself is **lookup only** — it never interns.
+struct InternerScope(Vec<(String, u64)>);
+
+impl FieldResolver for InternerScope {
+    fn field(&self, name: &str) -> Result<shamir_query_types::read::FieldId, DictError> {
+        self.0
+            .iter()
+            .find(|(spelling, _)| spelling == name)
+            .and_then(|(_, id)| shamir_query_types::read::FieldId::new(*id))
+            .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+}
+
+/// Local test setup: eagerly register the field spellings a test will spell
+/// in builders/filters in the table's interner, then snapshot their ids into
+/// a lookup-only [`InternerScope`]. (In production the seed rows intern these
+/// spellings; the fixture interns them up front so the scope can resolve
+/// them before any write lands.)
+async fn registered_scope(table: &TableManager, names: &[&str]) -> Rc<InternerScope> {
+    let interner = table.interner().get().await.unwrap();
+    for name in names {
+        interner.touch_ind(name).unwrap();
+    }
+    Rc::new(InternerScope(
+        names
+            .iter()
+            .map(|n| (n.to_string(), interner.get_ind(n).unwrap().id()))
+            .collect(),
+    ))
+}
+
 /// Parent + child with a bound FK (`child.parent_id -> parent.id`), one
 /// seeded parent row and one referencing child row. The child table is the
 /// rename target: fencing it must not break parent writes whose FK
 /// reverse-cache walk has to resolve the fenced child name.
-async fn fixture() -> (WalkResolver, RepoInstance) {
+///
+/// Returns the parent-table scope so tests can lower their parent filters
+/// through the same dictionary the fixture used.
+async fn fixture() -> (WalkResolver, RepoInstance, Rc<InternerScope>, ScopeTable) {
     fixture_with_action(FkAction::NoAction).await
 }
 
-async fn fixture_with_action(action: FkAction) -> (WalkResolver, RepoInstance) {
+/// Wire scope for the batch request: the repo's live dictionary-incarnation
+/// fence, built through the public admission path (without it every batch is
+/// refused with `unknown_repo_scope`).
+async fn repo_scope(repo: &RepoInstance) -> ScopeTable {
+    let permit = repo.write_domain().admit().await.unwrap();
+    let fence = repo.dictionary_incarnation_admitted(&permit).await.unwrap();
+    ScopeTable {
+        // ops spell plain table names, so the wire repo is the
+        // TableRef default ("main"), not the fixture's local repo name.
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    }
+}
+
+async fn fixture_with_action(
+    action: FkAction,
+) -> (WalkResolver, RepoInstance, Rc<InternerScope>, ScopeTable) {
     let repo_config = RepoConfig {
         name: "default".to_string(),
         factory: BoxRepoFactory::in_memory(),
@@ -87,13 +142,22 @@ async fn fixture_with_action(action: FkAction) -> (WalkResolver, RepoInstance) {
     };
     let db = DbInstance::with_repos(vec![repo_config]).await.unwrap();
     let repo = db.get_repo("default").unwrap();
+    let wire_scope = repo_scope(&repo).await;
 
     let registry = Arc::new(ValidatorRegistry::new());
+    let mut child_table = db.get_table("default", "child").await.unwrap();
+    let interner = child_table.interner().get().await.unwrap();
+    interner.touch_ind("parent_id").unwrap();
+    let k_parent_id = interner.get_ind("parent_id").unwrap().id();
+    let parent_table = db.get_table("default", "parent").await.unwrap();
+    let parent_interner = parent_table.interner().get().await.unwrap();
+    parent_interner.touch_ind("id").unwrap();
+    let k_ref_field = FieldId::new(parent_interner.get_ind("id").unwrap().id()).unwrap();
     let child_schema = SchemaValidator::new(vec![FieldRule {
-        path: vec!["parent_id".to_string()],
+        path: IdPath::new(vec![FieldId::new(k_parent_id).unwrap()]).unwrap(),
         ty: TypeTag::Int,
         constraints: Constraints {
-            foreign_key: Some(ForeignKeyRef::with_on_delete("parent", "id", action)),
+            foreign_key: Some(ForeignKeyRef::with_on_delete("parent", k_ref_field, action)),
             required: true,
             ..Default::default()
         },
@@ -111,9 +175,14 @@ async fn fixture_with_action(action: FkAction) -> (WalkResolver, RepoInstance) {
         ops: smallvec![WriteOp::Delete],
         priority: 1000,
     };
-    let mut child_table = db.get_table("default", "child").await.unwrap();
     child_table.set_validator_registry(Arc::clone(&registry));
     child_table.add_validator_binding(binding).await.unwrap();
+
+    // Scope-aware FK1 builder API: register the builder spellings in each
+    // table's interner and snapshot lookup-only scopes before lowering any
+    // doc/filter.
+    let parent_scope = registered_scope(&parent_table, &["id", "name"]).await;
+    let child_scope = registered_scope(&child_table, &["parent_id", "label"]).await;
 
     let resolver = WalkResolver {
         db,
@@ -123,33 +192,55 @@ async fn fixture_with_action(action: FkAction) -> (WalkResolver, RepoInstance) {
 
     let mut b = Batch::new();
     b.id(1);
-    b.insert(
+    b.scopes([wire_scope.clone()]);
+    let ins_parent = b.insert(
         "ins_parent",
-        write::insert("parent").row(doc().set("id", 1).unwrap().set("name", "P1").unwrap()),
+        write::insert("parent")
+            .row(doc().set("id", 1).unwrap().set("name", "P1").unwrap())
+            .build(parent_scope.as_ref())
+            .unwrap(),
     );
     let resp = execute_batch(&b.build(), &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert_eq!(resp.results["ins_parent"].records.len(), 1);
+    assert_eq!(
+        resp.results
+            .get(&OpSlot(ins_parent.slot()))
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
 
     let mut b = Batch::new();
     b.id(2);
-    b.insert(
+    b.scopes([wire_scope.clone()]);
+    let ins_child = b.insert(
         "ins_child",
-        write::insert("child").row(
-            doc()
-                .set("parent_id", 1)
-                .unwrap()
-                .set("label", "c1")
-                .unwrap(),
-        ),
+        write::insert("child")
+            .row(
+                doc()
+                    .set("parent_id", 1)
+                    .unwrap()
+                    .set("label", "c1")
+                    .unwrap(),
+            )
+            .build(child_scope.as_ref())
+            .unwrap(),
     );
     let resp = execute_batch(&b.build(), &resolver, None, None, Actor::System, "test")
         .await
         .unwrap();
-    assert_eq!(resp.results["ins_child"].records.len(), 1);
+    assert_eq!(
+        resp.results
+            .get(&OpSlot(ins_child.slot()))
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
 
-    (resolver, repo)
+    (resolver, repo, Rc::clone(&parent_scope), wire_scope)
 }
 
 /// Force the CHILD rename into the in-doubt (fenced) state using the same
@@ -173,25 +264,35 @@ async fn fence_child_rename_in_doubt(repo: &RepoInstance) {
 #[tokio::test]
 async fn parent_fk_update_still_works_while_rename_in_doubt() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let (resolver, repo) = fixture().await;
+        let (resolver, repo, parent_scope, wire_scope) = fixture().await;
         fence_child_rename_in_doubt(&repo).await;
 
         // A parent update rebuilds the cold reverse-FK cache, whose repo-wide
         // walk must resolve the fenced child name.
         let mut b = Batch::new();
         b.id(3);
-        b.try_update(
-            "upd_parent",
-            write::update("parent")
-                .where_(filter::eq("id", 1))
-                .set(doc().set("name", "P1-updated").unwrap())
-                .returning(UpdateReturnMode::All),
-        )
-        .unwrap();
+        b.scopes([wire_scope.clone()]);
+        let upd_parent = b
+            .try_update(
+                "upd_parent",
+                write::update("parent")
+                    .where_(filter::eq(parent_scope.as_ref(), "id", 1).expect("field resolved"))
+                    .set(doc().set("name", "P1-updated").unwrap())
+                    .returning(UpdateReturnMode::All)
+                    .scoped(Rc::clone(&parent_scope) as Rc<dyn FieldResolver>),
+            )
+            .unwrap();
         let resp = execute_batch(&b.build(), &resolver, None, None, Actor::System, "test")
             .await
             .unwrap();
-        assert_eq!(resp.results["upd_parent"].records.len(), 1);
+        assert_eq!(
+            resp.results
+                .get(&OpSlot(upd_parent.slot()))
+                .unwrap()
+                .records
+                .len(),
+            1
+        );
 
         // Child FK bookkeeping still resolves: the read-only walk succeeds
         // and still discovers the child as a dependent of `parent`.
@@ -209,7 +310,7 @@ async fn parent_fk_update_still_works_while_rename_in_doubt() {
 #[tokio::test]
 async fn parent_fk_delete_still_works_while_rename_in_doubt() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let (resolver, repo) = fixture().await;
+        let (resolver, repo, parent_scope, wire_scope) = fixture().await;
         fence_child_rename_in_doubt(&repo).await;
 
         // Parent delete triggers restrict/action discovery, whose repo-wide
@@ -217,17 +318,26 @@ async fn parent_fk_delete_still_works_while_rename_in_doubt() {
         // NoAction, so the delete itself is allowed to proceed.
         let mut b = Batch::new();
         b.id(3);
-        b.try_delete(
-            "del_parent",
-            write::delete("parent")
-                .where_(filter::eq("id", 1))
-                .returning(),
-        )
-        .unwrap();
+        b.scopes([wire_scope.clone()]);
+        let del_parent = b
+            .try_delete(
+                "del_parent",
+                write::delete("parent")
+                    .where_(filter::eq(parent_scope.as_ref(), "id", 1).expect("field resolved"))
+                    .returning(),
+            )
+            .unwrap();
         let resp = execute_batch(&b.build(), &resolver, None, None, Actor::System, "test")
             .await
             .unwrap();
-        assert_eq!(resp.results["del_parent"].records.len(), 1);
+        assert_eq!(
+            resp.results
+                .get(&OpSlot(del_parent.slot()))
+                .unwrap()
+                .records
+                .len(),
+            1
+        );
 
         let entries = build_reverse_fk_entries(&resolver, "default")
             .await
@@ -243,18 +353,20 @@ async fn parent_fk_delete_still_works_while_rename_in_doubt() {
 #[tokio::test]
 async fn fenced_child_restrict_parent_delete_fails_conflict() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let (resolver, repo) = fixture_with_action(FkAction::Restrict).await;
-        fence_child_rename_in_doubt(&repo).await;
+        let (resolver, _repo, parent_scope, wire_scope) =
+            fixture_with_action(FkAction::Restrict).await;
+        fence_child_rename_in_doubt(&_repo).await;
 
         // Fail closed: the RESTRICT gate resolves the fenced child through the
         // fenced accessor, so the parent delete surfaces the fence error
         // instead of silently skipping the child.
         let mut b = Batch::new();
         b.id(3);
+        b.scopes([wire_scope.clone()]);
         b.try_delete(
             "del_parent",
             write::delete("parent")
-                .where_(filter::eq("id", 1))
+                .where_(filter::eq(parent_scope.as_ref(), "id", 1).expect("field resolved"))
                 .returning(),
         )
         .unwrap();
@@ -272,18 +384,20 @@ async fn fenced_child_restrict_parent_delete_fails_conflict() {
 #[tokio::test]
 async fn fenced_child_cascade_parent_delete_fails_conflict() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let (resolver, repo) = fixture_with_action(FkAction::Cascade).await;
-        fence_child_rename_in_doubt(&repo).await;
+        let (resolver, _repo, parent_scope, wire_scope) =
+            fixture_with_action(FkAction::Cascade).await;
+        fence_child_rename_in_doubt(&_repo).await;
 
         // Fail closed: the CASCADE action planner resolves the fenced child
         // through the fenced accessor, so the parent delete surfaces the
         // fence error instead of silently skipping the child.
         let mut b = Batch::new();
         b.id(3);
+        b.scopes([wire_scope.clone()]);
         b.try_delete(
             "del_parent",
             write::delete("parent")
-                .where_(filter::eq("id", 1))
+                .where_(filter::eq(parent_scope.as_ref(), "id", 1).expect("field resolved"))
                 .returning(),
         )
         .unwrap();

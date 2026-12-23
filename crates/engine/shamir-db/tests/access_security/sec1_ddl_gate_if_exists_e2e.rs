@@ -109,7 +109,7 @@ async fn restrict_function(shamir: &ShamirDb, name: &str) {
 /// auth checks the database itself.
 async fn restrict_db_create_only(shamir: &ShamirDb) {
     let mut b = Batch::new();
-    b.id("acl");
+    b.id(1);
     b.op(
         "chown",
         ddl::chown(ddl::res::database("testdb"), OWNER)
@@ -125,10 +125,7 @@ async fn restrict_db_create_only(shamir: &ShamirDb) {
             .expect("build Chmod"),
     );
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 }
@@ -292,7 +289,7 @@ async fn drop_db_if_exists_denies_unauthorized_on_existing_db() {
 
     // Restrict "victim" to OWNER / 0o700.
     let mut b = Batch::new();
-    b.id("acl");
+    b.id(1);
     b.op(
         "chown",
         ddl::chown(ddl::res::database("victim"), OWNER)
@@ -308,10 +305,7 @@ async fn drop_db_if_exists_denies_unauthorized_on_existing_db() {
             .expect("build Chmod"),
     );
     shamir
-        .execute(
-            "testdb",
-            &b.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
 

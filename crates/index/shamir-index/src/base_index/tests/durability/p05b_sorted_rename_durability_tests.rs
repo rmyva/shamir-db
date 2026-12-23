@@ -29,6 +29,7 @@ use shamir_types::types::value::InnerValue;
 use crate::base_index::backfill_pause_hook::BackfillPauseHook;
 use crate::base_index::sorted_index_definition::{SortedIndexDefinition, SORTED_TAG};
 use crate::base_index::sorted_index_manager::SortedIndexManager;
+use crate::durable_family::{self, FAMILY_SORTED_RENAME, MAX_TOMBSTONE_BYTES};
 
 // ============================================================================
 // Helpers (mirror p03b's helpers, adapted for rename)
@@ -97,8 +98,8 @@ async fn seed_index_and_postings(
 /// completes (or before `rename_definition` runs).
 async fn seed_rename_tombstone(info_store: &Arc<dyn Store>, pairs: &[(u64, u64)]) {
     let key = RecordId::system("sidx_ren").to_bytes();
-    let bytes = bincode::serialize(pairs).unwrap();
-    info_store.set(key.into(), bytes.into()).await.unwrap();
+    let bytes = durable_family::seal(FAMILY_SORTED_RENAME, &pairs.to_vec()).unwrap();
+    info_store.set(key.into(), bytes).await.unwrap();
 }
 
 /// Read back the persisted "Renaming" tombstone (empty vec if absent).
@@ -106,7 +107,13 @@ async fn load_rename_tombstone(info_store: &Arc<dyn Store>) -> Vec<(u64, u64)> {
     let key = RecordId::system("sidx_ren").to_bytes();
     match info_store.get(key.into()).await {
         Ok(bytes) if bytes.is_empty() => Vec::new(),
-        Ok(bytes) => bincode::deserialize(&bytes).unwrap(),
+        Ok(bytes) => durable_family::open::<Vec<(u64, u64)>>(
+            FAMILY_SORTED_RENAME,
+            "system:sidx_ren",
+            &bytes,
+            MAX_TOMBSTONE_BYTES,
+        )
+        .expect("current tombstone decodes"),
         Err(_) => Vec::new(),
     }
 }

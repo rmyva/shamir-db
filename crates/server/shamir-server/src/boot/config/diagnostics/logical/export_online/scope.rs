@@ -8,13 +8,11 @@
 //! included Db/Store/Table is authorized as
 //! `Actor::User(principal64(user_id))` for both `Read` and `Manage`.
 //!
-//! Root-wide authority comes from the superuser requirement itself — the
-//! gate's `Actor::Admin` bypass is never relied on and no owner-only
-//! `Root` `Manage` check is imposed (that would make exports impossible
-//! for a normal boot admin whose session reaches this point as a plain
-//! principal). Persisted `root_meta` and `fn_namespace_meta` settings
-//! require `Read` on their respective resources. Implicit defaults are
-//! not exported, and nested ACL checks still require root traversal.
+//! Root-wide authority comes from the superuser requirement itself: the
+//! gate's `Actor::Admin` bypass is never relied on, and the server-wide
+//! entries (`root://`, `fn://`, `compiler://`) are neither checked nor
+//! traversed, so tightening one of them cannot make a database
+//! unexportable. Everything below the root is checked.
 //!
 //! Both functions are side-effect-free apart from warm table opens
 //! (`warm_scope`): they allocate nothing proportional to row counts and
@@ -132,33 +130,14 @@ pub(crate) async fn authorize_scope(
     // impossible for a normal boot admin).
     let actor = Actor::User(principal64(user_id));
 
-    // Only persisted settings are carried by the dump. A read failure is
-    // not absence; the ordinary ACL checks below still enforce traversal.
-    for (key, path) in [
-        ("root_meta", ResourcePath::Root),
-        ("fn_namespace_meta", ResourcePath::FunctionNamespace),
-    ] {
-        if home
-            .system_store()
-            .load_setting(key)
-            .await
-            .map_err(|_| ScopeError::Unavailable)?
-            .is_some()
-        {
-            home.authorize_access(&actor, &path, Action::Read)
-                .await
-                .map_err(|_| ScopeError::Denied)?;
-        }
-    }
-
     // The database itself is an included object: `Read` for the export,
     // `Manage` for the definitions/security state carried with it. Both
     // checks precede repository processing.
     let db_path = ResourcePath::database(&options.database);
-    home.authorize_access(&actor, &db_path, Action::Read)
+    home.authorize_access_below_root(&actor, &db_path, Action::Read)
         .await
         .map_err(|_| ScopeError::Denied)?;
-    home.authorize_access(&actor, &db_path, Action::Manage)
+    home.authorize_access_below_root(&actor, &db_path, Action::Manage)
         .await
         .map_err(|_| ScopeError::Denied)?;
 
@@ -191,10 +170,10 @@ pub(crate) async fn authorize_scope(
             return Err(ScopeError::Unsupported);
         }
         let db_path = ResourcePath::store(&options.database, repo_name);
-        home.authorize_access(&actor, &db_path, Action::Read)
+        home.authorize_access_below_root(&actor, &db_path, Action::Read)
             .await
             .map_err(|_| ScopeError::Denied)?;
-        home.authorize_access(&actor, &db_path, Action::Manage)
+        home.authorize_access_below_root(&actor, &db_path, Action::Manage)
             .await
             .map_err(|_| ScopeError::Denied)?;
 
@@ -212,10 +191,10 @@ pub(crate) async fn authorize_scope(
                 return Err(ScopeError::InvalidScope);
             }
             let table_path = ResourcePath::table(&options.database, repo_name, table_name);
-            home.authorize_access(&actor, &table_path, Action::Read)
+            home.authorize_access_below_root(&actor, &table_path, Action::Read)
                 .await
                 .map_err(|_| ScopeError::Denied)?;
-            home.authorize_access(&actor, &table_path, Action::Manage)
+            home.authorize_access_below_root(&actor, &table_path, Action::Manage)
                 .await
                 .map_err(|_| ScopeError::Denied)?;
         }

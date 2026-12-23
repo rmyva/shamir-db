@@ -298,6 +298,19 @@ impl Store for InMemoryStore {
         })
     }
 
+    /// `true` — `iter_range_stream` seeks the in-memory B-tree map directly
+    /// to the lower bound (`data.range(..)`), no full-scan + filter fallback.
+    fn supports_native_range_scan(&self) -> bool {
+        true
+    }
+
+    /// `true` — `iter_range_stream_reverse` walks the B-tree range
+    /// directly with `.rev()` (see its override above); no
+    /// drain-into-memory fallback.
+    fn supports_native_reverse_range_scan(&self) -> bool {
+        true
+    }
+
     fn iter_range_stream_reverse(
         &self,
         start_inclusive: Option<Bytes>,

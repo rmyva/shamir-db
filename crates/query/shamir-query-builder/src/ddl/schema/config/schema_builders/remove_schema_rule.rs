@@ -1,4 +1,4 @@
-use crate::batch::IntoBatchOp;
+use crate::dict::{self, require_detached, DictError, FieldResolver};
 use shamir_query_types::admin::RemoveSchemaRuleOp;
 use shamir_query_types::batch::BatchOp;
 
@@ -29,24 +29,18 @@ impl RemoveSchemaRuleBuilder {
         self
     }
 
-    /// Finalize into a [`BatchOp`].
-    pub fn build(self) -> BatchOp {
-        BatchOp::RemoveSchemaRule(RemoveSchemaRuleOp {
+    /// Finalize into a [`BatchOp`], lowering the textual rule path through
+    /// `scope` (FK1 row 11: `path` is an `IdPath` on the wire). Refuses with
+    /// [`DictError`] on an unresolved spelling — refresh (BatchOps 60/61)
+    /// and retry; builders never allocate an ID implicitly. A scope that
+    /// declares a repository is refused (use
+    /// [`Batch::try_remove_schema_rule`](crate::batch::Batch::try_remove_schema_rule)).
+    pub fn build(self, scope: &dyn FieldResolver) -> Result<BatchOp, DictError> {
+        require_detached(scope)?;
+        Ok(BatchOp::RemoveSchemaRule(RemoveSchemaRuleOp {
             remove_schema_rule: self.table,
             repo: self.repo,
-            path: self.path,
-        })
-    }
-}
-
-impl From<RemoveSchemaRuleBuilder> for BatchOp {
-    fn from(b: RemoveSchemaRuleBuilder) -> Self {
-        b.build()
-    }
-}
-
-impl IntoBatchOp for RemoveSchemaRuleBuilder {
-    fn into_batch_op(self) -> BatchOp {
-        self.build()
+            path: dict::id_path(scope, self.path)?,
+        }))
     }
 }

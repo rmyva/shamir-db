@@ -14,12 +14,11 @@
 //! All batches (read/write AND DDL/migration ops) are constructed with
 //! `shamir_query_builder` and round-tripped through MessagePack.
 
+use crate::row_util::ScopeFieldIds;
 use futures::StreamExt;
 use std::sync::Arc;
 
 use shamir_db::engine::migration::{MigrationCoordinator, MigrationShadowLog};
-use shamir_types::mpack;
-
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
 use shamir_db::engine::repo::RepoConfig;
 use shamir_db::engine::table::TableConfig;
@@ -28,10 +27,12 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::doc;
-use shamir_query_builder::filter;
-use shamir_query_builder::q;
 use shamir_query_builder::write::Insert;
 use shamir_query_builder::Query;
+use shamir_query_types::write::DVal;
+use std::rc::Rc;
+
+use shamir_query_types::read::OpSlot;
 
 async fn setup() -> ShamirDb {
     let shamir = ShamirDb::init_memory().await.unwrap();
@@ -56,69 +57,88 @@ async fn exec_built(shamir: &ShamirDb, req: BatchRequest) -> BatchResponse {
 #[tokio::test]
 async fn migration_preserves_fts_index() {
     let shamir = setup().await;
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "src_repo", &["body"]).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("body_fts", "docs")
             .repo("src_repo")
             .field("body")
             .index_type("fts")
-            .fts_tokenizer("whitespace"),
+            .fts_tokenizer("whitespace")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
 
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w1",
-        Insert::with_repo("src_repo", "docs").row(doc! { "body" => "hello rust world" }),
+        Insert::with_repo("src_repo", "docs")
+            .row(doc! { "body" => "hello rust world" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w2",
-        Insert::with_repo("src_repo", "docs").row(doc! { "body" => "rust is great" }),
+        Insert::with_repo("src_repo", "docs")
+            .row(doc! { "body" => "rust is great" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w3",
-        Insert::with_repo("src_repo", "docs").row(doc! { "body" => "hello python" }),
+        Insert::with_repo("src_repo", "docs")
+            .row(doc! { "body" => "hello python" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w4",
-        Insert::with_repo("src_repo", "docs").row(doc! { "body" => "goodbye world" }),
+        Insert::with_repo("src_repo", "docs")
+            .row(doc! { "body" => "goodbye world" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w5",
-        Insert::with_repo("src_repo", "docs").row(doc! { "body" => "hello world rust" }),
+        Insert::with_repo("src_repo", "docs")
+            .row(doc! { "body" => "hello world rust" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
 
     let mut b = Batch::new();
     b.id(3);
-    b.query(
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
         "q",
-        Query::with_repo("src_repo", "docs").fts("body", "hello world", "and"),
-    );
-    let src_resp = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+        Query::with_repo("src_repo", "docs")
+            .with_scope(Rc::clone(&scope.resolver))
+            .fts("body", "hello world", "and"),
     )
-    .await;
-    let src_records = &src_resp.results["q"].records;
+    .unwrap();
+    let src_resp = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    let src_records = &src_resp.results[&OpSlot(0)].records;
     assert_eq!(
         src_records.len(),
         2,
         "src FTS AND should match 2: {src_records:?}"
     );
-    let src_stats = src_resp.results["q"].stats.as_ref().expect("src stats");
+    let src_stats = src_resp.results[&OpSlot(0)]
+        .stats
+        .as_ref()
+        .expect("src stats");
     assert_eq!(src_stats.index_used.as_deref(), Some("index2_ranked"));
 
     let mut b = Batch::new();
@@ -131,13 +151,8 @@ async fn migration_preserves_fts_index() {
             .build()
             .expect("build StartMigration"),
     );
-    let mig = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
-    let migration_id = mig.results["m"].records[0]
-        .get_value_str("migration_id")
+    let mig = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    let migration_id = crate::admin_str::admin_get_str(&mig.results[&OpSlot(0)].records[0], 0)
         .expect("migration_id must be a string")
         .to_string();
 
@@ -150,31 +165,31 @@ async fn migration_preserves_fts_index() {
             .build()
             .expect("build CommitMigration"),
     );
-    exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
 
     let mut b = Batch::new();
     b.id(6);
-    b.query(
+    let scope_dst = crate::scope_util::field_scope(&shamir, "testdb", "dst_repo", &["body"]).await;
+    b.scopes([scope_dst.scope.clone()]);
+    b.try_query(
         "q",
-        Query::with_repo("dst_repo", "docs").fts("body", "hello world", "and"),
-    );
-    let dst_resp = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+        Query::with_repo("dst_repo", "docs")
+            .with_scope(Rc::clone(&scope_dst.resolver))
+            .fts("body", "hello world", "and"),
     )
-    .await;
-    let dst_records = &dst_resp.results["q"].records;
+    .unwrap();
+    let dst_resp = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    let dst_records = &dst_resp.results[&OpSlot(0)].records;
     assert_eq!(
         dst_records.len(),
         src_records.len(),
         "dst FTS AND: expected {}, got {dst_records:?}",
         src_records.len()
     );
-    let dst_stats = dst_resp.results["q"].stats.as_ref().expect("dst stats");
+    let dst_stats = dst_resp.results[&OpSlot(0)]
+        .stats
+        .as_ref()
+        .expect("dst stats");
     assert_eq!(
         dst_stats.index_used.as_deref(),
         Some("index2_ranked"),
@@ -185,63 +200,81 @@ async fn migration_preserves_fts_index() {
 #[tokio::test]
 async fn migration_preserves_functional_index() {
     let shamir = setup().await;
+    let scope =
+        crate::scope_util::field_scope(&shamir, "testdb", "src_repo", &["email", "name"]).await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("email_lower", "docs")
             .repo("src_repo")
             .field("email")
             .index_type("functional")
-            .functional_op("lower"),
+            .functional_op("lower")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
 
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w1",
         Insert::with_repo("src_repo", "docs")
-            .row(doc! { "email" => "Alice@FOO.com", "name" => "alice" }),
+            .row(doc! { "email" => "Alice@FOO.com", "name" => "alice" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w2",
         Insert::with_repo("src_repo", "docs")
-            .row(doc! { "email" => "BOB@bar.org", "name" => "bob" }),
+            .row(doc! { "email" => "BOB@bar.org", "name" => "bob" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w3",
         Insert::with_repo("src_repo", "docs")
-            .row(doc! { "email" => "Charlie@BAZ.net", "name" => "charlie" }),
+            .row(doc! { "email" => "Charlie@BAZ.net", "name" => "charlie" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w4",
         Insert::with_repo("src_repo", "docs")
-            .row(doc! { "email" => "alice@foo.com", "name" => "alice2" }),
+            .row(doc! { "email" => "alice@foo.com", "name" => "alice2" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
 
     let mut b = Batch::new();
     b.id(3);
-    b.query(
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
         "q",
-        q!(from src_repo.docs where computed("lower", email, "eq", "alice@foo.com")),
-    );
-    let src_resp = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+        Query::with_repo("src_repo", "docs")
+            .with_scope(Rc::clone(&scope.resolver))
+            .where_(
+                shamir_query_builder::filter::computed(
+                    scope.resolver.as_ref(),
+                    "lower",
+                    "email",
+                    "eq",
+                    "alice@foo.com",
+                )
+                .expect("filter lowering"),
+            ),
     )
-    .await;
-    let src_count = src_resp.results["q"].records.len();
+    .unwrap();
+    let src_resp = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    let src_count = src_resp.results[&OpSlot(0)].records.len();
     assert_eq!(src_count, 2, "src functional: expected 2");
 
     let mut b = Batch::new();
@@ -254,13 +287,8 @@ async fn migration_preserves_functional_index() {
             .build()
             .expect("build StartMigration"),
     );
-    let mig = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
-    let migration_id = mig.results["m"].records[0]
-        .get_value_str("migration_id")
+    let mig = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    let migration_id = crate::admin_str::admin_get_str(&mig.results[&OpSlot(0)].records[0], 0)
         .expect("migration_id must be a string")
         .to_string();
 
@@ -273,32 +301,43 @@ async fn migration_preserves_functional_index() {
             .build()
             .expect("build CommitMigration"),
     );
-    exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
 
     let mut b = Batch::new();
     b.id(6);
-    b.query(
+    let scope_dst =
+        crate::scope_util::field_scope(&shamir, "testdb", "dst_repo", &["email", "name"]).await;
+    b.scopes([scope_dst.scope.clone()]);
+    b.try_query(
         "q",
-        q!(from dst_repo.docs where computed("lower", email, "eq", "alice@foo.com")),
-    );
-    let dst_resp = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+        Query::with_repo("dst_repo", "docs")
+            .with_scope(Rc::clone(&scope_dst.resolver))
+            .where_(
+                shamir_query_builder::filter::computed(
+                    scope_dst.resolver.as_ref(),
+                    "lower",
+                    "email",
+                    "eq",
+                    "alice@foo.com",
+                )
+                .expect("filter lowering"),
+            ),
     )
-    .await;
-    assert_eq!(dst_resp.results["q"].records.len(), src_count);
+    .unwrap();
+    let dst_resp = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    assert_eq!(dst_resp.results[&OpSlot(0)].records.len(), src_count);
 }
 
 #[tokio::test]
 async fn migration_preserves_vector_index() {
     let shamir = setup().await;
+    let scope =
+        crate::scope_util::field_scope(&shamir, "testdb", "src_repo", &["embedding", "label"])
+            .await;
 
     let mut b = Batch::new();
     b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "mk",
         ddl::create_index("vec_idx", "docs")
@@ -306,70 +345,105 @@ async fn migration_preserves_vector_index() {
             .field("embedding")
             .index_type("vector")
             .vector_dim(3)
-            .vector_metric("cosine"),
+            .vector_metric("cosine")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
 
     let mut b = Batch::new();
     b.id(2);
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w1",
         Insert::with_repo("src_repo", "docs")
-            .row(doc! { "label" => "x" }.set_value("embedding", mpack!([1.0, 0.0, 0.0]))),
+            .row(doc! { "label" => "x" }.set_dval(
+                "embedding",
+                DVal::Array(vec![DVal::Float(1.0), DVal::Float(0.0), DVal::Float(0.0)]),
+            ))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w2",
         Insert::with_repo("src_repo", "docs")
-            .row(doc! { "label" => "y" }.set_value("embedding", mpack!([0.0, 1.0, 0.0]))),
+            .row(doc! { "label" => "y" }.set_dval(
+                "embedding",
+                DVal::Array(vec![DVal::Float(0.0), DVal::Float(1.0), DVal::Float(0.0)]),
+            ))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w3",
         Insert::with_repo("src_repo", "docs")
-            .row(doc! { "label" => "x_near" }.set_value("embedding", mpack!([0.95, 0.1, 0.0]))),
+            .row(doc! { "label" => "x_near" }.set_dval(
+                "embedding",
+                DVal::Array(vec![DVal::Float(0.95), DVal::Float(0.1), DVal::Float(0.0)]),
+            ))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w4",
         Insert::with_repo("src_repo", "docs")
-            .row(doc! { "label" => "z" }.set_value("embedding", mpack!([0.0, 0.0, 1.0]))),
+            .row(doc! { "label" => "z" }.set_dval(
+                "embedding",
+                DVal::Array(vec![DVal::Float(0.0), DVal::Float(0.0), DVal::Float(1.0)]),
+            ))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    b.scopes([scope.scope.clone()]);
     b.insert(
         "w5",
         Insert::with_repo("src_repo", "docs")
-            .row(doc! { "label" => "x_near2" }.set_value("embedding", mpack!([0.9, 0.05, 0.05]))),
+            .row(doc! { "label" => "x_near2" }.set_dval(
+                "embedding",
+                DVal::Array(vec![DVal::Float(0.9), DVal::Float(0.05), DVal::Float(0.05)]),
+            ))
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
 
     let mut b = Batch::new();
     b.id(3);
-    b.query(
+    b.scopes([scope.scope.clone()]);
+    b.try_query(
         "q",
-        Query::with_repo("src_repo", "docs").where_(filter::vector_similarity(
-            "embedding",
-            vec![1.0, 0.0, 0.0],
-            3,
-        )),
-    );
-    let src_resp = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+        Query::with_repo("src_repo", "docs")
+            .with_scope(Rc::clone(&scope.resolver))
+            .where_(
+                shamir_query_builder::filter::vector_similarity(
+                    scope.resolver.as_ref(),
+                    "embedding",
+                    vec![1.0, 0.0, 0.0],
+                    3,
+                )
+                .expect("filter lowering"),
+            ),
     )
-    .await;
-    let src_records = &src_resp.results["q"].records;
+    .unwrap();
+    let src_resp = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    let src_records = &src_resp.results[&OpSlot(0)].records;
     assert_eq!(src_records.len(), 3);
     let src_label_strs: Vec<String> = src_records
         .iter()
-        .map(|r| r.get_value_str("label").unwrap().to_string())
+        .map(|r| {
+            crate::row_util::row_get_str(r, scope.field_id("label"))
+                .unwrap()
+                .to_string()
+        })
         .collect();
     let src_labels: Vec<&str> = src_label_strs.iter().map(String::as_str).collect();
-    let src_stats = src_resp.results["q"].stats.as_ref().expect("src stats");
+    let src_stats = src_resp.results[&OpSlot(0)]
+        .stats
+        .as_ref()
+        .expect("src stats");
     assert_eq!(src_stats.index_used.as_deref(), Some("index2_ranked"));
 
     let mut b = Batch::new();
@@ -382,13 +456,8 @@ async fn migration_preserves_vector_index() {
             .build()
             .expect("build StartMigration"),
     );
-    let mig = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
-    let migration_id = mig.results["m"].records[0]
-        .get_value_str("migration_id")
+    let mig = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    let migration_id = crate::admin_str::admin_get_str(&mig.results[&OpSlot(0)].records[0], 0)
         .expect("migration_id must be a string")
         .to_string();
 
@@ -401,35 +470,45 @@ async fn migration_preserves_vector_index() {
             .build()
             .expect("build CommitMigration"),
     );
-    exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
 
     let mut b = Batch::new();
     b.id(6);
-    b.query(
+    let scope_dst =
+        crate::scope_util::field_scope(&shamir, "testdb", "dst_repo", &["embedding", "label"])
+            .await;
+    b.scopes([scope_dst.scope.clone()]);
+    b.try_query(
         "q",
-        Query::with_repo("dst_repo", "docs").where_(filter::vector_similarity(
-            "embedding",
-            vec![1.0, 0.0, 0.0],
-            3,
-        )),
-    );
-    let dst_resp = exec_built(
-        &shamir,
-        b.to_request_via_msgpack().expect("batch request encoding"),
+        Query::with_repo("dst_repo", "docs")
+            .with_scope(Rc::clone(&scope_dst.resolver))
+            .where_(
+                shamir_query_builder::filter::vector_similarity(
+                    scope_dst.resolver.as_ref(),
+                    "embedding",
+                    vec![1.0, 0.0, 0.0],
+                    3,
+                )
+                .expect("filter lowering"),
+            ),
     )
-    .await;
-    let dst_records = &dst_resp.results["q"].records;
+    .unwrap();
+    let dst_resp = exec_built(&shamir, b.try_build().expect("batch request encoding")).await;
+    let dst_records = &dst_resp.results[&OpSlot(0)].records;
     assert_eq!(dst_records.len(), 3);
     let dst_label_strs: Vec<String> = dst_records
         .iter()
-        .map(|r| r.get_value_str("label").unwrap().to_string())
+        .map(|r| {
+            crate::row_util::row_get_str(r, scope_dst.field_id("label"))
+                .unwrap()
+                .to_string()
+        })
         .collect();
     let dst_labels: Vec<&str> = dst_label_strs.iter().map(String::as_str).collect();
-    let dst_stats = dst_resp.results["q"].stats.as_ref().expect("dst stats");
+    let dst_stats = dst_resp.results[&OpSlot(0)]
+        .stats
+        .as_ref()
+        .expect("dst stats");
     assert_eq!(dst_stats.index_used.as_deref(), Some("index2_ranked"));
 
     // HNSW is an APPROXIMATE index whose graph is built with randomised layer
@@ -460,26 +539,28 @@ async fn migration_preserves_vector_index() {
 // Red before #1219: persisted Committed is not recoverable by CommitMigration.
 async fn assert_committed_crash_retry(seed_marker: bool) {
     let shamir = setup().await;
+    let scope = crate::scope_util::field_scope(&shamir, "testdb", "src_repo", &["body"]).await;
     let mut batch = Batch::new();
+    batch.scopes([scope.scope.clone()]);
     batch.create_index(
         "index",
         ddl::create_index("body_fts", "docs")
             .repo("src_repo")
             .field("body")
             .index_type("fts")
-            .fts_tokenizer("whitespace"),
+            .fts_tokenizer("whitespace")
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
+    batch.scopes([scope.scope.clone()]);
     batch.insert(
         "row",
-        Insert::with_repo("src_repo", "docs").row(doc! { "body" => "hello rust" }),
+        Insert::with_repo("src_repo", "docs")
+            .row(doc! { "body" => "hello rust" })
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    exec_built(
-        &shamir,
-        batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, batch.try_build().expect("batch request encoding")).await;
     let mut batch = Batch::new();
     batch.start_migration(
         "migration",
@@ -489,15 +570,8 @@ async fn assert_committed_crash_retry(seed_marker: bool) {
             .build()
             .expect("build StartMigration"),
     );
-    let response = exec_built(
-        &shamir,
-        batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await;
-    let id = response.results["migration"].records[0]
-        .get_value_str("migration_id")
+    let response = exec_built(&shamir, batch.try_build().expect("batch request encoding")).await;
+    let id = crate::admin_str::admin_get_str(&response.results[&OpSlot(0)].records[0], 0)
         .unwrap()
         .to_string();
     let db = shamir.get_db("testdb").unwrap();
@@ -576,13 +650,7 @@ async fn assert_committed_crash_retry(seed_marker: bool) {
             .build()
             .expect("build CommitMigration"),
     );
-    exec_built(
-        &shamir,
-        batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, batch.try_build().expect("batch request encoding")).await;
     assert_eq!(rebuilt.finalisation_progress().await.unwrap(), 2);
     assert!(shamir.active_migrations().is_empty());
     assert_eq!(mvcc.version_of(key.as_ref()), version);
@@ -605,31 +673,25 @@ async fn assert_committed_crash_retry(seed_marker: bool) {
     assert_eq!(ranked.sum_doc_len(), 2);
     // Crash after both markers, before cleanup (empty active map); retry
     // must recover the receipt and skip both completed collaborators.
-    exec_built(
-        &shamir,
-        batch
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await;
+    exec_built(&shamir, batch.try_build().expect("batch request encoding")).await;
     assert!(shamir.active_migrations().is_empty());
     assert_eq!(ranked.doc_count(), 1);
     assert_eq!(mvcc.version_of(key.as_ref()), version);
     let mut query = Batch::new();
-    query.query(
-        "rows",
-        Query::with_repo("dst_repo", "docs").fts("body", "rust", "and"),
-    );
-    let response = exec_built(
-        &shamir,
-        query
-            .to_request_via_msgpack()
-            .expect("batch request encoding"),
-    )
-    .await;
-    assert_eq!(response.results["rows"].records.len(), 1);
+    let scope_dst = crate::scope_util::field_scope(&shamir, "testdb", "dst_repo", &["body"]).await;
+    query.scopes([scope_dst.scope.clone()]);
+    query
+        .try_query(
+            "rows",
+            Query::with_repo("dst_repo", "docs")
+                .with_scope(Rc::clone(&scope_dst.resolver))
+                .fts("body", "rust", "and"),
+        )
+        .unwrap();
+    let response = exec_built(&shamir, query.try_build().expect("batch request encoding")).await;
+    assert_eq!(response.results[&OpSlot(0)].records.len(), 1);
     assert_eq!(
-        response.results["rows"]
+        response.results[&OpSlot(0)]
             .stats
             .as_ref()
             .unwrap()

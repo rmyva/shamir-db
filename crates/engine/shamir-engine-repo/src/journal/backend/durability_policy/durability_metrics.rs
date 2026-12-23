@@ -55,7 +55,7 @@ pub struct DurabilityMetrics {
 pub struct DurabilityMetricsSnapshot {
     pub gauges: [u64; 15],
     pub counters: [u64; 9],
-    pub journal: [u64; 6],
+    pub journal: [u64; 7],
     /// Torn-free snapshot of the WAL's sync-worker fsync-round histogram.
     pub fsync: Option<HistogramSnapshot>,
 }
@@ -184,7 +184,7 @@ impl DurabilityMetrics {
                 self.epoch_bumps.load(Ordering::Relaxed),
                 wal_bytes,
             ],
-            journal: [0; 6],
+            journal: [0; 7],
             fsync: group.map(WalGroupCommit::fsync_histogram_snapshot),
         }
     }

@@ -1,9 +1,8 @@
 //! Deterministic serde tests for the shape-statistics DTOs (R4b step 4).
 //!
 //! Fixed fixtures only — no randomness, no timing: the assertions pin the
-//! exact wire shape (flat `list_shape_stats` / `reset_shape_stats` tags,
-//! camel-free snake_case page fields) so a shape change is a conscious
-//! protocol change.
+//! exact wire shape (numeric payload member ids, camel-free snake_case
+//! page fields) so a shape change is a conscious protocol change.
 
 use serde_json::{json, Value};
 
@@ -47,16 +46,9 @@ fn sample_page() -> ShapeStatsPage {
 }
 
 #[test]
-fn list_shape_stats_req_wire_shape_is_flat_tagged() {
+fn list_shape_stats_req_wire_shape_is_untagged_payload() {
     let value = serde_json::to_value(full_request()).expect("serialize");
-    assert_eq!(
-        value,
-        json!({
-            "list_shape_stats": true,
-            "repo": "main",
-            "limit": 64,
-        })
-    );
+    assert_eq!(value, json!({"repo": "main", "limit": 64}));
 }
 
 #[test]
@@ -68,13 +60,7 @@ fn list_shape_stats_req_omits_unset_limit_and_defaults_to_none() {
         limit: None,
     };
     let value = serde_json::to_value(&request).expect("serialize");
-    assert_eq!(
-        value,
-        json!({
-            "list_shape_stats": true,
-            "repo": "main",
-        })
-    );
+    assert_eq!(value, json!({"repo": "main"}));
     assert!(
         value.get("limit").is_none(),
         "absent limit must not render as null"
@@ -99,7 +85,6 @@ fn list_shape_stats_req_rejects_unknown_fields() {
     // mutant: a lenient visitor that ignores unknown keys would accept
     // `shape_hex` here (a privacy/smuggling channel).
     let bytes = rmp_serde::to_vec_named(&json!({
-        "list_shape_stats": true,
         "repo": "main",
         "shape_hex": "0123456789abcdef0123456789abcdef",
     }))
@@ -112,25 +97,19 @@ fn list_shape_stats_req_rejects_unknown_fields() {
 fn list_shape_stats_req_requires_repo() {
     // mutant: defaulting `repo` (or tolerating its absence) would list some
     // other repository's shapes.
-    let bytes = rmp_serde::to_vec_named(&json!({
-        "list_shape_stats": true,
-    }))
-    .expect("encode");
+    let bytes = rmp_serde::to_vec_named(&json!({})).expect("encode");
     let result: Result<ListShapeStatsReq, _> = rmp_serde::from_slice(&bytes);
     assert!(result.is_err(), "missing repo must be rejected");
 }
 
 #[test]
 fn reset_shape_stats_req_wire_shape_and_round_trip() {
-    // mutant: omitting the discriminator on serialize => the op map no
-    // longer decodes as a batch operation.
+    // mutant: omitting the repo field on serialize => the op map no longer
+    // decodes as a reset request.
     let request = ResetShapeStatsReq {
         repo: "main".to_string(),
     };
-    let expected = json!({
-        "reset_shape_stats": true,
-        "repo": "main",
-    });
+    let expected = json!({"repo": "main"});
     assert_eq!(serde_json::to_value(&request).expect("serialize"), expected);
     let bytes = rmp_serde::to_vec_named(&request).expect("encode");
     assert_eq!(
@@ -144,7 +123,6 @@ fn reset_shape_stats_req_wire_shape_and_round_trip() {
 #[test]
 fn reset_shape_stats_req_rejects_unknown_fields_and_missing_repo() {
     let bytes = rmp_serde::to_vec_named(&json!({
-        "reset_shape_stats": true,
         "repo": "main",
         "limit": 1,
     }))
@@ -152,10 +130,7 @@ fn reset_shape_stats_req_rejects_unknown_fields_and_missing_repo() {
     let result: Result<ResetShapeStatsReq, _> = rmp_serde::from_slice(&bytes);
     assert!(result.is_err(), "unknown fields must be denied");
 
-    let bytes = rmp_serde::to_vec_named(&json!({
-        "reset_shape_stats": true,
-    }))
-    .expect("encode");
+    let bytes = rmp_serde::to_vec_named(&json!({})).expect("encode");
     let result: Result<ResetShapeStatsReq, _> = rmp_serde::from_slice(&bytes);
     assert!(result.is_err(), "missing repo must be rejected");
 }
@@ -203,32 +178,20 @@ fn shape_stats_page_serializes_rows_and_other_fold() {
 
 #[test]
 fn db_response_shape_stats_variants_round_trip() {
-    // mutant: a wrong serde tag (`kind` name) or a dropped payload.
+    // mutant: a wrong variant id or a dropped payload.
     let page = sample_page();
     let response = DbResponse::ShapeStatsPage { page: page.clone() };
-    let bytes = rmp_serde::to_vec_named(&response).expect("encode");
-    let decoded: DbResponse = rmp_serde::from_slice(&bytes).expect("decode");
+    let bytes = crate::wire::codec::wire_encode(&response).expect("encode");
+    let decoded: DbResponse = crate::wire::codec::wire_decode(&bytes).expect("decode");
     match &decoded {
         DbResponse::ShapeStatsPage { page: decoded_page } => assert_eq!(decoded_page, &page),
         _ => panic!("expected ShapeStatsPage variant"),
     }
-    assert_eq!(
-        serde_json::to_value(&decoded).expect("serialize"),
-        json!({"kind": "shape_stats_page", "page": value_of(page)})
-    );
 
     let reset = DbResponse::ShapeStatsReset;
-    let bytes = rmp_serde::to_vec_named(&reset).expect("encode");
-    let decoded: DbResponse = rmp_serde::from_slice(&bytes).expect("decode");
+    let bytes = crate::wire::codec::wire_encode(&reset).expect("encode");
+    let decoded: DbResponse = crate::wire::codec::wire_decode(&bytes).expect("decode");
     assert!(matches!(decoded, DbResponse::ShapeStatsReset));
-    assert_eq!(
-        serde_json::to_value(&decoded).expect("serialize"),
-        json!({"kind": "shape_stats_reset"})
-    );
-}
-
-fn value_of(page: ShapeStatsPage) -> Value {
-    serde_json::to_value(page).expect("serialize page")
 }
 
 #[test]
@@ -237,15 +200,10 @@ fn shape_stats_ops_wire_shape_and_classification() {
     // non-admin (skipping the audit/gate path), or naming them wrongly in
     // the activity view.
     let list = BatchOp::ListShapeStats(full_request());
-    assert_eq!(
-        serde_json::to_value(&list).expect("encode JSON"),
-        json!({"list_shape_stats": true, "repo": "main", "limit": 64})
-    );
-    assert_eq!(
-        serde_json::from_value::<BatchOp>(serde_json::to_value(&list).expect("encode JSON"))
-            .expect("decode JSON"),
-        list
-    );
+    // Numeric wire round-trip (the named JSON surface is removed).
+    let list_bytes = crate::wire::codec::wire_encode(&list).expect("encode");
+    let list_back: BatchOp = crate::wire::codec::wire_decode(&list_bytes).expect("decode");
+    assert_eq!(list_back, list);
     assert!(list.is_admin());
     assert!(!list.is_write());
     assert_eq!(list.table_ref(), None);
@@ -255,15 +213,9 @@ fn shape_stats_ops_wire_shape_and_classification() {
     let reset = BatchOp::ResetShapeStats(ResetShapeStatsReq {
         repo: "main".to_string(),
     });
-    assert_eq!(
-        serde_json::to_value(&reset).expect("encode JSON"),
-        json!({"reset_shape_stats": true, "repo": "main"})
-    );
-    assert_eq!(
-        serde_json::from_value::<BatchOp>(serde_json::to_value(&reset).expect("encode JSON"))
-            .expect("decode JSON"),
-        reset
-    );
+    let reset_bytes = crate::wire::codec::wire_encode(&reset).expect("encode");
+    let reset_back: BatchOp = crate::wire::codec::wire_decode(&reset_bytes).expect("decode");
+    assert_eq!(reset_back, reset);
     assert!(reset.is_admin());
     assert!(!reset.is_write());
     assert_eq!(reset.table_ref(), None);

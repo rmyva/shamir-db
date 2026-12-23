@@ -76,7 +76,14 @@ fn value_requires_bindings(value: &FilterValue) -> bool {
         | FilterValue::Float(_)
         | FilterValue::Binary(_)
         | FilterValue::String(_)
-        | FilterValue::FieldRef { .. } => false,
+        | FilterValue::FieldRef { .. }
+        // Row-10 reflective / literal-document operands bind no external
+        // scope. Reactive built-ins (wire tag 16) are event-scope fields,
+        // never evaluated here: typed refusal, no binding either.
+        | FilterValue::LiteralKey { .. }
+        | FilterValue::Navigation { .. }
+        | FilterValue::LiteralDocument { .. }
+        | FilterValue::Reactive { .. } => false,
     }
 }
 
@@ -131,10 +138,15 @@ pub fn apply_select_value_with_context(
     interner: &Interner,
     ctx: &FilterContext<'_>,
 ) -> DbResult<Vec<QueryValue>> {
-    let proj = SelectProjection::new(select, interner, ctx.scalars.clone())?.with_context(ctx);
+    let proj =
+        SelectProjection::new_with_context(select, interner, ctx.scalars.clone(), Some(ctx))?
+            .with_context(ctx);
     records
         .iter()
-        .map(|(_, record)| proj.project_value(record, interner).map_err(DbError::from))
+        .map(|(_, record)| {
+            proj.project_value_with_producer(record, interner, ctx.producer_interner)
+                .map_err(DbError::from)
+        })
         .collect()
 }
 
@@ -154,57 +166,10 @@ pub fn has_aggregates(select: &Select) -> bool {
     })
 }
 
-/// Pre-intern all output key names from the Select items into the interner.
-///
-/// This ensures that `compile_filter` (which uses `intern_field_path` / `get_ind`)
-/// can resolve field paths that refer to aggregate output keys like "total_age".
-/// Fallible (RU8 acceptance 8): a metered touch over the per-repo interner
-/// quota surfaces the typed `interner_quota_exceeded` error instead of being
-/// silently absorbed.
-pub(crate) fn pre_intern_select_keys(
-    select: &Select,
-    interner: &Interner,
-    resolve_existing: impl Fn(&str) -> Option<u64>,
-) -> DbResult<()> {
-    for item in &select.items {
-        let key = match item {
-            SelectItem::Field { path, alias } => {
-                if let Some(a) = alias {
-                    a.as_str()
-                } else if let Some(last) = path.last() {
-                    last.as_str()
-                } else {
-                    continue;
-                }
-            }
-            SelectItem::CountAll { alias } => alias.as_deref().unwrap_or("count"),
-            SelectItem::Aggregate { alias, .. } => {
-                if let Some(a) = alias {
-                    a.as_str()
-                } else {
-                    continue;
-                }
-            }
-            SelectItem::AggregateFn { alias, .. } => {
-                if let Some(a) = alias {
-                    a.as_str()
-                } else {
-                    continue;
-                }
-            }
-            SelectItem::Function { alias, name, .. } => alias.as_deref().unwrap_or(name.as_str()),
-            _ => continue,
-        };
-        if resolve_existing(key).is_some() {
-            continue;
-        }
-        // touch_ind ensures the key is interned (creates if missing).
-        interner
-            .touch_ind(key)
-            .map_err(shamir_storage::error::DbError::from)?;
-    }
-    Ok(())
-}
+// Output keys are slot-native: aliases are `OutputSlot`s and default labels
+// derive from field spellings at projection build time. There is nothing to
+// pre-intern on the numeric grammar (the old `pre_intern_select_keys` name
+// pass is retired with the named grammar).
 
 // ============================================================================
 // Pagination

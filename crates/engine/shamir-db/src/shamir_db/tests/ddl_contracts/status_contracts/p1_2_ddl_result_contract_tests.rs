@@ -12,6 +12,7 @@
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_types::read::OpSlot;
 use shamir_types::types::record_id::RecordId;
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
@@ -51,10 +52,10 @@ async fn drop_index_returns_op_id_and_status() {
             .build()
             .expect("valid DROP INDEX operation"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     let resp = shamir.execute("testdb", &req).await.unwrap();
-    let result = &resp.results["d"];
+    let result = &resp.results[&OpSlot(0)];
 
     // op_id should be set
     assert!(
@@ -96,10 +97,10 @@ async fn rename_index_returns_op_id_and_status() {
         "r",
         ddl::rename_index("items", "idx_city", "idx_city_renamed").repo("main"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     let resp = shamir.execute("testdb", &req).await.unwrap();
-    let result = &resp.results["r"];
+    let result = &resp.results[&OpSlot(0)];
 
     // op_id should be set
     assert!(
@@ -135,10 +136,10 @@ async fn poll_finds_correct_op_status_record() {
             .build()
             .expect("valid DROP INDEX operation"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     let resp = shamir.execute("testdb", &req).await.unwrap();
-    let result = &resp.results["d"];
+    let result = &resp.results[&OpSlot(0)];
     let op_id = result.op_id.as_ref().expect("op_id must be set");
 
     // Poll the status
@@ -218,10 +219,10 @@ async fn poll_right_op_id_wrong_table_returns_none() {
             .build()
             .expect("valid DROP INDEX operation"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     let resp = shamir.execute("testdb", &req).await.unwrap();
-    let result = &resp.results["d"];
+    let result = &resp.results[&OpSlot(0)];
     let op_id = result.op_id.as_ref().expect("op_id must be set");
 
     // Poll for the same op_id but on the WRONG table (orders instead of items)
@@ -281,13 +282,10 @@ async fn two_drop_index_dispatches_on_one_table_mint_distinct_pollable_op_ids() 
             .expect("valid DROP INDEX operation"),
     );
     let resp1 = shamir
-        .execute(
-            "testdb",
-            &b1.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b1.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    let op_id_city = *resp1.results["d"]
+    let op_id_city = *resp1.results[&OpSlot(0)]
         .op_id
         .as_ref()
         .expect("op_id must be set");
@@ -303,13 +301,10 @@ async fn two_drop_index_dispatches_on_one_table_mint_distinct_pollable_op_ids() 
             .expect("valid DROP INDEX operation"),
     );
     let resp2 = shamir
-        .execute(
-            "testdb",
-            &b2.to_request_via_msgpack().expect("batch request encoding"),
-        )
+        .execute("testdb", &b2.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-    let op_id_zip = *resp2.results["d"]
+    let op_id_zip = *resp2.results[&OpSlot(0)]
         .op_id
         .as_ref()
         .expect("op_id must be set");

@@ -23,7 +23,8 @@ use shamir_private_dir::create_private_dir;
 use shamir_test_diag::{try_install_global_tracing_ring, FlakeGuard};
 
 use crate::config::{
-    Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ObservabilityConfig, TlsConfig,
+    Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ObservabilityConfig,
+    ProfileKind, TlsConfig,
 };
 use crate::db_handler::NodeMode;
 use crate::server::{release_stores, ReleaseOutcome};
@@ -131,11 +132,16 @@ fn a_store_that_outlives_the_teardown_reaches_the_shutdown_report() {
         "a store that outlived the teardown makes the shutdown unclean: {report:?}"
     );
 
-    // The counterfactual: with the lock released, the SAME runtime and the same
-    // data directory shut down cleanly — so the entry above came from the held
-    // lock, not from the runtime or from the fixture.
+    // DECIDED: a shutdown whose store-release stage did not PROVE release is
+    // NOT clean, so the data-directory instance lock is NOT released — a
+    // second launch on the SAME data directory must be refused with
+    // `AlreadyRunning` (matched by CONTENT, never `is_err()`), and the leak
+    // is intentional: the OS holds the lock until the process exits. The
+    // leaked handle lives inside the test's tempdir; `TempDir`'s Drop
+    // tolerates the locked file (Windows) and the dir is removed at process
+    // end, so the leak test leaves no debris it depends on cleaning.
     let data_dir_for_reboot = data_dir.clone();
-    let handle = runtime
+    let reboot = runtime
         .block_on(async move {
             tokio::time::timeout(
                 BOUND,
@@ -150,43 +156,12 @@ fn a_store_that_outlives_the_teardown_reaches_the_shutdown_report() {
             )
             .await
         })
-        .expect("second boot within the bound")
-        .expect("second boot");
-    guard.mark("second launcher booted with the lock released");
-    let clean = runtime.block_on(async {
-        tokio::time::timeout(
-            BOUND,
-            crate::runtime::drain_server(handle, Duration::from_secs(30)),
-        )
-        .await
-        .expect("the second shutdown must finish within the bound")
-    });
-    guard.mark("second shutdown drained");
-    assert!(
-        clean
-            .errors()
-            .iter()
-            .all(|error| !error.contains("stores still held after the release timeout")),
-        "with the lock released the barrier must not report a held store: {clean:?}"
-    );
-    assert!(
-        clean
-            .errors()
-            .iter()
-            .all(|error| !error.contains("store release could not be verified")),
-        "with the lock released the barrier must verify the store release: {clean:?}"
-    );
-    assert!(
-        clean
-            .errors()
-            .iter()
-            .all(|error| !error.contains("graceful shutdown exceeded deadline")),
-        "the counterfactual shutdown must not merely expire: {clean:?}"
-    );
-    assert!(
-        clean.is_clean(),
-        "the counterfactual shutdown must be clean: {clean:?}"
-    );
+        .expect("second boot within the bound");
+    guard.mark("second launcher refused over the leaked instance lock");
+    let _message = match reboot {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("a leaked instance lock must refuse a second boot with AlreadyRunning"),
+    };
 }
 
 /// Hold one fjall-shaped store root's `lock` and observe the barrier from both
@@ -310,10 +285,49 @@ fn a_saturated_blocking_pool_reports_an_unverified_release() {
     );
 }
 
+/// Outer shutdown budget the teardown splits: the flush spends everything up to
+/// the early cutoff (this minus the 1 s late reserve), the meta-snapshot join
+/// the next 500 ms, and the store-release probe the last 250 ms.
+const PROBE_OUTER_BUDGET: Duration = Duration::from_secs(3);
+
+/// Virtual-time step of the driver loop below: finer than the smallest late
+/// stage slot (250 ms), so an advance never crosses the release probe's
+/// deadline before the stage that owns it has been polled.
+const VIRTUAL_STEP: Duration = Duration::from_millis(50);
+
+/// Virtual-time bound on the driver loop (twenty times the outer budget): a
+/// drain still unfinished after it cannot be waiting for a deadline of its
+/// own, so the test fails instead of advancing forever.
+const VIRTUAL_LIMIT: Duration = Duration::from_secs(60);
+
 /// A positive release budget still submits the lock probe; the saturated pool
 /// keeps that probe queued until the stage's own budget expires.
+///
+/// The teardown mints one absolute deadline and spends the slack under it
+/// stage by stage: the flush up to the early cutoff, the meta-snapshot join the
+/// next 500 ms, the release probe the LAST 250 ms. That last slot also contains
+/// the UNBUDGETED synchronous work between those stages — dropping the
+/// store-owning handles closes the engine and its stores — so on a real clock a
+/// loaded runner can spend the whole slot there and the stage then takes its
+/// zero-budget branch instead (`no probe was started / no shutdown budget
+/// remained`; the same mechanism recorded for
+/// `late_teardown_stages_report_the_remaining_shutdown_budget`). The drain
+/// therefore runs on a PAUSED clock, frozen AFTER the launch: virtual time is
+/// the only input to the split, synchronous work costs none of it, and the
+/// release stage deterministically finds its 250 ms with the pool still parked.
+///
+/// Mutant: a store-release wait that ignores the stage budget (the former
+/// `release_stores(&data_dir, STORE_RELEASE_TIMEOUT)`) parks for its own 10 s
+/// cap, the outer deadline expires inside it, and only the generic
+/// `graceful shutdown exceeded deadline` message reaches the report.
 #[test]
 fn a_saturated_blocking_pool_submits_an_unverified_release_probe() {
+    // Below nextest's 180 s kill, so a stuck teardown reports before it.
+    let guard = FlakeGuard::with_watchdog(
+        "a_saturated_blocking_pool_submits_an_unverified_release_probe",
+        Duration::from_secs(150),
+    );
+    try_install_global_tracing_ring();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -333,7 +347,10 @@ fn a_saturated_blocking_pool_submits_an_unverified_release_probe() {
             .await
         })
         .expect("launch real server");
+    guard.mark("launcher booted");
 
+    // Occupy the ONLY blocking worker for the whole shutdown. The release
+    // channel is also sent by Drop, so any failed assertion cannot strand it.
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -347,22 +364,43 @@ fn a_saturated_blocking_pool_submits_an_unverified_release_probe() {
     started_rx
         .recv_timeout(BOUND)
         .expect("the pool worker started the occupying job");
+    guard.mark("the only blocking worker is parked");
 
-    // Shutdown stages precede store release. Under the 3s outer deadline the
-    // release stage must submit a probe with positive remaining budget; the
-    // saturated pool keeps it queued until that stage budget expires.
-    // Construct the timeout within runtime context.
-    let report = runtime
-        .block_on(async {
-            tokio::time::timeout(
-                BOUND,
-                crate::runtime::drain_server(handle, Duration::from_secs(3)),
-            )
-            .await
-        })
-        .expect("shutdown report bounded");
+    let report = runtime.block_on(async {
+        // Frozen AFTER the launch: the boot keeps its real-clock budgets, and
+        // every deadline the teardown mints below is virtual time this test
+        // owns.
+        tokio::time::pause();
+        let shutdown = tokio::spawn(crate::runtime::drain_server(handle, PROBE_OUTER_BUDGET));
+        let started = tokio::time::Instant::now();
+        while !shutdown.is_finished() && started.elapsed() < VIRTUAL_LIMIT {
+            tokio::time::advance(VIRTUAL_STEP).await;
+        }
+        assert!(
+            shutdown.is_finished(),
+            "the teardown must settle within {VIRTUAL_LIMIT:?} of virtual time with the blocking \
+             pool parked"
+        );
+        let report = shutdown.await.expect("drain task");
+        let elapsed = started.elapsed();
+        guard.note(
+            "virtual teardown time",
+            format!("{elapsed:?} of {PROBE_OUTER_BUDGET:?}"),
+        );
+        guard.note(
+            "store-release verdict",
+            report
+                .errors()
+                .iter()
+                .find(|error| error.contains("store release could not be verified"))
+                .map(String::as_str)
+                .unwrap_or("no store-release verdict in the report"),
+        );
+        report
+    });
     let returned_while_parked = !finished.load(std::sync::atomic::Ordering::SeqCst);
 
+    // Release before any assertions; the guard repeats this on unwind.
     drop(_release_on_drop);
     drop(occupied);
 
@@ -586,7 +624,7 @@ fn boot_config(data_dir: PathBuf) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
-        tokens: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: KdfConfig {
             memory_kb: 19_456,
             time: 2,
@@ -595,16 +633,13 @@ fn boot_config(data_dir: PathBuf) -> Config {
         },
         argon2_concurrent_max: 64,
         listeners: vec![ListenerConfig {
-            kind: ListenerKind::Http,
+            kind: ListenerKind::Tcp,
             addr: "127.0.0.1:0".into(),
-            profile: None,
-            http: crate::boot::config::HttpListenerSettings {
-                tls: Some(false),
-                ..Default::default()
-            },
+            profile: Some(ProfileKind::TlsExporter),
             path: None,
             kdf_override: None,
             browser_origin_allowlist: Vec::new(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),

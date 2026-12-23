@@ -75,10 +75,10 @@ thiserror = "2.0.18"
 log = "0.4"
 
 [dev-dependencies]
-# For `KeyBytes` serde byte-identity tests vs `bytes::Bytes` (bincode is the
-# WAL's on-disk encoding; rmp-serde covers the client-wire path used in
-# shamir-client). Versions match `shamir-wal` / `shamir-client` exactly.
-bincode = "1.3.3"
+# For `KeyBytes` serde byte-identity tests vs `bytes::Bytes`: the WAL entry body
+# is postcard as of entry version 4, exercised through the shared
+# `shamir_types::codecs::basic::postcard` helper this crate already depends on;
+# rmp-serde covers the client-wire path used in shamir-client.
 rmp-serde = "1"
 tempfile = "3.10.1"
 serial_test = "3.3.1"

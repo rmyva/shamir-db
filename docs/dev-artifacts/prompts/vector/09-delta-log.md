@@ -2,7 +2,7 @@
 
 # V2.3 — delta-log + триггер фонового снапшота (generation flip)
 
-> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), D:\dev\rust\shamir-db.
+> Ты — суб-агент в репозитории S.H.A.M.I.R. (Rust DB), $REPO.
 > Реализуешь лист 2.3 плана `docs/dev-artifacts/roadmap/VECTOR_PRODUCTION_EXECUTION.md`
 > (фаза P2). Даёт инкрементальную durability между полными снапшотами +
 > механизм создания снапшота в фоне. Предыдущие: V2.1 (кодек, c80d99f9),

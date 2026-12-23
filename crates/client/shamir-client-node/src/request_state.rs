@@ -20,22 +20,27 @@ where
         biased;
         changed = shutdown.changed() => {
             let _ = changed;
-            return Err(Closed);
+            return Err(Closed::BeforeStart);
         }
         guard = state.read() => guard,
     };
     if *shutdown.borrow_and_update() {
-        return Err(Closed);
+        return Err(Closed::BeforeStart);
     }
-    let client = guard.as_ref().ok_or(Closed)?;
+    let client = guard.as_ref().ok_or(Closed::BeforeStart)?;
     tokio::select! {
         biased;
         changed = shutdown.changed() => {
             let _ = changed;
-            Err(Closed)
+            Err(Closed::InFlight)
         }
         result = operation(client) => Ok(result),
     }
 }
 
-pub(crate) struct Closed;
+pub(crate) enum Closed {
+    /// Nothing was sent.
+    BeforeStart,
+    /// `close()` cut the call short: the request may be on its way.
+    InFlight,
+}

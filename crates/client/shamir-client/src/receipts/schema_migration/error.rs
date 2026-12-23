@@ -92,9 +92,8 @@ pub enum MigrationError {
     #[error("schema_migration_identity_mismatch: {message}")]
     IdentityMismatch { message: String },
 
-    /// The server refused with the
-    /// `schema_migration_operation_deferred:` prefix (an admitted operation
-    /// cannot be validated safely right now).
+    /// `schema_migration_operation_deferred`: an admitted operation cannot
+    /// be validated safely by this server.
     #[error("{message}")]
     DeferredOperation { message: String },
 
@@ -169,7 +168,7 @@ impl MigrationError {
                 message: message.to_string(),
             };
         }
-        if is_deferred_message(code, message) {
+        if code == "schema_migration_operation_deferred" || is_deferred_message(code, message) {
             return Self::DeferredOperation {
                 message: message.to_string(),
             };
@@ -215,7 +214,7 @@ impl MigrationError {
                     detail: e.to_string(),
                 }
             }
-            ClientError::Db { code, message } => Self::from_server(code, message),
+            ClientError::Db { code, message, .. } => Self::from_server(code, message),
             _ => Self::UnknownOutcome {
                 attempt: Box::new(attempt),
                 detail: e.to_string(),
@@ -227,7 +226,7 @@ impl MigrationError {
     /// typed mapping; everything else is the plain transport failure.
     pub(super) fn from_read(e: ClientError) -> Self {
         match &e {
-            ClientError::Db { code, message } => Self::from_server(code, message),
+            ClientError::Db { code, message, .. } => Self::from_server(code, message),
             _ => Self::Client(e),
         }
     }

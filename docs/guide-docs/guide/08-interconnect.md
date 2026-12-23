@@ -128,8 +128,21 @@ as its final durable step, creates an exact whole-repository pull profile and a
 loop or Pull starts while paused. An exact artifact/identity/arguments retry
 finishes a missing subscription without importing rows again; an existing
 matching subscription is left unchanged, including if already active. Conflicts
-are refused. Durable publication is unsupported off Unix. Offline authorization
+are refused. Durable publication is unsupported off Unix. A repository without a single
+committed write has nothing to seed, and the export refuses it. Offline authorization
 is OS filesystem authority; protect seed artifacts as sensitive data.
+
+An interrupted install continues in the same data directory with the same
+artifact, verifying the rows already loaded; a newly exported artifact starts
+clean. `replication-seed-export --hold-hours N` (default 72, `0` = none) makes
+the source keep the catch-up journal: retention certifies no gap above the
+exported version until the hold expires. Each follower then has its own hold,
+taken with its first pull (also without a seed, from version 0), released when
+it reaches the head, extended only while it advances and bounded in bytes. A
+follower names itself on each pull with the capability
+`follower:<id>@<node_id>`, and a seeded one its artifact with
+`seed_hold:<manifest digest>`. Details, listing and cancelling:
+[`09-seed-recovery.md`](./09-seed-recovery.md) §3.2.
 
 Online `Resume` still requires root `Manage`. Before writing active state it
 contacts the real authenticated upstream using Hello and validates the named
@@ -141,6 +154,11 @@ settled source position, certified affected horizon, exclusive upstream owner,
 and checked bookmark-plus-one are required. Refusal leaves the subscription
 unchanged and returns a distinct `seed_*` code. Dropping/recreating a subscription
 does not remove the repository receipt or bypass these checks.
+
+History retention is a per-node storage setting: neither the seed image nor the
+change stream carries the leader's `set_retention` policy. A seeded table starts
+as current-only; set the policy on the follower, again after every new seed
+install, and before relying on the follower as a replacement for the leader.
 
 The follower fences Hello and every Pull's identity/schema metadata **before
 payload decoding or apply**. Missing identity, a new lineage/history epoch, or
@@ -164,20 +182,43 @@ runbook and real process-crash acceptance scenario belong to SEED-5.
 
 ### Live subscriptions (server-push) — реализовано
 
-`crates/server/shamir-server/src/subscriptions/` (`bridge.rs`, `registry.rs`,
-`target_match.rs`, `filter_eval.rs`, `reactive.rs`, `push.rs`,
-`decode_cache.rs`, `deliver_cache.rs`, `payload.rs`) — сервер держит
+`crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs` — сервер держит
 живое соединение и отправляет unsolicited push-фреймы с изменениями,
-матчащими подписку клиента. При отказе повторной ACL-проверки во время activation весь ответ запроса заменяется фиксированным `unknown_table` (`table is unavailable`), хотя более ранние записи batch уже могли commit-иться. На wire-уровне это `BatchOp::Subscribe`
+матчащими подписку клиента. При отказе повторной ACL-проверки во время activation весь ответ запроса заменяется фиксированным `unknown_table` (`table is unavailable`), хотя более ранние записи batch уже могли commit-иться. Раньше, ещё на batch-preflight (до выполнения любой операции batch), каждый источник подписки классифицируется: отсутствующий ИЛИ закрытый для актора источник отказывает весь запрос ОДИН раз фиксированным `unknown_table` (`table is unavailable`) — без частичной подписки и без деталей по конкретным таблицам (`SUBSCRIPTIONS.md`, §7). На wire-уровне это `BatchOp::Subscribe`
 (`SubscribeOp`) / `BatchOp::Unsubscribe` (`UnsubscribeOp`)
 (`crates/query/shamir-query-types/src/batch/batch_op.rs`), Не путать с DDL
 `CreateSubscription`/`DropSubscription`/`AlterSubscription`/`ListSubscriptions`:
 это подписки **репликации** (follower → leader, `REPLICATION.md §5.5`), а
-не клиентский push. Тесты:
+не клиентский push. Подписка держится за таблицу, а не за имя: если таблицу
+источника (или её репозиторий либо базу) удалили или переименовали, поток
+завершается `ReactiveError{unknown_table}` и `Closed`. При удалении или
+переименовании таблицы остальные репозитории подписки до этого дочитываются, а
+ещё не доставленные изменения самой ушедшей таблицы получает только
+суперпользователь: проверить по ним право чтения уже не по чему. По той же
+причине resume (`from_version`), дошедший до изменения прежней таблицы под этим
+именем (или изменения без записанной инкарнации), для не-суперпользователя
+завершается `unknown_table` (`SUBSCRIPTIONS.md`, §1). Тесты:
 `subscriptions::tests::{bridge_tests, registry_tests,
 target_match_tests, filter_eval_tests, filter_lens_parity_tests,
-cache_eviction_tests, cache_depth_probe_tests, reactive_limits_tests}`
-— широкая, реальная сьюта.
+cache_eviction_tests, cache_depth_probe_tests, reactive_limits_tests,
+reactive_event_tests}` — широкая, реальная сьюта.
+
+Подписка может вместо самих записей выполнять на каждое изменение свой пакет
+(`deliver_batch`, в TS `handle`) или вызывать функцию (`deliver_call`, `call`).
+Они читают вызвавшее их событие — таблицу, `"put"`/`"delete"`, ключ записи в
+hex и версию коммита — там же, где стоит любое значение: в фильтрах, `when`,
+записываемых значениях, `bind`, списках циклов и параметрах вызова. Rust:
+`val::event(ReactiveEventField::Key)`; TypeScript и Node: `filter.event('key')`.
+
+```ts
+db.batch('s').subscribe('e', {
+  table: 'orders',
+  handle: (b) => b.add('log', write.insert('audit', [{ order: filter.event('key') }])),
+});
+```
+
+Вне доставки такое значение отклоняется до выполнения пакета (`SUBSCRIPTIONS.md`,
+раздел о `DeliverMode`).
 
 ### Что не существует
 
@@ -224,7 +265,9 @@ RESPONSE ← ReplResponse::Pull { leader_epoch, events: <msgpack Vec<ChangelogEv
 
 `from_version` is a `commit_version`. The follower records the last
 applied version and requests subsequent events after reconnecting;
-`wait_ms` enables long-poll. This is not a guarantee of complete replay:
+`wait_ms` enables a deadline-bounded long-poll: the leader arms a shared
+per-repository visibility wake before its final journal read, with a coarse
+fallback for completion-watermark lag. This is not a guarantee of complete replay:
 late or missing journal events can be skipped without `gap_at`. A reported
 gap stops replication; recovery is manual, not a snapshot/reseed API
 (see Step 3).
@@ -232,7 +275,7 @@ gap stops replication; recovery is manual, not a snapshot/reseed API
 ### Шаг 2: Live subscriptions (server-push) — реализовано
 
 Транспортный механизм для server→client push:
-`crates/server/shamir-server/src/subscriptions/`. Design doc (история задачи):
+`crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`. Design doc (история задачи):
 `docs/dev-artifacts/roadmap/LIVE_SUBSCRIPTIONS.md`.
 
 * Wire-операции: `BatchOp::Subscribe(SubscribeOp)` /
@@ -264,20 +307,36 @@ and applies changes through
 VR-style epoch fencing protects against events from a stale leader, but
 **`ReplMode::ReadOnly` is not enforced: followers accept local writes**.
 
+* **Failures and reconnects.** The follower stops only on a proven
+  difference (leader lineage or history epoch, seed schema digest, regressed
+  leader epoch, or a listing without identity). A Hello that fails, is
+  answered with an error or does not list the repository is retried with
+  back-off and shown in `status_message`. A lost connection is replaced by a
+  new session; only a Hello opens one, and it checks the pin. When one
+  target of a subscription ends on an error, `status_message` names it and the
+  supervisor starts the subscription again; that target's first successful
+  pull clears the note. A pull that finds the follower
+  caught up resets its count of failures. A rejected event is reported by its
+  own leader version, and the events before it are applied.
 * **Upstream identity pinning.** `[replication].upstream_pins` maps normalized
   upstream addresses (`tcp://`, `tls://` and bare `host:port` share a key) to
   lists of 64-hex SHA256 hashes of the leader Ed25519 public key. Configured
-  pins are the only durable, verified enrollment. Without a configured pin,
+  pins are the only durable, verified enrollment, and a known key is checked
+  before the password is proven. Without a configured pin,
   the first successful connection in each process is trusted (TOFU), logged
   at `warn` with a ready-to-paste enrollment line, then enforced for the rest
   of that process. Learned pins are not persisted and are re-learned after
   every restart. The leader logs its identity pin at `info` on boot for
   out-of-band comparison. During key rotation, add the new pin alongside the
-  old one during the 7-day overlap or the subscription stops with
-  `upstream_key_mismatch`.
-* **Map records cannot reliably be read on the follower.** Field keys are
-  leader interner ids; events carry no id-to-name bindings, so decoding can
-  fail or return wrong field names. Per-event field-name translation is planned.
+  old one during the 7-day overlap. A key that does not match never receives
+  the password proof and does not end the subscription: it is retried with
+  back-off and shown at once in `status_message` (`leader key mismatch: ...`,
+  with the presented key). If the leader's key really changed, confirm the new
+  one out of band, set it in `upstream_pins` and restart the follower.
+* **Field names travel with the events.** Record values are keyed by the
+  leader's interner ids; each event carries the name of every id its records
+  use, and the follower rewrites them into its own dictionary. An event that
+  uses an id it does not name is refused before anything of it is applied.
 * **Follower secondary indexes are unsupported and fail closed.** Events
   touching any indexed table (hash, unique, sorted, FTS, functional or vector)
   are rejected before any data or version is applied, naming the table and
@@ -291,8 +350,39 @@ VR-style epoch fencing protects against events from a stale leader, but
 * **DDL, schema and metadata are not replicated**, only transaction data
   writes. Create the same databases, repos and tables on the follower first;
   **do not create secondary indexes there**. A missing repo causes backoff
-  (`ReplError::UnknownFollowerRepo`), but an event for a missing table is
-  skipped with a warning and its bookmark still advances, losing those writes.
+  (`ReplError::UnknownFollowerRepo`); an event for a missing table stops the
+  loop with `ApplyRejected` before anything of it is applied.
+* **A replaced source table stops the follower.** Each pulled change carries the
+  incarnation of the table it was written to; the follower records which one its
+  table of that name follows. When the source table behind a name is dropped and
+  created again (or another one is renamed into the name) while the follower's
+  table stays, the follower applies what precedes the replacement, nothing of the
+  new table, and the subscription takes the state `table_replaced` (not
+  quarantined: reads stay available, `status_message` says which table). To go
+  on: drop and re-create that table on the follower, then
+  `ALTER SUBSCRIPTION ... RESUME`. If the source renamed a table into the name,
+  the rows it already had are not in the journal: rename the follower's table the
+  same way instead, or reseed ([guide 09](./09-seed-recovery.md)). Events from an
+  older source, and journal entries written before this, carry no incarnation and
+  are applied by table name, as before; an older follower ignores it.
+* **What a follower records, and when.** A format 2 seed install records the
+  source incarnations it copied ([guide 09](./09-seed-recovery.md)). A follower
+  with nothing recorded for a table (upgraded, or seeded from a format 1
+  artifact) takes them from the leader's Hello, which lists the repository's
+  tables, once it has applied everything up to the version that Hello names or
+  the leader has nothing more for it; a change pulled before that records the
+  incarnation it carries. A Hello that fails when the loop starts is asked for
+  again once a pull succeeds. A leader that lists no tables records nothing, so
+  there the first change decides.
+* **What a follower takes on trust.** A replica table that held rows before
+  anything recorded its source table cannot be checked: a source table dropped
+  and created again before that contact, or between the follower's position and
+  it with no change of the earlier table left to read, gives the same Hello and
+  the same changes as one that never was. The subscription stays `active` and
+  its `status_message` names those tables. The follower keeps this on disk, so
+  the status says it again after a restart, until you re-create the table on the
+  follower or seed the replica anew. If the source did re-create one, drop and
+  re-create it on the follower and reseed ([guide 09](./09-seed-recovery.md)).
 * **Journal holes can be silent.** Events are queued after version
   publication, outside the commit lock. Concurrent leader writes can journal
   11 before 10; once a follower applies 11, it never asks for 10. Persistence

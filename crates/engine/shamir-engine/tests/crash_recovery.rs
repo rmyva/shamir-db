@@ -51,6 +51,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use shamir_query_types::admin::CreateIndexOp;
+use shamir_query_types::read::{FieldId, IdPath};
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::InternerKey;
 use shamir_types::mpack;
@@ -98,9 +99,10 @@ const SEG_MAX_BYTES_ENV: &str = "SHAMIR_WAL_SEGMENT_MAX_BYTES";
 /// Number of records the truncation child commits. Must be large enough that:
 ///
 /// 1. The WAL seals MULTIPLE segments under `TRUNC_SEG_CAP` (so `wal_mid_delete`
-///    has >= 2 truncatable segments to delete between). At ~186 bytes/record
-///    (single-field map, bincode `WalEntryV2`) and a 4096-byte cap, a segment
-///    seals roughly every 22 records, so 96 records seal ~4 segments.
+///    has >= 2 truncatable segments to delete between). At a few hundred bytes
+///    per record (single-field map, one WAL entry body) and a 4096-byte cap, a
+///    segment seals every few dozen records, so 96 records seal several
+///    segments.
 ///
 /// 2. The commit count clears `INTERNER_CHECKPOINT_INTERVAL` (64). Each record
 ///    references the interned `"body"` field id, so every entry carries a
@@ -131,11 +133,13 @@ const TRUNC_SEG_CAP: &str = "4096";
 // the parent).
 // ---------------------------------------------------------------------------
 
-fn fts_index_op() -> CreateIndexOp {
+fn fts_index_op(body_id: u64) -> CreateIndexOp {
+    let body = FieldId::new(body_id).expect("nonzero field id");
+    let path = IdPath::new(vec![body]).expect("nonempty field path");
     CreateIndexOp {
         create_index: "body_fts".into(),
         table: TABLE.into(),
-        fields: vec![vec!["body".into()]],
+        fields: vec![path],
         unique: false,
         sorted: false,
         repo: "main".into(),
@@ -279,9 +283,8 @@ async fn run_child_scenario(path: PathBuf) {
     let repo = open_repo(&path).await;
     let tbl = repo.get_table(TABLE).await.unwrap();
     eprintln!("crash-child: create_index");
-    tbl.create_index_v2(&fts_index_op()).await.unwrap();
-
     let body_id = field_id(&repo, &tbl, "body").await;
+    tbl.create_index_v2(&fts_index_op(body_id)).await.unwrap();
 
     let (mut tx, guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     eprintln!("crash-child: insert");

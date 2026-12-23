@@ -16,17 +16,23 @@
 //!  - **TOFU pin check** — `SHA256(server_pub_key) == pinned_hash`
 //!  - **Ed25519 strict verify** — `verify_strict(server_pub, identity_input, identity_sig)`
 
-use crate::client::rotation::{verify_rotation_in_progress, RotationRecovery};
+use crate::client::rotation::{
+    verify_rotation_in_progress, verify_rotation_window, RotationRecovery,
+};
 use crate::common::auth_message::{AuthMessage, AuthMessageInputs};
 use crate::common::crypto::{constant_time_eq, sha256, try_random_array};
 use crate::common::error::{Error, Result};
-use crate::common::identity::{build_identity_input, verify_identity};
+use crate::common::identity::{
+    build_challenge_identity_input, build_identity_input,
+    verify_challenge_identity as verify_signature, verify_identity, ChallengeIdentityTransport,
+};
 use crate::common::kdf_params::{validate_client_kdf_safe, KdfParams};
 use crate::common::password::WipeOnDrop;
+use crate::common::rotation::build_rotation_proof_input;
 use crate::common::scram::{build_client_proof, build_server_signature, ClientProof, DerivedKeys};
 use crate::common::types::{limits, BindingMode, ProtocolVersion, TransportKind};
 use crate::common::username::NormalizedUsername;
-use crate::common::wire::RotationInProgressPayload;
+use crate::common::wire::{ChallengeRotationPayload, RotationInProgressPayload};
 
 /// Server-supplied challenge fields.
 #[derive(Debug, Clone)]
@@ -37,6 +43,20 @@ pub struct ServerChallenge {
     pub kdf_params: KdfParams,
     /// Server-side per-handshake CSPRNG nonce.
     pub server_nonce: [u8; limits::SERVER_NONCE_BYTES],
+}
+
+/// v2 challenge identity data. Kept separate so existing v1 `ServerChallenge`
+/// struct literals and call sites remain source-compatible.
+#[derive(Debug, Clone)]
+pub struct ServerChallengeV2 {
+    /// The original challenge fields.
+    pub challenge: ServerChallenge,
+    /// v2 signer public key.
+    pub server_pub_key: Option<[u8; 32]>,
+    /// v2 signature over challenge identity transcript.
+    pub challenge_sig: Option<[u8; 64]>,
+    /// Optional v2 rotation chain.
+    pub challenge_rotation: Option<ChallengeRotationPayload>,
 }
 
 /// Server-supplied auth_ok fields the client needs to verify.
@@ -183,27 +203,75 @@ pub struct AuthInit {
 }
 
 impl ClientHandshake {
-    /// Produce the `auth_init` message.
-    pub fn auth_init(&self) -> AuthInit {
+    /// Produce the `auth_init` message using the caller's explicit protocol version.
+    pub fn auth_init_version(&self, version: ProtocolVersion) -> AuthInit {
         AuthInit {
             user: self.username.as_str().to_string(),
             client_nonce: self.client_nonce,
             binding_mode: self.binding_mode.as_u8(),
-            version: ProtocolVersion::V1.as_u8(),
+            version: version.as_u8(),
         }
     }
 
-    /// Process the server's `challenge`, derive Argon2id material, build proof.
-    ///
-    /// Returns `(client_proof, derived)`. The caller must store `derived` to
-    /// verify the server's `auth_ok` (it carries `server_key` for mutual auth)
-    /// and forward `client_proof` on the wire.
-    ///
-    /// `password` is consumed and zeroized on return.
-    pub fn process_challenge(
+    /// Verify signed challenge identity before any password derivation.
+    pub fn verify_challenge_identity(
+        &self,
+        challenge: &ServerChallengeV2,
+        now_ns: u64,
+    ) -> Result<[u8; 32]> {
+        let key = challenge
+            .server_pub_key
+            .ok_or(Error::ServerIdentityChanged)?;
+        let sig = challenge
+            .challenge_sig
+            .ok_or(Error::ServerIdentityChanged)?;
+        let input = build_challenge_identity_input(
+            &key,
+            &self.client_nonce,
+            &challenge.challenge.server_nonce,
+            &challenge.challenge.salt,
+            challenge.challenge.kdf_params,
+            ChallengeIdentityTransport {
+                transport_kind: self.transport_kind,
+                binding_mode: self.binding_mode,
+                tls_exporter_or_zeros: &self.tls_exporter_or_zeros,
+            },
+        );
+        if !verify_signature(&key, &input, &sig) {
+            return Err(Error::ServerIdentityChanged);
+        }
+        let key_hash = sha256(&key);
+        if let Some(pin) = self.pinned_hash {
+            if constant_time_eq(&pin, &key_hash) {
+                return Ok(key);
+            }
+            let chain = challenge
+                .challenge_rotation
+                .as_ref()
+                .ok_or(Error::ServerIdentityChanged)?;
+            if !constant_time_eq(&pin, &sha256(&chain.previous_pub)) {
+                return Err(Error::ServerIdentityChanged);
+            }
+            let proof_input =
+                build_rotation_proof_input(&chain.previous_pub, &key, chain.transition_until_ns);
+            if !crate::common::crypto::ed25519_verify_strict(
+                &chain.previous_pub,
+                &proof_input,
+                &chain.rotation_proof,
+            ) {
+                return Err(Error::ServerIdentityChanged);
+            }
+            verify_rotation_window(chain.transition_until_ns, now_ns)?;
+        }
+        Ok(key)
+    }
+
+    /// Process challenge with the protocol version used to create `auth_init`.
+    pub fn process_challenge_version(
         &self,
         challenge: &ServerChallenge,
         password: &mut [u8],
+        version: ProtocolVersion,
     ) -> Result<(ClientProof, DerivedKeys, AuthMessage)> {
         // Wipe on every exit path, including early-error returns
         // (RV-CONNECT-226DEDF4).
@@ -229,7 +297,7 @@ impl ClientHandshake {
             transport_kind: self.transport_kind,
             binding_mode: self.binding_mode,
             tls_exporter_or_zeros: &self.tls_exporter_or_zeros,
-            supported_version: ProtocolVersion::V1,
+            supported_version: version,
         })?;
 
         // (3) Argon2id derive (~2s) + HMAC + SHA-256

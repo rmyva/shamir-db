@@ -23,7 +23,7 @@
 
 use bytes::Bytes;
 use shamir_funclib::scalar_resolver::ScalarResolver;
-use shamir_query_builder::select;
+use shamir_query_types::read::{AggFunc, OpSlot};
 use shamir_types::core::interner::{Interner, TouchInd};
 use shamir_types::types::common::{new_map, new_map_wc, TMap};
 use shamir_types::types::record_id::RecordId;
@@ -32,7 +32,30 @@ use shamir_types::types::value::{InnerValue, QueryValue};
 use crate::query::filter::eval::compile_filter;
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::{Filter, FilterValue};
-use crate::query::read::{apply_aggregate_all, apply_order_by_qv, OrderBy, Select};
+use crate::query::read::{apply_aggregate_all, apply_order_by_qv, Select, SelectItem};
+use shamir_query_types::read::FieldTarget;
+
+use crate::query::filter::tests::eval_tests::shared::helpers::{
+    empty_slot_keys, id_path, intern, order_asc,
+};
+
+/// Local copy of the `select_order_page` test-tree `sel_agg` helper (kept
+/// here because the read test tree is not visible across module roots).
+fn sel_agg(func: AggFunc, path_id: u64, slot: u64) -> SelectItem {
+    SelectItem::Aggregate {
+        func,
+        field: shamir_query_types::read::AggregateField::Field(
+            shamir_query_types::read::IdPath::new(vec![shamir_query_types::read::FieldId::new(
+                path_id,
+            )
+            .unwrap()])
+            .unwrap(),
+        ),
+        input: None,
+        alias: shamir_query_types::read::OutputSlot(slot),
+        distinct: false,
+    }
+}
 
 /// One Int/F64 edge-case pair plus its expected ordering relationship
 /// (`int_value.cmp_exact(float_value)`), computed by hand from the exact
@@ -118,7 +141,7 @@ fn make_inner_record(interner: &Interner, int_value: i64) -> InnerValue {
     InnerValue::Map(m)
 }
 
-fn empty_refs() -> TMap<String, crate::query::read::QueryResult> {
+fn empty_refs() -> TMap<OpSlot, crate::query::read::QueryResult> {
     new_map()
 }
 
@@ -136,7 +159,7 @@ fn assert_all_paths_agree(case: &Case) {
         (
             "Eq",
             Filter::Eq {
-                field: vec!["v".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["v"])),
                 value: FilterValue::Float(case.float_value),
             },
             case.exactly_equal,
@@ -144,7 +167,7 @@ fn assert_all_paths_agree(case: &Case) {
         (
             "Lt",
             Filter::Lt {
-                field: vec!["v".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["v"])),
                 value: FilterValue::Float(case.float_value),
             },
             case.int_less_than_float,
@@ -152,7 +175,7 @@ fn assert_all_paths_agree(case: &Case) {
         (
             "Gt",
             Filter::Gt {
-                field: vec!["v".to_string()],
+                field: FieldTarget::Source(id_path(&interner, &["v"])),
                 value: FilterValue::Float(case.float_value),
             },
             !case.exactly_equal && !case.int_less_than_float,
@@ -182,7 +205,7 @@ fn assert_all_paths_agree(case: &Case) {
     // Path 3: IN set membership (all-literal -> InSet fast path ->
     // `set_contains_coercing`). Only equality is meaningful for `$in`.
     let in_filter = Filter::In {
-        field: vec!["v".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["v"])),
         values: vec![FilterValue::Float(case.float_value)],
     };
     let in_compiled = compile_filter(&in_filter, &interner);
@@ -207,7 +230,10 @@ fn assert_all_paths_agree(case: &Case) {
         ),
     ];
     let select = Select {
-        items: vec![select::min("v", "mn"), select::max("v", "mx")],
+        items: vec![
+            sel_agg(AggFunc::Min, intern(&interner, "v"), 0),
+            sel_agg(AggFunc::Max, intern(&interner, "v"), 1),
+        ],
         distinct: false,
     };
     let agg_result = apply_aggregate_all(
@@ -239,12 +265,12 @@ fn assert_all_paths_agree(case: &Case) {
         )
     };
     assert_eq!(
-        agg_result[0]["mn"], expected_min,
+        agg_result[0]["min_v"], expected_min,
         "[{}] MIN disagrees with the exact ordering",
         case.name
     );
     assert_eq!(
-        agg_result[0]["mx"], expected_max,
+        agg_result[0]["max_v"], expected_max,
         "[{}] MAX disagrees with the exact ordering",
         case.name
     );
@@ -255,8 +281,8 @@ fn assert_all_paths_agree(case: &Case) {
         make_field_record(QueryValue::Int(case.int_value)),
         make_field_record(QueryValue::F64(case.float_value)),
     ];
-    let order = OrderBy::asc("v");
-    apply_order_by_qv(&mut qv_records, &order);
+    let order = order_asc(&interner, "v");
+    apply_order_by_qv(&mut qv_records, &order, &interner, &empty_slot_keys());
     if case.exactly_equal {
         // Stable sort -- insertion order (Int first) preserved on a tie.
         assert_eq!(
@@ -365,7 +391,7 @@ fn cross_path_u64_two_pow_64_boundary() {
     let two_pow_64 = 18446744073709551616.0_f64; // 2^64, exact f64 literal
 
     let lt_filter = Filter::Lt {
-        field: vec!["v".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["v"])),
         value: FilterValue::Float(two_pow_64),
     };
     let compiled = compile_filter(&lt_filter, &interner);
@@ -377,7 +403,7 @@ fn cross_path_u64_two_pow_64_boundary() {
     );
 
     let eq_filter = Filter::Eq {
-        field: vec!["v".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["v"])),
         value: FilterValue::Float(two_pow_64),
     };
     let compiled_eq = compile_filter(&eq_filter, &interner);
@@ -397,7 +423,7 @@ fn cross_path_u64_exact_equal_large_value() {
     let bytes = encode_u64_field_record(&interner, large);
 
     let eq_filter = Filter::Eq {
-        field: vec!["v".to_string()],
+        field: FieldTarget::Source(id_path(&interner, &["v"])),
         value: FilterValue::Float(large as f64),
     };
     let compiled = compile_filter(&eq_filter, &interner);

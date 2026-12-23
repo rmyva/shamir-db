@@ -13,36 +13,87 @@
 //! V2 entries are wrapped in a tiny inline envelope so future schema
 //! migrations can dispatch on `version`:
 //!
-//!   [magic: 4 bytes "WAL2"] [version: u8] [bincode body...]
+//! ```text
+//!   [magic: 4 bytes "WAL2"] [version: u8] [postcard body...]
+//! ```
 //!
 //! Yes, this is the same shape as `shamir_engine::meta::MetaEnvelope`.
 //! We do not depend on shamir-engine from shamir-wal (engine already
 //! depends on us); inlining 10 lines of magic-byte handling is
 //! cleaner than reverse-extracting MetaEnvelope into shamir-types.
 //! See architectural-decisions.md if we revisit.
+//!
+//! ## Version history and the old-format refusal
+//!
+//! * **5** — current. The version 4 body, whose ops may also carry
+//!   [`WalOpV2::TableIncarnation`].
+//! * **4** — still decoded. Postcard body (`docs/dev-artifacts/design/
+//!   bincode-to-postcard.md`, lane 1). It names tables by token alone, so
+//!   its ops apply to whatever holds the name. Decoded through the strict
+//!   `shamir_types::codecs::basic::postcard::from_bytes`, which refuses an
+//!   input over [`WAL_V2_MAX_BODY_BYTES`], a truncated body and a body with
+//!   bytes the value did not consume.
+//! * **3** — journal-event header over a bincode body (S5c-X I1).
+//! * **2** — `interner_delta` over a bincode body (Stage A2), no event.
+//! * **1** — bincode body in two historical layouts (pre/post HIGH-5).
+//!
+//! Versions 1-3 are **refused, not decoded**: this is an alpha release with
+//! no in-place upgrade path (export/import between alphas), so a stale
+//! segment answers with the typed [`WAL_OLD_FORMAT_REFUSAL`] error that names
+//! the version. Keeping a bincode reader alive would mean keeping the
+//! dependency and its RUSTSEC advisory for a format no supported build can
+//! write.
 
-use bincode::Options;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use shamir_storage::error::{DbError, DbResult};
+use shamir_types::codecs::basic::postcard::from_bytes;
 use shamir_types::types::record_id::RecordId;
 
 use crate::event_header::WalEventHeader;
 
 pub const WAL_V2_MAGIC: [u8; 4] = *b"WAL2";
-/// Current version written by `encode`. Bumped from 2 to 3 to carry the
-/// journal-event header (`event`, S5c-X I1): every journal event is a pure
-/// function of the entry via `shamir_tx::event_from_wal_entry`.
-/// (Version 2 had bumped from 1 to carry `interner_delta` — Stage A2.)
-pub const WAL_V2_VERSION: u8 = 3;
+/// Current version written by `encode`: a postcard body.
+///
+/// Bumped from 4 to 5 by [`WalOpV2::TableIncarnation`]; the body layout is
+/// otherwise unchanged. Bumped from 3 to 4 by the bincode-to-postcard migration. Version 3 carried
+/// the journal-event header (`event`, S5c-X I1), version 2 carried
+/// `interner_delta` (Stage A2), version 1 predates `commit_version` — all
+/// three had a bincode body and are refused (see the module docs).
+pub const WAL_V2_VERSION: u8 = 5;
 
-/// Version 2 - decoded for backward compatibility (no `event` field;
-/// carries `interner_delta`, Stage A2).
+/// Oldest version still decoded: the postcard body without table incarnations.
+pub(crate) const WAL_V2_VERSION_NAME_ONLY: u8 = 4;
+
+/// Highest body version that used bincode. Every entry at or below this
+/// version is refused with [`WAL_OLD_FORMAT_REFUSAL`] instead of decoded.
+pub(crate) const WAL_V2_LAST_BINCODE_VERSION: u8 = 3;
+
+/// Version 2 - bincode body with `interner_delta`, no `event` field. Named by
+/// the old-format refusal fixtures; nothing decodes it any more.
+#[cfg(test)]
 pub(crate) const WAL_V2_VERSION_PRE_EVENT: u8 = 2;
 
-/// Version 1 - decoded for backward compatibility in both historical layouts.
-/// Neither layout carries `interner_delta`.
+/// Version 1 - bincode body in both historical layouts, no `interner_delta`.
+/// Named by the old-format refusal fixtures; nothing decodes it any more.
+#[cfg(test)]
 pub(crate) const WAL_V2_VERSION_LEGACY: u8 = 1;
+
+/// Largest body `decode` will consider before refusing it.
+///
+/// Mirrors the 64 MiB payload cap of the frame reader
+/// (`segment::frame_reader::MAX_FRAME_BYTES`), so a frame that came through
+/// the reader is always inside it; the cap is what stops a direct caller from
+/// handing a hostile oversized slice to the decoder.
+pub const WAL_V2_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Stable marker of the refusal raised for a WAL body written by a release
+/// that predates [`WAL_V2_VERSION`].
+///
+/// The full message is `unsupported old WAL format version <n>: export and
+/// import`. Callers classify structurally with
+/// [`WalEntryV2::is_old_format_refusal`] rather than matching prose.
+pub const WAL_OLD_FORMAT_REFUSAL: &str = "unsupported old WAL format";
 
 /// One mutating operation buffered inside a transactional WAL entry.
 ///
@@ -103,6 +154,48 @@ pub enum WalOpV2 {
     /// Net counter delta to apply (e.g. +N for batch insert, -K for
     /// batch delete). Per (interned) table id.
     CounterDelta { table_id_interned: u64, delta: i64 },
+
+    /// Which table of this name the entry's ops for `table_id_interned` were
+    /// written against. A table of the same name created later must not
+    /// receive them. Appended last: postcard numbers variants by position.
+    TableIncarnation {
+        table_id_interned: u64,
+        incarnation: RecordId,
+    },
+}
+
+impl WalOpV2 {
+    /// The table this op belongs to; `None` for a repo-wide op.
+    pub fn table_token(&self) -> Option<u64> {
+        match self {
+            Self::Put {
+                table_id_interned, ..
+            }
+            | Self::Delete {
+                table_id_interned, ..
+            }
+            | Self::IndexPut {
+                table_id_interned, ..
+            }
+            | Self::IndexDel {
+                table_id_interned, ..
+            }
+            | Self::CounterDelta {
+                table_id_interned, ..
+            }
+            | Self::TableIncarnation {
+                table_id_interned, ..
+            } => Some(*table_id_interned),
+            Self::InternerOverlayMerge { .. } => None,
+        }
+    }
+
+    /// Exact postcard length of this operation in a `WalEntryV2::ops` vector.
+    pub fn encoded_len(&self) -> usize {
+        postcard::to_stdvec(self)
+            .expect("postcard cannot fail while serializing WalOpV2")
+            .len()
+    }
 }
 
 /// Helper that serializes `bytes::Bytes` through serde_bytes
@@ -130,9 +223,9 @@ mod serde_bytes_bytes {
 /// safe proxy because `txn_id != commit_version`.
 ///
 /// Entries authored before Stage 7.1's HIGH-5 fix carry
-/// `commit_version = 0`; mixed-version corpora sort the legacy
-/// entries first which preserves the lexical-key behaviour
-/// callers had under the previous scheme.
+/// `commit_version = 0`. Such an entry is still writable today (a
+/// hand-built fixture, or a crash-path entry pinned before the
+/// version was stamped), so replay must keep sorting it first.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WalEntryV2 {
     pub txn_id: u64,
@@ -141,88 +234,63 @@ pub struct WalEntryV2 {
     pub repo_id_interned: u64,
     pub started_at_ns: u64,
     /// MVCC commit version assigned in commit Phase 3. Zero when
-    /// unset (legacy entries / hand-built test fixtures that don't
-    /// care about replay order).
-    #[serde(default)]
+    /// unset (hand-built test fixtures that don't care about replay
+    /// order, or an entry pinned before Phase 3 stamped it).
     pub commit_version: u64,
     pub ops: Vec<WalOpV2>,
     /// Interner delta: `(table_token, field_name, intern_id)` triples
     /// added to the base interner during this tx commit. Empty for
-    /// legacy (version 1) entries and for entries authored before A3
-    /// plumbs the delta from `commit_interner_overlay`.
-    #[serde(default)]
+    /// entries authored before A3 plumbed the delta from
+    /// `commit_interner_overlay`.
     pub interner_delta: Vec<(u64, String, u64)>,
-    /// Journal-event header (format version 3+). `None` for legacy
-    /// entries (versions 1-2): no journal event can be derived from them
-    /// (`shamir_tx::event_from_wal_entry` returns `None`; recovery treats
-    /// the commit conservatively as "unknown").
-    #[serde(default)]
+    /// Journal-event header. `None` for an entry whose commit did not stamp
+    /// one: no journal event can be derived from it
+    /// (`shamir_tx::event_from_wal_entry` returns `None`; recovery treats the
+    /// commit conservatively as "unknown").
     pub event: Option<WalEventHeader>,
 }
 
-/// Version 2 shape - no `event` field. Used only for decoding old entries.
-#[derive(Debug, Deserialize)]
-struct WalEntryV2PreEvent {
-    pub txn_id: u64,
-    pub repo_id_interned: u64,
-    pub started_at_ns: u64,
-    #[serde(default)]
-    pub commit_version: u64,
-    pub ops: Vec<WalOpV2>,
-    #[serde(default)]
-    pub interner_delta: Vec<(u64, String, u64)>,
+/// Why a byte buffer is not a WAL frame header at all.
+enum FrameHeaderProblem {
+    /// Shorter than the 5-byte `[magic][version]` header.
+    TooShort,
+    /// The first four bytes are not [`WAL_V2_MAGIC`].
+    BadMagic([u8; 4]),
 }
 
-/// Legacy v1 shape before HIGH-5 added commit_version.
-#[derive(Debug, Deserialize)]
-struct WalEntryV2LegacyPreHigh5 {
-    pub txn_id: u64,
-    pub repo_id_interned: u64,
-    pub started_at_ns: u64,
-    pub ops: Vec<WalOpV2>,
+impl FrameHeaderProblem {
+    fn message(&self) -> String {
+        match self {
+            Self::TooShort => "too short".to_string(),
+            Self::BadMagic(magic) => format!("bad magic {magic:?}"),
+        }
+    }
 }
 
-/// Legacy v1 shape after HIGH-5 and before interner_delta.
-#[derive(Debug, Deserialize)]
-struct WalEntryV2LegacyPostHigh5 {
-    pub txn_id: u64,
-    pub repo_id_interned: u64,
-    pub started_at_ns: u64,
-    pub commit_version: u64,
-    pub ops: Vec<WalOpV2>,
+/// Body version a frame header promises.
+fn frame_version(bytes: &[u8]) -> Result<u8, FrameHeaderProblem> {
+    if bytes.len() < 5 {
+        return Err(FrameHeaderProblem::TooShort);
+    }
+    if bytes[..4] != WAL_V2_MAGIC {
+        return Err(FrameHeaderProblem::BadMagic([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ]));
+    }
+    Ok(bytes[4])
 }
 
-fn decode_legacy_v1(bytes: &[u8]) -> DbResult<WalEntryV2> {
-    let options = || {
-        bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .reject_trailing_bytes()
-    };
-    let pre = options().deserialize::<WalEntryV2LegacyPreHigh5>(bytes);
-    let post = options().deserialize::<WalEntryV2LegacyPostHigh5>(bytes);
-    match (pre, post) {
-        (Ok(old), Err(_)) => Ok(WalEntryV2 {
-            txn_id: old.txn_id,
-            repo_id_interned: old.repo_id_interned,
-            started_at_ns: old.started_at_ns,
-            commit_version: 0,
-            ops: old.ops,
-            interner_delta: vec![],
-            event: None,
-        }),
-        (Err(_), Ok(new)) => Ok(WalEntryV2 {
-            txn_id: new.txn_id,
-            repo_id_interned: new.repo_id_interned,
-            started_at_ns: new.started_at_ns,
-            commit_version: new.commit_version,
-            ops: new.ops,
-            interner_delta: vec![],
-            event: None,
-        }),
-        (Ok(_), Ok(_)) => Err(DbError::Codec(
-            "wal_v2 decode v1: ambiguous legacy shape".into(),
-        )),
-        (Err(old), Err(new)) => Err(DbError::Codec(format!("wal_v2 decode v1: {old}; {new}"))),
+/// Typed refusal for a body version this build does not decode, naming the
+/// version it found.
+fn version_refusal(context: &str, version: u8) -> DbError {
+    if version <= WAL_V2_LAST_BINCODE_VERSION {
+        DbError::Codec(format!(
+            "{context}: {WAL_OLD_FORMAT_REFUSAL} version {version}: export and import"
+        ))
+    } else {
+        DbError::Codec(format!(
+            "{context}: unsupported version {version} (this build writes version {WAL_V2_VERSION})"
+        ))
     }
 }
 
@@ -250,9 +318,9 @@ impl WalEntryV2 {
         }
     }
 
-    /// Builder-style setter for the journal-event header (format version
-    /// 3+). The commit pipeline stamps this BEFORE persisting the entry so
-    /// the journal event stays derivable from the WAL alone (S5c-X I1).
+    /// Builder-style setter for the journal-event header. The commit pipeline
+    /// stamps this BEFORE persisting the entry so the journal event stays
+    /// derivable from the WAL alone (S5c-X I1).
     pub fn with_event_header(mut self, event: WalEventHeader) -> Self {
         self.event = Some(event);
         self
@@ -267,80 +335,82 @@ impl WalEntryV2 {
         self
     }
 
-    /// Encode as `[magic][version][bincode body]`.
+    /// Exact length of `encode()` without keeping the encoded body.
     ///
-    /// Writes the 5-byte header then serialises directly into the same
-    /// buffer via `bincode::serialize_into`, avoiding the intermediate
-    /// `Vec` that `bincode::serialize` would allocate.
-    /// The output is a complete encoded entry; validating only its header does not validate its body.
+    /// Postcard has no counting sink, so the body is materialised and dropped:
+    /// the length is exact by construction rather than derived from a model.
+    pub fn encoded_len(&self) -> DbResult<usize> {
+        let body =
+            postcard::to_stdvec(self).map_err(|e| DbError::Codec(format!("wal_v2 encode: {e}")))?;
+        Ok(5 + body.len())
+    }
+
+    /// Encode as `[magic][version][postcard body]`.
+    ///
+    /// The output is a complete encoded entry; validating only its header does
+    /// not validate its body.
     pub fn encode(&self) -> DbResult<Vec<u8>> {
-        // 5-byte header + bincode body.  Start with a reasonable
-        // capacity guess; bincode will grow if needed but one alloc
-        // is the common case.
-        let mut out = Vec::with_capacity(256);
+        let body =
+            postcard::to_stdvec(self).map_err(|e| DbError::Codec(format!("wal_v2 encode: {e}")))?;
+        let mut out = Vec::with_capacity(5 + body.len());
         out.extend_from_slice(&WAL_V2_MAGIC);
         out.push(WAL_V2_VERSION);
-        bincode::serialize_into(&mut out, self)
-            .map_err(|e| DbError::Codec(format!("wal_v2 encode: {e}")))?;
+        out.extend_from_slice(&body);
         Ok(out)
     }
 
+    fn decodes(version: u8) -> bool {
+        version == WAL_V2_VERSION || version == WAL_V2_VERSION_NAME_ONLY
+    }
+
     /// Validate only `[magic][version]`; the body is not inspected.
+    ///
+    /// A version this build does not decode is refused here too, so an
+    /// old-format payload is rejected by the append path (which validates the
+    /// header before sequencing or touching the file) instead of being written
+    /// as a frame replay would later hard-fail on.
     pub fn validate_frame_header(bytes: &[u8]) -> DbResult<()> {
-        if bytes.len() < 5 {
-            return Err(DbError::Internal("wal_v2 header: too short".into()));
-        }
-        if bytes[..4] != WAL_V2_MAGIC {
-            return Err(DbError::Internal(format!(
-                "wal_v2 header: bad magic {:?}",
-                &bytes[..4]
-            )));
-        }
-        match bytes[4] {
-            WAL_V2_VERSION_LEGACY | WAL_V2_VERSION_PRE_EVENT | WAL_V2_VERSION => Ok(()),
-            version => Err(DbError::Internal(format!(
-                "wal_v2 header: unsupported version {version}"
-            ))),
+        let version = match frame_version(bytes) {
+            Ok(version) => version,
+            Err(problem) => {
+                return Err(DbError::Internal(format!(
+                    "wal_v2 header: {}",
+                    problem.message()
+                )))
+            }
+        };
+        if Self::decodes(version) {
+            Ok(())
+        } else {
+            Err(version_refusal("wal_v2 header", version))
         }
     }
 
-    /// Decode from `[magic][version][bincode body]`.
+    /// True when `error` is the typed refusal for a WAL body written by a
+    /// release that predates [`WAL_V2_VERSION`] (a bincode body, versions
+    /// 1-3).
     ///
-    /// Supports both historical version-1 layouts: pre-HIGH-5 (without
-    /// `commit_version`) and post-HIGH-5 (with it), plus version 2 and 3.
-    /// Trailing bytes are rejected for version 1; versions 2 and 3 retain
-    /// their historical trailing-byte behavior.
+    /// The classification is marker-based because `DbError` is owned by
+    /// `shamir-storage`; this lane cannot add a variant to it.
+    pub fn is_old_format_refusal(error: &DbError) -> bool {
+        matches!(error, DbError::Codec(text) if text.contains(WAL_OLD_FORMAT_REFUSAL))
+    }
+
+    /// Decode from `[magic][version][postcard body]`.
+    ///
+    /// Versions 4 and [`WAL_V2_VERSION`] are decoded. A version 1-3 frame (bincode body)
+    /// answers the typed [`WAL_OLD_FORMAT_REFUSAL`] error naming the version;
+    /// any other version is an unsupported-version decode error. The body is
+    /// decoded strictly: it must be at most [`WAL_V2_MAX_BODY_BYTES`], must not
+    /// end mid-value, and must consume the rest of the frame exactly, so
+    /// trailing bytes never again decode as the same entry.
     pub fn decode(bytes: &[u8]) -> DbResult<Self> {
-        if bytes.len() < 5 {
-            return Err(DbError::Codec("wal_v2 decode: too short".into()));
+        let version = frame_version(bytes)
+            .map_err(|problem| DbError::Codec(format!("wal_v2 decode: {}", problem.message())))?;
+        if !Self::decodes(version) {
+            return Err(version_refusal("wal_v2 decode", version));
         }
-        if bytes[..4] != WAL_V2_MAGIC {
-            return Err(DbError::Codec(format!(
-                "wal_v2 decode: bad magic {:?}",
-                &bytes[..4]
-            )));
-        }
-        let version = bytes[4];
-        match version {
-            WAL_V2_VERSION_LEGACY => decode_legacy_v1(&bytes[5..]),
-            WAL_V2_VERSION_PRE_EVENT => {
-                let pre: WalEntryV2PreEvent = bincode::deserialize(&bytes[5..])
-                    .map_err(|e| DbError::Codec(format!("wal_v2 decode v2: {e}")))?;
-                Ok(Self {
-                    txn_id: pre.txn_id,
-                    repo_id_interned: pre.repo_id_interned,
-                    started_at_ns: pre.started_at_ns,
-                    commit_version: pre.commit_version,
-                    ops: pre.ops,
-                    interner_delta: pre.interner_delta,
-                    event: None,
-                })
-            }
-            WAL_V2_VERSION => bincode::deserialize(&bytes[5..])
-                .map_err(|e| DbError::Codec(format!("wal_v2 decode v3: {e}"))),
-            _ => Err(DbError::Codec(format!(
-                "wal_v2 decode: unsupported version {version}"
-            ))),
-        }
+        from_bytes::<Self>(&bytes[5..], WAL_V2_MAX_BODY_BYTES)
+            .map_err(|e| DbError::Codec(format!("wal_v2 decode v{version}: {e}")))
     }
 }

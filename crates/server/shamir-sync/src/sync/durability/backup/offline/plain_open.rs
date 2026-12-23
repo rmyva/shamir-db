@@ -13,40 +13,22 @@ use std::os::windows::fs::MetadataExt;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 
-// errno an `open(O_NOFOLLOW)` of a symbolic-link leaf reports: ELOOP on Linux
-// and Android (40) and on macOS, iOS and the BSDs (62); FreeBSD reports EMLINK
-// (31) for it. It is turned into the helper's own `InvalidData` refusal below,
-// so every caller sees the same typed "not a regular file" shape on Unix and
+// errno an `open(O_NOFOLLOW)` of a symbolic-link leaf reports: ELOOP, EMLINK on
+// FreeBSD. It is turned into the helper's own `InvalidData` refusal below, so
+// every caller sees the same typed "not a regular file" shape on Unix and
 // Windows.
-#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
-const SYMLINK_LEAF_ERRNO: i32 = 40;
 #[cfg(all(unix, target_os = "freebsd"))]
-const SYMLINK_LEAF_ERRNO: i32 = 31;
-#[cfg(all(
-    unix,
-    not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
-))]
-const SYMLINK_LEAF_ERRNO: i32 = 62;
+const SYMLINK_LEAF_ERRNO: i32 = libc::EMLINK;
+#[cfg(all(unix, not(target_os = "freebsd")))]
+const SYMLINK_LEAF_ERRNO: i32 = libc::ELOOP;
 
-// O_NOFOLLOW values for the platforms whose libc headers fix them; a
-// platform neither listed nor Windows gets NO no-follow flag and must be
-// added here before relying on this helper there.
+// The flag values differ between architectures, so they come from `libc`.
 #[cfg(unix)]
 fn no_follow_flags(options: &mut fs::OpenOptions) {
     // O_NONBLOCK as well: a FIFO leaf with no writer must not block the open;
     // it opens at once and is then refused by the handle-type check below. It
     // has no effect on reads of regular files.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    options.custom_flags(0x20000 | 0x800); // O_NOFOLLOW | O_NONBLOCK
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    options.custom_flags(0x100 | 0x4); // O_NOFOLLOW | O_NONBLOCK
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
 }
 
 /// A writer into the snapshot directory can replace control or payload names

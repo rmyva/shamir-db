@@ -17,6 +17,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 
 use crate::helpers::*;
+use shamir_query_types::read::OpSlot;
 
 /// `DROP TABLE ... CASCADE`'s index-mutation block must acquire
 /// `ddl_admission` for its whole duration. Hold `unique_write_lock`
@@ -26,16 +27,21 @@ use crate::helpers::*;
 #[tokio::test]
 async fn drop_table_cascade_acquires_write_barrier() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["name"]).await;
 
     // Create a regular index on "users" so the cascade block has real
     // index-mutation work to do.
     let mut b = Batch::new();
-    b.id("ci");
+    b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "op",
-        ddl::create_index("idx_name", "users").fields([vec!["name".to_string()]]),
+        ddl::create_index("idx_name", "users")
+            .fields([vec!["name".to_string()]])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     // Grab the TableManager BEFORE issuing the cascade drop, so the test can
@@ -46,7 +52,7 @@ async fn drop_table_cascade_acquires_write_barrier() {
     let guard = tbl.unique_write_lock_for_test().lock_owned().await;
 
     let mut b = Batch::new();
-    b.id("dt");
+    b.id(2);
     b.drop_table(
         "op",
         ddl::drop_table("users")
@@ -56,7 +62,7 @@ async fn drop_table_cascade_acquires_write_barrier() {
             .build()
             .expect("drop table builder requires HMAC"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
 
     let db_drop = db.clone();
     let drop_task = tokio::spawn(async move { db_drop.execute("testdb", &req).await });
@@ -75,7 +81,7 @@ async fn drop_table_cascade_acquires_write_barrier() {
         .unwrap()
         .expect("cascade drop must complete once the lock is released");
     assert_eq!(
-        resp.results["op"].records[0].get_value_bool("existed"),
+        crate::helpers::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1),
         Some(true),
     );
 
@@ -93,18 +99,23 @@ async fn drop_table_cascade_acquires_write_barrier() {
 #[tokio::test]
 async fn drop_table_cascade_completes_without_external_contention() {
     let db = setup_db().await;
+    let scope = crate::helpers::field_scope(&db, "testdb", "main", &["name"]).await;
 
     let mut b = Batch::new();
-    b.id("ci");
+    b.id(1);
+    b.scopes([scope.scope.clone()]);
     b.create_index(
         "op",
-        ddl::create_index("idx_name", "users").fields([vec!["name".to_string()]]),
+        ddl::create_index("idx_name", "users")
+            .fields([vec!["name".to_string()]])
+            .build(scope.resolver.as_ref())
+            .unwrap(),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     db.execute("testdb", &req).await.unwrap();
 
     let mut b = Batch::new();
-    b.id("dt");
+    b.id(2);
     b.drop_table(
         "op",
         ddl::drop_table("users")
@@ -114,10 +125,10 @@ async fn drop_table_cascade_completes_without_external_contention() {
             .build()
             .expect("drop table builder requires HMAC"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let resp = db.execute("testdb", &req).await.unwrap();
     assert_eq!(
-        resp.results["op"].records[0].get_value_bool("existed"),
+        crate::helpers::admin_get_bool(&resp.results[&OpSlot(0)].records[0], 1),
         Some(true),
     );
 }

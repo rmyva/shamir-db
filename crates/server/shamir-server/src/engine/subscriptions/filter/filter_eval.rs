@@ -7,19 +7,13 @@ use shamir_query_types::filter::Filter;
 
 /// A compiled subscription filter cached for reuse across events.
 ///
-/// **Correctness**: the interner can grow after subscription time (new field
-/// names are interned as new record shapes appear). Compilation uses the
-/// interner's `get_ind()` (read-only lookup) to resolve field paths; if a
-/// path isn't found, the node folds to `FilterNode::False`. A filter compiled
-/// against an early interner state would therefore miss records whose fields
-/// were interned later.
+/// Field paths arrive as dictionary ids, so no later write changes which field
+/// a filter reads: an id that no record carries matches nothing for good. A
+/// subscription that uses a reserved absent id is therefore refused.
 ///
-/// To stay correct, we track the interner `generation()` (a monotonic
-/// `AtomicU64` incremented on every new interning — O(1) lock-free) at
-/// compile time. On each event we compare the current generation: if
-/// unchanged, the cached `FilterNode` is reused (the hot path — a single
-/// `u64` compare). If the interner grew, we recompile against the live
-/// interner state.
+/// The cache is keyed by the interner `generation()` (bumped on every new
+/// interning, O(1) lock-free): unchanged, the cached `FilterNode` is reused,
+/// else it is compiled again.
 ///
 /// Stored in an `Arc` so it can be cheaply swapped by any thread.
 pub(crate) struct CompiledFilter {

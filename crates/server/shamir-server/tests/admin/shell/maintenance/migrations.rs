@@ -14,9 +14,11 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::SchemaMigration;
 use shamir_query_types::admin::types::schema_migration::{
-    canonical_body_checksum, SchemaMigrationApplyRequest, SchemaMigrationBody,
-    SchemaMigrationPredecessor, SchemaMigrationSubmission, SchemaMigrationTarget,
+    canonical_body_checksum_with, MigrationDictionaries, PinnedFieldDictionary,
+    SchemaMigrationApplyRequest, SchemaMigrationBody, SchemaMigrationPredecessor,
+    SchemaMigrationSubmission, SchemaMigrationTarget,
 };
+use shamir_query_types::read::{QueryRecord, TypedReplyDto};
 use shamir_types::types::record_id::RecordId;
 
 use super::harness::{
@@ -63,7 +65,11 @@ fn status(fixture: &ShellFixture, identity: &str) -> Value {
 /// A refusal is an envelope-level error, so a result RECORD is required.
 fn apply_migration(fixture: &ShellFixture, identity: &str) {
     let body = applied_body();
-    let checksum = canonical_body_checksum(&body).expect("the body canonicalizes");
+    // create-table carries no field paths: an empty pinned dictionary suffices.
+    let mut dictionaries = MigrationDictionaries::new();
+    dictionaries.pin(REPO_NAME, PinnedFieldDictionary::new());
+    let checksum =
+        canonical_body_checksum_with(&body, &dictionaries).expect("the body canonicalizes");
     let request = SchemaMigrationApplyRequest {
         protocol_version: 1,
         target: SchemaMigrationTarget {
@@ -89,7 +95,6 @@ fn apply_migration(fixture: &ShellFixture, identity: &str) {
             .expect("apply connect hang bound")
             .expect("apply verified TLS connect");
         let mut batch = Batch::new();
-        batch.id("shell_maintenance_apply");
         batch.op(
             "apply",
             shamir_query_builder::apply_application_schema_migration(request),
@@ -101,7 +106,7 @@ fn apply_migration(fixture: &ShellFixture, identity: &str) {
             .expect("the server admits the one-op apply batch");
         let result = response
             .results
-            .get("apply")
+            .get(&shamir_query_types::read::OpSlot(0))
             .expect("the apply alias is present");
         assert!(!result.skipped, "the apply op must run, not be skipped");
         assert_eq!(
@@ -109,16 +114,14 @@ fn apply_migration(fixture: &ShellFixture, identity: &str) {
             1,
             "a result record, not an error, is required"
         );
-        assert_eq!(
-            result.records[0].get_value_str("migration_id"),
-            Some(MIGRATION_ID),
-            "id"
-        );
-        assert_eq!(
-            result.records[0].get_value_str("status"),
-            Some("applied"),
-            "status"
-        );
+        let QueryRecord::TypedReply(boxed) = &result.records[0] else {
+            panic!("apply returns the schema-migration receipt");
+        };
+        let TypedReplyDto::SchemaMigrationApplyResult(receipt) = &**boxed else {
+            panic!("apply returns the schema-migration receipt");
+        };
+        assert_eq!(receipt.migration_id, MIGRATION_ID, "id");
+        assert_eq!(receipt.status, "applied", "status");
         client.close().await;
     });
 }

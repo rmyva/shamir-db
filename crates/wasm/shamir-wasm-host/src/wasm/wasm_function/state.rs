@@ -16,7 +16,7 @@ use crate::wasm::fuel::FuelObserver;
 use shamir_collections::TFxSet;
 use shamir_types::access::Actor;
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wasmtime::StoreLimits;
 #[cfg(test)]
 use wasmtime::{Linker, Store, StoreLimitsBuilder};
@@ -65,12 +65,48 @@ pub(crate) struct HostState {
     /// This Store's OWN remaining per-Store ceiling (effective limit minus
     /// this Store's own consumption; NOT reduced by nested children).
     pub(in crate::wasm) own_cap_left: AtomicU64,
+    /// Per-invocation dictionary snapshot cache (fkw4 §2): the guest calls
+    /// `db_dictionary` once at invocation start; the encoded payload is
+    /// stored here and reused for the rest of the invocation. Per-Store
+    /// (per (sub)invocation) first-touch write, never contended.
+    pub(in crate::wasm) dictionary_snapshot: OnceLock<Arc<Vec<u8>>>,
     /// Test-only per-invocation fuel-lease observability (P0.1).
     #[cfg(test)]
     pub(in crate::wasm) observer: Option<Arc<FuelObserver>>,
     /// Test-only: this Store's identity in the invocation's observer.
     #[cfg(test)]
     pub(in crate::wasm) store_id: u64,
+}
+
+/// Test-only: minimal [`HostState`] with the given gateway and repo.
+#[cfg(test)]
+fn test_state(db: Option<Arc<dyn DbGateway>>, repo: String) -> HostState {
+    HostState {
+        limits: StoreLimitsBuilder::new().build(),
+        batch: Arc::new(BatchContext::new()),
+        globals: Arc::new(GlobalVars::new()),
+        registry: None,
+        stored_call_resolver: None,
+        active_call_path: ActiveCallPath::default(),
+        definer_owner: None,
+        depth: 0,
+        depth_limit: 0,
+        actor: Actor::System,
+        db,
+        repo,
+        db_name: None,
+        metrics: resolve(None, ""),
+        net: None,
+        secret_grants: Arc::new(TFxSet::default()),
+        fuel_pool: Arc::new(AtomicU64::new(0)),
+        fuel_baseline: AtomicU64::new(0),
+        own_cap_left: AtomicU64::new(0),
+        dictionary_snapshot: OnceLock::new(),
+        #[cfg(test)]
+        observer: None,
+        #[cfg(test)]
+        store_id: 0,
+    }
 }
 
 /// Test-only: build a bare [`Store`] wrapping a minimal [`HostState`] plus
@@ -85,31 +121,19 @@ pub(crate) fn test_linker_and_store(
     engine: &WasmEngine,
 ) -> FnResult<(Linker<HostState>, Store<HostState>)> {
     let linker = build_linker(engine.engine())?;
-    let state = HostState {
-        limits: StoreLimitsBuilder::new().build(),
-        batch: Arc::new(BatchContext::new()),
-        globals: Arc::new(GlobalVars::new()),
-        registry: None,
-        stored_call_resolver: None,
-        active_call_path: ActiveCallPath::default(),
-        definer_owner: None,
-        depth: 0,
-        depth_limit: 0,
-        actor: Actor::System,
-        db: None,
-        repo: String::new(),
-        db_name: None,
-        metrics: resolve(None, ""),
-        net: None,
-        secret_grants: Arc::new(TFxSet::default()),
-        fuel_pool: Arc::new(AtomicU64::new(0)),
-        fuel_baseline: AtomicU64::new(0),
-        own_cap_left: AtomicU64::new(0),
-        #[cfg(test)]
-        observer: None,
-        #[cfg(test)]
-        store_id: 0,
-    };
-    let store = Store::new(engine.engine(), state);
+    let store = Store::new(engine.engine(), test_state(None, String::new()));
+    Ok((linker, store))
+}
+
+/// Test-only: like [`test_linker_and_store`], with a live DB gateway and
+/// repo name in the Store's state.
+#[cfg(test)]
+pub(crate) fn test_linker_and_store_with_db(
+    engine: &WasmEngine,
+    db: Arc<dyn DbGateway>,
+    repo: &str,
+) -> FnResult<(Linker<HostState>, Store<HostState>)> {
+    let linker = build_linker(engine.engine())?;
+    let store = Store::new(engine.engine(), test_state(Some(db), repo.to_owned()));
     Ok((linker, store))
 }

@@ -1,11 +1,11 @@
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
-    // Disable the global `fetch` so argon2-browser uses Node.js fs to load
-    // the WASM file instead of fetching via HTTP (Node 18+ exposes fetch
-    // globally, which confuses the argon2-browser env detection).
+    // For the browser platform's argon2-browser; see the setup file.
     setupFiles: ['./configs/vitest.setup.ts'],
     testTimeout: 90_000,
+    // Run by `vitest.browser.config.ts`: they need a browser.
+    exclude: [...configDefaults.exclude, 'src/platform/__tests__/live-browser/**'],
   },
 });

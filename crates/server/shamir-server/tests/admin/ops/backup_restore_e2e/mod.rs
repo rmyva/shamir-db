@@ -27,6 +27,7 @@
 
 mod backup_roundtrip;
 mod common;
+mod quarantine_release;
 mod restore_cli;
 mod restore_failure;
 

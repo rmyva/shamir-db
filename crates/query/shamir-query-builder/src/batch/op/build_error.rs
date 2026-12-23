@@ -50,6 +50,14 @@ pub enum BuildError {
         /// The attempted operation: `"after"`, `"when"`, or `"abort_on_skip"`.
         operation: &'static str,
     },
+    /// A write value or a filter of this entry holds `NaN` or an infinity.
+    #[error(
+        "entry '{alias}' holds a non-finite float (NaN or infinity) in a write value, a filter or a call parameter"
+    )]
+    NonFiniteFloat {
+        /// The alias of the entry.
+        alias: String,
+    },
     /// A msgpack round-trip used by validation, or request encoding, failed.
     /// An entry can hold a value msgpack cannot represent (e.g. a `QueryValue`
     /// carrying a non-finite float, or a map with non-string keys) — surface

@@ -15,14 +15,20 @@ use shamir_sync::replication_seed::{
     preflight_artifact_size, verify_dump, DatabaseItem, DumpReport, DumpScope, DumpWriter,
     Durability, EncryptionMode, LogicalDumpHeader, LogicalValue, MaintenanceOpen, PortableItem,
     RecordItem, RepositoryEngine, RepositoryItem, RepositoryVersion, SectionInventory, SectionKind,
-    SettingItem, SettingKey, TableItem,
+    SettingKey, TableItem,
 };
 use shamir_types::types::value::QueryValue;
 use tokio_util::sync::CancellationToken;
 
+use super::super::buffer_settings;
 use super::progress::{byte_counter, ByteCounter, CheckedIo};
-use super::projection::{fields, record_value, rename_provenance, resource, text, Projection};
-use super::sorting::{checkpoint, next_item, Sorter};
+use super::projection::{
+    fields, record_value, rename_provenance, resource, text, Projection, LEFT_OUT, LEFT_OUT_JOURNAL,
+};
+use super::sorting::{
+    checkpoint, next_item, spawn_chunk_sorter, ChunkMerger, ChunkQueue, RECORDS_CHUNK_BYTES,
+    RECORDS_CHUNK_RECORDS, RUN_AHEAD_CHUNKS,
+};
 use super::staging::Stage;
 
 /// Online observability only. The offline CLI keeps its stderr lines; a live
@@ -40,6 +46,8 @@ pub(crate) enum ExportProgress {
     },
     SectionFinished(SectionKind),
     Verifying,
+    /// Something the artifact deliberately does not carry.
+    LeftOut(&'static str),
 }
 
 /// Observer for a live export. Implementations must be `Send` (the job runs
@@ -60,6 +68,7 @@ impl ExportObserver for StderrObserver {
                 eprintln!("logical-export section {section:?} complete");
             }
             ExportProgress::Verifying => eprintln!("logical-export verifying artifact"),
+            ExportProgress::LeftOut(what) => eprintln!("logical-export {what}"),
         }
     }
 }
@@ -193,8 +202,8 @@ pub(crate) fn classify_export_failure(
 }
 
 /// Initial lossless subset: Fjall repositories with default durability, plain
-/// unbound/index-free tables, default buffer sizing plus TTL, and unambiguous
-/// scalar/map records. Unsupported definitions or values abort, never omit.
+/// unbound/index-free tables, and unambiguous scalar/map records. Unsupported
+/// definitions or values abort, never omit.
 #[derive(Clone, Debug, clap::Args)]
 pub struct LogicalExportArgs {
     #[arg(long)]
@@ -228,8 +237,12 @@ pub async fn export(
     if args.include_artifacts {
         bail!("--include-artifacts is unsupported: guest functions/modules are not implemented");
     }
-    if args.db == "__system__" {
-        bail!("logical-export cannot export the internal system database");
+    // Only the reserved inventory is refused: a database on disk under a name that is merely not portable (a device name, a trailing dot) stays exportable.
+    if shamir_db::is_reserved_db_name(&args.db) {
+        return Err(anyhow::Error::from(DbError::Validation(format!(
+            "database name '{}' is reserved by the server",
+            args.db
+        ))));
     }
     checkpoint(&cancel).await?;
     // Keep ownership through verification and publication. Opening/recovery is
@@ -319,14 +332,16 @@ pub(crate) async fn write_live_export(ctx: LiveExport<'_>) -> Result<DumpReport>
         on_publish,
         offline_home,
     } = ctx;
-    if live {
-        checkpoint(cancel).await?;
-        if reader.has_schema_migration_history().await? {
+    checkpoint(cancel).await?;
+    if reader.has_schema_migration_history().await? {
+        if live {
             return Err(unsupported(
                 "logical-export cannot preserve schema migration history; a nonempty system journal blocks live export",
             ));
         }
+        observer.on_export_progress(ExportProgress::LeftOut(LEFT_OUT_JOURNAL));
     }
+    observer.on_export_progress(ExportProgress::LeftOut(LEFT_OUT));
     let mut security = match security {
         SecuritySource::OfflineDataDir(data_dir) => Projection::new(data_dir)?,
         SecuritySource::LiveDirectory(directory) => Projection::from_directory(directory),
@@ -372,37 +387,16 @@ pub(crate) async fn write_live_export(ctx: LiveExport<'_>) -> Result<DumpReport>
                     let key = text(&row, "key")?;
                     let kind = match key {
                         "root_meta" => SettingKey::RootMeta,
-                        "fn_namespace_meta" if live => {
-                            return Err(unsupported(
-                                "logical-export cannot restore persisted fn_namespace_meta settings",
-                            ));
-                        }
                         "fn_namespace_meta" => SettingKey::FunctionNamespaceMeta,
-                        _ => return Err(unsupported("unsupported exported setting")),
+                        "wasm_compiler_meta" => SettingKey::CompilerMeta,
+                        _ => {
+                            return Err(unsupported(format!(
+                                "logical-export cannot carry the stored setting '{key}'"
+                            )))
+                        }
                     };
-                    fields(&row, &["key", "value"], "setting")?;
-                    let value = row
-                        .get("value")
-                        .ok_or_else(|| anyhow!("missing setting value"))?;
-                    fields(value, &["owner", "group", "mode"], "setting ACL")?;
-                    let (owner, group, mode) =
-                        security.meta(value, resource(&args.db, None, None, Some(key)))?;
-                    // Logical names replace numeric identity IDs even inside settings.
-                    let value = LogicalValue::Map(vec![
-                        (
-                            "owner".into(),
-                            owner.map(LogicalValue::Str).unwrap_or(LogicalValue::Null),
-                        ),
-                        (
-                            "group".into(),
-                            group.map(LogicalValue::Str).unwrap_or(LogicalValue::Null),
-                        ),
-                        ("mode".into(), LogicalValue::Int(i64::from(mode))),
-                    ]);
-                    if settings
-                        .insert(key.to_owned(), SettingItem { key: kind, value })
-                        .is_some()
-                    {
+                    let item = security.setting(&args.db, key, kind, &row)?;
+                    if settings.insert(key.to_owned(), item).is_some() {
                         bail!("duplicate setting");
                     }
                     continue;
@@ -526,18 +520,8 @@ pub(crate) async fn write_live_export(ctx: LiveExport<'_>) -> Result<DumpReport>
                                 "logical-export validator/FK/transform bindings are not implemented for '{repo}/{name}'"
                             )));
                         }
-                        let buffer = view.buffer_config().await?;
-                        if let Some(buffer) = &buffer {
-                            if buffer.max_bytes != 64 * 1024 * 1024
-                                || buffer.max_entries != 100_000
-                                || buffer.flush_interval_ms != 500
-                                || buffer.flush_batch_size != 256
-                            {
-                                return Err(unsupported(
-                                    "logical-export nondefault buffer sizing/flusher configuration is not representable",
-                                ));
-                            }
-                        }
+                        let (buffer_ttl_ms, buffer_settings) =
+                            buffer_settings::to_dump(view.buffer_config().await?.as_ref());
                         let enable_indexes = match row.get("enable_indexes") {
                             Some(QueryValue::Bool(v)) => *v,
                             _ => bail!("invalid enable_indexes catalogue field"),
@@ -551,7 +535,9 @@ pub(crate) async fn write_live_export(ctx: LiveExport<'_>) -> Result<DumpReport>
                             schema_version: 0,
                             schema: LogicalValue::Null,
                             schema_validator: None,
-                            buffer_ttl_ms: buffer.and_then(|b| b.ttl_ms),
+                            buffer_ttl_ms,
+                            buffer_settings,
+                            retention: view.retention().await?,
                             owner,
                             group,
                             mode,
@@ -709,36 +695,21 @@ pub(crate) async fn write_live_export(ctx: LiveExport<'_>) -> Result<DumpReport>
             }
             SectionKind::Records if !args.schema_only => {
                 for (repo, table) in tables.keys() {
-                    let sort_dir = tempfile::Builder::new()
-                        .prefix("sort-")
-                        .tempdir_in(stage.path())?;
-                    let mut sorter = Sorter::new(sort_dir.path());
-                    let mut rows = reader.records(repo, table).await?;
-                    while let Some(page) = rows.next_page().await? {
-                        checkpoint(cancel).await?;
-                        for (key, value) in page {
-                            let item = PortableItem::Record(RecordItem {
-                                repository: repo.clone(),
-                                table: table.clone(),
-                                raw_key: key.to_vec(),
-                                value: record_value(&value)
-                                    .map_err(|error| error.context(UnsupportedProjectionTag))?,
-                            });
-                            tagged(
-                                sorter.push(key.to_vec(), &item, cancel).await,
-                                "logical-export record spill",
-                            )?
-                        }
-                    }
-                    if let Some(mut sorted) =
-                        tagged(sorter.finish(cancel).await, "logical-export record spill")?
-                    {
-                        while let Some(item) =
-                            tagged(next_item(&mut sorted), "logical-export record spill")?
-                        {
-                            emit(&mut writer, &counter, observer, &item, cancel).await?;
-                        }
-                    }
+                    dump_table_records(
+                        reader,
+                        repo,
+                        table,
+                        &mut writer,
+                        RecordExportArgs {
+                            stage: stage.path(),
+                            counter: &counter,
+                            observer,
+                            cancel,
+                            chunk_records: RECORDS_CHUNK_RECORDS,
+                            chunk_bytes: RECORDS_CHUNK_BYTES,
+                        },
+                    )
+                    .await?;
                 }
             }
             _ => {} // Unsupported families were explicitly refused above.
@@ -796,6 +767,204 @@ async fn emit(
     let bytes = counter.load(Ordering::Relaxed).saturating_sub(before);
     observer.on_export_progress(ExportProgress::ItemWritten { bytes });
     Ok(())
+}
+
+/// Environment of [`dump_table_records`]: stage dir, counter, observer, cancel, chunk bounds.
+pub(super) struct RecordExportArgs<'a> {
+    pub stage: &'a Path,
+    pub counter: &'a ByteCounter,
+    pub observer: &'a dyn ExportObserver,
+    pub cancel: &'a CancellationToken,
+    pub chunk_records: usize,
+    pub chunk_bytes: usize,
+}
+
+/// Parallel chunked record export of one table. The snapshot cursor is
+/// consumed serially — the cursor itself IS the one-snapshot guarantee, and
+/// its contiguous runs are the chunks — and each chunk is handed to a
+/// bounded sorter worker. Completed chunk outputs are consumed PROGRESSIVELY,
+/// in submission order, while the cursor keeps reading: as soon as a
+/// submission returns a finished chunk it is absorbed into a [`ChunkMerger`]
+/// run ladder and its file handles and tempdir are released, so at most
+/// [`RUN_AHEAD_CHUNKS`] chunk workers run ahead of the writer and at most one
+/// completed output is pending at any time. The source cursor order is NOT
+/// canonical (engine API: "cursor order is NOT canonical"), so chunks cannot
+/// be emitted directly; the merger folds them into one strictly
+/// raw-key-ordered run with the spill sorter's duplicate refusal at every
+/// merge, so the emitted record frames are identical to the serial
+/// single-sorter export of the same snapshot, with at most two files open
+/// per merge. Memory stays bounded: each in-flight worker holds one chunk of
+/// at most `chunk_records` rows / `chunk_bytes` projected bytes. Every
+/// failure path joins all remaining workers before returning, and the
+/// merger's staging tempdir is dropped (handles and files closed) on both
+/// success and error.
+pub(super) async fn dump_table_records(
+    reader: &LogicalExport<'_>,
+    repo: &str,
+    table: &str,
+    writer: &mut DumpWriter<CheckedIo<File>>,
+    args: RecordExportArgs<'_>,
+) -> Result<()> {
+    let RecordExportArgs {
+        stage,
+        counter,
+        observer,
+        cancel,
+        chunk_records,
+        chunk_bytes,
+    } = args;
+    let mut rows = reader.records(repo, table).await?;
+    let mut queue = ChunkQueue::new(RUN_AHEAD_CHUNKS);
+    let merge_dir = tempfile::Builder::new()
+        .prefix("chunk-merge-")
+        .tempdir_in(stage)?;
+    let mut merger = ChunkMerger::new(merge_dir.path());
+    let mut pending: Vec<(Vec<u8>, PortableItem)> = Vec::new();
+    let mut pending_bytes = 0usize;
+    let mut failure: Option<Error> = None;
+    let mut eof = false;
+    // Rows already fetched but not yet consumed. A chunk boundary (`flush`)
+    // only submits the pending chunk; the rest of the current page stays
+    // buffered here and is consumed before the next page is fetched, so no
+    // snapshot row is ever dropped.
+    let mut page: std::vec::IntoIter<(bytes::Bytes, QueryValue)> = Vec::new().into_iter();
+    while !eof {
+        let mut flush = false;
+        if failure.is_none() {
+            loop {
+                let row = match page.next() {
+                    Some(row) => Some(row),
+                    None => match rows.next_page().await {
+                        Ok(Some(fetched)) => {
+                            page = fetched.into_iter();
+                            page.next()
+                        }
+                        Ok(None) => {
+                            eof = true;
+                            None
+                        }
+                        Err(error) => {
+                            failure =
+                                Some(Error::new(error).context("logical-export record cursor"));
+                            eof = true;
+                            None
+                        }
+                    },
+                };
+                let Some((key, value)) = row else {
+                    break;
+                };
+                if failure.is_none() {
+                    if let Err(error) = checkpoint(cancel).await {
+                        failure = Some(error.context("logical-export checkpoint"));
+                    }
+                }
+                let projected = if failure.is_none() {
+                    match record_value(&value) {
+                        Ok(value) => Some(value),
+                        Err(error) => {
+                            failure = Some(error.context(UnsupportedProjectionTag));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if failure.is_some() {
+                    eof = true;
+                    pending.clear();
+                    pending_bytes = 0;
+                    break;
+                }
+                pending_bytes += key.len() + query_value_bytes(&value);
+                let item = PortableItem::Record(RecordItem {
+                    repository: repo.to_owned(),
+                    table: table.to_owned(),
+                    raw_key: key.to_vec(),
+                    value: projected.expect("projected value present"),
+                });
+                pending.push((key.to_vec(), item));
+                flush = pending.len() >= chunk_records || pending_bytes >= chunk_bytes;
+                if flush {
+                    break;
+                }
+            }
+        } else {
+            eof = true;
+        }
+        if flush || (eof && !pending.is_empty()) {
+            let chunk = std::mem::take(&mut pending);
+            pending_bytes = 0;
+            if failure.is_none() {
+                match queue
+                    .submit(|| spawn_chunk_sorter(stage.to_path_buf(), chunk, cancel.clone()))
+                    .await
+                {
+                    // A completed chunk from the worker the submission
+                    // displaced: absorb it now, progressively, while the
+                    // cursor keeps reading.
+                    Ok(Some(sorted)) => {
+                        if let Err(error) = merger.absorb(sorted, cancel).await {
+                            failure.get_or_insert(error.context("logical-export chunk merge"));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(failure) = failure {
+        // Join every in-flight chunk worker before returning so none of them
+        // writes into the stage after the caller discarded it.
+        queue.discard().await;
+        return Err(failure);
+    }
+    // Drain the remaining workers in submission order, absorbing each chunk
+    // as it completes. `pop` joins every remaining worker before surfacing a
+    // failure.
+    loop {
+        match queue.pop().await {
+            Ok(Some(sorted)) => {
+                if let Err(error) = merger.absorb(sorted, cancel).await {
+                    queue.discard().await;
+                    return Err(error.context("logical-export chunk merge"));
+                }
+            }
+            Ok(None) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    if let Err(error) = checkpoint(cancel).await {
+        return Err(error.context("logical-export checkpoint"));
+    }
+    // Stream the single merged run out to the container writer.
+    if let Some(mut file) = merger.finish(cancel).await? {
+        while let Some(item) = next_item(&mut file)? {
+            checkpoint(cancel).await?;
+            emit(writer, counter, observer, &item, cancel).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Rough projected byte size of a record value, used only to bound a chunk's
+/// memory before its canonical encoding happens inside the sorter worker.
+fn query_value_bytes(value: &QueryValue) -> usize {
+    match value {
+        QueryValue::Null | QueryValue::Bool(_) => 1,
+        QueryValue::Int(_) | QueryValue::F64(_) => 8,
+        QueryValue::Str(text) => text.len(),
+        QueryValue::Bin(bytes) => bytes.len(),
+        QueryValue::List(items) => items.iter().map(query_value_bytes).sum(),
+        QueryValue::Map(fields) => fields
+            .iter()
+            .map(|(key, value)| key.len() + query_value_bytes(value))
+            .sum(),
+        _ => 16,
+    }
 }
 
 fn charge(item: &PortableItem, total: &mut usize) -> Result<()> {

@@ -4,13 +4,14 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const hmac = require('../helpers/hmac');
-const { ddl, createApiToken } = require('@shamir/client');
+const tsClient = require('@shamir/client');
+const { ddl } = tsClient;
 const vectorsPath = path.resolve(__dirname, '../../../crates/query/shamir-query-types/test-vectors/admin_hmac_v2.json');
 const vectors = JSON.parse(fs.readFileSync(vectorsPath, 'utf8'));
 
 module.exports = async function ({ test, assertEq }) {
   test('rv_query_types_f1dc8e9a verifies all HMAC known-answer vectors and TS builder', () => {
-    assertEq(vectors.vectors.length, 35, 'fixture contains all 35 operations');
+    assertEq(vectors.vectors.length, 32, 'fixture contains all 32 operations');
     assert(/^[0-9a-f]{64}$/.test(vectors.session_id_hex), 'session id is valid 32-byte hex');
     const sessionId = Buffer.from(vectors.session_id_hex, 'hex');
     assertEq(sessionId.length, 32, 'session id length');
@@ -37,19 +38,6 @@ module.exports = async function ({ test, assertEq }) {
     );
     assertEq(tsBuiltOp.hmac, vector.tag_hex, 'TS builder canonicalization and helper signing match fixture tag');
 
-    const tokenVector = vectors.vectors.find((v) => v.op === 'create_api_token');
-    assert(tokenVector, 'create_api_token fixture vector exists');
-    const tokenOp = createApiToken(
-      { hmacTagHex: (bytes) => hmac.sign(clientForVector, Buffer.from(bytes)) },
-      {
-        label: tokenVector.fields.label,
-        ttl_secs: BigInt(tokenVector.fields.ttl_secs),
-        mode: tokenVector.fields.mode,
-        channels: tokenVector.fields.channels,
-        databases: [...tokenVector.fields.databases],
-        for_user: tokenVector.fields.for_user,
-      },
-    );
-    assertEq(tokenOp.hmac, tokenVector.tag_hex, 'createApiToken signs vector 0020 with the helper signer');
+    assertEq(tsClient.createApiToken, undefined, 'removed createApiToken builder is not exported');
   });
 };

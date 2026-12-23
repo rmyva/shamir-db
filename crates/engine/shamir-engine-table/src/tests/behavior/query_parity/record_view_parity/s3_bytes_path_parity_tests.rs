@@ -8,23 +8,23 @@
 //! independently computes the same result via `InnerValue` (the old tree path),
 //! and asserts the outputs match after normalising `execution_time_us`.
 
-use std::sync::Arc;
-
-use shamir_funclib::scalar_resolver::ScalarResolver;
-use shamir_query_types::filter::{FieldPath, Filter, FilterValue};
-use shamir_query_types::read::select::Select;
-use shamir_query_types::read::{OrderBy, Pagination, ReadQuery};
-use shamir_storage::storage_in_memory::InMemoryStore;
-use shamir_storage::types::Store;
-use shamir_types::types::common::new_map;
-use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::InnerValue;
-
+use crate::support::test_seams::test_support::filter_field_target::field_target;
 use crate::TableManager;
 use shamir_engine_query::query::filter::eval::compile_filter;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::read::exec::SelectProjection;
 use shamir_engine_query::query::read::{QueryRecord, QueryResult};
+use shamir_funclib::scalar_resolver::ScalarResolver;
+use shamir_query_types::filter::{Filter, FilterValue};
+use shamir_query_types::read::select::Select;
+use shamir_query_types::read::{OrderBy, OutputSlot, Pagination, ReadQuery};
+use shamir_query_types::write::DVal;
+use shamir_storage::storage_in_memory::InMemoryStore;
+use shamir_storage::types::Store;
+use shamir_types::types::common::new_map;
+use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::InnerValue;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -216,11 +216,15 @@ async fn s3_parity_select_all() {
 async fn s3_parity_select_fields_with_filter() {
     let tbl = make_table().await;
     seed_dataset(&tbl).await;
+    let interner = tbl.interner().get().await.unwrap();
 
     let query = ReadQuery::new("s3")
-        .select(Select::fields(["name", "age"]))
+        .select(Select::fields([
+            field_target(interner, "name"),
+            field_target(interner, "age"),
+        ]))
         .filter(Filter::Eq {
-            field: FieldPath::from(vec!["city".into()]),
+            field: field_target(interner, "city"),
             value: FilterValue::String("NYC".into()),
         });
 
@@ -240,11 +244,12 @@ async fn s3_parity_select_fields_with_filter() {
 async fn s3_parity_distinct() {
     let tbl = make_table().await;
     seed_dataset(&tbl).await;
+    let interner = tbl.interner().get().await.unwrap();
 
     let query = ReadQuery::new("s3").select(Select {
         items: vec![shamir_query_types::read::SelectItem::Field {
-            path: vec!["city".into()],
-            alias: None,
+            path: field_target(interner, "city"),
+            alias: shamir_query_types::read::OutputSlot(0),
         }],
         distinct: true,
     });
@@ -254,15 +259,16 @@ async fn s3_parity_distinct() {
     // result directly (like the pagination / order_by cases): exactly the
     // 3 distinct cities {LA, NYC, SF}.
     assert_eq!(live.records.len(), 3);
+    let slot = OutputSlot(0);
     let mut cities: Vec<String> = live
         .records
         .iter()
-        .filter_map(|r| {
-            let qv = r.as_value();
-            match &qv["city"] {
-                shamir_types::types::value::QueryValue::Str(s) => Some(s.clone()),
-                _ => None,
-            }
+        .map(|r| match r {
+            QueryRecord::Projection(slots, _) => match slots.get(&slot) {
+                Some(DVal::String(s)) => s.clone(),
+                other => panic!("city at output slot {slot:?} must be a string, got {other:?}"),
+            },
+            other => panic!("expected a slot-keyed Projection row, got {other:?}"),
         })
         .collect();
     cities.sort();
@@ -300,8 +306,9 @@ async fn s3_parity_pagination() {
 async fn s3_parity_order_by() {
     let tbl = make_table().await;
     seed_dataset(&tbl).await;
+    let interner = tbl.interner().get().await.unwrap();
 
-    let query = ReadQuery::new("s3").order_by(OrderBy::asc("age"));
+    let query = ReadQuery::new("s3").order_by(OrderBy::asc(field_target(interner, "age")));
 
     let live = run_live(&tbl, &query).await;
     // Verify ordering: ages should be 25, 28, 30, 35, 40.
@@ -325,14 +332,18 @@ async fn s3_parity_order_by() {
 async fn s3_parity_filter_order_limit() {
     let tbl = make_table().await;
     seed_dataset(&tbl).await;
+    let interner = tbl.interner().get().await.unwrap();
 
     let query = ReadQuery::new("s3")
-        .select(Select::fields(["name", "age"]))
+        .select(Select::fields([
+            field_target(interner, "name"),
+            field_target(interner, "age"),
+        ]))
         .filter(Filter::Gte {
-            field: FieldPath::from(vec!["age".into()]),
+            field: field_target(interner, "age"),
             value: FilterValue::Int(28),
         })
-        .order_by(OrderBy::desc("age"))
+        .order_by(OrderBy::desc(field_target(interner, "age")))
         .pagination(Pagination::LimitOffset {
             limit: Some(2),
             offset: 0,

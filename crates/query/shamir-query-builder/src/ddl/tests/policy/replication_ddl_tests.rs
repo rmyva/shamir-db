@@ -307,3 +307,21 @@ fn replication_status_basic() {
     assert!(op.is_admin());
     let _ = roundtrip(&op);
 }
+
+#[test]
+fn journal_hold_ops_basic() {
+    let list = ddl::list_journal_holds("main");
+    assert!(matches!(&list, BatchOp::ListJournalHolds(op) if op.list_journal_holds == "main"));
+    let cancel = ddl::cancel_journal_hold("main", "id-1");
+    assert!(matches!(
+        &cancel,
+        BatchOp::CancelJournalHold(op)
+            if op.repo == "main" && op.cancel_journal_hold == "id-1"
+    ));
+    // Operator state, not a data write: a follower serves them itself.
+    for op in [list, cancel] {
+        assert!(!op.is_write());
+        assert!(op.is_admin());
+        let _ = roundtrip(&op);
+    }
+}

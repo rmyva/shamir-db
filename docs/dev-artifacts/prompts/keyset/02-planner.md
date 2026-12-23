@@ -1,4 +1,4 @@
-IMPLEMENTATION TASK (TDD, engine). Do NOT commit, do NOT push. Tests ONLY via ./scripts/test.sh (raw `cargo test` is blocked by a perimeter guard). Use CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench only for benches (not needed here).
+IMPLEMENTATION TASK (TDD, engine). Do NOT commit, do NOT push. Tests ONLY via ./scripts/test.sh (raw `cargo test` is blocked by a perimeter guard). Use CARGO_TARGET_DIR=$DEV\.cargo-target-bench only for benches (not needed here).
 
 Goal: make the engine HONOUR the keyset (`Pagination::After`) DTO added in the previous task — a sorted-index SEEK from a key, instead of offset pagination. Single-column ORDER BY MVP.
 

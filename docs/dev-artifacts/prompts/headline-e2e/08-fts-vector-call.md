@@ -35,7 +35,7 @@ call() через сервер. grep по `__tests__/*.ts` на createIndex(fts)
 
 ## Сервер (важно — из прошлой сессии)
 - Сборка: `cargo build --release -p shamir-server`. Бинарь окажется в
-  `CARGO_TARGET_DIR` (профиль шелла ставит `D:\dev\rust\.cargo-target`), т.е.
+  `CARGO_TARGET_DIR` (профиль шелла ставит `$DEV\.cargo-target`), т.е.
   `.cargo-target/release/shamir-server.exe`. harness (`serverBinPath()`) берёт
   его первым. Сборка release ~15-20 мин — наберись терпения, не прерывай.
 - createIndex signature = `createIndex(name, table, [['field']], opts)`.

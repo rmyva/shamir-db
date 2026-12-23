@@ -1,54 +1,52 @@
 //! [`BatchOp`] — the dispatch enum for all supported batch operations.
 
-use serde::de::{Deserializer, Error as DeError, MapAccess, Visitor};
+use serde::de::{Deserializer, Error as DeError, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
-use shamir_types::types::common::TMap;
-use shamir_types::types::value::{QueryValue, Value};
+use std::fmt;
 
 use crate::admin::types::schema_migration::SchemaMigrationAdminOp;
 use crate::admin::{
     AccessTreeOp, AddGroupMemberOp, AddSchemaRuleOp, AlterBufferConfigOp, AlterFunctionOp,
     AlterRepoOp, AlterSubscriptionOp, BackupStatusOp, BindValidatorOp, CancelBackupOp,
-    CancelExportOp, ChangesSinceOp, CheckFunctionOp, ChgrpOp, ChmodOp, ChownOp, CommitMigrationOp,
-    CreateDbOp, CreateFunctionFolderOp, CreateFunctionOp, CreateGroupOp, CreateIndexOp,
-    CreatePublicationOp, CreateReplicationProfileOp, CreateRepoOp, CreateSubscriptionOp,
-    CreateTableOp, CreateValidatorOp, DescribeFunctionOp, DescribeRepoOp, DescribeTableOp,
-    DropDbOp, DropFunctionOp, DropGroupOp, DropIndexOp, DropPublicationOp,
+    CancelExportOp, CancelJournalHoldOp, ChangesSinceOp, CheckFunctionOp, ChgrpOp, ChmodOp,
+    ChownOp, CommitMigrationOp, CreateDbOp, CreateFunctionFolderOp, CreateFunctionOp,
+    CreateGroupOp, CreateIndexOp, CreatePublicationOp, CreateReplicationProfileOp, CreateRepoOp,
+    CreateSubscriptionOp, CreateTableOp, CreateValidatorOp, DescribeFunctionOp, DescribeRepoOp,
+    DescribeTableOp, DropDbOp, DropFunctionOp, DropGroupOp, DropIndexOp, DropPublicationOp,
     DropReplicationProfileOp, DropRepoOp, DropSubscriptionOp, DropTableOp, DropValidatorOp,
     ExportFunctionOp, ExportStatusOp, GetBufferConfigOp, GetTableSchemaOp, InternerDumpOp,
-    InternerTouchOp, ListActivityReq, ListOp, ListPublicationsOp, ListShapeStatsReq,
-    ListSubscriptionsOp, ListValidatorsOp, MigrationStatusOp, PurgeHistoryOp, RemoveGroupMemberOp,
-    RemoveSchemaRuleOp, RenameDbOp, RenameFunctionFolderOp, RenameFunctionOp, RenameGroupOp,
-    RenameIndexOp, RenameRepoOp, RenameTableOp, RenameValidatorOp, ReplicationStatusOp,
-    RequestExecId, ResetShapeStatsReq, RollbackMigrationOp, SetBufferConfigOp, SetRetentionOp,
-    SetTableSchemaOp, StartBackupOp, StartExportOp, StartMigrationOp, UnbindValidatorOp,
+    InternerTouchOp, ListActivityReq, ListJournalHoldsOp, ListOp, ListPublicationsOp,
+    ListShapeStatsReq, ListSubscriptionsOp, ListValidatorsOp, MigrationStatusOp, PurgeHistoryOp,
+    RemoveGroupMemberOp, RemoveSchemaRuleOp, RenameDbOp, RenameFunctionFolderOp, RenameFunctionOp,
+    RenameGroupOp, RenameIndexOp, RenameRepoOp, RenameTableOp, RenameValidatorOp,
+    ReplicationStatusOp, RequestExecId, ResetShapeStatsReq, RollbackMigrationOp, SetBufferConfigOp,
+    SetRetentionOp, SetTableSchemaOp, StartBackupOp, StartExportOp, StartMigrationOp,
+    UnbindValidatorOp,
 };
 use crate::auth::{CreateUserOp, DropUserOp, GrantRoleOp, RevokeRoleOp};
 use crate::call::CallOp;
+use crate::read::filter::filter_enum::numeric_serde::{
+    next_numeric_value, NumericKeys, NumericValue,
+};
 use crate::read::ReadQuery;
 use crate::subscribe::{SubscribeOp, UnsubscribeOp};
+use crate::wire::codec::entry::{context_member, context_member_error};
+use crate::wire::codec::external_enum::{
+    EXTERNAL_ENUM_INVALID_IDENTIFIER, EXTERNAL_ENUM_INVALID_SHAPE, EXTERNAL_ENUM_MULTIPLE_ENTRIES,
+};
 use crate::wire::CursorId;
 use crate::write::{DeleteOp, InsertOp, SetOp, UpdateOp};
 
-use super::op_kind::{op_kind, OpKind};
-use super::query_value_deserializer::QueryValueDeserializer;
-
+use crate::batch::depth_guard::BatchOpDepthGuard;
 use crate::batch::for_each_op::ForEachOp;
-use crate::batch::req::options::assert_nested_batch_caps;
 use crate::batch::sub_batch_op::SubBatchOp;
 
 /// Batch operation - can be a read or a write operation.
 ///
-/// Untrusted request bytes must pass `validate_request_alias_caps` before typed
-/// decoding: nested batch aliases may collapse while buffering into QueryValue.
-///
-/// Detected by unique key in the wire map:
-/// - `from` → Read
-/// - `insert_into` → Insert
-/// - `update` → Update (has `set` field too, but `update` is the discriminator)
-/// - `set` (without `update`) → Set (upsert)
-/// - `delete_from` → Delete
+/// Untrusted request bytes are accepted only through the numeric wire
+/// grammar (field-id-wire §§3/§14): each variant is a one-entry map
+/// `{unsigned id: payload}` and named keys are refused statically.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)] // dispatch enum: rarely on the stack; boxing cascades through the engine
 pub enum BatchOp {
@@ -240,459 +238,359 @@ pub enum BatchOp {
     /// server handler (`ActivityView` + `Manage`), so `required_access`
     /// returns `None`. The server answers with `DbResponse::ShapeStatsReset`.
     ResetShapeStats(ResetShapeStatsReq),
+    /// The journal holds of one repository of the request's database
+    /// (read-only, superuser).
+    ListJournalHolds(ListJournalHoldsOp),
+    /// Cancel a journal hold (superuser; audited). Node-local operator state,
+    /// like the other cancellations: not a data write.
+    CancelJournalHold(CancelJournalHoldOp),
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CancelRequestWire {
-    cancel_request: RequestExecId,
+/// Numeric-only payload writer for [`BatchOp`] serialize arms: the default
+/// wraps the payload in [`NumericValue`]; `@ raw` / `@ foreach` / `@ subscribe`
+/// instead delegate to the payload's own numeric serializer (recursion
+/// adapters are omitted on cycle edges).
+macro_rules! serialize_numeric_batch_op_payload {
+    ($serializer:ident, $id:literal, $value:ident @ raw) => {
+        encode_batch_op_entry($serializer, $id, $value)
+    };
+    ($serializer:ident, $id:literal, $value:ident @ foreach) => {
+        encode_batch_op_entry(
+            $serializer,
+            $id,
+            &crate::batch::for_each_op::ForEachOpWire($value),
+        )
+    };
+    ($serializer:ident, $id:literal, $value:ident @ subscribe) => {
+        encode_batch_op_entry(
+            $serializer,
+            $id,
+            &crate::subscribe::subscribe_op::SubscribeOpWire($value),
+        )
+    };
+    ($serializer:ident, $id:literal, $value:ident) => {
+        encode_batch_op_entry($serializer, $id, &NumericValue($value))
+    };
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CancelTxWire {
-    cancel_tx: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CancelCursorAdminWire {
-    cancel_cursor_admin: CursorId,
-}
-
-impl Serialize for BatchOp {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            BatchOp::Read(q) => q.serialize(serializer),
-            BatchOp::Insert(i) => i.serialize(serializer),
-            BatchOp::Update(u) => u.serialize(serializer),
-            BatchOp::Set(s) => s.serialize(serializer),
-            BatchOp::Delete(d) => d.serialize(serializer),
-            BatchOp::CreateDb(op) => op.serialize(serializer),
-            BatchOp::DropDb(op) => op.serialize(serializer),
-            BatchOp::CreateRepo(op) => op.serialize(serializer),
-            BatchOp::DropRepo(op) => op.serialize(serializer),
-            BatchOp::RenameRepo(op) => op.serialize(serializer),
-            BatchOp::AlterRepo(op) => op.serialize(serializer),
-            BatchOp::RenameDb(op) => op.serialize(serializer),
-            BatchOp::CreateTable(op) => op.serialize(serializer),
-            BatchOp::DropTable(op) => op.serialize(serializer),
-            BatchOp::RenameTable(op) => op.serialize(serializer),
-            BatchOp::CreateIndex(op) => op.serialize(serializer),
-            BatchOp::DropIndex(op) => op.serialize(serializer),
-            BatchOp::RenameIndex(op) => op.serialize(serializer),
-            BatchOp::SetBufferConfig(op) => op.serialize(serializer),
-            BatchOp::GetBufferConfig(op) => op.serialize(serializer),
-            BatchOp::AlterBufferConfig(op) => op.serialize(serializer),
-            BatchOp::List(op) => op.serialize(serializer),
-            BatchOp::StartMigration(op) => op.serialize(serializer),
-            BatchOp::CommitMigration(op) => op.serialize(serializer),
-            BatchOp::RollbackMigration(op) => op.serialize(serializer),
-            BatchOp::MigrationStatus(op) => op.serialize(serializer),
-            BatchOp::CreateUser(op) => op.serialize(serializer),
-            BatchOp::DropUser(op) => op.serialize(serializer),
-            BatchOp::GrantRole(op) => op.serialize(serializer),
-            BatchOp::RevokeRole(op) => op.serialize(serializer),
-            BatchOp::Chmod(op) => op.serialize(serializer),
-            BatchOp::Chown(op) => op.serialize(serializer),
-            BatchOp::Chgrp(op) => op.serialize(serializer),
-            BatchOp::CreateGroup(op) => op.serialize(serializer),
-            BatchOp::DropGroup(op) => op.serialize(serializer),
-            BatchOp::RenameGroup(op) => op.serialize(serializer),
-            BatchOp::AddGroupMember(op) => op.serialize(serializer),
-            BatchOp::RemoveGroupMember(op) => op.serialize(serializer),
-            BatchOp::AccessTree(op) => op.serialize(serializer),
-            BatchOp::CreateFunction(op) => op.serialize(serializer),
-            BatchOp::DropFunction(op) => op.serialize(serializer),
-            BatchOp::RenameFunction(op) => op.serialize(serializer),
-            BatchOp::DescribeFunction(op) => op.serialize(serializer),
-            BatchOp::ExportFunction(op) => op.serialize(serializer),
-            BatchOp::CheckFunction(op) => op.serialize(serializer),
-            BatchOp::AlterFunction(op) => op.serialize(serializer),
-            BatchOp::CreateValidator(op) => op.serialize(serializer),
-            BatchOp::DropValidator(op) => op.serialize(serializer),
-            BatchOp::RenameValidator(op) => op.serialize(serializer),
-            BatchOp::BindValidator(op) => op.serialize(serializer),
-            BatchOp::UnbindValidator(op) => op.serialize(serializer),
-            BatchOp::ListValidators(op) => op.serialize(serializer),
-            BatchOp::SetTableSchema(op) => op.serialize(serializer),
-            BatchOp::AddSchemaRule(op) => op.serialize(serializer),
-            BatchOp::RemoveSchemaRule(op) => op.serialize(serializer),
-            BatchOp::GetTableSchema(op) => op.serialize(serializer),
-            BatchOp::DescribeTable(op) => op.serialize(serializer),
-            BatchOp::DescribeRepo(op) => op.serialize(serializer),
-            BatchOp::CreateFunctionFolder(op) => op.serialize(serializer),
-            BatchOp::RenameFunctionFolder(op) => op.serialize(serializer),
-            BatchOp::InternerDump(op) => op.serialize(serializer),
-            BatchOp::InternerTouch(op) => op.serialize(serializer),
-            BatchOp::PurgeHistory(op) => op.serialize(serializer),
-            BatchOp::SetRetention(op) => op.serialize(serializer),
-            BatchOp::ChangesSince(op) => op.serialize(serializer),
-            BatchOp::Call(op) => op.serialize(serializer),
-            BatchOp::Batch(op) => op.serialize(serializer),
-            BatchOp::ForEach(op) => op.serialize(serializer),
-            BatchOp::Subscribe(op) => op.serialize(serializer),
-            BatchOp::Unsubscribe(op) => op.serialize(serializer),
-            BatchOp::CreateReplicationProfile(op) => op.serialize(serializer),
-            BatchOp::DropReplicationProfile(op) => op.serialize(serializer),
-            BatchOp::CreatePublication(op) => op.serialize(serializer),
-            BatchOp::DropPublication(op) => op.serialize(serializer),
-            BatchOp::CreateSubscription(op) => op.serialize(serializer),
-            BatchOp::DropSubscription(op) => op.serialize(serializer),
-            BatchOp::AlterSubscription(op) => op.serialize(serializer),
-            BatchOp::ListPublications(op) => op.serialize(serializer),
-            BatchOp::ListSubscriptions(op) => op.serialize(serializer),
-            BatchOp::ReplicationStatus(op) => op.serialize(serializer),
-            BatchOp::ApplicationSchema(op) => match op {
-                SchemaMigrationAdminOp::ApplicationSchemaStatus(request) => {
-                    serialize_application_schema(serializer, "application_schema_status", request)
-                }
-                SchemaMigrationAdminOp::ApplicationSchemaPlan(request) => {
-                    serialize_application_schema(serializer, "application_schema_plan", request)
-                }
-                SchemaMigrationAdminOp::ApplyApplicationSchemaMigration(request) => {
-                    serialize_application_schema(
-                        serializer,
-                        "apply_application_schema_migration",
-                        request,
-                    )
-                }
-            },
-            BatchOp::StartBackup(op) => op.serialize(serializer),
-            BatchOp::BackupStatus(op) => op.serialize(serializer),
-            BatchOp::CancelBackup(op) => op.serialize(serializer),
-            BatchOp::ListActivity(op) => op.serialize(serializer),
-            BatchOp::StartExport(op) => op.serialize(serializer),
-            BatchOp::ExportStatus(op) => op.serialize(serializer),
-            BatchOp::CancelExport(op) => op.serialize(serializer),
-            BatchOp::ListShapeStats(op) => op.serialize(serializer),
-            BatchOp::ResetShapeStats(op) => op.serialize(serializer),
-            BatchOp::CancelRequest(id) => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("cancel_request", id)?;
-                map.end()
-            }
-            BatchOp::CancelTx(handle) => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("cancel_tx", handle)?;
-                map.end()
-            }
-            BatchOp::CancelCursorAdmin(id) => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("cancel_cursor_admin", id)?;
-                map.end()
-            }
-        }
-    }
-}
-impl<'de> Deserialize<'de> for BatchOp {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct OpVisitor;
-        impl<'de> Visitor<'de> for OpVisitor {
-            type Value = BatchOp;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a map carrying exactly one batch operation")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<BatchOp, A::Error> {
-                let mut qv_map = TMap::default();
-                while let Some((key, value)) = map.next_entry::<String, QueryValue>()? {
-                    // The typed single-key cancel ops must not let a repeated
-                    // discriminator be overwritten before their wire struct
-                    // (and its `deny_unknown_fields`) ever sees the map.
-                    if qv_map.contains_key(&key) {
-                        match key.as_str() {
-                            "cancel_request" => {
-                                return Err(DeError::duplicate_field("cancel_request"))
-                            }
-                            "cancel_tx" => return Err(DeError::duplicate_field("cancel_tx")),
-                            "cancel_cursor_admin" => {
-                                return Err(DeError::duplicate_field("cancel_cursor_admin"))
-                            }
-                            "list_shape_stats" => {
-                                return Err(DeError::duplicate_field("list_shape_stats"))
-                            }
-                            "reset_shape_stats" => {
-                                return Err(DeError::duplicate_field("reset_shape_stats"))
-                            }
-                            _ => {}
-                        }
-                    }
-                    qv_map.insert(key, value);
-                }
-                let qv = QueryValue::Map(qv_map);
-                assert_nested_batch_caps(&qv).map_err(DeError::custom)?;
-                let Value::Map(m) = &qv else {
-                    return Err(DeError::custom("BatchOp must be a map"));
-                };
-                let mut selected = None;
-                for kind in m.keys().filter_map(|key| op_kind(key)) {
-                    selected = Some(match (selected, kind) {
-                        (None, kind) => kind,
-                        (Some(OpKind::Update), OpKind::Set)
-                        | (Some(OpKind::Set), OpKind::Update) => OpKind::Update,
-                        _ => return Err(DeError::custom("ambiguous BatchOp discriminators")),
-                    });
-                }
-                let kind = selected.ok_or_else(|| DeError::custom("Unknown operation type"))?;
-                let qv = if kind == OpKind::ApplicationSchema {
-                    strip_application_schema_marker(qv)
-                } else {
-                    qv
-                };
-                let value = QueryValueDeserializer(qv);
-                match kind {
-                    OpKind::Read => ReadQuery::deserialize(value).map(BatchOp::Read),
-                    OpKind::Insert => InsertOp::deserialize(value).map(BatchOp::Insert),
-                    OpKind::Update => UpdateOp::deserialize(value).map(BatchOp::Update),
-                    OpKind::Delete => DeleteOp::deserialize(value).map(BatchOp::Delete),
-                    OpKind::CreateDb => CreateDbOp::deserialize(value).map(BatchOp::CreateDb),
-                    OpKind::DropDb => DropDbOp::deserialize(value).map(BatchOp::DropDb),
-                    OpKind::CreateRepo => CreateRepoOp::deserialize(value).map(BatchOp::CreateRepo),
-                    OpKind::DropRepo => DropRepoOp::deserialize(value).map(BatchOp::DropRepo),
-                    OpKind::RenameRepo => RenameRepoOp::deserialize(value).map(BatchOp::RenameRepo),
-                    OpKind::AlterRepo => AlterRepoOp::deserialize(value).map(BatchOp::AlterRepo),
-                    OpKind::RenameDb => RenameDbOp::deserialize(value).map(BatchOp::RenameDb),
-                    OpKind::CreateTable => {
-                        CreateTableOp::deserialize(value).map(BatchOp::CreateTable)
-                    }
-                    OpKind::DropTable => DropTableOp::deserialize(value).map(BatchOp::DropTable),
-                    OpKind::RenameTable => {
-                        RenameTableOp::deserialize(value).map(BatchOp::RenameTable)
-                    }
-                    OpKind::CreateIndex => {
-                        CreateIndexOp::deserialize(value).map(BatchOp::CreateIndex)
-                    }
-                    OpKind::DropIndex => DropIndexOp::deserialize(value).map(BatchOp::DropIndex),
-                    OpKind::RenameIndex => {
-                        RenameIndexOp::deserialize(value).map(BatchOp::RenameIndex)
-                    }
-                    OpKind::SetBufferConfig => {
-                        SetBufferConfigOp::deserialize(value).map(BatchOp::SetBufferConfig)
-                    }
-                    OpKind::GetBufferConfig => {
-                        GetBufferConfigOp::deserialize(value).map(BatchOp::GetBufferConfig)
-                    }
-                    OpKind::AlterBufferConfig => {
-                        AlterBufferConfigOp::deserialize(value).map(BatchOp::AlterBufferConfig)
-                    }
-                    OpKind::StartMigration => {
-                        StartMigrationOp::deserialize(value).map(BatchOp::StartMigration)
-                    }
-                    OpKind::CommitMigration => {
-                        CommitMigrationOp::deserialize(value).map(BatchOp::CommitMigration)
-                    }
-                    OpKind::RollbackMigration => {
-                        RollbackMigrationOp::deserialize(value).map(BatchOp::RollbackMigration)
-                    }
-                    OpKind::MigrationStatus => {
-                        MigrationStatusOp::deserialize(value).map(BatchOp::MigrationStatus)
-                    }
-                    OpKind::CreateUser => CreateUserOp::deserialize(value).map(BatchOp::CreateUser),
-                    OpKind::DropUser => DropUserOp::deserialize(value).map(BatchOp::DropUser),
-                    OpKind::GrantRole => GrantRoleOp::deserialize(value).map(BatchOp::GrantRole),
-                    OpKind::RevokeRole => RevokeRoleOp::deserialize(value).map(BatchOp::RevokeRole),
-                    OpKind::List => ListOp::deserialize(value).map(BatchOp::List),
-                    OpKind::Chmod => ChmodOp::deserialize(value).map(BatchOp::Chmod),
-                    OpKind::Chown => ChownOp::deserialize(value).map(BatchOp::Chown),
-                    OpKind::Chgrp => ChgrpOp::deserialize(value).map(BatchOp::Chgrp),
-                    OpKind::CreateGroup => {
-                        CreateGroupOp::deserialize(value).map(BatchOp::CreateGroup)
-                    }
-                    OpKind::DropGroup => DropGroupOp::deserialize(value).map(BatchOp::DropGroup),
-                    OpKind::RenameGroup => {
-                        RenameGroupOp::deserialize(value).map(BatchOp::RenameGroup)
-                    }
-                    OpKind::AddGroupMember => {
-                        AddGroupMemberOp::deserialize(value).map(BatchOp::AddGroupMember)
-                    }
-                    OpKind::RemoveGroupMember => {
-                        RemoveGroupMemberOp::deserialize(value).map(BatchOp::RemoveGroupMember)
-                    }
-                    OpKind::AccessTree => AccessTreeOp::deserialize(value).map(BatchOp::AccessTree),
-                    OpKind::CreateFunction => {
-                        CreateFunctionOp::deserialize(value).map(BatchOp::CreateFunction)
-                    }
-                    OpKind::DropFunction => {
-                        DropFunctionOp::deserialize(value).map(BatchOp::DropFunction)
-                    }
-                    OpKind::RenameFunction => {
-                        RenameFunctionOp::deserialize(value).map(BatchOp::RenameFunction)
-                    }
-                    OpKind::DescribeFunction => {
-                        DescribeFunctionOp::deserialize(value).map(BatchOp::DescribeFunction)
-                    }
-                    OpKind::ExportFunction => {
-                        ExportFunctionOp::deserialize(value).map(BatchOp::ExportFunction)
-                    }
-                    OpKind::CheckFunction => {
-                        CheckFunctionOp::deserialize(value).map(BatchOp::CheckFunction)
-                    }
-                    OpKind::AlterFunction => {
-                        AlterFunctionOp::deserialize(value).map(BatchOp::AlterFunction)
-                    }
-                    OpKind::CreateValidator => {
-                        CreateValidatorOp::deserialize(value).map(BatchOp::CreateValidator)
-                    }
-                    OpKind::DropValidator => {
-                        DropValidatorOp::deserialize(value).map(BatchOp::DropValidator)
-                    }
-                    OpKind::RenameValidator => {
-                        RenameValidatorOp::deserialize(value).map(BatchOp::RenameValidator)
-                    }
-                    OpKind::BindValidator => {
-                        BindValidatorOp::deserialize(value).map(BatchOp::BindValidator)
-                    }
-                    OpKind::UnbindValidator => {
-                        UnbindValidatorOp::deserialize(value).map(BatchOp::UnbindValidator)
-                    }
-                    OpKind::ListValidators => {
-                        ListValidatorsOp::deserialize(value).map(BatchOp::ListValidators)
-                    }
-                    OpKind::SetTableSchema => {
-                        SetTableSchemaOp::deserialize(value).map(BatchOp::SetTableSchema)
-                    }
-                    OpKind::AddSchemaRule => {
-                        AddSchemaRuleOp::deserialize(value).map(BatchOp::AddSchemaRule)
-                    }
-                    OpKind::RemoveSchemaRule => {
-                        RemoveSchemaRuleOp::deserialize(value).map(BatchOp::RemoveSchemaRule)
-                    }
-                    OpKind::GetTableSchema => {
-                        GetTableSchemaOp::deserialize(value).map(BatchOp::GetTableSchema)
-                    }
-                    OpKind::DescribeTable => {
-                        DescribeTableOp::deserialize(value).map(BatchOp::DescribeTable)
-                    }
-                    OpKind::DescribeRepo => {
-                        DescribeRepoOp::deserialize(value).map(BatchOp::DescribeRepo)
-                    }
-                    OpKind::CreateFunctionFolder => CreateFunctionFolderOp::deserialize(value)
-                        .map(BatchOp::CreateFunctionFolder),
-                    OpKind::RenameFunctionFolder => RenameFunctionFolderOp::deserialize(value)
-                        .map(BatchOp::RenameFunctionFolder),
-                    OpKind::InternerDump => {
-                        InternerDumpOp::deserialize(value).map(BatchOp::InternerDump)
-                    }
-                    OpKind::InternerTouch => {
-                        InternerTouchOp::deserialize(value).map(BatchOp::InternerTouch)
-                    }
-                    OpKind::PurgeHistory => {
-                        PurgeHistoryOp::deserialize(value).map(BatchOp::PurgeHistory)
-                    }
-                    OpKind::SetRetention => {
-                        SetRetentionOp::deserialize(value).map(BatchOp::SetRetention)
-                    }
-                    OpKind::ChangesSince => {
-                        ChangesSinceOp::deserialize(value).map(BatchOp::ChangesSince)
-                    }
-                    OpKind::CreateReplicationProfile => {
-                        CreateReplicationProfileOp::deserialize(value)
-                            .map(BatchOp::CreateReplicationProfile)
-                    }
-                    OpKind::DropReplicationProfile => DropReplicationProfileOp::deserialize(value)
-                        .map(BatchOp::DropReplicationProfile),
-                    OpKind::CreatePublication => {
-                        CreatePublicationOp::deserialize(value).map(BatchOp::CreatePublication)
-                    }
-                    OpKind::DropPublication => {
-                        DropPublicationOp::deserialize(value).map(BatchOp::DropPublication)
-                    }
-                    OpKind::CreateSubscription => {
-                        CreateSubscriptionOp::deserialize(value).map(BatchOp::CreateSubscription)
-                    }
-                    OpKind::DropSubscription => {
-                        DropSubscriptionOp::deserialize(value).map(BatchOp::DropSubscription)
-                    }
-                    OpKind::AlterSubscription => {
-                        AlterSubscriptionOp::deserialize(value).map(BatchOp::AlterSubscription)
-                    }
-                    OpKind::ListPublications => {
-                        ListPublicationsOp::deserialize(value).map(BatchOp::ListPublications)
-                    }
-                    OpKind::ListSubscriptions => {
-                        ListSubscriptionsOp::deserialize(value).map(BatchOp::ListSubscriptions)
-                    }
-                    OpKind::ReplicationStatus => {
-                        ReplicationStatusOp::deserialize(value).map(BatchOp::ReplicationStatus)
-                    }
-                    OpKind::ApplicationSchema => {
-                        SchemaMigrationAdminOp::deserialize(value).map(BatchOp::ApplicationSchema)
-                    }
-                    OpKind::StartBackup => {
-                        StartBackupOp::deserialize(value).map(BatchOp::StartBackup)
-                    }
-                    OpKind::BackupStatus => {
-                        BackupStatusOp::deserialize(value).map(BatchOp::BackupStatus)
-                    }
-                    OpKind::CancelBackup => {
-                        CancelBackupOp::deserialize(value).map(BatchOp::CancelBackup)
-                    }
-                    OpKind::ListActivity => {
-                        ListActivityReq::deserialize(value).map(BatchOp::ListActivity)
-                    }
-                    OpKind::StartExport => {
-                        StartExportOp::deserialize(value).map(BatchOp::StartExport)
-                    }
-                    OpKind::ExportStatus => {
-                        ExportStatusOp::deserialize(value).map(BatchOp::ExportStatus)
-                    }
-                    OpKind::CancelExport => {
-                        CancelExportOp::deserialize(value).map(BatchOp::CancelExport)
-                    }
-                    OpKind::ListShapeStats => {
-                        ListShapeStatsReq::deserialize(value).map(BatchOp::ListShapeStats)
-                    }
-                    OpKind::ResetShapeStats => {
-                        ResetShapeStatsReq::deserialize(value).map(BatchOp::ResetShapeStats)
-                    }
-                    OpKind::CancelRequest => CancelRequestWire::deserialize(value)
-                        .map(|op| BatchOp::CancelRequest(op.cancel_request)),
-                    OpKind::CancelTx => {
-                        CancelTxWire::deserialize(value).map(|op| BatchOp::CancelTx(op.cancel_tx))
-                    }
-                    OpKind::CancelCursorAdmin => CancelCursorAdminWire::deserialize(value)
-                        .map(|op| BatchOp::CancelCursorAdmin(op.cancel_cursor_admin)),
-                    OpKind::Call => CallOp::deserialize(value).map(BatchOp::Call),
-                    OpKind::ForEach => ForEachOp::deserialize(value).map(BatchOp::ForEach),
-                    OpKind::Batch => SubBatchOp::deserialize(value).map(BatchOp::Batch),
-                    OpKind::Subscribe => SubscribeOp::deserialize(value).map(BatchOp::Subscribe),
-                    OpKind::Unsubscribe => {
-                        UnsubscribeOp::deserialize(value).map(BatchOp::Unsubscribe)
-                    }
-                    OpKind::Set => SetOp::deserialize(value).map(BatchOp::Set),
-                }
-                .map_err(DeError::custom)
-            }
-        }
-
-        deserializer.deserialize_map(OpVisitor)
-    }
-}
-
-/// Wire shape of an application-schema operation: the `application_schema`
-/// discriminator next to the typed op's own `operation` / `payload` pair
-/// (the names equal `SchemaMigrationAdminOp`'s serde tagging).
-fn serialize_application_schema<S: Serializer, T: Serialize>(
+/// Writes the one-entry `{id: payload}` map of a single variant.
+///
+/// Kept out of line: nested batches recurse through the dispatch `match`, and
+/// inlining every arm there would charge each nesting level the stack of all
+/// variants instead of the one being written.
+#[inline(never)]
+fn encode_batch_op_entry<S: Serializer, T: Serialize + ?Sized>(
     serializer: S,
-    operation: &str,
+    id: i32,
     payload: &T,
 ) -> Result<S::Ok, S::Error> {
-    let mut map = serializer.serialize_map(Some(3))?;
-    map.serialize_entry("application_schema", &true)?;
-    map.serialize_entry("operation", operation)?;
-    map.serialize_entry("payload", payload)?;
+    let mut map = serializer.serialize_map(Some(1))?;
+    map.serialize_entry(&id, payload)?;
     map.end()
 }
 
-/// The discriminator key is routing data only; the typed op never sees it.
-fn strip_application_schema_marker(qv: QueryValue) -> QueryValue {
-    match qv {
-        QueryValue::Map(mut map) => {
-            map.shift_remove("application_schema");
-            QueryValue::Map(map)
-        }
-        other => other,
+/// Reads the payload of a single variant; out of line for the same reason as
+/// [`encode_batch_op_entry`].
+#[inline(never)]
+fn decode_batch_op_payload<'de, T: Deserialize<'de>, A: MapAccess<'de>>(
+    map: &mut A,
+    id: u64,
+    name: &'static str,
+    wrap: fn(T) -> BatchOp,
+) -> Result<BatchOp, A::Error> {
+    match next_numeric_value::<T, _>(map) {
+        Ok(payload) => Ok(wrap(payload)),
+        Err(error) => Err(context_member("BatchOp", id, Some(name), error)),
     }
 }
+
+/// Numeric-only serde for [`BatchOp`]: the single table below fixes the
+/// variant ids, payloads, encode/decode arms and visitor so ids and order
+/// cannot drift (field-id-wire §§3/§14).
+macro_rules! batch_op_table {
+    ($( $id:literal => $variant:ident ( $payload:ty ) $( @ $wire:ident )? ),+ $(,)?) => {
+        impl Serialize for BatchOp {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    $(
+                        BatchOp::$variant(value) => {
+                            serialize_numeric_batch_op_payload!(serializer, $id, value $( @ $wire )?)
+                        }
+                    )+
+                }
+            }
+        }
+
+        /// Strict unsigned numeric identifier of a [`BatchOp`] variant.
+        struct BatchOpId(u64);
+
+        impl<'de> Deserialize<'de> for BatchOpId {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct IdVisitor;
+
+                impl<'de> Visitor<'de> for IdVisitor {
+                    type Value = BatchOpId;
+
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("an unsigned enum id")
+                    }
+
+                    fn visit_u8<E: DeError>(self, v: u8) -> Result<Self::Value, E> {
+                        self.visit_u64(u64::from(v))
+                    }
+
+                    fn visit_u16<E: DeError>(self, v: u16) -> Result<Self::Value, E> {
+                        self.visit_u64(u64::from(v))
+                    }
+
+                    fn visit_u32<E: DeError>(self, v: u32) -> Result<Self::Value, E> {
+                        self.visit_u64(u64::from(v))
+                    }
+
+                    fn visit_u64<E: DeError>(self, id: u64) -> Result<Self::Value, E> {
+                        Ok(BatchOpId(id))
+                    }
+
+                    fn visit_i8<E: DeError>(self, _: i8) -> Result<Self::Value, E> {
+                        Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                    }
+
+                    fn visit_i16<E: DeError>(self, _: i16) -> Result<Self::Value, E> {
+                        Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                    }
+
+                    fn visit_i32<E: DeError>(self, _: i32) -> Result<Self::Value, E> {
+                        Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                    }
+
+                    fn visit_i64<E: DeError>(self, _: i64) -> Result<Self::Value, E> {
+                        Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                    }
+
+                    fn visit_i128<E: DeError>(self, _: i128) -> Result<Self::Value, E> {
+                        Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                    }
+
+                    fn visit_str<E: DeError>(self, _: &str) -> Result<Self::Value, E> {
+                        Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                    }
+
+                    fn visit_borrowed_str<E: DeError>(self, _: &'de str) -> Result<Self::Value, E> {
+                        Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                    }
+
+                    fn visit_string<E: DeError>(self, _: String) -> Result<Self::Value, E> {
+                        Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                    }
+
+                    fn visit_bytes<E: DeError>(self, _: &[u8]) -> Result<Self::Value, E> {
+                        Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                    }
+
+                    fn visit_borrowed_bytes<E: DeError>(self, _: &'de [u8]) -> Result<Self::Value, E> {
+                        Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                    }
+
+                    fn visit_byte_buf<E: DeError>(self, _: Vec<u8>) -> Result<Self::Value, E> {
+                        Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+                    }
+                }
+
+                deserializer.deserialize_identifier(IdVisitor)
+            }
+        }
+
+        struct BatchOpVisitor;
+
+        impl<'de> Visitor<'de> for BatchOpVisitor {
+            type Value = BatchOp;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("unsigned enum id or one-entry map")
+            }
+
+            fn visit_u64<E: DeError>(self, id: u64) -> Result<Self::Value, E> {
+                match id {
+                    $(
+                        // Bare payload id: the variant has a payload, so the
+                        // one-entry map wrapper is required.
+                        $id => Err(context_member_error(
+                            "BatchOp",
+                            id,
+                            Some(stringify!($variant)),
+                            EXTERNAL_ENUM_INVALID_SHAPE,
+                        )),
+                    )+
+                    _ => Err(context_member_error(
+                        "BatchOp",
+                        id,
+                        None,
+                        EXTERNAL_ENUM_INVALID_IDENTIFIER,
+                    )),
+                }
+            }
+
+            fn visit_i8<E: DeError>(self, _: i8) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+            }
+
+            fn visit_i16<E: DeError>(self, _: i16) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+            }
+
+            fn visit_i32<E: DeError>(self, _: i32) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+            }
+
+            fn visit_i64<E: DeError>(self, _: i64) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+            }
+
+            fn visit_i128<E: DeError>(self, _: i128) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_IDENTIFIER))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let _depth = BatchOpDepthGuard::enter::<A::Error>()?;
+                let id = match map.next_key::<BatchOpId>()? {
+                    Some(BatchOpId(id)) => id,
+                    None => return Err(A::Error::custom(EXTERNAL_ENUM_INVALID_SHAPE)),
+                };
+                // `?` stays outside the match: per arm it would reserve one more
+                // `BatchOp` on the stack for every variant.
+                let op = match id {
+                    $(
+                        $id => decode_batch_op_payload::<$payload, _>(
+                            &mut map,
+                            id,
+                            stringify!($variant),
+                            BatchOp::$variant,
+                        ),
+                    )+
+                    _ => {
+                        return Err(context_member_error(
+                            "BatchOp",
+                            id,
+                            None,
+                            EXTERNAL_ENUM_INVALID_IDENTIFIER,
+                        ))
+                    }
+                }?;
+                if map.next_key::<IgnoredAny>()?.is_some() {
+                    return Err(context_member_error(
+                        "BatchOp",
+                        id,
+                        None,
+                        EXTERNAL_ENUM_MULTIPLE_ENTRIES,
+                    ));
+                }
+                Ok(op)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+                Err(A::Error::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_bool<E: DeError>(self, _: bool) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_f32<E: DeError>(self, _: f32) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_f64<E: DeError>(self, _: f64) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_char<E: DeError>(self, _: char) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_str<E: DeError>(self, _: &str) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_borrowed_str<E: DeError>(self, _: &'de str) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_string<E: DeError>(self, _: String) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_bytes<E: DeError>(self, _: &[u8]) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_borrowed_bytes<E: DeError>(self, _: &'de [u8]) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_byte_buf<E: DeError>(self, _: Vec<u8>) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_unit<E: DeError>(self) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+
+            fn visit_none<E: DeError>(self) -> Result<Self::Value, E> {
+                Err(E::custom(EXTERNAL_ENUM_INVALID_SHAPE))
+            }
+        }
+
+        impl<'de> Deserialize<'de> for BatchOp {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                NumericKeys::new(deserializer).deserialize_any(BatchOpVisitor)
+            }
+        }
+    };
+}
+
+batch_op_table!(
+    0 => Read(ReadQuery), 1 => Insert(InsertOp), 2 => Update(UpdateOp), 3 => Set(SetOp),
+    4 => Delete(DeleteOp), 5 => CreateDb(CreateDbOp), 6 => DropDb(DropDbOp),
+    7 => CreateRepo(CreateRepoOp), 8 => DropRepo(DropRepoOp), 9 => RenameRepo(RenameRepoOp),
+    10 => AlterRepo(AlterRepoOp), 11 => RenameDb(RenameDbOp), 12 => CreateTable(CreateTableOp),
+    13 => DropTable(DropTableOp), 14 => RenameTable(RenameTableOp), 15 => CreateIndex(CreateIndexOp),
+    16 => DropIndex(DropIndexOp), 17 => RenameIndex(RenameIndexOp),
+    18 => SetBufferConfig(SetBufferConfigOp), 19 => GetBufferConfig(GetBufferConfigOp),
+    20 => AlterBufferConfig(AlterBufferConfigOp), 21 => List(ListOp),
+    22 => StartMigration(StartMigrationOp), 23 => CommitMigration(CommitMigrationOp),
+    24 => RollbackMigration(RollbackMigrationOp), 25 => MigrationStatus(MigrationStatusOp),
+    26 => CreateUser(CreateUserOp), 27 => DropUser(DropUserOp), 28 => GrantRole(GrantRoleOp),
+    29 => RevokeRole(RevokeRoleOp), 30 => Chmod(ChmodOp), 31 => Chown(ChownOp), 32 => Chgrp(ChgrpOp),
+    33 => CreateGroup(CreateGroupOp), 34 => DropGroup(DropGroupOp), 35 => RenameGroup(RenameGroupOp),
+    36 => AddGroupMember(AddGroupMemberOp), 37 => RemoveGroupMember(RemoveGroupMemberOp),
+    38 => AccessTree(AccessTreeOp), 39 => CreateFunction(CreateFunctionOp),
+    40 => DropFunction(DropFunctionOp), 41 => RenameFunction(RenameFunctionOp),
+    42 => DescribeFunction(DescribeFunctionOp), 43 => ExportFunction(ExportFunctionOp),
+    44 => CheckFunction(CheckFunctionOp), 45 => AlterFunction(AlterFunctionOp),
+    46 => CreateValidator(CreateValidatorOp), 47 => DropValidator(DropValidatorOp),
+    48 => RenameValidator(RenameValidatorOp), 49 => BindValidator(BindValidatorOp),
+    50 => UnbindValidator(UnbindValidatorOp), 51 => ListValidators(ListValidatorsOp),
+    52 => SetTableSchema(SetTableSchemaOp), 53 => AddSchemaRule(AddSchemaRuleOp),
+    54 => RemoveSchemaRule(RemoveSchemaRuleOp), 55 => GetTableSchema(GetTableSchemaOp),
+    56 => DescribeTable(DescribeTableOp), 57 => DescribeRepo(DescribeRepoOp),
+    58 => CreateFunctionFolder(CreateFunctionFolderOp),
+    59 => RenameFunctionFolder(RenameFunctionFolderOp), 60 => InternerDump(InternerDumpOp),
+    61 => InternerTouch(InternerTouchOp), 62 => PurgeHistory(PurgeHistoryOp),
+    63 => SetRetention(SetRetentionOp), 64 => ChangesSince(ChangesSinceOp), 65 => Call(CallOp),
+    66 => Batch(SubBatchOp) @ raw, 67 => ForEach(ForEachOp) @ foreach,
+    68 => Subscribe(SubscribeOp) @ subscribe,
+    69 => Unsubscribe(UnsubscribeOp), 70 => CreateReplicationProfile(CreateReplicationProfileOp),
+    71 => DropReplicationProfile(DropReplicationProfileOp),
+    72 => CreatePublication(CreatePublicationOp), 73 => DropPublication(DropPublicationOp),
+    74 => CreateSubscription(CreateSubscriptionOp), 75 => DropSubscription(DropSubscriptionOp),
+    76 => AlterSubscription(AlterSubscriptionOp), 77 => ListPublications(ListPublicationsOp),
+    78 => ListSubscriptions(ListSubscriptionsOp), 79 => ReplicationStatus(ReplicationStatusOp),
+    80 => ApplicationSchema(SchemaMigrationAdminOp), 81 => StartBackup(StartBackupOp),
+    82 => BackupStatus(BackupStatusOp), 83 => CancelBackup(CancelBackupOp),
+    84 => ListActivity(ListActivityReq), 85 => StartExport(StartExportOp),
+    86 => ExportStatus(ExportStatusOp), 87 => CancelExport(CancelExportOp),
+    88 => CancelRequest(RequestExecId), 89 => CancelTx(u64),
+    90 => CancelCursorAdmin(CursorId), 91 => ListShapeStats(ListShapeStatsReq),
+    92 => ResetShapeStats(ResetShapeStatsReq),
+    93 => ListJournalHolds(ListJournalHoldsOp), 94 => CancelJournalHold(CancelJournalHoldOp),
+);

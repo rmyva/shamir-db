@@ -11,4 +11,8 @@ pub struct TableRecord {
     pub schema: QueryValue,
     pub excluded_indexes: Vec<(String, Vec<u8>)>,
     pub live_records: u64,
+    /// Which table of this name the rows were copied from. Absent in format
+    /// version 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_incarnation: Option<[u8; 16]>,
 }

@@ -12,5 +12,9 @@ pub(crate) use activity::transactions::{
     record_transactions_metrics, register_transactions_metrics,
 };
 pub(crate) use engine::{record_engine_metrics, register_engine_metrics};
-pub(crate) use index_interner::{register_index_interner_metrics, sample_index_interner_metrics};
-pub(crate) use storage::{record_storage_metrics, register_storage_metrics};
+pub(crate) use index_interner::{
+    record_process_budget_metrics, register_index_interner_metrics, sample_index_interner_metrics,
+};
+pub(crate) use storage::{
+    record_read_cache_metrics, record_storage_metrics, register_storage_metrics,
+};

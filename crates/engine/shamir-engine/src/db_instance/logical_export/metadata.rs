@@ -1,8 +1,10 @@
 use super::MaintenanceGuard;
+use crate::repo::from_mvcc_retention;
 use crate::table::TableManager;
 use shamir_index::base_index::index_definition::IndexDefinition;
 use shamir_index::base_index::sorted_index_definition::SortedIndexDefinition;
 use shamir_index::descriptor::IndexDescriptor;
+use shamir_query_types::admin::Retention;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_membuffer::MemBufferConfig;
 use shamir_types::core::interner::InternerKey;
@@ -25,6 +27,13 @@ impl<'a> LogicalTable<'a> {
     pub async fn buffer_config(&self) -> DbResult<Option<MemBufferConfig>> {
         self.guard.check_deadline()?;
         self.table.get_buffer_config().await
+    }
+
+    /// The stored history retention; `None` when the table never had one set.
+    pub async fn retention(&self) -> DbResult<Option<Retention>> {
+        self.guard.check_deadline()?;
+        let stored = self.table.retention_config().await?;
+        Ok(stored.map(|policy| from_mvcc_retention(&policy)))
     }
 
     pub async fn name(&self, id: u64) -> DbResult<String> {
@@ -99,7 +108,7 @@ impl<'a> LogicalTable<'a> {
     pub fn transforms(
         &self,
     ) -> Vec<(
-        Vec<String>,
+        shamir_query_types::read::IdPath,
         shamir_engine_validator::validator::TransformSpec,
     )> {
         self.table.schema_transforms()

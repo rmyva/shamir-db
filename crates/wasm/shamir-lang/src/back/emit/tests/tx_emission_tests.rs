@@ -1,5 +1,5 @@
 use crate::api::{CompileLimits, Stage};
-use crate::back::emit::module::emit_compiled_module;
+use crate::back::emit::core::module::emit_compiled_module;
 use crate::back::ir::IrModule;
 use crate::front;
 use crate::front::CompileBudget;
@@ -57,16 +57,9 @@ fn has_static_text(bytes: &[u8], needle: &[u8]) -> bool {
     static_text_occurrences(bytes, needle) != 0
 }
 
-/// These strings are exclusive to the tx response checker (the ordinary
-/// BatchRequest descriptor already contains the unrelated `transactional`).
-const TX_ONLY_STRINGS: [&[u8]; 11] = [
-    b"status",
-    b"reason",
-    b"committed",
-    b"aborted",
-    b"indeterminate",
-    b"skip_aborted",
-    b"tx_conflict",
+/// These strings are exclusive to the tx response checker (the numeric
+/// Batch template bakes no field names at all).
+const TX_ONLY_STRINGS: [&[u8]; 4] = [
     b"batch reference did not resolve to the expected scalar",
     b"transactional batch aborted by a conflict",
     b"transactional batch aborted",
@@ -76,7 +69,9 @@ const TX_ONLY_STRINGS: [&[u8]; 11] = [
 #[test]
 fn ordinary_batch_execute_does_not_register_or_bake_transaction_check() {
     let (bytes, ir) = compile(NON_TRANSACTIONAL);
-    assert_eq!(static_text_occurrences(&bytes, b"transaction"), 1);
+    // the numeric template and the shared messages carry no `transaction`
+    // text at all; only the tx checker bakes it
+    assert_eq!(static_text_occurrences(&bytes, b"transaction"), 0);
     assert!(!ir.batch_uses().transactional);
     for text in TX_ONLY_STRINGS {
         assert!(

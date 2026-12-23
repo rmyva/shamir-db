@@ -1,6 +1,6 @@
 use crate::api::{CompileLimits, Stage};
 use crate::back::ir::{
-    cell_tag, verify, ArithOp, BlockKind, CastOp, CmpOp, InstKind, IrFunction, Terminator,
+    cell_tag, verify, ArithOp, BlockKind, CastOp, CmpOp, InstKind, IrError, IrFunction, Terminator,
     ValueKind,
 };
 use crate::front::{self, CompileBudget};
@@ -93,13 +93,19 @@ fn while_break_continue_verify_through_the_real_verifier() {
         block.terminator,
         Terminator::Branch(target) if target.0 == header
     )));
-    // The condition and both ifs produce conditional branches.
+    // Both ifs are conditional branches; the loop condition is the loop test.
     let branch_ifs = function
         .blocks
         .iter()
         .filter(|block| matches!(block.terminator, Terminator::BranchIf { .. }))
         .count();
-    assert_eq!(branch_ifs, 3);
+    assert_eq!(branch_ifs, 2);
+    let loop_tests = function
+        .blocks
+        .iter()
+        .filter(|block| matches!(block.terminator, Terminator::LoopTest { .. }))
+        .count();
+    assert_eq!(loop_tests, 1);
     // Break targets a forward block (the loop exit).
     assert!(function.blocks.iter().enumerate().any(|(index, block)| {
         matches!(block.terminator, Terminator::Branch(target) if target.0 > index as u32)
@@ -370,4 +376,73 @@ fn the_six_cast_builtins_lower_to_their_cast_ops() {
         }
     }
     assert_eq!(found, expected.len());
+}
+
+/// Parses, checks (with the recursion gate on) and lowers one fixture with
+/// custom limits; returns the lowerer result untouched for rejection tests.
+fn lower_recursive_with(
+    source: &str,
+    limits: &CompileLimits,
+) -> Result<crate::back::ir::IrModule, IrError> {
+    let module = front::parse(source, &CompileLimits::default()).expect("fixture source parses");
+    let typed =
+        sem::check_with_recursion(&module, limits, Stage::Mvp, true).expect("fixture checks");
+    let mut budget = CompileBudget::new(limits).expect("limits form a budget");
+    crate::back::lower::lower(&module, &typed, limits, &mut budget)
+}
+
+/// Accepts (lower + verify) a recursive fixture under `limits`.
+fn lower_recursive_source(source: &str, limits: &CompileLimits) -> crate::back::ir::IrModule {
+    let lowered = lower_recursive_with(source, limits).expect("fixture lowers");
+    verify(&lowered).expect("lowered module verifies");
+    lowered
+}
+
+fn recursive_fixture() -> &'static str {
+    "fn f(n: i64) -> i64 {\n\
+     if (n <= 0) { return 0; }\n\
+     return f(n - 1);\n\
+     }\n\
+     @entry scalar probe(n: i64) -> i64 { return f(n); }\n"
+}
+
+#[test]
+fn recursive_functions_are_flagged_in_lowering() {
+    let ir = lower_recursive_source(recursive_fixture(), &CompileLimits::default());
+    // Derivation: call_order is [f, probe]; f is self-recursive, the entry
+    // probe stays outside the recursive component.
+    assert_eq!(ir.functions.len(), 2);
+    assert_eq!(ir.recursive_functions, vec![true, false]);
+    assert!(ir.functions[0]
+        .insts
+        .iter()
+        .any(|inst| matches!(inst.kind, InstKind::Call { callee: 0, .. })));
+}
+
+#[test]
+fn recursive_frame_limit_accounts_for_emitted_temporaries() {
+    let wide = "fn f(n: i64) -> i64 {\n\
+                if (n <= 0) { return 0; }\n\
+                return 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + f(n - 1);\n\
+                }\n\
+                @entry scalar probe(n: i64) -> i64 { return f(n); }\n";
+    let tight = CompileLimits {
+        max_recursive_frame_bytes: 512,
+        ..CompileLimits::default()
+    };
+    match lower_recursive_with(wide, &tight) {
+        Err(IrError::Stack { message, .. }) => {
+            assert!(message.contains("recursive function `f`"), "{message}");
+        }
+        other => panic!("expected a stack rejection, got {:?}", other.map(|_| ())),
+    }
+    // The same body passes under the default 2048-byte frame cap.
+    lower_recursive_source(wide, &CompileLimits::default());
+    // The frame cap only bites recursive functions: an equally wide
+    // non-recursive body still lowers under the tight limit.
+    let flat = "@entry scalar probe(n: i64) -> i64 {\n\
+                if (n <= 0) { return 0; }\n\
+                return 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10;\n\
+                }\n";
+    lower_recursive_source(flat, &tight);
 }

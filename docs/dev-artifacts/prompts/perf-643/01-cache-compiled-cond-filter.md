@@ -106,7 +106,7 @@ resolution) — most of them one-off, not per-row hot loops. Do NOT change
    this ONLY if it's a clean, low-risk change; if it requires bigger
    restructuring, leave it and note why in your summary.
 7. **Re-run `cond_expr_eval.rs`** after the fix
-   (`CARGO_TARGET_DIR=D:/dev/rust/.cargo-target-bench cargo bench -p
+   (`CARGO_TARGET_DIR=$DEV/.cargo-target-bench cargo bench -p
    shamir-engine --bench cond_expr_eval`, forward slashes only) and update
    its doc-comment header with the NEW measured numbers and an honest
    conclusion (if the cache doesn't fully close the gap — e.g. per-row

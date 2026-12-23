@@ -13,16 +13,16 @@
 ## Инфраструктура (e2e через debug-сервер)
 - Debug-бинарь сервера уже собран оркестратором. **Кастомный target-dir** (см.
   `.cargo/config.toml`): бинарь лежит в
-  `D:\dev\rust\.cargo-target\debug\shamir-server.exe` (НЕ в repo `target/`).
+  `$DEV\.cargo-target\debug\shamir-server.exe` (НЕ в repo `target/`).
 - Запуск e2e: из `crates/shamir-client-ts`, с env
-  `SHAMIR_SERVER_BIN=D:/dev/rust/.cargo-target/debug/shamir-server.exe`
+  `SHAMIR_SERVER_BIN=$DEV/.cargo-target/debug/shamir-server.exe`
   (harness `serverBinPath()` берёт его первым приоритетом; без него
   `SERVER_AVAILABLE=false` и весь suite `describe.skipIf` пропустится — это
   значит «не проверено», НЕ «зелено»). node_modules уже установлены.
 - Команда (bash):
   ```
   cd crates/shamir-client-ts && \
-  SHAMIR_SERVER_BIN=D:/dev/rust/.cargo-target/debug/shamir-server.exe \
+  SHAMIR_SERVER_BIN=$DEV/.cargo-target/debug/shamir-server.exe \
   npx vitest run e2e-ddl e2e-permissions 2>&1 | tail -60
   ```
   Убедись, что тесты РЕАЛЬНО исполнились (PASS, не SKIP). Если видишь "skipped"

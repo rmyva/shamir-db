@@ -10,6 +10,10 @@ import { Batch } from '../../write/batch.js';
 import { Query } from '../../read/query.js';
 
 describe('subscribe', () => {
+  it('a source without a store is of the main repo', () => {
+    expect(subscribe({ table: 'items' }).subscribe[0]!.table).toBe('items');
+  });
+
   it('single source with filter callback → correct wire shape', () => {
     const op = subscribe({
       store: 'main',
@@ -20,6 +24,7 @@ describe('subscribe', () => {
       subscribe: [
         {
           table: 'messages',
+          events: 'all',
           filter: { op: 'eq', field: ['thread_id'], value: 42 },
         },
       ],
@@ -36,6 +41,7 @@ describe('subscribe', () => {
       subscribe: [
         {
           table: 'messages',
+          events: 'all',
           filter: { op: 'eq', field: ['thread_id'], value: 42 },
         },
       ],
@@ -165,6 +171,12 @@ describe('subscribe', () => {
     expect(op.from_version).toBe(99);
   });
 
+  it('incarnations is written only when asked', () => {
+    const source = { store: 'main', table: 't' };
+    expect(subscribe(source)).not.toHaveProperty('incarnations');
+    expect(subscribe(source, { incarnations: true }).incarnations).toBe(true);
+  });
+
   // ── G6: deliverCall ──────────────────────────────────────────────
 
   it('call option produces externally-tagged { call: CallOp } deliver', () => {
@@ -244,5 +256,23 @@ describe('subscribe', () => {
 describe('unsubscribeOp', () => {
   it('produces { unsubscribe: 42 }', () => {
     expect(unsubscribeOp(42)).toEqual({ unsubscribe: 42 });
+  });
+});
+
+describe('subscribe: nothing is ignored', () => {
+  it('refuses bind without handle', () => {
+    expect(() => subscribe({ table: 't', bind: { a: 1 } })).toThrow(/bind/);
+    expect(() => subscribe({ table: 't', deliver: 'keys', bind: { a: 1 } })).toThrow(/bind/);
+  });
+
+  it('refuses a delivery mode that one of several sources does not name', () => {
+    expect(() => subscribe([{ table: 'a', deliver: 'keys' }, { table: 'b' }])).toThrow(/deliver/);
+    // 'records' is the default: nothing is lost.
+    expect(subscribe([{ table: 'a', deliver: 'records' }, { table: 'b' }]).deliver).toBe('records');
+  });
+
+  it('takes a bigint in a delivery call', () => {
+    const op = subscribe({ table: 't', call: { call: 'f', repo: 'main', params: [(1n << 60n) as never] } });
+    expect(op.deliver).toEqual({ call: { call: 'f', repo: 'main', params: [1n << 60n] } });
   });
 });

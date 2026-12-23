@@ -1,5 +1,7 @@
+use std::fmt;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -59,6 +61,17 @@ pub struct CancelHandle {
     state: AtomicU8,
     waiting: AtomicU8,
     cancelled: Notify,
+    abandoned: AtomicBool,
+    gone: OnceLock<CallerGone>,
+}
+
+/// Answers whether the caller of a request is gone.
+struct CallerGone(Box<dyn Fn() -> bool + Send + Sync>);
+
+impl fmt::Debug for CallerGone {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CallerGone")
+    }
 }
 
 impl CancelHandle {
@@ -105,6 +118,23 @@ impl CancelHandle {
 
     pub fn is_cancelled(&self) -> bool {
         self.state() == CancelState::Cancelled
+    }
+
+    /// Nobody waits for the request any more. Unlike a cancellation this also
+    /// holds after the commit claim: the executor starts no further operation.
+    pub fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
+
+    /// Also count the request abandoned once `gone` says so. The first probe
+    /// stays.
+    pub fn abandon_when(&self, gone: impl Fn() -> bool + Send + Sync + 'static) {
+        // A second probe is not needed.
+        let _ = self.gone.set(CallerGone(Box::new(gone)));
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::Acquire) || self.gone.get().is_some_and(|probe| (probe.0)())
     }
 
     /// Wait for a winning cancellation, including one issued before this call.

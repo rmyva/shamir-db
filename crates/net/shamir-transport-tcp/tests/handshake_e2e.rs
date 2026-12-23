@@ -14,14 +14,16 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
-use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk, ServerChallenge};
+use shamir_connect::client::handshake::{HandshakeBuilder, ServerAuthOk};
 use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
-use shamir_connect::common::kdf_params::KdfParams;
-use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::common::time::UnixNanos;
+use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::config::{ListenerPolicy, ServerSecrets};
 use shamir_connect::server::handshake::SESSION_MAX_AGE_NS;
-use shamir_connect::server::handshake::{AuthInitView, ProofOutcome, ServerHandshake};
+use shamir_connect::server::handshake::{
+    AuthInitView, IdentitySnapshot, ProofOutcome, ServerHandshake,
+};
 use shamir_connect::server::user_record::UserRecord;
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
@@ -33,7 +35,7 @@ use shamir_transport_tcp::tls::{
 #[path = "fixtures/handshake.rs"]
 mod handshake_fixture;
 use handshake_fixture::{
-    fast_kdf, make_user, WireAuthInit, WireAuthOk, WireChallenge, WireClientProof,
+    fast_kdf, make_user, ChallengeV2, WireAuthInit, WireAuthOk, WireClientProof,
 };
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -81,6 +83,7 @@ async fn full_handshake_over_tcp_tls() {
     let server_user = user_record.clone();
     let server_username = username.clone();
     let server_task = tokio::spawn(async move {
+        // ---- v2 handshake ----
         let (tcp, _) = listener.accept().await.unwrap();
         let tls = acceptor.accept(tcp).await.unwrap();
         let exporter = extract_tls_exporter(&tls).expect("exporter");
@@ -90,6 +93,7 @@ async fn full_handshake_over_tcp_tls() {
         // 1) Receive auth_init
         let init_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.unwrap();
         let init: WireAuthInit = rmp_serde::from_slice(&init_bytes).unwrap();
+        assert_eq!(init.version, 2, "transport harness client is v2");
         let mut client_nonce = [0u8; 32];
         client_nonce.copy_from_slice(&init.client_nonce);
         let init_view = AuthInitView {
@@ -120,15 +124,10 @@ async fn full_handshake_over_tcp_tls() {
         .unwrap();
 
         // 3) Send challenge
-        let ch = hs.challenge();
-        let wire_ch = WireChallenge {
-            salt: ch.salt.to_vec(),
-            memory_kb: ch.kdf_params.memory_kb,
-            time: ch.kdf_params.time,
-            parallelism: ch.kdf_params.parallelism,
-            argon2_version: ch.kdf_params.argon2_version,
-            server_nonce: ch.server_nonce.to_vec(),
-        };
+        let challenge = hs
+            .challenge_signed(&IdentitySnapshot::single((*server_identity).clone()))
+            .unwrap();
+        let wire_ch = ChallengeV2::from_view(challenge);
         let bytes = rmp_serde::to_vec(&wire_ch).unwrap();
         write_frame(&mut w, &bytes).await.unwrap();
 
@@ -140,7 +139,11 @@ async fn full_handshake_over_tcp_tls() {
 
         // 5) Verify and respond auth_ok / fail
         match hs
-            .verify_proof(&proof_arr, &server_identity, SESSION_MAX_AGE_NS)
+            .verify_proof(
+                &proof_arr,
+                &IdentitySnapshot::single((*server_identity).clone()),
+                SESSION_MAX_AGE_NS,
+            )
             .unwrap()
         {
             ProofOutcome::Accepted(ok) => {
@@ -162,7 +165,7 @@ async fn full_handshake_over_tcp_tls() {
         let _ = r.read(&mut tmp).await;
     });
 
-    // ---- Client side ----
+    // ---- Client side v2 login ----
     let connector = TlsConnector::from(client_cfg);
     let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let tcp = TcpStream::connect(addr).await.unwrap();
@@ -184,7 +187,8 @@ async fn full_handshake_over_tcp_tls() {
     let _ = &mut hs;
 
     // Send auth_init
-    let init = hs.auth_init();
+    let init = hs.auth_init_version(ProtocolVersion(2));
+    assert_eq!(init.version, 2, "transport harness sends v2 auth_init");
     let init_wire = WireAuthInit {
         user: init.user,
         client_nonce: init.client_nonce.to_vec(),
@@ -196,26 +200,24 @@ async fn full_handshake_over_tcp_tls() {
 
     // Read challenge
     let ch_bytes = read_frame(&mut r, MAX_FRAME_SIZE_DEFAULT).await.unwrap();
-    let ch_wire: WireChallenge = rmp_serde::from_slice(&ch_bytes).unwrap();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&ch_wire.salt);
-    let mut server_nonce = [0u8; 32];
-    server_nonce.copy_from_slice(&ch_wire.server_nonce);
-    let challenge = ServerChallenge {
-        salt,
-        kdf_params: KdfParams {
-            memory_kb: ch_wire.memory_kb,
-            time: ch_wire.time,
-            parallelism: ch_wire.parallelism,
-            argon2_version: ch_wire.argon2_version,
-        },
-        server_nonce,
-    };
+    assert_eq!(
+        ch_bytes.first(),
+        Some(&0x99),
+        "v2 challenge has nine fields"
+    );
+    let ch_wire: ChallengeV2 = rmp_serde::from_slice(&ch_bytes).unwrap();
+    let challenge = ch_wire.into_client_challenge();
+    assert_eq!(challenge.server_pub_key, Some(server_pub));
+    assert!(challenge.challenge_rotation.is_none());
+    hs.verify_challenge_identity(&challenge, UnixNanos::now().as_u64())
+        .unwrap();
 
     // Compute proof
     let mut password_buf = password.to_vec();
     let (hs, proof, derived, am) = tokio::task::spawn_blocking(move || {
-        let (proof, derived, am) = hs.process_challenge(&challenge, &mut password_buf).unwrap();
+        let (proof, derived, am) = hs
+            .process_challenge_version(&challenge.challenge, &mut password_buf, ProtocolVersion(2))
+            .unwrap();
         (hs, proof, derived, am)
     })
     .await

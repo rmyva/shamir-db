@@ -8,9 +8,13 @@ use shamir_storage::types::{RecordKey, Store};
 use crate::meta::recovery_marker::{load_last_committed, load_next_tx_id_snapshot};
 use crate::meta::repl_bookmark::load_replication_bookmark;
 use crate::meta::repo_identity::RepoIdentity;
-use crate::meta::MetaEnvelope;
+use crate::record_blob;
 
 const RECEIPT_KEY: &[u8] = b"__meta__/seed_install/receipt";
+/// Name every seed-receipt refusal carries.
+const RECEIPT_RECORD: &str = "seed receipt";
+/// Metadata budget of one receipt record, enforced BEFORE any decoding.
+const MAX_RECEIPT_RECORD_BYTES: usize = 32 * 1024;
 
 /// Source evidence is deliberately separate from the destination RepoIdentity.
 /// Digests are public integrity identifiers, not authentication credentials.
@@ -49,6 +53,18 @@ impl SeedReceipt {
     }
 }
 
+/// Every seed-receipt refusal, in the `DbError::Codec` shape the seed and
+/// replication callers expect. An over-budget record keeps its own message:
+/// the budget is a metadata policy, not a decode failure.
+fn record_error(error: record_blob::RecordBlobError) -> DbError {
+    match error {
+        record_blob::RecordBlobError::TooLarge { .. } => {
+            DbError::Codec("seed receipt exceeds metadata budget".into())
+        }
+        other => DbError::Codec(format!("{RECEIPT_RECORD}: {other}")),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SeedInstallState {
     Installing(SeedReceipt),
@@ -59,13 +75,8 @@ impl SeedInstallState {
     pub async fn load(store: &Arc<dyn Store>) -> DbResult<Option<Self>> {
         match store.get(RecordKey::from_slice(RECEIPT_KEY)).await {
             Ok(bytes) => {
-                if bytes.len() > 32 * 1024 {
-                    return Err(DbError::Codec(
-                        "seed receipt exceeds metadata budget".into(),
-                    ));
-                }
-                let state: Self = MetaEnvelope::open(&bytes)
-                    .map_err(|e| DbError::Codec(format!("seed receipt: {e}")))?;
+                let state: Self =
+                    record_blob::decode(&bytes, MAX_RECEIPT_RECORD_BYTES).map_err(record_error)?;
                 match &state {
                     Self::Installing(receipt) | Self::Complete(receipt) => receipt.validate()?,
                 }
@@ -79,9 +90,7 @@ impl SeedInstallState {
     // Cross-crate seam: the seed image writer (shamir-engine) persists the
     // install state.
     pub async fn save(&self, store: &Arc<dyn Store>) -> DbResult<()> {
-        let bytes = MetaEnvelope::new(self.clone())
-            .encode()
-            .map_err(|e| DbError::Codec(format!("seed receipt: {e}")))?;
+        let bytes = record_blob::encode(self).map_err(record_error)?;
         store
             .set(RecordKey::from_slice(RECEIPT_KEY), Bytes::from(bytes))
             .await?;

@@ -1,11 +1,64 @@
 #[cfg(test)]
 mod tests {
-    use crate::codecs::basic::bincode;
+    use crate::codecs::basic::postcard;
+    use crate::types::base::{self, Base58Error};
     use crate::types::common::new_set;
-    use crate::types::record_id::RecordId;
+    use crate::types::record_id::{RecordId, MAX_TEXT_LEN};
     use shamir_collections::TFxSet;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// Pins the committed SystemTime conversion formula. A pre-epoch clock uses
+    /// the ceiling-negative fallback; positive values retain floor semantics.
+    #[test]
+    fn unix_micros_conversion_is_pinned() {
+        use crate::types::ids::record_id::unix_micros_from_system_time;
+        assert_eq!(
+            unix_micros_from_system_time(UNIX_EPOCH + Duration::new(1_234_567_890, 123_456_789)),
+            1_234_567_890_123_456
+        );
+        assert_eq!(
+            unix_micros_from_system_time(UNIX_EPOCH + Duration::new(0, 999)),
+            0
+        );
+        assert_eq!(
+            unix_micros_from_system_time(UNIX_EPOCH - Duration::from_nanos(500)),
+            -1
+        );
+        assert_eq!(
+            unix_micros_from_system_time(UNIX_EPOCH - Duration::from_nanos(1_500_000)),
+            -1_500
+        );
+        assert_eq!(
+            unix_micros_from_system_time(UNIX_EPOCH - Duration::from_micros(2)),
+            -2
+        );
+    }
+
+    #[test]
+    fn custom_epoch_is_pinned_to_literal_microseconds() {
+        const EPOCH_2026: i64 = 1_769_817_600_000_000;
+        const BOUNDARY: i64 = 1i64 << 32;
+
+        assert_eq!(
+            &RecordId::from_ts(EPOCH_2026 - 1).as_bytes()[..8],
+            &(-1i64).to_be_bytes()
+        );
+        for timestamp in [EPOCH_2026, EPOCH_2026 + 1, EPOCH_2026 + BOUNDARY - 1] {
+            assert_eq!(
+                &RecordId::from_ts(timestamp).as_bytes()[..8],
+                &BOUNDARY.to_be_bytes()
+            );
+        }
+        assert_eq!(
+            &RecordId::from_ts(EPOCH_2026 + BOUNDARY).as_bytes()[..8],
+            &BOUNDARY.to_be_bytes()
+        );
+        assert_eq!(
+            &RecordId::from_ts(EPOCH_2026 + BOUNDARY + 1).as_bytes()[..8],
+            &(BOUNDARY + 1).to_be_bytes()
+        );
+    }
 
     #[test]
     fn test_record_id_uniqueness() {
@@ -29,6 +82,48 @@ mod tests {
         let s = id.to_string();
         let reconstructed_id: RecordId = s.parse().unwrap();
         assert_eq!(id, reconstructed_id);
+    }
+
+    /// Boundary: exactly `MAX_TEXT_LEN` (22) characters parse. The longest
+    /// real id is all-0xFF bytes, whose encoding is exactly 22 base58 chars;
+    /// it must round-trip through the text form byte-exactly.
+    #[test]
+    fn from_str_accepts_max_len_text_and_ff_bytes_round_trip() {
+        assert_eq!(
+            MAX_TEXT_LEN, 22,
+            "cap is the longest base58 text of 16 bytes"
+        );
+        let id = RecordId::try_from_bytes(&[0xff; 16]).expect("exactly 16 bytes");
+        let text = id.to_string();
+        assert_eq!(
+            text.len(),
+            MAX_TEXT_LEN,
+            "all-0xFF id encodes to exactly 22 base58 chars"
+        );
+        let parsed: RecordId = text.parse().expect("22-char text must parse");
+        assert_eq!(parsed.as_bytes(), id.as_bytes(), "round-trip bytes");
+        assert_eq!(parsed.to_string(), text, "canonical print-back");
+    }
+
+    /// Boundary: one character over the cap is refused before decoding,
+    /// with the typed `InputTooLong { max, actual }` variant carrying the
+    /// cap and the exact input length; `from_str` refuses the same text.
+    #[test]
+    fn from_str_refuses_text_one_over_the_cap() {
+        let text = "z".repeat(MAX_TEXT_LEN + 1);
+        match base::decode16(&text) {
+            Err(Base58Error::InputTooLong { max, actual }) => {
+                assert_eq!(max, MAX_TEXT_LEN, "refusal carries the cap");
+                assert_eq!(actual, MAX_TEXT_LEN + 1, "refusal carries the input length");
+            }
+            other => {
+                panic!("23-char valid-alphabet text must be a typed InputTooLong refusal, got {other:?}")
+            }
+        }
+        assert!(
+            text.parse::<RecordId>().is_err(),
+            "from_str must refuse text over the cap"
+        );
     }
 
     #[test]
@@ -117,16 +212,16 @@ mod tests {
     #[test]
     fn test_roundtrip() {
         let id = RecordId::new();
-        let bytes = bincode::to_bytes(&id).unwrap();
-        let deserialized: RecordId = bincode::from_bytes(&bytes).unwrap();
+        let bytes = postcard::to_bytes(&id).unwrap();
+        let deserialized: RecordId = postcard::from_bytes(&bytes, 64).unwrap();
         assert_eq!(id, deserialized);
     }
 
     #[test]
-    fn test_bincode_roundtrip() {
+    fn test_postcard_roundtrip() {
         let id = RecordId::new();
-        let bytes = bincode::to_bytes(&id).unwrap();
-        let id2 = bincode::from_bytes::<RecordId>(&bytes).unwrap();
+        let bytes = postcard::to_bytes(&id).unwrap();
+        let id2 = postcard::from_bytes::<RecordId>(&bytes, 64).unwrap();
         assert_eq!(id2.0, id.0);
     }
 

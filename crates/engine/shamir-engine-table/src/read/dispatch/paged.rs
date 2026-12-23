@@ -11,17 +11,50 @@ use shamir_engine_query::query::read::{
     exec, CorruptRecordRef, PaginationInfo, QueryRecord, QueryResult, QueryStats, ReadQuery,
 };
 
-use serde_bytes::ByteBuf;
-use shamir_query_types::batch::ResultEncoding;
+use shamir_query_types::read::SelectItem;
+use shamir_query_types::wire::codec::wire_decode;
+use shamir_query_types::write::DVal;
 use shamir_storage::error::{DbError, DbResult};
-use shamir_types::codecs::interned::record_view_to_id_msgpack;
-use shamir_types::core::interner::{Interner, InternerKey};
+use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
 
 use crate::read::execution::dispatch::{
-    collect_versions, intern_simple_projection_ids_with_context, is_select_all, is_select_simple,
-    DynBatchStream,
+    collect_versions, is_select_all, is_select_simple, DynBatchStream,
 };
+use crate::read::numeric_row::{field_projection_row, typed_row, RowContract};
+
+/// Build one numeric read row from stored bytes (§14): `Full` (tag 22) for
+/// SELECT * on a map row, `Result` (tag 24) for a non-map row, slot-keyed
+/// `Projection` (tag 23) for plain field items. A selected field absent on
+/// the row leaves its slot absent — the row is never demoted to a name-keyed
+/// fallback.
+///
+/// Projection items outside the plain-field subset (functions, expressions,
+/// aggregates) are refused fail-closed: their resolved labels are not
+/// registered field names and cannot be id-keyed, and the slot-keyed
+/// projection API is not reachable from this crate yet.
+#[allow(clippy::too_many_arguments)]
+fn numeric_row_from_bytes(
+    bytes: &[u8],
+    id: RecordId,
+    all: bool,
+    items: &[SelectItem],
+) -> DbResult<QueryRecord> {
+    let value: DVal = wire_decode(bytes).map_err(|e| DbError::Codec(e.to_string()))?;
+    if all {
+        return typed_row(value, Some(id));
+    }
+    if !matches!(value, DVal::Map(_)) {
+        return typed_row(value, Some(id));
+    }
+    field_projection_row(items, &value, id)?.ok_or_else(|| {
+        DbError::Validation(
+            "numeric row producer does not support function/expression/aggregate select \
+             items yet"
+                .to_owned(),
+        )
+    })
+}
 
 impl TableManager {
     /// Counting path: streams all records, counts total matched, but only
@@ -41,7 +74,14 @@ impl TableManager {
         batch_size: usize,
         start: Instant,
         tx: Option<&shamir_tx::TxContext>,
+        contract: RowContract,
     ) -> DbResult<QueryResult> {
+        if query.pagination.keyset().is_some() {
+            return Err(DbError::Validation(
+                "Pagination::After (keyset pagination) is not supported on the counting read path"
+                    .to_string(),
+            ));
+        }
         let (skip, take) = query.pagination.resolve();
         let skip = skip as usize;
         let limit = take.map(|t| t as usize);
@@ -52,6 +92,7 @@ impl TableManager {
             ctx.scalars.clone(),
             Some(ctx),
         )?;
+        let count_is_all = is_select_all(&query.select);
 
         // When a tx context is present, use tx-aware list_stream_tx so SSI
         // read-set recording is fused into this single scan (see read_collecting).
@@ -90,8 +131,10 @@ impl TableManager {
             for (id, cow) in &batch {
                 // Inline helper: filter + project via the correct RecordRef impl.
                 // The RecordView is built once and reused for both matches+project.
+                // `$bytes` carries the raw stored bytes for the numeric row
+                // contract (None under the local Direct contract).
                 macro_rules! count_row {
-                    ($rec:expr) => {{
+                    ($rec:expr, $bytes:expr) => {{
                         let passes = match filter_cb {
                             Some(cb) => cb.matches($rec, ctx),
                             None => true,
@@ -104,8 +147,7 @@ impl TableManager {
                         if idx >= skip {
                             if let Some(lim) = limit {
                                 if idx < skip + lim {
-                                    let row =
-                                        QueryRecord::Direct(proj.project_value($rec, interner)?);
+                                    let row = make_count_row!($rec, $bytes);
                                     if let Some(meter) = ctx
                                         .row_byte_meter
                                         .filter(|meter| meter.byte_policy_enabled())
@@ -118,7 +160,7 @@ impl TableManager {
                                     result.push(row);
                                 }
                             } else {
-                                let row = QueryRecord::Direct(proj.project_value($rec, interner)?);
+                                let row = make_count_row!($rec, $bytes);
                                 if let Some(meter) = ctx
                                     .row_byte_meter
                                     .filter(|meter| meter.byte_policy_enabled())
@@ -130,6 +172,26 @@ impl TableManager {
                                 }
                                 result.push(row);
                             }
+                        }
+                    }};
+                }
+                // Numeric contract: decode the stored bytes into the typed
+                // field-id row. Local Direct contract: name-keyed projection.
+                macro_rules! make_count_row {
+                    ($rec:expr, $bytes:expr) => {{
+                        if contract.is_numeric() {
+                            numeric_row_from_bytes(
+                                $bytes.expect("numeric contract supplies stored bytes"),
+                                *id,
+                                count_is_all,
+                                &query.select.items,
+                            )?
+                        } else {
+                            QueryRecord::Direct(proj.project_value_with_producer(
+                                $rec,
+                                interner,
+                                ctx.producer_interner,
+                            )?)
                         }
                     }};
                 }
@@ -147,10 +209,26 @@ impl TableManager {
                                 continue;
                             }
                         };
-                        count_row!(&view);
+                        count_row!(
+                            &view,
+                            if contract.is_numeric() {
+                                Some(b.as_ref())
+                            } else {
+                                None
+                            }
+                        );
                     }
                     RecordCow::Owned(record) => {
-                        count_row!(record);
+                        let owned_bytes;
+                        let bytes_opt = if contract.is_numeric() {
+                            owned_bytes = record
+                                .to_bytes()
+                                .map_err(|e| DbError::Codec(e.to_string()))?;
+                            Some(owned_bytes.as_ref())
+                        } else {
+                            None
+                        };
+                        count_row!(record, bytes_opt);
                     }
                 }
             }
@@ -196,40 +274,35 @@ impl TableManager {
         batch_size: usize,
         start: Instant,
         tx: Option<&shamir_tx::TxContext>,
-        encoding: ResultEncoding,
+        contract: RowContract,
     ) -> DbResult<QueryResult> {
+        if query.pagination.keyset().is_some() {
+            return Err(DbError::Validation(
+                "Pagination::After (keyset pagination) is not supported on the streaming read path"
+                    .to_string(),
+            ));
+        }
         let (skip, take) = query.pagination.resolve();
         let skip = skip as usize;
         let limit = take.map(|t| t as usize);
 
-        // S-read: determine whether to emit id-keyed pass-through rows.
+        // S-read: determine whether to emit typed numeric rows.
         //
-        // Conditions for the Id path:
-        //   1. Client explicitly requested Id encoding.
-        //   2. The query is "simple": no GROUP BY, no aggregates, no aliases,
-        //      no computed/Function items.  ORDER BY / DISTINCT / count_total
+        // Conditions for the numeric path:
+        //   1. The caller requested the wire producer contract.
+        //   2. The query is "simple": no GROUP BY, no aggregates, no
+        //      computed/Function items. ORDER BY / DISTINCT / count_total
         //      go through read_collecting/read_counting and are not eligible.
-        //   3. Projection is either SELECT * (verbatim bytes) or plain field
-        //      projection with single-segment paths (record_view_to_id_msgpack).
+        //   3. Projection is SELECT * (tag 22 Full/Result row) or a plain
+        //      field projection (slot-keyed tag 23 row; nested paths are
+        //      navigated in the decoded document).
         //
-        // Any condition failure → fall back to the Name path (R5 de-intern).
-        // Fallback is correct + lossless; the Name path is fully intact.
-        let use_id_encoding = matches!(encoding, ResultEncoding::Id)
-            && is_select_simple(&query.select, query.group_by.as_ref());
+        // Otherwise the local Direct row contract applies.
+        let use_numeric =
+            contract.is_numeric() && is_select_simple(&query.select, query.group_by.as_ref());
 
-        // Pre-compute whether the simple select is SELECT * or a projection.
-        let id_is_all = use_id_encoding && is_select_all(&query.select);
-
-        // For plain projection, intern the selected field ids once per query.
-        // If interning fails (unknown field), fall back to the Name path.
-        let id_projection_ids: Option<Vec<InternerKey>> = if use_id_encoding && !id_is_all {
-            intern_simple_projection_ids_with_context(&query.select, ctx)
-        } else {
-            None
-        };
-
-        // If projection interning failed, fall back to Name for the whole query.
-        let use_id_encoding = use_id_encoding && (id_is_all || id_projection_ids.is_some());
+        // Whether the simple select is SELECT * or a projection.
+        let id_is_all = use_numeric && is_select_all(&query.select);
 
         let proj = exec::SelectProjection::new_with_context(
             &query.select,
@@ -276,8 +349,8 @@ impl TableManager {
             }
 
             for (id, cow) in &batch {
-                // ── Id-keyed pass-through path (S-read) ─────────────────────
-                if use_id_encoding {
+                // ── Numeric (field-id / slot-keyed) path (S-read) ─────────
+                if use_numeric {
                     match cow {
                         RecordCow::Borrowed(b) => {
                             let view = match shamir_types::record_view::RecordView::new(b) {
@@ -309,22 +382,12 @@ impl TableManager {
                                     break;
                                 }
                             }
-                            let record = if id_is_all {
-                                // SELECT * — verbatim stored bytes.
-                                QueryRecord::IdBytes(ByteBuf::from(b.as_ref()))
-                            } else {
-                                // Plain projection — extract selected fields
-                                // without de-interning.
-                                let ids = id_projection_ids.as_deref().unwrap_or(&[]);
-                                match record_view_to_id_msgpack(&view, ids) {
-                                    Ok(bytes) => {
-                                        QueryRecord::IdBytes(ByteBuf::from(bytes.as_ref()))
-                                    }
-                                    Err(_) => {
-                                        QueryRecord::Direct(proj.project_value(&view, interner)?)
-                                    }
-                                }
-                            };
+                            let record = numeric_row_from_bytes(
+                                b.as_ref(),
+                                *id,
+                                id_is_all,
+                                &query.select.items,
+                            )?;
                             if let Some(meter) = ctx
                                 .row_byte_meter
                                 .filter(|meter| meter.byte_policy_enabled())
@@ -355,28 +418,14 @@ impl TableManager {
                                     break;
                                 }
                             }
-                            // Owned: encode to bytes, then treat as Borrowed.
+                            // Owned: encode to bytes, then decode as stored.
                             let bytes = iv.to_bytes().map_err(|e| DbError::Codec(e.to_string()))?;
-                            let record = if id_is_all {
-                                QueryRecord::IdBytes(ByteBuf::from(bytes.as_ref()))
-                            } else {
-                                match shamir_types::record_view::RecordView::new(&bytes) {
-                                    Ok(view) => {
-                                        let ids = id_projection_ids.as_deref().unwrap_or(&[]);
-                                        match record_view_to_id_msgpack(&view, ids) {
-                                            Ok(projected) => QueryRecord::IdBytes(ByteBuf::from(
-                                                projected.as_ref(),
-                                            )),
-                                            Err(_) => QueryRecord::Direct(
-                                                proj.project_value(iv, interner)?,
-                                            ),
-                                        }
-                                    }
-                                    Err(_) => {
-                                        QueryRecord::Direct(proj.project_value(iv, interner)?)
-                                    }
-                                }
-                            };
+                            let record = numeric_row_from_bytes(
+                                bytes.as_ref(),
+                                *id,
+                                id_is_all,
+                                &query.select.items,
+                            )?;
                             if let Some(meter) = ctx
                                 .row_byte_meter
                                 .filter(|meter| meter.byte_policy_enabled())
@@ -392,7 +441,7 @@ impl TableManager {
                     continue; // next record in this batch
                 }
 
-                // ── Name path (R5 de-intern) ─────────────────────────────────
+                // ── Local Direct row contract ──────────────────────────
                 macro_rules! stream_row {
                     ($rec:expr) => {{
                         let passes = match filter_cb {
@@ -413,7 +462,11 @@ impl TableManager {
                                 break;
                             }
                         }
-                        let row = QueryRecord::Direct(proj.project_value($rec, interner)?);
+                        let row = QueryRecord::Direct(proj.project_value_with_producer(
+                            $rec,
+                            interner,
+                            ctx.producer_interner,
+                        )?);
                         if let Some(meter) = ctx
                             .row_byte_meter
                             .filter(|meter| meter.byte_policy_enabled())

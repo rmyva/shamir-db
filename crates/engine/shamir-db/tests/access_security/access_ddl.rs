@@ -10,7 +10,10 @@ use shamir_db::engine::repo::RepoConfig;
 use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
+
 use shamir_query_builder::ddl;
+use shamir_query_types::read::receipts::{AccessAckReceipt, TypedReplyDto};
+use shamir_query_types::read::{OpSlot, QueryRecord};
 use shamir_types::access::{Action, Actor, ResourceMeta, ResourcePath};
 
 /// Helper: create a ShamirDb with database "testdb", repo "main", table "users".
@@ -45,9 +48,20 @@ async fn exec_op(
     let mut b = Batch::new();
     b.id(1);
     b.op("op", op);
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let resp = shamir.execute("testdb", &req).await.unwrap();
-    resp.results["op"].clone()
+    resp.results[&OpSlot(0)].clone()
+}
+
+/// The typed id-16 access acknowledgement of one admin reply record.
+fn access_ack(record: &QueryRecord) -> &AccessAckReceipt {
+    let QueryRecord::TypedReply(dto) = record else {
+        panic!("expected the typed id-16 acknowledgement, got {record:?}");
+    };
+    let TypedReplyDto::AccessAck(ack) = &**dto else {
+        panic!("expected the typed id-16 access acknowledgement, got {dto:?}");
+    };
+    ack
 }
 
 // ============================================================================
@@ -68,7 +82,11 @@ async fn chmod_then_enforced() {
             .expect("build operation"),
     )
     .await;
-    assert_eq!(result.records[0].get_value_i64("owner"), Some(7));
+    let AccessAckReceipt::Chown(ack) = access_ack(&result.records[0]) else {
+        panic!("chown must answer with the typed id-16 chown ack");
+    };
+    assert_eq!(ack.owner, 7);
+    assert_eq!(ack.resource, ddl::res::table("testdb", "main", "users"));
 
     // Step 2: chmod the table to 0o700 (owner rwx only) via DDL
     let result = exec_op(
@@ -79,7 +97,12 @@ async fn chmod_then_enforced() {
             .expect("build operation"),
     )
     .await;
-    assert_eq!(result.records[0].get_value_i64("mode"), Some(448));
+    let AccessAckReceipt::Chmod(ack) = access_ack(&result.records[0]) else {
+        panic!("chmod must answer with the typed id-16 chmod ack");
+    };
+    assert_eq!(ack.mode, 0o700);
+    assert_eq!(ack.mode, 448);
+    assert_eq!(ack.resource, ddl::res::table("testdb", "main", "users"));
 
     // Verify the meta was actually written
     let meta = shamir.resource_meta(&table_path).await.unwrap();
@@ -134,7 +157,7 @@ async fn group_grant_via_ddl() {
             .expect("build operation"),
     )
     .await;
-    let group_id = result.records[0].get_value_u64("group_id").unwrap();
+    let group_id = crate::admin_i64::admin_get_i64(&result.records[0], 1).unwrap() as u64;
 
     // Step 3: add User(8) to the group
     exec_op(
@@ -272,7 +295,7 @@ async fn chgrp_clears_group() {
             .expect("build operation"),
     )
     .await;
-    let gid = result.records[0].get_value_u64("group_id").unwrap();
+    let gid = crate::admin_i64::admin_get_i64(&result.records[0], 1).unwrap() as u64;
 
     exec_op(
         &shamir,
@@ -329,7 +352,7 @@ async fn drop_group_removes_access() {
             .expect("build operation"),
     )
     .await;
-    let gid = result.records[0].get_value_u64("group_id").unwrap();
+    let gid = crate::admin_i64::admin_get_i64(&result.records[0], 1).unwrap() as u64;
 
     exec_op(
         &shamir,
@@ -487,14 +510,13 @@ async fn group_owner_can_manage_own_group_via_wire_without_root_manage() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let resp = shamir
         .execute_as(creator.clone(), "testdb", &req)
         .await
         .unwrap();
-    let gid = resp.results["op"].records[0]
-        .get_value_u64("group_id")
-        .unwrap();
+    let gid =
+        crate::admin_i64::admin_get_i64(&resp.results[&OpSlot(0)].records[0], 1).unwrap() as u64;
 
     // Revoke creator's Manage(Root) — hand Root back to System.
     shamir
@@ -523,7 +545,7 @@ async fn group_owner_can_manage_own_group_via_wire_without_root_manage() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     shamir
         .execute_as(creator.clone(), "testdb", &req)
         .await
@@ -541,7 +563,7 @@ async fn group_owner_can_manage_own_group_via_wire_without_root_manage() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     shamir
         .execute_as(creator.clone(), "testdb", &req)
         .await
@@ -558,7 +580,7 @@ async fn group_owner_can_manage_own_group_via_wire_without_root_manage() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     shamir
         .execute_as(creator.clone(), "testdb", &req)
         .await
@@ -575,7 +597,7 @@ async fn group_owner_can_manage_own_group_via_wire_without_root_manage() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     shamir
         .execute_as(creator, "testdb", &req)
         .await
@@ -603,7 +625,7 @@ async fn group_owner_can_manage_own_group_via_wire_without_root_manage() {
             .expect("build operation"),
     )
     .await;
-    let gid2 = result.records[0].get_value_u64("group_id").unwrap();
+    let gid2 = crate::admin_i64::admin_get_i64(&result.records[0], 1).unwrap() as u64;
     // Stamp a real owner (not the stranger) directly, simulating a group
     // created by someone else.
     shamir
@@ -628,7 +650,7 @@ async fn group_owner_can_manage_own_group_via_wire_without_root_manage() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let err = shamir
         .execute_as(stranger.clone(), "testdb", &req)
         .await
@@ -648,7 +670,7 @@ async fn group_owner_can_manage_own_group_via_wire_without_root_manage() {
             .build()
             .expect("build op"),
     );
-    let req = b.to_request_via_msgpack().expect("batch request encoding");
+    let req = b.try_build().expect("batch request encoding");
     let err = shamir
         .execute_as(stranger, "testdb", &req)
         .await
@@ -671,7 +693,7 @@ async fn group_owner_can_manage_own_group_via_wire_without_root_manage() {
 // the real wire dispatcher (`handle_add_group_member` /
 // `handle_remove_group_member` in `admin_access.rs`).
 //
-// `.build()` (not `.to_request_via_msgpack().expect("batch request encoding")`) is used deliberately: the
+// `.build()` (not `.try_build().expect("batch request encoding")`) is used deliberately: the
 // generic msgpack `Value` round-trip that codec path exercises cannot
 // faithfully carry a bare `u64::MAX` through an untagged/i64-shaped
 // intermediate representation (it decodes as `-1`, panicking before the
@@ -692,7 +714,7 @@ async fn add_group_member_rejects_out_of_range_user_id_via_wire() {
             .expect("build operation"),
     )
     .await;
-    let group_id = result.records[0].get_value_u64("group_id").unwrap();
+    let group_id = crate::admin_i64::admin_get_i64(&result.records[0], 1).unwrap() as u64;
     let group_ref = ddl::GroupRef::Id { id: group_id };
 
     let mut b = Batch::new();
@@ -731,7 +753,7 @@ async fn remove_group_member_rejects_out_of_range_user_id_via_wire() {
             .expect("build operation"),
     )
     .await;
-    let group_id = result.records[0].get_value_u64("group_id").unwrap();
+    let group_id = crate::admin_i64::admin_get_i64(&result.records[0], 1).unwrap() as u64;
     let group_ref = ddl::GroupRef::Id { id: group_id };
 
     let mut b = Batch::new();

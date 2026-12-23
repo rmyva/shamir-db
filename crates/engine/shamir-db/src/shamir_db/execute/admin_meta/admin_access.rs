@@ -1,6 +1,6 @@
 //! Admin handlers: Chmod, Chown, Chgrp, CreateGroup, DropGroup, RenameGroup, AddGroupMember, RemoveGroupMember, AccessTree.
 
-use crate::access::{Action, Actor, ResourcePath};
+use crate::access::{Action, Actor, ResourceMeta, ResourcePath};
 use crate::query::batch::{BatchError, BatchOp};
 use crate::query::read::QueryResult;
 use crate::types::value::QueryValue;
@@ -8,7 +8,13 @@ use shamir_types::access::OWNER_SYSTEM;
 use shamir_types::mpack;
 
 use super::admin_dispatch::{resource_migration_target, ShamirAdminExecutor};
-use super::helpers::{admin_result, to_qv};
+use super::helpers::{admin_result, admin_typed_result};
+use shamir_query_types::read::receipts::{
+    AccessAckReceipt, AccessGroup, AccessPrincipal, AccessPrincipals, AccessTreeNode,
+    AccessTreeReceipt, ChgrpAckReceipt, ChmodAckReceipt, ChownAckReceipt, TypedReplyDto,
+};
+
+use crate::types::common::TMap;
 
 /// Shared error code for every "target id does not resolve to a real
 /// principal/group" rejection below (`chown`'s OWNER_SYSTEM guard and
@@ -16,6 +22,234 @@ use super::helpers::{admin_result, to_qv};
 /// group-id check and resolver-gated member check) — kept identical so
 /// callers can pattern-match on one code regardless of which op tripped it.
 const ERR_INVALID_OWNER: &str = "invalid_owner";
+
+/// Strictly convert an `access_tree` payload to the frozen reply id 16 DTO.
+fn access_tree_receipt(tree: &QueryValue) -> Result<AccessTreeReceipt, BatchError> {
+    let err = |msg: String| BatchError::QueryError {
+        alias: String::new(),
+        message: msg,
+        code: None,
+    };
+    let top = match tree {
+        QueryValue::Map(m) => m,
+        _ => return Err(err("access tree payload must be a map".to_string())),
+    };
+    let resources = access_node(
+        top.get("resources")
+            .ok_or_else(|| err("access tree is missing 'resources'".to_string()))?,
+        "resources",
+        &err,
+    )?;
+    let functions = match top.get("functions") {
+        Some(QueryValue::List(items)) => {
+            let mut nodes = Vec::with_capacity(items.len());
+            for item in items {
+                nodes.push(access_node(item, "function node", &err)?);
+            }
+            nodes
+        }
+        _ => return Err(err("access tree 'functions' must be a list".to_string())),
+    };
+    let principals = match top.get("principals") {
+        Some(QueryValue::Map(m)) => m,
+        _ => return Err(err("access tree 'principals' must be a map".to_string())),
+    };
+    let mut users = Vec::new();
+    if let Some(QueryValue::List(items)) = principals.get("users") {
+        for item in items {
+            users.push(access_principal(item, "principal user", &err)?);
+        }
+    }
+    let mut groups = Vec::new();
+    if let Some(QueryValue::List(items)) = principals.get("groups") {
+        for item in items {
+            groups.push(access_group(item, &err)?);
+        }
+    }
+    Ok(AccessTreeReceipt {
+        resources,
+        functions,
+        principals: AccessPrincipals { users, groups },
+    })
+}
+
+fn access_u64(
+    v: &QueryValue,
+    member: &str,
+    err: &dyn Fn(String) -> BatchError,
+) -> Result<u64, BatchError> {
+    match v {
+        QueryValue::Int(i) if *i >= 0 => u64::try_from(*i)
+            .map_err(|_| err(format!("access tree member '{member}' out of range"))),
+        _ => Err(err(format!(
+            "access tree member '{member}' must be a non-negative integer"
+        ))),
+    }
+}
+
+fn access_str(
+    v: &QueryValue,
+    member: &str,
+    err: &dyn Fn(String) -> BatchError,
+) -> Result<String, BatchError> {
+    v.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| err(format!("access tree member '{member}' must be a string")))
+}
+
+fn access_bool(
+    v: &QueryValue,
+    member: &str,
+    err: &dyn Fn(String) -> BatchError,
+) -> Result<bool, BatchError> {
+    match v {
+        QueryValue::Bool(b) => Ok(*b),
+        _ => Err(err(format!(
+            "access tree member '{member}' must be a boolean"
+        ))),
+    }
+}
+
+fn access_opt<T: Clone>(
+    m: &TMap<String, QueryValue>,
+    key: &str,
+    value_of: impl Fn(QueryValue) -> Result<T, BatchError>,
+) -> Result<Option<Option<T>>, BatchError> {
+    match m.get(key) {
+        Some(QueryValue::Null) => Ok(Some(None)),
+        Some(v) => Ok(Some(Some(value_of(v.clone())?))),
+        None => Ok(None),
+    }
+}
+
+fn access_node(
+    v: &QueryValue,
+    what: &str,
+    err: &dyn Fn(String) -> BatchError,
+) -> Result<AccessTreeNode, BatchError> {
+    let map_err = || err(format!("access tree {what} must be a map"));
+    let m = match v {
+        QueryValue::Map(m) => m,
+        _ => return Err(map_err()),
+    };
+    let need = |key: &str| -> Result<QueryValue, BatchError> {
+        m.get(key)
+            .cloned()
+            .ok_or_else(|| err(format!("access tree node is missing '{key}'")))
+    };
+    let children = match m.get("children") {
+        Some(QueryValue::List(items)) => {
+            let mut nodes = Vec::with_capacity(items.len());
+            for item in items {
+                nodes.push(access_node(item, "resource child node", &err)?);
+            }
+            Some(Some(nodes))
+        }
+        Some(_) => {
+            return Err(err(
+                "access tree resource node 'children' must be a list".to_string()
+            ))
+        }
+        None => None,
+    };
+    Ok(AccessTreeNode {
+        name: access_str(&need("name")?, "name", &err)?,
+        kind: access_str(&need("kind")?, "kind", &err)?,
+        owner: access_u64(&need("owner")?, "owner", &err)?,
+        owner_name: access_opt(m, "owner_name", |v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| err("access tree node 'owner_name' must be a string".to_string()))
+        })?,
+        group: access_opt(m, "group", |v| access_u64(&v, "group", &err))?,
+        group_name: access_opt(m, "group_name", |v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| err("access tree node 'group_name' must be a string".to_string()))
+        })?,
+        mode: access_u64(&need("mode")?, "mode", &err)? as u32,
+        setuid: access_bool(&need("setuid")?, "setuid", &err)?,
+        children,
+        builtin: access_opt(m, "builtin", |v| access_bool(&v, "builtin", &err))?,
+    })
+}
+
+fn access_principal(
+    v: &QueryValue,
+    what: &str,
+    err: &dyn Fn(String) -> BatchError,
+) -> Result<AccessPrincipal, BatchError> {
+    let m = match v {
+        QueryValue::Map(m) => m,
+        _ => return Err(err(format!("access tree {what} must be a map"))),
+    };
+    Ok(AccessPrincipal {
+        id: access_u64(
+            m.get("id")
+                .ok_or_else(|| err(format!("{what} is missing 'id'")))?,
+            "id",
+            &err,
+        )?,
+        name: access_str(
+            m.get("name")
+                .ok_or_else(|| err(format!("{what} is missing 'name'")))?,
+            "name",
+            &err,
+        )?,
+    })
+}
+
+fn access_group(
+    v: &QueryValue,
+    err: &dyn Fn(String) -> BatchError,
+) -> Result<AccessGroup, BatchError> {
+    let m = match v {
+        QueryValue::Map(m) => m,
+        _ => return Err(err("access tree group must be a map".to_string())),
+    };
+    let mut members = Vec::new();
+    match m.get("members") {
+        Some(QueryValue::List(items)) => {
+            for item in items {
+                let pm = match item {
+                    QueryValue::Map(pm) => pm,
+                    _ => {
+                        return Err(err("group member must be a map".to_string()));
+                    }
+                };
+                members.push(AccessPrincipal {
+                    id: access_u64(
+                        pm.get("id")
+                            .ok_or_else(|| err("group member is missing 'id'".to_string()))?,
+                        "id",
+                        &err,
+                    )?,
+                    name: pm
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+            }
+        }
+        _ => return Err(err("access tree group 'members' must be a list".to_string())),
+    }
+    Ok(AccessGroup {
+        id: access_u64(
+            m.get("id")
+                .ok_or_else(|| err("access tree group is missing 'id'".to_string()))?,
+            "id",
+            &err,
+        )?,
+        name: access_str(
+            m.get("name")
+                .ok_or_else(|| err("access tree group is missing 'name'".to_string()))?,
+            "name",
+            &err,
+        )?,
+        members,
+    })
+}
 
 impl ShamirAdminExecutor {
     /// Existence check for a group id: groups ARE id-keyed (a direct point
@@ -43,6 +277,42 @@ impl ShamirAdminExecutor {
 }
 
 impl ShamirAdminExecutor {
+    /// Apply `change` to the metadata of a catalogued resource. The control
+    /// lock is held across the ACL check, the read and the write, so no drop or
+    /// rename hands the name to another resource in between. Function metadata
+    /// has its own lock and is not changed here.
+    async fn change_resource_meta(
+        &self,
+        path: &ResourcePath,
+        change: impl FnOnce(&mut ResourceMeta) + Send,
+    ) -> Result<(), BatchError> {
+        let err = |message: String| BatchError::QueryError {
+            alias: String::new(),
+            message,
+            code: None,
+        };
+        let control = self.shamir.lock_replication_control().await;
+        self.shamir
+            .authorize_access(&self.actor, path, Action::Manage)
+            .await
+            .map_err(|e| BatchError::query_coded("", "access_denied", e.to_string()))?;
+        let mut meta = self
+            .shamir
+            .resource_meta(path)
+            .await
+            .map_err(|e| err(e.to_string()))?;
+        change(&mut meta);
+        match path {
+            ResourcePath::Table { db, store, table } => {
+                self.shamir
+                    .set_table_resource_meta_locked(db, store, table, &meta, &control)
+                    .await
+            }
+            _ => self.shamir.set_resource_meta(path, &meta).await,
+        }
+        .map_err(|e| err(e.to_string()))
+    }
+
     pub(super) async fn handle_chmod(
         &self,
         op: &crate::query::admin::ChmodOp,
@@ -91,21 +361,15 @@ impl ShamirAdminExecutor {
                 )
                 .await?;
         } else {
-            let mut meta = self
-                .shamir
-                .resource_meta(&path)
-                .await
-                .map_err(|e| err(e.to_string()))?;
-            meta.mode = op.mode;
-            self.shamir
-                .set_resource_meta(&path, &meta)
-                .await
-                .map_err(|e| err(e.to_string()))?;
+            self.change_resource_meta(&path, |meta| meta.mode = op.mode)
+                .await?;
         }
-        Ok(admin_result(mpack!({
-            "chmod": @(to_qv(&op.chmod)?),
-            "mode": @(QueryValue::Int(op.mode as i64)),
-        })))
+        admin_typed_result(TypedReplyDto::AccessAck(AccessAckReceipt::Chmod(
+            ChmodAckReceipt {
+                resource: op.chmod.clone(),
+                mode: op.mode,
+            },
+        )))
     }
 
     pub(super) async fn handle_chown(
@@ -197,21 +461,16 @@ impl ShamirAdminExecutor {
                 )
                 .await?;
         } else {
-            let mut meta = self
-                .shamir
-                .resource_meta(&path)
-                .await
-                .map_err(|e| err(e.to_string()))?;
-            meta.owner = Actor::from_owner_id(op.owner);
-            self.shamir
-                .set_resource_meta(&path, &meta)
-                .await
-                .map_err(|e| err(e.to_string()))?;
+            let owner = Actor::from_owner_id(op.owner);
+            self.change_resource_meta(&path, |meta| meta.owner = owner)
+                .await?;
         }
-        Ok(admin_result(mpack!({
-            "chown": @(to_qv(&op.chown)?),
-            "owner": @(QueryValue::Int(op.owner as i64)),
-        })))
+        admin_typed_result(TypedReplyDto::AccessAck(AccessAckReceipt::Chown(
+            ChownAckReceipt {
+                resource: op.chown.clone(),
+                owner: op.owner,
+            },
+        )))
     }
 
     pub(super) async fn handle_chgrp(
@@ -278,21 +537,15 @@ impl ShamirAdminExecutor {
                 )
                 .await?;
         } else {
-            let mut meta = self
-                .shamir
-                .resource_meta(&path)
-                .await
-                .map_err(|e| err(e.to_string()))?;
-            meta.group = op.group;
-            self.shamir
-                .set_resource_meta(&path, &meta)
-                .await
-                .map_err(|e| err(e.to_string()))?;
+            self.change_resource_meta(&path, |meta| meta.group = op.group)
+                .await?;
         }
-        Ok(admin_result(mpack!({
-            "chgrp": @(to_qv(&op.chgrp)?),
-            "group": @(match op.group { Some(g) => QueryValue::Int(g as i64), None => QueryValue::Null }),
-        })))
+        admin_typed_result(TypedReplyDto::AccessAck(AccessAckReceipt::Chgrp(
+            ChgrpAckReceipt {
+                resource: op.chgrp.clone(),
+                group: op.group,
+            },
+        )))
     }
 
     pub(super) async fn handle_create_group(
@@ -325,7 +578,7 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "created_group": @(QueryValue::Str(op.create_group.clone())),
             "group_id": @(QueryValue::Int(group_id as i64)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_drop_group(
@@ -351,7 +604,7 @@ impl ShamirAdminExecutor {
                     return Ok(admin_result(mpack!({
                         "dropped_group_id": @(QueryValue::Null),
                         "existed": false,
-                    })));
+                    })))?;
                 }
                 return Err(err(e.to_string()));
             }
@@ -375,7 +628,7 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "dropped_group_id": @(QueryValue::Int(group_id as i64)),
             "existed": true,
-        })))
+        })))?
     }
 
     pub(super) async fn handle_rename_group(
@@ -414,7 +667,7 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "renamed_group": @(QueryValue::Int(group_id as i64)),
             "to": @(QueryValue::Str(op.to.clone())),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_add_group_member(
@@ -504,7 +757,7 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "added_to_group": @(QueryValue::Int(group_id as i64)),
             "user": @(QueryValue::Int(op.user as i64)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_remove_group_member(
@@ -561,7 +814,7 @@ impl ShamirAdminExecutor {
         Ok(admin_result(mpack!({
             "removed_from_group": @(QueryValue::Int(group_id as i64)),
             "user": @(QueryValue::Int(op.user as i64)),
-        })))
+        })))?
     }
 
     pub(super) async fn handle_access_tree(
@@ -597,8 +850,7 @@ impl ShamirAdminExecutor {
             .access_tree(op.depth, op.db.as_deref())
             .await
             .map_err(|e| err(e.to_string()))?;
-        Ok(admin_result(
-            mpack!({ "access_tree": @(QueryValue::from(tree)) }),
-        ))
+        let receipt = access_tree_receipt(&tree)?;
+        admin_typed_result(TypedReplyDto::AccessTree(receipt))
     }
 }

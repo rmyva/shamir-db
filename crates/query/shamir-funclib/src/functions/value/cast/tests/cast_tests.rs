@@ -330,3 +330,15 @@ fn to_bool_trimmed_ascii_case_and_invalid_unicode() {
         );
     }
 }
+
+#[test]
+fn to_float_keeps_a_float_below_the_decimal_range() {
+    let r = reg();
+    let tiny = QueryValue::F64(1e-30);
+    let float = QueryValue::Str("float".into());
+    assert_eq!(
+        r.call("to_float", std::slice::from_ref(&tiny)).unwrap(),
+        tiny
+    );
+    assert_eq!(r.call("try_cast", &[tiny.clone(), float]).unwrap(), tiny);
+}

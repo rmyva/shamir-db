@@ -26,6 +26,7 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::{Batch, Isolation};
 use shamir_query_builder::{doc, filter, write};
 use shamir_query_types::batch::IsolationLevel;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -72,12 +73,12 @@ async fn wire_request(
     caller: &Session,
     request: DbRequest,
 ) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(&request).expect("encode request");
+    let bytes = wire_encode(&request).expect("encode request");
     let raw = handler
         .handle(caller, &bytes, &ConnectionServices::without_push(0))
         .await
         .expect("handle request");
-    rmp_serde::from_slice(&raw).expect("decode reply")
+    wire_decode(&raw).expect("decode reply")
 }
 
 fn execute(batch: shamir_query_builder::BatchRequest) -> DbRequest {
@@ -88,10 +89,49 @@ fn execute(batch: shamir_query_builder::BatchRequest) -> DbRequest {
     }
 }
 
-fn update_where(where_n: i64, set_n: i64) -> shamir_query_types::write::UpdateOp {
+/// Live dictionary resolver (`items.n`) and scope fence for the fixture
+/// repo, built the public write-admission way.
+async fn repo_scope(
+    db: &ShamirDb,
+) -> (
+    std::rc::Rc<dyn shamir_query_builder::dict::FieldResolver>,
+    shamir_query_types::read::ScopeTable,
+) {
+    use shamir_query_builder::dict::LocalFieldDictionary;
+    use shamir_query_types::read::FieldId;
+    let database = db.get_db(DB).expect("db exists");
+    let repo = database.get_repo(REPO).expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    let key = interner
+        .touch_ind("n")
+        .expect("interner touch n")
+        .into_key();
+    let id = FieldId::new(key.id()).expect("nonzero field id");
+    dict.touch("n", id).expect("dictionary touch failed");
+    let scope = shamir_query_types::read::ScopeTable {
+        repo: REPO.to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (std::rc::Rc::new(dict), scope)
+}
+
+async fn update_where(
+    db: &ShamirDb,
+    where_n: i64,
+    set_n: i64,
+) -> shamir_query_types::write::UpdateOp {
+    let (resolver, _) = repo_scope(db).await;
     write::Update::with_repo(REPO, TABLE)
-        .where_(filter::eq("n", where_n))
+        .where_(filter::eq(resolver.as_ref(), "n", where_n).expect("filter"))
         .set(doc! { "n" => set_n })
+        .scoped(resolver.clone())
         .build()
         .expect("build fixture update")
 }
@@ -114,8 +154,15 @@ async fn dropped_dispatch_still_completes_the_release() {
         let (db, base) = fixture().await;
         let writer = session(1, 1, true);
         let mut seed = Batch::new();
-        seed.id("ins");
-        seed.insert("i", write::insert(TABLE).rows([doc! { "n" => 1 }]));
+        let (resolver, scope) = repo_scope(db.as_ref()).await;
+        seed.scopes([scope.clone()]);
+        seed.id(1);
+        seed.try_insert(
+            "i",
+            write::insert(TABLE).rows([doc! { "n" => 1 }]),
+            resolver.as_ref(),
+        )
+        .expect("insert builder");
         assert!(matches!(
             wire_request(&base, &writer, execute(seed.build())).await,
             DbResponse::Batch { .. }
@@ -144,7 +191,8 @@ async fn dropped_dispatch_still_completes_the_release() {
             other => panic!("pessimistic begin: {other:?}"),
         };
         let mut staged = Batch::new();
-        staged.update("staged", update_where(1, 5));
+        staged.scopes([scope.clone()]);
+        staged.update("staged", update_where(db.as_ref(), 1, 5).await);
         // The interactive stage is `TxExecute` carrying the tx handle; a plain
         // `Execute` would run outside the transaction and hold no record lock.
         let staged = wire_request(
@@ -173,7 +221,8 @@ async fn dropped_dispatch_still_completes_the_release() {
         let waiter_session = session(2, 2, true);
         let mut blocked = Batch::new();
         blocked.transactional().isolation(Isolation::Pessimistic);
-        blocked.update("blocked", update_where(1, -1));
+        blocked.scopes([scope.clone()]);
+        blocked.update("blocked", update_where(db.as_ref(), 1, -1).await);
         let waiter = AbortOnDropHandle::new(tokio::spawn(async move {
             wire_request(&waiter_handler, &waiter_session, execute(blocked.build())).await
         }));

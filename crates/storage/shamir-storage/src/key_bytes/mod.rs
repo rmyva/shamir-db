@@ -48,8 +48,9 @@
 //! `serde_bytes::ByteBuf::deserialize`). This makes the on-disk /
 //! on-wire encoding of a key independent of whether it is currently
 //! represented inline or as a heap `Bytes`. The `RecordKey = KeyBytes`
-//! migration introduces no WAL/disk format change (mandatory test category 3 guards this
-//! byte-for-byte against `Bytes` under both `bincode` and `rmp-serde`).
+//! migration introduces no WAL/disk format change (mandatory test category 3
+//! guards this byte-for-byte against `Bytes` under the WAL's Postcard body and
+//! under `rmp-serde`).
 //!
 //! # No derived `PartialEq`/`Eq`/`PartialOrd`/`Ord`/`Hash`
 //!

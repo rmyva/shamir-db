@@ -2,6 +2,7 @@
 //! builder, wire-request constructors, row/score seeding helpers and the
 //! pinned-mode peek helper.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use shamir_connect::common::time::UnixNanos;
@@ -17,11 +18,15 @@ use shamir_db::ShamirDb;
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::chmod;
+use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
+use shamir_query_builder::Query;
 use shamir_query_types::admin::ResourceRef;
-use shamir_query_types::read::ReadQuery;
+use shamir_query_types::read::{FieldId, OutputSlot, QueryRecord, ReadQuery, ScopeTable};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
+use shamir_query_types::write::DVal;
 
 use crate::cursor_registry::PaginationMode;
 use crate::db_handler::config::CursorLimitsCap;
@@ -30,6 +35,62 @@ use crate::version::CURRENT_QUERY_LANG_VERSION;
 
 pub(super) const ALICE_SID: [u8; 32] = [0xAA; 32];
 pub(super) const BOB_SID: [u8; 32] = [0xBB; 32];
+
+/// The live dictionary resolver and scope fence for `app`/`main`, built the
+/// public way (`shamir-db/tests/rename_repo_e2e/scope_util.rs`): touch the
+/// fixture fields in the repo interner and mint the write-admission
+/// dictionary incarnation. Without the fence the engine refuses the batch
+/// with `unknown_repo_scope`.
+pub(super) async fn repo_scope(
+    shamir: &ShamirDb,
+    fields: &[&str],
+) -> (Rc<dyn FieldResolver>, ScopeTable) {
+    let db = shamir.get_db("app").expect("db exists");
+    let repo = db.get_repo("main").expect("repo exists");
+    let permit = repo.write_domain().admit().await.expect("write admission");
+    let fence = repo
+        .dictionary_incarnation_admitted(&permit)
+        .await
+        .expect("dictionary fence");
+    let mgr = repo.repo_interner().await.expect("repo interner");
+    let interner = mgr.get().await.expect("interner");
+    let mut dict = LocalFieldDictionary::new();
+    for field in fields {
+        let key = interner
+            .touch_ind(field)
+            .unwrap_or_else(|e| panic!("interner touch {field:?}: {e}"))
+            .into_key();
+        let id = FieldId::new(key.id()).expect("interner issued a zero id");
+        dict.touch(field, id).expect("dictionary touch failed");
+    }
+    let scope = ScopeTable {
+        repo: "main".to_string(),
+        incarnation: fence.incarnation.to_vec(),
+    };
+    (Rc::new(dict), scope)
+}
+
+/// Build a ReadQuery over `app.main.items` ordered by the given textual
+/// fields, all lowered through the repo's live dictionary (field-ID wire).
+pub(super) async fn ordered_query(handler: &ShamirDbHandler, fields: &[&str]) -> ReadQuery {
+    let (resolver, _scope) = repo_scope(handler.db(), fields).await;
+    let mut query = Query::with_repo("main", "items").with_scope(resolver);
+    for field in fields {
+        query = query.order_by_asc(*field);
+    }
+    query.build().expect("build query")
+}
+
+/// Build a ReadQuery over `app.main.items` ordered DESCENDING by `field`,
+/// lowered through the repo's live dictionary (field-ID wire).
+pub(super) async fn ordered_query_desc(handler: &ShamirDbHandler, field: &str) -> ReadQuery {
+    let (resolver, _scope) = repo_scope(handler.db(), &[field]).await;
+    Query::with_repo("main", "items")
+        .with_scope(resolver)
+        .order_by_desc(field)
+        .build()
+        .expect("build query")
+}
 
 /// `Session::new` does not take `session_id` as a constructor argument (it
 /// always zero-inits that field; the 6th arg is `channel_binding_at_auth`,
@@ -88,12 +149,15 @@ pub(super) async fn build_handler_with_rows(
         .expect("add repo");
 
     if n > 0 {
+        let (resolver, scope) = repo_scope(&shamir, &["id", "v"]).await;
         let mut b = Batch::new();
+        b.scopes([scope]);
         for i in 0..n {
-            b.insert(
-                format!("i{i}"),
-                insert("items").row(doc! { "id" => format!("k{i:03}"), "v" => i as i64 }),
-            );
+            let op = insert("items")
+                .row(doc! { "id" => format!("k{i:03}"), "v" => i as i64 })
+                .build(resolver.as_ref())
+                .expect("insert builder");
+            b.insert(format!("i{i}"), op);
         }
         let batch = b.build();
         shamir
@@ -110,17 +174,46 @@ pub(super) async fn send(
     session: &Session,
     req: DbRequest,
 ) -> DbResponse {
-    let bytes = rmp_serde::to_vec_named(&req).expect("encode request");
+    let bytes = wire_encode(&req).expect("encode request");
     let conn = ConnectionServices::without_push(0);
     let resp_bytes = handler
         .handle(session, &bytes, &conn)
         .await
         .expect("handle must not error at the protocol level");
-    rmp_serde::from_slice(&resp_bytes).expect("decode response")
+    wire_decode(&resp_bytes).expect("decode response")
 }
 
-pub(super) fn create_cursor_req(query: ReadQuery, page_size: u32) -> DbRequest {
+pub(super) async fn cursor_scopes(handler: &ShamirDbHandler, query: &ReadQuery) -> Vec<ScopeTable> {
+    let repo = query.from.repo.clone();
+    let shamir = handler.db();
+    let Some(db) = shamir.get_db("app") else {
+        return Vec::new();
+    };
+    let Some(repo_instance) = db.get_repo(&repo) else {
+        // Foreign/absent repo: an empty fence keeps the request a typed
+        // server-side refusal (exactly what the quarantine tests assert).
+        return Vec::new();
+    };
+    let Ok(permit) = repo_instance.write_domain().admit().await else {
+        return Vec::new();
+    };
+    let Ok(fence) = repo_instance.dictionary_incarnation_admitted(&permit).await else {
+        return Vec::new();
+    };
+    vec![ScopeTable {
+        repo,
+        incarnation: fence.incarnation.to_vec(),
+    }]
+}
+
+pub(super) async fn create_cursor_req(
+    handler: &ShamirDbHandler,
+    query: ReadQuery,
+    page_size: u32,
+) -> DbRequest {
+    let scopes = cursor_scopes(handler, &query).await;
     DbRequest::CreateCursor {
+        scopes,
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "app".to_string(),
         query,
@@ -236,10 +329,32 @@ pub(super) async fn bind_schema(
 ) {
     use shamir_db::engine::validator::schema::{Constraints, FieldRule, SchemaValidator};
     use shamir_db::engine::validator::WriteOp;
+    use shamir_query_types::read::{FieldId, IdPath};
     use shamir_types::types::record_id::RecordId;
 
+    // The rule path is an IdPath over repo-published field ids: touch the
+    // field in the repo interner (the public fixture path, see `repo_scope`
+    // above).
+    let repo_instance = db
+        .get_db(db_name)
+        .unwrap_or_else(|| panic!("bind_schema db {db_name} not found"))
+        .get_repo(repo_name)
+        .unwrap_or_else(|| panic!("bind_schema repo {repo_name} not found"));
+    let mgr = repo_instance
+        .repo_interner()
+        .await
+        .expect("bind_schema repo interner");
+    let interner = mgr.get().await.expect("bind_schema interner");
+    let key = interner
+        .touch_ind(field)
+        .expect("bind_schema interner touch")
+        .into_key();
+    let field_id = FieldId::new(key.id()).expect("bind_schema issued a zero id");
+    let path =
+        IdPath::new(vec![field_id]).expect("bind_schema single-segment path must be nonempty");
+
     let field_rule = FieldRule {
-        path: vec![field.to_string()],
+        path,
         ty,
         constraints: Constraints {
             required: true,
@@ -308,12 +423,15 @@ pub(super) async fn build_handler_with_scores(
     .await;
 
     if !scores.is_empty() {
+        let (resolver, scope) = repo_scope(&shamir, &["seq", "score"]).await;
         let mut b = Batch::new();
+        b.scopes([scope]);
         for (i, score) in scores.iter().enumerate() {
-            b.insert(
-                format!("i{i}"),
-                insert("items").row(doc! { "seq" => i as i64, "score" => *score }),
-            );
+            let op = insert("items")
+                .row(doc! { "seq" => i as i64, "score" => *score })
+                .build(resolver.as_ref())
+                .expect("insert builder");
+            b.insert(format!("i{i}"), op);
         }
         let batch = b.build();
         shamir
@@ -327,8 +445,8 @@ pub(super) async fn build_handler_with_scores(
 
 /// Drain a cursor (already created, first page already consumed by the
 /// caller) via repeated `FetchNext(page_size)` calls until `has_more ==
-/// false`, collecting every page's rows' `seq` values (via
-/// `get_value_i64("seq")`) into the given accumulator.
+/// `drain_seqs` resolves `seq` through the live repo dictionary and reads
+/// each row's ID-keyed body.
 pub(super) async fn drain_seqs(
     handler: &ShamirDbHandler,
     session: &Session,
@@ -336,15 +454,13 @@ pub(super) async fn drain_seqs(
     page_size: u32,
     out: &mut Vec<i64>,
 ) {
+    let seq = field_ids(handler, &["seq"]).await.remove(0);
     loop {
         let resp = send(handler, session, fetch_next_req(cursor_id, page_size)).await;
         match resp {
             DbResponse::CursorPage { page, has_more, .. } => {
                 for r in &page.records {
-                    out.push(
-                        r.get_value_i64("seq")
-                            .expect("every row must carry a seq field"),
-                    );
+                    out.push(record_i64(r, seq).expect("every row must carry a seq field"));
                 }
                 if !has_more {
                     break;
@@ -352,6 +468,62 @@ pub(super) async fn drain_seqs(
             }
             other => panic!("expected CursorPage while draining, got {other:?}"),
         }
+    }
+}
+
+/// Resolve fixture field spellings to their live FieldIds through the repo
+/// dictionary (same public touch path as `repo_scope`).
+pub(super) async fn field_ids(handler: &ShamirDbHandler, fields: &[&str]) -> Vec<FieldId> {
+    let (resolver, _scope) = repo_scope(handler.db(), fields).await;
+    fields
+        .iter()
+        .map(|f| resolver.field(f).expect("field must be in dictionary"))
+        .collect()
+}
+
+/// The `DVal` body of a handler-produced row (tag 22/23/24 envelopes).
+fn record_body(record: &QueryRecord) -> Option<&DVal> {
+    match record {
+        QueryRecord::Full(value, _) | QueryRecord::Result(value, _) => Some(value),
+        _ => None,
+    }
+}
+
+/// Read an i64 field from a handler-produced row by FieldId. Rows are
+/// ID-keyed `DVal` maps now; the name-keyed `get_value_*` accessors only
+/// see `Direct`/`Inserted` rows and correctly return `None` here.
+pub(super) fn record_i64(record: &QueryRecord, field: FieldId) -> Option<i64> {
+    match record_body(record)? {
+        DVal::Map(map) => match map.get(&field) {
+            Some(DVal::Int(v)) => Some(*v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Read a projected output-slot value from a `Projection` row (slots are
+/// item ordinals, field-id wire §6).
+pub(super) fn record_slot(record: &QueryRecord, slot: OutputSlot) -> Option<&DVal> {
+    match record {
+        QueryRecord::Projection(map, _) => map.get(&slot),
+        _ => None,
+    }
+}
+
+/// Read a projected output-slot string (owned).
+pub(super) fn slot_str(record: &QueryRecord, slot: u64) -> Option<String> {
+    match record_slot(record, OutputSlot(slot))? {
+        DVal::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Read a projected output-slot integer.
+pub(super) fn slot_i64(record: &QueryRecord, slot: u64) -> Option<i64> {
+    match record_slot(record, OutputSlot(slot))? {
+        DVal::Int(v) => Some(*v),
+        _ => None,
     }
 }
 

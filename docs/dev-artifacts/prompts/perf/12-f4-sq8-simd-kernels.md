@@ -208,7 +208,7 @@ lowest-risk, highest-value part of this task — do it first.
   search correctness/recall test — a mistake in the new SIMD kernels would
   most likely show up as a wrong ranking or a NaN, not a crash.
 - Re-run `crates/shamir-index/benches/sq8_hot_path.rs`'s
-  `shamir_dist_u8_eval/Cosine/128` cell (`CARGO_TARGET_DIR=D:/dev/rust/
+  `shamir_dist_u8_eval/Cosine/128` cell (`CARGO_TARGET_DIR=$DEV/
   .cargo-target-bench cargo bench -p shamir-index --bench sq8_hot_path`,
   forward slashes only) and report the before/after numbers — the module
   doc's own baseline is ~243 µs; report what you measure after items 1-3

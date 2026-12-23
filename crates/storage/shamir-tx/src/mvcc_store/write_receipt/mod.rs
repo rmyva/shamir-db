@@ -1,6 +1,7 @@
 mod cell_publish;
 mod observation;
 mod outcome;
+pub(super) mod record_cell;
 mod writes;
 
 #[cfg(test)]

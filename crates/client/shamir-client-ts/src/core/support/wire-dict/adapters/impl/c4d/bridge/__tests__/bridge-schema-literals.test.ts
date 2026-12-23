@@ -1,0 +1,74 @@
+/**
+ * `one_of` members of the ordinary schema operations are `DVal` literals: the
+ * server reads a map in one keyed by field ids, never by names.
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import '../../../../../root/request.js';
+import { WireWriter } from '../../../../../primitives/writer.js';
+import { sliceCodec } from '../../../../slice-codec.js';
+import { lowerDbRequest } from '../db-bridge.js';
+import { addSchemaRule, createTable, field, setTableSchema } from '../../../../../../../builders/ddl/index.js';
+import { DictionaryCache, RepoDictionaryScope } from '../../../../../../dictionary/dictionary-cache.js';
+
+import type { BridgeDictionary } from '../lower-schema.js';
+
+const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
+
+/** `b = 7`, `a = 6`, `tags = 3`. */
+function scope(): BridgeDictionary {
+  const cache = new DictionaryCache();
+  cache.applySnapshots([
+    {
+      database: 'db',
+      repo: 'main',
+      incarnation: new Uint8Array(16),
+      watermark: 9n,
+      complete: true,
+      entries: [
+        [3n, 'tags'],
+        [6n, 'a'],
+        [7n, 'b'],
+      ],
+    },
+  ]);
+  return new RepoDictionaryScope(cache, 'db', 'main') as unknown as BridgeDictionary;
+}
+
+/** `{b: 1, a: [true]}` as a `DVal` map: BIN field keys b = 7 and a = 6. */
+const MAP_HEX = '82c4010701c4010691c3';
+
+function encoded(type: string, op: object): string {
+  const lowered = lowerDbRequest(
+    { op: 'execute', query_version: 5, db: 'db', batch: { id: 1, queries: { s: op } } },
+    { dictionary: scope() },
+  ) as unknown as { batch: { queries: Record<string, { op: Record<string, unknown> }> } };
+  const { variant: _variant, ...payload } = lowered.batch.queries['0']!.op;
+  const writer = new WireWriter();
+  sliceCodec().write(writer, type, payload, 64);
+  return hex(writer.finish());
+}
+
+describe('bridge: one_of map literals', () => {
+  const rule = () => field(['tags']).map().oneOf([{ b: 1, a: [true] }]).build();
+
+  it('set_table_schema keys them by field id', () => {
+    expect(encoded('SetTableSchemaOp', setTableSchema('t', [rule()]))).toContain(MAP_HEX);
+  });
+
+  it('add_schema_rule keys them by field id', () => {
+    expect(encoded('AddSchemaRuleOp', addSchemaRule('t', rule()))).toContain(MAP_HEX);
+  });
+
+  it('create_table with a schema keys them by field id', () => {
+    expect(encoded('CreateTableOp', createTable('t', { schema: [rule()] }))).toContain(MAP_HEX);
+  });
+
+  it('refuses an object that would be sent as an empty map', () => {
+    for (const member of [new Date(0), new Set([1]), new Map([['a', 1]])]) {
+      const odd = field(['tags']).oneOf([member as never]).build();
+      expect(() => encoded('AddSchemaRuleOp', addSchemaRule('t', odd))).toThrow(/plain objects/);
+    }
+  });
+});

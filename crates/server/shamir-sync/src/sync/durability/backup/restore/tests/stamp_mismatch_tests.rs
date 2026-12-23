@@ -9,10 +9,13 @@
 use std::fs;
 use std::path::Path;
 
+use serde_json::Value;
 use tempfile::TempDir;
 
 use crate::format_stamp::{write_stamp, FormatStamp, CURRENT_FORMAT_EPOCH};
-use crate::sync::durability::backup::offline::BackupError;
+use crate::sync::durability::backup::offline::{
+    verify_manifest, BackupError, Manifest, MANIFEST_FORMAT_VERSION,
+};
 use crate::sync::durability::backup::online::copy_engine::hash_file;
 use crate::sync::durability::backup::online::manifest::{self, ConsistencySection, WalSection};
 use crate::sync::durability::backup::restore::{restore_with_probe, RestoreError};
@@ -154,4 +157,188 @@ fn truncated_manifest_refuses_before_legacy_probe_target_untouched() {
         2,
         "no stage or backup sibling may be created"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Hostile-input parity tests for the v1 fallback of the manifest verifier
+// (`verify_manifest_raw`, task #2152 port). `verify_manifest_raw` dispatches
+// v2 bytes to the v2 verifier and everything else to its own serde v1
+// fallback; the same damage applied to a crate-produced v1 manifest and a
+// crate-produced v2 manifest must refuse with the same typed class.
+// ---------------------------------------------------------------------------
+
+/// The v1 manifest seed, encoded by the crate's own serde encoder.
+fn parity_v1_seed() -> Vec<u8> {
+    serde_json::to_vec(&Manifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        created_at_unix_ns: 1,
+        files: Vec::new(),
+    })
+    .expect("v1 seed encode cannot fail")
+}
+
+/// The v2 ONLINE manifest seed, encoded by the crate's own v2 writer.
+fn parity_v2_seed() -> Vec<u8> {
+    let built = manifest::build_v2(
+        1,
+        Vec::new(),
+        None,
+        None,
+        manifest::ConsistencySection {
+            per_repo: std::collections::BTreeMap::new(),
+            system_store_version: 0,
+        },
+        manifest::WalSection { dirs: Vec::new() },
+    );
+    manifest::encode(&built)
+        .expect("v2 seed encode cannot fail")
+        .into_bytes()
+}
+
+/// Verify a snapshot dir holding exactly `raw` as its manifest.
+fn verify_bytes(raw: &[u8]) -> Result<u64, BackupError> {
+    let root = TempDir::new().expect("temp dir");
+    let snapshot = root.path().join("snapshot");
+    fs::create_dir(&snapshot).expect("snapshot dir");
+    fs::write(snapshot.join("manifest.json"), raw).expect("write manifest");
+    verify_manifest(&snapshot).map(|report| report.files_checked)
+}
+
+/// The parity oracle expects only the malformed-manifest refusal class;
+/// deliberately avoid exhaustively classifying unrelated variants.
+fn is_manifest_invalid<T>(outcome: &Result<T, BackupError>) -> bool {
+    matches!(outcome, Err(BackupError::ManifestInvalid(_)))
+}
+
+/// Apply the same damage operation to one manifest's bytes.
+fn damage(name: &str, raw: &[u8]) -> Vec<u8> {
+    match name {
+        "empty" => Vec::new(),
+        "truncate_quarter" => raw[..raw.len() / 4].to_vec(),
+        "truncate_half" => raw[..raw.len() / 2].to_vec(),
+        // Cut the last NON-whitespace byte: a v2 manifest ends with a
+        // newline, and dropping only that newline leaves valid JSON.
+        "truncate_all_but_one" => {
+            let end = raw
+                .iter()
+                .rposition(|byte| !byte.is_ascii_whitespace())
+                .unwrap_or(0);
+            raw[..end].to_vec()
+        }
+        "mid_replacement_00" => {
+            let mut damaged = raw.to_vec();
+            damaged[raw.len() / 2] = 0x00;
+            damaged
+        }
+        "trailing_garbage" => {
+            let mut damaged = raw.to_vec();
+            damaged.extend(serde_json::to_vec(&7u32).expect("trailing scalar encode"));
+            damaged
+        }
+        other => panic!("unknown damage `{other}`"),
+    }
+}
+
+/// Undamaged accepted control: the crate-produced v1 manifest verifies,
+/// reporting exactly zero checked files (the empty snapshot).
+#[test]
+fn parity_undamaged_v1_verifies() {
+    let checked = verify_bytes(&parity_v1_seed()).expect("undamaged v1 must verify");
+    assert_eq!(checked, 0, "an empty v1 snapshot checks zero files");
+}
+
+/// Same-damage typed error-class parity between the v1 and v2 manifest
+/// formats, each seed produced by the crate's own encoder. Every damage in
+/// the matrix breaks the JSON parse itself, so both formats land in the v1
+/// fallback path (the version peek fails) and must refuse
+/// `ManifestInvalid` — the same typed class.
+#[test]
+fn parity_same_damage_same_typed_class() {
+    let damages = [
+        "empty",
+        "truncate_quarter",
+        "truncate_half",
+        "truncate_all_but_one",
+        "mid_replacement_00",
+        "trailing_garbage",
+    ];
+    for damage_name in damages {
+        let v1 = damage(damage_name, &parity_v1_seed());
+        let v2 = damage(damage_name, &parity_v2_seed());
+        let v1_outcome = verify_bytes(&v1);
+        let v2_outcome = verify_bytes(&v2);
+        assert!(
+            is_manifest_invalid(&v1_outcome) && is_manifest_invalid(&v2_outcome),
+            "damage `{damage_name}` must refuse ManifestInvalid in BOTH formats \
+             (v1: {v1_outcome:?}, v2: {v2_outcome:?})"
+        );
+    }
+}
+
+/// Parsed-field mutation: both actual encoder seeds keep their format
+/// version while `files` is given a wrong type; both must be
+/// `ManifestInvalid` (the v2 seed still dispatches to the v2 verifier,
+/// whose decode error maps to the same class).
+#[test]
+fn parity_files_wrong_type_refuses_both_formats() {
+    let seeds = [("v1", parity_v1_seed()), ("v2", parity_v2_seed())];
+    for (seed_name, raw) in seeds {
+        let mut parsed: Value = serde_json::from_slice(&raw).expect("seed parses");
+        parsed
+            .as_object_mut()
+            .expect("seed is an object")
+            .insert(String::from("files"), Value::String(String::from("bad")));
+        let mutated = serde_json::to_vec(&parsed).expect("re-encode cannot fail");
+        let outcome = verify_bytes(&mutated);
+        assert!(
+            is_manifest_invalid(&outcome),
+            "{seed_name} files-wrong-type must be ManifestInvalid: {outcome:?}"
+        );
+    }
+}
+
+/// The unsupported-version refusal keeps its OWN typed class in the v1
+/// fallback (`UnsupportedManifestFormatVersion`, not `ManifestInvalid`).
+#[test]
+fn parity_unsupported_version_keeps_typed_class() {
+    let mut parsed: Value = serde_json::from_slice(&parity_v1_seed()).expect("v1 seed parses");
+    parsed
+        .as_object_mut()
+        .expect("v1 seed is an object")
+        .insert(String::from("format_version"), Value::from(u32::MAX as u64));
+    let mutated = serde_json::to_vec(&parsed).expect("re-encode cannot fail");
+    match verify_bytes(&mutated) {
+        Err(BackupError::UnsupportedManifestFormatVersion { found, expected }) => {
+            assert_eq!(found, u32::MAX);
+            assert_eq!(expected, MANIFEST_FORMAT_VERSION);
+        }
+        outcome => panic!(
+            "u32::MAX format_version must refuse UnsupportedManifestFormatVersion: {outcome:?}"
+        ),
+    }
+}
+
+/// State after a refusal: the snapshot directory on disk is unchanged
+/// (same single file, same bytes) after the v1 fallback refuses a
+/// corrupted v1 manifest.
+#[test]
+fn parity_state_unchanged_after_refusal() {
+    let mut damaged = parity_v1_seed();
+    damaged[0] = damaged[0].wrapping_add(1);
+    let root = TempDir::new().expect("temp dir");
+    let snapshot = root.path().join("snapshot");
+    fs::create_dir(&snapshot).expect("snapshot dir");
+    fs::write(snapshot.join("manifest.json"), &damaged).expect("write manifest");
+    let outcome = verify_manifest(&snapshot);
+    assert!(
+        is_manifest_invalid(&outcome),
+        "a corrupted v1 manifest must refuse ManifestInvalid: {outcome:?}"
+    );
+    let entries: Vec<_> = fs::read_dir(&snapshot)
+        .expect("read snapshot dir")
+        .map(|entry| entry.expect("dir entry").file_name())
+        .collect();
+    assert_eq!(entries.len(), 1, "refusal must not write into the snapshot");
+    let on_disk = fs::read(snapshot.join("manifest.json")).expect("read back");
+    assert_eq!(on_disk, damaged, "manifest bytes unchanged after refusal");
 }

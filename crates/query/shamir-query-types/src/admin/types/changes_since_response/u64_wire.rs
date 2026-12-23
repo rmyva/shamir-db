@@ -2,10 +2,10 @@
 //!
 //! The server serializes the response through `to_qv`, so every integer
 //! arrives as a `QueryValue`: `u64 <= i64::MAX` becomes `Int` (msgpack
-//! int), anything above becomes `Big` (msgpack string with the decimal
-//! digits). These adapters accept both, so the u64 DTO fields decode
-//! losslessly whatever side of `i64::MAX` the value is on. Serialization
-//! stays the derived u64 form.
+//! int), anything above becomes `Big` (a msgpack uint64; an earlier server
+//! sent the decimal digits as a string). These adapters accept both, so the
+//! u64 DTO fields decode losslessly whatever side of `i64::MAX` the value is
+//! on. Serialization stays the derived u64 form.
 
 use serde::de::{Deserializer, Error as DeError, Visitor};
 use std::fmt;

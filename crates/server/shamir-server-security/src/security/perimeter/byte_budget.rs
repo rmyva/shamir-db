@@ -487,7 +487,8 @@ tokio::task_local! {
     /// Mirrors [`PENDING_RESPONSE_BUDGET_GUARD`]'s exact scoping: both live
     /// in the same per-request dispatch task, scoped together by
     /// [`run_with_guard_slot`], so this is never shared across concurrent
-    /// requests.
+    /// requests. The stashed reply bytes are numeric: the wire has one
+    /// grammar.
     pub(crate) static PENDING_SERIALIZED_RESPONSE: RefCell<Option<Vec<u8>>>;
 }
 
@@ -506,11 +507,13 @@ pub fn stash_serialized_response(bytes: Vec<u8>) {
 }
 
 /// Called from `RequestHandler::handle` right before it would otherwise
-/// serialize `response` fresh for the wire. Returns the bytes
-/// `ShamirDbHandler::execute` already produced for this SAME response value
-/// — or `None` when the request never went through `execute`'s stash point
+/// serialize `response` fresh for the wire. Returns the reply bytes
+/// `ShamirDbHandler::execute` already produced for this SAME response value,
+/// or `None` when the request never went through `execute`'s stash point
 /// (`Ping`, `CreateScramUser`, cursor ops, etc.), in which case the caller
-/// falls through to its existing fresh-serialize path.
+/// falls through to its existing fresh-serialize path. Either way the stash
+/// is always cleared — the take is one-shot, so a stale stash can never leak
+/// into a later response.
 pub fn take_stashed_serialized_response() -> Option<Vec<u8>> {
     PENDING_SERIALIZED_RESPONSE
         .try_with(|cell| cell.borrow_mut().take())

@@ -120,7 +120,7 @@ multi-vector/ColBERT (другая структура индекса), IVF (HNSW
   time, RSS. Формат отчёта — markdown в
   `docs/dev-artifacts/benchmarks/vector/<date>-baseline.md`.
 - **0.5. Скрипт `scripts/bench-vector.sh`.** Один вход: прогон пакета
-  с `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench` (изоляция кэша
+  с `CARGO_TARGET_DIR=$DEV\.cargo-target-bench` (изоляция кэша
   — см. CLAUDE.md), сбор результатов в отчёт-заготовку.
 - **0.6. Гигиена доков.** Обновить статус-строку
   `EMBEDDINGS_AND_VECTORS.md` («Layer 0 implemented, см.
@@ -339,7 +339,7 @@ code). Когда FTS Phase 0 появится:
 - **Тесты** только через `./scripts/test.sh` (`-p shamir-index`,
   `@engine`, `-- <filter>`); добавить scope `@vector`
   (shamir-index + shamir-engine) в `scripts/test.sh::scope_args`.
-- **Бенчи** только с `CARGO_TARGET_DIR=D:\dev\rust\.cargo-target-bench`;
+- **Бенчи** только с `CARGO_TARGET_DIR=$DEV\.cargo-target-bench`;
   гейт (fmt --check, clippy -D warnings, test --lib) — один раз в
   конце цикла, не между прогонами.
 - **Пиллары**: lock-free (ArcSwap/scc/atomics), `spawn_blocking` для

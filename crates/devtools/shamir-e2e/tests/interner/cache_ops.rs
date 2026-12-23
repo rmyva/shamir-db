@@ -9,8 +9,9 @@ use std::time::Duration;
 use shamir_collections::TFxSet;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
-use shamir_types::mpack;
+use shamir_query_types::read::OpSlot;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -34,7 +35,6 @@ fn fast_kdf() -> KdfConfig {
 fn make_config(temp: &TempDir) -> Config {
     let data_dir: PathBuf = temp.path().to_path_buf();
     Config {
-        tokens: Default::default(),
         data_dir: data_dir.clone(),
         logging: LoggingConfig {
             level: "warn".into(),
@@ -44,6 +44,7 @@ fn make_config(temp: &TempDir) -> Config {
         },
         durability: Default::default(),
         transactions: Default::default(),
+        read_cache: Default::default(),
         kdf_defaults: fast_kdf(),
         argon2_concurrent_max: 4,
         listeners: vec![ListenerConfig {
@@ -53,7 +54,7 @@ fn make_config(temp: &TempDir) -> Config {
             path: None,
             kdf_override: None,
             browser_origin_allowlist: vec![],
-            http: Default::default(),
+            authority: None,
         }],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -110,7 +111,7 @@ where
 
     // Provision a db + repo + table so write/interner ops have a target.
     let mut mk_db = Batch::new();
-    mk_db.id("mk-db");
+    mk_db.id(1);
     mk_db.create_db("ic", ddl::create_db("ic"));
     client
         .execute("default", mk_db.build())
@@ -118,7 +119,7 @@ where
         .expect("create db");
 
     let mut mk_table = Batch::new();
-    mk_table.id("mk-table");
+    mk_table.id(2);
     mk_table.create_repo("mr", ddl::create_repo("main"));
     mk_table.create_table("tb", ddl::create_table("items").repo("main"));
     client
@@ -147,7 +148,7 @@ async fn rv_client_2d0142dd_denied_tofu_rejects_unpinned_connect() {
     };
     let handle = launcher.launch().await.expect("launcher boot");
     let addr = handle.first_tls_exporter_addr().expect("bound");
-    let result = Client::connect(ConnectOptions {
+    let options = ConnectOptions {
         addr,
         server_name: "localhost".into(),
         username: "admin".into(),
@@ -157,18 +158,25 @@ async fn rv_client_2d0142dd_denied_tofu_rejects_unpinned_connect() {
         connect_timeout: None,
         handshake_timeout: None,
         request_timeout: None,
+    };
+    let Err(shamir_client::ClientError::UnknownServer { presented_pin }) =
+        Client::connect(options.clone()).await
+    else {
+        panic!("an unpinned connect without accept_new_host must be rejected");
+    };
+    // The presented pin is the one to retry with.
+    let client = Client::connect(ConnectOptions {
+        trusted_pin: Some(presented_pin),
+        ..options
     })
-    .await;
-    assert!(
-        matches!(
-            result,
-            Err(shamir_client::ClientError::Handshake { ref source, .. })
-                if source.as_ref().is_some_and(|err| {
-                    err.to_string().contains("no pinned_hash AND --accept-new-host not set")
-                })
-        ),
-        "an unpinned connect without accept_new_host must be rejected"
-    );
+    .await
+    .expect("the presented pin is accepted");
+    assert_eq!(client.server_pub_key_pin(), presented_pin);
+    client
+        .ping()
+        .await
+        .expect("a request over the pinned session");
+    client.close().await;
     handle.shutdown().await;
 }
 
@@ -177,6 +185,12 @@ async fn rv_client_2d0142dd_denied_tofu_rejects_unpinned_connect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn touch_fields_registers_numeric_string_name() {
     with_client(|client: Client| async move {
+        // Cold bootstrap (§B.2): dump first delivers the Inc the touch
+        // is fenced on.
+        client
+            .dump_repo("ic", "main")
+            .await
+            .expect("bootstrap dump");
         let mappings = client
             .touch_fields("ic", "main", &["age", "name", "42"])
             .await
@@ -217,7 +231,12 @@ async fn touch_fields_registers_numeric_string_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dump_repo_populates_and_round_trips() {
     with_client(|client: Client| async move {
-        // First touch some fields so the interner has content.
+        // First bootstrap (§B.2), then touch some fields so the interner
+        // has content.
+        client
+            .dump_repo("ic", "main")
+            .await
+            .expect("bootstrap dump");
         client
             .touch_fields("ic", "main", &["color", "size"])
             .await
@@ -257,6 +276,12 @@ async fn dump_repo_populates_and_round_trips() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn touch_is_idempotent() {
     with_client(|client: Client| async move {
+        // Cold bootstrap (§B.2): dump first delivers the Inc the touches
+        // are fenced on.
+        client
+            .dump_repo("ic", "main")
+            .await
+            .expect("bootstrap dump");
         let first = client
             .touch_fields("ic", "main", &["email"])
             .await
@@ -291,6 +316,12 @@ async fn touch_is_idempotent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_repo_merges_delta() {
     with_client(|client: Client| async move {
+        // Cold bootstrap (§B.2): dump first delivers the Inc the touch is
+        // fenced on.
+        client
+            .dump_repo("ic", "main")
+            .await
+            .expect("bootstrap dump");
         // Seed the interner with two fields.
         client
             .touch_fields("ic", "main", &["alpha", "beta"])
@@ -336,15 +367,23 @@ async fn refresh_repo_merges_delta() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn execute_with_touch_warms_cache() {
     with_client(|client: Client| async move {
+        // Explicit touch mints the fields; the insert lowers through the
+        // dictionary (execute_with_touch itself no longer pre-touches).
+        let dict = crate::field_dict(&client, "ic", "main", &["sku", "qty"]).await;
         let mut b1 = Batch::new();
-        b1.id("w1");
-        b1.insert("i1", insert("items").row(mpack!({ "sku": "A1", "qty": 1 })));
+        b1.id(1);
+        b1.try_insert(
+            "i1",
+            insert("items").row(doc! { "sku" => "A1", "qty" => 1_i64 }),
+            &dict,
+        )
+        .expect("insert build");
         let resp1 = client
             .execute_with_touch("ic", b1.build())
             .await
             .expect("first execute_with_touch");
         assert!(
-            resp1.results.contains_key("i1"),
+            resp1.results.contains_key(&OpSlot(0)),
             "first insert must succeed"
         );
 
@@ -355,22 +394,27 @@ async fn execute_with_touch_warms_cache() {
         assert!(sku_id.is_some(), "sku must be cached after pre-touch write");
         assert!(qty_id.is_some(), "qty must be cached after pre-touch write");
 
-        // Second insert with the SAME fields. Because the cache is warm,
-        // touch_fields inside execute_with_touch finds no missing names and
-        // short-circuits (no server roundtrip for the touch). The insert still
-        // succeeds and the ids are unchanged.
+        // Second insert with the SAME fields: the warm cache means
+        // touch_fields finds no missing names and short-circuits (no
+        // server roundtrip for the touch). The insert still succeeds and
+        // the ids are unchanged.
         let sku_id_before = sku_id.unwrap();
         let qty_id_before = qty_id.unwrap();
 
         let mut b2 = Batch::new();
-        b2.id("w2");
-        b2.insert("i2", insert("items").row(mpack!({ "sku": "A2", "qty": 2 })));
+        b2.id(2);
+        b2.try_insert(
+            "i2",
+            insert("items").row(doc! { "sku" => "A2", "qty" => 2_i64 }),
+            &dict,
+        )
+        .expect("insert build");
         let resp2 = client
             .execute_with_touch("ic", b2.build())
             .await
             .expect("second execute_with_touch");
         assert!(
-            resp2.results.contains_key("i2"),
+            resp2.results.contains_key(&OpSlot(0)),
             "second insert must succeed"
         );
 

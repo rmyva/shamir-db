@@ -47,6 +47,7 @@ pub struct Cli {
     pub config: PathBuf,
 
     /// Optional username for the bootstrap superuser. Defaults to `admin`.
+    /// No account is created when the directory already has a superuser.
     #[arg(long, value_name = "NAME")]
     pub bootstrap_user: Option<String>,
 
@@ -110,6 +111,20 @@ pub enum Subcmd {
         repo: String,
         #[arg(long)]
         out: PathBuf,
+        /// Hours the source keeps the journal a replica loading this seed
+        /// will need (0 = none, at most 720).
+        #[arg(long, default_value_t = 72, value_parser = clap::value_parser!(u32).range(0..=720))]
+        hold_hours: u32,
+    },
+    /// List the journal holds of exports and followers; server stopped.
+    ReplicationSeedHolds {
+        #[arg(long)]
+        db: String,
+        #[arg(long)]
+        repo: String,
+        /// Cancel this hold first (an id as listed).
+        #[arg(long, value_name = "ID")]
+        release: Option<String>,
     },
     /// Verify a seed artifact without opening a repository.
     ReplicationSeedVerify {
@@ -139,6 +154,8 @@ pub enum Subcmd {
     /// batches are safe — but stop-and-copy is the strongest guarantee.
     /// A `manifest.json` (file list + sha256 + size per file) is written
     /// into the snapshot so `restore` can verify it before trusting it.
+    /// Run as root (Unix), it works as the owner of the data, which must be
+    /// able to write `--to`.
     Backup {
         /// Destination directory. Created if missing. The actual snapshot
         /// goes into `<to>/YYYYMMDD_HHMMSS/`.
@@ -156,7 +173,14 @@ pub enum Subcmd {
     /// sibling (preserved, not deleted — the explicit rollback path)
     /// before the restored snapshot takes its place. Finally invalidates
     /// every outstanding resumption ticket in the restored user directory
-    /// so no session issued before the restore point can resume.
+    /// so no session issued before the restore point can resume, and
+    /// quarantines every restored credential: restored passwords and keys do
+    /// not work again. `release-quarantine` gives each account a new password.
+    /// Run as root, it works as whoever controls the parent of `data_dir`;
+    /// where only root does, the restored data is given to the owner of the
+    /// data it replaces. The restore is then chained into the restored
+    /// server audit log (`restore`); where that log cannot take it, the
+    /// restore stands and a warning says why.
     Restore {
         /// Snapshot directory to restore from (e.g. `<to>/YYYYMMDD_HHMMSS`
         /// from a prior `backup --to`).
@@ -169,6 +193,37 @@ pub enum Subcmd {
         /// running WILL corrupt the live database.
         #[arg(long)]
         force: bool,
+    },
+
+    /// Release the post-restore credential quarantine for one account (offline;
+    /// the server for this `data_dir` must be stopped). Asks for a NEW
+    /// password (hidden prompt on a terminal, else one line of stdin; never
+    /// argv) and revokes the account's keys, which must be enrolled again. The
+    /// release is audited in the user directory (`ReleaseQuarantine`, actor =
+    /// `--actor`) and in the server audit log (`release_quarantine`).
+    ReleaseQuarantine {
+        /// Account to release.
+        #[arg(long, value_name = "NAME")]
+        user: String,
+        /// Audit actor recorded with the release.
+        #[arg(long, value_name = "NAME", default_value = "operator")]
+        actor: String,
+    },
+
+    /// Give one existing superuser a new way in (offline; the server for this
+    /// `data_dir` must be stopped). Runs only as root (Unix, effective uid 0)
+    /// or an elevated Administrator (Windows). Prints a new one-time bootstrap
+    /// token (24 h) once, revokes that account's keys and sessions and lets it
+    /// set its own password again. Other accounts are not touched. Audited in
+    /// the user directory (`RecoverSuperuser`, actor = `--actor`) and in the
+    /// server audit log (`recover_superuser`).
+    RecoverSuperuser {
+        /// Superuser account to recover.
+        #[arg(long, value_name = "NAME")]
+        user: String,
+        /// Audit actor recorded with the recovery.
+        #[arg(long, value_name = "NAME", default_value = "operator")]
+        actor: String,
     },
 
     /// Render the Shomer access-control tree (resources + functions +
@@ -204,11 +259,6 @@ pub enum Subcmd {
     Service {
         #[command(subcommand)]
         action: crate::service::ServiceAction,
-    },
-    /// Manage API tokens in a stopped data directory.
-    Token {
-        #[command(subcommand)]
-        action: crate::tokens::cli::TokenAction,
     },
     /// Offline format migration of a stopped server data directory.
     FormatMigrate(crate::migrate::FormatMigrateArgs),
