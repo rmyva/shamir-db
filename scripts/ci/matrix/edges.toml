@@ -29,18 +29,25 @@ flags = ["ts"]
 reason = "the TypeScript browser-docs test compares the guide's example with the page of the live browser test; a change to the guide must run ts-unit"
 
 [[edge]]
+paths = ["README.md", "docs/guide-docs/reference/OQL.md", "docs/guide-docs/reference/DDL.md"]
+crates = []
+propagate = "tests"
+flags = ["ts"]
+reason = "ts-unit type-checks the TypeScript examples of these pages against the client sources (.github/actions/docs/examples)"
+
+[[edge]]
+paths = ["docs/dev-artifacts/packaging/03-quickstart-draft.md"]
+crates = []
+propagate = "tests"
+flags = ["live"]
+reason = "the live TypeScript lane runs the quick start page as written against the server it built (.github/actions/docs/quickstart)"
+
+[[edge]]
 paths = ["crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json"]
 crates = []
 propagate = "tests"
 flags = ["ts"]
 reason = "TypeScript wire-dictionary suites compare their codec bytes against the numeric vectors produced by the Rust oracle; a vectors-only change must run ts-unit"
-
-[[edge]]
-paths = ["crates/query/shamir-query-types/src/ops/batch/ops/op_kind.rs"]
-crates = []
-propagate = "tests"
-flags = ["ts"]
-reason = "the TypeScript numeric-dial test pins its BatchOp discriminator table against the Rust op_kind list; an op_kind-only change must run ts-unit"
 
 [[edge]]
 paths = [

@@ -21,7 +21,7 @@ can check, not an inference.
 | `RenameIndexOp` | `request_id` |
 
 These four use the shared `record_id_string` codec
-(`crates/query/shamir-query-types/src/wire/record_id_string.rs`, the
+(`crates/query/shamir-query-types/src/wire/scalars/record_id_string.rs`, the
 `option` submodule for the two optional `request_id`s).
 
 ## Other fields that also carry a `RecordId` as a base58 string

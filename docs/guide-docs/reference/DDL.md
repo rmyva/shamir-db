@@ -17,6 +17,7 @@ the [OQL reference](OQL.md).
 - [Looking at what exists](#looking-at-what-exists)
 - [Changing a live application](#changing-a-live-application)
 - [Other administration](#other-administration)
+- [All operations by name](#all-operations-by-name)
 
 DDL operations are objects, like every other request. They are sent alone with
 `db.run(op)`, or inside a batch. The shell has a command for each. In the examples
@@ -383,3 +384,32 @@ used:
 | replication profiles, publications, subscriptions | [Floor 8](../guide/08-interconnect.md) |
 | folders of functions, export of a function | [Floor 5](../guide/05-functions.md) |
 | moving a table to another storage engine (experimental) | [Known limitations](../KNOWN_LIMITATIONS.md#2-schemas) |
+
+## All operations by name
+
+Every operation a batch can carry, under the name used in errors, logs and the
+[wire dictionary](../client-server-protocol-spec/wire-dictionary.json).
+
+| About | Operations | Where |
+|---|---|---|
+| read and write | `from`, `insert_into`, `update`, `set` (upsert), `delete_from`, `changes_since` | [OQL](OQL.md) |
+| combine | `batch`, `for_each`, `call` | [OQL: batches](OQL.md#batches), [calling functions](OQL.md#calling-functions) |
+| live queries | `subscribe`, `unsubscribe` | [OQL: live queries](OQL.md#live-queries) |
+| databases | `create_db`, `rename_db`, `drop_db` | [Databases](#databases) |
+| repositories | `create_repo`, `rename_repo`, `alter_repo`, `drop_repo` | [Repositories](#repositories) |
+| tables | `create_table`, `rename_table`, `drop_table`, `set_buffer_config`, `alter_buffer_config`, `get_buffer_config` | [Tables](#tables) |
+| history | `set_retention`, `purge_history` | [Retention](#retention) |
+| indexes | `create_index`, `rename_index`, `drop_index` | [Indexes](#indexes) |
+| schema rules | `set_table_schema`, `add_schema_rule`, `remove_schema_rule`, `get_table_schema` | [Schema rules](#schema-rules) |
+| functions | `create_function`, `alter_function`, `rename_function`, `drop_function`, `check_function`, `describe_function`, `export_function`, `create_function_folder`, `rename_function_folder` | [Functions and validators](#functions-and-validators), [Floor 5](../guide/05-functions.md) |
+| validators | `create_validator`, `rename_validator`, `drop_validator`, `bind_validator`, `unbind_validator`, `list_validators` | [Functions and validators](#functions-and-validators), [Floor 5](../guide/05-functions.md) |
+| users and roles | `create_user`, `drop_user`, `grant_role`, `revoke_role` | [Users, groups and rights](#users-groups-and-rights) |
+| groups and rights | `create_group`, `rename_group`, `drop_group`, `add_group_member`, `remove_group_member`, `chmod`, `chown`, `chgrp`, `access_tree` | [Users, groups and rights](#users-groups-and-rights) |
+| looking | `list`, `describe_table`, `describe_repo` | [Looking at what exists](#looking-at-what-exists) |
+| application migrations | `application_schema` | [Changing a live application](#changing-a-live-application) |
+| backup and export | `start_backup`, `backup_status`, `cancel_backup`, `start_export`, `export_status`, `cancel_export` | [Floor 7](../guide/07-operations.md#8-backup) |
+| what is running | `list_activity`, `cancel_request`, `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats` | [Floor 7](../guide/07-operations.md#поиск-и-отмена-зависшего-запроса) |
+| replication | `create_replication_profile`, `drop_replication_profile`, `create_publication`, `drop_publication`, `list_publications`, `create_subscription`, `alter_subscription`, `drop_subscription`, `list_subscriptions`, `replication_status` | [Floor 8](../guide/08-interconnect.md) |
+| journal kept for a replica being seeded | `list_journal_holds`, `cancel_journal_hold` | [Seeding a replica](../guide/09-seed-recovery.md) |
+| another storage engine (experimental) | `start_migration`, `commit_migration`, `rollback_migration`, `migration_status` | [Known limitations](../KNOWN_LIMITATIONS.md#2-schemas) |
+| field names | `interner_dump`, `interner_touch` | used by the clients themselves |

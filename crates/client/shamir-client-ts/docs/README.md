@@ -10,8 +10,12 @@ For authoring and applying application schema migrations (`ApplicationMigrationS
 
 ## Install
 
+The package is not published to npm yet. Build it from the repository and install it by path:
+
 ```bash
-npm i @shamir/client
+cd crates/client/shamir-client-ts && npm ci && npm run build
+# then, in your project:
+npm i /path/to/shamir-db/crates/client/shamir-client-ts
 ```
 
 Dependencies (`ws`, `@msgpack/msgpack`, `argon2-browser`, `@noble/*`) are installed automatically.

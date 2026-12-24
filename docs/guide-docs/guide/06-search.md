@@ -28,20 +28,20 @@ await Batch.create('mk-fts')
 
 Ключевые опции:
 
-||| Поле | Описание | Значения |
-|||---|---|---|
-||| `index_type` | тип индекса | `'fts'` |
-||| `fts_tokenizer` | алгоритм токенизации | `'whitespace'`, `'unicode'`, `'stemmed_en'`, `'ngram3'`, … |
-||| `fts_language` | подсказка языка (reserved) | строка, пока не влияет на `whitespace` |
+| Поле | Описание | Значения |
+|---|---|---|
+| `index_type` | тип индекса | `'fts'` |
+| `fts_tokenizer` | алгоритм токенизации | `'whitespace'`, `'unicode'`, `'stemmed_en'`, `'ngram3'`, … |
+| `fts_language` | подсказка языка (reserved) | строка, пока не влияет на `whitespace` |
 
 ### Токенайзеры
 
-||| Токенайзер | Значение | Как работает |
-|||---|---|---|
-|| **Whitespace** | `'whitespace'` | Разбивает по пробелам → lowercase. Быстро, просто. |
-|| **Unicode** | `'unicode'` | Unicode-aware границы слов (буквы/цифры vs punctuation). |
-|| **Ngram** | `'ngram2'` … `'ngram9'` | Скользящее окно по символам. Для CJK-языков и substring-search. |
-|| **Full (stemming)** | `'stemmed_en'`, `'stemmed_ru'`, … | Полный pipeline: whitespace → lowercase → **stopwords** → **Snowball stemming**. 18 языков. |
+| Токенайзер | Значение | Как работает |
+|---|---|---|
+| **Whitespace** | `'whitespace'` | Разбивает по пробелам → lowercase. Быстро, просто. |
+| **Unicode** | `'unicode'` | Unicode-aware границы слов (буквы/цифры vs punctuation). |
+| **Ngram** | `'ngram2'` … `'ngram9'` | Скользящее окно по символам. Для CJK-языков и substring-search. |
+| **Full (stemming)** | `'stemmed_en'`, `'stemmed_ru'`, … | Полный pipeline: whitespace → lowercase → **stopwords** → **Snowball stemming**. 18 языков. |
 
 Пример stemmed-индекса:
 
@@ -87,7 +87,7 @@ const rows = await db.query('posts')
   "results": {
     "r": {
       "records": [
-        { "body": "hello rust world", "$score": 1.82 }
+        { "body": "hello rust world" }
       ],
       "stats": { "index_used": "index2_ranked" }
     }
@@ -95,7 +95,12 @@ const rows = await db.query('posts')
 }
 ```
 
-`$score` — BM25-оценка (Okapi BM25, k1=1.2, b=0.75). Выше = релевантнее.
+Записи идут от самой релевантной (Okapi BM25, k1=1.2, b=0.75). Сама оценка в
+ответ не входит.
+
+> **Индекс работает, только когда `fts` — весь `where`.** Рядом с другим условием
+> (`and`, `or`, `not`) таблица просматривается целиком, а порядок не
+> ранжируется.
 
 ### OR-режим (хотя бы один токен)
 
@@ -123,7 +128,7 @@ FTS-индекс использует алгоритм **Okapi BM25** для р�
 * **Doc length normalisation** — более короткие документы получают бонус.
 
 Статистика (`doc_count`, `sum_doc_len`) обновляется атомарно при каждой
-записи. Результаты отсортированы по убыванию `$score`.
+записи. Результаты отсортированы по убыванию оценки.
 
 ## 4. Vector-индекс: создание
 
@@ -141,12 +146,12 @@ await Batch.create('mk-vec')
   .execute(client, 'my_app');
 ```
 
-||| Поле | Описание | Значения |
-|||---|---|---|
-||| `index_type` | тип индекса | `'vector'` |
-||| `vector_dim` | размерность вектора | число (default: 384) |
-||| `vector_metric` | метрика расстояния | `'cosine'` (default), `'l2'`, `'dot'` |
-||| `vector_quantization` | скалярное квантование (V5.2) | `'sq8'` (opt-in; см. §8) |
+| Поле | Описание | Значения |
+|---|---|---|
+| `index_type` | тип индекса | `'vector'` |
+| `vector_dim` | размерность вектора | число (default: 384) |
+| `vector_metric` | метрика расстояния | `'cosine'` (default), `'l2'`, `'dot'` |
+| `vector_quantization` | скалярное квантование (V5.2) | `'sq8'` (opt-in; см. §8) |
 
 > **Одна таблица — один vector-индекс.** На данный момент DDL отказывает в
 > создании второго vector-индекса на таблицу, где уже есть vector-индекс,
@@ -162,11 +167,11 @@ await Batch.create('mk-vec')
 
 ### Метрики
 
-||| Метрика | Формула | Когда |
-|||---|---|---|
-||| `cosine` | косинусное сходство | embeddings (NLP, vision) — наиболее частый |
-||| `l2` | евклидово расстояние | пространственные координаты, физические величины |
-||| `dot` | скалярное произведение | преднормализованные векторы |
+| Метрика | Формула | Когда |
+|---|---|---|
+| `cosine` | косинусное сходство | embeddings (NLP, vision) — наиболее частый |
+| `l2` | евклидово расстояние | пространственные координаты, физические величины |
+| `dot` | скалярное произведение | преднормализованные векторы |
 
 > `dot` трактуется как inner-product similarity (выше = ближе). Все три
 > метрики мапятся HNSW-адаптером внутренне.
@@ -201,10 +206,8 @@ const rows = await db.query('docs')
 * Второй аргумент — вектор-запрос (массив float), той же размерности, что `vector_dim`.
 * Третий аргумент `k` — сколько ближайших соседей вернуть.
 
-`$score` в результатах — similarity score (чем выше, тем ближе). Для `l2` это
-negative distance (0 = идентичные).
-
-Ответ ранжирован по убыванию `$score`. Путь помечен в
+Ответ упорядочен от ближайшего вектора к дальнему; сама оценка близости в него
+не входит. Путь помечен в
 `stats.index_used`:
 
 ```ts
@@ -338,11 +341,11 @@ expect(resp.results.r.stats?.index_used).toBe('filtered_vector_scan');
 селективности residual-предиката (см. `docs/dev-artifacts/design/vector-compaction.md`,
 `docs/dev-artifacts/benchmarks/vector/2026-07-05-filtered-ann.md`):
 
-||| Путь | Когда выбирается | Как работает |
-|||---|---|---|
-||| **pre-filter** | residual resolve'ится во вторичный индекс и кандидатов мало (≤ `PRE_FILTER_MAX_CANDIDATES` = 4096) | SIMD brute-force по разрешённому RID-множеству (exact) |
-||| **post-filter** | индекса на residual нет ИЛИ кандидатов много | HNSW с `k′ = k × oversample`, затем residual-фильтр + ретраит |
-||| **co-filter** | residual селективен умеренно (≤ `CO_FILTER_MAX_SELECTIVITY` = 0.20) | HNSW-обход с allow-set (graph traversal с reject'ом не-разрешённых узлов) |
+| Путь | Когда выбирается | Как работает |
+|---|---|---|
+| **pre-filter** | residual resolve'ится во вторичный индекс и кандидатов мало (≤ `PRE_FILTER_MAX_CANDIDATES` = 4096) | SIMD brute-force по разрешённому RID-множеству (exact) |
+| **post-filter** | индекса на residual нет ИЛИ кандидатов много | HNSW с `k′ = k × oversample`, затем residual-фильтр + ретраит |
+| **co-filter** | residual селективен умеренно (≤ `CO_FILTER_MAX_SELECTIVITY` = 0.20) | HNSW-обход с allow-set (graph traversal с reject'ом не-разрешённых узлов) |
 
 Эмпирические кроссоверы (n=10K, dim=128, из бенчмарка): pre-filter
 выигрывает до ~5–10% селективности, post-filter — на 10–25%, co-filter
@@ -389,8 +392,8 @@ await Batch.create('mk-sq8')
   brute-force, гарантия recall).
 * **На пороге 256:** quantizer обучается на текущем датасете (per-dim
   `mins`/`scales`), строится u8 HNSW-граф, и адаптер переключается на
-  квантованный путь. После переключения f32-граф **освобождается**
-  (#418) — память экономится по-настоящему, а не маскируется.
+  квантованный путь. После переключения f32-граф **освобождается**,
+  и память действительно экономится.
 
 > **Fit — одноразовый.** Quantizer обучается ровно ОДИН раз — на первых
 > 256 векторах, накопленных к моменту перехода порога, — и далее **не
@@ -417,11 +420,11 @@ overscan)`). Это сохраняет recall, но делает sq8 ~3× мед
 Из `docs/dev-artifacts/benchmarks/vector/2026-07-05-quantization.md` (QUICK mode,
 f32-граф освобождён post-fit):
 
-||| Метрика | f32 | sq8 |
-|||---|---|---|
-||| recall@10 | 1.000 (baseline) | **0.978** (≈ 2% drop) |
-||| RSS footprint | ~9.4 MiB | **~2.9 MiB** (median ratio ~0.29) |
-||| QPS (n=1200) | ~1400 | ~480 (~3× медленнее) |
+| Метрика | f32 | sq8 |
+|---|---|---|
+| recall@10 | 1.000 (baseline) | **0.978** (≈ 2% drop) |
+| RSS footprint | ~9.4 MiB | **~2.9 MiB** (median ratio ~0.29) |
+| QPS (n=1200) | ~1400 | ~480 (~3× медленнее) |
 
 Экономия памяти: sq8 занимает ≈ 25–44% от f32 footprint (медиана ~29%,
 теоретический предел 4× = 25%; разброс — аллокатор-фрагментация на
@@ -477,7 +480,7 @@ Windows). Recall@10 ≈ 0.978 — в пределах ≤5% цели.
 Crash-safety (V2.4): любая порча снапшота (truncated chunk → crc mismatch,
 garbage manifest, `hnsw_rs` version mismatch) маршрутизируется в
 warn+rebuild без abort'а open'а. Это проверяется двумя РАЗНЫМИ тестами
-(`crates/index/shamir-vector/src/tests/lifecycle/crash_recovery_tests.rs`, #1070):
+(`crates/index/shamir-vector/src/tests/lifecycle/crash_recovery_tests.rs`):
 fidelity — снапшот-дамп и загрузка одного и того же графа возвращают
 ИДЕНТИЧНЫХ соседей и дистанции (детерминированная проверка, нулевой допуск);
 и quality — recall@10 свежепостроенного графа (3K векторов, не 10K) против
@@ -620,12 +623,11 @@ const rows = await db.query('users')
   они перестраиваются из данных при каждом открытии таблицы (рестарт стоит
   O(rows × индексов)). Компакция tombstone (§11) предотвращает деградацию
   recall от накопленных удалений.
-* **`$score` — не persist.** Это runtime-оценка, вычисленная при запросе.
-  Не хранится в записи.
+* **Оценка в ответ не входит.** Видно только порядок: лучшие записи первыми.
 
 ## Куда дальше
 
-||| Упёрся в… | Поднимайся на |
-|||---|---|---|
-||| «выкатываю в прод, нужны метрики и сервис» | [Этаж 7 — Эксплуатация](./07-operations.md) |
-||| «нужна децентрализация / P2P» | [Этаж 8 — Interconnect](./08-interconnect.md) |
+| Упёрся в… | Поднимайся на |
+|---|---|
+| «выкатываю в прод, нужны метрики и сервис» | [Этаж 7 — Эксплуатация](./07-operations.md) |
+| «нужна децентрализация / P2P» | [Этаж 8 — Interconnect](./08-interconnect.md) |

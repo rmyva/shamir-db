@@ -206,6 +206,8 @@ jobs:
         run: python3 -I scripts/ci/check_layout.py
       - name: private paths check
         run: python3 -I scripts/ci/gates/compiled/private_paths_check.py
+      - name: documentation links
+        run: python3 -I .github/actions/docs/links/check.py
       # Prometheus rules (deploy/alerts): `promtool check rules` from a
       # digest-pinned image, only when deploy/alerts changed since the base
       # (manual dispatch and the weekly schedule always run it).
@@ -293,6 +295,8 @@ jobs:
         run: python3 -I scripts/ci/check_layout.py
       - name: private paths check
         run: python3 -I scripts/ci/gates/compiled/private_paths_check.py
+      - name: documentation links
+        run: python3 -I .github/actions/docs/links/check.py
       # Prometheus rules (deploy/alerts): `promtool check rules` from a
       # digest-pinned image, only when deploy/alerts changed since the base
       # (manual dispatch and the weekly schedule always run it).
@@ -895,6 +899,9 @@ jobs:
         if: needs.affected.outputs.run_ts == 'true'
         working-directory: crates/client/shamir-client-ts
         run: npm run typecheck && npm test
+      - name: TypeScript examples of the references
+        if: needs.affected.outputs.run_ts == 'true'
+        uses: ./.github/actions/docs/examples
       - name: ts scope notice
         if: needs.affected.outputs.run_ts != 'true'
         shell: bash
@@ -1638,6 +1645,8 @@ jobs:
       # The merge gate fails a successful job without this step's output.
       - id: account
         uses: ./.github/actions/offline-account-switch
+      # The quick start page, run as written against the binary built above.
+      - uses: ./.github/actions/docs/quickstart
 
   node-e2e:
     name: live node binding e2e (tests/e2e)

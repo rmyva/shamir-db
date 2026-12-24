@@ -29,7 +29,7 @@
 * `ChangelogEvent` = `{ repo, commit_version, tx_id, actor, timestamp_ns,
   changes: Vec<RecordChange> }`.
 * `read_from(version, limit)` — resumable pull API.
-* `commit_version` identifies the MVCC version (issue #179), but journal
+* `commit_version` identifies the MVCC version, but journal
   publication is not guaranteed to follow version order under concurrent
   writes. A follower can advance past a late event and silently miss it.
 * Gap markers (`gap_at`) and a persistence watermark exist, but gap
@@ -60,13 +60,13 @@
 ### Network changefeed (pull API over wire) — реализовано
 
 `ReplRequest::Pull` is an implemented wire operation
-(`crates/query/shamir-query-types/src/wire/repl.rs`). An authorized follower
+(`crates/query/shamir-query-types/src/wire/replicated/repl.rs`). An authorized follower
 requests changelog events for one repo from `from_version`, optionally
 using long-poll (`wait_ms`). `ReplResponse::Pull` carries `leader_epoch`
 (VR-style fencing), msgpack-encoded `events`, optional `gap_at` for a
 reported journal gap, and `current_version` for lag calculation. A missing
 `gap_at` does not prove a complete journal; no snapshot/reseed is available.
-Dispatcher: `crates/server/shamir-server/src/db_handler/repl_handler.rs`.
+Dispatcher: `crates/server/shamir-server/src/engine/db_handler/handlers/repl_handler.rs`.
 
 ### PR1: локальный WAL и replication lag
 
@@ -106,7 +106,7 @@ Follower-цикл, супервизор и источники (`InProcess`/`Wire
 реплицируемых репо) и затем циклически тянет `Pull`, применяя события
 локально. Тесты:
 `replication::tests::{follower_loop_tests, supervisor_tests}` (lib),
-плюс e2e-сьюты `crates/server/shamir-server/tests/repl_pull_e2e.rs`,
+плюс e2e-сьюты `crates/server/shamir-server/tests/repl/repl_pull_e2e.rs`,
 `repl_convergence_e2e.rs`, `repl_supervisor_boot.rs`,
 `set_replicator_wire.rs`.
 
@@ -186,7 +186,7 @@ runbook and real process-crash acceptance scenario belong to SEED-5.
 живое соединение и отправляет unsolicited push-фреймы с изменениями,
 матчащими подписку клиента. При отказе повторной ACL-проверки во время activation весь ответ запроса заменяется фиксированным `unknown_table` (`table is unavailable`), хотя более ранние записи batch уже могли commit-иться. Раньше, ещё на batch-preflight (до выполнения любой операции batch), каждый источник подписки классифицируется: отсутствующий ИЛИ закрытый для актора источник отказывает весь запрос ОДИН раз фиксированным `unknown_table` (`table is unavailable`) — без частичной подписки и без деталей по конкретным таблицам (`SUBSCRIPTIONS.md`, §7). На wire-уровне это `BatchOp::Subscribe`
 (`SubscribeOp`) / `BatchOp::Unsubscribe` (`UnsubscribeOp`)
-(`crates/query/shamir-query-types/src/batch/batch_op.rs`), Не путать с DDL
+(`crates/query/shamir-query-types/src/ops/batch/ops/batch_op.rs`), Не путать с DDL
 `CreateSubscription`/`DropSubscription`/`AlterSubscription`/`ListSubscriptions`:
 это подписки **репликации** (follower → leader, `REPLICATION.md §5.5`), а
 не клиентский push. Подписка держится за таблицу, а не за имя: если таблицу
@@ -222,12 +222,12 @@ db.batch('s').subscribe('e', {
 
 ### Что не существует
 
-|| Компонент | Статус |
-||---|---|
-|| P2P-протокол / gossip | ❌ Нет кода |
-|| Peer discovery | ❌ Нет кода |
-|| Chat-протокол | ❌ Нет кода |
-|| `shamir-interconnect` crate | ❌ Не существует |
+| Компонент | Статус |
+|---|---|
+| P2P-протокол / gossip | ❌ Нет кода |
+| Peer discovery | ❌ Нет кода |
+| Chat-протокол | ❌ Нет кода |
+| `shamir-interconnect` crate | ❌ Не существует |
 
 ## 2. Планируемая архитектура
 
@@ -255,7 +255,7 @@ db.batch('s').subscribe('e', {
 ### Шаг 1: Network changefeed — реализовано
 
 Wire-запрос поверх существующего durable journal:
-`ReplRequest::Pull` (`crates/query/shamir-query-types/src/wire/repl.rs`).
+`ReplRequest::Pull` (`crates/query/shamir-query-types/src/wire/replicated/repl.rs`).
 Реальные поля (не иллюстративный набросок) —
 
 ```
@@ -280,7 +280,7 @@ gap stops replication; recovery is manual, not a snapshot/reseed API
 
 * Wire-операции: `BatchOp::Subscribe(SubscribeOp)` /
   `BatchOp::Unsubscribe(UnsubscribeOp)`
-  (`crates/query/shamir-query-types/src/batch/batch_op.rs`).
+  (`crates/query/shamir-query-types/src/ops/batch/ops/batch_op.rs`).
 * Сервер отправляет unsolicited push-фреймы с change-событиями,
   матчащими зарегистрированную подписку (`registry.rs`,
   `target_match.rs`, `filter_eval.rs`, `reactive.rs`, `push.rs`).
@@ -303,7 +303,7 @@ Follower  ──apply changes───────►  Local store
 The intended result is a single-leader async read replica, **not a
 clustering/HA solution and not for production data**. The follower pulls
 and applies changes through
-`crates/server/shamir-server/src/replication/follower_loop.rs` and `supervisor.rs`.
+`crates/server/shamir-sync/src/sync/replication/follower_loop` and `supervisor.rs`.
 VR-style epoch fencing protects against events from a stale leader, but
 **`ReplMode::ReadOnly` is not enforced: followers accept local writes**.
 

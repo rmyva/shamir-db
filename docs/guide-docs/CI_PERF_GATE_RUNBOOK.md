@@ -195,7 +195,7 @@ manually-triggered run will sit in "Queued". That is expected, not a bug.
 
 Absolute `ns/op` timing gates need a stable, dedicated machine.
 GitHub-hosted runners (`ubuntu-latest` etc.) are shared-tenancy and too
-noisy for that — see `docs/dev-artifacts/checkpoints/2026-07-22-1747.md`,
+noisy for that — see `docs/checkpoints/2026-07-22-1747.md`,
 which records 9 separate CI timing-margin flakes on hosted runners in this
 repo's own history. A self-hosted box gives comparable absolute numbers
 across runs, which an absolute-threshold gate depends on.

@@ -206,11 +206,11 @@ identity запрещает даже первый контакт; отключе
    snapshot-plus-bookmark seed command и автоматического reseed нет; такой
    image требует отдельного проверенного tooling/procedure.
 
-Источники: `crates/engine/shamir-engine/src/repo/repo_instance.rs:1829-1877`,
-`crates/server/shamir-server/src/replication/follower_loop.rs:311-325`,
-`crates/server/shamir-server/src/replication/supervisor.rs:309-334`,
-`crates/engine/shamir-db/src/shamir_db/execute/admin_replication.rs:413-467`,
-`crates/server/shamir-server/src/backup.rs:3-32`.
+Источники: `crates/engine/shamir-engine/src/repo/instance/repo_instance.rs`,
+`crates/server/shamir-sync/src/sync/replication/follower_loop`,
+`crates/server/shamir-sync/src/sync/replication/supervisor`,
+`crates/engine/shamir-db/src/shamir_db/execute/admin_db/admin_replication.rs`,
+`crates/server/shamir-sync/src/sync/durability/backup/offline.rs`.
 
 ## Session-only authentication
 
@@ -374,18 +374,18 @@ Production-конфиг — `deploy/server.example.ktav` (все поля с
 
 ### Секции конфига
 
-|| Секция | Назначение |
-||---|---|
-|| `data_dir` | Корень данных (базы, WAL, сертификаты) |
-|| `logging` | Уровень логирования, slow-query threshold, файл |
-|| `kdf_defaults` | Параметры Argon2id (memory, time, parallelism) |
-|| `argon2_concurrent_max` | Лимит одновременно работающих серверных Argon2id KDF при создании пользователей. Обычный вход (проверка proof) не берёт permit вообще: серверный password KDF при нём не запускается; обычная смена пароля тоже. Исключение — первый вход по bootstrap-токену: он запускает ротацию credential, и она идёт вне гейта. Допускается не более `2 ×` этого значения задач (работающих и ожидающих; при максимальной capacity `1024` это `2 048`), остальные отклоняются сразу. Пул блокирующих потоков общий и по умолчанию равен 512, поэтому при значении выше 256 один backlog гейта больше пула и может оттеснить несвязанную блокирующую работу (WAL sync, HTTP-lookup verifier/snapshot). Отдельного пула нет. |
-|| `listeners[]` | Сетевые endpoints (TCP / WebSocket, TLS-профили) |
-|| `tls` | Пути к сертификату и ключу |
-|| `security` | Таймауты, лимиты соединений, query limits |
-|| `read_cache` | `max_bytes` — общий предел памяти всех кешей чтения (по умолчанию 536870912, `0` выключает); настройки буфера таблицы действуют под ним |
-|| `audit` | Audit log с ротацией (audit-line-формат файла) |
-|| `observability` | Адрес HTTP-сервера метрик |
+| Секция | Назначение |
+|---|---|
+| `data_dir` | Корень данных (базы, WAL, сертификаты) |
+| `logging` | Уровень логирования, slow-query threshold, файл |
+| `kdf_defaults` | Параметры Argon2id (memory, time, parallelism) |
+| `argon2_concurrent_max` | Лимит одновременно работающих серверных Argon2id KDF при создании пользователей. Обычный вход (проверка proof) не берёт permit вообще: серверный password KDF при нём не запускается; обычная смена пароля тоже. Исключение — первый вход по bootstrap-токену: он запускает ротацию credential, и она идёт вне гейта. Допускается не более `2 ×` этого значения задач (работающих и ожидающих; при максимальной capacity `1024` это `2 048`), остальные отклоняются сразу. Пул блокирующих потоков общий и по умолчанию равен 512, поэтому при значении выше 256 один backlog гейта больше пула и может оттеснить несвязанную блокирующую работу (WAL sync, HTTP-lookup verifier/snapshot). Отдельного пула нет. |
+| `listeners[]` | Сетевые endpoints (TCP / WebSocket, TLS-профили) |
+| `tls` | Пути к сертификату и ключу |
+| `security` | Таймауты, лимиты соединений, query limits |
+| `read_cache` | `max_bytes` — общий предел памяти всех кешей чтения (по умолчанию 536870912, `0` выключает); настройки буфера таблицы действуют под ним |
+| `audit` | Audit log с ротацией (audit-line-формат файла) |
+| `observability` | Адрес HTTP-сервера метрик |
 
 Сертификат и ключ из `tls` читает rustls на aws-lc-rs; сертификат оператора с RSA-ключом принимается. Протокол рукопожатия RSA не использует, а самоподписанный сертификат, который сервер создаёт сам, ECDSA P-256. RSA-сертификаты оператора тестами не проверялись.
 
@@ -396,24 +396,24 @@ Production-конфиг — `deploy/server.example.ktav` (все поля с
 оператора и жёсткого `BatchLimits::CEILING` движка; вложенные батчи не могут
 поднять его. Потолки движка: 100 MiB / 1000 queries / 3600 s; это caps,
 а не defaults запроса (у клиента defaults 10 MiB / 50 / 30 s).
-Источники: `crates/server/shamir-server/src/db_handler/config.rs::policy`,
-`crates/query/shamir-query-types/src/batch/batch_limits.rs`.
+Источники: `crates/server/shamir-server/src/engine/db_handler/config.rs::policy`,
+`crates/query/shamir-query-types/src/ops/batch/req/batch_limits.rs`.
 
-|| Поле | Default | Максимум при старте |
-||---|---|---|
-|| `max_result_size_bytes` | 67108864 (64 MiB) | 104857600 (100 MiB) |
-|| `max_execution_time_secs` | 60 | 3600 |
-|| `max_queries_per_batch` | 100 | 1000 |
-|| `max_nesting_depth` | 64 | 64 |
-|| `max_dependency_depth` | 1000 | 1000 |
-|| `max_iterations` | 10000 | 10000 |
-|| `max_total_queries` | 10000 | 10000 |
-|| `max_total_work` | 1000000 | 1000000 |
-|| `max_page_size` | 100000 | 100000 |
-|| `max_offset` | 1000000 | 1000000 |
+| Поле | Default | Максимум при старте |
+|---|---|---|
+| `max_result_size_bytes` | 67108864 (64 MiB) | 104857600 (100 MiB) |
+| `max_execution_time_secs` | 60 | 3600 |
+| `max_queries_per_batch` | 100 | 1000 |
+| `max_nesting_depth` | 64 | 64 |
+| `max_dependency_depth` | 1000 | 1000 |
+| `max_iterations` | 10000 | 10000 |
+| `max_total_queries` | 10000 | 10000 |
+| `max_total_work` | 1000000 | 1000000 |
+| `max_page_size` | 100000 | 100000 |
+| `max_offset` | 1000000 | 1000000 |
 
-Defaults и startup validation: `crates/server/shamir-server/src/config.rs:456-487,768-777`;
-engine caps: `crates/query/shamir-query-types/src/batch/batch_limits.rs:109-120`.
+Defaults и startup validation: `crates/server/shamir-server/src/boot/config.rs`;
+engine caps: `crates/query/shamir-query-types/src/ops/batch/req/batch_limits.rs`.
 
 Requests are additionally gated at every entrance (native dispatch and session WebSocket)
 by an iterative MessagePack scanner with a round protocol limit of 448 container levels — a
@@ -432,7 +432,7 @@ stays far below it (~228 headroom), while the recursive `QueryValue` echoed as
 Динамические повторения тоже учитываются; все вложенные исполнения делят
 один root counter, предварительный `check_work` не резервирует работу.
 Это счётчик dispatch, не строк, CPU-инструкций или времени сканирования
-(`crates/engine/shamir-engine/src/query/batch/exec_scope.rs`, `batch_execute.rs`,
+(`crates/engine/shamir-engine/src/query/batch/exec/exec_scope.rs`, `batch_execute.rs`,
 `query_runner.rs`). `max_page_size` и
 `max_offset` ограничивают пагинацию query, отдельно от `security.cursors`.
 Превышение запрошенной страницы/offset возвращает `pagination_too_large`,
@@ -458,9 +458,9 @@ upfront-резерва RI-15 сохраняется. Embedded API остаётс
 на сериализованный ответ.
 Embedded `ExecPolicy::EMBEDDED` и WASM `FacadeDbGateway` → `execute_as`
 оставляют enforcement OFF (флаг серверный:
-`crates/server/shamir-server/src/db_handler/config.rs`,
-`crates/query/shamir-query-types/src/batch/exec_policy.rs`,
-`crates/engine/shamir-db/src/shamir_db/shamir_db/db_gateway.rs`).
+`crates/server/shamir-server/src/engine/db_handler/config.rs`,
+`crates/query/shamir-query-types/src/ops/batch/plan/exec_policy.rs`,
+`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`).
 
 Embedded direct CRUD: `TableManager::{insert, insert_many, delete, set}_with_receipt`
 принимает explicit `VisibilityWait` и возвращает must-use `WriteOutcome<T>`:
@@ -488,7 +488,7 @@ MessagePack, allocator capacity или live RSS. `ResultSize` детермини
 повторно при его сборке. Превышение возвращает `LimitExceeded(ResultBytes)`
 → `result_too_large` до решения о commit; уже выполненные non-transactional
 операции этим не откатываются. Источники:
-`crates/engine/shamir-engine/src/query/batch/exec_scope.rs::charge_bytes`,
+`crates/engine/shamir-engine/src/query/batch/exec/exec_scope.rs::charge_bytes`,
 `result_size.rs`, `batch_execute.rs`, `query_runner.rs`.
 
 ### Пишущие батчи: обрыв соединения, отзыв сессии, пределы
@@ -513,9 +513,9 @@ MessagePack, allocator capacity или live RSS. `ResultSize` детермини
 минимум effective request/policy time и оставшегося срока handle **с полной
 точностью `Duration`**, без округления до секунд и без продления на каждый
 вызов. Остаток берётся **после** захвата context lock; authorization тоже
-вычитается из него (`crates/server/shamir-server/src/db_handler/tx_handlers.rs:169-181`,
-`crates/engine/shamir-db/src/shamir_db/execute/db_tx.rs:158-165`,
-`crates/engine/shamir-engine/src/query/batch/exec_scope.rs`). Deadline cooperative:
+вычитается из него (`crates/server/shamir-server/src/engine/db_handler/repo_admin/tx_handlers.rs`,
+`crates/engine/shamir-db/src/shamir_db/execute/core/db_tx.rs`,
+`crates/engine/shamir-engine/src/query/batch/exec/exec_scope.rs`). Deadline cooperative:
 застрявшая операция не прерывается таймером; перед commit проверяется deadline
 и work budget, а начатый commit не отменяется по timeout.
 
@@ -528,9 +528,9 @@ separator ≤ **1024 bytes** (не символов), default separator `,`;
 локальный `max_result_size` меньше. Превышение идёт как **query error** с
 диагностикой `result_too_large: ResultBytes …`, не `LimitExceeded`, и само по
 себе не удаляет interactive handle. Источники:
-`crates/engine/shamir-engine/src/query/read/aggregate.rs::CappedStringAgg`,
-`crates/engine/shamir-engine/src/query/filter/eval_context.rs`,
-`crates/engine/shamir-engine/src/query/batch/query_runner.rs:1194`.
+`crates/engine/shamir-engine-query/src/query/read/aggregation::CappedStringAgg`,
+`crates/engine/shamir-engine-query/src/query/filter/evaluation/runtime/core/eval_context.rs`,
+`crates/engine/shamir-engine/src/query/batch/runner/query_runner`.
 
 ### Migration source freeze и исход commit
 
@@ -540,9 +540,9 @@ raise freeze bit → drain writers → write-lock fence. Freeze guard живёт
 DDL admission на весь срок: DDL остаётся разрешённым. Direct writes и commit
 транзакции, попавшие на freeze, получают `table_migrating`; не делайте busy
 retry, дождитесь завершения/отмены и заново разрешите активную таблицу
-(`crates/engine/shamir-engine/src/table/table_manager.rs::begin_migration_freeze`,
-`table_manager_crud.rs`, `crates/engine/shamir-engine/src/tx/pre_commit.rs`,
-`crates/engine/shamir-db/src/shamir_db/execute/admin_migration.rs`).
+(`crates/engine/shamir-engine-table/src/table_manager.rs::begin_migration_freeze`,
+`table_manager_crud.rs`, `crates/engine/shamir-engine-tx/src/preparation/pre_commit`,
+`crates/engine/shamir-db/src/shamir_db/execute/admin_db/admin_migration.rs`).
 
 `wal_requires_reopen` требует reopen/reconciliation, новые commits отказаны.
 Попытка commit с неизвестным исходом WAL (frame уже поставлен в очередь)
@@ -570,31 +570,31 @@ outcome. A transactional batch sent through `execute` still resolves: read
 in `transaction.error`, independently of pending/visible. Aborts and
 `wal_requires_reopen` remain errors with their original reason, and an abort
 exposes the failing op's stable code in `transaction.abort_code` when one
-exists (`crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs:25-31`); indeterminate
+exists (`crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs`); indeterminate
 WAL is not proof that writes are absent and is reported as
 `status: "indeterminate"`. `transaction.reason` is not uniformly debug text:
 `skip_aborted` is the one plan-abort special case that is written into
 `reason` as its own code
-(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs:240-245`),
+(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`),
 and commit-time classifications also populate `abort_code` now — `tx_conflict`,
 `unique_violation`, `version_conflict`, `table_migrating`,
 `wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`,
 `cancelled`
-(`crates/engine/shamir-engine/src/tx/commit/pipeline/phase/commit/entry.rs:398-463`).
+(`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`).
 Inside `for_each`, a transactional body's `indeterminate` outcome stops the
 loop with `wal_requires_reopen` (the iteration may have committed, so the
 prefix is unknown and must be reconciled, not retried), while a committed
 prefix is NOT rolled back when a later iteration fails
-(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs:35-94`,
-ForEach call site `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs:488-499`).
+(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`,
+ForEach call site `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs`).
 A transactional `Batch` sub-batch surfaces its aborted or indeterminate commit
 the same way instead of an empty child value; the sub-batch caller has no
 committed-prefix knowledge, so an abort is always reported as
 `transaction_aborted` with its cause in the text
-(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs:170-178`).
+(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs`).
 A child that commits but fails the required sync keeps its committed receipt
 (with the sync error) in the nested results and does not fail the container
-(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs:170-181`).
+(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs`).
 No value-only transaction convenience
 hides these outcomes.
 
@@ -1070,7 +1070,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_query_duration_seconds_bucket{db,repo,op,le}` | gauge, кумулятивный bucket | `op=read\|write\|batch\|tx\|function`, плюс `db,repo,le` | Длительности операций, секунды | обычно 1 мс–1 с | Проверить p95 и тип операции |
 | `shamir_query_duration_seconds_count{db,repo,op}` | counter | `db,repo,op` | Число операций | соразмерно запросам | Сверить поток запросов |
 | `shamir_query_duration_seconds_sum{db,repo,op}` | gauge | `db,repo,op` | Сумма длительностей, секунды | пропорционально count | Проверить среднее/p95 |
-| `shamir_query_errors_total{db,repo,code}` | counter | `db,repo`; `code=write_committed_visibility_pending|visibility_future_version|visibility_wait_invalid|as_of_visibility_timeout|repo_requires_reopen|as_of_future_version|as_of_reopen_required|table_migrating|version_conflict|tx_conflict|index_drain_in_progress|resync_required|subscription_catalogue_invalid|replication_destination_bound|replication_destination_quarantined|interner_quota_exceeded|other` | Ошибки запросов из закрытого словаря code | около 0 | Разбить по code и проверить логи |
+| `shamir_query_errors_total{db,repo,code}` | counter | `db,repo`; `code=write_committed_visibility_pending\|visibility_future_version\|visibility_wait_invalid\|as_of_visibility_timeout\|repo_requires_reopen\|as_of_future_version\|as_of_reopen_required\|table_migrating\|version_conflict\|tx_conflict\|index_drain_in_progress\|resync_required\|subscription_catalogue_invalid\|replication_destination_bound\|replication_destination_quarantined\|interner_quota_exceeded\|other` | Ошибки запросов из закрытого словаря code | около 0 | Разбить по code и проверить логи |
 | `shamir_query_rows_viewed_total{db,repo}` | counter | `db,repo` | Просмотренные движком строки | соответствует сканированию | Сопоставить с returned и запросами |
 | `shamir_query_rows_returned_total{db,repo}` | counter | `db,repo` | Возвращённые строки | соответствует страницам | Сверить с клиентскими запросами |
 | `shamir_shapes_tracked{db,repo}` | gauge | `db,repo` | Отслеживаемые формы, максимум 256 | ниже 256 | Рост — разнообразие форм запросов |
@@ -1088,12 +1088,12 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
 |---|---|---|---|---|---|
 | `shamir_index_entries{db,repo,table,index}` | gauge | `db,repo,table,index`; агрегат `(other)` идёт без метки `index` | Число записей в индексах | порядка строк таблицы | Проверить таблицу и индекс; лимит 64 таблицы/32 индекса |
-| `shamir_index_build_seconds_bucket{db,repo,kind,le}` | gauge, кумулятивный bucket | `db,repo,kind=regular|sorted|fts,le` | Длительность первичной сборки, секунды | по размеру данных | Проверить p95 и размер индекса |
-| `shamir_index_build_seconds_count{db,repo,kind}` | counter | `db,repo,kind=regular|sorted|fts` | Число завершённых сборок | по изменениям схемы | Сверить с операциями DDL |
-| `shamir_index_build_seconds_sum{db,repo,kind}` | gauge | `db,repo,kind=regular|sorted|fts` | Сумма времени сборки, секунды | пропорционально count | Проверить среднее и нагрузку |
-| `shamir_index_rebuild_seconds_bucket{db,repo,kind,le}` | gauge, кумулятивный bucket | `db,repo,kind=regular|sorted|fts,le` | Длительность rebuild, секунды | по размеру данных | Проверить p95 и repair |
-| `shamir_index_rebuild_seconds_count{db,repo,kind}` | counter | `db,repo,kind=regular|sorted|fts` | Число завершённых rebuild | обычно редко | Проверить doctor/repair и миграции |
-| `shamir_index_rebuild_seconds_sum{db,repo,kind}` | gauge | `db,repo,kind=regular|sorted|fts` | Сумма времени rebuild, секунды | пропорционально count | Проверить среднее и размер данных |
+| `shamir_index_build_seconds_bucket{db,repo,kind,le}` | gauge, кумулятивный bucket | `db,repo,kind=regular\|sorted\|fts,le` | Длительность первичной сборки, секунды | по размеру данных | Проверить p95 и размер индекса |
+| `shamir_index_build_seconds_count{db,repo,kind}` | counter | `db,repo,kind=regular\|sorted\|fts` | Число завершённых сборок | по изменениям схемы | Сверить с операциями DDL |
+| `shamir_index_build_seconds_sum{db,repo,kind}` | gauge | `db,repo,kind=regular\|sorted\|fts` | Сумма времени сборки, секунды | пропорционально count | Проверить среднее и нагрузку |
+| `shamir_index_rebuild_seconds_bucket{db,repo,kind,le}` | gauge, кумулятивный bucket | `db,repo,kind=regular\|sorted\|fts,le` | Длительность rebuild, секунды | по размеру данных | Проверить p95 и repair |
+| `shamir_index_rebuild_seconds_count{db,repo,kind}` | counter | `db,repo,kind=regular\|sorted\|fts` | Число завершённых rebuild | обычно редко | Проверить doctor/repair и миграции |
+| `shamir_index_rebuild_seconds_sum{db,repo,kind}` | gauge | `db,repo,kind=regular\|sorted\|fts` | Сумма времени rebuild, секунды | пропорционально count | Проверить среднее и размер данных |
 | `shamir_interner_names{db,repo}` | gauge | `db,repo` | Число интернированных имён полей | рост с новыми именами | Проверить бесконтрольную генерацию схемы |
 | `shamir_interner_high_water{db,repo}` | gauge | `db,repo` | Персистентный high-water интернера | монотонен | Сопоставить с числом полей |
 | `shamir_interner_process_names` | gauge | нет | Принятые имена полей по всему процессу | рост с новыми именами | Сопоставить с суммой `shamir_interner_names` |
@@ -1283,7 +1283,7 @@ intent для алерта — неограниченный рост без но
 
 `shamir_sessions_active{db}` не экспортируется: на доступном пути наблюдения сессия не привязана к БД. Глобальная `shamir_active_sessions` не изменилась. `shamir_admission_queue_depth` нет, поскольку общей очереди допуска нет.
 
-`argon2_concurrent_max` задаёт предел работающих серверных Argon2id derivations при создании пользователей; обычный login (проверка proof) и self-service смена пароля на сервере KDF не запускают. Исключение — первый вход по bootstrap-токену: успешный login под bootstrap-пользователем запускает ротацию credential (`handshake.rs:580-589`; `boot/bootstrap.rs:229-249`), и этот KDF идёт вне гейта. Сначала действует ограниченный admission: одновременно допускаются не более `2 × capacity` задач, включая работающие и ожидающие permit. Превысившие этот предел запросы сразу получают отказ `server_busy` и не отправляются в blocking pool. Билет admission закреплён за blocking-задачей и освобождается после её завершения, даже если запрос отменён. Блокирующий пул при этом общий и не изолирован: при `argon2_concurrent_max` выше 256 собственный backlog гейта (`2 × capacity`) больше дефолтных 512 потоков пула и может занять его целиком, поставив несвязанную блокирующую работу (WAL sync, HTTP-lookup verifier/snapshot — это не вычисление proof) в очередь за задачами деривации. Максимум допущенных задач — `2 048` (capacity `1 024` × 2); сверх него отказ приходит сразу, до blocking pool. Отдельного пула для дериваций нет, и этот предел не настраивается.
+`argon2_concurrent_max` задаёт предел работающих серверных Argon2id derivations при создании пользователей; обычный login (проверка proof) и self-service смена пароля на сервере KDF не запускают. Исключение — первый вход по bootstrap-токену: успешный login под bootstrap-пользователем запускает ротацию credential (`handshake.rs`; `boot/bootstrap.rs`), и этот KDF идёт вне гейта. Сначала действует ограниченный admission: одновременно допускаются не более `2 × capacity` задач, включая работающие и ожидающие permit. Превысившие этот предел запросы сразу получают отказ `server_busy` и не отправляются в blocking pool. Билет admission закреплён за blocking-задачей и освобождается после её завершения, даже если запрос отменён. Блокирующий пул при этом общий и не изолирован: при `argon2_concurrent_max` выше 256 собственный backlog гейта (`2 × capacity`) больше дефолтных 512 потоков пула и может занять его целиком, поставив несвязанную блокирующую работу (WAL sync, HTTP-lookup verifier/snapshot — это не вычисление proof) в очередь за задачами деривации. Максимум допущенных задач — `2 048` (capacity `1 024` × 2); сверх него отказ приходит сразу, до blocking pool. Отдельного пула для дериваций нет, и этот предел не настраивается.
 
 Для допущенных задач трёхсекундный бюджет получения permit отсчитывается от admission и включает ожидание в очереди blocking pool. При admission фиксируются оба отсчёта — wall-clock deadline и монотонный `Instant`, — и остаток ожидания равен минимуму из двух остатков: wall-clock `deadline − сейчас` и монотонного остатка `3 с − elapsed`, где `elapsed` — время с момента admission, а `3 с` — полный бюджет `deadline − admitted`, зафиксированный тогда же (`remaining_budget` в `crates/net/shamir-connect/src/server/limits/argon2_semaphore.rs`). Если истёк любой из двух остатков — wall-clock достиг `deadline` или монотонный `elapsed` достиг полного бюджета, — задача отказывается, не получив permit. Поэтому шаг системных часов назад, пока задача стоит в очереди, не возвращает истёкший бюджет (он может увеличить wall-остаток относительно предыдущей пробы, но не исходный бюджет), а шаг вперёд может только сократить ожидание. Это бюджет ожидания permit, а не дедлайн запроса и не срок выполнения или отправки ответа. Сбой чтения часов или расчёта deadline при admission также приводит к отказу. Каждый отказ увеличивает `shamir_argon2_busy_refusals_total` один раз. Bootstrap superuser (с явным паролем или случайным токеном) и ротация bootstrap-токена при первом token login проходят вне гейта. Обычный вход (проверка proof) сервер выполняет без password KDF.
 
@@ -1302,9 +1302,9 @@ intent для алерта — неограниченный рост без но
    истечение permit-бюджета или сбой часов дают `server_busy` до KDF. Это
    описывает отказ самого gate и НЕ гарантирует, что он сохранится через
    внешний `Call` stored function. Не повторяйте смешанный батч по этому коду.
-2. Стабильный код отказавшей операции в строгом транзакционном батче читается из `transaction.abort_code`, а не из `transaction.reason`: у отклонённого `CreateUser` там будет `server_busy` (`crates/engine/shamir-engine/src/query/batch/exec/batch_execute/transactional.rs:300-307`). `reason` парсингу не подлежит, но и не всегда является debug-текстом: `skip_aborted` — единственный план-аборт, который записывается в `reason` собственным кодом (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs:240-245`), а commit-time классификации теперь тоже заполняют `abort_code` — `tx_conflict`, `unique_violation`, `version_conflict`, `table_migrating`, `wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`, `cancelled` (`crates/engine/shamir-engine/src/tx/commit/pipeline/phase/commit/entry.rs:398-463`). Поля `abort_code` может не быть вовсе — когда у аборта нет стабильного слова (`Storage` без собственного `code`, `Expired`; `crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs:25-31`), — поэтому полагаться на код в каждом аборте нельзя. Внутри `for_each` первая неуспешная итерация останавливает цикл. Уже независимо закоммиченный префикс сохраняется; повтор всего внешнего `ForEach` не эквивалентен повтору только упавшей итерации и может дублировать префикс. `indeterminate` у тела останавливает цикл с `wal_requires_reopen` (итерация могла закоммититься — сначала reconcile, не слепой повтор; `crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs:35-94`, вызов в `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs:488-499`). TS SDK помечает `tx_conflict` как retryable для новой транзакции, но автоматически запрос не повторяет.
-3. Внешний `Call` хранимой функции несёт стабильный код отказа, который классифицировал шлюз БД на вызове `db_execute` или другого `db_*` (`crates/engine/shamir-db/src/shamir_db/execute/core/function_invoker.rs:47-65`). Код пишет только сервер (`crates/engine/shamir-db/src/shamir_db/shamir_db/db/db_gateway.rs:14-19`), поэтому гость не может его подделать: текст guest-trap, лишь упоминающий кодовое слово, кодом не становится. Если шлюз отказ не классифицировал, стабильного кода у `Call` нет, и судить о причине по тексту ошибки нельзя. Вложенный хранимый вызов (функция вызывает функцию), внутри которого транзакционный `db_execute` абортится, кода наружу не передаёт: абортированный `BatchResponse` — это успех на шлюзе (данные, которые разбирает гость), а транзакционная проверка гостя поднимает общий abort без кода (`crates/engine/shamir-db/src/shamir_db/shamir_db/db/db_gateway.rs:23-32`; `crates/wasm/shamir-lang/src/back/emit/support/db/tx.rs:254-300`), тогда как код наружного `Call` берётся только из ускользнувшего отказа шлюза (`crates/engine/shamir-db/src/shamir_db/execute/core/function_invoker.rs:45-62`). `DbGatewayError::code()` классифицирует только `not_found` и `access_denied`, поэтому отказ на ЧТЕНИЕ таблицы по ACL даёт наружному `Call` вообще без стабильного кода (не `unknown_table`): `unknown_table` намеренно не имеет ветки и попадает в общий `ExecutionSource` (`crates/engine/shamir-db/src/shamir_db/shamir_db/db/db_gateway.rs:208-238`), а сам `code()` возвращает код лишь для этих двух классов (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs:67-82`).
-4. Фиксированный серверный конверт отказа доходит до клиента со своим кодом при любом клиентском `limits.max_result_size`, но таких случаев четыре: `cancelled`, типизированный `unknown_table` (текст `table is unavailable`), типизированный `server_busy` с пустым алиасом (отказ Argon2-gate прямого `CreateUser`) и типизированный `WalOutcomeUnknown` (текст `WAL outcome indeterminate` с указанием `commit_version`). Их байты резервируются заранее (`FIXED_ERROR_ALLOWANCE`), предел для них — серверный `max_result_size_bytes`. Любой ДРУГОЙ ответ, включая ошибки с контекстными полями (`resync_required`, `read_only_replica`, `permission_denied`, `AsOfVisibilityTimeout`), выше клиентского лимита заменяется на `result_too_large`. Типизированный отказ `server_busy` с пустым алиасом теперь проходит через вложенные оболочки `Batch`/`ForEach` неизменным (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs:10-33`) и доходит до клиента своим фиксированным конвертом `server_busy` при любом клиентском лимите, если конверт укладывается в серверный `max_result_size_bytes` (`crates/server/shamir-server/src/engine/db_handler/repo_admin/execute.rs:265-276,469-487`). Код говорит только о занятости: отказ после уже опубликованных эффектов того же батча (ранние итерации, предыдущие операции дочернего батча) приходит тем же конвертом, поэтому смешанный батч по нему не повторяют. При включённом счётчике результата предел меньше оболочки контейнера `ForEach` отклоняется как `result_too_large` ещё до первой итерации. В множество фиксированных отказов входит и типизированный `WalOutcomeUnknown` — bounded server-owned текст с указанием попытанного `commit_version`, код `wal_requires_reopen` сохраняется при любом клиентском лимите (`crates/server/shamir-server/src/engine/db_handler/repo_admin/execute.rs:430-443,539-541`).
+2. Стабильный код отказавшей операции в строгом транзакционном батче читается из `transaction.abort_code`, а не из `transaction.reason`: у отклонённого `CreateUser` там будет `server_busy` (`crates/engine/shamir-engine/src/query/batch/exec/batch_execute/transactional.rs`). `reason` парсингу не подлежит, но и не всегда является debug-текстом: `skip_aborted` — единственный план-аборт, который записывается в `reason` собственным кодом (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`), а commit-time классификации теперь тоже заполняют `abort_code` — `tx_conflict`, `unique_violation`, `version_conflict`, `table_migrating`, `wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`, `cancelled` (`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`). Поля `abort_code` может не быть вовсе — когда у аборта нет стабильного слова (`Storage` без собственного `code`, `Expired`; `crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs`), — поэтому полагаться на код в каждом аборте нельзя. Внутри `for_each` первая неуспешная итерация останавливает цикл. Уже независимо закоммиченный префикс сохраняется; повтор всего внешнего `ForEach` не эквивалентен повтору только упавшей итерации и может дублировать префикс. `indeterminate` у тела останавливает цикл с `wal_requires_reopen` (итерация могла закоммититься — сначала reconcile, не слепой повтор; `crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`, вызов в `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs`). TS SDK помечает `tx_conflict` как retryable для новой транзакции, но автоматически запрос не повторяет.
+3. Внешний `Call` хранимой функции несёт стабильный код отказа, который классифицировал шлюз БД на вызове `db_execute` или другого `db_*` (`crates/engine/shamir-db/src/shamir_db/execute/core/function_invoker.rs`). Код пишет только сервер (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`), поэтому гость не может его подделать: текст guest-trap, лишь упоминающий кодовое слово, кодом не становится. Если шлюз отказ не классифицировал, стабильного кода у `Call` нет, и судить о причине по тексту ошибки нельзя. Вложенный хранимый вызов (функция вызывает функцию), внутри которого транзакционный `db_execute` абортится, кода наружу не передаёт: абортированный `BatchResponse` — это успех на шлюзе (данные, которые разбирает гость), а транзакционная проверка гостя поднимает общий abort без кода (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`; `crates/wasm/shamir-lang/src/back/emit/support/db/tx.rs`), тогда как код наружного `Call` берётся только из ускользнувшего отказа шлюза (`crates/engine/shamir-db/src/shamir_db/execute/core/function_invoker.rs`). `DbGatewayError::code()` классифицирует только `not_found` и `access_denied`, поэтому отказ на ЧТЕНИЕ таблицы по ACL даёт наружному `Call` вообще без стабильного кода (не `unknown_table`): `unknown_table` намеренно не имеет ветки и попадает в общий `ExecutionSource` (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`), а сам `code()` возвращает код лишь для этих двух классов (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`).
+4. Фиксированный серверный конверт отказа доходит до клиента со своим кодом при любом клиентском `limits.max_result_size`, но таких случаев четыре: `cancelled`, типизированный `unknown_table` (текст `table is unavailable`), типизированный `server_busy` с пустым алиасом (отказ Argon2-gate прямого `CreateUser`) и типизированный `WalOutcomeUnknown` (текст `WAL outcome indeterminate` с указанием `commit_version`). Их байты резервируются заранее (`FIXED_ERROR_ALLOWANCE`), предел для них — серверный `max_result_size_bytes`. Любой ДРУГОЙ ответ, включая ошибки с контекстными полями (`resync_required`, `read_only_replica`, `permission_denied`, `AsOfVisibilityTimeout`), выше клиентского лимита заменяется на `result_too_large`. Типизированный отказ `server_busy` с пустым алиасом теперь проходит через вложенные оболочки `Batch`/`ForEach` неизменным (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`) и доходит до клиента своим фиксированным конвертом `server_busy` при любом клиентском лимите, если конверт укладывается в серверный `max_result_size_bytes` (`crates/server/shamir-server/src/engine/db_handler/repo_admin/execute.rs`). Код говорит только о занятости: отказ после уже опубликованных эффектов того же батча (ранние итерации, предыдущие операции дочернего батча) приходит тем же конвертом, поэтому смешанный батч по нему не повторяют. При включённом счётчике результата предел меньше оболочки контейнера `ForEach` отклоняется как `result_too_large` ещё до первой итерации. В множество фиксированных отказов входит и типизированный `WalOutcomeUnknown` — bounded server-owned текст с указанием попытанного `commit_version`, код `wal_requires_reopen` сохраняется при любом клиентском лимите (`crates/server/shamir-server/src/engine/db_handler/repo_admin/execute.rs`).
 
 Если создание было отклонено до записи, повторите после паузы только обычный нетранзакционный `CreateScramUser`, не весь батч. Стабильный код теперь и есть ответ гейта, но он не обещает, что повтор пройдёт: `server_busy` утверждает занятость, а не успех, и клиент не может вывести из кода ничего сверх того, что код сам утверждает.
 
@@ -1411,10 +1411,10 @@ Loopback-only по умолчанию. Для non-loopback — нужно явн
 
 Два режима:
 
-|| Режим | Когда | Как работает |
-||---|---|---|
-|| Stdout | `logging.file` не указан | Non-blocking tracing_appender, lossy on overflow |
-|| Batched file | `logging.file: "/var/log/shamir-db/server.log"` | MPSC → single worker → BufWriter, flush каждые `flush_interval_ms` (default 2000) или при burst ≥ 256 KB |
+| Режим | Когда | Как работает |
+|---|---|---|
+| Stdout | `logging.file` не указан | Non-blocking tracing_appender, lossy on overflow |
+| Batched file | `logging.file: "/var/log/shamir-db/server.log"` | MPSC → single worker → BufWriter, flush каждые `flush_interval_ms` (default 2000) или при burst ≥ 256 KB |
 
 ### Slow query logging
 
@@ -1771,7 +1771,7 @@ timestamped-каталога (см. ниже). Ориентируйтесь на
 `failed_stage` и как метка метрики. Нормальные терминальные стадии — `Done` и `Failed`. Per-repo
 счётчики хеширования: во время `running` публикуемый `per_repo` пуст
 (локальные нулевые учётные записи шага B в статус не попадают —
-`registry.rs:173-177`, `212-227`, `305-322`); реальные байты/файлы по
+`registry.rs`); реальные байты/файлы по
 репозиториям появляются только после завершения прогона — при успехе
 владелец заполняет их из манифеста снимка. Запись реестра и её прогресс
 публикуются под одним lock, поэтому `running = true` финальных итогов по
@@ -2495,7 +2495,7 @@ Liveness-проверка открывает файлы блокировок т�
 соединение клиента за это время закрылось. Привязки валидаторов и имена
 валидаторов схем переходят вместе с таблицей, репозиторием и базой.
 
-### Durability (fsync) гарантии backup/restore (F-12, #802)
+### Durability (fsync) гарантии backup/restore
 
 Backup и restore теперь явно fsync'ируют каждый скопированный файл, manifest и
 каталог после каждого atomic rename, чтобы данные реально достигали stable
@@ -2528,7 +2528,7 @@ storage до возвращения успеха (а не оставались �
 уже решил в `wal_segment.rs`'s `#[cfg(not(unix))]` stub, что Windows не требует
 этой конкретной directory-entry durability guarantee). Истинное power-loss
 crash-тестирование непортативно и не покрывается unit-тестом; регрессионный
-guard — interrupted-copy тест в `tests/restore_tests.rs`, проверяющий ближайший
+guard — interrupted-copy тест в `crates/server/shamir-server/src/tests/durability/restore_tests.rs`, проверяющий ближайший
 портативный прокси. См. `KNOWN_LIMITATIONS.md` §9.
 
 ### Штамп формата и обновление версии (format epoch)
@@ -3040,20 +3040,20 @@ export online cancel --yes
 shamir-server shell --profile prod --secret-prompt -- export online start billing --yes
 ```
 
-|| Код | Когда |
-||---|---|
-|| `permission_denied` | Не SCRAM-сессия или не суперюзер (проверяется до всего остального). |
-|| `online_export_not_configured` | Экспортный корень не настроен (по проводу — `unsupported_operation`). |
-|| `online_export_invalid_form` | Не standalone/нетранзакционный/одно-операционный батч или несовпадение `database` с конвертом. |
-|| `online_export_already_running` | На сервере уже живёт задание (любой владелец), уже поднят freeze intent или другой старт ещё в фазе подготовки (слот подготовки занят до резервации задания в реестре). |
-|| `export_scope_denied` | Текущее состояние каталога не подтверждает суперюзера или включённый объект не прошёл Read/Manage ACL. |
-|| `online_export_invalid_scope` | Некорректный scope: пустые/чрезмерные имена, `table` без `repo`, `__system__`, неразрешённые имена. |
-|| `online_export_unsupported` | Опции/инвентарь вне возможностей формата этой фазы (в т.ч. `include_artifacts`). |
-|| `online_export_scope_unavailable` | Scope временно неэкспортируем (карантин `resync_required`, rename in doubt) или ошибка чтения каталога при прогреве. |
-|| `online_export_not_found` | У этой сессии на этой базе нет видимого задания (status/cancel). |
-|| `online_export_unavailable` | Запуск отключён при настроенном корне либо транспорт не позволяет привязать отмену к соединению. |
-|| `server_shutting_down` | Сервер выключается; задание не принимается. |
-|| `internal_error` | Невозможная ошибка кодирования ответа; деталей не несёт. |
+| Код | Когда |
+|---|---|
+| `permission_denied` | Не SCRAM-сессия или не суперюзер (проверяется до всего остального). |
+| `online_export_not_configured` | Экспортный корень не настроен (по проводу — `unsupported_operation`). |
+| `online_export_invalid_form` | Не standalone/нетранзакционный/одно-операционный батч или несовпадение `database` с конвертом. |
+| `online_export_already_running` | На сервере уже живёт задание (любой владелец), уже поднят freeze intent или другой старт ещё в фазе подготовки (слот подготовки занят до резервации задания в реестре). |
+| `export_scope_denied` | Текущее состояние каталога не подтверждает суперюзера или включённый объект не прошёл Read/Manage ACL. |
+| `online_export_invalid_scope` | Некорректный scope: пустые/чрезмерные имена, `table` без `repo`, `__system__`, неразрешённые имена. |
+| `online_export_unsupported` | Опции/инвентарь вне возможностей формата этой фазы (в т.ч. `include_artifacts`). |
+| `online_export_scope_unavailable` | Scope временно неэкспортируем (карантин `resync_required`, rename in doubt) или ошибка чтения каталога при прогреве. |
+| `online_export_not_found` | У этой сессии на этой базе нет видимого задания (status/cancel). |
+| `online_export_unavailable` | Запуск отключён при настроенном корне либо транспорт не позволяет привязать отмену к соединению. |
+| `server_shutting_down` | Сервер выключается; задание не принимается. |
+| `internal_error` | Невозможная ошибка кодирования ответа; деталей не несёт. |
 
 Для запущенного задания терминальные причины в статусе — замкнутый набор:
 `timed_out` (исчерпан бюджет времени), `unsupported_content`, `io` (ошибка I/O),
@@ -3081,22 +3081,22 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 
 Оценки ниже выведены из структур в коде, а не измерены — сверяй с `/metrics` своей инсталляции (источник: `docs/dev-artifacts/ops/CAPACITY_PLANNING.md`, частично устарел). Кратко:
 
-|| Подсистема | Память |
-||---|---|
-|| Idle процесс | ~50 MB |
-|| Активная сессия | ~2 KB |
-|| Активное соединение | ~8 KB |
-|| Argon2id KDF working set (гейт создания пользователей, сервер) | `argon2_concurrent_max × kdf_defaults.memory_kb × 1.05` — оценка Argon2 matrix working memory в KiB. Пароли и task state ожидающих допущенных задач, стеки потоков-ожидателей, память процесса, bootstrap и bootstrap-token rotation, outbound SCRAM фолловера и SQL `argon2id` учитываются отдельно. |
-|| Steady-state | `50 MB + sessions × 2 KB + connections × 8 KB` |
+| Подсистема | Память |
+|---|---|
+| Idle процесс | ~50 MB |
+| Активная сессия | ~2 KB |
+| Активное соединение | ~8 KB |
+| Argon2id KDF working set (гейт создания пользователей, сервер) | `argon2_concurrent_max × kdf_defaults.memory_kb × 1.05` — оценка Argon2 matrix working memory в KiB. Пароли и task state ожидающих допущенных задач, стеки потоков-ожидателей, память процесса, bootstrap и bootstrap-token rotation, outbound SCRAM фолловера и SQL `argon2id` учитываются отдельно. |
+| Steady-state | `50 MB + sessions × 2 KB + connections × 8 KB` |
 
 10 000 сессий → ~134 MB.
 
-|| Операция | CPU |
-||---|---|
-|| Argon2id KDF (сервер, только создание пользователей) | Зависит от `kdf_defaults` и оборудования |
-|| TLS handshake | ~5 ms |
-|| Post-auth request | ~20 µs |
-|| Batch query (cold) | ~1 ms / query |
+| Операция | CPU |
+|---|---|
+| Argon2id KDF (сервер, только создание пользователей) | Зависит от `kdf_defaults` и оборудования |
+| TLS handshake | ~5 ms |
+| Post-auth request | ~20 µs |
+| Batch query (cold) | ~1 ms / query |
 
 ## 10. Prometheus + Grafana
 
@@ -3113,27 +3113,27 @@ scrape_configs:
 
 Пороги ниже — стартовые значения; они дают время на кратковременные всплески или выявляют существенный backlog, их следует подстроить под рабочую нагрузку и retention.
 
-|| Алерт | Порог | for | severity | Почему такое стартовое значение |
-||---|---|---|---|---|
-|| ShamirWalTruncationBacklog | `>10000` версий | 10m | warning | Выявляет значимый backlog, не реагируя на короткое отставание truncate. |
-|| ShamirWalGrowth | `>10485760` байт/с и `>10000` версий lag | 10m | warning | Одновременно требует быстрого роста WAL и накопления backlog, снижая шум штатной записи. |
-|| ShamirReplicaLagVersions | `>1000` версий | 5m | warning | Отделяет заметное отставание от кратковременной разницы потока. |
-|| ShamirReplicaReceiptAge | `>300` секунд и lag `>0` | 5m | warning | Возраст receipt один не тревожит при healthy-idle; требуется и ненулевое отставание. |
-|| ShamirQueryErrorGrowth | любое увеличение за 15m | 5m | warning | Любая новая ошибка заслуживает проверки, но окно и for отсекают единичные короткие колебания. |
-|| ShamirGateBlockerStuck | возраст blocker `>300` секунд | 5m | warning | Долгоживущий blocker важен и без ожидающих ACK, поэтому сигнал независим от waiters. |
-|| ShamirVisibilityBlocked | blocker `>300` секунд и waiters `>0` | 5m | warning | Подтверждает, что старый blocker уже удерживает клиентов. |
-|| ShamirVisibilityPendingTimeout | любое увеличение timeout за 5m | 5m | warning | Timeout — редкий признак задержки gate, требующий проверки после устойчивого окна. |
-|| ShamirVisibilityReopenRequired | любое увеличение reopen_required за 5m | 5m | critical | Reopen fencing указывает на неопределённый WAL outcome и требует немедленного внимания. |
-|| ShamirVisibilityReadWaitTimeouts | любое увеличение за 5m | 5m | warning | Таймауты чтения видимости не ожидаются в штатном режиме. |
-|| ShamirVisibilityReconciliationLoop | `>5` pending_timeout за 15m | 10m | warning | Порог отделяет повторяющиеся ошибки reconciliation от одиночного сбоя. |
-|| ShamirAuthenticationAnomaly | `>1` отказа/с за 5m | 5m | warning | Выявляет устойчивый поток ошибок, не единичную ошибку пользователя. |
-|| ShamirReplicationIdentityMismatch | любое увеличение за 15m | 1m | critical | Любое несовпадение identity нарушает fencing и требует проверки до продолжения. |
-|| ShamirArgon2Refusals | rate `>0`/с | 5m | warning | Устойчивые отказы admission заметны без тревоги на краткий отказ. |
-|| ShamirConnectionSaturation | любое увеличение за 5m | 2m | warning | Фактический отказ подключения подтверждает насыщение лимита; короткий for помогает быстро реагировать. |
-|| ShamirPostAuthRateLimit | любое увеличение за 5m | 5m | warning | Показывает устойчивое ограничение сессий, а не единичную попытку. |
-|| ShamirResponseBudgetWaiters | waiters `>0` | 5m | warning | Ожидание должно быть устойчивым, чтобы исключить краткий contention. |
-|| ShamirResponseBudgetNearCap | used/cap `>90%` | 5m | warning | Запас менее 10% — ранний сигнал давления до явного ожидания. |
-|| ShamirActiveRequestsGrowth | `>100` запросов и рост `>0.1`/с | 10m | warning | Сочетает существенный абсолютный уровень и длительный рост, исключая небольшой всплеск. |
+| Алерт | Порог | for | severity | Почему такое стартовое значение |
+|---|---|---|---|---|
+| ShamirWalTruncationBacklog | `>10000` версий | 10m | warning | Выявляет значимый backlog, не реагируя на короткое отставание truncate. |
+| ShamirWalGrowth | `>10485760` байт/с и `>10000` версий lag | 10m | warning | Одновременно требует быстрого роста WAL и накопления backlog, снижая шум штатной записи. |
+| ShamirReplicaLagVersions | `>1000` версий | 5m | warning | Отделяет заметное отставание от кратковременной разницы потока. |
+| ShamirReplicaReceiptAge | `>300` секунд и lag `>0` | 5m | warning | Возраст receipt один не тревожит при healthy-idle; требуется и ненулевое отставание. |
+| ShamirQueryErrorGrowth | любое увеличение за 15m | 5m | warning | Любая новая ошибка заслуживает проверки, но окно и for отсекают единичные короткие колебания. |
+| ShamirGateBlockerStuck | возраст blocker `>300` секунд | 5m | warning | Долгоживущий blocker важен и без ожидающих ACK, поэтому сигнал независим от waiters. |
+| ShamirVisibilityBlocked | blocker `>300` секунд и waiters `>0` | 5m | warning | Подтверждает, что старый blocker уже удерживает клиентов. |
+| ShamirVisibilityPendingTimeout | любое увеличение timeout за 5m | 5m | warning | Timeout — редкий признак задержки gate, требующий проверки после устойчивого окна. |
+| ShamirVisibilityReopenRequired | любое увеличение reopen_required за 5m | 5m | critical | Reopen fencing указывает на неопределённый WAL outcome и требует немедленного внимания. |
+| ShamirVisibilityReadWaitTimeouts | любое увеличение за 5m | 5m | warning | Таймауты чтения видимости не ожидаются в штатном режиме. |
+| ShamirVisibilityReconciliationLoop | `>5` pending_timeout за 15m | 10m | warning | Порог отделяет повторяющиеся ошибки reconciliation от одиночного сбоя. |
+| ShamirAuthenticationAnomaly | `>1` отказа/с за 5m | 5m | warning | Выявляет устойчивый поток ошибок, не единичную ошибку пользователя. |
+| ShamirReplicationIdentityMismatch | любое увеличение за 15m | 1m | critical | Любое несовпадение identity нарушает fencing и требует проверки до продолжения. |
+| ShamirArgon2Refusals | rate `>0`/с | 5m | warning | Устойчивые отказы admission заметны без тревоги на краткий отказ. |
+| ShamirConnectionSaturation | любое увеличение за 5m | 2m | warning | Фактический отказ подключения подтверждает насыщение лимита; короткий for помогает быстро реагировать. |
+| ShamirPostAuthRateLimit | любое увеличение за 5m | 5m | warning | Показывает устойчивое ограничение сессий, а не единичную попытку. |
+| ShamirResponseBudgetWaiters | waiters `>0` | 5m | warning | Ожидание должно быть устойчивым, чтобы исключить краткий contention. |
+| ShamirResponseBudgetNearCap | used/cap `>90%` | 5m | warning | Запас менее 10% — ранний сигнал давления до явного ожидания. |
+| ShamirActiveRequestsGrowth | `>100` запросов и рост `>0.1`/с | 10m | warning | Сочетает существенный абсолютный уровень и длительный рост, исключая небольшой всплеск. |
 
 Ни одно правило файла не читает timestamp-серию напрямую, а `BackupStale` в `shamir-backup.rules.yml` защищает нулевой случай.
 
@@ -3820,9 +3820,9 @@ ShamirDb/сервера прерывается** с отказом того же
 
 Три окна остаются известными ограничениями, а не обещаниями забора. Их устранение (повторная проверка забора в точке эффекта либо резервирование базы на всё время выполнения DDL, атомарная публикация строки каталога, забор пути pull-применения) вынесено за пределы этого релиза; поведение продукта здесь не меняется.
 
-1. **Обычный DDL, допущенный до захвата забора, может создать объект с другим определением.** Проверка забора выполняется один раз на входе батча (`crates/engine/shamir-db/src/shamir_db/execute/repo_admin/db_execute.rs:136-150`); дальше обработчик индексов только разрешает таблицу и проверяет существование семейства индексов, не резервируя базу и не перепроверяя забор (`crates/engine/shamir-db/src/shamir_db/execute/admin_ddl/admin_table_index.rs:349-378`). Поэтому обычный `CREATE INDEX i`, прошедший вход до захвата, может выполниться уже после того, как операция `Apply` записала свой `pre_state=absent`, и создать **другой** индекс с тем же именем. Возобновление считает существование объекта эффектом операции и проверяет только наличие, а не определение (`crates/engine/shamir-db/src/shamir_db/execute/admin_db/schema_migration/apply/apply_operations.rs:628-640,707-735`; `crates/engine/shamir-db/src/shamir_db/execute/admin_db/schema_migration/apply/ddl_postconditions.rs:120-148`). Расхождение не обнаруживается автоматически: перед возобновлением сверьте объекты из `status`/`plan` с фактическим каталогом и при расхождении действуйте по процедуре из раздела [In-doubt: что читать из status и кто reconcile](#in-doubt-что-читать-из-status-и-кто-reconcile).
-2. **`RENAME DATABASE` публикует новую строку каталога и удаляет старую отдельным шагом.** Между записью новой строки (`rename_db_locked` в `crates/engine/shamir-db/src/shamir_db/shamir_db/db/db_management/database.rs`) и удалением старой падение оставляет два имени с одной идентичностью; при открытии `ensure_database_identity` отвергает повторное назначение идентичности (`crates/engine/shamir-db/src/shamir_db/system_store/catalogue/schema_migrations/identity.rs:83-89,149-181`), и открытие `ShamirDb` завершается ошибкой. Отдельной процедуры ремонта такой пары имён в руководстве нет: восстанавливайте `data_dir` из резервной копии, снятой до переименования (см. [Restore до/вместо обновления схемы](#restore-до-вместо-обновления-схемы)).
-3. **Pull-применение репликации пишет назначение вне забора.** Цикл follower применяет пачку прямо к репозиторию (`crates/server/shamir-sync/src/sync/replication/follower_loop/loop_body.rs:676-682`), не проходя ни входную проверку обслуживаемой базы, ни резервирование цели; активация подписки публикует строку подписки, сбрасывает интернер и каталог и обновляет кэш карантина (сам путь применения к назначению она не заборит) (`crates/engine/shamir-db/src/shamir_db/execute/admin_db/admin_replication.rs:468-742`). Забор не останавливает репликацию сам: перед `apply` остановите её на целевых базах (см. [Maintenance fence: что блокируется и что видит писатель](#maintenance-fence-что-блокируется-и-что-видит-писатель)).
+1. **Обычный DDL, допущенный до захвата забора, может создать объект с другим определением.** Проверка забора выполняется один раз на входе батча (`crates/engine/shamir-db/src/shamir_db/execute/repo_admin/db_execute.rs`); дальше обработчик индексов только разрешает таблицу и проверяет существование семейства индексов, не резервируя базу и не перепроверяя забор (`crates/engine/shamir-db/src/shamir_db/execute/admin_ddl/admin_table_index.rs`). Поэтому обычный `CREATE INDEX i`, прошедший вход до захвата, может выполниться уже после того, как операция `Apply` записала свой `pre_state=absent`, и создать **другой** индекс с тем же именем. Возобновление считает существование объекта эффектом операции и проверяет только наличие, а не определение (`crates/engine/shamir-db/src/shamir_db/execute/admin_db/schema_migration/apply/apply_operations.rs`; `crates/engine/shamir-db/src/shamir_db/execute/admin_db/schema_migration/apply/effects/ddl_postconditions.rs`). Расхождение не обнаруживается автоматически: перед возобновлением сверьте объекты из `status`/`plan` с фактическим каталогом и при расхождении действуйте по процедуре из раздела [In-doubt: что читать из status и кто reconcile](#in-doubt-что-читать-из-status-и-кто-reconcile).
+2. **`RENAME DATABASE` публикует новую строку каталога и удаляет старую отдельным шагом.** Между записью новой строки (`rename_db_locked` в `crates/engine/shamir-db/src/shamir_db/shamir_db/db/db_management/database.rs`) и удалением старой падение оставляет два имени с одной идентичностью; при открытии `ensure_database_identity` отвергает повторное назначение идентичности (`crates/engine/shamir-db/src/shamir_db/system_store/catalogue/schema_migrations/identity.rs`), и открытие `ShamirDb` завершается ошибкой. Отдельной процедуры ремонта такой пары имён в руководстве нет: восстанавливайте `data_dir` из резервной копии, снятой до переименования (см. [Restore до/вместо обновления схемы](#restore-довместо-обновления-схемы)).
+3. **Pull-применение репликации пишет назначение вне забора.** Цикл follower применяет пачку прямо к репозиторию (`crates/server/shamir-sync/src/sync/replication/follower_loop/loop_body.rs`), не проходя ни входную проверку обслуживаемой базы, ни резервирование цели; активация подписки публикует строку подписки, сбрасывает интернер и каталог и обновляет кэш карантина (сам путь применения к назначению она не заборит) (`crates/engine/shamir-db/src/shamir_db/execute/admin_db/admin_replication.rs`). Забор не останавливает репликацию сам: перед `apply` остановите её на целевых базах (см. [Maintenance fence: что блокируется и что видит писатель](#maintenance-fence-что-блокируется-и-что-видит-писатель)).
 
 Двойные сбои, описанные выше в том же разделе о заборе, остаются ограничениями и здесь: привязка-сирота после перезапуска устраняется только пересозданием таблицы, а расхождение `bound_in` после миграционного UNBIND — только согласованием через доверенный офлайн-встраиватель; штатной процедуры ни для одного из них нет; восстановление привязки-сироты из резервной копии, снятой до этой DDL, — операция над всем `data_dir`, а не восстановление одной таблицы на месте.
 
@@ -4554,10 +4554,10 @@ wire-команда `DbRequest::CancelCursor` не изменилась и за�
 неотменяемым: текущая регистрация запроса не даёт ему безопасных точек отмены,
 а расширение этого поведения потребовало бы менять модель регистрации и
 проверять корректность прерывания плана; здесь это не делается. Источники:
-`crates/server/shamir-server/src/boot/config.rs:295-327`,
-`crates/foundation/shamir-tunables/src/lib.rs:46-53`,
-`crates/server/shamir-server/src/engine/server/server_launcher/support/helpers.rs:164-185`,
-`crates/client/shamir-client/src/client/api/request.rs:815-875`.
+`crates/server/shamir-server/src/boot/config.rs`,
+`crates/foundation/shamir-tunables/src/lib.rs`,
+`crates/server/shamir-server/src/engine/server/server_launcher/support/helpers.rs`,
+`crates/client/shamir-client/src/client/api/request.rs`.
 
 Порядок для управляющего соединения и работы, выполняющейся на другом:
 
@@ -4680,9 +4680,9 @@ runtime), пока вызов отмены ещё ожидает задачу; �
 и блокировки уходят вместе с процессом.
 
 Известный предел пути фиксации: контекст транзакции изымается из реестра в
-`tx_commit_with_options` (`crates/server/shamir-server/src/engine/db_handler/repo_admin/tx_handlers.rs:538`)
+`tx_commit_with_options` (`crates/server/shamir-server/src/engine/db_handler/repo_admin/tx_handlers.rs`)
 до начала конвейера фиксации. Функция `tx_commit_resolved`
-(`crates/engine/shamir-db/src/shamir_db/execute/core/db_tx.rs:387-425`)
+(`crates/engine/shamir-db/src/shamir_db/execute/core/db_tx.rs`)
 разрешает базу и репозиторий по имени, ожидает авторизацию и при отказе
 освобождает блокировки встроенно. Из чтения кода следуют два случая (не наблюдались при запуске).
 Первый — отказ авторизации: блокировки освобождаются встроенно, и если
@@ -4939,9 +4939,9 @@ async fn clear_shapes(control: &Client, db: &str, repo: &str) -> Result<(), Clie
 
 ## Куда дальше
 
-||| Упёрся в… | Поднимайся на |
-||---|---|---|
-|| «нужна децентрализация / P2P» | [Этаж 8 — Interconnect](./08-interconnect.md) |
+| Упёрся в… | Поднимайся на |
+|---|---|
+| «нужна децентрализация / P2P» | [Этаж 8 — Interconnect](./08-interconnect.md) |
 
 ### `[transactions]` — visibility policy
 

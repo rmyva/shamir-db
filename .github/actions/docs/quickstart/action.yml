@@ -1,0 +1,15 @@
+name: 'Quick start page, run as written'
+description: >
+  Runs the quick start page from top to bottom against the release
+  `shamir-server` the job has already built (`SHAMIR_SERVER_BIN`): the start
+  command, the profile, the pin, every shell command and every query, and the
+  results the page names in its `expect` comments. Linux.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        python3 -I "$GITHUB_ACTION_PATH/run_page.py" "${SHAMIR_SERVER_BIN:?no server binary}" \
+          docs/dev-artifacts/packaging/03-quickstart-draft.md

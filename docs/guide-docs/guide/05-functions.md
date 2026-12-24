@@ -14,12 +14,12 @@
 
 ShamirDB различает четыре макроса SDK:
 
-|| Макрос | Сигнатура | Контекст | Для чего |
-||---|---|---|---|
-|| `#[shamir::function]` | `(ctx, batch, params) → Value` | полный (db, call, http, globals) | хранимая процедура с доступом к данным |
-|| `#[shamir::procedure]` | `(ctx, params) → Value` | полный (db, call, http, globals) | процедура без batch-скрэтчпада |
-|| `#[shamir::scalar]` | `(params) → Value` | **нет Ctx** — чистая | inline-функция в запросах (встроенный funclib) |
-|| `#[shamir::validator]` | `(record, old_record, ctx) → Validation` | read-only ctx | валидация записи «до коммита» |
+| Макрос | Сигнатура | Контекст | Для чего |
+|---|---|---|---|
+| `#[shamir::function]` | `(ctx, batch, params) → Value` | полный (db, call, http, globals) | хранимая процедура с доступом к данным |
+| `#[shamir::procedure]` | `(ctx, params) → Value` | полный (db, call, http, globals) | процедура без batch-скрэтчпада |
+| `#[shamir::scalar]` | `(params) → Value` | **нет Ctx** — чистая | inline-функция в запросах (встроенный funclib) |
+| `#[shamir::validator]` | `(record, old_record, ctx) → Validation` | read-only ctx | валидация записи «до коммита» |
 
 ### `#[shamir::function]` — хранимая процедура
 
@@ -40,8 +40,6 @@ pub async fn identity(_ctx: Ctx, _batch: Batch, params: Params) -> Result<Value>
 * `Batch` — per-batch скрэтчпад: функции внутри одного батча обмениваются
   данными через `batch.put()` / `batch.get()`.
 * `Params` — именованные параметры вызова.
-
-<!-- TODO: verify batch scratchpad API surface matches shamir-sdk Batch docs — see examples/wasm-baseline -->
 
 ### `#[shamir::procedure]` — процедура с доступом к БД
 
@@ -104,15 +102,15 @@ pub async fn require_name(record: Value, _old: Option<Value>, _ctx: Ctx) -> Vali
 
 `ctx` даёт доступ к трём мирам:
 
-|| Метод | Возвращает | Для чего |
-||---|---|---|
-|| `ctx.db()` | `Db` | Чтение/запись таблиц: `db.table("users").query(None)`, `.get(key)`, `.insert(doc)` |
-|| `ctx.call("fn", params)` | `Value` | Вызов другой зарегистрированной функции (function-calls-function) |
-|| `ctx.http_fetch(req)` | `HttpResponse` | HTTP-эгресс (GET/POST, allowlist; выполняется через системный `curl`, он должен быть установлен на хосте) |
-|| `ctx.http_get(url)` | `HttpResponse` | Удобная обёртка для GET |
-|| `ctx.http_post(url, body)` | `HttpResponse` | Удобная обёртка для POST |
-|| `ctx.global_get("key")` | `Option<Value>` | Процесс-level глобальная переменная |
-|| `ctx.global_set("key", v)` | `()` | Записать глобальную переменную |
+| Метод | Возвращает | Для чего |
+|---|---|---|
+| `ctx.db()` | `Db` | Чтение/запись таблиц: `db.table("users").query(None)`, `.get(key)`, `.insert(doc)` |
+| `ctx.call("fn", params)` | `Value` | Вызов другой зарегистрированной функции (function-calls-function) |
+| `ctx.http_fetch(req)` | `HttpResponse` | HTTP-эгресс (GET/POST, allowlist; выполняется через системный `curl`, он должен быть установлен на хосте) |
+| `ctx.http_get(url)` | `HttpResponse` | Удобная обёртка для GET |
+| `ctx.http_post(url, body)` | `HttpResponse` | Удобная обёртка для POST |
+| `ctx.global_get("key")` | `Option<Value>` | Процесс-level глобальная переменная |
+| `ctx.global_set("key", v)` | `()` | Записать глобальную переменную |
 
 `Db`-хэндл привязан к дефолтному репозиторию; `Table` предоставляет
 `.get(key)`, `.query(filter)`, `.insert(doc)`.
@@ -149,7 +147,8 @@ await Batch.create('deploy')
 Нужен toolchain (`cargo` + target `wasm32-unknown-unknown`). Если его нет —
 ошибка `ToolchainUnavailable`.
 
-<!-- TODO: verify wasm-opt post-processing is always available or gracefully skipped — see function/compile.rs -->
+Если на сервере есть `wasm-opt` (binaryen), модуль дополнительно уменьшается;
+если его нет или он завершился с ошибкой, используется модуль как есть.
 
 ### Из бинарника (pre-compiled WASM)
 
@@ -202,11 +201,11 @@ In-flight вызовы дорабатывают на старой версии.
 Режим выбирается на стороне хоста — параметр `TierMode` конструктора
 `WasmFunction` в Rust, а из DDL/OQL — поле `optimize` (см. ниже).
 
-|| Режим | Что делает | Когда подходит |
-||---|---|---|
-|| `Auto` (по умолчанию) | быстрый уровень сейчас, апгрейд после порога | обычный деплой |
-|| `Now` | оптимизированный уровень синхронно при создании | редко вызываемая, но тяжёлая функция |
-|| `Never` | только быстрый уровень, апгрейд никогда | много мелких функций, важен холодный старт |
+| Режим | Что делает | Когда подходит |
+|---|---|---|
+| `Auto` (по умолчанию) | быстрый уровень сейчас, апгрейд после порога | обычный деплой |
+| `Now` | оптимизированный уровень синхронно при создании | редко вызываемая, но тяжёлая функция |
+| `Never` | только быстрый уровень, апгрейд никогда | много мелких функций, важен холодный старт |
 
 Текущий уровень видно из Rust: `WasmFunction::tier()` возвращает `Tier::Fast`
 или `Tier::Optimized`.
@@ -236,28 +235,28 @@ Cranelift, компиляция дольше, код быстрее. В режи
 это прозрачно, а с `optimize: 'never'` такой модуль отклоняется уже на
 адмиссии.
 
-|| Режим | Что делает |
-||---|---|
-|| `auto` | быстрый уровень сейчас, фоновый апгрейд после порога (по умолчанию) |
-|| `now` | оптимизированный уровень синхронно при создании |
-|| `never` | только быстрый уровень, апгрейд никогда |
+| Режим | Что делает |
+|---|---|
+| `auto` | быстрый уровень сейчас, фоновый апгрейд после порога (по умолчанию) |
+| `now` | оптимизированный уровень синхронно при создании |
+| `never` | только быстрый уровень, апгрейд никогда |
 
 Режим фиксируется при создании. `alter_function` пересобирает функцию и
 сбрасывает её per-function счётчики вызовов.
 
 `describe_function` возвращает по функции такую запись:
 
-|| Поле | Что в нём |
-||---|---|
-|| `name` | имя функции |
-|| `lang` | производный сервером: `wasm` / `rust` / `shamir` |
-|| `origin` | заявка загрузившего: `rust-cargo`, `shamir-lang` или `external`. Только заявка — на валидацию, лимиты и права не влияет |
-|| `abi` | номер ABI или `null` |
-|| `hash` | 32 строчных hex-символа или `null` |
-|| `size` | размер в байтах или `null` |
-|| `optimize` | итоговый режим (resolved) |
-|| `tier` | `null` или `{ tier: 'fast'|'optimized', mode, calls_observed, upgrade_state: 'idle'|'scheduled'|'failed'|'done'|'exhausted' }` |
-|| `state` | `{ kind: 'loaded' }`, `{ kind: 'unloadable', reason }` или `{ kind: 'corrupt', expected, actual }` |
+| Поле | Что в нём |
+|---|---|
+| `name` | имя функции |
+| `lang` | производный сервером: `wasm` / `rust` / `shamir` |
+| `origin` | заявка загрузившего: `rust-cargo`, `shamir-lang` или `external`. Только заявка — на валидацию, лимиты и права не влияет |
+| `abi` | номер ABI или `null` |
+| `hash` | 32 строчных hex-символа или `null` |
+| `size` | размер в байтах или `null` |
+| `optimize` | итоговый режим (resolved) |
+| `tier` | `null` или `{ tier: 'fast'\|'optimized', mode, calls_observed, upgrade_state: 'idle'\|'scheduled'\|'failed'\|'done'\|'exhausted' }` |
+| `state` | `{ kind: 'loaded' }`, `{ kind: 'unloadable', reason }` или `{ kind: 'corrupt', expected, actual }` |
 
 Строка, не прошедшая гейты загрузки, остаётся в каталоге и помечается
 `unloadable` с причиной — вызовы такой функции падают с этой причиной.
@@ -593,29 +592,29 @@ await Batch.create('alter-fn')
 
 Лимиты адмиссии (значения по умолчанию, включительные верхние границы):
 
-|| Лимит | Значение |
-||---|---|
-|| размер модуля | 8 MiB |
-|| функций | 20 000 |
-|| типов | 5 000 |
-|| импортов | 64 |
-|| экспортов | 64 |
-|| глобальных переменных | 1 000 |
-|| локальных переменных на функцию | 10 000 |
-|| размер тела функции | 1 MiB |
-|| операторов на функцию | 500 000 |
-|| глубина вложенности блоков | 256 |
-|| целей `br_table` | 4 096 |
-|| params+results на тип | 128 |
-|| min/max элементов таблицы | 100 000 |
-|| element-сегментов | 1 000 |
-|| суммарно element-элементов | 200 000 |
-|| data-сегментов | 10 000 |
-|| суммарно data-байтов | 4 MiB |
-|| min страниц памяти | 1 024 |
-|| Rust-исходник | 1 MiB |
-|| время компиляции | 10 s (отвергает только запрос — структурные лимиты остаются реальной границей) |
-|| одновременных компиляций | половина ядер (min 1) |
+| Лимит | Значение |
+|---|---|
+| размер модуля | 8 MiB |
+| функций | 20 000 |
+| типов | 5 000 |
+| импортов | 64 |
+| экспортов | 64 |
+| глобальных переменных | 1 000 |
+| локальных переменных на функцию | 10 000 |
+| размер тела функции | 1 MiB |
+| операторов на функцию | 500 000 |
+| глубина вложенности блоков | 256 |
+| целей `br_table` | 4 096 |
+| params+results на тип | 128 |
+| min/max элементов таблицы | 100 000 |
+| element-сегментов | 1 000 |
+| суммарно element-элементов | 200 000 |
+| data-сегментов | 10 000 |
+| суммарно data-байтов | 4 MiB |
+| min страниц памяти | 1 024 |
+| Rust-исходник | 1 MiB |
+| время компиляции | 10 s (отвергает только запрос — структурные лимиты остаются реальной границей) |
+| одновременных компиляций | половина ядер (min 1) |
 
 Custom-секции (`shamir.abi`, `shamir.origin`, `name`, `producers`, DWARF)
 разрешены и считаются в лимит размера. На модуль — один вызываемый:
@@ -629,12 +628,12 @@ GC, exceptions, tail calls, memory64, multi-memory, component model.
 
 ### Права
 
-|| Операция | Право |
-||---|---|
-|| `describe_function` | `Read` на функцию (legacy-строки открыты, как все остальные права на них) |
-|| `export_function` | `Write` на функцию (байты выдают логику; legacy-строки без режима открыты — это заявлено открыто, а не спрятано) |
-|| `check_function` | `Create` на `FunctionNamespace`, плюс `Execute` на `WasmCompiler` для исходника (`lang = rust` и `lang = shamir`), как у `create_function` (сухая проверка запускает компилятор) |
-|| `alter_function` | `Write` на функцию |
+| Операция | Право |
+|---|---|
+| `describe_function` | `Read` на функцию (legacy-строки открыты, как все остальные права на них) |
+| `export_function` | `Write` на функцию (байты выдают логику; legacy-строки без режима открыты — это заявлено открыто, а не спрятано) |
+| `check_function` | `Create` на `FunctionNamespace`, плюс `Execute` на `WasmCompiler` для исходника (`lang = rust` и `lang = shamir`), как у `create_function` (сухая проверка запускает компилятор) |
+| `alter_function` | `Write` на функцию |
 
 По проводу эти операции — административные, как `create_function` и `drop_function`: сервер принимает их
 только от суперпользователя. Исключение — `check_function` и `create_function` с `lang = "shamir"`:
@@ -792,8 +791,6 @@ bob нет прямого read на `secrets`.
 | bob вызывает обычную функцию | effective actor = bob |
 | Валидация внутри setuid | ctx.db() работает от имени владельца |
 
-<!-- TODO: verify setuid bit position in mode integer — see ACCESS_FABRIC.md P5 and tests/functions/facade/getter_only_e2e.rs -->
-
 ## 7. Папки функций
 
 Функции можно организовывать в папки (аналог POSIX-директорий):
@@ -812,21 +809,21 @@ await Batch.create('mk-folder')
 
 ShamirDB поставляется с ~120 встроенными скалярами и агрегатами:
 
-|| Категория | Примеры |
-||---|---|
-|| `math/` | `abs`, `ceil`, `floor`, `round`, `sqrt`, `min`, `max`, `between` |
-|| `null/` | `coalesce`, `if_null`, `nullif`, `is_null` |
-|| `strings/` | `lower`, `upper`, `trim`, `length`, `contains`, `replace` |
-|| `arrays/` | `length`, `contains`, `flatten`, `sort` |
-|| `cast/` | `to_int`, `to_string`, `to_float`, `to_bool` |
-|| `datetime/` | `now`, `format`, `parse` |
-|| `value_nav/` | `get_path`, `array_length`, `keys`, `type_of` |
-|| `validate/` | `is_email`, `is_uuid` |
-|| `encode/` | `base64_enc`, `hex_enc`, `to_json`, `parse_json` |
-|| `gen/` | `uuid_v4`, `random`, `random_bytes` |
-|| `object/` | `keys`, `values`, `merge`, `pick`, `omit` |
-|| `text/` | `slugify`, `levenshtein`, `word_count` (без `camel`/`snake` — не реализованы) |
-|| `crypto/` | `sha256`, `hmac_sha256` |
+| Категория | Примеры |
+|---|---|
+| `math/` | `abs`, `ceil`, `floor`, `round`, `sqrt`, `min`, `max`, `between` |
+| `null/` | `coalesce`, `if_null`, `nullif`, `is_null` |
+| `strings/` | `lower`, `upper`, `trim`, `length`, `contains`, `replace` |
+| `arrays/` | `length`, `contains`, `flatten`, `sort` |
+| `cast/` | `to_int`, `to_string`, `to_float`, `to_bool` |
+| `datetime/` | `now`, `format`, `parse` |
+| `value_nav/` | `get_path`, `array_length`, `keys`, `type_of` |
+| `validate/` | `is_email`, `is_uuid` |
+| `encode/` | `base64_enc`, `hex_enc`, `to_json`, `parse_json` |
+| `gen/` | `uuid_v4`, `random`, `random_bytes` |
+| `object/` | `keys`, `values`, `merge`, `pick`, `omit` |
+| `text/` | `slugify`, `levenshtein`, `word_count` (без `camel`/`snake` — не реализованы) |
+| `crypto/` | `sha256`, `hmac_sha256` |
 
 Ненулевое значение `float` меньше `1e-11` по модулю не помещается в 28 знаков
 `dec` без потерь: `math/sqrt`, `pow`, `exp`, `ln`, `log`, `abs`, `neg`, `mod`
@@ -871,7 +868,7 @@ ddl.createValidator →  ddl.bindValidator → (validates inserts) → ddl.unbin
 
 ## Куда дальше
 
-|| Упёрся в… | Поднимайся на |
-||---|---|---|
-|| «нужен полнотекстовый или векторный поиск» | [Этаж 6 — Поиск](./06-search.md) |
-|| «выкатываю в прод, нужны метрики и сервис» | [Этаж 7 — Эксплуатация](./07-operations.md) |
+| Упёрся в… | Поднимайся на |
+|---|---|
+| «нужен полнотекстовый или векторный поиск» | [Этаж 6 — Поиск](./06-search.md) |
+| «выкатываю в прод, нужны метрики и сервис» | [Этаж 7 — Эксплуатация](./07-operations.md) |

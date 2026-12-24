@@ -199,7 +199,7 @@ fn assert_export_guide_examples(fixture: &ShellFixture) {
         .split_once("В интерактивном режиме сессия сохраняется между командами")
         .expect("client-chapter export paragraph")
         .1
-        .split_once("|| Код | Когда")
+        .split_once("| Код | Когда")
         .expect("end of client-chapter export block")
         .0;
     for region in [walkthrough, client_block] {

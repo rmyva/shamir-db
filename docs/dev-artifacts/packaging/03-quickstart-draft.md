@@ -1,9 +1,8 @@
 # Quick start (draft for the site)
 
-> **Status: draft, not run yet.** Commands, document forms and the profile format are
-> taken from the shell's grammar and its tests, but nobody has run this page from top
-> to bottom. Before it is published a CI job has to run it as written (see
-> [README](README.md), step 3). The download step waits for the first release.
+> **Status: draft.** CI runs this page from top to bottom against a real server
+> (`.github/actions/docs/quickstart`) and checks the results named in its `expect` comments.
+> The download step waits for the first release.
 
 Ten minutes from nothing to a database that stores documents, finds text, compares
 vectors and reports changes. You need one file and no other software.
@@ -113,7 +112,7 @@ data insert default --file books.json --yes
 
 ## 5. Ask
 
-Save as `old.json`, then run `data query default --file old.json`:
+Save as `old.json`:
 
 ```json
 {
@@ -122,6 +121,12 @@ Save as `old.json`, then run `data query default --file old.json`:
   "order": ["year"]
 }
 ```
+
+```text
+data query default --file old.json
+```
+
+<!-- expect: Moby-Dick, Walden; not: The Sea-Wolf -->
 
 You get *Moby-Dick* and *Walden*. A query is a document too: there is no query text to
 quote or escape.
@@ -132,6 +137,8 @@ quote or escape.
 index create main books by_about --field about --kind fts --tokenizer stemmed_en --yes
 ```
 
+Save as `captains.json`:
+
 ```json
 {
   "table": "books",
@@ -139,8 +146,14 @@ index create main books by_about --field about --kind fts --tokenizer stemmed_en
 }
 ```
 
+```text
+data query default --file captains.json
+```
+
+<!-- expect: Moby-Dick, The Sea-Wolf; not: Walden -->
+
 Both captains are found, although the word was "captains": the index knows English
-endings. The best match comes first, with its `$score`.
+endings. The best match comes first.
 
 ## 7. Search by likeness
 
@@ -150,12 +163,22 @@ endings. The best match comes first, with its `$score`.
 index create main books by_v --field v --kind vector --dim 3 --metric cosine --yes
 ```
 
+Save as `near.json`:
+
 ```json
 {
   "table": "books",
   "where": {"vector": ["v", [1.0, 0.0, 0.1], 2]}
 }
 ```
+
+```text
+data query default --file near.json
+```
+
+<!-- expect: Moby-Dick, The Sea-Wolf; not: Walden -->
+
+The two nearest books come back, the nearest first.
 
 ## 8. Watch it change
 
@@ -165,7 +188,24 @@ In the first shell:
 data watch default main books --seconds 30 --events 1
 ```
 
-Insert another book from a second shell. The first one prints it at once.
+<!-- expect: Typee -->
+
+Save as `more.json`:
+
+```json
+{
+  "table": "books",
+  "rows": [
+    {"title": "Typee", "year": 1846, "about": "Four months on an island", "v": [0.4, 0.4, 0.2]}
+  ]
+}
+```
+
+Insert it from a second shell. The first one prints the new book at once.
+
+```text
+data insert default --file more.json --yes
+```
 
 ## Clean up
 

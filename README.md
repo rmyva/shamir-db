@@ -13,7 +13,7 @@
 
 An alpha, single-node document database server written in Rust — MVCC transactions over a WAL, interned field names, authenticated transports, WASM user functions, and built-in full-text and vector search in one binary.
 
-> **Status: alpha preview — not recommended for production data.** The public API, wire protocol, and on-disk format will change incompatibly before the first stable release, and there is no in-place upgrade path. Backups are offline-only (stop the server first).
+> **Status: alpha preview — not recommended for production data.** The public API, wire protocol, and on-disk format will change incompatibly before the first stable release, and there is no in-place upgrade path. Backups can be taken from a running server or offline; restoring needs a stopped server.
 
 The repository is currently source-first: it provides a Cargo workspace, a server binary, Rust client crates, a TypeScript client, protocol specifications, and development documentation. Published binaries and stable release guarantees are not available yet.
 
@@ -57,21 +57,21 @@ S.H.A.M.I.R. — однонодовая база данных на Rust в ст�
 - ✅ Admin DDL (Create/Drop Db / Repo / Table / Index, List)
 - ✅ Auth ops (Create/Drop User, Grant / Revoke Role)
 - ✅ Secondary indexes + query planner
-- ✅ Wire protocol: TLS 1.3 + SCRAM-Argon2id; TLS-exporter channel binding and Ed25519 server-identity pinning in the Rust client (the TypeScript client currently uses the browser profile: no channel binding, no identity pinning)
+- ✅ Wire protocol: TLS 1.3 + SCRAM-Argon2id; Ed25519 server-identity pinning in every client; TLS-exporter channel binding over native TCP and WebSocket in the Rust, Node and TypeScript (Node.js) clients. Browsers have no access to the exporter, so the browser profile has no channel binding
 - ✅ Transports: TCP, WebSocket (native + browser), local IPC (Unix socket / Windows named pipe)
-- ✅ Session resumption tickets (AES-256-GCM, anti-downgrade, multi-device families)
-- ✅ Audit log with HMAC chain (authentication events only; DDL/ACL/admin operations are not yet audited)
+- ✅ Reconnecting to a live session without the password: every request and reconnect is signed with the session's holder key (no bearer tokens)
+- ✅ Audit log with HMAC chain (authentication events and a few administrative operations such as `ALTER REPO`; most DDL and access changes are not yet audited)
 - ✅ ACID Transactions: single-batch + **interactive multi-call** (`begin → execute* → commit/rollback`) Snapshot Isolation (SI) + Serializable (SSI) with **read-set validation guarding point/match-scan reads against concurrent writes** (see [`docs/guide-docs/KNOWN_LIMITATIONS.md`](docs/guide-docs/KNOWN_LIMITATIONS.md#1-transactions) for the streaming-scan phantom-protection scope cut — full SSI predicate/range locking over a stream is not yet covered), crash recovery via WAL V2
 - ✅ MVCC versioned reads, history store GC, max-tx-lifetime enforcement, interactive-tx idle/lifetime reaper + per-tx staging budget
 - ✅ Broad workspace test coverage, including property tests for the version codec and SSI read-set validation
-- ✅ Offline `backup` / `restore` CLI (sha256 manifest, server must be stopped) and `doctor` integrity check
+- ✅ Online backup of a running server (on request or on a schedule), offline `backup` / `restore` CLI (sha256 manifest, server must be stopped) and `doctor` integrity check
 
 **Experimental (may change incompatibly or be removed):**
 - 🧪 Leader→follower async replication — not for production data; schema is not replicated, no reseed or failover; see [KNOWN_LIMITATIONS](docs/guide-docs/KNOWN_LIMITATIONS.md#5-replication)
 - 🧪 Storage-engine migration API — disabled by default; source frozen for writes (`table_migrating`), `in_memory` destination only; not crash-safe
 - 🧪 Server-side Rust→WASM compilation — development only (needs a toolchain and a repository checkout on the host)
 
-**Not available yet:** online backup, point-in-time recovery, in-place upgrades between alpha versions, published binaries/packages, comparative benchmarks.
+**Not available yet:** point-in-time recovery, in-place upgrades between alpha versions, published binaries/packages, comparative benchmarks.
 
 **Planned Features (see [docs/dev-artifacts/roadmap/ROADMAP.md](docs/dev-artifacts/roadmap/ROADMAP.md)):**
 - 🔜 Browser WASM client (Argon2id in Web Worker)
@@ -80,7 +80,7 @@ S.H.A.M.I.R. — однонодовая база данных на Rust в ст�
 
 ## 🏗️ Architecture
 
-Cargo workspace, layered from foundation upward. The default workspace currently contains 35 Rust crates (including the `shamir-client-node` napi-rs binding) and the TypeScript client is managed by npm.
+Cargo workspace, layered from foundation upward. The default workspace currently contains 44 Rust crates (including the `shamir-client-node` napi-rs binding) and the TypeScript client is managed by npm.
 
 ```
 crates/
@@ -113,6 +113,19 @@ cargo build --workspace
 cargo run -p shamir-server -- --help
 ```
 
+A query is an object made by a typed builder, not a string (`db` is `client.db('shop')`):
+
+```ts
+const rows = await db.query('orders')
+  .where(filter.eq('state', 'open'))
+  .andWhere(filter.gt('total', 100))
+  .orderByDesc('total')
+  .limit(20)
+  .rows();
+```
+
+Everything that can be asked and changed is listed in the [OQL](docs/guide-docs/reference/OQL.md) and [DDL](docs/guide-docs/reference/DDL.md) references.
+
 ## 📦 Storage Backends
 
 | Backend | Status | Notes |
@@ -141,15 +154,7 @@ The repository's required pre-commit checks are documented in [CONTRIBUTING.md](
 - **Benchmarks**: no comparative benchmarks against other databases have been published; internal benchmarks live under `crates/*/*/benches/` and are host-specific, not a performance claim
 - **Interning**: field names are stored as interned `u64` ids (size reduction depends on the schema; not yet measured)
 - **Streaming**: bounds wire/client-side memory for unsorted result streams; `ORDER BY`/`GROUP BY`/`DISTINCT` queries and cursor bookmarks still materialize/sort the full matching set server-side before the first page returns (see [`docs/guide-docs/KNOWN_LIMITATIONS.md`](docs/guide-docs/KNOWN_LIMITATIONS.md#6-results))
-- **Scale envelope**: unique/sorted/FTS/functional/vector `CREATE INDEX` blocks writers for the whole backfill (~140–160 s at 100k rows) and FTS/functional indexes are rebuilt on every restart — see [`docs/guide-docs/KNOWN_LIMITATIONS.md`](docs/guide-docs/KNOWN_LIMITATIONS.md) §11
-
-## 🔀 Suggesting moves
-
-The `rust-guard` source-integrity gates (`conservation`, `discovery`) accept a diagnostic `--suggest-delta <file>` flag: after a failing run they write the `[[moved]]` declarations that would have explained the observed relocations, as a starting point for the author's delta file.
-
-- **Discovery requires a pin**: `discovery --suggest-delta` now REQUIRES `--base-sha <sha>` (and vice versa — each flag requires the other). The resolved base SHA is written verbatim as the suggestion file's `base` pin so reviewers can trace the run.
-- **Conservative pairing**: a move is only suggested when the pairing is mutually unique (exactly one base and one head identity carry the test name) and drift-free (the `ignored` state is equal on both sides — an active→ignored move stays a finding). Ambiguous or drifted relocations are never suggested.
-- The suggestions are diagnostic only: findings and exit codes are unchanged.
+- **Scale envelope**: unique/sorted/FTS/functional/vector `CREATE INDEX` blocks writers for the whole backfill (a sorted index took 20.6 s to build at 1M rows; the unique, FTS, functional and vector builds have not been re-measured at that size) and FTS/functional indexes are rebuilt on every restart — see [`docs/guide-docs/KNOWN_LIMITATIONS.md`](docs/guide-docs/KNOWN_LIMITATIONS.md) §11
 
 ## 🤝 Contributing
 

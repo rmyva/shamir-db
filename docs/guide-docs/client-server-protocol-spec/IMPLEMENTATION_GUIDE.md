@@ -204,7 +204,7 @@ allow_plain = true                      # explicit opt-in mandatory
 > the mode(s) marked DONE exist in the tree today.
 
 - `file:<path>` — **✅ DONE.** The only output mode implemented today.
-  `shamir-server` (`crates/server/shamir-server/src/bootstrap.rs`,
+  `shamir-server` (`crates/server/shamir-server/src/boot/bootstrap.rs`,
   `server_launcher.rs`) writes the token to `data_dir/bootstrap_token.txt`
   by default, `chmod 600` on Unix. The path is configurable via the CLI
   flag `--bootstrap-token-path <PATH>` (recommend a tmpfs path, e.g.
@@ -298,7 +298,7 @@ Audit-line (одна запись на строку, no inner whitespace в prod
 
 ### 3.2. Минимум v1 events
 
-> **Состояние реализации:** набор ниже — целевой v1-минимум. На сегодня в durable HMAC-chained audit-лог (`AuditChainWriter`) wired **только категория Auth lifecycle** (единственный append call site — `crates/server/shamir-server/src/connection/handshake.rs`). Остальные категории (Bootstrap, Lockout, User management, Sessions, Resumption, Rotation, Revocation) durable-аудит пока не попадают — для них существует только эфемерный `log`/`tracing` и in-memory `AuditSink` (`InMemoryAuditSink`, используется в тестах). Мост `AuditSink` → `AuditChainWriter` и append call sites для этих категорий — planned improvement (P1); см. release-audit report 03 (capability-matrix row 1b).
+> **Состояние реализации:** набор ниже — целевой v1-минимум. На сегодня в durable HMAC-chained audit-лог (`AuditChainWriter`) wired **только категория Auth lifecycle** (единственный append call site — `crates/server/shamir-sync/src/sync/connection/handshake.rs`). Остальные категории (Bootstrap, Lockout, User management, Sessions, Resumption, Rotation, Revocation) durable-аудит пока не попадают — для них существует только эфемерный `log`/`tracing` и in-memory `AuditSink` (`InMemoryAuditSink`, используется в тестах). Мост `AuditSink` → `AuditChainWriter` и append call sites для этих категорий — planned improvement (P1); см. release-audit report 03 (capability-matrix row 1b).
 
 **Auth lifecycle:** `auth_success` (sampled), `auth_failed` (rate-limited 1/мин per (subnet, user)), `auth_aborted` (sampled).
 
@@ -764,8 +764,8 @@ individual entries exist as dedicated integration tests where applicable:
 - Отказ в reconnect при другом `binding_mode` или Origin
 - Bootstrap: **✅ DONE** for `file:<path>` mode — token TTL (24h boot-time
   sweep) and file/record cleanup on first successful login are covered by
-  `crates/server/shamir-server/tests/bootstrap_token_lifecycle_e2e.rs` (e2e) plus
-  `crates/server/shamir-server/src/tests/server_meta_tests.rs` and
+  `crates/server/shamir-server/tests/admin/ops/bootstrap_token_lifecycle_e2e.rs` (e2e) plus
+  `crates/server/shamir-server/src/tests/registry/server_meta_tests.rs` and
   `bootstrap_tests.rs` (unit). CAS race under parallel bootstrap attempts,
   and `command:<cmd>` output mode: **🔵 ROADMAP** — no `command:<cmd>` mode
   exists to race against (see §2.1), and no test exercises concurrent
@@ -820,14 +820,14 @@ handshake flows (§11.2).
 **Why deferred:** this requires a subprocess-kill harness (spawn a real server
 process, SIGKILL at random points during fsync, restart, verify recovery) — a
 substantial testing-infrastructure investment, not a documentation or
-vector-generation task. `crates/engine/shamir-engine/src/tx/tests/recovery_tests.rs:364`
+vector-generation task. `crates/engine/shamir-engine-tx/src/tests/recovery/recovery_tests`
 already documents this as a Stage-7.rest TODO for the existing crash-recovery
 test. Explicitly out of scope; tracked as dedicated follow-up.
 
 11.9. **Unicode normalization test vectors** — 🟡 **PARTIAL (representative
 coverage done; full conformance roadmap).**
 - Pin Unicode version (15.1 для v1)
-- Representative edge cases: ✅ covered — `tests/integration_username_precis.rs`
+- Representative edge cases: ✅ covered — `crates/net/shamir-connect/tests/identity/integration_username_precis.rs`
   has 15 RFC-8265 cross-language vectors (width mapping, case-fold of ß/Σ, NFC
   composition, bidi/control/PUA/ZWJ rejection) PLUS 7 canonical NFC edge cases
   from Unicode `NormalizationTest.txt` categories (Hangul stability, Angstrom
