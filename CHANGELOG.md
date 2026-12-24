@@ -16,6 +16,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Text search next to other conditions
+- Fixed: an `fts` condition joined with others by `and` ignored its index. The
+  table was scanned, words were compared literally and nothing was ranked: with a
+  stemming tokenizer `captains` found `captain` alone, but not next to
+  `lang = 'en'`. The index now finds the words, the other conditions filter what
+  it found, and the best match stays first. `explain` names the index.
+- Under `or` and `not`, in transactions, in updates and deletes and beside a
+  vector condition words are still compared literally.
+
 ### An object from outside is not an expression
 - Fixed (security): TypeScript and Node took any object with a `$` key for an
   expression. An application that put an unchecked value of a request body into

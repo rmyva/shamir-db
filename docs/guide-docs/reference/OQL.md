@@ -483,8 +483,9 @@ console.log(texts, near);
 ```
 
 - `fts` finds records with all words (`'and'`) or any word (`'or'`). An `fts` index
-  ranks them (BM25) when `fts` is the whole filter. Next to another condition, or
-  without the index, the table is scanned and the rows are not ranked.
+  ranks them (BM25), also next to other conditions joined by `and`. Under `or` and
+  `not`, in a transaction, beside `vectorSimilarity` or without the index, words are
+  compared literally, without word endings, and the rows are not ranked.
 - `vectorSimilarity` needs a ready vector index. It is allowed only in a read, as the
   whole filter or as one member of its top `and`; anywhere else it is refused.
 - The order is the only trace of the ranking: the score itself is not in the answer.

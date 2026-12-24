@@ -348,10 +348,13 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   Creating an index with both `unique: true` and `sorted: true` is
   rejected. See
   `crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs`.
-- **Search scores are not returned, and `fts` uses its index only alone.** Rows
-  come best match first, without the score. An `fts` condition next to any other
-  condition scans the table and does not rank; a vector condition may stand
-  with others in the top `and`.
+- **Search scores are not returned.** Rows come best match first, without the
+  score.
+- **Some `fts` conditions compare words literally.** The index answers `fts` alone
+  and joined with other conditions by `and`. Under `or` and `not`, inside a
+  transaction, in the `where` of an update or delete, and beside a vector
+  condition the words are compared as written: no stemming, no ranking, so the
+  same words can match other rows than through the index.
 - **One vector index per table.** DDL refuses to create a second vector
   index on a table that already has one, regardless of field or
   dimension — `staged_vectors` in `TxContext` keys by table token (not

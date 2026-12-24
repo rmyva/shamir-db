@@ -16,7 +16,8 @@ use crate::table_manager::TableManager;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::filter::Filter;
 use shamir_engine_query::query::read::{
-    exec, GroupBy, QueryResult, QueryStats, ReadQuery, Select, SelectItem, Temporal,
+    exec, ExplainPlan, GroupBy, PlanType, QueryResult, QueryStats, ReadQuery, Select, SelectItem,
+    Temporal,
 };
 
 use shamir_query_types::batch::ResultEncoding;
@@ -302,7 +303,19 @@ impl TableManager {
 
         // ── EXPLAIN dry-run: planner only, no materialisation ──────────
         if query.explain {
-            let plan = self.build_explain_plan(query, interner);
+            let text = match query.r#where.as_ref().filter(|_| tx.is_none()) {
+                Some(filter) => self.text_index_answers(filter).await,
+                None => false,
+            };
+            let plan = if text {
+                ExplainPlan {
+                    plan_type: PlanType::Index2,
+                    index_used: Some("index2".into()),
+                    estimated_rows: None,
+                }
+            } else {
+                self.build_explain_plan(query, interner)
+            };
             return Ok(QueryResult::with_explain(plan));
         }
 
@@ -493,6 +506,16 @@ impl TableManager {
                     self.read_filtered_vector_scan(query, ctx, interner, &fvq, tx, contract, start),
                 )
                 .await;
+            }
+        }
+
+        // Text search next to other conditions. A transaction keeps the scan:
+        // its row locks are taken by the same per-row form.
+        if let Some(filter) = query.r#where.as_ref().filter(|_| tx.is_none()) {
+            if let Some(result) =
+                Box::pin(self.read_text_scan(query, filter, ctx, interner, contract, start)).await?
+            {
+                return Ok(result);
             }
         }
 

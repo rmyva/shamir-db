@@ -155,6 +155,26 @@ data query default --file captains.json
 Both captains are found, although the word was "captains": the index knows English
 endings. The best match comes first.
 
+Other conditions can stand next to it. Save as `later.json`:
+
+```json
+{
+  "table": "books",
+  "where": {
+    "and": [
+      {"fts": ["about", "captains", "and"]},
+      {"gt": ["year", 1900]}
+    ]
+  }
+}
+```
+
+```text
+data query default --file later.json
+```
+
+<!-- expect: The Sea-Wolf; not: Moby-Dick, Walden -->
+
 ## 7. Search by likeness
 
 `v` stands for an embedding from a model of yours.
