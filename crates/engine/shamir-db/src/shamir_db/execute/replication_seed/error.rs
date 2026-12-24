@@ -22,6 +22,8 @@ pub enum SeedRefusal {
     ReopenRequired,
     AtomicBatchUnsupported,
     ConflictingBinding,
+    /// The server could not read or write what the decision rests on.
+    Storage,
 }
 
 impl SeedRefusal {
@@ -43,7 +45,14 @@ impl SeedRefusal {
             Self::ReopenRequired => "reopen_required",
             Self::AtomicBatchUnsupported => "atomic_batch_unsupported",
             Self::ConflictingBinding => "seed_conflicting_binding",
+            Self::Storage => "seed_storage_failure",
         }
+    }
+
+    /// The refusal is a plain `Copy` code, so the cause is logged here.
+    pub(crate) fn storage(cause: impl fmt::Display) -> Self {
+        log::warn!("replication seed: the server's storage failed: {cause}");
+        Self::Storage
     }
 }
 

@@ -7,4 +7,5 @@
 pub mod degraded_index_count;
 pub mod doctor;
 pub mod index_metrics;
+mod index_pairs;
 mod rebuild;

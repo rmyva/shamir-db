@@ -531,8 +531,9 @@ async fn reopen_required_is_visible_and_resume_refused() {
 /// injection never fires).
 struct TransientReadHistory {
     inner: Arc<dyn Store>,
-    /// Exhaustion budget: the first three `iter_range_stream` calls fail,
-    /// then the wrapper is transparent. `checked_sub` prevents wrap at 0.
+    /// Exhaustion budget: the first three newest-version seeks
+    /// (`iter_range_stream_reverse`) fail, then the wrapper is transparent.
+    /// `checked_sub` prevents wrap at 0.
     remaining: AtomicUsize,
     /// Number of INJECTED failures (asserted == 3 after convergence).
     failures: AtomicUsize,
@@ -570,6 +571,15 @@ impl Store for TransientReadHistory {
         end: Option<Bytes>,
         size: usize,
     ) -> HistoryStream {
+        self.inner.iter_range_stream(start, end, size)
+    }
+
+    fn iter_range_stream_reverse(
+        &self,
+        start: Option<Bytes>,
+        end: Option<Bytes>,
+        size: usize,
+    ) -> HistoryStream {
         match self
             .remaining
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
@@ -582,17 +592,8 @@ impl Store for TransientReadHistory {
                     ))
                 }))
             }
-            Err(_) => self.inner.iter_range_stream(start, end, size),
+            Err(_) => self.inner.iter_range_stream_reverse(start, end, size),
         }
-    }
-
-    fn iter_range_stream_reverse(
-        &self,
-        start: Option<Bytes>,
-        end: Option<Bytes>,
-        size: usize,
-    ) -> HistoryStream {
-        self.inner.iter_range_stream_reverse(start, end, size)
     }
 }
 

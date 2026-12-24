@@ -2,8 +2,8 @@ use shamir_collections::{new_map, TMap};
 use shamir_db::access::Actor;
 use shamir_db::ShamirDb;
 use shamir_query_types::batch::{
-    bind_event_call, bind_event_sub_batch, BatchLimits, BatchOp, BatchRequest, BatchResponse,
-    EventValues, QueryEntry, SubBatchOp,
+    bind_event_call, bind_event_sub_batch, BatchOp, BatchRequest, BatchResponse, EventValues,
+    ExecPolicy, QueryEntry, SubBatchOp,
 };
 use shamir_query_types::read::query_result::QueryResultValue;
 use shamir_query_types::read::{OpSlot, ScopeTable};
@@ -106,7 +106,7 @@ pub(crate) async fn execute_reactive_batch(
     sub_batch: &SubBatchOp,
     change: &RecordChange,
     commit_version: u64,
-    query_limits: &BatchLimits,
+    policy: &ExecPolicy,
 ) -> Result<Vec<u8>, SubscriptionWireError> {
     // Every delivery binds its own copy: nothing of one event reaches another.
     let mut sub_batch = sub_batch.clone();
@@ -122,8 +122,11 @@ pub(crate) async fn execute_reactive_batch(
     if sub_batch.bind.is_empty() {
         let mut child = sub_batch.batch;
         child.scopes = scope_fence;
-        child.limits = query_limits.clone();
-        return match db.execute_as(actor.clone(), db_name, &child).await {
+        child.limits = policy.caps.clone();
+        return match db
+            .execute_with_policy(actor.clone(), db_name, &child, policy.clone())
+            .await
+        {
             Ok(response) => encode_reactive_success(response),
             Err(_) => reactive_failure(),
         };
@@ -136,7 +139,7 @@ pub(crate) async fn execute_reactive_batch(
             op: BatchOp::Batch(SubBatchOp {
                 batch: {
                     let mut batch = sub_batch.batch;
-                    batch.limits = query_limits.clone();
+                    batch.limits = policy.caps.clone();
                     batch
                 },
                 bind: sub_batch.bind,
@@ -158,11 +161,14 @@ pub(crate) async fn execute_reactive_batch(
         queries,
         return_all: true,
         return_only: None,
-        limits: query_limits.clone(),
+        limits: policy.caps.clone(),
         interner_epochs: Default::default(),
         scopes: scope_fence,
     };
-    match db.execute_as(actor.clone(), db_name, &wrapper).await {
+    match db
+        .execute_with_policy(actor.clone(), db_name, &wrapper, policy.clone())
+        .await
+    {
         Ok(wrapper_response) => match unwrap_reactive_wrapper(wrapper_response) {
             Ok(inner) => encode_reactive_success(inner),
             Err(_) => reactive_failure(),
@@ -182,7 +188,7 @@ pub(crate) async fn execute_reactive_call(
     call_op: &shamir_query_types::call::CallOp,
     change: &RecordChange,
     commit_version: u64,
-    query_limits: &BatchLimits,
+    policy: &ExecPolicy,
 ) -> Result<Vec<u8>, SubscriptionWireError> {
     let mut call_op = call_op.clone();
     let key = hex::encode(&change.key);
@@ -209,14 +215,17 @@ pub(crate) async fn execute_reactive_call(
         queries,
         return_all: true,
         return_only: None,
-        limits: query_limits.clone(),
+        limits: policy.caps.clone(),
         interner_epochs: Default::default(),
         scopes: live_scope_fence(db, db_name, repo)
             .await
             .map(|scope| vec![scope])
             .unwrap_or_default(),
     };
-    match db.execute_as(actor.clone(), db_name, &batch).await {
+    match db
+        .execute_with_policy(actor.clone(), db_name, &batch, policy.clone())
+        .await
+    {
         Ok(response) => {
             if response.results.len() == 1
                 && response

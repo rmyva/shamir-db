@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use shamir_types::types::value::QueryValue;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
-use wasmtime::{Store, StoreLimitsBuilder};
+use std::time::{Duration, Instant};
+use wasmtime::{Store, StoreLimitsBuilder, UpdateDeadline};
 
 use super::function::WasmFunction;
 use super::guest_io::encode_params;
@@ -112,6 +112,29 @@ fn read_msgpack_len(bytes: &[u8], i: &mut usize, width: usize) -> Option<u64> {
     Some(value)
 }
 
+/// Make a CPU-bound guest hand the worker back at every epoch tick and trap
+/// it once `deadline` is spent: fuel alone neither yields nor bounds time.
+fn bound_by_epoch(store: &mut Store<HostState>, deadline: Duration) {
+    let tick = WasmEngine::EPOCH_TICK;
+    let max_ticks = (deadline.as_millis() as u64)
+        .div_ceil(tick.as_millis().max(1) as u64)
+        .max(1);
+    let started = Instant::now();
+    let mut ticks = 0u64;
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| {
+        ticks += 1;
+        // One tick early rather than racing the request timeout.
+        Ok(
+            if ticks >= max_ticks || started.elapsed() + tick >= deadline {
+                UpdateDeadline::Interrupt
+            } else {
+                UpdateDeadline::YieldCustom(1, Box::pin(tokio::task::yield_now()))
+            },
+        )
+    });
+}
+
 // ── ShamirFunction impl ──────────────────────────────────────────────
 
 #[async_trait]
@@ -178,9 +201,8 @@ impl ShamirFunction for WasmFunction {
 
         // NOTE: we no longer use spawn_blocking. With async_support enabled
         // the entire execution runs on the tokio runtime; Wasmtime suspends
-        // the fiber at host-import .await points. A pure-CPU guest with no
-        // awaits is now bounded by epoch interruption (engine epoch ticker +
-        // per-Store epoch deadline below), and the whole request — across all
+        // the fiber at host-import .await points and at every epoch tick. A
+        // pure-CPU guest is bounded by the per-Store epoch deadline below, and the whole request — across all
         // nested `ctx.call` invocations — is additionally bounded by a
         // top-level wall-clock `timeout` (see the depth-0 call site).
         let deadline = limits.wall_clock_deadline;
@@ -236,14 +258,7 @@ impl ShamirFunction for WasmFunction {
             obs.record_install(store_id, granted, actual, effective_limit);
         }
 
-        // Per-Store epoch deadline: trap the guest once the engine epoch has
-        // advanced past `ceil(deadline / EPOCH_TICK)` ticks. This pre-empts a
-        // pure-CPU guest that never awaits (fuel exhaustion alone cannot, and
-        // fuel is reset per nested Store). `set_epoch_deadline` defaults to a
-        // trap on overrun, surfaced as a wasm error mapped to `FunctionError`.
-        let tick_ms = WasmEngine::EPOCH_TICK.as_millis().max(1) as u64;
-        let deadline_ticks = (deadline.as_millis() as u64).div_ceil(tick_ms).max(1);
-        store.set_epoch_deadline(deadline_ticks);
+        bound_by_epoch(&mut store, deadline);
 
         // Wrap the instantiate/call body in an async block. The Store is
         // owned by `AccountedStore`, whose `Drop`/`settle` refunds the
@@ -310,9 +325,8 @@ impl ShamirFunction for WasmFunction {
                 // wall-clock of the request — spanning every nested `ctx.call` — with
                 // a `timeout`. Nested invocations (depth > 0) run inside this future,
                 // so a single top-level deadline covers the whole fan-out; re-arming
-                // it per nested Store would multiply the effective budget. Epoch
-                // interruption handles the pure-CPU case even when the future never
-                // yields to let the `timeout` fire.
+                // it per nested Store would multiply the effective budget. A pure-CPU
+                // guest is trapped by the epoch callback.
                 let call_future = call_fn.call_async(&mut *store, (in_ptr, input_len));
                 let packed = if depth == 0 {
                     match tokio::time::timeout(deadline, call_future).await {

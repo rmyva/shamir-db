@@ -14,15 +14,16 @@
 //! (including explicit `Null`) are NEVER overwritten. Only INSERT (not
 //! UPDATE) — the upsert-update branch is untouched.
 
+use crate::wait_released::wait_released;
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 
-use crate::record_names::record_field_names;
+use crate::record_names::{record_field_names, row_field};
 use crate::record_util::record_doc;
 use crate::scope_util::field_scope;
 use shamir_query_builder::ddl;
-use shamir_query_builder::write::insert;
+use shamir_query_builder::write::{doc, insert, upsert};
 use shamir_query_builder::Query;
 use shamir_query_types::read::OpSlot;
 use shamir_types::mpack;
@@ -32,26 +33,12 @@ use shamir_types::types::value::QueryValue;
 // Helpers (mirrors declarative_schema_unique_e2e.rs)
 // ═══════════════════════════════════════════════════════════════════════
 
-/// Re-open a durable ShamirDb on the same system-store path, retrying
-/// briefly while the previous session's store still holds the file lock.
+/// Reopens once the dropped instance has released its stores.
 async fn reopen_durable(sys_path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(db) => return db,
-            Err(e) => {
-                let m = e.to_string();
-                if m.contains("Cannot acquire lock")
-                    || m.contains("already open")
-                    || m.contains("Locked")
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                } else {
-                    panic!("unexpected reopen error: {e}");
-                }
-            }
-        }
-    }
-    panic!("fjall lock was not released within the retry window");
+    wait_released(&sys_path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(sys_path))
+        .await
+        .expect("reopen the system store")
 }
 
 /// Execute a `set_table_schema` DDL op and return the response result map.
@@ -186,7 +173,6 @@ async fn default_stamps_absent_field_on_insert() {
     assert_eq!(rows.len(), 1);
     let rs = field_scope(&db, "testdb", "main", &["name", "status"]).await;
     let id = |n: &str| rs.resolver.field(n).unwrap();
-    use crate::record_names::row_field;
     assert_eq!(row_field(&rows[0], id("name")), Some(mpack!("Alice")));
     assert_eq!(
         row_field(&rows[0], id("status")),
@@ -234,7 +220,6 @@ async fn default_does_not_override_explicit_value() {
     let rows = read_all(&db, "testdb", "users").await;
     assert_eq!(rows.len(), 1);
     let rs = field_scope(&db, "testdb", "main", &["status"]).await;
-    use crate::record_names::row_field;
     assert_eq!(
         row_field(&rows[0], rs.resolver.field("status").unwrap()),
         Some(mpack!("pending")),
@@ -289,7 +274,6 @@ async fn default_does_not_override_explicit_null() {
     let rows = read_all(&db, "testdb", "users").await;
     assert_eq!(rows.len(), 1);
     let rs = field_scope(&db, "testdb", "main", &["status"]).await;
-    use crate::record_names::row_field;
     assert_eq!(
         row_field(&rows[0], rs.resolver.field("status").unwrap()),
         Some(QueryValue::Null),
@@ -345,7 +329,6 @@ async fn required_plus_default_passes_on_absent_field() {
     let rows = read_all(&db, "testdb", "users").await;
     assert_eq!(rows.len(), 1);
     let rs = field_scope(&db, "testdb", "main", &["role"]).await;
-    use crate::record_names::row_field;
     assert_eq!(
         row_field(&rows[0], rs.resolver.field("role").unwrap()),
         Some(mpack!("user")),
@@ -404,7 +387,6 @@ async fn default_stamp_survives_durable_reopen() {
         // Verify stamp fired in session 1.
         let rows = read_all(&db, "testdb", "users").await;
         let rs1 = field_scope(&db, "testdb", "main", &["status"]).await;
-        use crate::record_names::row_field;
         assert_eq!(
             row_field(&rows[0], rs1.resolver.field("status").unwrap()),
             Some(mpack!("active"))
@@ -419,7 +401,6 @@ async fn default_stamp_survives_durable_reopen() {
     assert_eq!(rows.len(), 1);
     let rs = field_scope(&db, "testdb", "main", &["name", "status"]).await;
     let id = |n: &str| rs.resolver.field(n).unwrap();
-    use crate::record_names::row_field;
     assert_eq!(
         row_field(&rows[0], id("status")),
         Some(mpack!("active")),
@@ -472,4 +453,71 @@ async fn no_default_behaves_as_before() {
     // Verify nothing was persisted.
     let rows = read_all(&db, "testdb", "users").await;
     assert_eq!(rows.len(), 0, "rejected insert must not persist");
+}
+
+/// An upsert of a row that exists keeps what the row holds: a default fills a
+/// field on insert only.
+#[tokio::test]
+async fn default_does_not_reset_a_field_when_an_upsert_merges() {
+    let db = setup().await;
+    exec_set_schema(
+        &db,
+        "testdb",
+        "ss",
+        "users",
+        vec![
+            ddl::field(["name"]).string().required(),
+            ddl::field(["status"]).string().default(mpack!("new")),
+        ],
+        None,
+        &["name", "status", "note"],
+    )
+    .await
+    .unwrap();
+    let scope = field_scope(&db, "testdb", "main", &["name", "status", "note"]).await;
+    let id = |name: &str| scope.resolver.field(name).unwrap();
+
+    for (name, note) in [("Ann", "seen"), ("Bob", "first")] {
+        if name == "Ann" {
+            let stored = mpack!({
+                "name": "Ann",
+                "status": "paid"
+            });
+            try_insert_autocommit(&db, "testdb", "users", stored)
+                .await
+                .unwrap();
+        }
+        let mut b = Batch::new();
+        b.id(1);
+        b.scopes([scope.scope.clone()]);
+        let value = doc().set("name", name).unwrap().set("note", note).unwrap();
+        b.try_upsert(
+            "ups",
+            upsert("users")
+                .scoped(scope.resolver.clone())
+                .key(doc().set("name", name).unwrap())
+                .value(value),
+        )
+        .unwrap();
+        db.execute("testdb", &b.try_build().expect("batch request encoding"))
+            .await
+            .unwrap();
+    }
+
+    let mut found: Vec<_> = read_all(&db, "testdb", "users")
+        .await
+        .iter()
+        .map(|row| {
+            ["name", "status", "note"].map(|field| match row_field(row, id(field)) {
+                Some(QueryValue::Str(text)) => text.to_string(),
+                other => panic!("{field}: {other:?}"),
+            })
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [["Ann", "paid", "seen"], ["Bob", "new", "first"]],
+        "a merge keeps the status, an insert gets the default"
+    );
 }

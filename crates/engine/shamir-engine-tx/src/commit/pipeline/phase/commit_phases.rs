@@ -120,17 +120,6 @@ pub static FAIL_VECTOR_PROMOTE_ONCE_REMAINING: std::sync::atomic::AtomicU32 =
 pub static FAIL_VECTOR_DELTA_TX_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// F-74 (#901) test-only ordering toggle for `apply_index_batch`. When
-/// `true`, Phase 5c temporarily reverts to the OLD, buggy apply-then-bump
-/// order (postings land, THEN the per-index epoch is bumped) instead of the
-/// fixed bump-then-apply order, so a test can reconstruct the exact TOCTOU
-/// window this task closes and prove it RED, then flip this back to `false`
-/// (the default) and prove the identical scenario GREEN. `nextest` runs each
-/// test in its own process, so this global cannot leak across test files.
-#[cfg(any(test, feature = "test-util"))]
-pub static TEST_LEGACY_APPLY_THEN_BUMP_ORDER: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// F-74 (#901) test-only pause/resume handshake for
 /// `apply_index_batch`'s bump-vs-apply seam. Shape mirrors
 /// `read_asof_seek.rs`'s `SeekLoopPreIterHook` / `TEST_SEEK_LOOP_PRE_ITER_HOOK`
@@ -155,10 +144,7 @@ pub static TEST_INDEX_BATCH_BUMP_APPLY_HOOK: std::sync::OnceLock<
 
 /// Parks on `TEST_INDEX_BATCH_BUMP_APPLY_HOOK` if a test installed one; a
 /// true no-op otherwise. Fires strictly between the bump and apply calls in
-/// `apply_index_batch`, regardless of which of the two orderings
-/// (`TEST_LEGACY_APPLY_THEN_BUMP_ORDER`) is active — i.e. always at the exact
-/// program point between "epoch bump" and "posting apply", whichever one ran
-/// first.
+/// `apply_index_batch`.
 async fn fire_index_batch_bump_apply_test_hook() {
     #[cfg(any(test, feature = "test-util"))]
     if let Some(hook) = TEST_INDEX_BATCH_BUMP_APPLY_HOOK.get() {
@@ -382,10 +368,10 @@ pub(crate) async fn materialize_async_tail(
     drop(uwl_guards);
     drop(drain_guards);
 
-    // Phase 6.5: persist recovery markers.
+    // Phase 6.5: first-write recovery markers (the drain owns later ones).
     match repo.tx_gate().await {
         Ok(gate) => {
-            if let Err(e) = persist_markers(repo, gate.as_ref(), commit_version).await {
+            if let Err(e) = persist_first_markers(repo, gate.as_ref(), commit_version).await {
                 log::warn!(
                     "commit_tx (async) Phase 6.5 (recovery markers) failed for tx {tx_id} \
                      commit_version {commit_version}: {e}; deferring to recovery"
@@ -660,64 +646,35 @@ pub(crate) async fn apply_index_batch(
     if let Some(tbl) = repo.table_by_token(token).await? {
         let backends = tbl.index2_registry().all_backends().await;
 
-        // F-74 (#901) test-only ordering toggle: normally always `false`
-        // (the fixed bump-then-apply order below). A test can set
-        // `TEST_LEGACY_APPLY_THEN_BUMP_ORDER` to temporarily resurrect the
-        // OLD, buggy apply-then-bump order so the TOCTOU window it left open
-        // can be proven RED (and, once cleared, proven GREEN again) against
-        // the exact same pause seam (`fire_index_batch_bump_apply_test_hook`)
-        // placed strictly between the two calls in both orderings.
-        #[cfg(any(test, feature = "test-util"))]
-        let legacy_apply_then_bump =
-            TEST_LEGACY_APPLY_THEN_BUMP_ORDER.load(std::sync::atomic::Ordering::SeqCst);
-        #[cfg(not(any(test, feature = "test-util")))]
-        let legacy_apply_then_bump = false;
+        // F-74 (#901) FIX: bump the per-index mutation high-water for
+        // exactly the sorted index(es) `ops` touched BEFORE the postings
+        // land, mirroring the non-tx direct path's order. See the
+        // function doc for the full TOCTOU-closing rationale. An `ops`
+        // batch with no sorted-index entries (or ops touching only OTHER
+        // index families) bumps nothing here — a decode miss on a key
+        // that actually IS a sorted-index posting is a real correctness
+        // risk (it leaves that index's gate open on postings that are
+        // about to change), not a harmless degrade-to-full-scan; see
+        // `bump_touched_indexes`'s own doc.
+        tbl.sorted_indexes()
+            .bump_touched_indexes(ops, commit_version);
 
-        if legacy_apply_then_bump {
-            // OLD (buggy) order, test-only: apply the postings FIRST...
-            crate::index2::write_ops::apply_index_ops_at_commit(ops, tbl.info_store(), &backends)
-                .await
-                .map_err(DbError::from)?;
-            tbl.index_manager_ref()
-                .invalidate_posting_cache_for_ops(ops);
-            // ...pause strictly between apply and bump — the exact TOCTOU
-            // window F-74 closes: postings already mutated, epoch not yet
-            // raised.
-            fire_index_batch_bump_apply_test_hook().await;
-            // ...bump SECOND.
-            tbl.sorted_indexes()
-                .bump_touched_indexes(ops, commit_version);
-        } else {
-            // F-74 (#901) FIX: bump the per-index mutation high-water for
-            // exactly the sorted index(es) `ops` touched BEFORE the postings
-            // land, mirroring the non-tx direct path's order. See the
-            // function doc for the full TOCTOU-closing rationale. An `ops`
-            // batch with no sorted-index entries (or ops touching only OTHER
-            // index families) bumps nothing here — a decode miss on a key
-            // that actually IS a sorted-index posting is a real correctness
-            // risk (it leaves that index's gate open on postings that are
-            // about to change), not a harmless degrade-to-full-scan; see
-            // `bump_touched_indexes`'s own doc.
-            tbl.sorted_indexes()
-                .bump_touched_indexes(ops, commit_version);
+        // F-74 (#901) test-only pause seam: park strictly between the
+        // bump above and the posting apply below — proves that with the
+        // FIXED order, a concurrent AsOf read cannot observe an
+        // unbumped-but-applied state (there IS no such state: the bump
+        // already happened before any posting can change).
+        fire_index_batch_bump_apply_test_hook().await;
 
-            // F-74 (#901) test-only pause seam: park strictly between the
-            // bump above and the posting apply below — proves that with the
-            // FIXED order, a concurrent AsOf read cannot observe an
-            // unbumped-but-applied state (there IS no such state: the bump
-            // already happened before any posting can change).
-            fire_index_batch_bump_apply_test_hook().await;
-
-            crate::index2::write_ops::apply_index_ops_at_commit(ops, tbl.info_store(), &backends)
-                .await
-                .map_err(DbError::from)?;
-            // Invalidate the base_index IndexManager's posting cache for every
-            // SetPosting / RemovePosting that was just durably applied, so
-            // the next lookup_by_index re-fetches from the store instead of
-            // returning a stale cached result.
-            tbl.index_manager_ref()
-                .invalidate_posting_cache_for_ops(ops);
-        }
+        crate::index2::write_ops::apply_index_ops_at_commit(ops, tbl.info_store(), &backends)
+            .await
+            .map_err(DbError::from)?;
+        // Invalidate the base_index IndexManager's posting cache for every
+        // SetPosting / RemovePosting that was just durably applied, so
+        // the next lookup_by_index re-fetches from the store instead of
+        // returning a stale cached result.
+        tbl.index_manager_ref()
+            .invalidate_posting_cache_for_ops(ops);
         // The postings are applied and visible: tell the drainer not to replay
         // this entry's index ops for the table (see `Drainer::index_applied`).
         repo.drainer().mark_index_applied(commit_version, token);
@@ -787,46 +744,51 @@ async fn orphan_marker_park_save(
     saved.map(|()| true)
 }
 
-/// Persist `last_committed_version` + `next_tx_id` recovery markers
-/// (Phase 6.5).
+/// Persist the `last_committed_version` + `next_tx_id` recovery markers with
+/// the visible maximum, never a single tx's version (audit §1.7).
 ///
-/// **Audit §1.7 (marker monotonicity):** this writes `gate.last_committed()`
-/// (the monotonic maximum across ALL committers), NOT the raw `commit_version`
-/// of this single tx. Parallel Phase 6.5 writers that each wrote their OWN
-/// version could regress the marker (committer A writes 10, then committer B
-/// writes 9) — on a crash the gate would seed from the regressed marker and
-/// `assign_next_version()` could re-issue a version a truncated segment
-/// already used. Writing the monotonic max guarantees the marker never goes
-/// backwards regardless of commit interleaving.
-///
-/// R2a follow-up 3 (test seam): when `TEST_ORPHAN_MARKER_PARK` is armed
-/// for this repository, the marker save is dispatched as a non-abortable
-/// task outliving a dropped future (`orphan_marker_park_save`); otherwise
-/// the direct save runs.
+/// The commit path calls this once per process (see
+/// `persist_first_markers`); afterwards the drain pass owns the markers.
 pub async fn persist_markers(
     repo: &RepoCore,
     gate: &shamir_tx::RepoTxGate,
     _commit_version: u64,
 ) -> Result<(), DbError> {
+    persist_markers_at(repo, gate, gate.last_committed()).await
+}
+
+/// Commit-path marker write: only while this process has not written one.
+/// Readers that ask "has this repository ever committed" (follower admission,
+/// seed destination check) need a marker before the first reply; every later
+/// value is covered by the inflight WAL until the drain pass records it.
+pub(in crate::tx) async fn persist_first_markers(
+    repo: &RepoCore,
+    gate: &shamir_tx::RepoTxGate,
+    commit_version: u64,
+) -> Result<(), DbError> {
+    if repo.drainer().marker_floor() == 0 {
+        persist_markers(repo, gate, commit_version).await?;
+    }
+    Ok(())
+}
+
+/// Write the markers at `candidate` or keep a higher stored value.
+///
+/// `marker_write_mutex` serializes the read-current/write-if-greater sequence
+/// with the other marker writers, so the stored value never regresses.
+///
+/// R2a follow-up 3 (test seam): when `TEST_ORPHAN_MARKER_PARK` is armed
+/// for this repository, the marker save is dispatched as a non-abortable
+/// task outliving a dropped future (`orphan_marker_park_save`); otherwise
+/// the direct save runs.
+pub(in crate::tx) async fn persist_markers_at(
+    repo: &RepoCore,
+    gate: &shamir_tx::RepoTxGate,
+    candidate: u64,
+) -> Result<(), DbError> {
     let info_store = repo.tx_info_store().await?;
-    // Write the monotonic max, not the raw commit_version — see the §1.7
-    // doc above. `gate.last_committed()` is >= this tx's commit_version at
-    // this point (the version was published before Phase 6.5 runs).
-    //
-    // §1.7 residual (found in @sh review): `gate.last_committed()` is a
-    // monotonic in-memory max, but with NO serialization here, two
-    // concurrent Phase 6.5 committers' `Store::set` calls have no
-    // ordering guarantee relative to each other — committer A (max=10)
-    // and committer B (max=9, read before A's commit published) could
-    // still land B's write LAST on disk, regressing the marker exactly
-    // as this finding describes, just narrowing the window instead of
-    // closing it. Serializing the read-current/write-if-greater sequence
-    // under `marker_write_mutex` makes the on-disk marker genuinely
-    // monotonic: whichever writer takes the lock second observes the
-    // first writer's already-persisted value and refuses to regress it.
     {
         let _guard = repo.marker_write_mutex().lock().await;
-        let candidate = gate.last_committed();
         let current = load_last_committed(&info_store).await?;
         let should_write = match current {
             Some(c) => candidate > c,
@@ -855,6 +817,7 @@ pub async fn persist_markers(
             .max(gate.peek_next_tx_id());
         save_next_tx_id_snapshot(&info_store, next_tx_id).await?;
     }
+    repo.drainer().note_marker_written(candidate);
     Ok(())
 }
 

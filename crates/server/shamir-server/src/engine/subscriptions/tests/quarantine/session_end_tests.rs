@@ -14,7 +14,7 @@ use shamir_connect::server::conn_services::{PushRejected, PushSink};
 use shamir_connect::server::session::{Session, SessionPermissions, SessionStore};
 use shamir_db::access::Actor;
 use shamir_query_builder::batch::subscribe::SourceBuilder;
-use shamir_query_types::batch::BatchLimits;
+use shamir_query_types::batch::ExecPolicy;
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
 use shamir_query_types::subscription_wire::{decode_push, PushKind, SubscriptionPush};
 use tokio::sync::mpsc;
@@ -127,7 +127,7 @@ async fn bridge_with_dead_session_stops_delivery_and_exits() {
             push: Arc::new(Sink(frames)),
             from_version: None,
             initial: true, // run the snapshot path too
-            query_limits: BatchLimits::default(),
+            policy: ExecPolicy::EMBEDDED,
             registry: registry.clone(),
             liveness: Some(liveness),
             declared: Vec::new(),
@@ -192,7 +192,7 @@ async fn bridge_stops_after_session_removal() {
             push: Arc::new(Sink(frames)),
             from_version: None,
             initial: false,
-            query_limits: BatchLimits::default(),
+            policy: ExecPolicy::EMBEDDED,
             registry: registry.clone(),
             liveness: Some(BridgeLiveness::new(Arc::clone(&store), &row)),
             declared: Vec::new(),

@@ -14,6 +14,7 @@
 use bytes::Bytes;
 use futures::StreamExt;
 use shamir_query_types::read::{DdlOpKind, DdlOpState, DdlOpStatus};
+use shamir_query_types::wire::WireFault;
 use shamir_storage::error::DbError;
 use shamir_storage::types::{RecordKey, Store};
 use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
@@ -96,22 +97,199 @@ pub fn op_status_key(op_id: &RecordId) -> RecordKey {
     RecordKey::from_slice(&key_bytes)
 }
 
-/// Strips the version envelope off a raw stored value and decodes the
-/// `DdlOpStatus` payload. Shared by `read_op_status` and the eviction sweep
-/// so the version-byte check lives in exactly one place.
+/// The stored form of a status record. postcard is positional: variants and
+/// fields here are only appended, whatever the protocol types do.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DiskDdlOpStatus {
     op_id: RecordId,
-    kind: DdlOpKind,
-    state: DdlOpState,
+    kind: DiskDdlOpKind,
+    state: DiskDdlOpState,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum DiskDdlOpKind {
+    CreateHashIndex {
+        index_name: String,
+        table_name: String,
+    },
+    CreateUniqueHashIndex {
+        index_name: String,
+        table_name: String,
+    },
+    DropHashIndex {
+        index_name: String,
+    },
+    DropUniqueHashIndex {
+        index_name: String,
+    },
+    RenameHashIndex {
+        old_name: String,
+        new_name: String,
+    },
+    RenameUniqueHashIndex {
+        old_name: String,
+        new_name: String,
+    },
+    DropIndex2 {
+        index_name: String,
+    },
+    DropSortedIndex {
+        index_name: String,
+    },
+    RenameSortedIndex {
+        old_name: String,
+        new_name: String,
+    },
+    RenameIndex2 {
+        old_name: String,
+        new_name: String,
+    },
+    Other,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum DiskDdlOpState {
+    InProgress,
+    Succeeded { completed_at: u64 },
+    SucceededViaCrashRecovery { completed_at_restart: u64 },
+    Failed { fault: WireFault },
+    Unknown,
+}
+
+impl From<&DdlOpKind> for DiskDdlOpKind {
+    fn from(value: &DdlOpKind) -> Self {
+        match value {
+            DdlOpKind::CreateHashIndex {
+                index_name,
+                table_name,
+            } => Self::CreateHashIndex {
+                index_name: index_name.clone(),
+                table_name: table_name.clone(),
+            },
+            DdlOpKind::CreateUniqueHashIndex {
+                index_name,
+                table_name,
+            } => Self::CreateUniqueHashIndex {
+                index_name: index_name.clone(),
+                table_name: table_name.clone(),
+            },
+            DdlOpKind::DropHashIndex { index_name } => Self::DropHashIndex {
+                index_name: index_name.clone(),
+            },
+            DdlOpKind::DropUniqueHashIndex { index_name } => Self::DropUniqueHashIndex {
+                index_name: index_name.clone(),
+            },
+            DdlOpKind::RenameHashIndex { old_name, new_name } => Self::RenameHashIndex {
+                old_name: old_name.clone(),
+                new_name: new_name.clone(),
+            },
+            DdlOpKind::RenameUniqueHashIndex { old_name, new_name } => {
+                Self::RenameUniqueHashIndex {
+                    old_name: old_name.clone(),
+                    new_name: new_name.clone(),
+                }
+            }
+            DdlOpKind::DropIndex2 { index_name } => Self::DropIndex2 {
+                index_name: index_name.clone(),
+            },
+            DdlOpKind::DropSortedIndex { index_name } => Self::DropSortedIndex {
+                index_name: index_name.clone(),
+            },
+            DdlOpKind::RenameSortedIndex { old_name, new_name } => Self::RenameSortedIndex {
+                old_name: old_name.clone(),
+                new_name: new_name.clone(),
+            },
+            DdlOpKind::RenameIndex2 { old_name, new_name } => Self::RenameIndex2 {
+                old_name: old_name.clone(),
+                new_name: new_name.clone(),
+            },
+            DdlOpKind::Other => Self::Other,
+        }
+    }
+}
+
+impl From<DiskDdlOpKind> for DdlOpKind {
+    fn from(value: DiskDdlOpKind) -> Self {
+        match value {
+            DiskDdlOpKind::CreateHashIndex {
+                index_name,
+                table_name,
+            } => Self::CreateHashIndex {
+                index_name,
+                table_name,
+            },
+            DiskDdlOpKind::CreateUniqueHashIndex {
+                index_name,
+                table_name,
+            } => Self::CreateUniqueHashIndex {
+                index_name,
+                table_name,
+            },
+            DiskDdlOpKind::DropHashIndex { index_name } => Self::DropHashIndex { index_name },
+            DiskDdlOpKind::DropUniqueHashIndex { index_name } => {
+                Self::DropUniqueHashIndex { index_name }
+            }
+            DiskDdlOpKind::RenameHashIndex { old_name, new_name } => {
+                Self::RenameHashIndex { old_name, new_name }
+            }
+            DiskDdlOpKind::RenameUniqueHashIndex { old_name, new_name } => {
+                Self::RenameUniqueHashIndex { old_name, new_name }
+            }
+            DiskDdlOpKind::DropIndex2 { index_name } => Self::DropIndex2 { index_name },
+            DiskDdlOpKind::DropSortedIndex { index_name } => Self::DropSortedIndex { index_name },
+            DiskDdlOpKind::RenameSortedIndex { old_name, new_name } => {
+                Self::RenameSortedIndex { old_name, new_name }
+            }
+            DiskDdlOpKind::RenameIndex2 { old_name, new_name } => {
+                Self::RenameIndex2 { old_name, new_name }
+            }
+            DiskDdlOpKind::Other => Self::Other,
+        }
+    }
+}
+
+impl From<&DdlOpState> for DiskDdlOpState {
+    fn from(value: &DdlOpState) -> Self {
+        match value {
+            DdlOpState::InProgress => Self::InProgress,
+            DdlOpState::Succeeded { completed_at } => Self::Succeeded {
+                completed_at: *completed_at,
+            },
+            DdlOpState::SucceededViaCrashRecovery {
+                completed_at_restart,
+            } => Self::SucceededViaCrashRecovery {
+                completed_at_restart: *completed_at_restart,
+            },
+            DdlOpState::Failed { fault } => Self::Failed {
+                fault: fault.clone(),
+            },
+            DdlOpState::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<DiskDdlOpState> for DdlOpState {
+    fn from(value: DiskDdlOpState) -> Self {
+        match value {
+            DiskDdlOpState::InProgress => Self::InProgress,
+            DiskDdlOpState::Succeeded { completed_at } => Self::Succeeded { completed_at },
+            DiskDdlOpState::SucceededViaCrashRecovery {
+                completed_at_restart,
+            } => Self::SucceededViaCrashRecovery {
+                completed_at_restart,
+            },
+            DiskDdlOpState::Failed { fault } => Self::Failed { fault },
+            DiskDdlOpState::Unknown => Self::Unknown,
+        }
+    }
 }
 
 impl From<&DdlOpStatus> for DiskDdlOpStatus {
     fn from(status: &DdlOpStatus) -> Self {
         Self {
             op_id: status.op_id,
-            kind: status.kind.clone(),
-            state: status.state.clone(),
+            kind: (&status.kind).into(),
+            state: (&status.state).into(),
         }
     }
 }
@@ -120,8 +298,8 @@ impl From<DiskDdlOpStatus> for DdlOpStatus {
     fn from(status: DiskDdlOpStatus) -> Self {
         Self {
             op_id: status.op_id,
-            kind: status.kind,
-            state: status.state,
+            kind: status.kind.into(),
+            state: status.state.into(),
         }
     }
 }

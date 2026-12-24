@@ -138,7 +138,7 @@ import { filter } from '@shamir/client';
 
 // tier по score: >=100 → vip, >=50 → regular, иначе newbie
 db.query('users').where(
-  filter.eq(
+  filter.valueEq(
     filter.switchCase(
       [
         [filter.gte('score', 100), 'vip'],
@@ -368,7 +368,7 @@ const resp = await db.batch()
 сценарий «спиши со счёта, если баланс >= суммы» теперь работает напрямую:
 
 ```ts
-import { write, filter } from '@shamir/client';
+import { write, filter, Query } from '@shamir/client';
 
 const resp = await db.batch()
   .add('balance_check', Query.from('accounts').where(filter.eq('owner', 'alice')).build())
@@ -400,6 +400,7 @@ resp.results.decline.skipped; // true,  если balance >= 40
 `isNull`/`isNotNull`-guard'ами — оба паттерна легитимны, выбор зависит от
 того, есть ли реальные данные для сравнения:
 
+<!-- ts-declare playerId: string -->
 ```ts
 const handles = db.batch()
   .add('rank_check', Query.from('players').where(filter.eq('id', playerId)).build())

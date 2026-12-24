@@ -7,6 +7,7 @@ use crate::types::value::QueryValue;
 use crate::{DbError, DbResult, ShamirDb};
 
 use super::catalogue::streams;
+use super::SeedRefusal;
 
 impl ShamirDb {
     /// The typed (reply-record ID 8) expansion of the subscription records:
@@ -25,7 +26,15 @@ impl ShamirDb {
         let mut rows = Vec::new();
         for record in records {
             let profile = record["profile"].as_str().unwrap_or("");
-            let targets = streams(self, profile).await.unwrap_or_default();
+            let targets = match streams(self, profile).await {
+                Ok(targets) => targets,
+                Err(SeedRefusal::Storage) => {
+                    return Err(DbError::Internal(
+                        "replication status: the profile could not be read".to_owned(),
+                    ))
+                }
+                Err(_) => Vec::new(),
+            };
             let mut emitted = false;
             for stream in targets {
                 let Some(name) = stream.scope.repo else {

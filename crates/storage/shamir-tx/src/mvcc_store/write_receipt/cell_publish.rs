@@ -19,12 +19,15 @@ impl MvccStore {
         version: u64,
         removed: bool,
     ) {
-        match self.cells.entry_sync(key) {
+        let row = key.clone();
+        let has_older = match self.cells.entry_sync(key) {
             scc::hash_map::Entry::Occupied(mut e) => {
-                if version > e.get().version {
+                let known = e.get().version;
+                if version > known {
                     e.get_mut().version = version;
                     e.get_mut().removed = removed;
                 }
+                known > 0 && known != version
             }
             scc::hash_map::Entry::Vacant(e) => {
                 e.insert_entry(RecordCell {
@@ -33,7 +36,11 @@ impl MvccStore {
                     reserved_by: 0,
                     removed,
                 });
+                removed
             }
+        };
+        if has_older {
+            self.mark_superseded(row);
         }
     }
 

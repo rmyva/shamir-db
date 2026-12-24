@@ -2,8 +2,8 @@
 //!
 //! Proves that `serve(config, bootstrap, shutdown_future)` boots the server
 //! and shuts down gracefully when the arbitrary shutdown future resolves.
-//! Real OS signals are NOT tested here — the seam is the shutdown future
-//! itself, which every runtime mode reuses.
+//! The seam is the shutdown future itself, which every runtime mode reuses;
+//! one unix test sends a real signal.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,6 +14,8 @@ use zeroize::Zeroizing;
 use shamir_server::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
 };
+#[cfg(unix)]
+use shamir_server::runtime::foreground_shutdown;
 use shamir_server::runtime::serve;
 use shamir_server::server::BootstrapMode;
 
@@ -118,5 +120,40 @@ async fn serve_boots_and_shuts_down_on_trigger() {
 
     let report = result.expect("serve should return a shutdown report");
     assert!(report.is_clean(), "{report:?}");
+    assert_eq!(report.exit_code(), 0);
+}
+
+/// A stop that comes before the server is ready is kept. Red with handlers
+/// installed at the first poll: the signal then ends this process, and the
+/// first process of a container never sees it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_the_start_is_kept() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let temp = TempDir::new().expect("tempdir");
+    let config = make_test_config(&temp);
+    let stop = foreground_shutdown();
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &std::process::id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(sent.success());
+
+    let report = tokio::time::timeout(
+        Duration::from_secs(60),
+        serve(
+            config,
+            BootstrapMode::Password {
+                username: "admin".into(),
+                password: Zeroizing::new(b"test-password".to_vec()),
+            },
+            stop,
+            || {},
+        ),
+    )
+    .await
+    .expect("the kept stop ends the server")
+    .expect("serve");
     assert_eq!(report.exit_code(), 0);
 }

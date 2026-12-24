@@ -121,3 +121,45 @@ fn reflective_key_roundtrips_and_rejects_invalid_or_trailing_payloads() {
     ])
     .is_err());
 }
+
+/// EXT 32 frame of the operand extension around `payload`.
+fn operand_frame(payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0xc9];
+    frame.extend((payload.len() as u32).to_be_bytes());
+    frame.push(0x01);
+    frame.extend(payload);
+    frame
+}
+
+/// An operand inside the literal document of an operand is refused before it is
+/// decoded, so nesting costs no stack; the decoder is usable afterwards.
+#[test]
+fn an_operand_inside_an_operand_is_refused_without_descending() {
+    let mut value = vec![0xc0];
+    for _ in 0..5_000 {
+        // `{15: {0: <document>}}`: a literal document.
+        let mut document = vec![0x81, 0x0f, 0x81, 0x00];
+        document.extend(&value);
+        value = operand_frame(&document);
+    }
+    let error = wire_decode::<DVal>(&value).unwrap_err().to_string();
+    assert!(error.contains("cannot contain another operand"), "{error}");
+
+    let param = DVal::Executable(FilterValue::Param {
+        slot: crate::read::BindingSlot(1),
+    });
+    let two = DVal::Array(vec![param.clone(), param]);
+    let bytes = wire_encode(&two).unwrap();
+    assert_eq!(wire_decode::<DVal>(&bytes).unwrap(), two);
+}
+
+/// What an extension carries is held to the nesting limit of a frame.
+#[test]
+fn an_operand_payload_is_held_to_the_frame_nesting_limit() {
+    let mut payload = vec![0x91; 300];
+    payload.push(0xc0);
+    let error = wire_decode::<DVal>(&operand_frame(&payload))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nesting limit 256"), "{error}");
+}

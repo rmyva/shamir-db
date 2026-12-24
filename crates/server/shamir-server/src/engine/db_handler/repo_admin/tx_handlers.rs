@@ -726,20 +726,14 @@ impl ShamirDbHandler {
         };
         let actor = super::handler::session_actor(session);
         let tx = it.ctx().lock().await.take();
+        let staged = tx
+            .as_ref()
+            .map(|tx| tx.staged_access.clone())
+            .unwrap_or_default();
         let mut cleanup = ParkedCommitCleanup::new(tx, Arc::clone(it.abort_release()));
         #[cfg(test)]
         self.pause_commit_after_take(tx_handle).await;
-        if let Err(e) = self
-            .db
-            .authorize_access(
-                &actor,
-                &ResourcePath::Database {
-                    db: db_name.to_string(),
-                },
-                Action::Write,
-            )
-            .await
-        {
+        if let Err(e) = self.db.authorize_tx_commit(&actor, db_name, &staged).await {
             let err = BatchError::query_coded("", "access_denied", e.to_string());
             cleanup.release_now().await;
             return crate::db_handler::db_error_response(

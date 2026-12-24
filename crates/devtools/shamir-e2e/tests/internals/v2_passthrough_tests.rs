@@ -95,16 +95,15 @@ async fn boot_server(temp: &TempDir) -> (ServerHandle, std::net::SocketAddr, Vec
 }
 
 async fn connect_client(addr: std::net::SocketAddr, password: Vec<u8>) -> Client {
-    Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: "admin".into(),
-        password: Zeroizing::new(password),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            "admin".into(),
+            Zeroizing::new(password),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect")

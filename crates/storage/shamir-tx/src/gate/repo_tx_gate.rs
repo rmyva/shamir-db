@@ -196,6 +196,11 @@ pub struct RepoTxGate {
     /// so they yield latency ONLY under sustained write pressure and resume the
     /// instant the drain makes progress. Lock-free / wait-free to signal.
     durable_progress: Arc<tokio::sync::Notify>,
+
+    /// Signalled after a dropped [`VersionGuard`] published work that only the
+    /// drain can finish (orphan, unresolved WAL fate, abort). `notify_one`
+    /// keeps a permit, so a drainer that has not parked yet still wakes.
+    drain_work: Arc<tokio::sync::Notify>,
 }
 
 mod progress;

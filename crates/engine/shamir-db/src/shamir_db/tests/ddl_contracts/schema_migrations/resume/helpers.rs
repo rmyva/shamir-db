@@ -5,6 +5,7 @@
 //! Fjall directory reopen helper (the `reinit_with_retry` pattern of the
 //! system metadata fixtures).
 
+use crate::wait_released::wait_released;
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationApplyRequest, SchemaMigrationBody, SchemaMigrationPredecessor,
@@ -89,35 +90,17 @@ async fn persistent_owner_db_dir(
     (dir, db)
 }
 
-/// Reopen a NEW `ShamirDb` over the SAME Fjall system directory (the caller
-/// must have dropped every previous handle; the TempDir guard stays alive).
-/// A just-dropped engine can keep its fjall lock until its background tasks
-/// finish (`FjallError: Locked`, seen on Windows), so retry ONLY that error
-/// for a bounded time; each attempt itself is bounded, and any other error
-/// fails at once (the `init_waiting_for_locks` shape of the function-family
-/// fixtures).
+/// Reopens once the dropped instance has released its stores.
 pub(super) async fn reopen_owner_db(dir: &tempfile::TempDir) -> ShamirDb {
     let system_path = dir.path().join("system");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-    loop {
-        let attempt = tokio::time::timeout(
-            Duration::from_secs(120),
-            ShamirDb::init(SystemStoreConfig::Fjall(system_path.clone())),
-        )
-        .await;
-        match attempt {
-            Ok(Ok(db)) => return db,
-            Ok(Err(error)) if error.to_string().contains("Locked") => {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "system store still locked after the bounded retry window"
-                );
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Ok(Err(error)) => panic!("reopen the system store: {error}"),
-            Err(_) => panic!("reopen the system store: init timed out"),
-        }
-    }
+    wait_released(&system_path).await;
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        ShamirDb::init(SystemStoreConfig::Fjall(system_path)),
+    )
+    .await
+    .expect("reopen the system store: init timed out")
+    .expect("reopen the system store")
 }
 
 /// The serving database's canonical identity for `testdb`.

@@ -46,14 +46,17 @@ pub struct AlterRepoDurabilityReceipt {
     pub durability: RepoDurability,
 }
 
-/// Effective or overridden durability record (`{0..3: wal_commit,
-/// wal_retention_max_bytes, on_wal_retention_exceeded, replication_serve}`).
+/// Effective or overridden durability record (`{0..5: wal_commit,
+/// wal_retention_max_bytes, on_wal_retention_exceeded, replication_serve,
+/// changelog_retention_max_age_secs, changelog_retention_max_bytes}`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepoDurability {
     pub wal_commit: Option<Option<RepoWalCommit>>,
     pub wal_retention_max_bytes: Option<Option<u64>>,
     pub on_wal_retention_exceeded: Option<Option<RepoRetentionOverflow>>,
     pub replication_serve: Option<Option<RepoReplicationServe>>,
+    pub changelog_retention_max_age_secs: Option<Option<u64>>,
+    pub changelog_retention_max_bytes: Option<Option<u64>>,
 }
 
 /// WAL commit tier; tags 0 buffered, 1 synced.
@@ -162,6 +165,18 @@ mod numeric {
             deserialize_with = "crate::read::receipts::base::numeric_wire::deserialize_double_option"
         )]
         pub replication_serve: Option<Option<RepoReplicationServe>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::read::receipts::base::numeric_wire::deserialize_double_option"
+        )]
+        pub changelog_retention_max_age_secs: Option<Option<u64>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::read::receipts::base::numeric_wire::deserialize_double_option"
+        )]
+        pub changelog_retention_max_bytes: Option<Option<u64>>,
     }
 }
 
@@ -194,7 +209,9 @@ numeric_serde_fields!(
         wal_commit,
         wal_retention_max_bytes,
         on_wal_retention_exceeded,
-        replication_serve
+        replication_serve,
+        changelog_retention_max_age_secs,
+        changelog_retention_max_bytes
     ]
 );
 

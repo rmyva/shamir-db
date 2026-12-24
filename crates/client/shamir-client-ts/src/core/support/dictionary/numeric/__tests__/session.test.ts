@@ -9,7 +9,7 @@ import { createCursor } from '../../../../builders/read/cursor.js';
 import { NumericSession } from '../session.js';
 import { ADMIN_MEMBERS, HOLD_MEMBERS, LIST_MEMBERS } from '../service-records.js';
 import { ShamirDbError } from '../../../errors.js';
-import { execute, fakeServer, wire } from './fixtures.js';
+import { cacheWith, execute, fakeServer, INC, wire } from './fixtures.js';
 
 const map = (entries: [bigint, unknown][]) => ({ entries: entries.map(([key, value]) => ({ key, value })) });
 const full = (entries: [bigint, unknown][]) => ({ rowKind: 'full', value: map(entries), id: 'abc' });
@@ -221,5 +221,45 @@ describe('dictionary control ops', () => {
     }), { d: receipt(60, [[1n, 'age']]), t: receipt(61, [2n]) });
     expect(response.results['d'].records[0]).toMatchObject({ interner_dump: 'main', epoch: 2, entries: [[1, 'age']] });
     expect(response.results['t'].records[0]).toMatchObject({ interner_touch: 'main', mappings: [['name', 2]] });
+  });
+});
+
+describe('NumericSession translating once and remembering refusals', () => {
+  it('hands the lowered request on when every name is known', async () => {
+    const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
+    let ready: unknown;
+    await session.send(execute({ r: Query.from('t').where(filter.eq('age', 1)).build() }), async (_r, _a, lowered) => {
+      ready = lowered;
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(ready).toBeDefined();
+  });
+
+  it('does not ask again for a refused name until another writer registers it', async () => {
+    const server = fakeServer(['age']);
+    const register = server.touch.bind(server);
+    server.touch = async (_db, repo, names) => {
+      server.log.push(`touch ${repo} ${names.join(',')}`);
+      throw new ShamirDbError('access_denied', 'refused');
+    };
+    const cache = new DictionaryCache();
+    const session = new NumericSession(cache, server);
+    const read = () => execute({ r: Query.from('t').where(filter.eq('later', 1)).build() });
+    const absent: boolean[] = [];
+    const send = async (_r: object, names: ReadonlyMap<string, ReadonlySet<string>>) => {
+      absent.push(names.get('main')?.has('later') ?? false);
+      return { kind: 'batch', response: { results: {} } } as Record<string, unknown>;
+    };
+
+    await session.send(read(), send);
+    await session.send(read(), send);
+    expect(server.log).toEqual(['dump main', 'touch main later', 'dump main']);
+
+    await register('app', 'main', ['later'], INC);
+    server.log.length = 0;
+    await session.send(read(), send);
+
+    expect(server.log).toEqual(['dump main']);
+    expect(absent).toEqual([true, true, false]);
   });
 });

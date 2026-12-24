@@ -15,6 +15,8 @@ use crate::wal_sink::WalSink;
 #[path = "wal_group_commit/recoverability_tests.rs"]
 mod recoverability_tests;
 use recoverability_tests::tracked_group;
+#[path = "wal_group_commit/background_fsync_tests.rs"]
+mod background_fsync_tests;
 
 /// Large per-segment cap (64 MiB) keeps legacy single-segment fixtures stable.
 const BIG_SEG: u64 = 64 * 1024 * 1024;
@@ -248,35 +250,6 @@ async fn background_fsync_fires_for_buffered() {
         "expected bg fsync to fire, got {}",
         gc.fsync_count()
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn background_fsync_skips_when_idle() {
-    let dir = TempDir::new().unwrap();
-    let sink = Arc::new(open_sink(&dir).await);
-    let gc = Arc::new(tracked_group(Arc::clone(&sink)));
-
-    gc.spawn_background_fsync(Duration::from_millis(30));
-
-    // No appends — wait for a few ticks.
-    tokio::time::sleep(Duration::from_millis(120)).await;
-
-    // No fsync should have been issued (dirty flag never set).
-    assert_eq!(gc.fsync_count(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn background_fsync_exits_on_drop() {
-    let dir = TempDir::new().unwrap();
-    let sink = Arc::new(open_sink(&dir).await);
-    let gc = Arc::new(tracked_group(Arc::clone(&sink)));
-
-    gc.spawn_background_fsync(Duration::from_millis(20));
-
-    // Drop the only strong ref — bg task should exit on next tick.
-    drop(gc);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    // If we get here without hanging, the task exited cleanly.
 }
 
 /// Audit §1.5 regression: a failed background fsync must restore the dirty

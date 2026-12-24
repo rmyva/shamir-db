@@ -495,3 +495,15 @@ describe('a subscribe or unsubscribe whose result is not returned', () => {
     expect(takeCheckedGrants(decoded['response'] as object)?.size).toBe(0);
   });
 });
+
+describe('error replies of a newer server', () => {
+  const vectors = readFileSync(
+    new URL('../../../../../../../../../../../../docs/guide-docs/client-server-protocol-spec/future-replies.txt', import.meta.url),
+    'utf8',
+  ).split('\n').filter((line) => line !== '' && !line.startsWith('#'));
+
+  it.each(vectors.map((line) => line.trim().split('\t')))('%s keeps its code', (_name, hex, code) => {
+    const body = Uint8Array.from(hex!.match(/../g)!, (pair) => Number.parseInt(pair, 16));
+    expect(decodeDbReply(body)).toMatchObject({ kind: 'error', code });
+  });
+});

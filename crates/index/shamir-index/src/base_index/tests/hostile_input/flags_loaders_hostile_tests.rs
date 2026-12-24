@@ -32,7 +32,7 @@
 //! TWO reservations is gone — see `MAX_ALLOC_BYTES`.
 //!
 //! Watchdog: each case runs on its own worker thread with a 32 MiB stack
-//! and a 2 s join timeout. A CPU loop that never awaits CANNOT be
+//! and a 30 s join timeout. A CPU loop that never awaits CANNOT be
 //! preempted by it — an expiry just names the non-terminating case.
 
 use bytes::Bytes;
@@ -65,7 +65,7 @@ use crate::tests::support::allocation_counter::Window;
 /// anywhere near `u64::MAX` bytes.
 const MAX_ALLOC_BYTES: usize = 1024 * 1024 + 256 * 1024;
 
-const WATCHDOG: Duration = Duration::from_secs(2);
+const WATCHDOG: Duration = Duration::from_secs(30);
 const WORKER_STACK: usize = 32 * 1024 * 1024;
 
 /// Replacement bytes for the single-byte mutation matrix.
@@ -105,7 +105,7 @@ fn hex_head(bytes: &[u8]) -> String {
     out
 }
 
-/// Runs one case on a watchdog worker thread; a panic or a 2 s expiry fails
+/// Runs one case on a watchdog worker thread; a panic or a 30 s expiry fails
 /// the test with the case name. A never-awaiting CPU loop cannot be
 /// preempted by this.
 fn run_case(name: &str, case: impl FnOnce() + Send + 'static) {

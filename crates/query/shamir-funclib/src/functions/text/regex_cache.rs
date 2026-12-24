@@ -1,61 +1,46 @@
-//! Shared compiled-regex cache — one process-wide `scc::HashMap`, no
-//! process-global `Mutex`. Lookups take a SHARED per-bucket lock
-//! (`scc::HashMap::read_sync`); inserts/compilation never happen under a
-//! lock held across the compile itself — patterns are compiled first, then
-//! admitted. Per-bucket synchronization is provided by `scc`.
+//! Compiled patterns shared by the process: a bounded `scc::HashCache`. A hit
+//! takes a shared lock of one bucket; compilation happens outside of any lock.
 //!
-//! Bounded at [`REGEX_CACHE_MAX`] patterns: admission atomically RESERVES a
-//! slot in [`CACHE_LEN`] via a compare-and-swap (`fetch_update`) BEFORE the
-//! insert, so concurrent distinct misses cannot all observe a stale
-//! count and overshoot the cap; the reservation is rolled back
-//! (`fetch_sub`) if the insert loses a race to an identical key. Once full,
-//! further patterns are compiled per call and NOT cached — cached entries
-//! are never bulk-evicted (the old `Mutex` cache cleared itself on the
-//! 257th miss, thrashing every hot pattern).
+//! Patterns come from users, so both the number of entries and the size of one
+//! compiled program are bounded, and a full cache replaces one entry: nobody
+//! can fill it for good.
 
 use crate::registry::ScalarError;
-use regex::Regex;
-use scc::HashMap as SccHashMap;
+use regex::{Regex, RegexBuilder};
+use scc::HashCache;
 use shamir_collections::THasher;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-const REGEX_CACHE_MAX: usize = 256;
+const REGEX_CACHE_MAX: usize = 128;
 
-static CACHE: OnceLock<SccHashMap<String, Regex, THasher>> = OnceLock::new();
+/// Longest pattern, the limit filters apply too.
+const MAX_PATTERN_LENGTH: usize = 64 * 1024;
 
-/// Approximate entry count — `scc::HashMap::len` is O(N) and lint-banned, so
-/// the cache maintains its own mirror counter. Updated only through
-/// compare-and-swap reservations (see module docs), making the cap tight.
-static CACHE_LEN: AtomicUsize = AtomicUsize::new(0);
+/// Largest compiled program of one pattern.
+const MAX_PROGRAM_SIZE: usize = 2 * 1024 * 1024;
 
-fn cache() -> &'static SccHashMap<String, Regex, THasher> {
-    CACHE.get_or_init(|| SccHashMap::with_hasher(THasher::default()))
+static CACHE: OnceLock<HashCache<String, Regex, THasher>> = OnceLock::new();
+
+fn cache() -> &'static HashCache<String, Regex, THasher> {
+    CACHE
+        .get_or_init(|| HashCache::with_capacity_and_hasher(0, REGEX_CACHE_MAX, THasher::default()))
 }
 
-/// Compile `pat`, reusing the shared cache. Invalid patterns yield
-/// `ScalarError("bad_regex")`.
+/// Compile `pat`, reusing the shared cache. Invalid and oversized patterns
+/// yield `ScalarError("bad_regex")`.
 pub(crate) fn compile(pat: &str) -> Result<Regex, ScalarError> {
-    let cache = cache();
-    // Shared per-bucket read — no exclusive lock, no global Mutex.
-    if let Some(entry) = cache.read_sync(pat, |_, v| v.clone()) {
+    if let Some(entry) = cache().read_sync(pat, |_, v| v.clone()) {
         return Ok(entry);
     }
-    let re = Regex::new(pat).map_err(|_| ScalarError::builtin("bad_regex"))?;
-    // Atomically reserve a slot: concurrent misses cannot all pass the cap
-    // check, because each CAS moves the counter by exactly one and fails
-    // once it has reached REGEX_CACHE_MAX.
-    let reserved = CACHE_LEN
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |len| {
-            (len < REGEX_CACHE_MAX).then_some(len + 1)
-        })
-        .is_ok();
-    if reserved && cache.insert_sync(pat.to_string(), re.clone()).is_err() {
-        // Lost a race to an identical key that was inserted between our
-        // shared-read miss and this insert — roll the reservation back so
-        // the counter stays tight.
-        CACHE_LEN.fetch_sub(1, Ordering::AcqRel);
+    if pat.len() > MAX_PATTERN_LENGTH {
+        return Err(ScalarError::builtin("bad_regex"));
     }
+    let re = RegexBuilder::new(pat)
+        .size_limit(MAX_PROGRAM_SIZE)
+        .build()
+        .map_err(|_| ScalarError::builtin("bad_regex"))?;
+    // An error means that another thread cached the same pattern first.
+    let _ = cache().put_sync(pat.to_string(), re.clone());
     Ok(re)
 }
 
@@ -63,4 +48,15 @@ pub(crate) fn compile(pat: &str) -> Result<Regex, ScalarError> {
 #[cfg(test)]
 pub(crate) fn is_cached(pat: &str) -> bool {
     cache().contains_sync(pat)
+}
+
+/// Number of cached patterns.
+#[cfg(test)]
+pub(crate) fn cached_patterns() -> usize {
+    let mut count = 0;
+    cache().iter_sync(|_, _| {
+        count += 1;
+        true
+    });
+    count
 }

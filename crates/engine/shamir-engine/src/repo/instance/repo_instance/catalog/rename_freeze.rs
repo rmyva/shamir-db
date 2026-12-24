@@ -41,7 +41,16 @@ impl RenameFreeze {
 
     /// Wait for visibility of every version allocated before this call's
     /// high-water sample, bounded so a stalled settlement is retryable.
-    pub(crate) async fn await_visible(&self, repo: &RepoInstance, from: &str) -> DbResult<()> {
+    ///
+    /// The permit is lent meanwhile: settling an orphan below the sample may
+    /// have to open another table.
+    pub(crate) async fn await_visible(
+        &self,
+        repo: &RepoInstance,
+        permit: &RepoWritePermit,
+        from: &str,
+    ) -> DbResult<()> {
+        let _loan = repo.write_domain().lend_for_table(permit, from);
         let wait = tokio::time::timeout(RENAME_VISIBILITY_WAIT, async {
             let gate = repo.tx_gate().await?;
             let target = gate.version_allocation_high_water_mark();

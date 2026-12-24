@@ -35,7 +35,7 @@ pub struct RepoCore {
     pub(crate) truncation_pins: Arc<crate::tx::drain::truncation_pin::TruncationPin>,
     /// `Weak` of the shell's repo-liveness token (dead on background clones);
     /// the drainer loop exits once no foreground clone holds the strong ref.
-    pub(crate) live_weak: Weak<()>,
+    pub(crate) live_weak: Weak<LiveToken>,
     /// Read-side view of the shell's rename fence (same `Arc`s as the shell's).
     pub(crate) rename_fence: RenameFenceView,
     /// F-28 Step 4 (#831): cached per-repo reverse-FK map (parent table name
@@ -77,6 +77,10 @@ pub struct RepoCore {
     pub background_drainer_disabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Held strongly by foreground repo clones only. Dropping the last one closes
+/// the channel, which wakes the background drain to exit.
+pub type LiveToken = tokio::sync::watch::Sender<()>;
+
 /// The shell-owned shared state a new [`RepoCore`] is assembled from.
 pub struct RepoCoreInit {
     pub name: String,
@@ -84,7 +88,7 @@ pub struct RepoCoreInit {
     pub catalog: TableCatalog,
     pub durability_handle: DurabilityHandle,
     pub horizon: TxHorizon,
-    pub live_weak: Weak<()>,
+    pub live_weak: Weak<LiveToken>,
     pub rename_fence: RenameFenceView,
     pub wal_segment_bytes: u64,
 }

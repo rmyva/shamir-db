@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 use super::http::exchange;
 use super::prepared::RestPreparedRequest;
 use super::trust::pinned_connector;
-use crate::client::api::codec::decode_db_response;
+use crate::client::api::codec::decode_reply_of_any_version;
 use crate::client::api::request::execute_slot_check::check_batch_reply_slots;
 use crate::client::api::{encode_request_into, validate_records_for_ops};
 use crate::client::transport::{build_connector, WssTrust};
@@ -105,9 +105,12 @@ fn exchange_error(error: ClientError, sent: bool, outcome: LostOutcome) -> Clien
 
 /// An unreadable reply to a sent request leaves its effect unknown.
 fn decode_reply(body: &[u8], outcome: LostOutcome) -> Result<DbResponse, ClientError> {
-    let response = decode_db_response(body).map_err(|error| ClientError::RestOutcomeUnknown {
-        detail: error.to_string(),
-        outcome,
+    let response = decode_reply_of_any_version(body).map_err(|error| match error {
+        refusal @ ClientError::Db { .. } => refusal,
+        error => ClientError::RestOutcomeUnknown {
+            detail: error.to_string(),
+            outcome,
+        },
     })?;
     crate::visibility::map_response(response)
 }

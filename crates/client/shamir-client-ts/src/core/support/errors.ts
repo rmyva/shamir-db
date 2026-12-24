@@ -264,7 +264,7 @@ export function faultCodeClientAction(code: string): FaultClientAction | undefin
  * `read_only_replica`). This is the single canonical classification consumed by
  * both the ws-client and (mirrored in Rust) the node binding.
  *
- * - `timeout` / `lock_timeout` — the op exceeded its time / lock budget.
+ * - `lock_timeout` — the op exceeded its lock budget.
  * - `tx_conflict` — MVCC/SSI write-conflict; retry the transaction.
  * - `read_only_replica` — the write hit a read-only node; retry against the
  *   leader (a redirect, semantically retryable).
@@ -530,7 +530,8 @@ export function isOutcomeUnknown(error: unknown): boolean {
   const shaped = error as { unknownOutcome?: unknown; transaction?: { status?: unknown } };
   if (typeof shaped.unknownOutcome === 'boolean') return shaped.unknownOutcome;
   if (shaped.transaction !== undefined) return shaped.transaction.status === 'indeterminate';
-  return error instanceof ShamirDbError && UNKNOWN_OUTCOME_CODES.has(error.code);
+  return error instanceof ShamirDbError
+    && (UNKNOWN_OUTCOME_CODES.has(error.code) || error.code.startsWith('unknown_fault('));
 }
 
 /**
@@ -539,10 +540,13 @@ export function isOutcomeUnknown(error: unknown): boolean {
  */
 export class LoginRefusedError extends Error {
   readonly code = 'login_refused';
+  /** `true` before the challenge: nothing derived from the password was sent. */
+  readonly retryable: boolean;
   constructor(stage = 'before the challenge') {
     super(`login refused ${stage}: the server closed the connection. It throttles logins `
-      + '(10 per second per address range), locks out repeated failures and keeps at most 16 sessions per account');
+      + 'by rate, locks out repeated failures and limits the sessions of an account');
     this.name = 'LoginRefusedError';
+    this.retryable = stage === 'before the challenge';
     Object.setPrototypeOf(this, LoginRefusedError.prototype);
   }
 }

@@ -5,6 +5,7 @@ use std::rc::Rc;
 use futures::StreamExt;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
+use shamir_query_builder::select;
 use shamir_query_builder::val::NavStepInput;
 use shamir_query_builder::write::{doc, insert};
 use shamir_query_builder::Query;
@@ -25,7 +26,6 @@ use crate::query::read::{QueryRecord, QueryResult};
 use crate::query::TableRef;
 use crate::repo::repo_types::BoxRepoFactory;
 use crate::repo::RepoInstance;
-use crate::table::record_cow::RecordCow;
 use crate::table::{TableConfig, TableManager};
 use crate::tx::RepoCore;
 
@@ -331,23 +331,15 @@ async fn select_nested_batch_and_foreach_have_exact_composed_totals() {
     }
 }
 
-// Raw aggregate input pays 56 + encoded bytes and receives no output credit.
+// A group pays 56 + its key, once, and receives no output credit.
 #[tokio::test]
-async fn grouped_raw_input_stops_before_aggregate_materialization() {
+async fn a_group_stops_the_scan_when_its_key_passes_the_budget() {
     let resolver = setup().await;
     let wire_scope = test_repo_scope(&resolver.0, "main").await;
     add_second_row(&resolver).await;
     let dict = interned_scope(&resolver).await;
-    let table = resolver.0.get_table("rows").await.unwrap();
-    let stream = table.list_stream(16);
-    futures::pin_mut!(stream);
-    let batch = stream.next().await.unwrap().unwrap();
-    assert_eq!(batch.len(), 2);
-    let raw_len = match &batch[0].1 {
-        RecordCow::Borrowed(bytes) => bytes.len(),
-        RecordCow::Owned(value) => value.to_bytes().unwrap().len(),
-    };
-    let expected = 56 + raw_len as u64;
+    // 56 + key "pad" length 3 + its value: String 24 + 10_240.
+    let expected = 56u64 + 3 + (24 + 10_240);
     // The scoped Query is created BEFORE order/group field resolution: the
     // fluent field ops lower textual paths against the scope bound at
     // construction, so an unscoped query would record a dictionary refusal
@@ -369,6 +361,102 @@ async fn grouped_raw_input_stops_before_aggregate_materialization() {
         },
     );
     assert_eq!(scope.bytes(), expected);
+}
+
+/// `count` rows of 1 KiB in a fresh table, with `pad` equal or distinct.
+async fn pads(count: usize, distinct: bool) -> Resolver {
+    let resolver = Resolver(
+        RepoInstance::from_factory(
+            "main".into(),
+            BoxRepoFactory::in_memory(),
+            vec![TableConfig::new("rows")],
+        )
+        .await
+        .unwrap(),
+    );
+    let wire_scope = test_repo_scope(&resolver.0, "main").await;
+    let scope = interned_scope(&resolver).await;
+    let mut seed = Batch::new();
+    let rows = (0..count).map(|i| {
+        let tail = if distinct { i } else { 0 };
+        doc()
+            .set("pad", format!("{}{tail:04}", "x".repeat(1020)))
+            .unwrap()
+    });
+    seed.try_insert("seed", insert("rows").rows(rows), scope.as_ref())
+        .unwrap();
+    seed.scopes([wire_scope]);
+    let request = seed.build();
+    let exec = ExecScope::root(&request.limits).with_scopes(request.scopes.clone());
+    run(&request, &resolver, &exec).await.unwrap();
+    resolver
+}
+
+/// The bytes a read of `resolver` takes under a 16 KiB cap, or its refusal.
+async fn bytes_of(resolver: &Resolver, query: Query) -> Result<u64, BatchError> {
+    let wire_scope = test_repo_scope(&resolver.0, "main").await;
+    let dict = interned_scope(resolver).await;
+    let request = request(query, 16 * 1024, &dict, wire_scope);
+    let scope =
+        ExecScope::root_with_result_size(&request.limits, true).with_scopes(request.scopes.clone());
+    run(&request, resolver, &scope).await?;
+    Ok(scope.bytes())
+}
+
+// Each of these retained or charged every matching row before and was refused
+// at 8 rows and at 200.
+#[tokio::test]
+async fn aggregates_and_top_k_are_charged_for_what_they_hold() {
+    let few = pads(40, false).await;
+    let many = pads(200, false).await;
+    let dict = interned_scope(&few).await;
+    let many_dict = interned_scope(&many).await;
+    let count = |dict: &Rc<dyn FieldResolver>| {
+        let item = select::agg_fn(&**dict, "count", "pad", 0).unwrap();
+        Query::from("rows").with_scope(dict.clone()).select([item])
+    };
+    for (name, small, large) in [
+        ("count", count(&dict), count(&many_dict)),
+        (
+            "group by",
+            Query::from("rows").with_scope(dict.clone()).group_by("pad"),
+            Query::from("rows")
+                .with_scope(many_dict.clone())
+                .group_by("pad"),
+        ),
+        (
+            "top-k",
+            Query::from("rows")
+                .with_scope(dict.clone())
+                .order_by_asc("pad")
+                .limit(2),
+            Query::from("rows")
+                .with_scope(many_dict.clone())
+                .order_by_asc("pad")
+                .limit(2),
+        ),
+    ] {
+        let small = bytes_of(&few, small).await.unwrap();
+        let large = bytes_of(&many, large).await.unwrap();
+        assert_eq!(small, large, "{name}: the charge follows the answer");
+    }
+}
+
+// What grows with the values stays charged.
+#[tokio::test]
+async fn an_aggregate_over_distinct_values_is_still_refused() {
+    let resolver = pads(40, true).await;
+    let dict = interned_scope(&resolver).await;
+    let query = Query::from("rows")
+        .with_scope(dict.clone())
+        .select([select::agg_fn(&*dict, "count_distinct", "pad", 0).unwrap()]);
+    assert!(matches!(
+        bytes_of(&resolver, query).await,
+        Err(BatchError::LimitExceeded {
+            kind: LimitKind::ResultBytes,
+            ..
+        })
+    ));
 }
 
 // Raw input and discarded projections remain charged, but cannot erase

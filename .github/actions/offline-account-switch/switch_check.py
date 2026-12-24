@@ -207,10 +207,10 @@ class Fixture:
         """One batch command of the administrative shell, run by the runner.
 
         Every command logs in. The server limits logins of one address and
-        answers a limited one like a failed one, so that one is tried again."""
+        refuses a limited one without a reason, so that one is tried again."""
         for _ in range(5):
             done = self.shell_once(home, command, stdin)
-            if '"code":"authentication_failed"' not in done.stdout:
+            if '"code":"login_refused"' not in done.stdout:
                 break
             time.sleep(3)
         if done.returncode != expect:

@@ -260,7 +260,7 @@ where
         // FG-6 convention: a `Big` equals a `Str` iff the string parses to
         // the exact same integer.
         (Value::Big(x), Value::Str(y)) | (Value::Str(y), Value::Big(x)) => {
-            y.parse::<BigInt>().map(|v| v == *x).unwrap_or(false)
+            !y.contains('_') && y.parse::<BigInt>().map(|v| v == *x).unwrap_or(false)
         }
         _ => false,
     }

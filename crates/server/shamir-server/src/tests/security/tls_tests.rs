@@ -57,3 +57,16 @@ fn alts_include_listener_ips() {
     ]);
     assert_eq!(alts, vec!["localhost", "127.0.0.1", "10.0.0.5"]);
 }
+
+/// A certificate that cannot be written takes the new key with it: a lone key
+/// would refuse every later start.
+#[test]
+fn a_failed_certificate_leaves_no_key() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = TempDir::new().unwrap();
+    let key = dir.path().join("key.pem");
+    // The parent exists, the name does not fit a file name.
+    let cert = dir.path().join("c".repeat(300));
+    assert!(load_or_generate(&cert, &key, vec!["localhost".into()]).is_err());
+    assert!(!key.exists());
+}

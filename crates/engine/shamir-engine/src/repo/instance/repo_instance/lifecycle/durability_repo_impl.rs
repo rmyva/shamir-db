@@ -95,6 +95,10 @@ impl RepoInstance {
         instance.recover_v2_inflight_admitted(&permit).await?;
         instance.core.write_domain().allow_count_probe();
         drop(permit);
+        // A journal with history is cut even if nothing is written again.
+        if instance.tx_gate().await?.last_committed() > 0 {
+            instance.drainer();
+        }
         Ok(instance)
     }
 

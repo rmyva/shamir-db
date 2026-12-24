@@ -430,16 +430,18 @@ fn fixture_config(data_dir: &TempDir) -> Config {
 }
 
 fn tofu_options(addr: std::net::SocketAddr, password: &Zeroizing<Vec<u8>>) -> ConnectOptions {
-    ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: ADMIN.to_string(),
-        password: password.clone(),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: Some(BOOT_BOUND),
-        handshake_timeout: Some(BOOT_BOUND),
-        request_timeout: Some(SHELL_BOUND),
+    {
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            ADMIN.to_string(),
+            password.clone(),
+        );
+        new_options.accept_new_host = true;
+        new_options.connect_timeout = Some(BOOT_BOUND);
+        new_options.handshake_timeout = Some(BOOT_BOUND);
+        new_options.request_timeout = Some(SHELL_BOUND);
+        new_options
     }
 }
 

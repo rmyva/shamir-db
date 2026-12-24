@@ -27,6 +27,9 @@ on:
     branches: [fix/windows-flush-stall]
     paths: [".github/workflows/flake-loop.yml"]
 
+permissions:
+  contents: read
+
 jobs:
   flake-loop:
     strategy:

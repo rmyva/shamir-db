@@ -68,16 +68,17 @@ fn factory(pins: shamir_server::config::UpstreamPins) -> ReplSourceFactory {
 
 /// A raw Pull client used only to observe the leader's event bytes.
 async fn pull_client(addr: SocketAddr) -> Client {
-    let opts = ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: child::REPLICATOR.to_string(),
-        password: Zeroizing::new(child::REPLICATOR_PW.as_bytes().to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: Some(Duration::from_secs(15)),
-        handshake_timeout: None,
-        request_timeout: Some(Duration::from_secs(35)),
+    let opts = {
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            child::REPLICATOR.to_string(),
+            Zeroizing::new(child::REPLICATOR_PW.as_bytes().to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options.connect_timeout = Some(Duration::from_secs(15));
+        new_options.request_timeout = Some(Duration::from_secs(35));
+        new_options
     };
     let mut last = None;
     for attempt in 1..=DIAL_ATTEMPTS {

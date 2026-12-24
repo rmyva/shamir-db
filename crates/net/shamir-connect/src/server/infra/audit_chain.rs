@@ -629,6 +629,8 @@ pub struct AuditChainWriter {
     /// Monotonic — never cleared — and atomic only, so it adds no lock and no
     /// ordering constraint.
     append_failed: std::sync::atomic::AtomicBool,
+    /// Events [`Self::append`] refused or failed to persist since the start.
+    lost_events: std::sync::atomic::AtomicU64,
 }
 
 impl AuditChainWriter {
@@ -641,6 +643,7 @@ impl AuditChainWriter {
             chain: Arc::new(chain),
             appender,
             append_failed: std::sync::atomic::AtomicBool::new(false),
+            lost_events: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -652,6 +655,7 @@ impl AuditChainWriter {
             chain,
             appender,
             append_failed: std::sync::atomic::AtomicBool::new(false),
+            lost_events: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -661,6 +665,12 @@ impl AuditChainWriter {
     /// of the internal `Arc`.
     pub fn chain(&self) -> Arc<AuditChain> {
         Arc::clone(&self.chain)
+    }
+
+    /// Events this writer refused or failed to persist since it was created.
+    /// Work continues without them, so an operator has to be told.
+    pub fn lost_events(&self) -> u64 {
+        self.lost_events.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Append + appender.append + appender.checkpoint (every 1000 entries).
@@ -679,6 +689,35 @@ impl AuditChainWriter {
         ip_subnet: impl Into<String>,
         session_id_prefix: [u8; 8],
         result: impl Into<String>,
+        details_canonical_msgpack: Vec<u8>,
+        ts_ns: u64,
+    ) -> Result<AuditEntry, AuditError> {
+        let appended = self.append_or_latch(
+            event.into(),
+            transport.into(),
+            user.into(),
+            ip_subnet.into(),
+            session_id_prefix,
+            result.into(),
+            details_canonical_msgpack,
+            ts_ns,
+        );
+        if appended.is_err() {
+            self.lost_events
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        appended
+    }
+
+    #[allow(clippy::too_many_arguments)] // the fields of one audit record
+    fn append_or_latch(
+        &self,
+        event: String,
+        transport: String,
+        user: String,
+        ip_subnet: String,
+        session_id_prefix: [u8; 8],
+        result: String,
         details_canonical_msgpack: Vec<u8>,
         ts_ns: u64,
     ) -> Result<AuditEntry, AuditError> {

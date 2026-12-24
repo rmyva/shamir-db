@@ -3,8 +3,9 @@
 
 use super::helpers::{count_history_entries, make_gate, make_mvcc, make_mvcc_with_gate};
 use crate::completion_tracker::State;
+use crate::mvcc_store::{MvccStore, Retention};
 use bytes::Bytes;
-use shamir_storage::types::RecordKey;
+use shamir_storage::types::{KvOp, RecordKey};
 
 #[tokio::test]
 async fn gc_below_removes_old_versions_keeps_anchor() {
@@ -385,4 +386,143 @@ async fn c1_vacuum_keeps_tombstone_current() {
         Bytes::new(),
         "C1: delete tombstone must survive vacuum"
     );
+}
+
+// ================================================================
+// Rows written by commits: noted, then swept by the background task.
+// ================================================================
+
+/// One commit of `rows`; `None` deletes. History is written, not yet durable.
+async fn commit_rows(mvcc: &MvccStore, rows: &[(&'static str, Option<&'static str>)]) -> u64 {
+    let ops = rows
+        .iter()
+        .map(|(key, value)| match value {
+            Some(value) => KvOp::Set(RecordKey::from(Bytes::from(*key)), Bytes::from(*value)),
+            None => KvOp::Remove(RecordKey::from(Bytes::from(*key))),
+        })
+        .collect();
+    let guard = mvcc.gate.assign_next_version_guarded();
+    let version = guard.version();
+    mvcc.apply_committed_ops(ops, version).await.unwrap();
+    guard.commit();
+    version
+}
+
+/// Everything the background task does with the rows that are due.
+async fn sweep(mvcc: &MvccStore) {
+    for row in mvcc.take_superseded() {
+        mvcc.vacuum_superseded(row).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_leaves_the_current_version_of_updated_and_deleted_rows() {
+    let mvcc = make_mvcc();
+    mvcc.set_test_now(1);
+    commit_rows(&mvcc, &[("a", Some("a1")), ("b", Some("b1"))]).await;
+    commit_rows(&mvcc, &[("a", Some("a2"))]).await;
+    let last = commit_rows(&mvcc, &[("a", Some("a3")), ("b", None)]).await;
+    for version in 1..=last {
+        mvcc.gate.mark_durable(version);
+    }
+    assert_eq!(count_history_entries(&mvcc).await, 5);
+
+    sweep(&mvcc).await;
+    assert_eq!(count_history_entries(&mvcc).await, 5, "not due yet");
+
+    mvcc.set_test_now(40_000);
+    sweep(&mvcc).await;
+    assert_eq!(count_history_entries(&mvcc).await, 1, "`b` is forgotten");
+    let current = mvcc.get_current_bytes(b"a").await.unwrap();
+    assert_eq!(current, Some(Bytes::from("a3")));
+    assert_eq!(mvcc.get_current_bytes(b"b").await.unwrap(), None);
+    assert!(mvcc.superseded.is_empty(), "nothing is left to look at");
+}
+
+#[tokio::test]
+async fn a_sweep_waits_until_the_new_version_is_durable() {
+    let mvcc = make_mvcc();
+    mvcc.set_test_now(1);
+    let first = commit_rows(&mvcc, &[("a", Some("a1"))]).await;
+    mvcc.gate.mark_durable(first);
+    let second = commit_rows(&mvcc, &[("a", Some("a2"))]).await;
+
+    mvcc.set_test_now(40_000);
+    sweep(&mvcc).await;
+    assert_eq!(count_history_entries(&mvcc).await, 2);
+
+    mvcc.gate.mark_durable(second);
+    mvcc.set_test_now(80_000);
+    sweep(&mvcc).await;
+    assert_eq!(count_history_entries(&mvcc).await, 1);
+}
+
+#[tokio::test]
+async fn a_sweep_keeps_what_a_snapshot_reads_until_it_closes() {
+    let mvcc = make_mvcc();
+    mvcc.set_test_now(1);
+    let first = commit_rows(&mvcc, &[("a", Some("a1"))]).await;
+    let snapshot = mvcc.gate.open_snapshot().await;
+    let second = commit_rows(&mvcc, &[("a", None)]).await;
+    mvcc.gate.mark_durable(first);
+    mvcc.gate.mark_durable(second);
+
+    mvcc.set_test_now(40_000);
+    sweep(&mvcc).await;
+    let seen = mvcc.get_at(b"a", first).await.unwrap();
+    assert_eq!(seen, Some(Bytes::from("a1")));
+
+    // The row is never written again: the sweep itself has to come back.
+    drop(snapshot);
+    mvcc.set_test_now(80_000);
+    sweep(&mvcc).await;
+    assert_eq!(count_history_entries(&mvcc).await, 0);
+}
+
+#[tokio::test]
+async fn a_sweep_obeys_the_count_and_the_age_of_the_retention() {
+    let by_count = make_mvcc();
+    let by_age = make_mvcc();
+    let keep = |max_count, max_age_secs| Retention {
+        max_age_secs,
+        max_count,
+        min_count: None,
+    };
+    by_count.set_retention(keep(Some(2), None)).unwrap();
+    by_age.set_retention(keep(None, Some(100))).unwrap();
+    for mvcc in [&by_count, &by_age] {
+        mvcc.set_test_now(1);
+        for value in ["1", "2", "3", "4"] {
+            // Two rows share each commit, and with it the commit time.
+            let version = commit_rows(mvcc, &[("a", Some(value)), ("b", Some(value))]).await;
+            mvcc.gate.mark_durable(version);
+        }
+        mvcc.set_test_now(40_000);
+        sweep(mvcc).await;
+    }
+    let kept = by_count.history_of(b"a").await.unwrap().len();
+    assert_eq!(kept, 2, "the current version and one before it");
+    assert_eq!(count_history_entries(&by_age).await, 8, "all are young");
+
+    by_age.set_test_now(200_000);
+    sweep(&by_age).await;
+    assert_eq!(
+        count_history_entries(&by_age).await,
+        2,
+        "both rows are swept"
+    );
+}
+
+#[tokio::test]
+async fn a_table_that_keeps_its_history_is_not_swept() {
+    let mvcc = make_mvcc();
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    mvcc.set_test_now(1);
+    for value in ["1", "2", "3"] {
+        let version = commit_rows(&mvcc, &[("a", Some(value))]).await;
+        mvcc.gate.mark_durable(version);
+    }
+    mvcc.set_test_now(40_000);
+    sweep(&mvcc).await;
+    assert_eq!(count_history_entries(&mvcc).await, 3);
 }

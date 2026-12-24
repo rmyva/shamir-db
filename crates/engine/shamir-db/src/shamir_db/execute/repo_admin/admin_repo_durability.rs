@@ -66,6 +66,10 @@ fn repo_durability_from_override(over: &DurabilityOverride) -> RepoDurability {
         replication_serve: over
             .replication_serve
             .map(|v| Some(repo_replication_serve(v))),
+        changelog_retention_max_age_secs: over
+            .changelog_retention_max_age_secs
+            .map(|nz| Some(nz.get())),
+        changelog_retention_max_bytes: over.changelog_retention_max_bytes.map(|nz| Some(nz.get())),
     }
 }
 
@@ -75,6 +79,8 @@ fn repo_durability_from_policy(policy: &DurabilityPolicy) -> RepoDurability {
         wal_retention_max_bytes: Some(Some(policy.wal_retention_max_bytes())),
         on_wal_retention_exceeded: Some(Some(repo_retention(policy.on_wal_retention_exceeded()))),
         replication_serve: Some(Some(repo_replication_serve(policy.replication_serve()))),
+        changelog_retention_max_age_secs: Some(Some(policy.changelog_retention_max_age_secs())),
+        changelog_retention_max_bytes: Some(Some(policy.changelog_retention_max_bytes())),
     }
 }
 

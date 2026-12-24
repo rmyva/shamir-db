@@ -365,6 +365,11 @@ test('the TypeScript error names are the same classes', () => {
   assert.ok(new wrapper.ConnectTimeoutError('connect', 'late') instanceof wrapper.ShamirTimeoutError);
 });
 
+test('only a login refused before the challenge is retryable', () => {
+  assert.equal(new wrapper.LoginRefusedError('before the challenge').retryable, true);
+  assert.equal(new wrapper.LoginRefusedError('after the proof').retryable, false);
+});
+
 test('reasons of the Rust client become the errors TypeScript throws', async () => {
   const cases = [
     ['handshake: ', 'login refused ', 'before the challenge', wrapper.LoginRefusedError, 'login_refused'],
@@ -390,6 +395,12 @@ test('reasons of the Rust client become the errors TypeScript throws', async () 
       nativeFailure = prefix + words + rest;
       await assert.rejects(() => new wrapper.ShamirClient().ping(), error =>
         error instanceof type && error.code === code && !wrapper.isOutcomeUnknown(error), nativeFailure);
+    }
+    // The Rust client appends the cause to the stage.
+    for (const [stage, retryable] of [['before the challenge', true], ['after the proof', false]]) {
+      nativeFailure = `handshake: login refused ${stage}: login refused: the server closed the connection`;
+      await assert.rejects(() => new wrapper.ShamirClient().ping(), error =>
+        error instanceof wrapper.LoginRefusedError && error.retryable === retryable, nativeFailure);
     }
   } finally {
     nativeFailure = undefined;
@@ -556,4 +567,16 @@ test('a transient REST status that may follow a forwarded write is not retryable
   assert.ok(new wrapper.RestHttpError(503).retryable);
   const proxied = new wrapper.RestHttpError(503, true);
   assert.ok(!proxied.retryable && wrapper.isOutcomeUnknown(proxied));
+});
+
+// The native side sends a code of a newer server as `{14: {0: N}}`.
+test('a fault code of a newer server keeps its number', async () => {
+  const [, hex, code] = fs.readFileSync(path.join(__dirname,
+    '../../../../../docs/guide-docs/client-server-protocol-spec/future-replies.txt'), 'utf8')
+    .split(/\r?\n/).find((line) => line.startsWith('unknown_code\t')).split('\t');
+  assert.ok(hex);
+  response = errorBuf(112);
+  await assert.rejects(() => new wrapper.ShamirClient().repl(Buffer.alloc(0)), (error) =>
+    error instanceof wrapper.ShamirDbError && error.code === code
+    && !error.retryable && wrapper.isOutcomeUnknown(error));
 });

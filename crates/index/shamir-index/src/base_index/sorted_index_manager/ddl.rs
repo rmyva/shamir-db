@@ -735,11 +735,10 @@ impl super::inner::SortedIndexManager {
             // old_id), `find_by_name_interned(old_id).is_none()` short-
             // circuits and we skip straight to the (idempotent) rekey.
             if self.find_by_name_interned(old_id).is_some() {
-                // rename_definition carries the in-memory mutation epoch and
-                // persists; if the def raced away between the check and the
-                // call (only under a violated write-barrier contract), treat
-                // its Err as non-fatal and let the rekey run regardless.
-                let _ = self.rename_definition(old_id, new_id).await;
+                // Its error must stop the recovery: with the definition still
+                // under old_id on disk, moved entries and a cleared tombstone
+                // would leave an index that is Ready and empty.
+                self.rename_definition(old_id, new_id).await?;
             }
             // Always run the rekey (idempotent). Covers both the "rekey never
             // ran" and "rekey ran partially" cases.

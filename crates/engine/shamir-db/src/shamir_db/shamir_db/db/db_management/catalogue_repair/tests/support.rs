@@ -1,5 +1,5 @@
+use crate::wait_released::wait_released;
 use std::path::Path;
-use std::time::Duration;
 
 use shamir_types::types::record_id::RecordId;
 
@@ -13,24 +13,13 @@ pub(super) fn config(root: &Path) -> SystemStoreConfig {
     SystemStoreConfig::Fjall(root.join("system"))
 }
 
-/// Retries while a dropped instance still holds a fjall file lock.
+/// Opens once no dropped instance holds a store lock.
 pub(super) async fn try_open(root: &Path, hold_orphans: bool) -> DbResult<ShamirDb> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        let opened = if hold_orphans {
-            ShamirDb::init_holding_orphans(config(root), Default::default()).await
-        } else {
-            ShamirDb::init(config(root)).await
-        };
-        match opened {
-            Err(error)
-                if error.to_string().contains("Locked")
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            opened => return opened,
-        }
+    wait_released(&root.join("system")).await;
+    if hold_orphans {
+        ShamirDb::init_holding_orphans(config(root), Default::default()).await
+    } else {
+        ShamirDb::init(config(root)).await
     }
 }
 

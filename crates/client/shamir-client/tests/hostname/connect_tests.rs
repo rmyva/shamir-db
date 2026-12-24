@@ -65,16 +65,17 @@ async fn rv_client_node_8fb7d9bf_connect_entry_reaches_tcp_via_hostname() {
         .expect("localhost must resolve");
     assert_eq!(addr.port(), port);
 
-    let opts = ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: "host-probe".into(),
-        password: Zeroizing::new(b"unused".to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: Some(Duration::from_secs(5)),
-        handshake_timeout: Some(Duration::from_secs(5)),
-        request_timeout: None,
+    let opts = {
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            "host-probe".into(),
+            Zeroizing::new(b"unused".to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options.connect_timeout = Some(Duration::from_secs(5));
+        new_options.handshake_timeout = Some(Duration::from_secs(5));
+        new_options
     };
     match Client::connect(opts).await {
         Err(
@@ -110,17 +111,19 @@ async fn rv_client_node_8fb7d9bf_connect_host_reaches_local_listener() {
         std::future::pending::<()>().await;
     });
 
-    let opts = ConnectOptions {
-        // Overwritten by connect_host from host:port — never used.
-        addr: "0.0.0.0:0".parse().expect("placeholder addr"),
-        server_name: "localhost".into(),
-        username: "host-probe".into(),
-        password: Zeroizing::new(b"unused".to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: Some(Duration::from_secs(2)),
-        handshake_timeout: Some(Duration::from_secs(2)),
-        request_timeout: None,
+    let opts = {
+        let mut new_options = ConnectOptions::new(
+            "0.0.0.0:0".parse().expect("placeholder addr"),
+            "localhost".into(),
+            "host-probe".into(),
+            Zeroizing::new(b"unused".to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options.connect_timeout = Some(Duration::from_secs(2));
+        // Covers all addresses: Windows needs about 2 s to report that `::1`
+        // refused, and only then is 127.0.0.1 dialled.
+        new_options.handshake_timeout = Some(Duration::from_secs(8));
+        new_options
     };
     let raced = tokio::time::timeout(
         Duration::from_secs(30),

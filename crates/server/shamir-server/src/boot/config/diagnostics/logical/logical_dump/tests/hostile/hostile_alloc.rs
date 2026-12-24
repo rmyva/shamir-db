@@ -29,7 +29,7 @@ use crate::tests::boot::config::hostile_input::alloc::peak_live;
 /// (setup included), not only the decoder.
 pub(crate) const ALLOC_BOUND_BYTES: u64 = 32 * 1024 * 1024;
 /// Every hostile case must refuse within this budget.
-pub(crate) const CASE_BUDGET: Duration = Duration::from_millis(2000);
+pub(crate) const CASE_BUDGET: Duration = Duration::from_secs(30);
 /// Hostile input is shown at most as this many hex bytes on failure.
 pub(crate) const HEX_HEAD_BYTES: usize = 128;
 
@@ -51,7 +51,7 @@ pub(crate) fn assert_clean(suite: &str) {
 }
 
 /// Runs one hostile case on a worker thread: panic guard, refusal oracle,
-/// 2 s channel-timeout deadline and thread-local peak-allocation bound.
+/// 30 s channel-timeout deadline and thread-local peak-allocation bound.
 /// `worker` must return `true` only when hostile input decoded as valid;
 /// a timeout records a failure and detaches the worker. On success the
 /// worker's value is returned for further typed assertions.

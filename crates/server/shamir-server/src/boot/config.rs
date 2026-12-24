@@ -72,6 +72,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use shamir_connect::common::types::limits::{KDF_MAX_MEMORY_KB, KDF_MAX_PARALLEL, KDF_MAX_TIME};
 use shamir_query_types::batch::BatchLimits;
 
 pub use shamir_sync::config_error::ConfigError;
@@ -85,8 +86,10 @@ mod backup_schedule;
 #[cfg(test)]
 #[path = "config/tests/backup_schedule_tests.rs"]
 mod backup_schedule_tests;
+mod check;
 pub mod diagnostics;
 mod limits;
+mod sections;
 #[cfg(test)]
 mod tests;
 
@@ -94,7 +97,12 @@ pub use backup_schedule::{
     BackupRetentionConfig, BackupScheduleConfig, DailyWindow, ResolvedSchedule,
 };
 
-pub use limits::{CursorLimitsConfig, QueryLimitsConfig, ReadCacheConfig, TxLimitsConfig};
+#[cfg(test)]
+pub(crate) use limits::resolve_worker_threads;
+pub use limits::{
+    worker_threads, CursorLimitsConfig, QueryLimitsConfig, ReadCacheConfig, TxLimitsConfig,
+    WORKER_THREADS_ENV,
+};
 
 /// Top-level configuration as loaded from the `.ktav` file.
 ///
@@ -105,36 +113,46 @@ pub struct Config {
     /// Root directory for durable state (server_meta, user_directory,
     /// audit log, fjall databases).
     pub data_dir: PathBuf,
-    /// Server-default WAL policy; retention enforcement is planned for PR2.
+    /// Server-default WAL policy.
     #[serde(default)]
+    #[serde(deserialize_with = "sections::durability")]
     pub durability: DurabilityConfig,
     #[serde(default)]
+    #[serde(deserialize_with = "sections::transactions")]
     pub transactions: TransactionsConfig,
     /// Ceiling on the memory of all read caches together.
     #[serde(default)]
+    #[serde(deserialize_with = "sections::read_cache")]
     pub read_cache: ReadCacheConfig,
     /// Tracing / logging configuration.
     #[serde(default)]
+    #[serde(deserialize_with = "sections::logging")]
     pub logging: LoggingConfig,
     /// Default KDF parameters applied to every listener that does not
     /// override them.
+    #[serde(deserialize_with = "sections::kdf_defaults")]
     pub kdf_defaults: KdfConfig,
     /// Server-wide cap on concurrent Argon2id derivations (spec §8 = 64).
     #[serde(default = "default_argon2_max")]
     pub argon2_concurrent_max: u32,
     /// One entry per network endpoint the server should expose.
+    #[serde(deserialize_with = "sections::listeners")]
     pub listeners: Vec<ListenerConfig>,
     /// TLS material for the TLS-bearing listeners.
+    #[serde(deserialize_with = "sections::tls")]
     pub tls: TlsConfig,
     /// Connection / per-request security knobs.
     #[serde(default)]
+    #[serde(deserialize_with = "sections::security")]
     pub security: SecurityConfig,
     /// Audit log knobs (rotation, retention).
     #[serde(default)]
+    #[serde(deserialize_with = "sections::audit")]
     pub audit: AuditConfig,
     /// Observability HTTP server (`/healthz` etc.). Empty block = bind
     /// to default loopback `127.0.0.1:9090`. Set `addr = ""` to disable.
     #[serde(default)]
+    #[serde(deserialize_with = "sections::observability")]
     pub observability: ObservabilityConfig,
     /// Optional follower-replication settings. When the whole `replication`
     /// block is omitted the field is `None` — the `SubscriptionSupervisor`
@@ -143,8 +161,10 @@ pub struct Config {
     /// replicator credentials are configured. Omitting the block MUST NOT
     /// break existing configs (that is why the field is optional).
     #[serde(default)]
+    #[serde(deserialize_with = "sections::replication")]
     pub replication: Option<ReplicationConfig>,
     #[serde(default)]
+    #[serde(deserialize_with = "sections::backup")]
     pub backup: Option<BackupScheduleConfig>,
 }
 
@@ -152,6 +172,7 @@ pub use crate::replication::{ReplicationConfig, UpstreamPins};
 
 /// Observability HTTP server (`/healthz`, `/readyz`, `/metrics`, `/info`).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservabilityConfig {
     /// Bind address. Default `127.0.0.1:9090`. Empty string disables
     /// the server entirely (no port bound, no metrics endpoint, no
@@ -185,6 +206,7 @@ fn default_observability_addr() -> String {
 
 /// Audit log file management.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditConfig {
     /// Max size of the active audit log file before it is
     /// rotated. `0` disables rotation. Default 100 MB.
@@ -221,17 +243,21 @@ pub struct SecurityConfig {
     /// it within ~50 ms; the default 5 s is comfortably above network
     /// jitter while still cutting attackers off quickly.
     #[serde(default)]
+    #[serde(deserialize_with = "sections::connection")]
     pub connection: ConnectionSecurity,
     /// Hard caps on per-batch resources. Applied as a max — the client's
     /// `BatchRequest.limits` may shrink them, but cannot exceed.
     #[serde(default)]
+    #[serde(deserialize_with = "sections::query_limits")]
     pub query_limits: QueryLimitsConfig,
     /// Hard cap on per-interactive-tx staged bytes.
     #[serde(default)]
+    #[serde(deserialize_with = "sections::tx")]
     pub tx: TxLimitsConfig,
     /// FG-5b — hard caps on server-side result cursors (per-session count,
     /// idle-timeout eviction).
     #[serde(default)]
+    #[serde(deserialize_with = "sections::cursors")]
     pub cursors: CursorLimitsConfig,
     /// Per-subnet `auth_init` rate limit (token-bucket, spec §8).
     /// Each `/24` IPv4 or `/64` IPv6 subnet gets this many tokens per
@@ -262,6 +288,7 @@ pub struct SecurityConfig {
     /// default; TLS is mandatory (the listener always serves the shared
     /// `tls` material over TLS 1.3 with no plaintext mode and no login route).
     #[serde(default)]
+    #[serde(deserialize_with = "sections::rest_listener")]
     pub rest_listener: Option<RestListenerConfig>,
 }
 
@@ -307,6 +334,7 @@ impl Default for SecurityConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectionSecurity {
     /// Slow-loris timeout for `auth_init` in milliseconds. Default 5000.
     ///
@@ -359,6 +387,7 @@ fn default_max_active_connections_per_ip() -> usize {
 /// `argon2_version` is the raw protocol byte — `0x13` is the only
 /// value the spec permits today.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct KdfConfig {
     /// Memory cost in KiB. Spec §3.7.2 floor = 19_456 (RFC 9106 minimum).
     pub memory_kb: u32,
@@ -388,6 +417,7 @@ pub struct ListenerConfig {
     /// Per-listener override of the default KDF parameters. Used to give
     /// browser endpoints a softer floor (cf. `docs/dev-artifacts/roadmap/BROWSER_WASM_PLAN.md`).
     #[serde(default)]
+    #[serde(deserialize_with = "sections::kdf_override")]
     pub kdf_override: Option<KdfConfig>,
     /// Origin header allowlist. REQUIRED for browser endpoints (`ws` +
     /// `tls_no_export`); ignored otherwise.
@@ -460,6 +490,7 @@ pub enum ProfileKind {
 /// exist on first start, the server generates a self-signed pair and
 /// writes them (handled by the boot path, not this module).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Path to the X.509 server certificate (PEM).
     pub cert_path: PathBuf,
@@ -492,7 +523,14 @@ impl Config {
         // io::Error in some variants). We flatten it to a string so callers
         // get a single `Parse` variant; that keeps `ConfigError::Io`
         // reserved for io we surface ourselves later (e.g. dir creation).
-        ktav::from_file::<Self, _>(path).map_err(|e| ConfigError::Parse(e.to_string()))
+        ktav::from_file::<Self, _>(path).map_err(|e| {
+            let text = e.to_string();
+            if text.contains("unknown field") && !text.contains("section `") {
+                ConfigError::Parse(format!("top level: {text}"))
+            } else {
+                ConfigError::Parse(text)
+            }
+        })
     }
 
     /// [`Self::validate`] plus what only a server start refuses: the
@@ -523,6 +561,7 @@ impl Config {
         }
         self.durability.resolve_policy()?;
         self.transactions.validate()?;
+        validate_observability(&self.observability)?;
         // KDF: defaults first, then any per-listener override.
         validate_kdf(&self.kdf_defaults)
             .map_err(|m| ConfigError::Validation(format!("kdf_defaults: {m}")))?;
@@ -543,6 +582,18 @@ impl Config {
                 "security.auth_init_rate_per_second must be in 1..=100_000 (got {})",
                 self.security.auth_init_rate_per_second
             )));
+        }
+
+        // Zero would cut every login or fail every transaction.
+        if self.security.connection.auth_init_timeout_ms == 0 {
+            return Err(ConfigError::Validation(
+                "security.connection.auth_init_timeout_ms must be >= 1".into(),
+            ));
+        }
+        if self.security.tx.max_tx_bytes == 0 {
+            return Err(ConfigError::Validation(
+                "security.tx.max_tx_bytes must be >= 1".into(),
+            ));
         }
 
         if self.logging.flush_interval_ms == 0 {
@@ -679,6 +730,26 @@ impl Config {
 
         Ok(())
     }
+}
+
+/// The address and the opt-in that the observability bind checks at boot.
+fn validate_observability(config: &ObservabilityConfig) -> Result<(), ConfigError> {
+    if config.addr.is_empty() {
+        return Ok(());
+    }
+    let addr: SocketAddr = config.addr.parse().map_err(|e| {
+        ConfigError::Validation(format!(
+            "observability.addr `{}` is not a valid socket address: {e}",
+            config.addr
+        ))
+    })?;
+    if !addr.ip().is_loopback() && !config.allow_public_metrics {
+        return Err(ConfigError::Validation(format!(
+            "observability.addr {addr} is not loopback; set \
+             observability.allow_public_metrics: true to expose /metrics"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate a single [`ListenerConfig`] against its listener-kind invariants.
@@ -823,6 +894,18 @@ fn validate_kdf(kdf: &KdfConfig) -> Result<(), String> {
             "kdf parallelism must be >= {KDF_MIN_PARALLELISM} (got {})",
             kdf.parallelism
         ));
+    }
+    for (name, value, max) in [
+        ("memory_kb", kdf.memory_kb, KDF_MAX_MEMORY_KB),
+        ("time", kdf.time, KDF_MAX_TIME),
+        ("parallelism", kdf.parallelism, KDF_MAX_PARALLEL),
+    ] {
+        if value > max {
+            return Err(format!(
+                "kdf {name} must be <= {max}: clients refuse more, so nobody could log in \
+                 (got {value})"
+            ));
+        }
     }
     if kdf.argon2_version != KDF_REQUIRED_VERSION {
         return Err(format!(

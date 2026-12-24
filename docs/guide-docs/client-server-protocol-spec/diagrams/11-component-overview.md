@@ -59,7 +59,7 @@ flowchart TB
     subgraph "Defence Layer"
         RateLimit["Rate Limit<br/>per-subnet sliding window<br/>(warmup /4 first 60s)"]
         Backoff["Backoff<br/>per (subnet, user_hash)<br/>100ms × 2^N, cap 30s"]
-        Lockout["Lockout<br/>persisted, batched 5s<br/>50 fails/hour threshold"]
+        Lockout["Lockout<br/>persisted, batched 5s<br/>50 fails, reset after 5 idle min"]
         Semaphore["Argon2 Semaphore<br/>capacity = argon2_concurrent_max<br/>(gates user-creation KDF only)"]
         Latency["Latency Padding<br/>50ms floor + jitter"]
     end
@@ -144,12 +144,12 @@ flowchart LR
 | A1 Passive observer | TLS 1.3 | — |
 | A2 Active MITM | TLS + Ed25519 pin + channel binding | — |
 | A3 Offline DB snapshot | Argon2id memory-hard | — |
-| A4 Live RAM read | mlock / disable_core_dumps best-effort | Partial |
+| A4 Live RAM read | `LimitCORE=0` в systemd-юните; `mlock` не используется | Partial |
 | A5 Malicious admin | Audit log HMAC chain (forensics, not prevention) — **today durable-coverage is auth-only; admin/DDL/ACL durable audit is planned (P1)** | Out of scope |
-| A6 Compromised client | known_hosts MAC | Partial |
+| A6 Compromised client | pin хранит приложение | Partial |
 | A7 Supply chain | — | Out of scope |
 | A8 Spectre/cache | — | Out of scope (acknowledged) |
 | A9 Hardware tamper | — | Out of scope |
 | A10 DoS | Multi-layer (rate-limit, backoff, lockout, semaphore for user-creation KDF, padding) | — |
-| A11 Single-process RCE | mitigations only (mlock, etc) | Documented (§4.13) |
+| A11 Single-process RCE | mitigations only | Documented (§4.13) |
 | A12 Compromised origin (browser) | Limited (embedded pin защищает narrow case) | Documented (§4.9) |

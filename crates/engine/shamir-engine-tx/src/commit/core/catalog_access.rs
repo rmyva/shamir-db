@@ -182,7 +182,7 @@ impl RepoCore {
         let permit = self
             .durability_handle
             .write_domain
-            .admit()
+            .admit_for_open(table_name)
             .await
             .map_err(|error| DbError::Internal(error.to_string()))?;
         self.rename_fence.check_table_rename_fence(table_name)?;
@@ -227,7 +227,7 @@ impl RepoCore {
         let permit = self
             .durability_handle
             .write_domain
-            .admit()
+            .admit_for_open(table_name)
             .await
             .map_err(|error| DbError::Internal(error.to_string()))?;
         if let Some(table) = self.catalog.initialized_table(table_name) {

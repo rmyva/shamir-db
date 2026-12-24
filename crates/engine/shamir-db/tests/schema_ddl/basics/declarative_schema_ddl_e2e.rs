@@ -12,6 +12,7 @@
 //! covers validation semantics; this suite covers the server execution and
 //! durability contract.
 
+use crate::wait_released::wait_released;
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
@@ -30,30 +31,12 @@ use shamir_types::types::value::QueryValue;
 // Helpers
 // ═══════════════════════════════════════════════════════════════════════
 
-/// Re-open a durable ShamirDb on the same system-store path, retrying
-/// briefly while the previous session's store still holds the file lock
-/// (the MemBuffer-wrapped store releases the lock a few ms after the owning
-/// `ShamirDb` is dropped).
-///
-/// Matches the retry-on-"Locked" pattern from `validators_lifecycle.rs`.
+/// Reopens once the dropped instance has released its stores.
 async fn reopen_durable(sys_path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(db) => return db,
-            Err(e) => {
-                let m = e.to_string();
-                if m.contains("Cannot acquire lock")
-                    || m.contains("already open")
-                    || m.contains("Locked")
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                } else {
-                    panic!("unexpected reopen error: {e}");
-                }
-            }
-        }
-    }
-    panic!("fjall lock was not released within the retry window");
+    wait_released(&sys_path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(sys_path))
+        .await
+        .expect("reopen the system store")
 }
 
 /// Execute a `set_table_schema` DDL op and return the response result map.

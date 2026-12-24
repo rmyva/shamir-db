@@ -642,3 +642,25 @@ fn db_error_response_carries_numeric_code_and_member_hint() {
     assert_eq!(fault.code, WireFaultCode::InvalidRequest);
     assert_eq!(fault.grammar_member, Some(13));
 }
+
+/// A newer language whose shape does not decode is refused by its version,
+/// and the refusal names the supported range.
+#[test]
+fn a_newer_language_is_named_before_the_strict_decode() {
+    use crate::db_handler::db_error_response;
+    use crate::db_handler::native_handler::decode_request_gated;
+    // `Execute` of language 6 with a member this build does not know.
+    let body = [0x81, 0x02, 0x82, 0x00, 0x06, 0x09, 0x01];
+    let Err(refused) = decode_request_gated(&body) else {
+        panic!("the body must not decode");
+    };
+    assert_eq!(refused.label, "unsupported_query_version");
+    let DbResponse::Error { fault } = db_error_response(refused.label, refused.message) else {
+        panic!("expected an Error response");
+    };
+    assert_eq!(fault.code, WireFaultCode::UnsupportedQueryVersion);
+    assert_eq!(
+        (fault.grammar_member, fault.numeric_limit),
+        (Some(5), Some(5))
+    );
+}

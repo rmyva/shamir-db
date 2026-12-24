@@ -97,7 +97,10 @@ async fn create_from_source_compiles() {
             let result = db.invoke_function("double", params).await.unwrap();
             assert_eq!(result, QueryValue::Int(42));
         }
-        Err(DbError::Function(msg)) if msg.contains("toolchain unavailable") => {
+        Err(DbError::Function(msg))
+            if msg.contains("toolchain unavailable")
+                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!(
                 "SKIP create_from_source_compiles — toolchain unavailable: {}",
                 msg
@@ -120,7 +123,10 @@ async fn source_function_full_lifecycle() {
         .await
     {
         Ok(()) => {}
-        Err(DbError::Function(msg)) if msg.contains("toolchain unavailable") => {
+        Err(DbError::Function(msg))
+            if msg.contains("toolchain unavailable")
+                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!("SKIP source_function_full_lifecycle — toolchain unavailable: {msg}");
             return;
         }

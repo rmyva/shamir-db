@@ -1,8 +1,11 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use shamir_collections::{TFxSet, THasher};
 use tokio::sync::OnceCell;
+
+/// Bound on the refused names one repository remembers.
+const MAX_REFUSED_NAMES: usize = 1024;
 
 /// One name↔id mirror for a single `(db, repo)` interner.
 ///
@@ -19,6 +22,9 @@ pub struct FieldMap {
     /// Set once the first full dump has merged. Concurrent first dump callers
     /// share one initializer, and failures leave it available for retry.
     populated: OnceCell<()>,
+    /// Names the server refused to register, until the dictionary moves.
+    refused: scc::HashSet<String, THasher>,
+    refused_count: AtomicUsize,
 }
 
 impl FieldMap {
@@ -30,6 +36,8 @@ impl FieldMap {
             epoch: AtomicU64::new(0),
             complete_epoch: AtomicU64::new(0),
             populated: OnceCell::new(),
+            refused: scc::HashSet::with_hasher(THasher::default()),
+            refused_count: AtomicUsize::new(0),
         }
     }
 
@@ -47,7 +55,10 @@ impl FieldMap {
                 Ordering::Release,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => {
+                    self.forget_refused();
+                    break;
+                }
                 Err(observed) => current = observed,
             }
         }
@@ -109,6 +120,25 @@ impl FieldMap {
         self.id_to_name.clear_sync();
         self.epoch.store(0, Ordering::Release);
         self.complete_epoch.store(0, Ordering::Release);
+        self.forget_refused();
+    }
+
+    pub(crate) fn is_refused(&self, name: &str) -> bool {
+        self.refused.contains_sync(name)
+    }
+
+    pub(crate) fn note_refused(&self, name: &str) {
+        if self.refused_count.load(Ordering::Relaxed) >= MAX_REFUSED_NAMES {
+            self.forget_refused();
+        }
+        if self.refused.insert_sync(name.to_owned()).is_ok() {
+            self.refused_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn forget_refused(&self) {
+        self.refused.clear_sync();
+        self.refused_count.store(0, Ordering::Relaxed);
     }
 
     /// Insert a pair from a sparse server response without advancing the epoch.

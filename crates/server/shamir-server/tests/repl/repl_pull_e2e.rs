@@ -46,13 +46,14 @@ use shamir_connect::common::types::{BindingMode, ProtocolVersion, TransportKind}
 use shamir_connect::common::username::NormalizedUsername;
 
 use shamir_scram_test_support::{decode_auth_ok, Activation, Binding, HeldSession};
+use shamir_test_diag::FlakeGuard;
 
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 use shamir_transport_tcp::tls::{
     extract_tls_exporter, make_client_config_app_authenticated, AppLayerServerAuth,
 };
 
-use shamir_query_types::wire::repl::{ReplRequest, ReplResponse};
+use shamir_query_types::wire::repl::{ReplRepoInfo, ReplRequest, ReplResponse};
 
 use shamir_server::db_handler::{DbRequest, DbResponse};
 use shamir_server::version::CURRENT_QUERY_LANG_VERSION;
@@ -523,6 +524,7 @@ async fn repl_deny_by_default_no_replicator_role() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repl_hello_and_pull_with_events() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let guard = FlakeGuard::new("repl_hello_and_pull_with_events");
 
     let temp = TempDir::new().expect("tempdir");
     let admin_pw = b"admin-password".to_vec();
@@ -689,8 +691,7 @@ async fn repl_hello_and_pull_with_events() {
     let (repl_sid, mut repl_r, mut repl_w, mut repl_rid) =
         scram_login(server_addr, "repl", &repl_pw).await;
 
-    // --- Poll for journal durability before asserting on Pull. The
-    //     journal writer is a background task; give it a moment. ---
+    // --- Hello reports the last commit; it says nothing about the journal. ---
     let mut hello_repos = Vec::new();
     for attempt in 0..100 {
         let resp = roundtrip(
@@ -708,11 +709,9 @@ async fn repl_hello_and_pull_with_events() {
             }) => {
                 assert_eq!(leader_epoch, 1, "default leader_epoch is 1");
                 hello_repos = repos;
-                let main = hello_repos.iter().find(|r| r.db == db && r.repo == repo);
-                if let Some(info) = main {
-                    if info.current_version > 0 {
-                        break;
-                    }
+                let landed = |r: &ReplRepoInfo| r.repo == repo && r.current_version > 0;
+                if hello_repos.iter().any(|r| r.db == db && landed(r)) {
+                    break;
                 }
             }
             other => panic!("expected Repl(Hello), got: {other:?}"),
@@ -734,9 +733,12 @@ async fn repl_hello_and_pull_with_events() {
         main.current_version,
     );
 
-    // --- Pull from 0 → numeric Vec<ReplicatedEvent> frames with changes on items. ---
+    // --- Pull from 0 → numeric Vec<ReplicatedEvent> frames with changes on items.
+    //     A page ends at the synced part of the log, so on a slow disk the first one
+    //     may be empty: wait for the events as a follower does. ---
+    guard.note("hello", format!("{main:?}"));
     let resp = roundtrip(
-        &repl_pull(db, repo, 0, 100, None),
+        &repl_pull(db, repo, 0, 100, Some(5_000)),
         repl_sid,
         &mut repl_rid,
         &mut repl_w,
@@ -757,6 +759,7 @@ async fn repl_hello_and_pull_with_events() {
         other => panic!("expected Repl(Pull), got: {other:?}"),
     };
 
+    guard.note("pull", format!("head {current_version}, gap {gap_at:?}"));
     assert!(current_version > 0, "current_version > 0 after writes");
     assert!(
         gap_at.is_none(),

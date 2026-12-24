@@ -3,6 +3,7 @@ use shamir_db::ShamirDb;
 use shamir_tunables::instance_defaults::JOURNAL_BACKFILL_LIMIT;
 
 use super::journal_source::JournalSource;
+use crate::subscriptions::cache::journal_page_cache::journal_pages;
 use crate::subscriptions::core::dictionary_watch::DictionaryWatch;
 
 pub(crate) struct DbJournalSource<'a> {
@@ -41,6 +42,28 @@ impl JournalSource for DbJournalSource<'_> {
     }
 
     async fn read(&self, repo: &str, from: u64) -> Result<BoundedJournalRead, String> {
+        // A quarantined or vanished repository is refused by the read below,
+        // which no shared page may stand in for.
+        if self.db.read_quarantine_reason(self.name, repo).is_none() {
+            let instance = self.db.get_db(self.name).and_then(|db| db.get_repo(repo));
+            if let Some(instance) = instance {
+                let gate = instance.tx_gate().await.map_err(|e| e.to_string())?;
+                let cut = instance
+                    .journal_cut_horizon()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let stamp = (gate.completion().watermark(), cut);
+                let token = instance.write_domain().token();
+                return journal_pages()
+                    .page(token, stamp, from, || async move {
+                        instance
+                            .read_changelog_bounded(from, JOURNAL_BACKFILL_LIMIT)
+                            .await
+                            .map_err(|error| error.to_string())
+                    })
+                    .await;
+            }
+        }
         self.db
             .read_changelog_bounded(self.name, repo, from, JOURNAL_BACKFILL_LIMIT)
             .await

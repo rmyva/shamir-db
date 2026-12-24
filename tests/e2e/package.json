@@ -14,7 +14,7 @@
     "test": "node e2e.test.js"
   },
   "dependencies": {
-    "@msgpack/msgpack": "^3.0.0",
+    "@msgpack/msgpack": "3.1.3",
     "@shamir/client": "file:../../crates/client/shamir-client-ts",
     "shamir-client": "file:../../crates/client/shamir-client-node"
   }

@@ -1,5 +1,6 @@
 //! Shared helpers for the function lifecycle end-to-end tests.
 
+use crate::wait_released::wait_released;
 use shamir_db::query::batch::{BatchRequest, BatchResponse};
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
@@ -50,27 +51,12 @@ pub(crate) fn make_echo_params() -> Params {
     params
 }
 
-/// Open a redb-backed `ShamirDb`, tolerating the brief window where a
-/// just-dropped previous instance's redb file lock is still being released
-/// (synchronous on Windows, can lag on Linux). Bounded retry (~5s).
+/// Reopens once the dropped instance has released its stores.
 pub(crate) async fn init_redb_retry(path: &std::path::Path) -> ShamirDb {
-    for _ in 0..50 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf())).await {
-            Ok(db) => return db,
-            Err(e)
-                if {
-                    let m = e.to_string();
-                    m.contains("Cannot acquire lock")
-                        || m.contains("already open")
-                        || m.contains("Locked")
-                } =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            Err(e) => panic!("unexpected reopen error: {e}"),
-        }
-    }
-    panic!("redb lock was not released within the retry window");
+    wait_released(path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf()))
+        .await
+        .expect("reopen the system store")
 }
 
 pub(crate) const DOUBLE_SRC: &str = r#"use shamir::prelude::*;
@@ -86,7 +72,10 @@ pub async fn double(_ctx: Ctx, _batch: Batch, params: Params) -> Result<Value> {
 pub(crate) async fn compile_or_skip(db: &ShamirDb, name: &str, source: &str) -> bool {
     match db.create_function_from_source(name, source, false).await {
         Ok(()) => true,
-        Err(DbError::Function(msg)) if msg.contains("toolchain unavailable") => {
+        Err(DbError::Function(msg))
+            if msg.contains("toolchain unavailable")
+                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!("SKIP {name} — toolchain unavailable: {msg}");
             false
         }

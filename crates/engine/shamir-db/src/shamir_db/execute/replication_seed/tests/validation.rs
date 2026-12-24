@@ -1,4 +1,6 @@
 use crate::access::Actor;
+use crate::query::write::SetOp;
+use crate::types::value::QueryValue;
 use crate::{validate_seed_hello, AdminExecOptions, SeedRefusal, ShamirDb};
 use shamir_engine::meta::repo_identity::RepoIdentity;
 use shamir_engine::repo::SeedReceipt;
@@ -121,6 +123,81 @@ fn resume_metadata_refusals_are_distinct_and_matching_gap_is_not_bypassed() {
     );
     assert_eq!(validate_seed_hello(&receipt(), 10, "pub", &hello()), Ok(()));
     assert_eq!(receipt().source_version.checked_add(1), Some(11));
+}
+
+/// A stored stream list that cannot be read must not pass as "no profile yet".
+/// Red before: the check saw an empty list and allowed the change; the resume
+/// path called it `seed_wrong_scope`.
+#[tokio::test]
+async fn an_unreadable_profile_refuses_with_a_cause_of_its_own() {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    let table = shamir
+        .system_store()
+        .replication_profiles_table()
+        .await
+        .unwrap();
+    let mut fields = crate::types::common::new_map();
+    fields.insert("name".into(), QueryValue::Str("p".into()));
+    fields.insert("streams".into(), QueryValue::Str("damaged".into()));
+    put_row(
+        &shamir,
+        &table,
+        "replication_profiles",
+        "p",
+        QueryValue::Map(fields),
+    )
+    .await;
+    let table = shamir.system_store().subscriptions_table().await.unwrap();
+    let mut fields = crate::types::common::new_map();
+    fields.insert("name".into(), QueryValue::Str("s".into()));
+    fields.insert("profile".into(), QueryValue::Str("p".into()));
+    put_row(
+        &shamir,
+        &table,
+        "subscriptions",
+        "s",
+        QueryValue::Map(fields.clone()),
+    )
+    .await;
+
+    assert_eq!(
+        shamir.validate_seed_profile_change("p", &[]).await,
+        Err(SeedRefusal::Storage)
+    );
+    assert_eq!(
+        shamir.validate_seed_resume(&QueryValue::Map(fields)).await,
+        Err(SeedRefusal::Storage)
+    );
+}
+
+async fn put_row(
+    shamir: &ShamirDb,
+    table: &crate::engine::table::TableManager,
+    catalogue: &str,
+    name: &str,
+    record: QueryValue,
+) {
+    let key = crate::shamir_db::system_store::dval_map1(
+        shamir.system_store(),
+        table,
+        "name",
+        QueryValue::Str(name.to_owned()),
+    )
+    .await
+    .unwrap();
+    let value = crate::shamir_db::system_store::dval_from_qv(shamir.system_store(), table, &record)
+        .await
+        .unwrap();
+    let op = SetOp {
+        set: crate::query::TableRef::new(catalogue),
+        key,
+        value,
+    };
+    shamir
+        .system_store()
+        .set_via_implicit_tx(table, &op)
+        .await
+        .unwrap();
 }
 
 /// A quarantined repo refuses the changelog pull whether or not it has any table:

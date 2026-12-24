@@ -136,7 +136,7 @@ const BATCH_PUT_SRC: &str = r#"use shamir::prelude::*;
 #[shamir::function]
 pub async fn put_it(_ctx: Ctx, batch: Batch, params: Params) -> Result<Value> {
     let v: i64 = params.i64("v")?;
-    batch.put("tmp", Value::Int(v));
+    batch.put("tmp", Value::Int(v))?;
     Ok(Value::Null)
 }
 "#;
@@ -145,7 +145,7 @@ pub async fn put_it(_ctx: Ctx, batch: Batch, params: Params) -> Result<Value> {
 const BATCH_GET_SRC: &str = r#"use shamir::prelude::*;
 #[shamir::function]
 pub async fn get_it(_ctx: Ctx, batch: Batch, _params: Params) -> Result<Value> {
-    Ok(batch.get("tmp").unwrap_or(Value::Null))
+    Ok(batch.get("tmp")?.unwrap_or(Value::Null))
 }
 "#;
 
@@ -153,7 +153,7 @@ pub async fn get_it(_ctx: Ctx, batch: Batch, _params: Params) -> Result<Value> {
 const GLOBAL_SET_SRC: &str = r#"use shamir::prelude::*;
 #[shamir::function]
 pub async fn set_g(_ctx: Ctx, _batch: Batch, _params: Params) -> Result<Value> {
-    _ctx.global_set("g", Value::Int(7));
+    _ctx.global_set("g", Value::Int(7))?;
     Ok(Value::Null)
 }
 "#;
@@ -162,7 +162,7 @@ pub async fn set_g(_ctx: Ctx, _batch: Batch, _params: Params) -> Result<Value> {
 const GLOBAL_GET_SRC: &str = r#"use shamir::prelude::*;
 #[shamir::function]
 pub async fn get_g(_ctx: Ctx, _batch: Batch, _params: Params) -> Result<Value> {
-    Ok(_ctx.global_get("g").unwrap_or(Value::Null))
+    Ok(_ctx.global_get("g")?.unwrap_or(Value::Null))
 }
 "#;
 
@@ -251,7 +251,7 @@ const CALLER_SRC: &str = r#"use shamir::prelude::*;
 pub async fn caller(ctx: Ctx, _batch: Batch, params: Params) -> Result<Value> {
     let n: i64 = params.i64("n")?;
     let args = Value::Map(vec![("n".to_string(), Value::Int(n))]);
-    Ok(ctx.call("double", args))
+    ctx.call("double", args)
 }
 "#;
 
@@ -275,16 +275,16 @@ pub async fn recurse(ctx: Ctx, batch: Batch, _params: Params) -> Result<Value> {
 const BATCH_WRITER_SRC: &str = r#"use shamir::prelude::*;
 #[shamir::function]
 pub async fn batch_writer(ctx: Ctx, _batch: Batch, _params: Params) -> Result<Value> {
-    _batch.put("shared_key", Value::Int(123));
+    _batch.put("shared_key", Value::Int(123))?;
     let args = Value::Map(vec![]);
-    Ok(ctx.call("batch_reader", args))
+    ctx.call("batch_reader", args)
 }
 "#;
 
 const BATCH_READER_SRC: &str = r#"use shamir::prelude::*;
 #[shamir::function]
 pub async fn batch_reader(_ctx: Ctx, batch: Batch, _params: Params) -> Result<Value> {
-    Ok(batch.get("shared_key").unwrap_or(Value::Null))
+    Ok(batch.get("shared_key")?.unwrap_or(Value::Null))
 }
 "#;
 

@@ -112,7 +112,7 @@ pub(super) async fn check_owners(
 ) -> Result<(), SeedRefusal> {
     for row in rows(home, "subscriptions")
         .await
-        .map_err(|_| SeedRefusal::CompetingOwner)?
+        .map_err(SeedRefusal::storage)?
     {
         if row["name"].as_str() == Some(name) {
             continue;
@@ -121,8 +121,10 @@ pub(super) async fn check_owners(
         let Some(profile) = row["profile"].as_str() else {
             continue;
         };
-        let Ok(owned) = streams(home, profile).await else {
-            continue;
+        let owned = match streams(home, profile).await {
+            Ok(owned) => owned,
+            Err(SeedRefusal::Storage) => return Err(SeedRefusal::Storage),
+            Err(_) => continue,
         };
         for stream in owned {
             if stream.direction == ReplDirection::Pull
@@ -171,13 +173,18 @@ impl ShamirDb {
     ) -> Result<(), SeedRefusal> {
         for row in rows(self, "subscriptions")
             .await
-            .map_err(|_| SeedRefusal::WrongScope)?
+            .map_err(SeedRefusal::storage)?
         {
             if row["profile"].as_str() != Some(profile) {
                 continue;
             }
             // A profile that does not exist yet has no current streams to protect.
-            for stream in streams(self, profile).await.unwrap_or_default() {
+            let current = match streams(self, profile).await {
+                Ok(current) => current,
+                Err(SeedRefusal::Storage) => return Err(SeedRefusal::Storage),
+                Err(_) => Vec::new(),
+            };
+            for stream in current {
                 let Some(name) = stream.scope.repo else {
                     continue;
                 };
@@ -311,17 +318,14 @@ impl ShamirDb {
                     &receipt,
                 )
                 .await?;
-                let gate = repo
-                    .tx_gate()
-                    .await
-                    .map_err(|_| SeedRefusal::ReopenRequired)?;
+                let gate = repo.tx_gate().await.map_err(SeedRefusal::storage)?;
                 if gate.requires_reopen() {
                     return Err(SeedRefusal::ReopenRequired);
                 }
                 let bookmark = repo
                     .replication_bookmark()
                     .await
-                    .map_err(|_| SeedRefusal::IncompleteInstall)?;
+                    .map_err(SeedRefusal::storage)?;
                 bookmark
                     .checked_add(1)
                     .ok_or(SeedRefusal::BookmarkOverflow)?;

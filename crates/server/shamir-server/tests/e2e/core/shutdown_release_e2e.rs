@@ -94,16 +94,15 @@ async fn launch(data_dir: &Path) -> ServerHandle {
 }
 
 async fn connect(handle: &ServerHandle) -> shamir_client::Client {
-    shamir_client::Client::connect(shamir_client::ConnectOptions {
-        addr: handle.first_tls_exporter_addr().expect("bound address"),
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(PASSWORD.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    shamir_client::Client::connect({
+        let mut new_options = shamir_client::ConnectOptions::new(
+            handle.first_tls_exporter_addr().expect("bound address"),
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(PASSWORD.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("admin connect")

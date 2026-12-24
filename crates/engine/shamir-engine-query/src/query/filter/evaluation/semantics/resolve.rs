@@ -202,8 +202,8 @@ where
         // `Ordering`: if `b` parses as an
         // exact integer, compare numerically via `BigInt: Ord` (exact, no
         // precision loss); a non-numeric string is not comparable (`None`).
-        (Value::Big(a), Value::Str(b)) => b.parse::<num_bigint::BigInt>().ok().map(|n| a.cmp(&n)),
-        (Value::Str(a), Value::Big(b)) => a.parse::<num_bigint::BigInt>().ok().map(|n| n.cmp(b)),
+        (Value::Big(a), Value::Str(b)) => integer_text(b).map(|n| a.cmp(&n)),
+        (Value::Str(a), Value::Big(b)) => integer_text(a).map(|n| n.cmp(b)),
         (Value::Bin(a), Value::Bin(b)) => Some(a.cmp(b)),
         _ => None,
     }
@@ -739,4 +739,9 @@ pub fn is_column_query_ref(fv: &FilterValue) -> bool {
             reference: RefStep { steps, .. }
         } if matches!(steps.first(), Some(NavStep::All))
     )
+}
+
+/// The integer `text` spells. `BigInt` skips `_`, which is no part of a number.
+fn integer_text(text: &str) -> Option<num_bigint::BigInt> {
+    (!text.contains('_')).then(|| text.parse().ok())?
 }

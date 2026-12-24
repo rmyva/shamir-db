@@ -51,9 +51,13 @@
 //! which does not happen under the realistic workload (a fixed pool of
 //! `max_active_connections` each issuing one batch at a time).
 
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicUsize, Ordering};
 use std::cell::RefCell;
+#[cfg(not(loom))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use shamir_tx::{CancelHandle, WaitState};
 use tokio::sync::Notify;
@@ -61,6 +65,17 @@ use tokio::sync::Notify;
 #[cfg(test)]
 #[path = "tests/byte_budget_tests.rs"]
 mod tests;
+
+#[cfg(all(test, loom))]
+#[path = "tests/byte_budget_loom.rs"]
+mod loom_model;
+
+/// How long a request waits for the shared budget before it is refused with
+/// nothing executed.
+pub const RESPONSE_BUDGET_WAIT: Duration = Duration::from_secs(30);
+
+/// What a batch reserves before it runs; the rest follows what it produces.
+pub const RESULT_BUDGET_FLOOR: usize = 64 * 1024;
 
 /// Shared state behind [`ByteBudget`]'s `Arc`. Split out so [`ByteBudget`]
 /// itself can be a cheap `Clone` (just bumps the `Arc` refcount).
@@ -194,6 +209,14 @@ impl ByteBudget {
         }
     }
 
+    /// Reserve bytes as in [`Self::acquire`], or return `None` when `wait` ends
+    /// first.
+    ///
+    /// cancel-safe: yes, as [`Self::acquire`].
+    pub async fn acquire_within(&self, bytes: usize, wait: Duration) -> Option<ByteBudgetGuard> {
+        tokio::time::timeout(wait, self.acquire(bytes)).await.ok()
+    }
+
     /// Reserve bytes as in [`Self::acquire`], or return `None` if cancelled.
     /// Cancellation observed before returning a reservation takes precedence:
     /// any guard obtained in the race is dropped and its bytes released.
@@ -277,6 +300,29 @@ impl ByteBudget {
         }
     }
 
+    /// Let the reservation `base` grow while its batch runs, up to `ceiling`
+    /// (the double-step bound). `None` when the budget is unbounded.
+    ///
+    /// Growth never waits, so holders cannot wait for each other. With
+    /// `refusable`, bytes that do not fit are refused unless nobody else holds
+    /// any; without it (the batch has effects already) they are only counted.
+    pub fn growth(
+        &self,
+        base: &ByteBudgetGuard,
+        ceiling: usize,
+        refusable: bool,
+    ) -> Option<Arc<BudgetGrowth>> {
+        let cap = self.inner.cap?;
+        Some(Arc::new(BudgetGrowth {
+            inner: Arc::clone(&self.inner),
+            cap,
+            base: base.bytes,
+            extra: AtomicUsize::new(0),
+            ceiling,
+            refusable,
+        }))
+    }
+
     /// Current reserved-byte count (0 if unbounded/no outstanding guards).
     pub fn used(&self) -> usize {
         self.inner.used.load(Ordering::Acquire)
@@ -290,6 +336,70 @@ impl ByteBudget {
     /// Configured cap, or `None` if unbounded.
     pub fn cap(&self) -> Option<usize> {
         self.inner.cap
+    }
+}
+
+/// Bytes a running batch holds beyond its first reservation. Released on
+/// `Drop` unless [`ByteBudgetGuard::absorb`] has taken them over.
+pub struct BudgetGrowth {
+    inner: Arc<Inner>,
+    cap: usize,
+    base: usize,
+    extra: AtomicUsize,
+    ceiling: usize,
+    refusable: bool,
+}
+
+impl BudgetGrowth {
+    /// Hold at least `produced` bytes; `false` when the budget has no room.
+    pub fn cover(&self, produced: usize) -> bool {
+        let held = self.base.saturating_add(self.extra.load(Ordering::Acquire));
+        if produced <= held {
+            return true;
+        }
+        let need = produced - held;
+        if !self.refusable {
+            self.inner.used.fetch_add(need, Ordering::AcqRel);
+            self.extra.fetch_add(need, Ordering::AcqRel);
+            return true;
+        }
+        // Doubling keeps the number of budget updates logarithmic.
+        let step = produced.max(held.saturating_mul(2).min(self.ceiling)) - held;
+        self.try_add(step) || (step > need && self.try_add(need))
+    }
+
+    fn try_add(&self, bytes: usize) -> bool {
+        let mut current = self.inner.used.load(Ordering::Acquire);
+        loop {
+            let after = current.saturating_add(bytes);
+            let mine = self.base.saturating_add(self.extra.load(Ordering::Acquire));
+            // The sole holder may pass the cap, as an oversized `acquire` may.
+            if after > self.cap && current > mine {
+                return false;
+            }
+            match self.inner.used.compare_exchange_weak(
+                current,
+                after,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.extra.fetch_add(bytes, Ordering::AcqRel);
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for BudgetGrowth {
+    fn drop(&mut self) {
+        let extra = self.extra.swap(0, Ordering::AcqRel);
+        if extra > 0 {
+            self.inner.used.fetch_sub(extra, Ordering::AcqRel);
+            self.inner.notify.notify_waiters();
+        }
     }
 }
 
@@ -327,6 +437,11 @@ impl ByteBudgetGuard {
     /// case).
     pub fn bytes_reserved(&self) -> usize {
         self.bytes
+    }
+
+    /// Take over what `growth` of this reservation holds.
+    pub fn absorb(&mut self, growth: &BudgetGrowth) {
+        self.bytes += growth.extra.swap(0, Ordering::AcqRel);
     }
 
     /// Narrow this reservation down from a pessimistic upfront estimate to

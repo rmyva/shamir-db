@@ -51,6 +51,7 @@
 //! trying both decoders.
 
 use crate::descriptor::IndexDescriptor;
+use crate::posting_layout::type_tag;
 use crate::MetaEnvelope;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -731,31 +732,27 @@ pub async fn clear_from_renaming_index2(
 }
 
 /// Sweep all posting entries for the given index2 descriptor id from
-/// `info_store`. Postings are keyed by `[index_id: u32 LE][type_tag]...`
-/// (see `posting_layout`), so a 4-byte prefix scan collects every entry.
-/// Removing already-removed keys is a no-op on every `Store` backend, so
-/// this is safe to call idempotently. Extracted as a free function so the
-/// recovery path can re-run it without holding a backend `Arc`.
+/// `info_store`, under every tag of [`type_tag::POSTINGS`] (see
+/// `posting_layout`). Removing already-removed keys is a no-op on every
+/// `Store` backend, so this is safe to call idempotently. A free function so
+/// the recovery path can re-run it without holding a backend `Arc`.
 ///
-/// Note: `VectorBackend::drop_all` is currently a no-op (the HNSW graph
-/// lives in memory and dies with the process); this sweep finds no
-/// posting-key entries for vector ids, which is consistent with that.
+/// Vector indexes keep no postings, so the sweep finds nothing for their ids.
 /// Mirrors #972's `sweep_sorted_postings`.
 pub async fn sweep_index2_postings_by_id(
     id: u32,
     info_store: &Arc<dyn Store>,
 ) -> Result<(), shamir_storage::error::DbError> {
-    let prefix = Bytes::copy_from_slice(&id.to_le_bytes());
-    let stream = info_store.scan_prefix_stream(prefix, MAINT_SCAN_BATCH);
-    futures::pin_mut!(stream);
-    let mut to_drop: Vec<RecordKey> = Vec::new();
-    while let Some(batch) = stream.next().await {
-        for (k, _) in batch? {
-            to_drop.push(k);
+    for tag in type_tag::POSTINGS {
+        let mut prefix = id.to_le_bytes().to_vec();
+        prefix.push(tag);
+        let mut stream = info_store.scan_prefix_stream(Bytes::from(prefix), MAINT_SCAN_BATCH);
+        while let Some(batch) = stream.next().await {
+            let keys: Vec<RecordKey> = batch?.into_iter().map(|(key, _)| key).collect();
+            if !keys.is_empty() {
+                info_store.remove_many(keys).await?;
+            }
         }
-    }
-    if !to_drop.is_empty() {
-        let _ = info_store.remove_many(to_drop).await?;
     }
     Ok(())
 }

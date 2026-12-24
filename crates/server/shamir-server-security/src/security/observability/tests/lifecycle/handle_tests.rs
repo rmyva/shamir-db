@@ -4,6 +4,7 @@
 //! private `shutdown_on_drop` field instead of an `impl Drop for
 //! ObservabilityHandle` (which made the public type non-move-partial).
 
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,7 +43,6 @@ async fn spawn_on_tempdir() -> (TempDir, ObservabilityHandle) {
         "127.0.0.1:0".parse().expect("addr"),
         ObservabilityState::new(),
         false,
-        None,
         None,
         Some(Arc::new(db)),
         false,
@@ -414,7 +414,6 @@ async fn cancelled_while_parked_poller_tick_joins_without_releasing_the_park() {
             state,
             false,
             None,
-            None,
             Some(Arc::new(db)),
             false,
         )
@@ -465,7 +464,6 @@ async fn released_park_lets_the_poller_tick_complete() {
             "127.0.0.1:0".parse().expect("addr"),
             state,
             false,
-            None,
             None,
             Some(Arc::new(db)),
             false,
@@ -548,4 +546,31 @@ async fn cancelled_while_parked_live_metrics_route_answers_503_through_the_handl
     })
     .await
     .expect("cancelled_while_parked_live_metrics_route_answers_503_through_the_handle must finish inside TEST_BOUND");
+}
+
+/// The probe answers while the server runtime has no free worker: the only
+/// thread of this runtime sits in a blocking read.
+#[tokio::test]
+async fn healthz_answers_while_the_runtime_is_stuck() {
+    let handle = spawn_with_prom_handle_for_tests(
+        "127.0.0.1:0".parse().expect("addr"),
+        ObservabilityState::new(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn observability");
+
+    let mut conn = std::net::TcpStream::connect(handle.bound_addr).expect("connect");
+    conn.set_read_timeout(Some(SHUTDOWN_BOUND))
+        .expect("read timeout");
+    conn.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write request");
+    let mut response = String::new();
+    conn.read_to_string(&mut response)
+        .expect("healthz must answer without this runtime");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+
+    handle.shutdown().await;
 }

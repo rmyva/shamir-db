@@ -5,13 +5,16 @@
 //! unique identity token; the permit is the capability every mutation
 //! implementation will require.
 //!
+//! A holder busy with one table may lend the permit for the opening of the
+//! others (`lend_for_table`).
+//!
 //! Lock order: this permit is acquired FIRST — before marker persistence
 //! mutex, per-table DDL admission, the raise-intent → drain-writers →
 //! unique-write-lock barrier sequence, and the terminal `bindings_lock` /
 //! counter `persist_lock`. The leader commit path acquires NOTHING here.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::meta::repo_identity::RepoIdentity;
 use rand::TryRngCore;
@@ -41,6 +44,11 @@ pub struct RepoWriteDomain {
     /// guards (`lock_owned` takes `Arc<Self>`; `tokio::sync::Mutex` itself
     /// is not `Clone`).
     mutex: Arc<tokio::sync::Mutex<()>>,
+    /// Set while the holder of `mutex` works on one table only.
+    loan: arc_swap::ArcSwapOption<Loan>,
+    loan_opened: tokio::sync::Notify,
+    /// One borrowed open at a time.
+    borrowers: Arc<tokio::sync::Mutex<()>>,
     /// Outstanding-reservation hook (S5c-X PR6b-2c): while non-zero, ordinary
     /// [`RepoWriteDomain::admit`] is rejected; only
     /// [`RepoWriteDomain::admit_for_close`], the reservation token holder via
@@ -63,6 +71,23 @@ pub struct RepoWriteDomain {
     contended_admission: arc_swap::ArcSwapOption<Notify>,
 }
 
+struct Loan {
+    table: String,
+    guard: Weak<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// While alive, other tables of the repository may be opened under the
+/// lender's admission, see [`RepoWriteDomain::admit_for_open`].
+pub struct TableLoan {
+    domain: Arc<RepoWriteDomain>,
+}
+
+impl Drop for TableLoan {
+    fn drop(&mut self) {
+        self.domain.loan.store(None);
+    }
+}
+
 struct DictionaryIncarnation {
     identity: RepoIdentity,
     token: [u8; 16],
@@ -77,11 +102,13 @@ struct DictionaryIncarnation {
 ///
 /// ```compile_fail
 /// use shamir_engine::repo::RepoWritePermit;
-/// let forged = RepoWritePermit { domain_token: 1, _guard: unimplemented!() };
+/// let forged = RepoWritePermit { domain_token: 1, guard: unimplemented!() };
 /// ```
 pub struct RepoWritePermit {
     domain_token: u64,
-    _guard: tokio::sync::OwnedMutexGuard<()>,
+    /// Shared with borrowed permits: the domain is free once all are gone.
+    guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    _borrower: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl RepoWritePermit {
@@ -138,6 +165,9 @@ impl RepoWriteDomain {
             repo_token: NEXT_REPO_WRITE_DOMAIN_TOKEN.fetch_add(1, Ordering::Relaxed),
             repo_name: repo_name.into(),
             mutex: Arc::new(tokio::sync::Mutex::new(())),
+            loan: arc_swap::ArcSwapOption::empty(),
+            loan_opened: tokio::sync::Notify::new(),
+            borrowers: Arc::new(tokio::sync::Mutex::new(())),
             reserved_token: AtomicU64::new(0),
             dictionary_incarnation: arc_swap::ArcSwapOption::empty(),
             replaced: tokio::sync::watch::Sender::new(false),
@@ -147,6 +177,73 @@ impl RepoWriteDomain {
             #[cfg(any(test, feature = "test-util"))]
             contended_admission: arc_swap::ArcSwapOption::empty(),
         })
+    }
+
+    fn permit(&self, guard: tokio::sync::OwnedMutexGuard<()>) -> RepoWritePermit {
+        RepoWritePermit {
+            domain_token: self.repo_token,
+            guard: Arc::new(guard),
+            _borrower: None,
+        }
+    }
+
+    /// The holder of `permit` declares that until the loan is dropped it
+    /// works on `table` alone. `None` while another loan is out.
+    pub fn lend_for_table(
+        self: &Arc<Self>,
+        permit: &RepoWritePermit,
+        table: &str,
+    ) -> Option<TableLoan> {
+        self.debug_check_permit(permit);
+        let loan = Arc::new(Loan {
+            table: table.to_owned(),
+            guard: Arc::downgrade(&permit.guard),
+        });
+        let previous = self.loan.compare_and_swap(&None::<Arc<Loan>>, Some(loan));
+        if previous.is_some() {
+            return None;
+        }
+        self.loan_opened.notify_waiters();
+        Some(TableLoan {
+            domain: Arc::clone(self),
+        })
+    }
+
+    /// Admission to open `table`: the domain itself, or a share of a holder
+    /// that lent it for another table, so that a long build of one table does
+    /// not keep the others from being opened.
+    pub async fn admit_for_open(
+        self: &Arc<Self>,
+        table: &str,
+    ) -> Result<RepoWritePermit, RepoWriteError> {
+        tokio::select! {
+            biased;
+            permit = self.borrow(table) => Ok(permit),
+            permit = self.admit() => permit,
+        }
+    }
+
+    async fn borrow(&self, table: &str) -> RepoWritePermit {
+        loop {
+            let mut opened = std::pin::pin!(self.loan_opened.notified());
+            opened.as_mut().enable();
+            let loan = self.loan.load_full().filter(|loan| loan.table != table);
+            if let Some(loan) = loan {
+                let borrower = Arc::clone(&self.borrowers).lock_owned().await;
+                let current = self.loan.load_full();
+                let still_lent = current.is_some_and(|current| Arc::ptr_eq(&current, &loan));
+                if still_lent && !self.has_outstanding_reservation() {
+                    if let Some(guard) = loan.guard.upgrade() {
+                        return RepoWritePermit {
+                            domain_token: self.repo_token,
+                            guard,
+                            _borrower: Some(borrower),
+                        };
+                    }
+                }
+            }
+            opened.await;
+        }
     }
 
     /// Set the stamp of this open; the first one stays.
@@ -176,10 +273,7 @@ impl RepoWriteDomain {
     /// while somebody holds the domain.
     pub fn try_admit_for_close(self: &Arc<Self>) -> Option<RepoWritePermit> {
         let guard = self.mutex.clone().try_lock_owned().ok()?;
-        Some(RepoWritePermit {
-            domain_token: self.repo_token,
-            _guard: guard,
-        })
+        Some(self.permit(guard))
     }
 
     // Test-only seam: facade tests arm the contended-admission path.
@@ -275,10 +369,7 @@ impl RepoWriteDomain {
                 repo: self.repo_name.clone(),
             });
         }
-        Ok(RepoWritePermit {
-            domain_token: self.repo_token,
-            _guard: guard,
-        })
+        Ok(self.permit(guard))
     }
 
     /// Admit a repository-close write. Ignores the reservation — repository
@@ -288,10 +379,7 @@ impl RepoWriteDomain {
     // Cross-crate seam: facade receipt tests drive the close admission.
     pub async fn admit_for_close(self: &Arc<Self>) -> RepoWritePermit {
         let guard = self.mutex.clone().lock_owned().await;
-        RepoWritePermit {
-            domain_token: self.repo_token,
-            _guard: guard,
-        }
+        self.permit(guard)
     }
 
     /// Rejects reservations from another domain, stale references and empty
@@ -309,10 +397,7 @@ impl RepoWriteDomain {
                 repo: self.repo_name.clone(),
             });
         }
-        Ok(RepoWritePermit {
-            domain_token: self.repo_token,
-            _guard: guard,
-        })
+        Ok(self.permit(guard))
     }
 
     /// Place the single outstanding write reservation.

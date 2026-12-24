@@ -8,7 +8,9 @@
 //! module, hence the local copy). All failures are aggregated into a single
 //! assertion message.
 
-use super::super::request_decode::{decode_db_request, RequestDecodeError};
+use super::super::request_decode::{
+    check_batch_request_body, decode_db_request, RequestDecodeError,
+};
 use crate::auth::auth_key::AuthKeyAlgorithm;
 use crate::auth::SecretString;
 use crate::batch::{BatchOp, BatchRequest, IsolationLevel, QueryEntry, VisibilityWait};
@@ -16,7 +18,7 @@ use crate::read::{ReadQuery, ScopeTable, Select};
 use crate::wire::codec::{wire_encode, StrictIdsError};
 use crate::wire::preflight::numeric_caps::{AliasCollection, NumericPreflightError};
 use crate::wire::preflight::numeric_root::RootRefusal;
-use crate::wire::preflight::raw_cursor::RawCursorError;
+use crate::wire::preflight::raw_cursor::{RawCursorError, MAX_RAW_WIRE_DEPTH};
 use crate::wire::{
     ActiveKeysChoice, ChangePasswordSecrets, CursorId, DbRequest, ReplRequest,
     CURRENT_QUERY_LANG_VERSION,
@@ -840,4 +842,19 @@ fn text_keyed_and_mixed_bodies_keep_their_refusal_bytes() {
     // decoder and refused there.
     let mixed = [0x82, 0x01, 0xc0, 0xa1, b'b', 0xc0];
     assert!(decode_db_request(&mixed).is_err());
+}
+
+#[test]
+fn bare_batch_body_passes_the_preliminary_limits_and_a_deep_one_does_not() {
+    let body = wire_encode(&batch_request()).expect("encode batch");
+    check_batch_request_body(&body).expect("an ordinary batch");
+
+    let mut deep = vec![0x91u8; MAX_RAW_WIRE_DEPTH + 2];
+    deep.push(0xc0);
+    assert!(matches!(
+        check_batch_request_body(&deep),
+        Err(RequestDecodeError::NumericDepth(
+            RawCursorError::DepthExceeded
+        ))
+    ));
 }

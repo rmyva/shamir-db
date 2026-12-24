@@ -47,6 +47,7 @@ impl RepoCore {
                 let store: Arc<dyn Store> = self.repo.store_get("__changelog__").await?;
                 let adapter = crate::repo::changelog_store::StoreChangelog::new(store);
                 let clean_horizon = adapter.load_clean_horizon().await?;
+                let cut_horizon = adapter.load_cut_horizon().await?;
                 let (marker, repair_marker) = adapter.load_gap_marker().await?;
                 let cl_store: Arc<dyn shamir_tx::ChangelogStore> = Arc::new(adapter);
                 let pending = self
@@ -83,6 +84,7 @@ impl RepoCore {
                     restored,
                     clean_horizon,
                 );
+                feed.restore_cut_horizon(cut_horizon);
                 Ok::<ChangefeedHandle, DbError>(ChangefeedHandle {
                     feed,
                     store: cl_store,

@@ -79,16 +79,15 @@ async fn run() -> Result<(), String> {
     let creds = Credentials::read(&args.credentials_file)?;
 
     // The generator's TCP listener is the loopback-only plain profile.
-    let client = Client::connect_plain(ConnectOptions {
-        addr: args.addr,
-        server_name: "localhost".into(),
-        username: creds.username,
-        password: creds.password,
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Client::connect_plain({
+        let mut new_options = ConnectOptions::new(
+            args.addr,
+            "localhost".into(),
+            creds.username,
+            creds.password,
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .map_err(|e| format!("connect failed: {e}"))?;
@@ -179,16 +178,15 @@ const REF_USER_CONNECT_ATTEMPTS: u32 = 5;
 async fn connect_ref_user(addr: SocketAddr) -> Result<Client, String> {
     let mut last_error = String::new();
     for attempt in 1..=REF_USER_CONNECT_ATTEMPTS {
-        match Client::connect_plain(ConnectOptions {
-            addr,
-            server_name: "localhost".into(),
-            username: REF_USER.into(),
-            password: Zeroizing::new(REF_USER_PASSWORD.as_bytes().to_vec()),
-            accept_new_host: true,
-            trusted_pin: None,
-            connect_timeout: None,
-            handshake_timeout: None,
-            request_timeout: None,
+        match Client::connect_plain({
+            let mut new_options = ConnectOptions::new(
+                addr,
+                "localhost".into(),
+                REF_USER.into(),
+                Zeroizing::new(REF_USER_PASSWORD.as_bytes().to_vec()),
+            );
+            new_options.accept_new_host = true;
+            new_options
         })
         .await
         {

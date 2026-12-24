@@ -141,6 +141,28 @@ pub const BROADCAST_CAPACITY: usize = 1024;
 /// the event with a warning (see [`RepoChangefeed::emit`]).
 pub const JOURNAL_CHANNEL_CAPACITY: usize = 4096;
 
+/// Retention cut metadata: versions through it are gone, never a journal event.
+pub fn cut_horizon_key() -> Bytes {
+    Bytes::from_static(b"\0journal-cut-v1")
+}
+
+/// Format: ASCII JCUT, format version 1, BE u64 version (13 bytes).
+pub fn encode_cut_horizon(through: u64) -> Bytes {
+    let mut bytes = Vec::with_capacity(13);
+    bytes.extend_from_slice(b"JCUT\x01");
+    bytes.extend_from_slice(&through.to_be_bytes());
+    Bytes::from(bytes)
+}
+
+pub fn decode_cut_horizon(bytes: &[u8]) -> Result<u64, String> {
+    if bytes.len() != 13 || &bytes[..5] != b"JCUT\x01" {
+        return Err("invalid cut horizon format/version/length".into());
+    }
+    Ok(u64::from_be_bytes(
+        bytes[5..].try_into().map_err(|_| "invalid cut horizon")?,
+    ))
+}
+
 /// Versioned clean-stop / cold-certification metadata, never a journal event.
 pub fn clean_horizon_key() -> Bytes {
     Bytes::from_static(b"\0journal-clean-v1")

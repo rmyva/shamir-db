@@ -1,5 +1,8 @@
 # 05 — Server Identity Rotation
 
+> **Не реализовано:** операции смены ключа сервера нет; диаграмма описывает задуманный
+> протокол (AUTH_PROTOCOL.md §12.2). Действия при утечке — IMPLEMENTATION_GUIDE.md §5.3.
+
 Ed25519 server identity rotation с overlap window и orphan client recovery. См. AUTH §6.4-§6.5, §12.2.
 
 ## Part A: Active session (broadcast)

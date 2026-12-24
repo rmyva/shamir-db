@@ -37,7 +37,7 @@ import type { ReplicationOp } from '../stream/replication.js';
 import type { CallOp } from './call.js';
 import type { FilterValue, Filter } from '../read/filter.js';
 import type { SubscribeOp, UnsubscribeOp } from '../stream/subscribe.js';
-import type { ApplicationSchemaEntry } from '../schema/migration-protocol.js';
+import type { ApplicationSchemaEntry, U64 } from '../schema/migration-protocol.js';
 
 // ── Sub-batch operation ─────────────────────────────────────────────
 
@@ -174,23 +174,6 @@ export interface BatchRequest {
   return_all?: false;
   return_only?: string[];
   limits?: BatchLimits;
-  /**
-   * Per-repo interner epochs the client has cached (Stage 5-wire, Part A).
-   *
-   * Keyed by repo name; value is the client's current gap-free high-water
-   * epoch for that repo's interner. The server attaches a per-repo
-   * `WireInternerDelta` to the response for every entry here.
-   *
-   * Omitted when the registry has no warm entries (epoch = 0 for all repos).
-   * Backward-compatible: absent → server sends no delta.
-   */
-  interner_epochs?: Record<string, number | bigint>;
-
-  /**
-   * Desired result encoding. `"id"` requests id-keyed result rows from the
-   * server (v2+); the client de-interns them transparently.
-   */
-  result_encoding?: 'id' | 'name';
 }
 
 // ── Response types ──────────────────────────────────────────────────
@@ -198,17 +181,17 @@ export interface BatchRequest {
 /** Query execution statistics. */
 export interface QueryStats {
   index_used: string | null;
-  records_scanned: number;
-  records_returned: number;
-  execution_time_us: number;
+  records_scanned: U64;
+  records_returned: U64;
+  execution_time_us: U64;
 }
 
 /** Pagination metadata (present when pagination was used). */
 export interface PaginationInfo {
-  total_count?: number;
-  total_pages?: number;
-  current_page?: number;
-  page_size?: number;
+  total_count?: U64;
+  total_pages?: U64;
+  current_page?: U64;
+  page_size?: U64;
   has_next: boolean;
   has_prev: boolean;
 }
@@ -310,7 +293,8 @@ export interface QueryResult {
 export type { VisibilityWait, VisibilityPendingReason, VisibilityState } from '../../visibility/types.js';
 /** Transaction metadata (present on transactional batches). */
 export interface TransactionInfo {
-  tx_id: number;
+  /** A `bigint` in decoded replies, also when small. */
+  tx_id: U64;
   /**
    * 'indeterminate': WAL outcome unknown after the frame was queued; reopen
    * and reconcile; never auto-retry or treat as rolled back.
@@ -321,11 +305,11 @@ export interface TransactionInfo {
   /** Per-field refusals behind `reason` (a validator abort). */
   faults?: readonly FieldFault[];
   /**
-   * Stable code of the operation that aborted the transaction (for example
-   * `call_in_tx_not_supported` or `skip_aborted`). Absent when the abort has
-   * no stable code, and for committed/indeterminate outcomes.
+   * Numeric code of the operation that aborted the transaction; `reason` is
+   * its label. Absent when the abort has no code, and for
+   * committed/indeterminate outcomes.
    */
-  abort_code?: string;
+  abort_code?: U64;
   /** Published commit error; status remains committed, never retry the writes. */
   error?: string;
   /** Lossless wire dual: small integers decode as safe numbers; SDK normalizes to bigint. */
@@ -365,37 +349,28 @@ export type EdgeKind = 'explicit' | 'data_flow' | 'both';
  * State of a DDL operation. Mirrors `shamir-query-types::read::ddl::DdlOpState`.
  */
 export type DdlOpState =
-  | { kind: 'in_progress' }
-  | {
-      kind: 'succeeded';
-      completed_at: number;
-    }
-  | {
-      kind: 'succeeded_via_crash_recovery';
-      completed_at_restart: number;
-    }
-  | {
-      kind: 'failed';
-      detail: string;
-    }
-  | { kind: 'unknown' };
+  | 'in_progress'
+  | 'unknown'
+  | { succeeded: { completed_at: U64 } }
+  | { succeeded_via_crash_recovery: { completed_at_restart: U64 } }
+  | { failed: { fault: unknown } };
 
 /**
  * Classification of which DDL operation family this is.
  * Mirrors `shamir-query-types::read::ddl::DdlOpKind`.
  */
 export type DdlOpKind =
-  | { kind: 'create_hash_index'; index_name: string; table_name: string }
-  | { kind: 'create_unique_hash_index'; index_name: string; table_name: string }
-  | { kind: 'drop_hash_index'; index_name: string }
-  | { kind: 'drop_unique_hash_index'; index_name: string }
-  | { kind: 'rename_hash_index'; old_name: string; new_name: string }
-  | { kind: 'rename_unique_hash_index'; old_name: string; new_name: string }
-  | { kind: 'drop_index2'; index_name: string }
-  | { kind: 'drop_sorted_index'; index_name: string }
-  | { kind: 'rename_sorted_index'; old_name: string; new_name: string }
-  | { kind: 'rename_index2'; old_name: string; new_name: string }
-  | { kind: 'other'; description: string };
+  | 'other'
+  | { create_hash_index: { index_name: string; table_name: string } }
+  | { create_unique_hash_index: { index_name: string; table_name: string } }
+  | { drop_hash_index: { index_name: string } }
+  | { drop_unique_hash_index: { index_name: string } }
+  | { rename_hash_index: { old_name: string; new_name: string } }
+  | { rename_unique_hash_index: { old_name: string; new_name: string } }
+  | { drop_index2: { index_name: string } }
+  | { drop_sorted_index: { index_name: string } }
+  | { rename_sorted_index: { old_name: string; new_name: string } }
+  | { rename_index2: { old_name: string; new_name: string } };
 
 /**
  * Full status of a DDL operation, queryable via `client.getDdlOpStatus()`.
@@ -421,7 +396,7 @@ export interface BatchResponse {
    * skip_serializing_if = "TMap::is_empty")]` — omitted when empty).
    */
   edge_provenance?: Record<string, Record<string, EdgeKind>>;
-  execution_time_us: number;
+  execution_time_us: U64;
   transaction?: TransactionInfo;
   /**
    * Per-repo interner deltas for ambient cache sync (Stage 5-wire, Part A).

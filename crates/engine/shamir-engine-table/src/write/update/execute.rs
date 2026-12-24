@@ -1,10 +1,7 @@
 use std::time::Instant;
 
 use bytes::Bytes;
-use futures::StreamExt;
 
-use shamir_engine_query::query::filter::check_row_filter;
-use shamir_engine_query::query::filter::eval::compile_filter;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::write::{InsertedRecord, UpdateOp, UpdateReturnMode, WriteResult};
 use shamir_storage::error::DbResult;
@@ -19,7 +16,6 @@ use crate::validator_bound::{BatchFkCache, ValidatorFkCtx};
 use shamir_engine_validator::validator::WriteOp;
 use shamir_types::access::Actor;
 
-use crate::record_cow::RecordCow;
 use crate::table_manager::TableManager;
 use crate::write::set::execute::project_query_value_by_ids;
 use crate::write::write_helpers::{
@@ -44,12 +40,25 @@ impl TableManager {
         actor: &Actor,
         repo: u64,
     ) -> DbResult<WriteResult> {
+        let rows = self
+            .select_rows_for_write(op.where_clause.as_ref(), ctx, tx)
+            .await?;
+        self.update_rows_tx(op, rows, tx, resolver, actor, repo)
+            .await
+    }
+
+    /// [`Self::execute_update_tx`] over rows picked earlier by
+    /// [`Self::select_rows_for_write`].
+    pub async fn update_rows_tx(
+        &self,
+        op: &UpdateOp,
+        matched: Vec<(RecordId, Bytes)>,
+        tx: &mut shamir_tx::TxContext,
+        resolver: Option<&dyn TableResolver>,
+        actor: &Actor,
+        repo: u64,
+    ) -> DbResult<WriteResult> {
         let start = Instant::now();
-        // Refused before any row is read.
-        if let Some(filter) = &op.where_clause {
-            check_row_filter(filter).map_err(shamir_storage::error::DbError::Validation)?;
-        }
-        let batch_size = 1000;
         // Table name is immutable for the whole call — hash it ONCE and
         // reuse the `u64` everywhere below, instead of `self.table_token()`
         // (a fresh SipHash-style hash over the name on every call) re-hashing
@@ -110,128 +119,6 @@ impl TableManager {
         // of each merge needs no capture: those ids were already covered by
         // A8 at THEIR OWN original staging time.
         shamir_tx::collect_referenced_ids(&set_inner, &mut tx.referenced_interner_ids);
-
-        // Collect matched records as raw storage bytes — no InnerValue tree
-        // decode on the hot scan path. The index-via-index arm returns
-        // pre-decoded InnerValue trees; serialize them once to bytes so the
-        // downstream merge/change-detect/index-plan pipeline is uniform.
-        //
-        // FG-3 (#729 residual): the committed-store scan below (both the
-        // index-path and list_stream-fallback arms) is blind to this tx's
-        // own `write_set` — a row this SAME tx already staged (inserted, or
-        // updated to new bytes) that satisfies `filter`/`op.where_clause`
-        // would otherwise never enter `matched`. After each arm runs, we
-        // append `staged_only_matches` — the tx's staged `Set` rows not
-        // already found by the arm above, re-evaluated against the SAME
-        // filter (or unconditionally kept when there is no WHERE). Rows
-        // ALREADY in `matched` are left untouched here — the per-row loop
-        // below already resolves the correct "effective old bytes" from
-        // `tx.write_set` for those (see `effective_old_bytes`).
-        let mut matched: Vec<(RecordId, Bytes)> = if let Some(ref filter) = op.where_clause {
-            if let Some(via_index) = self.lookup_records_via_index(filter, ctx).await? {
-                via_index
-                    .into_iter()
-                    .map(|(id, iv)| {
-                        let b = iv.to_bytes().map_err(|e| {
-                            shamir_storage::error::DbError::Codec(format!(
-                                "execute_update_tx: index-path serialize: {e}"
-                            ))
-                        })?;
-                        Ok((id, b))
-                    })
-                    .collect::<DbResult<Vec<_>>>()?
-            } else {
-                let callback = compile_filter(filter, interner);
-                let mut result = Vec::new();
-                let stream = self.list_stream(batch_size);
-                futures::pin_mut!(stream);
-                while let Some(batch_result) = stream.next().await {
-                    let batch = batch_result?;
-                    for (id, cow) in batch {
-                        match cow {
-                            RecordCow::Borrowed(bytes) => {
-                                // Zero-copy lens for the filter; keep raw bytes.
-                                match RecordView::new(&bytes) {
-                                    Ok(view) => {
-                                        if callback.matches(&view, ctx) {
-                                            result.push((id, bytes));
-                                        }
-                                    }
-                                    Err(_) => {
-                                        // Non-map: decode to InnerValue for filter.
-                                        if let Ok(tree) = InnerValue::from_bytes(bytes.clone()) {
-                                            if callback.matches(&tree, ctx) {
-                                                result.push((id, bytes));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            RecordCow::Owned(tree) => {
-                                if callback.matches(&tree, ctx) {
-                                    let bytes = tree.to_bytes().map_err(|e| {
-                                        shamir_storage::error::DbError::Codec(format!(
-                                            "execute_update_tx: owned serialize: {e}"
-                                        ))
-                                    })?;
-                                    result.push((id, bytes));
-                                }
-                            }
-                        }
-                    }
-                }
-                result
-            }
-        } else {
-            let mut result = Vec::new();
-            let stream = self.list_stream(batch_size);
-            futures::pin_mut!(stream);
-            while let Some(batch_result) = stream.next().await {
-                for (id, cow) in batch_result? {
-                    match cow {
-                        RecordCow::Borrowed(bytes) => result.push((id, bytes)),
-                        RecordCow::Owned(tree) => {
-                            let bytes = tree.to_bytes().map_err(|e| {
-                                shamir_storage::error::DbError::Codec(format!(
-                                    "execute_update_tx: owned serialize: {e}"
-                                ))
-                            })?;
-                            result.push((id, bytes));
-                        }
-                    }
-                }
-            }
-            result
-        };
-
-        // FG-3: fold in purely-staged-inserted rows this tx's own write_set
-        // holds that the committed-store scan above could never see. Gated
-        // on the tx having ANY staged rows for this table BEFORE compiling
-        // the filter — a tx that never wrote this table pays nothing beyond
-        // the `write_set.get(token)` probe.
-        if tx.write_set.contains_key(&table_token) {
-            let already: shamir_collections::TSet<RecordId> =
-                matched.iter().map(|(id, _)| *id).collect();
-            let residual_callback = op
-                .where_clause
-                .as_ref()
-                .map(|f| compile_filter(f, interner));
-            let keep = |_id: &RecordId, bytes: &Bytes| -> bool {
-                match &residual_callback {
-                    None => true,
-                    Some(callback) => match RecordView::new(bytes) {
-                        Ok(view) => callback.matches(&view, ctx),
-                        Err(_) => match InnerValue::from_bytes(bytes.clone()) {
-                            Ok(tree) => callback.matches(&tree, ctx),
-                            Err(_) => false,
-                        },
-                    },
-                }
-            };
-            let staged_extra =
-                crate::tx_scan_overlay::staged_only_matches(Some(tx), table_token, &already, keep);
-            matched.extend(staged_extra);
-        }
 
         let mut affected: u64 = 0;
         let mut result_records: Vec<InsertedRecord> = Vec::with_capacity(matched.len());

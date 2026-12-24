@@ -30,4 +30,11 @@ describe('repository durability builders', () => {
       expect(() => createRepo('r', { durability: { wal_retention_max_bytes: value } })).toThrow(RangeError);
     }
   });
+
+  it('takes the changefeed journal limits and refuses zero', () => {
+    const durability = { changelog_retention_max_age_secs: 86400, changelog_retention_max_bytes: 9223372036854775808n };
+    expect(alterRepo('r', durability)).toEqual({ alter_repo: 'r', durability: { changelog_retention_max_age_secs: 86400, changelog_retention_max_bytes: '9223372036854775808' } });
+    expect(() => createRepo('r', { durability: { changelog_retention_max_age_secs: 0 } })).toThrow(RangeError);
+    expect(() => createRepo('r', { durability: { changelog_retention_max_bytes: 0 } })).toThrow(RangeError);
+  });
 });

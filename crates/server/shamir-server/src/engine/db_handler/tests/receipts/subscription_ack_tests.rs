@@ -9,6 +9,7 @@ use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_db::ShamirDb;
 
+use shamir_query_types::batch::ExecPolicy;
 use shamir_query_types::batch::{BatchOp, BatchRequest, BatchResponse};
 use shamir_query_types::read::query_result::QueryResultValue;
 use shamir_query_types::read::OpSlot;
@@ -152,6 +153,7 @@ async fn grant_first_subscription(db: &Arc<ShamirDb>, conn: &ConnectionServices)
             db_name: "test_db",
             batch: &batch,
             actor: shamir_db::access::Actor::System,
+            policy: ExecPolicy::EMBEDDED,
             liveness: None,
         },
         &mut response,

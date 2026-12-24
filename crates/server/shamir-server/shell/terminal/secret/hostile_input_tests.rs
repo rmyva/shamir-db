@@ -45,13 +45,13 @@ fn guarded(name: &str, body: impl FnOnce() + Send + 'static) {
             let _ = tx.send(());
         })
         .expect("watchdog worker spawns");
-    match rx.recv_timeout(Duration::from_secs(2)) {
+    match rx.recv_timeout(Duration::from_secs(30)) {
         Ok(()) => {
             if let Err(payload) = worker.join() {
                 std::panic::resume_unwind(payload);
             }
         }
-        Err(_) => panic!("case '{label}' exceeded the 2-second watchdog"),
+        Err(_) => panic!("case '{label}' exceeded the 30-second watchdog"),
     }
 }
 

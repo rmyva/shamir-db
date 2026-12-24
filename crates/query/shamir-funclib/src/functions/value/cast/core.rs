@@ -222,7 +222,11 @@ fn parse_int_str(s: &str) -> Result<QueryValue, ScalarError> {
 
 /// Parse a decimal string into a `Dec`.
 fn parse_dec_str(s: &str) -> Result<QueryValue, ScalarError> {
-    Decimal::from_str(s.trim())
+    let s = s.trim();
+    // `Decimal` skips `_`, which is no part of a number.
+    (!s.contains('_'))
+        .then(|| Decimal::from_str(s).ok())
+        .flatten()
         .map(v_dec)
-        .map_err(|_| ScalarError::builtin("cast_failed"))
+        .ok_or_else(|| ScalarError::builtin("cast_failed"))
 }

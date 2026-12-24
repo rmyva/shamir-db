@@ -5,6 +5,7 @@
 
 mod activity_export;
 mod load_export;
+pub(crate) mod process;
 #[cfg(test)]
 mod tests;
 pub(crate) mod transactions;

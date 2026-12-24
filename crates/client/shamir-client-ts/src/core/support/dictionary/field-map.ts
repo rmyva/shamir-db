@@ -63,3 +63,16 @@ export class FieldMap {
     }
   }
 }
+
+/**
+ * Set a member whose name comes from the server. A plain assignment of
+ * `__proto__` would replace the prototype of `target`, and its fields would
+ * then be read as if they belonged to the row.
+ */
+export function setNamed(target: Record<string, unknown>, name: string, value: unknown): void {
+  if (name === '__proto__') {
+    Object.defineProperty(target, name, { value, writable: true, enumerable: true, configurable: true });
+  } else {
+    target[name] = value;
+  }
+}

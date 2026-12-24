@@ -9,6 +9,7 @@ use futures::FutureExt;
 
 use crate::interner_manager::InternerManager;
 use crate::record_counter::RecordCounter;
+use crate::support::guards::row_commit_locks::RowCommitLocks;
 use shamir_index::base_index::index_manager::IndexManager;
 use shamir_storage::error::DbResult;
 use shamir_storage::types::Store;
@@ -180,8 +181,8 @@ impl TableManager {
     /// `info_store` handle is `#[doc(hidden)] pub`, reserved for
     /// engine-family callers (shamir-engine-repo, shamir-engine-table,
     /// shamir-engine, shamir-engine-query, shamir-engine-validator); any use
-    /// outside the engine family is a violation caught by the source-scan
-    /// test `crates/engine/shamir-engine-table/tests/source_scan_tests.rs`.
+    /// outside the engine family is a violation caught by the source
+    /// scan `scripts/ci/gates/compiled/engine_handles_check.py`.
     /// The view exposes exactly the read/durability methods external callers
     /// use (see `write_receipt/admission/views/read_only_views.rs`).
     pub fn info_store_read_view(&self) -> TableInfoStoreReadView<'_> {
@@ -194,8 +195,8 @@ impl TableManager {
     /// reserved for engine-family callers (shamir-engine-repo,
     /// shamir-engine-table, shamir-engine, shamir-engine-query,
     /// shamir-engine-validator); any use outside the engine family is a
-    /// violation caught by the source-scan test
-    /// `crates/engine/shamir-engine-table/tests/source_scan_tests.rs`.
+    /// violation caught by the source scan
+    /// `scripts/ci/gates/compiled/engine_handles_check.py`.
     pub fn data_store_read_view(&self) -> TableDataStoreReadView<'_> {
         TableDataStoreReadView { manager: self }
     }
@@ -263,8 +264,8 @@ impl TableManager {
     /// Raw interner-manager handle. `#[doc(hidden)] pub`, reserved for
     /// engine-family callers (shamir-engine-repo, shamir-engine-table,
     /// shamir-engine, shamir-engine-query, shamir-engine-validator); any use
-    /// outside the engine family is a violation caught by the source-scan
-    /// test `crates/engine/shamir-engine-table/tests/source_scan_tests.rs`.
+    /// outside the engine family is a violation caught by the source
+    /// scan `scripts/ci/gates/compiled/engine_handles_check.py`.
     #[doc(hidden)]
     pub fn interner(&self) -> &InternerManager {
         &self.interner
@@ -306,6 +307,12 @@ impl TableManager {
 
     pub fn unique_write_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.unique_write_lock)
+    }
+
+    /// Locks that keep two commits of one row apart.
+    #[doc(hidden)]
+    pub fn row_commit_locks(&self) -> &RowCommitLocks {
+        &self.row_commit_locks
     }
 
     /// Test-only: install (or clear with `None`) the deterministic

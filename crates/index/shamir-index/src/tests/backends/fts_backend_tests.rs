@@ -2,6 +2,7 @@ use crate::backend::{FtsMode, IndexBackend, IndexQuery, IndexResult};
 use crate::descriptor::IndexDescriptor;
 use crate::fts_backend::FtsBackend;
 use crate::kind::{IndexKind, TokenizerKind};
+use crate::posting_layout::type_tag;
 use crate::tests::backends::remove_fail_store::RemoveFailStore;
 use crate::tokenizer::{build_tokenizer, token_identity};
 use crate::write_ops::IndexWriteOp;
@@ -79,11 +80,11 @@ fn make_fts(interner: &Interner, store: Arc<dyn Store>) -> FtsBackend {
 #[tokio::test]
 async fn rv_index_0b756318_fts_drop_propagates_remove_failure() {
     let inner: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-    // Seed a key under the FTS drop prefix (descriptor id 10, raw le-bytes)
+    // Seed a key under the FTS drop prefix (descriptor id 10, fts tag)
     // so the scan actually yields and the injected remove failure fires.
     let id: u32 = 10;
     let mut seed_key = id.to_le_bytes().to_vec();
-    seed_key.push(b'x');
+    seed_key.push(type_tag::FTS_V2);
     inner
         .set(
             bytes::Bytes::from(seed_key).into(),

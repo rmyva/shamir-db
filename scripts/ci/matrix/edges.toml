@@ -22,6 +22,25 @@ flags = ["ts", "live"]
 reason = "Rust query-types tests and TypeScript wire-dictionary tests read the shared protocol dictionary; the Node binding's error_wire target pins the same wire bytes, so a dictionary change must run it too; it is the wire itself, so the live client lanes run as well"
 
 [[edge]]
+paths = ["deploy/shamir-db.service"]
+crates = ["shamir-server-security"]
+propagate = "tests"
+reason = "a server-security test compares the generated unit with the packaged one"
+
+[[edge]]
+paths = ["docs/guide-docs/reference/ERRORS.md"]
+crates = ["shamir-query-types"]
+propagate = "tests"
+reason = "a query-types test compares the error-code table with WireFaultCode"
+
+[[edge]]
+paths = ["docs/guide-docs/client-server-protocol-spec/future-replies.txt"]
+crates = ["shamir-client", "shamir-client-node"]
+propagate = "tests"
+flags = ["ts"]
+reason = "the Rust client, TypeScript and Node tests read the same error replies of a newer server"
+
+[[edge]]
 paths = ["docs/guide-docs/client-server-protocol-spec/CLIENT_BROWSER.md"]
 crates = []
 propagate = "tests"
@@ -29,11 +48,24 @@ flags = ["ts"]
 reason = "the TypeScript browser-docs test compares the guide's example with the page of the live browser test; a change to the guide must run ts-unit"
 
 [[edge]]
-paths = ["README.md", "docs/guide-docs/reference/OQL.md", "docs/guide-docs/reference/DDL.md"]
+paths = ["README.md", "docs/guide-docs/reference/OQL.md", "docs/guide-docs/reference/DDL.md", "docs/guide-docs/guide/00-quickstart.md", "docs/guide-docs/guide/01-queries.md", "docs/guide-docs/guide/02-durability.md", "docs/guide-docs/guide/03-storage.md", "docs/guide-docs/guide/04-access.md", "docs/guide-docs/guide/05-functions.md", "docs/guide-docs/guide/06-search.md", "docs/guide-docs/guide/07-operations.md", "docs/guide-docs/guide/08-interconnect.md"]
 crates = []
 propagate = "tests"
 flags = ["ts"]
 reason = "ts-unit type-checks the TypeScript examples of these pages against the client sources (.github/actions/docs/examples)"
+
+[[edge]]
+paths = ["docs/guide-docs/guide/node-client.md"]
+crates = []
+propagate = "tests"
+flags = ["node"]
+reason = "node-binding type-checks the JavaScript examples of this guide against the packed binding (.github/actions/docs/examples)"
+
+[[edge]]
+paths = ["docs/guide-docs/guide/rust-client.md"]
+crates = ["shamir-client"]
+propagate = "tests"
+reason = "the clippy job compiles the Rust examples of this guide against shamir-client (.github/actions/docs/rust-examples)"
 
 [[edge]]
 paths = ["docs/dev-artifacts/packaging/03-quickstart-draft.md"]
@@ -64,6 +96,7 @@ reason = "the TypeScript fault-code test pins the shared WireFaultCode table aga
 paths = [
   "crates/client/shamir-client-node/js/wrapper.d.ts",
   "crates/client/shamir-client-node/js/facade/options.d.ts",
+  "crates/client/shamir-client-node/js/facade/replies.d.ts",
 ]
 crates = []
 propagate = "tests"
@@ -242,3 +275,64 @@ crates = []
 propagate = "tests"
 flags = ["node"]
 reason = "the Node wrapper's execute is the lowering of the TypeScript package (@shamir/client/numeric), pinned by the binding's golden requests"
+
+# --- tests that only another crate compiles or unlocks ------------------------
+# scripts/ci/gates/compiled/coverage_check.py fails when a change of only one
+# test file would not run its tests; these edges are its answer.
+
+[[edge]]
+paths = ["crates/engine/shamir-engine-tx/src/*tests/*"]
+crates = ["shamir-engine"]
+propagate = "tests"
+reason = "shamir-engine compiles the transaction test modules (#[path] in tx/mod.rs) and turns on their features"
+
+[[edge]]
+paths = [
+  "crates/engine/shamir-engine-table/src/tests/table_core/storage_lifecycle/*",
+  "crates/engine/shamir-engine-table/src/support/model/tests/*",
+  "crates/engine/shamir-engine-table/src/support/guards/tests/loom_model.rs",
+  "crates/engine/shamir-engine-table/src/support/guards/tests/loom_row_commit_locks.rs",
+]
+crates = ["shamir-engine"]
+propagate = "tests"
+reason = "these table tests need the fjall feature shamir-engine turns on, or the loom job of an engine change"
+
+[[edge]]
+paths = [
+  "crates/server/shamir-server-security/src/security/service/bootstrap_stdin.rs",
+  "crates/server/shamir-server-security/src/security/service/bootstrap_stdin/*",
+  "crates/server/shamir-server-security/src/security/service/tests/bootstrap_cli_tests.rs",
+]
+crates = ["shamir-server"]
+propagate = "tests"
+reason = "the server binary compiles these tests (#[path] in main.rs)"
+
+[[edge]]
+paths = ["crates/net/shamir-connect/src/server/tests/infra_tests/durable_counters_tests.rs"]
+crates = ["shamir-server"]
+propagate = "tests"
+reason = "the durable-fjall feature these tests need is turned on by shamir-server"
+
+[[edge]]
+paths = ["crates/devtools/shamir-test-diag/src/tests/tracing_capture_tests.rs"]
+crates = ["shamir-server"]
+propagate = "tests"
+reason = "the tracing feature these tests need is turned on by shamir-server"
+
+[[edge]]
+paths = ["crates/wasm/shamir-lang/src/testsupport/*"]
+crates = ["shamir-wasm-host"]
+propagate = "tests"
+reason = "the testsupport feature is turned on by the host's dev-dependency"
+
+[[edge]]
+paths = ["crates/wasm/shamir-lang/tests/ledger/*"]
+crates = ["shamir-db", "shamir-wasm-host"]
+propagate = "tests"
+reason = "shamir-db and wasm-host include the coverage ledger by #[path]"
+
+[[edge]]
+paths = ["docs/guide-docs/guide/07-operations.md"]
+crates = ["shamir-server"]
+propagate = "tests"
+reason = "shell tests of shamir-server read headings and examples of the operations guide"

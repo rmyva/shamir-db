@@ -7,6 +7,7 @@
 use crate::backend::{FtsMode, IndexBackend, IndexError, IndexQuery, IndexResult};
 use crate::bm25::{self, Bm25Params, FtsPostingValue, FtsStats};
 use crate::descriptor::IndexDescriptor;
+use crate::persistence::sweep_index2_postings_by_id;
 use crate::posting_layout::{build_posting_key, type_tag, PostingKeyRef};
 use crate::tokenizer::{self, token_identity, TokenizerEnum, WhitespaceTokenizer};
 use crate::write_ops::IndexWriteOp;
@@ -595,19 +596,7 @@ impl IndexBackend for FtsRankedBackend {
     }
 
     async fn drop_all(&self) -> Result<(), IndexError> {
-        let prefix = self.descriptor.id.to_le_bytes();
-        let mut stream = self
-            .store
-            .scan_prefix_stream(Bytes::copy_from_slice(&prefix), 1024);
-        while let Some(batch_result) = stream.next().await {
-            let batch = batch_result.map_err(IndexError::from)?;
-            for (key_bytes, _) in batch {
-                self.store
-                    .remove(key_bytes)
-                    .await
-                    .map_err(IndexError::from)?;
-            }
-        }
+        sweep_index2_postings_by_id(self.descriptor.id, &self.store).await?;
         self.stats.reset();
         Ok(())
     }

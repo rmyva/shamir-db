@@ -31,15 +31,17 @@
 //! Runtime API: [`set_mask`], [`set_namespace_level`], [`current_mask`].
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::io::{self, BufWriter, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use tracing::level_filters::LevelFilter;
+use tracing_appender::non_blocking::{ErrorCounter, NonBlocking};
 use tracing_subscriber::layer::Filter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, registry, Layer};
@@ -48,6 +50,60 @@ use crate::config::LoggingConfig;
 
 /// In-memory buffer threshold that triggers an early flush. 256 KiB.
 const BURST_FLUSH_THRESHOLD: usize = 256 * 1024;
+
+/// Libraries whose `info` lines are internals of the server, not events.
+const FOREIGN_TARGETS: [&str; 9] = [
+    "wasmtime",
+    "cranelift",
+    "regalloc2",
+    "fjall",
+    "lsm_tree",
+    "rustls",
+    "hyper",
+    "h2",
+    "tungstenite",
+];
+
+/// Lines of the file sink that never reached the file.
+static FILE_LINES_LOST: AtomicU64 = AtomicU64::new(0);
+
+/// Drop counter of the stdout writer, set when the subscriber is installed.
+static STDOUT_DROPS: OnceLock<ErrorCounter> = OnceLock::new();
+
+/// Log lines dropped since the start because a sink was full or failed.
+pub fn lost_log_lines() -> u64 {
+    let stdout = STDOUT_DROPS
+        .get()
+        .map_or(0, |drops| drops.dropped_lines() as u64);
+    FILE_LINES_LOST.load(Ordering::Relaxed) + stdout
+}
+
+/// A non-blocking stdout writer whose drops are counted.
+fn counted_stdout() -> (NonBlocking, tracing_appender::non_blocking::WorkerGuard) {
+    let (writer, guard) = tracing_appender::non_blocking(std::io::stdout());
+    let _ = STDOUT_DROPS.set(writer.error_counter());
+    (writer, guard)
+}
+
+/// Bumped by [`reopen`]; the file writer reopens its path when it moves.
+static REOPEN: AtomicU64 = AtomicU64::new(0);
+
+/// Make the file sink open its path again (log rotation).
+pub fn reopen() {
+    REOPEN.fetch_add(1, Ordering::Release);
+}
+
+/// The mask of a configured level: at `info`, foreign libraries stay at `warn`.
+fn mask_for(level: &str) -> LogMask {
+    let level = parse_level_filter(level);
+    let mut mask = LogMask::new(level);
+    if level == LevelFilter::INFO {
+        for target in FOREIGN_TARGETS {
+            mask = mask.with_override(target, LevelFilter::WARN);
+        }
+    }
+    mask
+}
 
 // ---------------------------------------------------------------------------
 // Namespace taxonomy
@@ -265,7 +321,8 @@ impl Write for BatchedSender {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let len = buf.len();
         if self.tx.try_send(buf.to_vec()).is_err() {
-            // Channel full or closed — drop the line (non-blocking).
+            // Channel full or closed: drop the line (non-blocking).
+            FILE_LINES_LOST.fetch_add(1, Ordering::Relaxed);
         }
         Ok(len)
     }
@@ -282,7 +339,7 @@ impl Write for BatchedSender {
 /// owns the `shutdown_tx`; when it is dropped the worker drains + flushes.
 fn worker_loop(
     rx: Receiver<Vec<u8>>,
-    mut bw: BufWriter<File>,
+    mut sink: FileSink,
     interval: Duration,
     shutdown_rx: Receiver<()>,
 ) {
@@ -296,20 +353,19 @@ fn worker_loop(
     let mut last_flush = Instant::now();
     loop {
         match rx.recv_timeout(poll) {
-            Ok(line) => {
-                let _ = bw.write_all(&line);
-            }
+            Ok(line) => sink.write(&line),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // Data channel fully closed — drain + flush + exit.
-                drain_and_flush(&rx, &mut bw);
+                drain_and_flush(&rx, &mut sink);
                 break;
             }
         }
+        sink.follow_reopen();
 
         // Flush on the burst threshold OR once the flush interval elapsed.
-        if bw.buffer().len() >= BURST_FLUSH_THRESHOLD || last_flush.elapsed() >= interval {
-            let _ = bw.flush();
+        if sink.bw.buffer().len() >= BURST_FLUSH_THRESHOLD || last_flush.elapsed() >= interval {
+            let _ = sink.bw.flush();
             last_flush = Instant::now();
         }
 
@@ -320,7 +376,7 @@ fn worker_loop(
         // on drop would hang the process at shutdown.
         match shutdown_rx.try_recv() {
             Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
-                drain_and_flush(&rx, &mut bw);
+                drain_and_flush(&rx, &mut sink);
                 break;
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -329,11 +385,51 @@ fn worker_loop(
 }
 
 /// Drain all remaining items from the data channel and flush.
-fn drain_and_flush(rx: &Receiver<Vec<u8>>, bw: &mut BufWriter<File>) {
+fn drain_and_flush(rx: &Receiver<Vec<u8>>, sink: &mut FileSink) {
     for line in rx.try_iter() {
-        let _ = bw.write_all(&line);
+        sink.write(&line);
     }
-    let _ = bw.flush();
+    let _ = sink.bw.flush();
+}
+
+/// The open log file of the worker.
+struct FileSink {
+    path: PathBuf,
+    generation: u64,
+    bw: BufWriter<File>,
+}
+
+impl FileSink {
+    fn open_file(path: &Path) -> io::Result<BufWriter<File>> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        // Capacity == the burst threshold so lines truly accumulate in memory
+        // (batched) up to ~256 KiB before hitting the disk — not the default
+        // 8 KiB, which would auto-flush constantly and defeat the batching.
+        Ok(BufWriter::with_capacity(BURST_FLUSH_THRESHOLD, file))
+    }
+
+    /// A line queued after [`reopen`] goes to the reopened file.
+    fn write(&mut self, line: &[u8]) {
+        self.follow_reopen();
+        if self.bw.write_all(line).is_err() {
+            FILE_LINES_LOST.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn follow_reopen(&mut self) {
+        let wanted = REOPEN.load(Ordering::Acquire);
+        if wanted == self.generation {
+            return;
+        }
+        self.generation = wanted;
+        match Self::open_file(&self.path) {
+            Ok(next) => {
+                let _ = self.bw.flush();
+                self.bw = next;
+            }
+            Err(e) => eprintln!("failed to reopen log file {}: {e}", self.path.display()),
+        }
+    }
 }
 
 /// Build a batched file writer pair for testing.
@@ -344,11 +440,11 @@ pub fn batched_file_writer(
     path: &Path,
     flush_interval_ms: u64,
 ) -> Result<(BatchedSender, BatchedFileGuard), io::Error> {
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
-    // Capacity == the burst threshold so lines truly accumulate in memory
-    // (batched) up to ~256 KiB before hitting the disk — not the default
-    // 8 KiB, which would auto-flush constantly and defeat the batching.
-    let bw = BufWriter::with_capacity(BURST_FLUSH_THRESHOLD, file);
+    let sink = FileSink {
+        path: path.to_path_buf(),
+        generation: REOPEN.load(Ordering::Acquire),
+        bw: FileSink::open_file(path)?,
+    };
 
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4096);
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
@@ -356,7 +452,7 @@ pub fn batched_file_writer(
 
     let handle = thread::Builder::new()
         .name("shamir-log-writer".into())
-        .spawn(move || worker_loop(rx, bw, interval, shutdown_rx))?;
+        .spawn(move || worker_loop(rx, sink, interval, shutdown_rx))?;
 
     let sender = BatchedSender { tx };
     let guard = BatchedFileGuard {
@@ -384,13 +480,11 @@ fn parse_level_filter(level: &str) -> LevelFilter {
     level.parse::<LevelFilter>().unwrap_or(LevelFilter::INFO)
 }
 
-/// Re-apply the runtime log level from a (re-read) config — lock-free via
-/// the [`LogMask`] `ArcSwap`. Only the level/mask is hot-reloadable;
-/// listeners, `data_dir`, TLS, and the log-file sink require a restart.
-/// (Log-file rotation/reopen is a future addition — the non-blocking
-/// appender holds the file handle.)
+/// Re-apply the runtime log level from a (re-read) config and reopen the log
+/// file. Listeners, `data_dir`, TLS and the log path require a restart.
 pub fn reload(cfg: &LoggingConfig) {
-    set_mask(LogMask::new(parse_level_filter(&cfg.level)));
+    set_mask(mask_for(&cfg.level));
+    reopen();
 }
 
 /// Initialise the global tracing subscriber with an explicit sink mode.
@@ -399,8 +493,7 @@ pub fn reload(cfg: &LoggingConfig) {
 /// configured path is never opened, created or stat-ed.
 pub(crate) fn init_for(cfg: &LoggingConfig, sink: SinkMode) -> LogGuard {
     // Set the boot mask from config level.
-    let boot_mask = LogMask::new(parse_level_filter(&cfg.level));
-    set_mask(boot_mask);
+    set_mask(mask_for(&cfg.level));
 
     let mask_filter = MaskFilter;
 
@@ -418,18 +511,24 @@ pub(crate) fn init_for(cfg: &LoggingConfig, sink: SinkMode) -> LogGuard {
                     "failed to open log file {}: {e}, falling back to stdout",
                     path
                 );
-                let (w, g) = tracing_appender::non_blocking(std::io::stdout());
-                let fmt_layer = fmt::layer().with_writer(w);
+                let (w, g) = counted_stdout();
+                let fmt_layer = fmt::layer()
+                    .with_ansi(std::io::stdout().is_terminal())
+                    .with_writer(w);
                 registry().with(fmt_layer.with_filter(mask_filter)).init();
                 return LogGuard::Stdout(g);
             }
         };
-        let fmt_layer = fmt::layer().with_writer(move || sender.clone());
+        let fmt_layer = fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || sender.clone());
         registry().with(fmt_layer.with_filter(mask_filter)).init();
         LogGuard::File(guard)
     } else {
-        let (writer, guard) = tracing_appender::non_blocking(std::io::stdout());
-        let fmt_layer = fmt::layer().with_writer(writer);
+        let (writer, guard) = counted_stdout();
+        let fmt_layer = fmt::layer()
+            .with_ansi(std::io::stdout().is_terminal())
+            .with_writer(writer);
         registry().with(fmt_layer.with_filter(mask_filter)).init();
         LogGuard::Stdout(guard)
     }

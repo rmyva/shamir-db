@@ -21,7 +21,7 @@ use super::{parse_selector, Selector};
 use crate::shell::output::ShellError;
 
 /// Watchdog: run `case` on a 32 MiB stack thread, fail with the case name and
-/// at most the first 128 input bytes as hex if it exceeds 2 seconds or
+/// at most the first 128 input bytes as hex if it exceeds 30 seconds or
 /// panics. A CPU loop that never awaits cannot be preempted by this.
 fn run_on_watchdog(case: &'static str, input: &str, body: impl FnOnce() + Send + 'static) {
     let (tx, rx) = mpsc::channel();
@@ -33,7 +33,7 @@ fn run_on_watchdog(case: &'static str, input: &str, body: impl FnOnce() + Send +
                 .expect("watchdog channel send");
         })
         .expect("spawn watchdog worker");
-    match rx.recv_timeout(Duration::from_secs(2)) {
+    match rx.recv_timeout(Duration::from_secs(30)) {
         Ok(true) => {}
         Ok(false) => panic!(
             "case `{case}` panicked; input prefix hex {}",

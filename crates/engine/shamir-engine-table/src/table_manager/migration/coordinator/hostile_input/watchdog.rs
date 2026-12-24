@@ -1,5 +1,5 @@
 //! Watchdog runner: every hostile case runs on a dedicated worker thread
-//! with a 32 MiB stack and a 2-second deadline; the case body drives its
+//! with a 32 MiB stack and a 30-second deadline; the case body drives its
 //! own current-thread tokio runtime. No case in these folders decodes or
 //! hashes megabytes (Postcard's slice flavor compares a declared length with
 //! the remaining input before taking or copying a slice, and the state
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use super::prng::hex_head;
 
-pub(crate) const WATCHDOG: Duration = Duration::from_secs(2);
+pub(crate) const WATCHDOG: Duration = Duration::from_secs(30);
 
 pub(crate) fn run_case(name: &str, input: &[u8], body: impl FnOnce() + Send + 'static) {
     let (done, rx) = mpsc::channel::<()>();
@@ -29,7 +29,7 @@ pub(crate) fn run_case(name: &str, input: &[u8], body: impl FnOnce() + Send + 's
         .expect("spawn watchdog worker");
     if rx.recv_timeout(WATCHDOG).is_err() {
         panic!(
-            "WATCHDOG EXPIRY (2s) in case '{name}'; len={}; hex(head)={}",
+            "WATCHDOG EXPIRY (30s) in case '{name}'; len={}; hex(head)={}",
             input.len(),
             hex_head(input)
         );

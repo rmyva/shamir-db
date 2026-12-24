@@ -25,6 +25,11 @@ impl RepoInstance {
         seed_digest: Option<&str>,
         from_version: u64,
     ) -> DbResult<()> {
+        // A live replica holds the journal against the age limit.
+        self.core
+            .durability_handle()
+            .live_replicas
+            .record(&follower.hold_id(), from_version);
         let info = self.tx_info_store().await?;
         let head = self.consistent_version().await?;
         // A caught-up follower without a hold has nothing to change.
@@ -34,12 +39,16 @@ impl RepoInstance {
         let _holds = self.core.durability_handle().seed_hold_mutex.lock().await;
         // Under the lock: retention certifies a gap while holding it.
         let gap = self.certified_gap_interval().await?;
+        let cut = self.journal_cut_horizon().await?;
+        let gap_through = gap
+            .map(|(_, through)| through)
+            .max((cut > 0).then_some(cut));
         let pull = HoldPull {
             follower,
             seed_digest,
             from_version,
             head,
-            gap_through: gap.map(|(_, through)| through),
+            gap_through,
             now_ms: SeedHold::now_ms(),
         };
         SeedHold::track(&info, &pull).await

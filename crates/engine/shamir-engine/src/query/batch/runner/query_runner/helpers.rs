@@ -12,6 +12,7 @@ use shamir_types::core::interner::Interner;
 use shamir_types::types::common::{new_map_wc, TMap};
 use shamir_types::types::value::{InnerValue, QueryValue};
 
+use crate::query::batch::exec_scope::is_request_cancelled;
 use crate::query::batch::{BatchError, QueryEntry};
 use crate::query::filter::{FilterContext, Producers};
 use crate::query::read::QueryResult;
@@ -502,6 +503,7 @@ pub(in crate::query::batch) fn plan_abort_reason(error: &BatchError) -> Transact
                 | "persist_failed"
                 | "cascade_drop_failed"
                 | "seed_upstream_unavailable"
+                | "seed_storage_failure"
                 | "migration_start_error"
                 | "migration_cutover_error"
                 | "subscription_catalogue_invalid" => Some(TransactionAbortReason::Internal),
@@ -583,6 +585,7 @@ fn db_error_abort_reason(error: &shamir_storage::error::DbError) -> Option<Trans
         }
         DbError::AtomicBatchUnsupported(_) => Some(TransactionAbortReason::UnsupportedOperation),
         DbError::NestingTooDeep { .. } => Some(TransactionAbortReason::NestingTooDeep),
+        DbError::TransactionTooLarge { .. } => Some(TransactionAbortReason::TxTooLarge),
         _ => None,
     }
 }
@@ -593,6 +596,14 @@ fn db_error_code(error: &DbError) -> Option<String> {
         Some(reason) => Some(reason.code().label().to_owned()),
         None => error.code().map(str::to_owned),
     }
+}
+
+/// [`write_error`], with a cancelled request told apart.
+pub(super) fn row_error(alias: &str, error: &DbError) -> BatchError {
+    if is_request_cancelled(error) {
+        return BatchError::Cancelled;
+    }
+    write_error(alias, error)
 }
 
 /// The batch error of a failed write stage: a validator refusal keeps its

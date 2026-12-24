@@ -6,7 +6,7 @@ use shamir_client::builder::batch::Batch;
 use shamir_client::builder::ddl;
 use shamir_client::builder::write::upsert;
 use shamir_client::builder::{doc, Query};
-use shamir_client::{Client, ClientError, ConnectOptions};
+use shamir_client::{Client, ClientError};
 use shamir_query_builder::ddl::auth::create_user;
 use shamir_query_builder::wire::admin::{kick_sessions, logout};
 use shamir_query_types::read::OpSlot;
@@ -27,10 +27,11 @@ const OPERATOR: &str = "operator";
 const OPERATOR_PASSWORD: &str = "a long operator pass phrase";
 
 async fn operator(fixture: &Fixture) -> Client {
-    Client::connect(ConnectOptions {
-        username: OPERATOR.into(),
-        password: Zeroizing::new(OPERATOR_PASSWORD.as_bytes().to_vec()),
-        ..options(fixture.tcp)
+    Client::connect({
+        let mut new_options = options(fixture.tcp);
+        new_options.username = OPERATOR.into();
+        new_options.password = Zeroizing::new(OPERATOR_PASSWORD.as_bytes().to_vec());
+        new_options
     })
     .await
     .expect("operator login")

@@ -477,6 +477,7 @@ impl TxError {
                 }
                 DbError::SubscriptionCatalogue(_) => WireFaultCode::Internal,
                 DbError::NestingTooDeep { .. } => WireFaultCode::NestingTooDeep,
+                DbError::TransactionTooLarge { .. } => WireFaultCode::TxTooLarge,
                 DbError::Config(_)
                 | DbError::Codec(_)
                 | DbError::Function(_)
@@ -837,8 +838,8 @@ pub(in crate::tx) async fn commit_tx_inner(
             // === P2c: LOCKFREE COMMIT PATH ===
             //
             // Disjoint-table commits run fully in parallel — no global
-            // `commit_mutex`. Correctness relies on per-table uwl_guards:
-            // same-table committers serialize at uwl acquisition (pre-lock);
+            // `commit_mutex`. Pre-lock takes the per-table uwl_guards (tables
+            // under a write barrier) and the row locks of the staged rows;
             // disjoint-table committers never conflict in SSI predicates.
             //
             // Sequence (all lock-free or per-table-locked):

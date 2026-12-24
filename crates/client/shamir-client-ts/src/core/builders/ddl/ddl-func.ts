@@ -70,7 +70,7 @@ export function createFunction(
   if (opts?.hmac !== undefined) op.hmac = opts.hmac;
   else if (opts?.signer !== undefined) op.hmac = opts.signer.hmacTagHex(canonicalBatchOp('', op));
   if ((opts?.security === 'definer' || (opts?.secret_grants?.length ?? 0) > 0 || opts?.replace === true) && !op.hmac) {
-    throw new TypeError('HMAC required for gated function creation');
+    throw new TypeError('HMAC required for gated function creation: pass { signer: client }');
   }
   return op;
 }
@@ -84,7 +84,7 @@ export function dropFunction(
   if (opts?.if_exists) op.if_exists = true;
   if (opts?.hmac !== undefined) op.hmac = opts.hmac;
   else if (opts?.signer !== undefined) op.hmac = opts.signer.hmacTagHex(canonicalBatchOp('', op));
-  if (!op.hmac) throw new TypeError('HMAC required for drop_function');
+  if (!op.hmac) throw new TypeError('HMAC required for drop_function: pass { signer: client }');
   return op;
 }
 
@@ -156,7 +156,7 @@ export function createValidator(
   if (opts?.wasm !== undefined) op.wasm = opts.wasm;
   if (opts?.hmac !== undefined) op.hmac = opts.hmac;
   else if (opts?.signer !== undefined) op.hmac = opts.signer.hmacTagHex(canonicalBatchOp('', op));
-  if (opts?.replace && !op.hmac) throw new TypeError('HMAC required for validator replacement');
+  if (opts?.replace && !op.hmac) throw new TypeError('HMAC required for validator replacement: pass { signer: client }');
   return op;
 }
 
@@ -169,7 +169,7 @@ export function dropValidator(
   if (opts?.if_exists) op.if_exists = true;
   if (opts?.hmac !== undefined) op.hmac = opts.hmac;
   else if (opts?.signer !== undefined) op.hmac = opts.signer.hmacTagHex(canonicalBatchOp('', op));
-  if (!op.hmac) throw new TypeError('HMAC required for drop_validator');
+  if (!op.hmac) throw new TypeError('HMAC required for drop_validator: pass { signer: client }');
   return op;
 }
 

@@ -22,27 +22,17 @@ use crate::engine::repo::RepoConfig;
 #[cfg(unix)]
 use crate::shamir_db::SystemStoreConfig;
 use crate::types::value::QueryValue;
+#[cfg(unix)]
+use crate::wait_released::wait_released;
 use crate::ShamirDb;
 
 #[cfg(unix)]
-/// Re-open a durable ShamirDb on the same system-store path, retrying
-/// briefly while the dropped instance's store still holds the fjall file lock
-/// (the lock is released lazily after the drop).
+/// Reopens once the dropped instance has released its stores.
 async fn reopen_durable(sys_path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(db) => return db,
-            Err(e) => {
-                let message = e.to_string();
-                assert!(
-                    message.contains("Locked"),
-                    "unexpected reopen error: {message}",
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-    }
-    panic!("fjall lock was not released within the retry window");
+    wait_released(&sys_path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(sys_path))
+        .await
+        .expect("reopen the system store")
 }
 
 /// In-memory ShamirDb with `testdb/{main,side}` and `otherdb/main`, each
@@ -473,18 +463,10 @@ async fn binding_scope_resume_marker_removal_survives_reopen() {
             .unwrap();
     }
 
-    // Reopen with the bounded fjall-lock retry (mirrors `durable_repo_tests`).
-    let mut shamir = None;
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(opened) => {
-                shamir = Some(opened);
-                break;
-            }
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-        }
-    }
-    let shamir = shamir.expect("system store still locked after retries");
+    wait_released(&sys_path).await;
+    let shamir = ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone()))
+        .await
+        .expect("reopen the system store");
 
     // The marker STAYS gone after the reopen and the destination serves.
     let records = super::super::catalogue::rows(&shamir, "subscriptions")

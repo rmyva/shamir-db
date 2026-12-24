@@ -79,7 +79,10 @@ impl MvccStore {
         // contract (versions must be written in commit order so the
         // durable watermark advances contiguously).
         let mut by_version: BTreeMap<u64, Vec<KvOp>> = BTreeMap::new();
-        for (key, version, value) in entries {
+        let durable = self.gate.durable_watermark();
+        // A durable version is in history; rewriting what is left of it in the
+        // overlay would miscount the rows of its commit time.
+        for (key, version, value) in entries.into_iter().filter(|e| e.1 > durable) {
             // Overlay keys and KvOp are both `RecordKey`-keyed (task #532) —
             // move straight through, no conversion.
             let op = if value.is_empty() {

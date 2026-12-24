@@ -6,21 +6,34 @@
 
 ## Вход по паролю
 
+<!-- rust-declare password: Vec<u8> -->
+<!-- rust-declare pin: [u8; 32] -->
+<!-- rust-declare options: shamir_client::ConnectOptions -->
+<!-- rust-declare confirm_with_user: fn([u8; 32]) -> Result<(), std::io::Error> -->
+<!-- rust-declare old_password: Vec<u8> -->
+<!-- rust-declare new_password: Vec<u8> -->
+<!-- rust-declare addr: std::net::SocketAddr -->
+<!-- rust-declare other: shamir_client::Client -->
+<!-- rust-declare admin: shamir_client::Client -->
+<!-- rust-declare handle: u64 -->
+<!-- rust-declare key: shamir_client::RecordId -->
+<!-- rust-declare debit: shamir_client::BatchRequest -->
+<!-- rust-declare credit: shamir_client::BatchRequest -->
+<!-- rust-declare kid: String -->
+<!-- rust-declare seed_hex: String -->
+<!-- rust-declare trusted_pin: [u8; 32] -->
+
 ```rust
 use shamir_client::{Client, ConnectOptions};
 use zeroize::Zeroizing;
 
-let options = ConnectOptions {
-    addr: "127.0.0.1:7331".parse()?,
-    server_name: "localhost".into(),
-    username: "alice".into(),
-    password: Zeroizing::new(password),
-    accept_new_host: false,
-    trusted_pin: Some(pin), // SHA256(server_pub_key)
-    connect_timeout: None,
-    handshake_timeout: None,
-    request_timeout: None,
-};
+let mut options = ConnectOptions::new(
+    "127.0.0.1:7331".parse()?,
+    "localhost".into(),
+    "alice".into(),
+    Zeroizing::new(password),
+);
+options.trusted_pin = Some(pin);
 let client = Client::connect(options).await?;
 client.ping().await?;
 ```
@@ -37,9 +50,10 @@ client.ping().await?;
 let client = match Client::connect(options.clone()).await {
     Err(ClientError::UnknownServer { presented_pin }) => {
         confirm_with_user(presented_pin)?; // ваша проверка
-        Client::connect(ConnectOptions {
-            trusted_pin: Some(presented_pin),
-            ..options
+        Client::connect({
+            let mut retry = options;
+            retry.trusted_pin = Some(presented_pin);
+            retry
         })
         .await?
     }
@@ -63,7 +77,7 @@ client
 // Сервер завершил все сессии учётной записи, эту тоже.
 assert!(matches!(
     client.ping().await,
-    Err(ClientError::ConnectionClosed(CloseCause::PasswordChanged))
+    Err(ClientError::ConnectionClosed(CloseCause::PasswordChanged, _))
 ));
 // Дальше — новый Client::connect с новым паролем.
 ```
@@ -82,9 +96,14 @@ assert!(matches!(
 Чтобы продолжить сессию после того, как клиента не стало, выгрузите состояние:
 
 ```rust
+use shamir_client::ReconnectOptions;
+
 let state = client.reconnect_state();
 client.disconnect().await;
-let next = state.reconnect(options).await?;
+// `addr` — адрес сервера; `ConnectOptions` здесь не подходят.
+let next = state
+    .reconnect(ReconnectOptions::new(addr, "localhost".into()))
+    .await?;
 ```
 
 `ReconnectState` живёт только в памяти, в `Debug` ничего не показывает и стирается при `drop`. После выгрузки `close` только закрывает соединение. Состояние работает один раз: сервер меняет handle при каждом переподключении, использованное или старое состояние даёт `PrimaryLoginRequired`, а после `logout` библиотека отклоняет его сама. Транспорты те же: `reconnect`, `reconnect_ws`, `reconnect_plain`, `reconnect_local`, `reconnect_ws_browser`.
@@ -113,6 +132,8 @@ let ended = admin.kick_sessions("bob", Some(handle)).await?;   // одна: sess
 Если на сервере включён `security.rest_listener`, `Client::open_rest_session(authority)` открывает по этому соединению REST-сессию для запросов без состояния по HTTPS:
 
 ```rust
+use shamir_client::DbRequest;
+
 let rest = client.open_rest_session("db.example.com:7443").await?;
 rest.ping().await?;
 let reply = rest.request(&client, &DbRequest::Ping).await?;
@@ -123,7 +144,7 @@ let reply = rest.request(&client, &DbRequest::Ping).await?;
 - `execute_named(&client, db, |batch, names| …)` пишет и читает по именам, как `Client::execute_named` (подписки через REST не выдаются).
 - `execute(&client, db, batch)` принимает батч с уже переведёнными в номера именами и отдаёт строки с номерами, как `Client::execute`. Оба забывают словари, которые DDL батча вывел из употребления.
 - `prepare` и `send` разделяют подпись и отправку; подготовленный запрос действует один раз и не дольше 30 секунд.
-- `ClientError::RestStatus { status }` — отказ сервера; `ClientError::RestOutcomeUnknown` — запрос ушёл, ответ потерян: запись могла примениться, клиент её не повторяет.
+- `ClientError::RestStatus { status, .. }` — отказ сервера; `ClientError::RestOutcomeUnknown` — запрос ушёл, ответ потерян: запись могла примениться, клиент её не повторяет.
 
 ## Запись и чтение по именам: подключение и схема
 
@@ -135,18 +156,14 @@ use shamir_client::builder::ddl;
 use shamir_client::{Client, ConnectOptions};
 use zeroize::Zeroizing;
 
-let client = Client::connect(ConnectOptions {
-    addr: "127.0.0.1:3742".parse()?,
-    server_name: "localhost".into(),
-    username: "admin".into(),
-    password: Zeroizing::new(b"secret".to_vec()),
-    accept_new_host: true, // TOFU; дальше передавайте trusted_pin
-    trusted_pin: None,
-    connect_timeout: None,
-    handshake_timeout: None,
-    request_timeout: None,
-})
-.await?;
+let mut options = ConnectOptions::new(
+    "127.0.0.1:3742".parse()?,
+    "localhost".into(),
+    "admin".into(),
+    Zeroizing::new(b"secret".to_vec()),
+);
+options.accept_new_host = true; // TOFU; дальше передавайте trusted_pin
+let client = Client::connect(options).await?;
 
 let mut db = Batch::new();
 db.create_db("db", ddl::create_db("shop"));
@@ -318,7 +335,7 @@ while let Some(push) = subscription.next().await {
    let scope = client.repo_scope("shop", "main").expect("словарь загружен");
    let mut batch = Batch::new();
    batch.try_create_index_with("i", &scope, |scope| {
-       ddl::create_index("users_name", "users").hash(scope, vec![vec!["name".into()]])
+       ddl::create_index("users_name", "users").hash(scope, vec![vec!["name".to_string()]])
    })?;
    ```
 
@@ -414,20 +431,19 @@ client.set_replicator("follower", true).await?;
 ```rust
 use shamir_client::{Client, CredentialKey, KeyConnectOptions, WssTrust};
 
+let mut options = KeyConnectOptions::new(
+    addr,
+    "db.example.com".into(),
+    "app".into(),
+    kid,
+    CredentialKey::from_hex(&seed_hex)?,
+    trusted_pin,
+    String::new(),
+);
+options.origin = Some("https://app.example.com".into()); // из allowlist слушателя
+
 let client = Client::connect_key_ws_browser(
-    KeyConnectOptions {
-        addr,
-        server_name: "db.example.com".into(),
-        username: "app".into(),
-        kid,
-        credential: CredentialKey::from_hex(&seed_hex)?,
-        trusted_pin,
-        canonical_authority: String::new(),
-        origin: Some("https://app.example.com".into()), // из allowlist слушателя
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
-    },
+    options,
     WssTrust::webpki_roots(),
 )
 .await?;
@@ -440,7 +456,18 @@ let client = Client::connect_key_ws_browser(
 Ключ может не попадать в клиента: реализуйте `CredentialSigner` (`public_key` и асинхронный `sign`) и передайте `CredentialKey::from_signer(Arc::new(..))` туда же, куда ключ из seed, для любого транспорта.
 
 ```rust
-struct Hsm { /* .. */ }
+use shamir_client::{CredentialSigner, SignFuture, SignerError};
+
+struct Hsm {
+    public_key: [u8; 32],
+    // .. соединение с вашим HSM
+}
+
+impl Hsm {
+    async fn sign_ed25519(&self, message: &[u8]) -> Result<[u8; 64], SignerError> {
+        todo!("подписать `message` в HSM")
+    }
+}
 
 impl CredentialSigner for Hsm {
     fn public_key(&self) -> [u8; 32] {
@@ -448,7 +475,7 @@ impl CredentialSigner for Hsm {
     }
 
     fn sign<'a>(&'a self, message: &'a [u8]) -> SignFuture<'a> {
-        Box::pin(async move { Ok(self.sign_ed25519(message).await?) })
+        Box::pin(async move { self.sign_ed25519(message).await })
     }
 }
 ```

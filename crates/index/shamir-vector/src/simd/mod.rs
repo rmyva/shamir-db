@@ -32,8 +32,6 @@ pub(crate) use quantized::weighted_bilinear_f32;
 pub(crate) use quantized::weighted_linear_u8;
 pub(crate) use quantized::weighted_sq_diff_u8;
 #[cfg(test)]
-pub(crate) use quantized::{dot_u8, dot_u8_scalar};
-#[cfg(test)]
 pub(crate) use quantized::{
     weighted_bilinear_scalar, weighted_linear_scalar, weighted_sq_diff_scalar,
 };

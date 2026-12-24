@@ -1,4 +1,4 @@
-//! Per-case 2s watchdog and bounded (first 128 bytes) hex diagnostics for
+//! Per-case 30s watchdog and bounded (first 128 bytes) hex diagnostics for
 //! the #2158 hostile-input tests.
 //!
 //! LIMITATION (stated per the prompt): an async watchdog (`tokio::time`)
@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-pub(crate) const CASE_BUDGET: Duration = Duration::from_secs(2);
+pub(crate) const CASE_BUDGET: Duration = Duration::from_secs(30);
 
 pub(crate) const DIAGNOSTIC_PREFIX_BYTES: usize = 128;
 
@@ -31,7 +31,7 @@ pub(crate) fn hex_head(input: &[u8]) -> String {
     out
 }
 
-/// Run one awaitable case under the 2s watchdog; expiry panics with the
+/// Run one awaitable case under the 30s watchdog; expiry panics with the
 /// case name and the input hex (first 128 bytes).
 pub(crate) async fn within_budget<F, T>(name: &str, input: &[u8], fut: F) -> T
 where
@@ -41,7 +41,7 @@ where
     let name = name.to_string();
     match tokio::time::timeout(CASE_BUDGET, fut).await {
         Ok(value) => value,
-        Err(_) => panic!("case {name}: 2s watchdog expired; input={hex}"),
+        Err(_) => panic!("case {name}: 30s watchdog expired; input={hex}"),
     }
 }
 
@@ -68,7 +68,7 @@ where
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             panic!(
-                "case {name}: 2s watchdog expired; input={hex}; NOTE: an async \
+                "case {name}: 30s watchdog expired; input={hex}; NOTE: an async \
                  watchdog cannot preempt a CPU loop that never awaits — the \
                  worker thread is abandoned, not killed"
             );

@@ -11,7 +11,8 @@ use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
 
-use crate::mvcc_store::{decode_ts_key, MvccStore};
+use crate::mvcc_store::history::mvcc_gc::decode_commit_time;
+use crate::mvcc_store::{commit_time_value, decode_ts_key, ts_key, MvccStore};
 use crate::repo_tx_gate::RepoTxGate;
 use crate::version_codec::decode_version_key;
 
@@ -104,8 +105,7 @@ async fn scan_history(
             if let Some((_orig, version)) = decode_version_key(&phys_key) {
                 version_entries.push((version, val));
             } else if let Some(version) = decode_ts_key(&phys_key) {
-                let ts_bytes: [u8; 8] = val.as_ref().try_into().unwrap();
-                let ts_ms = u64::from_le_bytes(ts_bytes);
+                let ts_ms = decode_commit_time(&val).unwrap();
                 ts_entries.push((version, ts_ms));
             }
         }
@@ -195,6 +195,16 @@ async fn batch_multiple_versions_single_transact() {
     assert_eq!(ts_entries.len(), 3, "expected 3 ts entries");
     for (_, ts) in &ts_entries {
         assert_eq!(*ts, frozen_ts, "ts should match frozen clock");
+    }
+
+    // A time is stored with the number of rows that share it.
+    for (version, ops) in &pass {
+        let stored = mvcc
+            .history_store()
+            .get(ts_key(*version).into())
+            .await
+            .unwrap();
+        assert_eq!(stored, commit_time_value(frozen_ts, ops));
     }
 
     // A14: pending_ts is read NON-DESTRUCTIVELY by the batched drain (so

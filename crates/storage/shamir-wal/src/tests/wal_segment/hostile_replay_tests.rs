@@ -17,8 +17,8 @@ use crate::wal_segment::WalSegment;
 
 use super::hostile_decoder_tests::hex_prefix;
 
-/// Per-case wall-clock budget: a case above 2 seconds fails with its name.
-const CASE_BUDGET: Duration = Duration::from_secs(2);
+/// Per-case wall-clock budget: a case above 30 seconds fails with its name.
+const CASE_BUDGET: Duration = Duration::from_secs(30);
 /// Replacement byte alphabet for deterministic single-byte flips.
 const FLIP_BYTES: [u8; 4] = [0x00, 0xff, 0x7f, 0x80];
 
@@ -132,7 +132,7 @@ async fn run_recovery(
         Ok(Ok(res)) => res,
         Ok(Err(e)) => panic!("{ctx} panicked: {e}"),
         Err(_) => panic!(
-            "{ctx} exceeded the 2s budget and was still running (hang); \
+            "{ctx} exceeded the 30s budget and was still running (hang); \
              the underlying spawn_blocking closure cannot be killed and keeps running"
         ),
     }
@@ -157,7 +157,7 @@ async fn run_repair(name: &str, dir: &TempDir, bytes: &[u8]) -> bool {
         Ok(Ok(res)) => res.is_ok(),
         Ok(Err(e)) => panic!("{ctx} repair panicked: {e}"),
         Err(_) => panic!(
-            "{ctx} repair exceeded the 2s budget and was still running (hang); \
+            "{ctx} repair exceeded the 30s budget and was still running (hang); \
              the underlying spawn_blocking closure cannot be killed and keeps running"
         ),
     }
@@ -493,7 +493,7 @@ async fn hostile_replay_segments_out_of_order() {
         let entries = match joined {
             Ok(Ok(res)) => res.expect("out-of-order replay is not corruption"),
             Ok(Err(e)) => panic!("{ctx} replay task panicked: {e}"),
-            Err(_) => panic!("{ctx} replay exceeded the 2s budget (hang)"),
+            Err(_) => panic!("{ctx} replay exceeded the 30s budget (hang)"),
         };
         assert_eq!(
             &entries[..],

@@ -22,10 +22,13 @@ use shamir_engine_query::query::read::{
 
 use shamir_query_types::batch::ResultEncoding;
 use shamir_storage::error::{DbError, DbResult};
+use shamir_types::record_view::RecordView;
 use shamir_types::types::common::new_set;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
 
+use crate::read::execution::eq_index::EqIndexKind;
+use crate::read::execution::page_bound::page_bound;
 use crate::read::numeric_row::{aggregate_slot_row_qv, RowContract};
 
 /// Boxed, `Send`-able stream of decoded record batches used by the three scan
@@ -291,7 +294,7 @@ impl TableManager {
             Temporal::Latest => {}
             Temporal::AsOf { at } => {
                 return self
-                    .read_as_of(query, ctx, interner, at.clone(), contract, start)
+                    .read_as_of(query, ctx, interner, at.clone(), contract, start, None)
                     .await;
             }
             Temporal::History { .. } => {
@@ -542,13 +545,16 @@ impl TableManager {
                 };
                 // Bare index2 planning is committed-only; keep materialisation
                 // committed-only too. Tx-aware candidate planning is out of scope.
-                let raw = self.get_many_bytes(&candidates.rids).await?;
-                let rows = candidates
-                    .rids
-                    .into_iter()
-                    .zip(raw)
-                    .filter_map(|(id, bytes)| bytes.map(|b| (id, b)))
-                    .collect();
+                let enough = page_bound(query);
+                let mut rows = Vec::new();
+                let mut valid = 0;
+                self.visit_rows(&candidates.rids, enough, |id, bytes| {
+                    // A corrupt row takes no place on the page.
+                    valid += usize::from(enough.is_some() && RecordView::new(&bytes).is_ok());
+                    rows.push((id, bytes));
+                    valid
+                })
+                .await?;
                 return Box::pin(self.postprocess_candidates(
                     query,
                     ctx,
@@ -570,8 +576,11 @@ impl TableManager {
 
         // Try index scan first (base_index btree)
         if let Some(ref filter) = query.r#where {
-            if let Some((idx_name, lookup_sets, residual)) =
-                self.try_plan_index_scan(filter, interner)
+            let keyset = query.pagination.keyset().is_some();
+            // A keyset page over a unique or sorted field stays with the scan.
+            if let Some((idx_name, lookup_sets, residual)) = self
+                .try_plan_index_scan(filter, interner)
+                .filter(|(index, ..)| !keyset || index.kind() == EqIndexKind::Hash)
             {
                 // Opt #2.5 (1000×-class): `count(*) WHERE indexed_eq`
                 // collapses to `BTreeSet::len()` of the index lookup —
@@ -580,6 +589,7 @@ impl TableManager {
                 //   - select is exactly one CountAll item
                 //   - no group_by, order_by, distinct, count_total, pagination
                 if residual.is_none()
+                    && idx_name.kind() != EqIndexKind::Sorted
                     && query.group_by.is_none()
                     && query.order_by.is_none()
                     && !query.select.distinct
@@ -599,11 +609,7 @@ impl TableManager {
                             // (a wrongly-empty count). Mark the index unusable
                             // and fall through to the full-scan tail, which
                             // recomputes the count correctly.
-                            match self
-                                .index_manager_ref()
-                                .lookup_planned(idx_name, values)
-                                .await?
-                            {
+                            match self.lookup_equal(idx_name, values).await? {
                                 Some(ids) if lookup_sets.len() == 1 => total = ids.len() as u64,
                                 Some(ids) => union.extend(ids.iter().copied()),
                                 None => {
@@ -626,7 +632,7 @@ impl TableManager {
                             return Ok(QueryResult::with_stats(
                                 vec![row],
                                 QueryStats {
-                                    index_used: Some(format!("idx_{}", idx_name.name_interned)),
+                                    index_used: Some(format!("idx_{}", idx_name.name_interned())),
                                     records_scanned: total,
                                     records_returned: 1,
                                     execution_time_us: start.elapsed().as_micros() as u64,
@@ -649,7 +655,6 @@ impl TableManager {
                         interner,
                         idx_name,
                         &lookup_sets,
-                        residual.as_ref(),
                         contract,
                         start,
                     )
@@ -836,10 +841,13 @@ impl TableManager {
             }
         }
 
-        // Sorted-index plan (range / Gte / Lte / Between). Only kicks
-        // in for the supported filter shapes — falls through to scan
-        // otherwise.
-        if let Some(ref filter) = query.r#where {
+        // Sorted-index plan (range / Gte / Lte / Between / `like 'abc%'`).
+        // A keyset page stays with the scan.
+        let ordered_filter = query
+            .r#where
+            .as_ref()
+            .filter(|_| query.pagination.keyset().is_none());
+        if let Some(filter) = ordered_filter {
             if let Some((idx_name, lo, hi, residual)) =
                 self.try_plan_sorted_index_scan(filter, interner)
             {
@@ -873,7 +881,7 @@ impl TableManager {
         // Range-from-AND extraction: try to pull a range predicate out
         // of an AND filter and use the sorted index for the range scan,
         // with remaining conjuncts as residual filter.
-        if let Some(ref filter) = query.r#where {
+        if let Some(filter) = ordered_filter {
             if let Some((idx_name, lo, hi, residual)) =
                 self.try_plan_and_range_index_scan(filter, interner)
             {
@@ -899,6 +907,23 @@ impl TableManager {
                     }
                     Err(e) => return Err(e),
                 }
+            }
+        }
+
+        // `or` of conditions that each have an index: the union of their rows.
+        if let Some(filter @ Filter::Or { .. }) = ordered_filter {
+            if let Some(ids) = self.index_candidates(filter, interner).await? {
+                return self
+                    .read_candidate_ids(
+                        query,
+                        ctx,
+                        interner,
+                        &ids,
+                        "index_or".to_string(),
+                        contract,
+                        start,
+                    )
+                    .await;
             }
         }
 

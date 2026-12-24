@@ -1,5 +1,6 @@
 //! End-to-end tests for `ShamirDb::execute`.
 
+use crate::wait_released::wait_released;
 use std::rc::Rc;
 
 use shamir_query_builder::batch::Batch;
@@ -30,6 +31,7 @@ async fn repo_scope(shamir: &ShamirDb) -> RepoScope {
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
 use crate::engine::table::TableConfig;
+use crate::shamir_db::SystemStoreConfig;
 use crate::ShamirDb;
 
 /// Two-field test row (keeps seed batches under the layout line budget).
@@ -418,21 +420,12 @@ async fn test_execute_unknown_db() {
 // CreateRepo via the wire/execute path persists the repo to the catalogue
 // ============================================================================
 
-/// Re-open the system store, retrying briefly while the previous session's
-/// store still holds the redb file lock (the MemBuffer-wrapped store releases
-/// the lock a few ms after the owning `ShamirDb` is dropped). Mirrors the
-/// helper in `system_metadata_tests`.
+/// Reopens once the dropped instance has released its stores.
 async fn reinit_with_retry(sys_path: std::path::PathBuf) -> ShamirDb {
-    use crate::shamir_db::SystemStoreConfig;
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(shamir) => return shamir,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-        }
-    }
+    wait_released(&sys_path).await;
     ShamirDb::init(SystemStoreConfig::Fjall(sys_path))
         .await
-        .expect("system store still locked after retries")
+        .expect("reopen the system store")
 }
 
 /// A repo created through the wire/execute `CreateRepo` op must be persisted

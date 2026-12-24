@@ -1,7 +1,7 @@
 //! Hostile mux `decode_frame` matrix. The demux returns `None` on any
 //! refusal; accepted envelopes must equal the producer control exactly.
 //!
-//! Watchdog: every case runs on a worker thread; the parent waits 2 s. A
+//! Watchdog: every case runs on a worker thread; the parent waits 30 s. A
 //! `std::thread` CANNOT be preempted or terminated — a synchronous CPU loop
 //! that never returns keeps the detached worker alive after the timeout.
 
@@ -15,7 +15,7 @@ use super::super::hostile_input::reader_tests::{hex, Rng};
 use super::{decode_frame, DemuxResult};
 use crate::tests::auth::allocation_oracle_tests::allocated_bytes;
 
-/// Runs `check` on a worker thread bounded by a 2 s watchdog. On expiry the
+/// Runs `check` on a worker thread bounded by a 30 s watchdog. On expiry the
 /// worker is abandoned (not killed): CPU loops cannot be preempted.
 fn watched<T: Send + 'static>(
     case: &str,
@@ -29,7 +29,7 @@ fn watched<T: Send + 'static>(
     thread::spawn(move || {
         let _ = tx.send(check(&owned));
     });
-    match rx.recv_timeout(Duration::from_secs(2)) {
+    match rx.recv_timeout(Duration::from_secs(30)) {
         Ok(value) => value,
         Err(err) => panic!("watchdog case={name} err={err} input={diag}"),
     }

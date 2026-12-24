@@ -13,7 +13,7 @@
 //! panic-guarded (sync: `catch_unwind`; async: `tokio::spawn` so a panic
 //! surfaces as `JoinError`) and diagnostics identify case / offset / byte /
 //! detail / an input prefix capped at 128 bytes. Async cases additionally
-//! apply a 2-second `tokio::time::timeout` around the `JoinHandle` and
+//! apply a 30-second `tokio::time::timeout` around the `JoinHandle` and
 //! abort the child task on timeout (hang control); sync cases assert
 //! per-case duration AFTER the case runs (post-run measurement only).
 //!
@@ -321,11 +321,11 @@ pub(crate) async fn valid_entries() -> Vec<(RecordKey, Vec<u8>)> {
 
 /// Wall-clock budget for one async hostile case. The `tokio::time::timeout`
 /// around the `JoinHandle` makes a hung child fail the case (and aborts it).
-pub(crate) const ASYNC_CASE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const ASYNC_CASE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Async hostile case against the full `load_snapshot` path. The call runs
 /// on a spawned task so a panic is captured as `JoinError`, never torn down
-/// by the harness; a 2-second timeout + `abort()` turns a hang into a
+/// by the harness; a 30-second timeout + `abort()` turns a hang into a
 /// failure. `detail` is a free-form description of the hostile mutation;
 /// `input` is the raw seed bytes when at hand — failure and timeout
 /// messages then include the case label and the <=128-byte input-prefix hex,

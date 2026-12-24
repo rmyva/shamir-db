@@ -599,3 +599,189 @@ async fn shamir_guest_trap_text_cannot_forge_batch_code() {
         "guest-controlled trap text must never become a stable code, got: {error:?}"
     );
 }
+
+/// Create a definer function by a batch against `DB_NAME`, as a client does.
+async fn create_definer_by_batch(db: &ShamirDb, name: &str, function_owner: Actor) {
+    let mut create = Batch::new();
+    create.id(20);
+    create.create_function(
+        "create",
+        ddl::create_function(name)
+            .source(GET_SOURCE)
+            .lang("shamir")
+            .security("definer")
+            .hmac("00")
+            .build()
+            .expect("definer op"),
+    );
+    db.execute_as(
+        owner(),
+        DB_NAME,
+        &create.try_build().expect("create request"),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("create {name}: {error}"));
+    db.set_resource_meta(
+        &ResourcePath::function(name),
+        &ResourceMeta {
+            owner: function_owner,
+            group: None,
+            mode: 0o711,
+        },
+    )
+    .await
+    .expect("grant execute");
+}
+
+/// The database a caller names does not move a definer function into it.
+#[tokio::test]
+async fn definer_function_runs_only_in_the_database_it_was_written_for() {
+    let db = setup().await;
+    seed_row(&db, 1, "seeded").await;
+    create_definer_by_batch(&db, "get_home", owner()).await;
+    db.create_db("otherdb").await.expect("second database");
+    let mut create = Batch::new();
+    create.id(21);
+    create.create_repo(
+        "repo",
+        ddl::create_repo("main").engine("in_memory").tables([TABLE]),
+    );
+    db.execute("otherdb", &create.try_build().expect("create-repo request"))
+        .await
+        .expect("create the second repository");
+
+    assert_eq!(
+        invoke(&db, "get_home").await.expect("its own database"),
+        QueryValue::Int(1)
+    );
+    let error = db
+        .invoke_function_in_db_as("otherdb", "main", "get_home", Params::new(), restricted())
+        .await
+        .expect_err("another database");
+    assert!(
+        error.to_string().contains("access denied"),
+        "unexpected refusal: {error}"
+    );
+}
+
+/// Whether a name exists is not said to a caller who could not run it.
+#[tokio::test]
+async fn unknown_function_is_refused_before_it_is_looked_up() {
+    let db = setup().await;
+    let unknown = invoke(&db, "nope").await.expect_err("unknown name");
+    assert!(unknown.to_string().contains("not found"), "{unknown}");
+
+    db.set_resource_meta(
+        &ResourcePath::FunctionNamespace,
+        &ResourceMeta {
+            owner: owner(),
+            group: None,
+            mode: 0o700,
+        },
+    )
+    .await
+    .expect("close the function namespace");
+    let refused = invoke(&db, "nope").await.expect_err("no right to run");
+    assert!(refused.to_string().contains("access denied"), "{refused}");
+}
+
+/// A repository closed to the caller answers `tx_begin` as an absent one does.
+#[tokio::test]
+async fn tx_begin_does_not_tell_a_closed_repository_from_an_absent_one() {
+    let db = setup().await;
+    db.tx_begin_as(restricted(), DB_NAME, "main", "snapshot")
+        .await
+        .map(|_| ())
+        .expect("an open repository");
+    db.set_resource_meta(
+        &ResourcePath::store(DB_NAME, "main"),
+        &ResourceMeta {
+            owner: owner(),
+            group: None,
+            mode: 0o700,
+        },
+    )
+    .await
+    .expect("close the repository");
+    let closed = db
+        .tx_begin_as(restricted(), DB_NAME, "main", "snapshot")
+        .await
+        .map(|_| ())
+        .expect_err("closed repository");
+    let absent = db
+        .tx_begin_as(restricted(), DB_NAME, "gone", "snapshot")
+        .await
+        .map(|_| ())
+        .expect_err("absent repository");
+    assert_eq!(
+        closed.to_string().replace("main", "gone"),
+        absent.to_string()
+    );
+}
+
+/// A new owner does not inherit what made the function run as its owner.
+#[tokio::test]
+async fn chown_drops_definer() {
+    let db = setup().await;
+    seed_row(&db, 1, "seeded").await;
+    // Written by someone without rights on the table.
+    create_definer_by_batch(&db, "get_handed", Actor::User(OWNER_ID + 1)).await;
+    assert_gateway_denial(invoke(&db, "get_handed").await, "db_get", "READ");
+
+    let mut chown = Batch::new();
+    chown.id(22);
+    chown
+        .try_op(
+            "co",
+            ddl::chown(ddl::res::function("get_handed"), OWNER_ID).hmac("test"),
+        )
+        .expect("chown registers");
+    db.execute(DB_NAME, &chown.try_build().expect("chown request"))
+        .await
+        .expect("chown");
+
+    assert_gateway_denial(invoke(&db, "get_handed").await, "db_get", "READ");
+}
+
+/// `folder/name` is created inside the folder, so the folder must allow it.
+#[tokio::test]
+async fn closed_function_folder_refuses_new_functions() {
+    let db = setup().await;
+    db.create_function_folder_as(&["vault".to_string()], owner())
+        .await
+        .expect("folder owned by the owner");
+    let options = CreateFunctionOptions::default;
+    let error = db
+        .create_function_with_opts_as(
+            "vault/intruder",
+            FunctionSource::Shamir(GET_SOURCE),
+            options(),
+            owner_of_nothing(&db).await,
+        )
+        .await
+        .expect_err("closed folder");
+    assert!(error.to_string().contains("access denied"), "{error}");
+    db.create_function_with_opts_as(
+        "vault/own",
+        FunctionSource::Shamir(GET_SOURCE),
+        options(),
+        owner(),
+    )
+    .await
+    .expect("the folder owner creates in it");
+}
+
+/// An actor who may compile source and owns no folder.
+async fn owner_of_nothing(db: &ShamirDb) -> Actor {
+    db.set_resource_meta(
+        &ResourcePath::WasmCompiler,
+        &ResourceMeta {
+            owner: owner(),
+            group: None,
+            mode: 0o701,
+        },
+    )
+    .await
+    .expect("open the compiler");
+    restricted()
+}

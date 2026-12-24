@@ -9,8 +9,9 @@
 //!    `100ms × 2^N` (cap 30s) before the response is released. Reset after
 //!    5 minutes of inactivity.
 //!
-//! 2. **Lockout** (per hour): if the failure count exceeds
-//!    `LOCKOUT_THRESHOLD = 50` within `LOCKOUT_WINDOW = 1 hour`, the pair
+//! 2. **Lockout** (for an hour): if the failure count reaches
+//!    `LOCKOUT_THRESHOLD = 50` without a pause of five minutes, which resets
+//!    the count (see `BACKOFF_RESET_NS`), the pair
 //!    is moved into a [`LockoutState`] entry that silently rejects all
 //!    further requests until expiry. From the wire it's indistinguishable
 //!    from a normal `authentication_failed` (spec §8.4 — silent lockout).
@@ -74,10 +75,9 @@ pub const BACKOFF_CAP_MS: u64 = 30_000;
 /// Per-spec §5.2.5 backoff reset: 5 minutes of inactivity.
 pub const BACKOFF_RESET_NS: u64 = 5 * ns::MINUTE;
 
-/// Per-spec §8 table: lockout threshold = 50 fails / hour per pair.
+/// Lockout threshold: failures of one pair without a pause of
+/// [`BACKOFF_RESET_NS`]. It is not a count per hour.
 pub const LOCKOUT_THRESHOLD: u32 = 50;
-/// Per-spec §8: lockout window for counting failures.
-pub const LOCKOUT_WINDOW_NS: u64 = ns::HOUR;
 /// Per-spec §8: lockout duration once threshold reached.
 pub const LOCKOUT_DURATION_NS: u64 = ns::HOUR;
 

@@ -3,3 +3,4 @@
 
 pub(crate) mod table_manager_changefeed;
 pub(crate) mod table_manager_locks;
+mod table_manager_read_locks;

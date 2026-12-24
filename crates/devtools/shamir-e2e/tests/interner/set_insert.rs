@@ -96,16 +96,15 @@ where
     let handle = launcher.launch().await.expect("launcher boot");
     let addr = handle.first_tls_exporter_addr().expect("bound");
 
-    let client = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: "admin".into(),
-        password: Zeroizing::new(password),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            "admin".into(),
+            Zeroizing::new(password),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect");

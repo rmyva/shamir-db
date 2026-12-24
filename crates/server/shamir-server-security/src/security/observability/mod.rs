@@ -30,8 +30,8 @@
 //!
 //! ## Non-blocking guarantees
 //!
-//! The HTTP listener runs on its own `tokio::spawn` task — no influence
-//! on the data-path accept loops. Process-metric collection is one
+//! The HTTP listener runs on a runtime thread of its own: it neither slows
+//! the data-path accept loops nor waits for their workers. Process-metric collection is one
 //! `metrics_process::Collector::collect()` call every 5 s on a separate
 //! tokio interval — total cost ~30-50 µs every 5 s = ~0.001 % CPU.
 
@@ -63,6 +63,7 @@ mod durability_export;
 mod export;
 #[path = "logging/lifecycle/mod.rs"]
 mod lifecycle;
+mod probe_runtime;
 mod visibility_export;
 
 #[cfg(test)]
@@ -82,7 +83,9 @@ pub use crate::security::backup_metrics::{install_backup_metrics_source, BackupM
 pub use export::activity::ActivityMetricsSnapshot;
 pub use export::activity::LoadMetricsSnapshot;
 
-pub use lifecycle::{ObservabilityHandle, ObservabilityShutdownOutcome, OBS_TASK_JOIN_TIMEOUT};
+pub use lifecycle::{
+    BootProbe, ObservabilityHandle, ObservabilityShutdownOutcome, OBS_TASK_JOIN_TIMEOUT,
+};
 
 use crate::security::backup_metrics::{
     backup_scrape_snapshot, record_backup_metrics, register_backup_metrics,
@@ -301,11 +304,6 @@ static INSTALLED_PROM_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 /// are global and only one can be installed). The recorder still answers
 /// `/metrics` if a previous call installed one.
 ///
-/// `tx_metrics` — optional transaction metrics to bridge into Prometheus
-/// gauges. Snapshotted every 5 s in the background poller. Pass `None`
-/// when no RepoTxGate is running yet; the gauges are still registered at
-/// zero so Prometheus scrapers see them from the first scrape.
-///
 /// `shamir_db` — #984: optional `Arc<ShamirDb>` used to compute the
 /// `shamir_degraded_indexes_total` gauge (count of indexes stuck in
 /// `Building` state across all open tables). Snapshotted every 5 s in
@@ -338,14 +336,12 @@ pub async fn spawn(
     addr: SocketAddr,
     state: Arc<ObservabilityState>,
     install_recorder: bool,
-    tx_metrics: Option<Arc<shamir_tx::TxMetrics>>,
     allow_public_metrics: bool,
 ) -> Result<ObservabilityHandle, ObservabilityError> {
     spawn_with_byte_budget(
         addr,
         state,
         install_recorder,
-        tx_metrics,
         None,
         None,
         allow_public_metrics,
@@ -368,11 +364,63 @@ pub async fn spawn_with_byte_budget(
     addr: SocketAddr,
     state: Arc<ObservabilityState>,
     install_recorder: bool,
-    tx_metrics: Option<Arc<shamir_tx::TxMetrics>>,
     byte_budget: Option<ByteBudget>,
     shamir_db: Option<Arc<shamir_db::ShamirDb>>,
     allow_public_metrics: bool,
 ) -> Result<ObservabilityHandle, ObservabilityError> {
+    spawn_over(
+        ProbeSocket::Bind(addr),
+        state,
+        install_recorder,
+        byte_budget,
+        shamir_db,
+        allow_public_metrics,
+    )
+    .await
+}
+
+/// [`spawn_with_byte_budget`] over a socket that is already listening, so the
+/// port answers without a gap after the boot probe.
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_on_listener(
+    listener: &std::net::TcpListener,
+    state: Arc<ObservabilityState>,
+    install_recorder: bool,
+    byte_budget: Option<ByteBudget>,
+    shamir_db: Option<Arc<shamir_db::ShamirDb>>,
+    allow_public_metrics: bool,
+) -> Result<ObservabilityHandle, ObservabilityError> {
+    spawn_over(
+        ProbeSocket::Listening(listener),
+        state,
+        install_recorder,
+        byte_budget,
+        shamir_db,
+        allow_public_metrics,
+    )
+    .await
+}
+
+/// Where the probe server gets its socket.
+enum ProbeSocket<'a> {
+    Bind(SocketAddr),
+    Listening(&'a std::net::TcpListener),
+}
+
+async fn spawn_over(
+    socket: ProbeSocket<'_>,
+    state: Arc<ObservabilityState>,
+    install_recorder: bool,
+    byte_budget: Option<ByteBudget>,
+    shamir_db: Option<Arc<shamir_db::ShamirDb>>,
+    allow_public_metrics: bool,
+) -> Result<ObservabilityHandle, ObservabilityError> {
+    let addr = match &socket {
+        ProbeSocket::Bind(addr) => *addr,
+        ProbeSocket::Listening(listener) => {
+            listener.local_addr().map_err(ObservabilityError::Bind)?
+        }
+    };
     // 0. M-tier audit M5: reject non-loopback binds without explicit
     //    opt-in. Done BEFORE the recorder install / TcpListener::bind
     //    so a misconfigured server fails fast and doesn't briefly
@@ -406,14 +454,13 @@ pub async fn spawn_with_byte_budget(
         None
     };
 
-    spawn_serving(addr, state, prom_handle, tx_metrics, byte_budget, shamir_db).await
+    spawn_serving(socket, state, prom_handle, byte_budget, shamir_db).await
 }
 
 async fn spawn_serving(
-    addr: SocketAddr,
+    socket: ProbeSocket<'_>,
     state: Arc<ObservabilityState>,
     prom_handle: Option<PrometheusHandle>,
-    tx_metrics: Option<Arc<shamir_tx::TxMetrics>>,
     byte_budget: Option<ByteBudget>,
     shamir_db: Option<Arc<shamir_db::ShamirDb>>,
 ) -> Result<ObservabilityHandle, ObservabilityError> {
@@ -431,64 +478,7 @@ async fn spawn_serving(
     // "register without changing the value" — `describe_*` alone only
     // attaches metadata, the counter itself remains absent from the
     // exporter's output until first touched.
-    metrics::describe_counter!(
-        "shutdown_unclean_total",
-        metrics::Unit::Count,
-        "Shutdowns that did not complete cleanly"
-    );
-    metrics::counter!("shutdown_unclean_total").increment(0);
-    metrics::describe_counter!(
-        "auth_attempts_total",
-        metrics::Unit::Count,
-        "Number of authentication attempts, bucketed by terminal result \
-         label: success / bad_proof / locked_out / unknown_user / \
-         rate_limited / unsupported_version / policy / io_or_decode"
-    );
-    for label in [
-        "success",
-        "bad_proof",
-        "locked_out",
-        "unknown_user",
-        "rate_limited",
-        "unsupported_version",
-        "policy",
-        "io_or_decode",
-    ] {
-        metrics::counter!("auth_attempts_total", "result" => label).increment(0);
-    }
-
-    // Tx metrics — gauges snapshotted from TxMetrics every poller cycle.
-    metrics::describe_gauge!(
-        "shamir_tx_started_total",
-        metrics::Unit::Count,
-        "Transactions started"
-    );
-    metrics::describe_gauge!(
-        "shamir_tx_committed_total",
-        metrics::Unit::Count,
-        "Transactions committed"
-    );
-    metrics::describe_gauge!(
-        "shamir_tx_aborted_ssi_total",
-        metrics::Unit::Count,
-        "SSI conflict aborts"
-    );
-    metrics::describe_gauge!(
-        "shamir_tx_aborted_expired_total",
-        metrics::Unit::Count,
-        "Expired tx aborts"
-    );
-    metrics::describe_gauge!(
-        "shamir_tx_aborted_storage_total",
-        metrics::Unit::Count,
-        "Storage error aborts"
-    );
-    metrics::describe_gauge!("shamir_gc_runs_total", metrics::Unit::Count, "GC runs");
-    metrics::describe_gauge!(
-        "shamir_gc_entries_deleted_total",
-        metrics::Unit::Count,
-        "GC entries deleted"
-    );
+    export::activity::process::register_process_counters();
 
     // #984 — degraded (non-Ready) index count gauge. O(number of
     // indexes across ALREADY-OPEN tables), in-memory only, zero store
@@ -502,18 +492,11 @@ async fn spawn_serving(
          currently-open tables only. Zero store reads — inspects in-memory \
          index registries. Does NOT open closed tables; an index on a \
          table that has never been queried since boot is invisible here \
-         until first access opens it. Non-zero means an operator should \
-         run doctor::repair() to rebuild the stuck index(es)."
+         until first access opens it. An index being built also counts; \
+         check the log before repairing with the doctor command (offline)."
     );
 
     // Zero-touch registration so gauges appear in /metrics from first scrape.
-    metrics::gauge!("shamir_tx_started_total").set(0.0);
-    metrics::gauge!("shamir_tx_committed_total").set(0.0);
-    metrics::gauge!("shamir_tx_aborted_ssi_total").set(0.0);
-    metrics::gauge!("shamir_tx_aborted_expired_total").set(0.0);
-    metrics::gauge!("shamir_tx_aborted_storage_total").set(0.0);
-    metrics::gauge!("shamir_gc_runs_total").set(0.0);
-    metrics::gauge!("shamir_gc_entries_deleted_total").set(0.0);
     metrics::gauge!("shamir_degraded_indexes_total").set(0.0);
 
     // VIS-4c: visibility acknowledgement/reconciliation family, zero-touch.
@@ -543,9 +526,12 @@ async fn spawn_serving(
     //    it was handed, and a task spawned before the fallible bind is not
     //    among the handle's fields yet (finding: a rolled-back observability
     //    binding used to leave its 5 s poller running on a surviving runtime).
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(ObservabilityError::Bind)?;
+    let listener = match socket {
+        ProbeSocket::Bind(addr) => TcpListener::bind(addr).await,
+        // The caller keeps its handle: a retry needs it again.
+        ProbeSocket::Listening(held) => held.try_clone().and_then(TcpListener::from_std),
+    }
+    .map_err(ObservabilityError::Bind)?;
     let bound_addr = listener.local_addr().map_err(ObservabilityError::Bind)?;
     tracing::info!(bound_addr = %bound_addr, "observability HTTP server bound");
 
@@ -556,7 +542,6 @@ async fn spawn_serving(
     // `server/server_handle.rs`'s `shutdown_token` doc comment.
     let shutdown = CancellationToken::new();
     let shutdown_for_poller = shutdown.clone();
-    let tx_metrics_clone = tx_metrics;
     let shamir_db_clone = shamir_db.clone();
     #[cfg(test)]
     let poller_park_state = state.clone();
@@ -588,17 +573,6 @@ async fn spawn_serving(
                             let _ = release.await;
                         }
                         collector.collect();
-                        if let Some(ref tx_m) = tx_metrics_clone {
-                            let snap = tx_m.snapshot();
-                            metrics::gauge!("shamir_tx_started_total").set(snap.txs_started as f64);
-                            metrics::gauge!("shamir_tx_committed_total").set(snap.txs_committed as f64);
-                            metrics::gauge!("shamir_tx_aborted_ssi_total").set(snap.txs_aborted_ssi as f64);
-                            metrics::gauge!("shamir_tx_aborted_expired_total").set(snap.txs_aborted_expired as f64);
-                            metrics::gauge!("shamir_tx_aborted_storage_total").set(snap.txs_aborted_storage as f64);
-                            record_transactions_metrics(&snap);
-                            metrics::gauge!("shamir_gc_runs_total").set(snap.gc_runs as f64);
-                            metrics::gauge!("shamir_gc_entries_deleted_total").set(snap.gc_entries_deleted as f64);
-                        }
                         // #984: degraded-index count — O(indexes) in-memory walk,
                         // zero store reads.
                         if let Some(ref db) = shamir_db_clone {
@@ -637,32 +611,8 @@ async fn spawn_serving(
         .with_state(app_state);
 
     // 6. Spawn the listener over the socket bound in step 4.
-    let shutdown_for_serve = shutdown.clone();
-    let listener_task = tokio::spawn(async move {
-        let serve = axum::serve(listener, app);
-        let shutdown_signal = async move {
-            shutdown_for_serve.cancelled().await;
-            // F-68 (#895) cluster D / task #124 suspected this
-            // `with_graceful_shutdown` signal point as the hang source
-            // (axum/hyper's graceful shutdown waiting on a lingering
-            // keep-alive connection). Task #922 / F-68b confirmed via a real
-            // CI hang's `tracing` log that this resolves in ~100µs — the
-            // actual hang was in the poller task's now-fixed lossy `Notify`
-            // wait (see `ObservabilityHandle::shutdown`'s doc comment).
-            // `CancellationToken::cancelled()` closes the same class of race
-            // here too (previously `Notify::notified()`), even though this
-            // specific await was not observed to hang in the confirmed
-            // repro.
-            tracing::debug!(
-                "observability listener_task: shutdown signal fired, \
-                 waiting for axum::serve's graceful shutdown to drain \
-                 open connections"
-            );
-        };
-        if let Err(e) = serve.with_graceful_shutdown(shutdown_signal).await {
-            tracing::warn!(error = %e, "observability server exited with error");
-        }
-    });
+    let listener_task =
+        probe_runtime::serve(listener, app, shutdown.clone()).map_err(ObservabilityError::Bind)?;
 
     Ok(ObservabilityHandle {
         bound_addr,
@@ -684,7 +634,7 @@ pub(crate) async fn spawn_with_prom_handle_for_tests(
     byte_budget: Option<ByteBudget>,
     shamir_db: Option<Arc<shamir_db::ShamirDb>>,
 ) -> Result<ObservabilityHandle, ObservabilityError> {
-    spawn_serving(addr, state, prom, None, byte_budget, shamir_db).await
+    spawn_serving(ProbeSocket::Bind(addr), state, prom, byte_budget, shamir_db).await
 }
 
 #[derive(Clone)]
@@ -748,6 +698,7 @@ async fn metrics_handler(State(s): State<AppState>) -> Response {
             }
             record_functions_metrics();
             record_replication_metrics();
+            export::activity::process::record_process_counters();
             export::record_process_budget_metrics();
             // ONE snapshot per scrape for the whole backup family: the
             // counters/active/bytes go through the shared recorder, while the
@@ -893,6 +844,7 @@ pub(crate) fn sample_gate_metrics(db: &shamir_db::ShamirDb) {
                 let snapshot = handle.durability_metrics_snapshot();
                 record_durability_metrics(&db_name, &repo, &snapshot);
                 record_storage_metrics(&db_name, &repo, &snapshot);
+                record_transactions_metrics(&db_name, &repo, &handle.tx_metrics().snapshot());
                 let query_snapshot = handle.query_metrics_snapshot();
                 record_engine_metrics(&db_name, &repo, &query_snapshot);
             }

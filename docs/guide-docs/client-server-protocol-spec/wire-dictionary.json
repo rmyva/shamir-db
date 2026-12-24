@@ -1,5 +1,6 @@
 {
  "schema_version": 1,
+ "numbering": 1,
  "roots": [
   "DbRequest",
   "DbResponse",
@@ -15,7 +16,7 @@
    "kind": "enum",
    "impl": "derived",
    "verdict": "named",
-   "reason": "internally tagged enum (tag = \"op\")",
+   "reason": "externally tagged numeric wire form: the variant `id` (explicit), then its members by position",
    "serde": [
     {
      "name": "remote",
@@ -33,15 +34,23 @@
      "name": "deny_unknown_fields"
     }
    ],
+   "reserved": [
+    13,
+    14,
+    15,
+    16
+   ],
    "variants": [
     {
      "name": "Ping",
+     "id": 0,
      "wire": "ping",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "WaitForVisibility",
+     "id": 1,
      "wire": "wait_for_visibility",
      "shape": "struct",
      "serde": [],
@@ -85,6 +94,7 @@
     },
     {
      "name": "Execute",
+     "id": 2,
      "wire": "execute",
      "shape": "struct",
      "serde": [],
@@ -116,6 +126,7 @@
     },
     {
      "name": "CreateScramUser",
+     "id": 3,
      "wire": "create_scram_user",
      "shape": "struct",
      "serde": [],
@@ -152,6 +163,7 @@
     },
     {
      "name": "TxBegin",
+     "id": 4,
      "wire": "tx_begin",
      "shape": "struct",
      "serde": [],
@@ -201,6 +213,7 @@
     },
     {
      "name": "TxExecute",
+     "id": 5,
      "wire": "tx_execute",
      "shape": "struct",
      "serde": [],
@@ -238,6 +251,7 @@
     },
     {
      "name": "TxCommit",
+     "id": 6,
      "wire": "tx_commit",
      "shape": "struct",
      "serde": [],
@@ -283,6 +297,7 @@
     },
     {
      "name": "TxRollback",
+     "id": 7,
      "wire": "tx_rollback",
      "shape": "struct",
      "serde": [],
@@ -303,6 +318,7 @@
     },
     {
      "name": "Repl",
+     "id": 8,
      "wire": "repl",
      "shape": "newtype",
      "serde": [],
@@ -317,6 +333,7 @@
     },
     {
      "name": "ChangePasswordChallenge",
+     "id": 9,
      "wire": "change_password_challenge",
      "shape": "struct",
      "serde": [],
@@ -336,6 +353,7 @@
     },
     {
      "name": "ChangePasswordVerify",
+     "id": 10,
      "wire": "change_password_verify",
      "shape": "newtype",
      "serde": [],
@@ -350,6 +368,7 @@
     },
     {
      "name": "SetSuperuser",
+     "id": 11,
      "wire": "set_superuser",
      "shape": "struct",
      "serde": [],
@@ -376,6 +395,7 @@
     },
     {
      "name": "SetReplicator",
+     "id": 12,
      "wire": "set_replicator",
      "shape": "struct",
      "serde": [],
@@ -402,6 +422,7 @@
     },
     {
      "name": "CreateCursor",
+     "id": 17,
      "wire": "create_cursor",
      "shape": "struct",
      "serde": [],
@@ -439,6 +460,7 @@
     },
     {
      "name": "FetchNext",
+     "id": 18,
      "wire": "fetch_next",
      "shape": "struct",
      "serde": [],
@@ -463,6 +485,7 @@
     },
     {
      "name": "CancelCursor",
+     "id": 19,
      "wire": "cancel_cursor",
      "shape": "struct",
      "serde": [],
@@ -477,6 +500,7 @@
     },
     {
      "name": "GetDdlOpStatus",
+     "id": 20,
      "wire": "get_ddl_op_status",
      "shape": "struct",
      "serde": [],
@@ -509,12 +533,14 @@
     },
     {
      "name": "Status",
+     "id": 21,
      "wire": "status",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "GetRecord",
+     "id": 22,
      "wire": "get_record",
      "shape": "struct",
      "serde": [],
@@ -552,6 +578,7 @@
     },
     {
      "name": "ListAuthKeys",
+     "id": 28,
      "wire": "list_auth_keys",
      "shape": "struct",
      "serde": [],
@@ -566,6 +593,7 @@
     },
     {
      "name": "BeginAuthKeyEnrollment",
+     "id": 29,
      "wire": "begin_auth_key_enrollment",
      "shape": "struct",
      "serde": [],
@@ -603,6 +631,7 @@
     },
     {
      "name": "AddAuthKey",
+     "id": 30,
      "wire": "add_auth_key",
      "shape": "struct",
      "serde": [],
@@ -645,6 +674,7 @@
     },
     {
      "name": "RevokeAuthKey",
+     "id": 31,
      "wire": "revoke_auth_key",
      "shape": "struct",
      "serde": [],
@@ -665,6 +695,7 @@
     },
     {
      "name": "Logout",
+     "id": 32,
      "wire": "logout",
      "shape": "struct",
      "serde": [],
@@ -679,6 +710,7 @@
     },
     {
      "name": "KickSessions",
+     "id": 33,
      "wire": "kick_sessions",
      "shape": "struct",
      "serde": [],
@@ -705,6 +737,7 @@
     },
     {
      "name": "OpenRestSession",
+     "id": 34,
      "wire": "open_rest_session",
      "shape": "struct",
      "serde": [],
@@ -719,6 +752,7 @@
     },
     {
      "name": "IssueRestNonces",
+     "id": 35,
      "wire": "issue_rest_nonces",
      "shape": "struct",
      "serde": [],
@@ -743,7 +777,7 @@
    "kind": "enum",
    "impl": "derived",
    "verdict": "named",
-   "reason": "internally tagged enum (tag = \"kind\")",
+   "reason": "externally tagged numeric wire form: the variant `id` (explicit), then its members by position; `Error` is flat `{14: <WireFault>}`",
    "serde": [
     {
      "name": "remote",
@@ -758,15 +792,23 @@
      "value": "snake_case"
     }
    ],
+   "reserved": [
+    7,
+    8,
+    9,
+    10
+   ],
    "variants": [
     {
      "name": "Pong",
+     "id": 0,
      "wire": "pong",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "VisibilityObserved",
+     "id": 1,
      "wire": "visibility_observed",
      "shape": "struct",
      "serde": [],
@@ -787,6 +829,7 @@
     },
     {
      "name": "AsOfVisibilityTimeout",
+     "id": 2,
      "wire": "as_of_visibility_timeout",
      "shape": "struct",
      "serde": [],
@@ -825,6 +868,7 @@
     },
     {
      "name": "Batch",
+     "id": 3,
      "wire": "batch",
      "shape": "struct",
      "serde": [],
@@ -839,6 +883,7 @@
     },
     {
      "name": "UserCreated",
+     "id": 4,
      "wire": "user_created",
      "shape": "struct",
      "serde": [],
@@ -864,6 +909,7 @@
     },
     {
      "name": "SuperuserSet",
+     "id": 5,
      "wire": "superuser_set",
      "shape": "struct",
      "serde": [],
@@ -884,6 +930,7 @@
     },
     {
      "name": "ReplicatorSet",
+     "id": 6,
      "wire": "replicator_set",
      "shape": "struct",
      "serde": [],
@@ -904,6 +951,7 @@
     },
     {
      "name": "ActivityPage",
+     "id": 11,
      "wire": "activity_page",
      "shape": "struct",
      "serde": [],
@@ -918,6 +966,7 @@
     },
     {
      "name": "ShapeStatsPage",
+     "id": 12,
      "wire": "shape_stats_page",
      "shape": "struct",
      "serde": [],
@@ -932,12 +981,14 @@
     },
     {
      "name": "ShapeStatsReset",
+     "id": 13,
      "wire": "shape_stats_reset",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "Error",
+     "id": 14,
      "wire": "error",
      "shape": "struct",
      "serde": [],
@@ -958,6 +1009,7 @@
     },
     {
      "name": "TxOpened",
+     "id": 15,
      "wire": "tx_opened",
      "shape": "struct",
      "serde": [],
@@ -984,6 +1036,7 @@
     },
     {
      "name": "TxBatch",
+     "id": 16,
      "wire": "tx_batch",
      "shape": "struct",
      "serde": [],
@@ -998,6 +1051,7 @@
     },
     {
      "name": "TxCommitted",
+     "id": 17,
      "wire": "tx_committed",
      "shape": "struct",
      "serde": [],
@@ -1012,6 +1066,7 @@
     },
     {
      "name": "TxRolledBack",
+     "id": 18,
      "wire": "tx_rolled_back",
      "shape": "struct",
      "serde": [],
@@ -1026,6 +1081,7 @@
     },
     {
      "name": "Repl",
+     "id": 19,
      "wire": "repl",
      "shape": "newtype",
      "serde": [],
@@ -1040,6 +1096,7 @@
     },
     {
      "name": "ChangePasswordChallenge",
+     "id": 20,
      "wire": "change_password_challenge",
      "shape": "struct",
      "serde": [],
@@ -1094,12 +1151,14 @@
     },
     {
      "name": "ChangePasswordOk",
+     "id": 21,
      "wire": "change_password_ok",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "CursorPage",
+     "id": 22,
      "wire": "cursor_page",
      "shape": "struct",
      "serde": [],
@@ -1126,6 +1185,7 @@
     },
     {
      "name": "CursorClosed",
+     "id": 23,
      "wire": "cursor_closed",
      "shape": "struct",
      "serde": [],
@@ -1140,6 +1200,7 @@
     },
     {
      "name": "DdlOpStatus",
+     "id": 24,
      "wire": "ddl_op_status",
      "shape": "struct",
      "serde": [],
@@ -1154,6 +1215,7 @@
     },
     {
      "name": "CancelOutcome",
+     "id": 25,
      "wire": "cancel_outcome",
      "shape": "struct",
      "serde": [],
@@ -1168,6 +1230,7 @@
     },
     {
      "name": "Status",
+     "id": 26,
      "wire": "status",
      "shape": "struct",
      "serde": [],
@@ -1182,6 +1245,7 @@
     },
     {
      "name": "Record",
+     "id": 27,
      "wire": "record",
      "shape": "struct",
      "serde": [],
@@ -1196,6 +1260,7 @@
     },
     {
      "name": "AuthKeysListed",
+     "id": 28,
      "wire": "auth_keys_listed",
      "shape": "struct",
      "serde": [],
@@ -1210,6 +1275,7 @@
     },
     {
      "name": "AuthKeyEnrollmentChallenge",
+     "id": 29,
      "wire": "auth_key_enrollment_challenge",
      "shape": "struct",
      "serde": [],
@@ -1241,6 +1307,7 @@
     },
     {
      "name": "AuthKeyAdded",
+     "id": 30,
      "wire": "auth_key_added",
      "shape": "struct",
      "serde": [],
@@ -1255,6 +1322,7 @@
     },
     {
      "name": "AuthKeyRevoked",
+     "id": 31,
      "wire": "auth_key_revoked",
      "shape": "struct",
      "serde": [],
@@ -1269,6 +1337,7 @@
     },
     {
      "name": "SessionsEnded",
+     "id": 32,
      "wire": "sessions_ended",
      "shape": "newtype",
      "serde": [],
@@ -1283,6 +1352,7 @@
     },
     {
      "name": "RestSessionOpened",
+     "id": 33,
      "wire": "rest_session_opened",
      "shape": "struct",
      "serde": [],
@@ -1336,6 +1406,7 @@
     },
     {
      "name": "RestNoncesIssued",
+     "id": 34,
      "wire": "rest_nonces_issued",
      "shape": "struct",
      "serde": [],
@@ -3513,6 +3584,42 @@
       {
        "name": "skip_serializing_if",
        "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "changelog_retention_max_age_secs",
+     "wire": "changelog_retention_max_age_secs",
+     "type": "Option<NonZeroU64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      },
+      {
+       "name": "with",
+       "value": "nonzero_u64_wire"
+      }
+     ]
+    },
+    {
+     "name": "changelog_retention_max_bytes",
+     "wire": "changelog_retention_max_bytes",
+     "type": "Option<NonZeroU64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      },
+      {
+       "name": "with",
+       "value": "nonzero_u64_wire"
       }
      ]
     }
@@ -18114,9 +18221,21 @@
    "verdict": "indexed",
    "reason": "hand-written serde impl (lane 1, #2028): the slot-qualified grant union at results[alias].value — a ONE-ENTRY unsigned map {9: SubscribeGrant} / {10: UnsubscribeGrant}. The tags deliberately SKIP the record-only hole 0..=8 (reserved by ReplyTypeId: 0-2 export, 3 forbidden, 4 changes-since, 5-7 migration, 8 replication status) and are NOT the declaration order of the enum (Subscribe=0, Unsubscribe=1); 9/10 are refused in records and 0-8 are refused in a grant slot. No new QueryRecord::TypedReply case; the public QueryResult.value type is unchanged (Option<QueryValue>) — the union is reachable ONLY as an independent root, registered exclusively at the executed subscribe/unsubscribe alias slot via the request-directed slot reader (context.rs). A second entry, a wrong tag, a named lookalike and a data lookalike ({sub:7}) are refused. Legacy named projection stays byte-identical via to_named_value. Frozen by grant_tests.rs and refusal_tests.rs and the shared vectors.",
    "serde": [],
+   "reserved": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+   ],
    "variants": [
     {
      "name": "Subscribe",
+     "id": 9,
      "wire": "Subscribe",
      "shape": "newtype",
      "serde": [],
@@ -18131,6 +18250,7 @@
     },
     {
      "name": "Unsubscribe",
+     "id": 10,
      "wire": "Unsubscribe",
      "shape": "newtype",
      "serde": [],
@@ -19220,63 +19340,76 @@
    "verdict": "indexed",
    "reason": "numeric fault contract (FK1 section 15)",
    "serde": [],
+   "reserved": [
+    1
+   ],
    "fields": [
     {
      "name": "code",
+     "id": 0,
      "wire": "code",
      "type": "WireFaultCode",
      "serde": []
     },
     {
      "name": "repo",
+     "id": 2,
      "wire": "repo",
      "type": "Option<u64>",
      "serde": []
     },
     {
      "name": "path",
+     "id": 3,
      "wire": "path",
      "type": "Option<IdPath>",
      "serde": []
     },
     {
      "name": "op_trace",
+     "id": 4,
      "wire": "op_trace",
      "type": "Option<Vec<OpSlot>>",
      "serde": []
     },
     {
      "name": "row_index",
+     "id": 5,
      "wire": "row_index",
      "type": "Option<u64>",
      "serde": []
     },
     {
      "name": "column",
+     "id": 6,
      "wire": "column",
      "type": "Option<OutputSlot>",
      "serde": []
     },
     {
      "name": "iteration_index",
+     "id": 7,
      "wire": "iteration_index",
      "type": "Option<u64>",
      "serde": []
     },
     {
      "name": "grammar_member",
+     "id": 8,
      "wire": "grammar_member",
      "type": "Option<u64>",
      "serde": []
     },
     {
      "name": "numeric_limit",
+     "id": 9,
      "wire": "numeric_limit",
      "type": "Option<u64>",
      "serde": []
     },
     {
      "name": "faults",
+     "id": 10,
      "wire": "faults",
      "type": "Option<Vec<WireFault>>",
      "serde": []
@@ -20033,7 +20166,7 @@
    "kind": "struct",
    "impl": "hand_written",
    "verdict": "indexed",
-   "reason": "durability record; members 0-3 wal_commit, wal_retention_max_bytes, on_wal_retention_exceeded, replication_serve",
+   "reason": "durability record; members 0-5 wal_commit, wal_retention_max_bytes, on_wal_retention_exceeded, replication_serve, changelog_retention_max_age_secs, changelog_retention_max_bytes",
    "serde": []
   },
   "RepoReceiptDto": {

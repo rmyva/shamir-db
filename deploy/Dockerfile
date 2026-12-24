@@ -12,7 +12,7 @@
 #             -p 7331:7331 -p 9090:9090 \
 #             shamir-db:dev
 
-FROM rust:1.95-bookworm AS builder
+FROM rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS builder
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/*
@@ -30,7 +30,7 @@ COPY LICENSE-MIT LICENSE-APACHE ./
 RUN cargo build --release --locked -p shamir-server \
  && python3 -I packaging/licenses/collect.py --profile server --target x86_64-unknown-linux-gnu --output THIRD-PARTY-LICENSES
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*

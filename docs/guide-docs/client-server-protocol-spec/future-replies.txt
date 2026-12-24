@@ -1,0 +1,5 @@
+# Error replies of a newer server, read by the Rust, TypeScript and Node tests.
+# name<TAB>hex of the reply body<TAB>code the client reports
+unknown_code	810e8200700ba56c61746572	unknown_fault(112)
+unknown_member	810e82000a0b01	internal
+unknown_leaf	810e8200060a928100708200060b01	validation

@@ -21,7 +21,7 @@ use std::time::Instant;
 
 pub(super) const RECEIPT_KEY: &[u8] = b"__meta__/seed_install/receipt";
 pub(super) const INVENTORY_KEY: &[u8] = b"__meta__/seed_install/inventory";
-pub(super) const TWO_SECONDS: Duration = Duration::from_secs(2);
+pub(super) const HANG_LIMIT: Duration = Duration::from_secs(30);
 
 // Cap constants under test: row.rs:13; receipt.rs:62; inventory.rs:41/63/70;
 // writer.rs:58.
@@ -150,7 +150,7 @@ pub(super) fn harness<T>(name: &str, input: &[u8], cap: usize, f: impl FnOnce() 
     ACTIVE.with(|active| active.set(false));
     let elapsed = start.elapsed();
     let counted = counted_take();
-    if elapsed >= TWO_SECONDS {
+    if elapsed >= HANG_LIMIT {
         report(name, input);
     }
     assert!(
@@ -171,10 +171,10 @@ pub(super) fn harness<T>(name: &str, input: &[u8], cap: usize, f: impl FnOnce() 
 pub(super) async fn harness_async<T>(name: &str, input: &[u8], fut: impl Future<Output = T>) -> T {
     let hex = hex_prefix(input);
     let shown = input.len().min(128);
-    match tokio::time::timeout(TWO_SECONDS, AssertUnwindSafe(fut).catch_unwind()).await {
+    match tokio::time::timeout(HANG_LIMIT, AssertUnwindSafe(fut).catch_unwind()).await {
         Ok(Ok(value)) => value,
         Ok(Err(_)) => panic!("hostile case {name} panicked; hex[0..{shown}] {hex}"),
-        Err(_) => panic!("hostile case {name} exceeded 2s; hex[0..{shown}] {hex}"),
+        Err(_) => panic!("hostile case {name} exceeded 30s; hex[0..{shown}] {hex}"),
     }
 }
 

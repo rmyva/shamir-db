@@ -7,8 +7,8 @@ use bytes::Bytes;
 use futures::StreamExt;
 
 use crate::table_manager::TableManager;
+use shamir_engine_query::query::filter::eval::FilterNode;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::filter::{compile_filter_with_context, eval::FilterNode};
 use shamir_engine_query::query::read::{
     exec, CorruptRecordRef, PaginationInfo, QueryRecord, QueryResult, QueryStats, ReadQuery,
 };
@@ -29,6 +29,45 @@ use shamir_query_types::write::DVal;
 use crate::read::planning::read_planner::{
     encode_dval_for_sort, encode_query_value_for_sort, nulls_come_first,
 };
+
+/// A keyset scan sorts above this many rows on the blocking pool.
+const SORT_OFFLOAD_ROWS: usize = 4096;
+
+fn descending(item: &OrderByItem) -> bool {
+    item.direction == OrderDirection::Desc
+}
+
+/// ORDER BY comparison of two rows' encoded keys.
+fn compare_keyset(left: &[Vec<u8>], right: &[Vec<u8>], items: &[OrderByItem]) -> Ordering {
+    let directed = |cmp: Ordering, item: &OrderByItem| {
+        if descending(item) {
+            cmp.reverse()
+        } else {
+            cmp
+        }
+    };
+    for ((a, b), item) in left.iter().zip(right).zip(items) {
+        let cmp = if matches!(item.field, FieldTarget::RecordIdentity) {
+            directed(a.cmp(b), item)
+        } else {
+            let nulls_end = if nulls_come_first(item) {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+            match (is_null(a), is_null(b)) {
+                (true, true) => Ordering::Equal,
+                (true, false) => nulls_end,
+                (false, true) => nulls_end.reverse(),
+                (false, false) => directed(compare_keys(a, b), item),
+            }
+        };
+        if !cmp.is_eq() {
+            return cmp;
+        }
+    }
+    Ordering::Equal
+}
 
 /// Where a keyset scan reads its rows.
 pub(in crate::read) enum KeysetSource<'a> {
@@ -58,10 +97,10 @@ impl TableManager {
         let has_order = query.order_by.is_some();
         let has_distinct = query.select.distinct;
 
-        let filter_cb: Option<Arc<FilterNode>> = query
-            .r#where
-            .as_ref()
-            .map(|f| Arc::new(compile_filter_with_context(f, ctx)));
+        let filter_cb: Option<Arc<FilterNode>> = self
+            .compile_row_filter_opt(query.r#where.as_ref())
+            .await?
+            .map(Arc::new);
 
         let needs_full_collect = has_group_by || has_agg || has_order || has_distinct;
 
@@ -204,37 +243,8 @@ impl TableManager {
                 _ => None,
             })
             .collect();
-        let descending = |item: &OrderByItem| item.direction == OrderDirection::Desc;
-        let directed = |cmp: Ordering, item: &OrderByItem| {
-            if descending(item) {
-                cmp.reverse()
-            } else {
-                cmp
-            }
-        };
-        let compare = |left: &[Vec<u8>], right: &[Vec<u8>]| {
-            for ((a, b), item) in left.iter().zip(right).zip(&order.items) {
-                let cmp = if matches!(item.field, FieldTarget::RecordIdentity) {
-                    directed(a.cmp(b), item)
-                } else {
-                    let nulls_end = if nulls_come_first(item) {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    };
-                    match (is_null(a), is_null(b)) {
-                        (true, true) => Ordering::Equal,
-                        (true, false) => nulls_end,
-                        (false, true) => nulls_end.reverse(),
-                        (false, false) => directed(compare_keys(a, b), item),
-                    }
-                };
-                if !cmp.is_eq() {
-                    return cmp;
-                }
-            }
-            Ordering::Equal
-        };
+        let compare =
+            |left: &[Vec<u8>], right: &[Vec<u8>]| compare_keyset(left, right, &order.items);
         let (tx, as_of, seek_rows) = match source {
             KeysetSource::Tx(tx) => (tx, None, false),
             KeysetSource::Fallback(tx) => (tx, None, true),
@@ -242,18 +252,18 @@ impl TableManager {
         };
         // Ties go by record id in the last ORDER BY item's direction.
         let ids_descend = order.items.last().is_some_and(descending);
-        let compare_ids = |a: &RecordId, b: &RecordId| {
+        let compare_ids = move |a: &RecordId, b: &RecordId| {
             if ids_descend {
                 b.cmp(a)
             } else {
                 a.cmp(b)
             }
         };
-        let filter = query
-            .r#where
-            .as_ref()
-            .map(|f| compile_filter_with_context(f, ctx));
+        let filter = self.compile_row_filter_opt(query.r#where.as_ref()).await?;
         let mut rows: Vec<(Vec<Vec<u8>>, RecordId, Bytes)> = Vec::new();
+        let meter = ctx
+            .row_byte_meter
+            .filter(|meter| meter.byte_policy_enabled());
         let mut scanned = 0;
         // Rows `count_total` counts: every match, on either side of the key.
         let mut total: u64 = 0;
@@ -282,6 +292,7 @@ impl TableManager {
             if let Some(meter) = ctx.row_byte_meter {
                 meter.viewed(batch.len() as u64);
             }
+            tokio::task::yield_now().await;
             'rows: for (id, cow) in batch {
                 // Keep the stored bytes as-is: re-encoding InnerValue would
                 // serialize an unsigned Big value back as a decimal string.
@@ -352,14 +363,39 @@ impl TableManager {
                             .after_id()
                             .is_some_and(|after| compare_ids(&id, after).is_gt()))
                 {
+                    if let Some(meter) = meter {
+                        meter.charge(held_bytes(&values, &raw))?;
+                    }
                     rows.push((values, id, raw));
                 }
             }
         }
-        rows.sort_unstable_by(|(a, aid, _), (b, bid, _)| {
-            compare(a, b).then_with(|| compare_ids(aid, bid))
-        });
+        let items = order.items.clone();
+        let many = rows.len() > SORT_OFFLOAD_ROWS;
+        let sort = move || {
+            rows.sort_unstable_by(|(a, aid, _), (b, bid, _)| {
+                compare_keyset(a, b, &items).then_with(|| compare_ids(aid, bid))
+            });
+            rows
+        };
+        // A large sort must not hold a runtime worker.
+        let rows = if many {
+            tokio::task::spawn_blocking(sort)
+                .await
+                .map_err(|error| DbError::Internal(format!("sort task failed: {error}")))?
+        } else {
+            sort()
+        };
         let remaining = rows.len() as u64;
+        // The page's rows are accounted with the result; give their charge back.
+        let page_charge: u64 = meter.map_or(0, |_| {
+            let (skip, take) = query.pagination.resolve();
+            rows.iter()
+                .skip(usize::try_from(skip).unwrap_or(usize::MAX))
+                .take(take.map_or(usize::MAX, |t| usize::try_from(t).unwrap_or(usize::MAX)))
+                .map(|(values, _, raw)| held_bytes(values, raw))
+                .sum()
+        });
         let matched: Vec<_> = rows.into_iter().map(|(_, id, bytes)| (id, bytes)).collect();
         let (page, pagination) =
             exec::apply_pagination(matched, &query.pagination, query.count_total);
@@ -370,7 +406,8 @@ impl TableManager {
             ctx,
             self.name(),
             &mut corrupt,
-        )?;
+        )
+        .await?;
         let ids: Vec<_> = page.iter().map(|(id, _)| *id).collect();
         // SELECT identity is a read row, not a write-result row: carry the
         // projected fields as an id-keyed `DVal` map with the record id kept
@@ -406,6 +443,9 @@ impl TableManager {
         } else {
             pagination
         };
+        if let Some(meter) = meter {
+            meter.release(page_charge);
+        }
         let returned = records.len() as u64;
         Ok(QueryResult::with_stats(
             records,
@@ -425,4 +465,9 @@ impl TableManager {
         ))
         .with_corrupt_records(corrupt))
     }
+}
+
+/// Bytes a keyset scan holds for one row: its sort keys and stored value.
+fn held_bytes(keys: &[Vec<u8>], raw: &Bytes) -> u64 {
+    keys.iter().map(|key| key.len() as u64).sum::<u64>() + raw.len() as u64
 }

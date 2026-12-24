@@ -35,7 +35,7 @@
 /// let users = ctx.db().table("users").query(None)?;
 ///
 /// // Database: get one record by key
-/// let rec = ctx.db().table("orders").get(Value::Int(42));
+/// let rec = ctx.db().table("orders").get(Value::Int(42))?;
 ///
 /// // Database: insert a document
 /// ctx.db().table("logs").insert(Value::Map(vec![
@@ -45,15 +45,15 @@
 /// // Call another registered function
 /// let doubled = ctx.call("double", Value::Map(vec![
 ///     ("n".into(), Value::Int(5)),
-/// ]));
+/// ]))?;
 ///
 /// // HTTP egress (subject to allowlist + SSRF guard)
 /// let resp = ctx.http_get("https://api.example.com/data")?;
 /// let body = resp.body_text();
 ///
 /// // Global variables (process-lifetime, shared across batches)
-/// ctx.global_set("counter", Value::Int(1));
-/// let v = ctx.global_get("counter"); // Some(Value::Int(1))
+/// ctx.global_set("counter", Value::Int(1))?;
+/// let v = ctx.global_get("counter")?; // Some(Value::Int(1))
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct Ctx {

@@ -105,12 +105,12 @@ pub async fn require_name(record: Value, _old: Option<Value>, _ctx: Ctx) -> Vali
 | Метод | Возвращает | Для чего |
 |---|---|---|
 | `ctx.db()` | `Db` | Чтение/запись таблиц: `db.table("users").query(None)`, `.get(key)`, `.insert(doc)` |
-| `ctx.call("fn", params)` | `Value` | Вызов другой зарегистрированной функции (function-calls-function) |
-| `ctx.http_fetch(req)` | `HttpResponse` | HTTP-эгресс (GET/POST, allowlist; выполняется через системный `curl`, он должен быть установлен на хосте) |
-| `ctx.http_get(url)` | `HttpResponse` | Удобная обёртка для GET |
-| `ctx.http_post(url, body)` | `HttpResponse` | Удобная обёртка для POST |
-| `ctx.global_get("key")` | `Option<Value>` | Процесс-level глобальная переменная |
-| `ctx.global_set("key", v)` | `()` | Записать глобальную переменную |
+| `ctx.call("fn", params)` | `Result<Value>` | Вызов другой зарегистрированной функции (function-calls-function) |
+| `ctx.http_fetch(req)` | `Result<HttpResponse>` | HTTP-эгресс (GET/POST, allowlist; выполняется через системный `curl`, он должен быть установлен на хосте) |
+| `ctx.http_get(url)` | `Result<HttpResponse>` | Удобная обёртка для GET |
+| `ctx.http_post(url, body)` | `Result<HttpResponse>` | Удобная обёртка для POST |
+| `ctx.global_get("key")` | `Result<Option<Value>>` | Процесс-level глобальная переменная |
+| `ctx.global_set("key", v)` | `Result<()>` | Записать глобальную переменную |
 
 `Db`-хэндл привязан к дефолтному репозиторию; `Table` предоставляет
 `.get(key)`, `.query(filter)`, `.insert(doc)`.
@@ -172,7 +172,7 @@ Toolchain на сервере **не нужен** — WASM уже скомпил
 
 ```ts
 await Batch.create('replace-fn')
-  .add('fn', ddl.createFunction('my_fn', { wasm: '<new-base64>', replace: true }))
+  .add('fn', ddl.createFunction('my_fn', { wasm: '<new-base64>', replace: true, signer: client }))
   .execute(client, 'my_app');
 ```
 
@@ -708,14 +708,14 @@ await Batch.create('mk-val')
 
 ```ts
 await Batch.create('bind')
-  .add('b', ddl.bindValidator('check_age', 'users', ['Insert', 'Update'], 100, {
+  .add('b', ddl.bindValidator('check_age', 'users', ['insert', 'update'], 100, {
     db: 'mydb',
     repo: 'main',
   }))
   .execute(client, 'mydb');
 ```
 
-* `ops` — на какие операции реагировать: `Insert`, `Update`, `Delete`.
+* `ops` — на какие операции реагировать: `insert`, `update`, `upsert`, `delete`.
 * `priority` — порядок срабатывания (меньше = раньше). Валидатор с
   `stop: true` блокирует дальнейшие.
 
@@ -761,7 +761,7 @@ await Batch.create('unbind')
 
 ```ts
 await Batch.create('drop-val')
-  .add('d', ddl.dropValidator('check_age'))
+  .add('d', ddl.dropValidator('check_age', { signer: client }))
   .execute(client, 'mydb');
 ```
 
@@ -790,6 +790,10 @@ bob нет прямого read на `secrets`.
 | bob вызывает setuid-функцию | effective actor = владелец функции |
 | bob вызывает обычную функцию | effective actor = bob |
 | Валидация внутри setuid | ctx.db() работает от имени владельца |
+
+Функция, работающая с правами владельца, выполняется только в базе, в которой
+создана запросом; вызов из другой базы получает `access_denied`. `chown`
+функции делает её `invoker` и снимает `setuid`.
 
 ## 7. Папки функций
 

@@ -276,28 +276,20 @@ impl TableManager {
     }
 
     // Probe the TARGET key: return the committed posting owner and any
-    // earlier staged claim of this tx (`tx.unique_guards`) separately.
+    // earlier staged claim of this tx (`held`) separately.
     async fn probe_owner(
         &self,
         target: &ResolvedConflictTarget,
         view: &RecordView<'_>,
-        tx: &shamir_tx::TxContext,
-    ) -> DbResult<(Option<RecordId>, Option<RecordId>, Bytes)> {
-        let token = self.table_token();
+        held: &FxHashMap<Bytes, RecordId>,
+    ) -> DbResult<(Option<RecordId>, Option<RecordId>)> {
         match self
             .index_manager
             .probe_unique_posting(target.name_interned, view)
             .await?
         {
-            Some((committed_owner, key)) => {
-                let guard_owner = tx
-                    .unique_guards
-                    .iter()
-                    .find(|g| g.table_token == token && g.index_key == key)
-                    .map(|g| g.owner);
-                Ok((committed_owner, guard_owner, key))
-            }
-            None => Ok((None, None, Bytes::new())),
+            Some((committed_owner, key)) => Ok((committed_owner, held.get(&key).copied())),
+            None => Ok((None, None)),
         }
     }
 
@@ -373,6 +365,13 @@ impl TableManager {
         // Per-candidate pending insert slot: the ORIGINAL validated bytes.
         let mut pending: Vec<Bytes> = Vec::with_capacity(op.records_idmsgpack.len());
         let mut pending_by_canonical: FxHashMap<Vec<u8>, usize> = FxHashMap::default();
+        // Unique keys this tx already claims on this table. Nothing adds to
+        // them before Phase B; of several claims of a key the first counts.
+        let token = self.table_token();
+        let mut held: FxHashMap<Bytes, RecordId> = FxHashMap::default();
+        for guard in tx.unique_guards.iter().filter(|g| g.table_token == token) {
+            held.entry(guard.index_key.clone()).or_insert(guard.owner);
+        }
 
         // Same reserved-marker / structural preflight as the regular
         // id-keyed INSERT path — the conflict branch is NOT a weaker lane.
@@ -420,8 +419,8 @@ impl TableManager {
                 }
             }
             if plan.is_none() && canonical.is_some() {
-                let (committed_owner, guard_owner, _key) =
-                    self.probe_owner(target, &probe_view, tx).await?;
+                let (committed_owner, guard_owner) =
+                    self.probe_owner(target, &probe_view, &held).await?;
                 if let Some(owner) = committed_owner.or(guard_owner) {
                     if let Some(bytes) = self.read_one_tx_bytes(owner, Some(tx)).await? {
                         plan = Some(Plan::Existing { id: owner, bytes });

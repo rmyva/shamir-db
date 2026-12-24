@@ -893,26 +893,6 @@ impl Drainer {
                 self.orphan_replay_consecutive_failures
                     .store(0, Ordering::Relaxed);
                 self.orphan_replay_last_error.store(None);
-                #[cfg(any(test, feature = "test-util"))]
-                let inject_marker_failure = crate::tx::commit::TEST_POST_WAL_PRE_PUBLISH_HOOK
-                    .get()
-                    .is_some_and(|hook| {
-                        hook.repo_name == repo.name()
-                            && hook.fail_orphan_markers.swap(false, Ordering::AcqRel)
-                    });
-                #[cfg(not(any(test, feature = "test-util")))]
-                let inject_marker_failure = false;
-                let marker_result = if inject_marker_failure {
-                    Err(DbError::Internal("injected orphan marker failure".into()))
-                } else {
-                    crate::tx::commit_phases::persist_markers(repo, &gate, *v).await
-                };
-                if let Err(e) = marker_result {
-                    log::warn!(
-                        "drain_step: orphan {v} marker persist failed: {e}; \
-                         next commit rewrites monotone markers"
-                    );
-                }
                 gate.forget_orphaned_post_wal(*v);
             }
             gate.mark_durable(*v);

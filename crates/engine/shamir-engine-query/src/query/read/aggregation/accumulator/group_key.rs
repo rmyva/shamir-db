@@ -120,7 +120,9 @@ fn query_value_canonical_str(qv: &QueryValue) -> String {
         }
         QueryValue::Int(i) => i.to_string(),
         QueryValue::F64(f) => {
-            if f.is_finite() {
+            if *f == 0.0 {
+                "0".to_string()
+            } else if f.is_finite() {
                 // Finite f64: use Rust's default float formatter which
                 // uses Grisu/Dragon and produces the shortest round-trip
                 // representation.
@@ -130,8 +132,10 @@ fn query_value_canonical_str(qv: &QueryValue) -> String {
                 format!("\"{}\"", f)
             }
         }
-        QueryValue::Dec(d) => format!("\"{}\"", d),
-        QueryValue::Big(b) => format!("\"{}\"", b),
+        // As `NumericKey` classes them: an integral number like the integer,
+        // never like the text of it.
+        QueryValue::Dec(d) => d.normalize().to_string(),
+        QueryValue::Big(b) => b.to_string(),
         QueryValue::Str(s) => {
             // Escape the string: backslash and double-quote are the only
             // characters that must be escaped for the ASCII content that
@@ -160,9 +164,9 @@ fn query_value_canonical_str(qv: &QueryValue) -> String {
             out
         }
         QueryValue::Bin(bytes) => {
-            // Bin → canonical Array([byte as i64, ...]) representation.
-            let mut out = String::with_capacity(bytes.len() * 3 + 2);
-            out.push('[');
+            // Marked: bytes are not the list of the same numbers.
+            let mut out = String::with_capacity(bytes.len() * 3 + 3);
+            out.push_str("b[");
             for (i, &b) in bytes.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
@@ -184,19 +188,17 @@ fn query_value_canonical_str(qv: &QueryValue) -> String {
             out
         }
         QueryValue::Set(s) => {
-            let mut out = String::from("[");
-            for (i, item) in s.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&query_value_canonical_str(item));
-            }
-            out.push(']');
-            out
+            // Marked, and sorted: order is not part of a set.
+            let mut members: Vec<String> = s.iter().map(query_value_canonical_str).collect();
+            members.sort_unstable();
+            format!("s[{}]", members.join(","))
         }
         QueryValue::Map(m) => {
             let mut out = String::from("{");
-            for (i, (k, v)) in m.iter().enumerate() {
+            // Key order is not part of the value.
+            let mut entries: Vec<_> = m.iter().collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for (i, (k, v)) in entries.into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }

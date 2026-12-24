@@ -23,6 +23,7 @@ use crate::server::bootstrap_mode::BootstrapMode;
 use crate::server_meta::ServerMetaStore;
 use crate::user_directory::FjallUserDirectory;
 
+use super::data_dir;
 use super::helpers::{
     bind_backup_owner, boot_now_ns, kdf_from_config, log_bootstrap_outcome, resolve_backup,
 };
@@ -47,7 +48,7 @@ pub(super) async fn open(
     bootstrap: &BootstrapMode,
 ) -> Result<DurableStores, BootError> {
     // 1. Durable stores.
-    std::fs::create_dir_all(&config.data_dir)?;
+    data_dir::ensure(&config.data_dir)?;
     let backup = resolve_backup(config)?;
 
     // Single-instance guard: acquire an advisory OS file lock on
@@ -256,6 +257,21 @@ pub(super) async fn open(
                 }
             }
         }
+    }
+
+    // The token file can be gone while its token is still unused (a cleared
+    // runtime directory); say so instead of leaving no way in unexplained.
+    if meta.bootstrap_token_active()
+        && meta
+            .bootstrap_token_path()
+            .is_some_and(|path| !path.exists())
+    {
+        let user = meta.bootstrap_username().unwrap_or_default();
+        tracing::warn!(
+            %user,
+            "bootstrap: the one-time token is unused and its file is gone; unless you kept \
+             the token, stop the server and run `recover-superuser --user <that user>`"
+        );
     }
 
     // 2. Bootstrap (idempotent).

@@ -68,7 +68,7 @@ describe('adapter-owned family drift (round C4c-2)', () => {
     expect(Object.hasOwn(SLICE_ADAPTERS, 'DurabilityOverride')).toBe(true);
     expect(Object.hasOwn(snapshot.types, 'DurabilityOverride')).toBe(true);
     expect(snapshot.types['DurabilityOverride']!.impl).toBe('hand_written');
-    expect(SLICE_ADAPTERS['DurabilityOverride']).toEqual({ adapter: 'durability-override', members: 4 });
+    expect(SLICE_ADAPTERS['DurabilityOverride']).toEqual({ adapter: 'durability-override', members: 6 });
     // The enclosing structs: round C4c-2 kept them OUT behind the then-EMPTY
     // parent seed gate; round C4hi SEEDED `CreateRepoOp` (id 5) and
     // `AlterRepoOp` (id 1) (each with its own converted exact-byte oracle,

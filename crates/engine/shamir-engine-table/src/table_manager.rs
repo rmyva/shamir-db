@@ -1,3 +1,4 @@
+use crate::support::guards::row_commit_locks::RowCommitLocks;
 use shamir_engine_repo::RepoWriteDomain;
 
 use std::hash::{Hash, Hasher};
@@ -83,7 +84,7 @@ pub fn table_token_for(name: &str) -> u64 {
 ///
 /// S5c-X P2 (Round 6, split Round 7): the boundary for the raw component
 /// handles `info_store`, `data_store`, and `interner` is now enforced by the
-/// source-scan test `crates/engine/shamir-engine-table/tests/source_scan_tests.rs`,
+/// source scan `scripts/ci/gates/compiled/engine_handles_check.py`,
 /// which fails the build if any crate outside the engine family touches those
 /// accessors. They are `#[doc(hidden)] pub`, reserved for engine-family
 /// callers (shamir-engine-repo, shamir-engine-table, shamir-engine,
@@ -156,6 +157,8 @@ pub struct TableManager {
     /// (no lock). `tokio::sync::Mutex` because the guard lives across
     /// `.await` points.
     pub(super) unique_write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Row locks of the commits; shared by every clone of this manager.
+    pub(super) row_commit_locks: Arc<RowCommitLocks>,
     /// F-69 (#896, P0): the SINGLE packed atomic backing the whole
     /// write-barrier predicate — see
     /// [`write_barrier_flags`](shamir_index::base_index::write_barrier_flags) for the
@@ -549,6 +552,7 @@ impl Clone for TableManager {
             write_counter: Arc::clone(&self.write_counter),
             verify_running: Arc::clone(&self.verify_running),
             unique_write_lock: Arc::clone(&self.unique_write_lock),
+            row_commit_locks: Arc::clone(&self.row_commit_locks),
             // F-69 (#896) — shared across clones (Arc<AtomicU8> inside) so a
             // create/DDL in flight on any clone forces writers on every clone
             // onto the barrier, same rationale the five separate flags this
@@ -736,6 +740,7 @@ impl TableManager {
             write_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             verify_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unique_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            row_commit_locks: Arc::default(),
             write_barrier_flags,
             ddl_admission: Arc::new(tokio::sync::Mutex::new(())),
             // S5c-X — tests constructing directly get a private domain.

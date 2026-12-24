@@ -25,6 +25,12 @@ pub struct SyncCoordinator {
     sink: Arc<WalSink>,
     leader: AtomicBool,
     pub(super) dirty_since_sync: AtomicBool,
+    /// Wakes the background fsync timer: the WAL became dirty, or its group
+    /// is gone. Shared apart, so the parked timer does not hold the sink open.
+    pub(super) dirtied: Arc<Notify>,
+    /// Test-only: passes of the background fsync timer's loop.
+    #[cfg(test)]
+    pub(super) timer_passes: AtomicU64,
     pub(super) written_generation: AtomicU64,
     requested: AtomicU64,
     successful: AtomicU64,
@@ -59,6 +65,9 @@ impl SyncCoordinator {
             sink,
             leader: AtomicBool::new(false),
             dirty_since_sync: AtomicBool::new(false),
+            dirtied: Arc::new(Notify::new()),
+            #[cfg(test)]
+            timer_passes: AtomicU64::new(0),
             written_generation: AtomicU64::new(0),
             requested: AtomicU64::new(0),
             successful: AtomicU64::new(0),
@@ -74,6 +83,11 @@ impl SyncCoordinator {
             metric_duration_ns: AtomicU64::new(0),
             fsync: Histogram::new(LATENCY_NS_BOUNDS),
         }
+    }
+
+    pub(super) fn mark_dirty(&self) {
+        self.dirty_since_sync.store(true, Ordering::Release);
+        self.dirtied.notify_waiters();
     }
 
     fn covers(&self, target: u64) -> bool {
@@ -296,9 +310,7 @@ struct WorkerGuard {
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.coordinator
-                .dirty_since_sync
-                .store(true, Ordering::Release);
+            self.coordinator.mark_dirty();
             self.coordinator
                 .metric_errors
                 .fetch_add(1, Ordering::Relaxed);

@@ -6,7 +6,6 @@
 //! modes; the boot + graceful-drain logic is identical.
 
 use shamir_types::core::own_frame::on_heap;
-#[cfg(test)]
 use std::future::Future;
 #[cfg(test)]
 use std::pin::Pin;
@@ -235,19 +234,34 @@ pub fn notify_ready() {
 
 /// Resolves when the OS asks us to stop: Ctrl+C everywhere, plus SIGTERM on
 /// unix (systemd / `kill` default).
-pub async fn foreground_shutdown() {
+///
+/// The handlers are installed by the call, not by the first poll: a stop that
+/// comes while the server starts is kept until the future is awaited. Without
+/// a handler the kernel drops the signal for the first process of a container.
+pub fn foreground_shutdown() -> impl Future<Output = ()> + Send {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        let ctrl_c = tokio::signal::ctrl_c();
-        tokio::select! {
-            _ = ctrl_c => {}
-            _ = term.recv() => {}
+        let mut interrupt = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = term.recv() => {}
+            }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        let mut ctrl_c = tokio::signal::windows::ctrl_c().expect("install Ctrl+C handler");
+        async move {
+            ctrl_c.recv().await;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }

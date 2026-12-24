@@ -169,6 +169,10 @@ impl ReplSource for InProcessReplSource {
                     .certified_gap_interval()
                     .await
                     .map_err(|e| ReplError::Transport(e.to_string()))?;
+                let cut = instance
+                    .journal_cut_horizon()
+                    .await
+                    .map_err(|e| ReplError::Transport(e.to_string()))?;
                 // As the wire handler: a repository that cannot answer is left out.
                 let Ok(schema_digest) =
                     super::source::seed::fence::live_schema(&self.leader, &db, &repo).await
@@ -193,7 +197,7 @@ impl ReplSource for InProcessReplSource {
                         .current_commit_version()
                         .await
                         .map_err(|e| ReplError::Transport(e.to_string()))?,
-                    journal_floor: 0,
+                    journal_floor: if cut > 0 { cut.saturating_add(1) } else { 0 },
                     repo_lineage_id: Some(identity.lineage_id),
                     history_epoch: Some(identity.history_epoch),
                     gap_first: gap.map(|(first, _)| first),

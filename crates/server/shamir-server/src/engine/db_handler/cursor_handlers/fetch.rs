@@ -5,11 +5,12 @@ use shamir_connect::server::session::Session;
 use shamir_db::engine::query::filter::eval_context::FilterContext;
 use shamir_db::engine::table::TableManager;
 use shamir_db::query::batch::BatchError;
-use shamir_db::query::read::{At, Pagination, QueryResult, ReadQuery, Temporal};
+use shamir_db::query::read::{At, Pagination, QueryResult, ReadQuery, SelectItem, Temporal};
 use shamir_query_types::wire::CursorId;
 use shamir_query_types::write::DVal;
 use shamir_server_security::background::JobKind;
 use shamir_types::types::common::{new_map, TMap};
+use shamir_types::types::record_id::RecordId;
 
 use crate::byte_budget::stash_serialized_response;
 use crate::cursor_registry::{CursorRegistryError, PaginationMode};
@@ -25,6 +26,7 @@ use crate::db_handler::cursor_support::{authorize_cursor_read, resolve_repo};
 use crate::db_handler::handler::{error_code, session_actor, DbResponse, ShamirDbHandler};
 use crate::db_handler::operator_state::table_unavailable_response;
 use crate::db_handler::scope_fence::{dictionary_is, dictionary_mismatch};
+use crate::engine::db_handler::activity::server_busy_response;
 use crate::engine::db_handler::repo_audit::enqueue_refused_read_audit;
 use crate::engine::subscriptions::core::payload::dval_from_query_value;
 
@@ -52,6 +54,10 @@ pub(super) struct OffsetPage {
 /// apart from an exact multiple of `effective_page_size`. Widen to `u64`
 /// before the `+1`; `Pagination::LimitOffset::limit` is `Option<u64>`, so
 /// this cannot overflow.
+///
+/// With `after` (the last row id of the previous page, only for a query
+/// [`resumes_by_id`] accepts) the pinned read continues past that row instead
+/// of scanning and skipping `offset` rows again.
 pub(super) async fn fetch_offset_page(
     table: &TableManager,
     ctx: &FilterContext<'_>,
@@ -59,6 +65,7 @@ pub(super) async fn fetch_offset_page(
     offset: u64,
     effective_page_size: u32,
     pinned_version: u64,
+    after: Option<RecordId>,
 ) -> Result<OffsetPage, BatchError> {
     let internal_limit = (effective_page_size as u64).saturating_add(1);
     let mut next_query = base_query.clone();
@@ -69,10 +76,27 @@ pub(super) async fn fetch_offset_page(
     next_query.temporal = Temporal::AsOf {
         at: At::Version(pinned_version),
     };
-    let mut fetched = table
-        .read_with_encoding(&next_query, ctx, Default::default())
-        .await
-        .map_err(wrap_engine_err)?;
+    let mut fetched = match after {
+        Some(after) => {
+            next_query.pagination = Pagination::LimitOffset {
+                limit: Some(internal_limit),
+                offset: 0,
+            };
+            let mut page = table
+                .read_snapshot_after(&next_query, ctx, after)
+                .await
+                .map_err(wrap_engine_err)?;
+            // The page info speaks of the position in the whole result.
+            if let Some(info) = page.pagination.as_mut() {
+                info.has_prev = offset > 0;
+            }
+            page
+        }
+        None => table
+            .read_with_encoding(&next_query, ctx, Default::default())
+            .await
+            .map_err(wrap_engine_err)?,
+    };
 
     // The peek row (if present) proves at least one more record remains
     // beyond `effective_page_size` — trim it off before it's handed to the
@@ -92,6 +116,23 @@ pub(super) async fn fetch_offset_page(
         has_more,
         new_offset,
     })
+}
+
+/// Whether the rows of `query` come in record-id order, so a later page can
+/// resume after the last id of the previous one.
+pub(super) fn resumes_by_id(query: &ReadQuery) -> bool {
+    query.order_by.is_none()
+        && query.group_by.is_none()
+        && !query.select.distinct
+        && !query.count_total
+        && !query.select.items.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Aggregate { .. }
+                    | SelectItem::CountAll { .. }
+                    | SelectItem::AggregateFn { .. }
+            )
+        })
 }
 
 fn is_seek_scalar(value: &DVal) -> bool {
@@ -564,7 +605,9 @@ impl ShamirDbHandler {
         // residency. `None` when there's no natural upfront estimate
         // (unbounded budget or inactive per-page cap); `enforce_page_budget`
         // falls back to its post-hoc-only acquire in that case.
-        let budget_guard = reserve_page_budget_upfront(self).await;
+        let Ok(budget_guard) = reserve_page_budget_upfront(self).await else {
+            return server_busy_response();
+        };
 
         let (
             page,
@@ -675,6 +718,7 @@ impl ShamirDbHandler {
                         state.offset,
                         effective_page_size,
                         cursor.pinned_version(),
+                        None,
                     )
                     .await
                     {
@@ -736,6 +780,7 @@ impl ShamirDbHandler {
                             state.offset,
                             effective_page_size,
                             cursor.pinned_version(),
+                            None,
                         )
                         .await
                         {
@@ -756,6 +801,7 @@ impl ShamirDbHandler {
                 }
             }
             _ => {
+                let resumes = resumes_by_id(&base_query);
                 let outcome = match fetch_offset_page(
                     &table,
                     &ctx,
@@ -763,6 +809,7 @@ impl ShamirDbHandler {
                     state.offset,
                     effective_page_size,
                     cursor.pinned_version(),
+                    state.after_id.filter(|_| resumes),
                 )
                 .await
                 {
@@ -773,12 +820,17 @@ impl ShamirDbHandler {
                     }
                 };
                 new_offset = outcome.new_offset;
+                new_after_id = outcome
+                    .result
+                    .records
+                    .last()
+                    .filter(|_| resumes && outcome.has_more)
+                    .and_then(row_record_id);
                 page = outcome.result;
                 has_more = outcome.has_more;
                 new_seek_key = None;
                 new_tie_skip = 0;
                 force_offset_mode = false;
-                new_after_id = None;
             }
         }
 

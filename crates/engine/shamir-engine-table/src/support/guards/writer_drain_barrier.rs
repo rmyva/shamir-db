@@ -156,6 +156,12 @@ use std::sync::{
     Arc,
 };
 
+/// Yields a drain makes before it starts to sleep between checks.
+#[cfg(not(loom))]
+const DRAIN_SPINS: u32 = 64;
+#[cfg(not(loom))]
+const DRAIN_NAP: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// Reusable drain barrier for a table's non-tx write path.
 ///
 /// One instance lives on each
@@ -191,7 +197,7 @@ use std::sync::{
 /// ~ns — the `SeqCst` strengthening is a full fence on x86 only at the
 /// *subsequent* `flag.load`, the RMW itself is a single locked instruction).
 /// `WriterDrainGuard::drop`: one `SeqCst fetch_sub`. `drain`: one `SeqCst`
-/// load per iteration, `yield_now` between iterations (rare DDL path). When
+/// load per iteration, yields then short sleeps between them (rare DDL path). When
 /// no drain is in progress the drainer never touches this primitive — zero
 /// contention.
 ///
@@ -379,8 +385,15 @@ impl WriterDrainBarrier {
         );
         // SeqCst (not Acquire): pairs with the writer's SeqCst fetch_add via the
         // single total order — see the struct-level memory-model proof.
+        let mut spins = 0u32;
         while self.active.load(Ordering::SeqCst) != 0 {
-            tokio::task::yield_now().await;
+            // A writer that is slow to leave must not cost a whole worker.
+            if spins < DRAIN_SPINS {
+                spins += 1;
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(DRAIN_NAP).await;
+            }
             // Threshold-gated so the common (fast, uncontended) path never
             // pays a Instant::now() + log call per yield — only once the
             // wait has already run past 1s do we start periodically

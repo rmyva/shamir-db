@@ -305,16 +305,17 @@ leader log tail:
 }
 
 fn admin_options(addr: SocketAddr, user: &str, password: &str) -> ConnectOptions {
-    ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: user.to_string(),
-        password: Zeroizing::new(password.as_bytes().to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: Some(Duration::from_secs(15)),
-        handshake_timeout: None,
-        request_timeout: Some(Duration::from_secs(35)),
+    {
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            user.to_string(),
+            Zeroizing::new(password.as_bytes().to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options.connect_timeout = Some(Duration::from_secs(15));
+        new_options.request_timeout = Some(Duration::from_secs(35));
+        new_options
     }
 }
 

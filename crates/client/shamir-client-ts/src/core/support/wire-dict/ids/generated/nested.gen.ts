@@ -1366,7 +1366,7 @@ export const SLICE_ADAPTERS = Object.freeze({
   'ListActivityReq': Object.freeze({ adapter: 'list-activity-req', members: 4 }),
   'ListShapeStatsReq': Object.freeze({ adapter: 'list-shape-stats-req', members: 2 }),
   'ResetShapeStatsReq': Object.freeze({ adapter: 'reset-shape-stats-req', members: 1 }),
-  'DurabilityOverride': Object.freeze({ adapter: 'durability-override', members: 4 }),
+  'DurabilityOverride': Object.freeze({ adapter: 'durability-override', members: 6 }),
   'TableRef': Object.freeze({ adapter: 'table-ref', members: 2 }),
   'BatchOp': Object.freeze({ adapter: 'batch-op', members: 0 }),
   'QueryEntry': Object.freeze({ adapter: 'query-entry', members: 5 }),

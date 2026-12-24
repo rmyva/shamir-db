@@ -18,7 +18,21 @@ use shamir_types::core::interner::InternerKey;
 use shamir_types::record_view::RecordView;
 use shamir_types::types::record_id::RecordId;
 use std::cell::RefCell;
+use std::sync::OnceLock;
 use std::time::Instant;
+
+#[cfg(test)]
+thread_local! {
+    /// Full decodes of insert rows made on this thread.
+    pub(crate) static ROW_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The one full decode of an insert row; its result is handed on.
+fn decode_row(bytes: &[u8]) -> Result<DVal, impl std::fmt::Display> {
+    #[cfg(test)]
+    ROW_DECODES.with(|count| count.set(count.get() + 1));
+    wire_decode::<DVal>(bytes)
+}
 
 /// Refuses a record nested past its decode bound as such, whatever other
 /// check tripped on it first.
@@ -292,40 +306,62 @@ impl TableManager {
         // ids do not change names).
         let name_cache: RefCell<FxHashMap<u64, Option<std::sync::Arc<str>>>> =
             RefCell::new(FxHashMap::default());
-        // Resolve the inline executable operands (FK1 §9 templates) this layer
-        // can evaluate against the row's literal sibling fields. A row carrying
-        // an executable this layer does not evaluate (an unbound `$param`,
-        // `$expr`, a `$ref` miss, …) stays untouched, so the literal guard
-        // below refuses the whole op with the typed error naming the field id.
-        // Literal rows keep their original bytes verbatim.
-        let mut resolved_rows: Vec<Option<Bytes>> = Vec::with_capacity(op.records_idmsgpack.len());
-        for buf in &op.records_idmsgpack {
-            let resolved = match wire_decode::<DVal>(buf.as_ref()) {
-                Ok(dval) if crate::write::write_helpers::dval_has_executable(&dval) => {
-                    crate::write::write_helpers::resolve_computed_dval(&dval, interner)
-                        .ok()
-                        .and_then(|resolved| {
-                            shamir_query_types::wire::codec::wire_encode(&resolved).ok()
-                        })
-                        .map(Bytes::from)
-                }
-                Err(error) => match nesting_limit_in(&error.to_string()) {
-                    Some(limit) => return Err(DbError::NestingTooDeep { limit }),
-                    None => None,
-                },
-                Ok(_) => None,
-            };
-            resolved_rows.push(resolved);
-        }
+        // Each row is decoded once: the decode serves the computed operands,
+        // the literal guard and the defaults/transforms stamp.
+        let defaults = self.schema_defaults();
+        let transforms = self.schema_transforms();
+        let stamps = !defaults.is_empty() || !transforms.is_empty();
+        // Set at most once per row, so that the views may borrow from it.
+        let resolved_rows: Vec<OnceLock<Bytes>> = op
+            .records_idmsgpack
+            .iter()
+            .map(|_| OnceLock::new())
+            .collect();
+        // Decoded map rows awaiting the stamp; empty on a rule-free table.
+        let mut to_stamp: Vec<Option<DVal>> = Vec::new();
         let mut views: Vec<Option<RecordView>> = Vec::with_capacity(op.records_idmsgpack.len());
         // §8: rows re-encoded by the defaults/transforms stamp replace the
         // literal bytes here; resolved template rows also land here so the
         // staging pass uses their literal bytes.
         let mut stamped_rows: Vec<Option<Bytes>> = Vec::with_capacity(op.records_idmsgpack.len());
         for (record_index, buf) in op.records_idmsgpack.iter().enumerate() {
-            let row_bytes: &[u8] = match &resolved_rows[record_index] {
+            // Resolve the inline executable operands (FK1 §9 templates) this
+            // layer can evaluate against the row's literal sibling fields. A
+            // row carrying an executable this layer does not evaluate (an
+            // unbound `$param`, `$expr`, a `$ref` miss, …) stays untouched, so
+            // the literal guard below refuses the whole op with the typed error
+            // naming the field id. Literal rows keep their original bytes.
+            let (decoded, resolved) = match decode_row(buf.as_ref()) {
+                Ok(dval) if crate::write::write_helpers::dval_has_executable(&dval) => {
+                    let resolved =
+                        crate::write::write_helpers::resolve_computed_dval(&dval, interner)
+                            .ok()
+                            .and_then(|resolved| {
+                                shamir_query_types::wire::codec::wire_encode(&resolved).ok()
+                            })
+                            .map(Bytes::from);
+                    // Resolved rows are other bytes: they are decoded below.
+                    let decoded = resolved.is_none().then_some(dval);
+                    (decoded, resolved)
+                }
+                Ok(dval) => (Some(dval), None),
+                Err(error) => match nesting_limit_in(&error.to_string()) {
+                    Some(limit) => return Err(DbError::NestingTooDeep { limit }),
+                    None => (None, None),
+                },
+            };
+            let resolved = resolved.map(|bytes| resolved_rows[record_index].get_or_init(|| bytes));
+            let row_bytes: &[u8] = match resolved {
                 Some(bytes) => bytes.as_ref(),
                 None => buf.as_ref(),
+            };
+            let decode = |decoded: Option<DVal>| match decoded {
+                Some(dval) => Ok(dval),
+                None => decode_row(row_bytes).map_err(|e| {
+                    DbError::Validation(format!(
+                        "execute_insert_tx (id-keyed): malformed record bytes: {e}"
+                    ))
+                }),
             };
             match RecordView::new(row_bytes) {
                 Ok(view) => {
@@ -344,33 +380,26 @@ impl TableManager {
                     // whole op.
                     reject_reserved_marker_keys(&view, interner, &name_cache, record_index)?;
                     // fklg (#2345): the table layer admits literal rows
-                    // only — decode through the strict numeric codec and
-                    // refuse any surviving executable/reflective EXT node
-                    // (a caller that bypassed the batch runner's template
-                    // resolution). A storage-walker-valid literal record
-                    // is always `DVal`-decodable (wire §9 admits no other
-                    // EXT tag), so a decode failure here fails closed.
-                    let dval: shamir_query_types::write::DVal =
-                        shamir_query_types::wire::codec::wire_decode(row_bytes).map_err(|e| {
-                            DbError::Validation(format!(
-                                "execute_insert_tx (id-keyed): malformed record bytes: {e}"
-                            ))
-                        })?;
+                    // only — the strict numeric codec decoded them; refuse
+                    // any surviving executable/reflective EXT node (a caller
+                    // that bypassed the batch runner's template resolution). A
+                    // storage-walker-valid literal record is always
+                    // `DVal`-decodable (wire §9 admits no other EXT tag), so a
+                    // decode failure fails closed.
+                    let dval = decode(decoded)?;
                     reject_nonliteral_values(&dval, None, record_index)?;
+                    if stamps {
+                        to_stamp.push(Some(dval));
+                    }
                     views.push(Some(view));
-                    stamped_rows.push(resolved_rows[record_index].clone());
+                    stamped_rows.push(resolved_rows[record_index].get().cloned());
                 }
                 Err(_) => {
                     // §8: an already-admitted non-map record (scalar or
                     // array) stays a scalar/array — staged verbatim, never a
                     // synthetic named wrapper, and never sent to the
                     // map-only validator / marker walks.
-                    let value: shamir_query_types::write::DVal =
-                        shamir_query_types::wire::codec::wire_decode(row_bytes).map_err(|e| {
-                            DbError::Validation(format!(
-                                "execute_insert_tx (id-keyed): malformed record bytes: {e}"
-                            ))
-                        })?;
+                    let value = decode(decoded)?;
                     if matches!(value, shamir_query_types::write::DVal::Map(_)) {
                         return Err(DbError::Validation(format!(
                             "execute_insert_tx (id-keyed): record {record_index} is neither a \
@@ -380,8 +409,12 @@ impl TableManager {
                     // fklg (#2345): a top-level executable/reflective EXT
                     // row is refused, never staged as data.
                     reject_nonliteral_values(&value, None, record_index)?;
+                    if stamps {
+                        // Non-map row: verbatim, no field-scoped stamp.
+                        to_stamp.push(None);
+                    }
                     views.push(None);
-                    stamped_rows.push(resolved_rows[record_index].clone());
+                    stamped_rows.push(resolved_rows[record_index].get().cloned());
                 }
             }
         }
@@ -391,31 +424,15 @@ impl TableManager {
         // rules are declared, map rows are decoded → stamped → re-encoded;
         // a stamped key that is not registered fails closed instead of
         // silently interning.
-        let defaults = self.schema_defaults();
-        let transforms = self.schema_transforms();
-        if !defaults.is_empty() || !transforms.is_empty() {
+        if stamps {
             let now_ns: u64 = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos() as u64;
-            for (record_index, buf) in op.records_idmsgpack.iter().enumerate() {
-                if views[record_index].is_none() {
-                    continue; // non-map row: verbatim, no field-scoped stamp
-                }
-                let value: shamir_query_types::write::DVal = {
-                    let bytes: &[u8] = match &stamped_rows[record_index] {
-                        Some(bytes) => bytes.as_ref(),
-                        None => buf.as_ref(),
-                    };
-                    shamir_query_types::wire::codec::wire_decode(bytes).map_err(|e| {
-                        DbError::Validation(format!(
-                            "execute_insert_tx (id-keyed): malformed record bytes: {e}"
-                        ))
-                    })?
-                };
-                if !matches!(value, shamir_query_types::write::DVal::Map(_)) {
+            for (record_index, value) in to_stamp.into_iter().enumerate() {
+                let Some(value @ DVal::Map(_)) = value else {
                     continue;
-                }
+                };
                 let mut rec =
                     crate::write::write_helpers::dval_to_query_value_named(&value, interner)
                         .map_err(|e| {

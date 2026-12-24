@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use shamir_test_diag::FlakeGuard;
+use tokio::time::Instant;
 
 use crate::replication_wait::{wait_page_step, PullWaitConfig, PullWaitStep};
 
@@ -46,7 +47,7 @@ async fn wait_until_visible(
 /// A publish while the pull is parked ends the park at once: the page becomes visible only
 /// after the publisher flips the flag, so only the notify can wake the step inside the 1 s
 /// fallback.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn parked_pull_wakes_bounded_by_dwell() {
     let guard = FlakeGuard::with_watchdog(
         "repl_parked_pull_wakes_bounded_by_dwell",
@@ -58,7 +59,7 @@ async fn parked_pull_wakes_bounded_by_dwell() {
     let start = Instant::now();
     let mut config = PullWaitConfig::new(
         Arc::clone(&notify),
-        start + Duration::from_secs(3),
+        (start + Duration::from_secs(3)).into_std(),
         DWELL,
         FALLBACK,
         &BURST,
@@ -96,7 +97,7 @@ async fn parked_pull_wakes_bounded_by_dwell() {
 }
 
 /// A lone event after a long idle stretch (no burst running) is not held back by the dwell.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn sparse_event_not_delayed() {
     let guard = FlakeGuard::with_watchdog("repl_sparse_event_not_delayed", Duration::from_secs(5));
     let notify = Arc::new(tokio::sync::Notify::new());
@@ -104,7 +105,7 @@ async fn sparse_event_not_delayed() {
     let reads = AtomicUsize::new(0);
     let mut config = PullWaitConfig::new(
         Arc::clone(&notify),
-        Instant::now() + Duration::from_secs(3),
+        (Instant::now() + Duration::from_secs(3)).into_std(),
         DWELL,
         FALLBACK,
         &BURST,
@@ -129,7 +130,7 @@ async fn sparse_event_not_delayed() {
 /// A wake that finds nothing visible (completion lag) is followed by the bounded lag burst:
 /// an event that becomes readable 15 ms later, with no second wake, is still seen inside the
 /// dwell and not after the 1 s fallback.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn lag_burst_catches_completion_lag_without_a_second_wake() {
     let guard = FlakeGuard::with_watchdog("repl_lag_burst_catches_lag", Duration::from_secs(5));
     let notify = Arc::new(tokio::sync::Notify::new());
@@ -138,7 +139,7 @@ async fn lag_burst_catches_completion_lag_without_a_second_wake() {
     let start = Instant::now();
     let mut config = PullWaitConfig::new(
         Arc::clone(&notify),
-        start + Duration::from_secs(3),
+        (start + Duration::from_secs(3)).into_std(),
         DWELL,
         FALLBACK,
         &BURST,
@@ -173,7 +174,7 @@ async fn saturated_follower_never_parks() {
     let notify = Arc::new(tokio::sync::Notify::new());
     let mut wait_config = PullWaitConfig::new(
         notify,
-        Instant::now() + Duration::from_secs(1),
+        (Instant::now() + Duration::from_secs(1)).into_std(),
         DWELL,
         FALLBACK,
         &BURST,
@@ -189,15 +190,20 @@ async fn saturated_follower_never_parks() {
     guard.mark("saturated-page-returned");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn idle_reads_bounded() {
     let guard = FlakeGuard::with_watchdog("repl_idle_reads_bounded", Duration::from_secs(5));
     let notify = Arc::new(tokio::sync::Notify::new());
     let reads = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&reads);
     let deadline = Instant::now() + Duration::from_millis(120);
-    let mut wait_config =
-        PullWaitConfig::new(notify, deadline, DWELL, Duration::from_millis(100), &[]);
+    let mut wait_config = PullWaitConfig::new(
+        notify,
+        deadline.into_std(),
+        DWELL,
+        Duration::from_millis(100),
+        &[],
+    );
     let first = wait_page_step(
         &mut wait_config,
         || {

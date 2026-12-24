@@ -1,4 +1,4 @@
-use shamir_engine_repo::RepoWritePermit;
+use shamir_engine_repo::{RepoWritePermit, TableLoan};
 
 /// F-70 (#897, P0) — RAII guard returned by
 /// [`TableManager::begin_write_barrier`](crate::TableManager::begin_write_barrier): raises one bit of the shared
@@ -53,6 +53,9 @@ pub struct WriteBarrierGuard {
     /// method — after this guard drops — releases admission).
     #[allow(dead_code)]
     permit: Option<RepoWritePermit>,
+    /// Lets other tables be opened while this barrier's build runs.
+    #[allow(dead_code)]
+    loan: Option<TableLoan>,
 }
 
 impl WriteBarrierGuard {
@@ -68,7 +71,13 @@ impl WriteBarrierGuard {
             bit,
             admission,
             permit,
+            loan: None,
         }
+    }
+
+    pub(in crate::table_manager) fn retaining_loan(mut self, loan: Option<TableLoan>) -> Self {
+        self.loan = loan;
+        self
     }
 
     /// Attach the caller-minted admission permit to a guard produced by the

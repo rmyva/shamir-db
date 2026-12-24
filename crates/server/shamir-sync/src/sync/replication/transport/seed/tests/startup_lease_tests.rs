@@ -3,6 +3,7 @@
 //! without it a valid lease is stranded with no follower and every later
 //! `take_subscription_lease` is refused forever.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -18,6 +19,19 @@ use super::lease_gate_tests::{
     build_db, create_profile_and_subscription, leader_version, run_op, sub_generation, supervisor,
     wait_until_lease_gone, write_rows,
 };
+
+/// Polls `op` until its quiesce has invalidated the lease (the catalogue reads
+/// before that give the worker back), then checks that it stays parked.
+pub(super) async fn poll_to_quiesce<F: Future + Unpin>(op: &mut F, valid: &AtomicBool) {
+    while valid.load(Ordering::Acquire) {
+        assert!(poll!(&mut *op).is_pending(), "quiesce ignored the guard");
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..100 {
+        assert!(poll!(&mut *op).is_pending(), "quiesce ignored the guard");
+        tokio::task::yield_now().await;
+    }
+}
 
 /// COUNTERFACTUAL (round-6 item 3): without the RAII guard the
 /// profile-resolution failure AFTER lease issuance strands a VALID lease —

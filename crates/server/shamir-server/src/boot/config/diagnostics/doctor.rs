@@ -156,6 +156,19 @@ impl TableReportJson {
     }
 }
 
+/// A table that could not be opened, verified or repaired.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableFailure {
+    /// Database name.
+    pub db: String,
+    /// Repository name.
+    pub repo: String,
+    /// Table name.
+    pub table: String,
+    /// Why, with the whole error chain.
+    pub reason: String,
+}
+
 /// Aggregate report for all tables scanned. (Internal struct, see
 /// `DoctorReportJson` for JSON.)
 #[derive(Debug, Clone)]
@@ -170,6 +183,8 @@ pub struct DoctorReport {
     pub unhealthy_before: usize,
     /// Total tables repaired (if `--apply` was used).
     pub repaired: usize,
+    /// Tables the check could not finish; each one makes the report unhealthy.
+    pub failed: Vec<TableFailure>,
 }
 
 impl DoctorReport {
@@ -187,6 +202,7 @@ impl DoctorReport {
             total_tables: self.total_tables,
             unhealthy_before: self.unhealthy_before,
             repaired: self.repaired,
+            failed: self.failed.clone(),
         };
         if pretty {
             Ok(serde_json::to_string_pretty(&json_report)?)
@@ -204,6 +220,8 @@ struct DoctorReportJson {
     pub total_tables: usize,
     pub unhealthy_before: usize,
     pub repaired: usize,
+    #[serde(default)]
+    pub failed: Vec<TableFailure>,
 }
 
 /// Run the command: scan tables (or filtered subset), verify (and optionally
@@ -287,6 +305,7 @@ pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorRep
                 total_tables: 0,
                 unhealthy_before: 0,
                 repaired: 0,
+                failed: Vec::new(),
             });
         }
     }
@@ -301,6 +320,7 @@ pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorRep
 
     // Collect all matching tables.
     let mut table_reports: Vec<TableReport> = Vec::new();
+    let mut failed: Vec<TableFailure> = Vec::new();
 
     for db_name in shamir.list_dbs() {
         if let Some(ref filter_db) = args.db {
@@ -331,55 +351,15 @@ pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorRep
                     }
                 }
 
-                // Get the table manager (lazy-open).
-                let table_mgr = repo.get_table(&table_name).await.with_context(|| {
-                    format!("open table '{}.{}.{}'", db_name, repo_name, table_name)
-                })?;
-
-                // Verify the table.
-                let verify_report = table_mgr.verify().await.with_context(|| {
-                    format!("verify table '{}.{}.{}'", db_name, repo_name, table_name)
-                })?;
-
-                // Resolve index names for human-readable output.
-                let index_name_map = resolve_index_names(&table_mgr, &verify_report).await;
-
-                let is_healthy = verify_report.is_healthy();
-                let repair_report = if args.apply && !is_healthy {
-                    // Repair the table.
-                    let repair = table_mgr.repair().await.with_context(|| {
-                        format!("repair table '{}.{}.{}'", db_name, repo_name, table_name)
-                    })?;
-                    Some(repair)
-                } else {
-                    None
-                };
-
-                let final_healthy = if args.apply && !is_healthy {
-                    // After repair, verify again to confirm health.
-                    table_mgr
-                        .verify()
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "post-repair verify table '{}.{}.{}'",
-                                db_name, repo_name, table_name
-                            )
-                        })?
-                        .is_healthy()
-                } else {
-                    is_healthy
-                };
-
-                table_reports.push(TableReport {
-                    db: db_name.clone(),
-                    repo: repo_name.clone(),
-                    table: table_name.clone(),
-                    verify: verify_report,
-                    repair: repair_report,
-                    healthy: final_healthy,
-                    resolved_index_names: index_name_map,
-                });
+                match check_table(&repo, &db_name, &repo_name, &table_name, args.apply).await {
+                    Ok(report) => table_reports.push(report),
+                    Err(error) => failed.push(TableFailure {
+                        db: db_name.clone(),
+                        repo: repo_name.clone(),
+                        table: table_name.clone(),
+                        reason: format!("{error:#}"),
+                    }),
+                }
             }
         }
     }
@@ -392,7 +372,7 @@ pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorRep
     // No tables matched. An explicit filter matching nothing is an error
     // (the operator asked for a specific table and got silence); a
     // genuinely empty database with no filter is not.
-    if table_reports.is_empty() {
+    if table_reports.is_empty() && failed.is_empty() {
         if args.db.is_some() || args.repo.is_some() || args.table.is_some() {
             eprintln!("No tables match the given filters.");
             return Err(anyhow!(
@@ -409,6 +389,7 @@ pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorRep
             total_tables: 0,
             unhealthy_before: 0,
             repaired: 0,
+            failed: Vec::new(),
         });
     }
 
@@ -416,17 +397,19 @@ pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorRep
     let unhealthy_before = table_reports
         .iter()
         .filter(|r| !r.verify.is_healthy())
-        .count();
+        .count()
+        + failed.len();
     let repaired = table_reports.iter().filter(|r| r.repair.is_some()).count();
-    let healthy = table_reports.iter().all(|r| r.healthy);
+    let healthy = failed.is_empty() && table_reports.iter().all(|r| r.healthy);
 
-    let total_tables = table_reports.len();
+    let total_tables = table_reports.len() + failed.len();
     let report = DoctorReport {
         tables: table_reports,
         healthy,
         total_tables,
         unhealthy_before,
         repaired,
+        failed,
     };
 
     // Output.
@@ -448,6 +431,51 @@ pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorRep
     }
 
     Ok(report)
+}
+
+/// Verify one table and, with `apply`, repair it.
+async fn check_table(
+    repo: &engine::repo::RepoInstance,
+    db_name: &str,
+    repo_name: &str,
+    table_name: &str,
+    apply: bool,
+) -> anyhow::Result<TableReport> {
+    // Get the table manager (lazy-open).
+    let table_mgr = repo.get_table(table_name).await.context("open table")?;
+
+    let verify_report = table_mgr.verify().await.context("verify table")?;
+
+    // Resolve index names for human-readable output.
+    let index_name_map = resolve_index_names(&table_mgr, &verify_report).await;
+
+    let is_healthy = verify_report.is_healthy();
+    let repair_report = if apply && !is_healthy {
+        Some(table_mgr.repair().await.context("repair table")?)
+    } else {
+        None
+    };
+
+    let final_healthy = if apply && !is_healthy {
+        // After repair, verify again to confirm health.
+        table_mgr
+            .verify()
+            .await
+            .context("post-repair verify")?
+            .is_healthy()
+    } else {
+        is_healthy
+    };
+
+    Ok(TableReport {
+        db: db_name.to_string(),
+        repo: repo_name.to_string(),
+        table: table_name.to_string(),
+        verify: verify_report,
+        repair: repair_report,
+        healthy: final_healthy,
+        resolved_index_names: index_name_map,
+    })
 }
 
 /// Resolve index names from `name_interned` values to human-readable strings
@@ -597,6 +625,12 @@ fn print_human_report(report: &DoctorReport) {
             println!("  ✗ UNHEALTHY");
         }
 
+        println!();
+    }
+
+    for failure in &report.failed {
+        println!("{}.{}.{}:", failure.db, failure.repo, failure.table);
+        println!("  ✗ UNHEALTHY: {}", failure.reason);
         println!();
     }
 

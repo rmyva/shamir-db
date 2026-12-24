@@ -3,7 +3,7 @@
 
 use std::future::Future;
 
-use shamir_collections::{TFxMap, TFxSet};
+use shamir_collections::{TFxMap, TFxSet, TMap};
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::batch::{
     subscription_reserved_field, BatchOp, BatchRequest, BatchResponse, BatchTreeVisitor,
@@ -13,15 +13,23 @@ use shamir_query_types::read::ScopeTable;
 use shamir_query_types::wire::WireFault;
 
 use super::batch::{NamedBatch, NamedReply, ReplyNames};
-use super::learn::{analyze, HISTORY_NAMES};
-use super::scopes::{NameScopes, NamedBuildError};
+use super::learn::{analyze, Analysis, HISTORY_NAMES};
+use super::scopes::{NameScopes, NamedBuildError, Resolution};
 use crate::client::subscription::CheckedSlot;
 use crate::error::ClientError;
-use crate::interner_cache::naming::{pins_of, Absent, NamePlan, RepoNames};
+use crate::interner_cache::naming::{pins_of, Absent, Declared, NamePlan, RepoNames};
 use crate::{Client, LostOutcome};
 
 /// A reply, its checked grants and the scope table that was sent.
 type Sent = (BatchResponse, Vec<CheckedSlot>, Vec<ScopeTable>);
+
+/// A lowered batch and what it was lowered by.
+struct Built<T> {
+    handles: T,
+    request: BatchRequest,
+    declared: Vec<Declared>,
+    repos: TFxMap<String, Resolution>,
+}
 
 /// A subscription is compiled once and lives on: a name no record has yet,
 /// lowered to match nothing, would match nothing for good.
@@ -58,9 +66,10 @@ impl Client {
     /// nesting depth; a `call` result is the single row of its alias. A row
     /// the server sends with a record id also carries it as `_id`.
     ///
-    /// `build` runs once to collect the names and once to lower them, and both
-    /// again after a `dictionary_mismatch` (nothing was executed), which is
-    /// retried once. It must build the same batch every time.
+    /// `build` runs once when the cache knows every name; otherwise it runs a
+    /// second time after the names are learned. A `dictionary_mismatch`
+    /// (nothing was executed) is retried once. It must build the same batch
+    /// every time.
     ///
     /// The message of a refused write also names its field paths
     /// (`fields=[..]`), by the dictionaries the batch declared.
@@ -147,31 +156,95 @@ impl Client {
     where
         F: Fn(&mut Batch, &NameScopes) -> Result<T, NamedBuildError>,
     {
-        let (analysis, mut wanted) = {
-            let scopes = NameScopes::collecting();
-            let (_, request) = scopes.build(&build)?;
-            (analyze(&request), scopes.collected())
+        // The first pass lowers from the cache; only what it could not lower
+        // is learned and built again.
+        let (analysis, wanted, ready) = {
+            let scopes = self.probing_scopes(db);
+            let (handles, request) = scopes.build(&build)?;
+            let analysis = analyze(&request);
+            for repo in &analysis.row_repos {
+                scopes.require(repo, None);
+            }
+            for repo in &analysis.history {
+                for name in HISTORY_NAMES {
+                    scopes.require(repo, Some(name));
+                }
+            }
+            let wanted = scopes.collected();
+            let ready = scopes
+                .resolved()
+                .filter(|_| analysis.created.is_empty())
+                .map(|repos| Built {
+                    handles,
+                    request,
+                    declared: scopes.declared(),
+                    repos,
+                });
+            (analysis, wanted, ready)
         };
+        let Built {
+            handles,
+            mut request,
+            declared,
+            repos,
+        } = match ready {
+            Some(built) => built,
+            None => {
+                let repos = self.learn_names(db, &analysis, &wanted).await?;
+                let scopes = NameScopes::resolving(repos.clone());
+                let (handles, request) = scopes.build(&build)?;
+                let declared = scopes.declared();
+                Built {
+                    handles,
+                    request,
+                    declared,
+                    repos,
+                }
+            }
+        };
+
+        let absent: Absent = repos
+            .values()
+            .flat_map(|repo| repo.absent.iter().map(|(name, id)| (*id, name.clone())))
+            .collect();
+        let tables: Vec<ScopeTable> = repos
+            .iter()
+            .filter_map(|(repo, resolution)| {
+                resolution.incarnation.map(|incarnation| ScopeTable {
+                    repo: repo.clone(),
+                    incarnation: incarnation.to_vec(),
+                })
+            })
+            .collect();
+
+        request
+            .scopes
+            .retain(|own| !tables.iter().any(|table| table.repo == own.repo));
+        request.scopes.extend(tables);
+        refuse_absent_subscription(&request, &absent)?;
+        let names = self.reply_names(db, &request, NamePlan::of(&request, &declared)?, absent)?;
+        Ok(NamedBatch {
+            request,
+            names,
+            handles,
+        })
+    }
+
+    /// Learn every name of `wanted`, per repository.
+    async fn learn_names(
+        &self,
+        db: &str,
+        analysis: &Analysis,
+        wanted: &TMap<String, Vec<String>>,
+    ) -> Result<TFxMap<String, Resolution>, ClientError> {
         // A repository this batch creates cannot own what is cached under its
         // name.
         for repo in &analysis.created {
             self.forget_dictionary(db, repo);
         }
-        for repo in &analysis.row_repos {
-            wanted.entry(repo.clone()).or_default();
-        }
-        for repo in &analysis.history {
-            let names = wanted.entry(repo.clone()).or_default();
-            for name in HISTORY_NAMES {
-                if !names.iter().any(|known| known == name) {
-                    names.push(name.to_owned());
-                }
-            }
-        }
-
         let mut next_absent = u64::MAX;
         let mut repos = TFxMap::default();
-        for (repo, names) in &wanted {
+        for (repo, names) in wanted {
             if analysis.created.contains(repo) {
                 if !names.is_empty() {
                     return Err(ClientError::Protocol(format!(
@@ -193,37 +266,7 @@ impl Client {
                 Err(error) => return Err(error),
             }
         }
-
-        let absent: Absent = repos
-            .values()
-            .flat_map(|repo| repo.absent.iter().map(|(name, id)| (*id, name.clone())))
-            .collect();
-        let tables: Vec<ScopeTable> = repos
-            .iter()
-            .filter_map(|(repo, resolution)| {
-                resolution.incarnation.map(|incarnation| ScopeTable {
-                    repo: repo.clone(),
-                    incarnation: incarnation.to_vec(),
-                })
-            })
-            .collect();
-
-        let (handles, mut request, declared) = {
-            let scopes = NameScopes::resolving(repos);
-            let (handles, request) = scopes.build(&build)?;
-            (handles, request, scopes.declared())
-        };
-        request
-            .scopes
-            .retain(|own| !tables.iter().any(|table| table.repo == own.repo));
-        request.scopes.extend(tables);
-        refuse_absent_subscription(&request, &absent)?;
-        let names = self.reply_names(db, &request, NamePlan::of(&request, &declared)?, absent)?;
-        Ok(NamedBatch {
-            request,
-            names,
-            handles,
-        })
+        Ok(repos)
     }
 
     /// Name the reply to [`NamedBatch::request`].

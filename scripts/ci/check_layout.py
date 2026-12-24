@@ -28,8 +28,7 @@ Scope
     ``EXCLUDED_DIR_NAMES``, and (c) it is not a container root.
     Container roots are the repository root itself and the top-level
     ``crates/`` directory (see ``CONTAINER_DIR_NAMES``): they are exempt
-    from the folder rule only, because the ``crates/*`` members glob
-    makes regrouping impossible.  Source files directly inside a
+    from the folder rule only: they hold the workspace layer groups.  Source files directly inside a
     container root are still line-checked.
 
 Exclusions

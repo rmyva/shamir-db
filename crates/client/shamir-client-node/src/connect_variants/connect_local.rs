@@ -16,15 +16,14 @@ pub(crate) fn connect_local(
         optional_pin(opts.trusted_pin)
     })?;
     let req_timeout = millis(opts.request_timeout_ms);
-    let core_opts = core::ConnectLocalOptions {
-        addr: opts.addr,
-        username: opts.username,
-        password,
-        accept_new_host: opts.accept_new_host.unwrap_or(false),
-        trusted_pin,
-        connect_timeout: millis(opts.connect_timeout_ms),
-        handshake_timeout: millis(opts.handshake_timeout_ms),
-        request_timeout: req_timeout,
+    let core_opts = {
+        let mut new_options = core::ConnectLocalOptions::new(opts.addr, opts.username, password);
+        new_options.accept_new_host = opts.accept_new_host.unwrap_or(false);
+        new_options.trusted_pin = trusted_pin;
+        new_options.connect_timeout = millis(opts.connect_timeout_ms);
+        new_options.handshake_timeout = millis(opts.handshake_timeout_ms);
+        new_options.request_timeout = req_timeout;
+        new_options
     };
     env.spawn_future(async move {
         let client = core::Client::connect_local(core_opts)

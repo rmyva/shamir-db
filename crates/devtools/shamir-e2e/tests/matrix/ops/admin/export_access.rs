@@ -96,16 +96,15 @@ async fn serve(
     };
     let handle = Box::pin(launcher.launch()).await.expect("launcher boot");
     let addr: SocketAddr = handle.first_tls_exporter_addr().expect("bound");
-    let client = Box::pin(Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: user.into(),
-        password: Zeroizing::new(PASSWORD.as_bytes().to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Box::pin(Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            user.into(),
+            Zeroizing::new(PASSWORD.as_bytes().to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     }))
     .await
     .expect("superuser login");

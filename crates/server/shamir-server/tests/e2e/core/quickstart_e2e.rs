@@ -21,16 +21,15 @@ async fn quickstart_kv_in_default_store() {
     let addr = handle.first_tls_exporter_addr().expect("bound");
 
     // Step 2 — connect as the bootstrap admin.
-    let client = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(admin_pw),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(admin_pw),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect");

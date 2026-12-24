@@ -1,3 +1,5 @@
+#[path = "lifecycle/boot_probe_tests.rs"]
+mod boot_probe_tests;
 mod durability_export_tests;
 mod engine_export_tests;
 #[path = "lifecycle/entry_fuzz/mod.rs"]

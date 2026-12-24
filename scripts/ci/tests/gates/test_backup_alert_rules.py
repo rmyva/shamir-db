@@ -20,16 +20,19 @@ EXPECTED = {
         f"(time() - (({STAMP} > 0) or (({START} > 0) and ({STAMP} == 0)))"
         f" > 129600) and {ENABLED}",
         "5m",
+        "critical",
     ),
     "BackupFailing": (
         "shamir_backup_scheduled_failure_streak >= 3 and ignoring(result) "
         'shamir_backup_scheduled_runs_total{result="failed"} >= 3'
         f" and {ENABLED}",
         None,
+        "critical",
     ),
     "BackupRetentionFailing": (
         "increase(shamir_backup_retention_failed_total[1h]) > 0",
         None,
+        "warning",
     ),
 }
 
@@ -71,10 +74,11 @@ class BackupRulesTest(unittest.TestCase):
         self.assertEqual(group["name"], "shamir-backup")
         self.assertCountEqual([rule["alert"] for rule in group["rules"]], EXPECTED)
         for rule in group["rules"]:
-            expr, hold = EXPECTED[rule["alert"]]
-            fields = {"alert", "expr", "annotations"} | ({"for"} if hold else set())
+            expr, hold, severity = EXPECTED[rule["alert"]]
+            fields = {"alert", "expr", "labels", "annotations"} | ({"for"} if hold else set())
             self.assertEqual(set(rule), fields)
             self.assertEqual(rule.get("for"), hold)
+            self.assertEqual(rule["labels"], {"severity": severity})
             self.assertEqual(set(rule["annotations"]), {"summary"})
             self.assertTrue(rule["annotations"]["summary"].strip())
             actual = rule["expr"]

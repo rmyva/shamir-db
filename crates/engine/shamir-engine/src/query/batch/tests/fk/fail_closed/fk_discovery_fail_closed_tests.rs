@@ -33,8 +33,6 @@ use crate::repo::repo_types::BoxRepoFactory;
 use crate::repo::RepoConfig;
 use crate::table::{TableConfig, TableManager};
 use shamir_storage::error::{DbError, DbResult};
-use shamir_tx::IsolationLevel;
-use shamir_tx::{TxContext, TxId};
 
 // ── Test resolver ───────────────────────────────────────────────────────────
 
@@ -127,15 +125,8 @@ async fn build_reverse_fk_entries_returns_err_on_resolve_failure() {
 async fn discover_on_update_refs_returns_err_on_resolve_failure() {
     let resolver = setup_poison_resolver().await;
     let parent_ref = TableRef::with_repo("default", "parent");
-    // Resolve the real parent table manager and build an empty set-field
-    // id set + a Snapshot tx, matching the production 5-arg signature
-    // `(resolver, parent_ref, parent_table, &TFxSet<u64>, &TxContext)`.
-    let parent_table = resolver.resolve(&parent_ref).await.unwrap();
     let set_field_ids = shamir_collections::TFxSet::<u64>::default();
-    let tx = TxContext::new(TxId::new(1), 0, 0, IsolationLevel::Snapshot);
-
-    let result =
-        discover_on_update_refs(&resolver, &parent_ref, &parent_table, &set_field_ids, &tx).await;
+    let result = discover_on_update_refs(&resolver, &parent_ref, &set_field_ids).await;
 
     assert!(
         result.is_err(),

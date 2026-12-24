@@ -1,0 +1,370 @@
+/**
+ * The shapes of what the client returns; re-exported by `wrapper.d.ts`.
+ *
+ * Declared here, not taken from `@shamir/client`: that peer is optional.
+ * Integers are `number` while exact, else `bigint` (`U64`). Field names are the
+ * ones of the wire.
+ */
+
+import type { FieldFault } from '../wrapper.js';
+
+/** A `u64`: `number` while exact, else `bigint`. */
+export type U64 = bigint | number;
+
+/** One record by field names; `_id` is the server's, where the row has one. */
+export interface Row {
+  _id?: string;
+  [field: string]: unknown;
+}
+
+/** A position that is not visible yet is `pending`. */
+export type VisibilityState =
+  | { state: 'visible' }
+  | { state: 'pending'; reason: 'timeout' | 'reopen_required'; visible_through: U64; blocking_version: U64 };
+
+/** As `VisibilityState`, with exact `bigint` positions. */
+export type SettledVisibility =
+  | { state: 'visible' }
+  | { state: 'pending'; reason: 'timeout' | 'reopen_required'; visible_through: bigint; blocking_version: bigint };
+
+export interface TransactionInfo {
+  tx_id: U64;
+  status: 'committed' | 'aborted' | 'indeterminate';
+  /** Stable code of an abort. */
+  reason?: string;
+  /** Per-field refusals behind `reason`. */
+  faults?: readonly FieldFault[];
+  /** Numeric code of the operation that aborted. */
+  abort_code?: U64;
+  /** A published commit error; the status stays `committed`. */
+  error?: string;
+  snapshot_version?: U64;
+  /** Absent when aborted. */
+  commit_version?: U64;
+  materialized: boolean;
+  /** Present exactly when committed. */
+  visibility?: VisibilityState;
+}
+
+export interface CommittedTransaction extends TransactionInfo {
+  status: 'committed';
+  visibility: VisibilityState;
+}
+
+/** A committed transaction whose positions are exact `bigint`s (receipts, `db.tx`). */
+export interface SettledTransaction extends CommittedTransaction {
+  snapshot_version?: bigint;
+  commit_version?: bigint;
+  visibility: SettledVisibility;
+}
+
+export interface TxOpened {
+  tx_handle: U64;
+  snapshot_version: U64;
+  isolation: string;
+}
+
+export interface QueryStats {
+  index_used: string | null;
+  records_scanned: U64;
+  records_returned: U64;
+  execution_time_us: U64;
+}
+
+export interface PaginationInfo {
+  total_count?: U64;
+  total_pages?: U64;
+  current_page?: U64;
+  page_size?: U64;
+  has_next: boolean;
+  has_prev: boolean;
+}
+
+export interface ExplainPlan {
+  plan_type:
+    | 'KeysetSeek' | 'OrderLimitFast' | 'Index2' | 'IndexScan' | 'SortedIndexScan'
+    | 'AndRangeIndexScan' | 'CounterShortcut' | 'MinMaxIndex' | 'FullScan';
+  index_used?: string;
+  estimated_rows?: U64;
+}
+
+export type DdlOpState =
+  | 'in_progress'
+  | 'unknown'
+  | { succeeded: { completed_at: U64 } }
+  | { succeeded_via_crash_recovery: { completed_at_restart: U64 } }
+  | { failed: { fault: unknown } };
+
+export type DdlOpKind =
+  | 'other'
+  | { create_hash_index: { index_name: string; table_name: string } }
+  | { create_unique_hash_index: { index_name: string; table_name: string } }
+  | { drop_hash_index: { index_name: string } }
+  | { drop_unique_hash_index: { index_name: string } }
+  | { rename_hash_index: { old_name: string; new_name: string } }
+  | { rename_unique_hash_index: { old_name: string; new_name: string } }
+  | { drop_index2: { index_name: string } }
+  | { drop_sorted_index: { index_name: string } }
+  | { rename_sorted_index: { old_name: string; new_name: string } }
+  | { rename_index2: { old_name: string; new_name: string } };
+
+export interface DdlOpStatus {
+  op_id: string;
+  kind: DdlOpKind;
+  state: DdlOpState;
+}
+
+/** The result of one operation of a batch. */
+export interface QueryResult {
+  records: Row[];
+  stats?: QueryStats;
+  pagination?: PaginationInfo;
+  /** A scalar or array answer (a stored function, a sub-batch, a grant). */
+  value?: unknown;
+  explain?: ExplainPlan;
+  /** Set when `when` (or a skipped dependency) stopped the operation. */
+  skipped?: boolean;
+  /** Aligned with `records`; only for a read `with_version`. */
+  versions?: U64[];
+  corrupt_records?: { table: string; id: string }[];
+  /** The implicit commit of a write. */
+  receipt?: CommittedTransaction;
+  op_id?: string;
+  ddl_status?: DdlOpState;
+}
+
+export interface BatchResponse {
+  /** The id of the request. */
+  id: unknown;
+  /** By alias. */
+  results: Record<string, QueryResult>;
+  execution_plan: string[][];
+  edge_provenance?: Record<string, Record<string, 'explicit' | 'data_flow' | 'both'>>;
+  execution_time_us: U64;
+  transaction?: TransactionInfo;
+}
+
+export interface CursorPageReply {
+  kind: 'cursor_page';
+  cursor_id: U64;
+  has_more: boolean;
+  page: QueryResult;
+}
+
+export interface CursorClosedReply {
+  kind: 'cursor_closed';
+  cursor_id: U64;
+}
+
+export type CursorReply = CursorPageReply | CursorClosedReply;
+
+/**
+ * The data of a push with field names. A member that a variant lacks is
+ * declared absent, so it can be read without narrowing on `variant`.
+ */
+export type PushData =
+  | {
+      /** `keys` pushes carry no `value`. */
+      variant: 'records' | 'keys';
+      table: string;
+      op: 'put' | 'delete';
+      key: unknown;
+      value?: unknown;
+      commitVersion: U64;
+      sourceOrdinal: U64;
+      incarnation?: Uint8Array;
+      code?: undefined;
+      response?: undefined;
+    }
+  | {
+      variant: 'reactive-success';
+      response: BatchResponse;
+      table?: undefined;
+      op?: undefined;
+      key?: undefined;
+      value?: undefined;
+      code?: undefined;
+    }
+  | {
+      variant: 'reactive-error';
+      code: string;
+      table?: undefined;
+      op?: undefined;
+      key?: undefined;
+      value?: undefined;
+      response?: undefined;
+    };
+
+export interface AuthKeyView {
+  kid: string;
+  algorithm: 'ed25519';
+  public_key: Uint8Array;
+  fingerprint: string;
+  label: string;
+  created_at_ns: U64;
+  revoked_at_ns: U64 | null;
+  credential_version: U64;
+}
+
+export interface AuthKeysListed {
+  kind: 'auth_keys_listed';
+  keys: AuthKeyView[];
+}
+
+export interface AuthKeyEnrollmentChallenge {
+  kind: 'auth_key_enrollment_challenge';
+  challenge_id: string;
+  nonce: Uint8Array;
+  expires_at_ns: U64;
+}
+
+export type ActivityRow =
+  | {
+      kind: 'session';
+      session_handle: U64;
+      user: string;
+      transport: string;
+      created_at_ns: U64;
+      idle_ns: U64;
+      open_transactions: number;
+      open_cursors: number;
+    }
+  | {
+      kind: 'request';
+      request_exec_id: U64;
+      session_handle?: U64;
+      user: string;
+      db: string;
+      op_kind: string;
+      state:
+        | 'running' | 'done' | 'committing' | 'cancelled'
+        | 'waiting_lock' | 'waiting_visibility' | 'waiting_budget';
+      elapsed_ns: U64;
+    }
+  | {
+      kind: 'transaction';
+      tx_handle: U64;
+      session_handle: U64;
+      user: string;
+      state: 'active' | 'awaiting_commit' | 'expired_pending_reap';
+      idle_ns: U64;
+    }
+  | {
+      kind: 'cursor';
+      cursor_id: U64;
+      session_handle: U64;
+      user: string;
+      table: string;
+      pinned_version: U64;
+      open_ns: U64;
+    };
+
+export interface ActivityPage {
+  rows: ActivityRow[];
+  continuation?: string;
+}
+
+export interface ShapeStatsTotals {
+  executions: U64;
+  total_nanos: U64;
+  errors: U64;
+}
+
+export interface ShapeStatsPage {
+  rows: (ShapeStatsTotals & { shape_hex: string })[];
+  /** Totals of the rows folded into `(other)`. */
+  other: ShapeStatsTotals;
+  tracked: number;
+  truncated: boolean;
+}
+
+export interface DurabilityOverride {
+  wal_commit?: 'buffered' | 'synced';
+  wal_retention_max_bytes?: U64 | string;
+  on_wal_retention_exceeded?: 'refuse_writes' | 'declare_gap';
+  replication_serve?: 'durable' | 'completed_reseed';
+  changelog_retention_max_age_secs?: U64 | string;
+  changelog_retention_max_bytes?: U64 | string;
+}
+
+export interface OperatorStatus {
+  server_version: string;
+  format_epoch: U64;
+  stamp_outcome:
+    | 'created' | 'adopted' | 'unchanged' | 'version_updated' | 'inspected_stampless' | 'inspected_older';
+  uptime_ms: U64;
+  role: 'follower' | 'unknown';
+  node_id: string | null;
+  replication: {
+    db: string;
+    repo: string;
+    gap_versions_merged: U64;
+    age: U64 | null;
+    receipt_age_ns: U64 | null;
+  }[];
+  repositories: {
+    db: string;
+    repo: string;
+    effective: DurabilityOverride;
+    stored: DurabilityOverride | null;
+    wal: {
+      backend_mem: boolean;
+      watermark_w: U64;
+      recoverable_through: U64;
+      pending_versions: U64;
+      first_pending_version: U64 | null;
+      first_pending_age_ns: U64 | null;
+      sync_now_calls: U64;
+      sync_rounds: U64;
+      sync_coalesced: U64;
+      sync_errors: U64;
+      sync_duration_ns: U64;
+    };
+  }[];
+}
+
+export interface StartBackupReceipt {
+  backup_id: string;
+  destination: string;
+}
+
+/** The last backup of the server. */
+export interface BackupStatusReceipt {
+  backup_id: string;
+  destination: string;
+  dest_dir?: string | null;
+  started_at_unix_ns: string;
+  running: boolean;
+  cancel_requested: boolean;
+  stage: string;
+  progress: {
+    stage: string;
+    failed_stage?: string | null;
+    started_at_unix_ns: string;
+    per_repo: { repo: string; bytes_hashed: U64; files_hashed: U64 }[];
+    last_error?: string | null;
+  };
+  excluded_repos: string[];
+  repos_in_snapshot: U64;
+  repos_created_during: U64;
+  last_error?: string | null;
+  schedule?: {
+    enabled: boolean;
+    interval_seconds: U64;
+    window?: string | null;
+    keep_last: U64;
+    run_on_start: boolean;
+    next_run_unix_ns?: string | null;
+    last_run?: { started_at_unix_ns: string; result: string; stage: string; reason?: string | null } | null;
+    runs: {
+      scheduled_started: U64;
+      scheduled_skipped_busy: U64;
+      scheduled_skipped_window: U64;
+      scheduled_failed: U64;
+      scheduled_completed: U64;
+      failure_streak: U64;
+      retention_deleted: U64;
+      retention_failed: U64;
+    };
+  } | null;
+}

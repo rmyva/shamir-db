@@ -58,7 +58,6 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
 rustls = "0.23"
 futures-util = "0.3"
-tokio-stream = { version = "0.1", features = ["sync"] }
 # CancellationToken — persistent shutdown signal. Used in place of
 # tokio::sync::Notify::notify_waiters which is lossy across the
 # subscribe-window between polls (re-poll of `notified()` creates a
@@ -105,7 +104,6 @@ async-trait = "0.1.81"
 anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-appender = "0.2"
 # Lock-free RCU-style runtime log-mask swaps (single atomic load on hot path).
 arc-swap = "1.7"
 

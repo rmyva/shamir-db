@@ -130,6 +130,14 @@ thread_local! {
     // fallback path — the observable for "N children referencing the same
     // parent perform exactly ONE parent scan per batch".
     static FK_FULL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // The same for the `unique` probe of the table itself.
+    static SELF_FULL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn self_full_scans() -> u64 {
+    SELF_FULL_SCANS.with(std::cell::Cell::get)
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -472,7 +480,13 @@ impl<'a> ValidatorDb<'a> {
         }
         // A committed parent satisfies the FK on its own; the staged overlay
         // below only adds parents that exist solely in this tx's write set.
-        if proven.is_some() {
+        if let Some(id) = proven {
+            // The commit checks that the row still holds the key. A row this
+            // transaction changed itself is its own business.
+            if staging.is_none_or(|s| s.staged_op(id.as_bytes()).is_none()) {
+                self.tx
+                    .record_parent_ref(target_token, id, field.get(), value);
+            }
             return Ok(true);
         }
 
@@ -513,14 +527,13 @@ impl<'a> ValidatorDb<'a> {
         if let Some(inner_value) = qv_scalar_to_inner(value) {
             {
                 let field_path = [field.get()];
-                if let Some(idx_name) = target.plan_single_field_index(&field_path) {
+                if let Some(index) = target.plan_equality_index(&field_path) {
                     // P0-3a (#1011): `None` = DROP in its drain→sweep window —
                     // index momentarily unusable; fall through to the full scan
                     // below instead of treating it as "no match" (which would
                     // wrongly let a duplicate pass validation).
                     if let Some(ids) = target
-                        .index_manager_ref()
-                        .lookup_planned(idx_name, std::slice::from_ref(&inner_value))
+                        .lookup_equal(index, std::slice::from_ref(&inner_value))
                         .await?
                     {
                         for id in ids.iter() {
@@ -617,6 +630,39 @@ impl<'a> ValidatorDb<'a> {
         Ok(false)
     }
 
+    /// Whether a committed row of this table holds `value`, by reading all.
+    async fn scan_self_for(
+        &self,
+        field_key: &shamir_types::core::interner::InternerKey,
+        value: &QueryValue,
+        exclude_rid: Option<&RecordId>,
+    ) -> DbResult<bool> {
+        let table = self.self_table;
+        #[cfg(any(test, feature = "test-util"))]
+        SELF_FULL_SCANS.with(|c| c.set(c.get() + 1));
+        let batch_size = 1000;
+        let stream = table.list_stream(batch_size);
+        futures::pin_mut!(stream);
+        while let Some(batch_result) = stream.next().await {
+            let batch = batch_result?;
+            for (id, cow) in batch {
+                if Some(&id) == exclude_rid {
+                    continue;
+                }
+                let bytes: Bytes = match cow {
+                    crate::record_cow::RecordCow::Borrowed(b) => b,
+                    crate::record_cow::RecordCow::Owned(tree) => tree.to_bytes().map_err(|e| {
+                        DbError::Codec(format!("ValidatorDb::exists_in_self owned serialize: {e}"))
+                    })?,
+                };
+                if record_field_matches_by_id(bytes.as_ref(), field_key, value)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     // ── Unique probe (self-table) ───────────────────────────────────────
 
     /// Check whether a record exists in the **same** table where `field`
@@ -652,52 +698,29 @@ impl<'a> ValidatorDb<'a> {
         let table = self.self_table;
         let field_key = shamir_types::core::interner::InternerKey::new(field.get());
 
-        // --- 1. Committed state via index (fast path) ---
+        // --- 1. Committed state via a hash or unique index ---
+        let mut answered = false;
         if let Some(inner_value) = qv_scalar_to_inner(value) {
-            {
-                let field_path = [field.get()];
-                if let Some(idx_name) = table.plan_single_field_index(&field_path) {
-                    // P0-3a (#1011): `None` = DROP in its drain→sweep window —
-                    // index momentarily unusable; fall through to the committed
-                    // full-scan fallback below instead of treating it as "no
-                    // match" (which would wrongly let a same-field duplicate pass).
-                    if let Some(ids) = table
-                        .index_manager_ref()
-                        .lookup_planned(idx_name, std::slice::from_ref(&inner_value))
-                        .await?
-                    {
-                        // Audit 1.5/3.2: `ids` is now `Arc<[RecordId]>` (sorted slice); iterate.
-                        for id in ids.iter() {
-                            if Some(id) != exclude_rid {
-                                return Ok(true);
-                            }
-                        }
-                        // All matches excluded → fall through to scan (rare).
+            let field_path = [field.get()];
+            if let Some((index, _)) = table.plan_keyed_index(&[&field_path]) {
+                // `None` = DROP in its drain→sweep window: the scan below
+                // decides, so a duplicate cannot pass.
+                if let Some(ids) = table
+                    .lookup_equal(index, std::slice::from_ref(&inner_value))
+                    .await?
+                {
+                    if ids.iter().any(|id| Some(id) != exclude_rid) {
+                        return Ok(true);
                     }
+                    // The index covers every committed row: no other holds it.
+                    answered = true;
                 }
             }
         }
 
         // --- 2. Committed state via scan (fallback) ---
-        let batch_size = 1000;
-        let stream = table.list_stream(batch_size);
-        futures::pin_mut!(stream);
-        while let Some(batch_result) = stream.next().await {
-            let batch = batch_result?;
-            for (id, cow) in batch {
-                if Some(&id) == exclude_rid {
-                    continue;
-                }
-                let bytes: Bytes = match cow {
-                    crate::record_cow::RecordCow::Borrowed(b) => b,
-                    crate::record_cow::RecordCow::Owned(tree) => tree.to_bytes().map_err(|e| {
-                        DbError::Codec(format!("ValidatorDb::exists_in_self owned serialize: {e}"))
-                    })?,
-                };
-                if record_field_matches_by_id(bytes.as_ref(), &field_key, value)? {
-                    return Ok(true);
-                }
-            }
+        if !answered && self.scan_self_for(&field_key, value, exclude_rid).await? {
+            return Ok(true);
         }
 
         // --- 3. Staged writes in this tx (read-your-own-writes) ---

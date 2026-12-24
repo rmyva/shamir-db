@@ -3,7 +3,7 @@
 
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
-use shamir_client::Client;
+use shamir_client::{fault_is_retryable, Client};
 use shamir_query_builder::batch::Handle;
 use shamir_query_types::batch::BatchResponse;
 use shamir_query_types::read::{OpSlot, QueryRecord};
@@ -62,7 +62,12 @@ impl DataWork {
             .as_ref()
             .is_some_and(|info| info.is_committed());
         if doc.transaction && !in_tx && !committed {
-            return Err(ShellError::TransactionAborted);
+            let retryable = response
+                .transaction
+                .as_ref()
+                .and_then(|info| info.abort_reason())
+                .is_some_and(|reason| fault_is_retryable(reason.code()));
+            return Err(ShellError::TransactionAborted { retryable });
         }
         let mut results = per_op(&response, &handles, doc)?;
         let mut out = if self.kind == DataKind::Apply {

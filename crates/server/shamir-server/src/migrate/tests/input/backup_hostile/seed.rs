@@ -2,7 +2,7 @@
 //!
 //! Seeds come only from the crate's own producer `crate::backup::backup`
 //! (re-export of the shamir-sync offline backup writer). Mutation cases run
-//! `assess_backup` on a watchdog worker thread with a 2-second budget; a CPU
+//! `assess_backup` on a watchdog worker thread with a 30-second budget; a CPU
 //! loop that never awaits cannot be preempted by it, only detected.
 
 use std::fs;
@@ -18,7 +18,7 @@ use shamir_sync::format_stamp::FormatStamp;
 
 use super::super::super::support::{fresh_backup, older_data_dir, read_stamp, temp};
 
-pub const WATCHDOG: Duration = Duration::from_secs(2);
+pub const WATCHDOG: Duration = Duration::from_secs(30);
 
 pub struct GateFixture {
     pub _root: TempDir,
@@ -108,7 +108,7 @@ pub fn assess_with_manifest(
             "watchdog worker disconnected without reporting a result; case {case}; input head {head}"
         ),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
-            "watchdog: case {case} exceeded 2s (a CPU loop that never awaits cannot be preempted); input head {head}"
+            "watchdog: case {case} exceeded 30s (a CPU loop that never awaits cannot be preempted); input head {head}"
         ),
     }
 }

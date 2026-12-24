@@ -18,16 +18,15 @@ fn shell_manages_accounts_and_groups() {
 
     let (addr, pin) = (fixture.tls_addr, fixture.pin);
     fixture.rt.run(async move {
-        let client = Client::connect(ConnectOptions {
-            addr,
-            server_name: "localhost".into(),
-            username: "shellbob".into(),
-            password: Zeroizing::new(NEW_PASSWORD.as_bytes().to_vec()),
-            accept_new_host: false,
-            trusted_pin: Some(pin),
-            connect_timeout: None,
-            handshake_timeout: None,
-            request_timeout: None,
+        let client = Client::connect({
+            let mut new_options = ConnectOptions::new(
+                addr,
+                "localhost".into(),
+                "shellbob".into(),
+                Zeroizing::new(NEW_PASSWORD.as_bytes().to_vec()),
+            );
+            new_options.trusted_pin = Some(pin);
+            new_options
         })
         .await
         .expect("the new account logs in");

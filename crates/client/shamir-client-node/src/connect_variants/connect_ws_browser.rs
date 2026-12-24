@@ -38,16 +38,15 @@ pub(crate) fn connect_ws_browser(
         })?;
     let req_timeout = millis(opts.request_timeout_ms);
     let budget = handshake_budget(millis(opts.handshake_timeout_ms));
-    let mut core_opts = core::ConnectOptions {
-        addr: unresolved_addr(),
-        server_name: opts.server_name,
-        username: opts.username,
-        password,
-        accept_new_host: opts.accept_new_host.unwrap_or(false),
-        trusted_pin,
-        connect_timeout: millis(opts.connect_timeout_ms),
-        handshake_timeout: budget,
-        request_timeout: req_timeout,
+    let mut core_opts = {
+        let mut new_options =
+            core::ConnectOptions::new(unresolved_addr(), opts.server_name, opts.username, password);
+        new_options.accept_new_host = opts.accept_new_host.unwrap_or(false);
+        new_options.trusted_pin = trusted_pin;
+        new_options.connect_timeout = millis(opts.connect_timeout_ms);
+        new_options.handshake_timeout = budget;
+        new_options.request_timeout = req_timeout;
+        new_options
     };
     let origin = opts.origin;
     let host = opts.host;

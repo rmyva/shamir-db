@@ -1,5 +1,9 @@
+use std::sync::atomic::Ordering;
+
 use bytes::Bytes;
 use scc::hash_map::Entry::{Occupied, Vacant};
+use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::QueryValue;
 
 use super::TxContext;
 use crate::types::IsolationLevel;
@@ -122,6 +126,41 @@ impl TxContext {
             deps.push(crate::predicate_set::PredicateDep::TableScan { table_token: token });
             true
         });
+    }
+
+    /// Record that a foreign-key check found `row` of `table_token` holding
+    /// `key` in `field`, whatever the isolation. Without it a parent deleted
+    /// between the check and the commit would leave a reference to nothing.
+    pub fn record_parent_ref(&self, table_token: u64, row: RecordId, field: u64, key: &QueryValue) {
+        // Every key recorded for one field of one row is the same value.
+        let _ = self
+            .parent_refs
+            .insert_sync((table_token, row, field), key.clone());
+    }
+
+    /// From now on a staged row that another commit wrote after this tx read it
+    /// refuses the commit. Without it the last writer wins with a whole row,
+    /// the fields it did not touch included.
+    pub fn guard_rows(&self) {
+        self.rows_guarded.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`guard_rows`](Self::guard_rows) was called.
+    pub fn rows_are_guarded(&self) -> bool {
+        self.rows_guarded.load(Ordering::Relaxed)
+    }
+
+    /// Record that a guarded row was read in `version`, above the snapshot.
+    pub fn record_newer_row(&self, table_token: u64, row: RecordId, version: u64) {
+        let _ = self.newer_rows.upsert_sync((table_token, row), version);
+    }
+
+    /// The version a guarded row was read in, or the snapshot when it was not
+    /// written after that.
+    pub fn row_read_version(&self, table_token: u64, row: RecordId) -> u64 {
+        self.newer_rows
+            .read_sync(&(table_token, row), |_, version| *version)
+            .unwrap_or(self.snapshot_version)
     }
 
     /// Validate the read-set against current committed versions.

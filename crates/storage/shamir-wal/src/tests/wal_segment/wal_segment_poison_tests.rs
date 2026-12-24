@@ -328,3 +328,52 @@ async fn repair_torn_tail_noop_on_clean_file() {
     let replayed = seg.replay().await.unwrap();
     assert_eq!(replayed.len(), 1);
 }
+
+/// After a power loss a file can be longer than what reached the disk, and the
+/// rest reads as zeros. The entries before it must stay readable.
+#[tokio::test]
+async fn a_tail_of_zeros_is_cut_like_a_torn_one() {
+    for zeros in [4, 8, 16, 4096, 10_000] {
+        let dir = TempDir::new().unwrap();
+        let first = dir.path().join("00000000.wal");
+        let set = crate::segment_set::SegmentSet::open(dir.path().to_path_buf(), u64::MAX)
+            .await
+            .unwrap();
+        set.append_batch(vec![entry(1, 10).encode().unwrap()], 10)
+            .await
+            .unwrap();
+        drop(set);
+        let good = std::fs::read(&first).unwrap();
+        let mut file = OpenOptions::new().append(true).open(&first).unwrap();
+        file.write_all(&vec![0; zeros]).unwrap();
+        drop(file);
+
+        let set = crate::segment_set::SegmentSet::open(dir.path().to_path_buf(), u64::MAX)
+            .await
+            .unwrap_or_else(|e| panic!("{zeros} zeros: {e}"));
+        let replayed = set.replay().await.unwrap();
+        assert_eq!(replayed.len(), 1, "{zeros} zeros");
+        assert_eq!(replayed[0].txn_id, 1);
+        assert_eq!(std::fs::read(&first).unwrap(), good, "{zeros} zeros");
+    }
+}
+
+/// Zeros in the middle are damage, not a tail: nothing behind them is dropped.
+#[tokio::test]
+async fn zeros_before_an_entry_are_refused_and_kept() {
+    let dir = TempDir::new().unwrap();
+    let path = seg_path(&dir);
+    let segment = WalSegment::open(path.clone()).await.unwrap();
+    segment
+        .append_batch(Arc::new(vec![entry(1, 10).encode().unwrap()]), 10)
+        .await
+        .unwrap();
+    drop(segment);
+    let mut bytes = vec![0; 8];
+    bytes.extend(std::fs::read(&path).unwrap());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let segment = WalSegment::open(path.clone()).await.unwrap();
+    segment.repair_torn_tail().await.unwrap_err();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}

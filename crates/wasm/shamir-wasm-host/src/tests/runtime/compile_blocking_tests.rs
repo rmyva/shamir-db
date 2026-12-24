@@ -101,7 +101,9 @@ fn copied_sdk_bundle_compiles_without_checkout() {
     let wasm = match compile_rust_source_with_options(DOUBLE_SOURCE, WASM_COMPILE_TIMEOUT, &options)
     {
         Ok(wasm) => wasm,
-        Err(FunctionError::ToolchainUnavailable(msg)) => {
+        Err(FunctionError::ToolchainUnavailable(msg))
+            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!("SKIP copied_sdk_bundle_compiles_without_checkout: {msg}");
             return;
         }
@@ -130,7 +132,9 @@ fn copied_sdk_version_mismatch_is_actionable() {
         WASM_COMPILE_TIMEOUT,
         &RustCompileOptions { sdk_dir: Some(sdk) },
     ) {
-        Err(FunctionError::ToolchainUnavailable(msg)) => {
+        Err(FunctionError::ToolchainUnavailable(msg))
+            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!("SKIP copied_sdk_version_mismatch_is_actionable: {msg}");
             return;
         }
@@ -203,7 +207,9 @@ async fn rv_db_b40771a1_blocking_compile_does_not_starve_current_thread_runtime(
                  compile ran inline on the async thread (no spawn_blocking)"
             );
         }
-        Err(FunctionError::ToolchainUnavailable(msg)) => {
+        Err(FunctionError::ToolchainUnavailable(msg))
+            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             run.store(false, Ordering::Relaxed);
             ticker.await.expect("ticker task should terminate");
             eprintln!(
@@ -220,8 +226,8 @@ async fn rv_db_b40771a1_blocking_compile_does_not_starve_current_thread_runtime(
 
 /// Toolchain-independent variant: `run_compile_blocking` must execute its
 /// closure on the blocking thread pool, not inline on the async caller's
-/// thread. A 50 ms `std::thread::sleep` inside the closure would freeze the
-/// current-thread runtime if inlined; the ticker must still advance.
+/// thread. The closure returns once the ticker has moved; inlined, it would
+/// freeze the current-thread runtime until its bound.
 #[tokio::test(flavor = "current_thread")]
 async fn rv_db_b40771a1_run_compile_blocking_does_not_starve_current_thread_runtime() {
     let run = Arc::new(AtomicBool::new(true));
@@ -229,8 +235,12 @@ async fn rv_db_b40771a1_run_compile_blocking_does_not_starve_current_thread_runt
     let ticker = tokio::spawn(ticker_task(Arc::clone(&run), Arc::clone(&counter)));
 
     let snapshot = counter.load(Ordering::Relaxed);
-    let res: Result<u64, FunctionError> = run_compile_blocking(|| {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    let seen = Arc::clone(&counter);
+    let res: Result<u64, FunctionError> = run_compile_blocking(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while seen.load(Ordering::Relaxed) <= snapshot && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         Ok(42u64)
     })
     .await;

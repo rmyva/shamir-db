@@ -278,11 +278,11 @@ async fn test_read_no_index_for_gt() {
 }
 
 // ============================================================================
-// No index for Or
+// Or
 // ============================================================================
 
 #[tokio::test]
-async fn test_read_no_index_for_or() {
+async fn test_read_index_for_or_of_indexed_conditions() {
     let table = setup_table_with_index().await;
     let interner = table.interner().get().await.unwrap();
     let refs: shamir_types::types::common::TMap<OpSlot, shamir_query_types::read::QueryResult> =
@@ -298,6 +298,35 @@ async fn test_read_no_index_for_or() {
         .expect("query lowers through scope");
 
     let result = table.read(&query, &ctx).await.unwrap();
+    assert_eq!(
+        extract_names_from_result(&result),
+        vec!["Alice", "Bob", "Dave", "Eve"]
+    );
+    assert_eq!(
+        result.stats.as_ref().unwrap().index_used,
+        Some("index_or".to_string())
+    );
+}
+
+#[tokio::test]
+async fn test_read_no_index_for_or() {
+    let table = setup_table_with_index().await;
+    let interner = table.interner().get().await.unwrap();
+    let refs: shamir_types::types::common::TMap<OpSlot, shamir_query_types::read::QueryResult> =
+        new_map();
+    let ctx = FilterContext::new(interner, &refs);
+
+    // `city` has no index, so the whole `or` has to scan.
+    let scope = scope(&table).await;
+    let query: ReadQuery = Query::from("users")
+        .with_scope(scope)
+        .where_eq("city", "LA")
+        .or_where_eq("status", "deleted")
+        .build()
+        .expect("query lowers through scope");
+
+    let result = table.read(&query, &ctx).await.unwrap();
+    assert_eq!(extract_names_from_result(&result), vec!["Dave", "Eve"]);
     assert_eq!(result.stats.as_ref().unwrap().index_used, None);
 }
 

@@ -240,22 +240,18 @@ impl LazyWireSource {
         addr: SocketAddr,
         pin: Option<[u8; 32]>,
     ) -> ConnectOptions {
-        ConnectOptions {
-            addr,
-            server_name: creds.server_name.clone(),
-            username: creds.user.clone(),
-            password: Zeroizing::new(creds.password.reveal().as_bytes().to_vec()),
-            // A known key is checked before the password is proven.
-            accept_new_host: pin.is_none(),
-            trusted_pin: pin,
-            // Production inter-node replication traffic: bound both the
-            // connect attempt and each pull round-trip so an unresponsive or
-            // partitioned upstream surfaces as a transient `ReplError` (the
-            // supervisor loop then retries with backoff) instead of wedging
-            // the replication worker forever on an unbounded await.
-            connect_timeout: Some(std::time::Duration::from_secs(10)),
-            handshake_timeout: None,
-            request_timeout: Some(std::time::Duration::from_secs(35)),
+        {
+            let mut new_options = ConnectOptions::new(
+                addr,
+                creds.server_name.clone(),
+                creds.user.clone(),
+                Zeroizing::new(creds.password.reveal().as_bytes().to_vec()),
+            );
+            new_options.accept_new_host = pin.is_none();
+            new_options.trusted_pin = pin;
+            new_options.connect_timeout = Some(std::time::Duration::from_secs(10));
+            new_options.request_timeout = Some(std::time::Duration::from_secs(35));
+            new_options
         }
     }
 

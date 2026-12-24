@@ -1,3 +1,4 @@
+use crate::write::write_helpers::{stored_form, stored_forms};
 use bytes::Bytes;
 use futures::StreamExt;
 use shamir_collections::TFxSet;
@@ -190,6 +191,8 @@ impl TableManager {
         &self,
         value: &InnerValue,
     ) -> DbResult<(RecordId, u64)> {
+        let stored = stored_form(value)?;
+        let value: &InnerValue = &stored;
         // #534 finding 1: `needs_write_barrier()` is also `true` while an
         // index2 `create_index_v2` is in flight, so this insert can't slip
         // into the backfill→register window and get lost by the new index.
@@ -301,6 +304,8 @@ impl TableManager {
         &self,
         values: &[InnerValue],
     ) -> DbResult<(Vec<RecordId>, u64)> {
+        let stored = stored_forms(values)?;
+        let values: &[InnerValue] = &stored;
         if values.is_empty() {
             return Ok((Vec::new(), 0));
         }
@@ -580,6 +585,8 @@ impl TableManager {
         id: RecordId,
         value: &InnerValue,
     ) -> DbResult<(bool, u64)> {
+        let stored = stored_form(value)?;
+        let value: &InnerValue = &stored;
         // #534 finding 1: also lock while an index2 create_index_v2 backfill
         // is in flight, so a concurrent update isn't lost by the new index.
         //

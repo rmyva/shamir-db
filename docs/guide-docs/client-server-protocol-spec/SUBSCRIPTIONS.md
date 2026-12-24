@@ -272,6 +272,13 @@ The `initial` snapshot is not delivered through the batch or call.
 
 ---
 
+A delivery batch or call runs as the subscriber, under the subscribe request's
+limits clamped to the operator's, including the result size. A delivery batch
+that writes into a table of its own `subscribe` list is refused with
+`unsupported_operation`; a read-only node refuses a delivery that writes. A loop
+through a called function, a validator, a foreign-key action or a second
+subscription is not detected: each write raises the next event.
+
 ## 6. Grant
 
 The server answers a `SubscribeOp` with a normal `BatchResponse`. On the wire, the

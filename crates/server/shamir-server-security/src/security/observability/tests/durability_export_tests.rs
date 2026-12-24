@@ -77,35 +77,14 @@ fn transactions_export_renders_zero_touch_absolute_unlabelled_counters() {
     };
     let first = snapshot(3, 5, 7, 11);
     let older = snapshot(2, 4, 6, 10);
-    metrics::with_local_recorder(&recorder, register_transactions_metrics);
-    let registered = handle.render();
-    for name in [
-        "shamir_tx_aborted_unique_total",
-        "shamir_tx_aborted_phantom_total",
-        "shamir_tx_materialization_deferred_total",
-        "shamir_tx_post_wal_orphans_total",
-    ] {
-        assert!(
-            registered.lines().any(|line| line == format!("{name} 0")),
-            "missing zero-touch {name}: {registered}"
-        );
-    }
     metrics::with_local_recorder(&recorder, || {
-        record_transactions_metrics(&first);
-        record_transactions_metrics(&first);
-        record_transactions_metrics(&older);
+        register_transactions_metrics();
+        record_transactions_metrics("db", "repo", &first);
+        record_transactions_metrics("db", "repo", &first);
+        record_transactions_metrics("db", "repo", &older);
     });
 
     let rendered = handle.render();
-    let samples: Vec<_> = rendered
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.is_empty())
-        .collect();
-    assert_eq!(
-        samples.len(),
-        4,
-        "unexpected transaction series: {rendered}"
-    );
     for (name, expected) in [
         ("shamir_tx_aborted_unique_total", "3"),
         ("shamir_tx_aborted_phantom_total", "5"),
@@ -118,14 +97,17 @@ fn transactions_export_renders_zero_touch_absolute_unlabelled_counters() {
                 .any(|line| line == format!("# TYPE {name} counter")),
             "missing counter TYPE for {name}: {rendered}"
         );
-        let line = samples
-            .iter()
-            .find(|line| line.starts_with(&format!("{name} ")))
-            .unwrap_or_else(|| panic!("missing unlabelled counter {name}: {rendered}"));
+        let line = rendered
+            .lines()
+            .find(|line| line.starts_with(&format!("{name}{{")))
+            .unwrap_or_else(|| panic!("missing counter {name}: {rendered}"));
+        assert!(
+            line.contains("db=\"db\"") && line.contains("repo=\"repo\""),
+            "missing labels: {line}"
+        );
         assert!(
             line.ends_with(&format!(" {expected}")),
             "wrong snapshot value for {name}: {line}"
         );
-        assert!(!line.contains('{'), "unexpected labels: {line}");
     }
 }

@@ -394,16 +394,17 @@ pub async fn wait_until<F, Fut>(
         (status, bookmark)
     };
     let leader = async {
-        match Client::connect(ConnectOptions {
-            addr: leader_addr,
-            server_name: "localhost".to_string(),
-            username: child::REPLICATOR.to_string(),
-            password: Zeroizing::new(child::REPLICATOR_PW.as_bytes().to_vec()),
-            accept_new_host: true,
-            trusted_pin: None,
-            connect_timeout: Some(Duration::from_secs(15)),
-            handshake_timeout: None,
-            request_timeout: Some(Duration::from_secs(35)),
+        match Client::connect({
+            let mut new_options = ConnectOptions::new(
+                leader_addr,
+                "localhost".to_string(),
+                child::REPLICATOR.to_string(),
+                Zeroizing::new(child::REPLICATOR_PW.as_bytes().to_vec()),
+            );
+            new_options.accept_new_host = true;
+            new_options.connect_timeout = Some(Duration::from_secs(15));
+            new_options.request_timeout = Some(Duration::from_secs(35));
+            new_options
         })
         .await
         {

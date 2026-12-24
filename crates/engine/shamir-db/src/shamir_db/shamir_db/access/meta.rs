@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use shamir_engine::function::Security;
 use shamir_types::types::value::QueryValue;
 
 use crate::access::{
@@ -392,6 +393,39 @@ impl ShamirDb {
         E: Send,
         M: Fn(DbError) -> E + Send,
     {
+        self.update_function_row(name, update, map_storage_error, false)
+            .await
+    }
+
+    /// CHOWN of a function: a change of owner drops `setuid` and `definer`,
+    /// so what ran as the old owner does not start to run as the new one.
+    pub(crate) async fn hand_over_function<F, E, M>(
+        &self,
+        name: &str,
+        update: F,
+        map_storage_error: M,
+    ) -> Result<(), E>
+    where
+        F: FnOnce(ResourceMeta) -> Result<ResourceMeta, E> + Send,
+        E: Send,
+        M: Fn(DbError) -> E + Send,
+    {
+        self.update_function_row(name, update, map_storage_error, true)
+            .await
+    }
+
+    async fn update_function_row<F, E, M>(
+        &self,
+        name: &str,
+        update: F,
+        map_storage_error: M,
+        drop_escalation_on_new_owner: bool,
+    ) -> Result<(), E>
+    where
+        F: FnOnce(ResourceMeta) -> Result<ResourceMeta, E> + Send,
+        E: Send,
+        M: Fn(DbError) -> E + Send,
+    {
         let _function_guard = self.function_ddl_locks.lock(name).await;
         let mut record = self
             .system_store
@@ -405,11 +439,32 @@ impl ShamirDb {
         #[cfg(test)]
         self.function_ddl_test_hook(FunctionDdlHookPoint::MetaAfterRowReadBeforeWrite)
             .await;
-        update(current_meta)?.inject_into(&mut record);
+        let previous_owner = current_meta.owner.clone();
+        let mut updated = update(current_meta)?;
+        // What ran as the old owner must not start to run as the new one.
+        let handed_over = drop_escalation_on_new_owner && updated.owner != previous_owner;
+        if handed_over {
+            updated.mode = Mode::with_setuid(updated.mode, false);
+            if let QueryValue::Map(fields) = &mut record {
+                if fields.contains_key("security") {
+                    fields.insert(
+                        "security".to_string(),
+                        QueryValue::Str(Security::Invoker.to_string()),
+                    );
+                }
+            }
+        }
+        updated.inject_into(&mut record);
         self.system_store
             .save_function_meta_record(name, &record)
             .await
-            .map_err(map_storage_error)
+            .map_err(map_storage_error)?;
+        if handed_over {
+            if let Some(mut meta) = self.function_meta.get_mut(name) {
+                meta.security = Security::Invoker;
+            }
+        }
+        Ok(())
     }
 
     /// Durable write of [`ResourceMeta`] for a mode-bearing resource.

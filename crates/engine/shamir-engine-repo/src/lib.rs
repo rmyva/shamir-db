@@ -19,7 +19,7 @@ pub use journal::changelog_store;
 pub use seed::install as seed_install;
 
 pub use changelog_store::write_domain::{
-    RepoWriteDomain, RepoWriteError, RepoWritePermit, RepoWriteReservation,
+    RepoWriteDomain, RepoWriteError, RepoWritePermit, RepoWriteReservation, TableLoan,
 };
 pub use durability_policy::{DurabilityPolicy, RetentionOverflow, WalCommitTier};
 // Cross-crate seam: the `RepoInstance` shell and the tx commit core use

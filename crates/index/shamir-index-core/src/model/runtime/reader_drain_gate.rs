@@ -95,8 +95,22 @@
 //! write-barrier bit already forcing every writer on that table onto the
 //! slow path for the same window.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+#[cfg(loom)]
+use loom::sync::{
+    atomic::{fence, AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
+#[cfg(not(loom))]
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
+
+/// Yields a drain makes before it starts to sleep between checks.
+#[cfg(not(loom))]
+const DRAIN_SPINS: u32 = 64;
+#[cfg(not(loom))]
+const DRAIN_NAP: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Shared reader-vs-DROP exclusion gate. Cheap to clone — every clone
 /// shares the same counters (mirrors `IndexManager`'s own
@@ -135,6 +149,9 @@ impl ReaderDrainGate {
         // SeqCst: see the struct doc's memory-model proof — increment
         // BEFORE checking the flag, mirroring `WriterDrainBarrier::enter_writer`.
         self.in_flight.fetch_add(1, Ordering::SeqCst);
+        // Loom does not order SeqCst accesses; the fence stands in for them.
+        #[cfg(loom)]
+        fence(Ordering::SeqCst);
         if self.dropping.load(Ordering::SeqCst) {
             // A DROP is in its raise->sweep window (or raised after our
             // increment — either way, safe to just not proceed). Undo the
@@ -157,6 +174,8 @@ impl ReaderDrainGate {
     #[must_use]
     pub fn begin_drop(&self) -> DropDrainGuard {
         self.dropping.store(true, Ordering::SeqCst);
+        #[cfg(loom)]
+        fence(Ordering::SeqCst);
         DropDrainGuard { gate: self.clone() }
     }
 
@@ -224,16 +243,24 @@ impl DropDrainGuard {
     /// the same tripwire this uses to catch it in practice.
     ///
     /// When no reader is in flight, returns after a single `SeqCst` load.
+    #[cfg(not(loom))]
     pub async fn wait_for_drain(&self) {
         let drain_started = std::time::Instant::now();
         let mut last_report = drain_started;
         let mut counted_wait = false;
+        let mut spins = 0u32;
         while self.gate.in_flight.load(Ordering::SeqCst) != 0 {
             if !counted_wait {
                 self.gate.drain_waits.fetch_add(1, Ordering::Relaxed);
                 counted_wait = true;
             }
-            tokio::task::yield_now().await;
+            // A slow reader must not cost a whole worker.
+            if spins < DRAIN_SPINS {
+                spins = spins.saturating_add(1);
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(DRAIN_NAP).await;
+            }
             if last_report.elapsed() >= std::time::Duration::from_secs(1) {
                 log::warn!(
                     "ReaderDrainGate::wait_for_drain: still waiting after {:?}, \
@@ -245,6 +272,14 @@ impl DropDrainGuard {
             }
         }
     }
+
+    /// The same wait for the model: loom schedules threads, not tasks.
+    #[cfg(loom)]
+    pub async fn wait_for_drain(&self) {
+        while self.gate.in_flight.load(Ordering::SeqCst) != 0 {
+            loom::thread::yield_now();
+        }
+    }
 }
 
 impl Drop for DropDrainGuard {
@@ -253,55 +288,10 @@ impl Drop for DropDrainGuard {
     }
 }
 
-// ============================================================================
-// F-1103 (#1103) — loom model of the reader-drain gate's interleaving contract.
-//
-// RUN (NOT part of `./scripts/test.sh` — loom is opt-in via the `loom` cargo
-// feature, which the `build.rs` translates into a crate-local `cfg(loom)` so
-// the dependency tree is not pulled into its own loom code paths; this module
-// is compiled away from every normal build):
-//
-//   cargo test -p shamir-index --features loom --lib \
-//       reader_drain_gate::loom_model -- --nocapture
-//
-// ## Honest scope — what this model does and does NOT prove
-//
-// This mirrors `shamir_engine::table::writer_drain_barrier`'s loom model (F-84,
-// #912). The same limitation applies: loom 0.7.x's `Thread::seq_cst()` is a
-// documented no-op ("the previous implementation ... was incorrect ... as a
-// quick fix, just disable it ... may fail to model correct code, but will not
-// silently allow bugs" — `loom::rt::thread`). Concretely: a plain
-// `store(SeqCst)`/`load(SeqCst)` pair in this loom version behaves like
-// `Release`/`Acquire`, NOT full SC — it can still exhibit the classic
-// store-buffering (SB/Dekker) outcome that real SeqCst forbids. Only an
-// explicit `loom::sync::atomic::fence(Ordering::SeqCst)` gets loom's real SC
-// enforcement. The two `fence(SeqCst)` calls below exist SOLELY to compensate
-// for this loom limitation — they have NO counterpart in the real (non-model)
-// code, which uses plain SeqCst accesses throughout and needs no fence,
-// because on a REAL C11/Rust implementation `store(SeqCst); load(SeqCst)` already
-// forbids SB. Do not read the fences as implying production needs them; they
-// are a modeling-only device.
-//
-// Because of this, the fenced model still does NOT red/green any ordering
-// relaxation itself (an SC fence forbids SB regardless of what ordering the
-// surrounding accesses use, so the model would "pass" whether or not the
-// accesses below were SeqCst, Acquire/Release, or even Relaxed) — that
-// argument continues to rest entirely on the worked proof in the
-// [`ReaderDrainGate`] doc comment above, NOT on this model.
-//
-// What this model IS (and always was) good for: guarding the protocol's
-// INTERLEAVING/structural contract against future regressions — a broken
-// `wait_for_drain` loop (e.g. one that exits while `in_flight != 0`), a missing
-// guard decrement, or a reordering of `enter` AFTER the flag read. Any of
-// those shows up here as a violation of the invariant "after `wait_for_drain()`
-// returns, every in-flight reader has completed its read" — PROVIDED the
-// assertion actually samples state at drain-return time, not after the caller
-// separately joins the reader thread (see `read_at_drop_return`'s doc below
-// for why a post-`join` read of `reader_read` is tautological and cannot
-// witness any violation, including the SB outcome above, until this model
-// fixed both the sampling point and added the fences needed to make loom
-// actually enforce the ordering the real code relies on).
-// ============================================================================
-#[cfg(loom)]
+// Loom model of this type. Loom 0.7 treats `SeqCst` accesses as weaker than
+// they are, so the fences above give it the order: the model checks the
+// interleaving contract, not the orderings (those are pinned in
+// `.rust-guard/atomic_orderings.toml`).
+#[cfg(all(test, loom))]
 #[path = "../../tests/model/reader_drain_loom.rs"]
 mod loom_model;

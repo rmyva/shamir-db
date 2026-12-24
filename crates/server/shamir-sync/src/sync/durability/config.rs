@@ -8,7 +8,6 @@ use shamir_query_types::{ReplicationServe, RetentionOverflow, WalCommitTier};
 use crate::config_error::ConfigError;
 
 /// Server-default WAL policy. Unknown keys and enum spellings fail parsing.
-/// Retention is parsed/validated now; enforcement is planned for PR2.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DurabilityConfig {
@@ -49,14 +48,5 @@ impl DurabilityConfig {
             DbError::Internal(reason) => ConfigError::Validation(reason),
             other => ConfigError::Validation(other.to_string()),
         })
-    }
-
-    /// Boot warning only: accepting DeclareGap does not implement eviction.
-    pub fn warn_unimplemented_retention(&self) {
-        if self.on_wal_retention_exceeded == RetentionOverflow::DeclareGap {
-            tracing::warn!(
-                "durability.on_wal_retention_exceeded=declare_gap configured, but WAL retention enforcement is NOT implemented until PR2"
-            );
-        }
     }
 }

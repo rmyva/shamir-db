@@ -93,10 +93,13 @@ use shamir_types::types::record_id::RecordId;
 
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::read::order::PREALLOC_CAP;
-use shamir_engine_query::query::read::{exec, QueryRecord, QueryResult, QueryStats, ReadQuery};
+use shamir_engine_query::query::read::{
+    exec, CorruptRecordRef, QueryRecord, QueryResult, QueryStats, ReadQuery,
+};
 use shamir_storage::error::{DbError, DbResult};
 
 use crate::read::dispatch::explain::apply_select_value_bytes;
+use crate::read::execution::page_bound::readable_row;
 use crate::table_manager::TableManager;
 
 use super::read_planner::nulls_come_first;
@@ -247,6 +250,7 @@ impl TableManager {
         let mut after_key: Option<Bytes> = None;
         let mut candidates_examined: u64 = 0;
         let mut concurrent_modified: u64 = 0;
+        let mut corrupt: Vec<CorruptRecordRef> = Vec::new();
 
         loop {
             let need = (limit - matched.len()).min(PREALLOC_CAP);
@@ -294,6 +298,13 @@ impl TableManager {
                     // pinned value, so the posting's position is correct for
                     // the snapshot.
                     if let Some(bytes) = asof_bytes {
+                        if !readable_row(&bytes) {
+                            corrupt.push(CorruptRecordRef {
+                                table: self.name().to_string(),
+                                id: *id,
+                            });
+                            continue;
+                        }
                         matched.push((*id, bytes));
                         if matched.len() == limit {
                             break;
@@ -366,7 +377,6 @@ impl TableManager {
         // Project to QueryValue in value order — no sort, no exclusion filter
         // (both are handled by the ordered early-stop walk + the version
         // classifier above). Mirrors `read_keyset_seek`'s tail.
-        let mut corrupt: Vec<shamir_engine_query::query::read::CorruptRecordRef> = Vec::new();
         let result_qv = apply_select_value_bytes(
             &matched,
             &query.select,
@@ -374,7 +384,8 @@ impl TableManager {
             ctx,
             self.name(),
             &mut corrupt,
-        )?;
+        )
+        .await?;
 
         let records_scanned = candidates_examined;
         let records_returned = result_qv.len() as u64;

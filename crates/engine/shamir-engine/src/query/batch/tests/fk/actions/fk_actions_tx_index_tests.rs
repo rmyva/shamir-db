@@ -540,12 +540,15 @@ async fn transactional_insert_child_with_index_then_delete_parent_restrict_sees_
     let info = parent_table.info_store_read_view();
     let refs = new_map();
     let ctx = info.filter_context(&refs).await.unwrap();
+    let the_parent = filter::eq(scope.as_ref(), "id", 1_i64).unwrap();
+    let rows = parent_table
+        .select_rows_for_write(Some(&the_parent), &ctx, &probe_tx)
+        .await
+        .unwrap();
     let err = crate::query::batch::fk_restrict::check_fk_restrict(
         &resolver,
         &crate::query::TableRef::with_repo(&resolver.repo, "parent"),
-        &parent_table,
-        &filter::eq(scope.as_ref(), "id", 1_i64).unwrap(),
-        &ctx,
+        &rows,
         "del_parent",
         &probe_tx,
     )

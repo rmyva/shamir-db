@@ -149,6 +149,7 @@ pub fn contextualize_db_error(error: DbError, context: String) -> DbError {
         | DbError::ReplicationDestinationQuarantined { .. }
         | DbError::InternerQuotaExceeded { .. }
         | DbError::NestingTooDeep { .. }
+        | DbError::TransactionTooLarge { .. }
         | DbError::ImplicitSetSnapshotRace) => structured,
     }
 }

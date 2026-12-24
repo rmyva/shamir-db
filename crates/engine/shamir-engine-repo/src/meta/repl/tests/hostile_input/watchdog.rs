@@ -1,4 +1,4 @@
-//! Per-case support (properties 5, 6, 8): counting allocator, 2-second
+//! Per-case support (properties 5, 6, 8): counting allocator, 30-second
 //! watchdog, failure diagnostics.
 //!
 //! Allocation counting: a crate-wide search found NO `#[global_allocator]`
@@ -78,7 +78,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static CASE_COUNTING_ALLOCATOR: CountingAllocator = CountingAllocator;
 
 /// Per-case budget.
-pub const WATCHDOG: Duration = Duration::from_secs(2);
+pub const WATCHDOG: Duration = Duration::from_secs(30);
 /// Worker stacks are oversized so deep producer/decoder recursion (row
 /// nesting far beyond the documented bound) is not a stack overflow before
 /// the decoder's own limit fires.

@@ -95,7 +95,7 @@ clients, or the host it runs on. In scope (non-exhaustive):
 
 ### Priority dependencies — `wasmtime`
 
-`wasmtime` (currently 45.0.0, the entire `wasmtime-internal-*` cluster) is the
+`wasmtime` (currently 48.0.12, the entire `wasmtime-internal-*` cluster) is the
 **untrusted-code execution boundary** for guest WASM (see `shamir-wasm-host`).
 Its security advisories (sandbox escape, fuel/epoch bypass, cranelift OOB,
 host-trap escape) are historically regular and high-impact. Because of this

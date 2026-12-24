@@ -687,6 +687,14 @@ fn project_repository(repo: &StatusRepository) -> Value {
                 .on_wal_retention_exceeded
                 .map(retention_overflow),
             "replication_serve": repo.effective.replication_serve.map(serve),
+            "changelog_retention_max_age_secs": repo
+                .effective
+                .changelog_retention_max_age_secs
+                .map(|limit| limit.get().to_string()),
+            "changelog_retention_max_bytes": repo
+                .effective
+                .changelog_retention_max_bytes
+                .map(|limit| limit.get().to_string()),
         },
         "stored": repo.stored.map(|stored| {
             json!({
@@ -698,6 +706,12 @@ fn project_repository(repo: &StatusRepository) -> Value {
                     .on_wal_retention_exceeded
                     .map(retention_overflow),
                 "replication_serve": stored.replication_serve.map(serve),
+                "changelog_retention_max_age_secs": stored
+                    .changelog_retention_max_age_secs
+                    .map(|limit| limit.get().to_string()),
+                "changelog_retention_max_bytes": stored
+                    .changelog_retention_max_bytes
+                    .map(|limit| limit.get().to_string()),
             })
         }),
         "wal": project_wal(&repo.wal),

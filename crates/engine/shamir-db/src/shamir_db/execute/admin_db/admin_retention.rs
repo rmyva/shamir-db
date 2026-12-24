@@ -187,7 +187,11 @@ impl ShamirAdminExecutor {
             .get_db(&self.db_name)
             .and_then(|db| db.get_repo(&op.repo))
         {
-            if let Err(e) = repo.drainer().drain_all(repo.core()).await {
+            if let Err(e) = repo
+                .drainer()
+                .drain_all_detached(repo.core().clone(), None)
+                .await
+            {
                 log::warn!(
                     "handle_purge_history: drain_all {}/{}: {e}",
                     op.repo,

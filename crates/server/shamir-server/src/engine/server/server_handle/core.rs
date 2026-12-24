@@ -412,6 +412,7 @@ impl ServerHandle {
                 ProducerStatus::NotStarted
             },
             data_dir_lock: self.data_dir_lock.take(),
+            deadline_at: None,
         }
     }
 
@@ -439,6 +440,7 @@ impl ServerHandle {
         owner: &mut ShutdownOwner,
         deadline_at: Option<tokio::time::Instant>,
     ) -> Settlement {
+        owner.deadline_at = deadline_at;
         // 1. Tell all accept loops and refusal-audit producers to stop.
         // CancellationToken::cancel() is persistent: every existing waiter
         // resolves on its next poll, and new callers observe cancellation.

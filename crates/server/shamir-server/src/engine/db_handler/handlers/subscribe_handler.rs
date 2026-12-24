@@ -8,7 +8,9 @@ use serde::Serialize;
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_db::access::{Action, Actor, ResourcePath};
 use shamir_db::ShamirDb;
-use shamir_query_types::batch::{BatchOp, BatchRequest, BatchResponse, BatchTreeVisitor};
+use shamir_query_types::batch::{
+    BatchOp, BatchRequest, BatchResponse, BatchTreeVisitor, ExecPolicy,
+};
 use shamir_query_types::read::query_result::QueryResultValue;
 use shamir_query_types::read::{OpSlot, QueryResult};
 use shamir_query_types::subscription_wire::{
@@ -59,6 +61,8 @@ pub(crate) struct ActivationRequest<'a> {
     pub db_name: &'a str,
     pub batch: &'a BatchRequest,
     pub actor: Actor,
+    /// The server's execution policy; the delivery runs under it.
+    pub policy: ExecPolicy,
     /// Session-liveness probe: when set, each spawned bridge dies with its
     /// session (checked before every push).
     pub liveness: Option<crate::subscriptions::bridge::BridgeLiveness>,
@@ -221,8 +225,13 @@ pub(crate) async fn activate_subscriptions(
         db_name,
         batch,
         actor,
+        policy,
         liveness,
     } = request;
+    // A delivery is bounded like a request: the client's limits, never above
+    // the operator's.
+    let mut delivery = policy;
+    delivery.caps = batch.limits.clamped_to(&delivery.caps);
     let Some(push) = conn.push.as_ref() else {
         return no_op(); // No push channel — can't activate subscriptions.
     };
@@ -304,11 +313,6 @@ pub(crate) async fn activate_subscriptions(
                 };
                 ready_waiters.push((sub_id, ready_rx));
                 own_reservations.push(sub_id);
-                // Operator-configured query limits (finding 2b-ii): the batch
-                // limits here are already capped to the operator maximums in
-                // `handler::execute`. Reactive `Batch`/`Call` deliveries run
-                // under the SUBSCRIBING actor's identity, so they must be
-                // bounded by these same limits rather than `BatchLimits::default()`.
                 let handle = tokio::spawn(bridge::bridge_task_gated(
                     bridge::BridgeTask {
                         sub_id,
@@ -320,7 +324,7 @@ pub(crate) async fn activate_subscriptions(
                         push: Arc::clone(push),
                         from_version: op.from_version,
                         initial: op.initial,
-                        query_limits: batch.limits.clone(),
+                        policy: delivery.clone(),
                         registry: Arc::clone(&registry),
                         liveness: liveness.clone(),
                         declared: batch.scopes.clone(),
@@ -560,6 +564,7 @@ pub(crate) fn activation_request<'a>(
     db_name: &'a str,
     batch: &'a BatchRequest,
     actor: Actor,
+    policy: ExecPolicy,
     liveness: Option<crate::subscriptions::bridge::BridgeLiveness>,
 ) -> ActivationRequest<'a> {
     ActivationRequest {
@@ -568,6 +573,7 @@ pub(crate) fn activation_request<'a>(
         db_name,
         batch,
         actor,
+        policy,
         liveness,
     }
 }
@@ -626,6 +632,8 @@ pub(crate) fn finalize_reply(
             }
             let mut guard = budget_guard;
             if let Some(guard) = guard.as_mut() {
+                // Growth follows an estimate; the reply itself may be longer.
+                guard.grow_unchecked(bytes.len().saturating_sub(guard.bytes_reserved()));
                 guard.shrink_to(bytes.len());
             }
             if let Some(guard) = guard {

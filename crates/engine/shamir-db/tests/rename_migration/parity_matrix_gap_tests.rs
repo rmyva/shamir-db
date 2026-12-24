@@ -20,6 +20,7 @@
 //!    validators) — `list_*_with_kind` reports the correct kind for each, count
 //!    is right.
 
+use crate::wait_released::wait_released;
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
 use shamir_db::engine::repo::RepoConfig;
 use shamir_db::engine::table::TableConfig;
@@ -828,27 +829,13 @@ async fn mixed_kind_list_reports_correct_kind_and_count() {
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_query_types::read::OpSlot;
 
-/// Re-open the system store, retrying briefly while the previous session's
-/// fjall file lock is released.
+/// Reopens once the dropped instance has released its stores.
 #[cfg(feature = "fjall")]
 async fn init_fjall_retry(path: &std::path::Path) -> ShamirDb {
-    for _ in 0..50 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf())).await {
-            Ok(db) => return db,
-            Err(e)
-                if {
-                    let m = e.to_string();
-                    m.contains("Cannot acquire lock")
-                        || m.contains("already open")
-                        || m.contains("Locked")
-                } =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            Err(e) => panic!("unexpected reopen error: {e}"),
-        }
-    }
-    panic!("lock was not released within the retry window");
+    wait_released(path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf()))
+        .await
+        .expect("reopen the system store")
 }
 
 /// Persist a WASM validator to the catalogue, reopen the DB, and confirm the

@@ -19,6 +19,7 @@ use shamir_query_builder::batch::subscribe::Subscribe;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
+use shamir_query_types::batch::ExecPolicy;
 use shamir_query_types::batch::{BatchRequest, BatchResponse};
 use shamir_query_types::read::query_result::QueryResultValue;
 use shamir_query_types::read::QueryResult;
@@ -131,6 +132,7 @@ async fn hold_granted_activation(
             db_name: "test_db",
             batch: &batch,
             actor: Actor::System,
+            policy: ExecPolicy::EMBEDDED,
             liveness: None,
         },
         &mut response,

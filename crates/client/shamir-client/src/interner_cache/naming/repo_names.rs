@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::interner_cache::FieldMap;
+use crate::interner_cache::{DictionaryCache, FieldMap, InternerCacheRegistry};
 use crate::Client;
 
 /// The authorization-delivered mirror and the registry [`FieldMap`] of a
@@ -19,6 +19,25 @@ impl RepoNames {
             mirror: client.repo_dictionary(db, repo).map(|(_, map)| map),
             registry: client.interner_cache().get_or_create(db, repo),
         }
+    }
+
+    /// The names of a repository whose dictionary is complete, with the
+    /// incarnation they belong to. `None` when it still has to be dumped.
+    pub(crate) fn cached(
+        dictionaries: &DictionaryCache,
+        registry: &InternerCacheRegistry,
+        db: &str,
+        repo: &str,
+    ) -> Option<(Self, [u8; 16])> {
+        let (incarnation, mirror) = dictionaries.repo_dictionary(db, repo)?;
+        if !mirror.is_populated() {
+            return None;
+        }
+        let names = RepoNames {
+            mirror: Some(mirror),
+            registry: registry.get_or_create(db, repo),
+        };
+        Some((names, incarnation))
     }
 
     pub(crate) fn id_of(&self, name: &str) -> Option<u64> {

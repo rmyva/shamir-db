@@ -250,3 +250,34 @@ async fn run_outlasting_job() {
     );
     drop(held);
 }
+
+/// With no override of the drain bound, a job that never ends costs the
+/// shutdown its deadline and a short grace, not two minutes per wait.
+#[test]
+fn a_hung_job_does_not_keep_the_server_past_its_shutdown_budget() {
+    on_big_stack(|| async {
+        timeout(BOUND, run_hung_job_within_budget())
+            .await
+            .expect("hung-job test bounded");
+    });
+}
+
+async fn run_hung_job_within_budget() {
+    let temp = tempfile::tempdir().expect("test root");
+    let data_dir = temp.path().join("data");
+    create_private_dir(&data_dir).expect("private data directory");
+    let handle = launch_plain(data_dir).await;
+    let held = Arc::clone(&handle.background_jobs)
+        .try_start(JobKind::ScramDerivation)
+        .expect("admitted before shutdown");
+
+    let report = timeout(
+        Duration::from_secs(60),
+        crate::runtime::drain_server(handle, TEST_DEADLINE),
+    )
+    .await
+    .expect("shutdown must not wait out the two-minute fallback bound");
+
+    assert!(has_jobs_expiry(&report), "{report:?}");
+    drop(held);
+}

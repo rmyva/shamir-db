@@ -331,16 +331,18 @@ fn open_shell_user_session(fixture: &ShellFixture, password: Zeroizing<String>) 
     fixture.rt.run(async move {
         // `ConnectOptions` carries the password as bytes (zeroized on drop).
         let password = Zeroizing::new(password.as_bytes().to_vec());
-        let options = ConnectOptions {
-            addr,
-            server_name: String::from("localhost"),
-            username: String::from(SHELL_USER),
-            password,
-            accept_new_host: false,
-            trusted_pin: Some(pin),
-            connect_timeout: Some(BOUND),
-            handshake_timeout: Some(BOUND),
-            request_timeout: Some(BOUND),
+        let options = {
+            let mut new_options = ConnectOptions::new(
+                addr,
+                String::from("localhost"),
+                String::from(SHELL_USER),
+                password,
+            );
+            new_options.trusted_pin = Some(pin);
+            new_options.connect_timeout = Some(BOUND);
+            new_options.handshake_timeout = Some(BOUND);
+            new_options.request_timeout = Some(BOUND);
+            new_options
         };
         tokio::time::timeout(BOUND, Client::connect(options))
             .await

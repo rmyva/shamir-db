@@ -32,11 +32,11 @@ Decision tables для reconnect + listener policy. Сюда же — compromise
 | Что утекло | Severity | Действие |
 |---|---|---|
 | `server_secret` | 🟡 Medium | Rotate с overlap 7d (`server_secret_previous`) |
-| `lockout_secret` | 🟡 Medium | `revokeAllLockouts` + restart с new lockout_secret (clean slate trade-off) |
-| `server_ed25519_priv` | 🔴 Critical | (1) Kill switch `--identity-revoked` (2) Generate new keypair (3) **Force out-of-band re-pin all clients** (4) Audit forensics |
+| `lockout_secret` (не реализовано) | 🟡 Medium | `revokeAllLockouts` + restart с new lockout_secret (clean slate trade-off) |
+| `server_ed25519_priv` (не реализовано) | 🔴 Critical | (1) Kill switch `--identity-revoked` (2) Generate new keypair (3) **Force out-of-band re-pin all clients** (4) Audit forensics |
 | `audit_chain_key` | 🟠 High | Rotate с overlap 30d. Compromised entries marked stale. Verify legacy через previous key. |
 | Audit log truncation | 🟠 High | `last_audit_*` checkpoint detects при startup → operator интервенция |
-| DB users snapshot | 🟠 High | `revokeAllUserSessions` + force password rotation всем (out-of-band notification) |
+| DB users snapshot (не реализовано) | 🟠 High | `revokeAllUserSessions` + force password rotation всем (out-of-band notification) |
 | **Полный SystemStore** | 🔴 Critical | Полный teardown: новый server_meta, fresh keys, `superuser_ever_existed = false`, force re-bootstrap |
 | Client password | 🟡 User-level | User меняет пароль (через self-service §12.5) |
 | Client `known_hosts` | 🟡 Medium | Integrity MAC спасает; иначе re-pin out-of-band |
@@ -71,6 +71,10 @@ LOST ADMIN:
 ```
 
 ## Identity rotation invariants
+
+> Задуманный порядок. Команд отзыва и смены ключей из этой страницы
+> (`revokeAll*`, `rotateServerIdentity`, `--identity-revoked`) нет; что есть —
+> IMPLEMENTATION_GUIDE.md §5.
 
 ```
 NORMAL STATE:

@@ -272,13 +272,6 @@ fn read_stdin_byte() -> Result<Option<u8>, ShellError> {
     }
 }
 
-// POSIX `dup` for the `--secret-fd` duplicate; declared locally because the
-// workspace deliberately carries no `libc` crate dependency.
-#[cfg(unix)]
-extern "C" {
-    fn dup(fd: core::ffi::c_int) -> core::ffi::c_int;
-}
-
 /// `--secret-fd N` (Unix only): duplicate N with close-on-exec, read, then
 /// drop only the duplicate — the caller's descriptor is never touched, and
 /// no `BorrowedFd`/`OwnedFd` is ever fabricated from the arbitrary integer.
@@ -294,7 +287,7 @@ fn read_fd_secret(raw_fd: i32) -> Result<Zeroizing<Vec<u8>>, ShellError> {
     // SAFETY: `dup` is a POSIX function taking one integer and owning no
     // pointers; on success it returns a NEW descriptor the caller owns, on
     // failure -1 with errno.
-    let duplicated = unsafe { dup(raw_fd) };
+    let duplicated = unsafe { libc::dup(raw_fd) };
     if duplicated < 0 {
         return Err(ShellError::InvalidSecret);
     }

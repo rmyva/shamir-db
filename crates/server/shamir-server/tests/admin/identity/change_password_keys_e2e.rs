@@ -60,29 +60,26 @@ async fn spawn(temp: &TempDir) -> ServerHandle {
 }
 
 fn password_options(addr: SocketAddr, password: &str) -> ConnectOptions {
-    ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: secret(password),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: Some(TIMEOUT),
+    {
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            secret(password),
+        );
+        new_options.accept_new_host = true;
+        new_options.request_timeout = Some(TIMEOUT);
+        new_options
     }
 }
 
 fn local_options(path: &str, password: &str) -> ConnectLocalOptions {
-    ConnectLocalOptions {
-        addr: path.to_string(),
-        username: "admin".to_string(),
-        password: secret(password),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: Some(TIMEOUT),
+    {
+        let mut new_options =
+            ConnectLocalOptions::new(path.to_string(), "admin".to_string(), secret(password));
+        new_options.accept_new_host = true;
+        new_options.request_timeout = Some(TIMEOUT);
+        new_options
     }
 }
 
@@ -92,19 +89,18 @@ fn key_options(
     kid: &str,
     credential: &CredentialKey,
 ) -> KeyConnectOptions {
-    KeyConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        kid: kid.to_string(),
-        credential: credential.clone(),
-        trusted_pin,
-        // The loopback default: the listener's bound address.
-        canonical_authority: String::new(),
-        origin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: Some(TIMEOUT),
+    {
+        let mut new_options = KeyConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            kid.to_string(),
+            credential.clone(),
+            trusted_pin,
+            String::new(),
+        );
+        new_options.request_timeout = Some(TIMEOUT);
+        new_options
     }
 }
 
@@ -155,12 +151,10 @@ async fn change_password_with_an_enrolled_key(over: Over, active_keys: ActiveKey
     let (changer, _retired) = match over {
         Over::ReconnectedTls => {
             let resumed = first
-                .reconnect(ReconnectOptions {
-                    addr,
-                    server_name: "localhost".to_string(),
-                    connect_timeout: None,
-                    handshake_timeout: None,
-                    request_timeout: Some(TIMEOUT),
+                .reconnect({
+                    let mut new_options = ReconnectOptions::new(addr, "localhost".to_string());
+                    new_options.request_timeout = Some(TIMEOUT);
+                    new_options
                 })
                 .await
                 .expect("reconnect");

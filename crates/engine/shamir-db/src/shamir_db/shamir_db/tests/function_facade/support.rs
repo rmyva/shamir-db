@@ -1,5 +1,6 @@
 //! Shared fixtures for the function facade tests.
 
+use crate::wait_released::wait_released;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -140,18 +141,12 @@ pub(super) fn echo_result(p: &Params) -> QueryValue {
     QueryValue::Map(p.raw().clone())
 }
 
-/// Open a Fjall-backed db, retrying while a dropped instance still holds the lock.
+/// Opens once no dropped instance holds a store lock.
 pub(super) async fn open_fjall(path: &Path) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf())).await {
-            Ok(db) => return db,
-            Err(e) if e.to_string().contains("Locked") => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(e) => panic!("open failed: {e}"),
-        }
-    }
-    panic!("fjall lock was not released within the retry window");
+    wait_released(path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf()))
+        .await
+        .expect("open")
 }
 
 /// Flush, drop `db` and reopen the same store.

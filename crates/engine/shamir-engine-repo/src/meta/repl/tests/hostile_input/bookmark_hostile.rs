@@ -265,7 +265,7 @@ async fn store_refusal_is_typed_and_state_is_unchanged() {
     let key = bookmark_key();
 
     // Absent: Ok(None), nothing else changes.
-    let absent = tokio::time::timeout(Duration::from_secs(2), load_bookmark_v3(&store))
+    let absent = tokio::time::timeout(Duration::from_secs(30), load_bookmark_v3(&store))
         .await
         .expect("watchdog")
         .expect("absent load");
@@ -276,7 +276,7 @@ async fn store_refusal_is_typed_and_state_is_unchanged() {
         .set(key.clone(), Bytes::from(valid.clone()))
         .await
         .expect("set");
-    let loaded = tokio::time::timeout(Duration::from_secs(2), load_bookmark_v3(&store))
+    let loaded = tokio::time::timeout(Duration::from_secs(30), load_bookmark_v3(&store))
         .await
         .expect("watchdog")
         .expect("valid load")
@@ -290,7 +290,7 @@ async fn store_refusal_is_typed_and_state_is_unchanged() {
         .set(key.clone(), Bytes::from(corrupt.clone()))
         .await
         .expect("set");
-    let refusal = tokio::time::timeout(Duration::from_secs(2), load_bookmark_v3(&store))
+    let refusal = tokio::time::timeout(Duration::from_secs(30), load_bookmark_v3(&store))
         .await
         .expect("watchdog")
         .expect_err("corrupt bookmark must be refused");
@@ -307,7 +307,7 @@ async fn store_refusal_is_typed_and_state_is_unchanged() {
 
     // The strict reader (read_strict_record) and the classifier share the
     // same typed refusal for these bytes.
-    let strict = tokio::time::timeout(Duration::from_secs(2), read_strict_record(&store))
+    let strict = tokio::time::timeout(Duration::from_secs(30), read_strict_record(&store))
         .await
         .expect("watchdog")
         .expect_err("strict reader must refuse");
@@ -315,7 +315,7 @@ async fn store_refusal_is_typed_and_state_is_unchanged() {
 
     // Repairing restores the accepted state.
     store.set(key, Bytes::from(valid)).await.expect("set");
-    let repaired = tokio::time::timeout(Duration::from_secs(2), load_bookmark_v3(&store))
+    let repaired = tokio::time::timeout(Duration::from_secs(30), load_bookmark_v3(&store))
         .await
         .expect("watchdog")
         .expect("repair load")

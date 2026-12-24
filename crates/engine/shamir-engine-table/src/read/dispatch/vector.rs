@@ -9,8 +9,10 @@ use crate::support::storage::record_cow::RecordCow;
 use crate::table_manager::TableManager;
 use bytes::Bytes;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::filter::{compile_filter_with_context, Filter, FilterNode};
-use shamir_engine_query::query::read::{exec, CorruptRecordRef, QueryResult, ReadQuery};
+use shamir_engine_query::query::filter::{Filter, FilterNode};
+use shamir_engine_query::query::read::{
+    exec, CorruptRecordRef, QueryResult, QueryStats, ReadQuery,
+};
 use shamir_index::backend::{IndexQuery, IndexResult};
 use shamir_index::vector::vector_backend::VectorBackend;
 use shamir_index::vector::{SearchOpts, VectorAdapter as _};
@@ -20,8 +22,9 @@ use shamir_storage::types::RecordKey;
 use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
 
+use crate::read::dispatch::paged::numeric_page;
 use crate::read::execution::candidate_set::index2_shortcut_eligible;
-use crate::read::execution::dispatch::DynBatchStream;
+use crate::read::execution::dispatch::{collect_versions, is_select_simple, DynBatchStream};
 use crate::read::numeric_row::RowContract;
 use crate::read::vector::filtered_vector::{
     no_vector_index, resolve_oversample, FilteredVectorQuery,
@@ -73,10 +76,7 @@ impl TableManager {
         let hnsw = adapter.as_hnsw_adapter().ok_or_else(|| {
             DbError::Internal("snapshot vector scoring requires HNSW adapter".into())
         })?;
-        let residual = fvq
-            .residual
-            .as_ref()
-            .map(|f| compile_filter_with_context(f, ctx));
+        let residual = self.compile_row_filter_opt(fvq.residual.as_ref()).await?;
         let k = fvq.k.min(MAX_TOPK) as usize;
         let mut ranked: Vec<(RecordId, f32, Bytes)> = Vec::new();
         let mut scanned = 0;
@@ -220,10 +220,8 @@ impl TableManager {
         let backend = &lease.backend;
 
         // Compile the residual predicate once (reused across retry iterations).
-        let residual_cb: Option<FilterNode> = fvq
-            .residual
-            .as_ref()
-            .map(|f| compile_filter_with_context(f, ctx));
+        let residual_cb: Option<FilterNode> =
+            self.compile_row_filter_opt(fvq.residual.as_ref()).await?;
 
         let k = fvq.k;
         let oversample = resolve_oversample(fvq.oversample);
@@ -270,11 +268,7 @@ impl TableManager {
                                     // Unless every set answers, the
                                     // candidates are partial: use none, and
                                     // the vector scan filters the residual.
-                                    match self
-                                        .index_manager_ref()
-                                        .lookup_planned(idx_name, values)
-                                        .await
-                                    {
+                                    match self.lookup_equal(idx_name, values).await {
                                         Ok(Some(ids)) => rids.extend(ids.iter().copied()),
                                         _ => {
                                             whole = false;
@@ -528,7 +522,7 @@ impl TableManager {
         ctx: &FilterContext<'_>,
         tx: &shamir_tx::TxContext,
     ) -> DbResult<()> {
-        let residual = residual.map(|f| compile_filter_with_context(f, ctx));
+        let residual = self.compile_row_filter_opt(residual).await?;
         let stream = self.list_stream(shamir_tunables::store_defaults::FULL_SCAN_BATCH);
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {
@@ -765,6 +759,36 @@ impl TableManager {
         } else {
             (rows, None)
         };
+        // A simple select goes from the stored bytes to the reply, as a
+        // scanned row does.
+        if eligible && contract.is_numeric() && is_select_simple(&query.select, None) {
+            if let Some(meter) = ctx.row_byte_meter {
+                meter.viewed(rows.len() as u64);
+            }
+            let mut page = query.clone();
+            page.pagination = shamir_query_types::read::Pagination::None;
+            page.count_total = false;
+            let (records, _) = numeric_page(&page, &rows, self.name(), &mut corrupt)?;
+            let ids: Vec<RecordId> = rows.iter().map(|(id, _)| *id).collect();
+            let records_returned = records.len() as u64;
+            let mut result = QueryResult::with_stats(
+                records,
+                QueryStats {
+                    index_used: Some(index_tag.into()),
+                    records_scanned: total,
+                    records_returned,
+                    execution_time_us: start.elapsed().as_micros() as u64,
+                },
+            )
+            .with_versions(collect_versions(
+                query.with_version,
+                self.mvcc_store_ref(),
+                &ids,
+            ))
+            .with_corrupt_records(corrupt);
+            result.pagination = pagination;
+            return Ok(result);
+        }
         let batch = rows
             .into_iter()
             .map(|(id, b)| (id, RecordCow::Borrowed(b)))

@@ -3,7 +3,7 @@ use crate::table_manager::TableManager;
 use bytes::Bytes;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::read::order::{
-    apply_order_by_qv_stored, stored_order_items, stored_order_keys_from_bytes,
+    apply_order_by_qv_yielding, stored_order_items, stored_order_keys_from_bytes,
 };
 use shamir_engine_query::query::read::{
     exec, AggregateField, CorruptRecordRef, ExplainPlan, PaginationInfo, PlanType, ReadQuery,
@@ -11,7 +11,10 @@ use shamir_engine_query::query::read::{
 };
 use shamir_query_types::read::{FieldTarget, IdPath};
 
+use crate::read::dispatch::paged::numeric_page;
+use crate::read::execution::dispatch::is_select_simple;
 use crate::read::numeric_row::RowContract;
+use shamir_tunables::store_defaults::FULL_SCAN_BATCH;
 use shamir_types::core::interner::InternerKey;
 use shamir_types::types::common::TMap;
 
@@ -101,7 +104,7 @@ impl TableManager {
             {
                 return ExplainPlan {
                     plan_type: PlanType::IndexScan,
-                    index_used: Some(format!("idx_{}", idx_name.name_interned)),
+                    index_used: Some(format!("idx_{}", idx_name.name_interned())),
                     estimated_rows: None,
                 };
             }
@@ -177,6 +180,19 @@ impl TableManager {
                 return ExplainPlan {
                     plan_type: PlanType::AndRangeIndexScan,
                     index_used: Some(format!("sorted_idx_{}", idx_name.name_interned)),
+                    estimated_rows: None,
+                };
+            }
+        }
+
+        // `or` of indexed conditions.
+        if let Some(filter @ shamir_engine_query::query::filter::Filter::Or { .. }) =
+            query.r#where.as_ref()
+        {
+            if self.has_index_candidates(filter, interner) {
+                return ExplainPlan {
+                    plan_type: PlanType::IndexScan,
+                    index_used: Some("index_or".into()),
                     estimated_rows: None,
                 };
             }
@@ -297,7 +313,10 @@ pub(in crate::read) fn try_project_page_only(
         } else {
             None
         };
-        Some(PaginationInfo::compute(&query.pagination, total_for_info))
+        Some(
+            PaginationInfo::compute(&query.pagination, total_for_info)
+                .with_has_next(page_end < total_matches),
+        )
     };
 
     Ok(Some((paged, pagination)))
@@ -340,6 +359,11 @@ pub(in crate::read) fn try_project_page_only_bytes(
             "Pagination::After (keyset pagination) is not supported on the limit-pushdown read path"
                 .to_string(),
         ));
+    }
+    // A simple select under the numeric contract: stored bytes to reply, as a
+    // scan answers it, paginated or not.
+    if contract.is_numeric() && is_select_simple(&query.select, query.group_by.as_ref()) {
+        return numeric_page(query, matched, table, corrupt).map(Some);
     }
     if query.pagination.is_none() && !query.count_total {
         return Ok(None);
@@ -407,7 +431,10 @@ pub(in crate::read) fn try_project_page_only_bytes(
         } else {
             None
         };
-        Some(PaginationInfo::compute(&query.pagination, total_for_info))
+        Some(
+            PaginationInfo::compute(&query.pagination, total_for_info)
+                .with_has_next(page_end < total_matches),
+        )
     };
 
     Ok(Some((paged, pagination)))
@@ -425,7 +452,7 @@ pub(in crate::read) fn try_project_page_only_bytes(
 /// instead of silently becoming a `QueryValue::Null` placeholder row
 /// (unchanged row-skip-from-projection behaviour, only the reporting
 /// changes — mirrors F-10/#800's convention in this same file).
-pub(in crate::read) fn apply_select_value_bytes(
+pub(in crate::read) async fn apply_select_value_bytes(
     matched: &[(RecordId, Bytes)],
     select: &shamir_engine_query::query::read::Select,
     interner: &Interner,
@@ -435,24 +462,29 @@ pub(in crate::read) fn apply_select_value_bytes(
 ) -> DbResult<Vec<QueryValue>> {
     let proj =
         exec::SelectProjection::new_with_context(select, interner, ctx.scalars.clone(), Some(ctx))?;
-    matched
-        .iter()
-        .map(
-            |(rid, bytes)| match shamir_types::record_view::RecordView::new(bytes) {
-                Ok(view) => Ok(proj.project_value(&view, interner)?),
+    let mut values = Vec::with_capacity(matched.len());
+    for (chunk_at, chunk) in matched.chunks(FULL_SCAN_BATCH).enumerate() {
+        // A scalar function over many rows gives the worker back in between.
+        if chunk_at > 0 {
+            tokio::task::yield_now().await;
+        }
+        for (rid, bytes) in chunk {
+            values.push(match shamir_types::record_view::RecordView::new(bytes) {
+                Ok(view) => proj.project_value(&view, interner)?,
                 Err(_) => match InnerValue::from_bytes(bytes.as_ref()) {
-                    Ok(iv) => Ok(proj.project_value(&iv, interner)?),
+                    Ok(iv) => proj.project_value(&iv, interner)?,
                     Err(_) => {
                         corrupt.push(CorruptRecordRef {
                             table: table.to_string(),
                             id: *rid,
                         });
-                        Ok(QueryValue::Null)
+                        QueryValue::Null
                     }
                 },
-            },
-        )
-        .collect()
+            });
+        }
+    }
+    Ok(values)
 }
 
 /// Vector predicates have no row-level full-scan representation.
@@ -644,7 +676,7 @@ pub(in crate::read) fn paginate_ids(
 /// Apply DISTINCT, ORDER BY and pagination, keeping row ids aligned when
 /// `keep_ids`. `stored` holds the source rows of a plain projection, in the
 /// same order as `result_qv`.
-pub(in crate::read) fn finalize_qvs(
+pub(in crate::read) async fn finalize_qvs(
     mut result_qv: Vec<QueryValue>,
     stored: &[(RecordId, Bytes)],
     keep_ids: bool,
@@ -670,42 +702,24 @@ pub(in crate::read) fn finalize_qvs(
             .collect::<Vec<_>>()
     });
     if query.select.distinct && !sort_by_id {
-        result_qv = exec::apply_distinct_qv(result_qv);
+        result_qv = exec::apply_distinct_qv_yielding(result_qv).await?;
     }
     if let Some(ref order_by) = query.order_by {
         let overlay = ctx.interner_overlay_reverse();
         let slot_keys = order_slot_keys(query, interner, overlay)?;
-        if let Some(stored_keys) = &by_stored {
-            apply_order_by_qv_stored(
-                &mut result_qv,
-                collect_ids.then_some(&mut row_ids),
-                stored_keys,
-                order_by,
-                interner,
-                overlay,
-                &slot_keys,
-            );
-        } else if collect_ids {
-            shamir_engine_query::query::read::order::apply_order_by_qv_with_ids_with_overlay(
-                &mut result_qv,
-                &mut row_ids,
-                order_by,
-                interner,
-                overlay,
-                &slot_keys,
-            );
-        } else {
-            shamir_engine_query::query::read::order::apply_order_by_qv_with_overlay(
-                &mut result_qv,
-                order_by,
-                interner,
-                overlay,
-                &slot_keys,
-            );
-        }
+        apply_order_by_qv_yielding(
+            &mut result_qv,
+            collect_ids.then_some(&mut row_ids),
+            by_stored.as_deref(),
+            order_by,
+            interner,
+            overlay,
+            &slot_keys,
+        )
+        .await?;
     }
     if query.select.distinct && sort_by_id {
-        result_qv = exec::apply_distinct_qv(result_qv);
+        result_qv = exec::apply_distinct_qv_yielding(result_qv).await?;
     }
     Ok(paginate_ids(result_qv, row_ids, keep_ids, query))
 }

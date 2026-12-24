@@ -1,6 +1,6 @@
 //! `Client::set_superuser` against a live server.
 
-use shamir_client::{Client, ClientError, ConnectOptions};
+use shamir_client::{Client, ClientError};
 use zeroize::Zeroizing;
 
 use crate::common::{boot, options, Matrix, USERNAME};
@@ -9,10 +9,11 @@ const OPERATOR: &str = "operator";
 const OPERATOR_PASSWORD: &str = "a long operator pass phrase";
 
 async fn operator(matrix: &Matrix) -> Client {
-    Client::connect(ConnectOptions {
-        username: OPERATOR.into(),
-        password: Zeroizing::new(OPERATOR_PASSWORD.as_bytes().to_vec()),
-        ..options(matrix.tcp)
+    Client::connect({
+        let mut new_options = options(matrix.tcp);
+        new_options.username = OPERATOR.into();
+        new_options.password = Zeroizing::new(OPERATOR_PASSWORD.as_bytes().to_vec());
+        new_options
     })
     .await
     .expect("operator login")

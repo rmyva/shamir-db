@@ -23,24 +23,25 @@ use crate::common::{
 const AWAIT: Duration = Duration::from_secs(60);
 
 fn local_options(matrix: &crate::common::Matrix) -> ConnectLocalOptions {
-    ConnectLocalOptions {
-        addr: matrix.ipc.clone(),
-        username: USERNAME.into(),
-        password: Zeroizing::new(PASSWORD.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: Some(Duration::from_secs(10)),
-        handshake_timeout: None,
-        request_timeout: Some(Duration::from_secs(30)),
+    {
+        let mut new_options = ConnectLocalOptions::new(
+            matrix.ipc.clone(),
+            USERNAME.into(),
+            Zeroizing::new(PASSWORD.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options.connect_timeout = Some(Duration::from_secs(10));
+        new_options.request_timeout = Some(Duration::from_secs(30));
+        new_options
     }
 }
 
 fn local_reconnect_options(matrix: &crate::common::Matrix) -> ReconnectLocalOptions {
-    ReconnectLocalOptions {
-        addr: matrix.ipc.clone(),
-        connect_timeout: Some(Duration::from_secs(10)),
-        handshake_timeout: None,
-        request_timeout: Some(Duration::from_secs(30)),
+    {
+        let mut new_options = ReconnectLocalOptions::new(matrix.ipc.clone());
+        new_options.connect_timeout = Some(Duration::from_secs(10));
+        new_options.request_timeout = Some(Duration::from_secs(30));
+        new_options
     }
 }
 

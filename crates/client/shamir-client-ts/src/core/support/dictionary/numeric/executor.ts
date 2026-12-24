@@ -22,7 +22,6 @@ import {
   BridgeUnsupportedError,
   decodeDbReply,
   deriveGrantExpectations,
-  lowerDbRequest,
 } from '../../wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 import { sliceCodec } from '../../wire-dict/adapters/slice-codec.js';
 import { WireStrictError } from '../../wire-dict/primitives/errors.js';
@@ -30,7 +29,7 @@ import { REQUEST_DEPTH_BUDGET } from '../../wire-dict/primitives/slice-depth.js'
 import { WireWriter } from '../../wire-dict/primitives/writer.js';
 import { encodeDbRequest } from '../../wire-dict/root/request.js';
 import { DictionaryCache } from '../dictionary-cache.js';
-import { prepareDictionaryRequest, wireDictionaryTransport } from '../dictionary-execute.js';
+import { lowerForWire, wireDictionaryTransport } from '../dictionary-execute.js';
 import type { BatchResponse, DdlOpStatus, IsolationLevel, TransactionInfo } from '../../../types/write/batch.js';
 import { NumericSession, type AbsentNames } from './session.js';
 
@@ -68,14 +67,7 @@ export interface NumericExecutor {
   withSignal(signal: AbortSignal | undefined): NumericExecutor;
 }
 
-/** Lower one public `DbRequest` into the form the numeric codecs write. */
-export function lowerForWire(cache: DictionaryCache, req: object, absent?: AbsentNames): { op: string } {
-  const prepared = prepareDictionaryRequest(req, cache, (r) => {
-    const db = (r as Record<string, unknown>)['db'];
-    return typeof db === 'string' ? db : undefined;
-  }, absent);
-  return lowerDbRequest(prepared.request as { op: string }, prepared.ctx);
-}
+export { lowerForWire };
 
 /** A request that cannot be written is refused before anything is sent. */
 function refusable(write: () => Uint8Array): Uint8Array {
@@ -89,10 +81,10 @@ function refusable(write: () => Uint8Array): Uint8Array {
   }
 }
 
-/** The bytes of one batch. */
-function batchBytes(cache: DictionaryCache, req: object, absent: AbsentNames): Uint8Array {
+/** The bytes of one batch; `ready` is the request already lowered. */
+function batchBytes(cache: DictionaryCache, req: object, absent: AbsentNames, ready?: { op: string }): Uint8Array {
   return refusable(() => {
-    const lowered = lowerForWire(cache, req, absent) as { op: string; batch?: unknown };
+    const lowered = (ready ?? lowerForWire(cache, req, absent)) as { op: string; batch?: unknown };
     const writer = new WireWriter();
     sliceCodec().write(writer, 'BatchRequest', lowered.batch, REQUEST_DEPTH_BUDGET);
     return writer.finish();
@@ -130,18 +122,29 @@ export function createNumericExecutor(
     }
     call.sent = true;
   };
-  const roundtrip = async (req: object, absent: AbsentNames, call: Call): Promise<Rec> => {
+  const roundtrip = async (
+    req: object,
+    absent: AbsentNames,
+    call: Call,
+    ready?: { op: string },
+  ): Promise<Rec> => {
     const { db, batch } = req as { db: string; batch: object };
-    const bytes = batchBytes(dictionaries, req, absent);
+    const bytes = batchBytes(dictionaries, req, absent, ready);
     dispatch(req, call);
     const sent = settled(req, transport.execute(db, bytes));
     const reply = decodeDbReply(await sent, deriveGrantExpectations(batch));
     if (reply['kind'] !== 'batch') throw refusedRequest(responseError(reply), req, reply);
     return reply;
   };
-  const whole = async (req: object, absent: AbsentNames, call: Call): Promise<Rec> => {
+  const whole = async (
+    req: object,
+    absent: AbsentNames,
+    call: Call,
+    ready?: { op: string },
+  ): Promise<Rec> => {
     if (transport.request === undefined) throw new Error('this transport carries batches only');
-    const bytes = refusable(() => encodeDbRequest(lowerForWire(dictionaries, req, absent) as never));
+    const bytes = refusable(() =>
+      encodeDbRequest((ready ?? lowerForWire(dictionaries, req, absent)) as never));
     const batch = (req as { batch?: object }).batch ?? {};
     dispatch(req, call);
     const sent = settled(req, transport.request(bytes));
@@ -156,7 +159,7 @@ export function createNumericExecutor(
     const run = (req: object, via: typeof roundtrip): Promise<Rec> => {
       if (signal?.aborted) return Promise.reject(new ShamirAbortError(signal.reason, false));
       const call: Call = { signal, sent: false };
-      const reply = session.send(req, (r, absent) => via(r, absent, call));
+      const reply = session.send(req, (r, absent, ready) => via(r, absent, call, ready));
       return abortable(call, isRepeatable(req as Rec), reply);
     };
     const request = (req: object): Promise<Rec> => run(req, whole);

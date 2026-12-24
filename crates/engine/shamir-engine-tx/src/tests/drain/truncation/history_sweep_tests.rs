@@ -1,0 +1,47 @@
+//! Old row versions go while the repository runs.
+
+use std::sync::Arc;
+
+use shamir_storage::storage_in_memory::InMemoryRepo;
+use shamir_tx::IsolationLevel;
+use shamir_types::types::value::InnerValue;
+
+use crate::repo::{BoxRepo, RepoInstance};
+use crate::table::TableConfig;
+use crate::tx::drain::sweep::history_sweep::HistorySweep;
+
+#[tokio::test]
+async fn versions_left_by_transactions_are_removed() {
+    let repo = RepoInstance::new(
+        "sweep".into(),
+        BoxRepo::InMemory(Arc::new(InMemoryRepo::new())),
+        Vec::new(),
+    );
+    repo.add_table_for_test(TableConfig::new("t"));
+    let table = repo.get_table("t").await.unwrap();
+    let versions = table.mvcc_store().unwrap();
+    versions.set_test_now(1);
+
+    let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let id = table
+        .insert_tx(&InnerValue::Int(0), Some(&mut tx))
+        .await
+        .unwrap();
+    repo.commit_tx(tx).await.unwrap();
+    drop(snapshot);
+    for value in 1..=5 {
+        let (mut tx, _snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+        table
+            .update_tx(id, &InnerValue::Int(value), Some(&mut tx))
+            .await
+            .unwrap();
+        repo.commit_tx(tx).await.unwrap();
+    }
+    repo.drainer().drain_all(&repo.core).await.unwrap();
+    assert_eq!(versions.history_of(id.as_bytes()).await.unwrap().len(), 6);
+
+    versions.set_test_now(40_000);
+    HistorySweep::default().run_slice(&repo.core).await;
+    assert_eq!(versions.history_of(id.as_bytes()).await.unwrap().len(), 1);
+    assert_eq!(table.get(id).await.unwrap(), InnerValue::Int(5));
+}

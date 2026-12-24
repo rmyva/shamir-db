@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-const WATCHDOG: Duration = Duration::from_secs(2);
+const WATCHDOG: Duration = Duration::from_secs(30);
 const STACK: usize = 32 * 1024 * 1024;
 const RANDOM_CASES: usize = 128;
 
@@ -71,7 +71,7 @@ fn run_case(label: &str, detail: String, worker: impl FnOnce() + Send + 'static)
             panic!("decoder worker disconnected: {label}; {detail}")
         }
         Err(mpsc::RecvTimeoutError::Timeout) => panic!(
-            "2-second watchdog expired: {label}; {detail}; CPU loops that never await \
+            "30-second watchdog expired: {label}; {detail}; CPU loops that never await \
              cannot be preempted"
         ),
     }

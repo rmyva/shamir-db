@@ -3,6 +3,7 @@ use crate::shamir_db::system_store::{
     DatabaseIdentity, JournalEventKind, SchemaMigrationStep, SystemStoreConfig,
 };
 use crate::shamir_db::ShamirDb;
+use crate::wait_released::wait_released;
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationStatusRequest, SchemaMigrationTarget,
@@ -25,28 +26,12 @@ async fn bounded<T>(step: impl std::future::Future<Output = T>) -> T {
         .expect("identity-restart scenario phase timed out")
 }
 
-/// Reopen the persistent system store. A just-dropped engine can keep its
-/// fjall lock until its background handles finish (`FjallError: Locked`,
-/// seen on Windows), so retry that one error for a bounded time; any other
-/// error fails at once. Never a bare reopen.
+/// Reopens once the dropped instance has released its stores.
 async fn init_waiting_for_locks(system_path: std::path::PathBuf) -> ShamirDb {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-    loop {
-        match bounded(ShamirDb::init(SystemStoreConfig::Fjall(
-            system_path.clone(),
-        )))
+    wait_released(&system_path).await;
+    bounded(ShamirDb::init(SystemStoreConfig::Fjall(system_path)))
         .await
-        {
-            Ok(db) => return db,
-            Err(error)
-                if error.to_string().contains("Locked")
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(error) => panic!("reopen the system store: {error}"),
-        }
-    }
+        .expect("reopen the system store")
 }
 
 /// A typed Batch status request built ONLY through `shamir-query-builder`,

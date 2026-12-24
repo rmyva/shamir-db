@@ -964,3 +964,14 @@ fn export_ops_are_admin_and_node_local() {
     assert!(cancel.is_write());
     assert_eq!(cancel.required_access("appdb"), None);
 }
+
+/// `Update` and `Delete` have a condition and answer from stored content.
+#[test]
+fn update_and_delete_additionally_require_read() {
+    for op in [typed_update(), typed_delete()] {
+        let extra = op.additional_required_access("mydb");
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].0, Action::Read);
+    }
+    assert!(typed_set().additional_required_access("mydb").is_empty());
+}

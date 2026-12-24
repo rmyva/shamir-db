@@ -13,7 +13,7 @@
 
 An alpha, single-node document database server written in Rust — MVCC transactions over a WAL, interned field names, authenticated transports, WASM user functions, and built-in full-text and vector search in one binary.
 
-> **Status: alpha preview — not recommended for production data.** The public API, wire protocol, and on-disk format will change incompatibly before the first stable release, and there is no in-place upgrade path. Backups can be taken from a running server or offline; restoring needs a stopped server.
+> **Status: alpha preview — not recommended for production data.** The public API, wire protocol, and on-disk format will change incompatibly before the first stable release, and there is no in-place upgrade path between pre-release versions (move data with logical export/import; `format-migrate` covers released format epochs only). Backups can be taken from a running server or offline; restoring needs a stopped server.
 
 The repository is currently source-first: it provides a Cargo workspace, a server binary, Rust client crates, a TypeScript client, protocol specifications, and development documentation. Published binaries and stable release guarantees are not available yet.
 

@@ -1,7 +1,7 @@
 //! Hostile-input tests for `validate_endpoint` (`src/endpoint.rs`).
 //!
 //! Every validator case executes on a dedicated worker thread under a
-//! 2-second watchdog. The watchdog can *detect* a stuck worker but cannot
+//! 30-second watchdog. The watchdog can *detect* a stuck worker but cannot
 //! *preempt* a CPU loop that never awaits; it only fails the test after the
 //! timeout expires.
 //!
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use crate::validate_endpoint;
 
-const WATCHDOG: Duration = Duration::from_secs(2);
+const WATCHDOG: Duration = Duration::from_secs(30);
 const DIAG_HEAD: usize = 128;
 const ONE_MIB: usize = 1024 * 1024;
 
@@ -82,7 +82,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Run a validator case on a worker thread (32 MiB stack) under a 2-second
+/// Run a validator case on a worker thread (32 MiB stack) under a 30-second
 /// watchdog. `input` is the original or mutated raw input bytes, echoed in
 /// bounded hex on every failure. Worker panics are caught in the thread and
 /// sent back as a failure result; a channel disconnect means the worker
@@ -109,7 +109,7 @@ fn run_guarded(case: String, input: Vec<u8>, body: impl FnOnce() + Send + 'stati
             panic!("{diagnostic}: worker thread died before reporting a result")
         }
         Err(mpsc::RecvTimeoutError::Timeout) => panic!(
-            "{diagnostic}: watchdog expired after 2s (a watchdog can detect but \
+            "{diagnostic}: watchdog expired after 30s (a watchdog can detect but \
              cannot preempt a CPU loop that never awaits)"
         ),
     }

@@ -103,6 +103,9 @@ pub mod instance_defaults {
     /// resumes from a specific `from_version`.
     pub const JOURNAL_BACKFILL_LIMIT: usize = 10_000;
 
+    /// Decoded journal pages the server holds for its subscriptions to share.
+    pub const JOURNAL_PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
     /// Number of commits between automatic interner checkpoint persists.
     ///
     /// After A5 the interner is no longer persisted synchronously on each
@@ -169,8 +172,16 @@ pub mod instance_defaults {
     /// any disk backend (one prefix scan + N `get`s), large enough that the
     /// background snapshot (a `file_dump` + chunk write) runs ~once per
     /// meaningful batch on a steady-write workload rather than continuously.
+    /// A large index raises it to `VECTOR_SNAPSHOT_DELTA_LIVE_PERCENT` of its
+    /// live vectors: a dump rewrites all of them, so a fixed step makes the
+    /// bytes written per insert grow with the index. The price is a longer
+    /// open after a crash, which replays up to that many chunks.
     /// `SHAMIR_VECTOR_SNAPSHOT_DELTA_THRESHOLD` overrides at startup.
     pub const VECTOR_SNAPSHOT_DELTA_THRESHOLD: u64 = 10_000;
+
+    /// Share of the live vectors, in percent, that the snapshot threshold
+    /// grows to once it exceeds `VECTOR_SNAPSHOT_DELTA_THRESHOLD`.
+    pub const VECTOR_SNAPSHOT_DELTA_LIVE_PERCENT: u64 = 5;
 
     /// V4.2 (#408) — tombstone ratio threshold above which HNSW compaction
     /// triggers. When `deleted_count / next_id >= ratio` AND `live_count >=
@@ -259,15 +270,24 @@ pub mod instance_defaults {
     /// default. Zero is refused: the consumer's `count < threshold` guard
     /// would be always false and snapshot on every commit.
     pub fn parse_vector_snapshot_delta_threshold(raw: Option<&str>) -> u64 {
+        parse_override(raw).unwrap_or(VECTOR_SNAPSHOT_DELTA_THRESHOLD)
+    }
+
+    fn parse_override(raw: Option<&str>) -> Option<u64> {
         raw.and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|v| *v > 0)
-            .unwrap_or(VECTOR_SNAPSHOT_DELTA_THRESHOLD)
     }
 
     /// Startup read of the snapshot-delta-threshold override; keeps the env
     /// name in one place so the doc claim and the read cannot diverge.
     pub fn vector_snapshot_delta_threshold() -> u64 {
-        parse_vector_snapshot_delta_threshold(
+        vector_snapshot_delta_override().unwrap_or(VECTOR_SNAPSHOT_DELTA_THRESHOLD)
+    }
+
+    /// The operator's threshold, when the variable holds a valid one: it is
+    /// used as given, whatever the size of the index.
+    pub fn vector_snapshot_delta_override() -> Option<u64> {
+        parse_override(
             std::env::var(VECTOR_SNAPSHOT_DELTA_THRESHOLD_ENV)
                 .ok()
                 .as_deref(),

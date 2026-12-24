@@ -1,4 +1,5 @@
 #[cfg(feature = "fjall")]
+use crate::wait_released::wait_released;
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "fjall")]
@@ -143,13 +144,8 @@ async fn boot_warns_once_for_unknown_repository_factory_and_keeps_other_reposito
 
 #[cfg(feature = "fjall")]
 async fn reinit_with_retry(path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(path.clone())).await {
-            Ok(db) => return db,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-        }
-    }
+    wait_released(&path).await;
     ShamirDb::init(SystemStoreConfig::Fjall(path))
         .await
-        .expect("system store still locked after retries")
+        .expect("reopen the system store")
 }

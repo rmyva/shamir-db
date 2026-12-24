@@ -12,6 +12,7 @@ mod seed;
 #[cfg(test)]
 mod tests;
 
+pub use access::DictionaryPass;
 #[cfg(test)]
 pub(crate) use catalog::group_tables_by_repo;
 pub(crate) use catalog::{database_name_case_duplicate, database_name_duplicate_refusal};

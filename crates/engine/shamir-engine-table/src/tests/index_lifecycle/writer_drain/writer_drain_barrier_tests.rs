@@ -60,3 +60,17 @@ async fn clone_shares_the_same_counter() {
         "clone must share the same Arc<AtomicUsize>"
     );
 }
+
+/// A drain that waits long parks: the paused clock only advances when no task
+/// is runnable, so a spinning drain would never see the writer leave.
+#[tokio::test(start_paused = true)]
+async fn a_long_drain_parks_instead_of_spinning() {
+    let b = WriterDrainBarrier::new();
+    let guard = b.enter_writer();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        drop(guard);
+    });
+    b.drain().await;
+    release.await.unwrap();
+}

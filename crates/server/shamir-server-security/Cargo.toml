@@ -15,14 +15,18 @@ doctest = false
 # audit appender's persistence-gate hook and flush fault from outside this
 # crate. Never enabled by a production build.
 test-hooks = []
+# Loom model of the byte budget: `build.rs` turns it into `cfg(loom)` here only.
+loom = ["dep:loom"]
 
 [dependencies]
+loom = { version = "0.7", optional = true }
 shamir-connect = { path = "../../net/shamir-connect", features = ["server", "client", "durable-fjall"] }
 shamir-collections = { path = "../../foundation/shamir-collections" }
 shamir-db = { path = "../../engine/shamir-db" }
 shamir-query-types = { path = "../../query/shamir-query-types" }
 shamir-types = { path = "../../foundation/shamir-types", default-features = false }
 shamir-tx = { path = "../../storage/shamir-tx" }
+shamir-private-dir = { path = "../../foundation/shamir-private-dir" }
 shamir-transport-tcp = { path = "../../net/shamir-transport-tcp" }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"

@@ -2,7 +2,9 @@ use shamir_collections::TFxMap;
 use shamir_tx::{CancelHandle, TxContext, WaitState};
 use std::sync::Arc;
 
+use super::changed_rows::ChangedRows;
 use super::interner;
+use super::row_locks::{lock_staged_rows, refuse_changed_rows};
 use super::unique_revalidation::revalidate_unique_under_uwl_guards;
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::TxError;
@@ -261,6 +263,18 @@ pub(in crate::tx) async fn pre_commit_prelock(
         }
     }
 
+    // Phase 2.52: the rows of the other tables. Held with the table
+    // locks until Phase 5c has written the index entries.
+    let row_guards = lock_staged_rows(
+        tx,
+        repo,
+        &unique_tokens,
+        cancel.or_else(|| tx.cancel_handle()),
+    )
+    .await?;
+    uwl_guards.extend(row_guards);
+    refuse_changed_rows(tx, repo).await?;
+
     // Phase 2.55 (#2196 leak fix): SECOND partial overlay merge, now that
     // Phase 2.5 holds every touched table's `unique_write_lock` / writer-
     // drain guard. Moved verbatim into `interner.rs`.
@@ -310,7 +324,8 @@ pub(in crate::tx) async fn pre_commit_prelock(
         "rederive_stale_value_ops_post_stage: starting, base_index_stage_gens.len()={}",
         tx.base_index_stage_gens.len()
     );
-    rederive_stale_value_ops_post_stage(tx, repo).await?;
+    let changed = ChangedRows::since_snapshot(tx, repo).await?;
+    rederive_stale_value_ops_post_stage(tx, repo, &changed).await?;
 
     // Phase 2.6: authoritative unique re-validation under per-table
     // unique_write_lock (held since Phase 2.5). The full rationale
@@ -355,7 +370,7 @@ pub(in crate::tx) async fn pre_commit_prelock(
     // staging) and sees an unchanged generation skips the per-record
     // re-derivation entirely. See `rederive_index2_ops_post_stage` for the
     // old-value resolution (insert-vs-update-vs-delete) mechanism.
-    rederive_index2_ops_post_stage(tx, repo).await?;
+    rederive_index2_ops_post_stage(tx, repo, &changed).await?;
 
     // F-48b test seam: parks strictly AFTER Phase 2.5's flag-check loop
     // (every table's `needs_write_barrier()` has been read and the writer

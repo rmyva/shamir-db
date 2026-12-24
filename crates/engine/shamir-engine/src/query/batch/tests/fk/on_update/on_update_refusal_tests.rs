@@ -16,6 +16,7 @@ use shamir_types::types::value::QueryValue;
 
 use super::support::{bind_fk_validator, insert_row, make_scope, read_first_field, FkTestResolver};
 use crate::db_instance::db_instance::DbInstance;
+use crate::query::batch::execute_batch_unchecked as execute_batch;
 use crate::query::batch::execute_in_open_tx_unchecked as execute_in_open_tx;
 use crate::query::batch::tests::executor::common::default_repo_scope;
 use crate::query::batch::{commit_interactive_tx, open_interactive_tx};
@@ -114,5 +115,67 @@ async fn a_non_finite_parent_value_stages_no_cascade() {
     assert_eq!(
         read_first_field(&resolver, "child", "parent_id").await,
         Some(QueryValue::Int(5))
+    );
+}
+
+/// A null key references nothing: giving the parent a key does not claim the
+/// children without a reference.
+#[tokio::test]
+async fn a_parent_that_gets_its_first_key_claims_no_children() {
+    let db = DbInstance::with_repos(vec![RepoConfig {
+        name: "default".to_string(),
+        factory: BoxRepoFactory::in_memory(),
+        tables: vec![TableConfig::new("parent"), TableConfig::new("child")],
+    }])
+    .await
+    .unwrap();
+    let registry = Arc::new(ValidatorRegistry::new());
+    bind_fk_validator(
+        &db,
+        &registry,
+        "child",
+        9392,
+        "child_fk_cascade_null_key",
+        "parent_id",
+        "parent",
+        "id",
+        FkAction::Cascade,
+        true,
+    );
+    let resolver = FkTestResolver {
+        db,
+        repo: "default".to_string(),
+        registry,
+    };
+    let (scope, _) = make_scope(&resolver, "parent", &["id", "name", "parent_id"]).await;
+    let parent = doc().set("name", "keyless").unwrap();
+    let parent = parent.set("id", QueryValue::Null).unwrap();
+    insert_row(&resolver, "ip", "parent", scope.as_ref(), parent).await;
+    let child = doc().set("parent_id", QueryValue::Null).unwrap();
+    insert_row(&resolver, "ic", "child", scope.as_ref(), child).await;
+
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch
+        .try_update(
+            "upd_parent",
+            write::update("parent")
+                .where_(filter::eq(scope.as_ref(), "name", "keyless").unwrap())
+                .set(doc().set("id", 7).unwrap())
+                .scoped(Rc::clone(&scope)),
+        )
+        .unwrap();
+    batch.scopes([default_repo_scope(&resolver.db).await]);
+    execute_batch(&batch.build(), &resolver, None, None, Actor::System, "test")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        read_first_field(&resolver, "parent", "id").await,
+        Some(QueryValue::Int(7))
+    );
+    assert_eq!(
+        read_first_field(&resolver, "child", "parent_id").await,
+        Some(QueryValue::Null)
     );
 }

@@ -8,6 +8,7 @@ use crate::repo::repo_types::BoxRepo;
 use crate::table::table_manager::table_token_for;
 use crate::table::{TableConfig, TableManager};
 use crate::tx::test_seams::TableInitHook;
+use shamir_index::base_index::write_barrier_flags::INDEX2_CREATE;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::{InMemoryRepo, InMemoryStore};
 use shamir_storage::types::Store;
@@ -199,4 +200,19 @@ async fn remove_empty_cell_preserves_foreign_mvcc() {
         .read_sync(&token, |_, mvcc| Arc::clone(mvcc))
         .expect("foreign registration must survive DROP");
     assert!(Arc::ptr_eq(&retained, &foreign));
+}
+
+#[tokio::test]
+async fn an_index_build_does_not_block_opening_another_table() {
+    let repo = make_repo();
+    repo.add_table_for_test(TableConfig::new("big"));
+    let big = repo.get_table("big").await.unwrap();
+    // What an index build holds for its whole run.
+    let building = big.begin_write_barrier(INDEX2_CREATE).await.unwrap();
+
+    timeout(Duration::from_secs(30), repo.get_table("orders"))
+        .await
+        .expect("opening another table waited for the index build")
+        .unwrap();
+    drop(building);
 }

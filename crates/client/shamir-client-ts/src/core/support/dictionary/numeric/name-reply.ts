@@ -16,6 +16,7 @@ import { StrictReader, type WireValue } from '../../wire-dict/primitives/reader.
 import { REQUEST_DEPTH_BUDGET } from '../../wire-dict/primitives/slice-depth.js';
 import { WireWriter } from '../../wire-dict/primitives/writer.js';
 import type { DictionaryCache } from '../dictionary-cache.js';
+import { setNamed } from '../field-map.js';
 import { planBatch, type AliasPlan, type BatchPlan, type PushPlan } from './request-plan.js';
 import { adminRecord, typedRecord } from './service-records.js';
 
@@ -113,7 +114,7 @@ export class ReplyNamer {
     for (const entry of entries) {
       const id = idOfKey(entry.key);
       const key = id === undefined ? String(entry.key) : await this.name(repo, id);
-      out[key] = await this.value(repo, entry.value);
+      setNamed(out, key, await this.value(repo, entry.value));
     }
     return out;
   }
@@ -177,7 +178,7 @@ export class ReplyNamer {
         const slot = Number(entry.key);
         const label = plan.labels?.get(slot);
         if (label === undefined) throw new ShamirDbError('decode', `reply carries the unknown output slot ${slot}`);
-        out[label] = await this.value(plan.repo, entry.value);
+        setNamed(out, label, await this.value(plan.repo, entry.value));
       }
       return out;
     }

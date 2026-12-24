@@ -39,16 +39,15 @@ async fn concurrent_pings_resolve_all() {
     let handle = common::spawn_ephemeral(&temp, &password).await;
     let addr = handle.first_tls_exporter_addr().expect("addr");
 
-    let client = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(password),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(password),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect");
@@ -80,16 +79,15 @@ async fn concurrent_executes_return_correct_results() {
     let handle = common::spawn_ephemeral(&temp, &password).await;
     let addr = handle.first_tls_exporter_addr().expect("addr");
 
-    let client = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(password),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(password),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect");
@@ -178,16 +176,15 @@ async fn lock_step_mode_still_works() {
     let handle = common::spawn_ephemeral(&temp, &password).await;
     let addr = handle.first_tls_exporter_addr().expect("addr");
 
-    let client = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(password),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(password),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect");
@@ -221,16 +218,15 @@ async fn reconnect_then_concurrent() {
     let addr = handle.first_tls_exporter_addr().expect("addr");
 
     // --- Phase 1: full SCRAM auth ---
-    let first = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(password),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let first = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(password),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("initial connect");
@@ -240,13 +236,7 @@ async fn reconnect_then_concurrent() {
 
     // --- Phase 2: reconnect, retire the first connection, 4 concurrent pings ---
     let reconnected = first
-        .reconnect(ReconnectOptions {
-            addr,
-            server_name: "localhost".to_string(),
-            connect_timeout: None,
-            handshake_timeout: None,
-            request_timeout: None,
-        })
+        .reconnect(ReconnectOptions::new(addr, "localhost".to_string()))
         .await
         .expect("reconnect");
     // Closing the retired connection must not end the session that moved on.

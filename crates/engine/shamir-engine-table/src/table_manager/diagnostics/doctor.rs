@@ -129,7 +129,9 @@ pub struct IndexHealth {
 
 impl IndexHealth {
     pub fn is_healthy(&self) -> bool {
-        self.expected_entries == self.actual_entries && self.state == IndexState::Ready
+        self.expected_entries == self.actual_entries
+            && self.state == IndexState::Ready
+            && self.message.is_none()
     }
 }
 
@@ -383,6 +385,14 @@ impl TableManager {
                 message,
             });
         }
+
+        self.check_index_pairs(
+            &mut regular_indexes,
+            &mut unique_indexes,
+            &mut sorted_indexes,
+            &mut index2_backends,
+        )
+        .await?;
 
         // R0-C (#1009): `by_id ↔ by_name ↔ persisted` consistency check for
         // the index2 registry. Cheap — cross-references the three
@@ -684,6 +694,8 @@ impl TableManager {
                 ),
             }
         }
+
+        self.reconcile_index2().await?;
 
         Ok(RepairReport {
             records_scanned: counter_after,

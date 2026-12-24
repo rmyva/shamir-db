@@ -5,8 +5,10 @@
 //! parent module (`observability/mod.rs`) re-exports the public names, so the
 //! public API paths are unchanged.
 
+mod boot_probe;
 mod handle;
 
+pub use boot_probe::BootProbe;
 pub use handle::{ObservabilityHandle, ObservabilityShutdownOutcome, OBS_TASK_JOIN_TIMEOUT};
 
 pub(super) use handle::CancelOnDrop;

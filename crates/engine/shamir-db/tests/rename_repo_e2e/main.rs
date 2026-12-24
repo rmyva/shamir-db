@@ -14,6 +14,8 @@
 
 #[path = "durability_override.rs"]
 mod durability_override;
+#[path = "../../src/wait_released.rs"]
+mod wait_released;
 
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
 use shamir_db::engine::repo::RepoConfig;

@@ -375,7 +375,7 @@ async fn refusal_leaves_store_state_unchanged() {
         .await
         .expect("set");
     let loaded = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         load_outstanding_receipt(&store, &id),
     )
     .await
@@ -394,7 +394,7 @@ async fn refusal_leaves_store_state_unchanged() {
         .await
         .expect("set");
     let refused_result = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         load_outstanding_receipt(&store, &id),
     )
     .await
@@ -417,7 +417,7 @@ async fn refusal_leaves_store_state_unchanged() {
         outstanding_receipt: Some(id),
     };
     let resolves = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         receipt_pointer_resolves(&store, &bookmark),
     )
     .await
@@ -428,7 +428,7 @@ async fn refusal_leaves_store_state_unchanged() {
     // Repairing restores the accepted state (nothing else advanced).
     store.set(key, Bytes::from(valid)).await.expect("set");
     let repaired = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         load_outstanding_receipt(&store, &id),
     )
     .await

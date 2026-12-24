@@ -9,7 +9,7 @@ pub use crate::repo::version_provider::repo_token;
 // no semantics changed.
 use crate::repo::DurabilityHandle;
 use crate::table::{TableCatalog, TableConfig, TableManager};
-use crate::tx::commit::core::repo_core::RepoCoreInit;
+use crate::tx::commit::core::repo_core::{LiveToken, RepoCoreInit};
 use crate::tx::commit::pipeline::admission::gate::CommitAdmissionGate;
 pub use crate::tx::drain::truncation_pin_guard::TruncationPinGuard;
 use crate::tx::{CommitTailBarrier, RepoCore, TxHorizon};
@@ -36,13 +36,13 @@ pub(crate) use crate::repo::journal::backend::durability_handle::ChangefeedHandl
 /// live ACL gate for authorization-enforced batch execution.
 pub struct RepoInstance {
     name: String,
-    /// D2 P1d-2b: repo liveness token. `Some(Arc<()>)` on every FOREGROUND
+    /// D2 P1d-2b: repo liveness token. `Some(Arc<LiveToken>)` on every FOREGROUND
     /// clone (the strong count == number of live foreground clones); `None`
     /// on the single BACKGROUND clone the drain task owns
     /// (`RepoCore::clone_for_background`) so the task does
-    /// NOT keep the repo alive. The drain loop holds a `Weak<()>` of this and
+    /// NOT keep the repo alive. The drain loop holds a `Weak` of this and
     /// exits when the strong count reaches zero.
-    live: Option<Arc<()>>,
+    live: Option<Arc<LiveToken>>,
     /// R2c1: the tx-layer aggregate of this repo's shared cells; every moved accessor reads through it.
     pub(crate) core: RepoCore,
     /// In-doubt rename entries indexed by both involved names.
@@ -133,6 +133,7 @@ impl RepoInstance {
             wal_retention_gate: Arc::new(RetentionGate::default()),
             marker_write_mutex: Arc::new(tokio::sync::Mutex::new(())),
             seed_hold_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            live_replicas: Arc::default(),
             write_domain: crate::repo::changelog_store::write_domain::RepoWriteDomain::new(
                 name.clone(),
             ),
@@ -145,7 +146,7 @@ impl RepoInstance {
             Arc::new(std::sync::OnceLock::new()),
             VisibilityWait::Strict,
         );
-        let live = Arc::new(());
+        let live = Arc::new(tokio::sync::watch::channel(()).0);
         let rename_fence = Arc::new(scc::HashMap::with_hasher(THasher::default()));
         let rename_fence_len = Arc::new(AtomicUsize::new(0));
         let core = RepoCore::from_shell(RepoCoreInit {

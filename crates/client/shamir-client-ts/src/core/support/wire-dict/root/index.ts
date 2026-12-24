@@ -1,5 +1,5 @@
 export { decodeDbRequest, encodeDbRequest, type DbRequestValue } from './request.js';
-export { decodeDbResponse, encodeDbResponse, type DbResponseValue } from './response.js';
+export { decodeDbResponse, decodeFutureFault, encodeDbResponse, type DbResponseValue } from './response.js';
 export {
   type RootName,
   type RootPayloadFieldTables,

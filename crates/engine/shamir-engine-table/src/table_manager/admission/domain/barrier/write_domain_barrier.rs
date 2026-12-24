@@ -25,11 +25,17 @@ use crate::{InternerManager, PersistRegistry, RecordCounter};
 use shamir_engine_repo::{RepoWriteDomain, RepoWritePermit};
 use shamir_index::base_index::index_manager::IndexManager;
 use shamir_index::base_index::sorted_index_manager::SortedIndexManager;
+use shamir_index::base_index::write_barrier_flags::{
+    INDEX2_CREATE, REGULAR_INDEX_CREATE, SORTED_INDEX_CREATE, UNIQUE_INDEX_CREATE,
+};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::Store;
 
 use super::TableManager;
 use super::WriteBarrierGuard;
+
+const INDEX_BUILD_BITS: u8 =
+    REGULAR_INDEX_CREATE | UNIQUE_INDEX_CREATE | SORTED_INDEX_CREATE | INDEX2_CREATE;
 
 impl TableManager {
     /// S5c-X — acquire per-REPOSITORY write admission. Lock order (BINDING):
@@ -57,7 +63,22 @@ impl TableManager {
         permit: &RepoWritePermit,
     ) -> (WriteBarrierGuard, tokio::sync::OwnedMutexGuard<()>) {
         self.write_domain.debug_check_permit(permit);
-        self.begin_write_barrier_admitted_impl(bit).await
+        let (guard, lock) = self.begin_write_barrier_admitted_impl(bit).await;
+        (self.lending(guard, bit, permit), lock)
+    }
+
+    /// An index build may take long and touches this table alone: other
+    /// tables of the repository stay openable meanwhile.
+    pub(crate) fn lending(
+        &self,
+        guard: WriteBarrierGuard,
+        bit: u8,
+        permit: &RepoWritePermit,
+    ) -> WriteBarrierGuard {
+        if bit & INDEX_BUILD_BITS == 0 {
+            return guard;
+        }
+        guard.retaining_loan(self.write_domain.lend_for_table(permit, &self.name))
     }
 
     pub(crate) async fn begin_write_barrier_admitted_impl(
@@ -152,6 +173,8 @@ impl TableManager {
         mvcc: Option<Arc<shamir_tx::MvccStore>>,
     ) -> DbResult<Self> {
         write_domain.debug_check_permit(permit);
+        // Recovery and rebuilds below may take long and touch this table alone.
+        let _loan = write_domain.lend_for_table(permit, &name);
         // The stored retention goes in first: nothing may purge under the default.
         if let Some(mvcc) = &mvcc {
             if let Some(policy) = retention_config::load(&info_store).await? {
@@ -240,6 +263,7 @@ impl TableManager {
             write_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             verify_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unique_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            row_commit_locks: Arc::default(),
             write_barrier_flags,
             // F-95 (#957) — fresh per-table admission mutex.
             ddl_admission: Arc::new(tokio::sync::Mutex::new(())),

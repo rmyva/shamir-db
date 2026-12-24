@@ -19,6 +19,7 @@ import {
   faultCodeClientAction,
   isRetryableCode,
   reconcileReceipts,
+  type BatchResponse,
   type CursorStream,
   type Subscription,
   type SubscriptionPush,
@@ -192,6 +193,61 @@ export async function checkParity(client: ShamirClient): Promise<void> {
     console.log(error.retryable);
   }
   console.log(stream, push, outcome, tag, transcript);
+}
+
+// Results are typed: each line fails to compile where one is `object` or
+// `unknown`. Type-level only, never called.
+export async function checkResults(client: ShamirClient): Promise<void> {
+  const reply: BatchResponse = await client.execute('db', {});
+  const ids: (string | undefined)[] = reply.results.r.records.map((row) => row._id);
+  const status: 'committed' | 'aborted' | 'indeterminate' | undefined = reply.transaction?.status;
+  const touched: BatchResponse = await client.executeWithTouch('db', {});
+
+  const tx = await client.txBegin('db', 'main');
+  const pending: BatchResponse = await client.txExecute('db', tx.tx_handle, {});
+  const commit = await client.txCommit('db', tx.tx_handle);
+  const version: number | bigint | undefined = commit.commit_version;
+  await client.waitForVisibility('db', 'main', commit.commit_version ?? 0, { mode: 'strict' });
+  const visible: 'visible' | 'pending' = commit.visibility.state;
+
+  const rest = await client.openRestSession('localhost:8443');
+  const restReply: BatchResponse = await rest.execute('db', {});
+  const restKind: string = (await rest.request({ op: 'ping' })).kind;
+
+  const page = await client.createCursor('db', {}, 10);
+  const more: boolean = (await client.fetchNext(page.cursor_id)).has_more;
+  const rows: number = page.page.records.length;
+  await client.cancelCursor(page.cursor_id);
+
+  const subscription = await client.subscribe('db', {});
+  const push = await subscription.next();
+  const changed: 'put' | 'delete' | undefined = push.done ? undefined : push.value.data?.op;
+
+  const database = client.db('db');
+  const found: (string | undefined)[] = (await database.rows({})).map((row) => row._id);
+  const ran: number = (await database.run({})).records.length;
+
+  const { response, receipts } = await client.executeWithReceipts('db', {});
+  const aliases: string[] = Object.keys(response.results);
+  const settled: bigint | undefined = receipts[0].transaction.commit_version;
+
+  const operator = await client.operatorStatus();
+  const serverVersion: string = operator.server_version;
+  const ddl = await client.getDdlOpStatus('db', 'main', 'items', 'op');
+  const opId: string | undefined = ddl?.op_id;
+  const activity = await client.listActivity('db', { scope: 'own', kind: 'all' });
+  const users: string[] = activity.rows.map((row) => row.user);
+  const shapes: number = (await client.listShapeStats('db', { repo: 'main' })).tracked;
+  const backupStage: string = (await client.backupStatus('db')).progress.stage;
+
+  const listed = await client.listAuthKeys();
+  const labels: string[] = listed.keys.map((key) => key.label);
+  const added = await client.addAuthKey('c', Buffer.alloc(32), Buffer.alloc(64));
+  await client.revokeAuthKey(added.kid);
+
+  console.log(ids, status, touched, pending, version, visible, restReply, restKind, more, rows);
+  console.log(changed, found, ran, aliases, settled, serverVersion, opId, users, shapes);
+  console.log(backupStage, labels);
 }
 
 void check();

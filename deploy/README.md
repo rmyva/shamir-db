@@ -9,23 +9,23 @@ This directory packages reference deployment artefacts for `shamir-server`
 |------|------------|
 | `shamir-db.service` | systemd unit. Drop into `/etc/systemd/system/` and `systemctl enable --now shamir-db` |
 | `Dockerfile` | Multi-stage Docker image (Rust 1.95 bookworm builder → debian:bookworm-slim runtime, ~80 MB) |
-| `server.example.ktav` | Base reference config (all fields shown), sized for a 2–4 GiB container (≈3 GiB budget): Argon2 128 MiB × 6, 1000 conns, 64 MiB result cap |
+| `server.example.ktav` | Base reference config (the common keys), sized for a 2–4 GiB container (≈3 GiB budget): Argon2 128 MiB × 6, 1000 conns, 64 MiB result cap |
 | `server.small.example.ktav` | Resource profile for a 1–2 GiB container (≈1.5 GiB budget): Argon2 64 MiB × 6, 500 conns, 32 MiB result cap |
 | `server.medium.example.ktav` | Resource profile for a 4–8 GiB container (≈6 GiB budget): Argon2 128 MiB × 12, 2000 conns, 64 MiB result cap |
-| `server.large.example.ktav` | Resource profile for a ≥32 GiB host: Argon2 128 MiB × 64, 10 000 conns, 1 GiB result cap (opt-in) |
+| `server.large.example.ktav` | Resource profile for a ≥32 GiB host: Argon2 128 MiB × 64, 10 000 conns, 100 MiB result cap (opt-in) |
 
 ## Resource profiles
 
 Pick a profile by your container/host RAM budget (`server.example.ktav`
-is the every-field-shown base, conservatively sized for a typical 2–4 GiB
-host — use it directly or trim it when you want to see every knob):
+is the base with the common keys, conservatively sized for a typical 2–4 GiB
+host — use it directly or trim it):
 
 | Profile | Target RAM | When to pick |
 |---------|-----------|--------------|
 | `server.small.example.ktav` | 1–2 GiB (sized for ~1.5 GiB) | Single-tenant / dev / small VPS. Approximate base Argon2 matrix memory ≈ 384 MiB before overhead. |
 | `server.medium.example.ktav` | 4–8 GiB (sized for ~6 GiB) | Small-to-medium production. Approximate base Argon2 matrix memory ≈ 1.5 GiB before overhead. |
-| `server.example.ktav` | 2–4 GiB (sized for ~3 GiB) | General-purpose safe default AND every-field-shown reference — copy & trim. Approximate base Argon2 matrix memory ≈ 768 MiB before overhead. |
-| `server.large.example.ktav` | ≥32 GiB | High-capacity opt-in: 10 000 conns, 1 GiB results. Approximate base Argon2 matrix memory ≈ 8 GiB before overhead. |
+| `server.example.ktav` | 2–4 GiB (sized for ~3 GiB) | General-purpose safe default and reference of the common keys — copy & trim. Approximate base Argon2 matrix memory ≈ 768 MiB before overhead. |
+| `server.large.example.ktav` | ≥32 GiB | High-capacity opt-in: 10 000 conns, 100 MiB results. Approximate base Argon2 matrix memory ≈ 8 GiB before overhead. |
 
 Base Argon2 matrix memory estimate before implementation overhead: `argon2_concurrent_max × kdf_defaults.memory_kb` KiB. Reserve additional memory for implementation overhead, other process memory, admitted tasks waiting for permits (including passwords and task state), waiter thread stacks, bootstrap and bootstrap-token rotation, follower outbound SCRAM, and SQL `argon2id`. The estimates vary with configured KDF parameters and are not an exact process-memory ceiling.
 
@@ -68,8 +68,13 @@ the record on the **first successful SCRAM login** for the bootstrap
 username, or via a **24h TTL** boot-time sweep for any token nobody ever
 used — whichever comes first. Manual deletion right after reading the
 token and logging in remains a safe, optional immediate step; it is no
-longer the primary cleanup mechanism. After logging in, have an admin
-pre-create operator users via `CreateScramUser`.
+longer the primary cleanup mechanism.
+
+The token works for one login. In **that same session** set the account's
+password (a normal password change with the token as the old password) or
+enroll a key: after you log out the token no longer works. Then pre-create
+operator users via `CreateScramUser`. If the token is lost, stop the server and
+run `shamir-server --config /etc/shamir/server.ktav recover-superuser --user admin`.
 
 ## Quick start (Docker)
 
@@ -77,37 +82,75 @@ pre-create operator users via `CreateScramUser`.
 docker build -f deploy/Dockerfile -t shamir-db:dev .
 
 docker run -d --name shamir-db \
+  --stop-timeout 60 \
   -v shamir-data:/var/lib/shamir-db \
   -v $(pwd)/deploy/server.example.ktav:/etc/shamir/server.ktav:ro \
   -p 7331:7331 \
   -p 7332:7332 \
   -p 7333:7333 \
-  -p 9090:9090 \
   --memory 4g --cpus 2 \
   shamir-db:dev
 
 docker exec shamir-db cat /var/lib/shamir-db/bootstrap_token.txt
 ```
 
+The server drains for up to 30 seconds on stop, more than Docker's default 10,
+hence `--stop-timeout 60` (Kubernetes: `terminationGracePeriodSeconds: 60`).
+
+The example config serves metrics and probes on `127.0.0.1:9090`, reachable only
+inside the container (the image's health check works). To scrape or probe from
+outside, set `observability: { addr: 0.0.0.0:9090, allow_public_metrics: true }`
+(on separate lines) and publish the port. `/metrics` then needs protection by a
+network policy or an authenticating proxy.
+
+Clients behind one proxy, load balancer, NAT or the Docker bridge arrive from one
+address and share `security.connection.max_active_connections_per_ip`; raise it
+or set 0.
+
 ## Backup
 
-```bash
-# Stop-and-copy is the supported path. Fjall is journal-based, so a copy
-# that races an in-flight append loses only the torn tail batch on next
-# open (RecoveryMode::TolerateCorruptTail truncates back to the last
-# fully-checksummed batch) — earlier committed batches stay intact — but
-# stop-and-copy is the strongest guarantee.
-sudo systemctl stop shamir-db
-shamir-server --config /etc/shamir/server.ktav backup --to /backups/
-sudo systemctl start shamir-db
+The server copies itself while it runs. Create a private directory outside
+`data_dir`, owned by the service account, and add a `backup` block to
+`server.ktav`:
 
-# Cron daily — BEST-EFFORT LIVE SNAPSHOT (no service stop): recovers, on
-# next open, to the last complete journal batch; for a guaranteed-
-# consistent snapshot, stop the service first (see the block above).
-0 3 * * * /usr/local/bin/shamir-server --config /etc/shamir/server.ktav backup --to /backups/
+```ktav
+backup: {
+    destination: /backups/shamir
+    interval: 24h
+    retention: {
+        keep_last: 7
+    }
+}
 ```
 
-Restore = stop service → `cp -r /backups/<timestamp>/* /var/lib/shamir-db/` → start.
+The sandbox of `shamir-db.service` has to let the service write there:
+`sudo systemctl edit shamir-db`, then
+
+```ini
+[Service]
+ReadWritePaths=/backups/shamir
+```
+
+Do not schedule `shamir-server backup --to` with cron: it is the offline
+command and refuses a data directory that a running server holds. Use it for
+a copy of a stopped server, under the account of the service:
+
+```bash
+sudo systemctl stop shamir-db
+sudo -u shamir shamir-server --config /etc/shamir/server.ktav backup --to /backups/shamir
+sudo systemctl start shamir-db
+```
+
+Restore with the server stopped. `restore` checks the copy before it uses it;
+do not copy the files over an existing data directory by hand:
+
+```bash
+sudo systemctl stop shamir-db
+sudo -u shamir shamir-server --config /etc/shamir/server.ktav restore --from /backups/shamir/<YYYYMMDD_HHMMSS>
+sudo systemctl start shamir-db
+```
+
+Details, monitoring and checks of a copy: `docs/guide-docs/guide/07-operations.md`.
 
 ## Monitoring assets
 

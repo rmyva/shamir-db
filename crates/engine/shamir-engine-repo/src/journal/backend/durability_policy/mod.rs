@@ -48,7 +48,10 @@ pub use durability_policy::RecoverabilityCoverage;
 pub use durability_policy::{
     checkpoint_allocation_floor_for, install_empty_coverage, read_replication_page,
 };
-pub use durability_policy::{DurabilityPolicy, DEFAULT_WAL_RETENTION_MAX_BYTES};
+pub use durability_policy::{
+    DurabilityPolicy, DEFAULT_CHANGELOG_RETENTION_MAX_AGE_SECS,
+    DEFAULT_CHANGELOG_RETENTION_MAX_BYTES, DEFAULT_WAL_RETENTION_MAX_BYTES,
+};
 pub(crate) use replication_bound::replication_bound_observed;
 pub use replication_bound::{replication_bound, REPLICATION_BOUND_WAIT};
 pub use resolve::resolve;

@@ -626,7 +626,7 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const attempt = runHandshake(makeFakePlatform(), framer, USERNAME, PASSWORD);
     socket.simulateClose();
     await expect(attempt).rejects.toBeInstanceOf(HandshakeVersionMismatchError);
-    await expect(attempt).rejects.toThrow('at most 16 sessions per account');
+    await expect(attempt).rejects.toThrow('login refused before the challenge');
     expect(readAuthInit(socket).version).toBe(2);
     expect(socket.sent).toHaveLength(1);
   });

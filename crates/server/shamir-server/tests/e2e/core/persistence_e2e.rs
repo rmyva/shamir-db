@@ -487,16 +487,15 @@ async fn data_written_via_wire_survives_restart() {
         }
         guard.mark("boot #1 table created");
 
-        let dict_client = shamir_client::Client::connect(shamir_client::ConnectOptions {
-            addr,
-            server_name: "localhost".to_string(),
-            username: "admin".to_string(),
-            password: Zeroizing::new(password.to_vec()),
-            accept_new_host: true,
-            trusted_pin: None,
-            connect_timeout: None,
-            handshake_timeout: None,
-            request_timeout: None,
+        let dict_client = shamir_client::Client::connect({
+            let mut new_options = shamir_client::ConnectOptions::new(
+                addr,
+                "localhost".to_string(),
+                "admin".to_string(),
+                Zeroizing::new(password.to_vec()),
+            );
+            new_options.accept_new_host = true;
+            new_options
         })
         .await
         .expect("dictionary client connect");
@@ -558,16 +557,15 @@ async fn data_written_via_wire_survives_restart() {
 
     let (mut r, mut w, sid) = login(addr, password, &guard).await;
     guard.mark("boot #2 authenticated");
-    let dict_client = shamir_client::Client::connect(shamir_client::ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(password.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let dict_client = shamir_client::Client::connect({
+        let mut new_options = shamir_client::ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(password.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("post-restart dictionary client connect");

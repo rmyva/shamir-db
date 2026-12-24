@@ -6,6 +6,7 @@ use crate::access::{permits, AccessError, Action, Actor, Mode, ResourceMeta, Res
 use crate::{DbError, DbResult};
 
 use super::super::super::ShamirDb;
+use super::super::db_gateway::InvokeFailure;
 
 pub(super) const ARTIFACT_ID_FIELD: &str = "artifact_id";
 
@@ -108,5 +109,56 @@ impl ShamirDb {
             }
             .to_string(),
         ))
+    }
+}
+
+/// Catalogue field: identity of the database a function was written for.
+pub(super) const HOME_DB_FIELD: &str = "home_db";
+
+impl ShamirDb {
+    /// `folder/name` is created inside `folder`: the folder must allow it.
+    pub(super) async fn authorize_function_folder_create(
+        &self,
+        actor: &Actor,
+        name: &str,
+    ) -> DbResult<()> {
+        let mut segments: Vec<String> = name.split('/').map(str::to_string).collect();
+        segments.pop();
+        if segments.is_empty() {
+            return Ok(());
+        }
+        let folder = ResourcePath::FunctionFolder { path: segments };
+        self.authorize_access(actor, &folder, Action::Create)
+            .await
+            .map_err(|e| DbError::Function(e.to_string()))
+    }
+
+    /// A function that runs as its owner (definer, setuid) runs only in the
+    /// database it was written for. A row without one predates the binding,
+    /// or was created through the embedded API.
+    pub(super) fn refuse_foreign_database(
+        &self,
+        name: &str,
+        record: Option<&QueryValue>,
+        db_name: Option<&str>,
+    ) -> Result<(), InvokeFailure> {
+        let home = record
+            .and_then(|record| record.get(HOME_DB_FIELD))
+            .and_then(QueryValue::as_str);
+        let (Some(home), Some(db_name)) = (home, db_name) else {
+            return Ok(());
+        };
+        let here = self
+            .database_identity_for_fence(db_name)
+            .map(|identity| identity.to_string());
+        if here.as_deref() == Some(home) {
+            return Ok(());
+        }
+        Err(InvokeFailure::Refused {
+            code: "access_denied".to_string(),
+            error: DbError::Function(format!(
+                "access denied: function '{name}' runs only in the database it was written for"
+            )),
+        })
     }
 }

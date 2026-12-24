@@ -8,6 +8,7 @@ import { waitFor, type FakeClientSession } from '../../../../__tests__/connectio
 import { numericErrorEnvelope } from '../../../support/wire-dict/__tests__/numeric-envelope.js';
 import {
   ConnectionLostError,
+  LoginRefusedError,
   ShamirAbortError,
   ShamirServerError,
   ShamirTimeoutError,
@@ -342,5 +343,12 @@ describe('the batch debug name', () => {
     void s.client.execute('app', Batch.create().name('report').add('r', Query.from('items')).build())
       .catch(() => undefined);
     expect(soleOp(await request(s))['variant']).toBe('from');
+  });
+});
+
+describe('a refused login', () => {
+  it('is retryable only before the challenge', () => {
+    expect(new LoginRefusedError('before the challenge').retryable).toBe(true);
+    expect(new LoginRefusedError('after the proof').retryable).toBe(false);
   });
 });

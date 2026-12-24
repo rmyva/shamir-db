@@ -107,7 +107,8 @@ impl TableManager {
             ctx,
             self.name(),
             &mut corrupt,
-        )?;
+        )
+        .await?;
         let records_returned = result_qv.len() as u64;
         let ids: Vec<RecordId> = matched.iter().map(|(id, _)| *id).collect();
         let result: Vec<QueryRecord> = crate::read::numeric_row::records_from_qvs(
@@ -280,7 +281,8 @@ impl TableManager {
             ctx,
             self.name(),
             &mut corrupt,
-        )?;
+        )
+        .await?;
 
         let records_scanned = matched.len() as u64;
         // Row accounting is single-point at the get_many_bytes fetch above;

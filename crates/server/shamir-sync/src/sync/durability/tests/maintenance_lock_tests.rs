@@ -114,3 +114,22 @@ fn a_backup_refuses_a_lock_that_is_a_link() {
     assert!(crate::backup::backup(&source, &dir.path().join("out")).is_err());
     assert!(!dir.path().join("out").exists());
 }
+
+#[test]
+fn a_stop_that_was_not_clean_is_told_to_the_next_server() {
+    let dir = TempDir::new().unwrap();
+    let mut server = maintenance_lock::acquire(dir.path()).unwrap();
+    assert!(!maintenance_lock::mark_running(&mut server));
+    drop(server);
+
+    // An offline command in between does not hide it.
+    drop(maintenance_lock::acquire(dir.path()).unwrap());
+
+    let mut server = maintenance_lock::acquire(dir.path()).unwrap();
+    assert!(maintenance_lock::mark_running(&mut server));
+    maintenance_lock::mark_stopped(&mut server);
+    drop(server);
+
+    let mut server = maintenance_lock::acquire(dir.path()).unwrap();
+    assert!(!maintenance_lock::mark_running(&mut server));
+}

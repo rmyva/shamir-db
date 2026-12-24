@@ -170,13 +170,21 @@ impl ShamirDb {
             message: format!("Database '{}' not found", db_name),
             code: None,
         })?;
-        let repo = db
-            .get_repo(repo_name)
-            .ok_or_else(|| BatchError::QueryError {
-                alias: String::new(),
-                message: format!("Repository '{}' not found", repo_name),
-                code: None,
-            })?;
+        // A repository closed to the actor answers as an absent one, and no
+        // snapshot of it is pinned.
+        let store = ResourcePath::store(db_name, repo_name);
+        let open = self
+            .authorize_access(&actor, &store, Action::Execute)
+            .await
+            .is_ok();
+        let repo =
+            db.get_repo(repo_name)
+                .filter(|_| open)
+                .ok_or_else(|| BatchError::QueryError {
+                    alias: String::new(),
+                    message: format!("Repository '{}' not found", repo_name),
+                    code: None,
+                })?;
         let iso = match isolation {
             "snapshot" => crate::engine::tx::IsolationLevel::Snapshot,
             "serializable" => crate::engine::tx::IsolationLevel::Serializable,
@@ -378,6 +386,7 @@ impl ShamirDb {
             shamir: self.clone(),
             db_name: db_name.to_string(),
             pinned,
+            policy: auth.policy().clone(),
         };
         on_heap(|| execute_in_open_tx(auth, &resolver, Some(&admin), Some(&invoker), tx)).await
     }
@@ -441,6 +450,22 @@ impl ShamirDb {
             .await
     }
 
+    /// What COMMIT needs: `Read` on the database, as BEGIN did, and every
+    /// right a batch of the transaction needed, checked as they are now.
+    pub async fn authorize_tx_commit(
+        &self,
+        actor: &Actor,
+        db_name: &str,
+        staged: &[(Action, ResourcePath)],
+    ) -> Result<(), crate::access::AccessError> {
+        self.authorize_access(actor, &ResourcePath::database(db_name), Action::Read)
+            .await?;
+        for (action, path) in staged {
+            self.authorize_access(actor, path, *action).await?;
+        }
+        Ok(())
+    }
+
     async fn tx_commit_resolved(
         &self,
         actor: Actor,
@@ -467,20 +492,13 @@ impl ShamirDb {
                 message: format!("Repository '{}' not found", repo_name),
                 code: None,
             })?;
-        // `TxBegin` authorizes Read on the database node, `TxCommit` Write: a
-        // session whose database ACL narrowed while the transaction was parked
+        // A session whose rights narrowed while the transaction was parked
         // lands here with staged record locks still held. Release them the way
         // the pipeline's own abort arms do (`acknowledgement/tail.rs`). The
         // guard also covers a caller dropping the authorization.
         let locks = TxLockGuard::new(&mut tx, repo.core());
         if let Err(e) = self
-            .authorize_access(
-                &actor,
-                &ResourcePath::Database {
-                    db: db_name.to_string(),
-                },
-                Action::Write,
-            )
+            .authorize_tx_commit(&actor, db_name, &locks.staged_access)
             .await
         {
             locks.release().await;
@@ -498,7 +516,7 @@ impl ShamirDb {
     }
 
     /// Commits a context taken out of a parked transaction. The repository is resolved BY NAME,
-    /// exactly like the unbound facade: the caller authorized Database:Write for THIS name and the
+    /// exactly like the unbound facade: the caller ran [`Self::authorize_tx_commit`] for THIS name and the
     /// commit event carries this name. When `bound` (the repository resolved when the transaction
     /// was parked) is given, the name must still resolve to that SAME repository: a name that no
     /// longer resolves, or that now resolves to a different repository, is refused with a typed

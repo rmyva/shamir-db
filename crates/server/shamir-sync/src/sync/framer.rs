@@ -49,6 +49,7 @@ use shamir_transport_tcp::framing::{
 use shamir_transport_ws::framing::{
     ws_send_sink, ws_send_sink_prereserved, WsFrameError, MAX_WS_FRAME_SIZE,
 };
+use shamir_transport_ws::PreAuthGate;
 use std::future::Future;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
@@ -511,6 +512,7 @@ where
 pub struct WsFramer<S> {
     ws: WebSocketStream<S>,
     heartbeat: shamir_transport_ws::HeartbeatState,
+    pre_auth: Option<PreAuthGate>,
 }
 
 impl<S> WsFramer<S>
@@ -524,6 +526,16 @@ where
         Self {
             ws,
             heartbeat: Default::default(),
+            pre_auth: None,
+        }
+    }
+
+    /// Like [`Self::new`], for a transport bounded until the login. `split`
+    /// starts the request loop of an authenticated peer and lifts the bound.
+    pub fn with_pre_auth_gate(ws: WebSocketStream<S>, gate: PreAuthGate) -> Self {
+        Self {
+            pre_auth: Some(gate),
+            ..Self::new(ws)
         }
     }
 }
@@ -587,6 +599,9 @@ where
         self.close_with(1000, close_reason(1000)).await;
     }
     fn split(self) -> (Self::Reader, Self::Writer) {
+        if let Some(gate) = &self.pre_auth {
+            gate.lift();
+        }
         let (w, r) = self.ws.split();
         (
             WsFrameReader(r, self.heartbeat.clone()),

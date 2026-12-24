@@ -4,12 +4,15 @@
 //! equality / In / And index scans, sorted-index range planning, and the
 //! ORDER BY + LIMIT K fast-path eligibility check.
 
+use crate::read::execution::eq_index::{EqIndex, EqIndexKind};
 use crate::table_manager::TableManager;
 use shamir_engine_query::query::filter::Filter;
 use shamir_engine_query::query::filter::{filter_value_to_inner, FilterValue};
 use shamir_engine_query::query::read::{exec, ReadQuery};
 use shamir_index::backend::{FtsMode, IndexQuery};
 use shamir_index::base_index::index_definition::PlannedIndex;
+use shamir_index::expr::IndexExpr;
+use shamir_index::kind::IndexKind;
 use shamir_index::vector::SearchOpts;
 use shamir_query_types::read::{FieldTarget, NullsOrder, OrderByItem, OrderDirection};
 use shamir_query_types::write::DVal;
@@ -18,6 +21,7 @@ use shamir_types::core::interner::Interner;
 use shamir_types::core::sort_codec;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
+use std::cmp::Ordering;
 
 /// The record-source `IdPath` of a filter leaf's field target, as raw ids.
 /// Output-slot and record-identity targets have no storage path and yield
@@ -29,13 +33,32 @@ fn target_source_ids(field: &FieldTarget) -> Option<Vec<u64>> {
     }
 }
 
-/// The integer above `i64::MAX` a string literal also stands for: a filter
-/// carries one as text, and a record stores it as a number.
+/// Whether a functional index of `kind` holds the results of `expr_op` applied
+/// to the field at `path`.
+fn computes(kind: &IndexKind, expr_op: &str, path: &[u64]) -> bool {
+    let IndexKind::Functional(config) = kind else {
+        return false;
+    };
+    let (name, inner) = match &config.expr {
+        IndexExpr::Lower(inner) => ("lower", inner),
+        IndexExpr::Upper(inner) => ("upper", inner),
+        IndexExpr::Trim(inner) => ("trim", inner),
+        IndexExpr::Length(inner) => ("length", inner),
+        IndexExpr::Scalar { name, inner } => (name.as_str(), inner),
+        _ => return false,
+    };
+    name == expr_op && matches!(&**inner, IndexExpr::Field(field) if field.as_slice() == path)
+}
+
+/// The big integer a string literal also stands for: a filter carries one as
+/// text, and a record stores it as a number. Parsed as the row-by-row
+/// comparison parses it.
 fn large_integer(literal: &str) -> Option<InnerValue> {
-    match QueryValue::from(literal.parse::<u64>().ok()?) {
-        QueryValue::Big(big) => Some(InnerValue::Big(big)),
-        _ => None,
+    if literal.contains('_') {
+        return None;
     }
+    let number = InnerValue::Big(literal.parse().ok()?);
+    matches!(&number, InnerValue::Big(n) if i64::try_from(n).is_err()).then_some(number)
 }
 
 /// One lookup set per stored form an equality with `value` matches.
@@ -160,15 +183,21 @@ impl TableManager {
                 Ok(Some(result.into()))
             }
             Filter::Computed {
-                field, cmp, value, ..
-            } if cmp == "eq" => {
+                expr_op,
+                field,
+                cmp,
+                value,
+                expr_args,
+            } if cmp == "eq" && expr_args.as_ref().is_none_or(|args| args.is_empty()) => {
                 let Some(interned) = target_source_ids(field) else {
                     return Ok(None);
                 };
                 // P0-3a (#1038): if the functional backend is being dropped, fall back to None
                 // (caller will try other index types or full scan).
                 let lease = match registry
-                    .lease_by_field_and_kind(&interned, "functional")
+                    .lease_matching(&interned, "functional", |kind| {
+                        computes(kind, expr_op, &interned)
+                    })
                     .await
                 {
                     Err(DbError::IndexDrainInProgress(_)) => return Ok(None),
@@ -180,6 +209,10 @@ impl TableManager {
                 let Some(resolved) = filter_value_to_inner(value) else {
                     return Ok(None);
                 };
+                // The index stores a missing field as null; a scan does not match it.
+                if matches!(resolved, InnerValue::Null) {
+                    return Ok(None);
+                }
                 let canonical =
                     shamir_index::functional_backend::FunctionalBackend::hash_value(&resolved);
                 let result = backend
@@ -203,25 +236,20 @@ impl TableManager {
         &self,
         filter: &Filter,
         interner: &Interner,
-    ) -> Option<(PlannedIndex, Vec<Vec<InnerValue>>, Option<Filter>)> {
-        let idx_mgr = self.index_manager_ref();
-        if !idx_mgr.has_indexes() {
-            return None;
-        }
-
+    ) -> Option<(EqIndex, Vec<Vec<InnerValue>>, Option<Filter>)> {
         match filter {
             // Simple Eq: one lookup
             Filter::Eq { field, value } | Filter::FieldEq { field, value } => {
                 let sets = equality_lookups(value)?;
                 let field_path = target_source_ids(field)?;
-                let idx = self.plan_single_field_index(&field_path)?;
+                let idx = self.plan_equality_index(&field_path)?;
                 Some((idx, sets, None))
             }
 
             // In: multiple lookups, union results
             Filter::In { field, values } => {
                 let field_path = target_source_ids(field)?;
-                let idx = self.plan_single_field_index(&field_path)?;
+                let idx = self.plan_equality_index(&field_path)?;
 
                 let mut sets = Vec::with_capacity(values.len());
                 for v in values {
@@ -240,7 +268,7 @@ impl TableManager {
         }
     }
 
-    /// Find a single-field index whose path matches `field_path`.
+    /// Find a hash or unique index on the single field `field_path`.
     ///
     /// F-72 (#899, P0): uses `iter_indexes_ready` (state-filtered), NOT the
     /// raw `iter_indexes` — a `Building` definition (CREATE INDEX backfill
@@ -249,8 +277,8 @@ impl TableManager {
     /// silently miss rows. See `IndexManager::create_index_from_records`'s
     /// doc for the full register/backfill/flip sequence this gates.
     pub fn find_single_field_index(&self, field_path: &[u64]) -> Option<u64> {
-        self.plan_single_field_index(field_path)
-            .map(|index| index.name_interned)
+        self.plan_keyed_index(&[field_path])
+            .map(|(index, _)| index.name_interned())
     }
 
     /// [`find_single_field_index`](Self::find_single_field_index) for a
@@ -268,7 +296,7 @@ impl TableManager {
         &self,
         filters: &[Filter],
         _interner: &Interner,
-    ) -> Option<(PlannedIndex, Vec<Vec<InnerValue>>, Option<Filter>)> {
+    ) -> Option<(EqIndex, Vec<Vec<InnerValue>>, Option<Filter>)> {
         // Collect indexable conditions: (filter_index, field_path, lookup_sets)
         // Eq -> 1 set, In -> N sets
         struct IndexableItem {
@@ -320,50 +348,51 @@ impl TableManager {
             return None;
         }
 
-        let idx_mgr = self.index_manager_ref();
-
-        // F-72 (#899, P0): both loops below use `iter_indexes_ready` (state-
-        // filtered) — see `find_single_field_index`'s doc for why a
-        // `Building` definition must stay invisible to this planner path.
-        // Try composite indexes first (Eq-only, each path covered by exactly one Eq)
-        for def in idx_mgr.iter_indexes_ready() {
-            if def.paths.len() > 1 {
-                let mut lookup_values = Vec::with_capacity(def.paths.len());
-                let mut consumed = Vec::new();
-                let mut all_matched = true;
-
-                for idx_path in &def.paths {
-                    if let Some(item) = items
-                        .iter()
-                        .find(|it| it.field_path == idx_path.path && it.lookup_sets.len() == 1)
-                    {
-                        lookup_values.push(item.lookup_sets[0][0].clone());
-                        consumed.push(item.filter_idx);
-                    } else {
-                        all_matched = false;
-                        break;
-                    }
-                }
-
-                if all_matched {
-                    let residual = Self::build_residual(filters, &consumed);
-                    return Some((def.planned(), vec![lookup_values], residual));
-                }
-            }
+        // Composite indexes first (Eq-only, each path covered by exactly one
+        // Eq). `plan_keyed_index` and the sorted lookup see ready ones only.
+        let singles: Vec<&IndexableItem> = items
+            .iter()
+            .filter(|item| item.lookup_sets.len() == 1)
+            .collect();
+        let manager = self.index_manager_ref();
+        let composites = manager
+            .iter_indexes_ready()
+            .chain(
+                manager
+                    .iter_unique_indexes()
+                    .filter(|def| def.state == shamir_index::IndexState::Ready),
+            )
+            .filter(|def| def.paths.len() > 1);
+        for def in composites {
+            let covering: Option<Vec<&&IndexableItem>> = def
+                .paths
+                .iter()
+                .map(|path| singles.iter().find(|it| it.field_path == path.path))
+                .collect();
+            let Some(covering) = covering else { continue };
+            let fields: Vec<&[u64]> = covering.iter().map(|it| it.field_path.as_slice()).collect();
+            let Some((index, _)) = self.plan_keyed_index(&fields) else {
+                continue;
+            };
+            let values = covering
+                .iter()
+                .map(|it| it.lookup_sets[0][0].clone())
+                .collect();
+            let consumed: Vec<usize> = covering.iter().map(|it| it.filter_idx).collect();
+            let residual = Self::build_residual(filters, &consumed);
+            return Some((index, vec![values], residual));
         }
 
-        // Try single-field indexes (Eq or In)
-        for def in idx_mgr.iter_indexes_ready() {
-            if def.paths.len() == 1 {
-                if let Some(item) = items.iter().find(|it| it.field_path == def.paths[0].path) {
-                    let consumed = vec![item.filter_idx];
-                    let residual = Self::build_residual(filters, &consumed);
-                    return Some((def.planned(), item.lookup_sets.clone(), residual));
-                }
-            }
-        }
-
-        None
+        // Single-field indexes (Eq or In): a unique one is the most selective.
+        let planned: Vec<(EqIndex, &IndexableItem)> = items
+            .iter()
+            .filter_map(|item| Some((self.plan_equality_index(&item.field_path)?, item)))
+            .collect();
+        let (index, item) = [EqIndexKind::Unique, EqIndexKind::Hash, EqIndexKind::Sorted]
+            .iter()
+            .find_map(|kind| planned.iter().find(|(index, _)| index.kind() == *kind))?;
+        let residual = Self::build_residual(filters, &[item.filter_idx]);
+        Some((*index, item.lookup_sets.clone(), residual))
     }
 
     /// Build residual filter from And children, excluding consumed indices.
@@ -454,6 +483,21 @@ impl TableManager {
                 let hi = encode_filter_value_for_sort(value)?;
                 Some((def.planned(), None, Some(hi), Some(filter.clone())))
             }
+            // A match of `abc%…` is a string that starts with `abc`, and
+            // those are one run of keys.
+            Filter::Like { field, pattern } => {
+                let prefix = like_prefix(pattern)?;
+                let field_path = target_source_ids(field)?;
+                let def = mgr.find_by_field_ready(&field_path)?;
+                let mut lo = Vec::new();
+                sort_codec::encode_str(&mut lo, prefix);
+                let hi = successor(prefix).map(|next| {
+                    let mut hi = Vec::new();
+                    sort_codec::encode_str(&mut hi, &next);
+                    hi
+                });
+                Some((def.planned(), Some(lo), hi, Some(filter.clone())))
+            }
             _ => None,
         }
     }
@@ -489,36 +533,46 @@ impl TableManager {
             return None;
         }
 
-        // Scan conjuncts for the first range predicate matchable to a sorted index.
+        // The first conjunct with a range on an indexed field, narrowed by
+        // every other range on the same index.
         for (i, conjunct) in filters.iter().enumerate() {
-            if let Some((idx_name, lo, hi, range_residual)) =
+            let Some((index, mut lo, mut hi, range_residual)) =
                 self.try_plan_sorted_index_scan(conjunct, _interner)
-            {
-                // Build the residual from remaining conjuncts + any range residual
-                // (the strict predicate of Gt/Lt).
-                let mut remaining: Vec<Filter> = filters
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j != i)
-                    .map(|(_, f)| f.clone())
-                    .collect();
-
-                if let Some(rr) = range_residual {
-                    remaining.push(rr);
-                }
-
-                let residual = match remaining.len() {
-                    0 => None,
-                    #[expect(
-                        clippy::unwrap_used,
-                        reason = "guard: remaining.len() == 1 guarantees exactly one residual filter"
-                    )]
-                    1 => Some(remaining.into_iter().next().unwrap()),
-                    _ => Some(Filter::And { filters: remaining }),
+            else {
+                continue;
+            };
+            for other in &filters[i + 1..] {
+                let Some((same, other_lo, other_hi, _)) =
+                    self.try_plan_sorted_index_scan(other, _interner)
+                else {
+                    continue;
                 };
-
-                return Some((idx_name, lo, hi, residual));
+                if same.name_interned == index.name_interned {
+                    lo = tighter(lo, other_lo, Ordering::Greater);
+                    hi = tighter(hi, other_hi, Ordering::Less);
+                }
             }
+            // The other ranges stay in the residual, with the strict
+            // predicate of a Gt/Lt.
+            let mut remaining: Vec<Filter> = filters
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, f)| f.clone())
+                .collect();
+            remaining.extend(range_residual);
+
+            let residual = match remaining.len() {
+                0 => None,
+                #[expect(
+                    clippy::unwrap_used,
+                    reason = "guard: remaining.len() == 1 guarantees exactly one residual filter"
+                )]
+                1 => Some(remaining.into_iter().next().unwrap()),
+                _ => Some(Filter::And { filters: remaining }),
+            };
+
+            return Some((index, lo, hi, residual));
         }
 
         None
@@ -668,6 +722,41 @@ impl TableManager {
         let after_id = query.pagination.after_id().copied();
 
         Some((def.planned(), encoded_key, after_id, limit, item.direction))
+    }
+}
+
+/// The literal text a `like` pattern starts with; `None` when it starts with
+/// a wildcard.
+fn like_prefix(pattern: &str) -> Option<&str> {
+    let end = pattern.find(['%', '_']).unwrap_or(pattern.len());
+    pattern.get(..end).filter(|prefix| !prefix.is_empty())
+}
+
+/// The first string after every string that starts with `prefix`; `None`
+/// when there is none.
+fn successor(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        // The surrogate block holds no `char`.
+        let next = if last == '\u{D7FF}' {
+            Some('\u{E000}')
+        } else {
+            char::from_u32(last as u32 + 1)
+        };
+        if let Some(next) = next {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// Of two bounds on one side, the one that admits less: `wins` is how the
+/// better one compares to the other.
+fn tighter(a: Option<Vec<u8>>, b: Option<Vec<u8>>, wins: Ordering) -> Option<Vec<u8>> {
+    match (a, b) {
+        (Some(a), Some(b)) if sort_codec::compare_keys(&b, &a) == wins => Some(b),
+        (a, b) => a.or(b),
     }
 }
 

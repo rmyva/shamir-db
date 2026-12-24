@@ -512,6 +512,46 @@ async fn fetch_next_upfront_reserve_blocks_second_page_before_it_completes() {
     assert_eq!(budget.used(), 0);
 }
 
+/// A budget nobody gives back refuses `FetchNext` with `server_busy`; the
+/// cursor keeps its place and the next call returns the page.
+#[tokio::test]
+async fn fetch_next_on_a_full_budget_is_refused_and_the_cursor_stays() {
+    const CAP: usize = 1024 * 1024;
+    let budget = ByteBudget::new(Some(CAP));
+    let query_limits = QueryLimitsCap {
+        max_result_size_bytes: CAP,
+        ..QueryLimitsCap::UNLIMITED
+    };
+    let handler = build_handler(5, budget.clone(), query_limits).await;
+    let session = alice_session();
+    let (first, guard) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 2).await).await;
+    let DbResponse::CursorPage { cursor_id, .. } = first else {
+        panic!("expected CursorPage, got {first:?}");
+    };
+    drop(guard);
+    let held = budget.acquire(CAP).await;
+
+    tokio::time::pause();
+    let (refused, guard) = send_with_guard(&handler, &session, fetch_next_req(cursor_id, 2)).await;
+    tokio::time::resume();
+    let DbResponse::Error { fault } = refused else {
+        panic!("a full budget must refuse, got {refused:?}");
+    };
+    assert_eq!(crate::db_handler::db_fault_label(&fault), "server_busy");
+    assert!(guard.is_none(), "a refused page holds nothing");
+
+    drop(held);
+    let (page, guard) = send_with_guard(&handler, &session, fetch_next_req(cursor_id, 2)).await;
+    let DbResponse::CursorPage { page, has_more, .. } = page else {
+        panic!("the cursor must stay, got {page:?}");
+    };
+    assert_eq!(page.records.len(), 2);
+    assert!(has_more, "the fifth row is still to come");
+    drop(guard);
+    assert_eq!(budget.used(), 0);
+}
+
 /// After a `FetchNext` completes, `budget.used()` reflects the ACTUAL page
 /// size, not the (larger) upfront `max_result_size_bytes` estimate — proves
 /// `enforce_page_budget`'s `shrink_to` call ran end-to-end.

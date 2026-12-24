@@ -1,7 +1,7 @@
 name: 'TypeScript examples of the references'
 description: >
-  Type-checks every ```ts block of README.md and of the OQL and DDL references
-  against the client sources. The caller has run `npm ci` in the client.
+  Type-checks every ```ts block of README.md, of the OQL and DDL references and
+  of the guide floors against the client sources. The caller has run `npm ci` in the client.
 
 runs:
   using: composite
@@ -12,5 +12,14 @@ runs:
         out=crates/client/shamir-client-ts/src/doc-examples.ts
         trap 'rm -f "$out"' EXIT
         python3 -I "$GITHUB_ACTION_PATH/extract.py" "$out" \
-          README.md docs/guide-docs/reference/OQL.md docs/guide-docs/reference/DDL.md
+          README.md docs/guide-docs/reference/OQL.md docs/guide-docs/reference/DDL.md \
+          docs/guide-docs/guide/00-quickstart.md \
+          docs/guide-docs/guide/01-queries.md \
+          docs/guide-docs/guide/02-durability.md \
+          docs/guide-docs/guide/03-storage.md \
+          docs/guide-docs/guide/04-access.md \
+          docs/guide-docs/guide/05-functions.md \
+          docs/guide-docs/guide/06-search.md \
+          docs/guide-docs/guide/07-operations.md \
+          docs/guide-docs/guide/08-interconnect.md
         (cd crates/client/shamir-client-ts && npm run typecheck)

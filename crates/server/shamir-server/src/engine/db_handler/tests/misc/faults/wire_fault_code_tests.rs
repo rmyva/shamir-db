@@ -103,6 +103,7 @@ const ALIASES: &[(&str, WireFaultCode)] = &[
     ("migration_cutover_error", WireFaultCode::Internal),
     ("subscription_catalogue_invalid", WireFaultCode::Internal),
     ("seed_upstream_unavailable", WireFaultCode::Internal),
+    ("seed_storage_failure", WireFaultCode::Internal),
     ("reopen_required", WireFaultCode::WalRequiresReopen),
     (
         "ephemeral_backend_requires_completed_reseed",
@@ -560,6 +561,7 @@ fn m1_2_legacy_labels_map_to_their_decided_codes() {
         ("migration_cutover_error", I),
         ("subscription_catalogue_invalid", I),
         ("seed_upstream_unavailable", I),
+        ("seed_storage_failure", I),
         ("unsupported_field", UO),
         ("experimental_feature_disabled", UO),
         ("online_export_unsupported", UO),

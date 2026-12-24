@@ -22,16 +22,15 @@ use crate::set_insert::make_config;
 const PASSWORD: &[u8] = b"correct horse battery staple";
 
 async fn connect(addr: std::net::SocketAddr) -> Client {
-    Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: "admin".into(),
-        password: Zeroizing::new(PASSWORD.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            "admin".into(),
+            Zeroizing::new(PASSWORD.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect")

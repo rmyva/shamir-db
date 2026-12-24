@@ -8,8 +8,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use shamir_storage::error::DbResult;
-use shamir_wal::{WalAppendError, WalDurability, WalEntryV2, WalGroupCommit, WalTicket};
+use shamir_storage::error::{DbError, DbResult};
+use shamir_wal::{
+    WalAppendError, WalDurability, WalEntryV2, WalGroupCommit, WalTicket, MAX_FRAME_BYTES,
+};
 
 /// Repo-scoped WAL — one entry per tx/batch, covering all tables.
 ///
@@ -103,7 +105,7 @@ impl RepoWalManager {
         durability: WalDurability,
     ) -> DbResult<()> {
         let commit_version = entry.commit_version;
-        let encoded = entry.encode()?;
+        let encoded = encode_bounded(entry)?;
         self.group.append(encoded, commit_version, durability).await
     }
 
@@ -120,7 +122,7 @@ impl RepoWalManager {
         Arc<WalTicket>,
         impl std::future::Future<Output = Result<(), WalAppendError>> + Send + '_,
     )> {
-        let encoded = entry.encode()?;
+        let encoded = encode_bounded(entry)?;
         Ok(self
             .group
             .append_ticketed(encoded, entry.commit_version, durability))
@@ -145,7 +147,7 @@ impl RepoWalManager {
         // any append (no partial batch pushed to the queue).
         let mut encoded: Vec<(Vec<u8>, u64)> = Vec::new();
         for entry in entries {
-            encoded.push((entry.encode()?, entry.commit_version));
+            encoded.push((encode_bounded(entry)?, entry.commit_version));
         }
         self.group.append_many(encoded, durability).await
     }
@@ -191,4 +193,18 @@ impl RepoWalManager {
     pub fn has_truncatable(&self, durable: u64) -> bool {
         self.group.has_truncatable(durable)
     }
+}
+
+/// Encode `entry`, refusing one that no journal frame can hold. It has to happen
+/// here: once queued, a refused append has an unknown outcome for its whole
+/// window, and the repository stops taking writes until it is reopened.
+fn encode_bounded(entry: &WalEntryV2) -> DbResult<Vec<u8>> {
+    let encoded = entry.encode()?;
+    if encoded.len() > MAX_FRAME_BYTES {
+        return Err(DbError::TransactionTooLarge {
+            bytes: encoded.len(),
+            limit: MAX_FRAME_BYTES,
+        });
+    }
+    Ok(encoded)
 }

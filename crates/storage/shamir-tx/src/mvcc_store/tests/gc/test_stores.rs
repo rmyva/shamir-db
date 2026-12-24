@@ -316,17 +316,20 @@ pub(in crate::mvcc_store::tests) mod pausable_store {
 pub(in crate::mvcc_store::tests) mod counting_store {
     use async_trait::async_trait;
     use bytes::Bytes;
-    use futures::stream::Stream;
+    use futures::stream::{Stream, StreamExt};
     use shamir_storage::error::{DbError, DbResult};
     use shamir_storage::storage_in_memory::InMemoryStore;
     use shamir_storage::types::{KvOp, RecordKey, Store};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     pub struct CountingStore {
         inner: InMemoryStore,
         pub scan_prefix_count: AtomicUsize,
         pub range_count: AtomicUsize,
+        /// Entries handed out by reverse range walks and forward ones.
+        pub range_entries: Arc<AtomicUsize>,
     }
 
     impl CountingStore {
@@ -335,6 +338,7 @@ pub(in crate::mvcc_store::tests) mod counting_store {
                 inner: InMemoryStore::new(),
                 scan_prefix_count: AtomicUsize::new(0),
                 range_count: AtomicUsize::new(0),
+                range_entries: Arc::new(AtomicUsize::new(0)),
             }
         }
     }
@@ -375,7 +379,26 @@ pub(in crate::mvcc_store::tests) mod counting_store {
             batch_size: usize,
         ) -> Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbError>> + Send>> {
             self.range_count.fetch_add(1, Ordering::Relaxed);
-            self.inner.iter_range_stream(start, end, batch_size)
+            let entries = Arc::clone(&self.range_entries);
+            let stream = self.inner.iter_range_stream(start, end, batch_size);
+            Box::pin(stream.inspect(move |batch| {
+                let read = batch.as_ref().map_or(0, Vec::len);
+                entries.fetch_add(read, Ordering::Relaxed);
+            }))
+        }
+
+        fn iter_range_stream_reverse(
+            &self,
+            start: Option<Bytes>,
+            end: Option<Bytes>,
+            batch_size: usize,
+        ) -> Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbError>> + Send>> {
+            let entries = Arc::clone(&self.range_entries);
+            let stream = self.inner.iter_range_stream_reverse(start, end, batch_size);
+            Box::pin(stream.inspect(move |batch| {
+                let read = batch.as_ref().map_or(0, Vec::len);
+                entries.fetch_add(read, Ordering::Relaxed);
+            }))
         }
 
         fn scan_prefix_stream(

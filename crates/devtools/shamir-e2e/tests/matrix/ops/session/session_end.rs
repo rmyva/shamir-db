@@ -8,7 +8,7 @@ use shamir_client::builder::batch::Batch;
 use shamir_client::builder::dict::Detached;
 use shamir_client::builder::write::upsert;
 use shamir_client::builder::{doc, Query};
-use shamir_client::{Client, ClientError, ConnectOptions};
+use shamir_client::{Client, ClientError};
 use shamir_connect::common::admit::ACTIVE_WINDOW_NS;
 use shamir_connect::common::time::{ns, UnixNanos};
 use shamir_connect::server::family::snapshot::MAX_FAMILIES_PER_USER;
@@ -33,10 +33,11 @@ const PASSWORD: &str = "a long operator pass phrase";
 
 /// A session of `username` over plain TCP, so that it can also reconnect.
 async fn session(matrix: &Matrix, username: &str) -> Client {
-    Client::connect_plain(ConnectOptions {
-        username: username.into(),
-        password: Zeroizing::new(PASSWORD.as_bytes().to_vec()),
-        ..options(matrix.plain)
+    Client::connect_plain({
+        let mut new_options = options(matrix.plain);
+        new_options.username = username.into();
+        new_options.password = Zeroizing::new(PASSWORD.as_bytes().to_vec());
+        new_options
     })
     .await
     .expect("login")

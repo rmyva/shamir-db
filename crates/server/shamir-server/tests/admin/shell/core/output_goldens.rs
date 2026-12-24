@@ -233,7 +233,15 @@ fn maintenance_new_command_result_field_sets_are_frozen() {
         assert!(run.stderr.is_empty());
         let record = single_lf_record(command, &run.stdout);
         let expected_keys: BTreeSet<&str> = [
-            "version", "command", "kind", "op", "node", "data", "code", "message",
+            "version",
+            "command",
+            "kind",
+            "op",
+            "node",
+            "data",
+            "code",
+            "message",
+            "retryable",
         ]
         .into_iter()
         .collect();

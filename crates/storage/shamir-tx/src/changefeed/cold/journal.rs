@@ -4,7 +4,9 @@ use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::key_bytes::KeyBytes;
 use shamir_storage::types::Store;
 
-use crate::changefeed::{clean_horizon_key, gap_marker_key, version_key, ChangelogEvent};
+use crate::changefeed::{
+    clean_horizon_key, cut_horizon_key, gap_marker_key, version_key, ChangelogEvent,
+};
 
 #[cfg(test)]
 mod hostile_input;
@@ -49,7 +51,10 @@ fn decode_event(bytes: Bytes) -> DbResult<ChangelogEvent> {
 }
 
 pub(super) fn key_version(key: &[u8]) -> DbResult<Option<u64>> {
-    if key == gap_marker_key().as_ref() || key == clean_horizon_key().as_ref() {
+    if key == gap_marker_key().as_ref()
+        || key == clean_horizon_key().as_ref()
+        || key == cut_horizon_key().as_ref()
+    {
         return Ok(None);
     }
     if key.len() != 8 {

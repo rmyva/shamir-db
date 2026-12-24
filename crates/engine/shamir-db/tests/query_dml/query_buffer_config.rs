@@ -2,8 +2,8 @@
 //! `ShamirDb::execute`. All batch requests are built with
 //! `shamir_query_builder` and round-tripped through MessagePack.
 
+use crate::wait_released::wait_released;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
 use shamir_db::engine::repo::RepoConfig;
@@ -124,13 +124,10 @@ async fn a_table_without_a_write_buffer_refuses_every_change() {
 }
 
 async fn reopen(catalogue: PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(catalogue.clone())).await {
-            Ok(shamir) => return shamir,
-            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-        }
-    }
-    panic!("the catalogue stayed locked");
+    wait_released(&catalogue).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(catalogue))
+        .await
+        .expect("reopen the system store")
 }
 
 async fn accept(shamir: &ShamirDb, mut b: Batch) {

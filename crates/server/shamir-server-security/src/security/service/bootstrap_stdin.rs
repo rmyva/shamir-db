@@ -10,6 +10,10 @@ const MAX_PASSWORD_BYTES: usize = 4096;
 
 /// Read exactly one line, preserving all whitespace except its LF or CRLF.
 /// EOF after nonempty bytes is a valid unterminated line.
+///
+/// A line over the limit is refused without reading to its end, which an
+/// endless input does not have: after a refusal the reader is not to be used
+/// again. The caller reads one password and exits.
 pub(crate) fn read_password(mut input: impl BufRead) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let mut password = Zeroizing::new(Vec::with_capacity(MAX_PASSWORD_BYTES + 2));
     loop {

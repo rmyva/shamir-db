@@ -299,7 +299,8 @@ function isOutcomeUnknown(error) {
   if (error === null || typeof error !== 'object') return false;
   if (typeof error.unknownOutcome === 'boolean') return error.unknownOutcome;
   if (error.transaction !== undefined) return error.transaction.status === 'indeterminate';
-  return error instanceof ShamirDbError && UNKNOWN_OUTCOME_CODES.has(error.code);
+  return error instanceof ShamirDbError
+    && (UNKNOWN_OUTCOME_CODES.has(error.code) || error.code.startsWith('unknown_fault('));
 }
 
 /**
@@ -376,12 +377,11 @@ const serverRefusals = new WeakMap();
 function decodeOrThrow(buf) {
   const decoded = publicNumbers(decode(buf, { useBigInt64: true }));
   if (isDbErrorMarker(decoded)) {
-    const code = FAULT_CODE_NAMES[decoded[14][0]];
-    if (code !== undefined) {
-      const error = dbError(code, renderFault(decoded[14]), fieldFaults(decoded[14]));
-      serverRefusals.set(error, decoded[14][4]);
-      throw error;
-    }
+    // A code of a newer server keeps its number.
+    const code = FAULT_CODE_NAMES[decoded[14][0]] ?? `unknown_fault(${decoded[14][0]})`;
+    const error = dbError(code, renderFault(decoded[14]), fieldFaults(decoded[14]));
+    serverRefusals.set(error, decoded[14][4]);
+    throw error;
   }
   return decoded;
 }

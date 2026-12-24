@@ -404,3 +404,35 @@ fn a_directory_with_a_superuser_gets_no_second_one() {
         .join(crate::bootstrap::BOOTSTRAP_TOKEN_FILE)
         .exists());
 }
+
+/// The token cannot be written: no account may stay behind that nobody can log
+/// in to, and the next start creates it.
+#[test]
+fn a_token_that_cannot_be_written_leaves_no_account() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let ensure = |token_path: PathBuf| {
+        ensure_superuser(
+            &user_dir,
+            dir.path(),
+            DEFAULT_BOOTSTRAP_NAME,
+            BootstrapPolicy::RandomToken(Some(token_path)),
+            &fast_kdf(),
+        )
+    };
+    let occupied = dir.path().join("a_directory");
+    fs::create_dir(&occupied).unwrap();
+    ensure(occupied).expect_err("a directory cannot become the token file");
+    assert!(user_dir.user_id(DEFAULT_BOOTSTRAP_NAME).is_none());
+
+    let path = dir.path().join("token");
+    fs::write(&path, b"left by a start that stopped").unwrap();
+    let created = ensure(path.clone()).expect("the next start");
+    let BootstrapOutcome::Created {
+        token: Some(token), ..
+    } = created
+    else {
+        panic!("expected a new account, got {created:?}");
+    };
+    assert_eq!(fs::read_to_string(&path).unwrap(), token);
+}

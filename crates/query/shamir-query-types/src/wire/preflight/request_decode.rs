@@ -2,13 +2,19 @@
 //! root admission, the bounded raw walk, the alias caps, then the strict
 //! typed decode. There is no other decoder and no retry.
 
+use std::collections::BTreeMap;
+use std::fmt;
+
 use rmp_serde::decode::Error as RmpDecodeError;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::read::filter::MAX_FILTER_DEPTH;
 use crate::wire::codec::{wire_decode, StrictIdsError};
 use crate::wire::db_message::DbRequest;
 use crate::wire::preflight::numeric_caps::{
-    validate_numeric_request_alias_caps, AliasWalkError, NumericPreflightError,
+    validate_numeric_request_alias_caps, AliasWalkError, FieldAction, NumericPreflightError,
+    EXECUTE_FIELDS, IDS,
 };
 use crate::wire::preflight::numeric_root::{check_numeric_root, RootRefusal};
 use crate::wire::preflight::raw_cursor::{walk_raw_body, RawCursorError, MAX_RAW_WIRE_DEPTH};
@@ -75,6 +81,46 @@ impl std::error::Error for RequestDecodeError {
     }
 }
 
+/// The preliminary limits of [`decode_db_request`] for a bare batch body (a
+/// function's `db_execute`): the raw depth bound and the alias caps.
+pub fn check_batch_request_body(body: &[u8]) -> Result<(), RequestDecodeError> {
+    walk_raw_body(body).map_err(RequestDecodeError::NumericDepth)?;
+    let Some((batch_field, _)) = EXECUTE_FIELDS
+        .iter()
+        .find(|(_, action)| matches!(action, FieldAction::Batch))
+    else {
+        return Err(RequestDecodeError::NumericCaps(
+            NumericPreflightError::Malformed,
+        ));
+    };
+    // The alias caps are defined on the request envelope: `{Execute: {batch}}`.
+    let mut envelope = Vec::with_capacity(body.len() + 16);
+    envelope.push(0x81);
+    push_uint(&mut envelope, IDS.db_request_execute);
+    envelope.push(0x81);
+    push_uint(&mut envelope, *batch_field);
+    envelope.extend_from_slice(body);
+    match validate_numeric_request_alias_caps(&envelope) {
+        // A shape refusal is the typed decode's to report.
+        Ok(()) | Err(AliasWalkError::Typed(_)) => Ok(()),
+        Err(AliasWalkError::Cap(collection)) => Err(RequestDecodeError::NumericCaps(
+            NumericPreflightError::AliasCapExceeded(collection),
+        )),
+        Err(AliasWalkError::Raw(error)) => Err(RequestDecodeError::NumericCaps(error)),
+    }
+}
+
+/// A MessagePack unsigned id, as fixint or `uint64`.
+fn push_uint(out: &mut Vec<u8>, value: u64) {
+    match u8::try_from(value) {
+        Ok(small) if small < 0x80 => out.push(small),
+        _ => {
+            out.push(0xcf);
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+}
+
 /// Decode a raw request body into a [`DbRequest`].
 ///
 /// A root that is not numeric is refused before any parsing, without echoing
@@ -121,4 +167,44 @@ pub fn decode_db_request(body: &[u8]) -> Result<DbRequest, RequestDecodeError> {
         }
     }
     numeric_decode(body)
+}
+
+/// Request variants whose member 0 is `query_version`.
+const VERSIONED_REQUESTS: [u64; 6] = [1, 2, 4, 5, 6, 17];
+
+/// The `query_version` of a request body, whatever else the body holds, so
+/// that a version this build does not know is named before the strict decode.
+pub fn peek_query_version(body: &[u8]) -> Option<u32> {
+    walk_raw_body(body).ok()?;
+    let root: BTreeMap<u64, VersionMember> = rmp_serde::from_slice(body).ok()?;
+    match (root.len(), root.into_iter().next()?) {
+        (1, (id, member)) if VERSIONED_REQUESTS.contains(&id) => member.0,
+        _ => None,
+    }
+}
+
+struct VersionMember(Option<u32>);
+
+impl<'de> Deserialize<'de> for VersionMember {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = VersionMember;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a request member map")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<VersionMember, A::Error> {
+                let mut version = None;
+                while let Some(key) = m.next_key::<u64>()? {
+                    if key == 0 {
+                        version = Some(m.next_value::<u32>()?);
+                    } else {
+                        m.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(VersionMember(version))
+            }
+        }
+        d.deserialize_map(V)
+    }
 }

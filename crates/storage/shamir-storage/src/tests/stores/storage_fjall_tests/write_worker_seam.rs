@@ -3,7 +3,7 @@
 //! `submit`/`WriteJob` are `pub(super)` in the worker module and imported
 //! explicitly here.
 
-use super::worker::{submit, WriteJob};
+use super::worker::{join_off_the_runtime, submit, WriteJob};
 use crate::error::DbResult;
 use tokio::sync::oneshot;
 
@@ -76,4 +76,22 @@ pub async fn submit_full_queue_pends_until_released(
     drop(tx);
     let _ = worker.join();
     result
+}
+
+/// Joining a busy worker thread on the only runtime worker: the joined thread
+/// ends only after another task of that runtime has run.
+pub async fn join_leaves_the_runtime_running() {
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let busy = std::thread::spawn(move || {
+        let _ = release_rx.blocking_recv();
+    });
+    let joiner = tokio::spawn(async move {
+        // Spawned from this worker, so it waits in this worker's queue.
+        let other = tokio::spawn(async move {
+            let _ = release_tx.send(());
+        });
+        join_off_the_runtime(busy);
+        let _ = other.await;
+    });
+    let _ = joiner.await;
 }

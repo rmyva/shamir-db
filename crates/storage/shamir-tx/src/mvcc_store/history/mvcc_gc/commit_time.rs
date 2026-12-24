@@ -1,0 +1,171 @@
+//! The commit time of a version. All rows a commit wrote to a table share it,
+//! so it goes only with the last of them.
+
+use bytes::{BufMut, Bytes, BytesMut};
+use shamir_collections::{TFxMap, TFxSet};
+use shamir_storage::error::DbResult;
+use shamir_storage::types::{KvOp, RecordKey};
+
+use super::super::super::{ts_key, MvccStore};
+use crate::version_codec::decode_version_key;
+
+/// The stored value of a commit time: the millis (u64 LE), followed for a
+/// commit of several rows by the number of rows still using it (u32 LE).
+pub fn commit_time_value(ts_ms: u64, ops: &[KvOp]) -> Bytes {
+    let rows = if ops.len() < 2 {
+        ops.len()
+    } else {
+        ops.iter()
+            .map(|op| match op {
+                KvOp::Set(key, _) | KvOp::Remove(key) => key.as_ref(),
+            })
+            .collect::<TFxSet<&[u8]>>()
+            .len()
+    };
+    let mut value = BytesMut::with_capacity(12);
+    value.put_u64_le(ts_ms);
+    if rows > 1 {
+        value.put_u32_le(u32::try_from(rows).unwrap_or(u32::MAX));
+    }
+    value.freeze()
+}
+
+pub(in crate::mvcc_store) fn decode_commit_time(value: &[u8]) -> Option<u64> {
+    matches!(value.len(), 8 | 12)
+        .then(|| value.first_chunk::<8>().copied().map(u64::from_le_bytes))
+        .flatten()
+}
+
+/// Rows left on a shared time, `None` when the time has one user.
+fn shared_rows(value: &[u8]) -> Option<u32> {
+    let tail: [u8; 4] = value.get(8..)?.try_into().ok()?;
+    Some(u32::from_le_bytes(tail))
+}
+
+/// A version to take out of the history log.
+pub(super) struct Doomed {
+    pub(super) phys: Bytes,
+    /// The stored commit time, when the caller has read it already.
+    pub(super) time: Option<Bytes>,
+}
+
+impl MvccStore {
+    /// Remove versions from the history log, from the ts-index and from the
+    /// overlay; each commit time goes with its last row, in the same
+    /// `transact`.
+    ///
+    /// cancel-safe: yes — the one `transact` is the only durable step.
+    pub(super) async fn remove_versions(&self, doomed: Vec<Doomed>) -> DbResult<usize> {
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        let mut times: TFxMap<u64, Option<Bytes>> = TFxMap::default();
+        for entry in &doomed {
+            if let Some((_, version)) = decode_version_key(&entry.phys) {
+                let known = times.entry(version).or_default();
+                if known.is_none() {
+                    known.clone_from(&entry.time);
+                }
+            }
+        }
+        let unread: Vec<u64> = times
+            .iter()
+            .filter_map(|(version, time)| time.is_none().then_some(*version))
+            .collect();
+        self.read_times(&unread, &mut times).await?;
+
+        let shared: TFxSet<u64> = times
+            .iter()
+            .filter(|(_, time)| time.as_deref().and_then(shared_rows).is_some())
+            .map(|(version, _)| *version)
+            .collect();
+        // Counting down is read-modify-write: one remover at a time.
+        let _count_down = if shared.is_empty() {
+            None
+        } else {
+            Some(self.shared_time_lock.lock().await)
+        };
+        // Rows of shared times that are still there: a second removal of the
+        // same row must not count twice.
+        let mut leaving: TFxMap<u64, u32> = TFxMap::default();
+        if !shared.is_empty() {
+            let versions: Vec<u64> = shared.iter().copied().collect();
+            self.read_times(&versions, &mut times).await?;
+            let keys: Vec<RecordKey> = doomed
+                .iter()
+                .filter(|entry| {
+                    decode_version_key(&entry.phys).is_some_and(|(_, v)| shared.contains(&v))
+                })
+                .map(|entry| entry.phys.clone().into())
+                .collect();
+            let present = self.history.get_many(keys.clone()).await?;
+            let mut seen: TFxSet<&[u8]> = TFxSet::default();
+            for (key, value) in keys.iter().zip(present) {
+                if value.is_some() && seen.insert(key.as_ref()) {
+                    if let Some((_, version)) = decode_version_key(key.as_ref()) {
+                        *leaving.entry(version).or_default() += 1;
+                    }
+                }
+            }
+        }
+
+        let mut ops: Vec<KvOp> = Vec::with_capacity(doomed.len() + times.len());
+        for entry in &doomed {
+            ops.push(KvOp::Remove(entry.phys.clone().into()));
+        }
+        let mut gone_times: Vec<(u64, u64)> = Vec::new();
+        for (&version, time) in &times {
+            let Some(value) = time else { continue };
+            let Some(ts) = decode_commit_time(value) else {
+                continue;
+            };
+            let left = shared_rows(value)
+                .map(|rows| rows.saturating_sub(leaving.get(&version).copied().unwrap_or(0)));
+            match left {
+                Some(left) if left > 0 => {
+                    if leaving.contains_key(&version) {
+                        let mut value = BytesMut::with_capacity(12);
+                        value.put_u64_le(ts);
+                        value.put_u32_le(left);
+                        ops.push(KvOp::Set(ts_key(version).into(), value.freeze()));
+                    }
+                }
+                _ => {
+                    ops.push(KvOp::Remove(ts_key(version).into()));
+                    gone_times.push((ts, version));
+                }
+            }
+        }
+        self.history.transact(ops).await?;
+
+        for (ts, version) in gone_times {
+            self.ts_index_remove(ts, version);
+        }
+        let durable = self.gate.durable_watermark();
+        for entry in &doomed {
+            // The overlay holds the only copy of an undrained version.
+            if let Some((row, version)) = decode_version_key(&entry.phys) {
+                if version <= durable {
+                    self.overlay.remove(row, version);
+                }
+            }
+        }
+        Ok(doomed.len())
+    }
+
+    async fn read_times(
+        &self,
+        versions: &[u64],
+        times: &mut TFxMap<u64, Option<Bytes>>,
+    ) -> DbResult<()> {
+        if versions.is_empty() {
+            return Ok(());
+        }
+        let keys = versions.iter().map(|&v| ts_key(v).into()).collect();
+        let values = self.history.get_many(keys).await?;
+        for (&version, value) in versions.iter().zip(values) {
+            times.insert(version, value);
+        }
+        Ok(())
+    }
+}

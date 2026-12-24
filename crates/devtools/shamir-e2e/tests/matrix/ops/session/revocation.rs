@@ -48,10 +48,11 @@ fn secret(password: &str) -> Zeroizing<Vec<u8>> {
 }
 
 fn account_options(matrix: &Matrix, username: &str, password: &str) -> ConnectOptions {
-    ConnectOptions {
-        username: username.into(),
-        password: secret(password),
-        ..options(matrix.plain)
+    {
+        let mut new_options = options(matrix.plain);
+        new_options.username = username.into();
+        new_options.password = secret(password);
+        new_options
     }
 }
 
@@ -228,10 +229,11 @@ async fn a_password_change_ends_every_session_of_the_account() {
             .await
             .expect("the other session");
         let held = hold(&other, "member-open").await;
-        let changer = Client::connect(ConnectOptions {
-            username: MEMBER.into(),
-            password: secret(&password),
-            ..options(matrix.tcp)
+        let changer = Client::connect({
+            let mut new_options = options(matrix.tcp);
+            new_options.username = MEMBER.into();
+            new_options.password = secret(&password);
+            new_options
         })
         .await
         .expect("the changing session");
@@ -283,19 +285,20 @@ fn key_options(
     credential: &CredentialKey,
 ) -> KeyConnectOptions {
     let password = options(matrix.tcp);
-    KeyConnectOptions {
-        addr: password.addr,
-        server_name: password.server_name,
-        username: MEMBER.into(),
-        kid: kid.to_string(),
-        credential: credential.clone(),
-        trusted_pin: owner.server_pub_key_pin(),
-        // The loopback default: the listener's bound address.
-        canonical_authority: String::new(),
-        origin: None,
-        connect_timeout: password.connect_timeout,
-        handshake_timeout: password.handshake_timeout,
-        request_timeout: password.request_timeout,
+    {
+        let mut new_options = KeyConnectOptions::new(
+            password.addr,
+            password.server_name,
+            MEMBER.into(),
+            kid.to_string(),
+            credential.clone(),
+            owner.server_pub_key_pin(),
+            String::new(),
+        );
+        new_options.connect_timeout = password.connect_timeout;
+        new_options.handshake_timeout = password.handshake_timeout;
+        new_options.request_timeout = password.request_timeout;
+        new_options
     }
 }
 
@@ -303,10 +306,11 @@ fn key_options(
 async fn revoking_a_key_ends_only_the_sessions_of_that_key() {
     let matrix = boot().await;
     let (admin, _) = setup(&matrix).await;
-    let owner = Client::connect(ConnectOptions {
-        username: MEMBER.into(),
-        password: secret(PASSWORD),
-        ..options(matrix.tcp)
+    let owner = Client::connect({
+        let mut new_options = options(matrix.tcp);
+        new_options.username = MEMBER.into();
+        new_options.password = secret(PASSWORD);
+        new_options
     })
     .await
     .expect("password login");

@@ -16,30 +16,19 @@ use std::io::Read;
 use crate::shell::output::ShellError;
 
 #[cfg(windows)]
+use shamir_private_dir::{current_user, handle_access, EntryKind};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 #[cfg(windows)]
-use std::ptr;
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, INVALID_HANDLE_VALUE};
-#[cfg(windows)]
-use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
-#[cfg(windows)]
-use windows_sys::Win32::Security::{
-    AclSizeInformation, CopySid, EqualSid, GetAce, GetAclInformation, GetLengthSid,
-    GetSecurityDescriptorControl, GetTokenInformation, IsValidSid, TokenUser, ACCESS_ALLOWED_ACE,
-    ACE_HEADER, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSID,
-    SE_DACL_PRESENT, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, FileStandardInfo, GetFileInformationByHandleEx,
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_READ, FILE_STANDARD_INFO, OPEN_EXISTING,
 };
-#[cfg(windows)]
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// Profile fields are allowlisted and never carry secrets.
 #[derive(Deserialize)]
@@ -453,6 +442,13 @@ fn verified_dir_names(root: &Path) -> Result<Vec<String>, ShellError> {
 struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
+impl AsRawHandle for OwnedHandle {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.0
+    }
+}
+
+#[cfg(windows)]
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         // SAFETY: `self.0` is a Win32 handle opened by `CreateFileW` and
@@ -475,9 +471,6 @@ const FILE_GENERIC_READ: u32 = 0x0012_0089;
 /// `FILE_ALL_ACCESS` = `STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE`.
 #[cfg(windows)]
 const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
-/// `ACCESS_ALLOWED_ACE_TYPE` (`0`).
-#[cfg(windows)]
-const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 /// `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE` (`0x03`): the flag set a
 /// protected profile-directory ACE is provisioned with.
 #[cfg(windows)]
@@ -590,302 +583,40 @@ fn check_handle_attributes(
     Ok(())
 }
 
-/// Reads the current process token's user SID (two-call
-/// `GetTokenInformation` pattern, mirroring `shamir-private-dir`).
-#[cfg(windows)]
-fn current_user_sid() -> Result<Vec<usize>, ShellError> {
-    let mut token: windows_sys::Win32::Foundation::HANDLE = ptr::null_mut();
-    // SAFETY: `GetCurrentProcess` returns a pseudo-handle needing no
-    // close; `OpenProcessToken` writes an owned handle into `token`,
-    // closed below on every path.
-    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-    if ok == 0 {
-        return Err(ShellError::InsecureProfile);
-    }
-    let result = (|| {
-        let mut needed: u32 = 0;
-        // SAFETY: null buffer with length 0 is the documented size probe;
-        // `needed` receives the required buffer size.
-        unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
-        if needed == 0 {
-            return Err(ShellError::InsecureProfile);
-        }
-        let buffer_bytes = needed as usize;
-        // Word-aligned backing storage (`Vec<usize>` keeps 4/8-byte
-        // alignment on all supported targets), as required by
-        // `GetTokenInformation`'s `TokenUser` layout.
-        let mut buffer = vec![0usize; buffer_bytes.div_ceil(std::mem::size_of::<usize>())];
-        let mut actual: u32 = 0;
-        // SAFETY: `buffer` is word-aligned and carries at least `needed`
-        // bytes as reported by the probe (the extra tail bytes, if any,
-        // are never read: only `buffer_bytes` are meaningful).
-        let ok = unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                buffer.as_mut_ptr() as *mut core::ffi::c_void,
-                needed,
-                &mut actual,
-            )
-        };
-        if ok == 0 || (actual as usize) > buffer_bytes {
-            return Err(ShellError::InsecureProfile);
-        }
-        // The buffer begins with a `TOKEN_USER` whose `User.Sid` points
-        // INTO the same retained buffer, not at the buffer's start. Read
-        // the header (the buffer is word-aligned, so `read_unaligned` is
-        // belt-and-braces), then copy the SID out with
-        // `GetLengthSid`/`CopySid` into our own word-aligned allocation
-        // (PSIDs require 4-byte alignment, and this owned storage
-        // outlives the token buffer).
-        // SAFETY: `actual` (the bytes the OS reports as written) covers
-        // at least `size_of::<TOKEN_USER>()`; the read makes no further
-        // alignment assumption.
-        if (actual as usize) < std::mem::size_of::<TOKEN_USER>() {
-            return Err(ShellError::InsecureProfile);
-        }
-        let token_user = unsafe { ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_USER) };
-        let sid = token_user.User.Sid;
-        if sid.is_null() {
-            return Err(ShellError::InsecureProfile);
-        }
-        // SAFETY: `sid` is the OS-returned PSID inside the live buffer.
-        let len = unsafe { GetLengthSid(sid) };
-        if len == 0 {
-            return Err(ShellError::InsecureProfile);
-        }
-        // Owned, word-aligned SID storage (`Vec<usize>` of the same
-        // capacity in bytes as `len`), suitable for `EqualSid` later.
-        let sid_len = len as usize;
-        let mut sid_bytes = vec![0usize; sid_len.div_ceil(std::mem::size_of::<usize>())];
-        // SAFETY: `sid_bytes` is word-aligned and carries at least `len`
-        // bytes, as reported by `GetLengthSid` for the source `sid`.
-        let copied = unsafe { CopySid(len, sid_bytes.as_mut_ptr() as PSID, sid) };
-        if copied == 0 {
-            return Err(ShellError::InsecureProfile);
-        }
-        Ok(sid_bytes)
-    })();
-    // SAFETY: `token` is the owned handle opened above; closed exactly
-    // once on every exit path.
-    unsafe {
-        CloseHandle(token);
-    }
-    result
-}
-
 /// Verifies the handle's DACL: the owner must be the current user's SID
 /// and the DACL must be protected, present, non-null, with exactly one
 /// allow ACE for the current user. `dir_form` (FINAL directory)
 /// requires `FILE_ALL_ACCESS` with `OBJECT_INHERIT_ACE |
 /// CONTAINER_INHERIT_ACE`; `!dir_form` (leaf FILE) requires an explicitly
 /// provisioned ACE with EXACTLY zero flags and mask `FILE_ALL_ACCESS` or
-/// `GENERIC_ALL`, with the DACL still `SE_DACL_PROTECTED` (checked
-/// above). Ancestors are attribute-checked only (shared Windows
+/// `GENERIC_ALL`. Ancestors are attribute-checked only (shared Windows
 /// prefixes are not owner-checked here).
 #[cfg(windows)]
-fn check_owner_only_dacl(
-    handle: windows_sys::Win32::Foundation::HANDLE,
-    dir_form: bool,
-) -> Result<(), ShellError> {
-    let current_sid = current_user_sid()?;
-    let mut owner: PSID = ptr::null_mut();
-    let mut dacl: *mut windows_sys::Win32::Security::ACL = ptr::null_mut();
-    let mut descriptor: *mut core::ffi::c_void = ptr::null_mut();
-    // SAFETY: `handle` is a valid open Win32 handle; the out-params are
-    // valid pointers of the documented types. On success `descriptor` is
-    // an OS-allocated buffer owned here, freed via `LocalFree` below on
-    // every path.
-    let error = unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            ptr::null_mut(),
-            &mut dacl,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if error != 0 {
+fn check_owner_only_dacl(handle: &OwnedHandle, dir_form: bool) -> Result<(), ShellError> {
+    let me = current_user().map_err(|_| ShellError::InsecureProfile)?;
+    let access = handle_access(handle).map_err(|_| ShellError::InsecureProfile)?;
+    if access.owner.as_deref() != Some(me.as_str()) || !access.protected {
         return Err(ShellError::InsecureProfile);
     }
-    let result = (|| {
-        if owner.is_null() {
-            return Err(ShellError::InsecureProfile);
-        }
-        // SAFETY: `owner` and `current_sid.as_ptr()` are valid PSIDs
-        // (OS-returned above / freshly built from the process token);
-        // `EqualSid` only reads.
-        if unsafe { EqualSid(owner, current_sid.as_ptr() as PSID) } == 0 {
-            return Err(ShellError::InsecureProfile);
-        }
-        let mut control: u16 = 0;
-        let mut revision: u32 = 0;
-        // SAFETY: `descriptor` is the valid PSECURITY_DESCRIPTOR returned
-        // above; the out-params are valid pointers.
-        let ok = unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
-        if ok == 0 {
-            return Err(ShellError::InsecureProfile);
-        }
-        if control & SE_DACL_PRESENT == 0 || dacl.is_null() {
-            return Err(ShellError::InsecureProfile);
-        }
-        if control & SE_DACL_PROTECTED == 0 {
-            return Err(ShellError::InsecureProfile);
-        }
-        let mut size = ACL_SIZE_INFORMATION {
-            AceCount: 0,
-            AclBytesInUse: 0,
-            AclBytesFree: 0,
-        };
-        // SAFETY: `dacl` is the valid PACL returned above; `size` is the
-        // matching out-buffer for `AclSizeInformation`.
-        let ok = unsafe {
-            GetAclInformation(
-                dacl,
-                &mut size as *mut _ as *mut core::ffi::c_void,
-                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-                AclSizeInformation,
-            )
-        };
-        if ok == 0 {
-            return Err(ShellError::InsecureProfile);
-        }
-        if size.AceCount != 1 {
-            return Err(ShellError::InsecureProfile);
-        }
-        let mut ace: *mut core::ffi::c_void = ptr::null_mut();
-        // SAFETY: `dacl` is valid and ACE index 0 exists (`AceCount == 1`);
-        // `GetAce` writes a pointer INTO the ACL buffer, alive for the
-        // rest of this closure.
-        if unsafe { GetAce(dacl, 0, &mut ace) } == 0 {
-            return Err(ShellError::InsecureProfile);
-        }
-        if ace.is_null() {
-            return Err(ShellError::InsecureProfile);
-        }
-        // Stage 1, BEFORE any ACE byte is read: `GetAce` places `ace`
-        // inside the ACL buffer, but the bounds oracle is the
-        // OS-reported `AclBytesInUse`. Prove the ACE's actual offset
-        // from the ACL base with a checked address difference, then
-        // prove the complete `ACE_HEADER` fits in the remaining bytes
-        // before reading it.
-        let acl_use = size.AclBytesInUse as usize;
-        // Strict-provenance checked address difference (`.addr()`).
-        let ace_offset = match (ace as *const u8)
-            .addr()
-            .checked_sub((dacl as *const u8).addr())
-        {
-            Some(off) if off <= acl_use => off,
-            _ => return Err(ShellError::InsecureProfile),
-        };
-        let ace_room = match acl_use.checked_sub(ace_offset) {
-            Some(room) => room,
-            None => return Err(ShellError::InsecureProfile),
-        };
-        if ace_room < std::mem::size_of::<ACE_HEADER>() {
-            return Err(ShellError::InsecureProfile);
-        }
-        // SAFETY: `ace` is the `GetAce` pointer for ACE 0 of the valid
-        // ACL buffer; this read touches only the header bytes proven to
-        // lie within `AclBytesInUse` bytes of the ACL base.
-        let header = unsafe { ptr::read_unaligned(ace as *const ACE_HEADER) };
-        // Layout constants: `ACE_HEADER` (4 bytes) + `Mask` (4) precede
-        // the SID at offset 8; a minimal well-formed SID occupies 8
-        // bytes (revision, count, authority). `MIN_ACE_BYTES` must also
-        // cover the whole fixed `ACCESS_ALLOWED_ACE` layout.
-        const ACE_SID_OFFSET: usize = 8;
-        const SID_MIN_LEN: usize = 8;
-        const MIN_ACE_BYTES: usize = ACE_SID_OFFSET + SID_MIN_LEN;
-        const _: () = assert!(MIN_ACE_BYTES >= std::mem::size_of::<ACCESS_ALLOWED_ACE>());
-        let ace_size = header.AceSize as usize;
-        // Stage 2: the DECLARED `AceSize` must cover header + mask + a
-        // minimal SID and fit in the bytes remaining from the ACE's
-        // actual offset (not from the ACL base).
-        if ace_size < MIN_ACE_BYTES || ace_size > ace_room {
-            return Err(ShellError::InsecureProfile);
-        }
-        if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
-            return Err(ShellError::InsecureProfile);
-        }
-        // Stage 3: every byte touched below lies in the proven window
-        // `ace_offset .. ace_offset + ace_size` (within `AclBytesInUse`).
-        // SAFETY: `ace + ACE_SID_OFFSET` and `+ 1` are within that
-        // window; unaligned reads only.
-        let sid_ptr = unsafe { (ace as *const u8).add(ACE_SID_OFFSET) };
-        let sid_rev = unsafe { ptr::read_unaligned(sid_ptr) };
-        let sid_subauth = unsafe { ptr::read_unaligned(sid_ptr.add(1)) };
-        if sid_rev != 1 {
-            // SDDL_REVISION_1 is the only SID revision Windows defines.
-            return Err(ShellError::InsecureProfile);
-        }
-        // Checked arithmetic: `checked_mul` first (the `4*n` tail), then
-        // `checked_add` for the fixed 8-byte SID header, chained through
-        // `and_then` so neither can wrap.
-        let sid_len = match 4usize
-            .checked_mul(sid_subauth as usize)
-            .and_then(|tail| 8usize.checked_add(tail))
-        {
-            Some(l) => l,
-            None => return Err(ShellError::InsecureProfile),
-        };
-        let ace_tail = match ace_size.checked_sub(ACE_SID_OFFSET) {
-            Some(t) => t,
-            None => return Err(ShellError::InsecureProfile),
-        };
-        if sid_len != ace_tail {
-            // SID length must exactly fill the ACE's declared tail.
-            return Err(ShellError::InsecureProfile);
-        }
-        // SAFETY: `ace_size >= MIN_ACE_BYTES` covers the fixed layout
-        // (const assert above) and the whole ACE lies inside the in-use
-        // ACL bytes; this value copy touches exactly those bytes.
-        let allowed = unsafe { ptr::read_unaligned(ace as *const ACCESS_ALLOWED_ACE) };
-        let flags_ok = if dir_form {
-            allowed.Header.AceFlags == DIRECTORY_ACE_FLAGS
-        } else {
-            // Leaf FILE: EXACTLY zero flags — no inherit bits (a file
-            // ACE cannot propagate) and no inherited-copy marker; the
-            // `SE_DACL_PROTECTED` control enforced above already rules
-            // out anything inherited.
-            allowed.Header.AceFlags == 0
-        };
-        if !flags_ok {
-            return Err(ShellError::InsecureProfile);
-        }
-        let mask_ok = if dir_form {
-            // Directories are re-checked by `verify_private_dir` (exact
-            // `FILE_ALL_ACCESS` + `OICI` flags); anything else fails here.
-            allowed.Mask == FILE_ALL_ACCESS
-        } else {
-            allowed.Mask == FILE_ALL_ACCESS || allowed.Mask == GENERIC_ALL
-        };
-        if !mask_ok {
-            return Err(ShellError::InsecureProfile);
-        }
-        // SAFETY: `sid_ptr` is the validated SID start (offset
-        // `ACE_SID_OFFSET` inside the proven in-use window) with exactly
-        // `sid_len` bytes addressable (proven equal to the declared
-        // tail, which fits `AclBytesInUse`); `IsValidSid` and `EqualSid`
-        // only read. This raw pointer — not a field reference narrowed
-        // from the struct copy — carries the provenance passed to Win32.
-        let ace_sid = sid_ptr as PSID;
-        if unsafe { IsValidSid(ace_sid) } == 0 {
-            return Err(ShellError::InsecureProfile);
-        }
-        if unsafe { EqualSid(ace_sid, current_sid.as_ptr() as PSID) } == 0 {
-            return Err(ShellError::InsecureProfile);
-        }
-        Ok(())
-    })();
-    // SAFETY: `descriptor` was allocated by `GetSecurityInfo` via
-    // `LocalAlloc` on success and is freed exactly once, on every path.
-    unsafe {
-        LocalFree(descriptor);
+    let Some([ace]) = access.entries.as_deref() else {
+        return Err(ShellError::InsecureProfile);
+    };
+    let (flags_ok, mask_ok) = if dir_form {
+        (
+            ace.flags == DIRECTORY_ACE_FLAGS,
+            ace.mask == FILE_ALL_ACCESS,
+        )
+    } else {
+        // A file ACE propagates nowhere and is not an inherited copy.
+        (
+            ace.flags == 0,
+            ace.mask == FILE_ALL_ACCESS || ace.mask == GENERIC_ALL,
+        )
+    };
+    if ace.kind != EntryKind::Allow || !flags_ok || !mask_ok || ace.sid.as_deref() != Some(&me) {
+        return Err(ShellError::InsecureProfile);
     }
-    result
+    Ok(())
 }
 
 /// Walks the verified ancestor chain (Windows, shared by the file and
@@ -926,7 +657,7 @@ fn walk_verified_ancestors(root: &Path) -> Result<Vec<OwnedHandle>, ShellError> 
         // (READ_CONTROL was already requested), then is re-checked by
         // `verify_private_dir` by path.
         if last {
-            check_owner_only_dacl(handle.0, true)?;
+            check_owner_only_dacl(&handle, true)?;
         }
         handles.push(handle);
         if last {
@@ -957,7 +688,7 @@ fn read_verified_profile(root: &Path, name: &str) -> Result<Zeroizing<Vec<u8>>, 
     // a FILE: `dir_form = false` (explicit ACE, exactly zero flags, mask
     // `FILE_ALL_ACCESS`/`GENERIC_ALL`, protected DACL), never the
     // directory OICI form.
-    check_owner_only_dacl(leaf.0, false)?;
+    check_owner_only_dacl(&leaf, false)?;
 
     // Hand the raw handle to a std `File` for the common bounded read;
     // our RAII wrapper's Drop is disengaged so the handle closes exactly

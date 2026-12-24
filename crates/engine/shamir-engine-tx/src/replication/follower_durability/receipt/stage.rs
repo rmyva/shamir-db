@@ -23,6 +23,7 @@ use shamir_collections::TFxMap;
 use shamir_engine_table::record_counter;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::{AtomicBatch, AtomicCommitOutcome, KvOp, RecordKey, Store};
+use shamir_tx::mvcc_store::commit_time_value;
 use shamir_tx::{encode_version_key, version_key, ChangelogEvent, MvccStore};
 
 use super::super::super::{reproject_for_downstream, PreparedEvent};
@@ -750,7 +751,7 @@ async fn stage_materialized_batch(
             batch.set(
                 &history,
                 RecordKey::from_slice(&ts_key),
-                Bytes::from(ts_ms.to_le_bytes().to_vec()),
+                commit_time_value(ts_ms, ops),
             )?;
         }
         // One encoder for the `MetaKey::Count` blob: `RecordCounter` hydrates

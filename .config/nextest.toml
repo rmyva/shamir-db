@@ -55,11 +55,17 @@ wasm-heavy = { max-threads = 4 }
 # Fjall store (`SystemStoreConfig::Fjall` / `BoxRepoFactory::fjall`): the
 # first list named only four modules, and the next Windows failure (PR #308)
 # ran next to three unlisted ones (system_metadata_tests 22-23 s,
-# flush_all_tests 27 s). A new module that opens on-disk Fjall joins the list.
+# flush_all_tests 27 s). A new module that opens on-disk Fjall joins the list;
+# scripts/ci/gates/compiled/coverage_check.py fails when one is missing.
 fsync-heavy = { max-threads = 1 }
-# Each http_rest e2e test boots a full server (two Argon2 hashes, TLS material,
-# fsync); eight of them next to the other booting tests starved the Windows
-# runner (server-boot tests took 36-84 s instead of 12-18 s).
+
+# Online backup tests of shamir-server copy whole on-disk stores. Three of them
+# beside one fsync-heavy test took 65-84 s each and slowed that one's flushes to
+# about a second, past its 30 s step bound (PR 357, Windows). One at a time,
+# beside at most one fsync-heavy test.
+backup-disk = { max-threads = 1 }
+# Tests that boot a full server over loopback (two Argon2 hashes, TLS material,
+# fsync) starve a Windows runner when many run at once.
 http-rest-e2e = { max-threads = 2 }
 
 [profile.default]
@@ -188,17 +194,17 @@ test-group = "wasm-heavy"
 
 # Serialise the disk-durable shamir-db tests (see the fsync-heavy group above).
 [[profile.default.overrides]]
-filter = "package(shamir-db) and test(/(binding_open_refusal_tests|binding_scope_tests|quarantine_reads_tests|seed::tests::catalogue_tests|seed::tests::gate_tests|durability_policy_tests|access_meta_tests|core::execute_tests|user_scalar_tests|hybrid_repo_ddl_tests|clean_horizon_tests|durability_levels_tests|durable_repo_tests|flush_all_tests|shutdown_quiesce_tests|system_metadata_tests|catalogue_lifecycle_tests|rename_in_doubt_tests|rename_restart_tests|boot_oracle_tests|admin_access_validation_tests|unique_store_names_tests)::/)"
+filter = "package(shamir-db) and test(/(binding_open_refusal_tests|binding_scope_tests|quarantine_reads_tests|seed::tests::catalogue_tests|seed::tests::gate_tests|durability_policy_tests|access_meta_tests|core::execute_tests|user_scalar_tests|clean_horizon_tests|durability_levels_tests|durable_repo_tests|flush_all_tests|shutdown_quiesce_tests|system_metadata_tests|catalogue_lifecycle_tests|rename_in_doubt_tests|rename_restart_tests|boot_oracle_tests|admin_access_validation_tests|unique_store_names_tests|functional_index_migration_tests|(reclaim|catalogue_repair)::tests(::[a-z_]+)?|boot_rejection_tests|repo_lifecycle_tests|function_family::[a-z_]+|fence_tests|journal_tests|lifecycle_refusal_tests|fail_closed_tests|identity_tests|status_tests|internal_system_binding_tests|index_persistence_tests|restart_persistence_tests|validator_tests|online_backup_capture_tests)::/)"
 test-group = "fsync-heavy"
 
 # Server launcher shutdown and backup/restore tests fsync the same volume (#1761).
 [[profile.default.overrides]]
-filter = "(package(shamir-server) | package(shamir-sync)) and test(/(boot::server_tests::launcher_|durability::restore_tests::|durability::restore_identity_tests::|durability::backup_tests::)/)"
-test-group = "fsync-heavy"
+filter = "package(shamir-server) and test(/(db_handler::tests::policy::backup_online|backup_online::schedule::tests::(registry|two_registry_sections)|sidecar_reopen_tests)::/)"
+test-group = "backup-disk"
 
 [[profile.default.overrides]]
-filter = "package(shamir-server) and binary(e2e) and test(/^(http_rest|token_matrix)::/)"
-test-group = "http-rest-e2e"
+filter = "(package(shamir-server) | package(shamir-sync)) and test(/(boot::server_tests::launcher_|durability::restore_tests::|durability::restore_identity_tests::|durability::backup_tests::)/)"
+test-group = "fsync-heavy"
 
 # The lib tests that boot a real server over loopback (WS and handshake e2e)
 # run next to the launcher tests above and fsync the same volume: in a Windows
@@ -213,16 +219,16 @@ filter = "package(shamir-db) and binary(functions)"
 test-group = "wasm-heavy"
 
 [[profile.ci.overrides]]
-filter = "package(shamir-db) and test(/(binding_open_refusal_tests|binding_scope_tests|quarantine_reads_tests|seed::tests::catalogue_tests|seed::tests::gate_tests|durability_policy_tests|access_meta_tests|core::execute_tests|user_scalar_tests|hybrid_repo_ddl_tests|clean_horizon_tests|durability_levels_tests|durable_repo_tests|flush_all_tests|shutdown_quiesce_tests|system_metadata_tests|catalogue_lifecycle_tests|rename_in_doubt_tests|rename_restart_tests|boot_oracle_tests|admin_access_validation_tests|unique_store_names_tests)::/)"
+filter = "package(shamir-db) and test(/(binding_open_refusal_tests|binding_scope_tests|quarantine_reads_tests|seed::tests::catalogue_tests|seed::tests::gate_tests|durability_policy_tests|access_meta_tests|core::execute_tests|user_scalar_tests|clean_horizon_tests|durability_levels_tests|durable_repo_tests|flush_all_tests|shutdown_quiesce_tests|system_metadata_tests|catalogue_lifecycle_tests|rename_in_doubt_tests|rename_restart_tests|boot_oracle_tests|admin_access_validation_tests|unique_store_names_tests|functional_index_migration_tests|(reclaim|catalogue_repair)::tests(::[a-z_]+)?|boot_rejection_tests|repo_lifecycle_tests|function_family::[a-z_]+|fence_tests|journal_tests|lifecycle_refusal_tests|fail_closed_tests|identity_tests|status_tests|internal_system_binding_tests|index_persistence_tests|restart_persistence_tests|validator_tests|online_backup_capture_tests)::/)"
 test-group = "fsync-heavy"
+
+[[profile.ci.overrides]]
+filter = "package(shamir-server) and test(/(db_handler::tests::policy::backup_online|backup_online::schedule::tests::(registry|two_registry_sections)|sidecar_reopen_tests)::/)"
+test-group = "backup-disk"
 
 [[profile.ci.overrides]]
 filter = "(package(shamir-server) | package(shamir-sync)) and test(/(boot::server_tests::launcher_|durability::restore_tests::|durability::restore_identity_tests::|durability::backup_tests::)/)"
 test-group = "fsync-heavy"
-
-[[profile.ci.overrides]]
-filter = "package(shamir-server) and binary(e2e) and test(/^(http_rest|token_matrix)::/)"
-test-group = "http-rest-e2e"
 
 # The 64 MiB logical-dump budget test prints its LOGICAL_DUMP_PHASE /
 # LOGICAL_IMPORT_PHASE timings; a passing run must show them too.

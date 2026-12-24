@@ -271,6 +271,7 @@ pub struct InFlightMigration {
 
 /// Explicit applied-prefix coverage of the local set against the journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PrefixCoverage {
     /// The journal reports no applied history.
     Empty,

@@ -465,3 +465,26 @@ fn test_eq_bin_no_match() {
     let compiled = compile_filter(&filter, &i);
     assert_eq!(compiled.matches_msgpack_bytes(&bytes), Some(false));
 }
+
+/// A stored `float32` against an integer it cannot hold exactly.
+#[test]
+fn test_f32_against_a_big_integer_is_exact() {
+    let i = Interner::new();
+    let stored = 9_007_199_254_740_992.0_f64;
+    let mut map = new_map_wc(1);
+    map.insert(touch(&i, "v"), InnerValue::F64(stored));
+    let mut bytes = encode(&InnerValue::Map(map)).to_vec();
+    // Rewrite the float64 as a float32, as a third-party client may send it.
+    let at = bytes.len() - 9;
+    assert_eq!(bytes[at], 0xcb);
+    bytes.truncate(at);
+    bytes.push(0xca);
+    bytes.extend_from_slice(&(stored as f32).to_be_bytes());
+
+    let filter = Filter::Ne {
+        field: FieldTarget::Source(touch_path(&i, &["v"])),
+        value: FilterValue::Int(9_007_199_254_740_993),
+    };
+    let compiled = compile_filter(&filter, &i);
+    assert_eq!(compiled.matches_msgpack_bytes(&bytes), Some(true));
+}

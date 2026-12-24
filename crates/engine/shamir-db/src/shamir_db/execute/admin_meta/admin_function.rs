@@ -108,6 +108,8 @@ impl ShamirAdminExecutor {
                 .map_err(err)?;
         }
 
+        let home = self.shamir.database_identity_for_fence(&self.db_name);
+
         if let Some(ref source) = op.source {
             // Dispatch by lang: `validate_lang` above rejects lang = "wasm"
             // with a source payload; absent lang stays rust.
@@ -116,11 +118,12 @@ impl ShamirAdminExecutor {
                 _ => FunctionSource::Source(source),
             };
             on_heap(|| {
-                self.shamir.create_function_with_opts_as(
+                self.shamir.create_function_written_for(
                     &op.create_function,
                     source,
                     opts,
                     self.actor.clone(),
+                    home,
                 )
             })
             .await
@@ -130,11 +133,12 @@ impl ShamirAdminExecutor {
                 .decode(wasm_b64)
                 .map_err(|e| err(format!("invalid base64 wasm: {}", e)))?;
             on_heap(|| {
-                self.shamir.create_function_with_opts_as(
+                self.shamir.create_function_written_for(
                     &op.create_function,
                     FunctionSource::Wasm(&wasm_bytes),
                     opts,
                     self.actor.clone(),
+                    home,
                 )
             })
             .await

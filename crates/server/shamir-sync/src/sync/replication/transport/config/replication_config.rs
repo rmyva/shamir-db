@@ -7,6 +7,7 @@ use super::prod_factory::parse_upstream_addr;
 
 /// Follower-side replication settings.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplicationConfig {
     /// Stable follower identity advertised to leaders.
     #[serde(default)]

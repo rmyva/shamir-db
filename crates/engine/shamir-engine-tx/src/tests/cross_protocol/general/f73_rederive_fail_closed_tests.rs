@@ -49,6 +49,7 @@ use crate::repo::repo_instance::RepoInstance;
 use crate::repo::repo_types::BoxRepo;
 use crate::table::TableConfig;
 use crate::table::TableManager;
+use crate::table::{ReadOneTxBytesFailHook, TEST_READ_ONE_TX_BYTES_FAILURE};
 use crate::tx::pre_commit::{RederivePreTxReadFailHook, TEST_REDERIVE_PRE_TX_READ_FAILURE};
 
 fn make_repo() -> RepoInstance {
@@ -304,8 +305,8 @@ async fn index2_storage_read_error_aborts_commit_no_partial_state() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Same interleaving as above, but instead of injecting a storage error,
-/// the row's PRE-TX bytes in `data_store` are corrupted directly (not
-/// valid MessagePack) — a real, non-injected decode failure on
+/// the read of the row's PRE-TX bytes answers with bytes that are not
+/// valid MessagePack — a real decode failure on
 /// `InnerValue::from_bytes(&old_bytes)`.
 ///
 /// Pre-fix: `let Ok(old_rec) = InnerValue::from_bytes(&old_bytes) else {
@@ -339,13 +340,12 @@ async fn index2_decode_error_aborts_commit_no_partial_state() {
         .await
         .expect("create_index_v2 must succeed");
 
-    // Corrupt Alice's PRE-TX stored bytes directly — genuinely invalid
+    // The next read of Alice's PRE-TX bytes is genuinely invalid
     // MessagePack (0xc1 is the spec's reserved "never used" byte, so
-    // `rmp_serde` reliably errors on it), not a hook-injected error.
-    tbl.data_store()
-        .set(alice.to_bytes().into(), invalid_msgpack_bytes())
-        .await
-        .unwrap();
+    // `rmp_serde` reliably errors on it).
+    TEST_READ_ONE_TX_BYTES_FAILURE
+        .get_or_init(|| Arc::new(ReadOneTxBytesFailHook::default()))
+        .arm_corrupt(tbl.table_token(), alice, invalid_msgpack_bytes());
 
     let result = repo.commit_tx(tx).await;
     assert!(
@@ -360,12 +360,10 @@ async fn index2_decode_error_aborts_commit_no_partial_state() {
         "an aborted commit must leave no WAL entry"
     );
 
-    // The corrupted bytes must survive unchanged (Phase 5a never ran).
-    let raw = tbl.data_store().get(alice.to_bytes().into()).await.unwrap();
     assert_eq!(
-        raw.as_ref(),
-        invalid_msgpack_bytes().as_ref(),
-        "aborted commit must not have overwritten the (corrupted) pre-tx bytes"
+        tbl.get(alice).await.unwrap(),
+        record_with_str(name_key, "alice"),
+        "an aborted commit must leave the row as it was"
     );
 }
 
@@ -476,12 +474,11 @@ async fn sorted_decode_error_aborts_commit_no_partial_state() {
         .await
         .expect("create_sorted_index must succeed");
 
-    // Corrupt Alice's PRE-TX stored bytes directly — genuinely invalid
+    // The next read of Alice's PRE-TX bytes is genuinely invalid
     // MessagePack (see `invalid_msgpack_bytes`'s doc for why 0xc1).
-    tbl.data_store()
-        .set(alice.to_bytes().into(), invalid_msgpack_bytes())
-        .await
-        .unwrap();
+    TEST_READ_ONE_TX_BYTES_FAILURE
+        .get_or_init(|| Arc::new(ReadOneTxBytesFailHook::default()))
+        .arm_corrupt(tbl.table_token(), alice, invalid_msgpack_bytes());
 
     let result = repo.commit_tx(tx).await;
     assert!(
@@ -496,11 +493,10 @@ async fn sorted_decode_error_aborts_commit_no_partial_state() {
         "an aborted commit must leave no WAL entry"
     );
 
-    let raw = tbl.data_store().get(alice.to_bytes().into()).await.unwrap();
     assert_eq!(
-        raw.as_ref(),
-        invalid_msgpack_bytes().as_ref(),
-        "aborted commit must not have overwritten the (corrupted) pre-tx bytes"
+        tbl.get(alice).await.unwrap(),
+        record_with_str(name_key, "alice"),
+        "an aborted commit must leave the row as it was"
     );
 }
 

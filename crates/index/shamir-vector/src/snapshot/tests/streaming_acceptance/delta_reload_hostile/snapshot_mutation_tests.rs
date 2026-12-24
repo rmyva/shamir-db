@@ -7,12 +7,8 @@
 //! `hostile_input` lane and are not duplicated here; only the reload-specific
 //! sidecar bounds and the chunk-count walk are kept.
 //!
-//! NOT executed (unsafe in-process, documented as findings): inflating the
-//! description `dimension` or a data record `serialized_len` drives the
-//! vendored loader into `std::process::exit(1)` (hnswio.rs:818, 1159, 1172),
-//! which `catch_unwind` (load.rs:292) cannot intercept; declaring 2^32-1
-//! points/neighbours could abort the process on allocation failure
-//! (hnswio.rs:668, 1261, 1152). Moderate inflations are measured instead.
+//! A declared count or length is never trusted for an allocation, and the
+//! loader never ends the process: both are checked with extreme values.
 
 #![cfg(test)]
 
@@ -31,9 +27,6 @@ use std::sync::Arc;
 
 /// Refusing walks must not allocate proportionally to a declared count.
 const MAX_REFUSAL_ALLOCATION: usize = 8 << 20;
-/// Moderate inflation used to MEASURE the vendored loader's proportional
-/// allocation instead of risking an abort with 2^32-1.
-const MEASURE_INFLATION: usize = 1 << 20;
 
 async fn load_result(
     case: &str,
@@ -158,34 +151,86 @@ async fn snapshot_manifest_inflated_chunk_count_refuses_without_proportional_all
     );
 }
 
-/// FINDING evidence: the vendored loader allocates `Vec::with_capacity`
-/// from the DECLARED layer point count before reading any point bytes
-/// (`vendor/hnsw_rs/src/hnswio.rs:668`). The mutation stays length-
-/// preserving and fully re-crc'd, so it reaches the loader; the loader must
-/// still fail with a typed refusal at EOF, and we record the measured
-/// proportional allocation.
+/// Declared counts and lengths of the two section files, inflated: a typed
+/// refusal without an allocation of the declared size.
 #[tokio::test]
-async fn snapshot_layer_count_inflation_typed_refusal_with_measured_proportional_allocation() {
-    let seed = snapshot_seed().await;
-    let wire = GraphWire::parse(&seed.graph_bytes, &seed.data_bytes);
-    let mut graph = wire.graph.clone();
-    poke_usize(&mut graph, wire.layer0_nb_points, MEASURE_INFLATION);
-    install_section_mutation(&seed, &graph, &wire.data).await;
+async fn snapshot_inflated_counts_refuse_without_proportional_allocation() {
+    type Offset = fn(&GraphWire) -> usize;
+    let graph_fields: [(&str, Offset); 3] = [
+        ("dimension", |wire| wire.dimension),
+        ("layer0-nbpoints", |wire| wire.layer0_nb_points),
+        ("neighbor-count", |wire| wire.neighbor_count),
+    ];
+    for value in [1 << 20, u32::MAX as usize, usize::MAX] {
+        for (field, offset) in graph_fields {
+            let seed = snapshot_seed().await;
+            let wire = GraphWire::parse(&seed.graph_bytes, &seed.data_bytes);
+            let mut graph = wire.graph.clone();
+            poke_usize(&mut graph, offset(&wire), value);
+            install_section_mutation(&seed, &graph, &wire.data).await;
+            refuse_within_budget(&format!("graph:{field}-{value}"), &graph, &seed.store).await;
+        }
+        let seed = snapshot_seed().await;
+        let wire = GraphWire::parse(&seed.graph_bytes, &seed.data_bytes);
+        let mut data = wire.data.clone();
+        poke_usize(&mut data, wire.data_len, value);
+        install_section_mutation(&seed, &wire.graph, &data).await;
+        refuse_within_budget(&format!("data:record-len-{value}"), &data, &seed.store).await;
+    }
+}
+
+async fn refuse_within_budget(case: &str, input: &[u8], store: &Arc<dyn Store>) {
     let window = LargestWindow::start();
-    let case = "graph:layer0-nbpoints-inflated";
-    let outcome = load_result(case, &graph, &seed.store).await;
+    let outcome = load_result(case, input, store).await;
     let largest = window.finish();
-    expect_corrupt(outcome, case, &graph);
+    expect_corrupt(outcome, case, input);
     assert!(
-        largest >= MEASURE_INFLATION * std::mem::size_of::<usize>(),
-        "FINDING: expected measured proportional allocation for the declared layer count, \
-         largest={largest} case={case}"
+        largest < MAX_REFUSAL_ALLOCATION,
+        "allocated by a declared count: largest={largest} case={case}"
     );
 }
 
+/// A description that promises fewer or more coordinates than a record holds.
+#[tokio::test]
+async fn snapshot_description_dimension_mismatch_refuses_as_corrupt() {
+    for dimension in [0, 1, 3] {
+        let seed = snapshot_seed().await;
+        let wire = GraphWire::parse(&seed.graph_bytes, &seed.data_bytes);
+        let mut graph = wire.graph.clone();
+        poke_usize(&mut graph, wire.dimension, dimension);
+        install_section_mutation(&seed, &graph, &wire.data).await;
+        let case = format!("graph:dimension-{dimension}");
+        let outcome = load_result(&case, &graph, &seed.store).await;
+        expect_corrupt(outcome, &case, &graph);
+    }
+}
+
+/// A sidecar and a graph, each consistent in itself, of different dimensions.
+#[tokio::test]
+async fn snapshot_graph_of_another_dimension_refuses_as_corrupt() {
+    let seed = snapshot_seed().await;
+    clear_integrity(&seed.store).await;
+    let mut sidecar = seed.sidecar.clone();
+    sidecar.dim += 1;
+    for (_, vector) in &mut sidecar.vectors {
+        vector.push(0.0);
+    }
+    let bytes = encode_sidecar(&sidecar).expect("sidecar record encodes");
+    seed.store
+        .set(
+            sidecar_key(KEYSPACE_SNAP, seed.manifest.gen),
+            bytes.clone().into(),
+        )
+        .await
+        .unwrap();
+    let case = "sidecar:dimension-of-another-graph";
+    let outcome = load_result(case, &bytes, &seed.store).await;
+    expect_corrupt(outcome, case, &bytes);
+}
+
 /// Mutated neighbour layer id: the vendored loader indexes
-/// `points_by_layer[n.p_id.0]` with attacker bytes (hnswio.rs:704-712);
-/// the panic must be caught by `catch_unwind` (load.rs:292) and surface as
+/// `points_by_layer[n.p_id.0]` with bytes of the file; the panic must be
+/// caught by `catch_unwind` in `load.rs` and surface as
 /// a typed `Corrupt` refusal, never a test-process crash.
 #[tokio::test]
 async fn snapshot_neighbor_layer_id_mutation_refuses_as_corrupt() {
@@ -213,8 +258,7 @@ async fn snapshot_neighbor_rank_mutation_refuses_as_corrupt() {
     expect_corrupt(outcome, case, &graph);
 }
 
-/// Mutated data-record magic: the vendored loader `assert_eq!`s MAGICDATAP
-/// (hnswio.rs:1140-1144); the panic must surface as typed Corrupt.
+/// Mutated data-record magic.
 #[tokio::test]
 async fn snapshot_data_magic_mutation_refuses_as_corrupt() {
     let seed = snapshot_seed().await;
@@ -227,8 +271,7 @@ async fn snapshot_data_magic_mutation_refuses_as_corrupt() {
     expect_corrupt(outcome, case, &data);
 }
 
-/// Mutated data-record origin id: graph and data must agree
-/// (hnswio.rs:1149-1153 `assert_eq!`); panic -> typed Corrupt.
+/// Mutated data-record origin id: graph and data must agree.
 #[tokio::test]
 async fn snapshot_data_origin_mismatch_refuses_as_corrupt() {
     let seed = snapshot_seed().await;

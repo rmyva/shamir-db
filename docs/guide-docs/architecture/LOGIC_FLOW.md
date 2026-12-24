@@ -1,5 +1,9 @@
 # Logic Flow
 
+> **Partly outdated** (storage file names and some components). The
+> [guide](../guide/README.md) and [Known Limitations](../KNOWN_LIMITATIONS.md)
+> are authoritative.
+
 A view from above of how a single request travels through ShamirDB —
 which crate owns which slice of work, where the boundaries are, and
 which background streams run alongside the main current.
@@ -52,7 +56,7 @@ execute sequentially. Each operation dives deeper:
   *before* the write → writes through the `Store` → updates indexes
   *after* → returns the affected count.
 - *Admin* (CreateDb / Repo / Table / Index) → `SystemStore` (itself
-  a `DbInstance` backed by its own redb file) + `RepoManager` brings
+  a `DbInstance` backed by its own Fjall keyspace) + `RepoManager` brings
   up a new backend.
 - *Auth* (CreateUser / Role) → set/delete on the system `users` /
   `roles` tables.
@@ -81,7 +85,7 @@ Running alongside the main current:
 - **Scheduler** ticks: GC of stale sessions and session families,
   eviction of expired lockout entries.
 - **AuditAppender** accumulates events and flushes an HMAC-chained
-  block into `audit_log.redb` at most every 5 seconds.
+  block into `audit.log` at most every 5 seconds.
 - **Argon2Semaphore** (capacity = configured `argon2_concurrent_max`) caps
   server-side Argon2id derivations triggered by privileged user-creation.
   SCRAM proof verification never runs Argon2id, so ordinary logins never
@@ -95,7 +99,7 @@ Running alongside the main current:
   run a KDF, and it does not touch the gate or its metrics.
 - **RateLimit / Backoff / Lockout** — three layers of brute-force
   defence: per-subnet sliding window, per-`(subnet, user_hash)`
-  exponential backoff, durable lockout after 50 failures per hour.
+  exponential backoff, durable one-hour lockout after 50 failures without a five-minute pause.
 
 ---
 
@@ -104,7 +108,7 @@ Running alongside the main current:
 The project is a cone. The narrow neck on top is the wire (TLS,
 frame, envelope). Going down it widens: handshake → session →
 dispatch → batch → plans → many operations → many tables → many
-backends. At the bottom is a `DashMap` or a redb file — a concrete
+backends. At the bottom is a `DashMap` or a Fjall keyspace — a concrete
 place where the bytes physically sit.
 
 Each crate is a horizontal slice of the cone. Lower layers do not

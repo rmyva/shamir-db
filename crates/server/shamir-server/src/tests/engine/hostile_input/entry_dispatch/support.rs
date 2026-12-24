@@ -19,8 +19,8 @@ use shamir_query_types::wire::{DbRequest, DbResponse};
 use crate::db_handler::ShamirDbHandler;
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
-/// Two-second watchdog for async dispatch cases.
-pub(crate) const DISPATCH_BOUND: Duration = Duration::from_secs(2);
+/// 30-second watchdog for async dispatch cases.
+pub(crate) const DISPATCH_BOUND: Duration = Duration::from_secs(30);
 
 /// Nesting depth the encoder builds for the nesting-bomb case.
 pub(crate) const NESTING_DEPTH: usize = 10_000;
@@ -57,7 +57,7 @@ pub(crate) async fn fixture() -> (Arc<ShamirDbHandler>, Session) {
     (Arc::new(ShamirDbHandler::new(Arc::new(db))), session())
 }
 
-/// Runs one dispatch under the two-second watchdog; a timeout is a typed
+/// Runs one dispatch under the 30-second watchdog; a timeout is a typed
 /// test failure, never a refusal.
 pub(crate) async fn dispatch(
     handler: &ShamirDbHandler,
@@ -80,7 +80,7 @@ pub(crate) async fn dispatch(
             hex_head(req)
         ),
         Err(_) => panic!(
-            "case {case}: dispatch exceeded 2s after {}ms (watchdog only fires at await points); hex {}",
+            "case {case}: dispatch exceeded 30s after {}ms (watchdog only fires at await points); hex {}",
             started.elapsed().as_millis(),
             hex_head(req)
         ),

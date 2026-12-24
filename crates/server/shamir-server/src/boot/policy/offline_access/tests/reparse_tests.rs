@@ -3,10 +3,11 @@
 use std::path::Path;
 use std::process::Command;
 
+use shamir_private_dir::{AccessEntry, EntryKind, ObjectAccess};
 use tempfile::TempDir;
 
 use super::super::access::{AccessError, DataUse, OfflineAccess};
-use super::super::reparse::{enter_as, guard_output_as};
+use super::super::reparse::{enter_as, guard_output_as, writable};
 
 /// Only this user, Administrators and SYSTEM, whatever the temp folder of
 /// the machine grants.
@@ -172,4 +173,23 @@ fn an_elevated_command_writes_only_where_others_cannot() {
         );
         guard(&path, false).expect("its own rights");
     }
+}
+
+#[test]
+fn an_access_entry_of_an_unknown_type_counts_as_write_access() {
+    let me = "S-1-5-21-1-2-3-1000";
+    let mut access = ObjectAccess {
+        owner: Some(me.to_string()),
+        present: true,
+        protected: true,
+        entries: Some(Vec::new()),
+    };
+    assert!(!writable(&access, me));
+    access.entries = Some(vec![AccessEntry {
+        kind: EntryKind::Unknown,
+        flags: 0,
+        mask: 0,
+        sid: None,
+    }]);
+    assert!(writable(&access, me));
 }

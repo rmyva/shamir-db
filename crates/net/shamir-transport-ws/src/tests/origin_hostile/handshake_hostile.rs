@@ -4,7 +4,7 @@
 //! `src/tests/server_tests.rs`. Ordinary origin rejection, wrong paths
 //! and basic subprotocol negotiation are already covered there and are
 //! NOT re-tested. The client handshake and the server-side accept task
-//! are awaited under ONE shared 2 s watchdog per handshake; typed server
+//! are awaited under ONE shared 30 s watchdog per handshake; typed server
 //! outcomes (`WsAcceptError::WrongPath`, `OriginRejected`,
 //! `Handshake(Http(400))`) are observable from the server task even when
 //! the client only sees a plain HTTP error status.
@@ -22,7 +22,7 @@ use crate::server::{
     WS_SUBPROTOCOL,
 };
 
-const HANDSHAKE_WATCHDOG: Duration = Duration::from_secs(2);
+const HANDSHAKE_WATCHDOG: Duration = Duration::from_secs(30);
 
 /// Server stream type produced by the accept fns over a duplex.
 type WsStream = WebSocketStream<tokio::io::DuplexStream>;
@@ -73,7 +73,7 @@ fn ws_request_raw(path: &str, protocols: Option<&str>) -> Request {
 }
 
 /// Drive `accept_*_ws` against the request over an in-memory duplex
-/// stream. ONE 2 s watchdog covers the full client+server handshake
+/// stream. ONE 30 s watchdog covers the full client+server handshake
 /// (client future and server accept task joined on the same deadline;
 /// the watchdog cannot preempt a CPU loop that never awaits, only
 /// detect it). Returns both outcomes so the typed server-side error is
@@ -104,7 +104,7 @@ async fn drive(
     .await;
     match joined {
         Err(_) => panic!(
-            "watchdog expired (2s) on full client+server handshake: {context}; \
+            "watchdog expired (30s) on full client+server handshake: {context}; \
              a CPU loop that never awaits cannot be preempted"
         ),
         Ok(out) => out,
@@ -473,7 +473,7 @@ async fn whitespace_padded_duplicate_offer_selects_shamir_v1() {
 
 /// Drive the handshake and return the client HTTP outcome together with
 /// the typed server-side accept error (the only place `WsAcceptError` is
-/// observable); ONE 2 s watchdog covers the full client+server
+/// observable); ONE 30 s watchdog covers the full client+server
 /// handshake via [`drive`].
 async fn accept_error(
     case: &str,

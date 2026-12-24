@@ -254,10 +254,14 @@ async fn rv_db_3eb43ac7_boot_groups_tables_before_repository_iteration() {
     let grouping = source
         .find("= group_tables_by_repo(")
         .expect("boot grouping helper call");
-    let repo_loop = source[grouping..]
-        .find("for rec in &repo_records")
-        .expect("repository registration loop");
-    assert!(repo_loop > 0, "repository loop follows grouping call");
+    source[grouping..]
+        .find("in repo_records.iter()")
+        .expect("repository loop follows grouping call");
+    assert_eq!(
+        source.matches("group_tables_by_repo(").count(),
+        1,
+        "tables are grouped once, not per repository"
+    );
 }
 
 #[tokio::test]

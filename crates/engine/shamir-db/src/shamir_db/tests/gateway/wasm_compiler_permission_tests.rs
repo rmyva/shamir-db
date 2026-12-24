@@ -256,7 +256,9 @@ async fn create_function_from_wasm_does_not_require_wasm_compiler_permission() {
     // can succeed end-to-end without a toolchain dependency.
     let wasm = match shamir_engine::function::compile_rust_source(DOUBLE_SOURCE) {
         Ok(w) => w,
-        Err(shamir_engine::function::FunctionError::ToolchainUnavailable(msg)) => {
+        Err(shamir_engine::function::FunctionError::ToolchainUnavailable(msg))
+            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!(
                 "SKIP create_function_from_wasm_does_not_require_wasm_compiler_permission: {msg}"
             );

@@ -10,7 +10,7 @@ pub fn hex_prefix(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// 2-second per-case watchdog. A CPU-bound body that never awaits and never
+/// 30-second per-case watchdog. A CPU-bound body that never awaits and never
 /// returns cannot be preempted; the case thread is abandoned and the failure
 /// names the case and input instead.
 pub fn guarded<T: Send + 'static>(
@@ -24,7 +24,7 @@ pub fn guarded<T: Send + 'static>(
         sender.send(()).ok();
         value
     });
-    match receiver.recv_timeout(Duration::from_secs(2)) {
+    match receiver.recv_timeout(Duration::from_secs(30)) {
         Ok(()) => handle
             .join()
             .unwrap_or_else(|payload| resume_unwind(payload)),

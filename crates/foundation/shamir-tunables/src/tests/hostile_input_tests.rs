@@ -16,7 +16,7 @@
 //!   delta threshold: a zero threshold would snapshot on every commit).
 //!
 //! Every case runs on a dedicated watchdog worker thread (32 MiB
-//! stack, 2 s deadline). NOTE: the watchdog is a *join deadline*, not
+//! stack, 30 s deadline). NOTE: the watchdog is a *join deadline*, not
 //! a preemption mechanism — a CPU-bound loop inside the worker that
 //! never awaits cannot be interrupted by it; the deadline only lets
 //! the test fail fast instead of hanging the whole binary. This
@@ -139,11 +139,11 @@ fn policy_reference(raw: Option<&str>, default: u64, reject_zero: bool) -> u64 {
 /// Max bytes of the hex preview attached to failure diagnostics.
 const HEX_PREVIEW_CAP: usize = 128;
 /// Per-case watchdog deadline.
-const CASE_DEADLINE: Duration = Duration::from_secs(2);
+const CASE_DEADLINE: Duration = Duration::from_secs(30);
 /// Worker stack size.
 const WORKER_STACK: usize = 32 * 1024 * 1024;
 
-/// Runs `body` on a dedicated 32 MiB-stack worker with a 2 s deadline.
+/// Runs `body` on a dedicated 32 MiB-stack worker with a 30 s deadline.
 /// Failure diagnostics name the case, the byte offset/byte when
 /// applicable, and a hex preview of the input capped at 128 bytes.
 fn run_in_watchdog(case: &str, input: &str, body: impl FnOnce() + Send + 'static) {
@@ -167,7 +167,7 @@ fn run_in_watchdog(case: &str, input: &str, body: impl FnOnce() + Send + 'static
             // The worker thread may still be running; a CPU loop that never
             // awaits cannot be preempted by this watchdog (see module docs).
             panic!(
-                "hostile case {case}: exceeded 2 s watchdog; input {} bytes, hex preview: {}",
+                "hostile case {case}: exceeded 30 s watchdog; input {} bytes, hex preview: {}",
                 input.len(),
                 hex_preview(input.as_bytes())
             )

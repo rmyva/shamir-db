@@ -66,6 +66,7 @@ mod admin_replication;
 
 pub use db_execute::AdminExecOptions;
 pub use db_tx::TxExecOptions;
+pub(in crate::shamir_db) use function_invoker::CALLER_POLICY;
 
 // R1c 2b-3a reorg: the three schema-migration handler files moved into the
 // topical subfolder `admin_db/schema_migration/` (a re-export-only `mod.rs`

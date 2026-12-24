@@ -22,36 +22,30 @@ const NEW_PASSWORD: &str = "chosen after the recovery";
 const OTHER_PASSWORD: &str = "password of another account";
 
 async fn connect(addr: SocketAddr, username: &str, password: &str) -> Option<Client> {
-    Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: username.to_string(),
-        password: Zeroizing::new(password.as_bytes().to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            username.to_string(),
+            Zeroizing::new(password.as_bytes().to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .ok()
 }
 
 fn key_options(addr: SocketAddr, kid: &str, pin: [u8; 32]) -> KeyConnectOptions {
-    KeyConnectOptions {
+    KeyConnectOptions::new(
         addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        kid: kid.to_string(),
-        credential: CredentialKey::from_seed([7; 32]),
-        trusted_pin: pin,
-        // The loopback default: the listener's bound address.
-        canonical_authority: String::new(),
-        origin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
-    }
+        "localhost".to_string(),
+        "admin".to_string(),
+        kid.to_string(),
+        CredentialKey::from_seed([7; 32]),
+        pin,
+        String::new(),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

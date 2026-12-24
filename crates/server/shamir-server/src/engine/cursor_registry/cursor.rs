@@ -224,6 +224,9 @@ pub struct CursorState {
     /// projection never does (see `tie_skip`'s doc comment above), which is
     /// exactly why `Keyset` needs a counting substitute instead of a plain
     /// id.
+    ///
+    /// An `Offset` cursor over an unordered query also keeps the last row id
+    /// of its page here: the next page resumes past it.
     pub after_id: Option<RecordId>,
 }
 

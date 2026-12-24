@@ -1,5 +1,6 @@
 //! Tests for per-request durability levels (v1: `buffered` vs `synced`).
 
+use crate::wait_released::wait_released;
 use shamir_query_builder::batch::{Batch, Durability};
 #[cfg(feature = "fjall")]
 use shamir_query_builder::doc;
@@ -24,15 +25,10 @@ use crate::ShamirDb;
 
 #[cfg(feature = "fjall")]
 async fn reinit_with_retry(sys_path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(shamir) => return shamir,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-        }
-    }
+    wait_released(&sys_path).await;
     ShamirDb::init(SystemStoreConfig::Fjall(sys_path))
         .await
-        .expect("system store still locked after retries")
+        .expect("reopen the system store")
 }
 
 /// A non-transactional insert batch with `durability: "synced"` must

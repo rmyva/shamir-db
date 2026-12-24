@@ -249,26 +249,28 @@ pub async fn assert_disconnected<R: AsyncRead + Unpin>(connection: &mut R) {
 }
 
 pub fn options(addr: SocketAddr) -> ConnectOptions {
-    ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: USERNAME.into(),
-        password: Zeroizing::new(PASSWORD.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: Some(Duration::from_secs(10)),
-        handshake_timeout: Some(Duration::from_secs(60)),
-        request_timeout: Some(Duration::from_secs(30)),
+    {
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            USERNAME.into(),
+            Zeroizing::new(PASSWORD.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options.connect_timeout = Some(Duration::from_secs(10));
+        new_options.handshake_timeout = Some(Duration::from_secs(60));
+        new_options.request_timeout = Some(Duration::from_secs(30));
+        new_options
     }
 }
 
 pub fn reconnect_options(addr: SocketAddr) -> ReconnectOptions {
-    ReconnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        connect_timeout: Some(Duration::from_secs(10)),
-        handshake_timeout: Some(Duration::from_secs(60)),
-        request_timeout: Some(Duration::from_secs(30)),
+    {
+        let mut new_options = ReconnectOptions::new(addr, "localhost".into());
+        new_options.connect_timeout = Some(Duration::from_secs(10));
+        new_options.handshake_timeout = Some(Duration::from_secs(60));
+        new_options.request_timeout = Some(Duration::from_secs(30));
+        new_options
     }
 }
 

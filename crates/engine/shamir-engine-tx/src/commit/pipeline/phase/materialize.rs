@@ -9,7 +9,7 @@ use shamir_tx::{RepoTxGate, TxContext, VectorDeltaAck};
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::maybe_crash;
 use crate::tx::commit_phases::{
-    apply_index_batch, apply_vector_delta_phase, persist_markers, retry_materialize,
+    apply_index_batch, apply_vector_delta_phase, persist_first_markers, retry_materialize,
     MATERIALIZE_ATTEMPTS,
 };
 use crate::tx::tx_outcome::MaterializationState;
@@ -71,10 +71,9 @@ pub static TEST_PRE_MATERIALIZE_REPO: std::sync::OnceLock<String> = std::sync::O
 
 /// Phases 5a–6 of the commit pipeline, run OUTSIDE `commit_lock` (P2b).
 ///
-/// Gated by per-table `uwl_guards` (unique_write_lock) already held since
-/// pre_commit_prelock. Disjoint-table commits materialize in parallel;
-/// overlapping-table commits serialize on the uwl_guard, not on the global
-/// commit_mutex.
+/// Tables under a write barrier are serialised by the per-table `uwl_guards`,
+/// staged rows by the row locks of pre-commit; the global commit_mutex is not
+/// held.
 ///
 /// The WAL entry is already accepted (Phase 4 succeeded), so no projection
 /// may abort the transaction. Dropping the PostWal guard transfers unfinished
@@ -379,7 +378,7 @@ pub(in crate::tx) struct PostPublishState {
     pub interner_delta_max_id: Option<u64>,
 }
 
-/// Phase 6.5 (markers), run OUTSIDE `commit_lock`.
+/// Phase 6.5 (first markers), run OUTSIDE `commit_lock`.
 ///
 /// D2 P1d-2b CUTOVER: Phase 7 (`wal.commit` + A5 interner-hwm gate) has
 /// MOVED OUT of this ack-path function into the background
@@ -388,9 +387,8 @@ pub(in crate::tx) struct PostPublishState {
 /// not-yet-drained value (the ack-path wrote only the in-memory overlay, not
 /// `history`). Truncating here would lose the only durable record of an
 /// undrained version on a crash. So this function now does ONLY:
-///   - Phase 6.5: persist `last_committed`/`next_tx_id` recovery markers
-///     (visibility metadata — cheap, and consistent on crash: recovery
-///     re-derives the same floor).
+///   - Phase 6.5: the first `last_committed`/`next_tx_id` marker write of
+///     the process (recovery re-derives the same floor after a crash).
 ///   - A5 interner checkpoint (fire-and-forget, on interval) so the
 ///     persisted hwm advances and the DRAINER's A5 gate can truncate.
 ///
@@ -414,15 +412,11 @@ pub(in crate::tx) async fn post_publish_cleanup(
         interner_delta_max_id,
     } = state;
 
-    // Phase 6.5: persist recovery markers (CRIT-1).
-    //
-    // Write `last_committed_version` + `next_tx_id` to the repo's `__tx__`
-    // info_store. Best-effort post-commit: a marker write failure is logged
-    // and flips `projections_ok` → `Deferred`. Even without these markers,
-    // `recover_inflight_v2` re-persists the floor (`gate.last_committed()`)
-    // when it consumes the inflight entry, so the version floor is restored
-    // on the next open.
-    if let Err(e) = persist_markers(repo, gate, commit_version).await {
+    // Phase 6.5: recovery markers (CRIT-1). Only the first write of this
+    // process happens here; the drain pass records later values, and until
+    // then the inflight WAL entry carries the version floor. Best-effort: a
+    // failure is logged and reported as `Deferred`.
+    if let Err(e) = persist_first_markers(repo, gate, commit_version).await {
         log::warn!(
             "commit_tx materialization Phase 6.5 (recovery markers) failed for tx {tx_id} \
              commit_version {commit_version}: {e}; deferring to recovery"
@@ -430,7 +424,7 @@ pub(in crate::tx) async fn post_publish_cleanup(
         projections_ok = false;
     }
 
-    // Crash seam (test-only): visible state + markers are set but the WAL
+    // Crash seam (test-only): state is visible but the WAL
     // entry is still inflight (it is NOT truncated here post-cutover). The
     // inflight marker survives → recovery / the drainer replays it into
     // `history` idempotently.

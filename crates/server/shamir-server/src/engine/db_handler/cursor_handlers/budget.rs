@@ -3,7 +3,7 @@
 use shamir_db::query::batch::BatchError;
 use shamir_query_types::wire::{WireFault, WireFaultCode};
 
-use crate::byte_budget::{stash_guard, ByteBudgetGuard};
+use crate::byte_budget::{stash_guard, ByteBudgetGuard, RESPONSE_BUDGET_WAIT};
 use crate::db_handler::cursor_support::resolve_repo;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
 
@@ -86,7 +86,10 @@ pub(in crate::engine::db_handler) fn error_response(e: &BatchError) -> DbRespons
 /// natural upper bound for one page — `CursorPageTooLarge` already rejects
 /// anything past it) as the estimate.
 ///
-/// Returns `None` when there is no natural upfront estimate to reserve
+/// `Err` when the budget did not free up within [`RESPONSE_BUDGET_WAIT`]: the
+/// caller answers `server_busy` and leaves the cursor as it was.
+///
+/// Returns `Ok(None)` when there is no natural upfront estimate to reserve
 /// against — either the RI-15 budget is unbounded (nothing to gate) or the
 /// per-page size cap itself is inactive (`usize::MAX`, e.g. some unit-test
 /// configs): inventing an estimate out of nothing in that case would be
@@ -96,18 +99,21 @@ pub(in crate::engine::db_handler) fn error_response(e: &BatchError) -> DbRespons
 /// case.
 pub(super) async fn reserve_page_budget_upfront(
     handler: &ShamirDbHandler,
-) -> Option<ByteBudgetGuard> {
+) -> Result<Option<ByteBudgetGuard>, ()> {
     let budget_active = handler.byte_budget.cap().is_some();
     let cap_active = handler.query_limits.max_result_size_bytes < usize::MAX;
     if !budget_active || !cap_active {
-        return None;
+        return Ok(None);
     }
-    Some(
-        handler
-            .byte_budget
-            .acquire(handler.query_limits.max_result_size_bytes)
-            .await,
-    )
+    handler
+        .byte_budget
+        .acquire_within(
+            handler.query_limits.max_result_size_bytes,
+            RESPONSE_BUDGET_WAIT,
+        )
+        .await
+        .map(Some)
+        .ok_or(())
 }
 
 /// CR-A5 (+ CR-B2, CR-D4): gate a cursor page against BOTH the per-page

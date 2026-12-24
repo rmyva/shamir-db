@@ -19,6 +19,8 @@
  * PLATFORM-AGNOSTIC.
  */
 
+import { setNamed } from './dictionary/field-map.js';
+
 /** New fault-code namespace (field-id-wire.md §15): 1 unknown_field_id. */
 export const WIRE_FAULT_UNKNOWN_FIELD_ID = 1;
 
@@ -102,7 +104,7 @@ function projectDval(
       }
       const projected = projectDval(cache, database, repo, entry.value);
       if (!projected.ok) return projected;
-      out[name] = projected.value;
+      setNamed(out, name, projected.value);
     }
     return { ok: true, value: out };
   }

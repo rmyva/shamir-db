@@ -64,7 +64,7 @@
 
 ## Аутентификация
 
-Единственная аутентификация — сессия: SCRAM-PIN v2 по TCP/TCP+TLS, native WSS, локальному IPC и браузерному WSS `/shamir/v1/browser` (плюс resume по билету). API-токены, HTTP password login и bearer REST/token-WS удалены; database REST data routes также удалены. Вместо них — сессионный HTTPS REST (`security.rest_listener`, [TRANSPORT_HTTP.md](TRANSPORT_HTTP.md)): REST-сессия открывается по аутентифицированному соединению. Файлы TOKEN_API.md, TOKEN_LOGIN_HTTP.md и guide/token-api.md удалены.
+Единственная аутентификация — сессия: SCRAM-PIN v2 по TCP/TCP+TLS, native WSS, локальному IPC и браузерному WSS `/shamir/v1/browser` (плюс переподключение по ключу сессии, см. [SESSION_RESUMPTION.md](SESSION_RESUMPTION.md)). API-токены, HTTP password login и bearer REST/token-WS удалены; database REST data routes также удалены. Вместо них — сессионный HTTPS REST (`security.rest_listener`, [TRANSPORT_HTTP.md](TRANSPORT_HTTP.md)): REST-сессия открывается по аутентифицированному соединению. Файлы TOKEN_API.md, TOKEN_LOGIN_HTTP.md и guide/token-api.md удалены.
 
 ## Версионирование
 

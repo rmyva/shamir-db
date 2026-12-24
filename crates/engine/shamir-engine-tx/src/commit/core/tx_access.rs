@@ -34,7 +34,7 @@ impl RepoCore {
     /// CRIT-B: the persisted `last_committed_version` marker can lag the
     /// highest `commit_version` of an *inflight* V2 WAL entry — the
     /// commit pipeline stamps `commit_version` in Phase 4 (WAL begin) but
-    /// only persists the marker in Phase 6.5. A crash in that window
+    /// the marker is stored later, by the drain pass. A crash before it
     /// leaves the marker stale (e.g. 7) while a durable inflight entry
     /// carries `commit_version = 10`. Seeding the gate solely from the
     /// marker would let `assign_next_version()` re-issue 8, 9, 10 —
@@ -275,8 +275,7 @@ impl RepoCore {
 
         Arc::clone(self.horizon.drainer_cell().get_or_init(|| {
             let drainer = Arc::new(crate::tx::drainer::Drainer::new());
-            // 50 ms backstop: prompt drain even if a wake is missed, cheap
-            // when idle (the loop short-circuits when nothing is undrained).
+            // 50 ms backstop while there is work; the loop backs off when idle.
             const DRAIN_INTERVAL_MS: u64 = 50;
             // A background core asking for the drainer (shouldn't happen on
             // the commit path) carries a dead weak, so the loop exits at once.

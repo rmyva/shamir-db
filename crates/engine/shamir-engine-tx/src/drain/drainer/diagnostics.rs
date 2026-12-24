@@ -70,6 +70,24 @@ impl Drainer {
         }
     }
 
+    pub fn marker_floor(&self) -> u64 {
+        self.marker_floor.load(Ordering::Acquire)
+    }
+
+    pub fn marker_writes(&self) -> u64 {
+        self.marker_writes.load(Ordering::Relaxed)
+    }
+
+    pub fn background_passes(&self) -> u64 {
+        self.background_passes.load(Ordering::Relaxed)
+    }
+
+    /// Call only after the store write succeeded.
+    pub(crate) fn note_marker_written(&self, version: u64) {
+        self.marker_floor.fetch_max(version, Ordering::AcqRel);
+        self.marker_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Total `wal.recover()` reseed calls fired from `drain_step`.
     pub fn recover_calls(&self) -> u64 {
         self.recover_calls.load(Ordering::Relaxed)

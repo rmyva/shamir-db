@@ -52,7 +52,9 @@ pub async fn double(_ctx: Ctx, _batch: Batch, params: Params) -> Result<Value> {
 async fn compile_and_invoke_double() {
     let wasm = match compile_rust_source(DOUBLE_SOURCE) {
         Ok(w) => w,
-        Err(FunctionError::ToolchainUnavailable(msg)) => {
+        Err(FunctionError::ToolchainUnavailable(msg))
+            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!("SKIP compile_and_invoke_double: {msg}");
             return;
         }
@@ -449,7 +451,9 @@ async fn legit_compile_completes_within_default_timeout() {
     let start = std::time::Instant::now();
     let wasm = match compile_rust_source_with_timeout(DOUBLE_SOURCE, WASM_COMPILE_TIMEOUT) {
         Ok(w) => w,
-        Err(FunctionError::ToolchainUnavailable(msg)) => {
+        Err(FunctionError::ToolchainUnavailable(msg))
+            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!("SKIP legit_compile_completes_within_default_timeout: {msg}");
             return;
         }
@@ -516,7 +520,9 @@ pub async fn heavy(_ctx: Ctx, _batch: Batch, _params: Params) -> Result<Value> {
                  timeout path not exercised this run."
             );
         }
-        Err(FunctionError::ToolchainUnavailable(msg)) => {
+        Err(FunctionError::ToolchainUnavailable(msg))
+            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!("SKIP tiny_timeout_triggers_timeout_error_or_completes: {msg}");
         }
         Err(other) => panic!("unexpected error: {other:?}"),
@@ -534,7 +540,9 @@ pub async fn heavy(_ctx: Ctx, _batch: Batch, _params: Params) -> Result<Value> {
 async fn from_binary_blocking_matches_sync_behavior() {
     let wasm = match compile_rust_source(DOUBLE_SOURCE) {
         Ok(w) => w,
-        Err(FunctionError::ToolchainUnavailable(msg)) => {
+        Err(FunctionError::ToolchainUnavailable(msg))
+            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!("SKIP from_binary_blocking_matches_sync_behavior: {msg}");
             return;
         }

@@ -141,7 +141,7 @@ mod imp {
         loop {
             let mut buf = vec![0u8; cap];
             let (ptr, capacity) =
-                crate::__rt::guest_buffer_fields(buf.as_ptr() as usize, buf.len())?;
+                crate::__rt::guest_buffer_fields(buf.as_mut_ptr() as usize, buf.len())?;
             // Safety: the host writes at most `capacity` reply bytes into the
             // guest buffer synchronously during the extern call.
             let total = call(ptr, capacity);

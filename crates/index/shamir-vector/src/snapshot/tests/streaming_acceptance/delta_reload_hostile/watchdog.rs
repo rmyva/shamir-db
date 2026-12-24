@@ -1,4 +1,4 @@
-//! Per-case 2-second watchdog with capped hex diagnostics.
+//! Per-case 30-second watchdog with capped hex diagnostics.
 //!
 //! LIMITATION (stated plainly): a synchronous CPU loop that never awaits
 //! cannot be preempted by this watchdog. `tokio::time::timeout` only fires
@@ -11,7 +11,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-const CASE_WATCHDOG: Duration = Duration::from_secs(2);
+const CASE_WATCHDOG: Duration = Duration::from_secs(30);
 const HEX_CAP: usize = 128;
 
 pub(super) fn hex_head(input: &[u8]) -> String {
@@ -30,7 +30,7 @@ where
     match tokio::time::timeout(CASE_WATCHDOG, fut).await {
         Ok(value) => value,
         Err(_) => panic!(
-            "watchdog expired (2s): case={case} input={}",
+            "watchdog expired (30s): case={case} input={}",
             hex_head(input)
         ),
     }

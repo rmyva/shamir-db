@@ -105,7 +105,8 @@ impl Client {
         let limit = effective_timeout(opts.handshake_timeout, Some(DEFAULT_HANDSHAKE_TIMEOUT));
         let budget = limit.unwrap_or_default();
         let deadline = limit.map(|d| tokio::time::Instant::now() + d);
-        on_heap(|| Self::connect_until(opts, budget, deadline)).await
+        let phase = Arc::new(AtomicU8::new(PHASE_TCP));
+        on_heap(|| Self::connect_until(opts, budget, deadline, phase)).await
     }
 
     /// [`Self::connect`] against an ABSOLUTE deadline shared by the caller, so
@@ -115,6 +116,7 @@ impl Client {
         opts: ConnectOptions,
         hs_budget: std::time::Duration,
         hs_deadline: Option<tokio::time::Instant>,
+        phase: Arc<AtomicU8>,
     ) -> Result<Self, ClientError> {
         // Install rustls crypto provider once. `install_default` is a
         // no-op on second call.
@@ -129,7 +131,6 @@ impl Client {
         // additionally bounds just the TCP-connect step inside it.
         // Phase tracking: the timeout error reports the stage the handshake
         // was ACTUALLY in when the deadline elapsed (never a guessed phase).
-        let phase = Arc::new(AtomicU8::new(PHASE_TCP));
         let fut = on_heap(|| Self::handshake(opts, username, phase.clone()));
         match hs_deadline {
             None => fut.await,
@@ -142,8 +143,10 @@ impl Client {
         }
     }
 
-    /// Resolve `host:port` and connect — trying EVERY resolved address in
-    /// order (RV-CLIENT-NODE-8FB7D9BF). This is the SINGLE production
+    /// Resolve `host:port` and connect — trying the resolved addresses in
+    /// order while the TCP connect itself fails (RV-CLIENT-NODE-8FB7D9BF).
+    /// Once an address accepts the connection, its error is returned: the
+    /// password goes to one server only and `ServerIdentityChanged` is seen. This is the SINGLE production
     /// hostname path: the Node binding calls it directly and performs no
     /// address parsing of its own. IP literals connect directly; a hostname
     /// is DNS-resolved under the `handshake_timeout` budget (a DNS stall
@@ -162,7 +165,8 @@ impl Client {
         // IP literal: no resolver involved.
         if let Ok(ip) = host.parse::<IpAddr>() {
             opts.addr = SocketAddr::new(ip, port);
-            return on_heap(|| Self::connect_until(opts, budget, deadline)).await;
+            let phase = Arc::new(AtomicU8::new(PHASE_TCP));
+            return on_heap(|| Self::connect_until(opts, budget, deadline, phase)).await;
         }
 
         let candidate = format!("{host}:{port}");
@@ -184,17 +188,40 @@ impl Client {
             )));
         }
 
+        on_heap(|| Self::try_addresses(addrs, opts, budget, deadline)).await
+    }
+
+    /// The address loop of [`Self::connect_host`]; `addrs` must not be empty.
+    pub(in crate::client) async fn try_addresses(
+        addrs: Vec<SocketAddr>,
+        mut opts: ConnectOptions,
+        budget: Duration,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Self, ClientError> {
         let mut last: Option<ClientError> = None;
         for addr in addrs {
             opts.addr = addr;
-            match on_heap(|| Self::connect_until(opts.clone(), budget, deadline)).await {
+            let phase = Arc::new(AtomicU8::new(PHASE_TCP));
+            let attempt = phase.clone();
+            match on_heap(|| Self::connect_until(opts.clone(), budget, deadline, attempt)).await {
                 Ok(client) => return Ok(client),
-                // The server answered: show its pin instead of trying the next address.
-                Err(e @ ClientError::UnknownServer { .. }) => return Err(e),
+                // Past the TCP connect the server has answered; a spent
+                // deadline leaves nothing for the next address.
+                Err(e)
+                    if phase.load(Ordering::Relaxed) != PHASE_TCP
+                        || matches!(e, ClientError::HandshakeTimeout(..)) =>
+                {
+                    return Err(e)
+                }
                 Err(e) => last = Some(e),
             }
         }
-        Err(last.expect("at least one resolved address attempted"))
+        Err(last.unwrap_or_else(|| {
+            ClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "host resolved to no addresses",
+            ))
+        }))
     }
 
     /// The handshake proper: TCP connect → TLS → SCRAM → [`Self::assemble`].

@@ -26,6 +26,7 @@
 use crate::backend::{IndexBackend, IndexError, IndexQuery, IndexResult};
 use crate::descriptor::IndexDescriptor;
 use crate::expr::{ExprError, IndexExpr};
+use crate::persistence::sweep_index2_postings_by_id;
 use crate::posting_layout::{build_posting_key, type_tag, PostingKeyRef};
 use crate::write_ops::IndexWriteOp;
 use async_trait::async_trait;
@@ -139,21 +140,42 @@ impl FunctionalBackend {
         Ok(all)
     }
 
-    /// A missing field, type mismatch, or division by zero means the expression
-    /// does not produce an indexable value, so these cases are represented as
-    /// Null. Other errors (including unavailable user scalars) must propagate:
-    /// silently turning them into Null would corrupt the index.
-    fn eval_or_null(&self, rec: &dyn RecordRef) -> Result<InnerValue, ExprError> {
+    /// The posting value of `rec`. A missing field, type mismatch or
+    /// division by zero means the expression has no value and the scan filter
+    /// matches nothing; a top-level NaN matches nothing either: `None`, no
+    /// posting. Other errors (including unavailable user scalars) propagate.
+    fn value_of(&self, rec: &dyn RecordRef) -> Result<Option<InnerValue>, IndexError> {
         let resolver_guard = self.resolver.load();
         match self.expr.eval_with_scalars(rec, resolver_guard.as_deref()) {
-            Ok(v) => Ok(v),
+            Ok(v) => Ok((!inner_is_top_level_nan(&v)).then_some(v)),
             Err(
                 ExprError::FieldNotFound
                 | ExprError::TypeMismatch { .. }
                 | ExprError::DivisionByZero,
-            ) => Ok(InnerValue::Null),
-            Err(error) => Err(error),
+            ) => Ok(None),
+            Err(error) => Err(IndexError::Backend(format!(
+                "functional index '{}': scalar eval failed: {error}",
+                self.descriptor.name
+            ))),
         }
+    }
+
+    fn removal(&self, old: &InnerValue, rid: &RecordId) -> Result<IndexWriteOp, IndexError> {
+        let (key, _) = self.posting_key(old, rid)?;
+        Ok(IndexWriteOp::RemovePosting {
+            key: Bytes::from(key),
+            provenance: crate::write_ops::index2_provenance(&self.descriptor),
+            owner: None,
+        })
+    }
+
+    fn addition(&self, new: &InnerValue, rid: &RecordId) -> Result<IndexWriteOp, IndexError> {
+        let (key, value) = self.posting_key(new, rid)?;
+        Ok(IndexWriteOp::SetPosting {
+            key: Bytes::from(key),
+            value,
+            provenance: crate::write_ops::index2_provenance(&self.descriptor),
+        })
     }
 }
 
@@ -177,21 +199,10 @@ impl IndexBackend for FunctionalBackend {
         rid: RecordId,
         rec: &(dyn RecordRef + Sync + '_),
     ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        let value = self.eval_or_null(rec).map_err(|e| {
-            IndexError::Backend(format!(
-                "functional index '{}': scalar eval failed: {e}",
-                self.descriptor.name
-            ))
-        })?;
-        if inner_is_top_level_nan(&value) {
-            return Ok(vec![]);
+        match self.value_of(rec)? {
+            Some(value) => Ok(vec![self.addition(&value, &rid)?]),
+            None => Ok(vec![]),
         }
-        let (key, tail) = self.posting_key(&value, &rid)?;
-        Ok(vec![IndexWriteOp::SetPosting {
-            key: Bytes::from(key),
-            value: tail,
-            provenance: crate::write_ops::index2_provenance(&self.descriptor),
-        }])
     }
 
     async fn plan_update(
@@ -200,62 +211,24 @@ impl IndexBackend for FunctionalBackend {
         old: &(dyn RecordRef + Sync + '_),
         new: &(dyn RecordRef + Sync + '_),
     ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        let eval = |rec: &(dyn RecordRef + Sync + '_)| {
-            self.eval_or_null(rec).map_err(|e| {
-                IndexError::Backend(format!(
-                    "functional index '{}': scalar eval failed: {e}",
-                    self.descriptor.name
-                ))
-            })
+        let old = self.value_of(old)?;
+        let new = self.value_of(new)?;
+        let same = match (&old, &new) {
+            (Some(old), Some(new)) => Self::identity(old)? == Self::identity(new)?,
+            (None, None) => true,
+            _ => false,
         };
-        let old_value = eval(old)?;
-        let new_value = eval(new)?;
-        let provenance = crate::write_ops::index2_provenance(&self.descriptor);
-        // NaN claims no posting: remove the old one, never write a NaN
-        // one (RV-FUNCLIB-5FA455F7).
-        match (
-            inner_is_top_level_nan(&old_value),
-            inner_is_top_level_nan(&new_value),
-        ) {
-            (true, true) => return Ok(vec![]),
-            (true, false) => {
-                let (key, value) = self.posting_key(&new_value, &rid)?;
-                return Ok(vec![IndexWriteOp::SetPosting {
-                    key: Bytes::from(key),
-                    value,
-                    provenance,
-                }]);
-            }
-            (false, true) => {
-                let (key, _) = self.posting_key(&old_value, &rid)?;
-                return Ok(vec![IndexWriteOp::RemovePosting {
-                    key: Bytes::from(key),
-                    provenance,
-                    owner: None,
-                }]);
-            }
-            _ => {}
+        if same {
+            return Ok(vec![]);
         }
-        let (old_identity, old_tail) = Self::identity(&old_value)?;
-        let (new_identity, new_tail) = Self::identity(&new_value)?;
-        if old_identity != new_identity || old_tail != new_tail {
-            let (old_key, _) = self.posting_key(&old_value, &rid)?;
-            let (new_key, new_value) = self.posting_key(&new_value, &rid)?;
-            Ok(vec![
-                IndexWriteOp::RemovePosting {
-                    key: Bytes::from(old_key),
-                    provenance,
-                    owner: None,
-                },
-                IndexWriteOp::SetPosting {
-                    key: Bytes::from(new_key),
-                    value: new_value,
-                    provenance,
-                },
-            ])
-        } else {
-            Ok(vec![])
+        let mut ops = Vec::with_capacity(2);
+        if let Some(old) = &old {
+            ops.push(self.removal(old, &rid)?);
         }
+        if let Some(new) = &new {
+            ops.push(self.addition(new, &rid)?);
+        }
+        Ok(ops)
     }
 
     async fn plan_delete(
@@ -263,21 +236,10 @@ impl IndexBackend for FunctionalBackend {
         rid: RecordId,
         rec: &(dyn RecordRef + Sync + '_),
     ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        let value = self.eval_or_null(rec).map_err(|e| {
-            IndexError::Backend(format!(
-                "functional index '{}': scalar eval failed: {e}",
-                self.descriptor.name
-            ))
-        })?;
-        if inner_is_top_level_nan(&value) {
-            return Ok(vec![]);
+        match self.value_of(rec)? {
+            Some(value) => Ok(vec![self.removal(&value, &rid)?]),
+            None => Ok(vec![]),
         }
-        let (key, _) = self.posting_key(&value, &rid)?;
-        Ok(vec![IndexWriteOp::RemovePosting {
-            key: Bytes::from(key),
-            provenance: crate::write_ops::index2_provenance(&self.descriptor),
-            owner: None,
-        }])
     }
 
     async fn lookup(&self, query: IndexQuery) -> Result<IndexResult, IndexError> {
@@ -323,13 +285,7 @@ impl IndexBackend for FunctionalBackend {
     }
 
     async fn drop_all(&self) -> Result<(), IndexError> {
-        let entries = self
-            .scan_postings_by_prefix(&self.descriptor.id.to_le_bytes())
-            .await?;
-        for (key, _) in entries {
-            self.store.remove(key).await.map_err(IndexError::from)?;
-        }
-        Ok(())
+        Ok(sweep_index2_postings_by_id(self.descriptor.id, &self.store).await?)
     }
 
     fn update_scalar_resolver(&self, resolver: &shamir_funclib::scalar_resolver::ScalarResolver) {

@@ -1,7 +1,7 @@
 //! The dictionary scopes a named batch is built against, and the errors such
 //! a build can raise.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use shamir_collections::{TFxMap, TMap};
@@ -19,6 +19,7 @@ use crate::interner_cache::naming::{Declared, RepoNames};
 /// Why the closure of a named batch could not build it. Every builder error
 /// converts with `?`.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum NamedBuildError {
     #[error(transparent)]
     Write(#[from] BuilderError),
@@ -41,6 +42,7 @@ impl From<NamedBuildError> for ClientError {
 }
 
 /// What the client knows about one repository for one build.
+#[derive(Clone)]
 pub(super) struct Resolution {
     pub(super) names: RepoNames,
     pub(super) incarnation: Option<[u8; 16]>,
@@ -48,9 +50,53 @@ pub(super) struct Resolution {
     pub(super) absent: TFxMap<String, u64>,
 }
 
+/// What the cache holds of a repository when a build first reaches it.
+pub(super) type Lookup = Box<dyn Fn(&str) -> Option<(RepoNames, [u8; 16])>>;
+
+/// Ids of names the cache lacks: apart from each other and from real ids.
+const PLACEHOLDER: u64 = 1 << 62;
+
+struct Probed {
+    cached: Option<(RepoNames, [u8; 16])>,
+    names: TMap<String, u64>,
+}
+
+struct Probe {
+    lookup: Lookup,
+    repos: RefCell<TMap<String, Probed>>,
+    missed: Cell<bool>,
+}
+
+impl Probe {
+    fn require(&self, repo: &str, name: Option<&str>) -> Option<u64> {
+        let mut repos = self.repos.borrow_mut();
+        let probed = repos.entry(repo.to_owned()).or_insert_with(|| Probed {
+            cached: (self.lookup)(repo),
+            names: shamir_collections::new_map(),
+        });
+        if probed.cached.is_none() {
+            self.missed.set(true);
+        }
+        let name = name?;
+        if let Some(id) = probed.names.get(name) {
+            return Some(*id);
+        }
+        let known = probed
+            .cached
+            .as_ref()
+            .and_then(|(names, _)| names.id_of(name));
+        let id = known.unwrap_or_else(|| {
+            self.missed.set(true);
+            PLACEHOLDER + probed.names.len() as u64
+        });
+        probed.names.insert(name.to_owned(), id);
+        Some(id)
+    }
+}
+
 enum Repos {
-    /// First pass: record every spelling, hand out placeholder ids.
-    Collect(RefCell<TMap<String, TMap<String, u64>>>),
+    /// First pass: lower from the cache and record every spelling.
+    Probe(Probe),
     /// Second pass: lower to the server's ids.
     Resolve(TFxMap<String, Resolution>),
 }
@@ -80,8 +126,44 @@ impl NameScopes {
         }
     }
 
-    pub(super) fn collecting() -> Self {
-        Self::new(Repos::Collect(RefCell::new(shamir_collections::new_map())))
+    pub(super) fn probing(lookup: Lookup) -> Self {
+        Self::new(Repos::Probe(Probe {
+            lookup,
+            repos: RefCell::new(shamir_collections::new_map()),
+            missed: Cell::new(false),
+        }))
+    }
+
+    /// Ask the first pass for `repo`, and for `name` in it, as a builder would.
+    pub(super) fn require(&self, repo: &str, name: Option<&str>) {
+        if let Repos::Probe(probe) = &self.state.repos {
+            probe.require(repo, name);
+        }
+    }
+
+    /// The repositories of the first pass, when the cache knew everything it
+    /// asked for: what was built is then final.
+    pub(super) fn resolved(&self) -> Option<TFxMap<String, Resolution>> {
+        let Repos::Probe(probe) = &self.state.repos else {
+            return None;
+        };
+        if probe.missed.get() {
+            return None;
+        }
+        probe
+            .repos
+            .borrow()
+            .iter()
+            .map(|(repo, probed)| {
+                let (names, incarnation) = probed.cached.clone()?;
+                let resolution = Resolution {
+                    names,
+                    incarnation: Some(incarnation),
+                    absent: TFxMap::default(),
+                };
+                Some((repo.clone(), resolution))
+            })
+            .collect()
     }
 
     pub(super) fn resolving(repos: TFxMap<String, Resolution>) -> Self {
@@ -110,10 +192,11 @@ impl NameScopes {
     /// Repository -> spellings asked of the collecting pass.
     pub(super) fn collected(&self) -> TMap<String, Vec<String>> {
         match &self.state.repos {
-            Repos::Collect(repos) => repos
+            Repos::Probe(probe) => probe
+                .repos
                 .borrow()
                 .iter()
-                .map(|(repo, names)| (repo.clone(), names.keys().cloned().collect()))
+                .map(|(repo, probed)| (repo.clone(), probed.names.keys().cloned().collect()))
                 .collect(),
             Repos::Resolve(_) => shamir_collections::new_map(),
         }
@@ -132,12 +215,7 @@ struct RepoScope {
 impl FieldResolver for RepoScope {
     fn field(&self, name: &str) -> Result<FieldId, DictError> {
         let id = match &self.state.repos {
-            Repos::Collect(repos) => {
-                let mut repos = repos.borrow_mut();
-                let names = repos.entry(self.repo.clone()).or_default();
-                let next = names.len() as u64 + 1;
-                Some(*names.entry(name.to_owned()).or_insert(next))
-            }
+            Repos::Probe(probe) => probe.require(&self.repo, Some(name)),
             Repos::Resolve(repos) => repos.get(&self.repo).and_then(|repo| {
                 repo.names
                     .id_of(name)

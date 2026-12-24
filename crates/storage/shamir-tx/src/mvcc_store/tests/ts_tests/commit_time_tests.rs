@@ -1,0 +1,192 @@
+//! A commit time is shared by the rows of its commit, and the last traces of a
+//! deleted row do not stay for ever.
+
+use std::future::{poll_fn, Future};
+use std::pin::pin;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use shamir_storage::error::DbError;
+use shamir_storage::types::{KvOp, RecordKey};
+
+use crate::mvcc_store::tests::gc::helpers::{count_history_entries, make_mvcc};
+use crate::mvcc_store::{ts_key, MvccStore, Retention};
+use crate::repo_tx_gate::RepoTxGate;
+use crate::version_codec::encode_version_key;
+
+fn row(key: &str) -> RecordKey {
+    RecordKey::from(Bytes::copy_from_slice(key.as_bytes()))
+}
+
+/// One durable commit of `rows`; `None` deletes.
+async fn commit(mvcc: &MvccStore, rows: &[(&str, Option<&'static str>)]) -> u64 {
+    let ops = rows
+        .iter()
+        .map(|(key, value)| match value {
+            Some(value) => KvOp::Set(row(key), Bytes::from_static(value.as_bytes())),
+            None => KvOp::Remove(row(key)),
+        })
+        .collect();
+    let guard = mvcc.gate.assign_next_version_guarded();
+    let version = guard.version();
+    mvcc.apply_committed_ops(ops, version).await.unwrap();
+    guard.commit();
+    mvcc.gate.mark_durable(version);
+    version
+}
+
+async fn time_is_stored(mvcc: &MvccStore, version: u64) -> bool {
+    match mvcc.history_store().get(ts_key(version).into()).await {
+        Ok(_) => true,
+        Err(DbError::NotFound(_)) => false,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+fn by_age() -> Retention {
+    Retention {
+        max_age_secs: Some(100),
+        max_count: None,
+        min_count: None,
+    }
+}
+
+async fn entries_of(mvcc: &MvccStore, key: &str) -> usize {
+    mvcc.history_of(key.as_bytes()).await.unwrap().len()
+}
+
+/// Red before: the write of `a` removed the time both rows share, so the old
+/// version of `b` had no age and stayed for ever.
+#[tokio::test]
+async fn a_row_of_an_old_commit_ages_out_after_another_row_went_first() {
+    let mvcc = make_mvcc();
+    mvcc.set_retention(by_age()).unwrap();
+    mvcc.set_test_now(1);
+    let shared = commit(&mvcc, &[("a", Some("a1")), ("b", Some("b1"))]).await;
+
+    mvcc.set_test_now(200_000);
+    mvcc.set_versioned(row("a"), Bytes::from_static(b"a2"))
+        .await
+        .unwrap();
+    assert_eq!(entries_of(&mvcc, "a").await, 1);
+    assert!(time_is_stored(&mvcc, shared).await, "`b` still uses it");
+
+    mvcc.set_versioned(row("b"), Bytes::from_static(b"b2"))
+        .await
+        .unwrap();
+    assert_eq!(entries_of(&mvcc, "b").await, 1);
+    assert!(!time_is_stored(&mvcc, shared).await, "no row is left");
+}
+
+/// Red before: the first purge removed the shared time with the row `a`.
+#[tokio::test]
+async fn a_purge_by_age_keeps_the_time_for_the_rows_still_there() {
+    let mvcc = make_mvcc();
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    mvcc.set_test_now(1);
+    let shared = commit(&mvcc, &[("a", Some("a1")), ("b", Some("b1"))]).await;
+    commit(&mvcc, &[("a", Some("a2"))]).await;
+    // A later commit, so that `a2` and not `a1` is the anchor of `a`.
+    commit(&mvcc, &[("c", Some("c1"))]).await;
+
+    assert_eq!(mvcc.purge_below_ts(100).await.unwrap(), 1);
+    assert!(time_is_stored(&mvcc, shared).await);
+
+    commit(&mvcc, &[("b", Some("b2"))]).await;
+    commit(&mvcc, &[("d", Some("d1"))]).await;
+    assert_eq!(mvcc.purge_below_ts(100).await.unwrap(), 1);
+    assert!(!time_is_stored(&mvcc, shared).await);
+}
+
+/// Red before: the tombstone, its time and the cell stayed for ever.
+#[tokio::test]
+async fn a_sweep_forgets_a_deleted_row_once_nothing_needs_it() {
+    let mvcc = make_mvcc();
+    mvcc.set_test_now(1);
+    commit(&mvcc, &[("a", Some("a1"))]).await;
+    let snapshot = mvcc.gate.open_snapshot().await;
+    let removed = commit(&mvcc, &[("a", None)]).await;
+
+    mvcc.set_test_now(40_000);
+    for due in mvcc.take_superseded() {
+        mvcc.vacuum_superseded(due).await.unwrap();
+    }
+    assert_eq!(count_history_entries(&mvcc).await, 2, "a snapshot reads a1");
+
+    drop(snapshot);
+    mvcc.set_test_now(80_000);
+    for due in mvcc.take_superseded() {
+        mvcc.vacuum_superseded(due).await.unwrap();
+    }
+    assert_eq!(count_history_entries(&mvcc).await, 0);
+    assert!(!time_is_stored(&mvcc, removed).await);
+    assert_eq!(mvcc.cell_count(), 0);
+    assert!(mvcc.superseded.is_empty());
+    assert_eq!(mvcc.get_current_bytes(b"a").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_sweep_keeps_a_tombstone_inside_the_age_window() {
+    let mvcc = make_mvcc();
+    mvcc.set_retention(by_age()).unwrap();
+    mvcc.set_test_now(1);
+    commit(&mvcc, &[("a", Some("a1"))]).await;
+    mvcc.set_test_now(90_000);
+    commit(&mvcc, &[("a", None)]).await;
+
+    // The old version is past the window, the removal is not.
+    mvcc.set_test_now(150_000);
+    for due in mvcc.take_superseded() {
+        mvcc.vacuum_superseded(due).await.unwrap();
+    }
+    assert_eq!(count_history_entries(&mvcc).await, 1);
+
+    mvcc.set_test_now(300_000);
+    for due in mvcc.take_superseded() {
+        mvcc.vacuum_superseded(due).await.unwrap();
+    }
+    assert_eq!(count_history_entries(&mvcc).await, 0);
+}
+
+/// The state a crash leaves between the removal of the old version and the
+/// removal of the tombstone: the row stays deleted, and a purge finishes.
+#[tokio::test]
+async fn a_crash_between_two_removals_leaves_the_row_deleted() {
+    let before = make_mvcc();
+    before.set_test_now(1);
+    let first = commit(&before, &[("a", Some("a1"))]).await;
+    let removed = commit(&before, &[("a", None)]).await;
+    let history = Arc::clone(before.history_store());
+    history
+        .remove(encode_version_key(b"a", first).into())
+        .await
+        .unwrap();
+
+    let reopened = MvccStore::new(history, Arc::new(RepoTxGate::new(removed, 1)));
+    assert_eq!(reopened.get_current_bytes(b"a").await.unwrap(), None);
+    assert_eq!(reopened.purge_below_ts(100).await.unwrap(), 1);
+    assert_eq!(count_history_entries(&reopened).await, 0);
+    assert!(!time_is_stored(&reopened, removed).await);
+    assert_eq!(reopened.get_current_bytes(b"a").await.unwrap(), None);
+}
+
+/// A purge over a store that is always ready gives its worker back.
+#[tokio::test]
+async fn purge_yields_between_batches() {
+    let mvcc = make_mvcc();
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    mvcc.set_test_now(1);
+    commit(&mvcc, &[("a", Some("a1"))]).await;
+    commit(&mvcc, &[("a", Some("a2"))]).await;
+
+    let mut purge = pin!(mvcc.purge_below_ts(100));
+    let mut pending = 0;
+    let purged = poll_fn(|cx| {
+        let poll = purge.as_mut().poll(cx);
+        pending += usize::from(poll.is_pending());
+        poll
+    })
+    .await;
+    purged.unwrap();
+    assert!(pending >= 2, "yielded {pending} times");
+}

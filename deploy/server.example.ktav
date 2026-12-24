@@ -1,6 +1,6 @@
 ## Base ShamirDB server config — the safe starting point: copy to
 ## /etc/shamir/server.ktav and adjust paths/ports for your deployment. Sized
-## for a 2–4 GiB container (≈3 GiB effective budget); every field is shown,
+## for a 2–4 GiB container (≈3 GiB effective budget); the common keys are shown,
 ## so trim what you don't need.
 ##
 ## Base formula for Argon2id matrix memory (before implementation overhead;
@@ -10,18 +10,19 @@
 ## Example: a 4 GiB container → ~1 GiB budget → memory_kb=131072 (128 MiB)
 ## allows argon2_concurrent_max up to ~8.
 ##
-## Schema is documented in `crates/server/shamir-server/src/config.rs`.
+## Schema is documented in `crates/server/shamir-server/src/boot/config.rs`.
 
 data_dir: /var/lib/shamir-db
 
-## Server-default WAL policy (PR1). buffered: ack after local WAL write;
+## Server-default WAL policy. buffered: ack after local WAL write;
 ## process crash != power loss. Background fsync has a nominal 250 ms timer,
 ## NOT a hard maximum: scheduler/storage delays and errors can extend it.
 ## synced: ack after coalesced WAL fsync (subject to honest storage).
 ## Retained bytes are measured after successful truncation. refuse_writes rejects
 ## new admissions until the drainer catches up; declare_gap records a durable journal
-## GAP but never unlinks history-unsafe WAL. Cold reconciliation remains PR4, so
-## runtime checkpoints do not eliminate every crash GAP.
+## GAP but never unlinks history-unsafe WAL.
+## After a crash the start rebuilds journal events from the WAL that is left;
+## what is missing there is recorded as a GAP.
 ## durable pulls serve min(confirmed, W, R), R = contiguous recoverability;
 ## on-demand sync is coalesced with bounded waiting, not a timer-only stall.
 ## replication_serve: durable | completed_reseed  (default: durable; completed_reseed = safe convergence, reseed after unclean restart)
@@ -32,7 +33,19 @@ durability: {
     on_wal_retention_exceeded: refuse_writes
     replication_serve: durable
 }
-## replication: { validate_replicated_payload: true }
+## Follower settings (docs/guide-docs/guide/07-operations.md, "Replica settings").
+## replication: {
+##     replicator_user: replica
+##     replicator_password: change-me
+##     ## Must match the name in the leader's certificate.
+##     server_name: leader.example.com
+##     ## SHA-256 of the leader's public key, per numeric address.
+##     upstream_pins: {
+##         192.0.2.10:7331: [
+##             0000000000000000000000000000000000000000000000000000000000000000
+##         ]
+##     }
+## }
 
 logging: {
     level: info
@@ -88,7 +101,7 @@ listeners: [
         profile: tls_no_export
         path: /shamir/v1/browser
         ## Browser endpoints MUST list the allowed Origin headers.
-        ## Wildcard not supported (spec §9 — exact-match only).
+        ## A leading `*.` wildcard is accepted with a warning; prefer exact origins.
         browser_origin_allowlist: [
             https://app.example.com
         ]
@@ -119,9 +132,9 @@ security: {
         max_result_size_bytes: 67108864
         max_execution_time_secs: 60
         max_queries_per_batch: 100
-        ## RI-15 global upfront-reserve budget on total in-flight response
+        ## Global upfront-reserve budget on total in-flight response
         ## bytes. Sized at 4× max_result_size_bytes (256 MiB / 64 MiB = 4
-        ## concurrent batches; CR-B2 reserves upfront, so concurrency ≈
+        ## concurrent batches; the budget reserves upfront, so concurrency ≈
         ## inflight / max_result — see docs/guide-docs/guide/07-operations.md).
         max_inflight_response_bytes: 268435456
     }

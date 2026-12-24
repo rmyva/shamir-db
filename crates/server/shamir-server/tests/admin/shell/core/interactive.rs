@@ -156,8 +156,8 @@ impl InteractiveChild {
     /// ended. After the requested field this driver therefore sends an
     /// unparsable no-op (`zzz-noop-<seq>`): the interactive loop answers it
     /// with the usage ERROR frame, whose heading is exactly `error` (the
-    /// error renderer ignores the command label) followed by the fixed `code`
-    /// and `message` rows. A field row is always `name  value` (two spaces),
+    /// error renderer ignores the command label) followed by the fixed `code`,
+    /// `retryable` and `message` rows. A field row is always `name  value` (two spaces),
     /// so a line equal to `error` can only be a heading. Every line read
     /// before that heading belongs to the REAL response and is appended to
     /// it; reading through the no-op's `message` row leaves nothing unread,
@@ -199,6 +199,11 @@ impl InteractiveChild {
                     assert!(
                         human_field(&code).is_some_and(|(field, _)| field == "code"),
                         "no-op error frame must carry the code row"
+                    );
+                    let retryable = self.next_output_line().await;
+                    assert!(
+                        human_field(&retryable).is_some_and(|(field, _)| field == "retryable"),
+                        "no-op error frame must carry the retryable row"
                     );
                     let message = self.next_output_line().await;
                     assert!(

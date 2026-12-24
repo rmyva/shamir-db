@@ -154,6 +154,8 @@ impl DictionarySnapshotService {
         // Bytes no header has claimed; an entry list spends only these.
         let mut unclaimed = frame_budget_bytes;
         let mut readable = Vec::new();
+        // One memo and one read of the table catalogue for the whole login.
+        let mut pass = self.db.dictionary_pass();
         for database in self.db.list_dbs() {
             let Some(db) = self.db.get_db(&database) else {
                 continue;
@@ -161,12 +163,7 @@ impl DictionarySnapshotService {
             for repo in db.list_repos() {
                 // ACL: no existence leak — an unauthorized repo simply
                 // produces no snapshot at all.
-                if self
-                    .db
-                    .authorize_dictionary_read(actor, &database, &repo)
-                    .await
-                    .is_err()
-                {
+                if pass.authorize_read(actor, &database, &repo).await.is_err() {
                     continue;
                 }
                 // The widest watermark: the header fits whatever is read.

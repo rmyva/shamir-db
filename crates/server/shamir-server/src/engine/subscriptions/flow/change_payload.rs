@@ -8,7 +8,7 @@ use shamir_db::access::Actor;
 use shamir_db::engine::table::InternerReadView;
 use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
-use shamir_query_types::batch::BatchLimits;
+use shamir_query_types::batch::ExecPolicy;
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
 use shamir_query_types::subscription_wire::SubscriptionWireError;
 use shamir_tx::changefeed::RecordChange;
@@ -75,7 +75,7 @@ pub(crate) struct ChangeDelivery<'a> {
     pub incarnations: bool,
     /// The incarnation the change was written under.
     pub written: Option<[u8; 16]>,
-    pub query_limits: &'a BatchLimits,
+    pub policy: &'a ExecPolicy,
 }
 
 /// The delivery payload. `records` and `keys` payloads are shared; a reactive
@@ -91,7 +91,7 @@ pub(crate) async fn change_payload(
         source_ordinal,
         incarnations,
         written,
-        query_limits,
+        policy,
     } = delivery;
     // Bit 1: the payload names the table incarnation.
     let mode = match deliver {
@@ -131,7 +131,7 @@ pub(crate) async fn change_payload(
         at.commit_version,
         source_ordinal,
         written.filter(|_| incarnations),
-        query_limits,
+        policy,
     )
     .await?;
     // A put whose record could not be read is not what others should get.

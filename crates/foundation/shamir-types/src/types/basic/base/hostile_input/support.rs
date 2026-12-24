@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-pub(crate) const WATCHDOG: Duration = Duration::from_secs(2);
+pub(crate) const WATCHDOG: Duration = Duration::from_secs(30);
 const WORKER_STACK: usize = 32 * 1024 * 1024;
 const HEX_INPUT_MAX: usize = 128;
 

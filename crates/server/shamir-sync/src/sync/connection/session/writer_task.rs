@@ -8,6 +8,30 @@ use crate::framer::{close_reason, CloseIntent, FrameWriter};
 
 use super::super::request_loop::WriterMsg;
 
+/// Time every write gets, whatever its size.
+const WRITE_GRACE: Duration = Duration::from_secs(30);
+
+/// Slowest reader a long reply still waits for, in bytes per second.
+const MIN_READ_RATE: u64 = 128 * 1024;
+
+/// How long a write of `len` bytes may take. A client that reads nothing must
+/// not keep its reply, and the shared response budget it holds, for ever.
+fn write_limit(len: usize) -> Duration {
+    WRITE_GRACE + Duration::from_millis((len as u64).saturating_mul(1000) / MIN_READ_RATE)
+}
+
+/// Write one frame within [`write_limit`]; `false` ends the connection.
+async fn write_in_time<W: FrameWriter>(writer: &mut W, bytes: Vec<u8>) -> bool {
+    let len = bytes.len();
+    match tokio::time::timeout(write_limit(len), writer.write_frame_prereserved(bytes)).await {
+        Ok(written) => written.is_ok(),
+        Err(_) => {
+            tracing::warn!(len, "the client does not read its replies, closing");
+            false
+        }
+    }
+}
+
 /// Drive heartbeat, replies, pushes, and coded connection shutdown identically for all transports.
 pub(crate) async fn run_writer_task<W: FrameWriter>(
     writer: &mut W,
@@ -40,7 +64,8 @@ pub(crate) async fn run_writer_task<W: FrameWriter>(
                     continue;
                 }
                 let (payload, _) = state.next_ping();
-                if writer.send_heartbeat(payload).await.is_err() { break; }
+                let ping = tokio::time::timeout(WRITE_GRACE, writer.send_heartbeat(payload));
+                if !matches!(ping.await, Ok(Ok(()))) { break; }
                 let written = tokio::time::Instant::now();
                 deadline = Some(written + heartbeat_timeout);
                 next_ping = written + heartbeat_interval;
@@ -54,16 +79,16 @@ pub(crate) async fn run_writer_task<W: FrameWriter>(
                     // RI-15: retain the budget guard across the write; it
                     // drops here on either success or error, releasing
                     // reserved bytes in the writer task.
-                    let failed = writer.write_frame_prereserved(bytes).await.is_err();
+                    let written = write_in_time(writer, bytes).await;
                     drop(budget_guard);
-                    if failed { break; }
+                    if !written { break; }
                 }
-                Some(WriterMsg::Push(bytes)) => if writer.write_frame_prereserved(bytes).await.is_err() { break; },
+                Some(WriterMsg::Push(bytes)) => if !write_in_time(writer, bytes).await { break; },
                 Some(WriterMsg::ReplyAndClose(bytes, budget_guard)) => {
                     // Write error is ignored; the connection is closing.
                     // RI-15: release the budget guard after the attempted
                     // write, whether it succeeds or fails.
-                    let _ = writer.write_frame_prereserved(bytes).await;
+                    let _ = write_in_time(writer, bytes).await;
                     drop(budget_guard);
                     break;
                 }

@@ -148,8 +148,8 @@ shamir-server --config <follower-config> replication-seed-install \
 #    does the loop start, pulling from V+1.
 ```
 
-Resume is issued as an admin operation (`ALTER SUBSCRIPTION app-main
-RESUME` through the admin/query interface with root `Manage`), the same
+Resume is the shell command `replication subscription-resume app-main` (an
+admin operation with root `Manage`; OQL has no statement for it), the same
 way ordinary subscriptions are managed (see `08-interconnect.md`).
 
 ### 3.1 The identity fence is universal (S5c-X PR7)
@@ -341,6 +341,7 @@ Refusal codes (they appear in admin errors, terminal
 | `seed_bookmark_overflow` | bookmark+1 would overflow u64 | practically unreachable; file a bug |
 | `seed_competing_owner` | another subscription already owns a pull stream for this repository | keep exactly one pull subscription per repository |
 | `seed_upstream_unavailable` | upstream unreachable during Resume validation | check network/leader, retry Resume |
+| `seed_storage_failure` | this server could not read or write its own data (over the network: `internal_error`) | read the server log for the cause, repair the storage, retry |
 | `reopen_required` | the follower repository needs a cold-reopen certification pass first | restart the follower server, then Resume again |
 
 ## 6. Process crash vs power loss — honesty

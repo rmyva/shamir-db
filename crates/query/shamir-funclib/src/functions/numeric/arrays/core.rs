@@ -30,8 +30,8 @@
 
 use crate::compare::compare;
 use crate::registry::{
-    arg_dec, arg_i64, arg_list, arg_str, v_bool, v_dec, v_int, v_list, v_str, FnEntry, ScalarError,
-    ScalarRegistry,
+    arg_dec, arg_i64, arg_list, arg_str, check_built_text, v_bool, v_dec, v_int, v_list, v_str,
+    FnEntry, ScalarError, ScalarRegistry,
 };
 use rust_decimal::Decimal;
 use shamir_collections::new_fx_set_wc;
@@ -223,6 +223,12 @@ pub fn register(reg: &mut ScalarRegistry) {
                         _ => return Err(ScalarError::builtin("type_mismatch")),
                     }
                 }
+                let bytes = parts
+                    .iter()
+                    .try_fold(0usize, |sum, part| sum.checked_add(part.len()))
+                    .zip(sep.len().checked_mul(parts.len().saturating_sub(1)))
+                    .and_then(|(text, separators)| text.checked_add(separators));
+                check_built_text(bytes)?;
                 Ok(v_str(parts.join(sep)))
             },
             2,

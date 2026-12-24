@@ -84,7 +84,7 @@ stateDiagram-v2
     
     Listening --> Listening: warmup_window (60s after restart)<br/>rate_limit /4
     
-    Listening --> Identity_Rotation_Active: rotateServerIdentity called<br/>(rotation_until_ns set,<br/>previous_priv kept for 7 days)
+    Listening --> Identity_Rotation_Active: rotateServerIdentity called (не реализовано)<br/>(rotation_until_ns set,<br/>previous_priv kept for 7 days)
     
     Identity_Rotation_Active --> Identity_Rotation_Active: rotateServerIdentity rejected<br/>(rotation_in_progress_already error)
     

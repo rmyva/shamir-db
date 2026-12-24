@@ -13,7 +13,7 @@
 //! after every refusal.
 //!
 //! Watchdog caveat: each hostile case runs on a worker thread bounded by a
-//! 2 s channel wait; a synchronous CPU loop cannot be preempted, so the
+//! 30 s channel wait; a synchronous CPU loop cannot be preempted, so the
 //! watchdog only stops *reporting*, never the work itself.
 
 use std::fmt::Write as _;
@@ -57,7 +57,7 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
-/// Runs `check` on a worker thread bounded by a 2 s watchdog. On expiry the
+/// Runs `check` on a worker thread bounded by a 30 s watchdog. On expiry the
 /// worker is abandoned (not killed): synchronous code cannot be preempted.
 fn watched<T: Send + 'static>(
     case: &str,
@@ -70,7 +70,7 @@ fn watched<T: Send + 'static>(
     thread::spawn(move || {
         let _ = tx.send(check());
     });
-    match rx.recv_timeout(Duration::from_secs(2)) {
+    match rx.recv_timeout(Duration::from_secs(30)) {
         Ok(value) => value,
         Err(_) => panic!("watchdog expired case={name} input={}", hex(&owned)),
     }

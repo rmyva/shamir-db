@@ -6,6 +6,7 @@ use shamir_query_types::read::query_record::{ProducerRole, QueryRecord};
 use shamir_query_types::read::select::SelectItem;
 use shamir_query_types::read::{OpSlot, TypedReplyDto};
 use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::wire::preflight::{decode_future_fault, unknown_fault_label, FutureFault};
 use shamir_query_types::wire::DbResponse;
 
 #[cfg(test)]
@@ -17,11 +18,28 @@ use crate::client::subscription::{
     ExpectedSlot, MemberKey, RootClass, SlotScanError,
 };
 use crate::error::{reply_decode_refusal, ClientError};
+use crate::LostOutcome;
 
 /// Decode a reply body into a typed `DbResponse`. Classification, full-body
 /// depth validation and decoding all happen at the shared peer-byte boundary.
 pub(crate) fn decode_db_response(body: &[u8]) -> Result<DbResponse, ClientError> {
     shamir_query_types::wire::preflight::decode_db_response(body).map_err(reply_decode_refusal)
+}
+
+/// [`decode_db_response`], keeping the error reply of a newer server: unknown
+/// members are dropped, an unregistered code becomes `unknown_fault(N)`.
+pub(crate) fn decode_reply_of_any_version(body: &[u8]) -> Result<DbResponse, ClientError> {
+    decode_db_response(body).or_else(|refusal| match decode_future_fault(body) {
+        Some(FutureFault::Known(fault)) => Ok(DbResponse::Error { fault }),
+        Some(FutureFault::Unknown(number)) => Err(ClientError::Db {
+            code: unknown_fault_label(number),
+            message: format!("fault code {number} of a newer server"),
+            fault: None,
+            // `ClientError::of_request` knows what was sent.
+            outcome: LostOutcome::NothingApplied,
+        }),
+        None => Err(refusal),
+    })
 }
 
 /// The expected-slot reader, installed BEFORE general DB projection: the
@@ -36,7 +54,7 @@ pub(crate) fn decode_db_response_checked(
     expected: &[ExpectedSlot],
 ) -> Result<(DbResponse, Vec<CheckedSlot>), ClientError> {
     let slots = check_reply_slots(body, expected)?;
-    let mut response = decode_db_response(body)?;
+    let mut response = decode_reply_of_any_version(body)?;
     project_checked_grants(&mut response, &slots);
     Ok((response, slots))
 }

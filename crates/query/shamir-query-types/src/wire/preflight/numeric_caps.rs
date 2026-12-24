@@ -381,7 +381,7 @@ pub(crate) const IDS: IdTable = IdTable {
 
 /// What the walker does with a known protocol struct field.
 #[derive(Clone, Copy)]
-enum FieldAction {
+pub(super) enum FieldAction {
     /// Structurally skip the value (data, never a protocol id source).
     Skip,
     /// Descend into a nested `BatchRequest`.
@@ -414,7 +414,7 @@ enum FieldAction {
 /// stays the authority for type-specific unknown ids).
 ///
 /// `DbRequest::Execute` payload struct fields.
-const EXECUTE_FIELDS: [(u64, FieldAction); 3] = [
+pub(super) const EXECUTE_FIELDS: [(u64, FieldAction); 3] = [
     (IDS.execute_query_version_field, FieldAction::Skip),
     (IDS.execute_db_field, FieldAction::Skip),
     (IDS.execute_batch_field, FieldAction::Batch),

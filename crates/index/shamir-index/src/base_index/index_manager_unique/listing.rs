@@ -1,4 +1,4 @@
-use crate::base_index::index_definition::IndexDefinition;
+use crate::base_index::index_definition::{IndexDefinition, PlannedIndex};
 use crate::base_index::index_keys::{build_index_key, build_index_key_from_record};
 use crate::base_index::index_manager::IndexManager;
 use crate::model::identity::identity_bytes::INLINE_MAX;
@@ -7,6 +7,7 @@ use shamir_storage::error::DbResult;
 use shamir_types::record_view::RecordRef;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
+use std::sync::Arc;
 
 impl IndexManager {
     /// Deterministic unique-index keys this `value` would claim.
@@ -32,6 +33,26 @@ impl IndexManager {
             }
         }
         keys
+    }
+
+    /// The owner of `values` in the planned unique index, as a set of at most
+    /// one id. `None`, so the caller scans, unless the planned definition
+    /// still stands after the read: a drop retires it before it sweeps.
+    pub async fn lookup_unique_planned(
+        &self,
+        planned: PlannedIndex,
+        values: &[InnerValue],
+    ) -> DbResult<Option<Arc<[RecordId]>>> {
+        if !self.indexes_unique.holds(planned) {
+            return Ok(None);
+        }
+        let owner = self
+            .check_unique_constraint(planned.name_interned, values)
+            .await?;
+        Ok(self
+            .indexes_unique
+            .holds(planned)
+            .then(|| owner.into_iter().collect()))
     }
 
     /// Probe the committed unique posting for one named unique index and one
@@ -149,6 +170,9 @@ impl IndexManager {
     /// (which reads `info_store().get()` directly under that lock). So a DROP
     /// UNIQUE cannot physically overlap a `check_unique_key` read — adding a
     /// gate here would serialize an already-serialized path.
+    ///
+    /// `lookup_unique_planned` is the one reader outside that lock: it checks
+    /// the planned definition again after the read.
     ///
     /// TRIPWIRE: `lookup_by_unique_index` (which delegates here) is TEST-ONLY
     /// today (verified by workspace grep — every caller lives under a `tests/`

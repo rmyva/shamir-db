@@ -14,7 +14,7 @@ use shamir_query_builder::filter::{eq, value_eq};
 use shamir_query_builder::query::Query;
 use shamir_query_builder::val::{event, func, lit, param, ReactiveEventField};
 use shamir_query_builder::write::{doc, insert};
-use shamir_query_types::batch::{BatchLimits, BatchResponse, SubBatchOp};
+use shamir_query_types::batch::{BatchResponse, ExecPolicy, SubBatchOp};
 use shamir_query_types::call::CallOp;
 use shamir_query_types::filter::FilterValue;
 use shamir_query_types::read::query_result::{QueryResultValue, QueryResultValueKind};
@@ -106,7 +106,7 @@ async fn deliver(
         sub_batch,
         change,
         version,
-        &BatchLimits::default(),
+        &ExecPolicy::EMBEDDED,
     )
     .await
     .expect("delivery encodes");
@@ -354,7 +354,7 @@ async fn call_parameters_get_the_event() {
         &call,
         &change(ChangeOp::Delete, b"k"),
         3,
-        &BatchLimits::default(),
+        &ExecPolicy::EMBEDDED,
     )
     .await
     .expect("delivery encodes");

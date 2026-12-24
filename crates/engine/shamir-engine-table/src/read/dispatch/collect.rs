@@ -8,6 +8,7 @@ use crate::table_manager::TableManager;
 use bytes::Bytes;
 use shamir_engine_query::query::filter::eval::FilterNode;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_engine_query::query::read::aggregate::AggregateScan;
 use shamir_engine_query::query::read::order::{stored_order_items, stored_order_keys, StoredKeys};
 use shamir_engine_query::query::read::value_bytes::ValueBytes;
 use shamir_engine_query::query::read::{
@@ -129,10 +130,20 @@ impl TableManager {
             && !has_group_by
             && !has_agg;
 
-        // Two accumulation modes: raw Bytes (for aggregates) or projected
-        // QueryRecord (for plain SELECT). S4: the aggregate arm now carries
-        // Bytes + per-row RecordView instead of a full InnerValue tree.
-        let mut raw_acc: Vec<(RecordId, Bytes)> = Vec::new();
+        // Aggregates accumulate during the scan (no row is retained); plain
+        // SELECT collects projected rows.
+        let mut aggregate = if needs_raw {
+            Some(AggregateScan::new(
+                &query.select,
+                query.group_by.as_ref(),
+                interner,
+                ctx,
+            )?)
+        } else {
+            None
+        };
+        // Matching rows of the current batch, fed to `aggregate`.
+        let mut raw_batch: Vec<(RecordId, Bytes)> = Vec::new();
         let mut rec_acc: Vec<shamir_engine_query::query::read::QueryRecord> = Vec::new();
         // F-7 (#797): plain ORDER BY + with_version — track each surviving
         // row's RecordId alongside rec_acc so the per-record versions array
@@ -222,6 +233,7 @@ impl TableManager {
             if let Some(meter) = ctx.row_byte_meter {
                 meter.viewed(batch.len() as u64);
             }
+            tokio::task::yield_now().await;
             for (id, cow) in batch {
                 match cow {
                     RecordCow::Borrowed(b) => {
@@ -254,29 +266,21 @@ impl TableManager {
                                     ));
                                 };
                                 let qv = projection.project_value(&view, interner)?;
-                                if let Some(meter) = ctx
+                                let meter = ctx
                                     .row_byte_meter
-                                    .filter(|meter| meter.byte_policy_enabled())
-                                {
+                                    .filter(|meter| meter.byte_policy_enabled());
+                                if let Some(meter) = meter {
                                     meter.charge(ValueBytes::row_bytes(&qv))?;
                                 }
                                 let stored =
                                     stored_order.map(|items| stored_order_keys(&view, items));
-                                heap.push_stored(qv, Some(id), stored);
-                            } else if needs_raw {
-                                // S4: push raw bytes; the aggregate pipeline
-                                // builds a RecordView per row. No InnerValue
-                                // decode here.
-                                // Meter the retained raw intermediate: 16-byte
-                                // list entry + 16-byte id + 24-byte byte slot
-                                // + encoded length. It grants no output credit.
-                                if let Some(meter) = ctx
-                                    .row_byte_meter
-                                    .filter(|meter| meter.byte_policy_enabled())
-                                {
-                                    meter.charge(56u64.saturating_add(b.len() as u64))?;
+                                // Only what the heap holds stays charged.
+                                let dropped = heap.push_stored(qv, Some(id), stored);
+                                if let (Some(meter), Some(dropped)) = (meter, dropped) {
+                                    meter.release(ValueBytes::row_bytes(&dropped));
                                 }
-                                raw_acc.push((id, b));
+                            } else if needs_raw {
+                                raw_batch.push((id, b));
                             } else {
                                 #[expect(
                                     clippy::unwrap_used,
@@ -317,32 +321,23 @@ impl TableManager {
                                     ));
                                 };
                                 let qv = projection.project_value(&record, interner)?;
-                                if let Some(meter) = ctx
+                                let meter = ctx
                                     .row_byte_meter
-                                    .filter(|meter| meter.byte_policy_enabled())
-                                {
+                                    .filter(|meter| meter.byte_policy_enabled());
+                                if let Some(meter) = meter {
                                     meter.charge(ValueBytes::row_bytes(&qv))?;
                                 }
                                 let stored =
                                     stored_order.map(|items| stored_order_keys(&record, items));
-                                heap.push_stored(qv, Some(id), stored);
+                                let dropped = heap.push_stored(qv, Some(id), stored);
+                                if let (Some(meter), Some(dropped)) = (meter, dropped) {
+                                    meter.release(ValueBytes::row_bytes(&dropped));
+                                }
                             } else if needs_raw {
-                                // S4: the Owned arm carries an already-decoded
-                                // InnerValue (e.g. from MVCC). Re-encode to
-                                // bytes once so the aggregate lens can consume
-                                // it. This is the cold path (the hot Borrowed
-                                // arm avoids the re-encode).
+                                // Cold path: re-encode an already-decoded row
+                                // for the aggregate lens.
                                 match record.to_bytes() {
-                                    Ok(bytes) => {
-                                        if let Some(meter) = ctx
-                                            .row_byte_meter
-                                            .filter(|meter| meter.byte_policy_enabled())
-                                        {
-                                            meter
-                                                .charge(56u64.saturating_add(bytes.len() as u64))?;
-                                        }
-                                        raw_acc.push((id, bytes));
-                                    }
+                                    Ok(bytes) => raw_batch.push((id, bytes)),
                                     // Malformed tree — skip defensively, but report it.
                                     Err(_) => {
                                         corrupt.push(CorruptRecordRef {
@@ -378,6 +373,10 @@ impl TableManager {
                     }
                 }
             }
+            if let Some(aggregate) = aggregate.as_mut() {
+                aggregate.push(&raw_batch)?;
+                raw_batch.clear();
+            }
         }
 
         let mut paged_ids: Vec<RecordId> = Vec::new();
@@ -406,31 +405,18 @@ impl TableManager {
             // Fallback path (no ORDER BY + finite LIMIT, OR DISTINCT / GROUP BY
             // / aggregate present): unchanged — build qv_result from the full
             // accumulation, then sort + paginate.
-            let mut qv_result: Vec<shamir_types::types::value::QueryValue> = if has_group_by {
-                exec::validate_aggregate_select(&query.select)?;
-                #[expect(
-                    clippy::unwrap_used,
-                    reason = "guard: has_group_by selects this branch only when group_by is present"
-                )]
-                let group_by = query.group_by.as_ref().unwrap();
-                exec::try_apply_group_by(&raw_acc, group_by, &query.select, interner, ctx)?
-            } else if has_agg {
-                exec::validate_aggregate_select(&query.select)?;
-                shamir_engine_query::query::read::aggregate::apply_aggregate_all_with_context(
-                    &raw_acc,
-                    &query.select,
-                    interner,
-                    ctx,
-                )?
-            } else {
-                rec_acc
-                    .into_iter()
-                    .map(|r| match r {
-                        shamir_engine_query::query::read::QueryRecord::Direct(qv) => qv,
-                        other => other.as_value().into_owned(),
-                    })
-                    .collect()
-            };
+            let mut qv_result: Vec<shamir_types::types::value::QueryValue> =
+                if let Some(aggregate) = aggregate {
+                    aggregate.finish_yielding().await?
+                } else {
+                    rec_acc
+                        .into_iter()
+                        .map(|r| match r {
+                            shamir_engine_query::query::read::QueryRecord::Direct(qv) => qv,
+                            other => other.as_value().into_owned(),
+                        })
+                        .collect()
+                };
 
             // Post-process directly on QueryValue — no legacy round-trip.
             // Both aggregate and non-aggregate paths now produce QueryValue
@@ -438,7 +424,7 @@ impl TableManager {
             // Rows sort before DISTINCT collapses them: ids stay with rows.
             let sort_by_id = query.order_by.is_some() && !needs_raw;
             if query.select.distinct && !sort_by_id {
-                qv_result = exec::apply_distinct_qv(qv_result);
+                qv_result = exec::apply_distinct_qv_yielding(qv_result).await?;
             }
             if let Some(ref order_by) = query.order_by {
                 let slot_keys = crate::read::dispatch::explain::order_slot_keys(
@@ -446,41 +432,19 @@ impl TableManager {
                     interner,
                     ctx.interner_overlay_reverse(),
                 )?;
-                if stored_order.is_some() {
-                    shamir_engine_query::query::read::order::apply_order_by_qv_stored(
-                        &mut qv_result,
-                        collect_ids.then_some(&mut id_acc),
-                        &stored_acc,
-                        order_by,
-                        interner,
-                        ctx.interner_overlay_reverse(),
-                        &slot_keys,
-                    );
-                } else if collect_ids {
-                    // F-7 (#797): plain ORDER BY + with_version — sort the
-                    // records AND the companion id_acc with the SAME
-                    // permutation so the per-record versions array stays
-                    // aligned with records after the reorder.
-                    shamir_engine_query::query::read::order::apply_order_by_qv_with_ids_with_overlay(
-                        &mut qv_result,
-                        &mut id_acc,
-                        order_by,
-                        interner,
-                        ctx.interner_overlay_reverse(),
-                        &slot_keys,
-                    );
-                } else {
-                    shamir_engine_query::query::read::order::apply_order_by_qv_with_overlay(
-                        &mut qv_result,
-                        order_by,
-                        interner,
-                        ctx.interner_overlay_reverse(),
-                        &slot_keys,
-                    );
-                }
+                shamir_engine_query::query::read::order::apply_order_by_qv_yielding(
+                    &mut qv_result,
+                    collect_ids.then_some(&mut id_acc),
+                    stored_order.map(|_| stored_acc.as_slice()),
+                    order_by,
+                    interner,
+                    ctx.interner_overlay_reverse(),
+                    &slot_keys,
+                )
+                .await?;
             }
             if query.select.distinct && sort_by_id {
-                qv_result = exec::apply_distinct_qv(qv_result);
+                qv_result = exec::apply_distinct_qv_yielding(qv_result).await?;
             }
             if keep_ids {
                 // Zip records+ids so a single `apply_pagination` slices BOTH

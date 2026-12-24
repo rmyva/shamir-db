@@ -1,7 +1,7 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use scc::TreeIndex;
+use shamir_collections::THasher;
 
 /// Global deliver-data cache shared across ALL bridge tasks.
 ///
@@ -11,9 +11,9 @@ use scc::TreeIndex;
 /// `Arc<Vec<u8>>`. Read rights are not part of the key: they are checked
 /// before every delivery and never change the bytes.
 ///
-/// Key: `(commit_version, repo_instance, change_index, mode, source_ordinal)`.
-/// **CV-first** so eviction is a `remove_range` over the leading u64, not a
-/// full-map scan. `repo_instance` is `RepoWriteDomain::token`, unique per
+/// Key: `(repo_instance, commit_version, change_index, mode, source_ordinal)`:
+/// versions count per repository, so eviction is a `remove_range` inside one
+/// repository, not a full-map scan. `repo_instance` is `RepoWriteDomain::token`, unique per
 /// repository instance in the process: not a hash of names, so no two
 /// databases can share an entry.
 /// Mode: bit 0 is Records (0) or Keys (1), bit 1 that incarnations are named.
@@ -23,14 +23,15 @@ type CacheKey = (u64, u64, usize, u8, u64);
 
 pub(crate) struct DeliverCache {
     inner: TreeIndex<CacheKey, Arc<Vec<u8>>>,
-    evicted_up_to: AtomicU64,
+    /// Per repository instance: versions up to this one are evicted.
+    evicted_up_to: scc::HashMap<u64, u64, THasher>,
 }
 
 impl DeliverCache {
     fn new() -> Self {
         Self {
             inner: TreeIndex::new(),
-            evicted_up_to: AtomicU64::new(0),
+            evicted_up_to: scc::HashMap::with_hasher(THasher::default()),
         }
     }
 }
@@ -44,8 +45,8 @@ pub(crate) fn deliver_cache_get(
     source_ordinal: u64,
 ) -> Option<Arc<Vec<u8>>> {
     let key = (
-        commit_version,
         repo_instance,
+        commit_version,
         change_idx,
         mode,
         source_ordinal,
@@ -66,8 +67,8 @@ pub(crate) fn deliver_cache_insert(
     data: Vec<u8>,
 ) -> Arc<Vec<u8>> {
     let key = (
-        commit_version,
         repo_instance,
+        commit_version,
         change_idx,
         mode,
         source_ordinal,
@@ -77,18 +78,17 @@ pub(crate) fn deliver_cache_insert(
     arc
 }
 
-/// Evict entries with `commit_version <= up_to`. O(evicted + log N).
-pub(crate) fn deliver_cache_evict_up_to(up_to: u64) {
-    let prev = GLOBAL.evicted_up_to.load(Ordering::Relaxed);
-    if up_to <= prev {
-        return;
-    }
-    if GLOBAL
-        .evicted_up_to
-        .compare_exchange(prev, up_to, Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok()
+/// Evict one repository instance's entries with `commit_version <= up_to`.
+/// O(evicted + log N).
+pub(crate) fn deliver_cache_evict_up_to(repo_instance: u64, up_to: u64) {
     {
-        let hi = (up_to, u64::MAX, usize::MAX, u8::MAX, u64::MAX);
-        GLOBAL.inner.remove_range_sync(..=hi);
+        let mut mark = GLOBAL.evicted_up_to.entry_sync(repo_instance).or_insert(0);
+        if up_to <= *mark.get() {
+            return;
+        }
+        *mark.get_mut() = up_to;
     }
+    let lo = (repo_instance, 0, 0, 0, 0);
+    let hi = (repo_instance, up_to, usize::MAX, u8::MAX, u64::MAX);
+    GLOBAL.inner.remove_range_sync(lo..=hi);
 }

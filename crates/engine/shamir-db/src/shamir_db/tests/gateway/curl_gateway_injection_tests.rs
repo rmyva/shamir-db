@@ -29,6 +29,17 @@ fn req_with_header(name: &str, value: &str) -> HttpRequest {
 }
 
 #[test]
+fn control_characters_in_the_url_are_rejected() {
+    for bad in ["\n", "\r", "\0", "\x7F"] {
+        let mut req = req_with_method("GET");
+        req.url = format!("https://example.com/{bad}x");
+        let err = validate_curl_request(&req).expect_err("a control character must be rejected");
+        assert!(err.contains("in url"), "got: {err}");
+    }
+    assert!(validate_curl_request(&req_with_method("GET")).is_ok());
+}
+
+#[test]
 fn rv_db_c9444758_crlf_method_rejected() {
     let req = req_with_method("\nrequest = \"http://evil\"\n#");
     let err = validate_curl_request(&req).expect_err("LF in method must be rejected");

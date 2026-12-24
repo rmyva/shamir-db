@@ -56,12 +56,17 @@ export class DictionaryFieldError extends Error {
 /** The interner issues ids from 1 upwards, so no record carries this one. */
 export const NEVER_ISSUED_FIELD_ID = 0xffff_ffff_ffff_ffffn;
 
+/** Bound on the refused names one repository remembers. */
+const MAX_REFUSED_NAMES = 1024;
+
 /** One per-repo cache entry (private shape). */
 interface RepoEntry {
   incarnation: Uint8Array;
   watermark: bigint;
   complete: boolean;
   map: FieldMap;
+  /** Names the server refused to register, until the dictionary moves. */
+  refused: Set<string>;
 }
 
 function cacheKey(database: string, repo: string): string {
@@ -112,8 +117,38 @@ export class DictionaryCache {
         watermark: BigInt(snapshot.watermark),
         complete: snapshot.complete,
         map,
+        refused: new Set(),
       });
     }
+  }
+
+  /**
+   * Merge a delta dump into a complete entry of the same Inc. `false` when the
+   * cache holds no such entry: the caller has to dump the whole dictionary.
+   */
+  applyDelta(delta: DictionarySnapshot): boolean {
+    const entry = this.entries.get(cacheKey(delta.database, delta.repo));
+    if (entry === undefined || !entry.complete
+      || entry.incarnation.some((byte, i) => byte !== delta.incarnation[i])) return false;
+    for (const [id, name] of delta.entries) entry.map.insertEntry(name, BigInt(id));
+    const watermark = BigInt(delta.watermark);
+    if (watermark > entry.watermark) {
+      entry.watermark = watermark;
+      entry.refused.clear();
+    }
+    return true;
+  }
+
+  /** Whether registering `name` was refused and the dictionary has not moved since. */
+  isRefused(database: string, repo: string, name: string): boolean {
+    return this.entries.get(cacheKey(database, repo))?.refused.has(name) ?? false;
+  }
+
+  noteRefused(database: string, repo: string, names: readonly string[]): void {
+    const refused = this.entries.get(cacheKey(database, repo))?.refused;
+    if (refused === undefined) return;
+    if (refused.size >= MAX_REFUSED_NAMES) refused.clear();
+    for (const name of names) refused.add(name);
   }
 
   /** Drop the cached dictionaries of one repo, or of a whole database. */

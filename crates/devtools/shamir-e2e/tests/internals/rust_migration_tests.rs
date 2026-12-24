@@ -544,16 +544,16 @@ async fn run_scenario() {
 async fn connect(addr: SocketAddr, password: Vec<u8>) -> Client {
     tokio::time::timeout(
         REQUEST_TIMEOUT,
-        Box::pin(Client::connect(ConnectOptions {
-            addr,
-            server_name: "localhost".into(),
-            username: "admin".into(),
-            password: Zeroizing::new(password),
-            accept_new_host: true,
-            trusted_pin: None,
-            connect_timeout: None,
-            handshake_timeout: None,
-            request_timeout: Some(REQUEST_TIMEOUT),
+        Box::pin(Client::connect({
+            let mut new_options = ConnectOptions::new(
+                addr,
+                "localhost".into(),
+                "admin".into(),
+                Zeroizing::new(password),
+            );
+            new_options.accept_new_host = true;
+            new_options.request_timeout = Some(REQUEST_TIMEOUT);
+            new_options
         })),
     )
     .await
@@ -724,16 +724,16 @@ async fn run_online_export_not_configured_scenario() {
 
     let client: Client = tokio::time::timeout(
         EXPORT_REQUEST_TIMEOUT,
-        Box::pin(Client::connect(ConnectOptions {
-            addr,
-            server_name: "localhost".into(),
-            username: "admin".into(),
-            password: Zeroizing::new(password),
-            accept_new_host: true,
-            trusted_pin: None,
-            connect_timeout: None,
-            handshake_timeout: None,
-            request_timeout: Some(EXPORT_REQUEST_TIMEOUT),
+        Box::pin(Client::connect({
+            let mut new_options = ConnectOptions::new(
+                addr,
+                "localhost".into(),
+                "admin".into(),
+                Zeroizing::new(password),
+            );
+            new_options.accept_new_host = true;
+            new_options.request_timeout = Some(EXPORT_REQUEST_TIMEOUT);
+            new_options
         })),
     )
     .await
@@ -812,16 +812,16 @@ async fn run_online_export_not_configured_scenario() {
 
     let ordinary: Client = tokio::time::timeout(
         EXPORT_REQUEST_TIMEOUT,
-        Box::pin(Client::connect(ConnectOptions {
-            addr,
-            server_name: "localhost".into(),
-            username: "exporter".into(),
-            password: Zeroizing::new(b"exporter-passphrase-1".to_vec()),
-            accept_new_host: true,
-            trusted_pin: None,
-            connect_timeout: None,
-            handshake_timeout: None,
-            request_timeout: Some(EXPORT_REQUEST_TIMEOUT),
+        Box::pin(Client::connect({
+            let mut new_options = ConnectOptions::new(
+                addr,
+                "localhost".into(),
+                "exporter".into(),
+                Zeroizing::new(b"exporter-passphrase-1".to_vec()),
+            );
+            new_options.accept_new_host = true;
+            new_options.request_timeout = Some(EXPORT_REQUEST_TIMEOUT);
+            new_options
         })),
     )
     .await

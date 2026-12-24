@@ -326,6 +326,20 @@ fn assign_nan_ids(qv: &QueryValue, next: &mut u64) -> QueryValue {
     }
 }
 
+/// Rows deduplicated on the runtime worker at most.
+const YIELD_ROWS: usize = 4096;
+
+/// [`apply_distinct_qv`] for a read: above `YIELD_ROWS` it runs on the
+/// blocking pool.
+pub async fn apply_distinct_qv_yielding(records: Vec<QueryValue>) -> DbResult<Vec<QueryValue>> {
+    if records.len() <= YIELD_ROWS {
+        return Ok(apply_distinct_qv(records));
+    }
+    tokio::task::spawn_blocking(move || apply_distinct_qv(records))
+        .await
+        .map_err(|error| DbError::Internal(format!("distinct task failed: {error}")))
+}
+
 /// Remove duplicate `QueryValue` rows using the exact canonical numeric
 /// key (`HashableQueryValue`, RV-FUNCLIB-5FA455F7) for deduplication.
 ///

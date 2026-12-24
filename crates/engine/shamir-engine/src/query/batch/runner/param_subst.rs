@@ -180,9 +180,7 @@ pub(in crate::query::batch) enum WriteValueError {
 ///   converted to a `FilterValue` via a raw msgpack round-trip (serialize
 ///   the `QueryValue`, deserialize as `FilterValue` — this works because a
 ///   `FilterValue`'s wire encoding for `QueryRef`/`FnCall`/`Cond`/`Expr` IS
-///   exactly this single-reserved-key map shape; see
-///   `FilterValue::from(QueryValue)`'s doc comment on the msgpack round-trip
-///   tier), then resolved via `resolve_filter_query` against `ctx` and the
+///   exactly this single-reserved-key map shape), then resolved via `resolve_filter_query` against `ctx` and the
 ///   dummy/null record (see [`DUMMY_RECORD`]'s doc comment — `$ref` is out
 ///   of scope here).
 ///

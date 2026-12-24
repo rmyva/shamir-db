@@ -16,6 +16,7 @@ use shamir_connect::server::rotation::ServerIdentityState;
 use shamir_connect::server::session::SessionStore;
 
 use crate::connection::session::dict::DictionaryProvider;
+use crate::connection::support::refusal_audit::RefusalAudit;
 use crate::meta_port::BootstrapMeta;
 use crate::user_directory::FjallUserDirectory;
 
@@ -87,6 +88,8 @@ pub struct ConnectionContext {
     pub dictionary_provider: Option<Arc<dyn DictionaryProvider>>,
     /// Post-auth response frame budget handed to the provider.
     pub dictionary_frame_budget: usize,
+    /// Pace of the audit records about peers refused before the login.
+    pub refusal_audit: RefusalAudit,
     /// Per-listener task scope and shutdown signals.
     pub tasks: crate::connection::ConnTasks,
 }
@@ -148,6 +151,7 @@ impl ConnectionContext {
             meta,
             dictionary_provider,
             dictionary_frame_budget,
+            refusal_audit: RefusalAudit::default(),
             tasks,
         })
     }

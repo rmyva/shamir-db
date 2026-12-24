@@ -44,7 +44,10 @@ impl ShamirAdminExecutor {
             .await
             .map_err(err_access)?;
 
-        let _control = self.shamir.lock_replication_control().await;
+        let _control = self
+            .shamir
+            .lock_replication_control_for(&self.db_name, &op.repo)
+            .await;
         self.shamir
             .finish_renames()
             .await
@@ -153,7 +156,10 @@ impl ShamirAdminExecutor {
             .await
             .map_err(err_access)?;
 
-        let _control = self.shamir.lock_replication_control().await;
+        let _control = self
+            .shamir
+            .lock_replication_control_for(&self.db_name, &op.repo)
+            .await;
         held.require(self.live_repo(&op.repo), &op.drop_table)?;
         self.claim.claim()?;
         // The guards below read the catalogue under the live names.
@@ -327,7 +333,10 @@ impl ShamirAdminExecutor {
             .await
             .map_err(err_access)?;
 
-        let _control = self.shamir.lock_replication_control().await;
+        let _control = self
+            .shamir
+            .lock_replication_control_for(&self.db_name, &op.repo)
+            .await;
         held.require(self.live_repo(&op.repo), &op.rename_table)?;
         self.claim.claim()?;
         self.shamir

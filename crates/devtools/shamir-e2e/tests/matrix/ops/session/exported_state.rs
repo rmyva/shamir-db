@@ -28,15 +28,17 @@ async fn connect(matrix: &Matrix, transport: Transport) -> Client {
         Transport::Ws => Client::connect_ws(options(matrix.ws)).await,
         Transport::Plain => Client::connect_plain(options(matrix.plain)).await,
         Transport::Ipc => {
-            Client::connect_local(ConnectLocalOptions {
-                addr: matrix.ipc.clone(),
-                username: USERNAME.into(),
-                password: Zeroizing::new(PASSWORD.to_vec()),
-                accept_new_host: true,
-                trusted_pin: None,
-                connect_timeout: Some(Duration::from_secs(10)),
-                handshake_timeout: Some(Duration::from_secs(60)),
-                request_timeout: Some(Duration::from_secs(30)),
+            Client::connect_local({
+                let mut new_options = ConnectLocalOptions::new(
+                    matrix.ipc.clone(),
+                    USERNAME.into(),
+                    Zeroizing::new(PASSWORD.to_vec()),
+                );
+                new_options.accept_new_host = true;
+                new_options.connect_timeout = Some(Duration::from_secs(10));
+                new_options.handshake_timeout = Some(Duration::from_secs(60));
+                new_options.request_timeout = Some(Duration::from_secs(30));
+                new_options
             })
             .await
         }
@@ -56,11 +58,12 @@ async fn resume(
         Transport::Plain => state.reconnect_plain(reconnect_options(matrix.plain)).await,
         Transport::Ipc => {
             state
-                .reconnect_local(ReconnectLocalOptions {
-                    addr: matrix.ipc.clone(),
-                    connect_timeout: Some(Duration::from_secs(10)),
-                    handshake_timeout: Some(Duration::from_secs(60)),
-                    request_timeout: Some(Duration::from_secs(30)),
+                .reconnect_local({
+                    let mut new_options = ReconnectLocalOptions::new(matrix.ipc.clone());
+                    new_options.connect_timeout = Some(Duration::from_secs(10));
+                    new_options.handshake_timeout = Some(Duration::from_secs(60));
+                    new_options.request_timeout = Some(Duration::from_secs(30));
+                    new_options
                 })
                 .await
         }

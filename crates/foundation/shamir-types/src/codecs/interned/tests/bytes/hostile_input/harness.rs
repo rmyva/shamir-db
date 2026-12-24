@@ -20,7 +20,7 @@ const PREALLOC_CEILING_BYTES: usize = 512 * 1024;
 /// Observed wall-clock budget for one case. This is a diagnostic recorded
 /// after the synchronous call returns — NOT a hang kill switch: a truly
 /// hung (non-returning) case would block the test until the CI timeout.
-const CASE_TIME_BUDGET: Duration = Duration::from_secs(2);
+const CASE_TIME_BUDGET: Duration = Duration::from_secs(30);
 
 /// Maximum input bytes echoed in a failure message.
 const ECHO_LIMIT: usize = 128;

@@ -57,6 +57,12 @@ impl RepoInstance {
         Ok(self.changefeed().await?.feed.certified_gap_interval())
     }
 
+    /// Retention cut of the journal: versions up to it are gone; zero means
+    /// never cut.
+    pub async fn journal_cut_horizon(&self) -> DbResult<u64> {
+        Ok(self.changefeed().await?.feed.cut_horizon())
+    }
+
     // ============================================================================
     // Changefeed (Phase 3b): live broadcast + durable journal
     // ============================================================================

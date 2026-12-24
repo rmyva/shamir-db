@@ -143,3 +143,25 @@ fn map_eq_same_order() {
     m2.insert("b".to_string(), QueryValue::Int(2));
     assert!(eq(&QueryValue::Map(m1), &QueryValue::Map(m2)));
 }
+
+#[test]
+fn map_key_order_is_not_part_of_the_value() {
+    use shamir_types::types::common::new_map_wc;
+    let mut m1 = new_map_wc(2);
+    m1.insert("a".to_string(), QueryValue::Int(1));
+    m1.insert("b".to_string(), QueryValue::Int(2));
+    let mut m2 = new_map_wc(2);
+    m2.insert("b".to_string(), QueryValue::Int(2));
+    m2.insert("a".to_string(), QueryValue::Int(1));
+    let (m1, m2) = (QueryValue::Map(m1), QueryValue::Map(m2));
+    assert_eq!(hash_of(&m1), hash_of(&m2));
+    assert!(eq(&m1, &m2));
+}
+
+#[test]
+fn bytes_are_not_a_list_of_numbers() {
+    let bytes = QueryValue::Bin(vec![1, 2]);
+    let list = QueryValue::List(vec![QueryValue::Int(1), QueryValue::Int(2)]);
+    assert!(!eq(&bytes, &list));
+    assert!(!eq(&list, &bytes));
+}

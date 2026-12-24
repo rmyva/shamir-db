@@ -153,11 +153,10 @@ fn order_by_mixed_types() {
 
     let order = order_asc(&interner, "val");
     apply_order_by_qv(&mut records, &order, &interner, &empty_slot_keys());
-    // Mixed types compare as Equal in the default comparator,
-    // so original order is preserved (stable sort).
-    assert_eq!(records[0]["val"], "hello");
+    // Kinds order as in a sorted index: boolean, number, text.
+    assert_eq!(records[0]["val"], true);
     assert_eq!(records[1]["val"], 42_i64);
-    assert_eq!(records[2]["val"], true);
+    assert_eq!(records[2]["val"], "hello");
 }
 
 #[test]

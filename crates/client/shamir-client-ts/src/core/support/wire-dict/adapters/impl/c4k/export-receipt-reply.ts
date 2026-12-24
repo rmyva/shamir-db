@@ -250,6 +250,8 @@ const REPO_DURABILITY_FIELDS: readonly ReplyField[] = [
   { index: 1, wire: 'wal_retention_max_bytes', kind: 'doubleU64', req: false },
   { index: 2, wire: 'on_wal_retention_exceeded', kind: { doubleEnum: REPO_RETENTION_OVERFLOW_NAMES }, req: false },
   { index: 3, wire: 'replication_serve', kind: { doubleEnum: REPO_REPLICATION_SERVE_NAMES }, req: false },
+  { index: 4, wire: 'changelog_retention_max_age_secs', kind: 'doubleU64', req: false },
+  { index: 5, wire: 'changelog_retention_max_bytes', kind: 'doubleU64', req: false },
 ];
 
 const DESCRIBE_REPO_FIELDS: readonly ReplyField[] = [

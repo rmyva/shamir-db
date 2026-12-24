@@ -21,7 +21,7 @@ shamir-engine/src/
     ├── read/                 # parser + exec pipeline (DTOs re-exported from shamir-query-types)
     ├── write/                # re-exports + execution glue (DTOs in shamir-query-types)
     ├── admin/                # DDL re-exports
-    ├── auth/                 # SessionPermissions + auth DTOs
+    ├── auth/                 # auth DTOs
     ├── filter/               # compile_filter + eval_context + FilterCallback
     └── common/               # shared parsers (filter / order / agg / pagination)
 ```

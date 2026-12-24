@@ -2,8 +2,9 @@
 //! local SDK error values for the R5-2b misclassification fixes — and the
 //! authority a key login signs.
 
-use shamir_client::{ClientError, CloseCause, LostOutcome};
+use shamir_client::{fault_is_retryable, ClientError, CloseCause, LostOutcome};
 use shamir_connect::Error as ConnectError;
+use shamir_query_types::wire::WireFaultCode;
 use shamir_transport_tcp::framing::FrameError;
 use tokio_tungstenite::tungstenite::http::Response;
 use tokio_tungstenite::tungstenite::Error as WsError;
@@ -67,24 +68,12 @@ fn online_export_server_codes_have_exact_shell_outcomes() {
             5,
         ),
         (
-            "online_export_scope_unavailable",
-            ShellError::Server,
-            "server_error",
-            5,
-        ),
-        (
             "online_export_invalid_form",
             ShellError::Server,
             "server_error",
             5,
         ),
         ("internal_error", ShellError::Server, "server_error", 5),
-        (
-            "server_shutting_down",
-            ShellError::Server,
-            "server_error",
-            5,
-        ),
         (
             "online_export_not_found",
             ShellError::ExportNotFound,
@@ -391,4 +380,55 @@ fn schema_migration_refusals_are_typed() {
         assert_eq!(mapped.code(), code);
         assert_eq!(mapped.exit(), 5, "a server-side refusal is exit 5");
     }
+}
+
+/// A new code of the wire keeps its label and the SDK's retry answer; none
+/// reads as the generic server error.
+#[test]
+fn every_wire_code_is_printed_with_its_retry_answer() {
+    for code in WireFaultCode::all() {
+        let label = code.label();
+        let mapped = server_code(label);
+        assert_ne!(mapped, ShellError::Server, "{label}");
+        let printed = match code {
+            WireFaultCode::AccessDenied => "permission_denied",
+            WireFaultCode::UnsupportedOperation => "unsupported",
+            _ => label,
+        };
+        assert_eq!(mapped.code(), printed, "{label}");
+        assert!(!mapped.message().is_empty(), "{label}");
+        assert_eq!(mapped.retryable(), fault_is_retryable(code), "{label}");
+    }
+}
+
+/// A throttled login and an ended session are not a wrong password.
+#[test]
+fn refusals_that_are_not_about_the_password_say_so() {
+    // The client appends the cause to the context.
+    let refused = |context: &str| ClientError::Handshake {
+        context: format!("{context}: {}", ConnectError::LoginRefused),
+        source: Some(Box::new(ConnectError::LoginRefused)),
+    };
+    let early = request_error(refused("login refused before the challenge"));
+    assert_eq!(early.code(), "login_refused");
+    assert!(early.retryable());
+    let admission = request_error(refused("login refused at session admission"));
+    assert_eq!(admission.code(), "login_refused");
+    assert!(!admission.retryable());
+    assert_eq!(
+        request_error(refused("login refused after the proof")),
+        ShellError::Authentication
+    );
+    for code in ["session_expired", "session_invalidated"] {
+        assert_eq!(server_code(code), ShellError::PrimaryLoginRequired);
+    }
+    assert!(server_code("rate_limited").retryable());
+}
+
+/// A connection lost behind a sent write is never offered for a repeat.
+#[test]
+fn a_write_lost_with_its_connection_is_not_retryable() {
+    let lost = |outcome| request_error(ClientError::ConnectionClosed(CloseCause::PeerEof, outcome));
+    assert!(!lost(LostOutcome::Unknown).retryable());
+    assert!(lost(LostOutcome::NothingApplied).retryable());
 }

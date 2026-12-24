@@ -115,22 +115,24 @@ fn login(
     let authority = opts
         .authority
         .unwrap_or_else(|| core::canonical_authority(&host, port));
-    let mut core_opts = core::KeyConnectOptions {
-        addr: unresolved_addr(),
-        server_name: opts.server_name,
-        username: opts.username,
-        kid: opts.kid,
-        credential,
-        trusted_pin,
-        canonical_authority: authority,
-        origin: match &transport {
+    let mut core_opts = {
+        let mut new_options = core::KeyConnectOptions::new(
+            unresolved_addr(),
+            opts.server_name,
+            opts.username,
+            opts.kid,
+            credential,
+            trusted_pin,
+            authority,
+        );
+        new_options.origin = match &transport {
             KeyTransport::WsBrowser { origin, .. } => Some(origin.clone()),
             _ => None,
-        },
-        connect_timeout: millis(opts.connect_timeout_ms),
-        // `budget` below bounds DNS and the login together.
-        handshake_timeout: Some(Duration::ZERO),
-        request_timeout: req_timeout,
+        };
+        new_options.connect_timeout = millis(opts.connect_timeout_ms);
+        new_options.handshake_timeout = Some(Duration::ZERO);
+        new_options.request_timeout = req_timeout;
+        new_options
     };
     env.spawn_future(async move {
         let connected = async move {

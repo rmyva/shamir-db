@@ -266,6 +266,71 @@ async fn read_as_of_reports_corrupt_record() {
     let _ = valid_id;
 }
 
+/// A corrupt row takes no place on a page: an `AsOf` page (what a cursor
+/// reads) stays full while rows remain, and the next offset continues it.
+#[tokio::test]
+async fn as_of_pages_stay_full_around_a_corrupt_row() {
+    let (tbl, mvcc) = make_mvcc_table().await;
+    insert_score_record(&tbl, 1, "a").await;
+    let corrupt_id = insert_score_record(&tbl, 2, "x").await;
+    for (score, label) in [(3, "b"), (4, "c"), (5, "d")] {
+        insert_score_record(&tbl, score, label).await;
+    }
+    corrupt_in_place_mvcc(&mvcc, corrupt_id).await;
+    let version = mvcc.live_version(corrupt_id.as_bytes()).unwrap();
+
+    let interner = tbl.interner().get().await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+
+    let mut labels = Vec::new();
+    for (offset, expected) in [(0, 3), (3, 1)] {
+        let mut query = ReadQuery::new("t").pagination(Pagination::LimitOffset {
+            limit: Some(3),
+            offset,
+        });
+        query.temporal = Temporal::AsOf {
+            at: At::Version(version),
+        };
+        let result = tbl.read(&query, &ctx).await.unwrap();
+        assert_eq!(result.records.len(), expected, "page at offset {offset}");
+        labels.extend(
+            result
+                .records
+                .iter()
+                .filter_map(|r| r.get_value_str("label").map(str::to_owned)),
+        );
+    }
+    labels.sort();
+    assert_eq!(labels, ["a", "b", "c", "d"]);
+}
+
+/// The same on the index path: the limit is filled with readable rows.
+#[tokio::test]
+async fn index_page_is_filled_past_a_corrupt_row() {
+    let tbl = make_indexed_table().await;
+    let corrupt_id = insert_status_record(&tbl, "active", "Corrupt").await;
+    insert_status_record(&tbl, "active", "Alice").await;
+    insert_status_record(&tbl, "active", "Bob").await;
+    corrupt_in_place(&tbl, corrupt_id).await;
+
+    let interner = tbl.interner().get().await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+
+    let query = ReadQuery::new("t")
+        .filter(Filter::Eq {
+            field: field_target(interner, "status"),
+            value: FilterValue::String("active".into()),
+        })
+        .limit(2);
+    let result = tbl.read(&query, &ctx).await.unwrap();
+
+    assert_eq!(result.records.len(), 2);
+    assert_eq!(result.corrupt_records.len(), 1);
+    assert_eq!(result.corrupt_records[0].id, corrupt_id);
+}
+
 /// Regression guard: no corrupt records injected → `corrupt_records` stays
 /// empty on the byte-level index-scan path (no false positives introduced
 /// by this task's plumbing).

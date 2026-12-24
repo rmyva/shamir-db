@@ -1,6 +1,5 @@
 //! ShamirDB — top-level facade over the typed value model
-//! (`shamir-types`), the storage / engine / query layers, and the
-//! convenience public API.
+//! (`shamir-types`) and the storage / engine / query layers.
 //!
 //! After the per-layer split (engine/query → `shamir-engine`,
 //! storage → `shamir-storage`) the in-tree `db/` wrapper became a
@@ -23,10 +22,11 @@ pub use shamir_engine::query;
 pub use shamir_storage as storage;
 pub use shamir_storage::error::{DbError, DbResult};
 
-pub mod api;
 pub mod repl_binding;
 pub mod replication_wait;
 pub mod shamir_db;
+#[cfg(test)]
+mod wait_released;
 
 // Top-level convenience re-exports — `shamir_db::ShamirDb` etc. resolve
 // without forcing callers to type the full `shamir_db::*` path.
@@ -36,10 +36,10 @@ pub use crate::shamir_db::execute::replication_seed::{
 pub use crate::shamir_db::execute::{AdminExecOptions, TxExecOptions};
 pub use crate::shamir_db::OnlineBackupAdminError;
 pub use crate::shamir_db::OnlineBackupAdminPort;
+pub use crate::shamir_db::{DictionaryPass, ShamirDb, SystemStoreConfig};
 pub use crate::shamir_db::{
     PortError, PortErrorKind, PrincipalInfo, PrincipalResolver, RepoAdminObserver, UserAdminPort,
 };
-pub use crate::shamir_db::{ShamirDb, SystemStoreConfig};
 
 pub use crate::shamir_db::shamir_db::{
     database_name_refusal_rule, is_reserved_db_name, RESERVED_DB_NAMES,

@@ -22,16 +22,15 @@ use shamir_query_types::batch::TransactionStatus;
 use shamir_query_types::read::OpSlot;
 
 async fn connect_admin(addr: std::net::SocketAddr, admin_pw: &[u8]) -> Client {
-    Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(admin_pw.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(admin_pw.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect")

@@ -26,7 +26,7 @@ serde = { version = "1.0.217", features = ["derive"] }
 smallvec = { version = "1.11", features = ["serde"] }
 
 [features]
-# Exposes test-only RBAC scaffolding to the engine.
+# Test seams used by the engine.
 test-util = []
 
 [dev-dependencies]

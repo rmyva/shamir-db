@@ -55,6 +55,20 @@ describe('class (a) result DVal map projection', () => {
     expect(result).toEqual({ ok: true, value: { name: 'alice', age: 42n } });
   });
 
+  it('keeps a key called __proto__ out of the prototype', async () => {
+    const result = await decodeResultDvalMap(
+      fakeDictionary({ 'app/main': { '1': '__proto__', '2': 'role' } }),
+      'app',
+      'main',
+      map([{ key: 1n, value: map([{ key: 2n, value: 'admin' }]) }]),
+      async () => undefined,
+    );
+    const value = (result as { value: Record<string, unknown> }).value;
+    expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+    expect(Object.keys(value)).toEqual(['__proto__']);
+    expect(value['role']).toBeUndefined();
+  });
+
   it('walks nested maps and maps inside arrays', async () => {
     const cache = fakeDictionary({
       'app/main': { '1': 'user', '2': 'name', '3': 'items', '4': 'count' },

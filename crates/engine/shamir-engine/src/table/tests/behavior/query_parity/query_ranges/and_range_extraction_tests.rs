@@ -42,6 +42,20 @@ impl Rng {
     }
 }
 
+/// `base`, moved by `SHAMIR_PROP_SEED` when the nightly run sets it. Printed,
+/// so a failure names the inputs that made it.
+fn seed(base: u64) -> u64 {
+    let seed = match std::env::var("SHAMIR_PROP_SEED") {
+        Ok(run) => {
+            let run: u64 = run.parse().expect("SHAMIR_PROP_SEED is a number");
+            (base ^ run.wrapping_mul(0x9E37_79B9_7F4A_7C15)).max(1)
+        }
+        Err(_) => base,
+    };
+    eprintln!("property seed: {seed:#x} (base {base:#x})");
+    seed
+}
+
 /// One randomized AND query's predicate parameters.
 #[derive(Clone, Copy)]
 struct TrialSpec {
@@ -78,7 +92,7 @@ async fn setup_pair(
     let names = ["alice", "bob", "charlie", "dave"];
     let colors = ["red", "green", "blue"];
 
-    let mut rng = Rng::new(42);
+    let mut rng = Rng::new(seed(42));
 
     for _ in 0..n {
         let x = rng.next_i64(0, 200);
@@ -185,7 +199,7 @@ async fn and_range_extraction_byte_identical_full_scan() {
     let names = ["alice", "bob", "charlie", "dave"];
     let colors = ["red", "green", "blue"];
 
-    let mut rng = Rng::new(0xDEAD_BEEF);
+    let mut rng = Rng::new(seed(0xDEAD_BEEF));
     let mut trials = Vec::with_capacity(50);
     for _ in 0..50 {
         // Random range bounds on x.
@@ -311,17 +325,16 @@ async fn and_range_extraction_byte_identical_full_scan() {
             xs_idx.last()
         );
 
-        // The indexed table must report stats; when an index marker is
-        // present it must be the sorted index (not full scan).
+        // The indexed side must really use the sorted index, or this compares
+        // a scan with a scan.
         let stats = res_idx
             .stats
             .as_ref()
             .unwrap_or_else(|| panic!("trial {trial}: indexed read must report stats"));
-        if let Some(used) = stats.index_used.as_deref() {
-            assert!(
-                used.contains("sorted_idx_"),
-                "trial {trial}: expected sorted_idx usage, got {used:?}"
-            );
-        }
+        let used = stats.index_used.as_deref().unwrap_or("");
+        assert!(
+            used.contains("sorted_idx_"),
+            "trial {trial}: expected sorted_idx usage, got {used:?}"
+        );
     }
 }

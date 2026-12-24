@@ -23,7 +23,7 @@
 //!
 //! Token bucket per subnet, refilled at the configured rate. Each request
 //! consumes one token; if the bucket is empty the request is rejected
-//! with `rate_limited` (spec §14.4).
+//! (spec §14.4).
 //!
 //! Pluggable [`RateLimiter`] trait so production can back state with
 //! durable storage (per spec IMPL §1.3); reference [`InMemoryRateLimiter`]
@@ -78,8 +78,8 @@ pub const WARMUP_WINDOW_NS: u64 = 60 * ns::SECOND;
 pub enum RateDecision {
     /// Request is permitted; the bucket has been debited.
     Allowed,
-    /// Request rejected — caller emits `rate_limited` error with
-    /// `retry_after` (in seconds, rounded up).
+    /// Request rejected. The server closes the connection without a reply;
+    /// `retry_after` (in seconds, rounded up) goes to its log.
     RateLimited {
         /// Seconds until at least one more token is available.
         retry_after_secs: u32,

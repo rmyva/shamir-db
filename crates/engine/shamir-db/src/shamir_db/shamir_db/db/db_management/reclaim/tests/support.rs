@@ -1,3 +1,4 @@
+use crate::wait_released::wait_released;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,21 +11,13 @@ use crate::types::value::InnerValue;
 
 const WAIT: Duration = Duration::from_secs(60);
 
-/// Retries while a dropped instance still holds a fjall file lock.
+/// Opens once no dropped instance holds a store lock.
 pub(super) async fn open(root: &Path) -> ShamirDb {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        match ShamirDb::init(SystemStoreConfig::Fjall(root.join("system"))).await {
-            Ok(db) => return db,
-            Err(error)
-                if error.to_string().contains("Locked")
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(error) => panic!("open: {error}"),
-        }
-    }
+    let system = root.join("system");
+    wait_released(&system).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(system))
+        .await
+        .expect("open")
 }
 
 pub(super) async fn eventually(what: &str, mut holds: impl FnMut() -> bool) {

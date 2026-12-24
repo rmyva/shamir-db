@@ -146,3 +146,23 @@ fn rv_storage_9e9a0a71_submit_admission_does_not_block_runtime_thread() {
     );
     let _ = worker.join();
 }
+
+/// Dropping a store joins its write thread; that join may not pin the runtime.
+#[test]
+fn joining_the_write_thread_does_not_pin_the_runtime() {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(
+            crate::storage_fjall::write_worker_test_seam::join_leaves_the_runtime_running(),
+        );
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the join held the only worker");
+}

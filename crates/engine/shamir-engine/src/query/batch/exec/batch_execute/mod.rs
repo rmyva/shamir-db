@@ -5,8 +5,6 @@ pub use executor::execute_batch;
 #[cfg(test)]
 pub(crate) use executor::execute_batch_unchecked;
 #[cfg(test)]
-pub use executor::execute_batch_with_permissions;
-#[cfg(test)]
 pub(in crate::query::batch) use executor::execute_plan_impl;
 #[cfg(test)]
 pub(in crate::query::batch) use executor::TEST_FAIL_SYNCED_FLUSH_DB;

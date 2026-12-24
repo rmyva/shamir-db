@@ -1314,7 +1314,6 @@ BatchResponse { id, results, execution_plan, execution_time_us }
 - [Admin Operations](../admin/README.md) — DDL операции (Create/Drop/List)
 - [Filter](../filter/README.md) — синтаксис WHERE/HAVING фильтров
 - [Read Query](../read/README.md) — формат SELECT-запроса (ReadQuery)
-- [Auth](../auth/README.md) — модель ролей и permissions
 
 DTO-типы (`BatchRequest`, `BatchResponse`, `BatchOp`, `BatchLimits`,
 `BatchError`, `BatchPlan`, `QueryEntry`, `TransactionInfo`) живут в
@@ -1322,7 +1321,7 @@ DTO-типы (`BatchRequest`, `BatchResponse`, `BatchOp`, `BatchLimits`,
 
 - `reference.rs` — `QueryReference` / `QueryPath`, парсинг `$query` ссылок
 - `planner.rs` — `BatchPlanner`, валидация и топологическая сортировка
-- `executor.rs` — `execute_batch`, `execute_batch_with_permissions`,
+- `executor.rs` — `execute_batch`,
   трейты `TableResolver` и `AdminExecutor`
 
 ## Performance Notes

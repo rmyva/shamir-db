@@ -12,6 +12,8 @@ pub struct LoadMetricsSnapshot {
     pub connections_limit: usize,
     /// Connection admissions refused at the limit since boot.
     pub connections_rejected_total: u64,
+    /// Connection admissions refused at the per-IP limit since boot.
+    pub connections_rejected_per_ip_total: u64,
     /// Native, REST and WebSocket requests refused by post-auth rate limiting since boot.
     pub post_auth_rejected_total: u64,
     /// Configured Argon2 permit pool size.
@@ -68,6 +70,13 @@ pub(crate) fn render_load_series(
             "Connections refused at the connection limit since boot",
             "counter",
             snapshot.connections_rejected_total,
+        );
+        render_sample(
+            out,
+            "shamir_connections_rejected_per_ip_total",
+            "Connections refused at the per-IP connection limit since boot",
+            "counter",
+            snapshot.connections_rejected_per_ip_total,
         );
         render_sample(
             out,

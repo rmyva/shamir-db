@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -5,7 +7,9 @@ use shamir_types::types::common::TMap;
 
 use crate::filter::FilterValue;
 use crate::read::FieldId;
+use crate::wire::codec::entry::nests_deeper_than;
 use crate::wire::codec::{wire_decode, wire_encode};
+use crate::wire::preflight::raw_cursor::MAX_RAW_WIRE_DEPTH;
 
 const OPERAND_EXTENSION_TAG: i8 = 1;
 const REFLECTIVE_KEY_EXTENSION_TAG: i8 = 2;
@@ -140,6 +144,30 @@ fn decode_field_key(key: &[u8]) -> Result<FieldId, String> {
 
 const DVAL_MAX_DECODE_DEPTH: usize = 64;
 
+thread_local! {
+    /// Whether this thread is decoding the payload of an executable operand.
+    static DECODING_OPERAND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Refuses an operand inside an operand before it is decoded. None is valid
+/// there, and each would start the decoder anew, without a common depth bound.
+struct OperandDecodeGuard;
+
+impl OperandDecodeGuard {
+    fn enter() -> Result<Self, String> {
+        if DECODING_OPERAND.replace(true) {
+            return Err("an operand cannot contain another operand".to_owned());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for OperandDecodeGuard {
+    fn drop(&mut self) {
+        DECODING_OPERAND.set(false);
+    }
+}
+
 fn decode_dval(value: rmpv::Value) -> Result<DVal, String> {
     decode_dval_at_depth(value, 0)
 }
@@ -197,6 +225,13 @@ fn decode_dval_at_depth(value: rmpv::Value, depth: usize) -> Result<DVal, String
             }
             match tag {
                 OPERAND_EXTENSION_TAG => {
+                    let _decoding = OperandDecodeGuard::enter()?;
+                    // The checks of the frame skip what an extension carries.
+                    if nests_deeper_than(&payload, MAX_RAW_WIRE_DEPTH) {
+                        return Err(format!(
+                            "operand nesting exceeds the nesting limit {MAX_RAW_WIRE_DEPTH}"
+                        ));
+                    }
                     let operand: FilterValue =
                         wire_decode(&payload).map_err(|error| error.to_string())?;
                     if !valid_top_level_operand(&operand) {

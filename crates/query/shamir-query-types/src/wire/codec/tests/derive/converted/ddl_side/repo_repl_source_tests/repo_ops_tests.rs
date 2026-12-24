@@ -132,6 +132,7 @@ fn create_repo_op_has_exact_numeric_bytes() {
                     wal_retention_max_bytes: Some(std::num::NonZeroU64::new(1024).unwrap()),
                     on_wal_retention_exceeded: Some(RetentionOverflow::DeclareGap),
                     replication_serve: Some(ReplicationServe::CompletedReseed),
+                    ..Default::default()
                 }),
             },
             CREATE_DURABILITY_FULL,
@@ -280,11 +281,11 @@ fn alter_repo_op_rejects_plain_serde_decode_classes() {
     // derived serde `deny_unknown_fields`. Map header counts both entries.
     decode(&[0x82, 0x00, 0xa1, b'r', 0x02, 0xc0]);
     // SEPARATE nested unknown-field case: durability id1 holds a
-    // DurabilityOverride map with the undeclared member {4: nil}
-    // (DurabilityOverride declares ids 0..=3; `durability_override.rs:54-58`
+    // DurabilityOverride map with the undeclared member {6: nil}
+    // (DurabilityOverride declares ids 0..=5 and
     // carries `deny_unknown_fields`, so this is Decode from plain derived
     // serde).
-    decode(&[0x82, 0x00, 0xa1, b'r', 0x01, 0x81, 0x04, 0xc0]);
+    decode(&[0x82, 0x00, 0xa1, b'r', 0x01, 0x81, 0x06, 0xc0]);
     // Wrong member type: durability is a string (not a map).
     decode(&[0x82, 0x00, 0xa1, b'r', 0x01, 0xa1, b'x']);
     // Trailing bytes after a valid frame.

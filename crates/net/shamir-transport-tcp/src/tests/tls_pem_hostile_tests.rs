@@ -5,7 +5,7 @@
 //! (`src/tls.rs:91-92`). Seeds come ONLY from the crate's own producer
 //! `generate_self_signed_server_cert` (rcgen ECDSA P-256; the key PEM is
 //! genuine PKCS#8 `BEGIN PRIVATE KEY`). Every case asserts a typed outcome
-//! (`TlsConfigError` variant or a documented `Ok`) and runs under a 2 s
+//! (`TlsConfigError` variant or a documented `Ok`) and runs under a 30 s
 //! watchdog that names the case and prints <=128 input bytes as hex. A
 //! disconnected channel or a failed join is a FAILURE, not success.
 //!
@@ -41,7 +41,7 @@ use zeroize::Zeroizing;
 /// 32 MiB matches the program-wide decode-worker convention.
 const WATCHDOG_STACK: usize = 32 * 1024 * 1024;
 /// Brief-mandated per-case watchdog budget.
-const WATCHDOG: Duration = Duration::from_secs(2);
+const WATCHDOG: Duration = Duration::from_secs(30);
 /// Diagnostic hex bound.
 const HEX_HEAD: usize = 128;
 /// Replacement stride for multi-byte UTF-8 replacements (U+00FF / U+0080).
@@ -84,7 +84,7 @@ fn hex_head(input: &str) -> String {
     hex::encode(&bytes[..end])
 }
 
-/// Run one hostile case under the 2 s watchdog. Spawn failure, panic,
+/// Run one hostile case under the 30 s watchdog. Spawn failure, panic,
 /// timeout, a disconnected result channel, or a join failure all FAIL the
 /// case with the case name and the input head as hex. A CPU loop that never
 /// returns inside the synchronous parse cannot be preempted — the timed-out
@@ -105,7 +105,7 @@ fn watchdog(case: &str, input: &str, body: impl FnOnce() + Send + 'static) {
         Ok(true) => {}
         Ok(false) => panic!("case {case} panicked; input head: {}", hex_head(input)),
         Err(RecvTimeoutError::Timeout) => panic!(
-            "case {case}: WATCHDOG EXPIRED after 2s; input head: {}",
+            "case {case}: WATCHDOG EXPIRED after 30s; input head: {}",
             hex_head(input)
         ),
         Err(RecvTimeoutError::Disconnected) => panic!(

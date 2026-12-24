@@ -135,6 +135,16 @@ pub struct WalGroupCommit {
     // atomics + Notify). R advances only over contiguous covered runs —
     // never skips a hole (amendment B3 point 1).
     pub(super) sync: Arc<SyncCoordinator>,
+    // Held by the group itself, not by its continuation handles.
+    _timer_stop: Option<TimerStop>,
+}
+
+struct TimerStop(Arc<SyncCoordinator>);
+
+impl Drop for TimerStop {
+    fn drop(&mut self) {
+        self.0.dirtied.notify_waiters();
+    }
 }
 
 impl WalGroupCommit {
@@ -145,13 +155,15 @@ impl WalGroupCommit {
     }
 
     pub fn new(sink: Arc<WalSink>) -> Self {
+        let sync = Arc::new(SyncCoordinator::new(Arc::clone(&sink)));
         Self {
-            sink: Arc::clone(&sink),
+            sink,
             pending: Arc::new(Mutex::new(Vec::new())),
             flushing: Arc::new(AtomicBool::new(false)),
             indeterminate: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(Notify::new()),
-            sync: Arc::new(SyncCoordinator::new(sink)),
+            _timer_stop: Some(TimerStop(Arc::clone(&sync))),
+            sync,
         }
     }
 
@@ -164,6 +176,7 @@ impl WalGroupCommit {
             indeterminate: Arc::clone(&self.indeterminate),
             stopped: Arc::clone(&self.stopped),
             sync: Arc::clone(&self.sync),
+            _timer_stop: None,
         }
     }
 
@@ -395,7 +408,7 @@ impl WalGroupCommit {
                     ticket.written();
                 }
                 self.sync.written_generation.fetch_add(1, Ordering::Release);
-                self.sync.dirty_since_sync.store(true, Ordering::Release);
+                self.sync.mark_dirty();
                 self.sync.done.notify_waiters();
             }
             for (tier, w) in &guard.metas {
@@ -530,12 +543,12 @@ impl WalGroupCommit {
         self.sync.dirty_since_sync.swap(false, Ordering::AcqRel)
     }
 
-    /// Spawn a background task that fsyncs the WAL every `interval` IFF a
-    /// Buffered append happened since the last sync. The timer is nominal,
-    /// not a hard power-loss bound: scheduling, I/O and errors can extend it.
-    /// Weak-ref lifecycle: the task
-    /// exits when the last `Arc<WalGroupCommit>` is dropped (no leak —
-    /// mirrors MemBufferStore's flusher). No-op sinks make `sync_now()` cheap.
+    /// Spawn a background task that fsyncs the WAL `interval` after a
+    /// Buffered append leaves it dirty, and sleeps while it is clean. The
+    /// interval is nominal, not a hard power-loss bound: scheduling, I/O and
+    /// errors can extend it. Weak-ref lifecycle: the task exits when the last
+    /// `Arc<WalGroupCommit>` is dropped (no leak — mirrors MemBufferStore's
+    /// flusher). No-op sinks make `sync_now()` cheap.
     ///
     /// **Audit §1.5:** `take_dirty()` clears the flag BEFORE attempting the
     /// fsync. If the fsync fails, restoring the flag (`store(true)`) ensures
@@ -549,28 +562,44 @@ impl WalGroupCommit {
     /// flag) or every append starts failing fast on a poisoned segment.
     pub fn spawn_background_fsync(self: &Arc<Self>, interval: Duration) {
         let weak = Arc::downgrade(self);
+        let dirtied = Arc::clone(&self.sync.dirtied);
         tokio::spawn(async move {
             loop {
+                // Register before reading the flag: a write that lands while
+                // the task is falling asleep still wakes it.
+                let notified = dirtied.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let Some(group) = weak.upgrade() else { break };
+                #[cfg(test)]
+                group.sync.timer_passes.fetch_add(1, Ordering::Relaxed);
+                let dirty = group.sync.dirty_since_sync.load(Ordering::Acquire);
+                drop(group);
+                if !dirty {
+                    notified.await;
+                    continue;
+                }
                 tokio::time::sleep(interval).await;
-                match weak.upgrade() {
-                    Some(g) => {
-                        if g.take_dirty() {
-                            if let Err(e) = g.sync_now().await {
-                                // Restore the dirty flag so the next tick
-                                // retries the fsync instead of silently
-                                // abandoning the unflushed Buffered entries.
-                                g.sync.dirty_since_sync.store(true, Ordering::Release);
-                                log::error!(
-                                    "WalGroupCommit background fsync failed: {e}; \
-                                     dirty flag restored — will retry next tick"
-                                );
-                            }
-                        }
+                let Some(group) = weak.upgrade() else { break };
+                if group.take_dirty() {
+                    if let Err(e) = group.sync_now().await {
+                        // Restore the dirty flag so the next pass retries the
+                        // fsync instead of silently abandoning the unflushed
+                        // Buffered entries.
+                        group.sync.mark_dirty();
+                        log::error!(
+                            "WalGroupCommit background fsync failed: {e}; \
+                             dirty flag restored — will retry"
+                        );
                     }
-                    None => break,
                 }
             }
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timer_passes(&self) -> u64 {
+        self.sync.timer_passes.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]

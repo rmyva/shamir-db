@@ -13,6 +13,7 @@
 //! All tests use `create_validator_from_wasm` with a trivial echo `.wasm`
 //! built from WAT so no Rust toolchain is needed.
 
+use crate::wait_released::wait_released;
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
 use shamir_db::engine::repo::RepoConfig;
 use shamir_db::engine::table::TableConfig;
@@ -246,26 +247,12 @@ async fn create_validator_persists_to_catalogue() {
     assert!(records[0]["wasm_b64"].as_str().is_some());
 }
 
-/// Open a redb-backed `ShamirDb`, tolerating the brief window where a
-/// just-dropped previous instance's redb file lock is still being released.
+/// Reopens once the dropped instance has released its stores.
 async fn init_redb_retry(path: &std::path::Path) -> ShamirDb {
-    for _ in 0..50 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf())).await {
-            Ok(db) => return db,
-            Err(e)
-                if {
-                    let m = e.to_string();
-                    m.contains("Cannot acquire lock")
-                        || m.contains("already open")
-                        || m.contains("Locked")
-                } =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            Err(e) => panic!("unexpected reopen error: {e}"),
-        }
-    }
-    panic!("redb lock was not released within the retry window");
+    wait_released(path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf()))
+        .await
+        .expect("reopen the system store")
 }
 
 #[tokio::test]

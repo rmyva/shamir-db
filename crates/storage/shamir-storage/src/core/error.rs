@@ -37,6 +37,14 @@ pub enum DbError {
     #[error("Storage backend error: {0}")]
     Storage(String),
 
+    /// The journal entry of one transaction is longer than a journal frame may
+    /// be. Refused before anything is queued: nothing was written.
+    #[error(
+        "transaction too large: its journal entry has {bytes} bytes, the limit is {limit}; \
+         nothing was written, split it into smaller ones"
+    )]
+    TransactionTooLarge { bytes: usize, limit: usize },
+
     /// A WAL-less apply failed or was interrupted; new writes require reopen.
     #[error("Repository requires reopen: {0}")]
     RepoRequiresReopen(String),
@@ -338,6 +346,7 @@ impl DbError {
                 Some("schema_migration_durability_unavailable")
             }
             DbError::NestingTooDeep { .. } => Some("nesting_too_deep"),
+            DbError::TransactionTooLarge { .. } => Some("tx_too_large"),
             _ => None,
         }
     }

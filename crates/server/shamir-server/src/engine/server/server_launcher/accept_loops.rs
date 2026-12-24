@@ -10,6 +10,7 @@ use shamir_transport_tcp::tls::extract_tls_exporter;
 use shamir_transport_ws::browser::BrowserOriginPolicy;
 use shamir_transport_ws::server::{accept_browser_ws_with_origin, accept_native_ws};
 use shamir_transport_ws::tls_exporter::BROWSER_CHANNEL_BINDING;
+use shamir_transport_ws::{PreAuthLimited, MAX_PRE_AUTH_BYTES};
 
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -358,9 +359,10 @@ pub(super) async fn accept_loop_ws_native(
                             return;
                         }
                     };
+                    let (limited, gate) = PreAuthLimited::new(tls, MAX_PRE_AUTH_BYTES);
                     let ws = match tokio::time::timeout(
                         ctx.auth_init_timeout,
-                        accept_native_ws(tls, &params.path, &params.policy),
+                        accept_native_ws(limited, &params.path, &params.policy),
                     ).await {
                         Ok(Ok(ws)) => ws,
                         Ok(Err(e)) => {
@@ -376,7 +378,7 @@ pub(super) async fn accept_loop_ws_native(
                             return;
                         }
                     };
-                    let framer = WsFramer::new(ws);
+                    let framer = WsFramer::with_pre_auth_gate(ws, gate);
                     handle_connection(ctx, peer_addr, framer, exporter).await;
                 }));
             }
@@ -466,9 +468,10 @@ pub(super) async fn accept_loop_ws_browser(
                     };
                     // Browser binding mode: exporter MUST be zeros per spec.
                     let exporter = BROWSER_CHANNEL_BINDING;
+                    let (limited, gate) = PreAuthLimited::new(tls, MAX_PRE_AUTH_BYTES);
                     let (ws, origin) = match tokio::time::timeout(
                         ctx.auth_init_timeout,
-                        accept_browser_ws_with_origin(tls, &params.path, &params.policy),
+                        accept_browser_ws_with_origin(limited, &params.path, &params.policy),
                     ).await {
                         Ok(Ok(accepted)) => accepted,
                         Ok(Err(e)) => {
@@ -484,7 +487,7 @@ pub(super) async fn accept_loop_ws_browser(
                             return;
                         }
                     };
-                    let framer = WsFramer::new(ws);
+                    let framer = WsFramer::with_pre_auth_gate(ws, gate);
                     handle_connection(
                         Arc::new(ctx.with_origin(origin)),
                         peer_addr,

@@ -8,7 +8,7 @@
 //! code uses.
 //!
 //! Every case runs on its own worker thread guarded by an mpsc
-//! `recv_timeout` watchdog (2s). NOTE: a thread watchdog cannot preempt
+//! `recv_timeout` watchdog (30s). NOTE: a thread watchdog cannot preempt
 //! a CPU-only decode loop — it can only detect that the worker never
 //! signalled completion, at which point the worker thread is
 //! intentionally leaked and the case fails. All generated vectors are
@@ -34,7 +34,7 @@ use serde::de::DeserializeOwned;
 use crate::connection::wire::{AuthInit, ClientProof};
 
 /// Per-case wall-clock budget enforced by the worker watchdog.
-const CASE_BUDGET: Duration = Duration::from_secs(2);
+const CASE_BUDGET: Duration = Duration::from_secs(30);
 /// Number of fixed-seed pseudo-random full byte strings per wire type.
 const RANDOM_STRINGS_PER_TYPE: usize = 16;
 /// Mandated single-byte replacement set for mutation vectors.

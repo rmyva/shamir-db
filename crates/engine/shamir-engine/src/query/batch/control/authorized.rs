@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 use crate::query::batch::exec::batch_validate::tables_created_in_batch;
 use crate::query::batch::ExecScope;
 use async_trait::async_trait;
+use shamir_collections::TFxSet;
 use shamir_query_types::batch::{
     BatchError, BatchLimits, BatchOp, BatchRequest, BatchTreeVisitor, ExecPolicy, RequestMetadata,
 };
@@ -102,6 +103,8 @@ pub struct Authorized<'a> {
     deadline_cap: Option<(Instant, Duration)>,
     metadata: RequestMetadata,
     cancel: Option<Arc<CancelHandle>>,
+    /// Targets of a `Set` the actor may not read, as `(repo, table)`.
+    unreadable_sets: TFxSet<(String, String)>,
 }
 
 /// The ONE table-refusal constructor of this layer.
@@ -240,7 +243,28 @@ impl<'a> Authorized<'a> {
             }
         }
 
+        // A `Set` needs no `Read`; its reply must then not show the stored row.
+        let mut unreadable_sets = TFxSet::default();
+        let mut checked_sets = TFxSet::default();
+        for visit in BatchTreeVisitor::new(&request.queries) {
+            let BatchOp::Set(op) = &visit.entry.op else {
+                continue;
+            };
+            if !checked_sets.insert((&op.set.repo, &op.set.table)) {
+                continue;
+            }
+            let path = ResourcePath::Table {
+                db: db_name.to_string(),
+                store: op.set.repo.clone(),
+                table: op.set.table.clone(),
+            };
+            if gate.check(&actor, &path, Action::Read).await.is_err() {
+                unreadable_sets.insert((op.set.repo.clone(), op.set.table.clone()));
+            }
+        }
+
         Ok(Self {
+            unreadable_sets,
             request,
             actor,
             db_name,
@@ -262,6 +286,7 @@ impl<'a> Authorized<'a> {
     #[cfg(any(test, feature = "test-util"))]
     pub fn unchecked(request: &'a BatchRequest, actor: Actor, db_name: &'a str) -> Self {
         Self {
+            unreadable_sets: TFxSet::default(),
             request,
             actor,
             db_name,
@@ -330,6 +355,7 @@ impl<'a> Authorized<'a> {
         )
         .with_read_visibility_timeout(self.policy.read_visibility_timeout_ms)
         .with_root_metadata(self.metadata.clone())
+        .with_unreadable_sets(self.unreadable_sets.clone())
         // FK1 §B: the root request's repo scope table fences the whole
         // execution; nested bodies inherit this scope via the shared
         // `ExecScope` and must not re-declare their own.

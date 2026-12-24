@@ -7,6 +7,7 @@
 //! Also tests concurrent transactional writes to prove the lock-free
 //! validator path does not deadlock under parallel tx contention.
 
+use crate::wait_released::wait_released;
 use std::sync::Arc;
 
 use shamir_db::shamir_db::SystemStoreConfig;
@@ -27,26 +28,12 @@ use shamir_types::types::value::QueryValue;
 // Helpers
 // ═══════════════════════════════════════════════════════════════════════
 
-/// Re-open a durable ShamirDb on the same system-store path, retrying
-/// briefly while the previous session's store still holds the file lock.
+/// Reopens once the dropped instance has released its stores.
 async fn reopen_durable(sys_path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(db) => return db,
-            Err(e) => {
-                let m = e.to_string();
-                if m.contains("Cannot acquire lock")
-                    || m.contains("already open")
-                    || m.contains("Locked")
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                } else {
-                    panic!("unexpected reopen error: {e}");
-                }
-            }
-        }
-    }
-    panic!("fjall lock was not released within the retry window");
+    wait_released(&sys_path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(sys_path))
+        .await
+        .expect("reopen the system store")
 }
 
 /// Execute a `set_table_schema` DDL op and return the response result map.

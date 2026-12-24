@@ -18,3 +18,31 @@ item = "WriterDrainGuard::drop"
 owner = "@engine"
 reason = "Guard release participates in the SeqCst drain protocol"
 calls = [{ method = "fetch_sub", min = "SeqCst" }]
+
+[[pin]]
+path = "crates/index/shamir-index-core/src/model/runtime/reader_drain_gate.rs"
+item = "ReaderDrainGate::enter"
+owner = "@index"
+reason = "Reader increments before it reads the flag"
+calls = [{ method = "fetch_add", min = "SeqCst" }, { method = "load", min = "SeqCst" }, { method = "fetch_sub", min = "SeqCst" }]
+
+[[pin]]
+path = "crates/index/shamir-index-core/src/model/runtime/reader_drain_gate.rs"
+item = "ReaderDrainGate::begin_drop"
+owner = "@index"
+reason = "The flag store is ordered against reader increments"
+calls = [{ method = "store", min = "SeqCst" }]
+
+[[pin]]
+path = "crates/index/shamir-index-core/src/model/runtime/reader_drain_gate.rs"
+item = "DropDrainGuard::wait_for_drain"
+owner = "@index"
+reason = "The drain must observe admitted readers"
+calls = [{ method = "load", min = "SeqCst" }, { method = "fetch_add", min = "Relaxed" }]
+
+[[pin]]
+path = "crates/index/shamir-index-core/src/model/runtime/reader_drain_gate.rs"
+item = "ReadGuard::drop"
+owner = "@index"
+reason = "Release participates in the drain protocol"
+calls = [{ method = "fetch_sub", min = "SeqCst" }]

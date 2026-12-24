@@ -16,7 +16,7 @@
 //!   constraint fields (`required`, `nullable`, `unsigned`, `min`, `max`,
 //!   `len`, `max_len`, `min_len`, `one_of`, `array_of`, `scalar`, `format`,
 //!   `compare`). This is the exact shape [`parse_schema`] reads back.
-//! - `schema_validator_id` — `Str` form of the [`RecordId`] of the
+//! - `schema_validator_id` — `Str` form of the `RecordId` of the
 //!   compiled `SchemaValidator`. Reused across ALTERs so the validator
 //!   registry entry is replaced in place (RCU) rather than churned.
 //! - `schema_version` — `Int` monotonic counter, bumped on every mutation.
@@ -39,7 +39,6 @@ use crate::shamir_db::shamir_db::schema_management::{
 };
 use crate::shamir_db::ShamirDb;
 use crate::types::value::QueryValue;
-use shamir_types::types::record_id::RecordId;
 use tokio::sync::OwnedRwLockReadGuard;
 
 use super::admin_dispatch::ShamirAdminExecutor;
@@ -57,8 +56,11 @@ mod create;
 mod get;
 #[path = "schema/admin_schema_keyset.rs"]
 mod keyset;
+#[path = "schema/validator_id.rs"]
+mod validator_id;
 use admission::{begin_schema_activation_barrier, err_code, schema_lock_key, schema_repo_permit};
 use keyset::stamp_keyset_safe;
+use validator_id::persisted_validator_id;
 
 fn err_access(e: shamir_types::access::AccessError) -> BatchError {
     err_code("access_denied", e.to_string())
@@ -379,7 +381,7 @@ impl ShamirAdminExecutor {
         let table = &op.set_table_schema;
         let repo = &op.repo;
         let db = &self.db_name;
-        let _namespace_guard = self.shamir.lock_replication_control().await;
+        let _namespace_guard = self.shamir.lock_replication_control_for(db, repo).await;
         self.pinned
             .require_live(self.shamir.get_db(db).as_ref(), repo)?;
         let permit = schema_repo_permit(&self.shamir, db, repo).await?;
@@ -494,14 +496,8 @@ impl ShamirAdminExecutor {
         // Serialise the DTO rules into the catalogue form (interning paths).
         let schema_qv = serialise_rules(&stamped_rules, interner).map_err(serialise_refusal)?;
 
-        // schema_validator_id: reuse if present (ALTER), else mint a new one.
-        let schema_validator_id = match rec.get(SCHEMA_VALIDATOR_ID_FIELD).and_then(|v| v.as_str())
-        {
-            Some(id_str) => id_str
-                .parse::<RecordId>()
-                .unwrap_or_else(|_| RecordId::new()),
-            None => RecordId::new(),
-        };
+        // Reused across ALTERs, minted for the first schema.
+        let schema_validator_id = persisted_validator_id(&rec, db, repo, table)?;
 
         let new_version = current_version + 1;
 
@@ -603,7 +599,7 @@ impl ShamirAdminExecutor {
         let table = &op.add_schema_rule;
         let repo = &op.repo;
         let db = &self.db_name;
-        let _namespace_guard = self.shamir.lock_replication_control().await;
+        let _namespace_guard = self.shamir.lock_replication_control_for(db, repo).await;
         self.pinned
             .require_live(self.shamir.get_db(db).as_ref(), repo)?;
         let permit = schema_repo_permit(&self.shamir, db, repo).await?;
@@ -706,13 +702,7 @@ impl ShamirAdminExecutor {
 
         // Re-serialise + persist.
         let schema_qv = serialise_rules(&rules, interner).map_err(serialise_refusal)?;
-        let schema_validator_id = match rec.get(SCHEMA_VALIDATOR_ID_FIELD).and_then(|v| v.as_str())
-        {
-            Some(id_str) => id_str
-                .parse::<RecordId>()
-                .unwrap_or_else(|_| RecordId::new()),
-            None => RecordId::new(),
-        };
+        let schema_validator_id = persisted_validator_id(&rec, db, repo, table)?;
         let current_version = rec
             .get(SCHEMA_VERSION_FIELD)
             .and_then(|v| v.as_i64())
@@ -807,7 +797,7 @@ impl ShamirAdminExecutor {
         let table = &op.remove_schema_rule;
         let repo = &op.repo;
         let db = &self.db_name;
-        let _namespace_guard = self.shamir.lock_replication_control().await;
+        let _namespace_guard = self.shamir.lock_replication_control_for(db, repo).await;
         self.pinned
             .require_live(self.shamir.get_db(db).as_ref(), repo)?;
         let permit = schema_repo_permit(&self.shamir, db, repo).await?;
@@ -864,13 +854,7 @@ impl ShamirAdminExecutor {
         }
 
         let schema_qv = serialise_rules(&rules, interner).map_err(serialise_refusal)?;
-        let schema_validator_id = match rec.get(SCHEMA_VALIDATOR_ID_FIELD).and_then(|v| v.as_str())
-        {
-            Some(id_str) => id_str
-                .parse::<RecordId>()
-                .unwrap_or_else(|_| RecordId::new()),
-            None => RecordId::new(),
-        };
+        let schema_validator_id = persisted_validator_id(&rec, db, repo, table)?;
         let new_version = schema_version_of(&rec) + 1;
 
         // Recompile (even if empty — an empty schema validator accepts all).

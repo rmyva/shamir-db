@@ -4,6 +4,8 @@
 pub mod row_util;
 #[path = "../rename_repo_e2e/scope_util.rs"]
 pub mod scope_util;
+#[path = "../../src/wait_released.rs"]
+mod wait_released;
 
 #[path = "../rename_repo_e2e/support/admin_bool.rs"]
 pub mod admin_bool;

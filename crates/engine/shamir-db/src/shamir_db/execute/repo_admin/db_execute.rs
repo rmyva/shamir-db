@@ -191,6 +191,7 @@ impl ShamirDb {
             shamir: self.clone(),
             db_name: db_name.to_string(),
             pinned,
+            policy: auth.policy().clone(),
         };
         let response =
             on_heap(|| execute_batch(auth, &resolver, Some(&admin), Some(&invoker))).await?;

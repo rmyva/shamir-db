@@ -37,7 +37,7 @@ fn decode_cache_survivor_set_after_eviction_matches_retain_semantics() {
     assert_eq!(all_keys.len(), 60);
 
     // Evict everything <= 10.
-    cache_evict_up_to(10);
+    cache_evict_up_to(DB, 10);
 
     // Entries with cv <= 10 must be GONE; cv > 10 must remain.
     for (cv, change_idx) in &all_keys {
@@ -72,7 +72,7 @@ fn deliver_cache_survivor_set_after_eviction_matches_retain_semantics() {
     }
     assert_eq!(all_keys.len(), 120);
 
-    deliver_cache_evict_up_to(10);
+    deliver_cache_evict_up_to(db_id, 10);
 
     for (cv, change_idx, mode) in &all_keys {
         let got = deliver_cache_get(db_id, *cv, *change_idx, *mode, 0);
@@ -98,24 +98,24 @@ fn decode_cache_evict_is_idempotent_for_same_threshold() {
     for cv in 1..=5u64 {
         cache_insert(DB, cv, 0, None);
     }
-    cache_evict_up_to(3);
+    cache_evict_up_to(DB, 3);
     // Survivors: cv=4, 5.
     assert!(cache_get(DB, 4, 0).is_some());
     assert!(cache_get(DB, 5, 0).is_some());
     assert!(cache_get(DB, 1, 0).is_none());
 
     // Second evict at the same threshold: no-op, no panic, survivors unchanged.
-    cache_evict_up_to(3);
+    cache_evict_up_to(DB, 3);
     assert!(cache_get(DB, 4, 0).is_some());
     assert!(cache_get(DB, 5, 0).is_some());
 
     // Lower threshold: no-op (CAS gate prevents regression).
-    cache_evict_up_to(2);
+    cache_evict_up_to(DB, 2);
     assert!(cache_get(DB, 4, 0).is_some());
     assert!(cache_get(DB, 5, 0).is_some());
 
     // Higher threshold evicts further.
-    cache_evict_up_to(4);
+    cache_evict_up_to(DB, 4);
     assert!(cache_get(DB, 4, 0).is_none());
     assert!(cache_get(DB, 5, 0).is_some());
 }
@@ -225,7 +225,7 @@ fn deliver_cache_eviction_removes_both_modes_and_keeps_next_version() {
         }
     }
 
-    deliver_cache_evict_up_to(evicted_cv);
+    deliver_cache_evict_up_to(db_id, evicted_cv);
 
     for mode in [0u8, 1u8] {
         assert!(
@@ -237,4 +237,22 @@ fn deliver_cache_eviction_removes_both_modes_and_keeps_next_version() {
             "cv={next_cv} mode={mode} must survive"
         );
     }
+}
+
+/// Versions count per repository: a busy repository's high mark must not stop
+/// the eviction of another one, nor empty it.
+#[test]
+fn eviction_of_one_repository_leaves_and_reaches_the_others() {
+    let (busy, quiet) = (0xB005_u64, 0x0D1E_u64);
+    cache_insert(quiet, 500, 0, None);
+    deliver_cache_insert(quiet, 500, 0, 0, 0, vec![1]);
+    cache_evict_up_to(busy, 1_000_000);
+    deliver_cache_evict_up_to(busy, 1_000_000);
+    assert!(cache_get(quiet, 500, 0).is_some());
+    assert!(deliver_cache_get(quiet, 500, 0, 0, 0).is_some());
+
+    cache_evict_up_to(quiet, 500);
+    deliver_cache_evict_up_to(quiet, 500);
+    assert!(cache_get(quiet, 500, 0).is_none());
+    assert!(deliver_cache_get(quiet, 500, 0, 0, 0).is_none());
 }

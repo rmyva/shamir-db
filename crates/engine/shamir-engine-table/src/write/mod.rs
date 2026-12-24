@@ -5,6 +5,8 @@ mod insert;
 mod set;
 mod update;
 
+pub use set::given_set_reply;
+
 #[doc(hidden)]
 pub mod write_helpers;
 

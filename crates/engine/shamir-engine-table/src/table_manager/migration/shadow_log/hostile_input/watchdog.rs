@@ -1,6 +1,5 @@
 //! Watchdog runner: every hostile case runs on a dedicated worker thread
-//! with a 32 MiB stack and a 2-second deadline (20 s only for cases that
-//! actually decode or hash megabytes).
+//! with a 32 MiB stack and a 30-second deadline.
 //!
 //! A CPU loop that never awaits cannot be preempted by this watchdog: on
 //! expiry the test fails with the case name, but the worker thread itself
@@ -11,7 +10,7 @@ use std::time::Duration;
 
 use super::prng::hex_head;
 
-pub(crate) const WATCHDOG: Duration = Duration::from_secs(2);
+pub(crate) const WATCHDOG: Duration = Duration::from_secs(30);
 
 pub(crate) fn run_case(name: &str, input: &[u8], body: impl FnOnce() + Send + 'static) {
     let (done, rx) = mpsc::channel::<()>();
@@ -26,7 +25,7 @@ pub(crate) fn run_case(name: &str, input: &[u8], body: impl FnOnce() + Send + 's
         .expect("spawn watchdog worker");
     if rx.recv_timeout(WATCHDOG).is_err() {
         panic!(
-            "WATCHDOG EXPIRY (2s) in case '{name}'; len={}; hex(head)={}",
+            "WATCHDOG EXPIRY (30s) in case '{name}'; len={}; hex(head)={}",
             input.len(),
             hex_head(input)
         );

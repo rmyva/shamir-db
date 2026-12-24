@@ -44,6 +44,21 @@ impl StoreChangelog {
         }
     }
 
+    /// The retention cut; zero means the journal was never cut.
+    pub async fn load_cut_horizon(&self) -> DbResult<u64> {
+        match self
+            .store
+            .get(shamir_tx::changefeed::cut_horizon_key().into())
+            .await
+        {
+            Ok(bytes) => {
+                shamir_tx::changefeed::decode_cut_horizon(&bytes).map_err(DbError::Storage)
+            }
+            Err(DbError::NotFound(_)) => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Load extended invalidation metadata, accepting legacy single-u64 points.
     /// Corruption is invalidation of an unknown horizon, never a small point.
     /// The bool asks init to flush the conservative replacement before seeding.
@@ -72,7 +87,9 @@ impl StoreChangelog {
 impl shamir_tx::ChangelogStore for StoreChangelog {
     async fn put(&self, key: Bytes, value: Bytes) -> Result<(), ChangelogError> {
         let is_clean = key == shamir_tx::changefeed::clean_horizon_key();
-        let is_marker = key == shamir_tx::changefeed::gap_marker_key() || is_clean;
+        let is_marker = key == shamir_tx::changefeed::gap_marker_key()
+            || key == shamir_tx::changefeed::cut_horizon_key()
+            || is_clean;
         if is_clean {
             // Establish event/gap durability before staging any certificate.
             self.store
@@ -97,10 +114,8 @@ impl shamir_tx::ChangelogStore for StoreChangelog {
 
     async fn put_many(&self, items: Vec<(Bytes, Bytes)>) -> Vec<Result<(), ChangelogError>> {
         // Metadata must retain put's flush boundaries even for invalid callers.
-        if items.iter().any(|(key, _)| {
-            *key == shamir_tx::changefeed::gap_marker_key()
-                || *key == shamir_tx::changefeed::clean_horizon_key()
-        }) {
+        // Event keys are the only eight-byte keys.
+        if items.iter().any(|(key, _)| key.len() != 8) {
             let mut results = Vec::with_capacity(items.len());
             for (key, value) in items {
                 results.push(self.put(key, value).await);
@@ -163,9 +178,7 @@ impl shamir_tx::ChangelogStore for StoreChangelog {
             let chunk = chunk
                 .map_err(|e| ChangelogError::Journal(format!("changelog store range: {e}")))?;
             for (key, v) in chunk {
-                if key.as_ref() == shamir_tx::changefeed::gap_marker_key().as_ref()
-                    || key.as_ref() == shamir_tx::changefeed::clean_horizon_key().as_ref()
-                {
+                if key.as_ref().len() != 8 {
                     continue;
                 }
                 if v.len() > remaining_bytes {
@@ -182,5 +195,40 @@ impl shamir_tx::ChangelogStore for StoreChangelog {
             }
         }
         Ok(values)
+    }
+
+    async fn rows_from(
+        &self,
+        from_key: Bytes,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>, ChangelogError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stream = self
+            .store
+            .iter_range_stream(Some(from_key), None, limit.min(1024));
+        let mut rows = Vec::with_capacity(limit.min(1024));
+        while rows.len() < limit {
+            let Some(chunk) = stream.next().await else {
+                break;
+            };
+            let chunk =
+                chunk.map_err(|e| ChangelogError::Journal(format!("changelog store rows: {e}")))?;
+            for (key, value) in chunk {
+                if key.as_ref().len() == 8 && rows.len() < limit {
+                    rows.push((Bytes::copy_from_slice(key.as_ref()), value));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    async fn remove_many(&self, keys: Vec<Bytes>) -> Result<(), ChangelogError> {
+        self.store
+            .remove_many(keys.into_iter().map(Into::into).collect())
+            .await
+            .map(|_| ())
+            .map_err(|e| ChangelogError::Journal(format!("changelog store remove: {e}")))
     }
 }

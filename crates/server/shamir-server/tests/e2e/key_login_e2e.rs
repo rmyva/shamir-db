@@ -68,16 +68,15 @@ async fn key_login_over_ws_plain_tcp_and_ipc_serves_requests() {
         other => panic!("unexpected listeners: {other:?}"),
     };
 
-    let admin = Client::connect(ConnectOptions {
-        addr: tls,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(PASSWORD.as_bytes().to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let admin = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            tls,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(PASSWORD.as_bytes().to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("admin connect");
@@ -98,18 +97,16 @@ async fn key_login_over_ws_plain_tcp_and_ipc_serves_requests() {
     let pin = admin.server_pub_key_pin();
     admin.close().await;
 
-    let options = |addr: SocketAddr, canonical_authority: String| KeyConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        kid: kid.clone(),
-        credential: CredentialKey::from_seed(SEED),
-        trusted_pin: pin,
-        canonical_authority,
-        origin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let options = |addr: SocketAddr, canonical_authority: String| {
+        KeyConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            kid.clone(),
+            CredentialKey::from_seed(SEED),
+            pin,
+            canonical_authority,
+        )
     };
 
     let over_ws = Client::connect_key_ws(options(ws, String::new()))
@@ -126,18 +123,14 @@ async fn key_login_over_ws_plain_tcp_and_ipc_serves_requests() {
     over_plain.ping().await.expect("ping over plain TCP");
     over_plain.close().await;
 
-    let over_ipc = Client::connect_key_local(KeyLocalOptions {
-        addr: ipc,
-        username: "admin".to_string(),
-        kid: kid.clone(),
-        credential: CredentialKey::from_seed(SEED),
-        trusted_pin: pin,
-        canonical_authority: String::new(),
-        origin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
-    })
+    let over_ipc = Client::connect_key_local(KeyLocalOptions::new(
+        ipc,
+        "admin".to_string(),
+        kid.clone(),
+        CredentialKey::from_seed(SEED),
+        pin,
+        String::new(),
+    ))
     .await
     .expect("key login over IPC");
     over_ipc.ping().await.expect("ping over IPC");

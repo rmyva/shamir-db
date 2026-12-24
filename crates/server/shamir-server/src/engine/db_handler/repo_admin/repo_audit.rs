@@ -65,6 +65,14 @@ impl RepoAdminObserver for RepoAuditObserver {
             ),
         );
         policy.insert(
+            "changelog_retention_max_age_secs".into(),
+            QueryValue::from(effective.changelog_retention_max_age_secs()),
+        );
+        policy.insert(
+            "changelog_retention_max_bytes".into(),
+            QueryValue::from(effective.changelog_retention_max_bytes()),
+        );
+        policy.insert(
             "replication_serve".into(),
             QueryValue::Str(
                 match effective.replication_serve() {

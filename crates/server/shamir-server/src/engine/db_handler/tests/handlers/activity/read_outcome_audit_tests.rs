@@ -826,3 +826,107 @@ async fn get_record_logs_slow_query_past_the_threshold_and_not_when_disabled() {
     let (level, _message) = &records[0];
     assert_eq!(level, "WARN");
 }
+
+/// A batch that ends in an error is as slow as one that succeeds.
+#[tokio::test]
+async fn failed_batch_past_the_threshold_is_logged_with_its_outcome() {
+    let (dispatch, captured) = slow_query_dispatch();
+    let handler = build_handler(QueryLimitsCap::UNLIMITED)
+        .await
+        .with_slow_query(SlowQueryConfig {
+            threshold_us: 1_000,
+        })
+        .with_slow_query_elapsed(1_001);
+    let mut batch = Batch::new();
+    batch
+        .id(1)
+        .try_query("rows", Query::from("no_such_table"))
+        .expect("query registers");
+    let mut batch = batch.build();
+    // Without its scope the batch is refused before it runs.
+    crate::db_handler::declare_live_scopes(handler.db(), "app", &mut batch).await;
+    let response = send_captured(
+        &handler,
+        &alice_session(),
+        DbRequest::Execute {
+            query_version: crate::version::CURRENT_QUERY_LANG_VERSION,
+            db: "app".into(),
+            batch,
+        },
+        &dispatch,
+    )
+    .await;
+    assert!(
+        matches!(response, DbResponse::Error { .. }),
+        "an unknown table is refused: {response:?}"
+    );
+    let records = captured.lock().expect("slow-query capture mutex");
+    assert_eq!(records.len(), 1, "exactly one slow-query WARN");
+    let (level, message) = &records[0];
+    assert_eq!(level, "WARN");
+    assert!(message.contains("outcome=\"unknown_table\""), "{message}");
+}
+
+/// Requests that run queries outside `Execute` are as slow as a batch.
+#[tokio::test]
+async fn tx_execute_and_cursor_fetches_past_the_threshold_are_logged() {
+    let (dispatch, captured) = slow_query_dispatch();
+    let handler = build_handler(QueryLimitsCap::UNLIMITED)
+        .await
+        .with_slow_query(SlowQueryConfig {
+            threshold_us: 1_000,
+        })
+        .with_slow_query_elapsed(1_001);
+    insert_row_and_get_storage_id(&handler, "k001").await;
+    let session = alice_session();
+
+    let begin = DbRequest::TxBegin {
+        query_version: crate::version::CURRENT_QUERY_LANG_VERSION,
+        db: "app".into(),
+        repo: "main".into(),
+        isolation: None,
+    };
+    let DbResponse::TxOpened { tx_handle, .. } = send(&handler, &session, begin).await else {
+        panic!("transaction opens");
+    };
+    let mut batch = Batch::new();
+    batch
+        .id(1)
+        .try_query("rows", Query::from("items"))
+        .expect("query registers");
+    let mut batch = batch.build();
+    crate::db_handler::declare_live_scopes(handler.db(), "app", &mut batch).await;
+    let execute = DbRequest::TxExecute {
+        query_version: crate::version::CURRENT_QUERY_LANG_VERSION,
+        db: "app".into(),
+        tx_handle,
+        batch,
+    };
+    let reply = send_captured(&handler, &session, execute, &dispatch).await;
+    assert!(matches!(reply, DbResponse::TxBatch { .. }), "{reply:?}");
+
+    let create = create_cursor(
+        "app",
+        Query::with_repo("main", "items")
+            .build()
+            .expect("query builds"),
+        1,
+        "main",
+        repo_inc(&handler, "main").await,
+    );
+    let DbResponse::CursorPage { cursor_id, .. } =
+        send_captured(&handler, &session, create, &dispatch).await
+    else {
+        panic!("cursor opens");
+    };
+    let reply = send_captured(&handler, &session, fetch_next(cursor_id, None), &dispatch).await;
+    assert!(matches!(reply, DbResponse::CursorPage { .. }), "{reply:?}");
+
+    let records = captured.lock().expect("slow-query capture mutex");
+    let requests = ["tx_execute", "create_cursor", "fetch_next"];
+    assert_eq!(records.len(), requests.len(), "{records:?}");
+    for (request, (level, message)) in requests.iter().zip(records.iter()) {
+        assert_eq!(level, "WARN");
+        assert!(message.contains(request), "{message}");
+    }
+}

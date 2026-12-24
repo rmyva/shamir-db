@@ -24,11 +24,17 @@ command above works there too. The native PowerShell equivalent is:
     $actual   = (Get-FileHash shamir-server-<tag>-<target>.zip -Algorithm SHA256).Hash.ToLower()
     $actual -eq $expected    # -> True
 
-## Signatures (optional)
+## Signatures
 
-Every archive is also signed with keyless sigstore/cosign via GitHub OIDC. The
-GitHub Release carries matching `.sig`, `.pem`, and `.bundle` files for offline
-signature verification:
+The checksum lies next to the archive, so it finds a damaged download and not a
+replaced one. The signature does: every archive is signed with keyless
+sigstore/cosign by the release workflow of this repository, and the GitHub
+Release carries a matching `.bundle` file.
 
-    cosign verify-blob --bundle <archive>.bundle --certificate <archive>.pem \
-        --signature <archive>.sig <archive>
+    cosign verify-blob --bundle <archive>.bundle \
+        --certificate-identity "https://github.com/shamir-db/shamir-db/.github/workflows/release.yml@refs/tags/<tag>" \
+        --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+        <archive>
+
+Keep both `--certificate-` options: without them the command accepts a
+signature made by anybody.

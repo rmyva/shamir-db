@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr};
 
-use crate::conn_limiter::PerIpLimiter;
+use crate::conn_limiter::{ConnLimiter, PerIpLimiter};
 
 #[test]
 fn per_ip_cap_zero_is_unlimited() {
@@ -102,4 +102,16 @@ fn per_ip_clones_share_state() {
         l1.try_acquire(ip).is_none(),
         "l1 sees l2's acquire — cap reached"
     );
+}
+
+#[test]
+fn per_ip_refusals_are_counted_apart_from_global_ones() {
+    let global = ConnLimiter::new(10);
+    let per_ip = global.per_ip(1);
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let _held = per_ip.try_acquire(ip).expect("first");
+    assert!(per_ip.try_acquire(ip).is_none());
+    assert!(per_ip.try_acquire(ip).is_none());
+    assert_eq!(global.rejected_per_ip_total(), 2);
+    assert_eq!(global.rejected_total(), 0);
 }

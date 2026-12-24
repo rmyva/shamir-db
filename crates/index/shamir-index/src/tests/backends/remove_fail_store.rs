@@ -17,7 +17,7 @@ pub(super) struct RemoveFailStore {
     fail: AtomicBool,
 }
 impl RemoveFailStore {
-    /// Fresh store that fails the FIRST `remove` (then recovers).
+    /// Fresh store that fails the FIRST `remove` or `remove_many` (then recovers).
     pub(super) fn new(inner: Arc<dyn Store>) -> Self {
         Self {
             inner,
@@ -52,6 +52,9 @@ impl Store for RemoveFailStore {
         self.inner.set_many(v).await
     }
     async fn remove_many(&self, v: Vec<RecordKey>) -> DbResult<Vec<bool>> {
+        if self.fail.swap(false, Ordering::SeqCst) {
+            return Err(DbError::Storage("injected remove failure".into()));
+        }
         self.inner.remove_many(v).await
     }
 }

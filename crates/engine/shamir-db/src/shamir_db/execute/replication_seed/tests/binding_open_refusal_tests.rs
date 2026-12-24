@@ -15,6 +15,7 @@ use crate::query::TableRef;
 use crate::shamir_db::SystemStoreConfig;
 use crate::types::common::new_map;
 use crate::types::value::QueryValue;
+use crate::wait_released::wait_released;
 use crate::{DbError, ShamirDb};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::subscription;
@@ -68,10 +69,8 @@ fn with_valid_binding(row: QueryValue, db: &str, repo: &str) -> QueryValue {
     row
 }
 
-/// Persist `row` into `system/subscriptions` of a FRESH fjall system store,
-/// close the instance, then attempt to reopen. Retries only on non-catalogue
-/// errors (fjall releases its lock a few ms after the drop — mirrors
-/// `durable_repo_tests`); the typed catalogue refusal short-circuits.
+/// Persists `row` into `system/subscriptions` of a fresh fjall system store,
+/// closes the instance, then reopens it once its stores are released.
 async fn open_after_persisting(
     row: QueryValue,
     sys_path: std::path::PathBuf,
@@ -117,18 +116,8 @@ async fn open_after_persisting(
         shamir.flush_seed_catalogue().await.unwrap();
     }
 
-    let mut last = None;
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(opened) => return Ok(opened),
-            Err(err) if err.code() == Some("subscription_catalogue_invalid") => return Err(err),
-            Err(err) => {
-                last = Some(err);
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        }
-    }
-    Err(last.expect("init must fail at least once"))
+    wait_released(&sys_path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await
 }
 
 /// Assert the typed open refusal names `subscription`.

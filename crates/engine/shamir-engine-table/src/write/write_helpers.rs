@@ -2,11 +2,9 @@
 //!
 //! Contains free helper functions used during write execution
 //! (computed-field resolution, interning utilities) and the
-//! index-backed lookup helpers used by execute_update / execute_delete / execute_set.
+//! index-backed lookup helpers used by execute_update / execute_delete.
 
 use crate::table_manager::TableManager;
-use futures::StreamExt;
-use shamir_engine_query::query::filter::eval::{compile_filter, FilterNode};
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::filter::{Filter, FilterValue};
 use shamir_engine_validator::validator::{TransformSpec, ValidatorFailure};
@@ -17,12 +15,10 @@ use shamir_query_types::write::DVal;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::rejected_fault::RejectedFault;
 use shamir_types::core::interner::{Interner, InternerKey};
-use shamir_types::record_view::scalar_ref_cmp;
-use shamir_types::record_view::RecordRef;
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
-use std::collections::BTreeSet;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Convert a [`ValidatorFailure`] into a [`DbError`](shamir_storage::error::DbError).
@@ -357,12 +353,13 @@ pub(super) fn intern_via_layered<'a>(
 
 impl TableManager {
     /// **Opt C (write-path index planning).** Try to satisfy `filter`
-    /// via an index lookup the same way `read` does — same planner
-    /// (`try_plan_index_scan`), same residual-filter handling.
+    /// via an index lookup the same way `read` does — same candidates
+    /// (equality, range, `like` prefix, `or` of them), same check of the
+    /// whole filter.
     ///
     /// Returns:
     ///   - `Ok(Some(records))` — index plan applied, returns the
-    ///     matching records (already filtered by residual if any)
+    ///     matching records (each checked against the whole filter)
     ///   - `Ok(None)` — no index plan applies, caller must do a scan
     ///   - `Err(_)` — actual storage / planner error
     ///
@@ -374,33 +371,15 @@ impl TableManager {
         ctx: &FilterContext<'_>,
     ) -> DbResult<Option<Vec<(RecordId, InnerValue)>>> {
         let interner = self.interner().get().await?;
-        let Some((idx_name, lookup_sets, residual)) = self.try_plan_index_scan(filter, interner)
-        else {
+        let Some(mut id_vec) = self.index_candidates(filter, interner).await? else {
             return Ok(None);
         };
+        // Rows are written in id order, as a scan meets them.
+        id_vec.sort_unstable();
 
-        // Union the matching record IDs across every value-set the
-        // planner produced (Eq → 1 set, In → N sets).
-        let mut record_ids: BTreeSet<RecordId> = BTreeSet::new();
-        for values in lookup_sets {
-            match self
-                .index_manager_ref()
-                .lookup_planned(idx_name, &values)
-                .await?
-            {
-                // `None`: the index is being dropped or rebuilt, or is no
-                // longer the planned one. Signal "no index plan" so the
-                // caller (`execute_update`/`execute_delete`) falls back to its
-                // full scan, instead of returning a partial (wrong) row set.
-                Some(ids) => record_ids.extend(ids.iter().copied()),
-                None => return Ok(None),
-            }
-        }
-
-        // Compile the residual filter once (if any) so we evaluate it
-        // per-record without re-compilation.
-        let residual_cb: Option<FilterNode> =
-            residual.as_ref().map(|f| compile_filter(f, interner));
+        // The whole filter, not only what the index leaves open: the rows are
+        // read after the lookup and are about to be changed or deleted.
+        let callback = self.compile_row_filter(filter).await?;
 
         // NOTE (audit 3c-C2): stale index entries (id present in index but
         // absent from data_store) are silently skipped via `let … else {
@@ -409,101 +388,17 @@ impl TableManager {
         // cheaply unit-reachable without manually corrupting the info_store
         // behind the IndexManager's back (requires raw Store + IndexManager
         // cross-layer setup heavier than justified for a guard-scope fix).
-        let mut result = Vec::with_capacity(record_ids.len());
-        let id_vec: Vec<RecordId> = record_ids.into_iter().collect();
+        let mut result = Vec::with_capacity(id_vec.len());
         // FINAL-A: use the seam-level get_many (reads from the log when
         // an MvccStore is attached) instead of the raw data_store path.
         let records = self.get_many(&id_vec).await?;
         for (id, record_opt) in id_vec.into_iter().zip(records) {
             let Some(record) = record_opt else { continue };
-            let matches = match &residual_cb {
-                Some(cb) => cb.matches(&record, ctx),
-                None => true,
-            };
-            if matches {
+            if callback.matches(&record, ctx) {
                 result.push((id, record));
             }
         }
         Ok(Some(result))
-    }
-
-    /// Locate the record matching `key_fields` for `execute_set`.
-    ///
-    /// **Opt B (write-path index lookup).** If the key has exactly one
-    /// field AND there is a regular single-field index covering it,
-    /// the lookup goes through `IndexManager::lookup_by_index` —
-    /// O(log n) instead of the O(n) full-table scan that the original
-    /// implementation always did.
-    ///
-    /// Falls back to the original full scan when:
-    ///   - the key has more than one field (composite index lookup is
-    ///     a future extension), or
-    ///   - no matching index exists.
-    pub(super) async fn lookup_existing_for_set(
-        &self,
-        key_fields: &[(Vec<u64>, InnerValue)],
-        batch_size: usize,
-    ) -> DbResult<Option<(shamir_types::types::record_id::RecordId, InnerValue)>> {
-        // Index fast-path — single-field key with a covering regular index.
-        if key_fields.len() == 1 {
-            let (path, value) = &key_fields[0];
-            if let Some(idx_name) = self.plan_single_field_index(path) {
-                // P0-3a (#1011): `None` = DROP in its drain→sweep window — the
-                // index is momentarily unusable, so fall through to the full
-                // scan below instead of returning `Ok(None)` (which the INSERT
-                // path treats as "no such record exists" — a wrongly-accepted
-                // duplicate / wrongly-overwritten key).
-                if let Some(ids) = self
-                    .index_manager_ref()
-                    .lookup_planned(idx_name, std::slice::from_ref(value))
-                    .await?
-                {
-                    if let Some(&id) = ids.iter().next() {
-                        let inner = self.get(id).await?;
-                        return Ok(Some((id, inner)));
-                    }
-                    // Index says: no record with this key → don't scan,
-                    // INSERT path.
-                    return Ok(None);
-                }
-            }
-        }
-
-        // Fallback: full scan. Worst-case O(n); short-circuits on the
-        // first match.
-        let stream = self.list_stream(batch_size);
-        futures::pin_mut!(stream);
-        while let Some(batch_result) = stream.next().await {
-            let batch = batch_result?;
-            for (id, cow) in batch {
-                let record = cow.into_inner()?;
-                let all_match = key_fields
-                    .iter()
-                    .all(|(path, expected)| holds_key(&record, path, expected));
-                if all_match {
-                    return Ok(Some((id, record)));
-                }
-            }
-        }
-        Ok(None)
-    }
-}
-
-/// Whether `record` holds the upsert key value `expected` at `path`.
-fn holds_key(record: &InnerValue, path: &[u64], expected: &InnerValue) -> bool {
-    // Stage 3: go through RecordRef::scalar_at + scalar_ref_cmp
-    // instead of resolve_field + compare_values. The path is
-    // &[u64]; scalar_at takes &[InternerKey]. Convert on the
-    // stack (paths are 1-3 segments).
-    let ipath: smallvec::SmallVec<[InternerKey; 4]> =
-        path.iter().map(|&id| InternerKey::new(id)).collect();
-    match record.scalar_at(&ipath) {
-        Some(s) => scalar_ref_cmp(s, expected) == Some(std::cmp::Ordering::Equal),
-        // A big integer is no borrowed scalar.
-        None => {
-            matches!(expected, InnerValue::Big(_))
-                && record.materialize_at(&ipath).as_ref() == Some(expected)
-        }
     }
 }
 
@@ -698,4 +593,40 @@ pub(super) fn dval_scalar_to_inner(
         DV::Binary(v) => InnerValue::Bin(v.clone()),
         _ => return Err("key fields must be literal scalars".to_string()),
     })
+}
+
+/// `value` as a read of its stored bytes gives it. A decimal, a big integer
+/// that fits no `u64` above `i64::MAX` and a set are not read back as written,
+/// and index keys must not depend on which of the two they were built from.
+pub(crate) fn stored_form(value: &InnerValue) -> DbResult<Cow<'_, InnerValue>> {
+    if !changes_in_storage(value) {
+        return Ok(Cow::Borrowed(value));
+    }
+    let bytes = value
+        .to_bytes()
+        .map_err(|e| DbError::Codec(e.to_string()))?;
+    InnerValue::from_bytes(bytes)
+        .map(Cow::Owned)
+        .map_err(|e| DbError::Codec(e.to_string()))
+}
+
+fn changes_in_storage(value: &InnerValue) -> bool {
+    match value {
+        InnerValue::Dec(_) | InnerValue::Big(_) | InnerValue::Set(_) => true,
+        InnerValue::List(items) => items.iter().any(changes_in_storage),
+        InnerValue::Map(entries) => entries.values().any(changes_in_storage),
+        _ => false,
+    }
+}
+
+/// [`stored_form`] of a batch.
+pub(crate) fn stored_forms(values: &[InnerValue]) -> DbResult<Cow<'_, [InnerValue]>> {
+    if !values.iter().any(changes_in_storage) {
+        return Ok(Cow::Borrowed(values));
+    }
+    values
+        .iter()
+        .map(|value| stored_form(value).map(Cow::into_owned))
+        .collect::<DbResult<Vec<_>>>()
+        .map(Cow::Owned)
 }

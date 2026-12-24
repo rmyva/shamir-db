@@ -1,5 +1,4 @@
-//! Quantized (u8-code) SIMD kernels: the integer u8 dot product and the
-//! weighted SQ8 bilinear / squared-difference / linear kernels.
+//! Quantized (u8-code) SIMD kernels: the bilinear / squared-difference / linear kernels.
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::f32_kernels::has_avx2;
@@ -7,279 +6,13 @@ use super::f32_kernels::has_avx2;
 use super::f32_kernels::has_neon;
 
 // =====================================================================
-// Integer u8 dot-product kernel: Σ (a_i as u32) * (b_i as u32).
-//
-// Used by the SQ8 quantizer (vector/sq8.rs) to score the integer term of
-// the approximated dot product over quantized codes. Because the inputs
-// are u8 codes (0..=255), every partial product fits in u16 (max 255*255
-// = 65025) and the running sum fits in u32 for any realistic dimension
-// (max Σ = 255*255*dim; u32 overflows only at dim > 66 051). The kernel
-// therefore returns u32 and is EXACT — integer arithmetic has no rounding.
-//
-// ## AVX2 saturation/signedness — the pitfall and the safe path
-//
-// The "obvious" building block `_mm256_maddubs_epi16(a, b)` is UNSAFE
-// here on TWO counts:
-//   1. It saturates to signed i16 (range [-32768, 32767]); two products
-//      255*255 = 65025 each sum to 130050, which overflows i16 → the
-//      result is silently clipped and no longer equals the scalar sum.
-//   2. It treats the SECOND operand as signed i8: any u8 code > 127
-//      becomes a negative number, flipping the sign of the product.
-//
-// Safe path (what we use): zero-extend both u8 lanes to u16 via
-// `_mm256_unpacklo_epi8`/`_mm256_unpackhi_epi8` with a zero vector, then
-// `_mm256_madd_epi16(a16, b16)` widens pairs of u16 products to i32.
-// A single `_mm256_madd_epi16` lane sums TWO adjacent u16 products; each
-// product ≤ 65025, so the pair sum ≤ 130050 ≪ 2^31 — NO saturation in
-// the i32 accumulator, hence bit-exact equality with the scalar u32 sum.
-//
-// ## NEON
-//
-// aarch64 `vdotq_u32(acc, u8x16, u8x16)` (the `udot` instruction, gated
-// on the `dotprod` feature) is UNSIGNED and accumulates four u8*u8
-// products into one u32 lane (max 4*65025 = 260100 < 2^32) — exactly our
-// case, no signedness trap. When `dotprod` is absent we fall back to a
-// portable NEON widening path (`vmull_u8` + accumulation) which is also
-// exact; ultimately the scalar path is the portable floor.
-//
-// ## AVX-512 VNNI
-//
-// `_mm512_dpbusd_epi32(acc, u8, i8)` is the natural fit BUT it treats the
-// second operand as signed i8 — the same signedness trap as `maddubs`.
-// Resolving it safely (pre-biasing the codes to a signed range and
-// correcting the linear term) is delicate and only helps on the small set
-// of CPUs with AVX-512 VNNI. Per the brief (V5.1 §2) it is DEFERRED to
-// #411; AVX2 + scalar + NEON satisfy the DoD.
-//
-// Invariant: every code path returns EXACTLY `dot_u8_scalar(a, b)` for the
-// same inputs — integer equality, no tolerance. This is verified by the
-// `simd_tests` suite on random and saturation-edge vectors.
-// =====================================================================
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[inline]
-fn has_avx512vnni() -> bool {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    // Detected but currently UNUSED (VNNI deferred to #411 — see the
-    // block comment above). Kept here so the gate is exercised by the
-    // test suite and the dispatch can light it up in #411 without
-    // re-plumbing the detection cache.
-    *CACHED.get_or_init(|| std::is_x86_feature_detected!("avx512vnni"))
-}
-
-/// Unsigned u8 dot product: returns `Σ (a_i as u32) * (b_i as u32)`.
-///
-/// Bit-exact across all dispatched kernels and the scalar reference. The
-/// dispatcher mirrors `dot_product`: one `OnceLock`-cached feature check,
-/// one predictable branch on hot memory, then the kernel. Inputs MUST be
-/// equal length (debug-asserted); behaviour on mismatched tails is to
-/// truncate to the shorter (matching `dot_product`).
-#[inline]
-#[allow(dead_code)] // VR-7 (#429): sole production call site (approx_dot) was
-                    // dead-weight; the kernel survives as tested SIMD
-                    // infrastructure for a future weighted-SQ8 dot (see the
-                    // block comment above + `tests/simd_tests.rs`), not
-                    // because anything in the lib calls it today.
-pub(crate) fn dot_u8(a: &[u8], b: &[u8]) -> u32 {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if has_avx2() {
-            // SAFETY: `has_avx2()` guarantees the AVX2 target feature
-            // required by the intrinsics in `dot_u8_avx2` is present on
-            // this CPU.
-            return unsafe { dot_u8_avx2(a, b) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if has_neon() {
-            // SAFETY: `has_neon()` guarantees the NEON target feature
-            // required by the intrinsics in `dot_u8_neon_wide`.
-            return unsafe { dot_u8_neon_wide(a, b) };
-        }
-    }
-    // Silence the "field is never used" lint for the VNNI gate on x86
-    // when no caller reads it yet.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let _ = has_avx512vnni();
-    dot_u8_scalar(a, b)
-}
-
-/// Scalar reference for `dot_u8`: chunked multi-accumulator in u32.
-///
-/// This is the GOLD-STANDARD reference every SIMD kernel must match
-/// bit-for-bit (integer equality, `==` — no float tolerance). Written in
-/// a chunked, multi-accumulator form the compiler reliably autovectorizes
-/// (SSE2/NEON) even when no explicit AVX2 path is taken.
-#[inline]
-pub(crate) fn dot_u8_scalar(a: &[u8], b: &[u8]) -> u32 {
-    debug_assert_eq!(a.len(), b.len());
-    let n = a.len().min(b.len());
-    let chunks = n / 8;
-    let mut acc = [0u32; 8];
-    for i in 0..chunks {
-        let base = i * 8;
-        for j in 0..8 {
-            acc[j] += (a[base + j] as u32) * (b[base + j] as u32);
-        }
-    }
-    let mut s = acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
-    for i in (chunks * 8)..n {
-        s += (a[i] as u32) * (b[i] as u32);
-    }
-    s
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn dot_u8_avx2(a: &[u8], b: &[u8]) -> u32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    debug_assert_eq!(a.len(), b.len());
-    let n = a.len().min(b.len());
-    let chunks = n / 32;
-
-    // Four independent i32-lane accumulators (8 i32 each) so we don't
-    // bottleneck on the `_mm256_madd_epi16` latency.
-    let mut acc0 = _mm256_setzero_si256();
-    let mut acc1 = _mm256_setzero_si256();
-    let mut acc2 = _mm256_setzero_si256();
-    let mut acc3 = _mm256_setzero_si256();
-
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
-    let mut i = 0usize;
-    // Unrolled by four 32-byte blocks (128 bytes/iter) to keep four
-    // independent accumulators busy. Falls through to the 1-block loop
-    // for the remainder of the chunk-aligned region.
-    while i + 128 <= chunks * 32 {
-        for (acc, off) in [
-            (&mut acc0, 0usize),
-            (&mut acc1, 32usize),
-            (&mut acc2, 64usize),
-            (&mut acc3, 96usize),
-        ] {
-            let av = _mm256_loadu_si256(ap.add(i + off) as *const __m256i);
-            let bv = _mm256_loadu_si256(bp.add(i + off) as *const __m256i);
-            // Zero-extend u8 → u16 via the dedicated intrinsic: it takes
-            // the LOW 128 bits of each 256-bit input and widens to 256
-            // bits of u16 (16 lanes). We split each 32-byte load into its
-            // low/high 128-bit halves first. NO saturation downstream:
-            // u16·u16 ≤ 65025, and `_mm256_madd_epi16` sums a PAIR of such
-            // products into one i32 (pair-sum ≤ 130050 ≪ 2^31).
-            let a_lo128 = _mm256_castsi256_si128(av);
-            let a_hi128 = _mm256_extracti128_si256(av, 1);
-            let b_lo128 = _mm256_castsi256_si128(bv);
-            let b_hi128 = _mm256_extracti128_si256(bv, 1);
-            let a_lo = _mm256_cvtepu8_epi16(a_lo128);
-            let a_hi = _mm256_cvtepu8_epi16(a_hi128);
-            let b_lo = _mm256_cvtepu8_epi16(b_lo128);
-            let b_hi = _mm256_cvtepu8_epi16(b_hi128);
-            *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(a_lo, b_lo));
-            *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(a_hi, b_hi));
-        }
-        i += 128;
-    }
-    while i + 32 <= chunks * 32 {
-        let av = _mm256_loadu_si256(ap.add(i) as *const __m256i);
-        let bv = _mm256_loadu_si256(bp.add(i) as *const __m256i);
-        let a_lo128 = _mm256_castsi256_si128(av);
-        let a_hi128 = _mm256_extracti128_si256(av, 1);
-        let b_lo128 = _mm256_castsi256_si128(bv);
-        let b_hi128 = _mm256_extracti128_si256(bv, 1);
-        let a_lo = _mm256_cvtepu8_epi16(a_lo128);
-        let a_hi = _mm256_cvtepu8_epi16(a_hi128);
-        let b_lo = _mm256_cvtepu8_epi16(b_lo128);
-        let b_hi = _mm256_cvtepu8_epi16(b_hi128);
-        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(a_lo, b_lo));
-        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(a_hi, b_hi));
-        i += 32;
-    }
-
-    // Horizontal reduction of the four 8-i32 accumulators to one i32.
-    let s01 = _mm256_add_epi32(acc0, acc1);
-    let s23 = _mm256_add_epi32(acc2, acc3);
-    let s = _mm256_add_epi32(s01, s23);
-    // Sum the 8 i32 lanes of `s`. Extract the high 128-bit half and add
-    // to the low half, then horizontal-sum the resulting 4 i32 lanes.
-    let hi128 = _mm256_extracti128_si256(s, 1);
-    let lo128 = _mm256_castsi256_si128(s);
-    let v4 = _mm_add_epi32(lo128, hi128);
-    let shuf = _mm_shuffle_epi32(v4, 0b00_01_10_11); // [3,2,1,0] -> reverse
-    let v4b = _mm_add_epi32(v4, shuf);
-    let mut sum = (_mm_cvtsi128_si32(v4b) as i64 + _mm_extract_epi32(v4b, 1) as i64) as u32;
-
-    // Scalar tail: the remaining bytes after the last full 32-byte chunk.
-    for k in (chunks * 32)..n {
-        sum += (a[k] as u32) * (b[k] as u32);
-    }
-    sum
-}
-
-/// Portable NEON widening path for aarch64 CPUs.
-/// Uses `vmull_u8` (u8→u16 widening multiply) + accumulation in u32.
-/// Still bit-exact: no saturation, all-u32 accumulation.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn dot_u8_neon_wide(a: &[u8], b: &[u8]) -> u32 {
-    use std::arch::aarch64::*;
-
-    debug_assert_eq!(a.len(), b.len());
-    let n = a.len().min(b.len());
-    let chunks = n / 8;
-
-    let mut acc0 = vdupq_n_u32(0);
-    let mut acc1 = vdupq_n_u32(0);
-
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
-    let mut i = 0usize;
-    while i + 16 <= chunks * 8 {
-        // Low 8 bytes of each operand, widen-multiply to u16x8, then
-        // pairwise-add into u32x4 and accumulate. Max per lane: 2*65025
-        // = 130050 ≪ 2^32.
-        let al0 = vld1_u8(ap.add(i));
-        let bl0 = vld1_u8(bp.add(i));
-        let p0 = vmull_u8(al0, bl0);
-        acc0 = vpadalq_u16(acc0, p0);
-
-        let al1 = vld1_u8(ap.add(i + 8));
-        let bl1 = vld1_u8(bp.add(i + 8));
-        let p1 = vmull_u8(al1, bl1);
-        acc1 = vpadalq_u16(acc1, p1);
-        i += 16;
-    }
-    while i + 8 <= chunks * 8 {
-        let al = vld1_u8(ap.add(i));
-        let bl = vld1_u8(bp.add(i));
-        let p = vmull_u8(al, bl);
-        acc0 = vpadalq_u16(acc0, p);
-        i += 8;
-    }
-
-    let sum = vaddq_u32(acc0, acc1);
-    let mut s = vaddvq_u32(sum);
-
-    for k in (chunks * 8)..n {
-        s += (a[k] as u32) * (b[k] as u32);
-    }
-    s
-}
-
-// =====================================================================
 // Weighted SQ8 bilinear kernel (task #614):
 //
 //   Σ_i ( min_scale[i]*(qx[i]+qy[i]) + scales_sq[i]*qx[i]*qy[i] )
 //
-// Unlike `dot_u8` above, the per-dimension weights `min_scale[i]` /
-// `scales_sq[i]` are NOT uniform (they come from the SQ8 quantizer's
-// per-dimension `[min, max]` fit), so the integer-uniform-weight kernel
-// cannot be reused here — this is a dedicated f32 kernel that widens the
-// u8 codes to f32 lanes and folds in the per-lane weights.
+// The per-dimension weights `min_scale[i]` / `scales_sq[i]` come from the SQ8
+// quantizer's per-dimension `[min, max]` fit, so the kernel widens the u8 codes
+// to f32 lanes and folds in the per-lane weights.
 //
 // Invariant: every dispatched path returns the same value as
 // `weighted_bilinear_scalar` to within f32/FMA rounding (see
@@ -314,7 +47,7 @@ pub(crate) fn weighted_bilinear_scalar(
     acc
 }
 
-/// Dispatcher: AVX2 → NEON → scalar, mirroring `dot_product`/`dot_u8`.
+/// Dispatcher: AVX2 → NEON → scalar, mirroring `dot_product`.
 #[inline]
 pub(crate) fn weighted_bilinear_f32(
     min_scale: &[f32],
@@ -418,8 +151,8 @@ unsafe fn weighted_bilinear_avx2(
     s
 }
 
-/// NEON path: widen 4 u8 lanes at a time (`u8 → u16 → u32 → f32`, mirroring
-/// `dot_u8_neon_wide`'s widening style), then FMA against the f32 weight
+/// NEON path: widen 4 u8 lanes at a time (`u8 → u16 → u32 → f32`),
+/// then FMA against the f32 weight
 /// vectors.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]

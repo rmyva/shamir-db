@@ -32,12 +32,7 @@ impl ShamirDb {
         db: &str,
         repo: &str,
     ) -> Result<(), AccessError> {
-        self.authorize_dictionary(
-            (actor, db, repo),
-            Action::Read,
-            &[Action::Read, Action::Write],
-        )
-        .await
+        self.dictionary_pass().authorize_read(actor, db, repo).await
     }
 
     /// Who may register field names in a repository: `Write` on the
@@ -49,83 +44,18 @@ impl ShamirDb {
         db: &str,
         repo: &str,
     ) -> Result<(), AccessError> {
-        self.authorize_dictionary((actor, db, repo), Action::Write, &[Action::Write])
+        self.dictionary_pass()
+            .authorize((actor, db, repo), Action::Write, &[Action::Write])
             .await
     }
 
-    async fn authorize_dictionary(
-        &self,
-        (actor, db, repo): (&Actor, &str, &str),
-        on_store: Action,
-        on_a_table: &[Action],
-    ) -> Result<(), AccessError> {
-        let store = ResourcePath::store(db, repo);
-        let Err(denial) = self.authorize_access(actor, &store, on_store).await else {
-            return Ok(());
-        };
-        if self.allows_on_a_table(actor, db, repo, on_a_table).await {
-            Ok(())
-        } else {
-            Err(denial)
-        }
-    }
-
-    /// Whether `actor` may take one of `actions` on some table of `repo`.
-    async fn allows_on_a_table(
-        &self,
-        actor: &Actor,
-        db: &str,
-        repo: &str,
-        actions: &[Action],
-    ) -> bool {
-        let Some(instance) = self.get_db(db).and_then(|db| db.get_repo(repo)) else {
-            return false;
-        };
-        let memo = AclMemo::default();
-        // A repository that is closed to traversal closes all its tables.
-        let store = ResourcePath::store(db, repo);
-        if self
-            .authorize_access_in(actor, &store, Action::Execute, Some(&memo))
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        self.remember_table_metas(db, repo, &memo).await;
-        for table in instance.list_table_names() {
-            let path = ResourcePath::table(db, repo, table);
-            for &action in actions {
-                if self
-                    .authorize_access_in(actor, &path, action, Some(&memo))
-                    .await
-                    .is_ok()
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Reads the metadata of all tables of `repo` at once: a lookup of one
-    /// scans the catalogue. What is not found here is looked up when checked.
-    async fn remember_table_metas(&self, db: &str, repo: &str, memo: &AclMemo) {
-        let Ok(rows) = self.system_store.load_tables().await else {
-            return;
-        };
-        for row in &rows {
-            let text = |field: &str| row.get(field).and_then(QueryValue::as_str);
-            if text("db_name") != Some(db) || text("repo_name") != Some(repo) {
-                continue;
-            }
-            let (Some(table), Ok(meta)) = (text("table_name"), checked_meta(row, "table")) else {
-                continue;
-            };
-            let path = ResourcePath::table(db, repo, table);
-            // Of several rows the first counts, as in a single lookup.
-            if memo.meta(path.as_ref()).is_none() {
-                memo.insert_meta(path.as_ref(), meta);
-            }
+    /// Dictionary read checks of one sitting: they share what they look up, and
+    /// the table catalogue is read once for all of them.
+    pub fn dictionary_pass(&self) -> DictionaryPass<'_> {
+        DictionaryPass {
+            db: self,
+            memo: AclMemo::default(),
+            tables_read: false,
         }
     }
 
@@ -160,6 +90,117 @@ impl ShamirDb {
                 .authorize_access(actor, &ResourcePath::WasmCompiler, Action::Execute)
                 .await
                 .is_ok()
+    }
+}
+
+/// See [`ShamirDb::dictionary_pass`].
+pub struct DictionaryPass<'a> {
+    db: &'a ShamirDb,
+    memo: AclMemo,
+    tables_read: bool,
+}
+
+impl DictionaryPass<'_> {
+    /// [`ShamirDb::authorize_dictionary_read`] within this sitting.
+    pub async fn authorize_read(
+        &mut self,
+        actor: &Actor,
+        db: &str,
+        repo: &str,
+    ) -> Result<(), AccessError> {
+        self.authorize(
+            (actor, db, repo),
+            Action::Read,
+            &[Action::Read, Action::Write],
+        )
+        .await
+    }
+
+    async fn authorize(
+        &mut self,
+        (actor, db, repo): (&Actor, &str, &str),
+        on_store: Action,
+        on_a_table: &[Action],
+    ) -> Result<(), AccessError> {
+        let store = ResourcePath::store(db, repo);
+        let Err(denial) = self
+            .db
+            .authorize_access_in(actor, &store, on_store, Some(&self.memo))
+            .await
+        else {
+            return Ok(());
+        };
+        if self.allows_on_a_table(actor, db, repo, on_a_table).await {
+            Ok(())
+        } else {
+            Err(denial)
+        }
+    }
+
+    /// Whether `actor` may take one of `actions` on some table of `repo`.
+    async fn allows_on_a_table(
+        &mut self,
+        actor: &Actor,
+        db: &str,
+        repo: &str,
+        actions: &[Action],
+    ) -> bool {
+        let Some(instance) = self.db.get_db(db).and_then(|db| db.get_repo(repo)) else {
+            return false;
+        };
+        // A repository that is closed to traversal closes all its tables.
+        let store = ResourcePath::store(db, repo);
+        if self
+            .db
+            .authorize_access_in(actor, &store, Action::Execute, Some(&self.memo))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        self.remember_table_metas().await;
+        for table in instance.list_table_names() {
+            let path = ResourcePath::table(db, repo, table);
+            for &action in actions {
+                if self
+                    .db
+                    .authorize_access_in(actor, &path, action, Some(&self.memo))
+                    .await
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Reads the metadata of all tables at once: a lookup of one scans the
+    /// catalogue. What is not found here is looked up when checked.
+    async fn remember_table_metas(&mut self) {
+        if self.tables_read {
+            return;
+        }
+        let Ok(rows) = self.db.system_store.load_tables().await else {
+            return;
+        };
+        self.tables_read = true;
+        for row in &rows {
+            let text = |field: &str| row.get(field).and_then(QueryValue::as_str);
+            let (Some(db), Some(repo), Some(table)) =
+                (text("db_name"), text("repo_name"), text("table_name"))
+            else {
+                continue;
+            };
+            let Ok(meta) = checked_meta(row, "table") else {
+                continue;
+            };
+            let path = ResourcePath::table(db, repo, table);
+            // Of several rows the first counts, as in a single lookup.
+            if self.memo.meta(path.as_ref()).is_none() {
+                self.memo.insert_meta(path.as_ref(), meta);
+            }
+        }
     }
 }
 

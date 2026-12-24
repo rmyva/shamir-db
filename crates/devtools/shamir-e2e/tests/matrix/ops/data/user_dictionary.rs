@@ -7,7 +7,7 @@ use shamir_client::builder::ddl;
 use shamir_client::builder::response::BatchResponseExt;
 use shamir_client::builder::write::{doc, Insert};
 use shamir_client::builder::Query;
-use shamir_client::{BatchRequest, Client, ClientError, ConnectOptions, QueryValue};
+use shamir_client::{BatchRequest, Client, ClientError, QueryValue};
 use zeroize::Zeroizing;
 
 use crate::common::{boot, create_db_and_items, options, Matrix};
@@ -78,34 +78,37 @@ fn nested(name: &str, incarnation: [u8; 16]) -> BatchRequest {
     batch.build()
 }
 
-/// Touch `name` alone, nested and inside an interactive transaction.
+/// Touch `name` alone, nested and inside an interactive transaction; a refused
+/// begin is the answer of the last.
 async fn touch_every_way(
     client: &Client,
     prefix: &str,
     incarnation: [u8; 16],
-) -> Vec<Result<(), ClientError>> {
+) -> [Result<(), ClientError>; 3] {
     let alone = client
         .execute(DB, touch(&format!("{prefix}_alone"), incarnation).build())
         .await;
     let sub = client
         .execute(DB, nested(&format!("{prefix}_nested"), incarnation))
         .await;
-    let tx = client.tx_begin(DB, "main", None).await.expect("begin");
-    let inside = client
-        .tx_execute(
-            DB,
-            tx.tx_handle,
-            touch(&format!("{prefix}_in_tx"), incarnation).build(),
-        )
-        .await;
-    client
-        .tx_rollback(DB, tx.tx_handle)
-        .await
-        .expect("rollback");
-    [alone, sub, inside]
-        .into_iter()
-        .map(|reply| reply.map(|_| ()))
-        .collect()
+    let inside = match client.tx_begin(DB, "main", None).await {
+        Ok(tx) => {
+            let reply = client
+                .tx_execute(
+                    DB,
+                    tx.tx_handle,
+                    touch(&format!("{prefix}_in_tx"), incarnation).build(),
+                )
+                .await;
+            client
+                .tx_rollback(DB, tx.tx_handle)
+                .await
+                .expect("rollback");
+            reply.map(|_| ())
+        }
+        Err(refused) => Err(refused),
+    };
+    [alone.map(|_| ()), sub.map(|_| ()), inside]
 }
 
 fn assert_denied<T: std::fmt::Debug>(result: Result<T, ClientError>) {
@@ -167,10 +170,11 @@ async fn setup(matrix: &Matrix) -> (Client, Client) {
         .create_scram_user(USER, Zeroizing::new(PASSWORD.to_string()), Vec::new())
         .await
         .expect("create the account");
-    let user = Client::connect(ConnectOptions {
-        username: USER.into(),
-        password: Zeroizing::new(PASSWORD.as_bytes().to_vec()),
-        ..options(matrix.tcp)
+    let user = Client::connect({
+        let mut new_options = options(matrix.tcp);
+        new_options.username = USER.into();
+        new_options.password = Zeroizing::new(PASSWORD.as_bytes().to_vec());
+        new_options
     })
     .await
     .expect("user login");
@@ -189,9 +193,13 @@ async fn an_ordinary_user_uses_the_dictionaries_its_rights_allow() {
 
     // Without rights: no dump, no touch, no names.
     assert_denied(user.execute(DB, dump("main")).await);
-    for refused in touch_every_way(&user, "closed", incarnation).await {
-        assert_denied(refused);
-    }
+    let [alone, nested, begin] = touch_every_way(&user, "closed", incarnation).await;
+    assert_denied(alone);
+    assert_denied(nested);
+    // A closed repository answers a begin as an absent one.
+    let absent = user.tx_begin(DB, "gone", None).await.map(|_| ());
+    assert!(matches!(begin, Err(ClientError::Db { .. })), "{begin:?}");
+    assert_eq!(format!("{begin:?}"), format!("{absent:?}"));
 
     // A later read grant: the client dumps and reads by name; no new names
     // while neither the repository nor the table grants `w`.

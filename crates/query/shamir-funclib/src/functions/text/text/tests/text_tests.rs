@@ -139,3 +139,16 @@ fn truncate_ellipsis_shortens() {
         "out_of_range"
     );
 }
+
+/// The work grows with the product of the lengths and cannot be interrupted.
+#[test]
+fn similarity_of_long_texts_is_refused() {
+    let r = reg();
+    let long = QueryValue::Str("a".repeat(1 << 20));
+    for name in ["levenshtein", "jaro_winkler"] {
+        let error = r.call(name, &[long.clone(), long.clone()]).unwrap_err();
+        assert_eq!(error.code, "out_of_range", "{name}");
+        let short = QueryValue::Str("abc".into());
+        assert!(r.call(name, &[short.clone(), short]).is_ok(), "{name}");
+    }
+}

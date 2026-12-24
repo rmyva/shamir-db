@@ -1,5 +1,5 @@
 //! Generated nestings against the interpreter of `program.rs`. The seed is
-//! fixed, so every run compiles the same programs.
+//! fixed unless the nightly run moves it.
 
 use super::harness::{call, load};
 use super::program::{function_text, generate, interpret, Rng, Stmt};
@@ -11,6 +11,20 @@ const SEED: u64 = 0x2451;
 const MODULES: usize = 72;
 /// Two generated functions stay below the compiler's IR node limit.
 const FUNCTIONS: usize = 2;
+
+/// `base`, moved by `SHAMIR_PROP_SEED` when the nightly run sets it. Printed,
+/// so a failure names the inputs that made it.
+fn seed(base: u64) -> u64 {
+    let seed = match std::env::var("SHAMIR_PROP_SEED") {
+        Ok(run) => {
+            let run: u64 = run.parse().expect("SHAMIR_PROP_SEED is a number");
+            (base ^ run.wrapping_mul(0x9E37_79B9_7F4A_7C15)).max(1)
+        }
+        Err(_) => base,
+    };
+    eprintln!("property seed: {seed:#x} (base {base:#x})");
+    seed
+}
 
 /// The entry returns every function's accumulator, so the first one (in call
 /// order) that throws decides the error.
@@ -31,7 +45,7 @@ fn expected(
 #[tokio::test]
 async fn generated_programs_agree_with_the_interpreter() {
     let engine = Arc::new(WasmEngine::new().expect("engine constructed"));
-    let mut rng = Rng(SEED);
+    let mut rng = Rng(seed(SEED));
     for module in 0..MODULES {
         let functions: Vec<(Vec<Stmt>, usize)> =
             (0..FUNCTIONS).map(|_| generate(&mut rng)).collect();

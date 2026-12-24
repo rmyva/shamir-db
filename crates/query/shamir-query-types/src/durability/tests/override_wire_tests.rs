@@ -19,6 +19,7 @@ fn override_full_round_trip() {
         wal_retention_max_bytes: Some(std::num::NonZeroU64::new(4096).unwrap()),
         on_wal_retention_exceeded: Some(RetentionOverflow::DeclareGap),
         replication_serve: Some(ReplicationServe::Durable),
+        ..Default::default()
     };
     let bytes = rmp_serde::to_vec_named(&original).unwrap();
     let back: DurabilityOverride = rmp_serde::from_slice(&bytes).unwrap();

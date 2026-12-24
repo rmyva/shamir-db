@@ -396,20 +396,20 @@ typed server error.
 
 6.1. Генерируется при первом запуске. `ed25519-dalek::SigningKey::generate()`.
 
-6.2. **Хранение priv:** `__system__/server_meta` с `chmod 600` + `mlock` (best-effort) + `disable_core_dumps` (best-effort per-OS). Backup — encrypted-at-rest **отдельно** от users data.
+6.2. **Хранение priv:** `server_meta` внутри `data_dir`; новый каталог данных создаётся с правами `0700`. Сервер не вызывает `mlock` и сам не отключает дампы памяти: в `deploy/shamir-db.service` это делает `LimitCORE=0`, файл подкачки шифрует или отключает оператор. Backup — encrypted-at-rest **отдельно** от users data.
 
 6.3. **Pinning model.** Pin = `SHA256(server_pub_key)` 32 байта, где `server_pub_key` — **raw 32-byte Ed25519 public key encoding** (RFC 8032 §5.1.5 compressed Y coordinate). НЕ SPKI/DER wrapping. Эта же raw form используется во всех `SHA256(server_pub_key)` operations (§5.2.4 identity_sig, §11.3.3 bootstrap, §12.2 rotation).
 
 Источник:
 - (a) URI param: `shamir+tcp://alice@host?pin=base64url(SHA256(pub))` (recommended for prod, native клиенты)
-- (b) `~/.shamir/known_hosts` запись от предыдущего подключения (TOFU, native клиенты)
+- (b) pin, сохранённый приложением после предыдущего подключения (TOFU, native клиенты; файла `known_hosts` клиенты не ведут)
 - (c) **Embedded constant в JS bundle** (только browser-клиент — см. CLIENT_BROWSER §4.2; известные limitations browser path docs там же + SECURITY_MODEL §4.9)
 
 Для (a) и (b): если ни тот, ни другой not set И `--accept-new-host` не задан → клиент refuses подключение. Отказ происходит после проверки подписи challenge и до отправки чего-либо, производного от пароля, и называет предъявленный `SHA256(server_pub_key)` (`ClientError::UnknownServer`, `UnknownServerError`; административная оболочка печатает его в stderr), чтобы его можно было сверить и указать как pin.
 
-`known_hosts` сопровождается integrity tag — см. IMPLEMENTATION_GUIDE §7.
+Файла `known_hosts` с integrity tag у клиентов нет: см. IMPLEMENTATION_GUIDE §7.
 
-6.4. **Server identity rotation:** admin command `rotateServerIdentity` (§12.2). Поддерживает overlap-окно 7 дней (фиксировано) с подписью старым ключом перехода к новому.
+6.4. **Server identity rotation** (не реализовано, см. §12.2): admin command `rotateServerIdentity` (§12.2). Поддерживает overlap-окно 7 дней (фиксировано) с подписью старым ключом перехода к новому.
 
 ### 6.5. Challenge rotation chain
 
@@ -580,7 +580,7 @@ Mitigation для этих случаев = generic errors + generic latency + �
 
 ## 10. Хранение
 
-См. IMPLEMENTATION_GUIDE.md §1 (нормативные SystemStore схемы, file locations, file permissions, MAC integrity для known_hosts).
+См. IMPLEMENTATION_GUIDE.md §1 (нормативные SystemStore схемы, file locations, file permissions).
 
 Краткая структура:
 - `__system__/users/{user_id}` — см. §3.5
@@ -723,6 +723,10 @@ Request is encoded on the numeric-only database wire. The variant and fields are
 HMAC key берётся из текущего session id (`derive_session_hmac_key`); клиент вычисляет tag для канонических байтов запроса. `canonical_db_request` — источник канонического кодирования: для `CreateScramUser` это префикс `shamir-db hmac canonical v2\0`, tag `0x0019` в big-endian, затем `name` и список `roles`; длина `name`, счётчик списка `roles` и длина каждой строки роли кодируются как `u32` big-endian (сам тег — `u16` big-endian). Password и сам `hmac` в канонические байты не входят. Это CONFIRMATION-тег, а не независимая аутентификация запроса: сверх самого session id он аутентификационной силы не добавляет и пароль не покрывает. Тег не шифрует запрос: при передаче по сети используйте TLS. Сервер выбирает свежую соль и `kdf_defaults`, выводит ключи и сохраняет запись. Порядок проверок сервером: superuser permission → HMAC tag (`hmac_required` / `hmac_mismatch`) → normalization → gated derivation (`server_busy`, без мутации) → insert (`user_exists` при коллизии). Старый контракт «клиент шлёт prederived `salt`/`stored_key`/`server_key`» не существует.
 
 ### 12.2. `rotateServerIdentity`
+
+> **Не реализовано.** Этой операции и флага `--identity-revoked` в сервере нет;
+> раздел описывает задуманный протокол. Что делать при утечке ключа —
+> IMPLEMENTATION_GUIDE §5.3.
 
 ```
 Request:  { "rotateServerIdentity": {} }                  // нет параметров; window фиксировано 7 дней

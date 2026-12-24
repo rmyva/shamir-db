@@ -223,5 +223,5 @@ export type PlanType =
 export interface ExplainPlan {
   plan_type: PlanType;
   index_used?: string;
-  estimated_rows?: number;
+  estimated_rows?: number | bigint;
 }

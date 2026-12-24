@@ -87,16 +87,18 @@ fn boot_config(data_dir: PathBuf) -> Config {
 }
 
 async fn connect(addr: SocketAddr) -> Client {
-    Box::pin(Client::connect_plain(ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: USERNAME.into(),
-        password: Zeroizing::new(PASSWORD.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: Some(CALL_TIMEOUT),
-        handshake_timeout: Some(CALL_TIMEOUT),
-        request_timeout: Some(CALL_TIMEOUT),
+    Box::pin(Client::connect_plain({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            USERNAME.into(),
+            Zeroizing::new(PASSWORD.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options.connect_timeout = Some(CALL_TIMEOUT);
+        new_options.handshake_timeout = Some(CALL_TIMEOUT);
+        new_options.request_timeout = Some(CALL_TIMEOUT);
+        new_options
     }))
     .await
     .unwrap_or_else(|_| panic!("plain TCP authentication must succeed"))

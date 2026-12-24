@@ -1,6 +1,7 @@
 //! A schema given to `create_table`: the table and its rules appear together
 //! or not at all. The repository is not `main`, so it has its own dictionary.
 
+use crate::wait_released::wait_released;
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
 use shamir_db::engine::repo::RepoConfig;
 use shamir_db::shamir_db::SystemStoreConfig;
@@ -167,18 +168,10 @@ async fn rules_of_a_created_table_survive_a_reopen() {
     create_people(&db).await;
     drop(db);
 
-    let mut attempts = 0;
-    let db = loop {
-        match ShamirDb::init(SystemStoreConfig::Fjall(system.clone())).await {
-            Ok(db) => break db,
-            // The dropped engine releases its lock when its tasks finish.
-            Err(e) if attempts < 100 && e.to_string().contains("Locked") => {
-                attempts += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            Err(e) => panic!("reopen: {e}"),
-        }
-    };
+    wait_released(&system).await;
+    let db = ShamirDb::init(SystemStoreConfig::Fjall(system))
+        .await
+        .expect("reopen");
     insert(&db, "people", mpack!({ "age": 1 }))
         .await
         .expect_err("the rules are in force after a reopen");

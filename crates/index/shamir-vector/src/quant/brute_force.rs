@@ -339,6 +339,16 @@ impl VectorAdapter for BruteForceAdapter {
     fn len(&self) -> usize {
         self.snapshot.load().len
     }
+
+    fn live_ids(&self) -> Option<Vec<RecordId>> {
+        let snap = self.snapshot.load();
+        Some(
+            snap.chunks
+                .iter()
+                .flat_map(|chunk| chunk.iter().map(|row| row.rid))
+                .collect(),
+        )
+    }
 }
 
 fn exact_search(

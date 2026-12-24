@@ -178,8 +178,9 @@ fn expand_validator(fn_item: ItemFn, sdk: &syn::Path) -> syn::Result<proc_macro2
             if len < 0 {
                 #sdk::__rt::trap("invalid shamir_alloc length");
             }
-            let v: ::std::vec::Vec<u8> = ::std::vec![0u8; len as usize];
-            let ptr = v.as_ptr();
+            let mut v: ::std::vec::Vec<u8> = ::std::vec![0u8; len as usize];
+            // The host writes through this pointer.
+            let ptr = v.as_mut_ptr();
             if ptr as usize > ::core::primitive::i32::MAX as usize || (ptr as u64 + len as u64) > (1u64 << 31) {
                 #sdk::__rt::trap("shamir_alloc outside guest ABI range");
             }
@@ -326,8 +327,9 @@ fn expand_function(fn_item: ItemFn, sdk: &syn::Path) -> syn::Result<proc_macro2:
             if len < 0 {
                 #sdk::__rt::trap("invalid shamir_alloc length");
             }
-            let v: ::std::vec::Vec<u8> = ::std::vec![0u8; len as usize];
-            let ptr = v.as_ptr();
+            let mut v: ::std::vec::Vec<u8> = ::std::vec![0u8; len as usize];
+            // The host writes through this pointer.
+            let ptr = v.as_mut_ptr();
             if ptr as usize > ::core::primitive::i32::MAX as usize || (ptr as u64 + len as u64) > (1u64 << 31) {
                 #sdk::__rt::trap("shamir_alloc outside guest ABI range");
             }
@@ -469,8 +471,9 @@ fn expand_procedure(fn_item: ItemFn, sdk: &syn::Path) -> syn::Result<proc_macro2
             if len < 0 {
                 #sdk::__rt::trap("invalid shamir_alloc length");
             }
-            let v: ::std::vec::Vec<u8> = ::std::vec![0u8; len as usize];
-            let ptr = v.as_ptr();
+            let mut v: ::std::vec::Vec<u8> = ::std::vec![0u8; len as usize];
+            // The host writes through this pointer.
+            let ptr = v.as_mut_ptr();
             if ptr as usize > ::core::primitive::i32::MAX as usize || (ptr as u64 + len as u64) > (1u64 << 31) {
                 #sdk::__rt::trap("shamir_alloc outside guest ABI range");
             }
@@ -632,8 +635,9 @@ fn expand_scalar(fn_item: ItemFn, sdk: &syn::Path) -> syn::Result<proc_macro2::T
             if len < 0 {
                 #sdk::__rt::trap("invalid shamir_alloc length");
             }
-            let v: ::std::vec::Vec<u8> = ::std::vec![0u8; len as usize];
-            let ptr = v.as_ptr();
+            let mut v: ::std::vec::Vec<u8> = ::std::vec![0u8; len as usize];
+            // The host writes through this pointer.
+            let ptr = v.as_mut_ptr();
             if ptr as usize > ::core::primitive::i32::MAX as usize || (ptr as u64 + len as u64) > (1u64 << 31) {
                 #sdk::__rt::trap("shamir_alloc outside guest ABI range");
             }

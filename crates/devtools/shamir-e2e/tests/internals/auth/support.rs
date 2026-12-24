@@ -102,16 +102,15 @@ pub(super) async fn connect(
     username: &str,
     password: &str,
 ) -> Result<Client, ClientError> {
-    Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: username.into(),
-        password: Zeroizing::new(password.as_bytes().to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            username.into(),
+            Zeroizing::new(password.as_bytes().to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
 }

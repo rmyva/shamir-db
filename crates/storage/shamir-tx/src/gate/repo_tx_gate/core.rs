@@ -42,7 +42,13 @@ impl RepoTxGate {
             #[cfg(test)]
             visibility_warning_count: AtomicU64::new(0),
             durable_progress: Arc::new(tokio::sync::Notify::new()),
+            drain_work: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// The signal the background drain waits on besides commit wake-ups.
+    pub fn drain_work(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.drain_work)
     }
 
     /// Fresh gate for a new repo (no history).
@@ -114,7 +120,8 @@ impl RepoTxGate {
         self.commit_mutex.try_lock().ok()
     }
 
-    /// Allocate the next MVCC version. Called under `commit_lock`.
+    /// Allocate the next MVCC version. Atomic: the lock-free commit path calls
+    /// it without `commit_lock`.
     ///
     /// `AcqRel` (not `Relaxed`, #1110 round 2): `version_allocation_high_water_mark`'s
     /// `Acquire` load must synchronize-with this RMW's store half for the
@@ -150,6 +157,7 @@ impl RepoTxGate {
             Arc::clone(&self.orphan_entries),
             Arc::clone(&self.wal_unresolved),
             Arc::clone(&self.requires_reopen),
+            Arc::clone(&self.drain_work),
         )
     }
 

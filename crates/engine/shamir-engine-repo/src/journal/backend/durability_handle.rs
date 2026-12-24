@@ -6,9 +6,11 @@
 
 pub(crate) mod changefeed;
 // Cross-crate seam: the shell reads the retention gate via this module path.
+pub mod live_replicas;
 pub mod retention_gate;
 
 pub use changefeed::ChangefeedHandle;
+use live_replicas::LiveReplicas;
 use retention_gate::RetentionGate;
 
 use crate::changelog_store::write_domain::RepoWriteDomain;
@@ -61,6 +63,8 @@ pub struct DurabilityHandle {
     /// Contention: a pull that changes a hold, retention over its cap, and
     /// operator requests; a caught-up pull without a hold does not take it.
     pub seed_hold_mutex: Arc<tokio::sync::Mutex<()>>,
+    /// Replicas pulling now; see [`LiveReplicas`].
+    pub live_replicas: Arc<LiveReplicas>,
     /// S5c-X PR6b-2a: repository write-admission domain, constructed BEFORE
     /// any recovery/publication; every clone shares one instance.
     pub write_domain: Arc<RepoWriteDomain>,

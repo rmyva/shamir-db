@@ -733,6 +733,12 @@ impl VectorAdapter for HnswAdapter {
             .saturating_sub(self.state.deleted_count.load(Ordering::Relaxed))
     }
 
+    fn live_ids(&self) -> Option<Vec<RecordId>> {
+        let mut ids = Vec::new();
+        self.for_each_rid_to_internal(|rid, _| ids.push(rid));
+        Some(ids)
+    }
+
     /// V2.3 (#402) — `HnswAdapter` IS the snapshot-able adapter. The
     /// background snapshot trigger in `VectorBackend` uses this to recover
     /// the concrete type for `dump_snapshot_with_gen`.

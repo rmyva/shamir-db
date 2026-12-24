@@ -23,17 +23,20 @@ pub(crate) fn connect_key_local(
     let trusted_pin = copy_pin(&opts.trusted_pin)?;
     let credential = credential(seed, opts.public_key, opts.sign)?;
     let req_timeout = millis(opts.request_timeout_ms);
-    let core_opts = core::KeyLocalOptions {
-        canonical_authority: opts.authority.unwrap_or_else(|| opts.addr.clone()),
-        addr: opts.addr,
-        username: opts.username,
-        kid: opts.kid,
-        credential,
-        trusted_pin,
-        origin: None,
-        connect_timeout: millis(opts.connect_timeout_ms),
-        handshake_timeout: millis(opts.handshake_timeout_ms),
-        request_timeout: req_timeout,
+    let authority = opts.authority.unwrap_or_else(|| opts.addr.clone());
+    let core_opts = {
+        let mut new_options = core::KeyLocalOptions::new(
+            opts.addr,
+            opts.username,
+            opts.kid,
+            credential,
+            trusted_pin,
+            authority,
+        );
+        new_options.connect_timeout = millis(opts.connect_timeout_ms);
+        new_options.handshake_timeout = millis(opts.handshake_timeout_ms);
+        new_options.request_timeout = req_timeout;
+        new_options
     };
     env.spawn_future(async move {
         let client = core::Client::connect_key_local(core_opts)

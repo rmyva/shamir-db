@@ -158,10 +158,10 @@ Wire shape and semantics live in
 * **Effect:** swaps the table's `Retention` via a lock-free `ArcSwap`
   (`crates/storage/shamir-tx/src/mvcc_store/mod.rs:411-...`, `apply_table_retention`
   in `crates/engine/shamir-db/src/shamir_db/execute/core/helpers.rs`). **No data
-  migration, no immediate reclaim.** The new policy governs subsequent
-  `vacuum_key` calls (which run inline on each write/update/delete). Old
-  versions that are now over-retention are reclaimed lazily on the next
-  write to the same key, or by an explicit `PurgeHistory`.
+  migration, no immediate reclaim.** The new policy governs the background
+  removal of old versions. Versions that are over-retention only because the
+  policy became stricter are reclaimed after the next write of the same key, or
+  by an explicit `PurgeHistory`.
 * **Persistence:** the policy is stored with the table and loaded before the
   table accepts writes; it survives a restart, a table rename, backup/restore
   and logical export/import. An `in_memory` repository keeps nothing across a
@@ -187,7 +187,7 @@ Wire shape: `crates/query/shamir-query-types/src/admin/types/db/retention.rs`:
 * **Auth:** `Action::Manage` on the table
   (`admin_retention.rs:92-103`) — wire-protocol, not operator-only.
 * **Effect** (`admin_retention.rs:107-146` → `MvccStore::purge_below_ts` at
-  `crates/storage/shamir-tx/src/mvcc_store/history/mvcc_gc.rs`):
+  `crates/storage/shamir-tx/src/mvcc_store/history/mvcc_gc/vacuum.rs`):
   1. **Drain first.** `repo.drainer().drain_all(&repo)` is forced
      (`admin_retention.rs:114-126`) so that any committed-but-not-yet-drained
      versions sitting in the in-memory overlay are flushed to `history` before
@@ -198,22 +198,26 @@ Wire shape: `crates/query/shamir-query-types/src/admin/types/db/retention.rs`:
      the current version (`C1 SACRED`), AND (c) it is not pinned by a live
      snapshot (`< min_alive`), AND (d) it is not the single anchor version
      kept so the oldest live snapshot can still resolve a stale read
-     (`mvcc_gc.rs:417-449`).
+     (`mvcc_gc/vacuum.rs`).
   3. **Lockstep ts-key removal.** Each reclaimed version's `ts_key(version)`
      is removed alongside, so timestamps never outlive their versions.
   4. **Overlay prune.** If the version is also `≤ durable_watermark`, its
-     in-memory overlay copy is dropped (`mvcc_gc.rs:441-447`).
+     in-memory overlay copy is dropped (`mvcc_gc/vacuum.rs`).
 
 #### `Delete` — remove the *current* version of a record
 
 `PurgeHistory` **never** reclaims the current version of a key
-(`mvcc_gc.rs:419-421` — `C1 SACRED: never reclaim the current version`). To
+(`mvcc_gc/vacuum.rs` — `C1 SACRED: never reclaim the current version`). To
 remove a data subject's *current* record you must `Delete` it. A `Delete`
 (`MvccStore::delete_versioned`, `crates/storage/shamir-tx/src/mvcc_store/mod.rs:912-…`)
 does **not** erase the prior value; it appends a new version carrying a
 **tombstone** (empty value) to the same history log. The prior value remains
-in the log until `vacuum_key` (inline, on the next write to that key, under
-the prevailing retention policy) or an explicit `PurgeHistory` reclaims it.
+in the log until the background removal reclaims it: about 40 seconds after the
+write when the retention keeps no history, later when the policy, an open
+snapshot or a running online backup holds it. The list of rows to look at lives
+in memory. A row deleted shortly before the server stops, or before a snapshot
+that outlives the server, keeps its prior value after the restart until
+`PurgeHistory` runs. For an erasure request run `PurgeHistory` in any case.
 
 #### `DropTable` / `store_delete` — remove an entire table
 
@@ -250,6 +254,18 @@ Compose the primitives:
    index**, also account for index-resident embeddings that survive until HNSW
    compaction — a separate, slower reclamation path (§2.5). FTS postings ride
    the same LSM cadence as the rows and need no extra step.
+   **The changefeed journal keeps the body of each written row for a limited
+   time.** Every repository stores it in `__changelog__`, also without
+   replicas. It is cut from the oldest end: by default after 7 days, and
+   earlier when it exceeds 1 GiB; both limits are repository options
+   (`durability.changelog_retention_max_age_secs`,
+   `durability.changelog_retention_max_bytes`). Until then a superuser can
+   read the old values with `changes_since` and a new replica receives them.
+   Three things delay the age limit: a replica that is pulling and has not
+   read the versions yet, a journal hold of a replica's first load, and a
+   repository that has had no write since the server started (its cut begins
+   with the first one). Deleted entries leave the disk only after LSM
+   compaction. To erase sooner, set a shorter age limit.
 5. **Repeat for every table** where the subject's data may live.
 6. **Purge every replica separately** — `PurgeHistory`/delete-vacuum do not
    propagate through replication; each node that has pulled the subject's data
@@ -260,9 +276,8 @@ Compose the primitives:
 
 For **time-based retention** (e.g. "drop all data older than 90 days"),
 `SetRetention` is the right tool: set `max_age_secs: 86400 * 90` once and
-`vacuum_key` will reclaim over-age versions inline on each subsequent write.
-Add a periodic `PurgeHistory` sweep if the table is rarely written to (so
-stale versions don't linger waiting for a write to trigger vacuum).
+the server removes over-age versions in the background. Add a periodic
+`PurgeHistory` to cover versions that were waiting when the server stopped.
 
 ### 2.3 Latency: "purge issued" → "physically gone from disk"
 
@@ -271,8 +286,8 @@ each reclaim before the bytes are gone:
 
 | Layer | What survives after `PurgeHistory` returns | When it is reclaimed |
 |---|---|---|
-| **MVCC `history` log (logical)** | Reclaimed versions are removed from `history` synchronously inside `purge_below_ts` (`mvcc_gc.rs:438-440` — `self.history.remove(phys_key)` and `self.history.remove(ts_key(version))` run inline, in the same call, before the count is returned). | **Same call.** The `purged` count returned to the client reflects versions already removed from `history`. |
-| **In-memory overlay** | Reclaimed versions `≤ durable_watermark` are dropped synchronously (`mvcc_gc.rs:445-447`). Versions `> durable_watermark` (not yet drained into `history`) are **left in place** — they are the only copy until the drainer lands them. | Versions above the watermark are dropped on the next `gc_overlay_to(durable)` sweep inside the drainer (`crates/engine/shamir-engine/src/tx/drainer.rs`). Because step (1) of `handle_purge_history` forces `drain_all` first, in practice the post-purge watermark is already caught up and the overlay is empty or near-empty. |
+| **MVCC `history` log (logical)** | Reclaimed versions are removed from `history` synchronously inside `purge_below_ts` (`mvcc_gc/vacuum.rs` — `self.history.remove(phys_key)` and `self.history.remove(ts_key(version))` run inline, in the same call, before the count is returned). | **Same call.** The `purged` count returned to the client reflects versions already removed from `history`. |
+| **In-memory overlay** | Reclaimed versions `≤ durable_watermark` are dropped synchronously (`mvcc_gc/vacuum.rs`). Versions `> durable_watermark` (not yet drained into `history`) are **left in place** — they are the only copy until the drainer lands them. | Versions above the watermark are dropped on the next `gc_overlay_to(durable)` sweep inside the drainer (`crates/engine/shamir-engine/src/tx/drainer.rs`). Because step (1) of `handle_purge_history` forces `drain_all` first, in practice the post-purge watermark is already caught up and the overlay is empty or near-empty. |
 | **WAL sealed segments** | The WAL is **append-only by version**; `purge_below_ts` does **not** truncate it. A purged version's bytes still live in any sealed WAL segment whose `max_version ≥` that version until the segment is unlinked. | Truncated by the drainer's `settle_and_truncate` (`drainer.rs:644-719`), which calls `wal.truncate_below(ceiling)` where `ceiling = min(durable_watermark, min(pending_unsafe) − 1)`. The truncation is gated on (a) the version being durable in `history` AND (b) the A5 interner-hwm gate being satisfied for any interner delta the segment carries. Truncation runs on the **background drainer cadence**, not inline with the purge. So: a window exists where the purged data is logically gone from `history` but physically present in a sealed WAL segment on disk. The window closes on the next drainer pass that crosses the segment's `max_version`. |
 | **fjall LSM-tree (SST files)** | `history.remove(phys_key)` writes a fjall **tombstone** into the LSM memtable; it does **not** unlink the SST file that holds the original key. The original bytes survive in level-0/level-N SST files until fjall's background compaction rewrites them. | Reclaimed by fjall's compaction strategy (default: size-tiered). The tombstone propagates through compaction levels; once a compaction at or above the original level drops the original entry, the bytes are physically gone. **The database has no API to force a full compaction** — compaction runs on fjall's own schedule, governed by memtable flush and tier thresholds. |
 
@@ -464,7 +479,7 @@ the replication transport, and it records nothing else.
 
 `PurgeHistory` and delete-vacuum are **garbage-collection operations**, not
 commits. `PurgeHistory` (`crates/engine/shamir-db/src/shamir_db/execute/admin_db/admin_retention.rs`)
-calls `MvccStore::purge_below_ts` (`crates/storage/shamir-tx/src/mvcc_store/history/mvcc_gc.rs`),
+calls `MvccStore::purge_below_ts` (`crates/storage/shamir-tx/src/mvcc_store/history/mvcc_gc/vacuum.rs`),
 which reclaims history versions **directly** out of the leader's `history` log.
 This reclamation does **not** emit a changelog event — the changefeed records
 commits, not GC — so a follower that has **already pulled** copies of the

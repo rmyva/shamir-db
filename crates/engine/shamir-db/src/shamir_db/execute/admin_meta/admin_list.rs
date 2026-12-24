@@ -6,6 +6,7 @@ use crate::query::batch::BatchError;
 use crate::query::read::QueryResult;
 use crate::types::value::QueryValue;
 use shamir_types::mpack;
+use shamir_types::types::record_id::RecordId;
 
 use super::admin_dispatch::ShamirAdminExecutor;
 use super::helpers::{admin_result, admin_typed_result, index2_kind};
@@ -226,17 +227,17 @@ impl ShamirAdminExecutor {
                     .list_validators_with_kind()
                     .await
                     .map_err(|e| err(e.to_string()))?;
-                let entries: Vec<ValidatorDirectoryEntry> = entries
-                    .iter()
-                    .map(|(id, name, kind)| ValidatorDirectoryEntry {
+                let mut rows = Vec::with_capacity(entries.len());
+                for (id, name, kind) in &entries {
+                    rows.push(ValidatorDirectoryEntry {
                         id: id.to_string(),
                         name: name.clone(),
                         kind: kind.as_str().to_string(),
-                        bound_in: self.shamir.validators().bound_tables(id),
-                    })
-                    .collect();
+                        bound_in: self.readable_bindings(id).await,
+                    });
+                }
                 admin_typed_result(TypedReplyDto::ListDirectory(
-                    ListDirectoryReceipt::Validators(entries),
+                    ListDirectoryReceipt::Validators(rows),
                 ))
             }
             ListOp::FunctionFolders { parent } => {
@@ -262,5 +263,28 @@ impl ShamirAdminExecutor {
                 ))
             }
         }
+    }
+
+    /// The `db/repo/table` bindings of one validator that the caller may
+    /// read; the rest would name tables closed to them.
+    async fn readable_bindings(&self, id: &RecordId) -> Vec<String> {
+        let mut readable = Vec::new();
+        for binding in self.shamir.validators().bound_tables(id) {
+            let mut parts = binding.splitn(3, '/');
+            let (Some(db), Some(repo), Some(table)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let path = ResourcePath::table(db, repo, table);
+            if self
+                .shamir
+                .authorize_access(&self.actor, &path, Action::Read)
+                .await
+                .is_ok()
+            {
+                readable.push(binding);
+            }
+        }
+        readable
     }
 }

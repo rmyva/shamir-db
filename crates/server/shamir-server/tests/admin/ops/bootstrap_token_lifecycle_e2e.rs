@@ -45,16 +45,15 @@ async fn bootstrap_token_file_exists_then_consumed_on_first_login() {
     );
 
     // (b) A real SCRAM login using the token as password succeeds.
-    let client = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(token.clone().into_bytes()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(token.clone().into_bytes()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect with bootstrap token as password must succeed");
@@ -100,16 +99,15 @@ async fn second_login_with_same_token_after_first_login_fails() {
 
     // First login: succeeds, consumes the token, and (CR-A6) rotates the
     // account's SCRAM credential.
-    let first = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(token.clone().into_bytes()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let first = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(token.clone().into_bytes()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("first connect with bootstrap token as password must succeed");
@@ -117,16 +115,15 @@ async fn second_login_with_same_token_after_first_login_fails() {
 
     // Second login attempt with the SAME (now-stale) token must fail —
     // the account's stored_key/server_key no longer match it.
-    let second = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(token.into_bytes()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let second = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(token.into_bytes()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await;
     assert!(
@@ -203,16 +200,15 @@ async fn ttl_sweep_rotates_unused_expired_token_credential() {
         "expired token file must be deleted by the boot-time TTL sweep"
     );
 
-    let login = Client::connect(ConnectOptions {
-        addr: addr2,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(token.into_bytes()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let login = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr2,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(token.into_bytes()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await;
     assert!(
@@ -375,16 +371,15 @@ async fn login_rejected_when_outstanding_bootstrap_token_has_already_expired() {
     // bootstrap password must be REJECTED — fail-closed per F-25 — even
     // though the proof itself verifies successfully against the account's
     // current credential.
-    let login = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(token_value.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let login = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(token_value.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await;
     assert!(
@@ -409,16 +404,15 @@ async fn login_rejected_when_outstanding_bootstrap_token_has_already_expired() {
 }
 
 fn password_options(addr: std::net::SocketAddr, password: &str) -> ConnectOptions {
-    ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(password.as_bytes().to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    {
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(password.as_bytes().to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     }
 }
 
@@ -452,20 +446,15 @@ async fn token_session_sets_a_lasting_credential() {
         .await
         .expect("enroll a key");
 
-    let second = Client::connect_key(KeyConnectOptions {
+    let second = Client::connect_key(KeyConnectOptions::new(
         addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        kid: key.kid,
+        "localhost".to_string(),
+        "admin".to_string(),
+        key.kid,
         credential,
-        trusted_pin: first.server_pub_key_pin(),
-        // The loopback default: the listener's bound address.
-        canonical_authority: String::new(),
-        origin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
-    })
+        first.server_pub_key_pin(),
+        String::new(),
+    ))
     .await
     .expect("log in with the new key");
     second.ping().await.expect("ping");

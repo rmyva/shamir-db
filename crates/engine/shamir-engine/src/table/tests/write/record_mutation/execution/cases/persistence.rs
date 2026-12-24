@@ -32,8 +32,6 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "fjall")]
 use std::rc::Rc;
 #[cfg(feature = "fjall")]
-use std::time::Duration;
-#[cfg(feature = "fjall")]
 use tempfile::TempDir;
 
 /// Touch `names` on `tbl`'s LIVE interner strictly in memory — no persist,
@@ -77,30 +75,19 @@ async fn disk_users_repo() -> (RepoInstance, PathBuf, TempDir) {
     (repo, backing, dir)
 }
 
-/// Crash-style reopen over the SAME backing path: bounded retry (Windows
-/// releases the fjall file lock lazily after `drop`) on the UNRECOVERED
-/// test-only constructor — no shutdown flush, no recovery — so the freshly
-/// built interner sees only what was durably persisted and the tests must
-/// lean on the WAL interner delta carried by the committed DML.
+/// Crash-style reopen over the SAME backing path, after `close_for_reopen`:
+/// the UNRECOVERED test-only constructor (no shutdown flush, no recovery), so
+/// the freshly built interner sees only what was durably persisted and the
+/// tests must lean on the WAL interner delta carried by the committed DML.
 #[cfg(feature = "fjall")]
 async fn reopen_users_unrecovered(backing: &Path) -> RepoInstance {
-    let mut repo = None;
-    for _attempt in 0..10 {
-        match RepoInstance::from_factory_for_recovery_test(
-            "default".into(),
-            BoxRepoFactory::fjall_raw(backing.to_path_buf()),
-            vec![TableConfig::new("users")],
-        )
-        .await
-        {
-            Ok(opened) => {
-                repo = Some(opened);
-                break;
-            }
-            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-        }
-    }
-    repo.expect("reopen must succeed within the retry bound")
+    RepoInstance::from_factory_for_recovery_test(
+        "default".into(),
+        BoxRepoFactory::fjall_raw(backing.to_path_buf()),
+        vec![TableConfig::new("users")],
+    )
+    .await
+    .expect("reopen")
 }
 
 /// Seed the three-fixture users ("name"/"age"/"status") on a disk-backed
@@ -198,7 +185,8 @@ async fn test_interner_persisted_after_insert() {
     // Crash: drop WITHOUT any shutdown flush — durability comes solely
     // from the committed DML's WAL interner delta.
     drop(table);
-    drop(repo);
+    repo.stop_journal_writer_for_test().await.unwrap();
+    repo.close_for_reopen().await;
     let repo = reopen_users_unrecovered(&backing).await;
     let table = repo.get_table("users").await.unwrap();
 
@@ -265,7 +253,8 @@ async fn test_interner_persisted_after_update() {
 
     // Crash: drop WITHOUT any shutdown flush.
     drop(table);
-    drop(repo);
+    repo.stop_journal_writer_for_test().await.unwrap();
+    repo.close_for_reopen().await;
     let repo = reopen_users_unrecovered(&backing).await;
     let table = repo.get_table("users").await.unwrap();
 
@@ -338,7 +327,8 @@ async fn test_interner_persisted_after_set() {
     // from the WAL interner delta, at their original ids, and the row must
     // carry both values.
     drop(table);
-    drop(repo);
+    repo.stop_journal_writer_for_test().await.unwrap();
+    repo.close_for_reopen().await;
     let repo = reopen_users_unrecovered(&backing).await;
     let table = repo.get_table("users").await.unwrap();
 

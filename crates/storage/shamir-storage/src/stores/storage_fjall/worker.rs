@@ -7,6 +7,7 @@ use std::io;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::oneshot;
 use tokio::task;
 
@@ -182,8 +183,23 @@ impl Drop for WriteWorker {
             // worker (shouldn't happen — every exec fn returns Result) would
             // surface here as an `Err`; we ignore it rather than double-panic
             // during unwind.
-            let _ = handle.join();
+            join_off_the_runtime(handle);
         }
+    }
+}
+
+/// Join a thread that may still be writing. A multi-thread runtime first hands
+/// this worker's other tasks to another thread.
+pub(super) fn join_off_the_runtime(handle: JoinHandle<()>) {
+    let on_worker =
+        Handle::try_current().is_ok_and(|rt| rt.runtime_flavor() == RuntimeFlavor::MultiThread);
+    let join = move || {
+        let _ = handle.join();
+    };
+    if on_worker {
+        task::block_in_place(join);
+    } else {
+        join();
     }
 }
 

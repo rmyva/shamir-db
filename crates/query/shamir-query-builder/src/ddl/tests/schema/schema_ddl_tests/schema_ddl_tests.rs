@@ -159,6 +159,7 @@ fn create_repo_with_durability() {
         wal_retention_max_bytes: Some(std::num::NonZeroU64::new(4096).unwrap()),
         on_wal_retention_exceeded: Some(RetentionOverflow::DeclareGap),
         replication_serve: Some(ReplicationServe::Durable),
+        ..Default::default()
     };
     let op = ddl::create_repo("hot_cache")
         .durability(override_dto)
@@ -204,6 +205,7 @@ fn alter_repo_builder_round_trip() {
         wal_retention_max_bytes: None,
         on_wal_retention_exceeded: Some(RetentionOverflow::RefuseWrites),
         replication_serve: Some(ReplicationServe::CompletedReseed),
+        ..Default::default()
     };
     let op = ddl::alter_repo("main")
         .durability(Some(override_dto))

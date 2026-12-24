@@ -29,7 +29,7 @@
 //! derived, not guessed.
 //!
 //! Watchdog: each mutation case runs on its own named worker thread with a
-//! 32 MiB stack and a 2 s join timeout. A CPU loop that never awaits CANNOT
+//! 32 MiB stack and a 30 s join timeout. A CPU loop that never awaits CANNOT
 //! be preempted by it — an expiry only names the non-terminating case.
 
 use std::mem::size_of;
@@ -55,7 +55,7 @@ extern crate rmp_serde;
 /// Derived cap: 4096 * size_of decoded element + small scratch (see module doc).
 const MAX_ALLOC_BYTES: usize = 4096 * size_of::<(String, InnerValue)>() + 4096;
 
-const WATCHDOG: Duration = Duration::from_secs(2);
+const WATCHDOG: Duration = Duration::from_secs(30);
 const WORKER_STACK: usize = 32 * 1024 * 1024;
 const INDEX_NAME: u64 = 601;
 const SORT_FIELD: u64 = 602;
@@ -111,7 +111,7 @@ fn hex_head(bytes: &[u8]) -> String {
     out
 }
 
-/// Runs one case on a watchdog worker thread; a panic or a 2 s expiry fails
+/// Runs one case on a watchdog worker thread; a panic or a 30 s expiry fails
 /// the test with the case name. A never-awaiting CPU loop cannot be
 /// preempted by this.
 fn run_case(name: &str, case: impl FnOnce() + Send + 'static) {

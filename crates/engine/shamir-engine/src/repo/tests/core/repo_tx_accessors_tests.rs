@@ -57,23 +57,13 @@ async fn repo_wal_seeds_txn_id_floor_above_inflight() {
     let path = tempdir.path().to_path_buf();
 
     async fn open_disk(path: &std::path::Path) -> RepoInstance {
-        let mut last_err = None;
-        for _attempt in 0..10 {
-            match RepoInstance::from_factory_for_recovery_test(
-                "r".into(),
-                BoxRepoFactory::fjall_raw(path.to_path_buf()),
-                vec![TableConfig::new("t")],
-            )
-            .await
-            {
-                Ok(r) => return r,
-                Err(e) => {
-                    last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-            }
-        }
-        panic!("open_disk failed after 10 retries: {last_err:?}");
+        RepoInstance::from_factory_for_recovery_test(
+            "r".into(),
+            BoxRepoFactory::fjall_raw(path.to_path_buf()),
+            vec![TableConfig::new("t")],
+        )
+        .await
+        .expect("open_disk")
     }
 
     // Seed a high inflight txn_id WITHOUT committing, as a crash between commit
@@ -100,7 +90,8 @@ async fn repo_wal_seeds_txn_id_floor_above_inflight() {
         wal.begin_grouped(&entry, WalDurability::Synced)
             .await
             .unwrap();
-        drop(seed);
+        drop(wal);
+        seed.close_for_reopen().await;
     }
 
     // === SIMULATED RESTART: fresh RepoInstance over the same path ===

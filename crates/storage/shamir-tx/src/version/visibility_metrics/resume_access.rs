@@ -62,6 +62,7 @@ impl RepoTxGate {
             Arc::clone(&self.orphan_entries),
             Arc::clone(&self.wal_unresolved),
             Arc::clone(&self.requires_reopen),
+            Arc::clone(&self.drain_work),
         )
     }
 }

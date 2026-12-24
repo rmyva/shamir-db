@@ -11,6 +11,8 @@ async-trait = "0.1"
 arc-swap = "1.7"
 bytes = "1.11.0"
 log = "0.4"
+# Only the `loom` feature turns it on.
+loom = { version = "0.7", optional = true }
 rmp-serde = "1.3.0"
 futures = "0.3"
 scc = "3.8"
@@ -22,6 +24,10 @@ shamir-storage = { path = "../shamir-storage", default-features = false }
 shamir-wal = { path = "../shamir-wal" }
 thiserror = "2.0"
 tokio = { version = "1.49.0", features = ["rt", "sync"] }
+
+[features]
+# Loom models of this crate: `build.rs` turns it into `cfg(loom)` here only.
+loom = ["dep:loom"]
 
 [dev-dependencies]
 async-trait = "0.1"

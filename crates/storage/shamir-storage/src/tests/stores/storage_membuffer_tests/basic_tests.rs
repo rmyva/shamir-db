@@ -228,9 +228,15 @@ async fn ttl_eviction_drops_old_entries() {
 
     let _k1 = buffered.insert(Bytes::from_static(b"a")).await.unwrap();
     let _k2 = buffered.insert(Bytes::from_static(b"b")).await.unwrap();
-    // Wait > TTL + flusher tick + maintenance.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    buffered.run_pending_cache_tasks().await;
+    // Until the flusher or the TTL eviction has written both down.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline
+        && (inner_store.get(_k1.clone()).await.is_err()
+            || inner_store.get(_k2.clone()).await.is_err())
+    {
+        buffered.run_pending_cache_tasks().await;
+        tokio::task::yield_now().await;
+    }
 
     // Records still readable from inner (eviction listener flushed them).
     let v1 = inner_store.get(_k1).await.unwrap();

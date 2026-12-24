@@ -188,9 +188,10 @@ class ShamirAbortError extends Error {
 class LoginRefusedError extends Error {
   constructor(stage) {
     super(`login refused ${stage}: the server closed the connection. It throttles logins `
-      + '(10 per second per address range), locks out repeated failures and keeps at most 16 sessions per account');
+      + 'by rate, locks out repeated failures and limits the sessions of an account');
     this.name = 'LoginRefusedError';
     this.code = 'login_refused';
+    this.retryable = stage === 'before the challenge';
   }
 }
 
@@ -241,7 +242,7 @@ const SESSION_AUTH_CODES = {
 
 const REASONS = [
   [/^client closed$/, () => new ConnectionClosedError('client closed', false)],
-  [/^handshake: login refused (.*)$/s, ([, stage]) => new LoginRefusedError(stage)],
+  [/^handshake: login refused ([^:]*)/, ([, stage]) => new LoginRefusedError(stage)],
   [/^handshake: (invalid (?:v1 )?challenge layout)$/,
     ([, detail]) => new ChallengeLayoutError(detail)],
   [new RegExp(`^handshake: (${Object.keys(SESSION_AUTH_CODES).join('|')})$`),

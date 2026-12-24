@@ -1,5 +1,6 @@
 use shamir_types::record_view::RecordView;
 
+use crate::write::write_helpers::stored_form;
 use bytes::Bytes;
 use shamir_storage::error::DbResult;
 use shamir_storage::types::{KvOp, RecordKey};
@@ -28,6 +29,8 @@ impl TableManager {
         value: &InnerValue,
         tx: Option<&mut shamir_tx::TxContext>,
     ) -> DbResult<bool> {
+        let stored = stored_form(value)?;
+        let value: &InnerValue = &stored;
         let Some(tx) = tx else {
             return self.set(id, value).await;
         };
@@ -288,6 +291,8 @@ impl TableManager {
                             tx.stage_vector(token, id, v);
                         }
                     }
+                    self.stage_vector_deletes_on_update(id, &old_view, &new_view, tx)
+                        .await;
 
                     (ops, 0_i64)
                 }
@@ -350,6 +355,8 @@ impl TableManager {
                     // empty staging stays in the write set and this tx loses the read-only commit fast path.
                     tx.ensure_table_staging(token, &self.name, self.table.data_store().clone());
                     self.stage_vectors(id, &new_tree, tx).await;
+                    self.stage_vector_deletes_on_update(id, &old_tree, &new_tree, tx)
+                        .await;
 
                     (ops, 0_i64)
                 }

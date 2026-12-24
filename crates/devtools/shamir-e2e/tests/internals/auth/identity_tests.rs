@@ -22,16 +22,15 @@ async fn rv_client_2d0142dd_trusted_pin_rejects_substituted_identity() {
     };
     let handle = launcher.launch().await.expect("launcher boot");
     let addr = handle.first_tls_exporter_addr().expect("bound");
-    let result = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: "admin".into(),
-        password: Zeroizing::new(password),
-        accept_new_host: false,
-        trusted_pin: Some([0xA5; 32]),
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let result = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            "admin".into(),
+            Zeroizing::new(password),
+        );
+        new_options.trusted_pin = Some([0xA5; 32]);
+        new_options
     })
     .await;
     assert!(
@@ -68,16 +67,16 @@ async fn start() -> (
 }
 
 fn connect_options(addr: std::net::SocketAddr, pin: Option<[u8; 32]>) -> ConnectOptions {
-    ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: "admin".into(),
-        password: Zeroizing::new(b"correct horse battery staple".to_vec()),
-        accept_new_host: pin.is_none(),
-        trusted_pin: pin,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    {
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            "admin".into(),
+            Zeroizing::new(b"correct horse battery staple".to_vec()),
+        );
+        new_options.accept_new_host = pin.is_none();
+        new_options.trusted_pin = pin;
+        new_options
     }
 }
 
@@ -90,13 +89,7 @@ async fn public_reconnect_keeps_the_session_and_the_pin() {
         .await
         .expect("initial connect");
     let resumed = initial
-        .reconnect(ReconnectOptions {
-            addr,
-            server_name: "localhost".into(),
-            connect_timeout: None,
-            handshake_timeout: None,
-            request_timeout: None,
-        })
+        .reconnect(ReconnectOptions::new(addr, "localhost".into()))
         .await
         .expect("reconnect");
     assert_eq!(resumed.session_id(), initial.session_id());

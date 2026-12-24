@@ -208,10 +208,8 @@ pub(super) async fn commit_tx_inner_legacy_async(
 
 /// P2c lockfree commit path: no global `commit_mutex`.
 ///
-/// Per-table uwl_guards (acquired in pre_commit_prelock in sorted token
-/// order) provide the serialization invariant: same-table committers
-/// serialize at uwl acquisition; disjoint-table committers proceed fully
-/// in parallel. The SSI footprint (`record_commit_writes`) is inserted
+/// Committers of a table under a write barrier serialize on its uwl_guard,
+/// commits of the same row on the row lock; others proceed in parallel. The SSI footprint (`record_commit_writes`) is inserted
 /// into the lock-free `scc::TreeIndex` BEFORE `publish_committed_max`
 /// advances the reader-visible floor, so future SSI validators see it.
 pub(super) async fn commit_tx_lockfree(
@@ -294,6 +292,8 @@ pub(super) async fn commit_tx_lockfree(
         || !tx.cas_set.is_empty()
         || !tx.ri_barrier_tokens_is_empty()
         || !tx.footprint_tokens.is_empty()
+        // The parent rows are checked and the children published in one step.
+        || !tx.parent_refs.is_empty()
     {
         Some(gate.commit_lock().await)
     } else {

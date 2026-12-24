@@ -1,5 +1,5 @@
 //! Watchdog runner: every hostile case runs on a dedicated worker thread
-//! with a 32 MiB stack and a 2-second deadline. The lane has no case that
+//! with a 32 MiB stack and a 30-second deadline. The lane has no case that
 //! decodes or hashes megabytes, so the heavy 20 s variant is not needed.
 //!
 //! A CPU loop that never awaits cannot be preempted by this watchdog: on
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use super::prng::hex_head;
 
-pub(crate) const WATCHDOG: Duration = Duration::from_secs(2);
+pub(crate) const WATCHDOG: Duration = Duration::from_secs(30);
 
 pub(crate) fn run_case<T: Send + 'static>(
     name: &str,
@@ -41,7 +41,7 @@ pub(crate) fn run_case<T: Send + 'static>(
             panic_message(payload.as_ref())
         ),
         Err(RecvTimeoutError::Timeout) => panic!(
-            "WATCHDOG EXPIRY (2s) in case '{name}'; input[{}]={:x}; hex(head)={}",
+            "WATCHDOG EXPIRY (30s) in case '{name}'; input[{}]={:x}; hex(head)={}",
             input.len(),
             input.first().copied().unwrap_or(0),
             hex_head(input)

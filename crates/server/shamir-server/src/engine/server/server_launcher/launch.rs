@@ -149,6 +149,9 @@ impl ServerLauncher {
             node_mode,
         } = self;
         config.validate_for_launch().map_err(BootError::from)?;
+        // Stopped before the full server binds the same address; dropped, and
+        // so stopped, when the boot fails.
+        let boot_probe = super::helpers::start_boot_probe(&config.observability.addr).await;
         // Operator boot diagnostics: wall-clock origin of this launch, used
         // with the observed format epoch for the with_operator_boot call.
         let started_at = std::time::Instant::now();
@@ -156,7 +159,6 @@ impl ServerLauncher {
             .durability
             .resolve_policy()
             .map_err(BootError::from)?;
-        config.durability.warn_unimplemented_retention();
         // Resolved BEFORE any store opens: a fallible boot step that fails
         // here has no stores and no tasks to roll back.
         let now_ns = boot_now_ns()?;
@@ -264,11 +266,19 @@ impl ServerLauncher {
             shutdown_token.clone(),
         ));
 
+        // 4. Share the recovered chain between the writer and the scheduler
+        // so periodic checkpoints track the same state that appends advance.
+        let audit_writer = Arc::new(AuditChainWriter::new_with_shared(
+            audit_chain.clone(),
+            audit_appender.clone() as Arc<dyn AuditAppender>,
+        ));
+
         // The metrics recorder is installed later in boot, so pair-slot
         // updates published before then are lost; republish the absolute
-        // occupancy.
+        // occupancy. Lost audit events are published on the same tick.
         {
             let lockout = lockout.clone();
+            let audit_writer = Arc::clone(&audit_writer);
             let token = shutdown_token.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval_at(
@@ -281,18 +291,13 @@ impl ServerLauncher {
                         _ = token.cancelled() => break,
                         _ = tick.tick() => {
                             lockout.republish_occupancy();
+                            metrics::counter!("shamir_audit_events_lost_total")
+                                .absolute(audit_writer.lost_events());
                         }
                     }
                 }
             });
         }
-
-        // 4. Share the recovered chain between the writer and the scheduler
-        // so periodic checkpoints track the same state that appends advance.
-        let audit_writer = Arc::new(AuditChainWriter::new_with_shared(
-            audit_chain.clone(),
-            audit_appender.clone() as Arc<dyn AuditAppender>,
-        ));
 
         // 5. ShamirDb — durable system store + a pre-configured `default.main`
         //    repo backed by redb. Layout under `data_dir`:
@@ -716,6 +721,11 @@ impl ServerLauncher {
                 });
             }
         };
+        // The socket stays listening until the server below answers on it.
+        let probe_socket = match boot_probe {
+            Some(probe) => probe.stop().await.ok(),
+            None => None,
+        };
         // 10. Optional observability HTTP server. Spawned LAST so its
         //     `/readyz` flips to 200 only after every listener is bound.
         #[cfg(test)]
@@ -761,11 +771,11 @@ impl ServerLauncher {
             // default `false`). A non-loopback `addr` is rejected up-front
             // unless the operator has explicitly opted in.
             let allow_public_metrics = config.observability.allow_public_metrics;
-            let handle = match crate::observability::spawn_with_byte_budget(
+            let handle = match super::helpers::spawn_observability(
+                probe_socket.as_ref(),
                 addr,
                 state.clone(),
                 true,
-                None,
                 Some(byte_budget.clone()),
                 Some(shamir.clone()),
                 allow_public_metrics,
@@ -776,11 +786,11 @@ impl ServerLauncher {
                 Err(crate::observability::ObservabilityError::RecorderInstall(_)) => {
                     // Recorder already installed (typical in test process):
                     // re-spawn without trying to install again.
-                    crate::observability::spawn_with_byte_budget(
+                    super::helpers::spawn_observability(
+                        probe_socket.as_ref(),
                         addr,
                         state.clone(),
                         false,
-                        None,
                         Some(byte_budget.clone()),
                         Some(shamir.clone()),
                         allow_public_metrics,

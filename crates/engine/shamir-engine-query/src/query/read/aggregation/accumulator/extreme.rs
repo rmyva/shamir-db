@@ -1,4 +1,5 @@
 //! Owned Min/Max running-extreme types (the §5b boundary #2 currency).
+use crate::query::read::value_bytes::ValueBytes;
 use shamir_types::types::value::InnerValue;
 
 // ============================================================================
@@ -23,6 +24,18 @@ use shamir_types::types::value::InnerValue;
 pub(in crate::query::read) enum OwnedExtreme {
     Scalar(OwnedScalar),
     Tree(InnerValue),
+}
+
+impl OwnedExtreme {
+    /// Heap the extreme keeps, on the scale of [`ValueBytes`].
+    pub(in crate::query::read) fn bytes(&self) -> u64 {
+        match self {
+            Self::Scalar(OwnedScalar::Str(v)) => 24 + v.len() as u64,
+            Self::Scalar(OwnedScalar::Bin(v)) => 24 + v.len() as u64,
+            Self::Scalar(_) => 16,
+            Self::Tree(value) => ValueBytes::inner(value),
+        }
+    }
 }
 
 /// An owned scalar leaf. Cheaper than a `Value<K>` tree: only the 6 scalar

@@ -1,0 +1,77 @@
+# `promtool test rules`: each rule here must fire on one event or on the state
+# it names, and stay silent without it.
+rule_files:
+  - ../shamir.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: a silent server, one repository that has to be reopened, one lost stream
+    interval: 1m
+    input_series:
+      - series: 'up{job="shamir-db",instance="a"}'
+        values: '0x30'
+      - series: 'shamir_gate_requires_reopen{instance="b",db="app",repo="main"}'
+        values: '0x5 1x30'
+      - series: 'shamir_replication_stream_state{instance="c",db="app",repo="main",state="streaming"}'
+        values: '1x5 0x30'
+      - series: 'shamir_replication_stream_state{instance="c",db="app",repo="main",state="backing_off"}'
+        values: '0x5 1x30'
+      - series: 'shamir_repl_identity_mismatch_total{instance="c",reason="wrong_identity"}'
+        values: '_x5 1x30'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 20m
+        exp_samples:
+          - labels: '{alertname="ShamirDown"}'
+            value: 1
+          - labels: '{alertname="ShamirVisibilityReopenRequired"}'
+            value: 1
+          - labels: '{alertname="ShamirReplicationStreamDown"}'
+            value: 1
+          - labels: '{alertname="ShamirReplicationIdentityMismatch"}'
+            value: 1
+
+  - name: one event of a counter is enough, conflicts are not errors
+    interval: 1m
+    input_series:
+      - series: 'up{job="shamir-db",instance="a"}'
+        values: '1x40'
+      - series: 'shamir_wal_sync_errors{instance="a",db="app",repo="main"}'
+        values: '0x10 1x30'
+      - series: 'shamir_visibility_pending_total{instance="a",reason="timeout"}'
+        values: '0x10 1x30'
+      - series: 'shamir_query_errors_total{instance="a",db="app",repo="main",code="tx_conflict"}'
+        values: '0+5x40'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 15m
+        exp_samples:
+          - labels: '{alertname="ShamirWalSyncErrors"}'
+            value: 1
+          - labels: '{alertname="ShamirVisibilityPendingTimeout"}'
+            value: 1
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 35m
+        exp_samples: []
+
+  - name: a lost audit event and a refusal at the limit of one address
+    interval: 1m
+    input_series:
+      - series: 'up{job="shamir-db",instance="a"}'
+        values: '1x40'
+      - series: 'shamir_audit_events_lost_total{instance="a"}'
+        values: '0x10 1x30'
+      - series: 'shamir_connections_rejected_per_ip_total{instance="a"}'
+        values: '0x10 1x30'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 5m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 14m
+        exp_samples:
+          - labels: '{alertname="ShamirAuditEventsLost"}'
+            value: 1
+          - labels: '{alertname="ShamirPerAddressConnectionLimit"}'
+            value: 1

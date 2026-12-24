@@ -429,18 +429,21 @@ impl MvccStore {
         removes: bool,
         snapshot_version: u64,
     ) -> bool {
-        match self.cells.entry_sync(key) {
+        let row = key.clone();
+        let (uncounted, has_older) = match self.cells.entry_sync(key) {
             scc::hash_map::Entry::Occupied(mut e) => {
                 let cell = e.get_mut();
                 cell.reserved_by = 0;
-                if version > cell.version {
+                let has_older = cell.version > 0;
+                let uncounted = if version > cell.version {
                     let gone = cell.removed && cell.version > snapshot_version;
                     cell.version = version;
                     cell.removed = removes;
                     gone
                 } else {
                     removes && version < cell.version
-                }
+                };
+                (uncounted, has_older)
             }
             scc::hash_map::Entry::Vacant(e) => {
                 e.insert_entry(RecordCell {
@@ -449,9 +452,14 @@ impl MvccStore {
                     reserved_by: 0,
                     removed: removes,
                 });
-                false
+                // Something was removed, whether its version is known or not.
+                (false, removes)
             }
+        };
+        if has_older {
+            self.mark_superseded(row);
         }
+        uncounted
     }
 
     /// SSI fix S1 — release a claim held by `txn_id` (abort path), in one

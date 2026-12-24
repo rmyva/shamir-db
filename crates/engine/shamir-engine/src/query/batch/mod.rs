@@ -181,7 +181,7 @@ pub use shamir_query_types::batch::{
 // the pre-token call shape for tests that exercise execution mechanics, not
 // authorization — see their doc comments in `batch_execute.rs`/`interactive_tx.rs`.
 #[cfg(test)]
-pub(crate) use batch_execute::{execute_batch_unchecked, execute_batch_with_permissions};
+pub(crate) use batch_execute::execute_batch_unchecked;
 #[cfg(test)]
 pub(crate) use interactive_tx::execute_in_open_tx_unchecked;
 
@@ -194,8 +194,7 @@ pub(crate) use op_watchdog::{register_op_watchdog, IN_ITER_SYNC, REGISTRY, THREA
 // `implicit_tx_isolation_for_fk_parent` takes) so the fail-closed test
 // suite (`tests/fk_fail_closed_tests.rs`) can drive them directly with an
 // injectable-failure resolver, instead of having to reproduce the whole
-// `execute_batch` call sequence just to reach the error branches. Mirrors
-// the `execute_batch_with_permissions` re-export pattern above.
+// `execute_batch` call sequence just to reach the error branches.
 // #2196: bounded to `pub(in crate::query::batch)` — the re-exported bindings
 // in `query_runner` carry exactly that visibility, so a wider re-export
 // here would be an illegal visibility expansion (and all consumers — the

@@ -223,3 +223,27 @@ async fn begin_many_empty_is_noop() {
         .unwrap();
     assert!(mgr.recover().await.unwrap().is_empty());
 }
+
+/// An entry no journal frame can hold is refused before it is queued, and the
+/// journal goes on taking entries.
+#[tokio::test]
+async fn an_entry_longer_than_a_frame_leaves_the_journal_usable() {
+    let manager = make_manager();
+    let mut long = simple_entry(1);
+    long.ops = vec![WalOpV2::Put {
+        table_id_interned: 0,
+        rid: rid(1),
+        body: Bytes::from(vec![0; shamir_wal::MAX_FRAME_BYTES]),
+    }];
+    let Err(error) = manager.begin_grouped_ticketed(&long, WalDurability::Buffered) else {
+        panic!("an entry longer than a frame was queued");
+    };
+    assert_eq!(error.code(), Some("tx_too_large"), "{error}");
+
+    let (_ticket, completion) = manager
+        .begin_grouped_ticketed(&simple_entry(2), WalDurability::Buffered)
+        .unwrap();
+    completion.await.expect("the journal still takes entries");
+    let kept = manager.recover().await.unwrap();
+    assert_eq!(kept.iter().map(|e| e.txn_id).collect::<Vec<_>>(), [2]);
+}

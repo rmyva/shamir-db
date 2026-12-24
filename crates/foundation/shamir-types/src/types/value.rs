@@ -354,6 +354,9 @@ where
             Some("dec") => {
                 let s: String = map.next_value()?;
                 // validation-only; parsed value not retained
+                if s.contains('_') {
+                    return Err(de::Error::custom("a number has no `_`"));
+                }
                 let _ = Decimal::from_str(&s).map_err(de::Error::custom)?;
                 Value::Str(s)
             }
@@ -362,6 +365,9 @@ where
                 let s = match source {
                     BigIntSource::Str(s) => {
                         // validation-only; parsed value not retained
+                        if s.contains('_') {
+                            return Err(de::Error::custom("a number has no `_`"));
+                        }
                         let _ = BigInt::from_str(&s).map_err(de::Error::custom)?;
                         s
                     }

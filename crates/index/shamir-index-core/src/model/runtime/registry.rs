@@ -661,6 +661,18 @@ impl IndexRegistry {
         field_path: &[u64],
         kind_tag: &str,
     ) -> DbResult<Option<BackendLease>> {
+        self.lease_matching(field_path, kind_tag, |_| true).await
+    }
+
+    /// Like [`Self::lease_by_field_and_kind`], for an index `accepts` agrees to:
+    /// one field can carry several indexes of a kind that answer different
+    /// questions.
+    pub async fn lease_matching(
+        &self,
+        field_path: &[u64],
+        kind_tag: &str,
+        accepts: impl Fn(&IndexKind) -> bool,
+    ) -> DbResult<Option<BackendLease>> {
         // P0-3a (#1038): acquire the reader-drain guard as the FIRST statement.
         let Some(_guard) = self.reader_gate.enter() else {
             // We don't have a human-readable name here (only field_path and kind_tag),
@@ -693,6 +705,7 @@ impl IndexRegistry {
                         && entry.state == IndexState::Ready
                         && self::kind_tag(&desc.kind) == tag
                         && desc.paths.first().is_some_and(|path| path == field_path)
+                        && accepts(&desc.kind)
                     {
                         Some(Arc::clone(&entry.backend))
                     } else {

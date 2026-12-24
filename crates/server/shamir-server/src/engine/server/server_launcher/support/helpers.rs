@@ -35,6 +35,11 @@ use crate::sync::durability::backup::provision_snapshot_lease;
 use crate::user_directory::FjallUserDirectory;
 
 use crate::bootstrap::BootstrapOutcome;
+use crate::byte_budget::ByteBudget;
+use crate::observability::{
+    spawn_on_listener, spawn_with_byte_budget, BootProbe, ObservabilityError, ObservabilityHandle,
+    ObservabilityState,
+};
 
 /// Bridge the production snapshot reader onto the shamir-sync-owned
 /// `DictionaryProvider` seam (delivery §5) — the inherent
@@ -339,4 +344,57 @@ pub(super) async fn ensure_default_database(
     shamir
         .get_db("default")
         .ok_or_else(|| BootError::ShamirDbInit("default db missing after ensure".into()))
+}
+
+/// The observability server, over the boot probe's socket if there is one.
+pub(super) async fn spawn_observability(
+    probe_socket: Option<&std::net::TcpListener>,
+    addr: std::net::SocketAddr,
+    state: Arc<ObservabilityState>,
+    install_recorder: bool,
+    byte_budget: Option<ByteBudget>,
+    shamir: Option<Arc<ShamirDb>>,
+    allow_public_metrics: bool,
+) -> Result<ObservabilityHandle, ObservabilityError> {
+    match probe_socket {
+        Some(socket) => {
+            spawn_on_listener(
+                socket,
+                state,
+                install_recorder,
+                byte_budget,
+                shamir,
+                allow_public_metrics,
+            )
+            .await
+        }
+        None => {
+            spawn_with_byte_budget(
+                addr,
+                state,
+                install_recorder,
+                byte_budget,
+                shamir,
+                allow_public_metrics,
+            )
+            .await
+        }
+    }
+}
+
+/// Answer `/healthz` while the stores recover. Best effort: a taken address
+/// is reported by the real bind at the end of the boot.
+pub(super) async fn start_boot_probe(addr: &str) -> Option<BootProbe> {
+    let addr: std::net::SocketAddr = addr.parse().ok()?;
+    // An ephemeral port is one nobody can ask.
+    if addr.port() == 0 {
+        return None;
+    }
+    match BootProbe::spawn(addr).await {
+        Ok(probe) => Some(probe),
+        Err(e) => {
+            tracing::warn!(error = %e, "boot probe could not bind");
+            None
+        }
+    }
 }

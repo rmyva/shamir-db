@@ -6,6 +6,8 @@ Wants=network-online.target
 
 [Service]
 Type=notify
+# Recovery of a large data directory may take longer than the default 90 s.
+TimeoutStartSec=infinity
 User=shamir
 Group=shamir
 ExecStart=/usr/local/bin/shamir-server --config /etc/shamir/server.ktav --bootstrap-token-path /run/shamir/bootstrap_token.txt
@@ -17,12 +19,20 @@ RestartSec=5
 # and removed automatically on stop — never persisted to disk, so it is
 # never captured by a `backup --to` snapshot of the data dir.
 RuntimeDirectory=shamir
+# Keep an unused token across `systemctl restart`.
+RuntimeDirectoryPreserve=restart
 
 # Process limits — match the server's expected workload.
 # 65536 open files: enough for ~10K concurrent connections (one fd per
 # socket + journal + LSM segment files per keyspace — segments are opened
 # as needed and compaction creates new ones) plus headroom.
 LimitNOFILE=65536
+
+# A memory image would hold the private keys of the server.
+LimitCORE=0
+
+# Files are for the service account only.
+UMask=0077
 
 # Logging — go to journald, the operator runs `journalctl -u shamir-db`.
 StandardOutput=journal
@@ -44,7 +54,8 @@ ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
+# MemoryDenyWriteExecute stays off: stored functions are compiled to machine
+# code in memory, which that setting forbids.
 RestrictRealtime=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service

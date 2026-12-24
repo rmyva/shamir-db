@@ -30,18 +30,21 @@ async fn enroll(matrix: &Matrix) -> KeyConnectOptions {
     let trusted_pin = admin.server_pub_key_pin();
     admin.close().await;
 
-    KeyConnectOptions {
-        addr: matrix.ws_browser,
-        server_name: "localhost".into(),
-        username: USERNAME.into(),
-        kid,
-        credential,
-        trusted_pin,
-        canonical_authority: String::new(),
-        origin: Some(BROWSER_ORIGIN.into()),
-        connect_timeout: Some(Duration::from_secs(10)),
-        handshake_timeout: Some(Duration::from_secs(60)),
-        request_timeout: Some(Duration::from_secs(30)),
+    {
+        let mut new_options = KeyConnectOptions::new(
+            matrix.ws_browser,
+            "localhost".into(),
+            USERNAME.into(),
+            kid,
+            credential,
+            trusted_pin,
+            String::new(),
+        );
+        new_options.origin = Some(BROWSER_ORIGIN.into());
+        new_options.connect_timeout = Some(Duration::from_secs(10));
+        new_options.handshake_timeout = Some(Duration::from_secs(60));
+        new_options.request_timeout = Some(Duration::from_secs(30));
+        new_options
     }
 }
 

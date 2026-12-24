@@ -254,7 +254,12 @@ impl Store for FjallStore {
                     break;
                 }
                 cursor = batch.last().map(|(k, _)| k.to_vec());
+                // A short batch is the last one: no empty trip after it.
+                let exhausted = batch.len() < batch_size;
                 yield Ok(batch);
+                if exhausted {
+                    break;
+                }
             }
         })
     }
@@ -323,7 +328,12 @@ impl Store for FjallStore {
                     break;
                 }
                 cursor = batch.last().map(|(k, _)| k.to_vec());
+                // A short batch is the last one: no empty trip after it.
+                let exhausted = batch.len() < batch_size;
                 yield Ok(batch);
+                if exhausted {
+                    break;
+                }
             }
         })
     }
@@ -515,7 +525,12 @@ impl Store for FjallStore {
                 }
 
                 last_key = next_key;
+                // A short batch is the last one: no empty trip after it.
+                let exhausted = batch.len() < batch_size;
                 yield Ok(batch);
+                if exhausted {
+                    break;
+                }
             }
         })
     }
@@ -592,7 +607,12 @@ impl Store for FjallStore {
                 }
 
                 last_key = next_key;
+                // A short batch is the last one: no empty trip after it.
+                let exhausted = batch.len() < batch_size;
                 yield Ok(batch);
+                if exhausted {
+                    break;
+                }
             }
         })
     }

@@ -115,6 +115,20 @@ const SPLICES: [&str; 40] = [
     "fold(",
 ];
 
+/// `base`, moved by `SHAMIR_PROP_SEED` when the nightly run sets it. Printed,
+/// so a failure names the inputs that made it.
+fn seed(base: u64) -> u64 {
+    let seed = match std::env::var("SHAMIR_PROP_SEED") {
+        Ok(run) => {
+            let run: u64 = run.parse().expect("SHAMIR_PROP_SEED is a number");
+            (base ^ run.wrapping_mul(0x9E37_79B9_7F4A_7C15)).max(1)
+        }
+        Err(_) => base,
+    };
+    eprintln!("property seed: {seed:#x} (base {base:#x})");
+    seed
+}
+
 /// xorshift64*: a fixed seed gives the same mutation sequence on every run.
 struct Rng(u64);
 
@@ -203,7 +217,7 @@ fn every_corpus_entry_compiles_at_the_procedures_stage() {
 fn mutated_sources_never_panic_stay_deterministic_and_emit_valid_wasm() {
     let mut compiled = 0usize;
     for (index, source) in CORPUS.iter().enumerate() {
-        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (index as u64 + 1));
+        let mut rng = Rng(seed(0x9e37_79b9_7f4a_7c15 ^ (index as u64 + 1)));
         for round in 0..200 {
             let mutated = mutate(source, &mut rng);
             let first = catch_unwind(AssertUnwindSafe(|| compile(&mutated, &options())))
@@ -228,7 +242,7 @@ fn mutated_sources_never_panic_stay_deterministic_and_emit_valid_wasm() {
 
 #[test]
 fn arbitrary_text_never_panics_the_compiler() {
-    let mut rng = Rng(0x1234_5678_9abc_def1);
+    let mut rng = Rng(seed(0x1234_5678_9abc_def1));
     for round in 0..300 {
         let length = rng.below(256);
         let bytes: Vec<u8> = (0..length).map(|_| rng.next() as u8).collect();

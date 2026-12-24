@@ -3,6 +3,7 @@
 
 use crate::engine::table::TableManager;
 use crate::shamir_db::{ShamirDb, SystemStoreConfig};
+use crate::wait_released::wait_released;
 
 /// Not a latency assertion: these tests need the clean shutdown to finish.
 /// Windows CI runners stall every process's fsync for 10+ s at times, so any
@@ -10,38 +11,21 @@ use crate::shamir_db::{ShamirDb, SystemStoreConfig};
 /// the hang detector and names the test.
 pub(super) const BOOT_TEST_FLUSH_BUDGET: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Re-open the system store expecting a boot rejection, retrying while the
-/// dropped instance still holds the fjall file lock (released lazily after
-/// the drop). Returns the rejection's message.
+/// Reopens once released, expecting the boot to be refused.
 pub(super) async fn boot_rejection(path: std::path::PathBuf) -> String {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(path.clone())).await {
-            Ok(_) => panic!("boot must be rejected"),
-            Err(e) => {
-                let message = e.to_string();
-                if !message.contains("Locked") {
-                    return message;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
+    wait_released(&path).await;
+    match ShamirDb::init(SystemStoreConfig::Fjall(path)).await {
+        Ok(_) => panic!("boot must be rejected"),
+        Err(e) => e.to_string(),
     }
-    panic!("fjall lock was not released within the retry window");
 }
 
-/// Re-open the system store after a dropped instance, retrying while background
-/// repository handles (the drainer's clone) still hold the fjall file lock.
+/// Reopens once the dropped instance has released its stores.
 pub(super) async fn reopen(path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(path.clone())).await {
-            Ok(db) => return db,
-            Err(e) if e.to_string().contains("Locked") => {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            Err(e) => panic!("reopen failed: {e}"),
-        }
-    }
-    panic!("fjall lock was not released within the retry window");
+    wait_released(&path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(path))
+        .await
+        .expect("reopen the system store")
 }
 
 pub(super) const TEST_WASM: &str = r#"

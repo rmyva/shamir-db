@@ -18,6 +18,7 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures::StreamExt;
 use shamir_storage::types::Store;
+use shamir_tunables::instance_defaults::VECTOR_SNAPSHOT_DELTA_LIVE_PERCENT;
 use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
 use shamir_types::types::record_id::RecordId;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -854,6 +855,17 @@ impl Drop for DeltaReservationGuard<'_> {
 }
 
 impl VectorBackend {
+    /// Whether `mutations` since the last snapshot of an index of `live`
+    /// vectors call for the next one.
+    pub(crate) fn snapshot_due(&self, mutations: u64, live: usize) -> bool {
+        let mut threshold = self.snapshot_threshold.load(Ordering::Acquire);
+        if !self.snapshot_threshold_fixed.load(Ordering::Acquire) {
+            let share = (live as u64).saturating_mul(VECTOR_SNAPSHOT_DELTA_LIVE_PERCENT) / 100;
+            threshold = threshold.max(share);
+        }
+        mutations >= threshold
+    }
+
     /// V2.3 (#402) — check the delta counter against the threshold and, if
     /// crossed, spawn a single-flight background snapshot task.
     ///
@@ -863,7 +875,7 @@ impl VectorBackend {
     /// concurrent dumps from racing on the same keyspace.
     pub(super) fn trigger_snapshot_check_impl(&self, info_store: &Arc<dyn Store>) {
         let count = self.delta_count.load(Ordering::Acquire);
-        if count < self.snapshot_threshold.load(Ordering::Acquire) {
+        if !self.snapshot_due(count, self.adapter.load().adapter.len()) {
             return;
         }
         // V4.2: skip if compaction is in flight (coordination)

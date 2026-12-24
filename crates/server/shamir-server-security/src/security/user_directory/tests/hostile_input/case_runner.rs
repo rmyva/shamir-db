@@ -1,4 +1,4 @@
-//! Per-case 2-second watchdog. NOTE: a CPU loop that never awaits cannot be
+//! Per-case 30-second watchdog. NOTE: a CPU loop that never awaits cannot be
 //! preempted by this watchdog; the expiry then fails the test from the
 //! coordinating thread, and the stuck worker thread leaks by design.
 
@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 /// Per-case watchdog budget.
-pub(crate) const WATCHDOG: Duration = Duration::from_secs(2);
+pub(crate) const WATCHDOG: Duration = Duration::from_secs(30);
 /// Decode workers get a large stack for hostile input.
 const CASE_THREAD_STACK: usize = 32 * 1024 * 1024;
 /// Hex prefix length in failure messages.

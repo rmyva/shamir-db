@@ -86,18 +86,20 @@ async fn enroll_key(matrix: &Matrix, admin: &Client) -> KeyConnectOptions {
         .expect("enroll a key")
         .kid;
     let password = options(matrix.tcp);
-    KeyConnectOptions {
-        addr: password.addr,
-        server_name: password.server_name,
-        username: USERNAME.into(),
-        kid,
-        credential,
-        trusted_pin: admin.server_pub_key_pin(),
-        canonical_authority: String::new(),
-        origin: None,
-        connect_timeout: password.connect_timeout,
-        handshake_timeout: password.handshake_timeout,
-        request_timeout: password.request_timeout,
+    {
+        let mut new_options = KeyConnectOptions::new(
+            password.addr,
+            password.server_name,
+            USERNAME.into(),
+            kid,
+            credential,
+            admin.server_pub_key_pin(),
+            String::new(),
+        );
+        new_options.connect_timeout = password.connect_timeout;
+        new_options.handshake_timeout = password.handshake_timeout;
+        new_options.request_timeout = password.request_timeout;
+        new_options
     }
 }
 

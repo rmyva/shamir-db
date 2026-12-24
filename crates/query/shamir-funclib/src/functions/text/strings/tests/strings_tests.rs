@@ -1,3 +1,4 @@
+use crate::functions::text::regex_cache;
 use crate::registry::{v_bool, v_int, v_list, v_str, ScalarRegistry};
 use crate::strings;
 use shamir_types::types::value::QueryValue;
@@ -391,32 +392,95 @@ fn rv_funclib_cdacb2e5_repeat_pad_output_capped() {
     );
 }
 
-// -------------------------------------------------------------------------
-// RV-FUNCLIB-64320F3C — the regex cache must not bulk-evict on a full cache
-// (the old global-Mutex cache cleared itself on the 257th miss, thrashing
-// every hot pattern).
+// RV-FUNCLIB-64320F3C — a full regex cache replaces one entry: it is neither
+// cleared as a whole nor closed for new patterns.
 // -------------------------------------------------------------------------
 
 #[test]
-fn rv_funclib_64320f3c_regex_cache_entries_survive_churn() {
-    let r = reg();
-    let early = "early_64320f3c_[a-z]+";
+fn rv_funclib_64320f3c_a_full_regex_cache_stays_full_and_open() {
+    use_pattern("early_64320f3c_[a-z]+");
+    for i in 0..400 {
+        let pat = format!("flood_{i}_64320f3c_[a-z]");
+        assert!(regex_cache::compile(&pat).is_ok());
+        assert!(
+            regex_cache::is_cached(&pat),
+            "pattern {i} was refused by a full cache"
+        );
+    }
+    let cached = regex_cache::cached_patterns();
+    assert!(
+        (32..=256).contains(&cached),
+        "{cached} patterns after a flood of 400"
+    );
+    // A pattern that had to go is cached again with its next use.
+    use_pattern("early_64320f3c_[a-z]+");
+}
+
+fn use_pattern(pat: &str) {
     assert_eq!(
-        r.call("is_reg_match", &[s("x"), s(early)]).unwrap(),
+        reg().call("is_reg_match", &[s("x"), s(pat)]).unwrap(),
         v_bool(false)
     );
     assert!(
-        crate::functions::text::regex_cache::is_cached(early),
+        regex_cache::is_cached(pat),
         "compiling via a scalar must populate the shared cache"
     );
-    // Flood past the 256-entry cap with distinct patterns.
-    for i in 0..400 {
-        let pat = format!("flood_{i}_64320f3c_[a-z]");
-        assert!(crate::functions::text::regex_cache::compile(&pat).is_ok());
+}
+
+#[test]
+fn an_oversized_pattern_is_refused() {
+    for pat in ["a".repeat(64 * 1024 + 1), r"(\w{100}){100}".to_string()] {
+        assert!(regex_cache::compile(&pat).is_err());
     }
-    // The early entry survives — no whole-cache clear on overflow.
-    assert!(
-        crate::functions::text::regex_cache::is_cached(early),
-        "cached patterns must not be bulk-evicted when the cache fills"
+}
+
+/// Short arguments can name a result of terabytes: it is refused by its size,
+/// before it is built.
+#[test]
+fn a_text_too_long_to_build_is_refused() {
+    let r = reg();
+    let long = "a".repeat(4 << 20);
+    let refused = |name: &str, args: &[QueryValue]| {
+        assert_eq!(
+            r.call(name, args).unwrap_err().code,
+            "out_of_range",
+            "{name}"
+        );
+    };
+    refused("replace", &[s(&long), s("a"), s(&long)]);
+    refused("replace", &[s(&long), s(""), s("0123456789")]);
+    refused("reg_replace", &[s(&long), s("a"), s(&long)]);
+    refused(
+        "reg_replace",
+        &[s(&long), s("a+"), s(&"$0".repeat(1 << 20))],
     );
+    let many: Vec<_> = (0..5).map(|_| s(&long)).collect();
+    refused("concat", &many);
+}
+
+#[test]
+fn bounded_replacements_keep_their_results() {
+    let r = reg();
+    let call = |name: &str, args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|a| s(a)).collect();
+        r.call(name, &args).unwrap()
+    };
+    assert_eq!(call("replace", &["ab", "", "-"]), s("-a-b-"));
+    assert_eq!(call("replace", &["aXbX", "X", "yy"]), s("ayybyy"));
+    for (text, pattern, replacement) in [
+        ("2026-12-24", r"(\d+)-(\d+)-(\d+)", "$3.$2.$1"),
+        ("a1b22c", r"(?P<n>\d+)", "<${n}>$$"),
+        ("abc", "", "-"),
+        ("none", "x", "y"),
+        ("aaa", "a", ""),
+    ] {
+        let expected = regex::Regex::new(pattern)
+            .unwrap()
+            .replace_all(text, replacement)
+            .into_owned();
+        assert_eq!(
+            call("reg_replace", &[text, pattern, replacement]),
+            s(&expected)
+        );
+    }
 }

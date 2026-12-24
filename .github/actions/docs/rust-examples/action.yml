@@ -1,0 +1,16 @@
+name: 'Rust examples of the client guide'
+description: >
+  Compiles every ```rust block of the Rust client guide against shamir-client
+  and its query builder, without running it. Doc tests are off in this
+  project, so the blocks are built as a temporary example target.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        out=crates/client/shamir-client/examples/guide_examples.rs
+        trap 'rm -f "$out"' EXIT
+        python3 -I .github/actions/docs/examples/extract.py "$out" docs/guide-docs/guide/rust-client.md
+        cargo check --locked -p shamir-client --example guide_examples

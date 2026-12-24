@@ -33,6 +33,7 @@ use crate::query::filter::evaluation::semantics::resolve::{
     compare_values, is_column_query_ref, resolve_filter_query, resolve_query_ref_column,
 };
 mod membership;
+mod text_index;
 
 use self::membership::{contains_all_set_match, set_contains_coercing, set_contains_coercing_qv};
 
@@ -233,11 +234,14 @@ pub enum FilterNode {
         field_path: CompactPath,
     },
 
-    /// FTS brute-force per-record fallback (no FTS index available).
+    /// `fts` row by row. Words are compared literally unless
+    /// [`FilterNode::use_text_indexes`] found an index on the field.
     FtsMatch {
         field_path: CompactPath,
+        query: String,
         query_tokens: Vec<String>,
         mode_and: bool,
+        indexed: Option<text_index::IndexedText>,
     },
     /// Computed expression comparison (for functional index fallback).
     ComputedCompare {
@@ -742,11 +746,16 @@ impl FilterNode {
                 field_path,
                 query_tokens,
                 mode_and,
+                indexed,
+                ..
             } => {
                 let text = match record.str_at(field_path) {
                     Some(s) => s,
                     None => return false,
                 };
+                if let Some(indexed) = indexed {
+                    return indexed.matches(text, *mode_and);
+                }
                 if query_tokens.is_empty() {
                     // AND over empty set = true; OR over empty set = false.
                     return *mode_and;

@@ -9,7 +9,7 @@ use super::wal_segment::wal_io_error;
 /// Maximum encoded payload, excluding the length and checksum. Existing WAL
 /// frames above this limit fail recovery without truncation; new writes reject
 /// them as well. This deliberately trades compatibility for bounded allocation.
-pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) enum FrameRead {
     End,
@@ -50,6 +50,32 @@ impl<R: Read> FrameReader<R> {
         }
     }
 
+    /// No entry is empty, but eight zero bytes look like an empty frame with a
+    /// valid checksum. After a power loss a file can end in zeros: its new
+    /// length reached the disk and the data did not. Such a tail is torn;
+    /// zeros with data behind them are damage.
+    fn zero_tail(&mut self, offset: u64) -> DbResult<FrameRead> {
+        let mut chunk = [0; 4096];
+        loop {
+            let read = match self.reader.read(&mut chunk) {
+                Ok(read) => read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(wal_io_error(self.context.clone(), e)),
+            };
+            if read == 0 {
+                return Ok(FrameRead::Incomplete {
+                    offset,
+                    header: false,
+                });
+            }
+            if chunk[..read].iter().any(|byte| *byte != 0) {
+                return Err(DbError::Storage(format!(
+                    "WAL frame at offset {offset} is empty but data follows it"
+                )));
+            }
+        }
+    }
+
     pub(crate) fn next(&mut self) -> DbResult<FrameRead> {
         let offset = self.offset;
         let remaining = self.length.saturating_sub(offset);
@@ -70,6 +96,9 @@ impl<R: Read> FrameReader<R> {
             });
         }
         let len = u32::from_le_bytes(header) as usize;
+        if len == 0 {
+            return self.zero_tail(offset);
+        }
         if len > MAX_FRAME_BYTES {
             return Err(DbError::Storage(format!(
                 "WAL frame at offset {offset} exceeds {MAX_FRAME_BYTES}-byte payload limit"

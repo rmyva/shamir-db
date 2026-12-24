@@ -175,8 +175,8 @@ async fn reauthorization_covers_the_resolved_table_only() {
     assert!(names.is_current("main", "open", &current));
 }
 
-/// Already held before this change (the commit's identity check): a parked
-/// transaction does not commit into a re-created table.
+/// A parked transaction does not commit into a re-created table, even when
+/// its actor holds the same rights on the new one (commit's identity check).
 #[tokio::test]
 async fn a_parked_transaction_does_not_commit_into_a_recreated_table() {
     let db = fixture().await;
@@ -202,6 +202,10 @@ async fn a_parked_transaction_does_not_commit_into_a_recreated_table() {
     db.add_table(DB, "main", "open", false)
         .await
         .expect("create");
+    // Without this the commit's rights check refuses before the identity check.
+    db.set_resource_meta(&open_table(), &owned(USER))
+        .await
+        .expect("set meta");
     let info = db
         .tx_commit_as(USER, DB, "main", tx)
         .await

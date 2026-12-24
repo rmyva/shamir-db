@@ -15,6 +15,7 @@
 //! 6. `unresolved_native_artifacts()` returns the names of native catalogue
 //!    rows whose live artifact was NOT re-registered after a reopen.
 
+use crate::wait_released::wait_released;
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
 use shamir_db::engine::repo::RepoConfig;
 use shamir_db::engine::table::TableConfig;
@@ -346,26 +347,13 @@ async fn native_validator_with_stop_flag() {
 // Test 3: BOOT fail-closed — Native row tolerated, write fails closed
 // ========================================================================
 
-/// Open a Fjall-backed ShamirDb, tolerating lock-release delays.
+/// Reopens once the dropped instance has released its stores.
 #[cfg(feature = "fjall")]
 async fn init_fjall_retry(path: &std::path::Path) -> ShamirDb {
-    for _ in 0..50 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf())).await {
-            Ok(db) => return db,
-            Err(e)
-                if {
-                    let m = e.to_string();
-                    m.contains("Cannot acquire lock")
-                        || m.contains("already open")
-                        || m.contains("Locked")
-                } =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            Err(e) => panic!("unexpected reopen error: {e}"),
-        }
-    }
-    panic!("lock was not released within the retry window");
+    wait_released(path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf()))
+        .await
+        .expect("reopen the system store")
 }
 
 #[cfg(feature = "fjall")]

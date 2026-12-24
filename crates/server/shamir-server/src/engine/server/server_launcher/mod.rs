@@ -12,6 +12,8 @@ mod accept_loops;
 mod audit;
 #[path = "support/audit_teardown.rs"]
 pub(crate) mod audit_teardown;
+#[path = "support/boot/data_dir.rs"]
+mod data_dir;
 #[path = "support/boot/durable_stores.rs"]
 mod durable_stores;
 #[path = "support/boot/export_boot.rs"]

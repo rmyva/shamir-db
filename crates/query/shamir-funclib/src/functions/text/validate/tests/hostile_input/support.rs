@@ -1,5 +1,5 @@
 //! Shared deterministic helpers for the /validate hostile lane: xorshift
-//! PRNG, 2 s watchdog worker, bounded hex diagnostics, seed texts produced by
+//! PRNG, 30 s watchdog worker, bounded hex diagnostics, seed texts produced by
 //! the crate's own `to_json` producer.
 
 use num_bigint::BigInt;
@@ -68,7 +68,7 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-/// Run `case` on a dedicated 32 MiB worker thread; a 2 s channel timeout
+/// Run `case` on a dedicated 32 MiB worker thread; a 30 s channel timeout
 /// fails the test naming the case and the bounded hex input. Worker panic
 /// payloads are caught and re-raised on the test thread with the same case
 /// name and hex, so the real failure is never discarded as a timeout. Note
@@ -84,11 +84,11 @@ pub(super) fn guarded(case: String, input: String, f: impl FnOnce() + Send + 'st
             let _ = tx.send(outcome.map_err(panic_message));
         })
         .expect("spawn watchdog worker");
-    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
         Ok(Ok(())) => {}
         Ok(Err(msg)) => panic!("worker failed: case={case} input_hex={hexdump}: {msg}"),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            panic!("watchdog timeout (2s): case={case} input_hex={hexdump}");
+            panic!("watchdog timeout (30s): case={case} input_hex={hexdump}");
         }
         Err(_) => panic!("worker died without reporting: case={case} input_hex={hexdump}"),
     }

@@ -127,16 +127,15 @@ async fn boot(cursors: CursorLimitsConfig) -> (ServerHandle, Client, TempDir) {
 /// Connect an additional client (a second session) against an
 /// already-booted server.
 async fn connect_client(addr: std::net::SocketAddr, password: &[u8]) -> Client {
-    Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: "admin".into(),
-        password: Zeroizing::new(password.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            "admin".into(),
+            Zeroizing::new(password.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect")

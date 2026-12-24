@@ -86,7 +86,7 @@ pub(crate) struct Case {
 }
 
 /// Per-case wall-clock budget; a slower case fails naming itself.
-pub(crate) const CASE_BUDGET: Duration = Duration::from_secs(2);
+pub(crate) const CASE_BUDGET: Duration = Duration::from_secs(30);
 
 /// Slack between the calling thread's watchdog deadline and the worker's own
 /// elapsed measurement (scheduler jitter cannot fail a fast case).

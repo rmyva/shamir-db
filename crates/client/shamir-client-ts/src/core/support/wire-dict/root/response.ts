@@ -14,14 +14,13 @@ import {
   payloadReadersFromTables,
 } from './payload.js';
 import { SLICE_CODEC } from './nested.js';
-import { SLICE_DEPTH_BUDGET } from '../primitives/reader.js';
+import { SLICE_DEPTH_BUDGET, StrictReader } from '../primitives/reader.js';
 import { WireStrictError } from '../primitives/errors.js';
 import {
   namesAnOperation,
   WIRE_FAULT_CODE_LABELS as FAULT_CODE_LABELS,
   wireFaultCodeFromLabel,
 } from '../primitives/fault-codes.js';
-import type { StrictReader } from '../primitives/reader.js';
 import type { WireWriter } from '../primitives/writer.js';
 
 // ---------------------------------------------------------------------------
@@ -75,9 +74,9 @@ function faultSmall(value: number | bigint): number {
   return code;
 }
 
-function readFaultCode(reader: StrictReader): string {
+function readFaultCode(reader: StrictReader, future: boolean): string {
   const code = faultSmall(readFaultUnsigned(reader, 'WireFault code'));
-  const label = FAULT_CODE_LABELS[code];
+  const label = FAULT_CODE_LABELS[code] ?? (future ? `unknown_fault(${code})` : undefined);
   if (label === undefined) decodeFail('unknown fault code');
   return label;
 }
@@ -93,7 +92,7 @@ type FaultValue = Record<string, unknown>;
 
 /** The member loop shared by the top-level and leaf fault readers; `leaf`
  * forbids member 10 exactly like Rust's `LeafFault` visitor. */
-function readFaultMembers(reader: StrictReader, leaf: boolean): FaultValue {
+function readFaultMembers(reader: StrictReader, leaf: boolean, future = false): FaultValue {
   let count: number;
   try {
     count = reader.readStructHeader();
@@ -114,9 +113,15 @@ function readFaultMembers(reader: StrictReader, leaf: boolean): FaultValue {
     if (index === 1) decodeFail('WireFault member 1 is forbidden');
     if (index === 10 && leaf) decodeFail('nested WireFault member 10 is forbidden');
     const slot = FAULT_MEMBER_SLOTS[index];
+    const code = members.get(0) as string | undefined;
+    // Of an unknown code no member is read: its meaning may differ.
+    if (future && (slot === undefined || (index !== 0 && code?.startsWith('unknown_fault(')))) {
+      reader.skipValue();
+      continue;
+    }
     if (slot === undefined) decodeFail('unknown WireFault member');
     if (slot === 'code') {
-      members.set(0, readFaultCode(reader));
+      members.set(0, readFaultCode(reader, future));
     } else if (slot === 'path' || slot === 'op_trace') {
       const length = reader.readArrayHeader();
       if (slot === 'path' && length === 0) decodeFail('fault path must not be empty');
@@ -129,8 +134,10 @@ function readFaultMembers(reader: StrictReader, leaf: boolean): FaultValue {
       const length = reader.readArrayHeader();
       if (length === 0 || length > MAX_LEAF_FAULTS) decodeFail('invalid leaf fault count');
       const leaves: FaultValue[] = [];
-      for (let s = 0; s < length; s += 1) leaves.push(readFaultMembers(reader, true));
-      members.set(10, leaves);
+      for (let s = 0; s < length; s += 1) leaves.push(readFaultMembers(reader, true, future));
+      // A leaf of an unregistered code is left out.
+      const known = leaves.filter((item) => !(item['code'] as string).startsWith('unknown_fault('));
+      if (known.length > 0) members.set(10, known);
     } else {
       members.set(index, readFaultUnsigned(reader, `WireFault ${slot}`));
     }
@@ -366,4 +373,22 @@ export function encodeDbResponse(value: DbResponseValue): Uint8Array {
 
 export function decodeDbResponse(bytes: Uint8Array): DbResponseValue {
   return decodeRootValue('DbResponse', TABLE, PAYLOAD_READERS, 'kind', bytes) as DbResponseValue;
+}
+
+/**
+ * The error reply of a newer server, read after `decodeDbResponse` refused it:
+ * unknown members are dropped and an unregistered code becomes
+ * `unknown_fault(N)`. `undefined` for anything that is not an error reply.
+ */
+export function decodeFutureFault(bytes: Uint8Array): DbResponseValue | undefined {
+  try {
+    const reader = new StrictReader(bytes);
+    if (reader.readStructHeader() !== 1) return undefined;
+    if (Number(reader.readIdentifier('reply')) !== TABLE['error']!.id) return undefined;
+    const fault = readFaultMembers(reader, false, true);
+    reader.finish();
+    return { kind: 'error', ...fault };
+  } catch {
+    return undefined;
+  }
 }

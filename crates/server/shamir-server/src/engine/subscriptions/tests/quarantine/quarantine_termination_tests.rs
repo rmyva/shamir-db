@@ -38,6 +38,10 @@ use tokio::sync::mpsc;
 
 use super::super::super::bridge::bridge_task;
 use super::super::super::registry::SubscriptionRegistry;
+use crate::subscriptions::cache::journal_page_cache::journal_pages;
+use crate::subscriptions::core::dictionary_watch::DictionaryWatch;
+use crate::subscriptions::db_journal_source::DbJournalSource;
+use crate::subscriptions::journal_source::JournalSource;
 
 /// In-memory `ShamirDb` with db "app" and repo "main" (one "items" table) —
 /// same fixture style as `bridge_snapshot_cut_tests.rs::database`.
@@ -322,4 +326,99 @@ async fn live_bridge_terminates_on_quarantine_and_stops_delivery() {
         .expect("bridge must exit after quarantine")
         .expect("bridge task must not panic");
     assert_eq!(registry.count(), 0, "bridge slot must be released");
+}
+
+/// `app/main` with `users` open to all and `secrets` closed to others.
+async fn two_table_database() -> Arc<ShamirDb> {
+    let db = Arc::new(ShamirDb::init_memory().await.expect("init shamir"));
+    let owner = Actor::User(principal64([0xAB; 16]));
+    db.create_db_as("app", owner.clone())
+        .await
+        .expect("create_db");
+    let cfg = RepoConfig::new("main", BoxRepoFactory::in_memory())
+        .add_table(TableConfig::new("users"))
+        .add_table(TableConfig::new("secrets"));
+    db.add_repo_as("app", cfg, owner).await.expect("add repo");
+    for path in [
+        ResourcePath::database("app"),
+        ResourcePath::store("app", "main"),
+        ResourcePath::table("app", "main", "users"),
+    ] {
+        db.set_resource_meta(&path, &ResourceMeta::open())
+            .await
+            .unwrap();
+    }
+    db
+}
+
+async fn next_frame(frames: &mut mpsc::Receiver<SubscriptionPush>) -> SubscriptionPush {
+    tokio::time::timeout(std::time::Duration::from_secs(60), frames.recv())
+        .await
+        .expect("a frame must arrive")
+        .expect("sender alive")
+}
+
+/// Subscriptions share the journal page, never each other's rows, and the
+/// page held does not answer for a quarantined repository.
+#[tokio::test]
+async fn a_shared_journal_page_keeps_rights_and_quarantine() {
+    let db = two_table_database().await;
+    let registry = Arc::new(SubscriptionRegistry::new());
+    let mut streams = Vec::new();
+    for (sub_id, actor, tables) in [
+        (7, Actor::System, vec!["users", "secrets"]),
+        (8, Actor::User(9), vec!["users"]),
+    ] {
+        registry.try_reserve().unwrap();
+        registry.reserve_pending(sub_id);
+        let (sink, mut frames) = mpsc::channel(32);
+        let sources = tables
+            .into_iter()
+            .map(|table| SourceBuilder::table(table).build())
+            .collect();
+        let task = tokio::spawn(bridge_task(
+            sub_id,
+            db.clone(),
+            "app".to_owned(),
+            sources,
+            DeliverMode::Records,
+            actor,
+            Arc::new(Sink(sink)),
+            None,
+            true,
+            BatchLimits::default(),
+            registry.clone(),
+        ));
+        assert_eq!(next_frame(&mut frames).await.kind, PushKind::Ready);
+        streams.push((frames, task));
+    }
+
+    let first = write_row(&db, "main", "users", "first").await;
+    let secret = write_row(&db, "main", "secrets", "hidden").await;
+    let second = write_row(&db, "main", "users", "second").await;
+
+    for expected in [&first, &secret, &second] {
+        assert_eq!(&row_id(&next_frame(&mut streams[0].0).await), expected);
+    }
+    for expected in [&first, &second] {
+        assert_eq!(&row_id(&next_frame(&mut streams[1].0).await), expected);
+    }
+    for (_, task) in &streams {
+        task.abort();
+    }
+
+    let watch = DictionaryWatch::default();
+    let source = DbJournalSource {
+        db: &db,
+        name: "app",
+        watch: &watch,
+    };
+    source.read("main", 1).await.expect("healthy read");
+    assert!(journal_pages().retained_bytes() > 0, "the page is held");
+
+    quarantine(&db).await;
+    assert!(
+        source.read("main", 1).await.is_err(),
+        "a held page must not stand in for the refusal"
+    );
 }

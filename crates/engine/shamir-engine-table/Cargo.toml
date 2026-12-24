@@ -32,7 +32,6 @@ shamir-storage = { path = "../../storage/shamir-storage", default-features = fal
 shamir-tunables = { path = "../../foundation/shamir-tunables" }
 shamir-tx = { path = "../../storage/shamir-tx" }
 shamir-types = { path = "../../foundation/shamir-types" }
-shamir-wal = { path = "../../storage/shamir-wal" }
 shamir-wasm-host = { path = "../../wasm/shamir-wasm-host" }
 smallvec = { version = "1.11", features = ["serde"] }
 tokio = { version = "1.49.0", features = ["full"] }

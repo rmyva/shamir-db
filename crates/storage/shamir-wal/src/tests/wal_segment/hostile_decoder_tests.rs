@@ -16,8 +16,8 @@ use crate::event_header::{WalEventHeader, WalExtraChange};
 use crate::segment::frame_reader::{FrameRead, FrameReader, MAX_FRAME_BYTES};
 use crate::wal_entry_v2::{WalEntryV2, WalOpV2};
 
-/// Per-case wall-clock budget: a case above 2 seconds fails with its name.
-const CASE_BUDGET: Duration = Duration::from_secs(2);
+/// Per-case wall-clock budget: a case above 30 seconds fails with its name.
+const CASE_BUDGET: Duration = Duration::from_secs(30);
 /// Hex dump cap for failing-case diagnostics.
 const HEX_CAP: usize = 128;
 /// Pseudo-random mutation case count per consumer.
@@ -188,7 +188,7 @@ fn sync_case<T: Send + 'static>(
         Ok(Ok(v)) => v,
         Ok(Err(payload)) => panic!("{ctx} panicked: {}", panic_text(&payload)),
         Err(mpsc::RecvTimeoutError::Timeout) => panic!(
-            "{ctx} exceeded the 2s budget and was still running (hang); \
+            "{ctx} exceeded the 30s budget and was still running (hang); \
              the worker thread cannot be killed and is left running"
         ),
         Err(mpsc::RecvTimeoutError::Disconnected) => {

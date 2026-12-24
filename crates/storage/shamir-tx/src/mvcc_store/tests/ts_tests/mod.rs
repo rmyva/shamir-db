@@ -1,3 +1,4 @@
+pub mod commit_time_tests;
 pub mod ts_atomicity_tests;
 pub mod ts_index_tests;
 pub mod version_tests;

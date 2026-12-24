@@ -78,7 +78,7 @@ pub fn validate_aggregate_select(select: &Select) -> shamir_storage::error::DbRe
                 // min/max of its distinct subset). Allow silently.
             }
             // #1024: `SelectItem::Expression` in an aggregate context is no
-            // longer rejected — `build_aggregate_object` now evaluates it via
+            // longer rejected — the group state now evaluates it via
             // the same `func_slots`/`resolve_filter_query` pipeline
             // `SelectItem::Function` uses (translated through
             // `SelectExpr::to_filter_value`), same as the plain-projection

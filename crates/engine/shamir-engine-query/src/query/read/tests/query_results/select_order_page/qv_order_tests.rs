@@ -341,9 +341,7 @@ fn order_by_qv_dec_numeric() {
 }
 
 #[test]
-fn order_by_qv_bin_is_unsortable() {
-    // Bin maps to Array in canonical key → SortKey::Other (unsortable).
-    // Both values keep insertion order (stable sort).
+fn order_by_qv_bin_orders_by_bytes() {
     let mut qvs = vec![
         qv_map(&[
             ("b", QueryValue::Bin(vec![3, 2, 1])),
@@ -359,9 +357,8 @@ fn order_by_qv_bin_is_unsortable() {
     let order = order_asc(&interner, "b");
     apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
 
-    // Insertion order preserved (both are "Other")
-    assert_eq!(qvs[0]["n"], QueryValue::Int(2));
-    assert_eq!(qvs[1]["n"], QueryValue::Int(1));
+    assert_eq!(qvs[0]["n"], QueryValue::Int(1));
+    assert_eq!(qvs[1]["n"], QueryValue::Int(2));
 }
 
 #[test]
@@ -528,4 +525,42 @@ fn order_by_qv_bool_asc_desc() {
     apply_order_by_qv(&mut qvs, &order, &interner, &empty_slot_keys());
     assert_eq!(qvs[0]["b"], QueryValue::Bool(true));
     assert_eq!(qvs[1]["b"], QueryValue::Bool(false));
+}
+
+/// `1 < 2` while both used to equal `"a"`: an order `sort_by` may panic on,
+/// and one that depended on the order of the input.
+#[test]
+fn order_by_qv_is_total_over_mixed_kinds() {
+    let values = [
+        QueryValue::Bool(true),
+        QueryValue::Int(1),
+        QueryValue::F64(f64::NAN),
+        QueryValue::F64(0.1),
+        QueryValue::Dec("0.1".parse().unwrap()),
+        QueryValue::Int(2),
+        QueryValue::Str("a".into()),
+        QueryValue::Str("b".into()),
+        QueryValue::Bin(vec![0]),
+    ];
+    // Ascending: the decimal 0.1 is below the float nearest to it.
+    let expected = [0, 4, 3, 1, 5, 2, 6, 7, 8];
+    let interner = Interner::default();
+    let order = order_asc(&interner, "v");
+    for shift in 0..values.len() {
+        for reverse in [false, true] {
+            let mut ids: Vec<usize> = (0..values.len()).collect();
+            ids.rotate_left(shift);
+            if reverse {
+                ids.reverse();
+            }
+            let mut rows: Vec<QueryValue> = ids
+                .iter()
+                .map(|&at| qv_map(&[("v", values[at].clone()), ("n", QueryValue::Int(at as i64))]))
+                .collect();
+            apply_order_by_qv(&mut rows, &order, &interner, &empty_slot_keys());
+            let got: Vec<QueryValue> = rows.iter().map(|row| row["n"].clone()).collect();
+            let want: Vec<QueryValue> = expected.iter().map(|&n| QueryValue::Int(n)).collect();
+            assert_eq!(got, want, "shift {shift}, reverse {reverse}");
+        }
+    }
 }

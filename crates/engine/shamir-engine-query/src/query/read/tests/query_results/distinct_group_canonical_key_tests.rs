@@ -8,6 +8,9 @@ use bytes::Bytes;
 use num_bigint::BigInt;
 use rust_decimal::Decimal;
 
+use shamir_types::record_view::{scalar_ref_numeric_eq, ScalarRef};
+use shamir_types::types::common::new_set;
+
 use super::select_order_page::helpers::{intern, to_bytes_records};
 
 /// Numeric GROUP BY over the single field `v` (source path [v_id]).
@@ -35,6 +38,7 @@ fn select_v_count(v_id: u64) -> Select {
         distinct: false,
     }
 }
+use crate::query::filter::compare_values;
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::read::aggregation::accumulator::{group_key_item_complex, GroupKeyItem};
 use crate::query::read::*;
@@ -283,4 +287,61 @@ fn rv_funclib_5fa455f7_distinct_nested_nan_per_occurrence() {
     // Sanity: identical non-NaN containers still dedup.
     let out = apply_distinct_qv(vec![mk(1.0), mk(1.0)]);
     assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn group_key_ignores_map_key_order_and_keeps_bytes_apart() {
+    let interner = Interner::default();
+    let a = intern(&interner, "a");
+    let b = intern(&interner, "b");
+    let key = |value: InnerValue| group_key_item_complex(&value, &interner, None);
+    let map = |entries: [(u64, i64); 2]| {
+        let mut map = new_map();
+        for (k, v) in entries {
+            map.insert(InternerKey::new(k), InnerValue::Int(v));
+        }
+        InnerValue::Map(map)
+    };
+    assert_eq!(key(map([(a, 1), (b, 2)])), key(map([(b, 2), (a, 1)])));
+
+    let list = InnerValue::List(vec![InnerValue::Int(1), InnerValue::Int(2)]);
+    let bytes = InnerValue::Bin(vec![1, 2]);
+    let nested = InnerValue::List(vec![bytes]);
+    assert_ne!(key(nested), key(InnerValue::List(vec![list])));
+}
+
+/// A set is its members: the order they were put in is not part of it, and a
+/// list of the same values is another value.
+#[test]
+fn distinct_compares_sets_by_members() {
+    let set = |members: [i64; 3]| {
+        let mut set = new_set();
+        set.extend(members.map(QueryValue::Int));
+        QueryValue::Set(set)
+    };
+    let list = QueryValue::List([1, 2, 3].map(QueryValue::Int).to_vec());
+
+    let kept = apply_distinct_qv(vec![set([1, 2, 3]), set([3, 1, 2]), set([1, 2, 4]), list]);
+
+    assert_eq!(kept.len(), 3, "{kept:?}");
+}
+
+/// `_` is no part of a number, though `BigInt` and `Decimal` skip it.
+#[test]
+fn text_with_underscores_is_not_a_number() {
+    let big = InnerValue::Big(BigInt::from(1000));
+    for (text, compares) in [("1000", true), ("1_000", false)] {
+        let stored = InnerValue::Str(text.to_string());
+        assert_eq!(compare_values(&big, &stored).is_some(), compares, "{text}");
+        for typed in [
+            QueryValue::Big(BigInt::from(1000)),
+            QueryValue::Dec(Decimal::from(1000)),
+        ] {
+            assert_eq!(
+                scalar_ref_numeric_eq(ScalarRef::Str(text), &typed),
+                compares,
+                "{text} against {typed:?}"
+            );
+        }
+    }
 }

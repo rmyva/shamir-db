@@ -8,6 +8,7 @@ use crate::repo_tx_gate::{
 use crate::types::{IsolationLevel, TxId};
 use crate::IndexWriteOp;
 use bytes::Bytes;
+use futures::FutureExt;
 use shamir_collections::{TFxMap, TFxSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -768,4 +769,15 @@ async fn rv_repo_tx_gate_3095c5c9_snapshot_min_index_handoff_is_atomic() {
     assert_eq!(gate.min_alive(), 9);
     drop(reopened);
     assert!(!gate.snapshot_min_index_contains(9));
+}
+
+#[test]
+fn dropped_version_guard_leaves_a_permit_for_the_drain() {
+    let gate = RepoTxGate::fresh();
+    let signal = gate.drain_work();
+    let mut guard = gate.assign_next_version_guarded();
+    guard.wal_accepted();
+    drop(guard);
+    // Nobody was parked at the drop: the signal must still be there.
+    assert!(signal.notified().now_or_never().is_some());
 }

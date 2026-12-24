@@ -72,6 +72,16 @@ pub fn resolve(
             );
         }
     }
+    // Last, so that the rebuilds above cannot drop them.
+    let age = over
+        .and_then(|o| o.changelog_retention_max_age_secs)
+        .map_or(server_default.changelog_retention_max_age_secs(), |v| {
+            v.get()
+        });
+    let bytes = over
+        .and_then(|o| o.changelog_retention_max_bytes)
+        .map_or(server_default.changelog_retention_max_bytes(), |v| v.get());
+    policy = policy.with_changelog_retention(age, bytes);
     let minimum = effective_segment_bytes
         .saturating_mul(MIN_RETENTION_SEGMENT_FACTOR)
         .max(1);

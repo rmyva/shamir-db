@@ -240,13 +240,15 @@ fn compile_non_pattern(filter: &Filter) -> Result<FilterNode, String> {
             return Err("vector similarity has no per-row form".to_string());
         }
 
-        // FTS brute-force fallback (when no FTS index exists).
+        // Row-by-row form; the table adds the index tokenizer.
         Filter::Fts {
             field, query, mode, ..
         } => FilterNode::FtsMatch {
             field_path: compile_source_keys(field)?,
+            query: query.clone(),
             query_tokens: query.split_whitespace().map(|w| w.to_lowercase()).collect(),
             mode_and: mode != "or",
+            indexed: None,
         },
 
         // Computed expression comparison.

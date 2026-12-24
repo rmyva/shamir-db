@@ -1,7 +1,4 @@
-//! Real factory reopen regressions. Paused time, no detached spawns. The
-//! one exception to "no sleeps" is the bounded reopen retry below, mirroring
-//! `tx/tests/recovery_tests.rs::reopen_disk_repo` (lazy Windows file-lock
-//! release after `drop`).
+//! Real factory reopen regressions. Paused time, no detached spawns.
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -63,34 +60,6 @@ async fn next_commit_is_servable(repo: &RepoInstance, h: u64) {
     assert_eq!(events[0].event.commit_version, v);
 }
 
-/// Bounded-retry reopen, mirroring `tx/tests/recovery_tests.rs::reopen_disk_repo`:
-/// after an instance that performed real commits and truncation is dropped,
-/// Windows releases the fjall file lock lazily, so the first reopen attempt
-/// can fail with `FjallError: Locked` even though every background task has
-/// exited (this same test's FIRST reopen, after three real commits, succeeds
-/// with a plain `open` — no production task leaks the instance).
-async fn open_retry(backing: &Path, name: &str) -> RepoInstance {
-    let mut last_err = None;
-    for _attempt in 0..10 {
-        match RepoInstance::from_factory(
-            name.into(),
-            BoxRepoFactory::fjall_raw(backing.to_path_buf()),
-            vec![TableConfig::new("items")],
-        )
-        .await
-        {
-            Ok(repo) => return repo,
-            Err(e) => {
-                last_err = Some(e);
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-    }
-    panic!("reopen of {name:?} failed after 10 retries: {:?}", last_err);
-}
-
-// Not `start_paused`: the reopen retry below needs REAL wall time for the
-// OS to release the fjall file lock (see `open_retry`).
 #[tokio::test]
 async fn reopened_checkpointed_truncated_history_allows_next_commit() {
     let DiskFixture {
@@ -110,7 +79,7 @@ async fn reopened_checkpointed_truncated_history_allows_next_commit() {
         .await
         .unwrap();
     repo.stop_journal_writer_for_test().await.unwrap();
-    drop(repo);
+    repo.close_for_reopen().await;
     let segments = SegmentSet::open(backing.with_file_name("data.shamirwal"), 1)
         .await
         .unwrap();
@@ -123,7 +92,7 @@ async fn reopened_checkpointed_truncated_history_allows_next_commit() {
         .unwrap();
     segments.sync().await.unwrap();
     drop(segments);
-    let repo = open_retry(&backing, "truncated").await;
+    let repo = open(&backing, "truncated").await;
     assert_eq!(repo.tx_gate().await.unwrap().durable_watermark(), 4);
     assert_eq!(repo.changefeed().await.unwrap().feed.clean_horizon(), 4);
     // Same history-flush + checkpoint + real segment-unlink boundary; no
@@ -134,8 +103,8 @@ async fn reopened_checkpointed_truncated_history_allows_next_commit() {
     assert!(wal.recover().await.unwrap().is_empty());
     drop(wal);
     repo.stop_journal_writer_for_test().await.unwrap();
-    drop(repo);
-    let reopened = open_retry(&backing, "truncated").await;
+    repo.close_for_reopen().await;
+    let reopened = open(&backing, "truncated").await;
     assert_eq!(reopened.wal_group().await.unwrap().recoverable_through(), 4);
     next_commit_is_servable(&reopened, 4).await;
     reopened.stop_journal_writer_for_test().await.unwrap();
@@ -159,7 +128,7 @@ async fn reopened_sparse_wal_settles_historical_abort_hole() {
     assert_eq!(helpers::recovered_horizon(&repo).await, 2);
     drop(gate);
     repo.stop_journal_writer_for_test().await.unwrap();
-    drop(repo);
+    repo.close_for_reopen().await;
     let reopened = open(&backing, "abort-hole").await;
     assert_eq!(reopened.wal_group().await.unwrap().recoverable_through(), 2);
     assert_eq!(
@@ -204,7 +173,7 @@ async fn reopened_all_aborted_wal_less_checkpoint_allows_next_commit() {
     drop(feed);
     drop(gate);
     repo.stop_journal_writer_for_test().await.unwrap();
-    drop(repo);
+    repo.close_for_reopen().await;
     let reopened = open(&backing, "all-aborted").await;
     assert!(reopened
         .repo_wal()
@@ -235,7 +204,7 @@ async fn live_first_touch_does_not_certify_replayed_page_cache() {
         backing,
     } = helpers::disk_repo("uncertified-touch").await;
     repo.stop_journal_writer_for_test().await.unwrap();
-    drop(repo);
+    repo.close_for_reopen().await;
     let segments = SegmentSet::open(backing.with_file_name("data.shamirwal"), u64::MAX)
         .await
         .unwrap();
@@ -279,7 +248,7 @@ async fn power_loss_real_reopen_bounds_survivors_and_next_synced_commit() {
         _dir,
         backing,
     } = fx;
-    drop(repo);
+    repo.close_for_reopen().await;
     // Append directly through the real segment writer, without a timer which
     // could fsync the deliberately unsynced tail while paused time auto-runs.
     let segments = SegmentSet::open(backing.with_file_name("data.shamirwal"), u64::MAX)
@@ -372,7 +341,7 @@ async fn arm_serve_and_lose_speculative_tail(
         _dir,
         backing,
     } = fx;
-    drop(repo);
+    repo.close_for_reopen().await;
     // Lose ONLY the unsynced WAL bytes: the journal/history stores keep the
     // speculative events — the epoch bump, not byte loss, forces the reseed.
     std::fs::OpenOptions::new()

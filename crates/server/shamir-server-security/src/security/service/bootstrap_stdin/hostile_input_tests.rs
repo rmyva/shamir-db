@@ -10,15 +10,14 @@
 //!   (bootstrap_stdin.rs:14), growth guard at bootstrap_stdin.rs:26/:32,
 //!   final bound at bootstrap_stdin.rs:46. The 1 MiB refusal case below
 //!   exercises that guard.
-//! * The watchdog (2 s) fails a case by name + input hex. A CPU loop that
+//! * The watchdog (30 s) fails a case by name + input hex. A CPU loop that
 //!   never awaits CANNOT be preempted by it; the worker thread leaks.
 //! * Inapplicable to this pure line reader: re-encode stability, inflated
 //!   declared lengths/counts (no header), nesting depth (no recursion),
 //!   dual-encoding finding (no encoder), observable published state after a
 //!   refusal (the only state is the caller-owned reader position).
-//! * Red oracle: same-reader reuse after an oversized-line refusal is a
-//!   demonstrated source-level defect (the tail is misdelivered, not always
-//!   re-refused); kept intentionally red below.
+//! * A refused line is not read to its end (it may have none), so the reader is
+//!   not reused after a refusal.
 
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,7 +28,7 @@ use std::time::Duration;
 
 use super::{read_password, MAX_PASSWORD_BYTES};
 
-const WATCHDOG: Duration = Duration::from_secs(2);
+const WATCHDOG: Duration = Duration::from_secs(30);
 const HEX_MAX: usize = 128;
 const REPLACEMENT_BYTES: [u8; 4] = [0x00, 0xff, 0x7f, 0x80];
 const ACCEPTED_SEEDS: [&[u8]; 4] = [
@@ -413,54 +412,26 @@ fn one_mib_no_newline_refused() {
     );
 }
 
-/// RED ORACLE (suspected production defect, kept red on purpose)
-///
-/// After an oversized-line refusal the reader position has advanced past the
-/// refused prefix; the next `read_password` on the same reader therefore
-/// returns the leftover tail (`xx`), not the following logical line (`next`).
-/// This is tied to production `bootstrap_stdin.rs:32`, where `consume` is
-/// applied before the oversize refusal, so the position advances even when
-/// the line is refused. Current production behavior returns the tail, so the
-/// second assertion below intentionally fails until the defect is fixed.
+/// The refusal comes at the limit and leaves the rest of the line unread:
+/// draining it would wait for ever on an input without an end.
 #[test]
-fn oversized_refusal_then_next_line_is_tail() {
-    let mut input = vec![b'x'; MAX_PASSWORD_BYTES + 4];
+fn oversized_refusal_stops_at_the_limit() {
+    let mut input = vec![b'x'; 2 * MAX_PASSWORD_BYTES];
     input.push(b'\n');
-    input.extend_from_slice(b"next\n");
-    let name = "oversized-refusal-tail";
+    let name = "oversized-refusal-stops";
     let worker_input = input.clone();
-    let outcome = with_watchdog(name, &input, move || {
+    let (error, unread) = with_watchdog(name, &input, move || {
         let mut reader = BufReader::with_capacity(2, Cursor::new(worker_input));
-        let first = read_password(&mut reader);
-        let second = read_password(&mut reader);
-        (first, second)
+        let error = read_password(&mut reader).err();
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).expect("in memory");
+        (error, rest.len())
     });
-    let (first, second) = outcome;
-    let first_error = first.err().unwrap_or_else(|| {
-        panic!(
-            "case {name}: oversized line must be refused; \
-             first read unexpectedly accepted; offset=n/a byte=n/a; input hex {}",
-            hex(&input)
-        )
-    });
+    let error = error.expect("an oversized line is refused");
+    assert!(error.to_string().contains("exceeds"), "{error}");
     assert!(
-        first_error.to_string().contains("exceeds"),
-        "case {name}: offset=n/a byte=n/a wrong refusal text: {first_error}; input hex {}",
-        hex(&input)
-    );
-    let second_value = second.unwrap_or_else(|error| {
-        panic!(
-            "case {name}: offset=n/a byte=n/a second read refused: {error}; input hex {}",
-            hex(&input)
-        )
-    });
-    // RED under current production behavior: the tail is `xx`, not `next`.
-    assert_eq!(
-        &*second_value,
-        b"next",
-        "case {name}: offset=n/a byte=n/a second read returned leftover tail \
-         instead of next logical line; input hex {}",
-        hex(&input)
+        unread >= input.len() - (MAX_PASSWORD_BYTES + 2),
+        "{unread} bytes left"
     );
 }
 

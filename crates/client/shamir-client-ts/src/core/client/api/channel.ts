@@ -166,8 +166,8 @@ export class RequestChannel {
     if (signal?.aborted) return Promise.reject(new ShamirAbortError(signal.reason, false));
     const repeatable = isRepeatable(req as Record<string, unknown>);
     const call: Call = { signal, sent: false };
-    return abortable(call, repeatable, this.numeric.send(req, (r, absent) =>
-      this.roundtrip(r, absent, repeatable, call, expectedResponse)));
+    return abortable(call, repeatable, this.numeric.send(req, (r, absent, ready) =>
+      this.roundtrip(r, absent, repeatable, call, expectedResponse, ready)));
   }
 
   /**
@@ -175,16 +175,16 @@ export class RequestChannel {
    * dictionaries: names go out as ids, the reply comes back named.
    */
   carry(req: object, transport: (body: Uint8Array) => Promise<Uint8Array>): Promise<Reply> {
-    return this.numeric.send(req, async (r, absent) => {
+    return this.numeric.send(req, async (r, absent, ready) => {
       // Results arrive by operation slot; these carry the aliases back.
       const expected = deriveGrantExpectations((r as { batch?: object }).batch ?? {});
-      return decodeDbReply(await transport(this.encode(r, absent)), expected);
+      return decodeDbReply(await transport(this.encode(r, absent, ready)), expected);
     });
   }
 
   /** Lowering attaches the `[repo, Inc]` scope table and turns field names into ids. */
-  private encode(req: object, absent: AbsentNames): Uint8Array {
-    return encodeDbRequest(lowerForWire(this.dictionaries, req, absent) as never);
+  private encode(req: object, absent: AbsentNames, ready?: { op: string }): Uint8Array {
+    return encodeDbRequest((ready ?? lowerForWire(this.dictionaries, req, absent)) as never);
   }
 
   private roundtrip(
@@ -193,6 +193,7 @@ export class RequestChannel {
     repeatable: boolean,
     call: Call,
     expectedResponse: ExpectedResponse | undefined,
+    ready?: { op: string },
   ): Promise<Reply> {
     if (this.terminalError !== undefined) return Promise.reject(this.terminalError);
     if (call.signal?.aborted) {
@@ -230,7 +231,7 @@ export class RequestChannel {
 
       let body: Uint8Array;
       try {
-        body = this.encode(req, absent);
+        body = this.encode(req, absent, ready);
       } catch (err) {
         this.takePending(rid);
         reject(err instanceof Error ? err : new Error(String(err)));

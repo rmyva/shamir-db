@@ -10,10 +10,7 @@ use shamir_query_types::filter::FilterValue;
 use shamir_query_types::read::{FieldId, FieldTarget, IdPath};
 use shamir_types::access::Actor;
 
-use crate::query::auth::SessionPermissions;
-use crate::query::batch::{
-    execute_batch_unchecked as execute_batch, execute_batch_with_permissions, BatchError,
-};
+use crate::query::batch::{execute_batch_unchecked as execute_batch, BatchError};
 
 use super::common::setup_metrics_resolver;
 use crate::query::batch::tests::executor::common::default_repo_scope;
@@ -194,7 +191,7 @@ async fn executions_errors_and_time_are_accounted_by_shape() {
 }
 
 #[tokio::test]
-async fn unknown_table_and_denied_read_never_create_shapes() {
+async fn unknown_table_never_creates_a_shape() {
     let resolver = setup_metrics_resolver().await;
     let wire_scope = default_repo_scope(&resolver.db).await;
     resolver.metrics.shape_stats().reset();
@@ -213,26 +210,6 @@ async fn unknown_table_and_denied_read_never_create_shapes() {
         None,
         None,
         Actor::System,
-        "test",
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(error, BatchError::QueryError { .. }));
-    assert_eq!(resolver.metrics.shape_stats().tracked(), 0);
-    assert!(resolver.metrics.shape_stats().snapshot().rows.is_empty());
-
-    let permissions = SessionPermissions::build(&[]);
-    let mut denied = Batch::new();
-    denied.id(2);
-    denied.try_query("users", Query::from("users")).unwrap();
-    let error = execute_batch_with_permissions(
-        &{
-            denied.scopes([wire_scope.clone()]);
-            denied.build()
-        },
-        &resolver,
-        None,
-        &permissions,
         "test",
     )
     .await

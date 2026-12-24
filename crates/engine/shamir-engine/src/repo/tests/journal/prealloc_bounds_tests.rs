@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use shamir_storage::storage_in_memory::InMemoryStore;
+use shamir_tx::changefeed::version_key;
 use shamir_tx::ChangelogStore;
 
 use crate::repo::changelog_store::StoreChangelog;
@@ -45,8 +46,9 @@ async fn journal_byte_budget_returns_a_resumable_prefix() {
 #[tokio::test]
 async fn oversized_first_event_is_an_error_not_a_successful_empty_page() {
     let journal = StoreChangelog::new(Arc::new(InMemoryStore::new()));
+    // Only an eight-byte version key is an event.
     journal
-        .put(Bytes::new(), Bytes::from(vec![0; 16 * 1024 * 1024 + 1]))
+        .put(version_key(1), Bytes::from(vec![0; 16 * 1024 * 1024 + 1]))
         .await
         .unwrap();
     let error = journal.range_from(Bytes::new(), 1).await.unwrap_err();

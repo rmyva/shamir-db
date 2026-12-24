@@ -57,6 +57,7 @@ class Page:
         }
         self.password = None
         self.daemon = None
+        self.exit_code = None
         self.watch = None
         self.commands = 0
         self.checked = 0
@@ -79,8 +80,10 @@ class Page:
             fail("the start command no longer names a password")
         self.password = found.group(1) + "\n"
         self.log = open(self.work / "server.log", "w+")
+        # The stop signals the whole group: bash ignores it and ends with the
+        # server's status; the server installs its own handler.
         self.daemon = subprocess.Popen(
-            ["bash", "-c", script], cwd=self.work, env=self.env,
+            ["bash", "-c", "trap '' TERM\n" + script], cwd=self.work, env=self.env,
             stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
         )
 
@@ -189,6 +192,7 @@ class Page:
                 self.daemon.wait(timeout=COMMAND_SECONDS)
             except subprocess.TimeoutExpired:
                 os.killpg(self.daemon.pid, signal.SIGKILL)
+        self.exit_code = self.daemon.wait()
         self.log.seek(0)
         print("--- server log\n" + self.log.read(), flush=True)
 
@@ -211,6 +215,8 @@ def main():
         page.stop()
         shutil.rmtree(DATA_DIR, ignore_errors=True)
         shutil.rmtree(work, ignore_errors=True)
+    if page.exit_code != 0:
+        fail(f"the server stopped with {page.exit_code} instead of 0")
     if page.checked == 0:
         fail("the page names no expected result")
     print(f"quick start: {page.commands} commands, {page.checked} results checked")

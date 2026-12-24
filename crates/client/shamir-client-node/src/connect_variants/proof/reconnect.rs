@@ -122,12 +122,12 @@ fn to_host(
         host: Some((opts.host, port)),
         budget: handshake_budget(millis(opts.handshake_timeout_ms)),
         request_timeout,
-        dial: dial(core::ReconnectOptions {
-            addr: unresolved_addr(),
-            server_name: opts.server_name,
-            connect_timeout: millis(opts.connect_timeout_ms),
-            handshake_timeout: Some(Duration::ZERO),
-            request_timeout,
+        dial: dial({
+            let mut new_options = core::ReconnectOptions::new(unresolved_addr(), opts.server_name);
+            new_options.connect_timeout = millis(opts.connect_timeout_ms);
+            new_options.handshake_timeout = Some(Duration::ZERO);
+            new_options.request_timeout = request_timeout;
+            new_options
         }),
     })
 }
@@ -201,11 +201,12 @@ pub(crate) fn reconnect_local<'env>(
         host: None,
         budget: None,
         request_timeout,
-        dial: Dial::Local(core::ReconnectLocalOptions {
-            addr: opts.addr,
-            connect_timeout: millis(opts.connect_timeout_ms),
-            handshake_timeout: millis(opts.handshake_timeout_ms),
-            request_timeout,
+        dial: Dial::Local({
+            let mut new_options = core::ReconnectLocalOptions::new(opts.addr);
+            new_options.connect_timeout = millis(opts.connect_timeout_ms);
+            new_options.handshake_timeout = millis(opts.handshake_timeout_ms);
+            new_options.request_timeout = request_timeout;
+            new_options
         }),
     };
     spawn(env, source, plan)

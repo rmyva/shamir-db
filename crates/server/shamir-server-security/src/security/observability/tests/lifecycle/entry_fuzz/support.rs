@@ -70,7 +70,6 @@ pub(crate) async fn spawn_server() -> (TempDir, ObservabilityHandle, ByteBudget)
         "127.0.0.1:0".parse().expect("addr"),
         ObservabilityState::new(),
         false,
-        None,
         Some(budget.clone()),
         Some(Arc::new(db)),
         false,

@@ -29,7 +29,7 @@ const HUMAN_VALUE_MAX_CHARS: usize = 200;
 const HUMAN_LABEL_MAX_CHARS: usize = 32;
 
 /// JSON Lines v1 envelope. `data` is always present (`null` on error);
-/// `code`/`message` appear on error records only. `node` carries the
+/// `code`/`message`/`retryable` appear on error records only. `node` carries the
 /// OBSERVED role and node id only for the P1 status view (`Status` op:
 /// `status` and `version show`); it stays `null` everywhere else — the
 /// shell cannot invent an identity it never observed (§5/§6).
@@ -45,6 +45,8 @@ struct Envelope<'a> {
     code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retryable: Option<bool>,
 }
 
 /// Emits the single output record of one command and returns the exit code.
@@ -71,6 +73,7 @@ pub(in crate::shell) fn emit(
                 data,
                 code: None,
                 message: None,
+                retryable: None,
             },
             Err(err) => Envelope {
                 version: 1,
@@ -81,6 +84,7 @@ pub(in crate::shell) fn emit(
                 data: &Json::Null,
                 code: Some(err.code()),
                 message: Some(err.message()),
+                retryable: Some(err.retryable()),
             },
         };
         // A successful serialization returns 0 even when `result` is an
@@ -271,9 +275,11 @@ fn write_human_result(stderr: &mut dyn Write, command: &str, data: &Json) {
 /// argv, or peer-supplied strings.
 fn write_human_error(stderr: &mut dyn Write, err: &ShellError) {
     let body = format!(
-        "{:<width$}  {}\n{:<width$}  {}\n",
+        "{:<width$}  {}\n{:<width$}  {}\n{:<width$}  {}\n",
         "code",
         err.code(),
+        "retryable",
+        if err.retryable() { "yes" } else { "no" },
         "message",
         err.message(),
         width = 9

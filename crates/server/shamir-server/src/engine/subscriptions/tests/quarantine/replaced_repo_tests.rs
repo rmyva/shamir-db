@@ -16,7 +16,7 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::subscribe::SourceBuilder;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::Query;
-use shamir_query_types::batch::{BatchLimits, SubBatchOp};
+use shamir_query_types::batch::{BatchLimits, ExecPolicy, SubBatchOp};
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
 use shamir_query_types::subscribe::source::SubscriptionSource;
 use shamir_query_types::subscription_wire::{
@@ -239,7 +239,7 @@ async fn a_resume_delivers_what_the_dropped_table_wrote_before_ending() {
             push: Arc::new(Frames(sender)),
             from_version: Some(1),
             initial: false,
-            query_limits: BatchLimits::default(),
+            policy: ExecPolicy::EMBEDDED,
             registry,
             liveness: None,
             declared: Vec::new(),
@@ -343,7 +343,7 @@ async fn a_subscriber_that_asks_is_told_the_table_incarnation() {
             push: Arc::new(Frames(sender)),
             from_version: None,
             initial: true,
-            query_limits: BatchLimits::default(),
+            policy: ExecPolicy::EMBEDDED,
             registry,
             liveness: None,
             declared: Vec::new(),
@@ -385,7 +385,7 @@ async fn parked_resume(
             push: Arc::new(Frames(sender)),
             from_version: Some(1),
             initial: false,
-            query_limits: BatchLimits::default(),
+            policy: ExecPolicy::EMBEDDED,
             registry,
             liveness: None,
             declared: Vec::new(),

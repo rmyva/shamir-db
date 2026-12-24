@@ -125,16 +125,6 @@ Session state — AUTH_PROTOCOL §7.2. Не персистентны. GC каж�
 - Backpressure policy «при 75% от cap отклонять non-critical operations и слать `Retry-After` header» также **не реализована**: такого живого поведения нет ни на одном listener.
 - `argon2_concurrent_max` (semaphore capacity) рекомендуется derive from RAM: `floor(available_ram_mb / (kdf_defaults.memory_kb / 1024 × 2.5))`. Valid range 1..=1024, default 64 (configured, not a hardcoded auth cap). Он ограничивает **только server-side SCRAM derivations при user creation** — login proof-verify не берёт permit.
 
-### 1.6. known_hosts.bin fallback encryption (NORMATIVE для headless deploy)
-
-Когда OS keychain недоступен (headless server, embedded), `local_key.bin` fallback (см. §7) хранится в `~/.shamir/local_key.bin` chmod 600. **Encryption обязательна:**
-
-- Default: encrypted с пользовательской passphrase через `scrypt` (N=2^17, r=8, p=1) → AES-256-GCM. Passphrase запрашивается интерактивно при первом запуске; хранится в memory keyring/agent для последующих.
-- Alternative: `--local-key-file <path>` injected via env var or external secrets manager (Vault, Doppler).
-- Plain `local_key.bin` (без encryption) — **только** с `--insecure-local-key` flag и audit warning при каждом запуске.
-
----
-
 ## 2. Server Configuration
 
 ### 2.1. Listeners [NORMATIVE listener_policy_mapping]
@@ -150,7 +140,6 @@ data_dir = "./data"
 
 # Bootstrap token output — варианты, выбрать один
 bootstrap_token_output = "tty"          # tty | file:<path> | command:<cmd>
-bootstrap_token_ttl_ns = 3_600_000_000_000     # default 1 час (60·60·1e9 nanos), min 300s=3e11, max 24h=8.64e13
 
 # Argon2id defaults (must satisfy floor §3.7.2 AUTH)
 [kdf_defaults]
@@ -300,7 +289,7 @@ Audit-line (одна запись на строку, no inner whitespace в prod
 
 > **Состояние реализации:** набор ниже — целевой v1-минимум. На сегодня в durable HMAC-chained audit-лог (`AuditChainWriter`) wired **только категория Auth lifecycle** (единственный append call site — `crates/server/shamir-sync/src/sync/connection/handshake.rs`). Остальные категории (Bootstrap, Lockout, User management, Sessions, Resumption, Rotation, Revocation) durable-аудит пока не попадают — для них существует только эфемерный `log`/`tracing` и in-memory `AuditSink` (`InMemoryAuditSink`, используется в тестах). Мост `AuditSink` → `AuditChainWriter` и append call sites для этих категорий — planned improvement (P1); см. release-audit report 03 (capability-matrix row 1b).
 
-**Auth lifecycle:** `auth_success` (sampled), `auth_failed` (rate-limited 1/мин per (subnet, user)), `auth_aborted` (sampled).
+**Auth lifecycle:** `auth_success` (sampled), `auth_failed`, `rate_limited` (не чаще раза в минуту на подсеть и listener), `auth_aborted` (sampled).
 
 **Bootstrap:** `bootstrap_used`, `bootstrap_token_file_orphan_cleaned`.
 
@@ -312,7 +301,7 @@ Audit-line (одна запись на строку, no inner whitespace в prod
 
 **Вход и переподключение:** `auth_success` и `auth_failed`; для входа по ключу и переподключения результат равен `key_login` и `reconnect`.
 
-**Rotation:** `rotate_server_identity`, `rotate_server_secret`, `rotate_audit_chain_key`.
+**Rotation** (не реализовано: команд нет): `rotate_server_identity`, `rotate_server_secret`, `rotate_audit_chain_key`.
 
 **Офлайн-команды** (сервер остановлен, transport `offline`, записываются в `audit.log`): `recover_superuser`, `release_quarantine`, `restore`. Первые две пишут запись с `result: intent` до первого изменения и `result: ok` после.
 
@@ -395,7 +384,7 @@ This pins the existing canonical-bytes HMAC formula; it is not a production regr
 
 #### Key rotation
 
-`rotateAuditChainKey` admin command:
+**Не реализовано** (команды нет). Задуманный порядок `rotateAuditChainKey`:
 1. `audit_chain_key_previous = current; current = random(32); audit_chain_key_rotated_at = now`
 2. Через 30 дней background task: `audit_chain_key_previous = NULL`
 3. Verify legacy entries (issued под previous): tooling пробует current, потом previous
@@ -403,7 +392,7 @@ This pins the existing canonical-bytes HMAC formula; it is not a production regr
 
 #### Verify tooling
 
-Out-of-band binary `shamir-audit-verify` читает `__system__/server_meta` (`audit_chain_key{,_previous}`, `last_audit_*`) + `audit_log` файл, replays HMAC chain entry-by-entry, reports first mismatch и truncation status.
+**Не реализовано:** отдельной программы `shamir-audit-verify` нет, цепочку проверяет сам сервер при старте. Задумано: программа читает `__system__/server_meta` (`audit_chain_key{,_previous}`, `last_audit_*`) + `audit_log` файл, replays HMAC chain entry-by-entry, reports first mismatch и truncation status.
 
 ---
 
@@ -450,50 +439,77 @@ fn test_no_secret_leak_in_logs() {
 
 ## 5. Compromise Recovery — Detailed Runbooks
 
-### 5.1. server_secret leaked
+Здесь только то, что оператор может сделать сегодня. Команды смены ключа
+личности сервера, `server_secret`, `lockout_secret`, `ticket_key` и
+`audit_chain_key` **не реализованы**, как и флаг отключения личности и массовый
+отзыв одной командой. Команды оболочки — `shamir-server shell`
+([guide/07-operations.md](../guide/07-operations.md)), они требуют superuser.
+Сессии живут только в памяти: остановка сервера завершает их все.
 
-1. Generate new: `new_secret = random(32)`
-2. Atomic update: `server_secret_previous = current; server_secret = new; server_secret_rotated_at = now`
-3. Через 7 дней background task: `server_secret_previous = NULL`
-4. Audit event `rotate_server_secret`
+Сначала в любом случае: ограничить сетевой доступ к серверу или остановить его
+и сохранить копию `data_dir` и `audit.log` для разбора.
 
-### 5.2. server_ed25519_priv leaked (TIME-CRITICAL)
+### 5.1. Украден пароль, ключ входа или сессия пользователя
 
-1. **Kill switch:** server config `--identity-revoked` → server отвечает только generic auth failures. Active sessions terminate.
-2. Generate new keypair.
-3. Set `previous = current; current = new; rotation_until = now + 7 days`.
-4. Restart server (`--identity-revoked` → off).
-5. Через активные сессии broadcast `identity_rotation` (см. AUTH §12.2).
-6. **Force out-of-band re-pin** для всех клиентов (announcement через email / pager).
-7. Через 7 дней `previous = NULL`.
+1. `kick <user>` — завершает все сессии учётной записи.
+2. `key list --user <user>`, затем `key revoke <kid> --user <user>` для каждого
+   ключа, который не подтверждён владельцем.
+3. Пароль меняет владелец: `password change --active-keys revoke_all`. Сбросить
+   пароль обычной учётной записи за владельца нельзя. Если владелец этого
+   сделать не может — `user drop <user>` и `user create <user>`; новая запись
+   получает новый идентификатор, поэтому владение объектами (`chown`) и группы
+   назначаются заново.
+4. `user list`: удалить незнакомые учётные записи (`user drop`), снять лишние
+   флаги (`user superuser <name> off`, `user replicator <name> off`).
 
-### 5.3. lockout_secret leaked
+Для superuser, в учётную запись которого больше нельзя войти, — §5.6
+(`recover-superuser`): команда отзывает ключи и сессии и выдаёт новый токен.
 
-`lockout_secret` ротация **не делается обычно** (lockout state ключи зависят от него, ротация = orphan state). При compromise:
-1. `revokeAllLockouts` admin command (clears in-memory + persisted lockout state)
-2. Generate new `lockout_secret`
-3. Restart (новые fail counts с новыми ключами)
+Утёк неиспользованный bootstrap-токен: войти им первым и задать пароль, либо
+выпустить новый через `recover-superuser`.
 
-Trade-off: атакующий получает clean slate (50 attempts заново). Acceptable если лучше чем продолжать с compromised secret.
+### 5.2. Утёк приватный ключ TLS
 
-### 5.4. DB users snapshot leaked
+Заменить файлы сертификата и ключа, названные в `tls` конфигурации, и
+перезапустить сервер (файлы читаются при старте). Ключ личности сервера, который
+клиенты закрепляют как pin, это не меняет.
 
-1. Force re-auth всем: `revokeAllUserSessions` (закрывает existing sessions, форсит SCRAM на всех)
-2. Out-of-band notification всем: смените пароль (через self-service §12.5 AUTH)
-3. Audit для potential data exfil
-4. Rate-limit increased temporarily
-5. Не trigger полного teardown (Argon2id offline brute = годы для 12+ char паролей)
+### 5.3. Утёк ключ личности сервера или `server_meta`
 
-(`expire_password_now` flag в `updateUser` запланирован v1.1 — требует поля `password_must_change` в user record + handling в auth_ok flow. Сейчас mass session revocation + user notification.)
+Команды смены ключа нет: пока используется этот `data_dir`, сервер предъявляет
+тот же ключ, и тот, у кого есть копия, может выдавать себя за сервер. То же
+относится к `server_secret`, `lockout_secret`, `ticket_key` и
+`audit_chain_key`. Новые значения появляются только в **новом** каталоге данных,
+а перенести в него можно не всё:
 
-### 5.5. Full SystemStore compromised — полный teardown
+1. Остановить сервер и не открывать к нему доступ.
+2. `shamir-server --config <старый> logical-export --db <db> --output <файл>`.
+3. `shamir-server --config <новый> logical-import --input <файл> --target <новый пустой каталог>`;
+   новый конфиг указывает на этот каталог. Один каталог принимает один импорт,
+   то есть одну базу.
+4. Запустить на новом каталоге с `--bootstrap-user <имя, которого нет в дампе>`,
+   заново завести учётные записи, права, настройки репликации.
+5. Всем клиентам и репликам передать новый pin по отдельному каналу (сервер
+   пишет его в лог при старте), в `upstream_pins` реплик заменить старый.
 
-1. Stop server
-2. Generate fresh `server_meta`: новые secrets, ed25519, ticket_key, audit_chain_key, `superuser_ever_existed = false`
-3. Backup users (если хочется сохранить usernames + stored_keys для force change); опционально wipe
-4. Restart → bootstrap re-enable
-5. Out-of-band announcement
-6. Audit forensics
+Что не переносится и при каких настройках экспорт или импорт отказывают —
+[guide/07-operations.md](../guide/07-operations.md), раздел о логическом дампе.
+Не переносятся, в частности, учётные данные, роли, история записей и журнал
+аудита. Не удаляйте и не подменяйте `server_meta` в действующем каталоге: такая
+операция не поддерживается.
+
+### 5.4. Утекла копия каталога пользователей
+
+Все пароли считать подлежащими смене (§5.1, шаги 1–4 для каждой учётной
+записи). Остановка сервера завершает все сессии.
+
+### 5.5. Скомпрометирован весь `data_dir`
+
+Действовать по §5.3 и §5.4 вместе. Перенесённые данные проверить отдельно:
+логический дамп копирует и то, что злоумышленник успел изменить. Если есть
+заведомо чистая резервная копия, начинать с неё (`restore`; учётные данные из
+копии не становятся рабочими, см. §5.7) — ключ сервера в ней прежний, поэтому
+после восстановления нужен §5.3.
 
 ### 5.6. Lost admin password
 
@@ -601,94 +617,33 @@ guide/07-operations.md, «Офлайн-команды, запущенные от
 
 ## 6. Observability — Metrics
 
-Prometheus-style. Фактически отдаётся observability-listener-ом (`observability.addr`, по умолчанию `127.0.0.1:9090`, маршрут `/metrics`; не-loopback требует `allow_public_metrics`).
+Prometheus-style, observability-listener (`observability.addr`, по умолчанию
+`127.0.0.1:9090`, маршрут `/metrics`; не-loopback требует
+`allow_public_metrics`). Полный список метрик —
+[guide/07-operations.md](../guide/07-operations.md).
 
-### 6.1. Counters
+Относящиеся к входу: `shamir_active_sessions`, `shamir_argon2_permits_available`,
+`shamir_argon2_permits_capacity`, `shamir_argon2_busy_refusals_total`,
+`shamir_post_auth_rate_limit_rejected_total`, `shamir_audit_events_lost_total`.
 
-- `shamir_auth_init_total{result, transport}`
-- `shamir_auth_complete_total{result, transport}`
-- `shamir_lockouts_total`
-- `shamir_bootstrap_attempts_total{result}`
-- `shamir_session_created_total{transport}`
-- `shamir_session_evicted_total{reason, transport}` (idle|max_age|invalidated|max_sessions_lru|disconnect)
-- `shamir_frame_oversized_total{transport}`
-- `shamir_admin_command_total{command, result}`
-- `shamir_audit_chain_verify_failures_total`
-- `shamir_argon2_busy_refusals_total` — **counter** (не gauge): по одному отказу user-creation derivation на admission сверх `2 × capacity`, истечение permit-wait deadline (3 s от admission), сбой чтения часов или невозможность вычислить deadline при admission (fail closed). Счётчик отмечает отказ, даже если клиент не получил ответ.
+Счётчиков входов, блокировок, admin-команд, выдачи и вытеснения сессий и проверки
+цепочки аудита **нет**: такие события видны только в логе и, для входа, в
+`audit.log`.
 
-### 6.2. Histograms
-
-- `shamir_auth_duration_seconds{transport}`
-- `shamir_handshake_state_lifetime_seconds`
-- `shamir_audit_log_append_latency_seconds`
-
-### 6.3. Gauges
-
-- `shamir_active_sessions{transport}`
-- `shamir_argon2_permits_available` — число свободных permits на момент scrape; значения могут кратковременно быть оценочными из-за optimistic acquire и клампинга. `capacity − available` — оценка числа работающих derivations, не точный holder count (optimistic decrement может временно скрыть свободный permit до восстановления инкрементом).
-- `shamir_argon2_permits_capacity` — configured `argon2_concurrent_max`
-- `shamir_auth_failures_tracked_keys`
-
-### 6.4. Suggested Alerts
-
-- Lockout rate spike: `rate(shamir_lockouts_total[5m]) > baseline × 3`
-- Argon2 creation-gate refusals: `increase(shamir_argon2_busy_refusals_total[5m]) > 0` (user-creation derivations refused by the admission cap, permit-wait deadline, clock read failure or deadline-calculation failure; **ordinary login (proof verification) takes no Argon2 permit at all** — it runs no server-side password KDF; only the first bootstrap-token login rotates the credential (`handshake.rs:580-589`), and that rotation is ungated. Post-auth per-session in-flight-slot `server_busy` is not counted)
-- Identity rotation: `increase(shamir_admin_command_total{command="rotateServerIdentity"}[1h]) > 0`
-- Bootstrap usage anomaly: `shamir_bootstrap_attempts_total > 1`
-- Audit chain corruption: `shamir_audit_chain_verify_failures_total > 0`
-- TOFU consent usage in production: `rate(shamir_admin_command_total{command="accept_new_host"}[1h]) > 0` — если `disable_tofu_in_production = true`, должно быть 0
-- Clock skew: `abs(time() - shamir_last_observed_time) > 5` — manual `revokeAllTickets` recommended
+Алерт, который можно построить: `increase(shamir_argon2_busy_refusals_total[5m]) > 0`
+(отказы при создании пользователей; обычный вход Argon2 permit не берёт) и
+`increase(shamir_audit_events_lost_total[5m]) > 0`. Готовые правила —
+`deploy/alerts/`.
 
 ---
 
-## 7. known_hosts (Native Client) [NORMATIVE]
+## 7. Pin сервера на стороне клиента [NORMATIVE]
 
-Клиент: `~/.shamir/known_hosts` + `~/.shamir/known_hosts.mac`.
-
-Format `known_hosts`:
-```
-host:port  base64url(SHA256(server_pub_key))  added_at_ns
-```
-
-`known_hosts.mac` = HMAC-SHA256(`local_key`, file_content).
-
-`local_key` хранится в (priority order):
-- macOS: Keychain (Service: "ShamirDB", Account: "known-hosts-mac")
-- Linux: freedesktop secret-service (D-Bus)
-- Windows: Credential Manager
-- Headless: `~/.shamir/local_key.bin` encrypted (см. §1.6)
-
-При чтении:
-1. Если `local_key` недоступен → **fail-closed**, требовать out-of-band pin
-2. Verify `MAC == HMAC(local_key, file_content)` — constant-time
-3. Mismatch → **fail-closed**
-4. При file replace (rotation): atomic rename + новый MAC
-
-При несовпадении owner / permissions → **fail-closed**.
-
-### 7.1. Server Identity Rotation — известные клиенты
-
-Когда сервер выполняет `rotateServerIdentity` (AUTH §12.2), клиенты получают `identity_rotation` event в активной сессии. Procedure:
-
-1. Клиент проверяет `signed_by_old` против currently pinned `old_pub`
-2. Если valid: client SHOULD prompt user (interactive CLI) с информацией:
-   - Old pin: `base64url(SHA256(old_pub))`
-   - New pin: `base64url(SHA256(new_pub))`
-   - Transition until: `<timestamp>`
-3. На user confirmation: atomic update known_hosts entry для host:port
-4. Recompute MAC, persist
-5. Если non-interactive (CLI script): **fail-closed**, требовать manual `--pin <new>` для следующего подключения
-
-Audit event `client_known_hosts_updated` (если client logging включён).
-
-### 7.2. TOFU production hardening
-
-Server config `[strict] disable_tofu_in_production = true`:
-- Server возвращает `tofu_disabled` warning в auth_ok если клиент использовал `--accept-new-host` (по протоколу: client SHOULD signal но это honor-system)
-- Audit event `tofu_consent_used` записан с user, ip, timestamp
-- Operators могут alert на любое появление этого event
-
-Client side: `--accept-new-host` flag всегда печатает loud stderr warning + audit-grade log entry даже без server hint.
+Клиенты **не хранят** файл `known_hosts` и не ведут MAC над ним: pin
+(`SHA256(server_pub_key)`) передаёт приложение (параметр клиента, профиль
+административной оболочки), а при доверии первому соединению (TOFU) приложение
+само сохраняет полученное значение. Смены ключа сервера нет (§5.3), поэтому
+новый pin получают вне протокола.
 
 ---
 
@@ -699,7 +654,6 @@ Client side: `--accept-new-host` flag всегда печатает loud stderr 
 8.2. Cross-record updates — single transaction:
 - bootstrap (create admin + invalidate token + set superuser_ever_existed)
 - updateUser (update record + tickets_invalid_before + kick sessions)
-- rotateServerIdentity (update keypair + start transition window + audit)
 
 8.3. Crash recovery checks при старте:
 - `superuser_ever_existed AND no superuser users` → log warning (manual investigate, не auto-bootstrap)
@@ -917,7 +871,7 @@ Response: {
 
 ### 13.4. `revokeUserTickets`, `revokeAllTickets`, `revokeAllLockouts`, `rotateAuditChainKey`
 
-Schemas очевидны из имени; semantic см. в AUTH_PROTOCOL §12, SECURITY_MODEL §3, IMPLEMENTATION_GUIDE §5.
+**Не реализованы:** таких операций нет. Что есть вместо них — §5.
 
 ---
 

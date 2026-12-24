@@ -86,6 +86,7 @@ pub(crate) fn decided_fault_code(code: &str) -> Option<WireFaultCode> {
         | "persist_failed"
         | "cascade_drop_failed"
         | "seed_upstream_unavailable"
+        | "seed_storage_failure"
         | "migration_start_error"
         | "migration_cutover_error"
         | "subscription_catalogue_invalid"
@@ -408,11 +409,18 @@ pub fn validator_refusal_response(fault: &WireFault, message: &str) -> DbRespons
 pub fn db_error_response(code: impl Into<String>, message: impl std::fmt::Display) -> DbResponse {
     let message = message.to_string();
     let legacy_code = code.into();
-    let grammar_member = decode_member_hint(&message);
+    let mut grammar_member = decode_member_hint(&message);
     let fault_code = fault_code(&legacy_code);
-    let numeric_limit = (fault_code == WireFaultCode::NestingTooDeep)
+    let mut numeric_limit = (fault_code == WireFaultCode::NestingTooDeep)
         .then(|| nesting_limit_in(&message))
         .flatten();
+    // This refusal names the supported range: lowest in member 8, highest in
+    // member 9.
+    if fault_code == WireFaultCode::UnsupportedQueryVersion {
+        let supported = crate::version::SUPPORTED_QUERY_LANG_VERSIONS;
+        grammar_member = supported.iter().min().map(|v| u64::from(*v));
+        numeric_limit = supported.iter().max().map(|v| u64::from(*v));
+    }
     // CI-diagnosability without free text on the wire: every refusal logs
     // its classification, the refused member (when the decoder named one)
     // and the server-owned cause here, at warn, so a bare

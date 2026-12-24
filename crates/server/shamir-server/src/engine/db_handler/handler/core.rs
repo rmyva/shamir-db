@@ -770,7 +770,7 @@ impl ShamirDbHandler {
             } => {
                 let ctx = super::super::execute::ExecuteCtx::new(session, conn, client_rid);
                 on_heap(|| {
-                    self.tx_execute_with_rid(session, query_version, &db, tx_handle, batch, &ctx)
+                    self.tx_execute_timed(session, query_version, &db, tx_handle, batch, &ctx)
                 })
                 .await
             }
@@ -849,14 +849,14 @@ impl ShamirDbHandler {
                 scopes,
             } => {
                 on_heap(|| {
-                    self.create_cursor(session, query_version, &db, query, page_size, scopes)
+                    self.create_cursor_timed(session, query_version, &db, query, page_size, scopes)
                 })
                 .await
             }
             DbRequest::FetchNext {
                 cursor_id,
                 page_size,
-            } => on_heap(|| self.fetch_next(session, cursor_id, page_size)).await,
+            } => on_heap(|| self.fetch_next_timed(session, cursor_id, page_size)).await,
             DbRequest::CancelCursor { cursor_id } => {
                 on_heap(|| self.cancel_cursor(session, cursor_id)).await
             }

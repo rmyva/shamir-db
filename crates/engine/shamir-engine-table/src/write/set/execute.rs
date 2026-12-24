@@ -8,6 +8,10 @@ use shamir_types::record_view::RecordView;
 use shamir_types::types::value::{InnerValue, QueryValue, Value};
 use std::time::Instant;
 
+use bytes::Bytes;
+use shamir_tx::staging_store::StagedKind;
+use shamir_types::types::record_id::RecordId;
+
 use crate::validator_bound::ValidatorFkCtx;
 use shamir_engine_validator::validator::WriteOp;
 use shamir_types::access::Actor;
@@ -25,8 +29,8 @@ impl TableManager {
     /// (existing) or inserts (new record). The MERGE branch is tree-free
     /// (W3d, the SET counterpart of W3c's `execute_update_tx` cutover):
     ///
-    /// - the existing record's raw storage bytes are read once via the
-    ///   tx-aware byte read (`read_one_tx_bytes`);
+    /// - the existing record is found by [`Self::find_row_for_set`] as the
+    ///   transaction sees it, its own changes included;
     /// - the merge runs through `merge_storage_bytes(old_bytes, set_map)` —
     ///   byte-identical to `merge_inner_maps(existing, set_map).to_bytes()`;
     /// - change-detection is a byte compare (`new_bytes == old_bytes`);
@@ -50,8 +54,22 @@ impl TableManager {
         actor: &Actor,
         repo: u64,
     ) -> DbResult<WriteResult> {
+        let row = self.find_row_for_set(op, tx).await?;
+        self.set_row_tx(op, row, tx, resolver, actor, repo).await
+    }
+
+    /// [`Self::execute_set_tx`] for a row [`Self::find_row_for_set`] found.
+    /// `None` inserts.
+    pub async fn set_row_tx(
+        &self,
+        op: &SetOp,
+        row: Option<(RecordId, Bytes)>,
+        tx: &mut shamir_tx::TxContext,
+        resolver: Option<&dyn TableResolver>,
+        actor: &Actor,
+        repo: u64,
+    ) -> DbResult<WriteResult> {
         let start = Instant::now();
-        let batch_size = 1000;
         let interner = self.interner().get().await?;
 
         // Decode the ID-keyed `DVal` value (resolving inline executable
@@ -64,47 +82,17 @@ impl TableManager {
             crate::write::write_helpers::dval_to_query_value_named(&resolved_dval, interner)
                 .map_err(shamir_storage::error::DbError::Validation)?,
         );
-        // Derive the scalar key fields from `op.key` and run the existing-record
-        // lookup FIRST. `key_fields` depends only on `op.key` (never on the
-        // transformed value). The MERGE-vs-INSERT decision it returns then
-        // drives `is_insert` for `apply_transforms` below — this is
-        // load-bearing because `AutoNowAdd` (created_at) and `ComputedDefault`
-        // are INSERT-only: running them with is_insert=true on a MERGE would
-        // stamp a fresh created_at into the merge overlay whenever the caller
-        // omits it, silently overwriting the existing row's real creation time.
-        // The key is an ID-keyed `DVal` document (FK1 §9): every entry is one
-        // target field id with a literal scalar value — never interned here.
-        let key_fields: Vec<(Vec<u64>, InnerValue)> = match &op.key {
-            shamir_query_types::write::DVal::Map(map) => {
-                let mut fields = Vec::with_capacity(map.len());
-                for (id, v) in map {
-                    let inner_v = crate::write::write_helpers::dval_scalar_to_inner(v)
-                        .map_err(shamir_storage::error::DbError::Validation)?;
-                    fields.push((vec![id.get()], inner_v));
-                }
-                fields
-            }
-            _ => {
-                return Err(shamir_storage::error::DbError::Validation(
-                    "SET key must be a map object".to_string(),
-                ))
-            }
-        };
-
-        let found = self
-            .lookup_existing_for_set(&key_fields, batch_size)
-            .await?;
-
         // Phase ②.4c / ③.2b — literal defaults and declarative transforms
-        // apply AFTER the key lookup: the MERGE-vs-INSERT decision (`found`)
+        // apply AFTER the key lookup: the MERGE-vs-INSERT decision (`row`)
         // drives the transform `is_insert` gate (AutoNowAdd/ComputedDefault
         // are INSERT-only — running them on a MERGE would stamp a fresh
-        // created_at into the merge overlay). Defaults keep their original
-        // unconditional stamping on the SET value. Stamped on the name-keyed
+        // created_at into the merge overlay). Defaults are INSERT-only for the
+        // same reason. Stamped on the name-keyed
         // adapter view by registered spellings (ids resolved, never minted).
         {
+            // A merge keeps what the row holds in the fields it was not given.
             let defaults = self.schema_defaults();
-            if !defaults.is_empty() {
+            if row.is_none() && !defaults.is_empty() {
                 crate::write::write_helpers::apply_defaults(
                     resolved_value.to_mut(),
                     interner,
@@ -123,7 +111,7 @@ impl TableManager {
                     &transforms,
                     shamir_wasm_host::builtin_scalars(),
                     now_ns,
-                    found.is_none(),
+                    row.is_none(),
                 );
                 // A computed default an INSERT refuses (a decimal, an integer
                 // no uint64 holds) is not stored as text here either.
@@ -189,38 +177,18 @@ impl TableManager {
             bindings.iter().any(|b| b.ops.contains(&WriteOp::Upsert))
         };
 
-        let result_record = if let Some((id, _existing)) = found {
+        let result_record = if let Some((id, old_bytes)) = row {
             // ----- MERGE branch (tree-free, mirrors W3c execute_update_tx) -----
             //
-            // Read the existing record's raw storage bytes through the tx-aware
-            // byte read. For the common implicit-tx path this returns the
-            // committed bytes `lookup_existing_for_set` matched; for an
-            // interactive tx it also reflects prior tx-staged writes to the
-            // same record (read-your-writes — strictly safer than the old
-            // committed-only tree lookup).
-            let old_bytes = match self.read_one_tx_bytes(id, Some(&*tx)).await? {
-                Some(bytes) => bytes,
-                None if tx.implicit => {
-                    // #2196 review fix: the implicit snapshot may simply be
-                    // stale — a concurrent writer may have committed a row
-                    // matching this key between snapshot creation and this
-                    // read (the FIRST `lookup_existing_for_set` already found
-                    // `found`; the snapshot read missing it means the snapshot
-                    // is out of date). Surface the typed
-                    // `ImplicitSetSnapshotRace` signal immediately and let the
-                    // caller's bounded retry re-evaluate everything from a
-                    // fresh snapshot. No second lookup here: the committed key
-                    // may vanish between reads too — a fresh-snapshot retry
-                    // then takes the insert path. For interactive txs the
-                    // miss is genuine (read-your-writes found nothing) and
-                    // still surfaces `NotFound`.
-                    return Err(shamir_storage::error::DbError::ImplicitSetSnapshotRace);
-                }
-                None => {
-                    return Err(shamir_storage::error::DbError::NotFound(format!(
-                        "execute_set_tx: existing record vanished before merge: {id:?}"
-                    )));
-                }
+            // The referential actions of this very command may have staged a
+            // newer value of the row; otherwise these are the bytes found.
+            let old_bytes = match tx
+                .write_set
+                .get(&self.table_token())
+                .and_then(|staged| staged.staged_op(id.as_bytes()))
+            {
+                Some(StagedKind::Set(bytes)) => bytes,
+                _ => old_bytes,
             };
 
             // Byte-level merge: patch old_bytes with the interned set overlay.

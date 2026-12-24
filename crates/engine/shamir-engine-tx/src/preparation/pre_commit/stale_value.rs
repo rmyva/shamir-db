@@ -1,10 +1,11 @@
 use shamir_collections::{TFxMap, TFxSet};
 use shamir_storage::error::DbError;
 use shamir_storage::types::KvOp;
-use shamir_tx::{IndexFamily, IndexWriteOp, TxContext};
+use shamir_tx::{IndexFamily, IndexWriteOp, TxContext, UniqueGuard};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
+use super::prelock::changed_rows::ChangedRows;
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::TxError;
 
@@ -25,115 +26,22 @@ use crate::tx::commit::TxError;
 ///    based on the CURRENT durable value as the "old" half of the diff, then
 ///    append all resulting ops (deduplicating against staged base_index ops to
 ///    avoid duplicates, since base_index ops don't include instance_epoch).
+///    A row that was deleted meanwhile comes back whole: it gets the entries
+///    of a new row, and its unique keys are checked again.
+///
+/// Only rows in `changed` are planned anew. The caller holds the table or row
+/// lock of every staged row until the entries are written, so the value read
+/// here is the one the previous commit of the row left, entries included.
 ///
 /// This mirrors `rederive_base_index_ops_post_stage` but is triggered by VALUE changes
 /// (detected by comparing planned ops), not DEFINITION changes (detected by generation).
 pub(in crate::tx) async fn rederive_stale_value_ops_post_stage(
     tx: &mut TxContext,
     repo: &RepoCore,
+    changed: &ChangedRows,
 ) -> Result<(), TxError> {
     // Skip if no base_index tables were touched (zero-cost on common path)
     if tx.base_index_stage_gens.is_empty() {
-        return Ok(());
-    }
-
-    // #1110: Repo-global staleness gate — if nothing in the repo has even
-    // STARTED a commit since this tx opened (version allocation high-water mark
-    // not beyond snapshot_version), NO staged row's snapshot value can be stale.
-    // One atomic Acquire load. Conservative: a commit on a DIFFERENT table still
-    // defeats the fast path (false positive), but never wrong (no false negatives).
-    // This is acceptable because the common case is a quiet repo, and a repo-global
-    // signal is the only cheap signal available (per-table commit watermarks do not
-    // exist).
-    //
-    // HAPPENS-BEFORE PROOF (why `version_allocation_high_water_mark` is sound):
-    //
-    // Let Tx1 be a reader with snapshot_version = V, and Tx2 be a concurrent writer.
-    // Tx1 observes `gate.version_allocation_high_water_mark() <= V` and skips
-    // re-derivation. We must prove that Tx1 cannot see stale values from Tx2.
-    //
-    // Tx2's program order (single thread, `commit_lock`-serialized against every
-    // other writer, but that fact is not needed for this proof):
-    //   1. `assign_next_version_guarded()` → `version_counter.fetch_add(1, AcqRel)`,
-    //      allocating version V2. AcqRel (NOT Relaxed — see `assign_next_version`'s
-    //      doc; a Relaxed RMW never synchronizes-with anything) means this store
-    //      has Release semantics.
-    //   2. Phase 5a/5c: Tx2 writes data + postings to the MVCC store at V2.
-    //
-    // Tx1's gate check does `version_counter.load(Acquire)`. By the C++/Rust
-    // memory model, an `Acquire` load that reads the value written by a
-    // `Release` (or `AcqRel`) RMW SYNCHRONIZES-WITH that RMW — this is the one
-    // and only mechanism that establishes happens-before across threads here
-    // (program order alone only orders operations on the SAME thread).
-    //
-    // Case A: Tx1's load returns a value `<= V` (the gate's fast-path condition).
-    // Since `fetch_add` is monotonically increasing and Tx2's fetch_add produced
-    // `V2 = V_prev + 1`, Tx1's load returning `<= V` means it did NOT read the
-    // value Tx2's fetch_add produced (or any later one) — so Tx1's load and
-    // Tx2's fetch_add are NOT related by synchronizes-with in this execution,
-    // and per the Rust memory model Tx1 is NOT guaranteed to observe ANY of
-    // Tx2's subsequent writes (step 2) either — the model provides no ordering
-    // guarantee for operations with no synchronizes-with edge between them.
-    // Read the contrapositive: for Tx1 to legitimately observe Tx2's step-2
-    // writes without a synchronizes-with edge would itself be undefined
-    // behavior this fix does not need to reason about further — the design
-    // relies on `read_one_tx_bytes`'s own MVCC read path (a SEPARATE,
-    // independently-synchronized channel, not this gate) never doing that.
-    // The gate's job is narrower: prove that WHEN it says "skip", the skip is
-    // safe — and Case A shows the gate's load did not synchronize-with any
-    // writer whose version exceeds V, which is exactly the condition under
-    // which no staged row could have been staled by that writer.
-    //
-    // Therefore: `version_allocation_high_water_mark() <= V` ⇒ no concurrent
-    // writer's `fetch_add` synchronizes-with this load ⇒ (by the AcqRel/Acquire
-    // pairing being the sole cross-thread ordering channel between the gate and
-    // `assign_next_version`) skipping re-derivation is sound. □
-    //
-    // Relationship to the PRIOR `last_committed()`-based gate (#1107, round 1)
-    // — corrected understanding (#1110 round 2, after the required pause-seam
-    // reproduction could not be built — see that task's follow-up notes):
-    // `last_committed()`'s only DOCUMENTED advance point is Phase 6
-    // (`version_guard.commit()`), which would put the false-negative window
-    // at the entire Phase 5a/5c→Phase 6 span. But for any table backed by an
-    // attached `MvccStore` (the tested/common case — `mvcc_store/mvcc_history.rs`'s
-    // `apply_committed_visible`, called from Phase 5a's `apply_data_batch`),
-    // `last_committed_version` is ALSO published EAGERLY at Phase 5a itself,
-    // via a direct `gate.publish_committed_max(commit_version)` call — that
-    // file's own comment states this is intentionally "safe to call
-    // redundantly" alongside Phase 6's publish. Empirically (a deterministic
-    // pause-seam parked strictly between Phase 5c and Phase 6, then removed
-    // once this was understood — see git history) this means the specific
-    // interleaving originally described does NOT reproduce for MvccStore-backed
-    // tables: `last_committed` is already correct by the time a concurrent
-    // reader's gate check runs.
-    //
-    // The version-allocation-based gate here is STILL the right primitive to
-    // use, for two independent reasons, not because the original interleaving
-    // was confirmed: (1) allocation strictly precedes ANY write in every
-    // commit path (Phase 3, before Phase 4's WAL write and Phase 5's data/index
-    // writes), so gating on it doesn't depend on which of possibly-several
-    // publish call sites a given write path happens to route through — the
-    // `base.transact` fallback path (tables with no `MvccStore` attached,
-    // `commit_phases.rs::apply_data_batch`'s `None` arm) has NO equivalent
-    // early-publish call, so for THAT path the original Phase-6-only window
-    // may still be real (not separately confirmed here — tracked as an open
-    // question, not asserted as a live bug); (2) it is a simpler, single-fact
-    // invariant ("nothing has started writing since I opened") vs. relying on
-    // exactly when a given write path happens to publish. Round 1 of THIS
-    // task's own delivery repeated a DIFFERENT class of error one level down:
-    // it kept the writer's `fetch_add` at `Relaxed` while claiming the
-    // `Acquire` reader synchronized with it — a `Relaxed` store cannot
-    // synchronize-with anything, so that claim was false regardless of the
-    // above. Both the writer (`AcqRel`) and reader (`Acquire`) sides must use
-    // a genuine Release/Acquire pairing for this proof to hold — see
-    // `assign_next_version`'s doc.
-    let gate = repo.tx_gate().await?;
-    if gate.version_allocation_high_water_mark() <= tx.snapshot_version {
-        log::debug!(
-            "rederive_stale_value_ops_post_stage: fast-path skip (repo quiet, snapshot_version={}, alloc_hwm={})",
-            tx.snapshot_version,
-            gate.version_allocation_high_water_mark()
-        );
         return Ok(());
     }
 
@@ -148,6 +56,10 @@ pub(in crate::tx) async fn rederive_stale_value_ops_post_stage(
             continue;
         };
         let mgr = tbl.index_manager_ref();
+        if !(mgr.has_indexes() || mgr.has_unique_indexes()) || !changed.touch(tx, &tbl, table_token)
+        {
+            continue;
+        }
 
         // P1 perf fix: borrow-iterate staged ops for this table instead of
         // collecting into an owned `Vec<KvOp>` — this loop only ever READS
@@ -161,6 +73,7 @@ pub(in crate::tx) async fn rederive_stale_value_ops_post_stage(
         };
 
         let mut appended: Vec<(u64, IndexWriteOp)> = Vec::new();
+        let mut unique_guards: Vec<UniqueGuard> = Vec::new();
 
         // P1 perf fix (O(N²·K) → O(N·K)): the dedup lookups below used to be
         // rebuilt from scratch (`staged_removals_by_rid`) or linearly rescanned
@@ -193,6 +106,10 @@ pub(in crate::tx) async fn rederive_stale_value_ops_post_stage(
         }
 
         for kvop in staging.iter_ops() {
+            let (KvOp::Set(key, _) | KvOp::Remove(key)) = &kvop;
+            if !changed.contains(&tbl, key.as_slice()) {
+                continue;
+            }
             match kvop {
                 KvOp::Remove(k) => {
                     // DELETE case: re-plan removal ops based on CURRENT durable value
@@ -323,119 +240,132 @@ pub(in crate::tx) async fn rederive_stale_value_ops_post_stage(
                         )))
                     })?;
 
-                    // Read the CURRENT MVCC-visible value (the ACTUAL old value)
-                    if let Some(old_bytes) = tbl.read_one_tx_bytes(rid, None).await? {
-                        // Decode the current durable value
-                        let old_rec = InnerValue::from_bytes(&old_bytes).map_err(|e| {
-                            TxError::Storage(DbError::Codec(format!(
-                                "rederive_stale_value_ops: old record decode failed \
-                                 (table_token={table_token}, rid={rid:?}): {e}"
-                            )))
-                        })?;
+                    // Decode the new value (what the tx is setting)
+                    let new_rec = InnerValue::from_bytes(&v).map_err(|e| {
+                        TxError::Storage(DbError::Codec(format!(
+                            "rederive_stale_value_ops: new record decode failed \
+                             (table_token={table_token}, rid={rid:?}): {e}"
+                        )))
+                    })?;
+                    let plan_failed = |e: DbError| {
+                        TxError::Storage(DbError::Internal(format!(
+                            "rederive_stale_value_ops: planning failed \
+                             (table_token={table_token}, rid={rid:?}): {e}"
+                        )))
+                    };
+                    // Plan from the CURRENT value: both removals (of what the
+                    // row has now) and entries of the new value.
+                    let (updated_ops, updated_unique_ops) =
+                        match tbl.read_one_tx_bytes(rid, None).await? {
+                            Some(old_bytes) => {
+                                let old_rec = InnerValue::from_bytes(&old_bytes).map_err(|e| {
+                                    TxError::Storage(DbError::Codec(format!(
+                                        "rederive_stale_value_ops: old record decode failed \
+                                         (table_token={table_token}, rid={rid:?}): {e}"
+                                    )))
+                                })?;
+                                (
+                                    mgr.plan_record_updated(&rid, &old_rec, &new_rec)
+                                        .await
+                                        .map_err(plan_failed)?,
+                                    mgr.plan_record_updated_unique(&rid, &old_rec, &new_rec)
+                                        .await
+                                        .map_err(plan_failed)?,
+                                )
+                            }
+                            // Deleted meanwhile: the row comes back with all
+                            // its fields, not only the updated ones.
+                            None => (
+                                mgr.plan_record_created(&rid, &new_rec)
+                                    .await
+                                    .map_err(plan_failed)?,
+                                mgr.plan_record_created_unique(&rid, &new_rec)
+                                    .await
+                                    .map_err(plan_failed)?,
+                            ),
+                        };
+                    // The row takes these keys again; another row may hold them.
+                    if !updated_unique_ops.is_empty() {
+                        unique_guards.extend(mgr.unique_keys_for(&new_rec).into_iter().map(
+                            |index_key| UniqueGuard {
+                                table_token,
+                                index_key,
+                                owner: rid,
+                            },
+                        ));
+                    }
 
-                        // Decode the new value (what the tx is setting)
-                        let new_rec = InnerValue::from_bytes(&v).map_err(|e| {
-                            TxError::Storage(DbError::Codec(format!(
-                                "rederive_stale_value_ops: new record decode failed \
-                                 (table_token={table_token}, rid={rid:?}): {e}"
-                            )))
-                        })?;
-
-                        // Re-plan update ops using the CURRENT old value
-                        // This generates both RemovePosting (for fields that changed)
-                        // and SetPosting (for the new values), which is correct even when
-                        // the record's actual current value differs from what the tx's snapshot saw.
-                        let updated_ops = mgr
-                            .plan_record_updated(&rid, &old_rec, &new_rec)
-                            .await
-                            .map_err(|e| {
-                            TxError::Storage(DbError::Internal(format!(
-                                "rederive_stale_value_ops: plan_record_updated failed: {e}"
-                            )))
-                        })?;
-
-                        let updated_unique_ops = mgr
-                            .plan_record_updated_unique(&rid, &old_rec, &new_rec)
-                            .await
-                            .map_err(|e| {
-                                TxError::Storage(DbError::Internal(format!(
-                                    "rederive_stale_value_ops: plan_record_updated_unique failed: {e}"
-                                )))
-                            })?;
-
-                        // Append ALL re-planned ops (both Remove and Set)
-                        // This correctly handles the case where concurrent changes
-                        // mean the staged ops are based on stale data.
-                        log::debug!(
+                    // Append ALL re-planned ops (both Remove and Set)
+                    // This correctly handles the case where concurrent changes
+                    // mean the staged ops are based on stale data.
+                    log::debug!(
                             "rederive_stale_value_ops: UPDATE rid={:?}, appending {} regular + {} unique ops based on CURRENT value",
                             rid,
                             updated_ops.len(),
                             updated_unique_ops.len()
                         );
-                        for op in updated_ops.into_iter().chain(updated_unique_ops) {
-                            // Bug A fix: make dedup owner-aware and kind-aware for unique indexes
-                            // P1 perf fix: O(1) lookups against the precomputed caches instead of
-                            // a linear `.any()` rescan of `tx.index_write_set` per op. Each arm
-                            // below searches exactly the same (family, op-kind)-bucketed subset the
-                            // original nested match reduced to — see this function's precompute
-                            // block for how the caches are populated.
-                            let is_staged = match &op {
-                                IndexWriteOp::RemovePosting {
-                                    key,
-                                    owner: Some(owner_bytes),
-                                    provenance,
-                                } if provenance.family == IndexFamily::Unique => {
-                                    staged_unique_remove_by_key_owner
-                                        .contains(&(key.clone(), *owner_bytes))
-                                }
-                                IndexWriteOp::RemovePosting {
-                                    key, provenance, ..
-                                } if provenance.family == IndexFamily::Regular => {
-                                    staged_regular_remove_keys.contains(key)
-                                }
-                                IndexWriteOp::SetPosting {
-                                    key, provenance, ..
-                                } if provenance.family == IndexFamily::Regular => {
-                                    staged_regular_set_keys.contains(key)
-                                }
-                                IndexWriteOp::SetPosting {
-                                    key,
-                                    value,
-                                    provenance,
-                                } if provenance.family == IndexFamily::Unique => {
-                                    staged_unique_set_by_key_value
-                                        .contains(&(key.clone(), value.clone()))
-                                }
-                                _ => false,
-                            };
+                    for op in updated_ops.into_iter().chain(updated_unique_ops) {
+                        // Bug A fix: make dedup owner-aware and kind-aware for unique indexes
+                        // P1 perf fix: O(1) lookups against the precomputed caches instead of
+                        // a linear `.any()` rescan of `tx.index_write_set` per op. Each arm
+                        // below searches exactly the same (family, op-kind)-bucketed subset the
+                        // original nested match reduced to — see this function's precompute
+                        // block for how the caches are populated.
+                        let is_staged = match &op {
+                            IndexWriteOp::RemovePosting {
+                                key,
+                                owner: Some(owner_bytes),
+                                provenance,
+                            } if provenance.family == IndexFamily::Unique => {
+                                staged_unique_remove_by_key_owner
+                                    .contains(&(key.clone(), *owner_bytes))
+                            }
+                            IndexWriteOp::RemovePosting {
+                                key, provenance, ..
+                            } if provenance.family == IndexFamily::Regular => {
+                                staged_regular_remove_keys.contains(key)
+                            }
+                            IndexWriteOp::SetPosting {
+                                key, provenance, ..
+                            } if provenance.family == IndexFamily::Regular => {
+                                staged_regular_set_keys.contains(key)
+                            }
+                            IndexWriteOp::SetPosting {
+                                key,
+                                value,
+                                provenance,
+                            } if provenance.family == IndexFamily::Unique => {
+                                staged_unique_set_by_key_value
+                                    .contains(&(key.clone(), value.clone()))
+                            }
+                            _ => false,
+                        };
 
-                            if !is_staged {
-                                log::debug!(
+                        if !is_staged {
+                            log::debug!(
                                     "rederive_stale_value_ops: appending op for UPDATE (table_token={}, rid={:?}, op={:?})",
                                     table_token,
                                     rid,
                                     op
                                 );
-                                record_staged_op(
-                                    &op,
-                                    &mut staged_removals_by_rid,
-                                    &mut staged_regular_remove_keys,
-                                    &mut staged_regular_set_keys,
-                                    &mut staged_unique_remove_by_key_owner,
-                                    &mut staged_unique_set_by_key_value,
-                                );
-                                appended.push((table_token, op));
-                            } else {
-                                log::debug!(
+                            record_staged_op(
+                                &op,
+                                &mut staged_removals_by_rid,
+                                &mut staged_regular_remove_keys,
+                                &mut staged_regular_set_keys,
+                                &mut staged_unique_remove_by_key_owner,
+                                &mut staged_unique_set_by_key_value,
+                            );
+                            appended.push((table_token, op));
+                        } else {
+                            log::debug!(
                                     "rederive_stale_value_ops: op already staged for UPDATE (table_token={}, rid={:?}, op={:?})",
                                     table_token,
                                     rid,
                                     op
                                 );
-                            }
                         }
                     }
-                    // If old value is None, this is actually an insert — no removal ops needed
                 }
             }
         }
@@ -443,6 +373,9 @@ pub(in crate::tx) async fn rederive_stale_value_ops_post_stage(
         // Append the re-derived ops
         if !appended.is_empty() {
             tx.index_write_set.extend(appended);
+        }
+        for guard in unique_guards {
+            tx.record_unique_guard(guard);
         }
     }
 

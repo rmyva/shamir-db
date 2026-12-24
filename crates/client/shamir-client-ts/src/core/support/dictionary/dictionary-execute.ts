@@ -26,6 +26,7 @@ import type { DictionarySnapshot } from './dictionary-cache.js';
 import { deinternRecords } from './dictionary-records.js';
 import type { BatchResponse, QueryResult } from '../../types/write/batch.js';
 import type { WireValue } from '../../types/write/write.js';
+import { lowerDbRequest } from '../wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 import type { BridgeContext, BridgeDictionary } from '../wire-dict/adapters/impl/c4d/bridge/lower-schema.js';
 
 /** One `execute` round-trip over a batch (the session layer's send). */
@@ -35,8 +36,17 @@ export type ExecuteBatch = (db: string, batch: object) => Promise<BatchResponse>
 export interface DictionaryTransport {
   /** ONE op-61 touch: minted ids in EXACT request order (record 21 kind 61). */
   touch(db: string, repo: string, names: readonly string[], incarnation: Uint8Array): Promise<bigint[]>;
-  /** ONE op-60 full dump: the parsed kind-60 receipt as a snapshot. */
-  dump(db: string, repo: string): Promise<DictionarySnapshot>;
+  /**
+   * ONE op-60 dump: the parsed kind-60 receipt as a snapshot. With `after` the
+   * entries are only those past its watermark.
+   */
+  dump(db: string, repo: string, after?: DumpCursor): Promise<DictionarySnapshot>;
+}
+
+/** Where a delta dump starts: the watermark and Inc of the cached entry. */
+export interface DumpCursor {
+  since: bigint;
+  incarnation: Uint8Array;
 }
 
 // ── record 21 receipt parsing ───────────────────────────────────────────────
@@ -159,10 +169,11 @@ export function wireDictionaryTransport(execute: ExecuteBatch): DictionaryTransp
       }
       return parsed;
     },
-    async dump(db, repo) {
+    async dump(db, repo, after) {
+      const delta = after === undefined ? {} : { since: Number(after.since), incarnation: after.incarnation };
       const response = await execute(db, {
         id: DUMP_ALIAS,
-        queries: { [DUMP_ALIAS]: { interner_dump: repo } },
+        queries: { [DUMP_ALIAS]: { interner_dump: repo, ...delta } },
       });
       const rec = resultRecords(response, DUMP_ALIAS).records[0];
       const parsed = parseDictionaryReceipt(rec);
@@ -442,6 +453,19 @@ export function prepareDictionaryRequest(
     }
   }
   return { request: { ...record, batch: preparedBatch }, ctx: {} };
+}
+
+/** Lower one public `DbRequest` into the form the numeric codecs write. */
+export function lowerForWire(
+  cache: DictionaryCache,
+  req: object,
+  absent?: ReadonlyMap<string, ReadonlySet<string>>,
+): { op: string } {
+  const prepared = prepareDictionaryRequest(req, cache, (r) => {
+    const db = (r as Record<string, unknown>)['db'];
+    return typeof db === 'string' ? db : undefined;
+  }, absent);
+  return lowerDbRequest(prepared.request as { op: string }, prepared.ctx);
 }
 
 /** A cursor declares exactly its one target repo (scope fence, §14). */

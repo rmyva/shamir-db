@@ -65,6 +65,7 @@ pub(crate) fn data_use<'a>(command: Option<&'a Subcmd>, data_dir: &'a Path) -> O
         | Subcmd::ReplicationSeedVerify { .. }
         | Subcmd::BackupVerify { .. }
         | Subcmd::Shell
+        | Subcmd::Check
         | Subcmd::Service { .. }
         | Subcmd::Run { .. } => None,
     }
@@ -89,6 +90,7 @@ pub(crate) fn output_of(command: &Subcmd) -> Option<&Path> {
         | Subcmd::FormatMigrate(_)
         | Subcmd::BackupVerify { .. }
         | Subcmd::Shell
+        | Subcmd::Check
         | Subcmd::Service { .. }
         | Subcmd::Run { .. } => None,
     }

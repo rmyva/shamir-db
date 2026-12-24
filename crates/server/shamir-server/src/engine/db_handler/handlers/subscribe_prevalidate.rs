@@ -120,6 +120,12 @@ async fn prevalidate_subscriptions(
                 "a reactive delivery may not run an audited operator action",
             )));
         }
+        if writes_into_a_source(op) {
+            return Some(Box::new(crate::db_handler::db_error_response(
+                "unsupported_operation",
+                "a reactive delivery may not write into a table it subscribes to",
+            )));
+        }
         if let Err(refusal) = validate_subscribe(db, db_name, actor, op).await {
             return Some(refusal);
         }
@@ -182,6 +188,33 @@ fn delivers_audited_ops(deliver: &DeliverMode) -> bool {
             BatchOp::AlterRepo(_) | BatchOp::CancelJournalHold(_)
         )
     })
+}
+
+/// A subscription whose delivery writes: the write runs later, outside the
+/// request, so the request itself is gated on it.
+pub(crate) fn delivers_writes(op: &BatchOp) -> bool {
+    let BatchOp::Subscribe(op) = op else {
+        return false;
+    };
+    match &op.deliver {
+        DeliverMode::Batch(sub) => {
+            BatchTreeVisitor::new(&sub.batch.queries).any(|visit| visit.entry.op.is_write())
+        }
+        DeliverMode::Call(_) => true,
+        DeliverMode::Records | DeliverMode::Keys => false,
+    }
+}
+
+/// A delivery that writes into a source would raise the next event itself.
+/// Writes made by a called function or a validator are not visible here.
+fn writes_into_a_source(op: &SubscribeOp) -> bool {
+    let DeliverMode::Batch(sub) = &op.deliver else {
+        return false;
+    };
+    BatchTreeVisitor::new(&sub.batch.queries)
+        .filter(|visit| visit.entry.op.is_write())
+        .filter_map(|visit| visit.entry.op.table_ref())
+        .any(|target| op.subscribe.iter().any(|source| source.table == *target))
 }
 
 fn has_subscribe_ops(queries: &TMap<OpSlot, QueryEntry>) -> bool {

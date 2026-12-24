@@ -31,6 +31,10 @@ export interface DurabilityOverride {
   wal_retention_max_bytes?: number | bigint | U64Decimal;
   on_wal_retention_exceeded?: WalRetentionExceeded;
   replication_serve?: ReplicationServe;
+  /** Changefeed journal events older than this are cut (default 7 days). */
+  changelog_retention_max_age_secs?: number | bigint | U64Decimal;
+  /** Hard size limit of the changefeed journal (default 1 GiB). */
+  changelog_retention_max_bytes?: number | bigint | U64Decimal;
 }
 /** Effective durability uses native integers up to i64::MAX, or decimal strings above i64::MAX; integer decoding yields number or bigint according to MessagePack width. */
 export interface EffectiveDurability {
@@ -38,6 +42,8 @@ export interface EffectiveDurability {
   wal_retention_max_bytes: number | bigint | string;
   on_wal_retention_exceeded: WalRetentionExceeded;
   replication_serve: ReplicationServe;
+  changelog_retention_max_age_secs?: number | bigint | string;
+  changelog_retention_max_bytes?: number | bigint | string;
 }
 export interface DescribeRepoResponse {
   describe_repo: string;

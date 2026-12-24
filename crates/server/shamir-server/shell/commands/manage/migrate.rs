@@ -668,6 +668,8 @@ fn status_value(status: MigrationStatus) -> Result<Value, ShellError> {
         PrefixCoverage::JournalBeyondSet { .. } => "journal_beyond_set",
         PrefixCoverage::Gap { .. } => "gap",
         PrefixCoverage::Unverified { .. } => "unverified",
+        // A coverage this build does not know proves nothing.
+        _ => "unverified",
     };
     Ok(json!({
         "database_identity":

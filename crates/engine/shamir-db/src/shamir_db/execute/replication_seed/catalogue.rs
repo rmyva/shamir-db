@@ -39,13 +39,14 @@ pub(in crate::shamir_db::execute) async fn streams(
 ) -> Result<Vec<ReplStream>, SeedRefusal> {
     let records = rows(home, "replication_profiles")
         .await
-        .map_err(|_| SeedRefusal::WrongScope)?;
+        .map_err(SeedRefusal::storage)?;
     let value = records
         .iter()
         .find(|row| row["name"].as_str() == Some(profile))
         .and_then(|row| row.get("streams"))
         .ok_or(SeedRefusal::WrongScope)?;
-    from_query_value(value).map_err(|_| SeedRefusal::WrongScope)
+    // A stored list that no longer decodes is a damaged catalogue, not a scope.
+    from_query_value(value).map_err(SeedRefusal::storage)
 }
 
 pub(super) fn matches_scope(streams: &[ReplStream], receipt: &SeedReceipt) -> bool {
@@ -58,19 +59,19 @@ pub(super) fn matches_scope(streams: &[ReplStream], receipt: &SeedReceipt) -> bo
 }
 
 pub(super) async fn receipt(repo: &RepoInstance) -> Result<Option<SeedReceipt>, SeedRefusal> {
-    let info = repo
-        .tx_info_store()
-        .await
-        .map_err(|_| SeedRefusal::IncompleteInstall)?;
+    let info = repo.tx_info_store().await.map_err(SeedRefusal::storage)?;
     match SeedInstallState::load(&info)
         .await
-        .map_err(|_| SeedRefusal::IncompleteInstall)?
+        .map_err(SeedRefusal::storage)?
     {
         Some(SeedInstallState::Installing(_)) => Err(SeedRefusal::IncompleteInstall),
         Some(SeedInstallState::Complete(receipt)) => {
             SeedInstallState::require_complete(&info, true)
                 .await
-                .map_err(|_| SeedRefusal::IncompleteInstall)?;
+                .map_err(|error| {
+                    log::warn!("replication seed image is not complete: {error}");
+                    SeedRefusal::IncompleteInstall
+                })?;
             Ok(Some(receipt))
         }
         None => Ok(None),
@@ -207,7 +208,7 @@ impl ShamirDb {
             .map_err(|_| SeedRefusal::WrongScope)?;
         let records = rows(self, "subscriptions")
             .await
-            .map_err(|_| SeedRefusal::ConflictingBinding)?;
+            .map_err(SeedRefusal::storage)?;
         if let Some(existing) = records
             .iter()
             .find(|row| row["name"].as_str() == Some(op.create_subscription.as_str()))
@@ -231,7 +232,7 @@ impl ShamirDb {
                 return self
                     .flush_seed_catalogue()
                     .await
-                    .map_err(|_| SeedRefusal::ConflictingBinding);
+                    .map_err(SeedRefusal::storage);
             }
             // REPLACEMENT branch (S5c-X verdict evidence row 9): the row is
             // durably quarantined — DROP is refused, so rebinding the NEW
@@ -257,7 +258,7 @@ impl ShamirDb {
                         existing_binding.generation() + 1,
                         next_generation(self, &records)
                             .await
-                            .map_err(|_| SeedRefusal::ConflictingBinding)?,
+                            .map_err(SeedRefusal::storage)?,
                     ),
                     destinations.clone(),
                 )
@@ -269,9 +270,7 @@ impl ShamirDb {
                 self.quiesce_subscription_lease_locked(&op.create_subscription, &_control)
                     .await;
                 replacement_binding.write_to_row(&mut record);
-                return persist(self, record)
-                    .await
-                    .map_err(|_| SeedRefusal::ConflictingBinding);
+                return persist(self, record).await.map_err(SeedRefusal::storage);
             }
             // Never overwrite a healthy row's receipt.
             return Err(SeedRefusal::ConflictingBinding);
@@ -283,7 +282,7 @@ impl ShamirDb {
             SUBSCRIPTION_BINDING_VERSION,
             next_generation(self, &records)
                 .await
-                .map_err(|_| SeedRefusal::ConflictingBinding)?,
+                .map_err(SeedRefusal::storage)?,
             destinations,
         )
         .map_err(|_| SeedRefusal::ConflictingBinding)?;
@@ -302,8 +301,6 @@ impl ShamirDb {
         let mut record = QueryValue::Map(fields);
         binding(&mut record, expected).map_err(|_| SeedRefusal::ConflictingBinding)?;
         new_binding.write_to_row(&mut record);
-        persist(self, record)
-            .await
-            .map_err(|_| SeedRefusal::ConflictingBinding)
+        persist(self, record).await.map_err(SeedRefusal::storage)
     }
 }

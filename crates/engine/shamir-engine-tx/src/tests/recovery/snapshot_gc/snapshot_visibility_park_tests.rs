@@ -1,6 +1,7 @@
 use std::future::{poll_fn, Future};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -11,7 +12,7 @@ use shamir_query_builder::{select, Query};
 use shamir_query_types::read::{FieldId, OutputSlot, QueryRecord};
 use shamir_query_types::write::DVal;
 use shamir_storage::error::{DbError, DbResult};
-use shamir_tx::{IsolationLevel, TxContext};
+use shamir_tx::{CancelHandle, IsolationLevel, SnapshotGuard, TxContext, WaitState};
 use shamir_types::core::interner::TouchInd;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
@@ -21,7 +22,7 @@ use crate::query::filter::FilterContext;
 use crate::query::read::{QueryResult, ReadQuery};
 use crate::repo::RepoInstance;
 use crate::table::TableManager;
-use crate::tx::commit::TxError;
+use crate::tx::commit::{PostWalPrePublishHook, TxError};
 use crate::tx::materialize::TEST_PRE_MATERIALIZE_REPO;
 use crate::tx::tests::drain::orphans::post_wal_orphan_ordering_tests::fixture;
 use crate::tx::{MaterializationState, TxOutcome};
@@ -264,11 +265,21 @@ async fn serializable_begin_below_parked_commit_preserves_predicate_window() {
     drop((pin_a, pin_b, pin_c));
 }
 
-// PR-7 invariant: lower finalization preserves the higher cell version and
-// latest value, even when the lower writer materializes last.
-#[tokio::test]
-async fn snapshot_same_key_lower_version_released_last_keeps_higher_value() {
-    let (repo, hook) = fixture("snapshot_same_key_order").await;
+/// A seeded row with two transactions that both write it, and the first
+/// commit parked before it materializes.
+struct OneRowWriters {
+    repo: RepoInstance,
+    hook: Arc<PostWalPrePublishHook>,
+    table: TableManager,
+    id: RecordId,
+    lower: JoinHandle<Result<TxOutcome, TxError>>,
+    lower_version: u64,
+    higher: TxContext,
+    _pins: (SnapshotGuard, SnapshotGuard),
+}
+
+async fn one_row_writers(name: &str, implicit: bool) -> OneRowWriters {
+    let (repo, hook) = fixture(name).await;
     TEST_PRE_MATERIALIZE_REPO
         .set(repo.name().to_owned())
         .unwrap();
@@ -280,8 +291,11 @@ async fn snapshot_same_key_lower_version_released_last_keeps_higher_value() {
         .await
         .unwrap();
     repo.commit_tx(seed).await.unwrap();
+    drop(seed_pin);
     let (mut lower, lower_pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let (mut higher, higher_pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    lower.set_implicit(implicit);
+    higher.set_implicit(implicit);
     table
         .set_tx(id, &InnerValue::Str("lower".into()), Some(&mut lower))
         .await
@@ -292,23 +306,72 @@ async fn snapshot_same_key_lower_version_released_last_keeps_higher_value() {
         .unwrap();
     hook.armed.store(true, Ordering::Release);
     let owned = repo.clone();
-    let task_lower = tokio::spawn(async move { owned.commit_tx(lower).await });
+    let lower = tokio::spawn(async move { owned.commit_tx(lower).await });
     hook.reached.notified().await;
     let lower_version = gate.version_allocation_high_water_mark();
-    let (higher_version, task_higher) = spawn_settled_commit(&repo, higher).await;
-    assert_eq!(higher_version, lower_version + 1);
-    hook.resume.notify_one();
-    task_lower.await.unwrap().unwrap();
+    OneRowWriters {
+        repo,
+        hook,
+        table,
+        id,
+        lower,
+        lower_version,
+        higher,
+        _pins: (lower_pin, higher_pin),
+    }
+}
+
+// PR-7 invariant: lower finalization preserves the higher cell version and
+// latest value, even when the lower writer materializes last. Only single
+// operations on a table without indexes can still finish in that order.
+#[tokio::test]
+async fn snapshot_same_key_lower_version_released_last_keeps_higher_value() {
+    let writers = one_row_writers("snapshot_same_key_order", true).await;
+    let (higher_version, task_higher) = spawn_settled_commit(&writers.repo, writers.higher).await;
+    assert_eq!(higher_version, writers.lower_version + 1);
+    writers.hook.resume.notify_one();
+    writers.lower.await.unwrap().unwrap();
     task_higher.await.unwrap().unwrap();
+    let mvcc = writers.table.mvcc_store_ref().unwrap();
+    assert_eq!(mvcc.version_of(writers.id.as_bytes()), higher_version);
     assert_eq!(
-        table.mvcc_store_ref().unwrap().version_of(id.as_bytes()),
-        higher_version,
-    );
-    assert_eq!(
-        table.get(id).await.unwrap(),
+        writers.table.get(writers.id).await.unwrap(),
         InnerValue::Str("higher".into()),
     );
-    drop((seed_pin, lower_pin, higher_pin));
+}
+
+/// Explicit commits of one row follow each other: the second takes no version
+/// while the first has not written its row.
+#[tokio::test]
+async fn a_commit_of_a_row_waits_for_the_parked_commit_of_the_same_row() {
+    let mut writers = one_row_writers("snapshot_same_key_wait", false).await;
+    let gate = writers.repo.tx_gate().await.unwrap();
+    let cancel = Arc::new(CancelHandle::default());
+    writers.higher.set_cancel_handle(Some(Arc::clone(&cancel)));
+    let owned = writers.repo.clone();
+    let higher = writers.higher;
+    let task_higher = tokio::spawn(async move { owned.commit_tx(higher).await });
+    while cancel.waiting() != WaitState::Lock {
+        assert_eq!(
+            gate.version_allocation_high_water_mark(),
+            writers.lower_version,
+        );
+        assert!(!task_higher.is_finished());
+        tokio::task::yield_now().await;
+    }
+    writers.hook.resume.notify_one();
+    let lower = writers.lower.await.unwrap().unwrap();
+    let higher = task_higher.await.unwrap().unwrap();
+    assert!(higher.commit_version > lower.commit_version);
+    let mvcc = writers.table.mvcc_store_ref().unwrap();
+    assert_eq!(
+        mvcc.version_of(writers.id.as_bytes()),
+        higher.commit_version
+    );
+    assert_eq!(
+        writers.table.get(writers.id).await.unwrap(),
+        InnerValue::Str("higher".into()),
+    );
 }
 
 #[tokio::test]

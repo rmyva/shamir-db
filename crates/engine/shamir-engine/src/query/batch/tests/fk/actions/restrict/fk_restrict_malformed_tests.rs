@@ -9,15 +9,16 @@ use shamir_query_builder::filter;
 use shamir_query_builder::write;
 use shamir_query_builder::write::doc;
 use shamir_query_types::admin::FkAction;
+use shamir_storage::types::KvOp;
 use shamir_tx::{IsolationLevel, StagingStore, TxContext, TxId};
 use shamir_types::access::Actor;
-use shamir_types::types::common::new_map;
+use shamir_types::types::record_id::RecordId;
 
 use crate::db_instance::db_instance::DbInstance;
 use crate::query::batch::execute_batch_unchecked as execute_batch;
 use crate::repo::repo_types::BoxRepoFactory;
 use crate::repo::RepoConfig;
-use crate::table::TableConfig;
+use crate::table::{TableConfig, TableManager};
 use crate::validator::ValidatorRegistry;
 
 use super::super::super::support::FkTestResolver;
@@ -138,6 +139,30 @@ async fn staged_corrupt_parent_fixture(resolver: &FkTestResolver) -> TxContext {
     tx
 }
 
+/// The rows a transaction wrote.
+fn staged_rows(table: &TableManager, tx: &TxContext) -> Vec<(RecordId, Bytes)> {
+    tx.write_set[&table.table_token()]
+        .snapshot_ops()
+        .into_iter()
+        .filter_map(|op| match op {
+            KvOp::Set(id, row) => Some((RecordId::try_from_bytes(id.as_ref()).unwrap(), row)),
+            KvOp::Remove(_) => None,
+        })
+        .collect()
+}
+
+async fn stored_rows(table: &TableManager) -> Vec<(RecordId, Bytes)> {
+    let rows = table.list_stream(16);
+    futures::pin_mut!(rows);
+    let mut stored = Vec::new();
+    while let Some(batch) = rows.next().await {
+        for (id, row) in batch.unwrap() {
+            stored.push((id, row.into_inner().unwrap().to_bytes().unwrap()));
+        }
+    }
+    stored
+}
+
 #[tokio::test]
 async fn rv_engine_bec5d158_restrict_parent_scan_fails_closed_on_corrupt_body() {
     let resolver = fixture().await;
@@ -145,16 +170,10 @@ async fn rv_engine_bec5d158_restrict_parent_scan_fails_closed_on_corrupt_body() 
     insert_parent(&resolver).await;
     let tx = staged_corrupt_parent_fixture(&resolver).await;
     let parent = resolver.db.get_table("default", "parent").await.unwrap();
-    let info = parent.info_store_read_view();
-    let refs = new_map();
-    let ctx = info.filter_context(&refs).await.unwrap();
-    let (scope, _) = make_scope_for(&resolver.db, &resolver.repo, "parent", &["id"]).await;
     let error = crate::query::batch::fk_restrict::check_fk_restrict(
         &resolver,
         &crate::query::TableRef::with_repo("default", "parent"),
-        &parent,
-        &filter::eq(scope.as_ref(), "id", 7_i64).unwrap(),
-        &ctx,
+        &staged_rows(&parent, &tx),
         "delete",
         &tx,
     )
@@ -214,15 +233,10 @@ async fn rv_engine_bec5d158_restrict_indexed_staged_corrupt_child_propagates_cod
     tx.write_set.insert(child.table_token(), staging);
 
     let parent = resolver.db.get_table("default", "parent").await.unwrap();
-    let info = parent.info_store_read_view();
-    let refs = new_map();
-    let ctx = info.filter_context(&refs).await.unwrap();
     let error = crate::query::batch::fk_restrict::check_fk_restrict(
         &resolver,
         &crate::query::TableRef::with_repo("default", "parent"),
-        &parent,
-        &filter::eq(scope.as_ref(), "id", 7_i64).unwrap(),
-        &ctx,
+        &stored_rows(&parent).await,
         "delete",
         &tx,
     )

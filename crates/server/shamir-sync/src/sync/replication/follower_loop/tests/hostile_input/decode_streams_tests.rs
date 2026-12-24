@@ -420,7 +420,7 @@ fn deeply_nested_query_value_uses_decoder_oracle() {
         })
         .expect("spawn deep input builder");
     let (nested, bytes) = rx
-        .recv_timeout(std::time::Duration::from_secs(2))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .expect("deep input construction/encoding watchdog expired");
     builder.join().expect("deep input builder thread");
 

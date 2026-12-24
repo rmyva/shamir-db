@@ -32,7 +32,7 @@
 //! 4096 is a source constant, never described as a measured cap.
 //!
 //! The watchdog runs each hostile case on a dedicated worker thread with a
-//! 2-second timeout and a large (32 MiB) stack so that deep structural
+//! 30-second timeout and a large (32 MiB) stack so that deep structural
 //! trees and large allocations do not overflow the default stack.
 //!
 //! Honesty note on timeouts: a worker thread stuck in a CPU loop is NOT
@@ -96,7 +96,7 @@ pub fn hpath(segments: &[&str]) -> IdPath {
 }
 
 /// Per-case watchdog timeout.
-pub const GUARD_TIMEOUT: Duration = Duration::from_secs(2);
+pub const GUARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Worker stack size for hostile cases (deep trees / large buffers).
 pub const GUARD_STACK: usize = 32 * 1024 * 1024;

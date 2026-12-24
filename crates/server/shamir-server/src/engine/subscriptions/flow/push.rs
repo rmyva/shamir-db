@@ -9,7 +9,7 @@ use shamir_db::engine::table::InternerReadView;
 use shamir_db::shamir_db::ChangelogDeliveryGate;
 use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
-use shamir_query_types::batch::BatchLimits;
+use shamir_query_types::batch::ExecPolicy;
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
 use shamir_query_types::subscription_wire::{
     encode_push, PushKind as WirePushKind, SubscriptionPush, SubscriptionWireError,
@@ -60,7 +60,7 @@ pub(crate) async fn make_deliver_data(
     commit_version: u64,
     source_ordinal: u64,
     incarnation: Option<[u8; 16]>,
-    query_limits: &BatchLimits,
+    policy: &ExecPolicy,
 ) -> Result<Vec<u8>, SubscriptionWireError> {
     match deliver {
         DeliverMode::Records => make_event_data(
@@ -88,7 +88,7 @@ pub(crate) async fn make_deliver_data(
                 sub_batch,
                 change,
                 commit_version,
-                query_limits,
+                policy,
             )
             .await
         }
@@ -101,7 +101,7 @@ pub(crate) async fn make_deliver_data(
                 call_op,
                 change,
                 commit_version,
-                query_limits,
+                policy,
             )
             .await
         }

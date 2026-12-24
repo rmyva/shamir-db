@@ -53,6 +53,7 @@ fn resolve_defaults_and_override_win_and_floor() {
         wal_retention_max_bytes: Some(core::num::NonZeroU64::new(4 * segment).unwrap()),
         on_wal_retention_exceeded: Some(RetentionOverflow::DeclareGap),
         replication_serve: None,
+        ..Default::default()
     };
     let resolved = resolve(&default, Some(&over), segment).unwrap();
     assert_eq!(resolved.wal_commit(), WalCommitTier::Synced);

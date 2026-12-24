@@ -332,3 +332,22 @@ async fn existing_sorted_index_reply_differs_from_a_creation() {
         assert_eq!(actual, &values);
     }
 }
+
+#[tokio::test]
+async fn a_busy_repository_does_not_hold_the_namespace_lock() {
+    let db = schema_db().await;
+    let repository = db.get_db("testdb").unwrap().get_repo("main").unwrap();
+    // What an index build holds for its whole run.
+    let building = repository.write_domain().admit().await.unwrap();
+    let mut waiting = Box::pin(db.add_table("testdb", "main", "later", false));
+    assert!(futures::poll!(&mut waiting).is_pending());
+
+    let other = db.create_db("other");
+    tokio::time::timeout(std::time::Duration::from_secs(30), other)
+        .await
+        .expect("a change in another database waited for the busy repository")
+        .unwrap();
+
+    drop(building);
+    waiting.await.unwrap();
+}

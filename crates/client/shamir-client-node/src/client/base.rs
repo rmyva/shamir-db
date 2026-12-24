@@ -68,17 +68,19 @@ impl ConnectOptions {
         let (password, port) =
             secrets::protect_before(self.password.into_bytes(), || checked_port(self.port))?;
         let trusted_pin = optional_pin(self.trusted_pin)?;
-        let core_opts = core::ConnectOptions {
-            // Filled in by the caller from host:port — never used as is.
-            addr: unresolved_addr(),
-            server_name: self.server_name,
-            username: self.username,
-            password,
-            accept_new_host: self.accept_new_host.unwrap_or(false),
-            trusted_pin,
-            connect_timeout: millis(self.connect_timeout_ms),
-            handshake_timeout: millis(self.handshake_timeout_ms),
-            request_timeout: millis(self.request_timeout_ms),
+        let core_opts = {
+            let mut new_options = core::ConnectOptions::new(
+                unresolved_addr(),
+                self.server_name,
+                self.username,
+                password,
+            );
+            new_options.accept_new_host = self.accept_new_host.unwrap_or(false);
+            new_options.trusted_pin = trusted_pin;
+            new_options.connect_timeout = millis(self.connect_timeout_ms);
+            new_options.handshake_timeout = millis(self.handshake_timeout_ms);
+            new_options.request_timeout = millis(self.request_timeout_ms);
+            new_options
         };
         Ok(PreparedConnect {
             host: self.host,

@@ -22,6 +22,7 @@ pub(super) fn bind_load_source(
             connections_active: conn_limiter.live(),
             connections_limit: conn_limiter.cap(),
             connections_rejected_total: conn_limiter.rejected_total(),
+            connections_rejected_per_ip_total: conn_limiter.rejected_per_ip_total(),
             post_auth_rejected_total: native_rejected,
             argon2_permits_capacity: semaphore.capacity(),
             argon2_permits_available: semaphore.available().max(0),

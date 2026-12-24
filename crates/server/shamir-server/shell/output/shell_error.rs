@@ -1,4 +1,8 @@
-//! Typed shell errors: stable code, fixed message and exit class of each.
+//! Typed shell errors: stable code, fixed message, exit class and whether a
+//! repeat makes sense, of each.
+
+use shamir_client::{fault_is_retryable, fault_words};
+use shamir_query_types::wire::WireFaultCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShellError {
@@ -15,6 +19,16 @@ pub(crate) enum ShellError {
     ChallengeLayout,
     Denied,
     Server,
+    /// A wire refusal without a variant of its own: its stable code and the
+    /// SDK's local words.
+    Fault(WireFaultCode),
+    /// The server closed the login without a reason; `retryable` when that
+    /// was before the challenge.
+    LoginRefused {
+        retryable: bool,
+    },
+    /// `rate_limited`: refused before the request ran.
+    RateLimited,
     /// Typed peer refusal `not_found` (the P2 exact-key point read missed).
     NotFound,
     /// Typed peer refusal `unknown_table`: the addressed table does not
@@ -155,8 +169,10 @@ pub(crate) enum ShellError {
     InteractiveOnly,
     /// The command does not fit the state of the interactive transaction.
     TransactionState,
-    /// The transaction was not committed.
-    TransactionAborted,
+    /// The transaction was not committed; `retryable` by its abort reason.
+    TransactionAborted {
+        retryable: bool,
+    },
     /// `tx_rollback_only`: a refused batch left writes staged.
     TransactionRollbackOnly,
     /// An output file exists already or cannot be written.
@@ -221,7 +237,10 @@ impl ShellError {
             ShellError::DocumentRequired => "document_required",
             ShellError::InteractiveOnly => "interactive_only",
             ShellError::TransactionState => "transaction_state",
-            ShellError::TransactionAborted => "transaction_aborted",
+            ShellError::TransactionAborted { .. } => "transaction_aborted",
+            ShellError::Fault(code) => code.label(),
+            ShellError::LoginRefused { .. } => "login_refused",
+            ShellError::RateLimited => "rate_limited",
             ShellError::TransactionRollbackOnly => "tx_rollback_only",
             ShellError::OutputFile => "output_file_refused",
             ShellError::ObsoleteProfileField(_) => "obsolete_profile_field",
@@ -323,7 +342,14 @@ impl ShellError {
                 "tx begin needs no open transaction; tx commit, tx rollback and data inside a \
                  transaction need one open on the same database"
             }
-            ShellError::TransactionAborted => "the transaction was not committed",
+            ShellError::TransactionAborted { .. } => "the transaction was not committed",
+            ShellError::Fault(code) => fault_words(code),
+            ShellError::LoginRefused { .. } => {
+                "the server closed the login without a reason: it limits the login rate, locks out repeated failures and caps sessions per account; wait before repeating"
+            }
+            ShellError::RateLimited => {
+                "too many requests; the server refused this one before running it"
+            }
             ShellError::TransactionRollbackOnly => {
                 "an earlier batch left the transaction partly applied; run tx rollback and start again"
             }
@@ -500,6 +526,19 @@ impl ShellError {
         }
     }
 
+    /// Whether the same command may succeed if repeated. A code of the wire
+    /// is answered by the SDK's table; `false` wherever the outcome of a
+    /// write is unknown.
+    pub(in crate::shell) fn retryable(self) -> bool {
+        match self {
+            // Nothing was sent, or it was refused before it ran.
+            ShellError::Connection | ShellError::RateLimited => true,
+            ShellError::LoginRefused { retryable }
+            | ShellError::TransactionAborted { retryable } => retryable,
+            other => WireFaultCode::from_label(other.code()).is_some_and(fault_is_retryable),
+        }
+    }
+
     /// Exit code, exactly the design §5 table; no failure maps to 0.
     pub(in crate::shell) fn exit(self) -> u8 {
         match self {
@@ -516,9 +555,12 @@ impl ShellError {
             ShellError::Connection | ShellError::ConnectionLost => 2,
             ShellError::Authentication
             | ShellError::ChallengeLayout
-            | ShellError::PrimaryLoginRequired => 3,
+            | ShellError::PrimaryLoginRequired
+            | ShellError::LoginRefused { .. } => 3,
             ShellError::Denied => 4,
             ShellError::Server
+            | ShellError::Fault(_)
+            | ShellError::RateLimited
             | ShellError::ProjectionLimit
             | ShellError::NotFound
             | ShellError::UnknownTable
@@ -551,7 +593,7 @@ impl ShellError {
             | ShellError::ExportBusy
             | ShellError::ExportUnavailable
             | ShellError::ExportNotFound
-            | ShellError::TransactionAborted
+            | ShellError::TransactionAborted { .. }
             | ShellError::TransactionRollbackOnly => 5,
             ShellError::Unsupported
             | ShellError::Plaintext

@@ -269,7 +269,7 @@ async fn refuses_non_loopback_bind_without_opt_in() {
     // it's also the canonical wildcard so a corresponding `bind` would
     // succeed if we let it. The guard must trip BEFORE the bind.
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0);
-    let res = spawn(addr, state, false, None, false).await;
+    let res = spawn(addr, state, false, false).await;
     match res {
         Err(ObservabilityError::NonLoopbackBindRejected(rejected)) => {
             assert_eq!(
@@ -394,7 +394,6 @@ async fn metrics_exposes_finite_byte_budget_gauges() {
         addr,
         state.clone(),
         true,
-        None,
         Some(ByteBudget::new(Some(cap_bytes))),
         None,
         false,
@@ -411,7 +410,6 @@ async fn metrics_exposes_finite_byte_budget_gauges() {
                 addr,
                 state,
                 false,
-                None,
                 Some(ByteBudget::new(Some(cap_bytes))),
                 None,
                 false,
@@ -493,20 +491,19 @@ async fn metrics_exposes_unbounded_sentinel_when_no_byte_budget() {
     // Prometheus recorder can only be installed once per process, and
     // nextest may run this test before or after another test in the same
     // binary already installed it.
-    let handle =
-        match spawn_with_byte_budget(addr, state.clone(), true, None, None, None, false).await {
-            Ok(h) => {
-                guard.mark("spawn with recorder install ok");
-                h
-            }
-            Err(ObservabilityError::RecorderInstall(_)) => {
-                guard.mark("recorder install lost race; fallback without install");
-                spawn_with_byte_budget(addr, state, false, None, None, None, false)
-                    .await
-                    .expect("spawn_with_byte_budget (recorder already installed)")
-            }
-            Err(e) => panic!("spawn_with_byte_budget: {e}"),
-        };
+    let handle = match spawn_with_byte_budget(addr, state.clone(), true, None, None, false).await {
+        Ok(h) => {
+            guard.mark("spawn with recorder install ok");
+            h
+        }
+        Err(ObservabilityError::RecorderInstall(_)) => {
+            guard.mark("recorder install lost race; fallback without install");
+            spawn_with_byte_budget(addr, state, false, None, None, false)
+                .await
+                .expect("spawn_with_byte_budget (recorder already installed)")
+        }
+        Err(e) => panic!("spawn_with_byte_budget: {e}"),
+    };
 
     let (status, body) = guarded_get(&guard, "metrics", handle.bound_addr, "/metrics").await;
     assert_eq!(status, 200, "metrics status");
@@ -535,20 +532,19 @@ async fn metrics_exposes_degraded_indexes_gauge_at_zero() {
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let guard =
         FlakeGuard::new("observability_http::metrics_exposes_degraded_indexes_gauge_at_zero");
-    let handle =
-        match spawn_with_byte_budget(addr, state.clone(), true, None, None, None, false).await {
-            Ok(h) => {
-                guard.mark("spawn with recorder install ok");
-                h
-            }
-            Err(ObservabilityError::RecorderInstall(_)) => {
-                guard.mark("recorder install lost race; fallback without install");
-                spawn_with_byte_budget(addr, state, false, None, None, None, false)
-                    .await
-                    .expect("spawn_with_byte_budget (recorder already installed)")
-            }
-            Err(e) => panic!("spawn_with_byte_budget: {e}"),
-        };
+    let handle = match spawn_with_byte_budget(addr, state.clone(), true, None, None, false).await {
+        Ok(h) => {
+            guard.mark("spawn with recorder install ok");
+            h
+        }
+        Err(ObservabilityError::RecorderInstall(_)) => {
+            guard.mark("recorder install lost race; fallback without install");
+            spawn_with_byte_budget(addr, state, false, None, None, false)
+                .await
+                .expect("spawn_with_byte_budget (recorder already installed)")
+        }
+        Err(e) => panic!("spawn_with_byte_budget: {e}"),
+    };
 
     let (status, body) = guarded_get(&guard, "metrics", handle.bound_addr, "/metrics").await;
     assert_eq!(status, 200, "metrics status");
@@ -578,13 +574,11 @@ async fn rv_server_4046c528_readyz_transitions_from_503_to_200() {
 
     let state = ObservabilityState::new();
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let handle = match spawn(addr, state.clone(), false, None, false).await {
+    let handle = match spawn(addr, state.clone(), false, false).await {
         Ok(h) => h,
-        Err(ObservabilityError::RecorderInstall(_)) => {
-            spawn(addr, state.clone(), false, None, false)
-                .await
-                .expect("spawn (recorder already installed)")
-        }
+        Err(ObservabilityError::RecorderInstall(_)) => spawn(addr, state.clone(), false, false)
+            .await
+            .expect("spawn (recorder already installed)"),
         Err(e) => panic!("spawn: {e}"),
     };
 
@@ -606,5 +600,68 @@ async fn rv_server_4046c528_readyz_transitions_from_503_to_200() {
         "200 body must mention ready, got: {body:?}"
     );
 
+    handle.shutdown().await;
+}
+
+/// The transaction and cleaning series come from the repositories that did
+/// the work, so a scrape after a committed transaction shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scrape_counts_the_transactions_of_the_repository_that_ran_them() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let guard = FlakeGuard::with_watchdog(
+        "observability_http::scrape_counts_the_transactions_of_the_repository_that_ran_them",
+        Duration::from_secs(120),
+    );
+    let (handle, port, _temp) = launch_on_free_port(&guard, "127.0.0.1", false).await;
+    let server_addr = handle.first_tls_exporter_addr().expect("bound address");
+
+    let mut options = shamir_client::ConnectOptions::new(
+        server_addr,
+        "localhost".to_string(),
+        "admin".to_string(),
+        Zeroizing::new(b"hunter2".to_vec()),
+    );
+    options.accept_new_host = true;
+    let client = shamir_client::Client::connect(options)
+        .await
+        .expect("admin connect");
+    let mut setup = shamir_query_builder::batch::Batch::new();
+    setup
+        .id(1)
+        .create_table("made", shamir_query_builder::ddl::create_table("scraped"));
+    client
+        .execute("default", setup.build())
+        .await
+        .expect("create table");
+    client
+        .execute_named("default", |batch, names| {
+            let row = shamir_query_builder::doc! { "n" => 1_i64 };
+            Ok(batch.id(2).transactional().try_insert(
+                "row",
+                shamir_query_builder::write::insert("scraped").row(row),
+                &names.repo("main"),
+            )?)
+        })
+        .await
+        .expect("transactional insert");
+    guard.mark("transaction committed");
+
+    let obs_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let (status, body) = guarded_get(&guard, "metrics", obs_addr, "/metrics").await;
+    assert_eq!(status, 200, "metrics status");
+    for name in ["shamir_tx_started_total", "shamir_tx_committed_total"] {
+        let value = body
+            .lines()
+            .find(|line| {
+                line.starts_with(&format!("{name}{{"))
+                    && line.contains("db=\"default\"")
+                    && line.contains("repo=\"main\"")
+            })
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("missing {name} for default/main"));
+        assert!(value >= 1.0, "{name} = {value}");
+    }
+    drop(client);
     handle.shutdown().await;
 }

@@ -64,6 +64,7 @@ mod secrets;
 use request_state::{Closed, State};
 use shamir_client as core;
 use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::wire::preflight::{encode_future_fault, unknown_fault_number};
 use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
 
 type ClientFuture<'a, T> =
@@ -486,6 +487,12 @@ fn fault_code(code: &str) -> Option<WireFaultCode> {
 ///
 fn encode_db_error(code: String, message: String, fault: Option<Box<WireFault>>) -> Result<Buffer> {
     let Some(fault_code) = fault_code(&code) else {
+        // A code of a newer server travels as its number: `{14: {0: N}}`.
+        if let Some(number) = unknown_fault_number(&code) {
+            let bytes = encode_future_fault(number)
+                .map_err(|e| Error::from_reason(format!("encode db error: {e}")))?;
+            return Ok(Buffer::from(bytes));
+        }
         return Err(Error::from_reason(format!("db error [{code}]: {message}")));
     };
     let numeric_limit = (fault_code == WireFaultCode::NestingTooDeep)

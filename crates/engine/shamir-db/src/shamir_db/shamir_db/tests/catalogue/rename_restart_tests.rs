@@ -3,6 +3,7 @@ use crate::engine::repo::{BoxRepoFactory, RepoConfig};
 use crate::shamir_db::shamir_db::{is_reserved_db_name, RESERVED_DB_NAMES};
 use crate::shamir_db::{ShamirDb, SystemStoreConfig};
 use crate::types::value::InnerValue;
+use crate::wait_released::wait_released;
 use futures::StreamExt;
 use shamir_test_diag::FlakeGuard;
 use shamir_types::types::common::new_map;
@@ -16,24 +17,13 @@ use tokio::runtime::Builder;
 /// the hang detector and names the test.
 const BOOT_TEST_FLUSH_BUDGET: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Re-open the system store expecting a boot rejection, retrying while the
-/// dropped instance still holds the fjall file lock (released lazily after
-/// the drop). Returns the typed rejection.
+/// Reopens once released, expecting the boot to be refused.
 async fn boot_rejection(path: std::path::PathBuf) -> crate::DbError {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(path.clone())).await {
-            Ok(_) => panic!("boot must be rejected"),
-            Err(error) => {
-                let message = error.to_string();
-                let lower = message.to_ascii_lowercase();
-                if !lower.contains("lock") && !lower.contains("another process") {
-                    return error;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
+    wait_released(&path).await;
+    match ShamirDb::init(SystemStoreConfig::Fjall(path)).await {
+        Ok(_) => panic!("boot must be rejected"),
+        Err(error) => error,
     }
-    panic!("fjall lock was not released within the retry window");
 }
 
 async fn rows(table: &crate::engine::table::TableManager) -> Vec<(RecordId, InnerValue)> {

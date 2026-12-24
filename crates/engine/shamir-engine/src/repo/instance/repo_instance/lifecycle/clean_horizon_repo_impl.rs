@@ -10,6 +10,8 @@ use shamir_storage::types::Store;
 use crate::repo::journal::backend::durability_handle::retention_gate::RetentionGate;
 #[cfg(test)]
 use std::sync::Arc;
+#[cfg(all(test, feature = "fjall"))]
+use std::time::Duration;
 
 use super::super::RepoInstance;
 
@@ -22,6 +24,23 @@ impl RepoInstance {
     #[cfg(all(test, feature = "fjall"))]
     pub(crate) fn set_wal_segment_bytes_for_test(&mut self, bytes: u64) {
         self.core.set_wal_segment_bytes(bytes);
+    }
+
+    /// Drop this handle and wait until the drain task let go of the store: the
+    /// event a reopen of the same directory depends on.
+    #[cfg(all(test, feature = "fjall"))]
+    pub(crate) async fn close_for_reopen(self) {
+        let drainer = self.core.horizon().drainer_cell().get().map(Arc::downgrade);
+        drop(self);
+        if let Some(drainer) = drainer {
+            let left = tokio::time::timeout(Duration::from_secs(30), async {
+                while drainer.upgrade().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(left.is_ok(), "the drain task leaves with its repository");
+        }
     }
 
     #[cfg(any(test, feature = "test-util"))]

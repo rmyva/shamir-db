@@ -1,6 +1,8 @@
 //! The one-call path: registration before lowering, reads that may not
 //! register, retries after a stale dictionary.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use shamir_query_builder::batch::{Batch, Handle, SourceBuilder, Subscribe};
 use shamir_query_builder::ddl;
 use shamir_query_builder::dict::LocalFieldDictionary;
@@ -83,6 +85,68 @@ async fn a_read_that_may_not_register_matches_nothing() {
         panic!("expected a read");
     };
     assert_eq!(query.r#where, Some(expected));
+}
+
+fn read_later(batch: &mut Batch, names: &NameScopes) -> Result<Handle, NamedBuildError> {
+    let query = Query::from("users")
+        .with_scope(names.repo("main"))
+        .where_eq("later", 1);
+    Ok(batch.try_query("read", query)?)
+}
+
+#[tokio::test]
+async fn a_refused_name_is_not_asked_for_again_until_the_dictionary_moves() {
+    let mut fake = Fake::new(&["name"]);
+    fake.read_only = true;
+    let (client, fake) = connect(fake);
+    client.execute_named("db", read_later).await.expect("first");
+    fake.lock().expect("fake state").log.clear();
+
+    client
+        .execute_named("db", read_later)
+        .await
+        .expect("second");
+    // Only the delta refresh, which is what shows a new name.
+    assert_eq!(fake.lock().expect("fake state").log, ["dump", "batch"]);
+
+    {
+        let mut fake = fake.lock().expect("fake state");
+        // Another writer registers it.
+        fake.names.push("later".to_owned());
+        fake.log.clear();
+    }
+    client.execute_named("db", read_later).await.expect("third");
+
+    let fake = fake.lock().expect("fake state");
+    assert_eq!(fake.log, ["dump", "batch"]);
+    let BatchOp::Read(query) = &fake.batches[2].queries.values().next().expect("read").op else {
+        panic!("expected a read");
+    };
+    let mut found = LocalFieldDictionary::new();
+    found
+        .touch("later", FieldId::new(fake.id_of("later")).expect("nonzero"))
+        .expect("fixture dictionary");
+    assert_eq!(
+        query.r#where,
+        Some(filter::eq(&found, "later", 1).expect("lowers"))
+    );
+}
+
+#[tokio::test]
+async fn a_batch_of_known_names_is_built_once() {
+    let (client, _fake) = connect(Fake::new(&["name"]));
+    client.dump_repo("db", "main").await.expect("dump");
+    let builds = AtomicUsize::new(0);
+
+    client
+        .execute_named("db", |batch, names| {
+            builds.fetch_add(1, Ordering::Relaxed);
+            read_name(batch, names)
+        })
+        .await
+        .expect("read");
+
+    assert_eq!(builds.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

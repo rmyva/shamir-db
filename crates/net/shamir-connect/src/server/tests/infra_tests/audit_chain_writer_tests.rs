@@ -65,3 +65,34 @@ fn writer_latches_any_append_failure_not_only_exhaustion() {
     );
     assert!(concrete.checkpoints.lock().unwrap().is_empty());
 }
+
+struct FailingAppender;
+
+impl AuditAppender for FailingAppender {
+    fn append_entry(&self, _entry: &AuditEntry) -> Result<(), std::io::Error> {
+        Err(std::io::Error::other("disk full"))
+    }
+    fn checkpoint(&self, _next_seq: u64, _prev_hmac: &[u8; 32]) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+}
+
+#[test]
+fn every_event_that_was_not_written_is_counted() {
+    let append = |writer: &AuditChainWriter| {
+        writer.append("login", "tcp", "x", "", [0; 8], "ok", Vec::new(), 0)
+    };
+    let healthy = AuditChainWriter::new(
+        AuditChain::new(key()),
+        Arc::new(CountingAppender::default()),
+    );
+    append(&healthy).unwrap();
+    assert_eq!(healthy.lost_events(), 0);
+
+    let failing = AuditChainWriter::new(AuditChain::new(key()), Arc::new(FailingAppender));
+    // The first one fails in the store, the others meet the closed writer.
+    for lost in 1..=3 {
+        assert!(append(&failing).is_err());
+        assert_eq!(failing.lost_events(), lost);
+    }
+}

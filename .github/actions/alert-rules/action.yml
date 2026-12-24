@@ -1,6 +1,7 @@
 name: 'Prometheus alert rules'
 description: >
-  Validates deploy/alerts/*.rules.yml with `promtool check rules` from a
+  Validates deploy/alerts/*.rules.yml with `promtool check rules` and runs
+  deploy/alerts/tests with `promtool test rules`, both from a
   digest-pinned prom/prometheus image (v3.16.0 manifest list). Runs only when
   something under deploy/alerts changed since the base (the merge base on a
   pull request, the previous tip on a master push); manual dispatch and the
@@ -10,7 +11,7 @@ description: >
 runs:
   using: composite
   steps:
-    - name: promtool check rules
+    - name: promtool check and test rules
       shell: bash
       env:
         BEFORE: ${{ github.event.before }}
@@ -37,3 +38,4 @@ runs:
           args+=("/rules/$(basename "$f")")
         done
         docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/alerts:/rules:ro" "$IMAGE" check rules "${args[@]}"
+        docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/alerts:/rules:ro" "$IMAGE" test rules /rules/tests/shamir.test.yml

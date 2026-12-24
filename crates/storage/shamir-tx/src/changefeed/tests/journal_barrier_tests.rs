@@ -113,6 +113,7 @@ fn fixture(capacity: usize) -> (RepoChangefeed, mpsc::Receiver<JournalMsg>) {
             repair_pending: Arc::new(RepairPending::new()),
             writer_done: tokio::sync::watch::channel(false).1,
             clean_horizon: Arc::new(AtomicU64::new(0)),
+            cut_horizon: Arc::new(AtomicU64::new(0)),
             confirm_timeouts: AtomicU64::new(0),
         },
         journal_rx,

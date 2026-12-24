@@ -389,16 +389,15 @@ async fn mvp_full_pipeline_tls_scram_batch_query() {
     // Register the write/read spellings through a dictionary client against
     // the same server so the batch carries the real `[repo, Inc]` scope table
     // and the numeric rows can be checked by field name.
-    let dict_client = shamir_client::Client::connect(shamir_client::ConnectOptions {
-        addr: server_addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: zeroize::Zeroizing::new(password.clone()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let dict_client = shamir_client::Client::connect({
+        let mut new_options = shamir_client::ConnectOptions::new(
+            server_addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            zeroize::Zeroizing::new(password.clone()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("dictionary client connect");

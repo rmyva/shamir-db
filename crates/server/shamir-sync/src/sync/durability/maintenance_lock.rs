@@ -4,7 +4,7 @@
 //! open them the same way.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
@@ -20,6 +20,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT,
 };
 
+/// Second line of the lock file from the start of a server to its clean stop.
+const RUNNING_MARK: &str = "\nrunning";
+
 /// Shared ownership boundary for server startup and offline maintenance.
 /// The returned file must outlive every repository handle opened under it.
 pub fn acquire(data_dir: &Path) -> io::Result<File> {
@@ -34,10 +37,41 @@ pub fn acquire_with<E: From<io::Error>>(
     file.try_lock_exclusive().map_err(lock_error)?;
     // Diagnostic only: failure to refresh the PID must not release ownership.
     // Never truncate before acquiring: a losing contender must not erase it.
-    if has_one_name(&file) && file.set_len(0).is_ok() {
-        let _ = write!(file, "{}", std::process::id()).and_then(|()| file.flush());
-    }
+    // Another holder leaves the server's mark as it found it.
+    let running = has_mark(&mut file);
+    write_holder(&mut file, running);
     Ok(file)
+}
+
+/// Marks the directory as held by a running server. `true` if the mark was
+/// still there: the server before this one did not stop cleanly.
+pub fn mark_running(file: &mut File) -> bool {
+    let unclean = has_mark(file);
+    write_holder(file, true);
+    unclean
+}
+
+/// Takes the mark back at the end of a clean stop.
+pub fn mark_stopped(file: &mut File) {
+    write_holder(file, false);
+}
+
+fn has_mark(file: &mut File) -> bool {
+    let mut content = String::new();
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| Read::by_ref(file).take(64).read_to_string(&mut content))
+        .is_ok()
+        && content.ends_with(RUNNING_MARK)
+}
+
+fn write_holder(file: &mut File, running: bool) {
+    let mark = if running { RUNNING_MARK } else { "" };
+    if has_one_name(file) && file.set_len(0).is_ok() {
+        let _ = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| write!(file, "{}{mark}", std::process::id()))
+            .and_then(|()| file.flush());
+    }
 }
 
 /// Opens an existing lock file read-only, to see whether someone holds it.

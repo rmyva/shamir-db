@@ -88,16 +88,15 @@ async fn access_tree_over_the_wire_as_admin() {
     };
     let server_addr = handle.first_tls_exporter_addr().expect("bound address");
 
-    let client = Client::connect(ConnectOptions {
-        addr: server_addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(admin_pw),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            server_addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(admin_pw),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("admin connect");

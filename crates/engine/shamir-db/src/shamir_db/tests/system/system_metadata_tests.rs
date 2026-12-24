@@ -1,3 +1,4 @@
+use crate::wait_released::wait_released;
 use shamir_query_builder::batch::Batch;
 #[cfg(feature = "fjall")]
 use shamir_query_builder::doc;
@@ -155,28 +156,13 @@ async fn read_count(shamir: &ShamirDb, db: &str, repo: &str, table: &str) -> usi
     resp.results[&OpSlot(0)].records.len()
 }
 
-/// Re-open the system store, retrying briefly while the previous session's
-/// store still holds the redb file lock.
-///
-/// The system store is MemBuffer-wrapped, whose background flusher is woken
-/// immediately on drop (`Notify::notify_one`) but releases the underlying
-/// redb lock only once it has drained and exited — a few milliseconds
-/// *after* the owning `ShamirDb` is dropped. Polling here is deterministic:
-/// it returns as soon as the lock is free, and the bound only guards
-/// against a genuinely stuck open. This is a test artifact of dropping and
-/// re-opening the same on-disk store inside one process; production opens
-/// the store exactly once per run.
+/// Reopens once the dropped instance has released its stores.
 #[cfg(feature = "fjall")]
 async fn reinit_with_retry(sys_path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(shamir) => return shamir,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-        }
-    }
+    wait_released(&sys_path).await;
     ShamirDb::init(SystemStoreConfig::Fjall(sys_path))
         .await
-        .expect("system store still locked after retries")
+        .expect("reopen the system store")
 }
 
 /// I.2 core proof: a repo + table created over a disk-backed (redb) store

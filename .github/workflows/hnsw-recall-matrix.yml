@@ -46,6 +46,13 @@ on:
         default: "0"
 
 env:
+  # Inputs reach the shell as variables, never as text of a script.
+  RUNS_PER_OS: ${{ github.event.inputs.runs_per_os || '20' }}
+  LOAD_RUNS: ${{ github.event.inputs.load_runs || '0' }}
+  PROBE_RUNS: ${{ github.event.inputs.probe_runs || '0' }}
+  INT_RUNS: ${{ github.event.inputs.int_runs || '0' }}
+  INT_FILTER: ${{ github.event.inputs.int_filter || 'kind(test)' }}
+  INT_BURNERS: ${{ github.event.inputs.int_burners || '0' }}
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
@@ -89,7 +96,7 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          N="${{ github.event.inputs.runs_per_os || '20' }}"
+          N="$RUNS_PER_OS"
           for i in $(seq 1 "$N"); do
             echo "--- run $i/$N ---"
             NEXTEST=1 cargo nextest run --locked -p shamir-vector --lib \
@@ -106,7 +113,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          N="${{ github.event.inputs.runs_per_os || '20' }}"
+          N="$RUNS_PER_OS"
           for i in $(seq 1 "$N"); do
             echo "--- run $i/$N ---"
             NEXTEST=1 cargo nextest run --locked -p shamir-vector --lib \
@@ -118,7 +125,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          N="${{ github.event.inputs.runs_per_os || '20' }}"
+          N="$RUNS_PER_OS"
           for i in $(seq 1 "$N"); do
             echo "--- run $i/$N ---"
             NEXTEST=1 cargo nextest run --locked -p shamir-vector --lib \
@@ -137,7 +144,7 @@ jobs:
         run: |
           # The step shell runs with -e: a failing iteration must not end the loop.
           set +e
-          N="${{ github.event.inputs.load_runs }}"
+          N="$LOAD_RUNS"
           for i in $(seq 1 "$N"); do
             echo "--- load run $i/$N ---"
             NEXTEST_SUCCESS_OUTPUT=immediate ./scripts/test.sh --locked > "load-$i.log" 2>&1
@@ -163,7 +170,7 @@ jobs:
         run: |
           set +e
           sudo apt-get install -y gdb > /dev/null 2>&1
-          N="${{ github.event.inputs.probe_runs }}"
+          N="$PROBE_RUNS"
           for b in 1 2 3 4 5 6; do (while :; do :; done) & done
           (
             while :; do
@@ -202,7 +209,7 @@ jobs:
           CARGO_TERM_COLOR: never
         run: |
           set +e
-          N="${{ github.event.inputs.probe_runs }}"
+          N="$PROBE_RUNS"
           for b in 1 2 3 4; do (while :; do :; done) & done
           (
             while :; do
@@ -242,9 +249,9 @@ jobs:
           CARGO_TERM_COLOR: never
         run: |
           set +e
-          N="${{ github.event.inputs.int_runs }}"
-          FILTER="${{ github.event.inputs.int_filter || 'kind(test)' }}"
-          for b in $(seq 1 "${{ github.event.inputs.int_burners || '0' }}"); do (while :; do :; done) & done
+          N="$INT_RUNS"
+          FILTER="$INT_FILTER"
+          for b in $(seq 1 "$INT_BURNERS"); do (while :; do :; done) & done
           for i in $(seq 1 "$N"); do
             echo "--- integration run $i/$N ---"
             ./scripts/test.sh --full --locked -E "$FILTER" > "int-$i.log" 2>&1

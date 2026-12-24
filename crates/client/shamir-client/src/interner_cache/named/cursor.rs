@@ -36,23 +36,37 @@ impl Client {
         };
         let mut retried = false;
         loop {
-            let (repo, mut wanted) = {
-                let scopes = NameScopes::collecting();
+            let (repo, wanted, ready) = {
+                let scopes = self.probing_scopes(db);
                 let query = lower(&scopes)?;
                 let repo = query.from.repo.clone();
-                let mut wanted = scopes.collected().swap_remove(&repo).unwrap_or_default();
+                scopes.require(&repo, None);
                 if is_full_history(&query) {
-                    wanted.extend(HISTORY_NAMES.map(str::to_owned));
+                    for name in HISTORY_NAMES {
+                        scopes.require(&repo, Some(name));
+                    }
                 }
-                (repo, wanted)
+                let wanted = scopes.collected().swap_remove(&repo).unwrap_or_default();
+                let ready = scopes
+                    .resolved()
+                    .and_then(|mut repos| Some((query, scopes.declared(), repos.remove(&repo)?)));
+                (repo, wanted, ready)
             };
-            wanted.sort_unstable();
-            wanted.dedup();
-            let names: Vec<&str> = wanted.iter().map(String::as_str).collect();
-            let mut next_absent = u64::MAX;
-            let resolution = self
-                .learn_repo(db, &repo, &names, true, &mut next_absent)
-                .await?;
+            let (query, declared, resolution) = match ready {
+                Some(ready) => ready,
+                None => {
+                    let names: Vec<&str> = wanted.iter().map(String::as_str).collect();
+                    let mut next_absent = u64::MAX;
+                    let resolution = self
+                        .learn_repo(db, &repo, &names, true, &mut next_absent)
+                        .await?;
+                    let mut repos = TFxMap::default();
+                    repos.insert(repo.clone(), resolution.clone());
+                    let scopes = NameScopes::resolving(repos);
+                    let query = lower(&scopes)?;
+                    (query, scopes.declared(), resolution)
+                }
+            };
             let incarnation = resolution.incarnation.ok_or_else(|| {
                 ClientError::Protocol(format!("no dictionary incarnation for repo '{repo}'"))
             })?;
@@ -61,13 +75,6 @@ impl Client {
                 .iter()
                 .map(|(name, id)| (*id, name.clone()))
                 .collect();
-            let (query, declared) = {
-                let mut repos = TFxMap::default();
-                repos.insert(repo.clone(), resolution);
-                let scopes = NameScopes::resolving(repos);
-                let query = lower(&scopes)?;
-                (query, scopes.declared())
-            };
             let naming = Arc::new(ReadNaming {
                 plan: SlotPlan::read(&query, &declared)?,
                 absent,

@@ -78,6 +78,27 @@ async fn rv_tunables_a3d3695d_backend_new_reads_snapshot_threshold_env() {
     );
 }
 
+/// A large index is dumped after 5 % of its live vectors changed, not after
+/// the fixed 10 000; a threshold from the environment is used as given.
+#[tokio::test]
+async fn snapshot_threshold_grows_with_the_index_unless_set_by_hand() {
+    let i = Interner::new();
+
+    std::env::remove_var(shamir_tunables::instance_defaults::VECTOR_SNAPSHOT_DELTA_THRESHOLD_ENV);
+    let backend = make_backend(&i);
+    assert!(!backend.snapshot_due(9_999, 100));
+    assert!(backend.snapshot_due(10_000, 100_000));
+    assert!(!backend.snapshot_due(49_999, 1_000_000));
+    assert!(backend.snapshot_due(50_000, 1_000_000));
+
+    std::env::set_var(
+        shamir_tunables::instance_defaults::VECTOR_SNAPSHOT_DELTA_THRESHOLD_ENV,
+        "1234",
+    );
+    assert!(make_backend(&i).snapshot_due(1234, 1_000_000));
+    std::env::remove_var(shamir_tunables::instance_defaults::VECTOR_SNAPSHOT_DELTA_THRESHOLD_ENV);
+}
+
 #[tokio::test]
 async fn insert_and_search() {
     let i = Interner::new();

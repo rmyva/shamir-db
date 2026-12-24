@@ -1,28 +1,8 @@
 name: package check
 
 on:
-  pull_request:
-    branches: [master]
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'crates/**/Cargo.toml'
-      - 'vendor/**'
-      - 'packaging/licenses/**'
-      - 'packaging/clients/**'
-      - 'tests/e2e/packaging/**'
-      - 'deploy/Dockerfile'
-      - 'deploy/README.md'
-      - 'LICENSE-MIT'
-      - 'LICENSE-APACHE'
-      - 'crates/client/shamir-client-node/**'
-      - 'crates/client/shamir-client-ts/**'
-      - 'scripts/ci/matrix/selection.py'
-      - 'scripts/ci/matrix/test_matrix.py'
-      - '.github/workflows/ci.yml'
-      - '.github/workflows/package-artifacts.yml'
-      - '.github/workflows/release.yml'
+  # Pull requests reach this through ci.yml (job `packaging`), so the merge gate
+  # waits for it; the paths that select it are listed there.
   workflow_call:
     inputs:
       release-tag:
@@ -166,6 +146,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'docker inspect --format "{{json .State}}" shamir-smoke; docker logs shamir-smoke' ERR
           docker run -d --name shamir-smoke -v shamir-smoke-data:/var/lib/shamir-db -v "$(pwd)/smoke/server.ktav:/etc/shamir/server.ktav:ro" shamir-db:${{ env.PACKAGE_TAG }} >/dev/null
           ok=0
           for i in $(seq 1 30); do
@@ -173,6 +154,7 @@ jobs:
             sleep 1
           done
           test "$ok" = 1
+          # `/healthz` answers during the start: the stop must be kept until its end.
           docker stop -t 30 shamir-smoke >/dev/null
           test "$(docker inspect --format '{{.State.ExitCode}}' shamir-smoke)" = 0
 
@@ -226,7 +208,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p stage
-          git archive --format=tar HEAD -- Cargo.toml Cargo.lock rust-toolchain.toml crates vendor | tar -x -C stage
+          git archive --format=tar HEAD -- Cargo.toml Cargo.lock rust-toolchain.toml LICENSE-MIT LICENSE-APACHE crates vendor | tar -x -C stage
           python3 -I packaging/clients/client_packages.py manifest --tag '${{ env.PACKAGE_TAG }}' --revision "$(git rev-parse HEAD)" --output stage/RELEASE-MANIFEST
       - name: Package and checksum the bundle
         shell: bash
@@ -311,6 +293,7 @@ jobs:
         run: |
           set -euo pipefail
           cd crates/client/shamir-client-ts
+          cp ../../../LICENSE-MIT ../../../LICENSE-APACHE .
           npm pack --pack-destination "$GITHUB_WORKSPACE"
           cd "$GITHUB_WORKSPACE"
           mv shamir-client-*.tgz 'shamir-client-ts-${{ env.PACKAGE_TAG }}.tgz'

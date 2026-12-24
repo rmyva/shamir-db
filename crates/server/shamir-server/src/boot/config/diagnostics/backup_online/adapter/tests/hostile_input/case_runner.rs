@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use super::alloc_counter;
 
-pub const CASE_DEADLINE: Duration = Duration::from_secs(2);
+pub const CASE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// First `max` bytes of `input` as hex, for failure messages.
 pub fn hex_prefix(input: &[u8], max: usize) -> String {

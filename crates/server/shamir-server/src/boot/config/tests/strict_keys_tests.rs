@@ -165,3 +165,111 @@ fn valid_security_block_still_parses() {
         ktav::from_str("auth_init_rate_per_second: 10\n").expect("valid security block must parse");
     assert_eq!(security.auth_init_rate_per_second, 10);
 }
+
+/// Every block of the settings refuses a misspelt key and names both.
+#[test]
+fn a_misspelt_key_in_any_block_is_refused_naming_key_and_block() {
+    let base = config_with_listeners(&[listener_with("tcp", "")]);
+    ktav::from_str::<Config>(&base).expect("the base config must parse");
+    let cases = [
+        ("logging", "slow_query_treshold_ms: 1"),
+        ("observability", "adress: x"),
+        ("audit", "retention_day: 1"),
+        ("security", "export_rot: /x"),
+        ("security.connection", "max_active_conections: 1"),
+        ("security.query_limits", "max_ofset: 1"),
+        ("security.tx", "max_tx_byte: 1"),
+        ("security.cursors", "idle_timeout_sec: 1"),
+        ("replication", "upstream_pin: x"),
+        ("read_cache", "max_byte: 1"),
+    ];
+    for (section, key) in cases {
+        let names: Vec<&str> = section.split('.').collect();
+        let mut entry = String::new();
+        for name in &names {
+            entry.push_str(&format!("{name}: {{\n"));
+        }
+        entry.push_str(&format!("{key}\n"));
+        entry.push_str(&"}\n".repeat(names.len()));
+        let source = format!("{base}{entry}");
+        let message = ktav::from_str::<Config>(&source)
+            .expect_err(section)
+            .to_string();
+        let misspelt = key.split(':').next().unwrap_or(key);
+        assert!(
+            message.contains(&format!("section `{section}`")),
+            "{section}: the block must be named: {message}"
+        );
+        assert!(
+            message.contains(misspelt),
+            "{section}: the key must be named: {message}"
+        );
+    }
+    for (section, from, to) in [
+        ("kdf_defaults", "    time: 4\n", "    time: 4\n    tme: 4\n"),
+        (
+            "tls",
+            "cert_path: cert.pem\n",
+            "cert_path: cert.pem\n    cert: x\n",
+        ),
+    ] {
+        let message = ktav::from_str::<Config>(&base.replace(from, to))
+            .expect_err(section)
+            .to_string();
+        assert!(
+            message.contains(&format!("section `{section}`")),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn kdf_above_the_client_ceiling_is_refused() {
+    let base = config_with_listeners(&[listener_with("tcp", "")]);
+    for (from, to) in [
+        ("memory_kb: 131072", "memory_kb: 524288"),
+        ("time: 4", "time: 10"),
+        ("parallelism: 1", "parallelism: 9"),
+    ] {
+        let config: Config = ktav::from_str(&base.replace(from, to)).expect("parse");
+        let message = config.validate().expect_err(to).to_string();
+        assert!(message.contains("clients refuse"), "{message}");
+    }
+}
+
+#[test]
+fn shipped_examples_parse_and_validate() {
+    for example in [
+        include_str!("../../../../../../../deploy/server.example.ktav"),
+        include_str!("../../../../../../../deploy/server.small.example.ktav"),
+        include_str!("../../../../../../../deploy/server.medium.example.ktav"),
+        include_str!("../../../../../../../deploy/server.large.example.ktav"),
+    ] {
+        let config: Config = ktav::from_str(example).expect("example parses");
+        config.validate().expect("example validates");
+    }
+}
+
+#[test]
+fn check_refuses_a_half_present_tls_pair() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("cert.pem"), b"x").expect("cert");
+    let source = config_with_listeners(&[listener_with("tcp", "")]).replace(
+        "cert_path: cert.pem",
+        &format!(
+            "cert_path: {}",
+            dir.path()
+                .join("cert.pem")
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        ),
+    );
+    let config: Config = ktav::from_str(&source).expect("parse");
+    config.validate().expect("the settings alone are valid");
+    let message = config
+        .check_for_start()
+        .expect_err("one of the two files is missing")
+        .to_string();
+    assert!(message.contains("half-present"), "{message}");
+}

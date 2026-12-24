@@ -84,6 +84,7 @@ impl TableManager {
     ) -> DbResult<(WriteBarrierGuard, tokio::sync::OwnedMutexGuard<()>)> {
         let permit = self.admit().await?;
         let (guard, lock) = self.begin_write_barrier_admitted_impl(bit).await;
+        let guard = self.lending(guard, bit, &permit);
         Ok((guard.retaining_permit(permit), lock))
     }
 

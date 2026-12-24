@@ -10,14 +10,15 @@ import type { BridgeDictionary } from '../../wire-dict/adapters/impl/c4d/bridge/
 import { decodeSubscriptionData } from '../../wire-dict/adapters/impl/c4k/subscription/data.js';
 import { DictionaryFieldError, type DictionaryCache } from '../dictionary-cache.js';
 import { dbFaultDetail, ShamirDbError, type FieldFault } from '../../errors.js';
-import { collectReposDeep, type DictionaryTransport } from '../dictionary-execute.js';
+import { collectReposDeep, lowerForWire, type DictionaryTransport } from '../dictionary-execute.js';
 import { ReplyNamer } from './name-reply.js';
 import { keyedReplyRepos, planBatch, planRead, planSubscribe, type AliasPlan, type BatchPlan } from './request-plan.js';
 
 type Rec = Record<string, unknown>;
 /** Repo -> spellings lowered as matching nothing. */
 export type AbsentNames = ReadonlyMap<string, ReadonlySet<string>>;
-type Send = (req: object, absent: AbsentNames) => Promise<Rec>;
+/** `ready` is `req` already lowered; without it the carrier lowers it. */
+type Send = (req: object, absent: AbsentNames, ready?: { op: string }) => Promise<Rec>;
 
 /**
  * A repo of one request and the spellings it still has to learn. An `optional`
@@ -270,6 +271,55 @@ export class NumericSession {
   }
 
   /**
+   * `req` lowered by the cache as it is, when nothing has to be learned for
+   * it: its names are then translated once.
+   */
+  private lowerKnown(req: Rec): { op: string } | undefined {
+    const op = req['op'];
+    const db = req['db'];
+    if (typeof db !== 'string' || (op !== 'execute' && op !== 'tx_execute' && op !== 'create_cursor')) {
+      return undefined;
+    }
+    const queries = isRec(req['batch']) ? req['batch']['queries'] : undefined;
+    const fenced = fencedRepo(req);
+    const repos = fenced === undefined
+      ? [...keyedRepos(req), ...(isRec(queries) ? collectReposDeep(queries as Record<string, Rec>) : [])]
+      : [fenced];
+    if (repos.some((repo) => this.cache.incarnationOf(db, repo) === undefined)) return undefined;
+    const unregistered = (repo: string) =>
+      ['_version', '_ts'].some((name) => this.cache.fieldMap(db, repo)?.getId(name) === undefined);
+    if (op !== 'create_cursor' && historyRepos(planBatch(req['batch'])).some(unregistered)) return undefined;
+    try {
+      return lowerForWire(this.cache, req);
+    } catch {
+      // A name is missing, or the request is refused when it is sent.
+      return undefined;
+    }
+  }
+
+  /**
+   * The newest dictionary of `(db, repo)`: the entries past the cached
+   * watermark, or all of it when there is no entry to extend.
+   */
+  private async refresh(db: string, repo: string): Promise<void> {
+    const incarnation = this.cache.incarnationOf(db, repo);
+    const since = this.cache.watermarkOf(db, repo);
+    if (incarnation !== undefined && since !== undefined && this.cache.isComplete(db, repo)) {
+      try {
+        const delta = await this.control(() => this.transport.dump(db, repo, { since, incarnation }));
+        if (this.cache.applyDelta(delta)) {
+          this.dumped.set(`${db}\0${repo}`, ++this.tick);
+          return;
+        }
+      } catch (error) {
+        // A repository created again may have fewer names than `since`.
+        if (codeOf(error) !== 'invalid_request') throw error;
+      }
+    }
+    await this.dump(db, repo);
+  }
+
+  /**
    * Repos to dump or touch before this request can be lowered; `declare` adds
    * every repo it reads, whose dictionary a refusal asked for.
    */
@@ -319,11 +369,17 @@ export class NumericSession {
         // A read may not register: another writer may have done it since the
         // dictionary was delivered, so one refresh comes first.
         if (unknown().length > 0 && readsOnly(plan) && !((this.dumped.get(`${db}\0${repo}`) ?? 0) > since)) {
-          await this.dump(db, repo);
+          await this.refresh(db, repo);
         }
         const incarnation = this.cache.incarnationOf(db, repo);
         const missing = unknown();
         if (incarnation === undefined || missing.length === 0) return;
+        // A reader that was refused these names is not asked again: the refresh
+        // above is what finds a name another writer registers.
+        if (readsOnly(plan) && missing.every((name) => this.cache.isRefused(db, repo, name))) {
+          absent.set(repo, new Set(missing));
+          return;
+        }
         let ids: bigint[];
         try {
           ids = await this.control(() => this.transport.touch(db, repo, missing, incarnation));
@@ -331,6 +387,7 @@ export class NumericSession {
           // Registering needs Write; a read of a never-written field only has
           // to match nothing, as it does on the server.
           if (codeOf(error) !== 'access_denied' || !readsOnly(plan)) throw error;
+          this.cache.noteRefused(db, repo, missing);
           absent.set(repo, new Set(missing));
           return;
         }
@@ -430,6 +487,7 @@ export class NumericSession {
     let db = record['db'] as string;
     let pins: Pins | undefined;
     let pending: Pending[];
+    let ready: { op: string } | undefined;
     let plan: BatchPlan | undefined;
     let cursor: AliasPlan | undefined;
     let point: AliasPlan | undefined;
@@ -451,7 +509,8 @@ export class NumericSession {
         const open = this.cursors.get(String(record['cursor_id']));
         if (open !== undefined) ({ db, plan: cursor, pins } = open);
       }
-      pending = this.pending(record, declare);
+      ready = this.lowerKnown(record);
+      pending = ready === undefined ? this.pending(record, declare) : [];
     } catch (err) {
       return Promise.reject(err);
     }
@@ -464,7 +523,7 @@ export class NumericSession {
         if (absent.size > 0) refuseAbsentSubscriptions(db, plan, absent);
         slots = this.slots(record, db);
       }
-      return send(record, absent);
+      return send(record, absent, ready);
     };
     const sent = pending.length === 0
       ? dispatch(new Map())

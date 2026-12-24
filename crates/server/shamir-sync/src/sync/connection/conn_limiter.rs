@@ -40,6 +40,7 @@ pub struct ConnLimiter {
 struct LiveConnections {
     count: AtomicUsize,
     rejected: AtomicU64,
+    rejected_per_ip: AtomicU64,
     idle: Notify,
 }
 
@@ -76,7 +77,15 @@ impl ConnLimiter {
         let prev = self.active.fetch_add(1, Ordering::Relaxed);
         if prev >= self.cap {
             self.active.fetch_sub(1, Ordering::Relaxed);
-            self.live.rejected.fetch_add(1, Ordering::Relaxed);
+            let refused = self.live.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+            // Doubling steps: visible at once, never a flood.
+            if refused.is_power_of_two() {
+                tracing::warn!(
+                    cap = self.cap,
+                    refused,
+                    "max_active_connections reached, refusing connections"
+                );
+            }
             None
         } else {
             self.live.count.fetch_add(1, Ordering::AcqRel);
@@ -105,6 +114,19 @@ impl ConnLimiter {
     /// Total acquisitions refused by this limiter's global cap, shared across clones.
     pub fn rejected_total(&self) -> u64 {
         self.live.rejected.load(Ordering::Relaxed)
+    }
+
+    /// The per-IP cap whose refusals this limiter counts.
+    pub fn per_ip(&self, cap: usize) -> PerIpLimiter {
+        PerIpLimiter {
+            live: Arc::clone(&self.live),
+            ..PerIpLimiter::new(cap)
+        }
+    }
+
+    /// Total acquisitions refused by the per-IP cap of [`Self::per_ip`].
+    pub fn rejected_per_ip_total(&self) -> u64 {
+        self.live.rejected_per_ip.load(Ordering::Relaxed)
     }
 
     /// Resolve once no connection holds a guard. Used by shutdown, after the
@@ -185,6 +207,7 @@ impl Drop for ConnGuard {
 pub struct PerIpLimiter {
     counts: Arc<DashMap<IpAddr, AtomicUsize, THasher>>,
     cap: usize,
+    live: Arc<LiveConnections>,
 }
 
 impl PerIpLimiter {
@@ -196,6 +219,7 @@ impl PerIpLimiter {
         Self {
             counts: Arc::new(DashMap::with_hasher(THasher::default())),
             cap,
+            live: Arc::new(LiveConnections::default()),
         }
     }
 
@@ -236,6 +260,16 @@ impl PerIpLimiter {
         let mut current = counter.load(Ordering::Relaxed);
         loop {
             if current >= self.cap {
+                let refused = self.live.rejected_per_ip.fetch_add(1, Ordering::Relaxed) + 1;
+                if refused.is_power_of_two() {
+                    tracing::warn!(
+                        %ip,
+                        cap = self.cap,
+                        refused,
+                        "max_active_connections_per_ip reached, refusing connections \
+                         (clients behind one proxy or NAT share this address)"
+                    );
+                }
                 return None;
             }
             match counter.compare_exchange_weak(

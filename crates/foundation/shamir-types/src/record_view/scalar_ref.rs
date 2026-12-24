@@ -261,6 +261,8 @@ pub fn scalar_ref_numeric_eq(a: ScalarRef<'_>, b: &QueryValue) -> bool {
         // string on the v1 wire, so a typed literal must be able to match
         // it. Same ONE RULE as above; exact parse only (a string that would need
         // rounding is NOT equal to any typed value); parse failure ⇒ not equal.
+        // A `_` in the text is no part of a number (the parsers skip it).
+        (ScalarRef::Str(x), QueryValue::Dec(_) | QueryValue::Big(_)) if x.contains('_') => false,
         (ScalarRef::Str(x), QueryValue::Dec(d)) => match Decimal::from_str_exact(x) {
             Ok(parsed) => match (
                 NumericKey::from_decimal(&parsed),

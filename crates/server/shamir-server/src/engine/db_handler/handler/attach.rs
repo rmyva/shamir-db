@@ -1,12 +1,30 @@
 use std::sync::Arc;
+use std::time::Instant;
 
-use shamir_connect::server::session::SessionStore;
+use shamir_connect::server::session::{Session, SessionStore};
+use shamir_db::query::read::ReadQuery;
+use shamir_query_types::batch::BatchRequest;
+use shamir_query_types::read::ScopeTable;
+use shamir_query_types::wire::CursorId;
+use shamir_types::core::own_frame::on_heap;
 
 use super::super::config::SlowQueryConfig;
-use super::core::ShamirDbHandler;
+use super::super::execute::ExecuteCtx;
+use super::core::{DbResponse, ShamirDbHandler};
 use super::export_activity::ExportActivityProjection;
 use crate::boot::config::diagnostics::logical::export_online::OnlineExport;
 use shamir_db::engine::db_instance::logical_export::MaintenanceGate;
+
+/// One finished batch, as the slow-query line names it.
+pub(in crate::engine::db_handler) struct SlowBatch<'a> {
+    pub(in crate::engine::db_handler) measured_us: u64,
+    pub(in crate::engine::db_handler) db: &'a str,
+    pub(in crate::engine::db_handler) user: &'a str,
+    pub(in crate::engine::db_handler) queries: usize,
+    pub(in crate::engine::db_handler) request_exec_id: u64,
+    pub(in crate::engine::db_handler) client_rid: Option<u32>,
+    pub(in crate::engine::db_handler) outcome: &'a str,
+}
 
 /// Boot metadata captured at server launch (see `with_operator_boot`).
 /// `pub(in crate::engine::db_handler)` on purpose (= `pub(in crate::engine::db_handler)`): only
@@ -120,5 +138,133 @@ impl ShamirDbHandler {
             return pinned;
         }
         measured
+    }
+
+    /// WARN line of a batch over the threshold, whatever its outcome.
+    pub(in crate::engine::db_handler) fn warn_slow_batch(&self, batch: SlowBatch<'_>) {
+        let elapsed_us = self.slow_query_elapsed(batch.measured_us);
+        if self.slow_query.threshold_us == 0 || elapsed_us <= self.slow_query.threshold_us {
+            return;
+        }
+        tracing::warn!(
+            elapsed_us = elapsed_us,
+            threshold_us = self.slow_query.threshold_us,
+            db = batch.db,
+            user = batch.user,
+            queries = batch.queries,
+            request_exec_id = batch.request_exec_id,
+            client_rid = ?batch.client_rid,
+            outcome = batch.outcome,
+            "slow query",
+        );
+    }
+}
+
+/// One finished request, as its slow-query line names it.
+struct SlowRequest<'a> {
+    request: &'static str,
+    started: Instant,
+    /// Empty for a fetch: the request names only the cursor.
+    db: &'a str,
+    user: &'a str,
+    queries: usize,
+    client_rid: Option<u32>,
+}
+
+impl ShamirDbHandler {
+    fn warn_slow_request(&self, slow: SlowRequest<'_>, response: &DbResponse) {
+        let measured = u64::try_from(slow.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let elapsed_us = self.slow_query_elapsed(measured);
+        if self.slow_query.threshold_us == 0 || elapsed_us <= self.slow_query.threshold_us {
+            return;
+        }
+        let outcome = match response {
+            DbResponse::Error { fault } => crate::db_handler::db_fault_label(fault),
+            _ => "ok".to_string(),
+        };
+        tracing::warn!(
+            elapsed_us = elapsed_us,
+            threshold_us = self.slow_query.threshold_us,
+            request = slow.request,
+            db = slow.db,
+            user = slow.user,
+            queries = slow.queries,
+            client_rid = ?slow.client_rid,
+            outcome = outcome.as_str(),
+            "slow query",
+        );
+    }
+
+    pub(in crate::engine::db_handler) async fn tx_execute_timed(
+        &self,
+        session: &Session,
+        query_version: u32,
+        db_name: &str,
+        tx_handle: u64,
+        batch: BatchRequest,
+        ctx: &ExecuteCtx<'_>,
+    ) -> DbResponse {
+        let started = Instant::now();
+        let queries = batch.queries.len();
+        let response = on_heap(|| {
+            self.tx_execute_with_rid(session, query_version, db_name, tx_handle, batch, ctx)
+        })
+        .await;
+        let slow = SlowRequest {
+            request: "tx_execute",
+            started,
+            db: db_name,
+            user: &session.username,
+            queries,
+            client_rid: ctx.client_rid(),
+        };
+        self.warn_slow_request(slow, &response);
+        response
+    }
+
+    pub(in crate::engine::db_handler) async fn create_cursor_timed(
+        &self,
+        session: &Session,
+        query_version: u32,
+        db_name: &str,
+        query: ReadQuery,
+        page_size: u32,
+        scopes: Vec<ScopeTable>,
+    ) -> DbResponse {
+        let started = Instant::now();
+        let response = on_heap(|| {
+            self.create_cursor(session, query_version, db_name, query, page_size, scopes)
+        })
+        .await;
+        let slow = SlowRequest {
+            request: "create_cursor",
+            started,
+            db: db_name,
+            user: &session.username,
+            queries: 1,
+            client_rid: None,
+        };
+        self.warn_slow_request(slow, &response);
+        response
+    }
+
+    pub(in crate::engine::db_handler) async fn fetch_next_timed(
+        &self,
+        session: &Session,
+        cursor_id: CursorId,
+        page_size: Option<u32>,
+    ) -> DbResponse {
+        let started = Instant::now();
+        let response = on_heap(|| self.fetch_next(session, cursor_id, page_size)).await;
+        let slow = SlowRequest {
+            request: "fetch_next",
+            started,
+            db: "",
+            user: &session.username,
+            queries: 1,
+            client_rid: None,
+        };
+        self.warn_slow_request(slow, &response);
+        response
     }
 }

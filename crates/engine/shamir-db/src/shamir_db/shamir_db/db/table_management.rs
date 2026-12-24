@@ -46,7 +46,7 @@ impl ShamirDb {
         enable_indexes: bool,
         actor: Actor,
     ) -> DbResult<()> {
-        let _namespace_guard = self.lock_replication_control().await;
+        let _namespace_guard = self.lock_replication_control_for(db_name, repo_name).await;
         self.add_table_as_locked(
             db_name,
             repo_name,
@@ -137,7 +137,7 @@ impl ShamirDb {
         repo_name: &str,
         table_name: &str,
     ) -> DbResult<bool> {
-        let _control = self.lock_replication_control().await;
+        let _control = self.lock_replication_control_for(db_name, repo_name).await;
         self.drop_table_locked(db_name, repo_name, table_name, &_control)
             .await
     }
@@ -237,7 +237,7 @@ impl ShamirDb {
         repo_name: &str,
         table_name: &str,
     ) -> DbResult<bool> {
-        let _control = self.lock_replication_control().await;
+        let _control = self.lock_replication_control_for(db_name, repo_name).await;
         self.drop_table_cleaning_validators_locked(db_name, repo_name, table_name, &_control)
             .await
     }
@@ -358,7 +358,7 @@ impl ShamirDb {
         to: &str,
         _actor: Actor,
     ) -> DbResult<()> {
-        let _control = self.lock_replication_control().await;
+        let _control = self.lock_replication_control_for(db_name, repo_name).await;
         self.rename_table_as_locked(db_name, repo_name, from, to, _actor, &_control)
             .await
     }

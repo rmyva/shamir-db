@@ -37,6 +37,7 @@ pub struct NamedChange {
 
 /// The payload of one push.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum NamedPushData {
     Change(Box<NamedChange>),
     /// Reply of the reactive batch or call, rows named.

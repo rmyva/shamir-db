@@ -491,6 +491,8 @@ async fn last_committed_version_persists_across_restart() {
         "pre-restart gate must have advanced past zero"
     );
 
+    // The in-memory WAL dies with the instance: drain, as a shutdown does.
+    repo1.drainer().drain_all(&repo1.core).await.unwrap();
     drop(repo1);
 
     let repo2 = RepoInstance::new("test".into(), BoxRepo::InMemory(underlying), Vec::new());

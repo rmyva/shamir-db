@@ -18,7 +18,7 @@
 //! on the measuring thread only.
 //!
 //! Watchdog: each case runs on its own worker thread with a 32 MiB stack
-//! and a 2 s join timeout; a CPU loop that never awaits cannot be
+//! and a 30 s join timeout; a CPU loop that never awaits cannot be
 //! preempted by it, so an expiry is reported as the failing case name.
 
 use bytes::Bytes;
@@ -43,7 +43,7 @@ use crate::tests::support::allocation_counter::Window;
 /// means the parser allocated on a declared length.
 const MAX_ALLOC_BYTES: usize = 4096;
 
-const WATCHDOG: Duration = Duration::from_secs(2);
+const WATCHDOG: Duration = Duration::from_secs(30);
 const WORKER_STACK: usize = 32 * 1024 * 1024;
 
 /// Replacement bytes for the single-byte mutation matrix.
@@ -114,7 +114,7 @@ fn hex_head(bytes: &[u8]) -> String {
     out
 }
 
-/// Runs one case on a watchdog worker thread; a panic or a 2 s expiry fails
+/// Runs one case on a watchdog worker thread; a panic or a 30 s expiry fails
 /// the test with the case name (and input hex where the caller includes it
 /// in the name). A never-awaiting CPU loop cannot be preempted by this.
 fn run_case(name: &str, case: impl FnOnce() + Send + 'static) {

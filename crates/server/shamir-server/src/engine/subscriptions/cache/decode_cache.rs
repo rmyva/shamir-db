@@ -1,7 +1,7 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use scc::TreeIndex;
+use shamir_collections::THasher;
 use shamir_db::engine::table::InternerReadView;
 
 /// Global decode cache shared across ALL bridge tasks (all connections, all
@@ -28,9 +28,9 @@ use shamir_db::engine::table::InternerReadView;
 /// interner lookup; the rest share the cached result.
 static GLOBAL: LazyLock<DecodeCache> = LazyLock::new(DecodeCache::new);
 
-/// Key shape: `(commit_version, repo_instance, change_index)`. **CV-first**
-/// so eviction is a `remove_range` over the leading u64, not a full-map
-/// scan. Migrated from `DashMap` (O(1) get, O(N) eviction) to
+/// Key shape: `(repo_instance, commit_version, change_index)`: versions count
+/// per repository, so eviction is a `remove_range` inside one repository, not
+/// a full-map scan. Migrated from `DashMap` (O(1) get, O(N) eviction) to
 /// `scc::TreeIndex` (O(log N) get, O(evicted + log N) eviction) — see
 /// Stage 2 of the hidden-O(N) sweep (`docs/dev-artifacts/perf/hidden-on-sweep-stage0.md`).
 ///
@@ -49,14 +49,15 @@ pub(crate) type CachedBytes = Arc<Option<CachedRecordBytes>>;
 
 pub(crate) struct DecodeCache {
     inner: TreeIndex<CacheKey, CachedBytes>,
-    evicted_up_to: AtomicU64,
+    /// Per repository instance: versions up to this one are evicted.
+    evicted_up_to: scc::HashMap<u64, u64, THasher>,
 }
 
 impl DecodeCache {
     fn new() -> Self {
         Self {
             inner: TreeIndex::new(),
-            evicted_up_to: AtomicU64::new(0),
+            evicted_up_to: scc::HashMap::with_hasher(THasher::default()),
         }
     }
 }
@@ -67,7 +68,7 @@ pub(crate) fn cache_get(
     commit_version: u64,
     change_idx: usize,
 ) -> Option<CachedBytes> {
-    let key = (commit_version, repo_instance, change_idx);
+    let key = (repo_instance, commit_version, change_idx);
     GLOBAL.inner.peek_with(&key, |_, v| Arc::clone(v))
 }
 
@@ -80,7 +81,7 @@ pub(crate) fn cache_insert(
     change_idx: usize,
     value: Option<CachedRecordBytes>,
 ) -> CachedBytes {
-    let key = (commit_version, repo_instance, change_idx);
+    let key = (repo_instance, commit_version, change_idx);
     let arc = Arc::new(value);
     // Insert-once semantics on TreeIndex: if the key already exists, the
     // returned Err carries (key, value). The first writer wins; subsequent
@@ -90,25 +91,18 @@ pub(crate) fn cache_insert(
     arc
 }
 
-/// Evict entries with `commit_version <= up_to`. O(evicted + log N): the
-/// CV-first key shape makes the eviction a contiguous range over the
-/// leading u64. Called periodically by any bridge after advancing its
-/// watermark. Best-effort: a single bridge wins the CAS and runs the
-/// drain; concurrent losers no-op.
-pub(crate) fn cache_evict_up_to(up_to: u64) {
-    let prev = GLOBAL.evicted_up_to.load(Ordering::Relaxed);
-    if up_to <= prev {
-        return;
-    }
-    if GLOBAL
-        .evicted_up_to
-        .compare_exchange(prev, up_to, Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok()
+/// Evict one repository instance's entries with `commit_version <= up_to`.
+/// O(evicted + log N). Best-effort: a call that does not raise the
+/// repository's mark is a no-op.
+pub(crate) fn cache_evict_up_to(repo_instance: u64, up_to: u64) {
     {
-        // Inclusive upper bound at the max sentinel within `cv == up_to`
-        // — evicts every key whose first component (commit_version) <= up_to,
-        // across all repository instances and change_idx values.
-        let hi = (up_to, u64::MAX, usize::MAX);
-        GLOBAL.inner.remove_range_sync(..=hi);
+        let mut mark = GLOBAL.evicted_up_to.entry_sync(repo_instance).or_insert(0);
+        if up_to <= *mark.get() {
+            return;
+        }
+        *mark.get_mut() = up_to;
     }
+    let lo = (repo_instance, 0, 0);
+    let hi = (repo_instance, up_to, usize::MAX);
+    GLOBAL.inner.remove_range_sync(lo..=hi);
 }

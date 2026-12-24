@@ -91,6 +91,7 @@ pub fn batch_deadline(option: Option<Duration>, batch: &BatchRequest) -> Option<
 
 /// Connection parameters.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ConnectOptions {
     /// Server address (host:port).
     pub addr: SocketAddr,
@@ -133,6 +134,28 @@ pub struct ConnectOptions {
     /// deadline at all; a given value applies to every request. Mirrors the TS
     /// SDK's `requestTimeoutMs`.
     pub request_timeout: Option<std::time::Duration>,
+}
+
+impl ConnectOptions {
+    /// The required parameters; every other one starts unset.
+    pub fn new(
+        addr: SocketAddr,
+        server_name: String,
+        username: String,
+        password: Zeroizing<Vec<u8>>,
+    ) -> Self {
+        Self {
+            addr,
+            server_name,
+            username,
+            password,
+            accept_new_host: false,
+            trusted_pin: None,
+            connect_timeout: None,
+            handshake_timeout: None,
+            request_timeout: None,
+        }
+    }
 }
 
 /// Race `fut` against an ABSOLUTE deadline (RV-CLIENT-NODE-1CFB3796 request
@@ -183,6 +206,7 @@ pub async fn resolve_host(host: &str, port: u16) -> Result<SocketAddr, ClientErr
 /// on the SERVER side) replaces transport encryption; the Ed25519 identity
 /// TOFU-pin dance still applies exactly as it does for [`ConnectOptions`],
 /// since that is layered on SCRAM, not on TLS.
+#[non_exhaustive]
 pub struct ConnectLocalOptions {
     /// Raw platform endpoint: an absolute Unix socket path or a `\\.\pipe\name` Windows pipe. Validity is platform-specific; no logical-name resolution or prefixing occurs.
     pub addr: String,
@@ -204,6 +228,22 @@ pub struct ConnectLocalOptions {
     /// Deadline for a single request/response round-trip — see
     /// [`ConnectOptions::request_timeout`].
     pub request_timeout: Option<std::time::Duration>,
+}
+
+impl ConnectLocalOptions {
+    /// The required parameters; every other one starts unset.
+    pub fn new(addr: String, username: String, password: Zeroizing<Vec<u8>>) -> Self {
+        Self {
+            addr,
+            username,
+            password,
+            accept_new_host: false,
+            trusted_pin: None,
+            connect_timeout: None,
+            handshake_timeout: None,
+            request_timeout: None,
+        }
+    }
 }
 
 /// Options for
@@ -265,6 +305,7 @@ impl fmt::Debug for BrowserWsOptions {
 /// TCP+TLS. The credential never travels as a password: the handshake signs
 /// a server challenge and the session is then bound to a holder proof.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct KeyConnectOptions {
     /// Server address (host:port).
     pub addr: SocketAddr,
@@ -294,6 +335,34 @@ pub struct KeyConnectOptions {
     /// Deadline for a single request/response round-trip — see
     /// [`ConnectOptions::request_timeout`].
     pub request_timeout: Option<std::time::Duration>,
+}
+
+impl KeyConnectOptions {
+    /// The required parameters; every other one starts unset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        addr: SocketAddr,
+        server_name: String,
+        username: String,
+        kid: String,
+        credential: CredentialKey,
+        trusted_pin: [u8; 32],
+        canonical_authority: String,
+    ) -> Self {
+        Self {
+            addr,
+            server_name,
+            username,
+            kid,
+            credential,
+            trusted_pin,
+            canonical_authority,
+            origin: None,
+            connect_timeout: None,
+            handshake_timeout: None,
+            request_timeout: None,
+        }
+    }
 }
 
 impl fmt::Debug for KeyConnectOptions {
@@ -330,6 +399,7 @@ impl KeyConnectOptions {
 /// socket / Windows Named Pipe, binding mode 0x00) — see
 /// [`ConnectLocalOptions`] for the transport contract.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct KeyLocalOptions {
     /// Raw platform endpoint, as in [`ConnectLocalOptions::addr`].
     pub addr: String,
@@ -356,6 +426,31 @@ pub struct KeyLocalOptions {
     pub request_timeout: Option<std::time::Duration>,
 }
 
+impl KeyLocalOptions {
+    /// The required parameters; every other one starts unset.
+    pub fn new(
+        addr: String,
+        username: String,
+        kid: String,
+        credential: CredentialKey,
+        trusted_pin: [u8; 32],
+        canonical_authority: String,
+    ) -> Self {
+        Self {
+            addr,
+            username,
+            kid,
+            credential,
+            trusted_pin,
+            canonical_authority,
+            origin: None,
+            connect_timeout: None,
+            handshake_timeout: None,
+            request_timeout: None,
+        }
+    }
+}
+
 impl fmt::Debug for KeyLocalOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // The credential signing key never appears in `Debug`.
@@ -375,6 +470,7 @@ impl fmt::Debug for KeyLocalOptions {
 /// material — the caller re-runs its own login handshake over the dialed
 /// channel.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ReconnectOptions {
     /// Server address (host:port).
     pub addr: SocketAddr,
@@ -391,10 +487,24 @@ pub struct ReconnectOptions {
     pub request_timeout: Option<std::time::Duration>,
 }
 
+impl ReconnectOptions {
+    /// The required parameters; every other one starts unset.
+    pub fn new(addr: SocketAddr, server_name: String) -> Self {
+        Self {
+            addr,
+            server_name,
+            connect_timeout: None,
+            handshake_timeout: None,
+            request_timeout: None,
+        }
+    }
+}
+
 /// Reconnection parameters for an existing session endpoint over local IPC —
 /// the transport-level counterpart of [`KeyLocalOptions`] without credential
 /// material.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ReconnectLocalOptions {
     /// Raw platform endpoint, as in [`ConnectLocalOptions::addr`].
     pub addr: String,
@@ -407,4 +517,16 @@ pub struct ReconnectLocalOptions {
     /// Deadline for a single request/response round-trip — see
     /// [`ConnectOptions::request_timeout`].
     pub request_timeout: Option<std::time::Duration>,
+}
+
+impl ReconnectLocalOptions {
+    /// The required parameters; every other one starts unset.
+    pub fn new(addr: String) -> Self {
+        Self {
+            addr,
+            connect_timeout: None,
+            handshake_timeout: None,
+            request_timeout: None,
+        }
+    }
 }

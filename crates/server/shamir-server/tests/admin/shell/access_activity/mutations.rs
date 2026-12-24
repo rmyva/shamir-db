@@ -732,5 +732,6 @@ fn client_error_code(error: &shamir_client::ClientError) -> String {
         Wire::RestStatus { .. } => String::from("rest_status"),
         Wire::RestOutcomeUnknown { .. } => String::from("rest_outcome_unknown"),
         Wire::RestNotSent { .. } => String::from("rest_not_sent"),
+        _ => String::from("unknown_client_error"),
     }
 }

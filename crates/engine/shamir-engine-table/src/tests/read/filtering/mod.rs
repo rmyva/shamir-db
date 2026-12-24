@@ -1,2 +1,3 @@
+pub(crate) mod byte_charge_tests;
 pub(crate) mod covering_read_tests;
 pub(crate) mod select_expression_reject_tests;

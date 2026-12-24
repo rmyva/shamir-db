@@ -57,22 +57,25 @@ async fn enroll(matrix: &Matrix) -> (String, [u8; 32]) {
 async fn a_signer_logs_in_on_every_transport() -> Result<(), ClientError> {
     let matrix = boot().await;
     let (kid, pin) = enroll(&matrix).await;
-    let tls = KeyConnectOptions {
-        addr: matrix.tcp,
-        server_name: "localhost".into(),
-        username: USERNAME.into(),
-        kid: kid.clone(),
-        credential: signer_credential(),
-        trusted_pin: pin,
-        canonical_authority: String::new(),
-        origin: None,
-        connect_timeout: Some(Duration::from_secs(10)),
-        handshake_timeout: Some(Duration::from_secs(60)),
-        request_timeout: Some(Duration::from_secs(30)),
+    let tls = {
+        let mut new_options = KeyConnectOptions::new(
+            matrix.tcp,
+            "localhost".into(),
+            USERNAME.into(),
+            kid.clone(),
+            signer_credential(),
+            pin,
+            String::new(),
+        );
+        new_options.connect_timeout = Some(Duration::from_secs(10));
+        new_options.handshake_timeout = Some(Duration::from_secs(60));
+        new_options.request_timeout = Some(Duration::from_secs(30));
+        new_options
     };
-    let at = |addr| KeyConnectOptions {
-        addr,
-        ..tls.clone()
+    let at = |addr| {
+        let mut new_options = tls.clone();
+        new_options.addr = addr;
+        new_options
     };
 
     let mut clients = vec![
@@ -84,17 +87,19 @@ async fn a_signer_logs_in_on_every_transport() -> Result<(), ClientError> {
     browser.origin = Some(BROWSER_ORIGIN.into());
     clients.push(Client::connect_key_ws_browser(browser, matrix.browser_trust()).await?);
     clients.push(
-        Client::connect_key_local(KeyLocalOptions {
-            addr: matrix.ipc.clone(),
-            username: USERNAME.into(),
-            kid,
-            credential: signer_credential(),
-            trusted_pin: pin,
-            canonical_authority: String::new(),
-            origin: None,
-            connect_timeout: Some(Duration::from_secs(10)),
-            handshake_timeout: Some(Duration::from_secs(60)),
-            request_timeout: Some(Duration::from_secs(30)),
+        Client::connect_key_local({
+            let mut new_options = KeyLocalOptions::new(
+                matrix.ipc.clone(),
+                USERNAME.into(),
+                kid,
+                signer_credential(),
+                pin,
+                String::new(),
+            );
+            new_options.connect_timeout = Some(Duration::from_secs(10));
+            new_options.handshake_timeout = Some(Duration::from_secs(60));
+            new_options.request_timeout = Some(Duration::from_secs(30));
+            new_options
         })
         .await?,
     );

@@ -12,8 +12,12 @@ use std::sync::Arc;
 #[cfg(test)]
 use super::super::store::TS_TAG;
 use super::super::{ts_key, MvccStore, RecordCell};
+use super::mvcc_gc::{commit_time_value, decode_commit_time};
 use super::version_entry::{StreamingGroupByState, VersionEntry};
 use crate::version_codec::{decode_version_key, encode_version_key};
+
+/// Entries asked per trip when looking for the newest version of a key.
+const NEWEST_SEEK_BATCH: usize = 4;
 
 impl MvccStore {
     /// P1b: range-scan the log for the newest version ≤ `snapshot`, returning
@@ -22,30 +26,35 @@ impl MvccStore {
     /// overlay-vs-history tie in [`MvccStore::resolve_read`]'s fallback).
     ///
     /// Returns `None` when the key has no version ≤ `snapshot`. The scan is
-    /// key-major, version-ascending, so the last decoded entry whose original
-    /// key matches and whose version ≤ snapshot is the newest.
+    /// key-major, version-ascending, so the first matching entry met walking
+    /// back from `snapshot` is the newest.
     pub(crate) async fn scan_history_newest(
         &self,
         key: &[u8],
         snapshot: u64,
     ) -> DbResult<Option<(u64, Bytes)>> {
+        self.newest_in_history(key, snapshot).await
+    }
+
+    /// The last stored version of `key` up to `ceiling`, walking back from it:
+    /// the cost does not grow with the number of older versions.
+    async fn newest_in_history(&self, key: &[u8], ceiling: u64) -> DbResult<Option<(u64, Bytes)>> {
         let lo = encode_version_key(key, 0);
-        let hi = encode_version_key(key, snapshot);
+        let hi = encode_version_key(key, ceiling);
         let stream = self
             .history
-            .iter_range_stream(Some(lo), Some(hi), HISTORY_SCAN_BATCH);
+            .iter_range_stream_reverse(Some(lo), Some(hi), NEWEST_SEEK_BATCH);
         futures::pin_mut!(stream);
-        let mut latest: Option<(u64, Bytes)> = None;
         while let Some(batch) = stream.next().await {
             for (phys_key, val) in batch? {
-                if let Some((orig, v)) = decode_version_key(&phys_key) {
+                if let Some((orig, version)) = decode_version_key(&phys_key) {
                     if orig == key {
-                        latest = Some((v, val));
+                        return Ok(Some((version, val)));
                     }
                 }
             }
         }
-        Ok(latest)
+        Ok(None)
     }
 
     /// S5c-X PR6b-2 round 4 — publication-bounded cold-start seek: the newest
@@ -62,29 +71,12 @@ impl MvccStore {
         key: &[u8],
         floor: u64,
     ) -> DbResult<Option<u64>> {
-        let lo = encode_version_key(key, 0);
-        // Bounded hi: versions above the floor are simply outside the range,
-        // so an unpublished newest version can never shadow an older
-        // published one.
-        let hi = encode_version_key(key, floor);
-        let stream = self
-            .history
-            .iter_range_stream(Some(lo), Some(hi), HISTORY_SCAN_BATCH);
-        futures::pin_mut!(stream);
-        let mut max_v: Option<u64> = None;
-        while let Some(batch) = stream.next().await {
-            for (phys_key, _) in batch? {
-                if let Some((orig, v)) = decode_version_key(&phys_key) {
-                    if orig == key {
-                        max_v = Some(match max_v {
-                            None => v,
-                            Some(prev) => prev.max(v),
-                        });
-                    }
-                }
-            }
-        }
-        Ok(max_v)
+        // Versions above the floor are outside the range, so an unpublished
+        // newest one never shadows an older published one.
+        Ok(self
+            .newest_in_history(key, floor)
+            .await?
+            .map(|(version, _)| version))
     }
 
     /// T4-asof: resolve a wall-clock timestamp to the largest committed
@@ -122,14 +114,9 @@ impl MvccStore {
                     continue;
                 }
                 // Decode the recorded commit ts (little-endian u64, 8 bytes).
-                if val.len() != 8 {
+                let Some(recorded_ts) = decode_commit_time(&val) else {
                     continue;
-                }
-                let ts_bytes: [u8; 8] = match val.as_ref().try_into() {
-                    Ok(b) => b,
-                    Err(_) => continue,
                 };
-                let recorded_ts = u64::from_le_bytes(ts_bytes);
                 if recorded_ts > ts_millis {
                     continue;
                 }
@@ -235,10 +222,7 @@ impl MvccStore {
             match self.history.get_many(keys).await {
                 Ok(values) => {
                     for (&i, value) in chunk.iter().zip(values) {
-                        stamps[i] = value.and_then(|value| {
-                            let bytes: [u8; 8] = value.as_ref().try_into().ok()?;
-                            Some(u64::from_le_bytes(bytes))
-                        });
+                        stamps[i] = value.and_then(|value| decode_commit_time(&value));
                     }
                 }
                 Err(error) => {
@@ -391,7 +375,7 @@ impl MvccStore {
                 .get_sync(&v)
                 .map(|e| *e.get())
                 .unwrap_or_else(|| self.now_millis());
-            let ts_val = Bytes::from(ts_ms.to_le_bytes().to_vec());
+            let ts_val = commit_time_value(ts_ms, ops);
             ts_entries.push((v, ts_ms));
 
             // Data ops: version-key entries.
@@ -547,7 +531,7 @@ impl MvccStore {
             .get_sync(&commit_version)
             .map(|e| *e.get())
             .unwrap_or_else(|| self.now_millis());
-        let ts_val = Bytes::from(ts_ms.to_le_bytes().to_vec());
+        let ts_val = commit_time_value(ts_ms, ops);
 
         // HIGH-3: batch the physical writes through `Store::transact`.
         // Per-op `set`/`remove` collapses to a single atomic write-tx on
@@ -899,23 +883,9 @@ impl MvccStore {
     /// malformed stamps from storage failures for reporting callers.
     pub(crate) async fn try_lookup_ts(&self, version: u64) -> DbResult<Option<u64>> {
         match self.history.get(ts_key(version).into()).await {
-            Ok(val) if val.len() == 8 => match <[u8; 8]>::try_from(val.as_ref()) {
-                Ok(bytes) => Ok(Some(u64::from_le_bytes(bytes))),
-                Err(_) => Ok(None),
-            },
-            Ok(_) | Err(DbError::NotFound(_)) => Ok(None),
+            Ok(val) => Ok(decode_commit_time(&val)),
+            Err(DbError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
-        }
-    }
-
-    /// Conservative timestamp lookup for GC: storage failures are unknown age.
-    pub(crate) async fn lookup_ts(&self, version: u64) -> Option<u64> {
-        match self.try_lookup_ts(version).await {
-            Ok(ts) => ts,
-            Err(error) => {
-                log::warn!("timestamp lookup failed for version {version}: {error}");
-                None
-            }
         }
     }
 }

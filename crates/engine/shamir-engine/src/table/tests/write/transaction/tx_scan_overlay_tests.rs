@@ -457,3 +457,71 @@ async fn unique_validator_sees_staged_row_in_same_tx() {
         "row B (in-tx duplicate of row A's staged email) must be REJECTED by the unique validator, got: Ok"
     );
 }
+
+/// A row this transaction has changed is judged by its new value: the old one
+/// must not pick it any more, with an index on the field and without.
+#[tokio::test]
+async fn a_changed_row_no_longer_matches_its_old_value() {
+    for indexed in [false, true] {
+        let repo = make_repo();
+        repo.add_table_for_test(TableConfig::new("t"));
+        let table = repo.get_table("t").await.unwrap();
+        let interner = table.interner().get().await.unwrap();
+        for name in ["Ann", "Bob"] {
+            let seed = row(vec![
+                ("name", QueryValue::Str(name.into())),
+                ("status", QueryValue::Str("paid".into())),
+            ]);
+            let (value, new_keys) = query_value_to_inner_tracked(&seed, interner).unwrap();
+            table.interner().save_new_keys(&new_keys).await.unwrap();
+            table.insert(&value).await.unwrap();
+        }
+        if indexed {
+            table.create_index("status_idx", &["status"]).await.unwrap();
+        }
+        let scope = dict_scope(&table, &["name", "status"]).await;
+        let refs: TMap<OpSlot, QueryResult> = new_map();
+        let ctx = FilterContext::new(interner, &refs);
+        let actor = shamir_types::access::Actor::System;
+        let set_status = |field: &str, is: &str, status: &str| {
+            write::update("t")
+                .scoped(Rc::clone(&scope))
+                .where_(filter::eq(scope.as_ref(), field, is).unwrap())
+                .set(doc().set("status", status).unwrap())
+                .build()
+                .unwrap()
+        };
+
+        let (mut tx, _guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+        tx.set_implicit(true);
+        let cancel = set_status("name", "Ann", "cancelled");
+        table
+            .execute_update_tx(&cancel, &ctx, &mut tx, None, &actor, 0)
+            .await
+            .unwrap();
+        let ship = set_status("status", "paid", "shipped");
+        let shipped = table
+            .execute_update_tx(&ship, &ctx, &mut tx, None, &actor, 0)
+            .await
+            .unwrap();
+        assert_eq!(shipped.affected, 1, "only Bob is still paid ({indexed})");
+
+        let delete = |status: &str| {
+            write::delete("t")
+                .where_(filter::eq(scope.as_ref(), "status", status).unwrap())
+                .build()
+                .unwrap()
+        };
+        let none = table
+            .execute_delete_tx(&delete("paid"), &ctx, &mut tx, None, &actor, 0)
+            .await
+            .unwrap();
+        assert_eq!(none.affected, 0, "nobody is paid any more ({indexed})");
+        let one = table
+            .execute_delete_tx(&delete("cancelled"), &ctx, &mut tx, None, &actor, 0)
+            .await
+            .unwrap();
+        assert_eq!(one.affected, 1, "Ann by her new status ({indexed})");
+        repo.commit_tx(tx).await.unwrap();
+    }
+}

@@ -8,6 +8,7 @@ use crate::engine::repo::RepoConfig;
 use crate::shamir_db::execute::SKIP_READ_QUARANTINE_FOR_TEST;
 #[cfg(feature = "fjall")]
 use crate::shamir_db::SystemStoreConfig;
+use crate::wait_released::wait_released;
 use crate::{DbError, ShamirDb};
 use shamir_query_builder::batch::Batch;
 #[cfg(feature = "fjall")]
@@ -24,17 +25,13 @@ use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
 
 use crate::shamir_db::dict_scope::{field_scope, field_scope_peek};
 
-/// Reopen a fjall system store with a bounded retry (fjall releases its lock
-/// shortly after the owning ShamirDb is dropped).
+/// Reopens once the dropped instance has released its stores.
 #[cfg(feature = "fjall")]
 async fn reopen_fjall(sys_path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        if let Ok(opened) = ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            return opened;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("system store still locked after retries");
+    wait_released(&sys_path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(sys_path))
+        .await
+        .expect("reopen the system store")
 }
 
 /// In-memory ShamirDb with db "testdb", repos "main" + "side" (each with a

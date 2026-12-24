@@ -3,6 +3,7 @@ use crate::engine::table::TableConfig;
 use crate::query::admin::GroupRef;
 use crate::shamir_db::ShamirDb;
 use crate::shamir_db::SystemStoreConfig;
+use crate::wait_released::wait_released;
 use crate::DbError;
 use shamir_types::access::{Actor, Mode, PermClass, ResourceMeta, ResourcePath};
 
@@ -615,15 +616,10 @@ async fn mode_helpers_on_real_meta() {
 // ============================================================================
 
 async fn reinit_with_retry(sys_path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(shamir) => return shamir,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-        }
-    }
+    wait_released(&sys_path).await;
     ShamirDb::init(SystemStoreConfig::Fjall(sys_path))
         .await
-        .expect("system store still locked after retries")
+        .expect("reopen the system store")
 }
 
 // ============================================================================

@@ -235,16 +235,15 @@ async fn setup_live_server() -> (
 }
 
 async fn connect_client(addr: std::net::SocketAddr, password: &[u8]) -> Client {
-    Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(password.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(password.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect")
@@ -448,13 +447,7 @@ fn main() {
                 },
                 move |first| async move {
                     let client = first
-                        .reconnect(ReconnectOptions {
-                            addr,
-                            server_name: "localhost".to_string(),
-                            connect_timeout: None,
-                            handshake_timeout: None,
-                            request_timeout: None,
-                        })
+                        .reconnect(ReconnectOptions::new(addr, "localhost".to_string()))
                         .await
                         .expect("reconnect");
                     black_box(&client);

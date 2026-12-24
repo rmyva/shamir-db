@@ -460,3 +460,14 @@ fn rv_funclib_5fa455f7_distinct_folds_negative_zero() {
     assert_eq!(elems, 1);
     assert_eq!(out, list(vec![QueryValue::F64(0.0)]));
 }
+
+#[test]
+fn a_join_too_long_to_build_is_refused() {
+    let r = reg();
+    let parts = QueryValue::List(vec![QueryValue::Str(String::new()); 100_000]);
+    let separator = QueryValue::Str("-".repeat(1 << 20));
+    assert_eq!(
+        r.call("join", &[parts, separator]).unwrap_err().code,
+        "out_of_range"
+    );
+}

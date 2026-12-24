@@ -352,64 +352,49 @@ pub(crate) async fn implicit_tx_isolation_for_fk_parent(
     }
 }
 
-/// F-28 Step 5 (S3-C) — bounded retry budget for an implicit FK-relevant
-/// delete/update that was opportunistically upgraded to Serializable.
+/// How often a single operation outside a transaction is tried.
 ///
-/// Upgrading to Serializable means the implicit tx CAN now abort with
-/// `CommitError::PhantomConflict`/`SsiConflict` (surfaced as the coded
-/// `"tx_conflict"` — see `commit_implicit_batch_tx`) in cases
-/// that used to always succeed under plain Snapshot (Snapshot never
-/// aborts). A genuine, persistent write-write race SHOULD abort and reach
-/// the caller — but an already-resolved race (the conflicting concurrent
-/// writer committed first and is simply gone by the next attempt) should
-/// not surface as a client-visible error for what is, from the caller's
-/// perspective, a perfectly ordinary single delete/update. Re-running the
-/// WHOLE attempt (re-plan the FK fan-out against the fresh snapshot, then
-/// re-commit) resolves that case transparently.
-///
-/// This codebase has no pre-existing generic "retry on tx_conflict" wrapper
-/// (searched `query_runner.rs` or a `db_execute.rs`-equivalent) to match, so
-/// this is intentionally minimal and tightly scoped: a small fixed bound
-/// (never unbounded), applied ONLY to the two call sites that perform this
-/// specific opportunistic isolation upgrade (implicit DELETE/UPDATE against
-/// an FK-flagged parent table). After the bound is exhausted the LAST
-/// error is returned unchanged (never swallowed) — the caller sees the same
-/// coded `tx_conflict` a non-retried commit would have produced.
-const FK_SERIALIZABLE_RETRY_ATTEMPTS: u32 = 3;
+/// Its commit is refused when a row it read, a parent row or a child row was
+/// written meanwhile. The writer that got in the way has finished by then, so
+/// the next attempt sees its work; the client learns of a conflict only when
+/// this happens every time.
+const CONFLICT_ATTEMPTS: u32 = 10;
 
-/// Run `attempt` up to [`FK_SERIALIZABLE_RETRY_ATTEMPTS`] times, retrying
-/// only on a coded `"tx_conflict"` `BatchError` (the SSI/phantom/wound-wait
-/// abort family — see `commit_implicit_batch_tx`'s mapping).
-/// Any other error, or the final attempt's error once the budget is
-/// exhausted, is returned as-is — never swallowed.
+/// Longest wait for the other repeated operations on the table.
+const RETRY_TURN_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Run `attempt` until it ends with anything but the code `tx_conflict`, at
+/// most [`CONFLICT_ATTEMPTS`] times. Each attempt is a whole new transaction.
 ///
-/// `attempt` is re-invoked from scratch on each retry (a fresh closure call),
-/// so the caller's body must be safe to re-run wholesale: re-resolve/re-plan
-/// against a fresh implicit tx, not resume a half-finished one. Both call
-/// sites below satisfy this — each `attempt` begins a brand-new implicit tx
-/// internally.
-pub(super) async fn retry_on_tx_conflict<F, Fut, T>(mut attempt: F) -> Result<T, BatchError>
+/// Repeated operations on one table go one by one, so that a row everybody
+/// writes does not make them refuse each other again and again. The turn is a
+/// courtesy: after [`RETRY_TURN_WAIT`] the attempt starts without it.
+pub(super) async fn retry_on_tx_conflict<F, Fut, T>(
+    repo: &crate::tx::RepoCore,
+    table: &TableManager,
+    alias: &str,
+    cancel: Option<&shamir_tx::CancelHandle>,
+    mut attempt: F,
+) -> Result<T, BatchError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, BatchError>>,
 {
-    let mut last_err = None;
-    for _ in 0..FK_SERIALIZABLE_RETRY_ATTEMPTS {
+    let mut turn = None;
+    for _ in 1..CONFLICT_ATTEMPTS {
         match attempt().await {
-            Ok(v) => return Ok(v),
-            Err(e) if e.code() == Some("tx_conflict") => {
-                last_err = Some(e);
-                continue;
-            }
-            Err(e) => return Err(e),
+            Err(error) if error.code() == Some("tx_conflict") => {}
+            finished => return finished,
         }
+        if turn.is_none() {
+            let next = table.row_commit_locks().retry_turn();
+            turn = tokio::time::timeout(RETRY_TURN_WAIT, next.lock_owned())
+                .await
+                .ok();
+        }
+        wait_for_retry_snapshot(repo, alias, cancel).await?;
     }
-    // Budget exhausted — surface the last (coded) conflict unchanged.
-    #[expect(
-        clippy::expect_used,
-        reason = "guard: loop budget guarantees a prior error"
-    )]
-    Err(last_err.expect("loop runs at least once, so an exhausted budget always has an error"))
+    attempt().await
 }
 
 // ---------------------------------------------------------------------------
@@ -730,7 +715,7 @@ async fn wait_for_retry_snapshot(
                 return Err(BatchError::QueryError {
                     alias: alias.to_string(),
                     message: format!(
-                        "unique retry visibility wait exceeded {RETRY_VISIBILITY_WAIT_BUDGET:?} \
+                        "retry visibility wait exceeded {RETRY_VISIBILITY_WAIT_BUDGET:?} \
                          for version {visibility_target}; no further attempt opened",
                     ),
                     code: Some("unique_retry_visibility_wait_timeout".to_string()),
@@ -744,7 +729,7 @@ async fn wait_for_retry_snapshot(
                 return Err(BatchError::QueryError {
                     alias: alias.to_string(),
                     message: format!(
-                        "unique retry visibility wait exceeded {RETRY_VISIBILITY_WAIT_BUDGET:?} \
+                        "retry visibility wait exceeded {RETRY_VISIBILITY_WAIT_BUDGET:?} \
                          for version {visibility_target}; no further attempt opened",
                     ),
                     code: Some("unique_retry_visibility_wait_timeout".to_string()),

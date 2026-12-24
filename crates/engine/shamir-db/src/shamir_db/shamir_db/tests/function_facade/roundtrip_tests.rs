@@ -84,7 +84,10 @@ async fn rust_source_round_trips_through_export() {
         .await
     {
         Ok(()) => {}
-        Err(DbError::Function(msg)) if msg.contains("toolchain unavailable") => {
+        Err(DbError::Function(msg))
+            if msg.contains("toolchain unavailable")
+                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!("SKIP rust_source_round_trips_through_export: {msg}");
             return;
         }

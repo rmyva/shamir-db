@@ -21,14 +21,15 @@
 
 data_dir: /var/lib/shamir-db
 
-## Server-default WAL policy (PR1). buffered: ack after local WAL write;
+## Server-default WAL policy. buffered: ack after local WAL write;
 ## process crash != power loss. Background fsync has a nominal 250 ms timer,
 ## NOT a hard maximum: scheduler/storage delays and errors can extend it.
 ## synced: ack after coalesced WAL fsync (subject to honest storage).
 ## Retention budget is measured from sealed bytes after successful truncation.
 ## refuse_writes rejects admissions until safe truncation catches up. declare_gap
-## records a durable GAP but never unlinks history-unsafe WAL. Cold reconciliation
-## remains PR4, so runtime checkpoints do not eliminate every crash GAP.
+## records a durable GAP but never unlinks history-unsafe WAL.
+## After a crash the start rebuilds journal events from the WAL that is left;
+## what is missing there is recorded as a GAP.
 ## durable pulls serve min(confirmed, W, R), R = contiguous recoverability;
 ## on-demand sync is coalesced with bounded waiting, not a timer-only stall.
 ## replication_serve: durable | completed_reseed  (default: durable; completed_reseed = safe convergence, reseed after unclean restart)
@@ -94,7 +95,7 @@ listeners: [
         profile: tls_no_export
         path: /shamir/v1/browser
         ## Browser endpoints MUST list the allowed Origin headers.
-        ## Wildcard not supported (spec §9 — exact-match only).
+        ## A leading `*.` wildcard is accepted with a warning; prefer exact origins.
         browser_origin_allowlist: [
             https://app.example.com
         ]
@@ -126,8 +127,8 @@ security: {
         max_result_size_bytes: 104857600
         max_execution_time_secs: 60
         max_queries_per_batch: 100
-        ## RI-15 global upfront-reserve budget on total in-flight response
-        ## bytes. 4 GiB / 100 MiB ≈ 40 concurrent batches (CR-B2 reserves
+        ## Global upfront-reserve budget on total in-flight response
+        ## bytes. 4 GiB / 100 MiB ≈ 40 concurrent batches (the budget reserves
         ## upfront, so concurrency ≈
         ## inflight / max_result — see docs/guide-docs/guide/07-operations.md).
         max_inflight_response_bytes: 4294967296

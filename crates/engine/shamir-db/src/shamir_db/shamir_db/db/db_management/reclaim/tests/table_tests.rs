@@ -295,3 +295,25 @@ async fn flush_all_waits_for_a_running_removal() {
 
     flush.await.unwrap();
 }
+
+/// A repository kept busy by a long build may not keep backups from starting.
+#[tokio::test]
+async fn a_busy_repository_does_not_hold_backups_off() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = database_with_table(temp.path()).await;
+    write_row(&db, "main", "items").await;
+    let repo = db.get_db("app").unwrap().get_repo("main").unwrap();
+    let reader = repo.get_table("items").await.unwrap();
+    assert!(db.drop_table("app", "main", "items").await.unwrap());
+
+    let building = repo.write_domain().admit().await.unwrap();
+    drop(reader);
+    // Longer than several removal retries.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let backup = db.hold_dropped_data_within(Duration::from_secs(10)).await;
+    assert!(
+        backup.is_some(),
+        "a removal holds backups off while it waits"
+    );
+    drop(building);
+}

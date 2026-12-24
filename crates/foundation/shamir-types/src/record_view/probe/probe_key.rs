@@ -70,6 +70,10 @@ fn decimal_keys(value: &Decimal) -> Vec<ProbeKey> {
 
 fn string_keys(value: &str) -> Vec<ProbeKey> {
     let mut keys = vec![ProbeKey::String(value.to_owned())];
+    // `_` is no part of a number, though both parsers below skip it.
+    if value.contains('_') {
+        return keys;
+    }
     if let Ok(decimal) = Decimal::from_str_exact(value) {
         keys.extend(decimal_keys(&decimal));
     }

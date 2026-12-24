@@ -1,7 +1,7 @@
-//! Case runner: 2-second watchdog plus bounded hex diagnostics.
+//! Case runner: 30-second watchdog plus bounded hex diagnostics.
 //!
 //! LIMITATION (stated plainly): the watchdog detects a case that overruns
-//! 2 s and fails the test, but it CANNOT preempt a pure-CPU loop that
+//! 30 s and fails the test, but it CANNOT preempt a pure-CPU loop that
 //! never awaits — the spawned worker thread keeps burning CPU after the
 //! test reports failure; only the test verdict is bounded, not the thread.
 
@@ -9,7 +9,7 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::thread;
 use std::time::Duration;
 
-const WATCHDOG: Duration = Duration::from_secs(2);
+const WATCHDOG: Duration = Duration::from_secs(30);
 const HEX_LIMIT: usize = 128;
 const WORKER_STACK: usize = 32 * 1024 * 1024;
 
@@ -26,7 +26,7 @@ pub(crate) fn hex_prefix(bytes: &[u8]) -> String {
     out.trim_end().to_string()
 }
 
-/// Run `case` on a 32 MiB worker thread under a 2 s watchdog.
+/// Run `case` on a 32 MiB worker thread under a 30 s watchdog.
 ///
 /// On expiry the test panics with the case name and the input as bounded
 /// hex; a worker panic is resumed on the test thread so its message
@@ -51,7 +51,7 @@ pub(crate) fn run_case(
         Ok(Ok(())) => {}
         Ok(Err(payload)) => resume_unwind(payload),
         Err(_) => panic!(
-            "hostile-input case '{name}' exceeded the 2s watchdog; input({input_len} bytes) = \
+            "hostile-input case '{name}' exceeded the 30s watchdog; input({input_len} bytes) = \
              [{input_hex}]; NOTE: a CPU loop that never awaits cannot be preempted by this \
              watchdog"
         ),

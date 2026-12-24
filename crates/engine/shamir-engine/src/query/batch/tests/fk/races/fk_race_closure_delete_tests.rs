@@ -651,12 +651,16 @@ async fn never_interned_child_field_still_records_predicate_and_catches_race() {
         let info = parent_table.info_store_read_view();
         let refs = new_map();
         let ctx = info.filter_context(&refs).await.unwrap();
+        let condition = filter::eq(scope.as_ref(), "id", 1_i64).unwrap();
+        let rows = parent_table
+            .select_rows_for_write(Some(&condition), &ctx, &probe_tx)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "control: the parent row is there");
         crate::query::batch::fk_restrict::check_fk_restrict(
             &resolver,
             &crate::query::TableRef::with_repo("default", "parent"),
-            &parent_table,
-            &filter::eq(scope.as_ref(), "id", 1_i64).unwrap(),
-            &ctx,
+            &rows,
             "probe",
             &probe_tx,
         )

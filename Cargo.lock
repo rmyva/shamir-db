@@ -526,36 +526,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c53ba0f290bfc610084c05582d9c5d421662128fc69f4bf236707af6fd321b9"
 
 [[package]]
-name = "captrack"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e21ed7025339078b13d0d214308352543bd12c98d3e2ebf648bf7d9751bbe67"
-dependencies = [
- "bytes",
- "captrack-macros",
- "ctor 0.2.9",
- "dashmap",
- "fastrand",
- "hashbrown 0.15.5",
- "indexmap",
- "scc",
- "serde",
- "serde_json",
- "smallvec",
-]
-
-[[package]]
-name = "captrack-macros"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dfe2d78a4c527edd5f5e4b15bb690fa0ebd85dc308c71f44893fd95a9d23d21"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.114",
-]
-
-[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1013,16 +983,6 @@ dependencies = [
  "getrandom 0.4.3",
  "hybrid-array",
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "ctor"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32a2785755761f3ddc1492979ce1e48d2c00d09311c39e4466429188f3dd6501"
-dependencies = [
- "quote",
- "syn 2.0.114",
 ]
 
 [[package]]
@@ -2230,7 +2190,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6826e5ddc15589b2d68c8ad5321c18e85d40488e93e32962f362e572669bccf6"
 dependencies = [
  "bitflags",
- "ctor 1.0.13",
+ "ctor",
  "futures",
  "napi-build",
  "napi-sys",
@@ -2252,7 +2212,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0fe526e81c105d3640516fcde83909dd1afe757c0d7a15af58830b5bc0fb9a1"
 dependencies = [
  "convert_case",
- "ctor 1.0.13",
+ "ctor",
  "napi-derive-backend",
  "proc-macro2",
  "quote",
@@ -3355,7 +3315,6 @@ dependencies = [
  "bench-scale-tool",
  "bytes",
  "futures",
- "rand 0.9.4",
  "rmp-serde",
  "rmpv",
  "rustls",
@@ -3449,7 +3408,6 @@ dependencies = [
  "base64",
  "bench-scale-tool",
  "bytes",
- "captrack",
  "dashmap",
  "env_logger",
  "futures",
@@ -3515,11 +3473,9 @@ dependencies = [
  "dashmap",
  "dhat",
  "futures",
- "indexmap",
  "log",
  "memory-stats",
  "num-bigint",
- "rand 0.9.4",
  "regex",
  "rmp-serde",
  "rmpv",
@@ -3637,7 +3593,6 @@ dependencies = [
  "shamir-tunables",
  "shamir-tx",
  "shamir-types",
- "shamir-wal",
  "shamir-wasm-host",
  "smallvec",
  "tempfile",
@@ -3978,11 +3933,9 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
- "tokio-stream",
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
- "tracing-appender",
  "tracing-subscriber",
  "wat",
  "windows-service",
@@ -4002,6 +3955,7 @@ dependencies = [
  "fjall",
  "futures-util",
  "hex",
+ "loom",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-process",
@@ -4014,6 +3968,7 @@ dependencies = [
  "shamir-collections",
  "shamir-connect",
  "shamir-db",
+ "shamir-private-dir",
  "shamir-query-builder",
  "shamir-query-types",
  "shamir-test-diag",
@@ -4062,9 +4017,7 @@ dependencies = [
 name = "shamir-sync"
 version = "0.1.0-alpha.1"
 dependencies = [
- "anyhow",
  "async-trait",
- "base64",
  "bytes",
  "clap",
  "dashmap",
@@ -4102,7 +4055,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
- "tokio-stream",
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
@@ -4192,6 +4144,7 @@ dependencies = [
  "bytes",
  "futures",
  "log",
+ "loom",
  "proptest",
  "rmp-serde",
  "scc",
@@ -4665,18 +4618,6 @@ checksum = "1729aa945f29d91ba541258c8df89027d5792d85a8841fb65e8bf0f4ede4ef61"
 dependencies = [
  "rustls",
  "tokio",
-]
-
-[[package]]
-name = "tokio-stream"
-version = "0.1.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32da49809aab5c3bc678af03902d4ccddea2a87d028d86392a4b1560c6906c70"
-dependencies = [
- "futures-core",
- "pin-project-lite",
- "tokio",
- "tokio-util",
 ]
 
 [[package]]

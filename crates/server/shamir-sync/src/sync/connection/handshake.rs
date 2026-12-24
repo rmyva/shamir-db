@@ -176,14 +176,16 @@ pub async fn handle_connection<F>(
                 retry_after_secs,
                 "rate_limited at accept",
             );
-            audit_emit(
-                &ctx,
-                "rate_limited",
-                "<unknown>",
-                subnet,
-                None,
-                "rate_limited",
-            );
+            if ctx.refusal_audit.is_due(subnet, now_ns) {
+                audit_emit(
+                    &ctx,
+                    "rate_limited",
+                    "<unknown>",
+                    subnet,
+                    None,
+                    "rate_limited",
+                );
+            }
             record_auth_attempt("rate_limited");
             note_pre_challenge_close("rate_limit");
             // Best-effort drop — peer hasn't sent anything yet.

@@ -13,8 +13,9 @@ use tokio::time::{sleep_until, timeout_at, Instant};
 use super::batch::EventBatch;
 use super::error::ChangelogError;
 use super::events::{
-    clean_horizon_key, encode_clean_horizon, encode_gap_marker, gap_marker_key, ChangelogEvent,
-    BROADCAST_CAPACITY, JOURNAL_CHANNEL_CAPACITY,
+    clean_horizon_key, cut_horizon_key, encode_clean_horizon, encode_cut_horizon,
+    encode_gap_marker, gap_marker_key, ChangelogEvent, BROADCAST_CAPACITY,
+    JOURNAL_CHANNEL_CAPACITY,
 };
 use crate::changefeed::install;
 use crate::changefeed::journal_read::JournalRead;
@@ -51,6 +52,19 @@ pub trait ChangelogStore: Send + Sync {
     /// `[from_key, ..)` ascending, up to `limit` entries, excluding metadata.
     async fn range_from(&self, from_key: Bytes, limit: usize)
         -> Result<Vec<Bytes>, ChangelogError>;
+    /// Event rows `(version key, value)` from `from_key` ascending, up to `limit`.
+    /// Retention needs it; a store without it is never cut.
+    async fn rows_from(
+        &self,
+        _from_key: Bytes,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>, ChangelogError> {
+        Err(ChangelogError::Journal("store cannot list rows".into()))
+    }
+    /// Delete event rows. Repeating it is harmless.
+    async fn remove_many(&self, _keys: Vec<Bytes>) -> Result<(), ChangelogError> {
+        Err(ChangelogError::Journal("store cannot delete rows".into()))
+    }
 }
 
 /// Barriers share the bounded channel's 4096 slots with events.
@@ -59,6 +73,11 @@ pub(crate) enum JournalMsg {
     Event(Arc<ChangelogEvent>),
     Barrier(u64),
     CleanHorizon {
+        through: u64,
+        horizon: Arc<AtomicU64>,
+        ack: oneshot::Sender<Result<(), ChangelogError>>,
+    },
+    Cut {
         through: u64,
         horizon: Arc<AtomicU64>,
         ack: oneshot::Sender<Result<(), ChangelogError>>,
@@ -110,6 +129,8 @@ pub struct RepoChangefeed {
     pub(crate) barrier_notify: Arc<Notify>,
     pub(crate) writer_done: watch::Receiver<bool>,
     pub(crate) clean_horizon: Arc<AtomicU64>,
+    /// Retention cut F: versions `<= F` are gone. Zero means never cut.
+    pub(crate) cut_horizon: Arc<AtomicU64>,
     pub(crate) confirm_timeouts: AtomicU64,
     /// Channel-full deferrals awaiting re-enqueue by the engine drainer.
     pub(crate) repair_pending: Arc<RepairPending>,
@@ -201,6 +222,7 @@ impl RepoChangefeed {
             barrier_notify: Arc::clone(&barrier_notify),
             writer_done,
             clean_horizon: Arc::new(AtomicU64::new(0)),
+            cut_horizon: Arc::new(AtomicU64::new(0)),
             confirm_timeouts: AtomicU64::new(0),
             repair_pending: Arc::clone(&repair_pending),
         });
@@ -444,7 +466,11 @@ impl RepoChangefeed {
         limit: usize,
         bound: u64,
     ) -> JournalRead {
-        let from_key = Bytes::copy_from_slice(&from_version.to_be_bytes());
+        let first_kept = match self.cut_horizon() {
+            0 => from_version,
+            cut => from_version.max(cut.saturating_add(1)),
+        };
+        let from_key = Bytes::copy_from_slice(&first_kept.to_be_bytes());
         let raw = match store.range_from(from_key, limit).await {
             Ok(v) => v,
             Err(e) => {
@@ -475,10 +501,16 @@ impl RepoChangefeed {
         // CF-1: signal if any known-dropped version lies at/after from_version.
         // Conservative over-signal is acceptable; silent omission is not.
         let interval = *self.gap.current.load_full();
-        let gap_at = match interval {
+        let mut gap_at = match interval {
             Some((first, through)) if from_version <= through => Some(from_version.max(first)),
             _ => corrupt_gap,
         };
+        // Sampled after the range read: a cut is published before any delete.
+        let cut = self.cut_horizon();
+        if cut > 0 && from_version <= cut {
+            events.retain(|event| event.commit_version > cut);
+            gap_at = Some(from_version.max(1));
+        }
         JournalRead { events, gap_at }
     }
 }
@@ -771,6 +803,21 @@ pub(super) async fn process_journal_msg(
             }
             .await;
             // Cancellation means the caller no longer wants the acknowledgement.
+            let _ = ack.send(result);
+        }
+        JournalMsg::Cut {
+            through,
+            horizon,
+            ack,
+        } => {
+            let through = through.max(horizon.load(Ordering::Acquire));
+            let result = store
+                .put(cut_horizon_key(), encode_cut_horizon(through))
+                .await;
+            if result.is_ok() {
+                horizon.store(through, Ordering::Release);
+            }
+            // A cancelled caller no longer wants the ack; the cut stays.
             let _ = ack.send(result);
         }
         JournalMsg::RecoveryGap { interval, ack } => {

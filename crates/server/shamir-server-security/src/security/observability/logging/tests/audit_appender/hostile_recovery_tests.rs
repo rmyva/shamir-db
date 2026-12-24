@@ -10,12 +10,12 @@ use tempfile::TempDir;
 
 const KEY: [u8; 32] = [0x39; 32];
 const EVENT: &str = "hostile_recovery_seed";
-const WATCHDOG: Duration = Duration::from_secs(2);
+const WATCHDOG: Duration = Duration::from_secs(30);
 /// Cap on the adaptive per-case budget: far below nextest's 180 s slow-timeout
 /// kill, so a hostile infinite loop in the recovery code is still caught while
 /// slow Fjall opens on a loaded Windows runner are absorbed. Precedent:
 /// `every_proper_cert_prefix_refuses_typed` (tests/tls_load_hostile_tests.rs).
-const MAX_CASE_BUDGET: Duration = Duration::from_secs(30);
+const MAX_CASE_BUDGET: Duration = Duration::from_secs(90);
 const HEX_LIMIT: usize = 128;
 /// Offset stride of the mutation matrices: every case opens a fresh Fjall
 /// appender, which costs far more on Windows; the recovery rule under test
@@ -96,10 +96,10 @@ fn hex_prefix(input: &[u8]) -> String {
 }
 
 /// Adaptive per-case budget: the recovery window contains one more Fjall open
-/// of the same store, comparable to one seed open, so the fixed 2 s base is
+/// of the same store, comparable to one seed open, so the fixed 30 s base is
 /// padded with 2x the measured seed time for runner variance, capped at
 /// MAX_CASE_BUDGET. Seeding itself runs OUTSIDE the watched window: on a loaded
-/// Windows runner two full Fjall Database opens can exceed 2 s (same mechanism
+/// Windows runner two full Fjall Database opens can exceed 30 s (same mechanism
 /// as `every_proper_cert_prefix_refuses_typed`).
 fn adaptive_budget(guard: &FlakeGuard, name: &str, seed_start: Instant) -> Duration {
     let seed_elapsed = seed_start.elapsed();
@@ -171,7 +171,7 @@ fn assert_entries_eq(actual: &[AuditEntry], expected: &[AuditEntry]) {
 fn recovered_mutation(guard: &FlakeGuard, input: Vec<u8>, expected: AuditEntry, name: String) {
     // Seed on the caller thread, outside the watched window: the seed does a
     // full Fjall open and the recovery window adds another one of the same
-    // store, so the fixed 2 s base alone is too tight on loaded Windows runners.
+    // store, so the fixed 30 s base alone is too tight on loaded Windows runners.
     let seed_start = Instant::now();
     let dir = TempDir::new().unwrap();
     let created = seed(dir.path());

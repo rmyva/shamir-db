@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use bytes::Bytes;
 use futures::StreamExt;
 
 use crate::support::storage::record_cow::RecordCow;
@@ -16,7 +17,9 @@ use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::write::DVal;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_types::core::interner::Interner;
+use shamir_types::record_view::RecordView;
 use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::InnerValue;
 
 use crate::read::execution::dispatch::{
     collect_versions, is_select_all, is_select_simple, DynBatchStream,
@@ -54,6 +57,50 @@ fn numeric_row_from_bytes(
                 .to_owned(),
         )
     })
+}
+
+/// The page of a simple select over rows an index or a snapshot pass found,
+/// built as a scan builds its rows. `matched` holds every match the page and
+/// `count_total` need, in row order.
+pub(in crate::read) fn numeric_page(
+    query: &ReadQuery,
+    matched: &[(RecordId, Bytes)],
+    table: &str,
+    corrupt: &mut Vec<CorruptRecordRef>,
+) -> DbResult<(Vec<QueryRecord>, Option<PaginationInfo>)> {
+    let total = matched.len();
+    let (skip, take) = query.pagination.resolve();
+    let start = usize::try_from(skip).map_or(total, |skip| skip.min(total));
+    let end = take
+        .and_then(|take| usize::try_from(take).ok())
+        .map_or(total, |take| start.saturating_add(take).min(total));
+    let all = is_select_all(&query.select);
+    let mut records = Vec::with_capacity(end - start);
+    for (id, bytes) in &matched[start..end] {
+        if RecordView::new(bytes).is_err() && InnerValue::from_bytes(bytes.as_ref()).is_err() {
+            corrupt.push(CorruptRecordRef {
+                table: table.to_string(),
+                id: *id,
+            });
+            continue;
+        }
+        records.push(numeric_row_from_bytes(
+            bytes,
+            *id,
+            all,
+            &query.select.items,
+        )?);
+    }
+    // The metadata of `apply_pagination`, over positions instead of rows.
+    let (_, pagination) =
+        exec::apply_pagination(vec![(); total], &query.pagination, query.count_total);
+    let pagination = match take {
+        Some(_) if !query.pagination.is_none() => {
+            pagination.map(|info| info.with_has_next(end < total))
+        }
+        _ => pagination,
+    };
+    Ok((records, pagination))
 }
 
 impl TableManager {
@@ -127,6 +174,7 @@ impl TableManager {
             if let Some(meter) = ctx.row_byte_meter {
                 meter.viewed(batch.len() as u64);
             }
+            tokio::task::yield_now().await;
 
             for (id, cow) in &batch {
                 // Inline helper: filter + project via the correct RecordRef impl.
@@ -347,6 +395,7 @@ impl TableManager {
             if let Some(meter) = ctx.row_byte_meter {
                 meter.viewed(batch.len() as u64);
             }
+            tokio::task::yield_now().await;
 
             for (id, cow) in &batch {
                 // ── Numeric (field-id / slot-keyed) path (S-read) ─────────

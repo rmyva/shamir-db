@@ -69,6 +69,14 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   `crates/engine/shamir-engine-table/src/read/planning/read_temporal.rs`,
   `crates/storage/shamir-tx/src/gate/repo_tx_gate.rs`,
   `crates/storage/shamir-storage/src/core/error.rs`.
+- **A query outside a transaction may see a part of a commit.** It reads the newest
+  published values, and the rows of one commit are published one after another.
+  While a large commit is being published and a smaller one overtakes it, a query
+  can return some of its rows with new values and others with old ones. A commit
+  is never seen in part once its writer has been answered. Queries that must
+  agree with each other or with one moment belong into a `snapshot` transaction.
+  Sources: `crates/storage/shamir-tx/src/mvcc_store/write_receipt/cell_publish.rs`,
+  `crates/storage/shamir-tx/src/gate/repo_tx_gate/core.rs`.
 - **Snapshot/Serializable table reads trade shortcuts for correctness.**
   Latest-state counter, secondary-index, MIN/MAX and sorted-order shortcuts
   are bypassed inside these transactions: reads scan the pinned MVCC snapshot
@@ -222,7 +230,7 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   - **A race on a foreign key ends in a conflict, not in a dangling
     reference.** When another transaction writes into the child table while a
     parent row is deleted or its key is updated, one of the two is refused
-    with `tx_conflict`. A single operation is retried by the server a limited
+    with `tx_conflict`, whichever commits first. A single operation is retried by the server a limited
     number of times; in an explicit transaction the client repeats the whole
     transaction. This holds for `Snapshot` and `Serializable` alike.
 - **Renaming a table with a bound declarative schema is rejected.** The
@@ -350,11 +358,11 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   `crates/query/shamir-query-types/src/admin/types/ddl/index_ops.rs`.
 - **Search scores are not returned.** Rows come best match first, without the
   score.
-- **Some `fts` conditions compare words literally.** The index answers `fts` alone
-  and joined with other conditions by `and`. Under `or` and `not`, inside a
-  transaction, in the `where` of an update or delete, and beside a vector
-  condition the words are compared as written: no stemming, no ranking, so the
-  same words can match other rows than through the index.
+- **`fts` is ranked only where the index answers it** (alone, or joined with other
+  conditions by `and`). Elsewhere rows are read one by one and are not ranked;
+  their words are still compared as the field's `fts` index compares them.
+  Words are compared as written, without word endings, on a field with no `fts`
+  index and in the filter of a live subscription.
 - **One vector index per table.** DDL refuses to create a second vector
   index on a table that already has one, regardless of field or
   dimension — `staged_vectors` in `TxContext` keys by table token (not
@@ -367,15 +375,16 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   re-does the O(N) backfill on the next table open, even if the crash
   happened at 99% completion.** The next open finds the index marked
   `Building`, drops the partial postings and builds it again without operator
-  action; nothing is resumed from a checkpoint. FTS and functional indexes are
-  rebuilt on EVERY open, not only after a crash: see
-  `docs/dev-artifacts/ops/CAPACITY_PLANNING.md`, "Index & cursor sizing", for
-  the cost by table size.
+  action; nothing is resumed from a checkpoint. A `ranked` FTS index also
+  reads every row on each open, crash or not (§11).
 - **`CREATE INDEX` of the unique, sorted, FTS, functional and vector kinds
   blocks all writers of the table until the build ends.** On a large table that
   is a write outage, not a pause. The sorted build took 20.6 s at 1,000,000
   rows; the other kinds have no current measurement at that size (§11). The
   regular (hash) kind builds online: see the next bullet.
+  Other tables of the repository stay readable, including those not opened yet
+  (they are opened one at a time during the build); writes that need the
+  repository itself, such as another DDL, wait for the build.
   - **The unique family additionally materializes the whole table into memory
     (O(table) peak memory).** The regular family streams; the unique family
     materializes the whole table (`Vec`) before one `set_many` — duplicate
@@ -510,7 +519,7 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   not affected. A rule of that kind added after a seed changes the digest, and
   the seeded follower stops with `seed_wrong_schema` (state `resync_required`);
   it could not be served at all before. Unseeded followers do not compare it.
-- **Upstream identity pinning.** `[replication].upstream_pins` maps a normalized upstream address (so `tcp://`, `tls://` and bare `host:port` identify the same key) to a list of 64-hex SHA256 hashes of the leader Ed25519 public key. Configured pins are the only durable, verified enrollment, and are checked before the password is proven (so is a learned one on reconnect). Without one, the first successful connection in each process is trusted (TOFU), logged at `warn` with a ready-to-paste enrollment line, then enforced for the rest of that process; learned pins are not persisted and must be re-learned after every restart. The leader logs its own identity pin at `info` on boot for out-of-band comparison. A key that does not match never receives the password proof and does not end the subscription: it is retried with back-off and shown at once in `status_message` (`leader key mismatch: ...`, with the presented key). If the leader's key really changed, confirm the new one out of band, set it in `upstream_pins` and restart the follower. During leader-key rotation, add the new pin alongside the old one during the 7-day overlap. Sources: `crates/server/shamir-sync/src/sync/replication/transport/prod_factory.rs` and `crates/server/shamir-sync/src/sync/replication/transport/config/replication_config.rs`.
+- **Upstream identity pinning.** `[replication].upstream_pins` maps a normalized upstream address (so `tcp://`, `tls://` and bare `host:port` identify the same key) to a list of 64-hex SHA256 hashes of the leader Ed25519 public key. Configured pins are the only durable, verified enrollment, and are checked before the password is proven (so is a learned one on reconnect). Without one, the first successful connection in each process is trusted (TOFU), logged at `warn` with a ready-to-paste enrollment line, then enforced for the rest of that process; learned pins are not persisted and must be re-learned after every restart. The leader logs its own identity pin at `info` on boot for out-of-band comparison. A key that does not match never receives the password proof and does not end the subscription: it is retried with back-off and shown at once in `status_message` (`leader key mismatch: ...`, with the presented key). If the leader's key really changed, confirm the new one out of band, set it in `upstream_pins` and restart the follower. There is no command that rotates the server identity key; a leader gets a new one only with a new data directory ([compromise recovery](client-server-protocol-spec/IMPLEMENTATION_GUIDE.md#53-утёк-ключ-личности-сервера-или-server_meta)). Sources: `crates/server/shamir-sync/src/sync/replication/transport/prod_factory.rs` and `crates/server/shamir-sync/src/sync/replication/transport/config/replication_config.rs`.
 - **Follower secondary indexes are unsupported and fail closed.** An event
   touching a table with any index (hash, unique, sorted, FTS, functional or
   vector) is rejected before any data or version is applied; the typed
@@ -621,6 +630,13 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   index/vector rejection above (and no posting/vector exactly-once claim) is
   unchanged. See `docs/guide-docs/follower-journal-durability.md` and
   `crates/engine/shamir-engine/src/tx/follower_durability/receipt/`.
+- **The changefeed journal is cut** by age (7 days) and size (1 GiB) per
+  repository (`durability.changelog_retention_max_age_secs` / `_max_bytes`).
+  A replica behind the cut gets `gap_at` and has to be seeded anew; a journal
+  hold does not survive the size limit. The positions of pulling replicas are
+  held in memory. The cut runs with the repository's background task, which
+  starts with its first write after a server start: until then nothing is
+  removed.
 - **Detected gaps stop replication, but `Resume` does not repair data.**
   When the leader reports a `gap_at` at or after the requested `from_version`,
   the loop stops before applying the response's events with
@@ -759,10 +775,12 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   vector, returned at once. Cursors (`CreateCursor`, `FetchNext`,
   `CancelCursor`, see
   [`client-server-protocol-spec/CURSORS.md`](client-server-protocol-spec/CURSORS.md))
-  bound what travels and what the client holds, not the work of the server:
-  each page scans the pinned version again. The exception is a cursor ordered
-  by one indexed field: it reads only its page, until a concurrent write
-  changes that index; from then on it scans as well. Costs by table size are in
+  bound what travels and what the client holds. A later page of an unordered
+  cursor (no `ORDER BY`, grouping, `DISTINCT`, aggregate or `countTotal`)
+  starts after the last row of the previous one, and a cursor ordered by one
+  indexed field reads only its page until a concurrent write changes that
+  index. Every other cursor scans the pinned version again for each page.
+  Costs by table size are in
   `docs/dev-artifacts/ops/CAPACITY_PLANNING.md`, "Index & cursor sizing".
 - **Result-size and connection caps (current defaults).** A batch
   response is clamped to `max_result_size_bytes` (default **64 MiB**),
@@ -778,10 +796,12 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   `4 * max_result_size_bytes`'s own default (256 MiB), not unbounded — this
   matches the shipped `server.medium.example.ktav`/
   `server.small.example.ktav` profiles' own convention. `ByteBudget::acquire`
-  (`crates/server/shamir-server-security/src/security/perimeter/byte_budget.rs`) never hard-errors when the
-  budget is exhausted — it waits (bounded, wakes on release) — so a
-  deployment relying on the old unbounded default gets bounded backpressure
-  under sustained saturation, not a new rejection path, after upgrading. An
+  (`crates/server/shamir-server-security/src/security/perimeter/byte_budget.rs`) makes a request wait for
+  room, up to 30 s; a request that gets none is refused with `server_busy`
+  before anything of it runs, and can be sent again. A reply holds its share
+  until it is written to the client. A client that does not read is
+  disconnected after 30 s plus the time its reply takes at 128 KiB/s, so
+  several slow readers of very long replies can still make others wait. An
   operator who genuinely needs unbounded behavior can still opt back in by
   setting `security.query_limits.max_inflight_response_bytes: null`
   explicitly in their `.ktav` (an omitted key resolves to the finite
@@ -954,7 +974,13 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
 
 No comparative benchmarks have been published; the numbers below are internal
 measurements (hosted-Linux CI runner, 2026-12-06, the `scale_envelope` bench,
-each a single unrepeated run) and are a floor, not a promise.
+each a single unrepeated run) and are not a promise.
+
+The build measured is not the build shipped: the runs used the workspace
+`bench` profile (`opt-level = 1`, no LTO), while the release binary is built
+with `opt-level = 3` and fat LTO. The shipped binary has not been measured. The
+bench also drives the embedded engine, without the server, the network or the
+read cache.
 
 - Loading through the production batch path (client chunks of 1,000 rows, one
   implicit transaction per chunk, file WAL with buffered commits, background
@@ -995,13 +1021,13 @@ each a single unrepeated run) and are a floor, not a promise.
   vector index, 4.5 GiB with all six. Restart (close, reopen, first read, row
   count equal, every index ready): 4.5 s regular, 4.8 s unique, 5.1 s sorted,
   2.2 s FTS, 4.4 s functional, 7.3 s vector, 8.8 s all six.
-- FTS and functional indexes are rebuilt from data on every table open (every
-  restart): O(rows × indexes); the measured restart above (2.2 to 8.8 s at
-  1,000,000 rows) is the cost of that on the bench's row shape. Vector indexes
-  restore from their snapshot.
-- Non-keyset cursor pages re-scan the pinned snapshot in full (§6).
-- `ORDER BY` / `GROUP BY` / `DISTINCT` materialize the full matching set
-  server-side before the first page.
+- A `ranked` full-text index reads every row on each table open (every
+  restart) to count its documents and their lengths. A functional index is not
+  rebuilt on open: its postings are on disk. Vector indexes restore from their
+  snapshot.
+- Cursor pages of ordered or grouped queries re-scan the pinned snapshot (§6).
+- `ORDER BY` without a `LIMIT` and `DISTINCT` materialize the full matching set
+  server-side; `GROUP BY` and aggregates hold one state per group.
 - `$cond` / `$expr` are ~29×–190× slower than a flat comparison
   (`crates/engine/shamir-engine/benches/query_reads/filtering/cond_expr_eval.rs`).
 - The `scale_envelope` bench (manual CI dispatch) measures up to 1,000,000 rows
@@ -1061,6 +1087,11 @@ each a single unrepeated run) and are a floor, not a promise.
 - No at-rest encryption (`security/data-protection.md`); the audit log covers
   authentication events and a few administrative operations (such as
   `ALTER REPO`); most DDL and access changes are not in it.
+- No command changes the server identity key or the other server secrets; only
+  a new data directory gets new ones
+  ([compromise recovery](client-server-protocol-spec/IMPLEMENTATION_GUIDE.md#5-compromise-recovery--detailed-runbooks)).
+- Keys in memory are not locked (`mlock` is not used); core dumps are disabled
+  by the shipped systemd unit only.
 
 ## 13. WASM compilation tiers
 

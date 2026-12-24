@@ -108,7 +108,9 @@ use super::config::NodeMode;
 use super::repo_audit::enqueue_refused_read_audit;
 use super::repo_audit::enqueue_typed_read_audit;
 
-use crate::byte_budget::{stash_guard, stash_serialized_response, ByteBudgetGuard};
+use crate::byte_budget::{
+    stash_guard, stash_serialized_response, ByteBudgetGuard, RESPONSE_BUDGET_WAIT,
+};
 use crate::db_handler::cursor_handlers::error_response;
 use crate::db_handler::cursor_support::{authorize_cursor_read, resolve_repo};
 use crate::db_handler::handler::{error_code, session_actor, ShamirDbHandler};
@@ -246,20 +248,26 @@ fn db_error_response(e: shamir_db::DbError) -> DbResponse {
 /// `cursor_handlers/budget.rs::reserve_page_budget_upfront`: reserve the
 /// pessimistic full-cap slice only when BOTH the RI-15 budget is active
 /// AND `query_limits.max_result_size_bytes` is a finite bound; otherwise
-/// `None` (an unbounded case must stay a pure no-op — there is no
-/// natural estimate to invent, per the CR-A4 precedent).
-async fn reserve_record_budget_upfront(handler: &ShamirDbHandler) -> Option<ByteBudgetGuard> {
+/// `Ok(None)` (an unbounded case must stay a pure no-op — there is no
+/// natural estimate to invent, per the CR-A4 precedent). `Err` when the
+/// budget did not free up within [`RESPONSE_BUDGET_WAIT`].
+async fn reserve_record_budget_upfront(
+    handler: &ShamirDbHandler,
+) -> Result<Option<ByteBudgetGuard>, ()> {
     let budget_active = handler.byte_budget.cap().is_some();
     let cap_active = handler.query_limits.max_result_size_bytes < usize::MAX;
     if !budget_active || !cap_active {
-        return None;
+        return Ok(None);
     }
-    Some(
-        handler
-            .byte_budget
-            .acquire(handler.query_limits.max_result_size_bytes)
-            .await,
-    )
+    handler
+        .byte_budget
+        .acquire_within(
+            handler.query_limits.max_result_size_bytes,
+            RESPONSE_BUDGET_WAIT,
+        )
+        .await
+        .map(Some)
+        .ok_or(())
 }
 
 impl ShamirDbHandler {
@@ -430,7 +438,9 @@ impl ShamirDbHandler {
 
         // 5. Upfront RI-15 slice (both gates active only — see above),
         //    released by drop on every early-return path below.
-        let budget_guard = reserve_record_budget_upfront(self).await;
+        let Ok(budget_guard) = reserve_record_budget_upfront(self).await else {
+            return server_busy_response();
+        };
 
         // 6. Re-run the SAME two-call ACL now that every parking point is
         //    behind us, then re-resolve and re-check the captured
@@ -677,6 +687,10 @@ fn effective_override(policy: &DurabilityPolicy) -> DurabilityOverride {
         wal_retention_max_bytes: NonZeroU64::new(policy.wal_retention_max_bytes()),
         on_wal_retention_exceeded: Some(policy.on_wal_retention_exceeded()),
         replication_serve: Some(policy.replication_serve()),
+        changelog_retention_max_age_secs: NonZeroU64::new(
+            policy.changelog_retention_max_age_secs(),
+        ),
+        changelog_retention_max_bytes: NonZeroU64::new(policy.changelog_retention_max_bytes()),
     }
 }
 

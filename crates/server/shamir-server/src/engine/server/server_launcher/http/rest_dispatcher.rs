@@ -1,6 +1,7 @@
 //! REST dispatch of numeric requests over the shared `RequestHandler`, with
 //! the operations REST excludes refused before execution.
 
+use shamir_query_types::wire::preflight::{decode_db_request, peek_query_version};
 use std::sync::Arc;
 
 use shamir_connect::server::conn_services::ConnectionServices;
@@ -98,10 +99,17 @@ impl RestDispatcher for RestDispatcherImpl {
         body: &'a [u8],
     ) -> RestDispatchFuture<'a> {
         Box::pin(async move {
-            let request = shamir_query_types::wire::preflight::decode_db_request(body)
-                .map_err(|_| RestDispatchError::InvalidRequest)?;
-            if let Some(unsupported) = unsupported_operation(&request) {
-                return Err(RestDispatchError::Unsupported(unsupported));
+            match decode_db_request(body) {
+                Ok(request) => {
+                    if let Some(unsupported) = unsupported_operation(&request) {
+                        return Err(RestDispatchError::Unsupported(unsupported));
+                    }
+                }
+                // The handler answers an unknown language version by name.
+                Err(_)
+                    if peek_query_version(body)
+                        .is_some_and(|v| crate::version::check_query_lang(v).is_err()) => {}
+                Err(_) => return Err(RestDispatchError::InvalidRequest),
             }
             let conn = ConnectionServices::without_push(0);
             // The response-byte reservation lives until the reply is written.

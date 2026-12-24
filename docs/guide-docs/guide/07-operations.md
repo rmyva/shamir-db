@@ -14,7 +14,7 @@ Use `ALTER REPO` to patch a repository's durability override. Each successfully 
 структурированные логи, rate-limit, audit trail. Этот этаж — о том, как
 ShamirDB живёт в проде.
 
-Server configuration is strict: unknown top-level sections are rejected, and `logging.level` is validated against supported levels. Correct section/key names and log-level values before startup; these mistakes are not silently ignored. See [PR1c migration](./PR1C-MIGRATION.md).
+Server configuration is strict: an unknown key at any level is rejected and the error names the key and its section; `logging.level` and `observability.addr` are validated, and KDF parameters above what clients accept (`memory_kb` 262144, `time` 8, `parallelism` 8) are refused. `shamir-server --config <file> check` runs these checks and prints the effective values without starting; it can run beside a working server. See [PR1c migration](./PR1C-MIGRATION.md).
 
 ## Границы первого релиза
 
@@ -55,6 +55,14 @@ verify, restore или retention — прогона как результата 
 копия может пройти verify и restore: это завершённая копия, но сам прогон не
 дошёл до собственного `Done`. Больше ничего про такие прогоны не утверждается.
 
+Зависший online-бэкап не удерживает сервер дольше бюджета остановки: после
+30 с и ещё 5 с ожидание прекращается, код выхода — 70, а копия без
+`manifest.json` остаётся распознаваемой как незавершённая.
+
+Если предыдущая остановка не была чистой (убитый процесс, код 70), следующий
+запуск пишет об этом WARN. Пока сервер загружается, `/healthz` отвечает; при
+передаче порта основному listener'у соединения ждут, а не отклоняются.
+
 Блокировка каталога данных (`<data_dir>/.shamir.lock`) освобождается ТОЛЬКО
 завершённой чистой остановкой; полный операторский контракт остановки —
 что именно считается доказательством завершения, что происходит при внешнем
@@ -70,7 +78,8 @@ printf '%s\n' "$PW" | shamir-server --config /etc/shamir/server.ktav --bootstrap
 ```
 
 Остановка: `Ctrl+C` (везде) или `SIGTERM` (unix). Процесс доливает все
-буферы и выходит.
+буферы и выходит. Сигнал во время запуска не теряется: сервер завершает запуск
+и сразу останавливается.
 
 ## Имена баз данных и обновление
 
@@ -104,17 +113,24 @@ offline export существующей базы с её точным зарез
 ### systemd (Linux)
 
 ```bash
-# Установить сервис (генерирует .service + включает):
-shamir-server service install --user shamir
+# Сгенерировать юнит shamir-server.service:
+shamir-server --config /etc/shamir/server.ktav service install --user shamir
 
-# После установки:
-systemctl start shamir-db
-systemctl status shamir-db
-systemctl stop shamir-db
+# Включить и запустить:
+systemctl enable shamir-server
+systemctl start shamir-server
+systemctl status shamir-server
+systemctl stop shamir-server
 ```
 
-`service install` генерирует юнит с абсолютными путями и вызывает
-`systemctl enable`. Тип юнита — `Type=notify`: сервер вызывает
+Юнит несёт те же ограничения, что и поставляемый, кроме требующих знать
+каталог данных: `ProtectSystem=full` вместо `strict`, без `ReadWritePaths`;
+`ProtectHome` опускается, если бинарник или конфиг лежат в `/home` или `/root`.
+Каталог данных под `/home` при конфиге вне его потребует убрать эту строку.
+
+`service install` генерирует юнит с абсолютными путями и печатает следующие
+шаги; `systemctl enable` выполняет оператор. Без `--user` служба работает от
+root. Тип юнита — `Type=notify`: сервер вызывает
 `sd_notify(READY=1)` после bind listener'ов — systemd знает, что сервис
 готов.
 
@@ -125,11 +141,13 @@ hardening, `RuntimeDirectory=shamir` + `--bootstrap-token-path` для
 ### Windows Service
 
 ```powershell
-shamir-server service install
+shamir-server --config C:\ProgramData\shamir\server.ktav service install
 ```
 
 Регистрирует сервис в Windows SCM. Остановка — через `sc stop` или
-`Services MMC`. Recovery policy настраивается через SCM.
+`Services MMC`. Recovery policy настраивается через SCM. Консоли у службы нет:
+без `logging.file` журнал пишется в `shamir-server.log` рядом с файлом настроек,
+а причина отказа запуска — в `<имя настроек>.startup-error.log` там же.
 
 ### macOS / BSD
 
@@ -339,6 +357,11 @@ Bootstrap создаёт только первого суперпользова�
 - **Одна сессия:** `activity sessions --all` показывает `session_handle` подключённых сессий; `kick USER --session HANDLE` завершает выбранную. Сессию без соединения в списке не видно: её завершает только `kick USER` без `--session`.
 
 ## 2. Конфиг: `.ktav`
+
+Число рабочих потоков сервера задаёт не конфиг, а переменная окружения
+`SHAMIR_WORKER_THREADS` (1..=1024). Без неё — по потоку на ядро, не меньше
+четырёх. HTTP-сервер метрик (`/healthz`, `/readyz`) работает на отдельном
+потоке и отвечает, даже когда все рабочие потоки заняты.
 
 Конфиг — файл в формате Ktav ≥ 0.6: без кавычек и запятых, комментарии —
 только целой строкой с префиксом `##`. Минимальный конфиг:
@@ -586,15 +609,15 @@ loop with `wal_requires_reopen` (the iteration may have committed, so the
 prefix is unknown and must be reconciled, not retried), while a committed
 prefix is NOT rolled back when a later iteration fails
 (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`,
-ForEach call site `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs`).
+ForEach call site `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`).
 A transactional `Batch` sub-batch surfaces its aborted or indeterminate commit
 the same way instead of an empty child value; the sub-batch caller has no
 committed-prefix knowledge, so an abort is always reported as
 `transaction_aborted` with its cause in the text
-(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs`).
+(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`).
 A child that commits but fails the required sync keeps its committed receipt
 (with the sync error) in the nested results and does not fail the container
-(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs`).
+(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`).
 No value-only transaction convenience
 hides these outcomes.
 
@@ -662,6 +685,7 @@ Reconciliation группирует pending-квитанции по репози
 репозиторий, wire этого не различает — не мирите квитанцию через
 delete/recreate. После наблюдения открывайте НОВЫЙ снапшот.
 
+<!-- ts-declare batch: object -->
 ```ts
 const { receipts } = await client.executeWithReceipts('db', batch, { mode: 'bounded', timeout_ms: 0 });
 const pending = receipts.filter((r) => r.visibility.state === 'pending');
@@ -708,8 +732,8 @@ Boot проверяет enum/неизвестные вложенные ключ�
 `SHAMIR_WAL_SEGMENT_MAX_BYTES`, до init базы. Верхнеуровневый детектор
 похожих на durability опечаток не добавлен. `resolve` принимает и
 `completed_reseed` (см. ниже).
-Retention budget и overflow action **только parsed/validated до PR2**:
-не считайте 1 GiB enforced лимитом диска, `declare_gap` пока только warns.
+Retention budget проверяется на каждом проходе drainer: `refuse_writes`
+отклоняет новые записи, `declare_gap` записывает durable GAP.
 
 Durable Pull ограничен `min(confirmed, W, R)`, где R — непрерывный префикс
 recoverability (не max fsynced version). Pull запрашивает coalesced sync
@@ -870,23 +894,23 @@ wildcard над доменом верхнего уровня (`https://*.com`). 
 `enforce_result_size: true` также ограничивает накопленные материализованные
 байты до commit, и сохраняет жёсткий байтовый cap для страниц курсоров.
 
-Важная деталь для планирования ёмкости: с CR-B2 резервирование из
-`max_inflight_response_bytes` происходит ЗАРАНЕЕ (upfront) и ПЕССИМИСТИЧНО —
-на основе `max_result_size` батча (обрезанного до серверного cap), а не
-реального итогового размера ответа. Поэтому `max_inflight_response_bytes` —
-это не только предел памяти, но и ЖЁСТКИЙ лимит числа одновременно
-ВЫПОЛНЯЮЩИХСЯ батчей: `effective_concurrency ≈ max_inflight_response_bytes /
-max_result_size_bytes` (батч с меньшим `limits.max_result_size` резервирует
-меньше и меньше влияет на этот предел — граница считается по ХУДШЕМУ
-случаю, а не по типичному). На числах из примера конфига выше: `4 GiB /
-100 MiB ≈ 40` — не более 40 одновременных батчей, даже если каждый реальный ответ
-занимает всего несколько KiB. Оператору стоит подбирать
-`max_inflight_response_bytes` с учётом этого деления, а не только как
-бюджет памяти: если нужная конкурентность превышает то, что подсказывает
-чистый memory-бюджет, либо увеличивайте `max_inflight_response_bytes`
-соответственно, либо просите клиентов задавать меньший per-batch
-`limits.max_result_size` (это уменьшает каждое резервирование и повышает
-число батчей, которые тот же cap допускает одновременно).
+Резерв берётся до выполнения и зависит от батча. Батч только из чтений и батч
+только из записей начинают с 64 KiB (или с меньшего `max_result_size`) и
+добирают по мере накопления результата. Батч, который и читает, и пишет, а также
+любой батч при `enforce_result_size: false` резервирует весь свой
+`max_result_size`, поэтому для них действует прежняя оценка
+`max_inflight_response_bytes / max_result_size_bytes` одновременных батчей.
+Добор не ждёт: читающий батч, которому не хватило бюджета, получает
+`server_busy`, и его можно повторить (единственный держатель бюджета может выйти
+за cap). Пишущий батч за бюджет после начала выполнения не отклоняется: его
+добранные байты только учитываются, поэтому занятый объём может временно
+превысить cap.
+
+Запрос ждёт места в бюджете не дольше 30 секунд. Если место не освободилось, он
+получает `server_busy`; ничего из него не выполнено, его можно повторить. Ответ
+держит свою долю бюджета, пока не записан клиенту. На запись одного ответа
+отводится 30 секунд и ещё время из расчёта 128 KiB/s; клиента, который за этот
+срок не прочитал ответ, сервер отключает, и доля возвращается.
 
 `security.cursors.*` (FG-5b — результирующие курсоры `CreateCursor`/
 `FetchNext`/`CancelCursor`):
@@ -924,6 +948,9 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 `200 OK` — после того, как все listener'ы привязаны (accept loop
 запущен). `503 Service Unavailable` — до готовности. K8s readinessProbe.
 
+`/healthz` (200) и `/readyz` (503) отвечают уже во время загрузки и
+восстановления, так что долгое восстановление не выглядит как падение.
+
 ### `/metrics`
 
 `/metrics` требует рабочего Prometheus recorder; процессный recorder общий для одного процесса и устанавливается один раз. Если второй observability-enabled сервер в том же процессе не смог установить собственный recorder, он всё равно запускает listener с fallback без handle: его `/metrics` отвечает `503 Service Unavailable`, а не выдаёт метрики первого сервера.
@@ -945,6 +972,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_active_sessions` | gauge | нет | Открытые сессии сервера | по числу клиентов | Неожиданный рост — проверить клиентские disconnect |
 | `shamir_active_transactions` | gauge | нет | Открытые интерактивные транзакции | кратковременно ненулевое | Проверить незавершённые транзакции |
 | `shamir_active_cursors` | gauge | нет | Открытые курсоры | по числу активных чтений | Проверить закрытие курсоров |
+| `shamir_log_lines_lost_total` | counter | нет | Строки журнала, отброшенные из-за переполнения или сбоя приёмника | прирост 0 | Проверить диск и скорость приёмника, понизить уровень логирования |
 | `shutdown_unclean_total` | counter | нет | Некорректные завершения процесса | прирост 0 | Проверить ошибки shutdown, flush и deadline |
 
 #### Аутентификация
@@ -952,6 +980,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
 |---|---|---|---|---|---|
 | `auth_attempts_total{result}` | counter | `result=success\|bad_proof\|locked_out\|unknown_user\|rate_limited\|unsupported_version\|policy\|io_or_decode` | Результаты native-аутентификации | ошибки редки | Разбить по результату, проверить трафик и credentials |
+| `shamir_audit_events_lost_total` | counter | нет | События аудита, которые не записаны: хранилище отказало или запись отклонена. После отказа хранилища журнал не пишется до перезапуска, вход и работа продолжаются | прирост 0 | Проверить место на диске и ошибки `audit append`, затем перезапустить сервер |
 | `shamir_auth_pair_slots` | gauge | нет | Занятые слоты таблицы пар (пользователь, источник) счётчика блокировок | ниже лимита таблицы | Проверить поток неудачных входов и лимиты блокировки |
 | `shamir_auth_pair_accounting_dropped{reason}` | counter | `reason=pair_quota\|pair_table_full` | Учёт неудачных входов отброшен из-за квоты пары или переполнения таблицы | прирост 0 | Проверить источник перебора и размер таблицы блокировок |
 | `shamir_post_auth_rate_limit_rejected_total` | counter | нет | Отказы посессионного лимита после auth | прирост 0 | Проверить паттерны запросов сессии |
@@ -962,6 +991,8 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 Экспортёр (pinned 0.18.3) для этой серии рендерит summary, а не histogram, поэтому серии `_bucket` нет; источник — 0.16.2 `recorder.rs` (0.18.3 локально недоступен, поведение подтверждается живым scrape в CI).
 
 #### Транзакции и GC
+
+Серии с метками `db`, `repo` читаются при каждом scrape из открытых репозиториев.
 
 | Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
 |---|---|---|---|---|---|
@@ -976,7 +1007,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_tx_post_wal_orphans_total` | counter | нет | Операции orphan после WAL | 0 | Проверить recovery и логи |
 | `shamir_gc_runs_total` | gauge-снимок | нет | Запуски GC | растёт по расписанию | Проверить запуск GC |
 | `shamir_gc_entries_deleted_total` | gauge-снимок | нет | Удалённые GC записи | зависит от churn | Проверить старые версии и GC |
-| `shamir_degraded_indexes_total` | gauge-снимок | нет | Деградированные индексы | 0 | Проверить ремонт индекса и журнал |
+| `shamir_degraded_indexes_total` | gauge-снимок | нет | Индексы не в состоянии Ready, в том числе строящиеся сейчас | 0 вне построения | Сначала по журналу убедиться, что индекс не строится; ремонт (`doctor`) требует остановки |
 
 #### Видимость и шлюз репозитория
 
@@ -1070,13 +1101,14 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_query_duration_seconds_bucket{db,repo,op,le}` | gauge, кумулятивный bucket | `op=read\|write\|batch\|tx\|function`, плюс `db,repo,le` | Длительности операций, секунды | обычно 1 мс–1 с | Проверить p95 и тип операции |
 | `shamir_query_duration_seconds_count{db,repo,op}` | counter | `db,repo,op` | Число операций | соразмерно запросам | Сверить поток запросов |
 | `shamir_query_duration_seconds_sum{db,repo,op}` | gauge | `db,repo,op` | Сумма длительностей, секунды | пропорционально count | Проверить среднее/p95 |
-| `shamir_query_errors_total{db,repo,code}` | counter | `db,repo`; `code=write_committed_visibility_pending\|visibility_future_version\|visibility_wait_invalid\|as_of_visibility_timeout\|repo_requires_reopen\|as_of_future_version\|as_of_reopen_required\|table_migrating\|version_conflict\|tx_conflict\|index_drain_in_progress\|resync_required\|subscription_catalogue_invalid\|replication_destination_bound\|replication_destination_quarantined\|interner_quota_exceeded\|other` | Ошибки запросов из закрытого словаря code | около 0 | Разбить по code и проверить логи |
+| `shamir_query_errors_total{db,repo,code}` | counter | `db,repo`; `code=write_committed_visibility_pending\|visibility_future_version\|visibility_wait_invalid\|as_of_visibility_timeout\|repo_requires_reopen\|as_of_future_version\|as_of_reopen_required\|table_migrating\|version_conflict\|tx_conflict\|index_drain_in_progress\|resync_required\|subscription_catalogue_invalid\|replication_destination_bound\|replication_destination_quarantined\|interner_quota_exceeded\|timeout\|unique_violation\|result_too_large\|other` | Ошибки запросов из закрытого словаря code | около 0 | Разбить по code и проверить логи |
 | `shamir_query_rows_viewed_total{db,repo}` | counter | `db,repo` | Просмотренные движком строки | соответствует сканированию | Сопоставить с returned и запросами |
 | `shamir_query_rows_returned_total{db,repo}` | counter | `db,repo` | Возвращённые строки | соответствует страницам | Сверить с клиентскими запросами |
 | `shamir_shapes_tracked{db,repo}` | gauge | `db,repo` | Отслеживаемые формы, максимум 256 | ниже 256 | Рост — разнообразие форм запросов |
 | `shamir_connections_active` | gauge | нет | Соединения с ConnLimiter guard | в пределах limit | Проверить активные клиенты |
 | `shamir_connections_limit` | gauge | нет | Глобальный лимит соединений; 0 без ограничения | конфигурация | Проверить лимит |
 | `shamir_connections_rejected_total` | counter | нет | Отказы на глобальном лимите | прирост 0 | Проверить активность и limit |
+| `shamir_connections_rejected_per_ip_total` | counter | нет | Отказы на лимите одного адреса | прирост 0 | Клиенты за прокси, балансировщиком, NAT или мостом Docker приходят с одного адреса: поднять `max_active_connections_per_ip` или поставить 0 |
 | `shamir_inflight_response_bytes_used` | gauge | нет | Зарезервированные байты бюджета ответов, не RSS | не выше cap | Проверить ожидания и резервы batch |
 | `shamir_inflight_response_bytes_cap` | gauge | нет | Предел бюджета; −1 без ограничения | конфигурация | Проверить конфигурацию |
 | `shamir_response_budget_waiters` | gauge | нет | Ожидающие резервирование байтов | 0 | Проверить used/cap и result caps |
@@ -1302,7 +1334,7 @@ intent для алерта — неограниченный рост без но
    истечение permit-бюджета или сбой часов дают `server_busy` до KDF. Это
    описывает отказ самого gate и НЕ гарантирует, что он сохранится через
    внешний `Call` stored function. Не повторяйте смешанный батч по этому коду.
-2. Стабильный код отказавшей операции в строгом транзакционном батче читается из `transaction.abort_code`, а не из `transaction.reason`: у отклонённого `CreateUser` там будет `server_busy` (`crates/engine/shamir-engine/src/query/batch/exec/batch_execute/transactional.rs`). `reason` парсингу не подлежит, но и не всегда является debug-текстом: `skip_aborted` — единственный план-аборт, который записывается в `reason` собственным кодом (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`), а commit-time классификации теперь тоже заполняют `abort_code` — `tx_conflict`, `unique_violation`, `version_conflict`, `table_migrating`, `wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`, `cancelled` (`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`). Поля `abort_code` может не быть вовсе — когда у аборта нет стабильного слова (`Storage` без собственного `code`, `Expired`; `crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs`), — поэтому полагаться на код в каждом аборте нельзя. Внутри `for_each` первая неуспешная итерация останавливает цикл. Уже независимо закоммиченный префикс сохраняется; повтор всего внешнего `ForEach` не эквивалентен повтору только упавшей итерации и может дублировать префикс. `indeterminate` у тела останавливает цикл с `wal_requires_reopen` (итерация могла закоммититься — сначала reconcile, не слепой повтор; `crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`, вызов в `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms_read.rs`). TS SDK помечает `tx_conflict` как retryable для новой транзакции, но автоматически запрос не повторяет.
+2. Стабильный код отказавшей операции в строгом транзакционном батче читается из `transaction.abort_code`, а не из `transaction.reason`: у отклонённого `CreateUser` там будет `server_busy` (`crates/engine/shamir-engine/src/query/batch/exec/batch_execute/transactional.rs`). `reason` парсингу не подлежит, но и не всегда является debug-текстом: `skip_aborted` — единственный план-аборт, который записывается в `reason` собственным кодом (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`), а commit-time классификации теперь тоже заполняют `abort_code` — `tx_conflict`, `unique_violation`, `version_conflict`, `table_migrating`, `wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`, `cancelled` (`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`). Поля `abort_code` может не быть вовсе — когда у аборта нет стабильного слова (`Storage` без собственного `code`, `Expired`; `crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs`), — поэтому полагаться на код в каждом аборте нельзя. Внутри `for_each` первая неуспешная итерация останавливает цикл. Уже независимо закоммиченный префикс сохраняется; повтор всего внешнего `ForEach` не эквивалентен повтору только упавшей итерации и может дублировать префикс. `indeterminate` у тела останавливает цикл с `wal_requires_reopen` (итерация могла закоммититься — сначала reconcile, не слепой повтор; `crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`, вызов в `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`). TS SDK помечает `tx_conflict` как retryable для новой транзакции, но автоматически запрос не повторяет.
 3. Внешний `Call` хранимой функции несёт стабильный код отказа, который классифицировал шлюз БД на вызове `db_execute` или другого `db_*` (`crates/engine/shamir-db/src/shamir_db/execute/core/function_invoker.rs`). Код пишет только сервер (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`), поэтому гость не может его подделать: текст guest-trap, лишь упоминающий кодовое слово, кодом не становится. Если шлюз отказ не классифицировал, стабильного кода у `Call` нет, и судить о причине по тексту ошибки нельзя. Вложенный хранимый вызов (функция вызывает функцию), внутри которого транзакционный `db_execute` абортится, кода наружу не передаёт: абортированный `BatchResponse` — это успех на шлюзе (данные, которые разбирает гость), а транзакционная проверка гостя поднимает общий abort без кода (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`; `crates/wasm/shamir-lang/src/back/emit/support/db/tx.rs`), тогда как код наружного `Call` берётся только из ускользнувшего отказа шлюза (`crates/engine/shamir-db/src/shamir_db/execute/core/function_invoker.rs`). `DbGatewayError::code()` классифицирует только `not_found` и `access_denied`, поэтому отказ на ЧТЕНИЕ таблицы по ACL даёт наружному `Call` вообще без стабильного кода (не `unknown_table`): `unknown_table` намеренно не имеет ветки и попадает в общий `ExecutionSource` (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`), а сам `code()` возвращает код лишь для этих двух классов (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`).
 4. Фиксированный серверный конверт отказа доходит до клиента со своим кодом при любом клиентском `limits.max_result_size`, но таких случаев четыре: `cancelled`, типизированный `unknown_table` (текст `table is unavailable`), типизированный `server_busy` с пустым алиасом (отказ Argon2-gate прямого `CreateUser`) и типизированный `WalOutcomeUnknown` (текст `WAL outcome indeterminate` с указанием `commit_version`). Их байты резервируются заранее (`FIXED_ERROR_ALLOWANCE`), предел для них — серверный `max_result_size_bytes`. Любой ДРУГОЙ ответ, включая ошибки с контекстными полями (`resync_required`, `read_only_replica`, `permission_denied`, `AsOfVisibilityTimeout`), выше клиентского лимита заменяется на `result_too_large`. Типизированный отказ `server_busy` с пустым алиасом теперь проходит через вложенные оболочки `Batch`/`ForEach` неизменным (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`) и доходит до клиента своим фиксированным конвертом `server_busy` при любом клиентском лимите, если конверт укладывается в серверный `max_result_size_bytes` (`crates/server/shamir-server/src/engine/db_handler/repo_admin/execute.rs`). Код говорит только о занятости: отказ после уже опубликованных эффектов того же батча (ранние итерации, предыдущие операции дочернего батча) приходит тем же конвертом, поэтому смешанный батч по нему не повторяют. При включённом счётчике результата предел меньше оболочки контейнера `ForEach` отклоняется как `result_too_large` ещё до первой итерации. В множество фиксированных отказов входит и типизированный `WalOutcomeUnknown` — bounded server-owned текст с указанием попытанного `commit_version`, код `wal_requires_reopen` сохраняется при любом клиентском лимите (`crates/server/shamir-server/src/engine/db_handler/repo_admin/execute.rs`).
 
@@ -1426,19 +1458,30 @@ logging: {
 ```
 
 Батч, выполняющийся дольше `slow_query_threshold_ms`, логируется на
-уровне WARN с деталями (batch id, execution_time_us, num_queries).
+уровне WARN при любом исходе: `elapsed_us`, `db`, `user`, `queries`,
+`request_exec_id`, `client_rid`, `outcome` (`ok` или код ошибки). Запросы
+внутри интерактивной транзакции (`TxExecute`), открытие курсора и его
+страницы пишутся в тот же журнал с полем `request` (`tx_execute`,
+`create_cursor`, `fetch_next`); у `fetch_next` поле `db` пустое.
 
 ### Namespace masks (lock-free)
 
 13 неймспейсов с индивидуальными уровнями: `shomer`, `wal`, `tx`,
 `storage`, `engine`, `query`, `vector`, `fts`, `fn`, `auth`, `wire`,
 `server`, `migration`. Hot-path `enabled()` — одно atomic load +
-longest-prefix match. Нет mutex/RwLock.
+longest-prefix match. Нет mutex/RwLock. В настройках задаётся только общий
+`logging.level`; при `info` сторонние библиотеки (wasmtime, cranelift,
+fjall, rustls, hyper и другие) пишут от `warn`.
 
 ### Live reload (SIGHUP)
 
-На unix: `kill -HUP <pid>` → сервер перечитывает конфиг → lock-free mask
-swap. Без рестарта. Windows: restart required.
+На unix: `kill -HUP <pid>` → сервер перечитывает конфиг, применяет
+`logging.level` и заново открывает `logging.file` (для `logrotate`:
+`postrotate` посылает `HUP`). Все остальные ключи, включая TLS-сертификат,
+требуют перезапуска: сертификат читается один раз при старте, поэтому после
+его продления перезапустите сервер. Windows: restart required.
+
+В файл и не в терминал журнал пишется без цветовых кодов.
 
 ## 5. Rate limiting
 
@@ -1455,7 +1498,8 @@ security: {
   запас равен одной секунде: при значении по умолчанию это 2 входа сразу и
   2 в секунду на всю подсеть (все клиенты за одним NAT).
 * Отказ молчаливый: соединение закрывается до первого кадра, клиент сообщает о
-  закрытии до challenge (оболочка — `connection_failed`); в аудите и в
+  закрытии до challenge (оболочка — `login_refused`, повтор имеет смысл после
+  паузы); в аудите и в
   `auth_attempts_total` — `rate_limited`.
 * GC: idle buckets удаляются через 5 минут.
 * Persistence: `RateLimitSnapshotSink` — durable rehydration при restart.
@@ -2205,7 +2249,8 @@ Bounded runtime shutdown — это НЕ отмена выполняемой р�
 С началом остановки новые задачи не принимаются (клиент получает
 `server_busy`, `StartBackup` отказывает), идущая копия сначала отменяется,
 затем дожидается. Ожидание укладывается в общий дедлайн (не более 15 с внутри
-него), после дедлайна владелец ждёт ещё раз, до 120 с. Если задача не
+него); после дедлайна владелец ждёт фоновые задачи, в том числе бэкап, ещё не
+более 5 с (без дедлайна — до 120 с). Если задача не
 кончилась, отчёт нечистый, блокировка каталога данных удерживается, а в отчёте
 есть строка `background jobs still running after …:` с видами и числом задач,
 без имён пользователей и секретов. Репозиторный flush это не отменяет: эти
@@ -2918,9 +2963,10 @@ handles), при этом появившаяся между попытками �
 serde_json):
 
 ```ts
-const repos = ddl.listRepos('app2');           // после --as-db
-const tables = ddl.listTables('app2', 'archive');
-const described = ddl.describeRepo('app2.archive');
+const app2 = client.db('app2');                // после --as-db
+const repos = await app2.run(ddl.listRepos());
+const tables = await app2.run(ddl.listTables({ repo: 'archive' }));
+const described = await app2.run(ddl.describeRepo('archive'));
 ```
 
 ### Online export job: экспорт на живом сервере
@@ -3119,25 +3165,72 @@ scrape_configs:
 | ShamirWalGrowth | `>10485760` байт/с и `>10000` версий lag | 10m | warning | Одновременно требует быстрого роста WAL и накопления backlog, снижая шум штатной записи. |
 | ShamirReplicaLagVersions | `>1000` версий | 5m | warning | Отделяет заметное отставание от кратковременной разницы потока. |
 | ShamirReplicaReceiptAge | `>300` секунд и lag `>0` | 5m | warning | Возраст receipt один не тревожит при healthy-idle; требуется и ненулевое отставание. |
-| ShamirQueryErrorGrowth | любое увеличение за 15m | 5m | warning | Любая новая ошибка заслуживает проверки, но окно и for отсекают единичные короткие колебания. |
+| ShamirQueryErrorGrowth | любое увеличение за 15m, кроме `tx_conflict`, `version_conflict` и `other` | 5m | warning | Обычные конфликты параллельных транзакций не ошибка сервера; остальное заслуживает проверки. |
 | ShamirGateBlockerStuck | возраст blocker `>300` секунд | 5m | warning | Долгоживущий blocker важен и без ожидающих ACK, поэтому сигнал независим от waiters. |
 | ShamirVisibilityBlocked | blocker `>300` секунд и waiters `>0` | 5m | warning | Подтверждает, что старый blocker уже удерживает клиентов. |
-| ShamirVisibilityPendingTimeout | любое увеличение timeout за 5m | 5m | warning | Timeout — редкий признак задержки gate, требующий проверки после устойчивого окна. |
-| ShamirVisibilityReopenRequired | любое увеличение reopen_required за 5m | 5m | critical | Reopen fencing указывает на неопределённый WAL outcome и требует немедленного внимания. |
-| ShamirVisibilityReadWaitTimeouts | любое увеличение за 5m | 5m | warning | Таймауты чтения видимости не ожидаются в штатном режиме. |
+| ShamirVisibilityPendingTimeout | любое увеличение timeout за 15m | 1m | warning | Одного timeout достаточно: окно держит его видимым. |
+| ShamirVisibilityReopenRequired | `shamir_gate_requires_reopen == 1` | 1m | critical | Состояние держится до повторного открытия репозитория, всё это время записи отклоняются. |
+| ShamirVisibilityReadWaitTimeouts | любое увеличение за 15m | 1m | warning | Таймауты чтения видимости не ожидаются в штатном режиме. |
 | ShamirVisibilityReconciliationLoop | `>5` pending_timeout за 15m | 10m | warning | Порог отделяет повторяющиеся ошибки reconciliation от одиночного сбоя. |
 | ShamirAuthenticationAnomaly | `>1` отказа/с за 5m | 5m | warning | Выявляет устойчивый поток ошибок, не единичную ошибку пользователя. |
-| ShamirReplicationIdentityMismatch | любое увеличение за 15m | 1m | critical | Любое несовпадение identity нарушает fencing и требует проверки до продолжения. |
+| ShamirReplicationIdentityMismatch | счётчик `>0` с запуска сервера | 1m | critical | После первого несовпадения подписка останавливается, второго прироста не будет. |
 | ShamirArgon2Refusals | rate `>0`/с | 5m | warning | Устойчивые отказы admission заметны без тревоги на краткий отказ. |
 | ShamirConnectionSaturation | любое увеличение за 5m | 2m | warning | Фактический отказ подключения подтверждает насыщение лимита; короткий for помогает быстро реагировать. |
-| ShamirPostAuthRateLimit | любое увеличение за 5m | 5m | warning | Показывает устойчивое ограничение сессий, а не единичную попытку. |
+| ShamirPostAuthRateLimit | любое увеличение за 15m | 1m | warning | Клиент получил отказ; окно держит событие видимым. |
 | ShamirResponseBudgetWaiters | waiters `>0` | 5m | warning | Ожидание должно быть устойчивым, чтобы исключить краткий contention. |
 | ShamirResponseBudgetNearCap | used/cap `>90%` | 5m | warning | Запас менее 10% — ранний сигнал давления до явного ожидания. |
 | ShamirActiveRequestsGrowth | `>100` запросов и рост `>0.1`/с | 10m | warning | Сочетает существенный абсолютный уровень и длительный рост, исключая небольшой всплеск. |
+| ShamirDown | `up{job="shamir-db"} == 0` | 2m | critical | Сервер не отвечает. Имя job должно совпадать с вашей конфигурацией scrape. |
+| ShamirWalSyncErrors | любое увеличение за 15m | 1m | critical | Ошибка fsync журнала ставит под угрозу подтверждённые записи. |
+| ShamirJournalRetentionRefusals | любое увеличение за 15m | 1m | critical | Записи уже отклоняются. |
+| ShamirJournalCheckpointFailures | любое увеличение за 30m | 1m | warning | Сегменты журнала остаются на диске. |
+| ShamirDegradedIndexes | `>0` | 10m | warning | Запросы идут просмотром таблицы. |
+| ShamirReplicationStreamDown | состояние `backing_off` или `stopped` | 5m | warning | При обрыве связи отставание не растёт, поэтому виден только поток. |
+| ShamirReplicationResyncRequired | счётчик `>0` с запуска сервера | 1m | critical | Подписка в карантине до повторной загрузки. |
 
 Ни одно правило файла не читает timestamp-серию напрямую, а `BackupStale` в `shamir-backup.rules.yml` защищает нулевой случай.
 
 `shamir.rules.yml` содержит WAL, replica, query, visibility, auth и saturation alerts; конкретные выражения и runbook annotations находятся в самом файле. Backup freshness/failure/retention rules определены только в `shamir-backup.rules.yml`.
+
+## Replica settings
+
+Настройки реплики лежат в блоке `replication` того же файла:
+
+```ktav
+replication: {
+    replicator_user: replica
+    replicator_password: change-me
+    ## Имя из сертификата лидера.
+    server_name: leader.example.com
+    ## SHA-256 открытого ключа лидера, по числовому адресу.
+    upstream_pins: {
+        192.0.2.10:7331: [
+            0000000000000000000000000000000000000000000000000000000000000000
+        ]
+    }
+}
+```
+
+- Без `replicator_user` и `replicator_password` подписка не подключается и
+  отвечает «no replicator credentials configured».
+- Адрес лидера в подписке и в `upstream_pins` только числовой; имя хоста не
+  принимается.
+- Без пина ключ лидера принимается при первой встрече и запоминается только
+  до перезапуска.
+- Пароль лежит в файле открытым текстом: ограничьте права на файл.
+
+## Настройки вне файла и постоянные значения
+
+- `security.tx.max_tx_bytes` — предел данных одной интерактивной транзакции,
+  по умолчанию 64 МиБ.
+- `listeners[].kdf_override` — параметры KDF одного listener'а вместо
+  `kdf_defaults`.
+- Переменные окружения: `SHAMIR_PASSWORD` (пароль `access-tree --connect`),
+  `SHAMIR_WASM_NO_POOL=1` (без пула памяти WASM),
+  `SHAMIR_VECTOR_SNAPSHOT_DELTA_THRESHOLD` (порог снимка векторного индекса;
+  по умолчанию большее из 10000 изменений и 5 % живых векторов, заданное
+  значение берётся как есть).
+- Не настраивается: простой интерактивной транзакции 30 секунд.
 
 ## Что важно знать уже сейчас (дозированно)
 
@@ -4366,9 +4459,9 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 | 0 | Команда выполнена, либо выведена справка, либо REPL завершён обычным `exit`/`quit`/EOF. Сам по себе код 0 не доказывает, что результат записан: справка игнорирует ошибки записи в stderr, а REPL может завершиться без результата. |
 | 1 | Локальная ошибка использования, включая `invalid_record_id`, `export_session_only`, `invalid_document`, `document_required`, `interactive_only`, `transaction_state`. |
 | 2 | Ошибка соединения/транспорта. |
-| 3 | Ошибка аутентификации. |
+| 3 | Ошибка аутентификации, в том числе `login_refused` (сервер закрыл вход без объяснения: предел частоты, блокировка, предел сессий) и `primary_login_required`. |
 | 4 | Отказ прав. Оболочка печатает `permission_denied` (в него сворачиваются проводные `access_denied` — в том числе отказ смены регистрации `data get`, — и `export_scope_denied`). |
-| 5 | Типизированная ошибка сервера или операции; в том числе `unknown_table`, `not_found`, `server_error`, `tree_too_large`. Неизвестные оболочке серверные коды сворачиваются в `server_error`. |
+| 5 | Типизированная ошибка сервера или операции; в том числе `unknown_table`, `not_found`, `server_error`, `tree_too_large`. Код проводной таблицы печатается как есть; прочие строки — `server_error`. |
 | 6 | Отказ политики оболочки или неподдерживаемая комбинация: неподтверждённая команда, root-мутация, `not_supported` (неверный MODE — это выход 1). Код 6 **не доказывает**, что запрос не был отправлен: сервер может ответить `not_supported` на отправленный запрос. |
 | 7 | Таймаут с неизвестным исходом (`timeout_outcome_unknown` / `head_wall_time`): неизвестно даже, был ли запрос отправен; повтор автоматически небезопасен. |
 | 130 | Прерывание. |
@@ -4400,6 +4493,12 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 | Проекция записи глубже 32 уровней (отказ после получения ответа) | `projection_limit` | 5 |
 | Таймаут с неизвестным исходом / `data head` deadline | `timeout_outcome_unknown` / `head_wall_time` | 7 |
 
+**Повторять ли команду.** Каждая запись об ошибке несёт `retryable` (в JSON —
+булево поле, в таблице на stderr — строка `retryable  yes|no`). Для проводных
+кодов ответ берётся из таблицы SDK (`is_retryable`). `true` также у
+`connection_failed` (ничего не отправлено) и `rate_limited`; `false` везде, где
+исход записи неизвестен.
+
 **Проводной код → код оболочки** (код выхода — по коду оболочки, см. первую таблицу):
 
 | Проводной код | Код оболочки | Выход |
@@ -4407,7 +4506,6 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 | `not_found` | `not_found` | 5 |
 | `unknown_table` | `unknown_table` | 5 |
 | `unknown_db` | `unknown_db` | 5 |
-| `unknown_repo` | **`server_error`** (в списке типизаций нет) | 5 |
 | `resync_required` | `resync_required` | 5 |
 | `result_too_large` | `result_too_large` (кроме `projection_limit` — это локальный код выше) | 5 |
 | `permission_denied`, `access_denied`, `export_scope_denied` | `permission_denied` | 4 |
@@ -4415,14 +4513,14 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 | `read_only_replica` | `read_only_replica` | 5 |
 | `nesting_too_deep` (вложенность сверх предела сервера; команду нужно упростить) | `nesting_too_deep` | 5 |
 | `cancelled` (целевой запрос был отменён другим оператором — не путать с успешным ответом отмены `data.outcome: cancelled`) | `cancelled` | 5 |
-| `session_expired`, `session_invalidated` | `authentication_failed` | 3 |
+| `session_expired`, `session_invalidated` | `primary_login_required` | 3 |
+| `rate_limited` | `rate_limited` | 5 |
 | `not_supported`, `unsupported_operation` (в том числе ненастроенный экспорт, `online_export_unsupported` и выключенная миграция движка: по проводу они приходят этим кодом) | `unsupported` | **6** |
 | `backup_already_running`, `backup_invalid_destination`, `backup_unavailable`, `backup_io_error`, `online_backup_follower_read_only`, `schema_migration_follower_read_only`, `online_export_already_running` → `online_export_already_running`, `online_export_unavailable`, `online_export_not_found` | те же | 5 |
 | `schema_migration_in_progress`, `_in_doubt`, `_checksum_mismatch`, `_gap`, `_predecessor_mismatch`, `_durability_unavailable`, `_postcondition_failed`, `_identity_mismatch`, `_operation_deferred` | те же | 5 |
-| `invalid_request` (например, имя `db`/`repo`/`table` не 1..=255 байт у `data get`) | **`server_error`** | 5 |
-| `online_export_invalid_scope`, `online_export_scope_unavailable`, `online_export_invalid_form`, `internal_error` | `server_error` (сопоставлены явно) | 5 |
-| `server_busy` | **`server_error`** | 5 |
-| Любой прочий проводной код | **`server_error`** (список типизаций закрытый) | 5 |
+| `online_export_invalid_scope`, `online_export_invalid_form`, `internal_error` | `server_error` (сопоставлены явно) | 5 |
+| Любой прочий код таблицы проводных кодов (`unique_violation`, `tx_conflict`, `server_busy`, `unknown_repo`, `invalid_request` и др.) | тот же код с локальным текстом SDK | 5 |
+| Строка, которой в таблице нет | `server_error` | 5 |
 
 **Сводка по выходам.** Выход 4 — `permission_denied` (ACL-отказы); выход 3 — отказ аутентификации, включая истёкшую/отозванную сессию; выход 6 — политика оболочки и `unsupported`; выход 7 — таймаут с неизвестным исходом; выход 5 — все остальные типизированные и схлопнутые отказы; выход 1 — локальные ошибки использования (`usage`, `invalid_record_id`, `invalid_mode`, `export_session_only`).
 
@@ -4498,7 +4596,7 @@ async fn cancel_selected_request(
 |---|---|
 | `waiting_lock` | Ожидание блокировки строки, мьютекса записи в уникальный индекс до фиксации или мьютекса воспроизведения журнала (drainer). |
 | `waiting_visibility` | Ожидание подтверждения видимости версии при чтении. |
-| `waiting_budget` | Ожидание свободной ёмкости байтового бюджета. |
+| `waiting_budget` | Ожидание свободной ёмкости байтового бюджета, не дольше 30 секунд. |
 
 В drainer прерывается только ожидание мьютекса. Если drainer уже получил
 мьютекс и начал проход воспроизведения с изменением данных, он сначала

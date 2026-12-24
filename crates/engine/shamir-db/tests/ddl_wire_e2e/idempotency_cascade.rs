@@ -535,28 +535,6 @@ async fn drop_table_without_cascade_still_works() {
     );
 }
 
-/// `drop_table` with cascade does NOT bypass the reverse-FK guard.
-/// When another table references this one via foreign key, the drop
-/// is refused even with cascade=true.
-///
-/// NOTE: Phase D.3 `still_referenced` guard is verified by
-/// `declarative_schema_e2e::drop_table_refused_when_fk_exists`.
-/// Reproducing the full FK scenario here is expensive (requires schema
-/// with foreign_key rule on a second table + system-store persistence).
-/// This test documents the contract: the FK guard runs BEFORE the
-/// cascade cleanup code, so cascade cannot bypass it.
-#[tokio::test]
-async fn drop_table_cascade_does_not_bypass_fk_guard_comment() {
-    // This test exists as a contract marker.  The actual guard is
-    // tested in declarative_schema_e2e.  In the handler, the
-    // `still_referenced` check is positioned BEFORE the cascade
-    // cleanup block, so even with cascade=true, a foreign-key
-    // reference from another table will cause the drop to fail.
-    //
-    // If the handler ordering ever changes, this test name will
-    // remind the developer to verify the invariant.
-}
-
 // =====================================================================
 // Phase E.1: if_exists on drop ops
 // =====================================================================

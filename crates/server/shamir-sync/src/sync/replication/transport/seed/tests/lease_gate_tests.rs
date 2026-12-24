@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures_util::poll; // poll! re-export
 use shamir_db::access::{principal64_from_username, Actor};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
@@ -33,6 +32,8 @@ use shamir_query_builder::write::insert;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::batch::{BatchError, BatchOp, BatchResponse};
 use tokio::sync::Notify;
+
+use super::startup_lease_tests::poll_to_quiesce;
 
 /// A boxed follower-catalogue batch future (`poll!`-able / droppable mid-flight).
 type BoxedBatch =
@@ -602,7 +603,7 @@ async fn cancelled_quiesce_leaves_active_row_recoverable() {
 
     let g = lease.apply_gate.read().await;
     let mut pause = pause_op_future(follower.clone());
-    assert!(matches!(poll!(pause.as_mut()), std::task::Poll::Pending));
+    poll_to_quiesce(&mut pause, &lease.valid).await;
     assert_eq!(
         sub_state(&follower, "sub_a").await.as_deref(),
         Some("active")
@@ -791,10 +792,7 @@ async fn obsolete_follower_parked_in_pull_applies_nothing_after_replacement() {
             .build()
             .expect("build drop subscription"),
     );
-    assert!(
-        matches!(poll!(drop_future.as_mut()), std::task::Poll::Pending),
-        "the REAL DROP's quiesce must be blocked by the held read guard"
-    );
+    poll_to_quiesce(&mut drop_future, &lease.valid).await;
     // Destination still intact while the DROP is parked mid-quiesce.
     assert!(
         follower

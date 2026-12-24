@@ -385,6 +385,16 @@ impl AggAccum {
         }
     }
 
+    /// Bytes of the value a MIN/MAX keeps; zero for the numeric states.
+    pub(in crate::query::read) fn kept_bytes(&self) -> u64 {
+        match &self.state {
+            AggState::Min { current } | AggState::Max { current } => {
+                current.as_ref().map_or(0, OwnedExtreme::bytes)
+            }
+            AggState::Count { .. } | AggState::Sum { .. } | AggState::Avg { .. } => 0,
+        }
+    }
+
     pub(in crate::query::read) fn finish(self, interner: &Interner) -> QueryValue {
         match self.state {
             AggState::Count { count } => QueryValue::Int(count as i64),
@@ -594,7 +604,7 @@ pub(in crate::query::read::aggregation) fn aggregate_field_keys(
 
 /// Expression NULL results are skipped by all aggregates, including COUNT.
 /// Empty SUM/COUNT return 0; empty AVG/MIN/MAX return NULL. Literal NULL
-/// SUM is finalized as NULL by build_aggregate_object. Legacy field
+/// SUM is finalized as NULL by the group state. Legacy field
 /// behaviour: COUNT(field) counts present NULLs; MIN/MAX skip them. Expression SUM/AVG require numeric values;
 /// MIN/MAX require comparable values (including comparable numeric families).
 pub(in crate::query::read::aggregation) fn step_aggregate_input(

@@ -447,7 +447,15 @@ fn check_durability(
         ("replication_serve", &["durable", "completed_reseed"]),
     ];
     const BUDGET: &str = "wal_retention_max_bytes";
-    policy.retain(|key, _| key == BUDGET || MODES.iter().any(|(name, _)| key == *name));
+    const JOURNAL_LIMITS: [&str; 2] = [
+        "changelog_retention_max_age_secs",
+        "changelog_retention_max_bytes",
+    ];
+    policy.retain(|key, _| {
+        key == BUDGET
+            || JOURNAL_LIMITS.contains(&key.as_str())
+            || MODES.iter().any(|(name, _)| key == *name)
+    });
     for (name, allowed) in MODES {
         match policy.get(name) {
             Some(QueryValue::Str(mode)) if allowed.contains(&mode.as_str()) => {}
@@ -553,6 +561,24 @@ fn durability_value(policy: &RepoDurability) -> QueryValue {
         RepoReplicationServe::CompletedReseed => "completed_reseed",
     }) {
         fields.insert("replication_serve".to_string(), value);
+    }
+    for (name, limit) in [
+        (
+            "changelog_retention_max_age_secs",
+            policy.changelog_retention_max_age_secs,
+        ),
+        (
+            "changelog_retention_max_bytes",
+            policy.changelog_retention_max_bytes,
+        ),
+    ] {
+        if let Some(Some(limit)) = limit {
+            if let Ok(limit) = i64::try_from(limit) {
+                fields.insert(name.to_string(), QueryValue::Int(limit));
+            } else {
+                fields.insert(name.to_string(), QueryValue::Str(limit.to_string()));
+            }
+        }
     }
     QueryValue::Map(fields)
 }

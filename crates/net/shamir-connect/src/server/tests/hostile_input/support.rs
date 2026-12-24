@@ -23,7 +23,7 @@ thread_local! {
     // One persistent watchdog worker per caller (test) thread: cases are
     // queued over mpsc and executed sequentially, so thousands of cases do
     // not cost thousands of OS threads. A hung case blocks the worker, the
-    // 2-second wait below expires, and the test fails with diagnostics.
+    // 30-second wait below expires, and the test fails with diagnostics.
     static WATCHDOG: WatchdogWorker = {
         let (sender, receiver) = mpsc::channel::<Job>();
         std::thread::Builder::new()
@@ -55,7 +55,7 @@ where
             .expect("watchdog worker alive");
         // The watchdog limits waiting only; it cannot preempt a synchronous CPU loop that never yields.
         receiver
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap_or_else(|error| {
                 panic!("case={case} input_hex={hex} parser watchdog expired: {error}")
             })

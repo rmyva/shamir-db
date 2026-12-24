@@ -185,6 +185,28 @@ impl SeedHold {
         Ok((floor, given_up))
     }
 
+    /// End every hold that needs a version at or below `through`, because the
+    /// journal limit cuts it. Returns how many were ended.
+    pub async fn give_up_through(
+        store: &Arc<dyn Store>,
+        now_ms: u64,
+        through: u64,
+    ) -> DbResult<u64> {
+        let mut given_up = 0;
+        for hold in Self::sweep(store, now_ms).await? {
+            if hold.floor <= through {
+                log::warn!(
+                    "journal hold {} given up: the journal limit cuts version {} it needs",
+                    hold.id,
+                    hold.floor
+                );
+                hold.end(store, now_ms).await?;
+                given_up += 1;
+            }
+        }
+        Ok(given_up)
+    }
+
     /// End hold `id` on an operator's request; `None` if none is in force.
     pub async fn cancel(store: &Arc<dyn Store>, id: &str, now_ms: u64) -> DbResult<Option<Self>> {
         let Some(hold) = Self::load(store, id).await? else {

@@ -20,6 +20,17 @@
 use crate::registry::{arg_i64, arg_str, v_int, v_str, FnEntry, ScalarError, ScalarRegistry};
 use unicode_normalization::UnicodeNormalization;
 
+/// Ceiling on the steps of a similarity function: it compares every character of
+/// one text with every character of the other and cannot be interrupted.
+const MAX_SIMILARITY_STEPS: usize = 1 << 24;
+
+fn check_similarity(x: &str, y: &str) -> Result<(), ScalarError> {
+    match x.chars().count().checked_mul(y.chars().count()) {
+        Some(steps) if steps <= MAX_SIMILARITY_STEPS => Ok(()),
+        _ => Err(ScalarError::builtin("out_of_range")),
+    }
+}
+
 /// Register the `/text` functions.
 pub fn register(reg: &mut ScalarRegistry) {
     reg.register(
@@ -40,6 +51,7 @@ pub fn register(reg: &mut ScalarRegistry) {
             |a| {
                 let x = arg_str(a, 0)?;
                 let y = arg_str(a, 1)?;
+                check_similarity(x, y)?;
                 let d = strsim::levenshtein(x, y);
                 let d = i64::try_from(d).map_err(|_| ScalarError::builtin("out_of_range"))?;
                 Ok(v_int(d))
@@ -54,6 +66,7 @@ pub fn register(reg: &mut ScalarRegistry) {
             |a| {
                 let x = arg_str(a, 0)?;
                 let y = arg_str(a, 1)?;
+                check_similarity(x, y)?;
                 crate::registry::v_f64(strsim::jaro_winkler(x, y))
             },
             2,

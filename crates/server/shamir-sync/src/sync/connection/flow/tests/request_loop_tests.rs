@@ -21,6 +21,10 @@ use super::support::{
     duplex, enroll_key, expect_close, expect_response, recv_frame, request_frame, scram_login,
     EchoHandler, FixtureCores, PeerHandle, CREDENTIAL_SEED,
 };
+use crate::byte_budget::ByteBudget;
+use crate::framer::{CloseIntent, Framer};
+use crate::sync::connection::request_loop::WriterMsg;
+use crate::sync::connection::session::writer_task::run_writer_task;
 
 /// Open a stored-key fixture, spawn a connection and complete a full
 /// SCRAM login; returns the peer, the grant and the echo handler log.
@@ -524,4 +528,84 @@ async fn ended_session_waits_for_its_client_to_close() {
     assert!(early.is_err(), "the server closed ahead of its client");
     peer.close_inbound();
     assert!(expect_close(&mut peer).await.is_empty());
+}
+
+/// A frame of `len` bytes in all, its length prefix included.
+fn framed(len: usize) -> Vec<u8> {
+    let mut frame = vec![0; len];
+    let payload = u32::try_from(len - 4).expect("a test frame fits");
+    frame[..4].copy_from_slice(&payload.to_be_bytes());
+    frame
+}
+
+/// Frames the in-memory peer holds unread before a write parks.
+const PEER_CAPACITY: usize = 16;
+
+/// Run the writer against a peer that reads nothing until `reads_after`, with
+/// one reply of `len` bytes behind a full pipe. Returns the time the writer
+/// lived and the bytes of the response budget still held when it ended.
+async fn write_to_a_parked_peer(len: usize, reads_after: Option<Duration>) -> (Duration, usize) {
+    let (framer, mut peer) = duplex();
+    let (_reader, mut writer) = framer.split();
+    let budget = ByteBudget::new(Some(len));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(PEER_CAPACITY + 1);
+    for _ in 0..PEER_CAPACITY {
+        assert!(tx.try_send(WriterMsg::Push(framed(8))).is_ok());
+    }
+    let guard = budget.acquire(len).await;
+    assert!(tx
+        .try_send(WriterMsg::Reply(framed(len), Some(guard)))
+        .is_ok());
+    let reader = tokio::spawn(async move {
+        let Some(delay) = reads_after else {
+            // Keep the pipe open and unread.
+            return std::future::pending::<usize>().await;
+        };
+        tokio::time::sleep(delay).await;
+        peer.drain_to_close().await.len()
+    });
+    let started = tokio::time::Instant::now();
+    if reads_after.is_some() {
+        drop(tx);
+    }
+    run_writer_task(
+        &mut writer,
+        &mut rx,
+        None,
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        CloseIntent::new(),
+    )
+    .await;
+    let lived = started.elapsed();
+    drop(writer);
+    if reads_after.is_some() {
+        let frames = reader.await.expect("the peer must not panic");
+        assert_eq!(frames, PEER_CAPACITY + 1, "every frame must arrive");
+    } else {
+        reader.abort();
+    }
+    (lived, budget.used())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_reads_nothing_is_dropped_and_frees_the_budget() {
+    let (lived, held) = write_to_a_parked_peer(1024, None).await;
+    assert_eq!(held, 0, "the reply must give its bytes back");
+    assert!(lived >= Duration::from_secs(30), "closed after {lived:?}");
+    assert!(lived < Duration::from_secs(35), "closed after {lived:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_reply_gets_time_in_proportion_to_its_size() {
+    let (lived, held) = write_to_a_parked_peer(4 * 1024 * 1024, None).await;
+    assert_eq!(held, 0);
+    assert!(lived >= Duration::from_secs(60), "closed after {lived:?}");
+    assert!(lived < Duration::from_secs(70), "closed after {lived:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_reads_late_still_gets_every_reply() {
+    let (_, held) = write_to_a_parked_peer(1024, Some(Duration::from_secs(20))).await;
+    assert_eq!(held, 0);
 }

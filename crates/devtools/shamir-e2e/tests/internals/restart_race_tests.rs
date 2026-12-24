@@ -247,16 +247,12 @@ async fn launch_on_same_directory(
 async fn connect_client(addr: std::net::SocketAddr) -> Client {
     tokio::time::timeout(
         REQUEST_TIMEOUT,
-        Box::pin(Client::connect(ConnectOptions {
-            addr,
-            server_name: "localhost".into(),
-            username: "admin".into(),
-            password: password(),
-            accept_new_host: true,
-            trusted_pin: None,
-            connect_timeout: None,
-            handshake_timeout: None,
-            request_timeout: Some(REQUEST_TIMEOUT),
+        Box::pin(Client::connect({
+            let mut new_options =
+                ConnectOptions::new(addr, "localhost".into(), "admin".into(), password());
+            new_options.accept_new_host = true;
+            new_options.request_timeout = Some(REQUEST_TIMEOUT);
+            new_options
         })),
     )
     .await

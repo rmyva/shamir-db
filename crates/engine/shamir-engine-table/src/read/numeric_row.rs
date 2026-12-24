@@ -173,7 +173,7 @@ pub(crate) fn field_projection_row(
     row: &DVal,
     id: RecordId,
 ) -> DbResult<Option<QueryRecord>> {
-    let mut slots: Option<TMap<OutputSlot, DVal>> = None;
+    let mut slots: TMap<OutputSlot, DVal> = new_map();
     for item in items {
         let SelectItem::Field { path, alias } = item else {
             return Ok(None);
@@ -186,9 +186,9 @@ pub(crate) fn field_projection_row(
             FieldTarget::RecordIdentity => DVal::String(id.to_string()),
             FieldTarget::Output(_) => return Ok(None),
         };
-        slots.get_or_insert_with(new_map).insert(*alias, value);
+        slots.insert(*alias, value);
     }
-    Ok(slots.map(|slots| QueryRecord::Projection(slots, Some(id))))
+    Ok(Some(QueryRecord::Projection(slots, Some(id))))
 }
 
 /// Registered spelling of a field id, resolving transaction-overlay ids

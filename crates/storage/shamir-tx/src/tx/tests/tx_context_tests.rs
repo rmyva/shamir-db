@@ -605,3 +605,18 @@ fn refused_batch_dooms_only_when_it_staged() {
     tx.finish_batch(false);
     assert!(tx.is_rollback_only());
 }
+
+#[test]
+fn a_vector_inserted_and_deleted_in_one_tx_is_not_staged() {
+    let mut ctx = TxContext::new(TxId::new(1), 0, 0, IsolationLevel::Snapshot);
+    ctx.stage_vector(10, RecordId([0u8; 16]), vec![1.0, 0.0]);
+    ctx.stage_vector(10, RecordId([1u8; 16]), vec![0.0, 1.0]);
+
+    ctx.stage_vector_delete(10, RecordId([0u8; 16]));
+
+    let staged = ctx.staged_vectors_for(10).unwrap();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].0, RecordId([1u8; 16]));
+    ctx.stage_vector_delete(10, RecordId([1u8; 16]));
+    assert_eq!(ctx.staged_vectors_for(10), None);
+}

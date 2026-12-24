@@ -254,12 +254,10 @@ fn round_trip_literals_symmetric() {
     }
 }
 
-// ── From<QueryValue> for FilterValue ────────────────────────────────────────
+// ── QueryValue to FilterValue ────────────────────────────────────────
 
 #[test]
 fn from_qv_literal_is_direct_not_null() {
-    // Regression: before this fix, From<QueryValue> used msgpack+unwrap_or(Null).
-    // A valid literal must NOT become Null.
     let cases = vec![
         (QueryValue::Bool(true), FilterValue::Bool(true)),
         (QueryValue::Int(99), FilterValue::Int(99)),
@@ -271,12 +269,16 @@ fn from_qv_literal_is_direct_not_null() {
     ];
     for (qv, expected) in cases {
         let got = FilterValue::from(qv.clone());
-        assert_eq!(
-            got, expected,
-            "From<QueryValue>({:?}) gave wrong result",
-            qv
-        );
+        assert_eq!(got, expected, "{:?} gave a wrong result", qv);
     }
+}
+
+#[test]
+#[should_panic(expected = "FilterValue::from(QueryValue)")]
+fn an_ordinary_map_is_not_turned_into_null() {
+    let mut map = shamir_types::types::common::new_map();
+    map.insert("city".to_string(), QueryValue::Str("Riga".to_string()));
+    let _ = FilterValue::from(QueryValue::Map(map));
 }
 
 #[test]

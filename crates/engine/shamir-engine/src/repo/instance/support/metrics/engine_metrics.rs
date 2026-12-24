@@ -5,7 +5,7 @@ use crate::repo::durability_policy::{Histogram, HistogramSnapshot, LATENCY_NS_BO
 use shamir_engine_table::index_metrics::{IndexBuildObserver, IndexMetricKind};
 
 /// Stable error labels. Unlisted and absent codes are recorded as `other`.
-pub const ERROR_LABELS: [&str; 17] = [
+pub const ERROR_LABELS: [&str; 20] = [
     "write_committed_visibility_pending",
     "visibility_future_version",
     "visibility_wait_invalid",
@@ -22,6 +22,9 @@ pub const ERROR_LABELS: [&str; 17] = [
     "replication_destination_bound",
     "replication_destination_quarantined",
     "interner_quota_exceeded",
+    "timeout",
+    "unique_violation",
+    "result_too_large",
     "other",
 ];
 

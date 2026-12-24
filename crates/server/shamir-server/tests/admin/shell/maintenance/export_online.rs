@@ -661,9 +661,10 @@ fn batch_status_cancel_are_session_only_refusals() {
         assert_eq!(record["data"], Value::Null);
         let expected_message = "an export job belongs to the session that started it";
         assert_eq!(record["message"], expected_message);
+        assert_eq!(record["retryable"], false);
         assert_eq!(
             record.as_object().expect("error envelope object").len(),
-            8,
+            9,
             "session-only refusal has the exact JSON v1 error envelope"
         );
         assert_eq!(

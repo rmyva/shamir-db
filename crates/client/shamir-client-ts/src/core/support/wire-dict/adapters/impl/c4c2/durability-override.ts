@@ -10,7 +10,10 @@
  * Wire rule (declaration-index keyed map, `deny_unknown_fields`):
  * - the value is a MessagePack map whose keys are the declaration-index
  *   member ids `0=wal_commit, 1=wal_retention_max_bytes,
- *   2=on_wal_retention_exceeded, 3=replication_serve` (oracle lines 12-18);
+ *   2=on_wal_retention_exceeded, 3=replication_serve,
+ *   4=changelog_retention_max_age_secs, 5=changelog_retention_max_bytes`;
+ *   4 and 5 use the same u64 wire as member 1 and, unlike 0..3, are absent
+ *   from the decoded value when not on the wire;
  * - each `None` field is SKIPPED on encode (`skip_serializing_if =
  *   "Option::is_none"`, durability_override.rs lines 60-77) and the map
  *   header counts only the entries actually emitted (oracle recount of
@@ -70,8 +73,8 @@ const WAL_COMMIT_TIERS: readonly string[] = SLICE_ENUMS['WalCommitTier']!;
 const RETENTION_OVERFLOWS: readonly string[] = SLICE_ENUMS['RetentionOverflow']!;
 const REPLICATION_SERVES: readonly string[] = SLICE_ENUMS['ReplicationServe']!;
 
-/** The member count the generated `SLICE_ADAPTERS` row pins (`members: 4`). */
-const MEMBER_COUNT = 4;
+/** The member count the generated `SLICE_ADAPTERS` row pins (`members: 6`). */
+const MEMBER_COUNT = 6;
 
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
@@ -190,6 +193,8 @@ interface DurabilityOverrideValue {
   wal_retention_max_bytes?: bigint | null;
   on_wal_retention_exceeded?: string | null;
   replication_serve?: string | null;
+  changelog_retention_max_age_secs?: bigint | null;
+  changelog_retention_max_bytes?: bigint | null;
 }
 
 /**
@@ -230,7 +235,7 @@ export const DURABILITY_OVERRIDE_ADAPTER: WireDictAdapter = {
       on_wal_retention_exceeded: null,
       replication_serve: null,
     };
-    const seen: boolean[] = [false, false, false, false];
+    const seen: boolean[] = [false, false, false, false, false, false];
     let emitted = 0;
     while (emitted < count) {
       const id = reader.readIdentifier('DurabilityOverride member id');
@@ -259,10 +264,16 @@ export const DURABILITY_OVERRIDE_ADAPTER: WireDictAdapter = {
             readUnitEnum(reader, 'RetentionOverflow', RETENTION_OVERFLOWS),
           );
           break;
-        default:
+        case 3:
           value.replication_serve = readOptionMember(reader, () =>
             readUnitEnum(reader, 'ReplicationServe', REPLICATION_SERVES),
           );
+          break;
+        case 4:
+          value.changelog_retention_max_age_secs = readOptionMember(reader, () => readRetention(reader));
+          break;
+        default:
+          value.changelog_retention_max_bytes = readOptionMember(reader, () => readRetention(reader));
           break;
       }
     }
@@ -282,7 +293,9 @@ export const DURABILITY_OVERRIDE_ADAPTER: WireDictAdapter = {
         key !== 'wal_commit' &&
         key !== 'wal_retention_max_bytes' &&
         key !== 'on_wal_retention_exceeded' &&
-        key !== 'replication_serve'
+        key !== 'replication_serve' &&
+        key !== 'changelog_retention_max_age_secs' &&
+        key !== 'changelog_retention_max_bytes'
       ) {
         throw new TypeError(`DurabilityOverride named-form value has undeclared field "${key}"`);
       }
@@ -294,11 +307,15 @@ export const DURABILITY_OVERRIDE_ADAPTER: WireDictAdapter = {
     const retention = record['wal_retention_max_bytes'];
     const onOverflow = record['on_wal_retention_exceeded'];
     const replicationServe = record['replication_serve'];
+    const changelogAge = record['changelog_retention_max_age_secs'];
+    const changelogBytes = record['changelog_retention_max_bytes'];
     let emitted = 0;
     if (!isNone(walCommit)) emitted += 1;
     if (!isNone(retention)) emitted += 1;
     if (!isNone(onOverflow)) emitted += 1;
     if (!isNone(replicationServe)) emitted += 1;
+    if (!isNone(changelogAge)) emitted += 1;
+    if (!isNone(changelogBytes)) emitted += 1;
     writer.writeMapHeader(emitted);
     if (!isNone(walCommit)) {
       writer.writeUnsigned(0);
@@ -315,6 +332,14 @@ export const DURABILITY_OVERRIDE_ADAPTER: WireDictAdapter = {
     if (!isNone(replicationServe)) {
       writer.writeUnsigned(3);
       writeUnitEnum(writer, 'ReplicationServe', REPLICATION_SERVES, replicationServe);
+    }
+    if (!isNone(changelogAge)) {
+      writer.writeUnsigned(4);
+      writeRetention(writer, changelogAge);
+    }
+    if (!isNone(changelogBytes)) {
+      writer.writeUnsigned(5);
+      writeRetention(writer, changelogBytes);
     }
   },
 };

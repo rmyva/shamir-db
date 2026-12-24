@@ -504,3 +504,47 @@ async fn self_ref_on_update_self_loop_overlapping_parent_and_child() {
 // `label`. Without the fix, op (b) merges on the committed snapshot
 // (parent_id=5) and overwrites the cascade — child.parent_id reverts to 5.
 // With the fix, op (b) merges on the tx-staged cascade result (parent_id=7) and
+
+/// The rows are picked before the command's own cascade: a condition on the
+/// field that the cascade changes still finds them.
+#[tokio::test]
+async fn self_ref_condition_is_judged_before_its_own_cascade() {
+    let db = setup_self_ref_db();
+    let registry = Arc::new(ValidatorRegistry::new());
+    bind_self_ref_on_update(&db, &registry, 9325, "self_ref_own_cond", FkAction::Cascade);
+    let resolver = FkTestResolver {
+        db,
+        repo: "default".to_string(),
+        registry,
+    };
+    let (scope, _) = make_scope(&resolver, "employees", &["id", "name", "manager_id"]).await;
+    // The only row is its own manager.
+    let row = doc().set("id", 10_i64).unwrap();
+    let row = row.set("name", "R1").unwrap();
+    let row = row.set("manager_id", 10_i64).unwrap();
+    insert_row(&resolver, "i1", "employees", scope.as_ref(), row).await;
+
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch
+        .try_update(
+            "upd",
+            write::update("employees")
+                .where_(filter::eq(scope.as_ref(), "manager_id", 10_i64).unwrap())
+                .set(doc().set("id", 99_i64).unwrap())
+                .scoped(Rc::clone(&scope)),
+        )
+        .unwrap();
+    batch.scopes([default_repo_scope(&resolver.db).await]);
+    execute_batch(&batch.build(), &resolver, None, None, Actor::System, "test")
+        .await
+        .unwrap();
+
+    for field in ["id", "manager_id"] {
+        assert_eq!(
+            read_field_all(&resolver, "employees", field).await,
+            [QueryValue::Int(99)],
+            "{field}"
+        );
+    }
+}

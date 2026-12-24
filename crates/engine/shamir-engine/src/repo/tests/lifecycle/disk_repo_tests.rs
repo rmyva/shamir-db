@@ -121,33 +121,25 @@ fn a_cloned_raw_factory_stays_raw() {
     assert!(matches!(raw.clone(), BoxRepoFactory::Fjall(_)));
 }
 
-/// Open `dir`, waiting out the lock of an instance just dropped.
+/// Open `dir`; a previous instance must have gone through [`abandon`].
 async fn open_items(dir: &Path) -> (RepoInstance, TableManager) {
-    let mut last = None;
-    for _ in 0..200 {
-        match RepoInstance::from_factory(
-            "main".into(),
-            BoxRepoFactory::fjall(dir),
-            vec![TableConfig::new("items")],
-        )
-        .await
-        {
-            Ok(repo) => {
-                let table = repo.get_table("items").await.unwrap();
-                return (repo, table);
-            }
-            Err(e) => last = Some(e),
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("repository did not reopen: {last:?}");
+    let repo = RepoInstance::from_factory(
+        "main".into(),
+        BoxRepoFactory::fjall(dir),
+        vec![TableConfig::new("items")],
+    )
+    .await
+    .expect("open");
+    let table = repo.get_table("items").await.unwrap();
+    (repo, table)
 }
 
 /// Let go of `dir` without flushing or sealing anything.
 async fn abandon(repo: RepoInstance, table: TableManager) {
     let journal = repo.changefeed().await.unwrap();
     journal.feed.shutdown_and_wait().await.unwrap();
-    drop((journal, table, repo));
+    drop((journal, table));
+    repo.close_for_reopen().await;
 }
 
 async fn commit_rows(repo: &RepoInstance, table: &TableManager, rows: usize) -> Vec<RecordId> {

@@ -6,7 +6,7 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::ddl::WriteOp;
-use shamir_types::access::{Actor, ResourcePath};
+use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
 
 use crate::helpers::*;
 use shamir_query_types::read::OpSlot;
@@ -385,4 +385,64 @@ async fn list_function_folders_filtered_by_parent() {
         folders
     );
     assert_eq!(folders[0], "alpha/beta");
+}
+
+#[tokio::test]
+async fn list_validators_shows_only_bindings_the_caller_may_read() {
+    let db = setup_db().await;
+    let mut b = Batch::new();
+    b.id(1);
+    b.create_validator(
+        "op",
+        ddl::create_validator("v_hidden")
+            .wasm(wasm_b64(&accept_wasm()))
+            .build()
+            .expect("build create_validator"),
+    );
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
+    let mut b = Batch::new();
+    b.id(2);
+    b.bind_validator(
+        "op",
+        ddl::bind_validator("v_hidden", "users")
+            .db("testdb")
+            .ops([WriteOp::Insert])
+            .priority(1500),
+    );
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
+    for path in [
+        ResourcePath::database("testdb"),
+        ResourcePath::store("testdb", "main"),
+    ] {
+        db.set_resource_meta(&path, &ResourceMeta::open())
+            .await
+            .unwrap();
+    }
+    let table = ResourcePath::table("testdb", "main", "users");
+    for (mode, expected) in [(0o700, 0), (0o704, 1)] {
+        let meta = ResourceMeta {
+            owner: Actor::System,
+            group: None,
+            mode,
+        };
+        db.set_resource_meta(&table, &meta).await.unwrap();
+        let mut b = Batch::new();
+        b.id(3);
+        b.list_all_validators("op", ddl::list_all_validators());
+        let request = b.try_build().expect("batch request encoding");
+        let resp = db
+            .execute_as(Actor::User(7), "testdb", &request)
+            .await
+            .unwrap();
+        let shamir_query_types::read::receipts::ListDirectoryReceipt::Validators(entries) =
+            crate::helpers::list_directory_receipt(&resp)
+        else {
+            panic!("expected the Validators directory")
+        };
+        assert_eq!(entries[0].bound_in.len(), expected, "mode {mode:o}");
+    }
 }

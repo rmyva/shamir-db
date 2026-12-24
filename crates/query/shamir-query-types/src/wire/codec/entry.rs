@@ -68,12 +68,18 @@ const RMP_SERDE_DEPTH_BUDGET: usize = 1024;
 /// specific cause. One stack entry per open container; scalar payloads
 /// (str/bin/ext data) are skipped by declared length, never interpreted.
 fn depth_exceeds_msgpack_budget(bytes: &[u8]) -> bool {
-    scan_budget(bytes).unwrap_or(false)
+    scan_budget(bytes, RMP_SERDE_DEPTH_BUDGET).unwrap_or(false)
 }
 
-/// `Some(true)` — the budget boundary was crossed; `Some(false)` — the value
+/// Whether the first value in `bytes` opens more than `limit` containers in
+/// each other, with the rules of [`depth_exceeds_msgpack_budget`].
+pub(crate) fn nests_deeper_than(bytes: &[u8], limit: usize) -> bool {
+    scan_budget(bytes, limit + 1).unwrap_or(false)
+}
+
+/// `Some(true)` — the boundary `budget` was crossed; `Some(false)` — the value
 /// finished within budget; `None` — malformed/truncated (no depth verdict).
-fn scan_budget(bytes: &[u8]) -> Option<bool> {
+fn scan_budget(bytes: &[u8], budget: usize) -> Option<bool> {
     let mut open: Vec<usize> = Vec::new();
     open.push(1usize);
     let mut pos = 0usize;
@@ -149,7 +155,7 @@ fn scan_budget(bytes: &[u8]) -> Option<bool> {
             // `open` holds the root sentinel plus every enclosing container
             // (finished ones are already popped): its length is the nesting
             // level this container (or ext slot) would enter.
-            if open.len() >= RMP_SERDE_DEPTH_BUDGET {
+            if open.len() >= budget {
                 return Some(true);
             }
             if !is_ext {

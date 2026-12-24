@@ -54,8 +54,8 @@ pub struct Cli {
     /// Optional password for the bootstrap superuser. Avoid argv: it may be
     /// exposed in process lists and shell history; prefer --bootstrap-password-stdin.
     /// If omitted, a random
-    /// 32-byte token is generated and printed once at WARN level. The token
-    /// is also written to `data_dir/bootstrap_token.txt` by default —
+    /// 32-byte token is generated and only the path of its file is logged.
+    /// The token is written to `data_dir/bootstrap_token.txt` by default —
     /// override the output path with `--bootstrap-token-path`. The token
     /// auto-deletes on the first successful login, or after a 24h TTL
     /// (whichever comes first) — manual deletion is no longer the primary
@@ -96,6 +96,10 @@ pub enum Subcmd {
         #[arg(long, hide = true)]
         service: bool,
     },
+
+    /// Check the config file as a start would and print the effective values.
+    /// Opens no data directory, so it is safe beside a running server.
+    Check,
 
     /// Export a stopped database's supported logical scope; fails on unsupported content.
     LogicalExport(crate::logical_dump::LogicalExportArgs),

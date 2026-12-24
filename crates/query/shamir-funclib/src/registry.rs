@@ -341,6 +341,19 @@ pub fn v_int(n: i64) -> QueryValue {
     QueryValue::Int(n)
 }
 
+/// Ceiling on a text a function builds out of its arguments. A short pattern can
+/// ask for terabytes, so the size is checked before the text is built. No request
+/// frame carries a longer one.
+pub(crate) const MAX_BUILT_TEXT_BYTES: usize = 16 << 20;
+
+/// Refuse a text of `bytes` (`None`: more than a number can hold).
+pub(crate) fn check_built_text(bytes: Option<usize>) -> Result<(), ScalarError> {
+    match bytes {
+        Some(bytes) if bytes <= MAX_BUILT_TEXT_BYTES => Ok(()),
+        _ => Err(ScalarError::builtin("out_of_range")),
+    }
+}
+
 /// Construct a `Str`.
 pub fn v_str(s: String) -> QueryValue {
     QueryValue::Str(s)

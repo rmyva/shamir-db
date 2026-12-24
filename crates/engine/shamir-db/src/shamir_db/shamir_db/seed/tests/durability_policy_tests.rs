@@ -2,6 +2,7 @@
 //!
 //! Covers policy plumbing, backend behavior and a repo-filtered log capture.
 
+use crate::wait_released::wait_released;
 use shamir_engine::repo::durability_policy::{DurabilityPolicy, DEFAULT_WAL_RETENTION_MAX_BYTES};
 use shamir_engine::repo::durability_policy::{ReplicationServe, RetentionOverflow, WalCommitTier};
 use shamir_query_builder::batch::{Batch, Durability};
@@ -44,26 +45,13 @@ async fn commit_one(shamir: &ShamirDb, db: &str, repo: &str, table: &str) -> u64
         .expect("transactional batch must report a commit version")
 }
 
-/// Re-open the system store with `synced_policy()`, retrying briefly while the
-/// previous session's store still holds the Fjall lock (it is released a few
-/// ms after the owning `ShamirDb` is dropped). Mirrors `reinit_with_retry` in
-/// `durable_repo_tests`.
+/// Reopens once the dropped instance has released its stores.
 #[cfg(feature = "fjall")]
 async fn reinit_synced_with_retry(sys_path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init_with_durability(
-            SystemStoreConfig::Fjall(sys_path.clone()),
-            synced_policy(),
-        )
-        .await
-        {
-            Ok(shamir) => return shamir,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-        }
-    }
+    wait_released(&sys_path).await;
     ShamirDb::init_with_durability(SystemStoreConfig::Fjall(sys_path), synced_policy())
         .await
-        .expect("system store still locked after retries")
+        .expect("reopen the system store")
 }
 
 /// (a) plain `init` (default policy) → a repo opened through the db reads

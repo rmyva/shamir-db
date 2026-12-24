@@ -10,6 +10,7 @@
 //!    (clear error, not a silent wrong index).
 //! 4. A built-in scalar still resolves unchanged (user layer empty → builtin).
 
+use crate::wait_released::wait_released;
 use shamir_funclib::registry::{arg_str, v_str, FnEntry};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::create_index;
@@ -251,18 +252,12 @@ async fn trusted_pure_scalar_backs_functional_index() {
 
 use crate::shamir_db::SystemStoreConfig;
 
-/// Re-open the system store, retrying while the previous session's
-/// store still holds the file lock.
+/// Reopens once the dropped instance has released its stores.
 async fn reinit_with_retry(sys_path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(shamir) => return shamir,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-        }
-    }
+    wait_released(&sys_path).await;
     ShamirDb::init(SystemStoreConfig::Fjall(sys_path))
         .await
-        .expect("system store still locked after retries")
+        .expect("reopen the system store")
 }
 
 /// Set up a durable ShamirDb with a db + repo + table.

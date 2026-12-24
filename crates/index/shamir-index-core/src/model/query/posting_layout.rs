@@ -15,6 +15,10 @@ pub mod type_tag {
     pub const VECTOR: u8 = 3;
     pub const FTS_V2: u8 = 0x11;
     pub const FUNCTIONAL_V2: u8 = 0x12;
+
+    /// Every tag a posting was ever written with. A sweep names them: the four
+    /// id bytes alone also match base index keys (`[namespace][name id LE]`).
+    pub const POSTINGS: [u8; 4] = [FTS, FUNCTIONAL, FTS_V2, FUNCTIONAL_V2];
 }
 
 /// `index_id` (4) + `type_tag` (1) + `record_id` (16). The variable

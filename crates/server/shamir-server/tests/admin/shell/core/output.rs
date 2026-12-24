@@ -198,8 +198,12 @@ fn assert_typed_error(
         .expect("golden typed-error constant is a JSON object");
     assert_eq!(
         record.as_object().map(|fields| fields.len()),
-        Some(expected.len()),
+        Some(expected.len() + 1),
         "{label}: error record must carry exactly the golden field set"
+    );
+    assert!(
+        record["retryable"].is_boolean(),
+        "{label}: retryable must be a boolean"
     );
     for (field, want) in expected {
         assert!(

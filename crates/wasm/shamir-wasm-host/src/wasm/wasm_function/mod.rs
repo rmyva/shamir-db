@@ -51,8 +51,8 @@
 //! `FunctionRegistry::invoke`.
 //!
 //! Guest execution is bounded three ways: per-Store FUEL (instruction count),
-//! EPOCH interruption (wall-clock pre-emption of a pure-CPU guest that never
-//! awaits — engine epoch ticker + per-Store epoch deadline), and a top-level
+//! EPOCH interruption (a guest yields the worker at every tick and traps at
+//! its deadline — engine epoch ticker + per-Store callback), and a top-level
 //! WALL-CLOCK deadline (`tokio::time::timeout`) bounding the TOTAL time of a
 //! request across every nested `ctx.call`.
 //!

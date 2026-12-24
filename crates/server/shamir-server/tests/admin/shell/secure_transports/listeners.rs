@@ -176,14 +176,14 @@ fn shell_secure_native_wss_scram_reflection_and_pin_refusal() {
     };
 
     // The real DescribeRepo handler includes the missing name in its error;
-    // the shell maps the server's `unknown_db` to its own fixed text.
+    // the shell prints the wire code with its own fixed text.
     let missing = admin_run(&["repo", "describe", MISSING_REPO]);
     error(
         &missing,
         "repo describe",
         5,
-        "server_error",
-        "the operation failed on the server",
+        "invalid_request",
+        "the request was refused as invalid",
     );
     assert!(
         !missing.contains_canary(MISSING_REPO),
@@ -229,7 +229,7 @@ fn assert_human_reflection(shell: &ShellFixture, password: &Zeroizing<String>) {
         "escaped index name must reach human output"
     );
     assert!(
-        human.contains("server_error") && human.contains("the operation failed on the server"),
+        human.contains("invalid_request") && human.contains("the request was refused as invalid"),
         "expected the local repo failure"
     );
 }

@@ -12,7 +12,7 @@ use shamir_client::builder::{FilterValue, SchemaMigration};
 use shamir_client::schema_migration::{
     ApplicationMigrationSet, MigrationError, SchemaMigrationTarget,
 };
-use shamir_client::{Client, ClientError, ConnectOptions, QueryValue};
+use shamir_client::{Client, ClientError, QueryValue};
 use shamir_query_types::admin::types::schema_migration::SchemaMigrationBody;
 use shamir_query_types::batch::BatchOp;
 use shamir_types::access::{principal64, OWNER_SYSTEM};
@@ -33,10 +33,11 @@ async fn user(admin: &Client, matrix: &Matrix, name: &str) -> (Client, u64) {
         .await
         .expect("create user");
     let principal = principal64(user_id.try_into().expect("16-byte user id"));
-    let client = Client::connect(ConnectOptions {
-        username: name.into(),
-        password: Zeroizing::new(PASSWORD.as_bytes().to_vec()),
-        ..options(matrix.tcp)
+    let client = Client::connect({
+        let mut new_options = options(matrix.tcp);
+        new_options.username = name.into();
+        new_options.password = Zeroizing::new(PASSWORD.as_bytes().to_vec());
+        new_options
     })
     .await
     .expect("user login");

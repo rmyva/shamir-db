@@ -27,6 +27,7 @@ import { ShamirDbError } from '../errors.js';
 import type { BatchResponse, QueryResult } from '../../types/write/batch.js';
 import type { WireValue } from '../../types/write/write.js';
 import type { DictionaryCache } from './dictionary-cache.js';
+import { setNamed } from './field-map.js';
 
 /** Conservative nesting-depth ceiling (see module doc). */
 const MAX_DECODE_DEPTH = 128;
@@ -254,7 +255,7 @@ async function decodeIdKeyedMapFromBytes(
       }
     }
 
-    result[name] = value;
+    setNamed(result, name, value);
   }
   return result;
 }

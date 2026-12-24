@@ -4,7 +4,8 @@
 use bytes::Bytes;
 use futures::StreamExt;
 
-use crate::mvcc_store::{decode_ts_key, ts_key, MvccStore};
+use crate::mvcc_store::history::mvcc_gc::decode_commit_time;
+use crate::mvcc_store::{commit_time_value, decode_ts_key, ts_key, MvccStore};
 use crate::repo_tx_gate::RepoTxGate;
 use crate::version_codec::decode_version_key;
 
@@ -37,8 +38,7 @@ async fn scan_history(
             if let Some((_orig, version)) = decode_version_key(&phys_key) {
                 version_entries.push((version, val));
             } else if let Some(version) = decode_ts_key(&phys_key) {
-                let ts_bytes: [u8; 8] = val.as_ref().try_into().unwrap();
-                let ts_ms = u64::from_le_bytes(ts_bytes);
+                let ts_ms = decode_commit_time(&val).unwrap();
                 ts_entries.push((version, ts_ms));
             }
         }
@@ -210,6 +210,13 @@ async fn write_committed_to_history_ts_atomic() {
     );
     assert_eq!(ts_entries[0].0, commit_version);
     assert_eq!(ts_entries[0].1, frozen_ts);
+    // The time is stored with the number of rows that share it.
+    let stored = mvcc
+        .history_store()
+        .get(ts_key(commit_version).into())
+        .await
+        .unwrap();
+    assert_eq!(stored, commit_time_value(frozen_ts, &ops));
 
     // A14: pending_ts is read NON-DESTRUCTIVELY by the drain (so multiple
     // racing drains observe the same commit-time ts). The stamp survives

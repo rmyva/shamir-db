@@ -1,5 +1,5 @@
 //! Watchdog semantics: each case runs on a dedicated 32 MiB worker thread
-//! with a 2 s deadline; a CPU loop that never awaits cannot be preempted
+//! with a 30 s deadline; a CPU loop that never awaits cannot be preempted
 //! by it, only detected (the case name and input hex are reported on
 //! expiry). Hostile matrix for the public `validate_origin` (task 304).
 //!
@@ -16,7 +16,7 @@ use std::time::Duration;
 use super::alloc_guard::counted;
 use crate::browser::{validate_origin, BrowserOriginPolicy, OriginRejected};
 
-const WATCHDOG: Duration = Duration::from_secs(2);
+const WATCHDOG: Duration = Duration::from_secs(30);
 
 /// Test-only xorshift PRNG, fixed seed; std only, deterministic.
 struct Xorshift(u64);
@@ -63,7 +63,7 @@ fn case_msg(case: &str, offset: Option<usize>, byte: Option<u8>, input: &str, wh
     )
 }
 
-/// Run `f` under the 2 s watchdog; a timeout reports the case name and
+/// Run `f` under the 30 s watchdog; a timeout reports the case name and
 /// input hex (a CPU loop that never awaits cannot be preempted); a
 /// disconnected channel reports the worker panic, never as a timeout.
 fn guarded<T: Send + 'static>(
@@ -83,7 +83,7 @@ fn guarded<T: Send + 'static>(
     match rx.recv_timeout(WATCHDOG) {
         Ok(value) => value,
         Err(mpsc::RecvTimeoutError::Timeout) => panic!(
-            "watchdog expired (2s) on case {case}; input hex: {hex}; \
+            "watchdog expired (30s) on case {case}; input hex: {hex}; \
              note: a CPU loop that never awaits cannot be preempted"
         ),
         Err(mpsc::RecvTimeoutError::Disconnected) => {

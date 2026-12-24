@@ -5,6 +5,7 @@ use shamir_storage::error::DbResult;
 use shamir_tunables::store_defaults::HISTORY_SCAN_BATCH;
 
 use super::super::{ts_key, MvccStore};
+use super::mvcc_gc::decode_commit_time;
 use super::version_entry::VersionEntry;
 use crate::version_codec::{decode_version_key, encode_version_key};
 
@@ -91,10 +92,7 @@ pub(super) async fn history_of_many(
         match mvcc.history.get_many(ts_keys).await {
             Ok(values) => {
                 for (&version, value) in chunk.iter().zip(values) {
-                    let ts = value.and_then(|value| {
-                        let bytes: [u8; 8] = value.as_ref().try_into().ok()?;
-                        Some(u64::from_le_bytes(bytes))
-                    });
+                    let ts = value.and_then(|value| decode_commit_time(&value));
                     stamps.insert(version, ts);
                 }
             }

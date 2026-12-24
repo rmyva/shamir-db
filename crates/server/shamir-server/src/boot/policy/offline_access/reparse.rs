@@ -2,28 +2,16 @@
 //! must hold no reparse point and stay in place, and a directory it swaps in
 //! or creates must lie where no other account can write.
 
-use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::ptr;
 
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
-};
-use windows_sys::Win32::Security::{
-    AclSizeInformation, GetAce, GetAclInformation, GetTokenInformation, TokenUser,
-    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER,
-};
+use shamir_private_dir::{current_user, path_access, EntryKind, ObjectAccess};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::access::{has_entries, AccessError, DataUse, OfflineAccess};
 use crate::audit_appender::is_reserved_audit_name;
@@ -41,9 +29,6 @@ const TRUSTED: [&str; 5] = [
 /// Add, change or delete entries and attributes, `DELETE`, `WRITE_DAC`,
 /// `WRITE_OWNER` and the generic write and all bits.
 const WRITING: u32 = 0x0000_0156 | 0x000d_0000 | 0x5000_0000;
-const ALLOW: u8 = 0;
-const ALLOW_CALLBACK: u8 = 9;
-
 /// The stores that are pinned at every depth.
 const STORES: [&str; 2] = ["users", "server_meta"];
 
@@ -277,133 +262,27 @@ fn pin_tree(data_dir: &Path, dir: &Path, held: &mut Vec<File>) -> Result<(), Acc
 /// may write into it, by an entry for itself or for what is created there.
 fn writable_by_others(dir: &Path) -> io::Result<bool> {
     let me = current_user()?;
+    Ok(writable(&path_access(dir)?, &me))
+}
+
+/// The judgement of [`writable_by_others`]; an entry of an unknown type
+/// counts as write access.
+pub(super) fn writable(access: &ObjectAccess, me: &str) -> bool {
     let trusted = |sid: &str| sid == me || TRUSTED.contains(&sid);
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    let mut owner: PSID = ptr::null_mut();
-    let mut dacl: *mut ACL = ptr::null_mut();
-    let mut descriptor: *mut c_void = ptr::null_mut();
-    // SAFETY: `wide` is NUL-terminated and the out params are valid pointers.
-    // On success `descriptor` is owned here and freed below on every path.
-    let error = unsafe {
-        GetNamedSecurityInfoW(
-            wide.as_ptr(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            ptr::null_mut(),
-            &mut dacl,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
+    if !access.owner.as_deref().is_some_and(trusted) {
+        return true;
+    }
+    // A NULL DACL grants everyone.
+    let Some(entries) = &access.entries else {
+        return true;
     };
-    if error != 0 {
-        return Err(io::Error::from_raw_os_error(error as i32));
-    }
-    let judged = (|| {
-        // A NULL DACL grants everyone.
-        if owner.is_null() || dacl.is_null() || !trusted(&sid_string(owner)?) {
-            return Ok(true);
+    entries.iter().any(|ace| match ace.kind {
+        EntryKind::Unknown => true,
+        EntryKind::Deny => false,
+        EntryKind::Allow | EntryKind::AllowCallback => {
+            ace.mask & WRITING != 0 && !ace.sid.as_deref().is_some_and(trusted)
         }
-        let mut size = ACL_SIZE_INFORMATION {
-            AceCount: 0,
-            AclBytesInUse: 0,
-            AclBytesFree: 0,
-        };
-        // SAFETY: `dacl` is a valid ACL of the live descriptor; `size` is the
-        // matching out-buffer with its length.
-        let ok = unsafe {
-            GetAclInformation(
-                dacl,
-                &mut size as *mut ACL_SIZE_INFORMATION as *mut c_void,
-                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-                AclSizeInformation,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for index in 0..size.AceCount {
-            let mut ace: *mut ACCESS_ALLOWED_ACE = ptr::null_mut();
-            // SAFETY: `index` is below the ACE count of the valid `dacl`.
-            if unsafe { GetAce(dacl, index, &mut ace as *mut _ as *mut *mut c_void) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `ace` points at an ACE inside the ACL; every ACE starts
-            // with the header, and the allow layouts read here share it.
-            let (kind, mask) = unsafe { ((*ace).Header.AceType, (*ace).Mask) };
-            if !matches!(kind, ALLOW | ALLOW_CALLBACK) || mask & WRITING == 0 {
-                continue;
-            }
-            // The SID runs past the struct: no reference to it is made.
-            // SAFETY: as above.
-            let sid = unsafe { ptr::addr_of!((*ace).SidStart) } as PSID;
-            if !trusted(&sid_string(sid)?) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    })();
-    // SAFETY: allocated by `GetNamedSecurityInfoW`, freed exactly once;
-    // `owner` and `dacl` point into it and are not used afterwards.
-    unsafe {
-        LocalFree(descriptor);
-    }
-    judged
-}
-
-/// The SID of the account this process runs as.
-fn current_user() -> io::Result<String> {
-    let mut token: HANDLE = ptr::null_mut();
-    // SAFETY: the pseudo handle needs no closing; `token` is a valid out param.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // `u64` storage aligns `TOKEN_USER`; it and the largest SID fit.
-    let mut buffer = [0u64; 32];
-    let mut length = 0;
-    // SAFETY: `buffer` is writable for the length given.
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            std::mem::size_of_val(&buffer) as u32,
-            &mut length,
-        )
-    };
-    let failed = io::Error::last_os_error();
-    // SAFETY: `token` was opened above and is closed once.
-    unsafe {
-        CloseHandle(token);
-    }
-    if ok == 0 {
-        return Err(failed);
-    }
-    // SAFETY: the call filled `buffer` with a `TOKEN_USER` whose SID lies in
-    // the same buffer.
-    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-    sid_string(user.User.Sid)
-}
-
-/// The text form of the valid `sid`.
-fn sid_string(sid: PSID) -> io::Result<String> {
-    let mut text: *mut u16 = ptr::null_mut();
-    // SAFETY: the caller passes a valid SID; `text` is a valid out param.
-    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut length = 0;
-    // SAFETY: the OS returned a NUL-terminated string.
-    while unsafe { *text.add(length) } != 0 {
-        length += 1;
-    }
-    // SAFETY: `length` units precede the terminator.
-    let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
-    // SAFETY: allocated by the call above with `LocalAlloc`, freed once.
-    unsafe {
-        LocalFree(text.cast());
-    }
-    Ok(sid)
+    })
 }
 
 /// Refuses the entry `path` if it is a reparse point; it need not exist.

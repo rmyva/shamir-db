@@ -563,7 +563,7 @@ impl RepoInstance {
             }
         }
         let fenced = attempt.was_fenced();
-        if let Err(error) = attempt.freeze()?.await_visible(self, from).await {
+        if let Err(error) = attempt.freeze()?.await_visible(self, &permit, from).await {
             attempt.abort();
             return Err(if fenced {
                 rename_in_doubt_error(from, to, error)
@@ -640,7 +640,7 @@ impl RepoInstance {
         self.check_table_rename_fence(to)?;
         let source = self.core.get_table_admitted_unfenced(from, permit).await?;
         let freeze = RenameFreeze::begin(source, permit).await?;
-        freeze.await_visible(self, from).await?;
+        freeze.await_visible(self, permit, from).await?;
         let destination = super::table_store::new_table_store_id();
         let config = match self
             .prepare_table_rename_admitted(from, (to, destination), permit, &freeze)

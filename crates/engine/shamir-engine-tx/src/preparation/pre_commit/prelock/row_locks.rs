@@ -1,0 +1,93 @@
+//! Row locks of a commit.
+
+use bytes::Bytes;
+use shamir_tx::{CancelHandle, TxContext, WaitState};
+use shamir_types::types::record_id::RecordId;
+use tokio::sync::OwnedMutexGuard;
+
+use crate::tx::commit::core::RepoCore;
+use crate::tx::commit::TxError;
+
+/// Lock every staged row of an indexed table, so that no other commit of the
+/// row runs between reading its current value and writing its index entries.
+///
+/// The rows of a table without indexes are locked too, unless all of them are
+/// new: another commit may have to find out whether a row has changed (see
+/// [`refuse_changed_rows`]).
+///
+/// `locked_tables` (sorted) are held whole by this commit already. Tables and
+/// rows are taken in one order by every commit, after all table locks, and a
+/// commit that holds row locks waits for no table lock: no cycle is possible.
+pub(super) async fn lock_staged_rows(
+    tx: &TxContext,
+    repo: &RepoCore,
+    locked_tables: &[u64],
+    cancel: Option<&CancelHandle>,
+) -> Result<Vec<OwnedMutexGuard<()>>, TxError> {
+    let mut tables: Vec<u64> = tx
+        .write_set
+        .iter()
+        .filter(|(token, staging)| {
+            !staging.is_empty() && locked_tables.binary_search(token).is_err()
+        })
+        .map(|(token, _)| *token)
+        .collect();
+    tables.sort_unstable();
+
+    let mut guards = Vec::new();
+    for token in tables {
+        let Some(table) = repo.table_by_token_if_live(token).await else {
+            continue;
+        };
+        // A single operation that read no row has only new ones.
+        if !table.has_any_index() && tx.implicit && !tx.rows_are_guarded() {
+            continue;
+        }
+        let rows = tx.write_set[&token].keys().map(|key| key.as_slice());
+        for lock in table.row_commit_locks().of_rows(rows) {
+            let guard = match lock.clone().try_lock_owned() {
+                Ok(guard) => guard,
+                Err(_) => match cancel {
+                    Some(cancel) => {
+                        let _park = cancel.park(WaitState::Lock);
+                        tokio::select! {
+                            biased;
+                            _ = cancel.wait_cancelled() => return Err(TxError::Cancelled),
+                            guard = lock.lock_owned() => guard,
+                        }
+                    }
+                    None => lock.lock_owned().await,
+                },
+            };
+            guards.push(guard);
+        }
+    }
+    Ok(guards)
+}
+
+/// Refuse the commit of a transaction that guards its rows when another commit
+/// wrote one of them after it was read. Asked under the locks of the rows.
+pub(super) async fn refuse_changed_rows(tx: &TxContext, repo: &RepoCore) -> Result<(), TxError> {
+    if !tx.rows_are_guarded() {
+        return Ok(());
+    }
+    for (&token, staging) in &tx.write_set {
+        let Some(table) = repo.table_by_token_if_live(token).await else {
+            continue;
+        };
+        let Some(versions) = table.mvcc_store_ref() else {
+            continue;
+        };
+        for key in staging.keys() {
+            let read = RecordId::try_from_bytes(key.as_slice())
+                .map_or(tx.snapshot_version, |row| tx.row_read_version(token, row));
+            if versions.version_of(key.as_slice()) > read {
+                repo.tx_metrics().on_tx_aborted_ssi();
+                return Err(TxError::SsiConflict {
+                    key: Bytes::copy_from_slice(key.as_slice()),
+                });
+            }
+        }
+    }
+    Ok(())
+}

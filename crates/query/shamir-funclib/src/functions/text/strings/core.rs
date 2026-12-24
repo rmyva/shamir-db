@@ -21,8 +21,8 @@
 
 use crate::functions::text::regex_cache;
 use crate::registry::{
-    arg_i64, arg_str, v_bool, v_int, v_list, v_str, FnEntry, ScalarError, ScalarRegistry,
-    ScalarResult,
+    arg_i64, arg_str, check_built_text, v_bool, v_int, v_list, v_str, FnEntry, ScalarError,
+    ScalarRegistry, ScalarResult,
 };
 use shamir_types::types::value::QueryValue;
 
@@ -150,7 +150,9 @@ pub fn register(reg: &mut ScalarRegistry) {
             |a| {
                 let mut out = String::new();
                 for i in 0..a.len() {
-                    out.push_str(arg_str(a, i)?);
+                    let part = arg_str(a, i)?;
+                    check_built_text(out.len().checked_add(part.len()))?;
+                    out.push_str(part);
                 }
                 Ok(v_str(out))
             },
@@ -165,6 +167,10 @@ pub fn register(reg: &mut ScalarRegistry) {
                 let s = arg_str(a, 0)?;
                 let from = arg_str(a, 1)?;
                 let to = arg_str(a, 2)?;
+                if to.len() > from.len() {
+                    let added = s.matches(from).count().checked_mul(to.len() - from.len());
+                    check_built_text(added.and_then(|added| added.checked_add(s.len())))?;
+                }
                 Ok(v_str(s.replace(from, to)))
             },
             3,
@@ -338,7 +344,7 @@ pub fn register(reg: &mut ScalarRegistry) {
                 let s = arg_str(a, 0)?;
                 let re = regex_cache::compile(arg_str(a, 1)?)?;
                 let repl = arg_str(a, 2)?;
-                Ok(v_str(re.replace_all(s, repl).into_owned()))
+                reg_replace(s, &re, repl).map(v_str)
             },
             3,
             Some(3),
@@ -430,4 +436,30 @@ fn pad(args: &[QueryValue], side: Pad) -> ScalarResult {
         Pad::Right => format!("{s}{fill}"),
     };
     Ok(v_str(out))
+}
+
+/// `Regex::replace_all` that stops before a replacement could outgrow the
+/// ceiling: one replacement can name the whole match many times.
+fn reg_replace(s: &str, re: &regex::Regex, replacement: &str) -> Result<String, ScalarError> {
+    let references = replacement.matches('$').count();
+    let mut out = String::new();
+    let mut copied = 0;
+    for captures in re.captures_iter(s) {
+        let Some(found) = captures.get(0) else {
+            continue;
+        };
+        let kept = &s[copied..found.start()];
+        let grown = references
+            .checked_mul(found.len())
+            .and_then(|n| n.checked_add(replacement.len()))
+            .and_then(|n| n.checked_add(kept.len()))
+            .and_then(|n| n.checked_add(out.len()));
+        check_built_text(grown)?;
+        out.push_str(kept);
+        captures.expand(replacement, &mut out);
+        copied = found.end();
+    }
+    check_built_text(out.len().checked_add(s.len() - copied))?;
+    out.push_str(&s[copied..]);
+    Ok(out)
 }

@@ -12,6 +12,7 @@ fn alter_repo_batch_op_roundtrips_and_classifies_as_write() {
             wal_retention_max_bytes: None,
             on_wal_retention_exceeded: None,
             replication_serve: None,
+            ..Default::default()
         }),
     });
     let bytes = wire_encode(&op).expect("encode alter_repo batch op");

@@ -34,6 +34,7 @@
 //! only mechanism.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -44,6 +45,7 @@ use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::scram::DerivedKeys;
 use shamir_connect::server::admin::UserDirectory;
 use shamir_connect::server::user_record::UserRecord;
+use shamir_private_dir::create_secret_file;
 use zeroize::Zeroizing;
 
 use crate::db_handler::derive_scram_record_in;
@@ -152,9 +154,9 @@ pub fn ensure_superuser(
 
     let record = password_verifier(&password_buf, kdf)?;
 
-    insert_superuser(dir, name, record)?;
-
-    // Write the token file (only in RandomToken mode).
+    // The token file comes first (only in RandomToken mode): an account whose
+    // password was never written anywhere cannot be used, and the next start
+    // would find it and create no other.
     let token_path = if let Some(tok) = &token_str {
         let path = token_path_override.unwrap_or_else(|| data_dir.join(BOOTSTRAP_TOKEN_FILE));
         if let Some(parent) = path.parent() {
@@ -162,18 +164,24 @@ pub fn ensure_superuser(
                 fs::create_dir_all(parent)?;
             }
         }
-        fs::write(&path, tok.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&path)?.permissions();
-            perms.set_mode(0o600);
-            let _ = fs::set_permissions(&path, perms);
+        // There is no superuser yet: a file here is left from a start that
+        // stopped before it created one.
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
         }
+        create_secret_file(&path, tok.as_bytes())?;
         Some(path)
     } else {
         None
     };
+
+    if let Err(error) = insert_superuser(dir, name, record) {
+        if let Some(path) = &token_path {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error.into());
+    }
 
     Ok(BootstrapOutcome::Created {
         token: token_str,

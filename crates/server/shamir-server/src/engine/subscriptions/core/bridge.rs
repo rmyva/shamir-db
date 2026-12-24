@@ -14,7 +14,9 @@ use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::query::Query;
+#[cfg(test)]
 use shamir_query_types::batch::BatchLimits;
+use shamir_query_types::batch::ExecPolicy;
 use shamir_query_types::filter::Filter;
 use shamir_query_types::read::{QueryRecord, ScopeTable};
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
@@ -171,7 +173,8 @@ pub(crate) struct BridgeTask {
     pub(crate) push: Arc<dyn PushSink>,
     pub(crate) from_version: Option<u64>,
     pub(crate) initial: bool,
-    pub(crate) query_limits: BatchLimits,
+    /// What each delivery runs under; `caps` are its limits.
+    pub(crate) policy: ExecPolicy,
     pub(crate) registry: Arc<SubscriptionRegistry>,
     pub(crate) liveness: Option<BridgeLiveness>,
     /// The scope table of the `Subscribe` request.
@@ -206,7 +209,10 @@ pub(crate) async fn bridge_task(
             push,
             from_version,
             initial,
-            query_limits,
+            policy: ExecPolicy {
+                caps: query_limits,
+                ..ExecPolicy::EMBEDDED
+            },
             registry,
             liveness: None,
             declared: Vec::new(),
@@ -235,7 +241,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
         push,
         from_version,
         initial,
-        query_limits,
+        policy,
         registry,
         liveness,
         declared,
@@ -424,7 +430,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                 let db = &db;
                 let db_name = &db_name;
                 let actor = &actor;
-                let query_limits = &query_limits;
+                let policy = &policy;
                 let push = &push;
                 let seq = &seq;
                 let rights = &rights;
@@ -538,7 +544,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             source_ordinal: source_ordinal as u64,
                             incarnations,
                             written,
-                            query_limits,
+                            policy,
                         })
                         .await
                         {
@@ -574,9 +580,9 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                     }
                     // Eviction is performance-only: slower subscribers rebuild misses
                     // from their own journal pages; cursors need not agree.
-                    if event.commit_version > 1 {
-                        cache_evict_up_to(event.commit_version - 1);
-                        deliver_cache_evict_up_to(event.commit_version - 1);
+                    if let Some(instance) = repo_instance.filter(|_| event.commit_version > 1) {
+                        cache_evict_up_to(instance, event.commit_version - 1);
+                        deliver_cache_evict_up_to(instance, event.commit_version - 1);
                     }
                     true
                 }
@@ -659,7 +665,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                         batch.return_all();
                         // Match the existing server-owned reactive-read limits policy.
                         // Each target read has its own cooperative execution budget.
-                        batch.limits(query_limits.clone());
+                        batch.limits(policy.caps.clone());
                         let find_req = match batch.try_build() {
                             Ok(req) => req,
                             Err(error) => {
@@ -675,7 +681,13 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             .get_table_interner_read_view(&db_name, repo, target_table)
                             .await;
                         match db
-                            .tx_execute_as(actor.clone(), &db_name, &find_req, &mut tx)
+                            .tx_execute_with_policy(
+                                actor.clone(),
+                                &db_name,
+                                &find_req,
+                                &mut tx,
+                                policy.clone(),
+                            )
                             .await
                         {
                             Ok(response) => {

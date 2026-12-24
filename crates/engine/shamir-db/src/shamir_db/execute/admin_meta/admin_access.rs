@@ -444,7 +444,7 @@ impl ShamirAdminExecutor {
         if let ResourcePath::Function { name } = &path {
             let owner = Actor::from_owner_id(op.owner);
             self.shamir
-                .update_function_resource_meta(
+                .hand_over_function(
                     name,
                     |mut current| {
                         if !crate::access::permits(&self.actor, &current, Action::Manage, false) {

@@ -395,3 +395,25 @@ fn every_code_round_trips_number_label_and_serde() {
     assert!(wire_decode::<WireFault>(&[0x81, 0x00, 112]).is_err());
     assert_eq!(WireFaultCode::all().count(), TABLE.len());
 }
+
+#[test]
+fn the_error_code_table_of_the_reference_matches_the_codes() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../docs/guide-docs/reference/ERRORS.md"
+    );
+    let page = std::fs::read_to_string(path).unwrap();
+    let rows: Vec<(String, String)> = page
+        .lines()
+        .filter_map(|line| {
+            let mut cells = line.split('|').map(str::trim).skip(1);
+            let number = cells.next()?;
+            number.parse::<u64>().ok()?;
+            Some((number.to_string(), cells.next()?.to_string()))
+        })
+        .collect();
+    let codes: Vec<(String, String)> = WireFaultCode::all()
+        .map(|code| ((code as u64).to_string(), format!("`{}`", code.label())))
+        .collect();
+    assert_eq!(rows, codes);
+}

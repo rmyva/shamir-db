@@ -75,17 +75,16 @@ fn leader_config(temp: &tempfile::TempDir) -> Config {
 }
 
 async fn connect_superuser(addr: std::net::SocketAddr, password: &[u8]) -> Client {
-    Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: "admin".into(),
-        password: Zeroizing::new(password.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: Some(Duration::from_secs(10)),
-        handshake_timeout: None,
-        // Unbounded: the long-polled target is intentionally slow.
-        request_timeout: None,
+    Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            "admin".into(),
+            Zeroizing::new(password.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options.connect_timeout = Some(Duration::from_secs(10));
+        new_options
     })
     .await
     .expect("superuser connect")

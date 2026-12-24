@@ -1,3 +1,4 @@
+use crate::wait_released::wait_released;
 use shamir_query_types::read::OpSlot;
 use std::time::Duration;
 
@@ -505,32 +506,17 @@ pub(super) async fn init_waiting_for_locks(system_path: std::path::PathBuf) -> S
         .unwrap_or_else(|error| panic!("reopen the system store: {error}"))
 }
 
-/// Like [`init_waiting_for_locks`], but returns the open error instead of
-/// panicking: the bounded Locked-only retry still applies, and every other
-/// error is surfaced to the caller untouched (typed journal failures keep
-/// their code, no message matching).
+/// Like [`init_waiting_for_locks`], but returns the open error untouched.
 pub(super) async fn try_init_waiting_for_locks(
     system_path: std::path::PathBuf,
 ) -> Result<ShamirDb, crate::DbError> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-    loop {
-        match tokio::time::timeout(
-            Duration::from_secs(120),
-            ShamirDb::init(SystemStoreConfig::Fjall(system_path.clone())),
-        )
-        .await
-        .expect("reopen attempt timed out")
-        {
-            Ok(db) => return Ok(db),
-            Err(error)
-                if error.to_string().contains("Locked")
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    wait_released(&system_path).await;
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        ShamirDb::init(SystemStoreConfig::Fjall(system_path)),
+    )
+    .await
+    .expect("reopen attempt timed out")
 }
 
 pub(super) fn target(identity: &DatabaseIdentity) -> SchemaMigrationTarget {

@@ -217,16 +217,18 @@ async fn shutdown_clean(handle: ServerHandle) {
 async fn connect_admin(addr: std::net::SocketAddr) -> Client {
     tokio::time::timeout(
         CONNECT_BUDGET,
-        Client::connect(ConnectOptions {
-            addr,
-            server_name: "localhost".to_string(),
-            username: ADMIN_USER.to_string(),
-            password: Zeroizing::new(ADMIN_PASSWORD.to_vec()),
-            accept_new_host: true,
-            trusted_pin: None,
-            connect_timeout: Some(CONNECT_BUDGET),
-            handshake_timeout: Some(CONNECT_BUDGET),
-            request_timeout: Some(REQUEST_BUDGET),
+        Client::connect({
+            let mut new_options = ConnectOptions::new(
+                addr,
+                "localhost".to_string(),
+                ADMIN_USER.to_string(),
+                Zeroizing::new(ADMIN_PASSWORD.to_vec()),
+            );
+            new_options.accept_new_host = true;
+            new_options.connect_timeout = Some(CONNECT_BUDGET);
+            new_options.handshake_timeout = Some(CONNECT_BUDGET);
+            new_options.request_timeout = Some(REQUEST_BUDGET);
+            new_options
         }),
     )
     .await

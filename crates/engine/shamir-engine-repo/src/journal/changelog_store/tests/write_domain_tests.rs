@@ -101,3 +101,42 @@ async fn reservation_drop_clears_flag() {
     drop(reservation);
     assert!(!domain.has_outstanding_reservation());
 }
+
+#[tokio::test]
+async fn a_lent_permit_opens_other_tables_and_keeps_the_domain() {
+    let domain = RepoWriteDomain::new("lend");
+    let holder = domain.admit().await.expect("admit");
+    let loan = domain.lend_for_table(&holder, "a").expect("first loan");
+    assert!(domain.lend_for_table(&holder, "b").is_none());
+
+    let mut same = Box::pin(domain.admit_for_open("a"));
+    assert!(futures::poll!(same.as_mut()).is_pending());
+
+    let mut other = Box::pin(domain.admit_for_open("b"));
+    let borrowed = match futures::poll!(other.as_mut()) {
+        Poll::Ready(permit) => permit.expect("borrow"),
+        Poll::Pending => panic!("another table must be openable during a loan"),
+    };
+    domain.debug_check_permit(&borrowed);
+
+    drop(same);
+    drop(loan);
+    drop(holder);
+    let mut mutation = Box::pin(domain.admit());
+    assert!(
+        futures::poll!(mutation.as_mut()).is_pending(),
+        "the domain stays taken while a borrowed permit lives"
+    );
+    drop(borrowed);
+    mutation.await.expect("admit after the borrower");
+}
+
+#[tokio::test]
+async fn a_waiting_open_borrows_once_the_holder_lends() {
+    let domain = RepoWriteDomain::new("lend-late");
+    let holder = domain.admit().await.expect("admit");
+    let mut open = Box::pin(domain.admit_for_open("b"));
+    assert!(futures::poll!(open.as_mut()).is_pending());
+    let _loan = domain.lend_for_table(&holder, "a").expect("loan");
+    assert!(matches!(futures::poll!(open.as_mut()), Poll::Ready(Ok(_))));
+}

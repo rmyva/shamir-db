@@ -1,5 +1,6 @@
 //! Persistent owner fixtures shared by the function-family migration tests.
 
+use crate::wait_released::wait_released;
 use shamir_query_types::read::OpSlot;
 use std::{future::Future, time::Duration};
 
@@ -31,29 +32,15 @@ pub(super) async fn bounded<T>(label: &'static str, step: impl Future<Output = T
         .unwrap_or_else(|_| panic!("function-family fixture step timed out: {label}"))
 }
 
-/// Reopen the persistent system store. A just-dropped engine can keep its
-/// fjall lock until its background tasks finish (`FjallError: Locked`, seen on
-/// Windows), so retry that one error for a bounded time; any other error
-/// fails at once.
+/// Reopens once the dropped instance has released its stores.
 pub(super) async fn init_waiting_for_locks(system_path: std::path::PathBuf) -> ShamirDb {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        match bounded(
-            "open system store",
-            ShamirDb::init(SystemStoreConfig::Fjall(system_path.clone())),
-        )
-        .await
-        {
-            Ok(db) => return db,
-            Err(error)
-                if error.to_string().contains("Locked")
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(error) => panic!("reopen the system store: {error}"),
-        }
-    }
+    wait_released(&system_path).await;
+    bounded(
+        "open system store",
+        ShamirDb::init(SystemStoreConfig::Fjall(system_path)),
+    )
+    .await
+    .expect("reopen the system store")
 }
 
 pub(super) async fn persistent_owner_db() -> (tempfile::TempDir, ShamirDb) {

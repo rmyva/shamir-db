@@ -20,7 +20,7 @@ use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
-use shamir_query_types::batch::{BatchLimits, BatchResponse, SubBatchOp, TransactionInfo};
+use shamir_query_types::batch::{BatchResponse, ExecPolicy, SubBatchOp, TransactionInfo};
 use shamir_query_types::call::CallOp;
 use shamir_query_types::filter::FilterValue;
 use shamir_query_types::read::query_result::{QueryResultValue, QueryResultValueKind};
@@ -193,7 +193,7 @@ async fn reactive_batch_delivers_child_slots_above_zero_with_inner_metadata() {
         &sb,
         &dummy_change(),
         1,
-        &BatchLimits::default(),
+        &ExecPolicy::EMBEDDED,
     )
     .await
     .expect("reactive batch encode");
@@ -315,7 +315,7 @@ async fn reactive_call_delivers_sole_result_at_slot_zero_with_inner_metadata() {
         &call,
         &dummy_change(),
         1,
-        &BatchLimits::default(),
+        &ExecPolicy::EMBEDDED,
     )
     .await
     .expect("reactive call encode");
@@ -368,7 +368,7 @@ async fn reactive_call_delivers_sole_result_at_slot_zero_with_inner_metadata() {
         &missing,
         &dummy_change(),
         1,
-        &BatchLimits::default(),
+        &ExecPolicy::EMBEDDED,
     )
     .await
     .expect("error payload encodes");

@@ -83,6 +83,8 @@ fn repo_receipt() -> RepoReceiptDto {
             wal_retention_max_bytes: Some(Some(4096)),
             on_wal_retention_exceeded: Some(Some(RepoRetentionOverflow::RefuseWrites)),
             replication_serve: Some(Some(RepoReplicationServe::Durable)),
+            changelog_retention_max_age_secs: None,
+            changelog_retention_max_bytes: None,
         },
         durability_override: Some(None),
         lineage_id: None,
@@ -432,6 +434,8 @@ fn repo_receipt_durability() -> RepoDurability {
         wal_retention_max_bytes: Some(Some(1)),
         on_wal_retention_exceeded: Some(Some(RepoRetentionOverflow::RefuseWrites)),
         replication_serve: Some(Some(RepoReplicationServe::Durable)),
+        changelog_retention_max_age_secs: None,
+        changelog_retention_max_bytes: None,
     }
 }
 
@@ -755,6 +759,8 @@ fn service_receipt_absent_versus_explicit_nil_is_preserved() {
         wal_retention_max_bytes: None,
         on_wal_retention_exceeded: None,
         replication_serve: None,
+        changelog_retention_max_age_secs: None,
+        changelog_retention_max_bytes: None,
     };
     let durability_nil = RepoDurability {
         wal_commit: Some(None),

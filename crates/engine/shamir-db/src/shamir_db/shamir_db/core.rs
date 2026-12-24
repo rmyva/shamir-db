@@ -668,6 +668,33 @@ impl ShamirDb {
         ReplicationControlGuard::new(self.replication_control_lock.lock().await)
     }
 
+    /// [`lock_replication_control`](Self::lock_replication_control) for a
+    /// change in one repository: its write admission is awaited before the
+    /// global lock is held, so a long index build there does not stop changes
+    /// in other databases.
+    pub(in crate::shamir_db) async fn lock_replication_control_for(
+        &self,
+        db_name: &str,
+        repo_name: &str,
+    ) -> ReplicationControlGuard<'_> {
+        loop {
+            let control = self.lock_replication_control().await;
+            let Some(domain) = self
+                .get_db(db_name)
+                .and_then(|db| db.get_repo(repo_name))
+                .map(|repo| Arc::clone(repo.write_domain()))
+            else {
+                return control;
+            };
+            if domain.try_admit().is_some() || domain.has_outstanding_reservation() {
+                return control;
+            }
+            drop(control);
+            // A reservation refuses here; the next round returns.
+            drop(domain.admit().await);
+        }
+    }
+
     /// Per-database lock map for repository create/rename admission, keyed by
     /// database name. Entries are retained forever, one per distinct key ever
     /// locked, inserted only after authorization at admin/DDL frequency. The

@@ -39,7 +39,7 @@ pub async fn insert_then_get(ctx: Ctx, _batch: Batch, _params: Params) -> Result
     let key = Value::Map(vec![
         ("id".to_string(), Value::Int(42)),
     ]);
-    match ctx.db().table("people").get(key) {
+    match ctx.db().table("people").get(key)? {
         Some(Value::Map(entries)) => {
             let name = entries.iter()
                 .find(|(k, _)| k == "name")

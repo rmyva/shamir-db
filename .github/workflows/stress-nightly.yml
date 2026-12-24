@@ -84,3 +84,11 @@ jobs:
       - name: mvcc_store tests ×10 (stress profile, repetition)
         run: "./scripts/test.sh -p shamir-tx --profile stress --stress-count 10 mvcc_store::tests"
         shell: bash
+
+      # Step 3: the generators over new inputs each night. The seed is the run
+      # id; a failure prints it, and the same number repeats the run.
+      - name: generated inputs with a new seed
+        env:
+          SHAMIR_PROP_SEED: ${{ github.run_id }}
+        run: "./scripts/test.sh -p shamir-lang -p shamir-wasm-host -p shamir-engine --profile stress --no-tests=fail -- generated_programs fuzz_tests and_range_extraction"
+        shell: bash

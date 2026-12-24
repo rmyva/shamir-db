@@ -323,16 +323,15 @@ async fn mvp_full_pipeline_ws_native_tls_scram_batch_query() {
     // separate batches as well). -----
     // A dictionary client against the same WS listener registers the
     // spellings and yields the repo scope for the builder and the row check.
-    let dict_client = shamir_client::Client::connect_ws(shamir_client::ConnectOptions {
-        addr: server_addr,
-        server_name: "localhost".to_string(),
-        username: "admin".to_string(),
-        password: Zeroizing::new(password.clone()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let dict_client = shamir_client::Client::connect_ws({
+        let mut new_options = shamir_client::ConnectOptions::new(
+            server_addr,
+            "localhost".to_string(),
+            "admin".to_string(),
+            Zeroizing::new(password.clone()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("dictionary client connect over WS");

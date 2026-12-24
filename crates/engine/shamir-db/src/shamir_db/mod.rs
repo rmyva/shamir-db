@@ -25,6 +25,7 @@ pub use gateway::ports::{
 };
 pub use shamir_db::ChangelogDeliveryGate;
 pub use shamir_db::ChangelogReceiver;
+pub use shamir_db::DictionaryPass;
 pub use shamir_db::FunctionSource;
 pub use shamir_db::ShamirDb;
 pub use shamir_db::{FunctionDescription, FunctionExport, FunctionState};

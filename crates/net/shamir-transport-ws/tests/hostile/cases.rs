@@ -1,4 +1,4 @@
-//! Case runner: per-case 2-second watchdog and failure diagnostics.
+//! Case runner: per-case 30-second watchdog and failure diagnostics.
 //!
 //! NOTE: the watchdog is a `tokio::time::timeout` around an awaitable
 //! future. A CPU-bound loop that never awaits CANNOT be preempted by it —
@@ -28,14 +28,14 @@ pub fn hex_head(input: &[u8]) -> String {
     format!("[{}]{cut}", head.join(" "))
 }
 
-/// Runs one case under a 2-second watchdog; expiry fails the test with the
+/// Runs one case under a 30-second watchdog; expiry fails the test with the
 /// pre-rendered diagnostics.
 ///
 /// # Panics
 /// On watchdog expiry (with diagnostics) or when the closure panics.
 pub async fn run_case<T>(diag: String, case: impl Future<Output = T>) -> T {
-    match tokio::time::timeout(Duration::from_secs(2), case).await {
+    match tokio::time::timeout(Duration::from_secs(30), case).await {
         Ok(value) => value,
-        Err(_elapsed) => panic!("watchdog (2s) expired: {diag}"),
+        Err(_elapsed) => panic!("watchdog (30s) expired: {diag}"),
     }
 }

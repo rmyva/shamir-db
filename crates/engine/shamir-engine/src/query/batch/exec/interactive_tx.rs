@@ -125,6 +125,12 @@ pub(in crate::query::batch) async fn execute_in_open_tx_with_scope(
         return Err(BatchError::CrossRepoNotSupported { repos });
     }
 
+    for access in &auth.metadata().required_access {
+        if !tx.staged_access.contains(access) {
+            tx.staged_access.push(access.clone());
+        }
+    }
+
     let (request, actor, db_name) = auth.into_parts();
     let actor = &actor;
     let start = Instant::now();

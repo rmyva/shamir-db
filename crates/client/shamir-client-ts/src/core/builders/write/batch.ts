@@ -59,10 +59,13 @@ const DEFAULT_LIMITS: BatchLimits = {
   max_iterations: 1000,
 };
 
-/** Minimal client interface needed by `.execute()`. */
-interface BatchClient {
-  execute(db: string, batch: object): Promise<BatchResponse>;
-  executeWithTouch(db: string, batch: object, options?: { signal?: AbortSignal }): Promise<BatchResponse>;
+/**
+ * Minimal client interface needed by `.execute()`. `R` is the client's own
+ * reply type: another package's client is accepted with its declarations.
+ */
+interface BatchClient<R> {
+  execute(db: string, batch: object): Promise<unknown>;
+  executeWithTouch(db: string, batch: object, options?: { signal?: AbortSignal }): Promise<R>;
 }
 
 /** Fluent builder for a `BatchRequest`. */
@@ -406,7 +409,7 @@ export class Batch {
    * handles smart-write (id-on-wire) transparently on v2 servers and falls
    * back to plain execute on v1.
    */
-  execute(client: BatchClient, db: string, options?: { signal?: AbortSignal }): Promise<BatchResponse> {
+  execute<R>(client: BatchClient<R>, db: string, options?: { signal?: AbortSignal }): Promise<R> {
     return client.executeWithTouch(db, this.build(), options);
   }
 

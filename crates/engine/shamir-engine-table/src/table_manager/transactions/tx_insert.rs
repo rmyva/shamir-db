@@ -1,3 +1,4 @@
+use crate::write::write_helpers::{stored_form, stored_forms};
 use bytes::Bytes;
 use shamir_collections::TFxSet;
 use shamir_storage::error::DbResult;
@@ -47,6 +48,8 @@ impl TableManager {
         value: &InnerValue,
         tx: Option<&mut shamir_tx::TxContext>,
     ) -> DbResult<RecordId> {
+        let stored = stored_form(value)?;
+        let value: &InnerValue = &stored;
         let Some(tx) = tx else {
             return self.insert(value).await;
         };
@@ -205,6 +208,8 @@ impl TableManager {
         values: &[InnerValue],
         tx: &mut shamir_tx::TxContext,
     ) -> DbResult<Vec<RecordId>> {
+        let stored = stored_forms(values)?;
+        let values: &[InnerValue] = &stored;
         if values.is_empty() {
             return Ok(Vec::new());
         }

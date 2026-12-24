@@ -6,6 +6,8 @@ mod describe_table_e2e;
 mod fk;
 mod retention_ddl;
 mod stamping;
+#[path = "../../src/wait_released.rs"]
+mod wait_released;
 
 #[path = "../query_dml/changefeeds/support/scope_util.rs"]
 mod scope_util;

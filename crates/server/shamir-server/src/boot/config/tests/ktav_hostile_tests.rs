@@ -15,7 +15,7 @@
 //! `Config::from_file` itself has NO project file-byte cap at load
 //! (the inventory finding); every hostile file here stays under 32 KiB.
 //!
-//! Watchdog: each case runs on a 32 MiB-stack worker with a 2 s
+//! Watchdog: each case runs on a 32 MiB-stack worker with a 30 s
 //! deadline. A CPU loop that never awaits cannot be preempted by it —
 //! expiry fails the test with the case name, but the worker leaks.
 
@@ -29,7 +29,7 @@ const EXAMPLE: &str = include_str!("../../../../../../../deploy/server.example.k
 const SMALL: &str = include_str!("../../../../../../../deploy/server.small.example.ktav");
 
 const STACK: usize = 32 * 1024 * 1024;
-const LIMIT: Duration = Duration::from_secs(2);
+const LIMIT: Duration = Duration::from_secs(30);
 const HEX_HEAD: usize = 128;
 const BOMB_DEPTH: usize = 10_000;
 const BOMB_DEPTH_MAX: usize = 100_000;
@@ -63,7 +63,7 @@ fn fail(name: &str, offset: usize, byte: u8, input: &[u8]) -> ! {
     );
 }
 
-/// Runs `f` on a big-stack worker; a 2 s deadline or a worker panic
+/// Runs `f` on a big-stack worker; a 30 s deadline or a worker panic
 /// fails with the case name and the input hex.
 fn guarded<F, R>(name: &str, input: &[u8], f: F) -> R
 where

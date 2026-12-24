@@ -9,21 +9,14 @@
 
 use crate::query::admin::GroupRef;
 use crate::shamir_db::{ShamirDb, SystemStoreConfig};
+use crate::wait_released::wait_released;
 
-/// Re-open the persistent system store after a dropped instance, retrying
-/// while background repository handles (the drainer's clone) still hold the
-/// fjall file lock. Same discipline as the catalogue fixture helpers.
+/// Reopens once the dropped instance has released its stores.
 async fn reopen(path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(path.clone())).await {
-            Ok(db) => return db,
-            Err(e) if e.to_string().contains("Locked") => {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            Err(e) => panic!("reopen failed: {e}"),
-        }
-    }
-    panic!("fjall lock was not released within the retry window");
+    wait_released(&path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(path))
+        .await
+        .expect("reopen the system store")
 }
 
 /// The facade returns a monotonic catalogue write horizon: two catalogue

@@ -146,32 +146,28 @@ impl BatchOp {
     }
 
     /// ADDITIONAL `(Action, ResourcePath)` requirements beyond
-    /// [`required_access`](Self::required_access) — the smallest additive
-    /// mechanism for ops that need MORE than their primary action (#2196).
+    /// [`required_access`](Self::required_access).
     ///
-    /// An `Insert` with `on_conflict` (atomic get-or-create) RETURNS the
-    /// existing row's contents when the unique key matches, so the caller
-    /// effectively READS records they may not have inserted. Authorization
-    /// must therefore require BOTH `Create` (from `required_access`, which
-    /// stays untouched so plain inserts keep today's semantics) and `Read`
-    /// (from this method, appended by `RequestMetadata::collect` /
-    /// `collect_required_access`). Never a downgrade: this only ADDS
-    /// requirements.
+    /// An op that returns stored content or depends on it needs `Read` too:
+    /// `Update` and `Delete` (condition, returned rows, `affected` count) and
+    /// an `Insert` with `on_conflict` (returns the existing row). A `Set` has
+    /// no condition; without `Read` its reply is only what it was given.
+    /// Never a downgrade: this only ADDS requirements.
     pub fn additional_required_access(&self, db: &str) -> Vec<(Action, ResourcePath)> {
-        match self {
-            BatchOp::Insert(i) if i.on_conflict.is_some() => {
-                let Some(tref) = self.table_ref() else {
-                    return Vec::new();
-                };
-                vec![(
-                    Action::Read,
-                    ResourcePath::Table {
-                        db: db.to_string(),
-                        store: tref.repo.clone(),
-                        table: tref.table.clone(),
-                    },
-                )]
-            }
+        let reads = match self {
+            BatchOp::Insert(i) => i.on_conflict.is_some(),
+            BatchOp::Update(_) | BatchOp::Delete(_) => true,
+            _ => false,
+        };
+        match self.table_ref() {
+            Some(tref) if reads => vec![(
+                Action::Read,
+                ResourcePath::Table {
+                    db: db.to_string(),
+                    store: tref.repo.clone(),
+                    table: tref.table.clone(),
+                },
+            )],
             _ => Vec::new(),
         }
     }

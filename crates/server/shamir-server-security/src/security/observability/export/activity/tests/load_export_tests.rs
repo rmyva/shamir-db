@@ -12,10 +12,11 @@ use crate::byte_budget::ByteBudget;
 use crate::observability::{metrics_handler, AppState, LoadMetricsSnapshot, ObservabilityState};
 
 const DEADLINE: Duration = Duration::from_secs(120);
-const LOAD_SERIES: [(&str, &str); 7] = [
+const LOAD_SERIES: [(&str, &str); 8] = [
     ("shamir_connections_active", "gauge"),
     ("shamir_connections_limit", "gauge"),
     ("shamir_connections_rejected_total", "counter"),
+    ("shamir_connections_rejected_per_ip_total", "counter"),
     ("shamir_post_auth_rate_limit_rejected_total", "counter"),
     ("shamir_argon2_permits_capacity", "gauge"),
     ("shamir_argon2_permits_available", "gauge"),
@@ -80,6 +81,7 @@ async fn scrape_samples_only_bound_load_and_live_budget() {
                 connections_active: 2,
                 connections_limit: 5,
                 connections_rejected_total: u64::MAX,
+                connections_rejected_per_ip_total: 3,
                 post_auth_rejected_total: (1_u64 << 53) + 1,
                 argon2_permits_capacity: 7,
                 argon2_permits_available: 0,
@@ -100,7 +102,7 @@ async fn scrape_samples_only_bound_load_and_live_budget() {
         .await
         .expect("reserve response bytes by deadline");
     let body = scrape(&app).await;
-    let values = [2, 5, u64::MAX, (1_u64 << 53) + 1, 7, 0, 9];
+    let values = [2, 5, u64::MAX, 3, (1_u64 << 53) + 1, 7, 0, 9];
     for ((name, kind), value) in LOAD_SERIES.into_iter().zip(values) {
         assert_series(&body, name, kind, value);
     }

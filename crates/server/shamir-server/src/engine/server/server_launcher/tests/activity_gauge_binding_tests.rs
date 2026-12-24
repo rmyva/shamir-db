@@ -557,18 +557,19 @@ const CANCEL_PASSWORD: &[u8] = b"correct horse battery staple";
 async fn connect_cancel_client(addr: SocketAddr, trusted_pin: Option<[u8; 32]>) -> Client {
     tokio::time::timeout(
         CALL_TIMEOUT,
-        Box::pin(Client::connect(ConnectOptions {
-            addr,
-            server_name: "localhost".into(),
-            username: CANCEL_ADMIN.into(),
-            password: zeroize::Zeroizing::new(CANCEL_PASSWORD.to_vec()),
-            // Match the online-backup fixture's loopback TOFU policy on
-            // first connect; require the same server key on the second.
-            accept_new_host: trusted_pin.is_none(),
-            trusted_pin,
-            connect_timeout: Some(CALL_TIMEOUT),
-            handshake_timeout: Some(CALL_TIMEOUT),
-            request_timeout: Some(CALL_TIMEOUT),
+        Box::pin(Client::connect({
+            let mut new_options = ConnectOptions::new(
+                addr,
+                "localhost".into(),
+                CANCEL_ADMIN.into(),
+                zeroize::Zeroizing::new(CANCEL_PASSWORD.to_vec()),
+            );
+            new_options.accept_new_host = trusted_pin.is_none();
+            new_options.trusted_pin = trusted_pin;
+            new_options.connect_timeout = Some(CALL_TIMEOUT);
+            new_options.handshake_timeout = Some(CALL_TIMEOUT);
+            new_options.request_timeout = Some(CALL_TIMEOUT);
+            new_options
         })),
     )
     .await

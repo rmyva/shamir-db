@@ -32,8 +32,9 @@ fn reject_control_chars(field: &str, label: &str) -> Result<(), String> {
 }
 
 /// Validate every guest-controlled string that reaches the curl config file:
-/// method and each header name/value. Tab is allowed in header values.
+/// address, method and each header name/value. Tab is allowed in header values.
 pub(crate) fn validate_curl_request(req: &HttpRequest) -> Result<(), String> {
+    reject_control_chars(&req.url, "url")?;
     reject_control_chars(&req.method, "request method")?;
     for (name, value) in &req.headers {
         reject_control_chars(name, "header name")?;
@@ -91,7 +92,7 @@ impl CurlNetGateway {
 impl NetGateway for CurlNetGateway {
     async fn fetch(&self, req: HttpRequest) -> Result<HttpResponse, NetGatewayError> {
         // 0. Config-directive injection guard (RV-DB-C9444758): reject
-        //    CR/LF/controls in guest-controlled method/header strings BEFORE
+        //    CR/LF/controls in guest-controlled url/method/header strings BEFORE
         //    the SSRF guard, so no network/DNS is touched on rejection.
         validate_curl_request(&req).map_err(NetGatewayError::Transport)?;
 

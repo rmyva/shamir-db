@@ -486,7 +486,9 @@ fn compare_raw_to_qv(raw: &RawScalar<'_>, qv: &QueryValue) -> Option<Ordering> {
         // reversed since `cmp_i64_f64(i, f)` orders `i` vs `f`, but here the
         // float is the LHS.
         (RawScalar::F64(a), QueryValue::Int(b)) => cmp_i64_f64(*b, *a).map(Ordering::reverse),
-        (RawScalar::F32(a), QueryValue::Int(b)) => (*a as f64).partial_cmp(&(*b as f64)),
+        (RawScalar::F32(a), QueryValue::Int(b)) => {
+            cmp_i64_f64(*b, f64::from(*a)).map(Ordering::reverse)
+        }
 
         // Str vs Str — compare as bytes (UTF-8 is byte-ordered correctly for Ord)
         (RawScalar::Str(a), QueryValue::Str(b)) => Some((*a).cmp(b.as_bytes())),

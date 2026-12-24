@@ -1,6 +1,7 @@
 //! `execute_insert_tx(return_result = true)` must return the STORED rows,
 //! including fields stamped by schema defaults and transforms.
 
+use crate::write::insert::execute::ROW_DECODES;
 use crate::TableManager;
 use async_trait::async_trait;
 use shamir_engine_validator::validator::{
@@ -61,8 +62,8 @@ impl RecordValidator for StampedFieldsValidator {
     }
 }
 
-#[tokio::test]
-async fn insert_returning_returns_stamped_default_and_transform_fields() {
+/// A table whose `status` and `created_at` are stamped by schema rules.
+async fn stamped_table() -> TableManager {
     let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     let mut tbl = TableManager::create("t".into(), data, info).await.unwrap();
@@ -99,6 +100,12 @@ async fn insert_returning_returns_stamped_default_and_transform_fields() {
     })
     .await
     .unwrap();
+    tbl
+}
+
+#[tokio::test]
+async fn insert_returning_returns_stamped_default_and_transform_fields() {
+    let tbl = stamped_table().await;
 
     let op = {
         let interner = tbl.interner().get().await.unwrap();
@@ -136,4 +143,40 @@ async fn insert_returning_returns_stamped_default_and_transform_fields() {
         Some(QueryValue::Str("a".into())),
         "caller-supplied field must still be returned"
     );
+}
+
+/// An insert decodes each row once, with and without schema rules to stamp.
+#[tokio::test]
+async fn insert_decodes_each_row_once() {
+    let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let plain = TableManager::create("t".into(), data, info).await.unwrap();
+    plain
+        .interner()
+        .get()
+        .await
+        .unwrap()
+        .touch_ind("name")
+        .unwrap();
+
+    for tbl in [plain, stamped_table().await] {
+        let op = {
+            let interner = tbl.interner().get().await.unwrap();
+            let scope = TblScope { interner };
+            write::insert("t")
+                .row(write::doc().set("name", "a").unwrap())
+                .row(write::doc().set("name", "b").unwrap())
+                .row(write::doc().set("name", "c").unwrap())
+                .build(&scope)
+                .unwrap()
+        };
+        let mut tx = TxContext::new(TxId::new(1), 0, u64::MAX, IsolationLevel::Snapshot);
+        ROW_DECODES.with(|count| count.set(0));
+        let result = tbl
+            .execute_insert_tx(&op, &mut tx, true, None, &Actor::System, 0)
+            .await
+            .unwrap();
+        assert_eq!(result.affected, 3);
+        assert_eq!(ROW_DECODES.with(|count| count.get()), 3);
+    }
 }

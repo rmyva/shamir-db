@@ -3,6 +3,7 @@ use shamir_types::core::own_frame::on_heap;
 use std::sync::Arc;
 
 use crate::access::{Action, Actor, ResourceMeta, ResourcePath};
+use crate::shamir_db::system_store::DatabaseIdentity;
 use crate::{DbError, DbResult};
 use shamir_engine::function::{
     AdmissionPolicy, BatchContext, CreateFunctionOptions, FnAdapter, FnBatch, FnCtx, FunctionError,
@@ -12,7 +13,7 @@ use shamir_types::types::value::QueryValue;
 
 use super::super::super::{ArtifactKind, FunctionSource, ShamirDb};
 use super::super::db_gateway::InvokeFailure;
-use super::artifact::{fresh_artifact_id, ARTIFACT_ID_FIELD};
+use super::artifact::{fresh_artifact_id, ARTIFACT_ID_FIELD, HOME_DB_FIELD};
 use super::types::{optimize_name, FunctionState};
 #[cfg(test)]
 use crate::shamir_db::shamir_db::core::FunctionDdlHookPoint;
@@ -147,9 +148,25 @@ impl ShamirDb {
         opts: CreateFunctionOptions,
         actor: Actor,
     ) -> DbResult<()> {
+        self.create_function_written_for(name, source, opts, actor, None)
+            .await
+    }
+
+    /// [`Self::create_function_with_opts_as`] for a function written for the
+    /// database `home`: run as its owner, it runs nowhere else. A replacement
+    /// without `home` keeps the one the row has.
+    pub(in crate::shamir_db) async fn create_function_written_for(
+        &self,
+        name: &str,
+        source: FunctionSource<'_>,
+        opts: CreateFunctionOptions,
+        actor: Actor,
+        home: Option<DatabaseIdentity>,
+    ) -> DbResult<()> {
         self.authorize_access(&actor, &ResourcePath::FunctionNamespace, Action::Create)
             .await
             .map_err(|e| DbError::Function(e.to_string()))?;
+        self.authorize_function_folder_create(&actor, name).await?;
         // `secret_grants` names OS-seeded process environment variables
         // (`GlobalVars::seed_env`) — a resource class the creator has NO
         // defined rights over at all (there is no "which secrets can this
@@ -259,6 +276,9 @@ impl ShamirDb {
             super::super::super::KIND_FIELD.to_string(),
             ArtifactKind::Wasm.as_query_value(),
         );
+        if let Some(home) = home {
+            m.insert(HOME_DB_FIELD.to_string(), QueryValue::Str(home.to_string()));
+        }
         let mut record = shamir_types::types::value::QueryValue::Map(m);
         let artifact_id = fresh_artifact_id();
         if let QueryValue::Map(ref mut fields) = record {
@@ -283,6 +303,13 @@ impl ShamirDb {
             if let Some(existing) = existing_record {
                 self.authorize_function_replacement(&actor, name, &existing, opts.security)
                     .await?;
+                if home.is_none() {
+                    if let (QueryValue::Map(fields), Some(kept)) =
+                        (&mut record, existing.get(HOME_DB_FIELD))
+                    {
+                        fields.insert(HOME_DB_FIELD.to_string(), kept.clone());
+                    }
+                }
                 meta.inject_into(&mut record);
                 self.system_store
                     .save_function(name, &record, &ResourceMeta::from_record(&existing))
@@ -385,6 +412,7 @@ impl ShamirDb {
         self.authorize_access(&actor, &ResourcePath::FunctionNamespace, Action::Create)
             .await
             .map_err(|e| DbError::Function(e.to_string()))?;
+        self.authorize_function_folder_create(&actor, to).await?;
         let (_from_guard, _to_guard) = self.function_ddl_locks.lock_pair(from, to).await;
         self.rename_function_catalogue_first(from, to, &actor).await
     }

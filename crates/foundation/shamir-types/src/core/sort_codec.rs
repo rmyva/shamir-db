@@ -249,7 +249,9 @@ fn big_bound(bound: &[u8]) -> Option<Number> {
         return Some(n);
     }
     let text = bound.strip_prefix(&[TAG_STR])?.strip_suffix(&[0, 0])?;
-    let n: BigInt = std::str::from_utf8(text).ok()?.parse().ok()?;
+    let text = std::str::from_utf8(text).ok()?;
+    // `BigInt` skips `_`, which is no part of a number.
+    let n: BigInt = (!text.contains('_')).then(|| text.parse().ok())??;
     let saturated = if n.sign() == Sign::Minus {
         i128::MIN
     } else {

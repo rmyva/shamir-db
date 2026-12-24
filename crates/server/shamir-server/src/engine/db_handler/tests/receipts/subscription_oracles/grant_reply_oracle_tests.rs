@@ -7,6 +7,7 @@
 
 use shamir_db::access::Actor;
 
+use shamir_query_types::batch::ExecPolicy;
 use shamir_query_types::batch::{
     BatchOp, BatchRequest, BatchResponse, EdgeKind, InternerDelta, TransactionInfo,
 };
@@ -210,6 +211,7 @@ async fn projected_reply_decodes_to_its_full_extent_with_checked_slots() {
             db_name: "test_db",
             batch: &batch,
             actor: Actor::System,
+            policy: ExecPolicy::EMBEDDED,
             liveness: None,
         },
         &mut response,

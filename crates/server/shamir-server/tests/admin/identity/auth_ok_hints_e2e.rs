@@ -13,16 +13,19 @@ use zeroize::Zeroizing;
 const PASSWORD: &[u8] = b"auth-ok-hints-e2e-password";
 
 fn client_options(addr: std::net::SocketAddr, pin: Option<[u8; 32]>) -> ConnectOptions {
-    ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: "admin".into(),
-        password: Zeroizing::new(PASSWORD.to_vec()),
-        accept_new_host: pin.is_none(),
-        trusted_pin: pin,
-        connect_timeout: Some(Duration::from_secs(5)),
-        handshake_timeout: Some(Duration::from_secs(30)),
-        request_timeout: Some(Duration::from_secs(10)),
+    {
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            "admin".into(),
+            Zeroizing::new(PASSWORD.to_vec()),
+        );
+        new_options.accept_new_host = pin.is_none();
+        new_options.trusted_pin = pin;
+        new_options.connect_timeout = Some(Duration::from_secs(5));
+        new_options.handshake_timeout = Some(Duration::from_secs(30));
+        new_options.request_timeout = Some(Duration::from_secs(10));
+        new_options
     }
 }
 

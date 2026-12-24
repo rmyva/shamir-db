@@ -3,8 +3,7 @@
 //! Executes a BatchPlan stage by stage, passing results between
 //! dependent queries via FilterContext::resolved_refs.
 
-mod arms_read;
-mod arms_write;
+mod arms;
 mod fk_isolation;
 mod helpers;
 mod nested;

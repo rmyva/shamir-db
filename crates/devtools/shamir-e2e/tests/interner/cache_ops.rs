@@ -95,16 +95,15 @@ where
     let handle = launcher.launch().await.expect("launcher boot");
     let addr = handle.first_tls_exporter_addr().expect("bound");
 
-    let client = Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: "admin".into(),
-        password: Zeroizing::new(password),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            "admin".into(),
+            Zeroizing::new(password),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect");
@@ -148,26 +147,22 @@ async fn rv_client_2d0142dd_denied_tofu_rejects_unpinned_connect() {
     };
     let handle = launcher.launch().await.expect("launcher boot");
     let addr = handle.first_tls_exporter_addr().expect("bound");
-    let options = ConnectOptions {
+    let options = ConnectOptions::new(
         addr,
-        server_name: "localhost".into(),
-        username: "admin".into(),
-        password: Zeroizing::new(password),
-        accept_new_host: false,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
-    };
+        "localhost".into(),
+        "admin".into(),
+        Zeroizing::new(password),
+    );
     let Err(shamir_client::ClientError::UnknownServer { presented_pin }) =
         Client::connect(options.clone()).await
     else {
         panic!("an unpinned connect without accept_new_host must be rejected");
     };
     // The presented pin is the one to retry with.
-    let client = Client::connect(ConnectOptions {
-        trusted_pin: Some(presented_pin),
-        ..options
+    let client = Client::connect({
+        let mut new_options = options;
+        new_options.trusted_pin = Some(presented_pin);
+        new_options
     })
     .await
     .expect("the presented pin is accepted");

@@ -39,6 +39,8 @@ DbResponse.variant.ChangePasswordChallenge.field.server_nonce_cp	with
 DbResponse.variant.UserCreated.field.user_id	with
 DdlOpStatus.field.op_id	with
 DropIndexOp.field.request_id	with
+DurabilityOverride.field.changelog_retention_max_age_secs	with
+DurabilityOverride.field.changelog_retention_max_bytes	with
 DurabilityOverride.field.wal_retention_max_bytes	with
 Filter	manual_deserialize
 Filter	manual_serialize

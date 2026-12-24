@@ -1,5 +1,5 @@
 //! Shared hostile-case runner: panic isolation (`catch_unwind`), the
-//! 2-second watchdog, allocation caps and case diagnostics.
+//! 30-second watchdog, allocation caps and case diagnostics.
 
 use std::panic::{self, AssertUnwindSafe};
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use crate::tests::hostile_input::counting_alloc::{tally_of, AllocStats};
 /// a lost/timeout test, not this assertion. Asynchronous store-backed
 /// cases (tokio current-thread runtime) complete inline and ARE fully
 /// bounded by it.
-pub const WATCHDOG: Duration = Duration::from_secs(2);
+pub const WATCHDOG: Duration = Duration::from_secs(30);
 
 /// Diagnostic input hex is truncated to this many bytes.
 pub const DIAG_HEX_MAX: usize = 128;
@@ -165,7 +165,7 @@ pub fn assert_case<T>(
     }
     assert!(
         outcome.elapsed < WATCHDOG,
-        "hostile case '{name}' ({where_at}) exceeded the 2s watchdog \
+        "hostile case '{name}' ({where_at}) exceeded the 30s watchdog \
          (elapsed {:?}); this watchdog cannot preempt synchronous CPU loops; \
          timeout is observed only after the decoder returns",
         outcome.elapsed

@@ -211,17 +211,15 @@ async fn fetch_online(args: &AccessTreeArgs, addr: &str) -> anyhow::Result<Query
         .parse()
         .with_context(|| format!("invalid --connect address '{addr}'"))?;
 
-    let client = Client::connect(ConnectOptions {
-        addr: sockaddr,
-        server_name: args.server_name.clone(),
-        username: user.to_string(),
-        password: Zeroizing::new(password.into_bytes()),
-        accept_new_host: true,
-        trusted_pin: None,
-        // Interactive admin CLI — keep the prior unbounded-wait behaviour.
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Client::connect({
+        let mut new_options = ConnectOptions::new(
+            sockaddr,
+            args.server_name.clone(),
+            user.to_string(),
+            Zeroizing::new(password.into_bytes()),
+        );
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .map_err(|e| anyhow!("connect/authenticate: {e}"))?;

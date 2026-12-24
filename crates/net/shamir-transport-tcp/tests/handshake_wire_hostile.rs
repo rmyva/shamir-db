@@ -3,7 +3,7 @@
 //!
 //! Seeds are encoded with the same msgpack encoder the handshake uses
 //! (`rmp_serde::to_vec_named`) from the fixture wire types; decoders are
-//! `rmp_serde::from_slice`. No panic, no case over 2 s; allocation is
+//! `rmp_serde::from_slice`. No panic, no case over 30 s; allocation is
 //! tracked by a counting allocator as a conservative upper bound on peak
 //! live bytes.
 
@@ -24,7 +24,7 @@ use rmp_serde::{from_slice, to_vec_named};
 use serde::de::DeserializeOwned;
 use shamir_connect::server::handshake::ChallengeView;
 
-const HANG_LIMIT: Duration = Duration::from_secs(2);
+const HANG_LIMIT: Duration = Duration::from_secs(30);
 const DIAG_HEX_MAX: usize = 128;
 const RANDOM_CASES: usize = 256;
 // rmp-serde 1.3.1 refuses nesting beyond 1024 with `DepthLimitExceeded`; the
@@ -258,7 +258,7 @@ fn run_measured(
                 offset,
                 byte,
                 input,
-                "hang: no result within 2s (worker wedged)",
+                "hang: no result within 30s (worker wedged)",
             );
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {

@@ -168,16 +168,18 @@ pub async fn connect(
     password: &Zeroizing<Vec<u8>>,
     label: &str,
 ) -> Client {
-    let connect = Box::pin(Client::connect(ConnectOptions {
-        addr,
-        server_name: "localhost".into(),
-        username: ADMIN_USER.into(),
-        password: Zeroizing::new(password.to_vec()),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: Some(REQUEST_TIMEOUT),
-        handshake_timeout: Some(REQUEST_TIMEOUT),
-        request_timeout: Some(REQUEST_TIMEOUT),
+    let connect = Box::pin(Client::connect({
+        let mut new_options = ConnectOptions::new(
+            addr,
+            "localhost".into(),
+            ADMIN_USER.into(),
+            Zeroizing::new(password.to_vec()),
+        );
+        new_options.accept_new_host = true;
+        new_options.connect_timeout = Some(REQUEST_TIMEOUT);
+        new_options.handshake_timeout = Some(REQUEST_TIMEOUT);
+        new_options.request_timeout = Some(REQUEST_TIMEOUT);
+        new_options
     }));
     match tokio::time::timeout(REQUEST_TIMEOUT, connect).await {
         Ok(Ok(client)) => client,

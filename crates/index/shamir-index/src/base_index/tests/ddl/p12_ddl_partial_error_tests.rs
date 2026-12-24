@@ -18,6 +18,7 @@ use crate::base_index::index_manager::IndexManager;
 use crate::base_index::index_record_key::IndexRecordKey;
 use crate::base_index::sorted_index_definition::SortedIndexDefinition;
 use crate::base_index::sorted_index_manager::SortedIndexManager;
+use crate::durable_family::{self, FAMILY_SORTED_RENAME};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -414,4 +415,41 @@ async fn p12_drop_index_sweep_failure_enriched() {
         msg.contains("TableManager::verify"),
         "error should suggest verify, got: {msg}"
     );
+}
+
+/// The definition cannot be saved while an interrupted RENAME is finished at
+/// open. The open fails and keeps the tombstone; the next one finishes the
+/// rename with every entry in place.
+#[tokio::test]
+async fn a_sorted_rename_that_cannot_be_saved_at_open_is_finished_later() {
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let (old_id, new_id, field) = (71_u64, 72_u64, 7_u64);
+    let seeded = SortedIndexManager::new(Arc::clone(&store)).await.unwrap();
+    seeded
+        .register(SortedIndexDefinition::new(old_id, vec![field]))
+        .await
+        .unwrap();
+    let mut row = new_map();
+    row.insert(InternerKey::new(field), InnerValue::Int(5));
+    seeded
+        .on_record_created(&RecordId::new(), &InnerValue::Map(row), 1)
+        .await
+        .unwrap();
+    drop(seeded);
+    let tombstone = durable_family::seal(FAMILY_SORTED_RENAME, &vec![(old_id, new_id)]).unwrap();
+    store
+        .set(RecordId::system("sidx_ren").to_bytes().into(), tombstone)
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultyStore::new(Arc::clone(&store)));
+    faulty.fail_set_on_nth.store(1, Ordering::SeqCst);
+    assert!(SortedIndexManager::new(faulty as Arc<dyn Store>)
+        .await
+        .is_err());
+
+    let reopened = SortedIndexManager::new(Arc::clone(&store)).await.unwrap();
+    assert!(reopened.find_by_name_interned(old_id).is_none());
+    assert!(reopened.find_by_name_interned(new_id).is_some());
+    assert_eq!(reopened.entry_count(new_id).await.unwrap(), 1);
 }

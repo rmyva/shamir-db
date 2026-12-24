@@ -346,7 +346,7 @@ pub(in crate::query::batch) async fn execute_transactional_impl(
                     //     metadata exactly as before (no behaviour change on
                     //     that path: an aborted or `indeterminate` outcome is
                     //     still a `Some(info)` on an `Ok` response);
-                    //   * a `for_each` iteration (`arms_read.rs`) inspects
+                    //   * a `for_each` iteration (`arms/read.rs`) inspects
                     //     `info.status` and turns a non-committed outcome into
                     //     an iteration failure.
                     // `into_transaction_info` is what classifies the error

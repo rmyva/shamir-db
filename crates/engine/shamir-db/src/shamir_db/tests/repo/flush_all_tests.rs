@@ -1,6 +1,7 @@
 //! Tests for ShamirDb::flush_all — draining repo MemBuffers on graceful
 //! shutdown so buffered commits survive a drop-and-reopen cycle.
 
+use crate::wait_released::wait_released;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write;
@@ -17,20 +18,13 @@ use crate::shamir_db::dict_scope::field_scope;
 use crate::shamir_db::SystemStoreConfig;
 use crate::ShamirDb;
 
-/// Re-open the system store, retrying briefly while the previous session's
-/// store still holds the redb file lock (the MemBuffer-wrapped store releases
-/// the lock a few ms after the owning `ShamirDb` is dropped).
+/// Reopens once the dropped instance has released its stores.
 #[cfg(feature = "fjall")]
 async fn reinit_with_retry(sys_path: std::path::PathBuf) -> ShamirDb {
-    for _ in 0..100 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone())).await {
-            Ok(shamir) => return shamir,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-        }
-    }
+    wait_released(&sys_path).await;
     ShamirDb::init(SystemStoreConfig::Fjall(sys_path))
         .await
-        .expect("system store still locked after retries")
+        .expect("reopen the system store")
 }
 
 /// A buffered commit (autocommit / execute) in a redb+MemBuffer repo is NOT

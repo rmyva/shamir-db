@@ -4,7 +4,7 @@
 //! both the engine layer (which consumes a Filter to scan a table) and
 //! the query layer (which compiles, plans, executes) share. Logic —
 //! `compile_filter`, `eval`, `exec`, `BatchPlanner`, `executor`,
-//! `parser`, `SessionPermissions::check_batch` — lives in
+//! `parser` — lives in
 //! `shamir-engine` (today; potentially a future `shamir-query` crate).
 //!
 //! # Why a separate crate
@@ -25,7 +25,6 @@
 //! * `read::exec`, `read::parser` — execution / parsing logic.
 //! * `batch::executor`, `batch::planner`, `batch::reference` — batch
 //!   planning + execution logic.
-//! * `auth::session::SessionPermissions::check_batch` — permission logic.
 //! * `common::filter_from_value` — QueryValue → Filter parser.
 //! * Note: `batch::planner` and `batch::reference` were lifted in here
 //!   from `shamir-engine` once it became clear they only consume DTOs.

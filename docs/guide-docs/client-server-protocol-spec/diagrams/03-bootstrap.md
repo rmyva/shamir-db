@@ -14,7 +14,7 @@ sequenceDiagram
     Note over S: First start, __system__/users пуст,<br/>bootstrap_token_hash IS NULL,<br/>superuser_ever_existed == false
 
     rect rgb(255, 240, 220)
-    Note over S: Generate:<br/>bootstrap_token = random(32) с prefix "shbst1_"<br/>SHA256(token) → bootstrap_token_hash<br/>expires_at_ns = now_ns + bootstrap_token_ttl<br/>(default 1h, configurable 5min..24h)<br/>+ atomic store в server_meta
+    Note over S: Generate:<br/>bootstrap_token = random(32) с prefix "shbst1_"<br/>SHA256(token) → bootstrap_token_hash<br/>expires_at_ns = now_ns + 24h (постоянный срок)<br/>+ atomic store в server_meta
     end
 
     S->>TTY: Output token + SERVER_PUB_FINGERPRINT
@@ -72,12 +72,12 @@ sequenceDiagram
 | `addr` не loopback AND profile=plain | Plain TCP loopback не поддерживает bootstrap |
 | Username collision | Operator должен сначала удалить collision |
 | `kdf_params != server_defaults` | Защита от malicious client |
-| Token expired | TTL configurable 5min..24h |
+| Token expired | TTL 24h, не настраивается |
 | Token already used (CAS fail) | Single-use enforced atomically |
 | Pin mismatch | Plain password НЕ покидает client |
 
 ## Recovery procedures
 
 - **Lost admin password:** другой superuser или ключ входа; иначе офлайн `recover-superuser` от root / повышенного Administrator: новый одноразовый токен для одной учётной записи superuser (IMPLEMENTATION_GUIDE §5.6). Запущенный сервер нового токена не выпускает.
-- **Token leak via logs:** TTL 1h спасает; alert на bootstrap_used event если source unexpected
+- **Token leak via logs:** TTL 24h ограничивает; alert на bootstrap_used event если source unexpected
 - **Token file orphan:** server cleanup при startup (audit `bootstrap_token_file_orphan_cleaned`)

@@ -1,3 +1,4 @@
+use crate::wait_released::wait_released;
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,23 +25,14 @@ use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 const BUDGET: Duration = Duration::from_secs(120);
 
 async fn reopen(path: &Path) -> Result<ShamirDb, DbError> {
-    tokio::time::timeout(BUDGET, async {
-        loop {
-            match Box::pin(ShamirDb::init(SystemStoreConfig::Fjall(
-                path.join("system"),
-            )))
-            .await
-            {
-                // FjallRepo::new erases the original variant into Storage(String).
-                Err(DbError::Storage(detail)) if detail == "FjallError: Locked" => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                result => return result,
-            }
-        }
-    })
+    let system = path.join("system");
+    wait_released(&system).await;
+    tokio::time::timeout(
+        BUDGET,
+        Box::pin(ShamirDb::init(SystemStoreConfig::Fjall(system))),
+    )
     .await
-    .expect("reopen exceeded its lock-retry budget")
+    .expect("reopen timed out")
 }
 
 async fn close(db: ShamirDb) {

@@ -9,8 +9,13 @@ pub mod request_decode;
 
 pub use numeric_root::{check_numeric_root, RootRefusal};
 pub use reply::encode::{encode_reply, ReplyEncodeError};
-pub use reply::{decode_db_response, ReplyDecodeError};
-pub use request_decode::{decode_db_request, RequestDecodeError};
+pub use reply::{
+    decode_db_response, decode_future_fault, encode_future_fault, unknown_fault_label,
+    unknown_fault_number, FutureFault, ReplyDecodeError,
+};
+pub use request_decode::{
+    check_batch_request_body, decode_db_request, peek_query_version, RequestDecodeError,
+};
 
 #[cfg(test)]
 mod tests;

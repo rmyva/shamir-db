@@ -93,3 +93,29 @@ fn crafted_truncated_or_over_counted_record_arrays_fail_decode() {
         );
     }
 }
+
+/// The error replies of a newer server stay errors of a refused request.
+#[test]
+fn replies_from_the_future_keep_their_code() {
+    let vectors = include_str!(
+        "../../../../../../../docs/guide-docs/client-server-protocol-spec/future-replies.txt"
+    );
+    for line in vectors.lines().filter(|line| !line.starts_with('#')) {
+        let columns: Vec<&str> = line.split('\t').collect();
+        let [name, hex, code] = columns[..] else {
+            panic!("three columns: {line}");
+        };
+        let body: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+            .collect();
+        let error = crate::client::api::codec::decode_reply_of_any_version(&body)
+            .and_then(crate::visibility::map_response)
+            .expect_err(name);
+        assert!(!error.is_retryable(), "{name}");
+        assert!(
+            matches!(&error, ClientError::Db { code: actual, .. } if actual == code),
+            "{name}: {error:?}"
+        );
+    }
+}

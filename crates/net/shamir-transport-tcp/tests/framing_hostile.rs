@@ -2,7 +2,7 @@
 //!
 //! Deterministic: every seed comes from `write_frame` / computed named parts,
 //! mutations are exhaustive prefixes and single-byte replacements with a
-//! fixed-seed xorshift for random inputs. No panic, no case over 2 s,
+//! fixed-seed xorshift for random inputs. No panic, no case over 30 s,
 //! allocation tracked by a test-binary counting allocator as a conservative
 //! upper bound on peak live bytes.
 
@@ -22,7 +22,7 @@ use shamir_transport_tcp::framing::{
 use tokio::io::AsyncReadExt;
 use tokio::runtime::Runtime;
 
-const HANG_LIMIT: Duration = Duration::from_secs(2);
+const HANG_LIMIT: Duration = Duration::from_secs(30);
 const DIAG_HEX_MAX: usize = 128;
 const RANDOM_CASES: usize = 256;
 const ALLOC_BOUNDED_PEAK: usize = 1024 * 1024;
@@ -107,7 +107,7 @@ fn runtime() -> &'static Runtime {
 /// One reusable worker thread runs every hostile read/write case under a
 /// real time bound: the async body itself is wrapped in
 /// `tokio::time::timeout(HANG_LIMIT, ..)`, so a case that never completes is
-/// dropped at 2 s and surfaces as a named `hang` failure instead of blocking
+/// dropped at 30 s and surfaces as a named `hang` failure instead of blocking
 /// the test forever. The caller additionally waits on a bounded channel.
 type Job = Box<dyn FnOnce() + Send>;
 

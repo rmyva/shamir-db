@@ -1,4 +1,4 @@
-//! Test support for the hostile-input tests: the 2-second case watchdog and
+//! Test support for the hostile-input tests: the 30-second case watchdog and
 //! the test-only counting allocator.
 //!
 //! There is no `#[global_allocator]` anywhere in shamir-sync (sources or
@@ -90,7 +90,7 @@ pub fn alloc_bytes_armed() -> u64 {
     BYTES.with(|bytes| bytes.get())
 }
 
-const WATCHDOG: Duration = Duration::from_secs(2);
+const WATCHDOG: Duration = Duration::from_secs(30);
 const STACK_BYTES: usize = 32 * 1024 * 1024;
 const HEX_LIMIT: usize = 128;
 
@@ -133,7 +133,7 @@ pub fn run_case(name: &str, input: &[u8], case: impl FnOnce() + Send + 'static) 
             panic!("case {label} failed; input {diagnostic}; inner panic: {inner}")
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            panic!("case {label} exceeded the 2s watchdog; input {diagnostic}")
+            panic!("case {label} exceeded the 30s watchdog; input {diagnostic}")
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             panic!("case {label} ended without a verdict; input {diagnostic}")

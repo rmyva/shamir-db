@@ -628,7 +628,8 @@ async fn binding_pending_durable_barrier_survives_failed_flush_until_retry() {
 
 /// S5c-X round 2 (C11, corrupted-profile leg): a `replication_profiles` row
 /// whose `streams` field is not decodable (a plain string) refuses any NEW
-/// subscription referencing it (`seed_wrong_scope`), and corrupting the
+/// subscription referencing it (`seed_storage_failure`: a damaged catalogue,
+/// not a wrong scope), and corrupting the
 /// profile of an EXISTING bound+quarantined subscription does NOT unblock
 /// its destination — coverage is binding-based, never profile-resolution
 /// based.
@@ -683,7 +684,8 @@ async fn binding_corrupted_profile_stream_refuses_creation_and_never_unblocks() 
         .execute("testdb", &b.try_build().unwrap())
         .await
         .unwrap_err();
-    assert_eq!(err.code(), Some("seed_wrong_scope"), "{err}");
+    assert_eq!(err.code(), Some("seed_storage_failure"), "{err}");
+    assert!(subscription_row_opt(&shamir, "sub").await.is_none());
 
     // (b) An existing bound+quarantined subscription keeps its destination
     // refused even when its profile row becomes corrupted.

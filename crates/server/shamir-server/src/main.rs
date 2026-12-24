@@ -154,6 +154,17 @@ fn run_main() -> anyhow::Result<u8> {
         );
     }
 
+    if matches!(cli.command.as_ref(), Some(Subcmd::Check)) {
+        let config = Config::from_file(&cli.config)?;
+        config.check_for_start()?;
+        println!("{config:#?}");
+        println!(
+            "config ok. SIGHUP re-reads logging.level and reopens logging.file; \
+             every other key needs a restart"
+        );
+        return Ok(0);
+    }
+
     if let Some(Subcmd::FormatMigrate(args)) = cli.command.as_ref() {
         let mut config = Config::from_file(&cli.config)?;
         config.validate()?;
@@ -182,7 +193,7 @@ fn run_main() -> anyhow::Result<u8> {
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(shamir_server::config::worker_threads()?)
         .enable_all()
         .build()?;
     // A panic unwinding out of the polled drain must NOT unwind past the
@@ -396,6 +407,7 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
             | Subcmd::Doctor { .. }
             | Subcmd::FormatMigrate(_)
             | Subcmd::BackupVerify { .. }
+            | Subcmd::Check
             | Subcmd::Shell,
         ) => true,
         Some(Subcmd::Run { .. }) | None => false,
@@ -687,6 +699,9 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
             };
             on_heap(|| shamir_server::doctor::run(&config, &args)).await?;
             return Ok((0, false));
+        }
+        Some(Subcmd::Check) => {
+            anyhow::bail!("check dispatch must occur before logging initialization")
         }
         Some(Subcmd::FormatMigrate(_)) => {
             anyhow::bail!("format-migrate dispatch must occur before logging initialization")

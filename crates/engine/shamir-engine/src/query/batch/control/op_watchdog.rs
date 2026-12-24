@@ -12,8 +12,7 @@
 //! otherwise affects the op's execution. It runs on its own OS thread
 //! (`std::thread::spawn`, not `tokio::spawn`) to avoid the stack-overflow
 //! hazards that in-process techniques (`tokio::select!` / `tokio::spawn`)
-//! demonstrated in the #1085 investigation (see `execution_deadline.rs` for the
-//! full analysis).
+//! demonstrated in the #1085 investigation (see `execution_deadline.rs`).
 //!
 //! # Design overview
 //!

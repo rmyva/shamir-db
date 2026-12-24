@@ -82,6 +82,20 @@ pub(crate) fn durability_to_record(over: &DurabilityOverride) -> QueryValue {
             QueryValue::Str(replication_serve_to_str(serve).to_string()),
         );
     }
+    for (name, limit) in [
+        (
+            "changelog_retention_max_age_secs",
+            over.changelog_retention_max_age_secs,
+        ),
+        (
+            "changelog_retention_max_bytes",
+            over.changelog_retention_max_bytes,
+        ),
+    ] {
+        if let Some(limit) = limit {
+            m.insert(name.to_string(), QueryValue::from(limit.get()));
+        }
+    }
     QueryValue::Map(m)
 }
 
@@ -110,13 +124,13 @@ pub(crate) fn durability_from_record(
                 over.wal_commit = Some(wal_commit_tier_from_str(str_field(key, v)?)?);
             }
             "wal_retention_max_bytes" => {
-                let raw = u64_field(key, v)?;
-                over.wal_retention_max_bytes = Some(NonZeroU64::new(raw).ok_or_else(|| {
-                    DbError::Validation(format!(
-                        "repository record field 'durability.{}' must be non-zero",
-                        key
-                    ))
-                })?);
+                over.wal_retention_max_bytes = Some(nonzero_field(key, v)?);
+            }
+            "changelog_retention_max_age_secs" => {
+                over.changelog_retention_max_age_secs = Some(nonzero_field(key, v)?);
+            }
+            "changelog_retention_max_bytes" => {
+                over.changelog_retention_max_bytes = Some(nonzero_field(key, v)?);
             }
             "on_wal_retention_exceeded" => {
                 over.on_wal_retention_exceeded =
@@ -151,6 +165,12 @@ pub(crate) fn merge_override(
             .on_wal_retention_exceeded
             .or(base.on_wal_retention_exceeded),
         replication_serve: patch.replication_serve.or(base.replication_serve),
+        changelog_retention_max_age_secs: patch
+            .changelog_retention_max_age_secs
+            .or(base.changelog_retention_max_age_secs),
+        changelog_retention_max_bytes: patch
+            .changelog_retention_max_bytes
+            .or(base.changelog_retention_max_bytes),
     }
 }
 
@@ -161,6 +181,15 @@ fn str_field<'a>(key: &str, v: &'a QueryValue) -> Result<&'a str, DbError> {
         DbError::Validation(format!(
             "repository record field 'durability.{}' must be a string, got {:?}",
             key, v
+        ))
+    })
+}
+
+fn nonzero_field(key: &str, v: &QueryValue) -> Result<NonZeroU64, DbError> {
+    NonZeroU64::new(u64_field(key, v)?).ok_or_else(|| {
+        DbError::Validation(format!(
+            "repository record field 'durability.{}' must be non-zero",
+            key
         ))
     })
 }

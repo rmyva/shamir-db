@@ -16,6 +16,7 @@ use shamir_query_types::write::DVal;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_types::access::Actor;
 use shamir_types::types::common::new_map;
+use tokio::sync::Notify;
 
 use crate::db_instance::db_instance::DbInstance;
 use crate::query::batch::executor_traits::FunctionInvoker;
@@ -279,6 +280,27 @@ fn test_multiple_registrations() {
     );
 }
 
+/// A call that returns once the test releases it.
+#[derive(Clone)]
+struct GatedFunctionInvoker {
+    release: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl FunctionInvoker for GatedFunctionInvoker {
+    async fn invoke_call(
+        &self,
+        op: &CallOp,
+        actor: &Actor,
+        inputs: &CallInputs<'_>,
+    ) -> Result<QueryResult, BatchError> {
+        self.release.notified().await;
+        SlowFunctionInvoker::new(Duration::ZERO)
+            .invoke_call(op, actor, inputs)
+            .await
+    }
+}
+
 // ============================================================================
 // Behavioral tests (round 2 additions)
 // ============================================================================
@@ -286,8 +308,7 @@ fn test_multiple_registrations() {
 /// Core test: verify watchdog warning fires WHILE a slow op is still running.
 ///
 /// This test drives a batch through the real `execute_batch` path with a
-/// deliberately slow function call (2.5s, well over the 1s threshold).
-/// The watchdog's warning must appear BEFORE the op completes.
+/// function call that stays open until the watchdog has warned about it.
 #[tokio::test]
 async fn watchdog_warns_while_slow_op_still_running() {
     let resolver = setup_resolver().await;
@@ -302,8 +323,10 @@ async fn watchdog_warns_while_slow_op_still_running() {
     log_sink.clear();
 
     // Create a batch with a single slow function call.
-    // Use 2.5s delay: > 1s threshold, < 180s nextest kill.
-    let invoker = SlowFunctionInvoker::new(Duration::from_millis(2500));
+    let release = Arc::new(Notify::new());
+    let invoker = GatedFunctionInvoker {
+        release: Arc::clone(&release),
+    };
 
     let mut queries = new_map();
     queries.insert(
@@ -338,7 +361,7 @@ async fn watchdog_warns_while_slow_op_still_running() {
     };
 
     // Spawn a task that will signal when the op completes.
-    let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+    let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel();
     let resolver = Arc::new(resolver);
     let invoker = Arc::new(invoker);
 
@@ -355,11 +378,14 @@ async fn watchdog_warns_while_slow_op_still_running() {
         let _ = completion_tx.send(result);
     });
 
-    // Wait for the watchdog to fire (it polls every 1s, threshold is 1s).
-    // After 1.2s, the watchdog should have warned.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // The op is held open until the warning appears; the bound only ends a
+    // watchdog that never fires.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !log_sink.contains("still running") && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
-    // Assert: the warning must have appeared by now, BEFORE the op completes.
+    // The warning is there while the op is still running.
     assert!(
         log_sink.contains("batch op"),
         "Watchdog warning should appear before slow op completes. Logs: {:?}",
@@ -371,10 +397,14 @@ async fn watchdog_warns_while_slow_op_still_running() {
         log_sink.logs.lock().unwrap()
     );
 
-    // Wait for the op to actually complete (it takes 2.5s total).
+    assert!(
+        completion_rx.try_recv().is_err(),
+        "the op must still be open"
+    );
+    release.notify_one();
     let result = tokio::time::timeout(Duration::from_secs(5), completion_rx)
         .await
-        .expect("Slow op should complete within 5s")
+        .expect("Released op should complete within 5s")
         .expect("Batch execution should succeed");
 
     // Verify the batch actually succeeded.
@@ -592,7 +622,13 @@ fn watchdog_log_emitted_outside_iter_sync_lock_scope() {
     // warn threshold so the watchdog thread scans and warns about it.
     let guard = register_op_watchdog("lock_scope_probe");
 
-    std::thread::sleep(Duration::from_millis(1500));
+    // The bound only ends a watchdog that never fires.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !observed_any.load(std::sync::atomic::Ordering::SeqCst)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     assert!(
         observed_any.load(std::sync::atomic::Ordering::SeqCst),

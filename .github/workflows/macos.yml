@@ -47,11 +47,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
       - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b  # v2.89.0
         with:
           tool: nextest@0.9.137
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
       - uses: ./.github/actions/enable-sccache
       - name: ${{ matrix.name }}
+        env:
+          SHAMIR_REQUIRE_WASM_TOOLCHAIN: '1'
         shell: bash
         run: ${{ matrix.run }}

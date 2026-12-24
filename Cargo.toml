@@ -28,14 +28,6 @@ resolver = "2"
 exclude = ["crates/client/shamir-client-ts", "tools/rust-guard"]
 
 [workspace.dependencies]
-# Published on crates.io (https://crates.io/crates/captrack, repo
-# https://github.com/PHPCraftdream/captrack). Pinned exact (`=0.1.1`) rather
-# than a caret range so (a) the supply-chain cooldown's lockfile-baseline stays
-# stable, and (b) `cargo deny` / downstream consumers cannot silently pick up a
-# future 0.1.x/0.2 that hasn't been reviewed here. Was a non-reproducible
-# workstation-local captrack path dependency (audit C1). 0.1.1 fixes RUSTSEC-2026-0205
-# (scc 2.2->3.8 migration) — see captrack's own CHANGELOG.
-captrack = { version = "=0.1.1", features = ["telemetry"] }
 # Published on crates.io (https://crates.io/crates/bench-scale-tool, repo
 # https://github.com/PHPCraftdream/bench-scale-tool). Was a non-reproducible
 # workstation-local bench-scale-tool path dependency — broke every CI runner, which

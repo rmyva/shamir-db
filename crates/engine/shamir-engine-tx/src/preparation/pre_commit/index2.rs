@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
 use shamir_storage::error::DbError;
-use shamir_storage::types::{KvOp, RecordKey};
+use shamir_storage::types::KvOp;
 use shamir_tx::{IndexWriteOp, TxContext};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
+use super::prelock::changed_rows::ChangedRows;
 use crate::index2::kind::IndexKind;
+use crate::table::TableManager;
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::TxError;
 
@@ -58,29 +60,22 @@ impl RederivePreTxReadFailHook {
     }
 }
 
-/// Read the pre-tx value of a staged record's key from `data_store`, used by
-/// `rederive_index2_ops_post_stage` to distinguish insert vs. update/delete.
-/// Returns `Ok(None)` for `DbError::NotFound` (the proven "no pre-tx row"
-/// semantics — see that function's doc), `Ok(Some(bytes))` on a hit, and
-/// propagates every other error (F-73: a transient storage error here must
-/// abort the tx, not silently skip the record).
+/// The current committed value of a staged row, `None` when there is no such
+/// row. A read error must abort the commit, not skip the row (F-73).
+///
+/// Reads through the version log: the table's `data_store` holds no rows once
+/// versions are kept, and would turn every update into an insert.
 pub(super) async fn read_pre_tx_bytes(
-    data_store: &Arc<dyn shamir_storage::types::Store>,
-    #[cfg_attr(not(test), allow(unused_variables))] table_token: u64,
-    #[cfg_attr(not(test), allow(unused_variables))] rid: RecordId,
-    key: &RecordKey,
+    table: &TableManager,
+    rid: RecordId,
 ) -> Result<Option<bytes::Bytes>, DbError> {
     #[cfg(any(test, feature = "test-util"))]
     if let Some(hook) = TEST_REDERIVE_PRE_TX_READ_FAILURE.get() {
-        if let Some(err) = hook.take_injected(table_token, rid) {
+        if let Some(err) = hook.take_injected(table.table_token(), rid) {
             return Err(err);
         }
     }
-    match data_store.get(key.clone()).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(DbError::NotFound(_)) => Ok(None),
-        Err(e) => Err(e),
-    }
+    table.read_one_tx_bytes(rid, None).await
 }
 
 /// F-50 (#869, spike) — Phase 2.7 worker: re-derive index2 posting ops for
@@ -91,7 +86,7 @@ pub(super) async fn read_pre_tx_bytes(
 /// the crash-safety ordering constraints.
 ///
 /// cancel-safe: YES — appends to `tx.index_write_set` only (in-memory, tx-
-/// scoped; dropped by RAII on abort). The `data_store.get` reads are
+/// scoped; dropped by RAII on abort). The row reads are
 /// read-only. No durable mutation happens here, so cancellation before Phase
 /// 4 is a clean abort (the re-derived ops never reached the WAL).
 ///
@@ -100,12 +95,11 @@ pub(super) async fn read_pre_tx_bytes(
 /// `Set` is a fresh insert or an overwrite, nor the pre-tx value an update /
 /// delete needs to plan the REMOVE half of its posting diff. Phase 5a
 /// materialize has NOT run yet at this point (we are still in prelock), so
-/// the data store still holds the PRE-tx committed value. A single
-/// `data_store.get(key)` per staged record settles it: `NotFound` ⇒ insert
-/// (plan_insert), `Some(old)` ⇒ update (plan_update) or delete (plan_delete).
-/// The cost is bounded by the number of staged records AND gated behind the
-/// generation check (only paid when an index2 backend was actually registered
-/// between stage and commit — the rare DDL-concurrent case).
+/// the table still holds the PRE-tx committed value. One read per staged
+/// record settles it: absent ⇒ insert (plan_insert), present ⇒ update
+/// (plan_update) or delete (plan_delete). Paid only when the set of indexes or
+/// a staged row changed since stage. The row or table lock of the commit keeps
+/// the value current until the entries are written.
 ///
 /// Scope note (Step 2, #870): the stage-time generation is now captured on
 /// ALL mutation staging paths — INSERT (`insert_tx` / `insert_tx_many` /
@@ -141,6 +135,7 @@ pub(super) async fn read_pre_tx_bytes(
 pub(super) async fn rederive_index2_ops_post_stage(
     tx: &mut TxContext,
     repo: &RepoCore,
+    changed: &ChangedRows,
 ) -> Result<(), TxError> {
     // =========================================================================
     // Index2 re-derivation (F-50 #869 Step 1) + vector staging (Step 2 Part B)
@@ -162,10 +157,11 @@ pub(super) async fn rederive_index2_ops_post_stage(
             let Some(tbl) = repo.table_by_token_if_live(table_token).await else {
                 continue;
             };
-            // Generation gate: skip EVERYTHING (both add and retract) when
-            // nothing changed since stage. One atomic Acquire load.
+            // Skip EVERYTHING (both add and retract) when neither the set of
+            // backends nor a staged row changed since stage.
             let reg = tbl.index2_registry();
-            if reg.generation() == stage_gen {
+            let rows_changed = !reg.is_empty() && changed.touch(tx, &tbl, table_token);
+            if reg.generation() == stage_gen && !rows_changed {
                 continue;
             }
             // R0-B (#1008): unlike the pre-R0-B code, do NOT `continue` here
@@ -177,7 +173,22 @@ pub(super) async fn rederive_index2_ops_post_stage(
             // generation bump; skipping the whole iteration on that empty
             // check (the old shape) is precisely how index2 never retracted
             // stale ops for a DROP'd backend.
-            let new_backends = reg.backends_newer_than(stage_gen).await;
+            let mut new_backends = reg.backends_newer_than(stage_gen).await;
+            // The staged vectors of an older backend are complete already.
+            let restage_vectors: shamir_collections::TFxSet<_> =
+                new_backends.iter().map(|b| b.descriptor().id).collect();
+            if rows_changed {
+                // Planned from values that are gone. All entries of the family
+                // are planned anew from the current ones: `BumpFtsStats` adds
+                // up, so a correction next to the old plan would count twice.
+                retract_stale_provenance_ops(
+                    tx,
+                    table_token,
+                    shamir_tx::IndexFamily::Index2,
+                    &shamir_collections::TFxSet::default(),
+                );
+                new_backends = reg.all_backends().await;
+            }
             // Collect the staged ops for this table into an owned Vec: the
             // per-record ADD loop below calls `tx.stage_vector`/
             // `tx.stage_vector_delete` (`&mut self` on the whole `TxContext`),
@@ -191,8 +202,6 @@ pub(super) async fn rederive_index2_ops_post_stage(
                 Some(staging) => staging.snapshot_ops(),
                 None => Vec::new(),
             };
-            let data_store = tbl.data_store().clone();
-
             let mut appended: Vec<(u64, IndexWriteOp)> = Vec::new();
             if !new_backends.is_empty() {
                 for kvop in staged_ops {
@@ -219,7 +228,7 @@ pub(super) async fn rederive_index2_ops_post_stage(
                             })?;
                             // Phase 5a has not run: the store still holds the PRE-tx
                             // value, so this one read distinguishes insert vs. update.
-                            match read_pre_tx_bytes(&data_store, table_token, rid, &k).await {
+                            match read_pre_tx_bytes(&tbl, rid).await {
                                 Ok(Some(old_bytes)) => {
                                     // F-73: the pre-tx value MUST decode — it was written
                                     // by a prior successful commit through this same
@@ -270,10 +279,12 @@ pub(super) async fn rederive_index2_ops_post_stage(
                                             {
                                                 tx.stage_vector_delete(table_token, rid);
                                             }
-                                            if let Some(vec) =
-                                                backend.staged_vector(rid, &new_rec).await
-                                            {
-                                                tx.stage_vector(table_token, rid, vec);
+                                            if restage_vectors.contains(&backend.descriptor().id) {
+                                                if let Some(vec) =
+                                                    backend.staged_vector(rid, &new_rec).await
+                                                {
+                                                    tx.stage_vector(table_token, rid, vec);
+                                                }
                                             }
                                         }
                                     }
@@ -299,7 +310,9 @@ pub(super) async fn rederive_index2_ops_post_stage(
                                         // F-50 Step 2 (#870, Part B): re-derive staged
                                         // vector for a new vector backend (insert case).
                                         // Mirror stage_vectors from table_manager_tx_ops.
-                                        if is_vector_backend(backend) {
+                                        if is_vector_backend(backend)
+                                            && restage_vectors.contains(&backend.descriptor().id)
+                                        {
                                             if let Some(vec) =
                                                 backend.staged_vector(rid, &new_rec).await
                                             {
@@ -327,9 +340,7 @@ pub(super) async fn rederive_index2_ops_post_stage(
                             // Nothing committed to delete from the index on a NotFound
                             // read (the row was never materialized) — a non-NotFound
                             // error still aborts the tx (F-73).
-                            if let Some(old_bytes) =
-                                read_pre_tx_bytes(&data_store, table_token, rid, &k).await?
-                            {
+                            if let Some(old_bytes) = read_pre_tx_bytes(&tbl, rid).await? {
                                 let old_rec = InnerValue::from_bytes(&old_bytes).map_err(|e| {
                                     TxError::Storage(DbError::Codec(format!(
                                         "rederive_index2_ops_post_stage: pre-tx record \
@@ -429,9 +440,12 @@ pub(super) async fn rederive_index2_ops_post_stage(
                 continue;
             };
             let sorted_mgr = tbl.sorted_indexes();
-            // Generation gate: skip when no sorted def was registered/dropped
-            // since stage. One atomic Acquire load.
-            if sorted_mgr.generation() == stage_gen {
+            // With the same definitions only the rows another commit changed
+            // are planned anew. Their entries are appended: sorted entries do
+            // not add up, and the last operation on a key wins.
+            let defs_changed = sorted_mgr.generation() != stage_gen;
+            if !defs_changed && (!sorted_mgr.has_indexes() || !changed.touch(tx, &tbl, table_token))
+            {
                 continue;
             }
             // F-7 (2026-08-06): unlike the index2 half above (which uses
@@ -454,10 +468,12 @@ pub(super) async fn rederive_index2_ops_post_stage(
             let Some(staging) = tx.write_set.get(&table_token) else {
                 continue;
             };
-            let data_store = tbl.data_store().clone();
-
             let mut appended: Vec<(u64, IndexWriteOp)> = Vec::new();
             for kvop in staging.iter_ops() {
+                let (KvOp::Set(key, _) | KvOp::Remove(key)) = &kvop;
+                if !defs_changed && !changed.contains(&tbl, key.as_slice()) {
+                    continue;
+                }
                 match kvop {
                     KvOp::Set(k, v) => {
                         // F-73: same invariant-violation treatment as the index2
@@ -479,7 +495,7 @@ pub(super) async fn rederive_index2_ops_post_stage(
                         })?;
                         // Phase 5a has not run: the store still holds the PRE-tx
                         // value, so this one read distinguishes insert vs. update.
-                        match read_pre_tx_bytes(&data_store, table_token, rid, &k).await {
+                        match read_pre_tx_bytes(&tbl, rid).await {
                             Ok(Some(old_bytes)) => {
                                 let old_rec = InnerValue::from_bytes(&old_bytes).map_err(|e| {
                                     TxError::Storage(DbError::Codec(format!(
@@ -511,9 +527,7 @@ pub(super) async fn rederive_index2_ops_post_stage(
                                 k.len()
                             )))
                         })?;
-                        if let Some(old_bytes) =
-                            read_pre_tx_bytes(&data_store, table_token, rid, &k).await?
-                        {
+                        if let Some(old_bytes) = read_pre_tx_bytes(&tbl, rid).await? {
                             let old_rec = InnerValue::from_bytes(&old_bytes).map_err(|e| {
                                 TxError::Storage(DbError::Codec(format!(
                                     "rederive sorted-index: pre-tx record decode failed \

@@ -41,9 +41,13 @@ impl ShamirDbCallResolver {
         expected_signature: Option<&[u8]>,
     ) -> FnResult<ResolvedStoredCall> {
         let registry = self.shamir.functions().clone();
-        let binding = registry
-            .capture(name)
-            .ok_or_else(|| FunctionError::NotFound(name.to_string()))?;
+        let Some(binding) = registry.capture(name) else {
+            self.shamir
+                .authorize_invocation(name, parent.actor(), None)
+                .await
+                .map_err(|error| FunctionError::Compute(error.to_string()))?;
+            return Err(FunctionError::NotFound(name.to_string()));
+        };
         #[cfg(test)]
         if let Some(hook) = self.shamir.function_resolution_hook.get() {
             hook(self.shamir.clone(), name.to_string(), true).await;
@@ -117,6 +121,11 @@ impl ShamirDbCallResolver {
             return Err(FunctionError::Compute(
                 "Definer cannot call Invoker function owned by a different actor".into(),
             ));
+        }
+        if target_owner_guard.is_some() {
+            self.shamir
+                .refuse_foreign_database(name, Some(&record), self.db_name.as_deref())
+                .map_err(|failure| FunctionError::Compute(failure.into_db_error().to_string()))?;
         }
         let definer_owner = target_owner_guard.or_else(|| parent.definer_owner().cloned());
         let mut target = parent
@@ -194,10 +203,15 @@ impl ShamirDb {
         caller: Actor,
         db: Option<(&str, &str)>,
     ) -> Result<QueryValue, InvokeFailure> {
-        let binding = self
-            .functions()
-            .capture(name)
-            .ok_or_else(|| DbError::Function(format!("function '{name}' not found")))?;
+        let Some(binding) = self.functions().capture(name) else {
+            // Only a caller who could run it learns that it is not there.
+            self.authorize_invocation(name, &caller, None)
+                .await
+                .map_err(|error| DbError::Function(error.to_string()))?;
+            return Err(InvokeFailure::from(DbError::Function(format!(
+                "function '{name}' not found"
+            ))));
+        };
         #[cfg(test)]
         if let Some(hook) = self.function_resolution_hook.get() {
             hook(self.clone(), name.to_string(), false).await;
@@ -250,6 +264,9 @@ impl ShamirDb {
             return Err(InvokeFailure::from(DbError::Function(
                 "root Definer owner is missing or invalid".into(),
             )));
+        }
+        if root_owner.is_some() {
+            self.refuse_foreign_database(name, record.as_ref(), db.map(|(db_name, _)| db_name))?;
         }
         let mut ctx = self.build_invoke_ctx(actor, resolver, root_owner, metadata.as_ref());
         if let Some((db_name, repo)) = db {

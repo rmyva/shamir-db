@@ -364,7 +364,9 @@ async fn p1038_index2_backoff_pairing_contended_and_uncontended() {
     let drop_hook = Arc::new(BackfillPauseHook::new());
     tbl.set_drop_index2_pause_hook(Some(Arc::clone(&drop_hook)));
 
-    // Spawn a read that holds a lease.
+    // Spawn a read that holds its lease until the DROP waits for it.
+    let (leased_tx, leased_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let tbl_c = tbl.clone();
     let read_task = tokio::spawn(async move {
         let registry_c = tbl_c.index2_registry();
@@ -373,13 +375,12 @@ async fn p1038_index2_backoff_pairing_contended_and_uncontended() {
             .await
             .unwrap()
             .expect("functional backend must exist");
-        // Hold the lease while DROP proceeds.
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        leased_tx.send(()).unwrap();
+        release_rx.await.unwrap();
         drop(lease);
     });
 
-    // Give the read a moment to start.
-    tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+    leased_rx.await.unwrap();
 
     // Now spawn the DROP.
     let tbl_d = tbl.clone();
@@ -390,6 +391,10 @@ async fn p1038_index2_backoff_pairing_contended_and_uncontended() {
 
     // Release the DROP.
     drop_hook.release();
+    while gate.drain_waits() == 0 && !drop_task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    release_tx.send(()).unwrap();
 
     // Both tasks should complete.
     drop_task.await.unwrap().unwrap();

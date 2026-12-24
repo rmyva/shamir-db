@@ -72,7 +72,7 @@ fn probe_decode_cache_depth_healthy_consumer() {
         // Consumer evicts every `consumer_lag` commits.
         if cv % consumer_lag == 0 && cv > consumer_lag {
             let evict_to = cv - consumer_lag;
-            cache_evict_up_to(evict_to);
+            cache_evict_up_to(DB, evict_to);
             last_evicted = evict_to;
         }
 
@@ -88,7 +88,7 @@ fn probe_decode_cache_depth_healthy_consumer() {
     }
 
     // Final eviction — consumer catches up.
-    cache_evict_up_to(commits);
+    cache_evict_up_to(DB, commits);
     let final_depth = decode_survivors(1, commits, changes_per_commit);
 
     eprintln!(
@@ -129,7 +129,7 @@ fn probe_deliver_cache_depth_healthy_consumer() {
 
         if cv % consumer_lag == 0 && cv > consumer_lag {
             let evict_to = cv - consumer_lag;
-            deliver_cache_evict_up_to(evict_to);
+            deliver_cache_evict_up_to(db_id, evict_to);
             last_evicted = evict_to;
         }
 
@@ -143,7 +143,7 @@ fn probe_deliver_cache_depth_healthy_consumer() {
         }
     }
 
-    deliver_cache_evict_up_to(commits);
+    deliver_cache_evict_up_to(db_id, commits);
     let final_depth = deliver_survivors(db_id, 1, commits, changes_per_commit);
 
     eprintln!(

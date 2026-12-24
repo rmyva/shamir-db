@@ -8,6 +8,10 @@ use shamir_query_types::wire::{DbRequest, WireFaultCode};
 
 use crate::{ClientError, CloseCause};
 
+/// The context of a login the server closed before it sent the challenge:
+/// nothing derived from the password had left.
+const REFUSED_BEFORE_CHALLENGE: &str = "login refused before the challenge";
+
 /// What a request that got no usable reply can have left on the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LostOutcome {
@@ -454,9 +458,14 @@ const fn fault_policy(code: WireFaultCode) -> (bool, Option<ClientAction>) {
     }
 }
 
+/// Whether a request refused with `code` may succeed if tried again.
+pub fn fault_is_retryable(code: WireFaultCode) -> bool {
+    fault_policy(code).0
+}
+
 /// Whether a string code names a transient failure.
 fn label_is_retryable(label: &str) -> bool {
-    WireFaultCode::from_label(label).is_some_and(|code| fault_policy(code).0)
+    WireFaultCode::from_label(label).is_some_and(fault_is_retryable)
 }
 
 impl ClientError {
@@ -481,6 +490,17 @@ impl ClientError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::ConnectTimeout(_) | Self::HandshakeTimeout(..) | Self::RestNotSent { .. } => true,
+            // The server throttles logins by closing before the challenge.
+            Self::Handshake {
+                context,
+                source: Some(source),
+            } => {
+                context.starts_with(REFUSED_BEFORE_CHALLENGE)
+                    && matches!(
+                        source.downcast_ref::<shamir_connect::Error>(),
+                        Some(shamir_connect::Error::LoginRefused)
+                    )
+            }
             Self::RequestTimeout(_, outcome) => *outcome == LostOutcome::NothingApplied,
             Self::RestStatus { status, outcome } => {
                 *outcome == LostOutcome::NothingApplied && matches!(status, 408 | 429 | 503)

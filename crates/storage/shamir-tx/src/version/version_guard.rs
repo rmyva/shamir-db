@@ -62,6 +62,7 @@ pub struct VersionGuard {
     orphan_entries: Arc<scc::HashMap<u64, Arc<WalEntryV2>, THasher>>,
     wal_unresolved: Arc<scc::HashMap<u64, Unresolved, THasher>>,
     requires_reopen: Arc<AtomicBool>,
+    drain_work: Arc<tokio::sync::Notify>,
     orphaned_post_wal: Arc<scc::HashMap<u64, (), THasher>>,
     orphan_max: Arc<AtomicU64>,
     active_post_wal: Arc<scc::HashMap<u64, (), THasher>>,
@@ -86,6 +87,7 @@ impl VersionGuard {
         orphan_entries: Arc<scc::HashMap<u64, Arc<WalEntryV2>, THasher>>,
         wal_unresolved: Arc<scc::HashMap<u64, Unresolved, THasher>>,
         requires_reopen: Arc<AtomicBool>,
+        drain_work: Arc<tokio::sync::Notify>,
     ) -> Self {
         Self {
             version,
@@ -99,6 +101,7 @@ impl VersionGuard {
             orphan_entries,
             wal_unresolved,
             requires_reopen,
+            drain_work,
             orphaned_post_wal,
             orphan_max,
             active_post_wal,
@@ -167,6 +170,17 @@ impl VersionGuard {
 
 impl Drop for VersionGuard {
     fn drop(&mut self) {
+        if self.armed {
+            // Order: publish the outcome, then signal the drain.
+            self.settle_dropped();
+            self.drain_work.notify_one();
+        }
+    }
+}
+
+impl VersionGuard {
+    /// Settle or hand over an armed guard's version.
+    fn settle_dropped(&mut self) {
         if self.armed && self.reopen_on_drop {
             self.requires_reopen.store(true, Ordering::Release);
             let _ = self.active_post_wal.remove_sync(&self.version);

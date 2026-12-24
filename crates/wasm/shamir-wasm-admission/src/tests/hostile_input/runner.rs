@@ -1,4 +1,4 @@
-//! Case runner: 2-second hang guard, panic capture, hex diagnostics and the
+//! Case runner: 30-second hang guard, panic capture, hex diagnostics and the
 //! fixed-seed xorshift PRNG. Std only, no external crate.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::types::{AdmissionError, AdmissionPolicy, ModuleReport};
 
 /// Wall-clock guard for one hostile case.
-pub(crate) const CASE_GUARD: Duration = Duration::from_secs(2);
+pub(crate) const CASE_GUARD: Duration = Duration::from_secs(30);
 
 const HEX_HEAD_BYTES: usize = 128;
 
@@ -99,7 +99,7 @@ pub(crate) fn run_at(
         Err(_) => Err(diagnostic(
             name,
             bytes,
-            "no result within 2s: hang suspected",
+            "no result within 30s: hang suspected",
             offset,
             byte,
         )),

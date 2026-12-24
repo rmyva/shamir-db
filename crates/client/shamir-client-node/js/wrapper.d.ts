@@ -26,8 +26,34 @@ import type {
   ReconnectPlainOptions,
   ReconnectWsBrowserOptions,
 } from './facade/options.js';
+import type {
+  ActivityPage,
+  AuthKeyEnrollmentChallenge,
+  AuthKeysListed,
+  AuthKeyView,
+  BackupStatusReceipt,
+  BatchResponse,
+  CommittedTransaction,
+  CursorClosedReply,
+  CursorPageReply,
+  CursorReply,
+  DdlOpStatus,
+  OperatorStatus,
+  PushData,
+  QueryResult,
+  Row,
+  SettledTransaction,
+  SettledVisibility,
+  ShapeStatsPage,
+  StartBackupReceipt,
+  TransactionInfo,
+  TxOpened,
+  U64,
+  VisibilityState,
+} from './facade/replies.js';
 
 export type * from './facade/options.js';
+export type * from './facade/replies.js';
 
 /**
  * Server error codes that are transient — the same request may succeed on a
@@ -172,12 +198,12 @@ export declare class RestSession {
   readonly expiresAtNs: bigint;
   ping(): Promise<void>;
   /** Same objects as `ShamirClient.execute`. */
-  execute(db: string, batch: object): Promise<object>;
+  execute(db: string, batch: object): Promise<BatchResponse>;
   /**
    * One `DbRequest` with field names, as `RestSession.request` of
    * `@shamir/client`; a refusal throws.
    */
-  request(request: object): Promise<Record<string, unknown>>;
+  request(request: object): Promise<{ kind: string; [member: string]: unknown }>;
 }
 
 /** A read could not be served at the asked version. */
@@ -216,6 +242,8 @@ export declare class ReconnectRequiredError extends Error {
 /** The server closed a login where a reply was due: it refuses without a body. */
 export declare class LoginRefusedError extends Error {
   readonly code: 'login_refused';
+  /** `true` before the challenge: nothing derived from the password was sent. */
+  readonly retryable: boolean;
 }
 
 export declare class ChallengeLayoutError extends Error {
@@ -230,7 +258,7 @@ export declare class LoggedOutError extends Error {
 
 /** Session-layer authentication failed; `code` names the check. */
 export declare class SessionAuthError extends Error {
-  readonly code: string;
+  readonly code: 'activation_mismatch' | 'challenge_expired' | 'grant_mismatch' | 'reconnect_rejected';
 }
 
 /** The REST session cannot be configured as asked. */
@@ -311,8 +339,8 @@ export interface CallOptions {
 /** The receipt of one committed write alias. */
 export interface AliasReceipt {
   alias: string;
-  transaction: TransactionInfo;
-  visibility: VisibilityState;
+  transaction: SettledTransaction;
+  visibility: SettledVisibility;
   repo: string | null;
 }
 
@@ -328,7 +356,7 @@ export declare function executeWithReceipts(
   db: string,
   batch: object,
   visibilityWait?: VisibilityWait,
-): Promise<{ response: object; receipts: AliasReceipt[] }>;
+): Promise<{ response: BatchResponse; receipts: AliasReceipt[] }>;
 
 /** One visibility observation per repository with a pending receipt. */
 export declare function reconcileReceipts(
@@ -346,7 +374,7 @@ export interface LiveSubscription extends AsyncIterableIterator<LivePush> {
   readonly dropped: number;
   onOverflow?: (totalDropped: number) => void;
   decodeData(event: { data?: Uint8Array }): object | undefined;
-  nameData(event: { data?: Uint8Array }): Promise<Record<string, unknown> | undefined>;
+  nameData(event: { data?: Uint8Array }): Promise<PushData | undefined>;
   /** Callback form of the iteration; returns the stop function. */
   on(handler: (event: LivePush) => void): () => void;
   next(): Promise<IteratorResult<LivePush>>;
@@ -369,75 +397,47 @@ export interface LivePush {
  */
 export interface Database {
   readonly name: string;
-  run(op: object): Promise<any>;
-  rows(op: object): Promise<any[]>;
+  run(op: object): Promise<QueryResult>;
+  rows(op: object): Promise<Row[]>;
   query(table: string): any;
   withRepo(repo: string, table: string): any;
   batch(id?: unknown): any;
   cursor(query: object, pageSize: number): CursorStream;
-  runLive(batch: object): Promise<{ response: any; subs: Record<string, LiveSubscription> }>;
+  runLive(batch: object): Promise<{ response: BatchResponse; subs: Record<string, LiveSubscription> }>;
   /** Commits when `fn` resolves, rolls back when it throws; never replayed. */
   tx<T>(
     fn: (tx: DatabaseTx) => Promise<T>,
     options?: { repo?: string; isolation?: IsolationLevel; visibilityWait?: VisibilityWait },
-  ): Promise<{
-    status: 'committed';
-    state: 'visible' | 'pending';
-    value: T;
-    transaction: TransactionInfo;
-    visibility: VisibilityState;
-  }>;
-  dropTable(repo: string, table: string): Promise<any>;
-  dropIndex(repo: string, table: string, index: string, options?: { if_exists?: boolean }): Promise<any>;
-  dropRepo(repo: string, options?: { cascade?: boolean }): Promise<any>;
-  dropDb(options?: { cascade?: boolean }): Promise<any>;
+  ): Promise<
+    { status: 'committed'; value: T; transaction: SettledTransaction } & (
+      | { state: 'visible'; visibility: Extract<SettledVisibility, { state: 'visible' }> }
+      | { state: 'pending'; visibility: Extract<SettledVisibility, { state: 'pending' }> }
+    )
+  >;
+  dropTable(repo: string, table: string): Promise<QueryResult>;
+  dropIndex(repo: string, table: string, index: string, options?: { if_exists?: boolean }): Promise<QueryResult>;
+  dropRepo(repo: string, options?: { cascade?: boolean }): Promise<QueryResult>;
+  dropDb(options?: { cascade?: boolean }): Promise<QueryResult>;
   startMigration(
     srcRepo: string,
     table: string,
     dstRepo: string,
     dstEngine: string,
     options?: { dst_path?: string },
-  ): Promise<any>;
-  commitMigration(migrationId: string): Promise<any>;
-  rollbackMigration(migrationId: string): Promise<any>;
+  ): Promise<QueryResult>;
+  commitMigration(migrationId: string): Promise<QueryResult>;
+  rollbackMigration(migrationId: string): Promise<QueryResult>;
 }
 
 /** The handle `Database.tx` passes to its callback. */
 export type DatabaseTx = Pick<Database, 'run' | 'rows' | 'query' | 'withRepo' | 'batch'>;
-
-/** A `u64` argument. */
-export type U64 = bigint | number;
 
 /** `'snapshot'` is the server's default. */
 export type IsolationLevel = 'snapshot' | 'serializable' | 'pessimistic';
 
 export type VisibilityWait = { mode: 'strict' } | { mode: 'bounded'; timeout_ms: U64 };
 
-export interface TxOpened {
-  tx_handle: U64;
-  snapshot_version: U64;
-  isolation: string;
-}
-
-export interface TransactionInfo {
-  tx_id: U64;
-  status: 'committed' | 'aborted' | 'indeterminate';
-  [member: string]: unknown;
-}
-
-export type VisibilityState =
-  | { state: 'visible' }
-  | { state: 'pending'; reason: 'timeout' | 'reopen_required'; visible_through: U64; blocking_version: U64 };
-
-/** A `cursor_page` or `cursor_closed` reply. */
-export interface CursorReply {
-  kind: string;
-  cursor_id?: U64;
-  has_more?: boolean;
-  page?: { records: Record<string, unknown>[]; [member: string]: unknown };
-}
-
-export interface CursorStream extends AsyncIterableIterator<Record<string, unknown>> {
+export interface CursorStream extends AsyncIterableIterator<Row> {
   readonly cursorId: U64 | undefined;
   /** Records per page for every fetch from now on; a buffered page comes first. */
   setPageSize(pageSize: number): this;
@@ -445,7 +445,7 @@ export interface CursorStream extends AsyncIterableIterator<Record<string, unkno
   /** Stop here without telling the server. */
   terminate(): void;
   /** Cancels the cursor on the server, as leaving a `for await` loop does. */
-  return(): Promise<IteratorResult<Record<string, unknown>>>;
+  return(): Promise<IteratorResult<Row>>;
 }
 
 /** One push; `data` is named, and absent on `ready`, `gap` and `slow_consumer`. */
@@ -455,7 +455,7 @@ export interface SubscriptionPush {
   /** Pushes lost before this one: a slow reader, see `Subscription`. */
   missed: U64;
   gapAt?: U64;
-  data?: Record<string, unknown>;
+  data?: PushData;
 }
 
 /**
@@ -504,22 +504,6 @@ export interface ChangesSinceResult {
   visible_through: bigint | null;
 }
 
-export interface StartBackupReceipt {
-  backup_id: string;
-  destination: string;
-}
-
-/** The last backup of the server; more members than declared here. */
-export interface BackupStatusReceipt {
-  backup_id: string;
-  destination: string;
-  running: boolean;
-  cancel_requested: boolean;
-  stage: string;
-  last_error?: string | null;
-  [member: string]: unknown;
-}
-
 /** Scope of an export of the database. */
 export interface ExportScope {
   repo?: string;
@@ -552,14 +536,7 @@ export interface Dictionaries {
 }
 
 /** Cancellation attempt, not the target's reply. */
-export type CancelOutcome = string;
-
-export interface AuthKeyEnrollmentChallenge {
-  kind: string;
-  challenge_id: string;
-  nonce: Uint8Array;
-  expires_at_ns: U64;
-}
+export type CancelOutcome = 'cancelled' | 'already_finished' | 'already_committing' | 'not_cancellable';
 
 export interface AuthKeyListOptions {
   /** Another account; superuser sessions only. */
@@ -694,15 +671,15 @@ export declare class ShamirClient {
     batch: object,
     visibilityWait?: VisibilityWait,
     options?: CallOptions,
-  ): Promise<object>;
+  ): Promise<BatchResponse>;
   /** The entry of the builders' `.execute(client, db)`. */
-  executeWithTouch(db: string, batch: object, options?: CallOptions): Promise<object>;
+  executeWithTouch(db: string, batch: object, options?: CallOptions): Promise<BatchResponse>;
   /** A batch that commits per alias, with the receipt of each write. */
   executeWithReceipts(
     db: string,
     batch: object,
     visibilityWait?: VisibilityWait,
-  ): Promise<{ response: object; receipts: AliasReceipt[] }>;
+  ): Promise<{ response: BatchResponse; receipts: AliasReceipt[] }>;
   /** `db(name)` of `@shamir/client`: see {@link Database}. */
   db<D = Database>(name: string): D;
   /**
@@ -738,7 +715,7 @@ export declare class ShamirClient {
   // ── interactive transactions ──
   txBegin(db: string, repo: string, isolation?: IsolationLevel, options?: CallOptions): Promise<TxOpened>;
   /** A batch result; nothing is committed until `txCommit`. */
-  txExecute(db: string, txHandle: U64, batch: object, options?: CallOptions): Promise<object>;
+  txExecute(db: string, txHandle: U64, batch: object, options?: CallOptions): Promise<BatchResponse>;
   /**
    * One attempt, never replayed: after a `RequestTimeoutError` or a lost
    * connection the outcome is unknown. Resolves only for a committed transaction; an aborted or
@@ -749,7 +726,7 @@ export declare class ShamirClient {
     txHandle: U64,
     visibilityWait?: VisibilityWait,
     options?: CallOptions,
-  ): Promise<TransactionInfo>;
+  ): Promise<CommittedTransaction>;
   txRollback(db: string, txHandle: U64, options?: CallOptions): Promise<void>;
   /** Waits until `version` of the repo is visible; then open a new snapshot. */
   waitForVisibility(
@@ -762,10 +739,10 @@ export declare class ShamirClient {
 
   // ── cursors ──
   /** The first page; `query` is a `Query` builder or its `build()`. */
-  createCursor(db: string, query: object, pageSize: number, options?: CallOptions): Promise<CursorReply>;
+  createCursor(db: string, query: object, pageSize: number, options?: CallOptions): Promise<CursorPageReply>;
   /** The next page; `pageSize` overrides the size of `createCursor`. */
-  fetchNext(cursorId: U64, pageSize?: number, options?: CallOptions): Promise<CursorReply>;
-  cancelCursor(cursorId: U64, options?: CallOptions): Promise<CursorReply>;
+  fetchNext(cursorId: U64, pageSize?: number, options?: CallOptions): Promise<CursorPageReply>;
+  cancelCursor(cursorId: U64, options?: CallOptions): Promise<CursorClosedReply>;
   /** One raw request of the cursor builders of `@shamir/client`. */
   probeCursorOp(request: object, options?: CallOptions): Promise<CursorReply>;
   /** One record at a time, pages of `pageSize`; the signal ends page fetches. */
@@ -777,7 +754,7 @@ export declare class ShamirClient {
   /** The pushes of a subscription granted to an `execute` of this client. */
   subscription(db: string, op: object, subId: U64): Promise<Subscription>;
   /** Names the pushes of a granted `subscribe(...)` op. */
-  pushNamer(db: string, op: object): (data: Uint8Array) => Promise<Record<string, unknown>>;
+  pushNamer(db: string, op: object): (data: Uint8Array) => Promise<PushData>;
   /** The push router of `db(name).runLive`, a `SubscriptionRouter` of `@shamir/client`. */
   readonly subscriptions: object;
 
@@ -811,9 +788,9 @@ export declare class ShamirClient {
     table: string,
     id: string | Uint8Array,
     options?: CallOptions,
-  ): Promise<Record<string, unknown>>;
+  ): Promise<Row>;
   /** Superuser only. */
-  operatorStatus(options?: CallOptions): Promise<Record<string, unknown>>;
+  operatorStatus(options?: CallOptions): Promise<OperatorStatus>;
   /** `null` when the server no longer knows the operation. */
   getDdlOpStatus(
     db: string,
@@ -821,13 +798,13 @@ export declare class ShamirClient {
     table: string,
     opId: string,
     options?: CallOptions,
-  ): Promise<object | null>;
+  ): Promise<DdlOpStatus | null>;
 
   // ── operator calls ──
   /** Superuser only; the client signs the request. */
   setSuperuser(user: string, on: boolean, options?: CallOptions): Promise<void>;
   /** `request` is `{ scope, kind, limit?, continuation? }`. */
-  listActivity(db: string, request: object, options?: CallOptions): Promise<Record<string, unknown>>;
+  listActivity(db: string, request: object, options?: CallOptions): Promise<ActivityPage>;
   cancelRequest(db: string, requestExecId: U64, options?: CallOptions): Promise<CancelOutcome>;
   cancelTx(db: string, txHandle: U64, options?: CallOptions): Promise<CancelOutcome>;
   cancelCursorAdmin(db: string, cursorId: U64, options?: CallOptions): Promise<CancelOutcome>;
@@ -835,7 +812,7 @@ export declare class ShamirClient {
     db: string,
     request: { repo: string; limit?: number },
     options?: CallOptions,
-  ): Promise<Record<string, unknown>>;
+  ): Promise<ShapeStatsPage>;
   resetShapeStats(db: string, request: { repo: string }, options?: CallOptions): Promise<void>;
   /** The journal holds of a repository (superuser). */
   listJournalHolds(db: string, request: { repo: string }, options?: CallOptions): Promise<Array<{
@@ -865,9 +842,7 @@ export declare class ShamirClient {
    * `ddl.dropTable(client, db, repo, table)`.
    */
   hmacTagHex(canonical: Uint8Array): string;
-  listAuthKeys(
-    options?: AuthKeyListOptions & CallOptions,
-  ): Promise<{ kind: string; keys: Record<string, unknown>[] }>;
+  listAuthKeys(options?: AuthKeyListOptions & CallOptions): Promise<AuthKeysListed>;
   beginAuthKeyEnrollment(
     publicKey: Uint8Array,
     label: string,
@@ -884,7 +859,7 @@ export declare class ShamirClient {
     publicKey: Uint8Array,
     signature: Uint8Array,
     options?: AuthKeyListOptions & CallOptions,
-  ): Promise<Record<string, unknown>>;
+  ): Promise<AuthKeyView>;
   revokeAuthKey(kid: string, options?: AuthKeyListOptions & CallOptions): Promise<string>;
   /** Highest query-language version the server advertised. */
   serverQueryVersion(): number;

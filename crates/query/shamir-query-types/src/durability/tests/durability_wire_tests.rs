@@ -51,6 +51,7 @@ fn override_is_sparse_on_the_wire() {
         wal_retention_max_bytes: Some(NonZeroU64::new(1024).unwrap()),
         on_wal_retention_exceeded: None,
         replication_serve: None,
+        ..Default::default()
     })
     .unwrap();
     let back: DurabilityOverride = rmp_serde::from_slice(&override_json).unwrap();

@@ -179,6 +179,8 @@ fn durability() -> RepoDurability {
         wal_retention_max_bytes: Some(Some(4096)),
         on_wal_retention_exceeded: Some(Some(RepoRetentionOverflow::RefuseWrites)),
         replication_serve: Some(Some(RepoReplicationServe::Durable)),
+        changelog_retention_max_age_secs: None,
+        changelog_retention_max_bytes: None,
     }
 }
 

@@ -622,7 +622,7 @@ async fn insert_value_with_nested_query_ref_inside_fn_arg_unknown_alias_fails() 
 
 /// One INSERT op whose single emitted `records_idmsgpack` sequence carries
 /// BOTH a template row with a bound `$param` (forcing `needs_subst` in
-/// `arms_write.rs`; the builder serializes the textual Doc row into the same
+/// `arms/write.rs`; the builder serializes the textual Doc row into the same
 /// vector) and one literal pre-encoded record (`row_idmsgpack`, appended
 /// after the textual rows). The substituted op must carry the whole
 /// `records_idmsgpack` sequence through: the table ends with BOTH rows.

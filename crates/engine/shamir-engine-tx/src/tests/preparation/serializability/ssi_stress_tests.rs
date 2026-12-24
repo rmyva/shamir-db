@@ -465,6 +465,7 @@ async fn crash_then_recover_no_phantom_reservation() {
         // === SIMULATED RESTART === drop repo1 → the in-RAM per-table MvccStore
         // (and EVERY reservation marker it held) is destroyed. Whatever the
         // reserved_by state was, it does not survive this drop.
+        repo1.drainer().drain_all(&repo1.core).await.unwrap();
         drop(repo1);
     }
 

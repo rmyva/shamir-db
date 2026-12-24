@@ -1,12 +1,14 @@
 //! What a batch needs from each repository's dictionary, and how to learn it
 //! before lowering (ops 60/61).
 
+use std::sync::Arc;
+
 use shamir_collections::{TFxMap, TFxSet, TMap};
 use shamir_query_types::batch::{keyed_reply_repos, BatchOp, BatchRequest, QueryEntry};
 use shamir_query_types::read::{OpSlot, ReadQuery, SelectItem, Temporal};
 use shamir_query_types::subscribe::DeliverMode;
 
-use super::scopes::Resolution;
+use super::scopes::{NameScopes, Resolution};
 use crate::error::ClientError;
 use crate::interner_cache::naming::RepoNames;
 use crate::interner_cache::ops::Fenced;
@@ -106,6 +108,12 @@ impl Client {
             if missing.is_empty() {
                 return Ok(self.resolution(db, repo, TFxMap::default()));
             }
+            // A reader that was refused these names is not asked again: the
+            // refresh above is what finds a name another writer registers.
+            let fields = self.interner_cache().get_or_create(db, repo);
+            if reads_only && missing.iter().all(|name| fields.is_refused(name)) {
+                return Ok(self.absent_resolution(db, repo, &missing, next_absent));
+            }
             match self.touch_once(db, repo, &missing).await {
                 Ok(Fenced::Done(_)) => {
                     return Ok(self.resolution(db, repo, TFxMap::default()));
@@ -115,12 +123,10 @@ impl Client {
                     moved = message;
                 }
                 Err(ClientError::Db { code, .. }) if code == "access_denied" && reads_only => {
-                    let mut absent = TFxMap::default();
-                    for name in missing {
-                        absent.insert(name.to_owned(), *next_absent);
-                        *next_absent -= 1;
+                    for name in &missing {
+                        fields.note_refused(name);
                     }
-                    return Ok(self.resolution(db, repo, absent));
+                    return Ok(self.absent_resolution(db, repo, &missing, next_absent));
                 }
                 Err(error) => return Err(error),
             }
@@ -138,6 +144,32 @@ impl Client {
             .copied()
             .filter(|name| names.id_of(name).is_none())
             .collect()
+    }
+
+    /// Scopes that lower from the cache alone.
+    pub(super) fn probing_scopes(&self, db: &str) -> NameScopes {
+        let dictionaries = Arc::clone(self.dictionary_cache());
+        let registry = Arc::clone(self.interner_cache());
+        let db = db.to_owned();
+        NameScopes::probing(Box::new(move |repo| {
+            RepoNames::cached(&dictionaries, &registry, &db, repo)
+        }))
+    }
+
+    /// `missing` lowered to ids that match nothing.
+    fn absent_resolution(
+        &self,
+        db: &str,
+        repo: &str,
+        missing: &[&str],
+        next_absent: &mut u64,
+    ) -> Resolution {
+        let mut absent = TFxMap::default();
+        for name in missing {
+            absent.insert((*name).to_owned(), *next_absent);
+            *next_absent -= 1;
+        }
+        self.resolution(db, repo, absent)
     }
 
     fn resolution(&self, db: &str, repo: &str, absent: TFxMap<String, u64>) -> Resolution {

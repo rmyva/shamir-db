@@ -6,19 +6,19 @@ use futures::StreamExt;
 use shamir_query_types::batch::ResultEncoding;
 use shamir_storage::error::DbResult;
 use shamir_storage::types::RecordKey;
+use shamir_tx::predicate_set::PredicateDep;
 use shamir_types::record_view::RecordView;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
 use super::chunked_snapshot_scan::ChunkedSnapshotScan;
-use crate::read::vector::filtered_vector::snapshot_vector_query;
 use crate::record_cow::RecordCow;
 use crate::support::model::table::Table;
 use crate::support::test_seams::tx_scan_overlay::{
     merge_filtered_stream_with_tx_overlay, merge_stream_with_tx_overlay, overlay_rows_for_tx,
 };
 use crate::table_manager::TableManager;
-use shamir_engine_query::query::filter::eval::{compile_filter, predicate_to_index_range_in_ctx};
+use shamir_engine_query::query::filter::eval::predicate_to_index_range_in_ctx;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::filter::Filter;
 
@@ -285,8 +285,7 @@ impl TableManager {
         ctx: &'a FilterContext<'a>,
     ) -> DbResult<impl futures::Stream<Item = DbResult<Vec<(RecordId, RecordCow)>>> + 'a> {
         self.ensure_repo_readable()?;
-        let interner = self.interner.get().await?;
-        let callback = compile_filter(filter, interner);
+        let callback = self.compile_row_filter(filter).await?;
         let table_stream = self.list_stream(batch_size);
 
         Ok(async_stream::stream! {
@@ -341,7 +340,7 @@ impl TableManager {
         // precise predicate and calls the helper below instead.
         if let Some(t) = tx {
             if t.isolation == shamir_tx::IsolationLevel::Serializable {
-                t.record_predicate_shared(shamir_tx::predicate_set::PredicateDep::TableScan {
+                t.record_predicate_shared(PredicateDep::TableScan {
                     table_token: self.table_token(),
                 });
             }
@@ -439,27 +438,10 @@ impl TableManager {
         ctx: &'a FilterContext<'a>,
     ) -> DbResult<impl futures::Stream<Item = DbResult<Vec<(RecordId, RecordCow)>>> + 'a> {
         self.ensure_repo_readable()?;
-        // Phase C (Step 6): predicate recording for filter streams
-        // reached directly (bypassing read_tx). Zero-overhead: gate on
-        // Serializable before any work.
-        if let Some(t) = tx {
-            if t.isolation == shamir_tx::IsolationLevel::Serializable {
-                let token = self.table_token();
-                let deps =
-                    predicate_to_index_range_in_ctx(filter, self.sorted_indexes(), ctx, token);
-                if deps.is_empty() {
-                    t.record_predicate_shared(shamir_tx::predicate_set::PredicateDep::TableScan {
-                        table_token: token,
-                    });
-                } else {
-                    for d in deps {
-                        t.record_predicate_shared(d);
-                    }
-                }
-            }
+        if let Some(tx) = tx {
+            self.record_filter_reads(Some(filter), ctx, tx);
         }
-        let interner = self.interner().get().await?;
-        let callback = compile_filter(filter, interner);
+        let callback = self.compile_row_filter(filter).await?;
         let source = self.committed_stream_tx(tx, batch_size);
         let inner = async_stream::stream! {
             futures::pin_mut!(source);
@@ -504,8 +486,7 @@ impl TableManager {
                     Box<dyn futures::Stream<Item = DbResult<Vec<(RecordId, RecordCow)>>> + 'a>,
                 >);
         }
-        let interner = self.interner().get().await?;
-        let callback = compile_filter(filter, interner);
+        let callback = self.compile_row_filter(filter).await?;
         let keep = move |_id: &RecordId, bytes: &Bytes| match RecordView::new(bytes) {
             Ok(view) => callback.matches(&view, ctx),
             Err(_) => match InnerValue::from_bytes(bytes.clone()) {
@@ -848,50 +829,14 @@ impl TableManager {
         tx: Option<&shamir_tx::TxContext>,
     ) -> DbResult<shamir_engine_query::query::read::QueryResult> {
         self.ensure_repo_readable()?;
-        // Only a Serializable tx records reads; for everything else the
-        // recording pass is pure overhead, so dispatch straight to `read`.
-        let recording = tx
-            .filter(|t| t.isolation == shamir_tx::IsolationLevel::Serializable)
-            .is_some();
-        if recording {
-            // Phase C (Step 6): one-shot predicate-set recording derived
-            // from query.r#where. Zero-overhead: this block only runs for
-            // Serializable txs.
-            #[expect(
-                clippy::expect_used,
-                reason = "guard: recording is computed by filtering Some(tx), so it implies tx is Some"
-            )]
-            let tx_ref = tx.expect("recording=true implies tx is Some");
-            let token = self.table_token();
-            match query.r#where.as_ref() {
-                None => {
-                    // No WHERE → coarse TableScan over the whole table.
-                    tx_ref.record_predicate_shared(
-                        shamir_tx::predicate_set::PredicateDep::TableScan { table_token: token },
-                    );
-                }
-                Some(filter) => {
-                    let deps =
-                        predicate_to_index_range_in_ctx(filter, self.sorted_indexes(), ctx, token);
-                    if deps.is_empty() {
-                        tx_ref.record_predicate_shared(
-                            shamir_tx::predicate_set::PredicateDep::TableScan {
-                                table_token: token,
-                            },
-                        );
-                    } else {
-                        for dep in deps {
-                            tx_ref.record_predicate_shared(dep);
-                        }
-                    }
-                }
-            }
+        if let Some(tx) = tx {
+            self.record_filter_reads(query.r#where.as_ref(), ctx, tx);
         }
         // Level-3: acquire a Shared lock on every record the query touches
         // BEFORE reading. Zero-overhead: only runs for Pessimistic txs. A
         // wound-wait abort surfaces as DbError::Conflict and propagates up.
         if let Some(t) = tx.filter(|t| t.isolation == shamir_tx::IsolationLevel::Pessimistic) {
-            self.lock_query_reads(query, ctx, t).await?;
+            self.lock_selected_reads(query, ctx, t).await?;
         }
         // Fused SSI path: read_for_tx uses tx-aware streams in the full-scan
         // fallback so SSI read-set recording is folded into the single scan
@@ -912,89 +857,39 @@ impl TableManager {
         encoding: ResultEncoding,
     ) -> DbResult<shamir_engine_query::query::read::QueryResult> {
         self.ensure_repo_readable()?;
-        // Only a Serializable tx records reads; for everything else the
-        // recording pass is pure overhead, so skip it.
-        let recording = tx
-            .filter(|t| t.isolation == shamir_tx::IsolationLevel::Serializable)
-            .is_some();
-        if recording {
-            #[expect(
-                clippy::expect_used,
-                reason = "guard: recording is computed by filtering Some(tx), so it implies tx is Some"
-            )]
-            let tx_ref = tx.expect("recording=true implies tx is Some");
-            let token = self.table_token();
-            match query.r#where.as_ref() {
-                None => {
-                    tx_ref.record_predicate_shared(
-                        shamir_tx::predicate_set::PredicateDep::TableScan { table_token: token },
-                    );
-                }
-                Some(filter) => {
-                    let deps =
-                        predicate_to_index_range_in_ctx(filter, self.sorted_indexes(), ctx, token);
-                    if deps.is_empty() {
-                        tx_ref.record_predicate_shared(
-                            shamir_tx::predicate_set::PredicateDep::TableScan {
-                                table_token: token,
-                            },
-                        );
-                    } else {
-                        for dep in deps {
-                            tx_ref.record_predicate_shared(dep);
-                        }
-                    }
-                }
-            }
+        if let Some(tx) = tx {
+            self.record_filter_reads(query.r#where.as_ref(), ctx, tx);
         }
         // Level-3: acquire a Shared lock on every record the query touches
         // BEFORE reading (Pessimistic isolation only).
         if let Some(t) = tx.filter(|t| t.isolation == shamir_tx::IsolationLevel::Pessimistic) {
-            self.lock_query_reads(query, ctx, t).await?;
+            self.lock_selected_reads(query, ctx, t).await?;
         }
         self.read_for_tx_with_encoding(query, ctx, tx, encoding)
             .await
     }
 
-    /// Level-3: acquire a `Shared` lock on every record matching `query`'s
-    /// WHERE clause (or the whole table when there is no WHERE). Pessimistic
-    /// only — never called for Snapshot / Serializable.
-    async fn lock_query_reads(
+    /// Record what a serializable transaction reads by `filter`: the ranges of
+    /// the sorted indexes it covers, else the whole table. The commit conflicts
+    /// with a serializable one that wrote there meanwhile.
+    pub(crate) fn record_filter_reads(
         &self,
-        query: &shamir_engine_query::query::read::ReadQuery,
+        filter: Option<&Filter>,
         ctx: &FilterContext<'_>,
         tx: &shamir_tx::TxContext,
-    ) -> DbResult<()> {
-        let batch_size = 1000;
-        match query.r#where.as_ref() {
-            Some(filter) if snapshot_vector_query(filter).is_some() => {} // locked by the read
-            Some(filter) => {
-                let stream = self.filter_stream(batch_size, filter, ctx).await?;
-                futures::pin_mut!(stream);
-                while let Some(batch) = stream.next().await {
-                    for (rid, _cow) in batch? {
-                        self.acquire_pessimistic_read_lock(
-                            RecordKey::from_slice(rid.as_bytes()),
-                            tx,
-                        )
-                        .await?;
-                    }
-                }
-            }
-            None => {
-                let stream = self.list_stream(batch_size);
-                futures::pin_mut!(stream);
-                while let Some(batch) = stream.next().await {
-                    for (rid, _cow) in batch? {
-                        self.acquire_pessimistic_read_lock(
-                            RecordKey::from_slice(rid.as_bytes()),
-                            tx,
-                        )
-                        .await?;
-                    }
-                }
-            }
+    ) {
+        if tx.isolation != shamir_tx::IsolationLevel::Serializable {
+            return;
         }
-        Ok(())
+        let table_token = self.table_token();
+        let ranges = filter.map_or_else(Default::default, |filter| {
+            predicate_to_index_range_in_ctx(filter, self.sorted_indexes(), ctx, table_token)
+        });
+        if ranges.is_empty() {
+            tx.record_predicate_shared(PredicateDep::TableScan { table_token });
+        }
+        for range in ranges {
+            tx.record_predicate_shared(range);
+        }
     }
 }

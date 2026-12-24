@@ -14,7 +14,8 @@ use shamir_index_core::descriptor::IndexDescriptor;
 use shamir_index_core::write_ops::IndexWriteOp;
 use shamir_storage::types::Store;
 use shamir_tunables::instance_defaults::{
-    vector_snapshot_delta_threshold, VECTOR_COMPACTION_MIN_LIVE, VECTOR_COMPACTION_RATIO_THRESHOLD,
+    vector_snapshot_delta_override, vector_snapshot_delta_threshold, VECTOR_COMPACTION_MIN_LIVE,
+    VECTOR_COMPACTION_RATIO_THRESHOLD,
 };
 use shamir_types::core::interner::InternerKey;
 use shamir_types::record_view::{RecordRef, ScalarRef};
@@ -135,6 +136,8 @@ pub struct VectorBackend {
     /// trigger → spawn → `run_background_snapshot` path can be exercised
     /// deterministically without appending 10k real vectors.
     pub(super) snapshot_threshold: AtomicU64,
+    /// The threshold was set by hand: it does not grow with the index.
+    pub(super) snapshot_threshold_fixed: AtomicBool,
     /// V4.2 (#408) — single-flight guard for the background compaction task.
     pub(super) compaction_in_flight: Arc<AtomicBool>,
     /// RV-INDEX-9F62C8DF — publication signal. Writers parked on a sealed
@@ -192,6 +195,7 @@ impl VectorBackend {
             turn_wait_tx: ArcSwapOption::empty(),
             turn_wait_armed: AtomicBool::new(false),
             snapshot_threshold: AtomicU64::new(vector_snapshot_delta_threshold()),
+            snapshot_threshold_fixed: AtomicBool::new(vector_snapshot_delta_override().is_some()),
             compaction_in_flight: Arc::new(AtomicBool::new(false)),
             published: Arc::new(Notify::new()),
             #[cfg(test)]
@@ -212,6 +216,7 @@ impl VectorBackend {
     #[cfg(test)]
     pub(crate) fn set_snapshot_threshold_for_test(&self, threshold: u64) {
         self.snapshot_threshold.store(threshold, Ordering::Release);
+        self.snapshot_threshold_fixed.store(true, Ordering::Release);
     }
 
     /// Read the single-flight guard flag. Test-only - used to prove the flag

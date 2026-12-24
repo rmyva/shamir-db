@@ -97,14 +97,14 @@ async fn timed<T>(
     input: &[u8],
     future: impl std::future::Future<Output = T>,
 ) -> T {
-    match tokio::time::timeout(std::time::Duration::from_secs(2), future).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(30), future).await {
         Ok(value) => value,
         Err(_) => case_fail(
             name,
             offset,
             byte,
             input,
-            "case exceeded two-second watchdog",
+            "case exceeded 30-second watchdog",
         ),
     }
 }

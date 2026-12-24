@@ -280,7 +280,7 @@ resp.results.l.records[0].repo;   // 'main'
 Чтение из таблицы другого репо — через `Query.withRepo`:
 
 ```ts
-import { Query } from '@shamir/client';
+import { Batch, Query } from '@shamir/client';
 
 const rows = await Batch.create('read-cold')
   .add('r', Query.withRepo('cold', 'archive'))
@@ -301,6 +301,11 @@ await Batch.create('keep-history')
 Политика хранится вместе с таблицей и действует после перезапуска,
 переименования таблицы, восстановления из backup и `logical-export` →
 `logical-import`. `describe table` показывает действующее значение.
+
+Старые версии, которые политика не хранит, сервер удаляет в фоне примерно через
+40 секунд после записи. Их задерживают открытый снимок и идущая онлайн-копия.
+Список строк для проверки живёт в памяти: версии, оставшиеся к остановке сервера,
+уходят после следующей записи той же строки или по `PurgeHistory`.
 
 * Репозиторий `in_memory` после перезапуска пуст, и политика таблицы теряется
   вместе с индексами; `hybrid` и `fjall` её сохраняют.
@@ -466,13 +471,7 @@ await Batch.create('rm-idx')
   .execute(client, 'analytics');
 ```
 
-Для уникальных индексов — свой flavour тега:
-
-```ts
-await Batch.create('rm-unique-idx')
-  .add('d', ddl.dropIndex(client, 'analytics', 'main', 'users', 'by_email', { unique: true }))
-  .execute(client, 'analytics');
-```
+Уникальный индекс удаляется тем же вызовом.
 
 ## 6. Access-tree: интроспекция прав
 

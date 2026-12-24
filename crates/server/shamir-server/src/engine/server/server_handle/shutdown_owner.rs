@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use shamir_db::{ShamirDb, ShutdownReport, ShutdownWaitStage};
 use shamir_server_security::background::BackgroundJobs;
+use shamir_sync::durability::maintenance_lock::{mark_running, mark_stopped};
 use shamir_sync::durability::tx::ReleaseTails;
 use tokio::task::JoinHandle;
 use tokio_util::sync::DropGuard;
@@ -86,6 +87,9 @@ pub(super) const REPO_FLUSH_BUDGET: Duration = Duration::from_secs(15);
 /// [`record_expired_owner_wait`]).
 pub(super) const BACKUP_JOIN_FALLBACK_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// What a cancelled backup still gets when the shutdown deadline has passed.
+const BACKUP_STOP_GRACE: Duration = Duration::from_secs(5);
+
 /// Test-only seam for the drain-side backup join bound: a test cannot park a
 /// worker for 120 s, so it shrinks the bound instead. `None` (production)
 /// means [`BACKUP_JOIN_FALLBACK_TIMEOUT`].
@@ -163,7 +167,12 @@ pub(super) fn early_stage_bound(
 pub(in crate::engine::server) struct DataDirLock(Option<std::fs::File>);
 
 impl DataDirLock {
-    pub(in crate::engine::server) fn new(file: std::fs::File) -> Self {
+    pub(in crate::engine::server) fn new(mut file: std::fs::File) -> Self {
+        if mark_running(&mut file) {
+            tracing::warn!(
+                "the previous stop of this server was not clean: recovery replays what it left"
+            );
+        }
         Self(Some(file))
     }
 
@@ -171,7 +180,9 @@ impl DataDirLock {
     /// after this the [`Drop`] impl sees `None` and forgets nothing. Call it
     /// ONLY at the end of a completed, clean drain.
     pub(in crate::engine::server) fn release_clean(mut self) {
-        drop(self.0.take());
+        if let Some(mut file) = self.0.take() {
+            mark_stopped(&mut file);
+        }
     }
 }
 
@@ -451,6 +462,9 @@ pub(crate) struct ShutdownOwner {
     /// unwinds through it, an early return, an expired owner wait — LEAKS the
     /// lock file so the OS keeps it until the process exits.
     pub(super) data_dir_lock: Option<DataDirLock>,
+    /// The caller's shutdown deadline, when it has one: the owner waits for
+    /// backups and detached jobs end with it, not after it.
+    pub(super) deadline_at: Option<tokio::time::Instant>,
 }
 
 impl ShutdownOwner {
@@ -579,7 +593,12 @@ impl ShutdownOwner {
                 settlement.worst(Settlement::Unsettled(ShutdownWaitStage::TeardownQuiescence));
         }
 
-        let (deadline, _) = stage_bound(None, budget, Duration::ZERO);
+        let now = tokio::time::Instant::now();
+        let mut deadline = now + budget;
+        if let Some(at) = self.deadline_at {
+            deadline = deadline.min(at.max(now + BACKUP_STOP_GRACE));
+        }
+        let budget = deadline.saturating_duration_since(now);
         if let Settlement::Unsettled(stage @ ShutdownWaitStage::ScheduledBackupJoin) =
             self.join_schedule(Some((deadline, budget)), report).await
         {
@@ -658,10 +677,8 @@ impl ShutdownOwner {
             settlement = settlement.worst(release_stop);
         }
         // Last: the release stop above can still start lock releases.
-        let (jobs_deadline, jobs_budget) = stage_bound(None, budget, Duration::ZERO);
         let jobs = &self.background_jobs;
-        settlement = settlement
-            .worst(settle_background_jobs(jobs, jobs_deadline, jobs_budget, report).await);
+        settlement = settlement.worst(settle_background_jobs(jobs, deadline, budget, report).await);
         match settlement {
             // Keep the advisory lock until the process exits: leave the
             // `DataDirLock` in place — its `Drop` impl leaks the inner `File`

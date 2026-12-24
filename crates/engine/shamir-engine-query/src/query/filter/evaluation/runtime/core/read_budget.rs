@@ -22,6 +22,9 @@ pub trait ReadByteMeter: Send + Sync {
     fn charge_record(&self, record: &QueryRecord) -> Result<(), DbError>;
     fn credit_survivors(&self, records: &[QueryRecord]);
 
+    /// Give back bytes charged for a row that is no longer held.
+    fn release(&self, _bytes: u64) {}
+
     /// Whether any result-size estimate should be computed for this read.
     fn byte_policy_enabled(&self) -> bool {
         true

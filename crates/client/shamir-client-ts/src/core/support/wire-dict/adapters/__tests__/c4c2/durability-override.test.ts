@@ -328,8 +328,8 @@ describe('DurabilityOverride adapter (round C4c-2 item 3)', () => {
   });
 
   it('rejects unknown member ids with the decode class (deny_unknown_fields)', () => {
-    // Oracle lines 247-250 ({9: nil}) and 287 ({4: nil}) at the nested site.
-    expectRejected('8104c0', 'decode');
+    // 6 is the first id after the declared members.
+    expectRejected('8106c0', 'decode');
     expectRejected('8109c0', 'decode');
   });
 

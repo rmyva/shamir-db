@@ -61,12 +61,13 @@ mod repair_pending;
 mod tests;
 
 pub use feed::events::{
-    clean_horizon_key, decode_clean_horizon, decode_gap_marker, encode_clean_horizon,
-    encode_gap_marker, gap_marker_key, nontx_event, project_event, version_key, ChangeOp,
-    ChangelogEvent, RecordChange, BROADCAST_CAPACITY, JOURNAL_CHANNEL_CAPACITY,
+    clean_horizon_key, cut_horizon_key, decode_clean_horizon, decode_cut_horizon,
+    decode_gap_marker, encode_clean_horizon, encode_cut_horizon, encode_gap_marker, gap_marker_key,
+    nontx_event, project_event, version_key, ChangeOp, ChangelogEvent, RecordChange,
+    BROADCAST_CAPACITY, JOURNAL_CHANNEL_CAPACITY,
 };
 pub use feed::{ChangelogError, ChangelogResult, ChangelogStore, RepoChangefeed};
-pub use journal_read::JournalRead;
+pub use journal_read::{decode_journal_event, JournalRead};
 pub use repair_pending::RepairPending;
 
 pub(crate) use feed::core::JournalMsg;

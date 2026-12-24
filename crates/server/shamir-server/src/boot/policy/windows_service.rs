@@ -9,6 +9,7 @@
 
 use shamir_types::core::own_frame::on_heap;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,8 +47,21 @@ fn service_main(_args: Vec<OsString>) {
     if let Err(e) = service_main_inner() {
         // Best-effort log — tracing may not be initialised yet.
         SERVICE_PROCESS_EXIT.store(1, Ordering::Release);
-        eprintln!("shamir-server service_main failed: {e}");
+        // A service has no console: the reason goes next to the config file.
+        if let Some(config) = config_path_from_args(std::env::args_os()) {
+            let _ = std::fs::write(
+                config.with_extension("startup-error.log"),
+                format!("shamir-server failed to start: {e:#}\n"),
+            );
+        }
     }
+}
+
+/// The value of `--config` in the service's own command line.
+fn config_path_from_args(args: impl Iterator<Item = OsString>) -> Option<PathBuf> {
+    args.skip_while(|a| a != "--config")
+        .nth(1)
+        .map(PathBuf::from)
 }
 
 fn service_main_inner() -> anyhow::Result<()> {
@@ -61,15 +75,8 @@ fn service_main_inner() -> anyhow::Result<()> {
     // so standard clap parsing of std::env::args works.
     let args: Vec<String> = std::env::args().collect();
 
-    // Parse --config from args (find the --config flag).
-    let config_pos = args
-        .iter()
-        .position(|a| a == "--config")
-        .ok_or_else(|| anyhow::anyhow!("--config not found in process args"))?;
-    let config_path = args
-        .get(config_pos + 1)
-        .ok_or_else(|| anyhow::anyhow!("--config value missing"))?;
-    let config_path = std::path::PathBuf::from(config_path);
+    let config_path = config_path_from_args(std::env::args_os())
+        .ok_or_else(|| anyhow::anyhow!("--config and its value are required"))?;
 
     // Parse optional bootstrap flags.
     let skip_bootstrap = args.iter().any(|a| a == "--skip-bootstrap");
@@ -85,7 +92,7 @@ fn service_main_inner() -> anyhow::Result<()> {
         .iter()
         .position(|a| a == "--bootstrap-token-path")
         .and_then(|i| args.get(i + 1).cloned())
-        .map(std::path::PathBuf::from);
+        .map(PathBuf::from);
 
     // Install rustls crypto provider.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -96,6 +103,12 @@ fn service_main_inner() -> anyhow::Result<()> {
 
     // Resolve relative log file path (RM-6).
     let mut config = config;
+    // Without a console an unset file would leave no log at all.
+    if config.logging.file.is_none() {
+        config.logging.file = config_path
+            .parent()
+            .and_then(|dir| dir.join("shamir-server.log").to_str().map(str::to_owned));
+    }
     if let Some(ref rel) = config.logging.file {
         let p = std::path::Path::new(rel);
         if !p.is_absolute() {
@@ -159,7 +172,7 @@ fn service_main_inner() -> anyhow::Result<()> {
 
     // Build the tokio runtime.
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(crate::boot::config::worker_threads()?)
         .enable_all()
         .build()
         .map_err(|e| anyhow::anyhow!("failed to build tokio runtime: {e}"))?;

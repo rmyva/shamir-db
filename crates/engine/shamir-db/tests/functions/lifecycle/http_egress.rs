@@ -104,7 +104,10 @@ async fn wasm_function_http_fetch_allowed() {
         .await
     {
         Ok(()) => {}
-        Err(DbError::Function(msg)) if msg.contains("toolchain unavailable") => {
+        Err(DbError::Function(msg))
+            if msg.contains("toolchain unavailable")
+                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!("SKIP wasm_function_http_fetch_allowed — toolchain unavailable: {msg}");
             return;
         }
@@ -226,7 +229,10 @@ async fn net_grants_narrower_than_db_allowlist_denies_outside_host() {
         .await
     {
         Ok(()) => {}
-        Err(DbError::Function(msg)) if msg.contains("toolchain unavailable") => {
+        Err(DbError::Function(msg))
+            if msg.contains("toolchain unavailable")
+                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!(
                 "SKIP net_grants_narrower_than_db_allowlist_denies_outside_host — toolchain unavailable: {msg}"
             );
@@ -295,7 +301,10 @@ async fn create_function_with_empty_net_grants_via_wire_gets_no_egress() {
     let req = b.try_build().expect("batch request encoding");
     match db.execute("testdb", &req).await {
         Ok(_) => {}
-        Err(e) if e.to_string().contains("toolchain unavailable") => {
+        Err(e)
+            if e.to_string().contains("toolchain unavailable")
+                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
             eprintln!(
                 "SKIP create_function_with_empty_net_grants_via_wire_gets_no_egress — toolchain unavailable: {e}"
             );

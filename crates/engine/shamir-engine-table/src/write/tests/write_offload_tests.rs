@@ -2,7 +2,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use shamir_funclib::registry::{FnEntry, ScalarError, ScalarRegistry};
 use shamir_query_types::filter::{FilterValue, FnCall};
@@ -14,12 +14,12 @@ use super::super::write_helpers::eval_write_value;
 
 fn assert_ticker_progress(ticker: &AtomicU64) {
     let before = ticker.load(Ordering::Relaxed);
-    std::thread::sleep(Duration::from_millis(500));
-    let after = ticker.load(Ordering::Relaxed);
-    assert!(
-        after.saturating_sub(before) >= 3,
-        "ticker stalled: {before} -> {after}"
-    );
+    // Holds the closure until the ticker moves; the bound only ends a stall.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ticker.load(Ordering::Relaxed).saturating_sub(before) < 3 {
+        assert!(Instant::now() < deadline, "ticker stalled at {before}");
+        std::thread::yield_now();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

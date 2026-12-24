@@ -67,7 +67,6 @@
  */
 
 import { Batch } from '../../../../builders/index.js';
-import type { ShamirClient } from '../../../../client/client.js';
 import { ShamirDbError } from '../../../../support/errors.js';
 import type {
   ApplicationSchemaEntry,
@@ -439,7 +438,7 @@ export class ApplicationMigrationClient {
   private readonly set: ApplicationMigrationSet;
 
   constructor(
-    client: Pick<ShamirClient, 'execute'>,
+    client: MigrationTransport,
     target: SchemaMigrationTarget,
     set: ApplicationMigrationSet,
   ) {

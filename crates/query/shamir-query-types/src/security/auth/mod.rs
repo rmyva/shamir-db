@@ -1,5 +1,4 @@
-//! Auth-related DTOs (User, Role, Permission). Permission-check logic
-//! (`SessionPermissions::check_batch`) lives in shamir-engine.
+//! Auth-related DTOs (User, Role, Permission).
 
 pub mod auth_key;
 pub mod types;

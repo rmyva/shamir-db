@@ -21,6 +21,12 @@ pub use segment_bytes::effective_wal_segment_bytes;
 /// Default WAL retention budget: 1 GiB.
 pub const DEFAULT_WAL_RETENTION_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Default age limit of the changefeed journal: 7 days.
+pub const DEFAULT_CHANGELOG_RETENTION_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Default size limit of the changefeed journal: 1 GiB.
+pub const DEFAULT_CHANGELOG_RETENTION_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Per-repo durability policy.
 ///
 /// `wal_commit` retains the configured tier for telemetry; the commit seam
@@ -36,6 +42,8 @@ pub struct DurabilityPolicy {
     wal_retention_max_bytes: u64,
     on_wal_retention_exceeded: RetentionOverflow,
     replication_serve: ReplicationServe,
+    changelog_retention_max_age_secs: u64,
+    changelog_retention_max_bytes: u64,
 }
 
 impl DurabilityPolicy {
@@ -54,7 +62,29 @@ impl DurabilityPolicy {
             wal_retention_max_bytes,
             on_wal_retention_exceeded,
             replication_serve,
+            changelog_retention_max_age_secs: DEFAULT_CHANGELOG_RETENTION_MAX_AGE_SECS,
+            changelog_retention_max_bytes: DEFAULT_CHANGELOG_RETENTION_MAX_BYTES,
         }
+    }
+
+    /// Replace the limits of the changefeed journal.
+    #[must_use]
+    pub const fn with_changelog_retention(mut self, max_age_secs: u64, max_bytes: u64) -> Self {
+        self.changelog_retention_max_age_secs = max_age_secs;
+        self.changelog_retention_max_bytes = max_bytes;
+        self
+    }
+
+    /// Journal events older than this are cut.
+    #[must_use]
+    pub const fn changelog_retention_max_age_secs(&self) -> u64 {
+        self.changelog_retention_max_age_secs
+    }
+
+    /// Hard limit of the journal; the oldest events are cut past it.
+    #[must_use]
+    pub const fn changelog_retention_max_bytes(&self) -> u64 {
+        self.changelog_retention_max_bytes
     }
 
     /// Configured tier, retained even when the backend has a Mem WAL.

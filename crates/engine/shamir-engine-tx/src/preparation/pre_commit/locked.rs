@@ -6,6 +6,7 @@ use shamir_wal::WalEntryV2;
 use super::claims::{claim_write_set, PreCommit, REPO_INTERNER_SCOPE};
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::{maybe_crash, wal_ops_from_tx, TxError};
+use crate::tx::preparation::parent_refs::check_parent_refs;
 
 /// Outcome of [`pre_commit_locked_validate`]: the assigned commit version,
 /// built WAL entry, and uwl_guards — ready for WAL begin (Phase 4).
@@ -152,6 +153,9 @@ pub(in crate::tx) async fn pre_commit_locked_validate(
     if tx.is_empty() {
         return Ok(None);
     }
+
+    // After the empty check: only a transaction that writes needs its parents.
+    check_parent_refs(tx, repo).await?;
 
     // SSI fix S2 — CLAIM the write-set (Serializable only), AFTER read-validate
     // and BEFORE version assign + Phase 4 WAL. A loser aborts here with
@@ -334,6 +338,9 @@ pub(in crate::tx) async fn pre_commit_locked(
         return Ok(None);
     }
 
+    // After the empty check: only a transaction that writes needs its parents.
+    check_parent_refs(tx, repo).await?;
+
     // SSI fix S2 — CLAIM the write-set (Serializable only), AFTER read-validate
     // and BEFORE version assign + Phase 4 WAL. A loser aborts here with
     // `SsiConflict`, never touching the WAL (I-PreWAL). On this `?`-return the
@@ -399,10 +406,17 @@ pub(in crate::tx) async fn pre_commit_locked(
     // Record before queueing: an unwritten abort may cause spurious SSI
     // conflicts, but a written orphan must never expose a missed conflict.
     gate.record_commit_writes(shamir_tx::build_footprint_from_tx(tx, commit_version));
-    let (ticket, completion) = wal.begin_grouped_ticketed(
+    let queued = wal.begin_grouped_ticketed(
         &entry_arc,
         crate::tx::commit::commit_wal_durability(&repo.durability_handle, repo.name()),
-    )?;
+    );
+    let (ticket, completion) = match queued {
+        Ok(queued) => queued,
+        Err(e) => {
+            repo.settle_unwritten_version(commit_version).await;
+            return Err(e.into());
+        }
+    };
     version_guard.attach_metrics(repo.tx_metrics().clone());
     version_guard.wal_queued(ticket, entry_arc.clone());
     let (wc_result, proven_not_written) =

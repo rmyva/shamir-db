@@ -506,8 +506,8 @@ impl TableManager {
                 changed = true;
             }
             // Always run the sweep (idempotent). Covers both the "sweep never
-            // ran" and "sweep ran but persist failed" cases. The sweep is a
-            // 4-byte prefix scan on `id.to_le_bytes()` — no backend Arc needed.
+            // ran" and "sweep ran but persist failed" cases; no backend Arc
+            // needed.
             shamir_index::persistence::sweep_index2_postings_by_id(*id, &self.info_store).await?;
         }
         if changed {

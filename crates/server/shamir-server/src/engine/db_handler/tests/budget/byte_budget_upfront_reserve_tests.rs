@@ -31,7 +31,9 @@ use shamir_query_types::read::{FieldId, ScopeTable};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 
-use crate::byte_budget::{run_with_guard_slot, take_stashed_guard, ByteBudget, ByteBudgetGuard};
+use crate::byte_budget::{
+    run_with_guard_slot, take_stashed_guard, ByteBudget, ByteBudgetGuard, RESPONSE_BUDGET_WAIT,
+};
 use crate::db_handler::config::QueryLimitsCap;
 use crate::db_handler::execute::ExecuteCtx;
 use crate::db_handler::handler::ShamirDbHandler;
@@ -270,6 +272,94 @@ async fn upfront_reserve_blocks_second_execution_before_it_completes() {
     assert!(matches!(resp2, DbResponse::Batch { .. }));
     drop(guard2);
     assert_eq!(budget.used(), 0);
+}
+
+/// A budget nobody gives back refuses the request with `server_busy` instead of
+/// holding it for ever, and the next request runs once there is room.
+#[tokio::test]
+async fn a_budget_that_stays_full_refuses_the_request() {
+    const CAP: usize = 1024 * 1024;
+    let budget = ByteBudget::new(Some(CAP));
+    let query_limits = QueryLimitsCap {
+        max_result_size_bytes: CAP,
+        ..QueryLimitsCap::UNLIMITED
+    };
+    let handler = build_handler(3, budget.clone(), query_limits).await;
+    let held = budget.acquire(CAP).await;
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let (refused, guard) = execute_select_with_guard(&handler).await;
+    let waited = started.elapsed();
+    tokio::time::resume();
+
+    let DbResponse::Error { fault } = refused else {
+        panic!("a full budget must refuse, got {refused:?}");
+    };
+    assert_eq!(crate::db_handler::db_fault_label(&fault), "server_busy");
+    assert!(guard.is_none(), "a refused request holds nothing");
+    assert!(waited >= RESPONSE_BUDGET_WAIT, "refused after {waited:?}");
+    assert_eq!(budget.used(), CAP, "only the first holder is charged");
+
+    drop(held);
+    let (answered, guard) = execute_select_with_guard(&handler).await;
+    assert!(matches!(answered, DbResponse::Batch { .. }));
+    drop(guard);
+    assert_eq!(budget.used(), 0);
+}
+
+/// A batch starts with a small reservation, not its whole `max_result_size`:
+/// it runs beside a large holder, and is refused only for bytes it produces.
+#[tokio::test]
+async fn a_batch_reserves_little_and_is_refused_only_for_what_it_produces() {
+    const CAP: usize = 16 * 1024 * 1024;
+    let query_limits = QueryLimitsCap {
+        max_result_size_bytes: 10 * 1024 * 1024,
+        enforce_result_size: true,
+        ..QueryLimitsCap::UNLIMITED
+    };
+
+    let budget = ByteBudget::new(Some(CAP));
+    let handler = build_handler(3, budget.clone(), query_limits).await;
+    let held = budget.acquire(CAP - 128 * 1024).await;
+    let (answered, guard) = execute_select_with_guard(&handler).await;
+    assert!(
+        matches!(answered, DbResponse::Batch { .. }),
+        "a three-row read must fit in 128 KiB, got {answered:?}"
+    );
+    drop(guard);
+    drop(held);
+
+    // Twenty reads of 50 rows of 256+ bytes do not fit in the 68 KiB left.
+    let budget = ByteBudget::new(Some(CAP));
+    let handler = build_handler(50, budget.clone(), query_limits).await;
+    let held = budget.acquire(CAP - 68 * 1024).await;
+    let mut many = Batch::new();
+    many.scopes([main_scope(&handler).await]);
+    for i in 0..20 {
+        many.try_query(format!("r{i}"), Query::from("items"))
+            .expect("query registers");
+    }
+    let session = alice_session();
+    let conn = ConnectionServices::without_push(0);
+    let (refused, guard) = run_with_guard_slot(async {
+        let response = handler
+            .execute_with_rid(
+                &ExecuteCtx::new(&session, &conn, None),
+                CURRENT_QUERY_LANG_VERSION,
+                "app",
+                many.build(),
+            )
+            .await;
+        (response, take_stashed_guard())
+    })
+    .await;
+    let DbResponse::Error { fault } = refused else {
+        panic!("bytes that do not fit must be refused, got {refused:?}");
+    };
+    assert_eq!(crate::db_handler::db_fault_label(&fault), "server_busy");
+    drop(guard);
+    assert_eq!(budget.used(), held.bytes_reserved(), "nothing else is held");
 }
 
 // ---------------------------------------------------------------------------

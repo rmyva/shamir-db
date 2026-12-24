@@ -40,7 +40,7 @@
  * adapters never see a half-lowered value.
  */
 
-import { decodeDbResponse } from '../../../../root/response.js';
+import { decodeDbResponse, decodeFutureFault } from '../../../../root/response.js';
 import {
   DB_REQUEST_IDS,
   DB_REQUEST_PAYLOAD_ENUMS,
@@ -211,6 +211,17 @@ function isNumericReplyBody(bytes: Uint8Array): boolean {
   return key <= 0x7f || key === 0xcc || key === 0xcd || key === 0xce || key === 0xcf;
 }
 
+/** The DB root decode, keeping the error reply of a newer server. */
+function decodeAnyVersion(bytes: Uint8Array): Record<string, unknown> {
+  try {
+    return decodeDbResponse(bytes) as unknown as Record<string, unknown>;
+  } catch (error) {
+    const fault = decodeFutureFault(bytes);
+    if (fault === undefined) throw error;
+    return fault as unknown as Record<string, unknown>;
+  }
+}
+
 /**
  * Decode one numeric `res` body: fail-closed classification, the DB root
  * decode with the request's grant expectations bound for the DECODE itself
@@ -233,7 +244,7 @@ export function decodeDbReply(
     : ((expectations as unknown as Record<symbol, unknown>)[ALIAS_SLOTS] as BodySlots | undefined);
   let decoded: Record<string, unknown>;
   if (expectations === undefined || expectations.size === 0) {
-    decoded = decodeDbResponse(bytes) as unknown as Record<string, unknown>;
+    decoded = decodeAnyVersion(bytes);
   } else {
     // The wire result map is keyed by numeric OpSlots (never an alias
     // string): the designated grant slots are bound under their slot keys.
@@ -247,7 +258,7 @@ export function decodeDbReply(
     }
     bindBatchGrantSlots(bySlot);
     try {
-      decoded = decodeDbResponse(bytes) as unknown as Record<string, unknown>;
+      decoded = decodeAnyVersion(bytes);
     } finally {
       clearBatchGrantSlots();
     }

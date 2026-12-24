@@ -56,6 +56,7 @@ impl UnknownApply {
 
 /// The typed outcome of reconciling an unknown apply with one status query.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum UnknownApplyResolution {
     /// The journal proves the attempt's migration applied with the SAME id,
     /// ordinal and checksum as an entry ANYWHERE in the valid contiguous

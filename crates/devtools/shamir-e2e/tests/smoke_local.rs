@@ -125,15 +125,11 @@ async fn sdk_full_lifecycle_over_local_ipc() {
         .to_string();
 
     // ---- SDK in action, over local IPC ----
-    let client = Client::connect_local(ConnectLocalOptions {
-        addr: bound_addr.clone(),
-        username: "admin".into(),
-        password: Zeroizing::new(password),
-        accept_new_host: true,
-        trusted_pin: None,
-        connect_timeout: None,
-        handshake_timeout: None,
-        request_timeout: None,
+    let client = Client::connect_local({
+        let mut new_options =
+            ConnectLocalOptions::new(bound_addr.clone(), "admin".into(), Zeroizing::new(password));
+        new_options.accept_new_host = true;
+        new_options
     })
     .await
     .expect("connect_local");
@@ -217,12 +213,7 @@ async fn sdk_full_lifecycle_over_local_ipc() {
     // 5. reconnect over local IPC (binding 0x00): a fresh connection that
     //    continues the same session under the same pin.
     let resumed = client
-        .reconnect_local(ReconnectLocalOptions {
-            addr: bound_addr,
-            connect_timeout: None,
-            handshake_timeout: None,
-            request_timeout: None,
-        })
+        .reconnect_local(ReconnectLocalOptions::new(bound_addr))
         .await
         .expect("reconnect_local");
     assert_eq!(resumed.server_pub_key_pin(), pin);

@@ -27,7 +27,7 @@ use crate::{
 };
 use shamir_types::types::value::QueryValue;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -690,4 +690,42 @@ impl DbGateway for TwoStageGateDb {
     async fn execute(&self, _: &[u8]) -> Result<Vec<u8>, DbGatewayError> {
         Err(DbGatewayError::Execution("unused".into()))
     }
+}
+
+/// A CPU-bound guest hands the worker back while it runs: on a one-thread
+/// runtime another task makes progress before the deadline traps the guest.
+#[tokio::test]
+async fn a_spinning_guest_yields_the_worker() {
+    let engine = Arc::new(WasmEngine::new().unwrap());
+    let wf = Arc::new(
+        WasmFunction::from_wat(
+            engine,
+            INFINITE_LOOP_WAT,
+            crate::WasmLimits {
+                fuel: u64::MAX,
+                wall_clock_deadline: Duration::from_secs(2),
+                ..crate::WasmLimits::default()
+            },
+        )
+        .unwrap(),
+    );
+    let ran = Arc::new(AtomicU64::new(0));
+    let marker = Arc::clone(&ran);
+    let other = tokio::spawn(async move {
+        marker.fetch_add(1, Ordering::SeqCst);
+    });
+    let err = wf
+        .call(&FnCtx::new(), &FnBatch::new(), &Params::new())
+        .await
+        .expect_err("infinite loop must be interrupted");
+    assert!(
+        matches!(err, crate::FunctionError::Interrupted),
+        "expected typed Interrupted, got: {err:?}"
+    );
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "the guest held the only worker"
+    );
+    other.await.unwrap();
 }

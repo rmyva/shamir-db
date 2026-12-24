@@ -16,6 +16,471 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Stop during the start
+- Fixed: a stop (`docker stop`, SIGTERM) that came while the server was starting
+  was lost in a container, and the server ran until it was killed. The stop is
+  kept: the server finishes its start and then shuts down in order. Outside a
+  container, too, where such a stop ended the process in the middle of the start.
+
+### TypeScript client types
+- Fixed: `DdlOpState` and `DdlOpKind` declared `{ kind: 'succeeded', ... }`,
+  while the client returns `{ succeeded: { completed_at } }` and a plain string
+  (`'in_progress'`, `'other'`) where there are no fields. Code that read
+  `state.kind` never matched. A failed operation carries `fault`, not `detail`.
+  No run-time change.
+- Fixed: integers of replies declared as `number` can be `bigint`: query
+  statistics, pagination counters, `estimated_rows`, `execution_time_us`, and
+  the `tx_id` and `abort_code` of a transaction (these two are a `bigint` also
+  when small). `abort_code` was declared a `string`.
+- Fixed: `batch.execute(client, db)` and `ApplicationMigrationClient` did not
+  type-check with the client of the Node package. `execute` now returns the
+  reply type of the client it is given.
+- Breaking (TypeScript types only): code that used these replies as `number`,
+  or read `.kind` of a DDL state or kind, no longer compiles.
+
+### Node client types
+- Fixed: the published TypeScript declarations of the Node client typed most
+  results as `object`, `any` or an untyped record, so `execute`, `txCommit`,
+  `addAuthKey` and others needed casts. They now describe the replies: batch and
+  cursor results, committed transactions, receipts, subscription pushes,
+  operator, DDL and backup status, activity, shape statistics and login keys.
+  No run-time change.
+- Breaking (TypeScript types only): `TransactionInfo` has no index signature
+  any more, `CancelOutcome` and `SessionAuthError.code` are literal unions, and
+  casts written for the old loose types may no longer compile.
+
+### Long reads and the runtime
+- Fixed: `DISTINCT`, `HAVING`, the ordering of `GROUP BY` keys and the sort of a
+  history read held a runtime thread over many rows. They now yield or run on
+  the blocking pool.
+
+### Start with many repositories
+- Changed: repositories open up to four at a time instead of one after another.
+  A repository that fails to open still refuses the start with the same error
+  (the first one in catalogue order); the others are opened to the end first and
+  any further failure is logged.
+
+### Client guides
+- Fixed: several examples of the Node and Rust client guides did not type-check
+  or compile (a missing import, the wrong option type for a reconnect by state, a
+  match on `ConnectionClosed` with one field). CI now checks every example of
+  both pages. The Node guide says which Node versions can `require`
+  `@shamir/client`.
+
+### Functions, operation and alerts
+- Fixed: a `db_execute` or other database request of a function ran under the
+  limits of an embedded caller. It is now held to the server's limits on the
+  request that called the function; a result over the size limit is refused.
+- Fixed: a corrupt `schema_validator_id` was silently replaced by a schema
+  change. The change is now refused with an error that names the table.
+- Fixed: slow `TxExecute` requests, cursor openings and cursor fetches were
+  missing from the slow-query log.
+- Fixed: a hung online backup kept the server from stopping for minutes. After
+  the shutdown deadline it now gets 5 seconds; the unfinished copy has no
+  manifest.
+- Fixed: `/healthz` did not answer for a moment between boot and the start of
+  the main observability port.
+- Changed: the start warns when the previous stop was not clean.
+- Added: `shamir_log_lines_lost_total`, and alert rules for lost audit events
+  and for connections refused at the limit of one address.
+- Changed: `service install` writes a systemd unit with the protections of the
+  packaged one (`ProtectSystem=full`, since the data directory is not known).
+
+### Corrupt rows, the journal of an idle repository and byte accounting
+- Fixed: a row that could not be decoded took a place on a page of a snapshot or
+  index read. The page came back short, and a cursor could end early with rows
+  left. Such a row is now dropped before the page is cut and is still reported
+  in `corrupt_records`.
+- Fixed: a repository that received no write after a restart never cut its
+  changefeed journal to the retention limits.
+- Fixed: the response byte budget did not count the rows an `AS OF` read with
+  `order by` and `limit` holds, or the value `min`, `max`, `first` and `last`
+  keep for a group.
+- Fixed: a long read, sort, grouping or history purge kept its runtime worker
+  until it finished. It now yields between batches, and a large sort runs on
+  the blocking pool.
+- Fixed: the keyset fallback of an `AS OF` read did not charge the rows it
+  holds, and a history read with `where` dropped a corrupt row in silence.
+- Breaking: text with `_` (`"1_000"`) is no longer read as a number when
+  compared, looked up or cast.
+- Fixed: `DISTINCT` compared two sets by the order of their members. A set is
+  now compared by members and is no longer equal to a list.
+- Fixed: a decimal written through the embedding API was indexed differently
+  from the stored row, which left stale index entries behind.
+- Fixed: a transaction that moved a unique value from one row to another could
+  lose the entry when an index was created before its commit.
+
+### Commits, the response byte budget and idle repositories
+- Fixed: every commit stored two recovery markers under one lock of its
+  repository before it answered. They are now stored once per background pass.
+- Fixed: a batch reserved its whole `max_result_size` out of the shared byte
+  budget before it ran, so a few dozen batches shut out all others. A batch that
+  only reads, or only writes, now starts small and grows with its result. A read
+  whose result does not fit in the budget is answered `server_busy` at once.
+- Fixed: every idle repository woke 20 times a second; it now backs off to once
+  in 10 seconds.
+- Fixed: each idle repository on disk woke four times a second to sync a write
+  log nothing had been written to. It now sleeps until there is something to sync.
+
+### Loading, subscriptions and clients do less repeated work
+- Fixed: a login of a user with rights on single tables read the whole table
+  catalogue once per repository. It is read once per login.
+- Changed: an insert decodes each row once instead of two or three times, and
+  `on_conflict` no longer searches all claimed unique keys for every row.
+- Changed (Rust, TypeScript, Node): a request whose field names are all known is
+  translated once. The closure of `execute_named` then runs once, not twice.
+- Fixed (Rust, TypeScript, Node): a filter on a field nobody wrote made a
+  read-only user ask to register it on every request, and the TypeScript and
+  Node clients downloaded the whole dictionary each time. The refusal is
+  remembered and only the new dictionary entries are fetched, which is how a
+  name registered by someone else is found.
+- Changed: the snapshot of a large vector index is rewritten after 5 % of its
+  live vectors changed (at least 10,000), so bytes written per insert no longer
+  grow with the index. An open after a crash replays up to that much.
+  `SHAMIR_VECTOR_SNAPSHOT_DELTA_THRESHOLD` still sets the number as given.
+- Changed: subscriptions of one repository share the decoded journal page of a
+  commit (bounded to 16 MiB). Rights are still checked per subscription.
+- Docs: the published performance numbers name the build they come from, a
+  functional index is not rebuilt on open, and the capacity guide carries no
+  unmeasured figures.
+
+### Documents say what the server does; unused code removed
+- Fixed: the compromise instructions named commands and flags that do not exist.
+  They now list what an operator can do today; there is no command that changes
+  the server identity key or the other server secrets.
+- Fixed: the threat model, the implementation guide, the replication guide and
+  other pages promised protections, metrics and behaviour that are not there.
+  New: one table of error codes (`docs/guide-docs/reference/ERRORS.md`).
+- Fixed: on Windows an access entry of an unknown type on a directory was
+  skipped by the offline commands; it now counts as write access by others.
+- Fixed: the TypeScript and Rust client archives carry the licence files.
+- Breaking: the embedded Rust API lost `shamir_db::api` and the unused
+  role-matrix `SessionPermissions`. Unused dependencies are gone.
+
+### Indexes and limits do the work they promise
+- Fixed: dropping or repairing an `fts` or a functional index could remove the
+  entries of a regular or a unique index of the same table.
+- Fixed: a `unique` schema rule read the whole table on every insert although
+  its index had answered. A unique index on the field now serves the rule too,
+  and is enough to add it (and a `foreign_key`).
+- Fixed: `eq` and `in` ignored a unique or a sorted index, so reads, updates,
+  deletes, upserts and foreign key checks scanned the table. An upsert also uses
+  a composite index on its key.
+- Fixed: of two bounds on one field (`ts >= a and ts < b`) only one narrowed the
+  index.
+- Fixed: a `limit` was applied after every row found by an index had been read.
+- Fixed: a page served through an index without `countTotal` reported
+  `has_next: false` although more rows followed.
+- Fixed: every short read from disk cost one more empty trip, and a first read
+  of a row walked all its stored versions.
+- Fixed: subscription caches of a repository with a low commit version were
+  never cleaned once a busier repository had been served.
+
+- Fixed: `sum`, `avg`, `count(*)` with a condition, `group by` and
+  `order by … limit` without an index were refused with `result_too_large` once
+  about 10 MiB of rows matched. The byte budget is now charged for what the
+  answer holds: a group, or the rows of the page. `count distinct`, `median`,
+  collected lists and other aggregates that keep their values stay charged for
+  them.
+- Fixed: `update` and `delete` by a range scanned the table although a sorted
+  index covered it; `or` of indexed conditions and `like 'abc%'` over a sorted
+  index scanned too.
+- Fixed: every page of an unordered cursor scanned the pinned version from its
+  start, and a point-in-time read looked every row up again. A later page now
+  starts after the previous one; a `limit` stops the pass.
+- Fixed: a select of fields that a row has none of failed a scan of the typed
+  clients with a validation error; the row now comes back empty.
+- Fixed: a pessimistic read locked every matching row of the table, also for
+  `limit 1`. It now finds them through an index where one answers and locks no
+  further than its page.
+
+### One condition, one answer
+- Fixed: `ORDER BY` over a column holding values of different kinds could fail the
+  request and ordered them by chance. Kinds now order as in a sorted index:
+  boolean, number, text, bytes (then lists and objects); a `NaN` is the greatest
+  number. Breaking: a float and a decimal are compared exactly (`0.1` as a float
+  is above the decimal `0.1`), and bytes are ordered by content.
+- Fixed: `fts` under `or` or `not`, in a transaction, in the `where` of an update
+  or delete and beside a vector condition compared words literally, so a delete
+  could take other rows than the same select showed. It now compares them as the
+  field's `fts` index does.
+- Fixed: a functional index stored a missing field as `null`, so
+  `computed(...) = null` answered differently with it. Drop and create such an
+  index to remove the entries an earlier build wrote.
+- Fixed: a vector inserted and deleted in one transaction stayed in the vector
+  index.
+- Fixed: `GROUP BY` and `DISTINCT` told objects apart by the order of their keys.
+  Breaking: `DISTINCT` no longer merges bytes with a list of the same numbers.
+- Fixed: a large integer written as text could match a row by a scan and not
+  through an index, and a stored `float32` compared with a large integer was
+  rounded.
+
+### Replication, doctor and history
+- Fixed: a storage failure during a replication seed check was reported as
+  `seed_wrong_scope`, `seed_conflicting_binding` or `seed_incomplete_install`,
+  and a profile that could not be read passed as "no profile". It is now refused
+  with `seed_storage_failure` (`internal_error` over the network), and the cause is in
+  the server log.
+- Fixed: `doctor` compared only the number of index entries, so a wrong entry, or
+  a missing one next to a surplus one, stayed unnoticed. It now compares every
+  entry with the rows and `--apply` repairs `fts` and `functional` indexes too.
+  A vector index is compared by the rows it holds, not by the vector values.
+- Fixed: rows written by one commit share its commit time, and removing one row
+  removed the time for all of them, so under retention by age the others stayed
+  for ever. The time now goes with the last of them. Rows affected before this
+  release are not repaired. An earlier build reads such a time as unknown.
+- Fixed: a deleted row left its removal marker, commit time and memory entry
+  for ever. They go once no snapshot and no retention needs them; rows deleted
+  before a restart go with `PurgeHistory`.
+
+### Changefeed journal
+- Fixed (security): the changefeed journal was never cut, so the disk grew without
+  end and deleted data stayed readable. It now keeps 7 days and at most 1 GiB per
+  repository. New repository options
+  `durability.changelog_retention_max_age_secs` and
+  `durability.changelog_retention_max_bytes` in `CREATE REPO` / `ALTER REPO`.
+- Breaking: a read or pull from a version that was cut now reports `gap_at`; a
+  replica that far behind must be seeded again. Hello reports `journal_floor`.
+
+### Rights on reading, subscriptions and names
+- Breaking (security): `update` and `delete` need `read` on the table besides
+  `write`, as `insert ... on_conflict` does. An `upsert` without `read` still
+  runs and answers only with the value it was given: no stored field, no
+  `_created`.
+- Breaking (security): a subscription delivery runs under the operator's query
+  limits; one that writes into a table it subscribes to is refused with
+  `unsupported_operation`; a read-only node refuses one that writes.
+- Breaking (security): a function that runs as its owner (definer or setuid) is
+  refused outside the database it was created in. Functions stored before this
+  release, or created through the embedded API, carry no database: replace them
+  through a request to bind them.
+- Breaking: `chown` of a function makes it `invoker` and clears `setuid`.
+- Breaking: a function is called only by one who may traverse (`x`) the
+  repository of the call; `tx_begin` needs the same. A closed repository answers
+  as an absent one.
+- Fixed: `tx_commit` needs what the batches of the transaction needed, checked
+  again at commit, and no longer `write` on the database.
+- Fixed (security): a refused cursor, a list of validators, an unknown function
+  and a field lookup from a function no longer show what the caller may not see.
+- Fixed (security): a function named `folder/name` needs `create` on the folder;
+  `db_execute` from a function is held to the depth and alias limits of a frame.
+
+### Waits without an end
+- Fixed: while an index was built, no table of the repository that was not yet
+  open could be read, and after a restart tables opened one behind another. Other
+  tables are now opened while one is being built, and a schema change that waits
+  for a busy repository no longer holds changes in other databases back.
+- Fixed: `CreateCursor`, temporal reads and `PurgeHistory` could run for ever
+  under a stream of writes. They wait only for the writes made before them. A
+  connection dropped meanwhile no longer stops that work half way.
+- Fixed: a WASM function that only computes held a runtime worker until it ended.
+  It now yields every 100 ms.
+- Changed: the server takes one worker thread per CPU core, at least four,
+  instead of four. `SHAMIR_WORKER_THREADS` sets the number.
+- Fixed: `/healthz` and the other observability routes answer while every worker
+  is busy.
+- Fixed: after a panic the background writer of committed data never ran again
+  until a restart.
+- Fixed: removing dropped data kept a backup from starting while an index was
+  built in the same repository; a table rename waiting for writes could wait for
+  itself until its 30 s limit.
+
+### Protocol and client API before 0.1.0
+- Fixed: an error reply of a newer server, with a fault code or a fault member
+  unknown to the client, failed to decode. The clients now report the refusal;
+  an unknown code reads `unknown_fault(N)`, is not retryable and leaves the
+  outcome of a write unknown.
+- Fixed: a request of an unsupported query language whose shape the server could
+  not decode was answered `invalid_request`. It is `unsupported_query_version`,
+  with the lowest supported version in fault member 8 and the highest in member 9.
+- Breaking (Rust client): `ConnectOptions`, the other `*Options` structs and the
+  public error and resolution enums are `#[non_exhaustive]`. Build options with
+  `new(...)` and assign the optional fields.
+- Breaking (TypeScript): `BatchRequest` no longer declares `interner_epochs` and
+  `result_encoding`; the server refused both.
+- The numbers of `wire-dictionary.json` are written where they differ from the
+  declaration order, and CI refuses a removed or reused one.
+
+### Requests that could exhaust the server
+- Fixed (security): writing a reply has a time limit, 30 s plus the time the reply
+  takes at 128 KiB/s; then the connection is closed and its share of the response
+  budget is free again. A request waits for the budget 30 s at most: then it is
+  refused with `server_busy`, with nothing executed.
+- Fixed: one transaction whose journal entry was longer than 64 MiB (an `UPDATE` of
+  a large table) closed the repository for writes until the process was restarted.
+  It is refused alone with `tx_too_large`, and nothing of it is written.
+- Fixed (security): operands nested in operands are refused before they are
+  decoded, and an operand is held to the nesting limit of a frame.
+- Fixed (security): `strings/concat`, `strings/replace`, `strings/reg_replace` and
+  `arrays/join` refuse a result above 16 MiB with `out_of_range` before building
+  it. `text/levenshtein` and `text/jaro_winkler` refuse texts whose lengths
+  multiply to more than 16,777,216.
+
+### Disk space
+- Fixed: old versions of rows written by clients were never removed, whatever the
+  retention of the table said, so the data directory and full scans grew with
+  every `UPDATE` and `DELETE`. They go in the background now, about 40 seconds
+  after the write.
+
+### Upsert and foreign keys
+- Fixed: an `upsert` that gave a parent row another key ignored `onUpdate`; the
+  children kept the old one. It now follows the rule as `UPDATE` does.
+- Fixed: an `upsert` inside a transaction did not see what the transaction had
+  changed: a new key given twice made two rows, a row whose key had moved was
+  found by the old key, and a deleted row was reported as missing.
+- Fixed: a child inserted by a transaction could be committed after its parent row
+  had been deleted or had got another key. The commit is refused with
+  `tx_conflict`; a single insert is repeated by the server and then judged anew.
+- Fixed: `onUpdate` reached the children only. Tables that refer to the changed
+  field of a child follow now, to any depth.
+- Fixed: `onDelete: restrict` held for the deleted row only. A row deleted by a
+  cascade is protected too: the whole command is refused.
+- Fixed: with an index on the foreign key a parent could not be deleted after its
+  children in one transaction.
+- Fixed: `cascade` and `set_null` passed over a child row that cannot be decoded.
+  Every rule refuses the command now, as `restrict` did.
+- Deleting or updating a few rows of a parent table finds them by an index; the
+  foreign-key rules read the whole table before.
+- Breaking: an `upsert` with an empty key is refused; it changed an arbitrary row.
+
+### Two writers of one row
+- Fixed (data loss): of two single `update` or `upsert` operations on one row at
+  about the same time one was undone, although they set different fields, and an
+  update could bring a deleted row back. The server notices that the row has
+  changed and repeats the operation, up to ten times; then it answers
+  `tx_conflict`.
+- Fixed (data loss): an `UPDATE` in a `pessimistic` transaction that had waited for
+  another one wrote the row as it was before the wait.
+- Changed: a `pessimistic` commit is refused with `tx_conflict` when a writer that
+  takes no locks has changed one of its rows.
+- Fixed: `serializable` did not count what `UPDATE`, `DELETE` and `upsert` read:
+  two transactions could swap values that one after the other would have made
+  equal. One of them gets `tx_conflict`.
+
+### Writes that changed the wrong rows or fields
+- Fixed (data loss): an `upsert` of an existing row reset every field that has a
+  schema `default` and was not given. A default now fills a field on insert only.
+- Fixed (data loss): a null key of a parent row matched every child with a null
+  reference. `CASCADE` deleted or re-keyed such children, `SET NULL` touched them
+  and `RESTRICT` refused. A null references nothing.
+- Fixed: inside a transaction `UPDATE` and `DELETE` picked rows by their values
+  from before it, so a row the transaction had already changed was still found by
+  its old value. Rows are now judged as the transaction sees them, and
+  `DELETE … RETURNING` answers with those values.
+- Fixed (data loss): a row found through an index is checked against the whole
+  condition before it is returned, updated or deleted. After concurrent writes of
+  one row an index entry can outlive its value, and `DELETE WHERE status = 'a'`
+  could remove a row with another status.
+- Fixed (data loss): two transactions that wrote one row at about the same time
+  could leave index entries for a value the row no longer has, or none for the
+  value it has. It took one update of an indexed field between the write and the
+  commit of another transaction. Commits of one row now follow each other, and
+  entries of every kind of index are planned from the value the row has then.
+- Fixed: a row deleted by one transaction and updated by another comes back, as
+  documented, but only the updated fields were indexed: it was not found by the
+  others, and a unique value it held could be given to a second row.
+- Fixed: an index created between a write and its commit kept the old value.
+- Fixed: an `UPDATE` that removed a vector from a row left it in the vector index.
+- Entries left by the older version stay: drop and create the regular, unique and
+  sorted indexes of a table that parallel transactions wrote.
+- Fixed: a journal that ends in zeros, as a power loss can leave it, kept the
+  repository from opening. The zeros are cut like any torn tail.
+- Fixed: a functional index answered for any function of its field: with an index
+  on `lower(name)` a search for `upper(name)` found nothing.
+
+### Running the server
+- Fixed: the example of a daily backup in `deploy/README.md` could not work on a
+  running server. It shows the built-in schedule now, and `restore` instead of
+  copying files by hand.
+- Fixed: `deploy/shamir-db.service` forbade executable memory, which stored
+  functions need.
+
+### Secrets on disk
+- Fixed: when the one-time password of the first superuser could not be written,
+  the account stayed without a known password. The file is written first now.
+- Fixed (security): the one-time password and a generated TLS key were readable by
+  other accounts of the computer for a moment, and for good when the change of
+  the file mode failed. Both files are created with mode `0600`.
+- Fixed: an error while an interrupted rename of a sorted index was finished could
+  leave the index empty after the next start.
+
+### Login errors, shell error codes, checked examples
+- Fixed: the Rust client (and the Node binding through it) tries the next
+  address of a host name only while the TCP connect itself fails. After an
+  address answered, its error is returned, `ServerIdentityChanged` included,
+  and the password is not sent to a second address.
+- Changed: a login refused before the challenge (the server throttles logins)
+  is retryable: `is_retryable()` in Rust, `retryable` on `LoginRefusedError` in
+  TypeScript and Node. Their message no longer names fixed limits.
+- Breaking: the admin shell prints the server's own code where it printed
+  `server_error` (`unique_violation`, `tx_conflict`, `unknown_repo`, …), and
+  `login_refused`, `rate_limited` or `primary_login_required` where it said
+  `authentication_failed` for a refusal that is not about the password. A
+  connection lost behind a sent write is `connection_lost`. Exit codes are
+  unchanged.
+- Added: every shell error says whether a repeat makes sense: `retryable` in the
+  JSON record and in the text block. Rust: `fault_words` and
+  `fault_is_retryable`.
+- Fixed: the `HMAC required` errors of the TypeScript builders say what to pass.
+- Fixed: examples of the guide that did not type-check or could not run
+  (validator operations, `dropIndex` with `unique`, comparison of a `switchCase`
+  value, `listTables` of another database) and the procedure builder example.
+  CI now type-checks the guide pages and the examples in `examples/`.
+
+### Settings, metrics, service and log
+- Breaking: a misspelt key inside any block of the server settings is refused,
+  naming the key and the block. It used to be ignored.
+- Breaking: KDF parameters above what clients accept, a zero login timeout or
+  transaction budget, and a public metrics address without
+  `allow_public_metrics` are refused when the settings are checked.
+- New: `shamir-server --config <file> check` checks the settings without
+  starting the server.
+- Fixed: the transaction and history-cleaning metrics were always zero. They
+  are now read from each open repository and carry `db` and `repo` labels.
+- New: refusals at the per-address connection limit are counted
+  (`shamir_connections_rejected_per_ip_total`) and logged.
+- Fixed: the slow-query line is written for failed batches too and names the
+  user and the outcome; `timeout`, `unique_violation` and `result_too_large`
+  have their own error codes in the metrics.
+- Fixed: `/healthz` answers while the server is still recovering.
+- Fixed: at `info` other libraries log from `warn`; the log file has no color
+  codes and is reopened on `SIGHUP`.
+- New: the start reports a one-time token that is unused and whose file is gone.
+- Fixed: `doctor` goes on past a table it cannot open and reports it.
+- Fixed: the generated service unit sets the file and start limits; the Windows
+  service leaves a log and names why it could not start.
+- Fixed: `declare_gap` no longer claims at start that it is not implemented.
+
+### A damaged vector index file is an error
+- Fixed: a damaged HNSW snapshot could end the server process, take memory for
+  a number it only declared, or be read past the end of a buffer. Such a
+  snapshot is refused and the index is rebuilt from the rows. A graph of
+  another dimension than its index is refused as well.
+- Fixed: on a processor with AVX2 and without FMA vector distances used
+  instructions the processor lacks.
+
+### Less room for a careless or hostile peer
+- Fixed: before the login a WebSocket peer may send 128 KiB in all. A message
+  was collected up to 16 MiB before its size was checked.
+- Fixed: an address with a line break is refused by `http_fetch`.
+- Fixed: compiled patterns of string functions take at most 256 MiB, and a full
+  cache takes new patterns. A pattern longer than 64 KiB or larger than 2 MiB
+  when compiled is `bad_regex`.
+- Fixed: peers refused by the rate limit fill the audit log no faster than one
+  record per minute, subnet and listener.
+- Added: the metric `shamir_audit_events_lost_total` counts audit events that
+  were not written.
+- Fixed: a new data directory is open to its owner only (Unix). An existing one
+  that other accounts can enter is named in the log. The systemd unit sets
+  `UMask=0077` and `LimitCORE=0`.
+- Fixed: TypeScript kept a field called `__proto__` as the prototype of the
+  row, so its members looked like fields of the row.
+- Fixed: Rust `FilterValue::from(QueryValue)` turned a value it could not convert
+  into `Null` in release builds. It panics now; use
+  `FilterValue::try_from_query_value` for values from outside.
+- Documented: how to check the signature of a release, the real lockout rule
+  and the 24 hours of a bootstrap token.
+
 ### Text search next to other conditions
 - Fixed: an `fts` condition joined with others by `and` ignored its index. The
   table was scanned, words were compared literally and nothing was ranked: with a

@@ -150,16 +150,18 @@ async fn rv_transport_tcp_1257db79_tls_terminating_relay_rejects_relayed_proof()
     // ---- CONTROL: direct connection to the origin must succeed. ----
     let client = tokio::time::timeout(
         Duration::from_secs(60),
-        Client::connect(ConnectOptions {
-            addr: origin,
-            server_name: "localhost".into(),
-            username: "admin".into(),
-            password: Zeroizing::new(b"hunter2".to_vec()),
-            accept_new_host: true,
-            trusted_pin: None,
-            connect_timeout: Some(Duration::from_secs(5)),
-            handshake_timeout: Some(Duration::from_secs(30)),
-            request_timeout: Some(Duration::from_secs(10)),
+        Client::connect({
+            let mut new_options = ConnectOptions::new(
+                origin,
+                "localhost".into(),
+                "admin".into(),
+                Zeroizing::new(b"hunter2".to_vec()),
+            );
+            new_options.accept_new_host = true;
+            new_options.connect_timeout = Some(Duration::from_secs(5));
+            new_options.handshake_timeout = Some(Duration::from_secs(30));
+            new_options.request_timeout = Some(Duration::from_secs(10));
+            new_options
         }),
     )
     .await
@@ -178,16 +180,19 @@ async fn rv_transport_tcp_1257db79_tls_terminating_relay_rejects_relayed_proof()
     // timeout; it does not observe the origin's authentication decision itself.
     let relayed = tokio::time::timeout(
         Duration::from_secs(30),
-        Client::connect(ConnectOptions {
-            addr: relay_addr,
-            server_name: "localhost".into(),
-            username: "admin".into(),
-            password: Zeroizing::new(b"hunter2".to_vec()),
-            accept_new_host: true,
-            trusted_pin: Some(pin),
-            connect_timeout: Some(Duration::from_secs(5)),
-            handshake_timeout: Some(Duration::from_secs(30)),
-            request_timeout: Some(Duration::from_secs(10)),
+        Client::connect({
+            let mut new_options = ConnectOptions::new(
+                relay_addr,
+                "localhost".into(),
+                "admin".into(),
+                Zeroizing::new(b"hunter2".to_vec()),
+            );
+            new_options.accept_new_host = true;
+            new_options.trusted_pin = Some(pin);
+            new_options.connect_timeout = Some(Duration::from_secs(5));
+            new_options.handshake_timeout = Some(Duration::from_secs(30));
+            new_options.request_timeout = Some(Duration::from_secs(10));
+            new_options
         }),
     )
     .await
@@ -214,12 +219,12 @@ async fn rv_transport_tcp_1257db79_tls_terminating_relay_rejects_relayed_proof()
     // TLS exporter of their own leg, so the origin refuses the relayed one.
     let relayed_reconnect = tokio::time::timeout(
         Duration::from_secs(30),
-        client.reconnect(ReconnectOptions {
-            addr: relay_addr,
-            server_name: "localhost".into(),
-            connect_timeout: Some(Duration::from_secs(5)),
-            handshake_timeout: Some(Duration::from_secs(20)),
-            request_timeout: Some(Duration::from_secs(10)),
+        client.reconnect({
+            let mut new_options = ReconnectOptions::new(relay_addr, "localhost".into());
+            new_options.connect_timeout = Some(Duration::from_secs(5));
+            new_options.handshake_timeout = Some(Duration::from_secs(20));
+            new_options.request_timeout = Some(Duration::from_secs(10));
+            new_options
         }),
     )
     .await

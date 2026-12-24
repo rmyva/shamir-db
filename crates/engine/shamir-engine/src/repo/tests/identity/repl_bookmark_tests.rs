@@ -49,28 +49,12 @@ async fn write_bytes(repo: &RepoInstance, bytes: Vec<u8>) {
     info.set(bookmark_key(), Bytes::from(bytes)).await.unwrap();
 }
 
-/// Open (or reopen) a disk-backed repo at `path`, retrying on Windows
-/// where the backend releases its file lock lazily after `drop`. Mirrors
-/// the helpers in `recovery_gate_tests` / `recovery_tests`.
+/// Open (or reopen) a disk-backed repo at `path`.
 #[cfg(feature = "fjall")]
 async fn open_disk(name: &str, path: PathBuf, tables: Vec<TableConfig>) -> RepoInstance {
-    let mut last_err = None;
-    for _attempt in 0..10 {
-        match RepoInstance::from_factory(
-            name.into(),
-            BoxRepoFactory::fjall_raw(path.clone()),
-            tables.clone(),
-        )
+    RepoInstance::from_factory(name.into(), BoxRepoFactory::fjall_raw(path), tables)
         .await
-        {
-            Ok(r) => return r,
-            Err(e) => {
-                last_err = Some(e);
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-    }
-    panic!("open_disk({name:?}) failed after 10 retries: {last_err:?}");
+        .expect("open_disk")
 }
 
 // ── Test 1: default 0 on a fresh repo ───────────────────────────────
@@ -171,7 +155,9 @@ async fn bookmark_survives_reopen() {
         .await
         .unwrap();
         assert_eq!(repo.replication_bookmark().await.unwrap(), 7);
-    } // repo dropped here
+        drop(info);
+        repo.close_for_reopen().await;
+    }
 
     // Session 2: reopen over the same tempdir.
     let repo2 = open_disk("r", path.clone(), vec![TableConfig::new("t")]).await;

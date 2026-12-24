@@ -34,16 +34,10 @@
 //!  * the constant term `Σ min_i²` depends only on the training data —
 //!    precomputed once in [`Sq8Quantizer::fit`];
 //!  * the linear term `Σ min_i·s_i·(qx_i + qy_i)` and the bilinear term
-//!    `Σ s_i² · qx_i · qy_i` have per-dimension `s_i²` weights that CANNOT
-//!    be folded into the SIMD [`dot_u8`](crate::simd::dot_u8)
-//!    kernel (which assumes uniform 1·1 weights), so both are accumulated
-//!    together by a dedicated per-lane-weighted f32 SIMD kernel,
+//!    `Σ s_i² · qx_i · qy_i` have per-dimension `s_i²` weights that are not
+//!    uniform, so both are accumulated together by a dedicated per-lane-weighted f32 SIMD kernel,
 //!    [`weighted_bilinear_f32`](crate::simd::weighted_bilinear_f32)
 //!    (AVX2/NEON/scalar dispatch), called from [`Sq8Quantizer::approx_dot`].
-//!
-//! `dot_u8` is exercised by the `simd_tests` invariant suite (kept as
-//! tested SIMD infrastructure) but is NOT on the `approx_dot` hot path
-//! and has no other production call site.
 
 /// SQ8 (scalar, 8-bit) quantizer with per-dimension asymmetric `[min, max]`.
 ///
@@ -207,9 +201,8 @@ impl Sq8Quantizer {
     ///   x·y ≈ Σ min_i² + Σ min_i·s_i·(qx_i + qy_i) + Σ s_i²·qx_i·qy_i
     /// ```
     ///
-    /// The bilinear `s_i²` weights are per-dimension and CANNOT be folded
-    /// into the SIMD [`dot_u8`](crate::simd::dot_u8) kernel (which
-    /// assumes uniform 1·1 weights), so `s_i²·qx_i·qy_i` is accumulated
+    /// The bilinear `s_i²` weights are per-dimension and are not
+    /// uniform, so `s_i²·qx_i·qy_i` is accumulated
     /// together with the linear terms by the dedicated
     /// [`weighted_bilinear_f32`](crate::simd::weighted_bilinear_f32)
     /// SIMD kernel; the constant `Σ min_i²` term is precomputed in
@@ -234,16 +227,6 @@ impl Sq8Quantizer {
             qy.len(),
             self.dim
         );
-
-        // VR-7 (#429) — the integer core `Σ qx_i·qy_i` is NOT used by this
-        // expansion: the per-dimension `s_i²` bilinear weights cannot be
-        // folded into `dot_u8` (which assumes uniform 1·1 weights). An
-        // earlier revision called `dot_u8(qx, qy)` here "to keep the SIMD
-        // path warm/covered" — but the result was computed and discarded, an
-        // extra O(dim) SIMD pass on EVERY graph hop (Dot/Cosine eval + HNSW
-        // inserts). The in-kernel invariant `dot_u8 == dot_u8_scalar` is
-        // already pinned exhaustively in `tests/simd_tests.rs`, so the
-        // hot-path call was pure dead weight. Removed.
 
         // Task #614: the linear + bilinear terms are computed by a
         // dedicated per-lane-weighted f32 SIMD kernel (AVX2/NEON/scalar

@@ -8,6 +8,7 @@
 //! - A principal without `Manage` permission is denied `SetRetention`.
 //! - The policy survives a restart and a table rename.
 
+use crate::wait_released::wait_released;
 use std::future::Future;
 use std::task::Poll;
 
@@ -260,23 +261,13 @@ async fn set_retention_full_policy() {
 // The policy is stored with the table
 // ---------------------------------------------------------------------------
 
-/// Reopen the system store; a just-dropped instance may still hold its locks.
+/// Reopens once the dropped instance has released its stores.
 #[cfg(feature = "fjall")]
 async fn reopen(path: &std::path::Path) -> ShamirDb {
-    for _ in 0..50 {
-        match ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf())).await {
-            Ok(shamir) => return shamir,
-            Err(error)
-                if ["Cannot acquire lock", "already open", "Locked"]
-                    .iter()
-                    .any(|needle| error.to_string().contains(needle)) =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            Err(error) => panic!("unexpected reopen error: {error}"),
-        }
-    }
-    panic!("lock was not released within the retry window");
+    wait_released(path).await;
+    ShamirDb::init(SystemStoreConfig::Fjall(path.to_path_buf()))
+        .await
+        .expect("reopen the system store")
 }
 
 /// Both ways of setting a policy (at creation and later) outlive the process.

@@ -7,8 +7,9 @@
 use bytes::Bytes;
 use scc::hash_map::Entry;
 use shamir_collections::{TFxMap, TFxSet, THasher};
-use shamir_types::access::Actor;
+use shamir_types::access::{Action, Actor, ResourcePath};
 use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::QueryValue;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -373,6 +374,18 @@ pub struct TxContext {
     /// commit path.
     pub ri_barrier_tokens: scc::HashSet<u64, THasher>,
 
+    /// Parent rows the foreign-key checks of this tx relied on: table token,
+    /// row, referred field -> the key the row held. The commit refuses with a
+    /// conflict when such a row has lost its key meanwhile. See
+    /// `record_parent_ref`.
+    pub parent_refs: scc::HashMap<(u64, RecordId, u64), QueryValue, THasher>,
+
+    /// The commit is refused when a staged row was written after this tx read
+    /// it. See `guard_rows`.
+    rows_guarded: AtomicBool,
+    /// Rows read in a version above the snapshot, with that version.
+    newer_rows: scc::HashMap<(u64, RecordId), u64, THasher>,
+
     /// Commit visibility / ack policy. Default `Synchronous` (no behaviour
     /// change). When set to `AsyncIndex`, the engine's `commit_tx` returns
     /// to the caller right after WAL durability + data apply + publish; the
@@ -391,6 +404,9 @@ pub struct TxContext {
     /// Defaults to `Actor::System`; set from the facade when a real
     /// principal is available.
     pub actor: Actor,
+
+    /// Rights the batches of an interactive tx needed; COMMIT checks them again.
+    pub staged_access: Vec<(Action, ResourcePath)>,
 
     /// Level-3 wound-wait abort flag. Set to `true` by an OLDER
     /// (higher-priority) tx that wounded this one during `lock_key`.
@@ -503,9 +519,13 @@ impl TxContext {
             predicate_set: crate::predicate_set::PredicateSet::new(),
             footprint_tokens: TFxSet::default(),
             ri_barrier_tokens: scc::HashSet::with_hasher(THasher::default()),
+            parent_refs: scc::HashMap::with_hasher(THasher::default()),
+            rows_guarded: AtomicBool::new(false),
+            newer_rows: scc::HashMap::with_hasher(THasher::default()),
             visibility: CommitVisibility::default(),
             async_prefix_failed: false,
             actor: Actor::System,
+            staged_access: Vec::new(),
             wounded: Arc::new(AtomicBool::new(false)),
             wound_notify: Arc::new(tokio::sync::Notify::new()),
             cancel_handle: None,
@@ -831,6 +851,14 @@ impl TxContext {
     /// so no ghost appears. Mirrors [`stage_vector`](Self::stage_vector)
     /// for the delete side of the contract.
     pub fn stage_vector_delete(&mut self, table_token: u64, rid: RecordId) {
+        // Deletes are applied before inserts at commit: a vector this tx
+        // staged for the row would survive its delete.
+        if let Some(staged) = self.staged_vectors.get_mut(&table_token) {
+            staged.retain(|(id, _)| *id != rid);
+            if staged.is_empty() {
+                self.staged_vectors.remove(&table_token);
+            }
+        }
         self.staged_vector_deletes
             .entry(table_token)
             .or_default()

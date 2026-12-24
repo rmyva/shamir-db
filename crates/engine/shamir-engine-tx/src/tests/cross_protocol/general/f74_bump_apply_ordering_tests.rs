@@ -17,49 +17,16 @@
 //! silently short/wrong AsOf page, with no `.await` on the COMMITTING task
 //! required to create the window (only genuine OS-thread concurrency is).
 //!
-//! `apply_index_batch` now bumps first (mirroring the non-tx path). This
-//! module proves BOTH directions using the `TEST_LEGACY_APPLY_THEN_BUMP_ORDER`
-//! toggle + `TEST_INDEX_BATCH_BUMP_APPLY_HOOK` pause seam
-//! (`commit_phases.rs`), combined with the pre-existing F-58 pause seam
-//! (`read_asof_seek.rs`'s `TEST_SEEK_LOOP_PRE_ITER_HOOK`, which parks the
-//! AsOf reader strictly AFTER its own entry-gate check but BEFORE its scan
-//! loop) to construct a fully deterministic 3-step interleave:
+//! `apply_index_batch` now bumps first (mirroring the non-tx path). The tests
+//! drive a deterministic interleave through two pause seams,
+//! `TEST_INDEX_BATCH_BUMP_APPLY_HOOK` (`commit_phases.rs`, between bump and
+//! apply) and `TEST_SEEK_LOOP_PRE_ITER_HOOK` (`read_asof_seek.rs`, after the
+//! AsOf reader's entry gate): the reader passes the gate and parks, the
+//! committer bumps and parks, the reader scans and re-checks. It must see the
+//! raised epoch or an unchanged index, so it returns the pinned page.
 //!
-//!  1. The reader starts, passes the entry gate (the epoch is still low from
-//!     BEFORE the racing commit even begins), and parks at the F-58 seam
-//!     (gate passed, scan not yet started).
-//!  2. The committer (armed with `TEST_LEGACY_APPLY_THEN_BUMP_ORDER = true`
-//!     to reconstruct the OLD order) runs Phase 5c's APPLY first — mutating
-//!     the postings the reader is about to scan — then parks at the F-74
-//!     seam, strictly BEFORE the bump.
-//!  3. The reader is released: it scans the (now-mutated) postings and
-//!     performs its post-check, both against an epoch that STILL reads as
-//!     unbumped (the committer is parked before its own bump) — reproducing
-//!     the exact TOCTOU window and returning a WRONG page (RED). The UPDATE
-//!     scenario moves its row's posting FAR outside the reader's scanned
-//!     page (not merely to an adjacent in-range position) so the failure is
-//!     attributable to the epoch-gate bug alone: an in-range move would
-//!     additionally be caught by `read_as_of_keyset_seek`'s own
-//!     per-candidate `concurrent_modified` classifier (an independent,
-//!     already-correct defence-in-depth check — see that module's doc), which
-//!     would mask the specific bug this task closes.
-//!  4. The committer is released, completes its bump, and the commit
-//!     finishes.
-//!
-//! With the toggle OFF (the shipped fix, bump-then-apply) the identical
-//! 3-step choreography is safe: by the time the committer reaches the F-74
-//! seam the bump has ALREADY happened (it now runs first), so a reader that
-//! is released at that point observes the raised epoch — either at its own
-//! entry gate (if it re-checks) or, since the entry gate already passed
-//! before the seam, at the F-58 post-scan re-check
-//! (`read_asof_seek.rs::read_as_of_keyset_seek`'s own
-//! `last_mutation_version(index_name) > pinned_version` check after the
-//! walk) — and falls back to the full scan, which returns the correct
-//! pinned-snapshot page (GREEN).
-//!
-//! Two scenarios, per the task brief: an UPDATE to the indexed field, and a
-//! DELETE of an indexed row — both are cases a current-state index cannot
-//! correctly serve without the gate.
+//! Two scenarios: an UPDATE to the indexed field and a DELETE of an indexed
+//! row.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -82,15 +49,9 @@ use crate::repo::repo_types::BoxRepo;
 use crate::table::TableConfig;
 use crate::table::TableManager;
 use crate::table::{SeekLoopPreIterHook, TEST_SEEK_LOOP_PRE_ITER_HOOK};
-use crate::tx::commit_phases::{
-    IndexBatchBumpApplyHook, TEST_INDEX_BATCH_BUMP_APPLY_HOOK, TEST_LEGACY_APPLY_THEN_BUMP_ORDER,
-};
+use crate::tx::commit_phases::{IndexBatchBumpApplyHook, TEST_INDEX_BATCH_BUMP_APPLY_HOOK};
 
-/// Serialises the arm → commit → reset window of every test in this module.
-/// `TEST_LEGACY_APPLY_THEN_BUMP_ORDER`, `TEST_INDEX_BATCH_BUMP_APPLY_HOOK`
-/// AND `TEST_SEEK_LOOP_PRE_ITER_HOOK` are all process-wide (`AtomicBool` /
-/// `OnceLock`), so two tests running on parallel nextest threads would
-/// otherwise clobber each other's toggle/hook.
+/// The pause seams are process-wide (`OnceLock`): one test at a time.
 static ORDERING_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn make_repo() -> RepoInstance {
@@ -230,7 +191,7 @@ async fn seed_five_rows(
     (ids, pinned)
 }
 
-/// Drives the deterministic 3-step interleave described in the module doc,
+/// Drives the deterministic interleave described in the module doc,
 /// racing a concurrent AsOf read (pinned BEFORE `commit_fut`'s tx) against
 /// the committing tx's Phase 5c bump/apply seam. `commit_fut` stages +
 /// commits the racing tx (UPDATE or DELETE, built by the caller) and must
@@ -278,10 +239,7 @@ where
         tokio::task::yield_now().await;
     }
 
-    // Step 2: start the committer. Under the legacy toggle it applies the
-    // posting mutation FIRST, then parks at the F-74 seam strictly before
-    // its bump; under the fixed order it bumps first, then parks strictly
-    // before its apply.
+    // Step 2: start the committer: it bumps, then parks before its apply.
     let commit_handle = tokio::spawn(commit_fut);
     while bump_apply_hook.reached.load(Ordering::SeqCst) == 0 {
         tokio::task::yield_now().await;
@@ -306,14 +264,9 @@ where
 // Scenario 1: UPDATE to the indexed field.
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Drives one full red-then-green cycle for the UPDATE scenario: with
-/// `legacy_apply_then_bump = true` the OLD (buggy) apply-then-bump order is
-/// reconstructed and the concurrent AsOf read must observe the WRONG page
-/// (RED); with `false` (the shipped fix) the identical interleaving is safe
-/// (GREEN).
-async fn run_update_scenario(legacy_apply_then_bump: bool) -> QueryResult {
+/// The UPDATE scenario under the interleave of the module doc.
+async fn run_update_scenario() -> QueryResult {
     let _guard = ORDERING_TEST_LOCK.lock().await;
-    TEST_LEGACY_APPLY_THEN_BUMP_ORDER.store(legacy_apply_then_bump, Ordering::SeqCst);
 
     let (repo, tbl) = make_repo_with_score_table().await;
     let score_key = key_id(&tbl, "score").await;
@@ -356,57 +309,22 @@ async fn run_update_scenario(legacy_apply_then_bump: bool) -> QueryResult {
     )
     .await;
 
-    TEST_LEGACY_APPLY_THEN_BUMP_ORDER.store(false, Ordering::SeqCst);
     result
 }
 
-/// RED: with the OLD apply-then-bump order reconstructed, a concurrent AsOf
-/// read (page limit 4) pinned before the commit observes the UPDATE's
-/// posting move (score 30 -> 1000, out of the scanned page) while the epoch
-/// still reads as unbumped, takes the fast path, and silently returns a page
-/// MISSING row 30 (`[10, 20, 40, 50]`) instead of the correct pinned
-/// snapshot's first 4 rows (`[10, 20, 30, 40]`). The row's new position
-/// (1000) falls outside the page the walk needs to satisfy `limit=4`, so the
-/// classifier's `concurrent_modified` per-candidate check never observes it
-/// — this isolates the epoch-gate bug from that independent,
-/// already-correct defence-in-depth mechanism.
-#[tokio::test]
-async fn update_scenario_is_red_under_legacy_apply_then_bump_order() {
-    let result = run_update_scenario(true).await;
-    let scores = scores_of(&result);
-    assert!(
-        used_seek_path(&result),
-        "F-74 RED proof precondition: the reader must have taken the seek fast \
-         path (entry gate passed before the race) for this to demonstrate the \
-         TOCTOU window, not a pre-existing full-scan fallback; got {scores:?} \
-         via {}",
-        path_label(&result)
-    );
-    assert_ne!(
-        scores,
-        vec![10, 20, 30, 40],
-        "F-74 RED proof: under the OLD apply-then-bump order the concurrent \
-         AsOf read raced the TOCTOU window and returned a WRONG page \
-         (expected a mismatch against the correct pinned snapshot); got {scores:?} \
-         via {}",
-        path_label(&result)
-    );
-}
-
-/// GREEN: with the shipped bump-then-apply fix, the identical interleaving
-/// is safe. By the time the committer reaches the F-74 seam the bump has
+/// The interleaving is safe. By the time the committer reaches the F-74 seam the bump has
 /// ALREADY happened, so the reader's post-scan re-check
 /// (`read_as_of_keyset_seek`'s own gate re-check) observes the raised epoch
 /// and falls back to the full scan, which returns the correct pinned
 /// snapshot's first 4 rows.
 #[tokio::test]
-async fn update_scenario_is_green_under_fixed_bump_then_apply_order() {
-    let result = run_update_scenario(false).await;
+async fn update_scenario_bump_then_apply_returns_pinned_page() {
+    let result = run_update_scenario().await;
     let scores = scores_of(&result);
     assert_eq!(
         scores,
         vec![10, 20, 30, 40],
-        "F-74 GREEN proof: under the FIXED bump-then-apply order the \
+        "F-74: under bump-then-apply the \
          concurrent AsOf read must return the correct pinned snapshot \
          (row 30 at its OLD score, not the post-pin 1000) regardless of which \
          path served it; got {scores:?} via {}",
@@ -418,9 +336,8 @@ async fn update_scenario_is_green_under_fixed_bump_then_apply_order() {
 // Scenario 2: DELETE of an indexed row.
 // ═══════════════════════════════════════════════════════════════════════════
 
-async fn run_delete_scenario(legacy_apply_then_bump: bool) -> QueryResult {
+async fn run_delete_scenario() -> QueryResult {
     let _guard = ORDERING_TEST_LOCK.lock().await;
-    TEST_LEGACY_APPLY_THEN_BUMP_ORDER.store(legacy_apply_then_bump, Ordering::SeqCst);
 
     let (repo, tbl) = make_repo_with_score_table().await;
     let score_key = key_id(&tbl, "score").await;
@@ -453,48 +370,20 @@ async fn run_delete_scenario(legacy_apply_then_bump: bool) -> QueryResult {
     )
     .await;
 
-    TEST_LEGACY_APPLY_THEN_BUMP_ORDER.store(false, Ordering::SeqCst);
     result
 }
 
-/// RED: with the OLD apply-then-bump order, a concurrent AsOf read pinned
-/// before the DELETE observes the vanished posting (score 30 removed from
-/// the index) while the epoch still reads as unbumped, takes the fast path,
-/// and silently returns a page MISSING the deleted-after-pin row instead of
-/// the correct pinned snapshot `[10, 20, 30, 40, 50]`.
-#[tokio::test]
-async fn delete_scenario_is_red_under_legacy_apply_then_bump_order() {
-    let result = run_delete_scenario(true).await;
-    let scores = scores_of(&result);
-    assert!(
-        used_seek_path(&result),
-        "F-74 RED proof precondition (DELETE): the reader must have taken \
-         the seek fast path for this to demonstrate the TOCTOU window; got \
-         {scores:?} via {}",
-        path_label(&result)
-    );
-    assert_ne!(
-        scores,
-        vec![10, 20, 30, 40, 50],
-        "F-74 RED proof (DELETE): under the OLD apply-then-bump order the \
-         concurrent AsOf read raced the TOCTOU window and returned a WRONG \
-         page (expected a mismatch against the correct pinned snapshot); \
-         got {scores:?} via {}",
-        path_label(&result)
-    );
-}
-
-/// GREEN: with the shipped bump-then-apply fix, the same DELETE race is
+/// With bump-then-apply the same DELETE race is
 /// safe — the returned page always includes the deleted-after-pin row at
 /// its pinned value.
 #[tokio::test]
-async fn delete_scenario_is_green_under_fixed_bump_then_apply_order() {
-    let result = run_delete_scenario(false).await;
+async fn delete_scenario_bump_then_apply_returns_pinned_page() {
+    let result = run_delete_scenario().await;
     let scores = scores_of(&result);
     assert_eq!(
         scores,
         vec![10, 20, 30, 40, 50],
-        "F-74 GREEN proof (DELETE): under the FIXED bump-then-apply order the \
+        "F-74 (DELETE): under bump-then-apply the \
          concurrent AsOf read must return the correct pinned snapshot \
          (including the deleted-after-pin row at its pinned value) \
          regardless of which path served it; got {scores:?} via {}",

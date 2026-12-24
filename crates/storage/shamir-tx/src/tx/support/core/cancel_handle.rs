@@ -63,6 +63,16 @@ pub struct CancelHandle {
     cancelled: Notify,
     abandoned: AtomicBool,
     gone: OnceLock<CallerGone>,
+    meter: OnceLock<ResultMeter>,
+}
+
+/// Charges the bytes a request has produced against a budget outside it.
+struct ResultMeter(Box<dyn Fn(u64) -> bool + Send + Sync>);
+
+impl fmt::Debug for ResultMeter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ResultMeter")
+    }
 }
 
 /// Answers whether the caller of a request is gone.
@@ -75,6 +85,17 @@ impl fmt::Debug for CallerGone {
 }
 
 impl CancelHandle {
+    /// Install the meter of produced bytes; the first one stays. It answers
+    /// without waiting: `false` refuses the bytes.
+    pub fn meter_results(&self, cover: impl Fn(u64) -> bool + Send + Sync + 'static) {
+        let _ = self.meter.set(ResultMeter(Box::new(cover)));
+    }
+
+    /// `total` is everything this request has produced so far.
+    pub fn cover_result_bytes(&self, total: u64) -> bool {
+        self.meter.get().is_none_or(|meter| (meter.0)(total))
+    }
+
     /// Cancel a running request, or return the state that refused cancellation.
     pub fn try_cancel(&self) -> Result<(), CancelState> {
         self.transition(CancelState::Running, CancelState::Cancelled)?;

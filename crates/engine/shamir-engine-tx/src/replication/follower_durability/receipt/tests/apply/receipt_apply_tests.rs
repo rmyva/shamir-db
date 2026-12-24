@@ -94,7 +94,7 @@ async fn close(repo: RepoInstance) {
     let handle = repo.changefeed().await.unwrap();
     handle.feed.shutdown_and_wait().await.unwrap();
     drop(handle);
-    drop(repo);
+    repo.close_for_reopen().await;
 }
 
 fn repo_name(tag: &str, path: &Path) -> String {

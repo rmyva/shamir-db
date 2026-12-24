@@ -61,6 +61,7 @@ REQUIRED_JOBS = [
     "node-e2e",
     "recursion-release",
     "matrix-self-check",
+    "packaging",
 ]
 
 # Checks a job reports by an output: its success alone does not show they ran.
@@ -116,6 +117,7 @@ FULL_TIER_ONLY_JOBS = frozenset(
         "semver",
         "ts-e2e",
         "node-e2e",
+        "packaging",
     }
 )
 
@@ -229,6 +231,10 @@ def _matrix_from_needs(needs: dict[str, Any]) -> tuple[dict[str, Any] | None, st
     return matrix, None
 
 
+# Crates besides the engine whose loom models the loom-model job runs.
+LOOM_CRATES = {"shamir-index-core", "shamir-metrics", "shamir-server-security", "shamir-tx"}
+
+
 def _matrix_skip_reason(job: str, matrix: dict[str, Any]) -> str | None:
     """Return why a valid matrix proves this job has no selected work."""
     flags = matrix["flags"]
@@ -250,7 +256,11 @@ def _matrix_skip_reason(job: str, matrix: dict[str, Any]) -> str | None:
         row["integration"] == "all" or bool(row["integration"]) for row in crates
     ):
         return "matrix selected no integration binaries"
-    if job in {"rustdoc", "engine-features", "loom-model"} and not flags["engine"]:
+    if job in {"rustdoc", "engine-features"} and not flags["engine"]:
+        return "matrix engine flag is false"
+    if job == "loom-model" and not flags["engine"] and not any(
+        row["name"] in LOOM_CRATES for row in crates
+    ):
         return "matrix engine flag is false"
     if job == "ts-unit" and not flags["ts"]:
         return "matrix ts flag is false"
@@ -332,6 +342,15 @@ def evaluate(
                 continue
             # `fast` is the only job omitted by design in the full tier.
             if not is_draft_pr and job == "fast":
+                continue
+
+            # Selected by changed paths, on pull requests only.
+            if job == "packaging" and (
+                event != "pull_request"
+                or (affected_outputs or {}).get("package") == "false"
+            ):
+                if notices is not None:
+                    notices.append("job packaging not selected")
                 continue
 
             if tree_green and job in TREE_SKIP_JOBS:

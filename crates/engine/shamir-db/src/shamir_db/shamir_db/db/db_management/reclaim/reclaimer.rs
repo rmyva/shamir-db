@@ -544,6 +544,11 @@ impl Reclaimer {
             // Clone out: no map guard may be held across the await.
             let db = self.dbs.get(db_name).map(|db| db.clone());
             if let Some(repo) = db.and_then(|db| db.get_repo(repo_name)) {
+                // Not while backups are held off: a long build keeps the
+                // repository's admission, so the entry is retried later.
+                if repo.write_domain().try_admit().is_none() {
+                    return Ok(false);
+                }
                 repo.delete_unused_store(store).await?;
                 return Ok(true);
             }

@@ -10,12 +10,15 @@ fn has_avx512f() -> bool {
     *CACHED.get_or_init(|| std::is_x86_feature_detected!("avx512f"))
 }
 
+/// AVX2 together with FMA: the kernels behind this check use both.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
 pub(crate) fn has_avx2() -> bool {
     use std::sync::OnceLock;
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+    *CACHED.get_or_init(|| {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    })
 }
 
 #[cfg(target_arch = "aarch64")]

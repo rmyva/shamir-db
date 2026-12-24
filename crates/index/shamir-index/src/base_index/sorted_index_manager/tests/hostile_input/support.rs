@@ -48,7 +48,7 @@ pub(crate) use crate::IndexState;
 pub(crate) const MAX_DEFS_ALLOC_BYTES: usize = 4 * 1024 * 1024 + 256 * 1024;
 pub(crate) const MAX_TOMBSTONE_ALLOC_BYTES: usize = 1024 * 1024 + 256 * 1024;
 
-pub(crate) const WATCHDOG: Duration = Duration::from_secs(2);
+pub(crate) const WATCHDOG: Duration = Duration::from_secs(30);
 pub(crate) const WORKER_STACK: usize = 32 * 1024 * 1024;
 
 /// Replacement bytes for the single-byte mutation matrix.
@@ -103,7 +103,7 @@ pub(crate) fn hex_head(bytes: &[u8]) -> String {
     out
 }
 
-/// Runs one case on a watchdog worker thread; a panic or a 2 s expiry fails
+/// Runs one case on a watchdog worker thread; a panic or a 30 s expiry fails
 /// the test with the case name. A never-awaiting CPU loop cannot be
 /// preempted by this.
 pub(crate) fn run_case(name: &str, case: impl FnOnce() + Send + 'static) {

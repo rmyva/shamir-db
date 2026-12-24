@@ -19,8 +19,12 @@ const USIZE: usize = std::mem::size_of::<usize>();
 pub(super) struct GraphWire {
     pub(super) graph: Vec<u8>,
     pub(super) data: Vec<u8>,
+    /// Description field `dimension` (usize, native endian).
+    pub(super) dimension: usize,
     /// Layer-0 header field `nbpoints` (usize, native endian).
     pub(super) layer0_nb_points: usize,
+    /// First layer-0 point: its declared number of neighbours (usize).
+    pub(super) neighbor_count: usize,
     /// First neighbour of the first layer-0 point: its `p_id.0` layer (u8).
     pub(super) neighbor_layer: usize,
     /// First neighbour of the first layer-0 point: its `p_id.1` rank (i32).
@@ -29,6 +33,8 @@ pub(super) struct GraphWire {
     pub(super) data_magic: usize,
     /// First data record: its origin id (u64).
     pub(super) data_origin: usize,
+    /// First data record: its declared byte length (u64).
+    pub(super) data_len: usize,
 }
 
 struct Cursor<'a> {
@@ -94,8 +100,8 @@ impl GraphWire {
         );
         let _ef = c.usize();
         let _nb_point = c.usize();
-        let dimension = c.usize();
-        assert!(dimension > 0, "seed dimension must be positive");
+        let dimension = c.pos;
+        assert!(c.usize() > 0, "seed dimension must be positive");
         let dist_len = c.usize();
         assert!(
             dist_len <= 256,
@@ -123,6 +129,7 @@ impl GraphWire {
         let _origin = c.usize();
         let _layer = c.u8();
         let _rank = c.i32();
+        let neighbor_count = c.pos;
         let mut neighbor_layer = 0;
         let mut neighbor_rank = 0;
         let mut saw_neighbor = false;
@@ -149,11 +156,14 @@ impl GraphWire {
         GraphWire {
             graph: graph.to_vec(),
             data: data.to_vec(),
+            dimension,
             layer0_nb_points,
+            neighbor_count,
             neighbor_layer,
             neighbor_rank,
             data_magic: 0,
             data_origin: 4,
+            data_len: 4 + std::mem::size_of::<u64>(),
         }
     }
 }

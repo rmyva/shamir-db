@@ -30,6 +30,7 @@ use tokio_rustls::rustls::ServerConfig;
 
 use zeroize::Zeroizing;
 
+use shamir_private_dir::create_secret_file;
 use shamir_transport_tcp::tls::{generate_self_signed_server_cert, make_server_config_from_pem};
 
 /// Errors raised by [`load_or_generate`].
@@ -164,17 +165,14 @@ pub fn load_or_generate(
             };
             let (cert, key) = generate_self_signed_server_cert(alts)
                 .map_err(|e| TlsError::Build(e.to_string()))?;
-            fs::write(cert_path, &cert)?;
-            // Key file: try to set permissions to 0600 on Unix; on Windows
-            // there's no concise equivalent and the directory ACL is the
-            // operator's responsibility.
-            fs::write(key_path, &key)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = fs::metadata(key_path)?.permissions();
-                perms.set_mode(0o600);
-                let _ = fs::set_permissions(key_path, perms);
+            // On Windows the directory ACL of the key is the operator's
+            // responsibility.
+            create_secret_file(key_path, key.as_bytes())?;
+            // A key without its certificate would refuse the next start.
+            if let Err(error) = fs::write(cert_path, &cert) {
+                let _ = fs::remove_file(cert_path);
+                let _ = fs::remove_file(key_path);
+                return Err(error.into());
             }
             (cert, key, true)
         }

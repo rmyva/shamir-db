@@ -55,52 +55,56 @@ def _include_path(expr):
     return ("".join(strings), False) if strings else (None, False)
 
 
+_CHAR_LITERAL = re.compile(r"'(?:[^\\'\r\n]|\\(?:['\"\\nrt0]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}))'")
+
+
+# Only these can open a comment or a literal; everything between is kept.
+_OPENER = re.compile(r"""//|/\*|(?:br|cr|r)#*"|"|'""")
+
+
 def _code_mask(text, mask_literals=True):
     """Blank comments and optionally strings/chars while preserving offsets."""
     chars = list(text)
+
+    def blank(start, end):
+        for k in range(start, end):
+            if chars[k] != "\n": chars[k] = " "
+
     i, n = 0, len(text)
-    while i < n:
-        if text.startswith("//", i):
+    while True:
+        match = _OPENER.search(text, i)
+        if not match:
+            return "".join(chars)
+        i, token = match.start(), match.group(0)
+        if token == "//":
             end = text.find("\n", i)
             end = n if end < 0 else end
-            for j in range(i, end): chars[j] = " "
-            i = end
-        elif text.startswith("/*", i):
-            depth, j = 1, i + 2
-            while j < n and depth:
-                if text.startswith("/*", j): depth += 1; j += 2
-                elif text.startswith("*/", j): depth -= 1; j += 2
-                else: j += 1
-            for k in range(i, j):
-                if chars[k] != "\n": chars[k] = " "
-            i = j
-        elif text[i] in "rbc" and (text[i] == "r" or text[i:i + 2] in {"br", "cr"}):
-            prefix_end = i + (2 if text[i:i + 2] in {"br", "cr"} else 1)
-            hashes = 0
-            while prefix_end + hashes < n and text[prefix_end + hashes] == "#": hashes += 1
-            quote = prefix_end + hashes
-            if quote < n and text[quote] == '"':
-                terminator = '"' + "#" * hashes
-                end = text.find(terminator, quote + 1)
-                end = n if end < 0 else end + len(terminator)
-                for k in range(i, end):
-                    if mask_literals and chars[k] != "\n": chars[k] = " "
-                i = end
-            else: i += 1
-        elif text[i] == '"' or (text[i] == "'" and re.match(r"'(?:[^\\'\r\n]|\\(?:['\"\\nrt0]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}))'", text[i:])):
-            quote, j, escaped = text[i], i + 1, False
-            while j < n:
-                ch = text[j]
+            blank(i, end)
+        elif token == "/*":
+            depth, end = 1, i + 2
+            while end < n and depth:
+                if text.startswith("/*", end): depth += 1; end += 2
+                elif text.startswith("*/", end): depth -= 1; end += 2
+                else: end += 1
+            blank(i, end)
+        elif token[0] in "rbc":
+            terminator = '"' + "#" * token.count("#")
+            end = text.find(terminator, match.end())
+            end = n if end < 0 else end + len(terminator)
+            if mask_literals: blank(i, end)
+        elif token == "'" and not _CHAR_LITERAL.match(text, i):
+            end = i + 1
+        else:
+            end, escaped = i + 1, False
+            while end < n:
+                ch = text[end]
                 if escaped: escaped = False
                 elif ch == "\\": escaped = True
-                elif ch == quote:
-                    j += 1; break
-                j += 1
-            for k in range(i, j):
-                if chars[k] != "\n": chars[k] = " "
-            i = j
-        else: i += 1
-    return "".join(chars)
+                elif ch == token:
+                    end += 1; break
+                end += 1
+            if mask_literals: blank(i, end)
+        i = end
 
 
 def _tracked_rust(root):
@@ -162,6 +166,35 @@ def _rust_external_refs(root, metadata, edges, content_provider=None, source_pat
                 if external and not _edge_covers(edges, target, reader["name"]):
                     errors.append(f"{source}:{line}: {reader['name']} reads external target {target} without Cargo edge or target-matched reader edge")
     return list(dict.fromkeys(errors))
+
+
+# Repository paths a test can open at run time, outside its package.
+_DATA_ROOTS = ("docs/", "deploy/", "packaging/", "scripts/", "examples/", ".github/", "Cargo.lock")
+_STRING = re.compile(r'"([^"\\\r\n]+)"')
+
+
+def _runtime_reads(root, metadata, edges, content_provider, sources):
+    """A test that names a repository file in a string needs an edge for it."""
+    dirs = manifest_dirs(metadata, root)
+    findings = []
+    for source in sources:
+        parts = PurePosixPath(source).parts
+        if not ("tests" in parts or source.endswith("_tests.rs")):
+            continue
+        reader, _ = nearest_package(source, dirs)
+        text = content_provider(source) if reader else None
+        if not text:
+            continue
+        for match in _STRING.finditer(_code_mask(text, mask_literals=False)):
+            target = match.group(1)
+            while target.startswith(("../", "/")):
+                target = target[3:] if target.startswith("../") else target[1:]
+            if not target.startswith(_DATA_ROOTS) or not os.path.isfile(os.path.join(root, target)):
+                continue
+            if not _edge_covers(edges, target, reader["name"]):
+                line = text.count("\n", 0, match.start()) + 1
+                findings.append(f"{source}:{line}: {reader['name']} reads {target} without a reader edge")
+    return list(dict.fromkeys(findings))
 
 
 def _ts_external_refs(root, edges):
@@ -348,6 +381,7 @@ def run_checks(root, metadata, edge_text, content_provider=None, source_paths=No
             try: return open(os.path.join(root, path), encoding="utf-8").read()
             except OSError: return None
     findings.extend(_rust_external_refs(root, metadata, edges, content_provider, sources))
+    findings.extend(_runtime_reads(root, metadata, edges, content_provider, sources))
     findings.extend(_ts_external_refs(root, edges))
     guard, _ = unit_path_audit(root, metadata, sources, content_provider, config)
     findings.extend(guard)

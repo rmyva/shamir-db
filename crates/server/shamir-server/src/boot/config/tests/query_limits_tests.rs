@@ -4,7 +4,7 @@
 //! comment and `Config::validate`) — and, when the key is OMITTED, must
 //! resolve to `shamir_tunables::instance_defaults::CONN_MAX_IN_FLIGHT`.
 
-use crate::config::{Config, ConfigError, ReadCacheConfig};
+use crate::config::{resolve_worker_threads, Config, ConfigError, ReadCacheConfig};
 use crate::tests::boot::config::ktav_edit::insert_value;
 
 const EXAMPLE: &str = include_str!("../../../../../../../deploy/server.example.ktav");
@@ -79,4 +79,14 @@ fn the_read_cache_ceiling_parses_and_defaults_to_512_mib() {
     let small: ReadCacheConfig = ktav::from_str("max_bytes: 1048576\n").unwrap();
     assert_eq!(small.max_bytes, 1_048_576);
     assert!(ktav::from_str::<ReadCacheConfig>("max_byte: 1\n").is_err());
+}
+
+#[test]
+fn worker_threads_follow_the_machine_and_the_setting() {
+    assert_eq!(resolve_worker_threads(None, 32).unwrap(), 32);
+    assert_eq!(resolve_worker_threads(None, 2).unwrap(), 4);
+    assert_eq!(resolve_worker_threads(Some("12"), 2).unwrap(), 12);
+    for bad in ["0", "-1", "many", "4096"] {
+        assert!(resolve_worker_threads(Some(bad), 8).is_err(), "{bad}");
+    }
 }

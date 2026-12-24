@@ -41,6 +41,7 @@ use shamir_client::{
 use shamir_connect::common::key_login::canonical_authority;
 use shamir_connect::Error as ConnectError;
 use shamir_query_types::batch::TransactionStatus;
+use shamir_query_types::wire::WireFaultCode;
 use shamir_transport_ipc::validate_endpoint;
 use shamir_transport_tcp::framing::FrameError;
 use tokio_tungstenite::tungstenite::Error as WsError;
@@ -222,22 +223,17 @@ impl Connection {
                     "host resolved to no addresses",
                 ))
             })?;
-        let opts = ConnectOptions {
-            addr,
-            server_name: self.sni,
-            username: self.username,
-            password,
-            // Verified-pin only; enrollment is a profile step (§6).
-            accept_new_host: false,
-            trusted_pin: self.pin,
-            // Never zero: zero would be no deadline.
-            connect_timeout: Some(
+        let opts = {
+            let mut new_options = ConnectOptions::new(addr, self.sni, self.username, password);
+            new_options.trusted_pin = self.pin;
+            new_options.connect_timeout = Some(
                 dial_deadline
                     .saturating_duration_since(tokio::time::Instant::now())
                     .max(Duration::from_nanos(1)),
-            ),
-            handshake_timeout: Some(CONNECT_TOTAL),
-            request_timeout: Some(NO_SDK_DEADLINE),
+            );
+            new_options.handshake_timeout = Some(CONNECT_TOTAL);
+            new_options.request_timeout = Some(NO_SDK_DEADLINE);
+            new_options
         };
         // Absolute 30 s backstop around the whole auth; the SDK's own
         // `HandshakeTimeout` (same budget, started at handshake begin) is
@@ -257,15 +253,13 @@ impl Connection {
     /// deadline inside the absolute 30 s auth budget. One dial, no retry.
     async fn connect_ipc(self, password: Zeroizing<Vec<u8>>) -> Result<Client, ClientError> {
         let auth_deadline = tokio::time::Instant::now() + CONNECT_TOTAL;
-        let opts = ConnectLocalOptions {
-            addr: self.endpoint,
-            username: self.username,
-            password,
-            accept_new_host: false,
-            trusted_pin: self.pin,
-            connect_timeout: Some(DIAL_TIMEOUT),
-            handshake_timeout: Some(CONNECT_TOTAL),
-            request_timeout: Some(NO_SDK_DEADLINE),
+        let opts = {
+            let mut new_options = ConnectLocalOptions::new(self.endpoint, self.username, password);
+            new_options.trusted_pin = self.pin;
+            new_options.connect_timeout = Some(DIAL_TIMEOUT);
+            new_options.handshake_timeout = Some(CONNECT_TOTAL);
+            new_options.request_timeout = Some(NO_SDK_DEADLINE);
+            new_options
         };
         tokio::time::timeout_at(auth_deadline, on_heap(|| Client::connect_local(opts)))
             .await
@@ -345,23 +339,24 @@ impl KeyConnection {
                     "host resolved to no addresses",
                 ))
             })?;
-        let opts = KeyConnectOptions {
-            addr,
-            server_name: self.inner.sni,
-            username: self.inner.username,
-            kid: self.kid,
-            credential,
-            trusted_pin: self.pin,
-            canonical_authority: self.inner.authority,
-            origin: None,
-            // Never zero: zero would be no deadline.
-            connect_timeout: Some(
+        let opts = {
+            let mut new_options = KeyConnectOptions::new(
+                addr,
+                self.inner.sni,
+                self.inner.username,
+                self.kid,
+                credential,
+                self.pin,
+                self.inner.authority,
+            );
+            new_options.connect_timeout = Some(
                 dial_deadline
                     .saturating_duration_since(tokio::time::Instant::now())
                     .max(Duration::from_nanos(1)),
-            ),
-            handshake_timeout: Some(CONNECT_TOTAL),
-            request_timeout: Some(NO_SDK_DEADLINE),
+            );
+            new_options.handshake_timeout = Some(CONNECT_TOTAL);
+            new_options.request_timeout = Some(NO_SDK_DEADLINE);
+            new_options
         };
         tokio::time::timeout_at(auth_deadline, async {
             if native_wss {
@@ -377,17 +372,19 @@ impl KeyConnection {
     /// IPC key login; mirrors `Connection::connect_ipc`.
     async fn connect_key_ipc(self, credential: CredentialKey) -> Result<Client, ClientError> {
         let auth_deadline = tokio::time::Instant::now() + CONNECT_TOTAL;
-        let opts = KeyLocalOptions {
-            addr: self.inner.endpoint,
-            username: self.inner.username,
-            kid: self.kid,
-            credential,
-            trusted_pin: self.pin,
-            canonical_authority: self.inner.authority,
-            origin: None,
-            connect_timeout: Some(DIAL_TIMEOUT),
-            handshake_timeout: Some(CONNECT_TOTAL),
-            request_timeout: Some(NO_SDK_DEADLINE),
+        let opts = {
+            let mut new_options = KeyLocalOptions::new(
+                self.inner.endpoint,
+                self.inner.username,
+                self.kid,
+                credential,
+                self.pin,
+                self.inner.authority,
+            );
+            new_options.connect_timeout = Some(DIAL_TIMEOUT);
+            new_options.handshake_timeout = Some(CONNECT_TOTAL);
+            new_options.request_timeout = Some(NO_SDK_DEADLINE);
+            new_options
         };
         tokio::time::timeout_at(auth_deadline, on_heap(|| Client::connect_key_local(opts)))
             .await
@@ -443,6 +440,18 @@ fn parse_credential(bytes: &[u8]) -> Result<CredentialKey, ShellError> {
 /// never reproduced (§5 redaction; §6 typed denials).
 pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
     match error {
+        ClientError::Handshake {
+            ref context,
+            source: Some(ref source),
+        } if matches!(
+            source.downcast_ref::<ConnectError>(),
+            Some(ConnectError::LoginRefused)
+        ) && !context.starts_with("login refused after the proof") =>
+        {
+            ShellError::LoginRefused {
+                retryable: error.is_retryable(),
+            }
+        }
         // Sent and no response within the deadline: outcome unknown (§6).
         ClientError::RequestTimeout(..) => ShellError::Timeout,
         // A bad password or proof makes the SERVER close the wire without
@@ -498,6 +507,9 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
         ClientError::ConnectTimeout(_) | ClientError::HandshakeTimeout(..) => {
             ShellError::Connection
         }
+        // A write was sent and the connection ended: never a repeatable
+        // connection failure.
+        ClientError::ConnectionClosed(_, LostOutcome::Unknown) => ShellError::ConnectionLost,
         // Transport/TLS framing failures, typed and local.
         ClientError::Io(_)
         | ClientError::Tls { .. }
@@ -528,7 +540,9 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
         {
             ShellError::Timeout
         }
-        ClientError::TransactionOutcome(_) => ShellError::TransactionAborted,
+        ClientError::TransactionOutcome(_) => ShellError::TransactionAborted {
+            retryable: error.is_retryable(),
+        },
         // Local request-construction failures: server-side classification
         // (exit 5), no detail forwarded.
         ClientError::Protocol(_)
@@ -542,6 +556,8 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
         | ClientError::VisibilityWaitInvalid { .. }
         | ClientError::WriteCommittedVisibilityPending { .. }
         | ClientError::IdEncodingWithRefs { .. } => ShellError::Server,
+        // The enum is open: a new kind must not read as a safe repeat.
+        _ => ShellError::Server,
     }
 }
 
@@ -561,11 +577,10 @@ fn handshake_source(source: Option<Box<dyn std::error::Error + Send + Sync>>) ->
             ConnectError::ServerIdentityChanged
             | ConnectError::ServerAuthFailed
             | ConnectError::ServerSignatureInvalid => ShellError::PinMismatch,
-            // Server-side capacity/version conditions, typed as server
-            // errors; the retry_after values are never surfaced.
-            ConnectError::RateLimited { .. } | ConnectError::ServerBusy { .. } => {
-                ShellError::Server
-            }
+            // Server-side capacity/version conditions; the retry_after
+            // values are never surfaced.
+            ConnectError::RateLimited { .. } => ShellError::RateLimited,
+            ConnectError::ServerBusy { .. } => ShellError::Fault(WireFaultCode::ServerBusy),
             ConnectError::UnsupportedVersion => ShellError::Unsupported,
             ConnectError::HandshakeVersionMismatch => ShellError::Unsupported,
             ConnectError::ChallengeLayout => ShellError::ChallengeLayout,
@@ -574,12 +589,15 @@ fn handshake_source(source: Option<Box<dyn std::error::Error + Send + Sync>>) ->
             // forwarding its text.
             _ => ShellError::Authentication,
         },
-        Err(_) => ShellError::Authentication,
+        // Not a verdict on the credentials: a failed task, TLS or a reply
+        // that does not decode.
+        Err(_) => ShellError::Connection,
     }
 }
 
-/// Allowlisted stable server codes (§5 bounded mapping). Anything else is a
-/// generic server error — the arbitrary code string is never reproduced.
+/// Allowlisted stable server codes (§5 bounded mapping). Every code of the
+/// wire table keeps its label; anything else is a generic server error, and the
+/// arbitrary code string is never reproduced.
 fn server_code(code: &str) -> ShellError {
     match code {
         "permission_denied" | "access_denied" => ShellError::Denied,
@@ -599,7 +617,8 @@ fn server_code(code: &str) -> ShellError {
         "unknown_db" => ShellError::UnknownDb,
         // Session-level invalidation after a successful connect: the
         // authenticated session is gone; re-login required.
-        "session_expired" | "session_invalidated" => ShellError::Authentication,
+        "session_expired" | "session_invalidated" => ShellError::PrimaryLoginRequired,
+        "rate_limited" => ShellError::RateLimited,
         // Typed bounded server conditions (§5 server-error class, exit 5,
         // each with its own stable code and fixed local message; the
         // arbitrary server text is never echoed):
@@ -621,11 +640,10 @@ fn server_code(code: &str) -> ShellError {
         "online_backup_follower_read_only" => ShellError::OnlineBackupFollowerReadOnly,
         "online_export_already_running" => ShellError::ExportBusy,
         "export_scope_denied" => ShellError::Denied,
-        // Invalid form/scope, unsupported scope, unavailable scope, and the
-        // internal codec error deliberately use the fixed generic server outcome.
+        // Invalid form/scope, unsupported scope, and the internal codec error
+        // deliberately use the fixed generic server outcome.
         "online_export_invalid_scope"
         | "online_export_unsupported"
-        | "online_export_scope_unavailable"
         | "online_export_invalid_form"
         | "internal_error" => ShellError::Server,
         "online_export_unavailable" | "online_export_not_configured" => {
@@ -651,7 +669,7 @@ fn server_code(code: &str) -> ShellError {
         "cancelled" => ShellError::Cancelled,
         // A nesting bound refused the request: the command must be simpler.
         "nesting_too_deep" => ShellError::NestingTooDeep,
-        _ => ShellError::Server,
+        other => WireFaultCode::from_label(other).map_or(ShellError::Server, ShellError::Fault),
     }
 }
 

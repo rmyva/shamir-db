@@ -481,8 +481,8 @@ async fn seal_deadline_expires_while_drain_parked_inside_marker_save() {
     assert_eq!(gate.durable_watermark(), outcome.commit_version);
     assert_eq!(repo.drainer().drain_all(&repo.core).await.unwrap(), 0);
 
-    // Reread the on-store marker exact: the writer's own Phase 6.5 write
-    // advanced it to the new monotonic max.
+    // Reread the on-store marker exact: the drain pass that made the writer
+    // durable advanced it.
     let marker = load_last_committed(&repo.tx_info_store().await.unwrap())
         .await
         .unwrap();

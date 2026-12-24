@@ -19,13 +19,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::boot::config::diagnostics::logical::export_online::ServiceError;
+use crate::byte_budget::{RESPONSE_BUDGET_WAIT, RESULT_BUDGET_FLOOR};
 use crate::tables_registry::TablesRegistry;
 
 use super::activity::server_busy_response;
 use super::admin::{check_destructive_hmacs, refused_admin_op};
 use super::config::NodeMode;
 use super::cursor_handlers::error_response;
-use super::handler::abandon_with_session;
+use super::handler::{abandon_with_session, SlowBatch};
 use super::handlers::backup_handlers;
 use super::operator_state::table_unavailable_response;
 use super::repo_audit;
@@ -341,7 +342,7 @@ impl ShamirDbHandler {
                         ),
                     );
                 }
-                if entry.op.is_write() {
+                if entry.op.is_write() || subpre::delivers_writes(&entry.op) {
                     return backup_handlers::follower_write_refusal(&entry.op, &alias);
                 }
             }
@@ -377,6 +378,8 @@ impl ShamirDbHandler {
             .max_result_size
             .min(self.query_limits.max_result_size_bytes);
         let mut budget_guard = None;
+        // What the running batch holds beyond its first reservation.
+        let mut budget_growth = None;
         // Fixed error headroom is reserved together with the ordinary caller
         // reservation before DB execution. It is a hard serialized-byte bound,
         // not permission to grow a live guard after execution.
@@ -412,6 +415,7 @@ impl ShamirDbHandler {
                 Err(()) => return server_busy_response(),
             };
             let exec_id = in_flight.id();
+            let started = std::time::Instant::now();
             let cancel = std::sync::Arc::clone(in_flight.cancel_handle());
 
             // Listing is tracked but never parks behind the shared byte budget.
@@ -429,10 +433,38 @@ impl ShamirDbHandler {
                 && single_reset_shapes.is_none()
                 && self.byte_budget.cap().is_some();
             if needs_budget {
-                budget_guard = self
-                    .byte_budget
-                    .acquire_cancellable(reservation_bytes, &cancel)
-                    .await;
+                // Reserve little and let the reply grow. A batch that reads
+                // and writes keeps the full reservation: it must not fail
+                // for the budget after its effects.
+                let writes = batch.queries.values().any(|entry| entry.op.is_write());
+                let full = !self.execution_policy().enforce_result_size
+                    || (writes
+                        && BatchTreeVisitor::new(&batch.queries)
+                            .any(|visit| matches!(visit.entry.op, BatchOp::Read(_))));
+                let upfront = if full {
+                    reservation_bytes
+                } else {
+                    reservation_bytes.min(RESULT_BUDGET_FLOOR)
+                };
+                let reservation = self.byte_budget.acquire_cancellable(upfront, &cancel);
+                budget_guard = match tokio::time::timeout(RESPONSE_BUDGET_WAIT, reservation).await {
+                    Ok(guard) => guard,
+                    Err(_) => return server_busy_response(),
+                };
+                if let Some(guard) = budget_guard.as_ref() {
+                    if upfront < reservation_bytes {
+                        budget_growth = self.byte_budget.growth(guard, reservation_bytes, !writes);
+                    }
+                }
+                if let Some(growth) = budget_growth.clone() {
+                    cancel.meter_results(move |produced| {
+                        growth.cover(
+                            usize::try_from(produced)
+                                .unwrap_or(usize::MAX)
+                                .saturating_add(FIXED_ERROR_ALLOWANCE),
+                        )
+                    });
+                }
             }
             if needs_budget && budget_guard.is_none() {
                 error_response(&BatchError::Cancelled)
@@ -609,21 +641,15 @@ impl ShamirDbHandler {
                             // The pinned test seam overrides the measured
                             // duration for the decision AND the field; the
                             // response itself is untouched.
-                            let elapsed_us = self.slow_query_elapsed(response.execution_time_us);
-                            if self.slow_query.threshold_us > 0
-                                && elapsed_us > self.slow_query.threshold_us
-                            {
-                                tracing::warn!(
-                                    elapsed_us = elapsed_us,
-                                    threshold_us = self.slow_query.threshold_us,
-                                    db = db_name,
-                                    queries = batch.queries.len(),
-                                    request_id = ?response.id,
-                                    request_exec_id = exec_id.0,
-                                    client_rid = ?in_flight.client_rid(),
-                                    "slow query",
-                                );
-                            }
+                            self.warn_slow_batch(SlowBatch {
+                                measured_us: response.execution_time_us,
+                                db: db_name,
+                                user: &session.username,
+                                queries: batch.queries.len(),
+                                request_exec_id: exec_id.0,
+                                client_rid: in_flight.client_rid(),
+                                outcome: "ok",
+                            });
                             subpre::fill_subscribe_placeholders(&batch, &mut response);
                             // The bridges of this request die with the session:
                             // a revoked/kicked session stops its pushes.
@@ -641,6 +667,7 @@ impl ShamirDbHandler {
                                         db_name,
                                         &batch,
                                         actor.clone(),
+                                        self.execution_policy(),
                                         liveness,
                                     ),
                                     &mut response,
@@ -656,6 +683,16 @@ impl ShamirDbHandler {
                             }
                         }
                         Err(e) => {
+                            self.warn_slow_batch(SlowBatch {
+                                measured_us: u64::try_from(started.elapsed().as_micros())
+                                    .unwrap_or(u64::MAX),
+                                db: db_name,
+                                user: &session.username,
+                                queries: batch.queries.len(),
+                                request_exec_id: exec_id.0,
+                                client_rid: in_flight.client_rid(),
+                                outcome: e.code().unwrap_or("error"),
+                            });
                             typed_canonical_refusal = is_typed_canonical_refusal(&e);
                             if typed_canonical_refusal {
                                 table_unavailable_response()
@@ -677,6 +714,10 @@ impl ShamirDbHandler {
                 }
             }
         };
+
+        if let (Some(guard), Some(growth)) = (budget_guard.as_mut(), budget_growth.as_ref()) {
+            guard.absorb(growth);
+        }
 
         // Fixed cancellation error remains a fixed-limit exception, but its
         // bytes are covered by the pre-execution allowance above.

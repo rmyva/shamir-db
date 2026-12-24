@@ -411,27 +411,21 @@ impl std::fmt::Display for FilterValueConversionError {
 impl std::error::Error for FilterValueConversionError {}
 
 impl From<QueryValue> for FilterValue {
-    /// Legacy lossy compatibility adapter: invalid values panic in debug builds
-    /// and become `Null` in release builds. Prefer `try_from_query_value`.
-    fn from(qv: QueryValue) -> Self {
-        // Tier 1: direct literal conversion (no allocation for common case).
-        if let Some(fv) = query_value_to_filter_value(&qv) {
-            return fv;
+    /// For values the program itself makes. A map is taken as an expression
+    /// (`$fn`, `$expr`), so a value from outside goes through
+    /// [`FilterValue::try_from_query_value`] or a literal document instead.
+    ///
+    /// # Panics
+    ///
+    /// On a value a filter cannot hold, such as an ordinary map. A silent
+    /// `Null` in its place would match and store other data than was asked for.
+    fn from(value: QueryValue) -> Self {
+        match query_value_to_filter_value(&value) {
+            // The common case, a literal, allocates nothing.
+            Some(literal) => literal,
+            None => Self::try_from_query_value(value)
+                .unwrap_or_else(|error| panic!("FilterValue::from(QueryValue): {error}")),
         }
-        // Tier 2: typed lowering for Map (expression defaults) and exotic
-        // types (Dec/Big/Set) via `try_from_query_value_ref`.
-        if let Ok(fv) = Self::try_from_query_value_ref(&qv) {
-            return fv;
-        }
-        // Tier 3: genuine decode failure — developer error at build time.
-        // debug_assert! makes this visible in test runs without panicking in prod.
-        debug_assert!(
-            false,
-            "FilterValue::from(QueryValue): both direct and typed conversion failed \
-             for {:?} — defaulting to Null",
-            qv
-        );
-        FilterValue::Null
     }
 }
 

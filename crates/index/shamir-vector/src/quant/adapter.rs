@@ -54,6 +54,12 @@ pub trait VectorAdapter: Send + Sync {
         self.len() == 0
     }
 
+    /// The rows the live structure holds, for the integrity audit; `None`
+    /// when the adapter cannot tell.
+    fn live_ids(&self) -> Option<Vec<RecordId>> {
+        None
+    }
+
     /// Batch upsert: insert or replace many `(rid, vec)` pairs at once.
     ///
     /// Default impl naively loops `upsert`; concrete adapters may override

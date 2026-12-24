@@ -130,6 +130,7 @@ FULL_OK = NEEDS(
     node__e2e="success",
     recursion__release="success",
     matrix__self__check="success",
+    packaging="success",
 )
 
 DRAFT_OK = NEEDS(
@@ -157,6 +158,7 @@ DRAFT_OK = NEEDS(
     node__e2e="skipped",
     recursion__release="skipped",
     matrix__self__check="success",
+    packaging="skipped",
 )
 
 READY = dict(event="pull_request", draft=False)
@@ -176,6 +178,17 @@ def run_main(payload, argv_extra=(), *, event="pull_request"):
 
 
 class EvaluateTests(unittest.TestCase):
+    def test_skipped_package_check_needs_the_selection_to_say_so(self):
+        data = copy.deepcopy(FULL_OK)
+        data["packaging"] = {"result": "skipped", "outcome": "skipped"}
+        for selected in (None, "true", ""):
+            data["affected"]["outputs"]["package"] = selected
+            self.assertIn("job packaging unexpectedly skipped", mgc.evaluate(data, **READY))
+        data["affected"]["outputs"]["package"] = "false"
+        self.assertEqual(mgc.evaluate(data, **READY), [])
+        data["packaging"] = {"result": "failure", "outcome": "failure"}
+        self.assertIn("job packaging: failure", mgc.evaluate(data, **READY))
+
     def test_all_success_non_draft_passes(self):
         self.assertEqual(mgc.evaluate(FULL_OK, **READY), [])
 
@@ -211,6 +224,7 @@ class EvaluateTests(unittest.TestCase):
                 "fmt", "clippy", "wasm32-guest-check", "test-build", "test",
                 "integration", "ts-unit", "cooldown", "deny", "loom-model",
                 "rustdoc", "engine-features", "node-binding", "semver", "ts-e2e", "node-e2e",
+                "packaging",
             },
         )
         for job in ("source-integrity", "test-discovery", "rust-guard-selftest"):
@@ -362,7 +376,8 @@ class EvaluateTests(unittest.TestCase):
         self.assertIn("test-discovery", mgc.TREE_SKIP_JOBS)
         self.assertIn("rust-guard-selftest", mgc.TREE_SKIP_JOBS)
         for job in set(mgc.REQUIRED_JOBS) - mgc.TREE_SKIP_JOBS - mgc.SCHEDULED_ONLY_JOBS - {
-            "plan", "affected", "fast", "fmt", "cooldown", "source-integrity", "matrix-self-check"
+            "plan", "affected", "fast", "fmt", "cooldown", "source-integrity", "matrix-self-check",
+            "packaging",
         }:
             outside = copy.deepcopy(FULL_OK)
             outside["affected"]["outputs"]["tree_green"] = "true"
@@ -755,6 +770,7 @@ class EvaluateTests(unittest.TestCase):
                 "node-e2e",
                 "recursion-release",
                 "matrix-self-check",
+                "packaging",
             },
         )
 

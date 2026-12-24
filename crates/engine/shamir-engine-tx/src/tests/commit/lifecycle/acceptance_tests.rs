@@ -573,6 +573,8 @@ async fn version_monotonic_across_restart() {
         last_v_before = outcome.commit_version;
     }
     assert!(last_v_before >= 5);
+    // The in-memory WAL dies with the instance: drain, as a shutdown does.
+    repo1.drainer().drain_all(&repo1.core).await.unwrap();
     drop(repo1);
 
     // Phase 2: fresh repo over same underlying.

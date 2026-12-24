@@ -9,26 +9,41 @@ use bytes::Bytes;
 
 use shamir_engine_query::query::filter::eval::FilterNode;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::filter::{compile_filter_with_context, Filter};
+use shamir_engine_query::query::filter::Filter;
+use shamir_engine_query::query::read::aggregate::AggregateScan;
 use shamir_engine_query::query::read::{
-    exec, QueryRecord, QueryResult, QueryStats, ReadQuery, SelectItem,
+    exec, CorruptRecordRef, QueryRecord, QueryResult, QueryStats, ReadQuery, SelectItem,
 };
-use shamir_index::base_index::index_definition::PlannedIndex;
 use shamir_index::base_index::sorted_index_manager::decode_covering_projection;
 use shamir_query_types::read::FieldTarget;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::common::{new_map, new_set};
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::InnerValue;
+use shamir_types::types::value::{InnerValue, QueryValue};
 
 use crate::read::dispatch::explain::{
     apply_select_value_bytes, finalize_qvs, order_slot_keys, paginate_ids, try_project_page_only,
     try_project_page_only_bytes,
 };
 use crate::read::execution::dispatch::{collect_versions, versions_from_matched};
+use crate::read::execution::eq_index::EqIndex;
+use crate::read::execution::page_bound::{page_bound, readable_row};
 use crate::read::numeric_row::RowContract;
 use crate::table_manager::TableManager;
+
+/// Whether a row found by an index satisfies the whole condition.
+fn row_passes(filter: Option<&FilterNode>, bytes: &Bytes, ctx: &FilterContext<'_>) -> bool {
+    let Some(filter) = filter else { return true };
+    match shamir_types::record_view::RecordView::new(bytes) {
+        Ok(view) => filter.matches(&view, ctx),
+        // Bare scalar; an unreadable row passes to whoever reports it.
+        Err(_) => match InnerValue::from_bytes(bytes.as_ref()) {
+            Ok(value) => filter.matches(&value, ctx),
+            Err(_) => true,
+        },
+    }
+}
 
 impl TableManager {
     /// Scan a sorted index for a range of record_ids, then apply the
@@ -266,8 +281,34 @@ impl TableManager {
             .lookup_range(index_name, lower_encoded, upper_encoded)
             .await?;
 
-        // 2. Compile residual filter if present.
-        let residual_cb: Option<FilterNode> = residual.map(|f| compile_filter_with_context(f, ctx));
+        self.read_candidate_ids(
+            query,
+            ctx,
+            interner,
+            &id_vec,
+            format!("sorted_idx_{index_name}"),
+            contract,
+            start,
+        )
+        .await
+    }
+
+    /// The read pipeline over the rows an index named, in id order.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn read_candidate_ids(
+        &self,
+        query: &ReadQuery,
+        ctx: &FilterContext<'_>,
+        interner: &Interner,
+        id_vec: &[RecordId],
+        index_used: String,
+        contract: RowContract,
+        start: Instant,
+    ) -> DbResult<QueryResult> {
+        // 2. The whole condition, not only what the index leaves open: the rows
+        //    are read after the lookup, and one may have changed in between.
+        let filter_cb: Option<FilterNode> =
+            self.compile_row_filter_opt(query.r#where.as_ref()).await?;
 
         let has_group_by = query.group_by.is_some();
         let has_agg = exec::has_aggregates(&query.select);
@@ -277,65 +318,24 @@ impl TableManager {
         // plain SELECT branch). No full InnerValue decode per row.
         if needs_inner {
             // ── Aggregate / GROUP BY branch (S4 — zero-copy RecordView lens) ──
-            let raw = self.get_many_bytes(&id_vec).await?;
-            if let Some(meter) = ctx.row_byte_meter {
-                meter.viewed(raw.iter().filter(|row| row.is_some()).count() as u64);
-            }
-            let mut matched: Vec<(RecordId, Bytes)> = Vec::with_capacity(id_vec.len());
-            for (id, opt) in id_vec.iter().zip(raw) {
-                if let Some(bytes) = opt {
-                    let passes = match &residual_cb {
-                        Some(cb) => {
-                            match shamir_types::record_view::RecordView::new(&bytes) {
-                                Ok(view) => cb.matches(&view, ctx),
-                                Err(_) => {
-                                    // Bare-scalar fallback: decode to InnerValue.
-                                    match InnerValue::from_bytes(bytes.as_ref()) {
-                                        Ok(iv) => cb.matches(&iv, ctx),
-                                        Err(_) => false,
-                                    }
-                                }
-                            }
-                        }
-                        None => true,
-                    };
-                    if passes {
-                        matched.push((*id, bytes));
-                    }
-                }
-            }
-
-            let records_scanned = matched.len() as u64;
-            // Row accounting is single-point at the get_many_bytes fetch above;
-            // do not also count matched here (same rows, would double-count).
-
-            // try_project_page_only gates out for aggregates/group_by (always
-            // None here) — skip the call entirely on this branch.
-
-            let mut result_qv = if has_group_by {
-                exec::validate_aggregate_select(&query.select)?;
-                #[expect(
-                    clippy::unwrap_used,
-                    reason = "guard: has_group_by selects this branch only when group_by is present"
-                )]
-                let group_by = query.group_by.as_ref().unwrap();
-                exec::try_apply_group_by(&matched, group_by, &query.select, interner, ctx)?
-            } else {
-                exec::validate_aggregate_select(&query.select)?;
-                exec::apply_aggregate_all_with_context(&matched, &query.select, interner, ctx)?
-            };
+            let (mut result_qv, records_scanned) = self
+                .aggregate_rows(query, id_vec, filter_cb.as_ref(), interner, ctx)
+                .await?;
 
             if query.select.distinct {
-                result_qv = exec::apply_distinct_qv(result_qv);
+                result_qv = exec::apply_distinct_qv_yielding(result_qv).await?;
             }
             if let Some(ref order_by) = query.order_by {
-                shamir_engine_query::query::read::order::apply_order_by_qv_with_overlay(
+                shamir_engine_query::query::read::order::apply_order_by_qv_yielding(
                     &mut result_qv,
+                    None,
+                    None,
                     order_by,
                     interner,
                     ctx.interner_overlay_reverse(),
                     &order_slot_keys(query, interner, ctx.interner_overlay_reverse())?,
-                );
+                )
+                .await?;
             }
 
             let (paged_qv, pagination) =
@@ -354,7 +354,7 @@ impl TableManager {
             Ok(QueryResult::with_stats(
                 paged,
                 QueryStats {
-                    index_used: Some(format!("sorted_idx_{index_name}")),
+                    index_used: Some(index_used),
                     records_scanned,
                     records_returned,
                     execution_time_us: start.elapsed().as_micros() as u64,
@@ -363,38 +363,28 @@ impl TableManager {
             .with_pagination(pagination))
         } else {
             // ── Plain SELECT branch (S3 — zero-copy RecordView lens) ─────────
-            let raw = self.get_many_bytes(&id_vec).await?;
-            if let Some(meter) = ctx.row_byte_meter {
-                meter.viewed(raw.iter().filter(|row| row.is_some()).count() as u64);
-            }
-            let mut matched: Vec<(RecordId, Bytes)> = Vec::with_capacity(id_vec.len());
-            for (id, opt) in id_vec.iter().zip(raw) {
-                if let Some(bytes) = opt {
-                    let passes = match &residual_cb {
-                        Some(cb) => {
-                            match shamir_types::record_view::RecordView::new(&bytes) {
-                                Ok(view) => cb.matches(&view, ctx),
-                                Err(_) => {
-                                    // Bare-scalar fallback: decode to InnerValue.
-                                    match InnerValue::from_bytes(bytes.as_ref()) {
-                                        Ok(iv) => cb.matches(&iv, ctx),
-                                        Err(_) => false,
-                                    }
-                                }
-                            }
-                        }
-                        None => true,
-                    };
-                    if passes {
-                        matched.push((*id, bytes));
+            let mut matched: Vec<(RecordId, Bytes)> = Vec::new();
+            let mut corrupt: Vec<CorruptRecordRef> = Vec::new();
+            let read = self
+                .visit_rows(id_vec, page_bound(query), |id, bytes| {
+                    if !readable_row(&bytes) {
+                        corrupt.push(CorruptRecordRef {
+                            table: self.name().to_string(),
+                            id,
+                        });
+                    } else if row_passes(filter_cb.as_ref(), &bytes, ctx) {
+                        matched.push((id, bytes));
                     }
-                }
+                    matched.len()
+                })
+                .await?;
+            if let Some(meter) = ctx.row_byte_meter {
+                meter.viewed(read);
             }
 
             let records_scanned = matched.len() as u64;
             // Row accounting is single-point at the get_many_bytes fetch above;
             // do not also count matched here (same rows, would double-count).
-            let mut corrupt: Vec<shamir_engine_query::query::read::CorruptRecordRef> = Vec::new();
 
             // Opt #3a (LIMIT push-down)
             if let Some((paged, pagination)) = try_project_page_only_bytes(
@@ -410,7 +400,7 @@ impl TableManager {
                 return Ok(QueryResult::with_stats(
                     paged,
                     QueryStats {
-                        index_used: Some(format!("sorted_idx_{index_name}")),
+                        index_used: Some(index_used),
                         records_scanned,
                         records_returned,
                         execution_time_us: start.elapsed().as_micros() as u64,
@@ -432,10 +422,11 @@ impl TableManager {
                 ctx,
                 self.name(),
                 &mut corrupt,
-            )?;
+            )
+            .await?;
             let keep_ids = (contract.is_numeric() || query.with_version) && !query.select.distinct;
             let (paged_qv, paged_ids, pagination) =
-                finalize_qvs(result_qv, &matched, keep_ids, query, interner, ctx)?;
+                finalize_qvs(result_qv, &matched, keep_ids, query, interner, ctx).await?;
             let paged: Vec<QueryRecord> = crate::read::numeric_row::records_from_qvs(
                 paged_qv,
                 contract,
@@ -450,7 +441,7 @@ impl TableManager {
             Ok(QueryResult::with_stats(
                 paged,
                 QueryStats {
-                    index_used: Some(format!("sorted_idx_{index_name}")),
+                    index_used: Some(index_used),
                     records_scanned,
                     records_returned,
                     execution_time_us: start.elapsed().as_micros() as u64,
@@ -466,7 +457,7 @@ impl TableManager {
         }
     }
 
-    /// Index scan path: fetch records by index, apply residual filter + pipeline.
+    /// Index scan path: fetch records by index, apply the whole filter + pipeline.
     ///
     /// `lookup_sets` contains one or more value sets to look up.
     /// For Eq — one set. For In — one set per value. Results are unioned.
@@ -476,9 +467,8 @@ impl TableManager {
         query: &ReadQuery,
         ctx: &FilterContext<'_>,
         interner: &Interner,
-        index: PlannedIndex,
+        index: EqIndex,
         lookup_sets: &[Vec<InnerValue>],
-        residual: Option<&Filter>,
         contract: RowContract,
         start: Instant,
     ) -> DbResult<Option<QueryResult>> {
@@ -497,11 +487,7 @@ impl TableManager {
             // instead of returning a partial (wrong) row set here. Returning an
             // empty set would silently look identical to "the index has no
             // matches", which is strictly worse than the pre-fix status quo.
-            let ids = match self
-                .index_manager_ref()
-                .lookup_planned(index, values)
-                .await?
-            {
+            let ids = match self.lookup_equal(index, values).await? {
                 Some(ids) => ids,
                 None => return Ok(None),
             };
@@ -511,8 +497,9 @@ impl TableManager {
             record_ids.extend(ids.iter().copied());
         }
 
-        // 2. Compile residual filter if present
-        let residual_cb: Option<FilterNode> = residual.map(|f| compile_filter_with_context(f, ctx));
+        // 2. The whole condition, as in the sorted scan above.
+        let filter_cb: Option<FilterNode> =
+            self.compile_row_filter_opt(query.r#where.as_ref()).await?;
 
         let id_vec: Vec<RecordId> = record_ids.iter().copied().collect();
 
@@ -520,7 +507,7 @@ impl TableManager {
         let has_agg = exec::has_aggregates(&query.select);
         let needs_inner = has_group_by || has_agg;
 
-        let index_name = index.name_interned;
+        let index_name = index.name_interned();
 
         // Resolve index name for stats — needed by both paths below.
         let index_name_str = interner
@@ -532,65 +519,24 @@ impl TableManager {
         // plain SELECT branch). No full InnerValue decode per row.
         if needs_inner {
             // ── Aggregate / GROUP BY branch (S4 — zero-copy RecordView lens) ──
-            let raw = self.get_many_bytes(&id_vec).await?;
-            if let Some(meter) = ctx.row_byte_meter {
-                meter.viewed(raw.iter().filter(|row| row.is_some()).count() as u64);
-            }
-            let mut matched: Vec<(RecordId, Bytes)> = Vec::with_capacity(id_vec.len());
-            for (id, opt) in id_vec.iter().zip(raw) {
-                if let Some(bytes) = opt {
-                    let passes = match &residual_cb {
-                        Some(cb) => {
-                            match shamir_types::record_view::RecordView::new(&bytes) {
-                                Ok(view) => cb.matches(&view, ctx),
-                                Err(_) => {
-                                    // Bare-scalar fallback: decode to InnerValue.
-                                    match InnerValue::from_bytes(bytes.as_ref()) {
-                                        Ok(iv) => cb.matches(&iv, ctx),
-                                        Err(_) => false,
-                                    }
-                                }
-                            }
-                        }
-                        None => true,
-                    };
-                    if passes {
-                        matched.push((*id, bytes));
-                    }
-                }
-            }
-
-            let records_scanned = matched.len() as u64;
-            // Row accounting is single-point at the get_many_bytes fetch above;
-            // do not also count matched here (same rows, would double-count).
-
-            // try_project_page_only gates out for aggregates/group_by (always
-            // None here) — skip the call entirely on this branch.
-
-            let mut result_qv = if has_group_by {
-                exec::validate_aggregate_select(&query.select)?;
-                #[expect(
-                    clippy::unwrap_used,
-                    reason = "guard: has_group_by selects this branch only when group_by is present"
-                )]
-                let group_by = query.group_by.as_ref().unwrap();
-                exec::try_apply_group_by(&matched, group_by, &query.select, interner, ctx)?
-            } else {
-                exec::validate_aggregate_select(&query.select)?;
-                exec::apply_aggregate_all_with_context(&matched, &query.select, interner, ctx)?
-            };
+            let (mut result_qv, records_scanned) = self
+                .aggregate_rows(query, &id_vec, filter_cb.as_ref(), interner, ctx)
+                .await?;
 
             if query.select.distinct {
-                result_qv = exec::apply_distinct_qv(result_qv);
+                result_qv = exec::apply_distinct_qv_yielding(result_qv).await?;
             }
             if let Some(ref order_by) = query.order_by {
-                shamir_engine_query::query::read::order::apply_order_by_qv_with_overlay(
+                shamir_engine_query::query::read::order::apply_order_by_qv_yielding(
                     &mut result_qv,
+                    None,
+                    None,
                     order_by,
                     interner,
                     ctx.interner_overlay_reverse(),
                     &order_slot_keys(query, interner, ctx.interner_overlay_reverse())?,
-                );
+                )
+                .await?;
             }
 
             let (records_qv, pagination) =
@@ -598,13 +544,12 @@ impl TableManager {
 
             let elapsed = start.elapsed();
             let records_returned = records_qv.len() as u64;
-            let ids: Vec<RecordId> = matched.iter().map(|(id, _)| *id).collect();
             let records: Vec<QueryRecord> = crate::read::numeric_row::records_from_qvs(
                 records_qv,
                 contract,
                 &query.select,
                 query.group_by.as_ref(),
-                &ids,
+                &[],
                 interner,
                 ctx,
             )?;
@@ -623,38 +568,28 @@ impl TableManager {
             ))
         } else {
             // ── Plain SELECT branch (S3 — zero-copy RecordView lens) ─────────
-            let raw = self.get_many_bytes(&id_vec).await?;
-            if let Some(meter) = ctx.row_byte_meter {
-                meter.viewed(raw.iter().filter(|row| row.is_some()).count() as u64);
-            }
-            let mut matched: Vec<(RecordId, Bytes)> = Vec::with_capacity(id_vec.len());
-            for (id, opt) in id_vec.iter().zip(raw) {
-                if let Some(bytes) = opt {
-                    let passes = match &residual_cb {
-                        Some(cb) => {
-                            match shamir_types::record_view::RecordView::new(&bytes) {
-                                Ok(view) => cb.matches(&view, ctx),
-                                Err(_) => {
-                                    // Bare-scalar fallback: decode to InnerValue.
-                                    match InnerValue::from_bytes(bytes.as_ref()) {
-                                        Ok(iv) => cb.matches(&iv, ctx),
-                                        Err(_) => false,
-                                    }
-                                }
-                            }
-                        }
-                        None => true,
-                    };
-                    if passes {
-                        matched.push((*id, bytes));
+            let mut matched: Vec<(RecordId, Bytes)> = Vec::new();
+            let mut corrupt: Vec<CorruptRecordRef> = Vec::new();
+            let read = self
+                .visit_rows(&id_vec, page_bound(query), |id, bytes| {
+                    if !readable_row(&bytes) {
+                        corrupt.push(CorruptRecordRef {
+                            table: self.name().to_string(),
+                            id,
+                        });
+                    } else if row_passes(filter_cb.as_ref(), &bytes, ctx) {
+                        matched.push((id, bytes));
                     }
-                }
+                    matched.len()
+                })
+                .await?;
+            if let Some(meter) = ctx.row_byte_meter {
+                meter.viewed(read);
             }
 
             let records_scanned = matched.len() as u64;
             // Row accounting is single-point at the get_many_bytes fetch above;
             // do not also count matched here (same rows, would double-count).
-            let mut corrupt: Vec<shamir_engine_query::query::read::CorruptRecordRef> = Vec::new();
 
             // Opt #3a (LIMIT push-down)
             if let Some((paged, pagination)) = try_project_page_only_bytes(
@@ -696,9 +631,10 @@ impl TableManager {
                 ctx,
                 self.name(),
                 &mut corrupt,
-            )?;
+            )
+            .await?;
             let (records_qv, row_ids, pagination) =
-                finalize_qvs(result_qv, &matched, keep_ids, query, interner, ctx)?;
+                finalize_qvs(result_qv, &matched, keep_ids, query, interner, ctx).await?;
 
             let elapsed = start.elapsed();
             let records_returned = records_qv.len() as u64;
@@ -731,5 +667,35 @@ impl TableManager {
                 .with_corrupt_records(corrupt),
             ))
         }
+    }
+
+    /// GROUP BY / aggregates over the rows `ids` name, read in chunks and
+    /// accumulated on the way. Answers the output rows and the rows matched.
+    async fn aggregate_rows(
+        &self,
+        query: &ReadQuery,
+        ids: &[RecordId],
+        filter: Option<&FilterNode>,
+        interner: &Interner,
+        ctx: &FilterContext<'_>,
+    ) -> DbResult<(Vec<QueryValue>, u64)> {
+        let mut scan = AggregateScan::new(&query.select, query.group_by.as_ref(), interner, ctx)?;
+        let mut matched = 0u64;
+        let mut batch: Vec<(RecordId, Bytes)> = Vec::new();
+        for chunk in ids.chunks(shamir_tunables::store_defaults::FULL_SCAN_BATCH) {
+            let rows = self.get_many_bytes(chunk).await?;
+            tokio::task::yield_now().await;
+            if let Some(meter) = ctx.row_byte_meter {
+                meter.viewed(rows.iter().filter(|row| row.is_some()).count() as u64);
+            }
+            batch.extend(chunk.iter().zip(rows).filter_map(|(id, row)| {
+                row.filter(|bytes| row_passes(filter, bytes, ctx))
+                    .map(|bytes| (*id, bytes))
+            }));
+            matched += batch.len() as u64;
+            scan.push(&batch)?;
+            batch.clear();
+        }
+        Ok((scan.finish_yielding().await?, matched))
     }
 }

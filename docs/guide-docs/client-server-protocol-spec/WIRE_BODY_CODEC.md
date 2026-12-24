@@ -8,7 +8,23 @@ The numeric dictionary applies to the database protocol roots documented there. 
 
 ## Numeric message shape
 
-The dictionary defines declaration-index variant ids and positional field ids. Unit variants use their numeric variant id; payload variants and struct fields follow the numeric grammar described by the dictionary and its semantics document. Consult the dictionary rather than constructing wire messages from named Rust/SDK identifiers.
+A variant or field has the number in its `id` (or `numeric_id`) where the dictionary writes one, else its position in the list; `reserved` lists numbers that are retired for good. Unit variants use their numeric variant id; payload variants and struct fields follow the numeric grammar described by the dictionary and its semantics document. Consult the dictionary rather than constructing wire messages from named Rust/SDK identifiers.
+
+## What may change without a new query version
+
+* Numbers are only appended. A removed member or variant keeps its number in
+  `reserved`; CI compares the dictionary with the merge base.
+* A server may add a fault code or a fault member. A client reads an unknown
+  member as absent and an unknown code as `unknown_fault(N)`: not retryable,
+  and a write may have been applied. The error replies this covers are
+  `DbResponse::Error`; a fault nested in another reply is still read strictly.
+  [future-replies.txt](future-replies.txt) holds the common vectors.
+* Requests are strict: a request member or variant the server does not know is
+  refused. A change of the request grammar that an older server must name takes
+  a new `query_version`.
+* `unsupported_query_version` carries the lowest supported version in fault
+  member 8 and the highest in member 9.
+* Success replies are strict: a new member of one needs a new `query_version`.
 
 ## Function and validator artifacts
 

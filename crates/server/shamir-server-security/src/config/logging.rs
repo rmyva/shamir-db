@@ -2,6 +2,7 @@ use serde::Deserialize;
 
 /// Logging / tracing configuration.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     /// Log level: `trace` | `debug` | `info` | `warn` | `error`.
     /// Defaults to `info` when the whole `logging` block is omitted.

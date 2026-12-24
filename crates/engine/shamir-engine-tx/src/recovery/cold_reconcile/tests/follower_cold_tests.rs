@@ -82,14 +82,14 @@ async fn close(repo: RepoInstance) {
     let handle = repo.changefeed().await.expect("changefeed");
     handle.feed.shutdown_and_wait().await.expect("writer stop");
     drop(handle);
-    drop(repo);
+    repo.close_for_reopen().await;
 }
 
 async fn stop(repo: RepoInstance) {
     repo.stop_journal_writer_for_test()
         .await
         .expect("stop journal writer");
-    drop(repo);
+    repo.close_for_reopen().await;
 }
 
 // Failure points of a follower batch, each reopened twice through the REAL

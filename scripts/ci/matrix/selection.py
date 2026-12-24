@@ -150,6 +150,10 @@ def role(pkg: dict, path: str, root: str, content_provider=None,
             if source_path.name == "main.rs" and parent != "." and local.startswith(parent + "/"):
                 return "integration", name
         return "integration_all", None
+    # A test target may live under src/ (the Node binding's do).
+    for name, source in targets.items():
+        if local == source:
+            return "integration", name
     if "src" in parts and ("tests" in parts or PurePosixPath(local).name.endswith("_tests.rs")):
         return "unit", None
     if parts and parts[0] in {"benches", "examples"}:

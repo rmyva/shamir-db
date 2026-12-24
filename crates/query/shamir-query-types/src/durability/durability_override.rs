@@ -76,4 +76,18 @@ pub struct DurabilityOverride {
     /// Override the replication serve mode (`durability.replication_serve`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replication_serve: Option<ReplicationServe>,
+    /// Age past which changefeed journal events are cut (default 7 days).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "nonzero_u64_wire"
+    )]
+    pub changelog_retention_max_age_secs: Option<NonZeroU64>,
+    /// Hard size limit of the changefeed journal (default 1 GiB).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "nonzero_u64_wire"
+    )]
+    pub changelog_retention_max_bytes: Option<NonZeroU64>,
 }

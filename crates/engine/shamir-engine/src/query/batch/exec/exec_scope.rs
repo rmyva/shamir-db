@@ -8,11 +8,15 @@ use crate::query::batch::result_size::ResultSize;
 use crate::query::batch::{BatchError, BatchLimits, ExecutionDeadline};
 use crate::query::filter::read_budget::{QueryMetrics, ReadByteMeter, ReadVisibilityScope};
 use crate::query::read::{QueryRecord, QueryResult};
+use shamir_collections::TFxSet;
 use shamir_engine_query::query::read::value_bytes::ValueBytes;
+use shamir_engine_query::query::write::{SetOp, WriteResult};
+use shamir_engine_table::given_set_reply;
 use shamir_query_types::batch::RequestMetadata;
 use shamir_query_types::read::ScopeTable;
 use shamir_storage::error::DbError;
 use shamir_tx::CancelHandle;
+use shamir_types::core::interner::Interner;
 
 /// Per-read credit, never a delta of the shared root counter.
 /// Intermediate charges are retained; only surviving, charged output rows
@@ -129,6 +133,7 @@ pub struct ExecScope {
     bytes: AtomicU64,
     enforce_result_size: bool,
     root_metadata: Option<RequestMetadata>,
+    unreadable_sets: TFxSet<(String, String)>,
     /// This request's repo scope table (FK1 §B `R` slots). Minted ONCE at the
     /// root from `BatchRequest.scopes` and inherited unchanged by every
     /// nested body (nested requests never re-declare scopes), so slot
@@ -154,6 +159,7 @@ impl ExecScope {
             bytes: AtomicU64::new(0),
             enforce_result_size,
             root_metadata: None,
+            unreadable_sets: TFxSet::default(),
             scopes: Vec::new(),
             cancel: None,
         }
@@ -182,6 +188,30 @@ impl ExecScope {
 
     pub(in crate::query::batch) fn root_metadata(&self) -> Option<&RequestMetadata> {
         self.root_metadata.as_ref()
+    }
+
+    pub(in crate::query::batch) fn with_unreadable_sets(
+        mut self,
+        tables: TFxSet<(String, String)>,
+    ) -> Self {
+        self.unreadable_sets = tables;
+        self
+    }
+
+    /// Reduce a `Set` reply to the given fields when its actor may not read
+    /// the table: no stored field, no `_created`, no record id.
+    pub(in crate::query::batch) fn limit_set_reply(
+        &self,
+        op: &SetOp,
+        interner: &Interner,
+        result: &mut WriteResult,
+    ) -> Result<(), BatchError> {
+        let table = (op.set.repo.clone(), op.set.table.clone());
+        if !self.unreadable_sets.contains(&table) {
+            return Ok(());
+        }
+        given_set_reply(op, interner, result)
+            .map_err(|e| BatchError::query_coded("", "validation", e))
     }
 
     pub(in crate::query::batch) fn with_cancel_handle(
@@ -244,6 +274,7 @@ impl ExecScope {
             bytes: AtomicU64::new(0),
             enforce_result_size: false,
             root_metadata: None,
+            unreadable_sets: TFxSet::default(),
             scopes: Vec::new(),
             cancel: None,
         }
@@ -327,7 +358,14 @@ impl ExecScope {
         self.enforce_result_size
     }
 
-    /// Charge bytes materialized, including intermediates; never give bytes back.
+    /// Undo a charge for bytes the read has dropped again.
+    pub(crate) fn release_bytes(&self, n: u64) {
+        if self.enforce_result_size {
+            self.bytes.fetch_sub(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Charge bytes materialized, including intermediates.
     pub fn charge_bytes(&self, n: u64) -> Result<(), BatchError> {
         if !self.enforce_result_size {
             return Ok(());
@@ -335,7 +373,20 @@ impl ExecScope {
         // Budget only, not payload publication. Mirror W6's cold overflow path.
         let previous = self.bytes.fetch_add(n, Ordering::Relaxed);
         match previous.checked_add(n) {
-            Some(actual) if actual <= self.limits.max_result_size as u64 => Ok(()),
+            Some(actual) if actual <= self.limits.max_result_size as u64 => {
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|handle| !handle.cover_result_bytes(actual))
+                {
+                    return Err(BatchError::query_coded(
+                        "",
+                        "server_busy",
+                        "the shared response byte budget is full",
+                    ));
+                }
+                Ok(())
+            }
             total => {
                 if total.is_none() {
                     self.bytes.fetch_max(u64::MAX, Ordering::Relaxed);
@@ -398,6 +449,10 @@ impl ReadByteMeter for ScopeRowMeter<'_> {
 
     fn credit_survivors(&self, records: &[QueryRecord]) {
         Self::credit_survivors(self, records);
+    }
+
+    fn release(&self, bytes: u64) {
+        self.scope.release_bytes(bytes);
     }
 
     fn byte_policy_enabled(&self) -> bool {
