@@ -457,6 +457,7 @@ impl TxError {
                 }
                 DbError::InternerQuotaExceeded { .. } => WireFaultCode::InternerQuotaExceeded,
                 DbError::AsOfFutureVersion { .. } => WireFaultCode::AsOfFutureVersion,
+                DbError::AsOfBelowHistoryFloor { .. } => WireFaultCode::AsOfBelowHistoryFloor,
                 DbError::AsOfReopenRequired { .. } => WireFaultCode::AsOfReopenRequired,
                 DbError::VisibilityFutureVersion { .. } => WireFaultCode::VisibilityFutureVersion,
                 DbError::VisibilityWaitInvalid { .. } => WireFaultCode::VisibilityWaitInvalid,

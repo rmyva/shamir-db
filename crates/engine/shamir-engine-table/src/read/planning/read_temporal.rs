@@ -116,6 +116,14 @@ impl TableManager {
             At::Timestamp(t) => match mvcc.version_at_or_before_ts(t).await? {
                 Some(v) => v,
                 None => {
+                    // The commit times before the floor are gone with their versions.
+                    let floor = mvcc.history_floor().await?;
+                    if floor > 0 {
+                        return Err(DbError::AsOfBelowHistoryFloor {
+                            requested: 0,
+                            floor,
+                        });
+                    }
                     return Err(shamir_storage::error::DbError::Validation(format!(
                             "AsOf(Timestamp({t})): no committed version with recorded ts ≤ {t}ms found; \
                              ensure the table has MVCC history and the timestamp is not earlier than all \
@@ -124,6 +132,8 @@ impl TableManager {
                 }
             },
         };
+        // Refused below the history floor; kept readable until this read ends.
+        let _history = mvcc.pin_as_of(version).await?;
 
         // The changefeed handle carries the same repo gate as the MVCC store.
         // Standalone MVCC tables must attach it too: an eager floor cannot

@@ -7,6 +7,7 @@ use shamir_storage::error::DbResult;
 use shamir_storage::types::{KvOp, RecordKey};
 
 use super::super::super::{ts_key, MvccStore};
+use super::history_floor::floor_op;
 use crate::version_codec::decode_version_key;
 
 /// The stored value of a commit time: the millis (u64 LE), followed for a
@@ -47,6 +48,8 @@ pub(super) struct Doomed {
     pub(super) phys: Bytes,
     /// The stored commit time, when the caller has read it already.
     pub(super) time: Option<Bytes>,
+    /// Reads below this version would miss the removed one (`0`: none would).
+    pub(super) replaced_by: u64,
 }
 
 impl MvccStore {
@@ -55,10 +58,16 @@ impl MvccStore {
     /// `transact`.
     ///
     /// cancel-safe: yes — the one `transact` is the only durable step.
-    pub(super) async fn remove_versions(&self, doomed: Vec<Doomed>) -> DbResult<usize> {
+    pub(super) async fn remove_versions(&self, mut doomed: Vec<Doomed>) -> DbResult<usize> {
         if doomed.is_empty() {
             return Ok(0);
         }
+        // Raised before the removal is visible, stored together with it.
+        let replaced = doomed.iter().map(|d| d.replaced_by).max().unwrap_or(0);
+        let floor = self.raise_history_floor(replaced).await?;
+        // A read pinned meanwhile keeps what it needs.
+        let pinned = self.gate.scan_floor();
+        doomed.retain(|d| d.replaced_by <= pinned);
         let mut times: TFxMap<u64, Option<Bytes>> = TFxMap::default();
         for entry in &doomed {
             if let Some((_, version)) = decode_version_key(&entry.phys) {
@@ -136,7 +145,13 @@ impl MvccStore {
                 }
             }
         }
+        if let Some(floor) = floor {
+            ops.push(floor_op(floor));
+        }
         self.history.transact(ops).await?;
+        if let Some(floor) = floor {
+            self.settle_history_floor(floor).await?;
+        }
 
         for (ts, version) in gone_times {
             self.ts_index_remove(ts, version);

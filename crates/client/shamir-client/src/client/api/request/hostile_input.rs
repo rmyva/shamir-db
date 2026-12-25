@@ -215,6 +215,12 @@ fn assert_exact_refusal(case: &str, input: &[u8], err: ClientError, expected: Ex
                 ClientError::AsOfReopenRequired { message },
             )
             | (
+                ClientError::AsOfBelowHistoryFloor {
+                    message: expected_message,
+                },
+                ClientError::AsOfBelowHistoryFloor { message },
+            )
+            | (
                 ClientError::ResyncRequired {
                     message: expected_message,
                 },

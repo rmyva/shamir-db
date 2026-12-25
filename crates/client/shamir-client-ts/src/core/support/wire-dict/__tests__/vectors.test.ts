@@ -406,6 +406,7 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       'transaction-info-minimal',
       'transaction-info-populated',
       'wire-fault-as_of_future_version',
+      'wire-fault-as_of_below_history_floor',
       'wire-fault-as_of_reopen_required',
       'wire-fault-as_of_visibility_timeout',
       'wire-fault-backup_invalid_destination',

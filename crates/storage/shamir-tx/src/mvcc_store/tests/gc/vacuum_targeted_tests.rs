@@ -231,6 +231,9 @@ async fn rv_mvcc_gc_1480f306_scan_vacuum_selects_by_original_key() {
         .await
         .unwrap();
     let child_v2 = mvcc.version_of(&child);
+    mvcc.set_versioned(RecordKey::from(child.clone()), Bytes::from("c3"))
+        .await
+        .unwrap();
 
     // Parent: two writes; the second triggers the parent's scan-path vacuum
     // (keep_history retention, no live snapshots).
@@ -238,6 +241,9 @@ async fn rv_mvcc_gc_1480f306_scan_vacuum_selects_by_original_key() {
         .await
         .unwrap();
     mvcc.set_versioned(RecordKey::from(parent.clone()), Bytes::from("pb"))
+        .await
+        .unwrap();
+    mvcc.set_versioned(RecordKey::from(parent.clone()), Bytes::from("pc"))
         .await
         .unwrap();
 

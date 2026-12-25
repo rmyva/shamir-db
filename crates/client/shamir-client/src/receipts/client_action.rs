@@ -346,6 +346,7 @@ const fn fault_policy(code: WireFaultCode) -> (bool, Option<ClientAction>) {
         | WireFaultCode::TxExpired
         | WireFaultCode::SkipAborted
         | WireFaultCode::AsOfFutureVersion
+        | WireFaultCode::AsOfBelowHistoryFloor
         | WireFaultCode::AsOfReopenRequired
         | WireFaultCode::VisibilityFutureVersion
         | WireFaultCode::VisibilityWaitInvalid
@@ -583,6 +584,7 @@ impl ClientError {
             | Self::Encode(_)
             | Self::IdEncodingWithRefs { .. }
             | Self::AsOfFutureVersion { .. }
+            | Self::AsOfBelowHistoryFloor { .. }
             | Self::AsOfReopenRequired { .. }
             | Self::ResyncRequired { .. }
             | Self::VisibilityFutureVersion { .. }

@@ -137,6 +137,7 @@ pub fn contextualize_db_error(error: DbError, context: String) -> DbError {
         | DbError::SchemaMigrationJournalUnreadable(_)
         | DbError::WriteCommittedVisibilityPending { .. }
         | DbError::AsOfFutureVersion { .. }
+        | DbError::AsOfBelowHistoryFloor { .. }
         | DbError::AsOfReopenRequired { .. }
         | DbError::VisibilityFutureVersion { .. }
         | DbError::VisibilityWaitInvalid { .. }

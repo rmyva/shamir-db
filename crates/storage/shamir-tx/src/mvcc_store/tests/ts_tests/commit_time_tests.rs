@@ -64,17 +64,23 @@ async fn a_row_of_an_old_commit_ages_out_after_another_row_went_first() {
     mvcc.set_test_now(1);
     let shared = commit(&mvcc, &[("a", Some("a1")), ("b", Some("b1"))]).await;
 
+    mvcc.set_test_now(2);
+    for (key, value) in [("a", "a2"), ("b", "b2")] {
+        mvcc.set_versioned(row(key), Bytes::from(value))
+            .await
+            .unwrap();
+    }
     mvcc.set_test_now(200_000);
-    mvcc.set_versioned(row("a"), Bytes::from_static(b"a2"))
+    mvcc.set_versioned(row("a"), Bytes::from_static(b"a3"))
         .await
         .unwrap();
-    assert_eq!(entries_of(&mvcc, "a").await, 1);
+    assert_eq!(entries_of(&mvcc, "a").await, 2);
     assert!(time_is_stored(&mvcc, shared).await, "`b` still uses it");
 
-    mvcc.set_versioned(row("b"), Bytes::from_static(b"b2"))
+    mvcc.set_versioned(row("b"), Bytes::from_static(b"b3"))
         .await
         .unwrap();
-    assert_eq!(entries_of(&mvcc, "b").await, 1);
+    assert_eq!(entries_of(&mvcc, "b").await, 2);
     assert!(!time_is_stored(&mvcc, shared).await, "no row is left");
 }
 

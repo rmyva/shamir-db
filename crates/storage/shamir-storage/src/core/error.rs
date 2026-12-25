@@ -87,6 +87,10 @@ pub enum DbError {
     #[error("AsOf version {requested} cannot become visible; reopen the repository")]
     AsOfReopenRequired { requested: u64 },
 
+    /// Versions a read at this point needs have been removed.
+    #[error("AsOf version {requested} is below the history floor {floor}")]
+    AsOfBelowHistoryFloor { requested: u64, floor: u64 },
+
     // VIS-2 read-only observation errors (separate from follower durability).
     #[error("Visibility version {requested} exceeds allocation high-water mark {allocated}")]
     VisibilityFutureVersion { requested: u64, allocated: u64 },
@@ -328,6 +332,7 @@ impl DbError {
             DbError::AsOfVisibilityTimeout { .. } => Some("as_of_visibility_timeout"),
             DbError::RepoRequiresReopen(_) => Some("repo_requires_reopen"),
             DbError::AsOfFutureVersion { .. } => Some("as_of_future_version"),
+            DbError::AsOfBelowHistoryFloor { .. } => Some("as_of_below_history_floor"),
             DbError::AsOfReopenRequired { .. } => Some("as_of_reopen_required"),
             DbError::MigrationFrozen { .. } => Some("table_migrating"),
             DbError::Validation(_) => Some("validation"),

@@ -23,8 +23,8 @@ impl MvccStore {
     ///
     /// Retention model (orthogonal knobs):
     /// * `max_count` — COUNT cap: keep at most N old versions per key.
-    /// * `max_age_secs` — AGE cap: reclaim versions older than this (using
-    ///   the per-version commit timestamp recorded by [`Self::record_ts`]).
+    /// * `max_age_secs` — AGE cap: reclaim versions replaced longer ago than
+    ///   this (the commit time of the next newer version).
     ///   A version with no recorded ts is treated as "unknown age" and
     ///   conservatively KEPT by the age axis.
     /// * `min_count` — COUNT floor: always keep ≥ M newest old versions,
@@ -117,6 +117,8 @@ impl MvccStore {
                     self.remove_versions(vec![Doomed {
                         phys: encode_version_key(key, deferred),
                         time: None,
+                        // Not before its successor, which `old_v` is at least.
+                        replaced_by: old_v,
                     }])
                     .await?;
                 }
@@ -283,11 +285,20 @@ impl MvccStore {
                 .remove_versions(vec![Doomed {
                     phys: tombstone,
                     time,
+                    replaced_by: 0,
                 }])
                 .await?;
         }
         self.forget_cell(key, newest);
         Ok((None, removed))
+    }
+
+    /// The commit time of `version`, also while it is not drained yet.
+    async fn commit_time_of(&self, version: u64) -> Option<u64> {
+        if let Some(ts) = self.pending_ts.read_sync(&version, |_, ts| *ts) {
+            return Some(ts);
+        }
+        self.try_lookup_ts(version).await.ok().flatten()
     }
 
     /// Drop the cell of a removed row, unless a writer has moved on meanwhile.
@@ -386,9 +397,27 @@ impl MvccStore {
         //   AND version < min_alive                           (sacred snapshot floor)
         //   AND Some(version) != anchor                       (single anchor)
         let mut doomed: Vec<Doomed> = Vec::new();
-        for (idx, (version, phys_key)) in entries.iter().enumerate() {
+        // Without a cell the newest stored version is the current one.
+        let current = match cur_v {
+            0 => entries.first().map_or(0, |(v, _)| *v),
+            v => v,
+        };
+        // Rank among the OLD versions: the current one does not count.
+        let mut older = 0usize;
+        let mut successor = current;
+        for (version, phys_key) in &entries {
+            if *version > current {
+                continue;
+            }
+            // The version that replaced this one, and its rank.
+            let replaced_by = std::mem::replace(&mut successor, *version);
             // C1 SACRED: never reclaim the current version.
-            if *version == cur_v || *version >= keep_from {
+            if *version == current {
+                continue;
+            }
+            let idx = older;
+            older += 1;
+            if *version >= keep_from {
                 continue;
             }
             // (floor) min_count protects the newest M versions unconditionally.
@@ -401,12 +430,9 @@ impl MvccStore {
                     continue;
                 }
             }
-            // (age cap) newer than the cutoff (or unknown ts) → keep. The
-            // fetched time is reused by the removal (RV-TX-088DE4B5).
-            let mut time = None;
+            // (age cap) replaced within the window, or at an unknown time → keep.
             if let Some(cutoff) = age_cutoff_ms {
-                time = self.history.get(ts_key(*version).into()).await.ok();
-                match time.as_deref().and_then(decode_commit_time) {
+                match self.commit_time_of(replaced_by).await {
                     Some(t) if t < cutoff => {}
                     Some(t) => {
                         // Within the age window → keep.
@@ -428,7 +454,8 @@ impl MvccStore {
             }
             doomed.push(Doomed {
                 phys: phys_key.clone(),
-                time,
+                time: None,
+                replaced_by,
             });
         }
         let removed = self.remove_versions(doomed).await?;
@@ -512,6 +539,7 @@ impl MvccStore {
                     continue;
                 }
                 doomed.push(Doomed {
+                    replaced_by: newest_by_key.get(orig).copied().unwrap_or(0),
                     phys: phys_key.into(),
                     time: None,
                 });
@@ -533,15 +561,15 @@ impl MvccStore {
     /// T4-purge: imperative one-shot history purge by a wall-clock
     /// timestamp predicate.
     ///
-    /// Reclaims every archived history version whose recorded commit
-    /// timestamp is strictly older than `cutoff_millis` — the
+    /// Reclaims every archived history version that was replaced strictly
+    /// before `cutoff_millis` — the
     /// imperative twin of retention [`vacuum_key`] (§3). Unlike
     /// vacuum, it IGNORES the retention `min_count` / `max_count`
     /// knobs (an explicit user override) but NEVER violates the
     /// SACRED MVCC invariants:
     ///
-    /// 1. **ts predicate** — a version is reclaim-eligible ONLY if its
-    ///    commit ts is known AND `ts < cutoff_millis`.
+    /// 1. **ts predicate** — a version is reclaim-eligible ONLY if a newer
+    ///    version of its row has a known commit ts below `cutoff_millis`.
     ///    A version of UNKNOWN age is always KEPT (never purge what
     ///    you can't prove is old enough).
     /// 2. **snapshot floor** — a version `>= min_alive` (pinned by a
@@ -563,26 +591,33 @@ impl MvccStore {
         // returns None for them (separator 0x00 != VERSION_SEP).
         // Snapshot once so both scans use the same retention boundary.
         let min_alive = self.gate.min_alive();
+        // The newest version committed before the cutoff: what is older than a
+        // row's newest version up to it was replaced before the cutoff.
+        let before = match cutoff_millis.checked_sub(1) {
+            Some(last) => self.version_at_or_before_ts(last).await?.unwrap_or(0),
+            None => 0,
+        };
         let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
         futures::pin_mut!(stream);
 
-        // Per key: the anchor (newest version below the floor) and whether the
-        // key has another entry.
-        let mut anchors: TFxMap<Vec<u8>, (u64, bool)> = TFxMap::default();
+        // Per key: the anchor (newest version below the floor), whether the
+        // key has another entry, and its newest version up to `before`.
+        let mut anchors: TFxMap<Vec<u8>, (u64, bool, u64)> = TFxMap::default();
         while let Some(batch) = stream.next().await {
             // A long purge and a long read share the workers.
             tokio::task::yield_now().await;
             for (phys_key, _value) in batch? {
                 if let Some((orig, version)) = decode_version_key(&phys_key) {
+                    let floor_v = if version < min_alive { version } else { 0 };
+                    let cut_v = if version <= before { version } else { 0 };
                     anchors
                         .entry(orig.to_vec())
-                        .and_modify(|(anchor, others)| {
-                            if version < min_alive {
-                                *anchor = (*anchor).max(version);
-                            }
+                        .and_modify(|(anchor, others, cut)| {
+                            *anchor = (*anchor).max(floor_v);
+                            *cut = (*cut).max(cut_v);
                             *others = true;
                         })
-                        .or_insert((if version < min_alive { version } else { 0 }, false));
+                        .or_insert((floor_v, false, cut_v));
                 }
             }
         }
@@ -603,28 +638,38 @@ impl MvccStore {
                     && version <= min_alive
                     && version <= self.gate.durable_watermark()
                     && !self.gate.snapshots_opening()
-                    && anchors.get(orig).is_some_and(|(_, others)| !others)
+                    && anchors.get(orig).is_some_and(|(_, others, _)| !others)
                     && [0, version].contains(&self.current_version(orig));
                 if !dead
                     && (version >= min_alive
-                        || anchors.get(orig).is_some_and(|(v, _)| *v == version)
+                        || anchors.get(orig).is_some_and(|(v, _, _)| *v == version)
                         || self.current_version(orig) == version)
                 {
                     continue;
                 }
                 let time = self.history.get(ts_key(version).into()).await.ok();
-                let Some(ts) = time.as_deref().and_then(decode_commit_time) else {
-                    continue;
-                };
-                if ts >= cutoff_millis {
-                    continue;
-                }
-                if dead {
+                // Its age counts from its replacement; a lone tombstone's from
+                // the removal of the row, which it is.
+                let replaced_by = if dead {
+                    let Some(ts) = time.as_deref().and_then(decode_commit_time) else {
+                        continue;
+                    };
+                    if ts >= cutoff_millis {
+                        continue;
+                    }
                     forgotten.push((orig.to_vec(), version));
-                }
+                    0
+                } else {
+                    let cut = anchors.get(orig).map_or(0, |(_, _, cut)| *cut);
+                    if version >= cut {
+                        continue;
+                    }
+                    cut
+                };
                 doomed.push(Doomed {
                     phys: phys_key.into(),
                     time,
+                    replaced_by,
                 });
                 if doomed.len() == MAINT_SCAN_BATCH {
                     deleted += self.remove_versions(std::mem::take(&mut doomed)).await?;

@@ -51,6 +51,7 @@ export const FAULT_CODE_TEXT: Readonly<Record<string, string>> = Object.freeze({
   tx_expired: 'Transaction expired',
   skip_aborted: 'Skipped op aborted',
   as_of_future_version: 'As-of version is in the future',
+  as_of_below_history_floor: 'As-of point is older than the kept history',
   as_of_reopen_required: 'As-of read requires reopen',
   visibility_future_version: 'Visibility version is in the future',
   visibility_wait_invalid: 'Invalid visibility wait',

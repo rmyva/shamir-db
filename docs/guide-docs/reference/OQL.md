@@ -453,7 +453,8 @@ only the rollback (`tx_rollback_only`).
 ## Reading the past
 
 The server keeps old versions only if the table has a
-[retention](DDL.md#retention) that says so; by default it keeps the current one.
+[retention](DDL.md#retention) that says so; by default it keeps the current one. A point
+older than the kept history is refused with `as_of_below_history_floor`.
 
 ```ts
 const before = await db.query('prices').where(filter.eq('sku', 'A1')).asOfVersion(120).rows();

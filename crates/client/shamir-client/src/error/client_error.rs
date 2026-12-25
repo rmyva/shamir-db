@@ -102,6 +102,8 @@ pub enum ClientError {
     // These wire errors carry only code/message, not structured positions.
     #[error("as_of_future_version: {message}")]
     AsOfFutureVersion { message: String },
+    #[error("as_of_below_history_floor: {message}")]
+    AsOfBelowHistoryFloor { message: String },
     #[error("as_of_reopen_required: {message}")]
     AsOfReopenRequired { message: String },
     #[error("resync_required: {message}")]

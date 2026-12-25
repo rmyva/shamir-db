@@ -19329,6 +19329,12 @@
      "wire": "TxRollbackOnly",
      "shape": "unit",
      "serde": []
+    },
+    {
+     "name": "AsOfBelowHistoryFloor",
+     "wire": "AsOfBelowHistoryFloor",
+     "shape": "unit",
+     "serde": []
     }
    ]
   },
