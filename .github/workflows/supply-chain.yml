@@ -75,7 +75,7 @@ jobs:
           set -euo pipefail
           cargo audit --file tools/fuzz/Cargo.lock
           cargo audit --file tools/rust-guard/Cargo.lock
-      - uses: ./.github/actions/dependency-audit
+      - uses: ./.github/actions/gates/dependency-audit
         if: "!cancelled()"
 
   # On-demand CycloneDX SBOM generation (release-audit report 03, P7 / row 7c).

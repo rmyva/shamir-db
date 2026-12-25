@@ -19,7 +19,7 @@ updates:
     # "/" covers the workflows; composite actions are listed by folder.
     directories:
       - "/"
-      - "/.github/actions/*"
+      - "/.github/actions/**"
     schedule:
       interval: "weekly"
     cooldown:

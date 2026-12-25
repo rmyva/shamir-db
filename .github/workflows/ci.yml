@@ -235,7 +235,7 @@ jobs:
       # Prometheus rules (deploy/alerts): `promtool check rules` from a
       # digest-pinned image, only when deploy/alerts changed since the base
       # (manual dispatch and the weekly schedule always run it).
-      - uses: ./.github/actions/alert-rules
+      - uses: ./.github/actions/gates/alert-rules
       - name: wasm32 guest check (matrix flag)
         if: needs.affected.outputs.run_wasm32 == 'true'
         shell: bash
@@ -336,7 +336,7 @@ jobs:
       # Prometheus rules (deploy/alerts): `promtool check rules` from a
       # digest-pinned image, only when deploy/alerts changed since the base
       # (manual dispatch and the weekly schedule always run it).
-      - uses: ./.github/actions/alert-rules
+      - uses: ./.github/actions/gates/alert-rules
 
   # Lint on ubuntu and windows on every PR (macOS: weekly, macos.yml).
   # Crucial for cross-platform correctness:
@@ -1079,7 +1079,7 @@ jobs:
         run: |
           cargo deny --manifest-path tools/fuzz/Cargo.toml check advisories
           cargo deny --manifest-path tools/rust-guard/Cargo.toml check advisories
-      - uses: ./.github/actions/dependency-audit
+      - uses: ./.github/actions/gates/dependency-audit
         if: steps.deps.outputs.npm == 'true'
       - run: python3 -I scripts/ci/gates/npm_licenses_check.py
         if: needs.affected.outputs.run_deny == 'true'
