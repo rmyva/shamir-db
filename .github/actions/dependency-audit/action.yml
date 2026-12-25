@@ -1,0 +1,27 @@
+name: npm audit
+description: >-
+  Known advisories of the committed npm lock files. Production dependencies
+  block at severity high and above; the full list is a report in the job summary.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      with:
+        node-version: '22'
+    - name: npm audit
+      shell: bash
+      run: |
+        set -uo pipefail
+        status=0
+        for dir in crates/client/shamir-client-ts crates/client/shamir-client-node website; do
+          echo "## npm audit: ${dir}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          (cd "$dir" && npm audit --package-lock-only) >> "$GITHUB_STEP_SUMMARY" 2>&1 || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          if ! (cd "$dir" && npm audit --package-lock-only --omit=dev --audit-level=high); then
+            echo "::error::npm audit failed for the production dependencies of ${dir}"
+            status=1
+          fi
+        done
+        exit "$status"

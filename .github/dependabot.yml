@@ -16,13 +16,17 @@ updates:
     open-pull-requests-limit: 0
   # Keep the CI actions themselves on a cooldown too (same supply-chain risk).
   - package-ecosystem: "github-actions"
-    directory: "/"
+    # "/" covers the workflows; composite actions are listed by folder.
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: "weekly"
     cooldown:
       default-days: 3
     open-pull-requests-limit: 0
-  # The base images are pinned by digest: this is how their fixes arrive.
+  # The base images are pinned by digest. Docker has no security updates, so
+  # while the limit is 0 the digests are raised by hand.
   - package-ecosystem: "docker"
     directory: "/deploy"
     schedule:

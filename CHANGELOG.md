@@ -17,6 +17,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### Release and CI
+- Fixed: on a platform without its file the Node binding asked for packages the
+  project does not publish. It now loads only its own files and names the
+  unsupported platform in the error.
+- Advisories of the npm lock files are checked (production dependencies block),
+  and `cargo audit` / `cargo deny` also read the lock files of `tools/`.
+- A release is made only in the project repository, never replaces an existing
+  one, and is a pre-release only when the tag has a suffix.
+- The systemd units narrow the privileges of the service further.
+- Breaking: the container image runs as UID 10001 instead of 1000. Change the
+  owner of a mounted data directory before starting the new image.
 - Fixed: a release by tag would have stopped: the check for the version heading
   of this file could not match, and the release expected signature files that
   the signing tool does not write. A release carries a `.bundle` per archive, as

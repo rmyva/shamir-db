@@ -130,9 +130,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm --user 1000 --entrypoint cat shamir-db:${{ env.PACKAGE_TAG }} /usr/share/doc/shamir-server/THIRD-PARTY-LICENSES > image-notice
+          docker run --rm --user 10001 --entrypoint cat shamir-db:${{ env.PACKAGE_TAG }} /usr/share/doc/shamir-server/THIRD-PARTY-LICENSES > image-notice
           cmp image-notice THIRD-PARTY-LICENSES
-          docker run --rm --user 1000 --entrypoint sh shamir-db:${{ env.PACKAGE_TAG }} -c 'test -r /usr/share/doc/shamir-server/LICENSE-MIT && test -r /usr/share/doc/shamir-server/LICENSE-APACHE && find /usr/share/doc -name copyright -type f -exec test -r {} \;'
+          docker run --rm --user 10001 --entrypoint sh shamir-db:${{ env.PACKAGE_TAG }} -c 'test -r /usr/share/doc/shamir-server/LICENSE-MIT && test -r /usr/share/doc/shamir-server/LICENSE-APACHE && find /usr/share/doc -name copyright -type f -exec test -r {} \;'
       - name: Generate minimal smoke-test config
         run: |
           mkdir -p smoke

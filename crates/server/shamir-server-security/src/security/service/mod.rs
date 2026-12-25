@@ -53,6 +53,11 @@ PrivateDevices=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 LockPersonality=yes
@@ -77,7 +82,8 @@ pub fn systemd_unit(exe: &Path, config: &Path, user: Option<&str>) -> String {
         .any(|path| path.starts_with("/home") || path.starts_with("/root"));
     let protect_home = if in_home { "" } else { "ProtectHome=yes\n" };
     let user_line = match user {
-        Some(u) => format!("User={u}\n"),
+        // Root keeps its capabilities: it may have to read files of others.
+        Some(u) => format!("User={u}\nCapabilityBoundingSet=\n"),
         None => String::new(),
     };
     format!(

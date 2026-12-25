@@ -69,6 +69,14 @@ jobs:
       # not via a CI flag that lives only in the workflow.
       - name: cargo audit
         run: cargo audit --file Cargo.lock
+      - name: cargo audit (tools)
+        if: "!cancelled()"
+        run: |
+          set -euo pipefail
+          cargo audit --file tools/fuzz/Cargo.lock
+          cargo audit --file tools/rust-guard/Cargo.lock
+      - uses: ./.github/actions/dependency-audit
+        if: "!cancelled()"
 
   # On-demand CycloneDX SBOM generation (release-audit report 03, P7 / row 7c).
   # Produces machine-readable dependency inventory for release evidence.

@@ -34,17 +34,15 @@ back-porting fixes to anything other than `master`, see the table below.
 
 ## Supported Versions
 
-ShamirDB has no versioned releases yet (no tags, no published binaries).
-Only the latest commit on `master` is supported.
+ShamirDB has published no stable release. The latest release, if there is one,
+and the latest commit on `master` are supported.
 
 | Version | Supported |
 |---------|-----------|
 | `master` (latest commit) | ✅ |
 | any other commit / snapshot | ❌ |
-| tagged releases | none exist yet |
-
-Once tagged releases exist, this table will list each supported line with its
-support window.
+| latest tagged release | ✅ |
+| older releases | ❌ |
 
 ## Scope
 
@@ -82,7 +80,9 @@ clients, or the host it runs on. In scope (non-exhaustive):
 ## Supply-chain posture
 
 - **Dependency advisories & licenses** are gated in CI by `cargo deny check`
-  (`.github/workflows/supply-chain.yml`, `deny.toml`), run on every push/PR.
+  (`.github/workflows/ci.yml`, job `deny`, `deny.toml`) when dependencies change.
+- **npm advisories** of the production dependencies block the same job
+  (`npm audit`); the full list is a report.
 - **Periodic advisory re-scan** runs weekly via `cargo audit`
   (`.github/workflows/supply-chain.yml`), because RUSTSEC advisories change
   independently of commits.

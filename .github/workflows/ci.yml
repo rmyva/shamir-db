@@ -223,7 +223,7 @@ jobs:
       - name: Run fixture collector tests
         run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
       - name: Run client package provenance tests
-        run: python3 -I -m unittest discover -s packaging/clients -p test_client_packages.py
+        run: python3 -I -m unittest discover -s packaging/clients -p 'test_*.py'
       - name: layout check
         run: python3 -I scripts/ci/check_layout.py
       - name: private paths check
@@ -1073,6 +1073,14 @@ jobs:
       # four check categories (advisories, bans, licenses, sources) run.
       - run: cargo deny check
         if: steps.deps.outputs.rust == 'true'
+      # The tools keep their own lock files; only advisories apply to them.
+      - name: cargo deny advisories (tools)
+        if: steps.deps.outputs.rust == 'true'
+        run: |
+          cargo deny --manifest-path tools/fuzz/Cargo.toml check advisories
+          cargo deny --manifest-path tools/rust-guard/Cargo.toml check advisories
+      - uses: ./.github/actions/dependency-audit
+        if: steps.deps.outputs.npm == 'true'
       - run: python3 -I scripts/ci/gates/npm_licenses_check.py
         if: needs.affected.outputs.run_deny == 'true'
       # Native-code allowlist gate (docs/native-code.md): fails when a crate
