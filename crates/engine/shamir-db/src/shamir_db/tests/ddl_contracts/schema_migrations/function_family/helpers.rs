@@ -24,10 +24,13 @@ pub(super) const OWNER: Actor = Actor::User(7);
 pub(super) const DB: &str = "testdb";
 pub(super) const REPO: &str = "main";
 
-/// Bound each step on the test's current-thread runtime. Boxing keeps the
-/// engine futures out of the enclosing test future's stack storage.
+/// Names a step that stands still before the runner kills the test without a
+/// name (180 s locally). Not a speed limit: opening an empty store creates over
+/// 40 keyspaces, each with several flushes, and a hosted Windows disk needs up
+/// to 2 s for one. Boxing keeps the engine futures out of the enclosing test
+/// future's stack storage.
 pub(super) async fn bounded<T>(label: &'static str, step: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), Box::pin(step))
+    tokio::time::timeout(Duration::from_secs(150), Box::pin(step))
         .await
         .unwrap_or_else(|_| panic!("function-family fixture step timed out: {label}"))
 }

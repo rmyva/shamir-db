@@ -59,7 +59,7 @@ wasm-heavy = { max-threads = 4 }
 # scripts/ci/gates/compiled/coverage_check.py fails when one is missing.
 fsync-heavy = { max-threads = 1 }
 
-# Online backup tests of shamir-server copy whole on-disk stores. Three of them
+# Online backup and dump tests of shamir-server copy whole on-disk stores. Three of them
 # beside one fsync-heavy test took 65-84 s each and slowed that one's flushes to
 # about a second, past its 30 s step bound (PR 357, Windows). One at a time,
 # beside at most one fsync-heavy test.
@@ -199,7 +199,7 @@ test-group = "fsync-heavy"
 
 # Server launcher shutdown and backup/restore tests fsync the same volume (#1761).
 [[profile.default.overrides]]
-filter = "package(shamir-server) and test(/(db_handler::tests::policy::backup_online|backup_online::schedule::tests::(registry|two_registry_sections)|sidecar_reopen_tests)::/)"
+filter = "package(shamir-server) and test(/(db_handler::tests::policy::backup_online|backup_online::schedule::tests::(registry|two_registry_sections)|sidecar_reopen_tests|export_online::tests::service_tests|logical_dump::tests::(offline_tests|parallel_tests)|logical_import::load::tests::parallel_tests)::/)"
 test-group = "backup-disk"
 
 [[profile.default.overrides]]
@@ -223,7 +223,7 @@ filter = "package(shamir-db) and test(/(binding_open_refusal_tests|binding_scope
 test-group = "fsync-heavy"
 
 [[profile.ci.overrides]]
-filter = "package(shamir-server) and test(/(db_handler::tests::policy::backup_online|backup_online::schedule::tests::(registry|two_registry_sections)|sidecar_reopen_tests)::/)"
+filter = "package(shamir-server) and test(/(db_handler::tests::policy::backup_online|backup_online::schedule::tests::(registry|two_registry_sections)|sidecar_reopen_tests|export_online::tests::service_tests|logical_dump::tests::(offline_tests|parallel_tests)|logical_import::load::tests::parallel_tests)::/)"
 test-group = "backup-disk"
 
 [[profile.ci.overrides]]
