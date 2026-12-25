@@ -80,6 +80,16 @@ listeners: [
     ##     addr: 0.0.0.0:7331
     ##     profile: tls_exporter
     ## }
+    ## Browsers over QUIC (WebTransport, binding_mode 0x02), on a UDP port of
+    ## its own; the browser must trust the certificate.
+    ## {
+    ##     kind: quic
+    ##     addr: 0.0.0.0:7333
+    ##     profile: tls_no_export
+    ##     browser_origin_allowlist: [
+    ##         https://app.example.com
+    ##     ]
+    ## }
     {
         kind: ws
         addr: 0.0.0.0:7332

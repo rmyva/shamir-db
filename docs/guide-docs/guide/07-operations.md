@@ -413,7 +413,19 @@ listeners: [
 - Docker: публикуйте с суффиксом, `-p 7331:7331/udp` (вместе с `-p 7331:7331`, если слушаете и TCP).
 - Если UDP по пути заблокирован, клиент получает таймаут соединения; перехода на TCP сам он не делает.
 - Миграция адреса выключена: смена адреса клиента (например, перепривязка NAT) обрывает соединение, дальше — reconnect.
-- `profile: plain` и `tls_no_export` для `kind: quic` отклоняются при старте.
+- `profile: plain` для `kind: quic` отклоняется при старте.
+- Браузеры (WebTransport): `profile: tls_no_export` с непустым `browser_origin_allowlist`, те же правила, что у `ws`. Путь всегда `/shamir/v1/browser`. Сертификат должен быть доверенным для браузера (или передан клиентом по хэшу: ECDSA, срок меньше двух недель). Нужен отдельный UDP-порт от `tls_exporter`-слушателя:
+
+```
+    {
+        kind: quic
+        addr: 0.0.0.0:7333
+        profile: tls_no_export
+        browser_origin_allowlist: [
+            https://app.example.com
+        ]
+    }
+```
 - Оболочка: `transport: quic` в профиле.
 
 Подробности: [TRANSPORT_QUIC.md](../client-server-protocol-spec/TRANSPORT_QUIC.md).

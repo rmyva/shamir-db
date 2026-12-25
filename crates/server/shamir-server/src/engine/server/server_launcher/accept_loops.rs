@@ -8,10 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shamir_transport_ipc::IpcListener;
-use shamir_transport_quic::{QuicConnection, QuicIncoming, QuicListener};
+use shamir_transport_quic::{
+    QuicConnection, QuicError, QuicIncoming, QuicListener, QuicStream, Refusal,
+};
 use shamir_transport_tcp::tls::extract_tls_exporter;
-use shamir_transport_ws::browser::BrowserOriginPolicy;
-use shamir_transport_ws::server::{accept_browser_ws_with_origin, accept_native_ws};
+use shamir_transport_ws::browser::{validate_origin, BrowserOriginPolicy};
+use shamir_transport_ws::server::{
+    accept_browser_ws_with_origin, accept_native_ws, BROWSER_WS_PATH,
+};
 use shamir_transport_ws::tls_exporter::BROWSER_CHANNEL_BINDING;
 use shamir_transport_ws::{PreAuthLimited, MAX_PRE_AUTH_BYTES};
 
@@ -273,7 +277,8 @@ pub(super) async fn accept_loop_ipc(
 /// How long a stopping QUIC listener waits for its closes to be sent.
 const QUIC_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
-/// QUIC accept loop — `binding_mode = TlsExporter`. Slots are reserved before
+/// QUIC accept loop — `binding_mode = TlsExporter`, or with `origins` the
+/// browser profile over WebTransport (`TlsNoExport`). Slots are reserved before
 /// the handshake, as on TCP; the listener answers Retry under load.
 pub(super) async fn accept_loop_quic(
     listener: QuicListener,
@@ -281,6 +286,7 @@ pub(super) async fn accept_loop_quic(
     shutdown: tokio_util::sync::CancellationToken,
     limiter: ConnLimiter,
     per_ip: PerIpLimiter,
+    origins: Option<Arc<BrowserOriginPolicy>>,
 ) {
     loop {
         tokio::select! {
@@ -323,11 +329,12 @@ pub(super) async fn accept_loop_quic(
                 };
                 let ctx = ctx.clone();
                 let shutdown = shutdown.clone();
+                let origins = origins.clone();
                 let tasks = ctx.tasks.clone();
                 tasks.spawn(async move {
                     let _guard = guard;
                     let _per_ip_guard = per_ip_guard;
-                    serve_quic(ctx, incoming, shutdown).await;
+                    serve_quic(ctx, incoming, shutdown, origins).await;
                 });
             }
         }
@@ -341,6 +348,7 @@ async fn serve_quic(
     ctx: Arc<ConnectionContext>,
     incoming: QuicIncoming,
     shutdown: tokio_util::sync::CancellationToken,
+    origins: Option<Arc<BrowserOriginPolicy>>,
 ) {
     let peer_addr = incoming.remote_address();
     let handshake = tokio::time::timeout(ctx.auth_init_timeout, incoming.handshake());
@@ -363,7 +371,12 @@ async fn serve_quic(
             }
         }
     };
-    let served = serve_quic_stream(ctx, peer_addr, &connection);
+    let served = async {
+        match &origins {
+            None => serve_quic_stream(ctx, peer_addr, &connection).await,
+            Some(origins) => serve_webtransport(ctx, peer_addr, &connection, origins).await,
+        }
+    };
     tokio::pin!(served);
     tokio::select! {
         biased;
@@ -393,6 +406,53 @@ async fn serve_quic_stream(
         Ok(Err(e)) => tracing::debug!(?peer_addr, %e, "quic stream not opened"),
         Err(_) => tracing::debug!(?peer_addr, "quic stream not opened in time"),
     }
+}
+
+/// The browser profile: the CONNECT request (path, `Origin`), then the
+/// session's stream, all within the handshake window. The channel binding is
+/// zeros, as for the browser WebSocket.
+async fn serve_webtransport(
+    ctx: Arc<ConnectionContext>,
+    peer_addr: SocketAddr,
+    connection: &QuicConnection,
+    origins: &BrowserOriginPolicy,
+) {
+    let session = open_webtransport(peer_addr, connection, origins);
+    match tokio::time::timeout(ctx.auth_init_timeout, session).await {
+        Ok(Ok(Some((stream, origin)))) => {
+            let ctx = Arc::new(ctx.with_origin(origin));
+            let framer = TcpFramer::new(stream);
+            handle_connection(ctx, peer_addr, framer, BROWSER_CHANNEL_BINDING).await;
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => tracing::debug!(?peer_addr, %e, "webtransport session not opened"),
+        Err(_) => tracing::debug!(?peer_addr, "webtransport session not opened in time"),
+    }
+}
+
+/// The session's stream and origin; `None` for a refused request.
+async fn open_webtransport(
+    peer_addr: SocketAddr,
+    connection: &QuicConnection,
+    origins: &BrowserOriginPolicy,
+) -> Result<Option<(QuicStream, String)>, QuicError> {
+    let request = connection.accept_webtransport().await?;
+    if request.path() != BROWSER_WS_PATH {
+        tracing::debug!(
+            ?peer_addr,
+            path = request.path(),
+            "webtransport path refused"
+        );
+        request.reject(Refusal::NotFound).await?;
+        return Ok(None);
+    }
+    if let Err(e) = validate_origin(origins, request.origin()) {
+        tracing::debug!(?peer_addr, ?e, "webtransport origin refused");
+        request.reject(Refusal::Forbidden).await?;
+        return Ok(None);
+    }
+    let origin = request.origin().unwrap_or_default().to_owned();
+    Ok(Some((request.accept().await?, origin)))
 }
 
 /// Native WSS accept loop — `tcp -> tls -> ws upgrade -> handle_connection`.

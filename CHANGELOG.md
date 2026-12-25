@@ -23,6 +23,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   errors of the TCP calls. A blocked UDP path ends in `ConnectTimeoutError`;
   there is no fallback to TCP.
 
+### QUIC for browsers: server
+- New: `kind: quic, profile: tls_no_export` serves browsers over WebTransport at
+  `/shamir/v1/browser`, with the same required `Origin` allowlist, login and
+  limits as the browser WebSocket. It was refused at start before.
+
 ### QUIC in the TypeScript client
 - Added: `transport: 'webtransport'` for password login, key login and
   reconnect, over WebTransport to a `kind: quic, profile: tls_no_export`
@@ -38,6 +43,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   has `connect_quic`, `connect_key_quic` and `reconnect_quic`; the shell takes
   `transport: quic` in a profile. No 0-RTT, no fallback to TCP. The browser
   profile is not there yet.
+
+  `transport: quic` in a profile. No 0-RTT, no fallback to TCP. The Node
+  option is not there yet.
 - Breaking: `TransportKind` in `shamir-connect` and `ListenerKind` in the server
   have a new variant.
 - The text of the client's connect timeout now says that the server did not

@@ -277,6 +277,15 @@ pub(super) async fn spawn_listeners(
                     BindingMode::TlsExporter,
                     AcceptPath::QuicTlsExporter,
                 ),
+                (ListenerKind::Quic, Some(ProfileKind::TlsNoExport)) => {
+                    let policy = browser_origin_policy_from(&l.browser_origin_allowlist)?;
+                    warn_risky_origins(addr, &policy);
+                    (
+                        TransportKind::Quic,
+                        BindingMode::TlsNoExport,
+                        AcceptPath::WebTransport(policy),
+                    )
+                }
                 (ListenerKind::Tcp, Some(ProfileKind::Plain)) => {
                     (TransportKind::Tcp, BindingMode::None, AcceptPath::TcpPlain)
                 }
@@ -337,7 +346,28 @@ pub(super) async fn spawn_listeners(
                     let limiter = conn_limiter.clone();
                     let per_ip = per_ip_limiter.clone();
                     listener_tasks.push(spawn_settled(accept_loop_quic(
-                        listener, ctx, token, limiter, per_ip,
+                        listener, ctx, token, limiter, per_ip, None,
+                    )));
+                    local_addr
+                }
+                AcceptPath::WebTransport(policy) => {
+                    let listener = QuicListener::bind_webtransport(addr, &tls_base)
+                        .map_err(|e| BootError::Bind(format!("quic {addr}: {e}")))?;
+                    let local_addr = listener
+                        .local_addr()
+                        .map_err(|e| BootError::Bind(format!("local_addr: {e}")))?;
+                    tracing::info!(local_addr = %local_addr, kind = ?l.kind, profile = ?l.profile, "listener bound");
+                    let ctx = env.context(binding_mode, transport_kind, l, Some(local_addr));
+                    let token = shutdown_token.clone();
+                    let limiter = conn_limiter.clone();
+                    let per_ip = per_ip_limiter.clone();
+                    listener_tasks.push(spawn_settled(accept_loop_quic(
+                        listener,
+                        ctx,
+                        token,
+                        limiter,
+                        per_ip,
+                        Some(Arc::new(policy)),
                     )));
                     local_addr
                 }

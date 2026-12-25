@@ -1,5 +1,5 @@
 //! Shared fixture: one live server with TCP+TLS, WebSocket, plain TCP,
-//! browser-profile WebSocket, IPC and QUIC listeners.
+//! browser-profile WebSocket, IPC, QUIC and browser-profile QUIC listeners.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -55,6 +55,8 @@ pub struct Matrix {
     /// the fixture's own temp dir (unique per boot).
     pub ipc: String,
     pub quic: SocketAddr,
+    /// Browser-profile QUIC (WebTransport), the allowlist of `ws_browser`.
+    pub quic_browser: SocketAddr,
     _temp: TempDir,
     cert_pem: Vec<u8>,
 }
@@ -140,6 +142,14 @@ fn browser_listener(path: String) -> ListenerConfig {
     }
 }
 
+fn webtransport_listener() -> ListenerConfig {
+    ListenerConfig {
+        kind: ListenerKind::Quic,
+        path: None,
+        ..browser_listener(String::new())
+    }
+}
+
 fn make_config(temp: &TempDir) -> Config {
     let data_dir: PathBuf = temp.path().to_path_buf();
     Config {
@@ -166,6 +176,7 @@ fn make_config(temp: &TempDir) -> Config {
             browser_listener("/shamir/v1/browser".to_string()),
             ipc_listener(ipc_addr(temp)),
             listener(ListenerKind::Quic, ProfileKind::TlsExporter, None),
+            webtransport_listener(),
         ],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -225,6 +236,7 @@ pub async fn boot_with(adjust: impl FnOnce(&mut Config)) -> Matrix {
         .clone()
         .expect("ipc listener bound");
     let quic = handle.bound_addrs[5].expect("listener bound");
+    let quic_browser = handle.bound_addrs[6].expect("listener bound");
     let cert_pem = std::fs::read(temp.path().join("cert.pem")).expect("generated cert");
     guard.mark("fixture ready");
     Matrix {
@@ -235,6 +247,7 @@ pub async fn boot_with(adjust: impl FnOnce(&mut Config)) -> Matrix {
         ws_browser,
         ipc,
         quic,
+        quic_browser,
         _temp: temp,
         cert_pem,
     }
