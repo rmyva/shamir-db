@@ -491,9 +491,11 @@ module.exports = async function ({ test, assert, assertEq, assertDeepEq, assertT
     const plain = { host: m.host, port: m.ports.plain, ...TIMEOUTS };
     const ipc = { addr: m.ipcAddr, ...TIMEOUTS };
     const browser = { ...tcp, port: m.ports.browser, caPem: m.caPem };
+    const quic = { ...tcp, port: m.ports.quic };
     const transports = [
       ['connectKey', tcp, 'reconnect', tcp],
       ['connectKeyWs', ws, 'reconnectWs', ws],
+      ['connectKeyQuic', quic, 'reconnectQuic', quic],
       ['connectKeyPlain', plain, 'reconnectPlain', plain],
       ['connectKeyLocal', ipc, 'reconnectLocal', ipc],
       ['connectKeyWsBrowser', { ...browser, origin: m.browserOrigin }, 'reconnectWsBrowser', browser],

@@ -99,7 +99,7 @@ pub(crate) type SharedState = State<core::Client>;
 // --------------------------------------------------------------------------
 
 /// Connected, authenticated client (password or key login over TLS /
-/// WebSocket / plain loopback / local IPC).
+/// WebSocket / QUIC / plain loopback / local IPC).
 #[napi]
 pub struct ShamirClient {
     pub(super) inner: SharedState,
@@ -187,6 +187,17 @@ impl ShamirClient {
         connect_variants::connect_ws(env, opts)
     }
 
+    /// Same as `connect` over a QUIC listener (`kind: quic`, UDP). Only the
+    /// first resolved address of `host` is tried; `connectTimeoutMs` bounds
+    /// the QUIC handshake, and there is no fallback to TCP.
+    #[napi]
+    pub fn connect_quic<'env>(
+        env: &'env Env,
+        opts: ConnectOptions,
+    ) -> Result<PromiseRaw<'env, ShamirClient>> {
+        connect_variants::connect_quic(env, opts)
+    }
+
     /// SCRAM over plain TCP; the core refuses non-loopback addresses.
     #[napi]
     pub fn connect_plain<'env>(
@@ -221,6 +232,15 @@ impl ShamirClient {
         opts: ConnectKeyOptions,
     ) -> Result<PromiseRaw<'env, ShamirClient>> {
         connect_variants::connect_key_ws(env, opts)
+    }
+
+    /// Log in with an enrolled Ed25519 key over a QUIC listener.
+    #[napi]
+    pub fn connect_key_quic<'env>(
+        env: &'env Env,
+        opts: ConnectKeyOptions,
+    ) -> Result<PromiseRaw<'env, ShamirClient>> {
+        connect_variants::connect_key_quic(env, opts)
     }
 
     /// Log in with an enrolled Ed25519 key over plain loopback TCP.
@@ -285,6 +305,16 @@ impl ShamirClient {
         opts: ReconnectOptions,
     ) -> Result<PromiseRaw<'env, ShamirClient>> {
         connect_variants::reconnect_ws(env, Source::Client(self), opts)
+    }
+
+    /// Same as `reconnect` over a QUIC listener.
+    #[napi]
+    pub fn reconnect_quic<'env>(
+        &self,
+        env: &'env Env,
+        opts: ReconnectOptions,
+    ) -> Result<PromiseRaw<'env, ShamirClient>> {
+        connect_variants::reconnect_quic(env, Source::Client(self), opts)
     }
 
     /// Same as `reconnect` over plain loopback TCP.

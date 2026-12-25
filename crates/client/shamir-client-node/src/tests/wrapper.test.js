@@ -20,6 +20,7 @@ const restSession = {
 };
 class NativeClient {
   static async connectWs(o) { nativeCalls.push(['connectWs', o]); return new NativeClient(); }
+  static async connectQuic(o) { nativeCalls.push(['connectQuic', o]); return new NativeClient(); }
   static async connectPlain(o) {
     nativeCalls.push(['connectPlain', o]);
     if (nativeFailure) throw new Error(nativeFailure);
@@ -29,6 +30,7 @@ class NativeClient {
   static async connectWsBrowser(o) { nativeCalls.push(['connectWsBrowser', o]); return new NativeClient(); }
   static async connectKey(o) { nativeCalls.push(['connectKey', o]); return new NativeClient(); }
   static async connectKeyWs(o) { nativeCalls.push(['connectKeyWs', o]); return new NativeClient(); }
+  static async connectKeyQuic(o) { nativeCalls.push(['connectKeyQuic', o]); return new NativeClient(); }
   static async connectKeyPlain(o) { nativeCalls.push(['connectKeyPlain', o]); return new NativeClient(); }
   static async connectKeyLocal(o) { nativeCalls.push(['connectKeyLocal', o]); return new NativeClient(); }
   static async connectKeyWsBrowser(o) { nativeCalls.push(['connectKeyWsBrowser', o]); return new NativeClient(); }
@@ -37,6 +39,7 @@ class NativeClient {
   async cancelTx(...args) { nativeCalls.push(['cancelTx', args]); return response; }
   async reconnect(o) { nativeCalls.push(['reconnect', o]); return new NativeClient(); }
   async reconnectWs(o) { nativeCalls.push(['reconnectWs', o]); return new NativeClient(); }
+  async reconnectQuic(o) { nativeCalls.push(['reconnectQuic', o]); return new NativeClient(); }
   async reconnectPlain(o) { nativeCalls.push(['reconnectPlain', o]); return new NativeClient(); }
   async reconnectLocal(o) { nativeCalls.push(['reconnectLocal', o]); return new NativeClient(); }
   reconnectState() {
@@ -130,11 +133,13 @@ test('a nesting refusal keeps its limit and is not retryable', async () => {
 test('new statics return wrapped instances and forward options', async () => {
   const opts = {
     connectWs: { host: 'h', port: 1, serverName: 's', username: 'u', password: SECRET },
+    connectQuic: { host: 'h', port: 1, serverName: 's', username: 'u', password: SECRET },
     connectPlain: { host: '127.0.0.1', port: 1, username: 'u', password: SECRET },
     connectLocal: { addr: '/tmp/s', username: 'u', password: SECRET },
     connectWsBrowser: { host: 'h', port: 1, serverName: 's', origin: 'https://app.test', username: 'u', password: SECRET },
     connectKey: { ...KEY, host: 'h', port: 1, serverName: 's', authority: 'h:1' },
     connectKeyWs: { ...KEY, host: 'h', port: 1, serverName: 's', authority: 'h:1' },
+    connectKeyQuic: { ...KEY, host: 'h', port: 1, serverName: 's', authority: 'h:1' },
     connectKeyPlain: { ...KEY, host: '127.0.0.1', port: 1 },
     connectKeyLocal: { ...KEY, addr: '/tmp/s' },
     connectKeyWsBrowser: { ...KEY, host: 'h', port: 1, serverName: 's', origin: 'https://app.test' },
@@ -164,6 +169,8 @@ test('validation rejects with TypeError, leaks no secret, skips native', async (
     ['connectPlain', { host: '127.0.0.1', port: 1, username: 'u', password: SECRET, trustedPin: SECRET_BYTES }],
     ['connectLocal', { addr: 5, username: 'u', password: SECRET }],
     ['connectWs', null],
+    ['connectQuic', { host: 'h', port: 1, username: 'u', password: SECRET }],
+    ['connectKeyQuic', { ...KEY, host: 'h', port: 1, authority: 'h:1' }],
     ['connectWsBrowser', { host: 'h', port: 1, serverName: 's', username: 'u', password: SECRET }],
     ['connectWsBrowser', { host: 'h', port: 1, serverName: 's', origin: 42, username: 'u', password: SECRET }],
     ['connectWsBrowser', { host: 'h', port: 1, serverName: 's', origin: 'https://app.test', username: 'u', password: SECRET, caPem: 7 }],
@@ -192,6 +199,7 @@ test('reconnect methods validate, forward options and return wrapped instances',
   const good = {
     reconnect: { host: 'h', port: 1, serverName: 's' },
     reconnectWs: { host: 'h', port: 1, serverName: 's' },
+    reconnectQuic: { host: 'h', port: 1, serverName: 's' },
     reconnectPlain: { host: '127.0.0.1', port: 1 },
     reconnectLocal: { addr: '/tmp/s' },
     reconnectWsBrowser: { host: 'h', port: 1, serverName: 's' },
@@ -208,6 +216,7 @@ test('reconnect methods validate, forward options and return wrapped instances',
     ['reconnect', null],
     ['reconnect', { host: 'h', port: 1 }],
     ['reconnectWs', { host: 'h', port: '1', serverName: 's' }],
+    ['reconnectQuic', { host: 'h', port: 1 }],
     ['reconnectPlain', { host: 5, port: 1 }],
     ['reconnectLocal', {}],
   ];

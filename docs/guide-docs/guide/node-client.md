@@ -86,7 +86,7 @@ console.log(resp.results.r.records);
 await client.close();
 ```
 
-## WebSocket, plain loopback, IPC
+## WebSocket, QUIC, plain loopback, IPC
 
 Параметры похожи на `connect` (`host`, `port`, `username`, `password`, `acceptNewHost`, таймауты), но не одинаковы: у `connectPlain` нет `serverName` (TLS нет), а `connectLocal` вместо `host`/`port` принимает `addr`. Точные имена опций — в `js/facade/options.d.ts`.
 
@@ -110,6 +110,12 @@ const browser = await ShamirClient.connectWsBrowser({
   caPem: fs.readFileSync('ca.pem', 'utf8'), // доверять этому сертификату; без него — WebPKI-корни
 });
 
+// QUIC поверх UDP (слушатель quic, profile: tls_exporter).
+const quic = await ShamirClient.connectQuic({
+  host: '127.0.0.1', port: 7335, serverName: 'localhost',
+  username: 'alice', password: 'secret', acceptNewHost: true,
+});
+
 // TCP без TLS: только loopback.
 const plain = await ShamirClient.connectPlain({
   host: '127.0.0.1', port: 7332,
@@ -124,7 +130,8 @@ const local = await ShamirClient.connectLocal({
 ```
 
 - `connectPlain` **только для loopback**: для любого другого адреса он отвечает ошибкой, в тексте которой есть `loopback`, и не открывает сокет.
-- `connectWs` и `connectPlain` подключаются к **первому** адресу, в который разрешилось имя хоста; перебора адресов нет.
+- `connectQuic` принимает те же параметры и даёт те же ошибки, что `connect`. `connectTimeoutMs` ограничивает рукопожатие QUIC: если UDP по пути заблокирован, приходит `ConnectTimeoutError`; перехода на TCP клиент сам не делает.
+- `connectWs`, `connectQuic` и `connectPlain` подключаются к **первому** адресу, в который разрешилось имя хоста; перебора адресов нет.
 - `connectWsBrowser` — браузерный профиль WebSocket: без Origin (или с Origin вне allowlist слушателя) upgrade отклоняется (400/403); `serverName` — имя, с которым сверяется сертификат; `caPem` — PEM доверенного CA, по умолчанию встроенные WebPKI-корни.
 
 ## Вход по ключу
@@ -155,7 +162,7 @@ const client = await ShamirClient.connectKey({
 
 Библиотека проверяет подпись по `publicKey` до отправки; подписываемые байты те же, что и с `privateKey`. Ошибка `sign` приходит как `cause` отказа входа; молчащий `sign` обрывается по `handshakeTimeoutMs`.
 
-Есть варианты `connectKeyWs` (те же параметры), `connectKeyPlain` (только loopback, без `serverName`), `connectKeyLocal` (`addr` вместо `host` и `port`; `authority` по умолчанию равен `addr`) и `connectKeyWsBrowser` (браузерный профиль: к параметрам `connectKeyWs` добавляются `origin` и необязательный `caPem`).
+Есть варианты `connectKeyWs` и `connectKeyQuic` (те же параметры), `connectKeyPlain` (только loopback, без `serverName`), `connectKeyLocal` (`addr` вместо `host` и `port`; `authority` по умолчанию равен `addr`) и `connectKeyWsBrowser` (браузерный профиль: к параметрам `connectKeyWs` добавляются `origin` и необязательный `caPem`).
 
 ## Незнакомый сервер
 
@@ -199,8 +206,8 @@ await client.close();   // старое соединение запросы бо
 await next.ping();
 ```
 
-- `reconnectWs`, `reconnectPlain` и `reconnectLocal` делают то же через WebSocket, TCP без TLS (только loopback) и локальный IPC.
-- Привязка канала должна совпадать: TCP+TLS и обычный WebSocket взаимозаменяемы, а сессию TLS нельзя продолжить по TCP без TLS, и наоборот.
+- `reconnectWs`, `reconnectQuic`, `reconnectPlain` и `reconnectLocal` делают то же через WebSocket, QUIC, TCP без TLS (только loopback) и локальный IPC.
+- Привязка канала должна совпадать: TCP+TLS, обычный WebSocket и QUIC взаимозаменяемы, а сессию TLS нельзя продолжить по TCP без TLS, и наоборот.
 - Для браузерного профиля — `reconnectWsBrowser({ host, port, serverName, caPem })`: `Origin` берётся тот, с которым открыта сессия.
 - `client.reconnectState()` выгружает состояние сессии, чтобы продолжить её после `disconnect()`: `state.reconnect*()` с теми же параметрами. После выгрузки `close()` только закрывает соединение. Секреты остаются в нативной памяти: `toString` и JSON их не показывают. Состояние работает один раз (сервер меняет handle при каждом переподключении); использованное или старое, а также любое после `logout()` отклоняется.
 

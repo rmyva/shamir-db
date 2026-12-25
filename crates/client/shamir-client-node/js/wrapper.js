@@ -539,7 +539,7 @@ async function adopt(client) {
 const SERVER_CALLS = [
   'ping', 'execute', 'executeWithTouch', 'executeWithReceipts', 'openRestSession', 'changePassword',
   'logout', 'kickSessions', 'repl', 'createScramUser', 'setReplicator', 'setSuperuser', 'reconnect',
-  'reconnectWs', 'reconnectPlain', 'reconnectLocal', 'reconnectWsBrowser', 'txBegin', 'txExecute',
+  'reconnectWs', 'reconnectQuic', 'reconnectPlain', 'reconnectLocal', 'reconnectWsBrowser', 'txBegin', 'txExecute',
   'txCommit', 'txRollback', 'waitForVisibility', 'createCursor', 'fetchNext', 'cancelCursor',
   'probeCursorOp', 'streamCursor', 'subscribe', 'subscription', 'getRecord', 'operatorStatus',
   'getDdlOpStatus', 'listActivity', 'cancelRequest', 'cancelTx', 'cancelCursorAdmin',
@@ -628,6 +628,11 @@ class ReconnectState {
     return adopt(await typed(this.#native.reconnectWs(options)));
   }
 
+  async reconnectQuic(options) {
+    validateReconnect(options);
+    return adopt(await typed(this.#native.reconnectQuic(options)));
+  }
+
   async reconnectPlain(options) {
     validateEndpoint(options);
     return adopt(await typed(this.#native.reconnectPlain(options)));
@@ -665,6 +670,11 @@ class ShamirClient extends native.ShamirClient {
     return adopt(await typed(super.connectWs(normaliseBytes(options, ['trustedPin']))));
   }
 
+  static async connectQuic(options) {
+    validateConnectTls(options);
+    return adopt(await typed(super.connectQuic(normaliseBytes(options, ['trustedPin']))));
+  }
+
   static async connectPlain(options) {
     validateConnect(options);
     return adopt(await typed(super.connectPlain(normaliseBytes(options, ['trustedPin']))));
@@ -688,6 +698,11 @@ class ShamirClient extends native.ShamirClient {
   static async connectKeyWs(options) {
     validateConnectKey(options);
     return keyLogin((o) => super.connectKeyWs(o), options);
+  }
+
+  static async connectKeyQuic(options) {
+    validateConnectKey(options);
+    return keyLogin((o) => super.connectKeyQuic(o), options);
   }
 
   static async connectKeyPlain(options) {
@@ -717,6 +732,11 @@ class ShamirClient extends native.ShamirClient {
   async reconnectWs(options) {
     validateReconnect(options);
     return adopt(await typed(super.reconnectWs(options)));
+  }
+
+  async reconnectQuic(options) {
+    validateReconnect(options);
+    return adopt(await typed(super.reconnectQuic(options)));
   }
 
   async reconnectPlain(options) {
