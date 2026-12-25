@@ -44,7 +44,7 @@ Key options:
 | **Whitespace** | `'whitespace'` | Splits on spaces → lowercase. Fast and simple. |
 | **Unicode** | `'unicode'` | Unicode-aware word boundaries (letters/digits vs punctuation). |
 | **Ngram** | `'ngram2'` … `'ngram9'` | A sliding window over characters. For CJK languages and substring search. |
-| **Full (stemming)** | `'stemmed_en'`, `'stemmed_ru'`, … | The full pipeline: whitespace → lowercase → **stopwords** → **Snowball stemming**. 18 languages. |
+| **Full (stemming)** | `'stemmed_en'`, `'stemmed_ru'`, … | The full pipeline: words cut at punctuation and spaces → lowercase → **stopwords** → **Snowball stemming**. 18 languages. |
 
 An example of a stemmed index:
 
@@ -61,6 +61,9 @@ With stemmed tokenization:
 * the word `"running"` → stem `"run"` → the token is hashed → a posting entry.
 * stopwords (`"the"`, `"a"`, `"is"`, …) are removed.
 * the query `"was running"` → tokens `["run"]` (was is a stopword).
+
+A `stemmed_*` index created by a build that cut words only at spaces must be
+dropped and created again. One query may hold at most 1024 different words.
 
 ### Supported stemming languages
 

@@ -7,6 +7,7 @@
 use crate::backend::{FtsMode, IndexBackend, IndexError, IndexQuery, IndexResult};
 use crate::bm25::{self, Bm25Params, FtsPostingValue, FtsStats};
 use crate::descriptor::IndexDescriptor;
+use crate::fts::query_words::join_query_words;
 use crate::persistence::sweep_index2_postings_by_id;
 use crate::posting_layout::{build_posting_key, type_tag, PostingKeyRef};
 use crate::tokenizer::{self, token_identity, TokenizerEnum, WhitespaceTokenizer};
@@ -21,7 +22,7 @@ use shamir_types::record_view::RecordRef;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use smallvec::SmallVec;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 /// Bytes of one FTS posting payload: `tf` and `doc_len`, each a fixed-width
@@ -466,11 +467,7 @@ impl IndexBackend for FtsRankedBackend {
                 } else {
                     snapshot.sum_doc_len as f64 / total_docs as f64
                 };
-                let mut per_token: Vec<Vec<(RecordId, FtsPostingValue)>> =
-                    Vec::with_capacity(tokens.len());
-                for th in &tokens {
-                    per_token.push(self.scan_token_with_values(th).await?);
-                }
+                let words = join_query_words(&tokens)?;
 
                 let rank = |scores: TFxMap<RecordId, f64>, limit: Option<usize>| match limit {
                     Some(k) => {
@@ -491,49 +488,37 @@ impl IndexBackend for FtsRankedBackend {
                     }
                 };
 
-                let scores = match mode {
-                    FtsMode::AndAll => {
-                        let mut iter = per_token.iter().map(|entries| {
-                            entries.iter().map(|(rid, _)| *rid).collect::<BTreeSet<_>>()
-                        });
-                        let Some(first) = iter.next() else {
-                            return Ok(IndexResult::Ranked(Vec::new()));
-                        };
-                        let intersection = iter.fold(first, |acc, set| &acc & &set);
-                        let mut scores: TFxMap<RecordId, f64> = TFxMap::default();
-                        for entries in &per_token {
-                            let idf_val = bm25::idf(total_docs, entries.len() as u64);
-                            for (rid, posting) in entries {
-                                if intersection.contains(rid) {
-                                    *scores.entry(*rid).or_insert(0.0) += bm25::term_score(
-                                        &self.params,
-                                        posting.tf,
-                                        posting.doc_len,
-                                        avg_dl,
-                                        idf_val,
-                                    );
+                // One posting list is held at a time.
+                let mut scores: TFxMap<RecordId, f64> = TFxMap::default();
+                for (at, &(word, weight)) in words.iter().enumerate() {
+                    let entries = self.scan_token_with_values(word).await?;
+                    let idf_val = bm25::idf(total_docs, entries.len() as u64);
+                    let mut both: TFxMap<RecordId, f64> = TFxMap::default();
+                    for (rid, posting) in &entries {
+                        let score = f64::from(weight)
+                            * bm25::term_score(
+                                &self.params,
+                                posting.tf,
+                                posting.doc_len,
+                                avg_dl,
+                                idf_val,
+                            );
+                        match mode {
+                            FtsMode::OrAny => *scores.entry(*rid).or_insert(0.0) += score,
+                            FtsMode::AndAll if at == 0 => {
+                                both.insert(*rid, score);
+                            }
+                            FtsMode::AndAll => {
+                                if let Some(before) = scores.get(rid) {
+                                    both.insert(*rid, before + score);
                                 }
                             }
                         }
-                        scores
                     }
-                    FtsMode::OrAny => {
-                        let mut scores: TFxMap<RecordId, f64> = TFxMap::default();
-                        for entries in &per_token {
-                            let idf_val = bm25::idf(total_docs, entries.len() as u64);
-                            for (rid, posting) in entries {
-                                *scores.entry(*rid).or_insert(0.0) += bm25::term_score(
-                                    &self.params,
-                                    posting.tf,
-                                    posting.doc_len,
-                                    avg_dl,
-                                    idf_val,
-                                );
-                            }
-                        }
-                        scores
+                    if matches!(mode, FtsMode::AndAll) {
+                        scores = both;
                     }
-                };
+                }
                 Ok(IndexResult::Ranked(rank(scores, limit)))
             }
             _ => Err(IndexError::Backend(

@@ -331,3 +331,21 @@ fn rv_index_a570106d_full_folds_non_ascii_upper() {
     let tokens = t.tokenize("Москва");
     assert_eq!(tokens, vec!["москва"]);
 }
+
+#[test]
+fn full_tokenizer_cuts_words_at_punctuation() {
+    let t = FullTokenizer::new(StemLanguage::English, true, true);
+    assert_eq!(t.tokenize("The, cats... the-dogs."), vec!["cat", "dog"]);
+}
+
+#[test]
+fn full_tokenizer_keeps_marks_inside_a_word() {
+    let t = FullTokenizer::new(StemLanguage::Tamil, false, false);
+    // A virama and a combining stress mark do not end a word.
+    for word in [
+        "\u{ba4}\u{bae}\u{bbf}\u{bb4}\u{bcd}",
+        "\u{437}\u{430}\u{301}\u{43c}\u{43e}\u{43a}",
+    ] {
+        assert_eq!(t.tokenize(word), vec![word]);
+    }
+}
