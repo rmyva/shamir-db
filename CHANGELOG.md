@@ -16,6 +16,20 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Replication: a read failure is not a journal gap
+- Fixed: a follower could mark its subscription `resync_required` and refuse
+  reads, although the leader's journal was intact: after a large transaction, or
+  after one failed read of the journal on the leader. The leader now answers
+  with an error, the follower retries, and it stops only at a gap the leader
+  confirms.
+- Fixed: a page of changes is now measured as sent, so it fits one reply; after a
+  failed pull the follower asks for fewer events.
+- Fixed: `changes_since` answers a failed journal read with an error instead of
+  `gap_at`.
+- Limit: one transaction whose journal event is larger than a reply (16 MiB)
+  still cannot be replicated; the subscription says so in its status
+  (`KNOWN_LIMITATIONS.md`, section 5).
+
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
   or of an older format) came back empty after a restart, or with only the

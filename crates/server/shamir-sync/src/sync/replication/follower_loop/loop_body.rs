@@ -229,6 +229,7 @@ pub(super) async fn run_follower_loop_internal(
         info_override,
         identity_fence,
         accepted: false,
+        journal_floor: 0,
         required: false,
         session: 0,
         failures: 0,
@@ -252,6 +253,8 @@ pub(super) async fn run_follower_loop_internal(
         "follower_loop: started"
     );
     let mut backoff_ms = INITIAL_BACKOFF_MS;
+    // Halved after a failed pull: a smaller page may fit a reply.
+    let mut pull_limit = DEFAULT_PULL_LIMIT;
     let mut iter = 0usize;
     // Rule (round 13 G2): unsupervised loop (lease: None) = never writes; supervised loop = writes with its lease generation; tests driving a supervised loop must attach the row's REAL binding_generation (no 0 special-case in production — 0 is fenced out as stale).
     let lease_generation = lease.as_ref().map_or(0, |l| l.generation);
@@ -479,7 +482,7 @@ pub(super) async fn run_follower_loop_internal(
                     &db_name,
                     &repo,
                     from_version,
-                    DEFAULT_PULL_LIMIT,
+                    pull_limit,
                     Some(poll_wait_ms),
                     claim,
                 )
@@ -501,6 +504,7 @@ pub(super) async fn run_follower_loop_internal(
                 greeting.required |= matches!(e, ReplError::NoSession);
                 greeting.accepted &= !greeting.required;
                 warn!(node_id = %node_id, error = %e, "follower_loop: pull failed, backing off");
+                pull_limit = (pull_limit / 2).max(1);
                 consecutive_failures += 1;
                 note_swallowed_failure(
                     status_local,
@@ -571,24 +575,21 @@ pub(super) async fn run_follower_loop_internal(
 
         // 5. dispatch on the reply payload.
         //
-        // D3B174F4: the backoff reset lives INSIDE the `Pull` arm. Only a
-        // successfully dispatched pull reply proves the upstream is healthy;
-        // `Hello` and `Error` replies fall straight through to `sleep_backoff`,
-        // so they must NOT reset `backoff_ms` (otherwise a leader answering
-        // every pull with an error or a Hello is retried at latency-limited
-        // busy-loop speed).
-        let (events_bytes, gap_at, current_version) = match resp {
+        // D3B174F4: only a dispatched pull resets `backoff_ms` (below the gap
+        // check); `Hello`, `Error` and unconfirmed gaps must not busy-loop.
+        let (events_bytes, gap_at, gap_range, current_version) = match resp {
             ReplResponse::Pull {
                 events,
                 gap_at,
+                gap_first,
+                gap_through,
                 current_version,
                 ..
             } => {
-                backoff_ms = INITIAL_BACKOFF_MS;
                 upstream_answers = true;
                 stream_metrics.set_state(StreamState::Streaming);
                 stream_metrics.set_lag(current_version.saturating_sub(bookmark));
-                (events, gap_at, current_version)
+                (events, gap_at, (gap_first, gap_through), current_version)
             }
             ReplResponse::Error { fault_code, .. } => {
                 // S5c-X 2c: the leader refuses to serve a completed_reseed
@@ -610,6 +611,9 @@ pub(super) async fn run_follower_loop_internal(
                     code = ?fault_code,
                     "follower_loop: leader returned numeric fault"
                 );
+                if fault_code == WireFaultCode::ResultTooLarge {
+                    pull_limit = (pull_limit / 2).max(1);
+                }
                 consecutive_failures += 1;
                 note_swallowed_failure(
                     status_local,
@@ -617,7 +621,7 @@ pub(super) async fn run_follower_loop_internal(
                     subscription,
                     lease_generation,
                     consecutive_failures,
-                    &format!("leader fault code {fault_code:?}"),
+                    &source::pull_fault_note(fault_code, from_version),
                     &mut stall_reported,
                 )
                 .await;
@@ -638,30 +642,33 @@ pub(super) async fn run_follower_loop_internal(
             }
         };
 
-        // 6. gap-stop (§5.3 / R1 simplification). A gap means the follower
-        // is permanently missing `[from_version, g]` (`g == from_version` is the
-        // first requested version itself) — this is now a
-        // terminal condition, NOT a silent skip. Check and return BEFORE
-        // decoding/applying any events that may have accompanied this same
-        // reply (the events, if any, must not be applied).
-        if let Some(g) = gap_at {
-            if g >= from_version {
-                warn!(
-                    node_id = %node_id,
-                    gap_at = g,
-                    from = from_version,
-                    "follower_loop: leader reports journal gap; STOPPING the loop \
-                     (not skipping) — data in [from_version, gap_at) is permanently \
-                     missing; the supervisor will mark this subscription \
-                     resync_required (full automated snapshot reseed is R2)"
-                );
+        // 6. gap-stop (§5.3): a confirmed gap is terminal, never skipped, and
+        // nothing that came with it is applied. `gap_at < from_version` is
+        // behind us; an unconfirmed one may be a failed read, so ask again.
+        if let Some(g) = gap_at.filter(|g| *g >= from_version) {
+            if source::gap_confirmed(g, from_version, gap_range, greeting.journal_floor) {
                 return Err(ReplError::JournalGap {
                     gap_at: g,
                     from_version,
                 });
             }
-            // `g < from_version` — the gap is behind us, ignore and proceed.
+            greeting.ask_again();
+            consecutive_failures += 1;
+            note_swallowed_failure(
+                status_local,
+                &node_id,
+                subscription,
+                lease_generation,
+                consecutive_failures,
+                &format!("leader reports a journal gap at {g} that it does not confirm"),
+                &mut stall_reported,
+            )
+            .await;
+            sleep_backoff(&cancel, &mut backoff_ms, &stream_metrics).await;
+            continue;
         }
+        backoff_ms = INITIAL_BACKOFF_MS;
+        pull_limit = pull_limit.saturating_mul(2).min(DEFAULT_PULL_LIMIT);
 
         // 7. decode + apply each event in order. STRICT-DECODERS (#2203):
         // the events payload is leader peer bytes on the wire transport;

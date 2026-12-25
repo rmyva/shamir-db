@@ -1,6 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
+use shamir_storage::error::DbError;
 use shamir_tx::ChangelogError;
 use shamir_tx::{ChangelogStore, JournalRead};
 
@@ -24,7 +25,8 @@ pub struct BoundedJournalRead {
 // read without changing its decoding/gap policy or doing a second store read.
 pub(crate) struct ErrorPreservingJournalStore {
     inner: Arc<dyn ChangelogStore>,
-    error: OnceLock<String>,
+    // `true`: the next event alone exceeds the page budget.
+    error: OnceLock<(bool, String)>,
 }
 
 impl ErrorPreservingJournalStore {
@@ -35,8 +37,14 @@ impl ErrorPreservingJournalStore {
         }
     }
 
-    pub(crate) fn error(&self) -> Option<&str> {
-        self.error.get().map(String::as_str)
+    /// The range failure of the read; `Validation` for an event too large to serve.
+    pub(crate) fn error(&self) -> Option<DbError> {
+        self.error
+            .get()
+            .map(|(oversized, message)| match oversized {
+                true => DbError::Validation(message.clone()),
+                false => DbError::Storage(message.clone()),
+            })
     }
 }
 
@@ -53,7 +61,8 @@ impl ChangelogStore for ErrorPreservingJournalStore {
     ) -> Result<Vec<Bytes>, ChangelogError> {
         let result = self.inner.range_from(from_key, limit).await;
         if let Err(error) = &result {
-            let _ = self.error.set(error.to_string());
+            let oversized = matches!(error, ChangelogError::Oversized { .. });
+            let _ = self.error.set((oversized, error.to_string()));
         }
         result
     }
