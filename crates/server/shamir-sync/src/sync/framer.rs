@@ -38,12 +38,15 @@
 //! `spawn_blocking`; SCRAM proof verification uses no Argon2), so
 //! framing stays cheap and keeps the runtime responsive.
 
+use crate::byte_budget::ByteBudgetGuard;
+use crate::connection::RequestBudget;
 use futures_util::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
 };
 use shamir_transport_tcp::framing::{
-    read_frame_into as tcp_read_frame_into, write_frame_into as tcp_write_frame_into,
+    read_frame_body, read_frame_into as tcp_read_frame_into, read_frame_len,
+    write_frame_into as tcp_write_frame_into,
     write_frame_prereserved as tcp_write_frame_prereserved,
 };
 use shamir_transport_ws::framing::{
@@ -76,6 +79,9 @@ pub enum FramerError {
     /// mismatch, unexpected message type).
     #[error("framer decode: {0}")]
     Decode(String),
+    /// No room for the request body in the shared budget in time.
+    #[error("server busy")]
+    Busy,
     /// The peer sent a data type unsupported by the framed protocol.
     #[error("unsupported data: {0}")]
     UnsupportedData(String),
@@ -88,6 +94,7 @@ impl FramerError {
             Self::TooLarge { .. } => Some((1009, "message too large")),
             Self::Decode(_) => Some((1002, "protocol error")),
             Self::UnsupportedData(_) => Some((1003, "unsupported data")),
+            Self::Busy => Some((1013, "server_busy")),
             Self::Io(_) | Self::PeerClose => None,
         }
     }
@@ -151,6 +158,23 @@ pub trait FrameReader: Send {
     ) -> impl Future<Output = Result<(), FramerError>> + Send + 'a;
     /// Record whether the reader is parked and not polling the socket.
     fn set_reader_parked(&mut self, _parked: bool) {}
+    /// [`Self::read_frame_into`] under `budget`. The returned guard holds the
+    /// body's bytes. This default charges once the transport has the whole
+    /// message; a transport that sees the length first charges before reading.
+    fn read_frame_admitted<'a>(
+        &'a mut self,
+        max: usize,
+        buf: &'a mut Vec<u8>,
+        budget: &'a RequestBudget,
+    ) -> impl Future<Output = Result<Option<ByteBudgetGuard>, FramerError>> + Send + 'a {
+        async move {
+            self.read_frame_into(max, buf).await?;
+            self.set_reader_parked(true);
+            let admitted = budget.admit(buf.len()).await;
+            self.set_reader_parked(false);
+            admitted
+        }
+    }
 }
 
 /// Write half of a split framer.  Owns the write direction and the shutdown
@@ -333,6 +357,28 @@ where
         tcp_read_frame_into(&mut self.0, max, buf)
             .await
             .map_err(map_tcp_err)
+    }
+    async fn read_frame_admitted(
+        &mut self,
+        max: usize,
+        buf: &mut Vec<u8>,
+        budget: &RequestBudget,
+    ) -> Result<Option<ByteBudgetGuard>, FramerError> {
+        let len = read_frame_len(&mut self.0, max)
+            .await
+            .map_err(map_tcp_err)?;
+        let guard = budget.admit(len).await?;
+        let body = read_frame_body(&mut self.0, len, buf);
+        if guard.is_none() {
+            body.await.map_err(map_tcp_err)?;
+        } else {
+            // A charged body that trickles must not keep its bytes reserved.
+            tokio::time::timeout(budget.timeout(), body)
+                .await
+                .map_err(|_| FramerError::Io("request body timed out".to_owned()))?
+                .map_err(map_tcp_err)?;
+        }
+        Ok(guard)
     }
 }
 

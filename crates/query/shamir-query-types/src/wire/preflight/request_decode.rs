@@ -17,7 +17,9 @@ use crate::wire::preflight::numeric_caps::{
     EXECUTE_FIELDS, IDS,
 };
 use crate::wire::preflight::numeric_root::{check_numeric_root, RootRefusal};
-use crate::wire::preflight::raw_cursor::{walk_raw_body, RawCursorError, MAX_RAW_WIRE_DEPTH};
+use crate::wire::preflight::raw_cursor::{
+    walk_raw_body, walk_raw_request_body, RawCursorError, MAX_RAW_WIRE_DEPTH, MAX_REQUEST_VALUES,
+};
 use crate::wire::scalars::wire_fault::nesting_limit_in;
 
 /// Why a request body could not be decoded.
@@ -27,6 +29,8 @@ pub enum RequestDecodeError {
     Root(RootRefusal),
     /// The body failed the bounded raw-depth walk.
     NumericDepth(RawCursorError),
+    /// The body holds more than [`MAX_REQUEST_VALUES`] values.
+    TooManyValues,
     /// The body failed its schema-aware alias cap preflight.
     NumericCaps(NumericPreflightError),
     /// The body failed its strict decode as a [`DbRequest`].
@@ -60,6 +64,9 @@ impl core::fmt::Display for RequestDecodeError {
             ),
             RequestDecodeError::Root(e) => write!(f, "request body could not be classified: {e}"),
             RequestDecodeError::NumericDepth(e) => write!(f, "numeric body depth walk failed: {e}"),
+            RequestDecodeError::TooManyValues => {
+                write!(f, "request holds more than {MAX_REQUEST_VALUES} values")
+            }
             RequestDecodeError::NumericCaps(e) => {
                 write!(f, "numeric body failed cap validation: {e}")
             }
@@ -75,6 +82,7 @@ impl std::error::Error for RequestDecodeError {
         match self {
             RequestDecodeError::Root(e) => Some(e),
             RequestDecodeError::NumericDepth(e) => Some(e),
+            RequestDecodeError::TooManyValues => None,
             RequestDecodeError::NumericCaps(e) => Some(e),
             RequestDecodeError::NumericDecode(e) => Some(e),
         }
@@ -82,9 +90,9 @@ impl std::error::Error for RequestDecodeError {
 }
 
 /// The preliminary limits of [`decode_db_request`] for a bare batch body (a
-/// function's `db_execute`): the raw depth bound and the alias caps.
+/// function's `db_execute`): the raw depth and value bounds and the alias caps.
 pub fn check_batch_request_body(body: &[u8]) -> Result<(), RequestDecodeError> {
-    walk_raw_body(body).map_err(RequestDecodeError::NumericDepth)?;
+    walk_bounded(body)?;
     let Some((batch_field, _)) = EXECUTE_FIELDS
         .iter()
         .find(|(_, action)| matches!(action, FieldAction::Batch))
@@ -107,6 +115,15 @@ pub fn check_batch_request_body(body: &[u8]) -> Result<(), RequestDecodeError> {
             NumericPreflightError::AliasCapExceeded(collection),
         )),
         Err(AliasWalkError::Raw(error)) => Err(RequestDecodeError::NumericCaps(error)),
+    }
+}
+
+/// The raw pass of a request: depth, shape and value count.
+fn walk_bounded(body: &[u8]) -> Result<(), RequestDecodeError> {
+    match walk_raw_request_body(body) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(RequestDecodeError::TooManyValues),
+        Err(error) => Err(RequestDecodeError::NumericDepth(error)),
     }
 }
 
@@ -142,7 +159,7 @@ pub fn decode_db_request(body: &[u8]) -> Result<DbRequest, RequestDecodeError> {
     check_numeric_root(body).map_err(RequestDecodeError::Root)?;
     // The shared iterative raw walk runs FIRST — before any recursive schema
     // traversal — so the physical depth bound guards the alias walker itself.
-    walk_raw_body(body).map_err(RequestDecodeError::NumericDepth)?;
+    walk_bounded(body)?;
     match validate_numeric_request_alias_caps(body) {
         Ok(()) => {}
         Err(AliasWalkError::Cap(collection)) => {

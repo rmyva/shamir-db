@@ -111,6 +111,7 @@ fn assert_sweep_refusal_class(case: &str, err: &RequestDecodeError, bytes: &[u8]
         // Random data is often refused at its root (a text first key among
         // others).
         RequestDecodeError::Root(_) | RequestDecodeError::NumericDecode(_) => {}
+        RequestDecodeError::TooManyValues => panic!("sweep bodies are far below the value bound"),
     }
 }
 

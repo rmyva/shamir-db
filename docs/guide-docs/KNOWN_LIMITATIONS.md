@@ -850,6 +850,11 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   refused, because it is not defined how the two would be merged. Name the
   columns instead.
 
+- **The request budget counts bytes as sent, not as decoded.** A decoded
+  request can take many times its size; one request is bounded by the value
+  count (`LIMITS_REFERENCE.md`), the sum of concurrent ones below 64 KiB each
+  or dense in values is not bounded by the 256 MiB.
+
 ## 7. Numbers
 
 - **A large integer literal in an operand position is a string.** A filter,
