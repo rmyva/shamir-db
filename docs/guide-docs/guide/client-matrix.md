@@ -11,7 +11,7 @@
 **Рукопожатия**
 - **Сессия** — SCRAM + Argon2id, подпись сервера Ed25519, привязка к TLS. Вместо пароля можно войти по ключу Ed25519. Живую сессию продолжает **reconnect** на новом соединении, без пароля.
 
-**Транспорты:** TCP+TLS, TCP без TLS (только loopback), WebSocket (native и браузерный профиль), локальный IPC (Unix socket на Linux/macOS, Named Pipe на Windows). Сессионный HTTPS REST — отдельный необязательный слушатель (раздел «REST»). QUIC и mTLS в коде отсутствуют.
+**Транспорты:** TCP+TLS, TCP без TLS (только loopback), WebSocket (native и браузерный профиль), QUIC, локальный IPC (Unix socket на Linux/macOS, Named Pipe на Windows). Сессионный HTTPS REST — отдельный необязательный слушатель (раздел «REST»). mTLS в коде отсутствует.
 
 ## Что поддерживает сервер
 
@@ -22,10 +22,11 @@
 | `ws`, `profile: tls_exporter`, путь `/shamir/v1` | 0x01 | сессия, reconnect |
 | `ws`, `profile: tls_no_export`, путь `/shamir/v1/browser`, Origin обязателен | 0x02 | сессия, reconnect |
 | `unix`, `profile: plain` | 0x00 | сессия, reconnect |
+| `quic`, `profile: tls_exporter` ([TRANSPORT_QUIC.md](../client-server-protocol-spec/TRANSPORT_QUIC.md)) | 0x01 | сессия, reconnect |
 
 Профиль принадлежит слушателю: клиент обязан прислать `binding_mode` своего слушателя.
 
-**Вне протокола намеренно:** вход по HTTP (SCRAM — дуплексный обмен, привязанный к соединению). QUIC и mTLS не реализованы.
+**Вне протокола намеренно:** вход по HTTP (SCRAM — дуплексный обмен, привязанный к соединению). mTLS не реализован. Браузерный профиль QUIC (WebTransport) сервер пока не обслуживает.
 
 ## Что умеют клиенты
 
@@ -48,6 +49,14 @@
 | 6c | reconnect × WS, браузерный профиль | да (тест: crates/devtools/shamir-e2e/tests/matrix/browser/ws_browser_resume.rs) | да (тест: tests/e2e/tests/26-node-parity.test.js) | да | да (тест: crates/client/shamir-client-ts/src/__tests__/connection/session/e2e-browser-resume.test.ts) |
 | 6d | reconnect × TCP без TLS | да (тест: crates/devtools/shamir-e2e/tests/matrix/session/plain_resume.rs) | да (тест: tests/e2e/tests/21-connection-matrix.test.js) | да (тест: crates/client/shamir-client-ts/src/__tests__/connection/session/e2e-plain-ipc.test.ts) | невозможно |
 | 6e | reconnect × IPC | да (тест: crates/devtools/shamir-e2e/tests/smoke_local.rs) | да (тест: tests/e2e/tests/21-connection-matrix.test.js) | да (тест: crates/client/shamir-client-ts/src/__tests__/connection/session/e2e-plain-ipc.test.ts) | невозможно |
+| Q1 | сессия × QUIC (`tls_exporter`) | да (тест: crates/devtools/shamir-e2e/tests/matrix/session/quic/session.rs) | нет | невозможно: в Node нет WebTransport | невозможно: нет exporter |
+| Q2 | вход по ключу × QUIC (`tls_exporter`) | да (тест: crates/devtools/shamir-e2e/tests/matrix/session/quic/session.rs) | нет | невозможно: в Node нет WebTransport | невозможно: нет exporter |
+| Q3 | reconnect × QUIC (`tls_exporter`) | да (тест: crates/devtools/shamir-e2e/tests/matrix/session/quic/resume.rs) | нет | невозможно: в Node нет WebTransport | невозможно: нет exporter |
+| Q4 | сессия × QUIC / WebTransport, браузерный профиль | нет | нет | невозможно: в Node нет WebTransport | да (без e2e) |
+| Q5 | вход по ключу × QUIC / WebTransport, браузерный профиль | нет | нет | невозможно: в Node нет WebTransport | да (без e2e) |
+| Q6 | reconnect × QUIC / WebTransport, браузерный профиль | нет | нет | невозможно: в Node нет WebTransport | да (без e2e) |
+
+Из Node по QUIC: пакет `shamir-client` (napi) с `quic`; опция в нём ещё не добавлена. Браузерный профиль (Q4–Q6) сервер пока не обслуживает: клетки станут рабочими вместе с ним.
 
 Строки 7–10 (токен × REST, токен × WS native, токен × WS браузерный, вход по паролю → токен) удалены вместе с API-токенами.
 

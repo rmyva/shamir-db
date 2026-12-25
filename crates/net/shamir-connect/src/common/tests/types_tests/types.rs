@@ -8,6 +8,7 @@ fn transport_kind_round_trip_known_values() {
         TransportKind::Tcp,
         TransportKind::WebSocket,
         TransportKind::Unix,
+        TransportKind::Quic,
     ] {
         let byte = kind.as_u8();
         let parsed = TransportKind::from_u8(byte).unwrap();
@@ -17,7 +18,7 @@ fn transport_kind_round_trip_known_values() {
 
 #[test]
 fn transport_kind_rejects_unknown_values() {
-    for byte in [0x00u8, 0x04, 0x10, 0xff] {
+    for byte in [0x00u8, 0x05, 0x10, 0xff] {
         assert!(
             TransportKind::from_u8(byte).is_err(),
             "byte 0x{:02x} should reject",

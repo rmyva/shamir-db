@@ -170,9 +170,13 @@ pub enum ClientError {
     #[error("connection closed ({0})")]
     ConnectionClosed(CloseCause, LostOutcome),
 
-    /// The TCP connection to the server did not complete within the
-    /// configured `ConnectOptions::connect_timeout` budget.
-    #[error("connect timed out after {0:?}")]
+    /// The connection to the server (TCP, IPC or the QUIC handshake) did not
+    /// complete within the configured `ConnectOptions::connect_timeout`
+    /// budget.
+    #[error(
+        "connect timed out after {0:?}: no answer from the server \
+         (over QUIC, check that its UDP port is reachable)"
+    )]
     ConnectTimeout(std::time::Duration),
 
     /// A request was sent but no response arrived within the configured

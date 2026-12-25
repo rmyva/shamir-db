@@ -104,7 +104,7 @@ impl Client {
         on_heap(|| Self::scram_and_assemble(dialed, opts, username, phase.as_ref(), None)).await
     }
 
-    async fn scram_and_assemble<R>(
+    pub(super) async fn scram_and_assemble<R>(
         mut dialed: Dialed<R>,
         opts: ConnectOptions,
         username: NormalizedUsername,

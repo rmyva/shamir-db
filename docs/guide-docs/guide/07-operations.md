@@ -232,7 +232,7 @@ identity запрещает даже первый контакт; отключе
 
 ## Session-only authentication
 
-Authentication is session-only: SCRAM-PIN v2 over TCP/TCP+TLS, native WSS, local IPC and the browser WSS profile `/shamir/v1/browser` (a `kind: ws` listener). Obsolete token, `kind: http` listener and `admin_ui` configuration is rejected at startup; old persisted `api_tokens` keyspaces and `server_meta.token_key` rows are ignored silently.
+Authentication is session-only: SCRAM-PIN v2 over TCP/TCP+TLS, native WSS, local IPC, QUIC (`kind: quic`) and the browser WSS profile `/shamir/v1/browser` (a `kind: ws` listener). Obsolete token, `kind: http` listener and `admin_ui` configuration is rejected at startup; old persisted `api_tokens` keyspaces and `server_meta.token_key` rows are ignored silently.
 
 The optional HTTPS REST listener serves stateless requests of a session that is already logged in. It is off by default:
 
@@ -395,6 +395,29 @@ Production-конфиг — `deploy/server.example.ktav` (все поля с
 объём RAM. Не копируй фрагменты отсюда: разбор и валидация этих файлов
 закреплены тестами (`reference_example_parses_and_validates` и соседние).
 
+### QUIC
+
+Слушатель QUIC работает поверх UDP, с теми же сертификатом и ключом, что и TCP. Порт может совпадать по номеру с TCP-слушателем:
+
+```
+listeners: [
+    {
+        kind: quic
+        addr: 0.0.0.0:7331
+        profile: tls_exporter
+    }
+]
+```
+
+- Откройте в firewall именно **UDP**-порт: правило для TCP 7331 его не открывает.
+- Docker: публикуйте с суффиксом, `-p 7331:7331/udp` (вместе с `-p 7331:7331`, если слушаете и TCP).
+- Если UDP по пути заблокирован, клиент получает таймаут соединения; перехода на TCP сам он не делает.
+- Миграция адреса выключена: смена адреса клиента (например, перепривязка NAT) обрывает соединение, дальше — reconnect.
+- `profile: plain` и `tls_no_export` для `kind: quic` отклоняются при старте.
+- Оболочка: `transport: quic` в профиле.
+
+Подробности: [TRANSPORT_QUIC.md](../client-server-protocol-spec/TRANSPORT_QUIC.md).
+
 ### Секции конфига
 
 | Секция | Назначение |
@@ -403,7 +426,7 @@ Production-конфиг — `deploy/server.example.ktav` (все поля с
 | `logging` | Уровень логирования, slow-query threshold, файл |
 | `kdf_defaults` | Параметры Argon2id (memory, time, parallelism) |
 | `argon2_concurrent_max` | Лимит одновременно работающих серверных Argon2id KDF при создании пользователей. Обычный вход (проверка proof) не берёт permit вообще: серверный password KDF при нём не запускается; обычная смена пароля тоже. Исключение — первый вход по bootstrap-токену: он запускает ротацию credential, и она идёт вне гейта. Допускается не более `2 ×` этого значения задач (работающих и ожидающих; при максимальной capacity `1024` это `2 048`), остальные отклоняются сразу. Пул блокирующих потоков общий и по умолчанию равен 512, поэтому при значении выше 256 один backlog гейта больше пула и может оттеснить несвязанную блокирующую работу (WAL sync, HTTP-lookup verifier/snapshot). Отдельного пула нет. |
-| `listeners[]` | Сетевые endpoints (TCP / WebSocket, TLS-профили) |
+| `listeners[]` | Сетевые endpoints (TCP / WebSocket / QUIC, TLS-профили) |
 | `tls` | Пути к сертификату и ключу |
 | `security` | Таймауты, лимиты соединений, query limits |
 | `read_cache` | `max_bytes` — общий предел памяти всех кешей чтения (по умолчанию 536870912, `0` выключает); настройки буфера таблицы действуют под ним |

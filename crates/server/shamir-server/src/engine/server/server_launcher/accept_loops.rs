@@ -1,11 +1,14 @@
 //! Per-transport accept loops for the launched server: TCP+TLS, plain TCP,
-//! local IPC, native WSS and browser WSS. Each loop reserves connection
+//! local IPC, QUIC, native WSS and browser WSS. Each loop reserves connection
 //! slots (global + per-IP) before any expensive handshake work and runs
 //! every connection task under `run_until_cancelled`.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use shamir_transport_ipc::IpcListener;
+use shamir_transport_quic::{QuicConnection, QuicIncoming, QuicListener};
 use shamir_transport_tcp::tls::extract_tls_exporter;
 use shamir_transport_ws::browser::BrowserOriginPolicy;
 use shamir_transport_ws::server::{accept_browser_ws_with_origin, accept_native_ws};
@@ -264,6 +267,131 @@ pub(super) async fn accept_loop_ipc(
                 }));
             }
         }
+    }
+}
+
+/// How long a stopping QUIC listener waits for its closes to be sent.
+const QUIC_CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// QUIC accept loop — `binding_mode = TlsExporter`. Slots are reserved before
+/// the handshake, as on TCP; the listener answers Retry under load.
+pub(super) async fn accept_loop_quic(
+    listener: QuicListener,
+    ctx: Arc<ConnectionContext>,
+    shutdown: tokio_util::sync::CancellationToken,
+    limiter: ConnLimiter,
+    per_ip: PerIpLimiter,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                tracing::debug!("accept_loop_quic: shutdown cancelled, exiting");
+                break;
+            }
+            incoming = listener.accept() => {
+                let Some(incoming) = incoming else {
+                    tracing::warn!("quic endpoint closed, accept loop exits");
+                    break;
+                };
+                let peer_addr = incoming.remote_address();
+                let guard = match limiter.try_acquire() {
+                    Some(g) => g,
+                    None => {
+                        tracing::debug!(
+                            ?peer_addr,
+                            active = limiter.active(),
+                            cap = limiter.cap(),
+                            "max_active_connections reached (quic), refusing",
+                        );
+                        incoming.refuse();
+                        continue;
+                    }
+                };
+                let per_ip_guard = match per_ip.try_acquire(peer_addr.ip()) {
+                    Some(g) => g,
+                    None => {
+                        tracing::debug!(
+                            ip = %peer_addr.ip(),
+                            active = per_ip.active(peer_addr.ip()),
+                            cap = per_ip.cap(),
+                            "max_active_connections_per_ip reached (quic), refusing",
+                        );
+                        incoming.refuse();
+                        continue;
+                    }
+                };
+                let ctx = ctx.clone();
+                let shutdown = shutdown.clone();
+                let tasks = ctx.tasks.clone();
+                tasks.spawn(async move {
+                    let _guard = guard;
+                    let _per_ip_guard = per_ip_guard;
+                    serve_quic(ctx, incoming, shutdown).await;
+                });
+            }
+        }
+    }
+    listener.drain(QUIC_CLOSE_GRACE).await;
+}
+
+/// One QUIC connection: handshake, the client's stream, the protocol. A server
+/// shutdown closes the connection with its code.
+async fn serve_quic(
+    ctx: Arc<ConnectionContext>,
+    incoming: QuicIncoming,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let peer_addr = incoming.remote_address();
+    let handshake = tokio::time::timeout(ctx.auth_init_timeout, incoming.handshake());
+    let connection = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return,
+        result = handshake => match result {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(e)) => {
+                tracing::debug!(?peer_addr, %e, "quic handshake failed");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!(
+                    ?peer_addr,
+                    timeout = ?ctx.auth_init_timeout,
+                    "quic handshake timed out",
+                );
+                return;
+            }
+        }
+    };
+    let served = serve_quic_stream(ctx, peer_addr, &connection);
+    tokio::pin!(served);
+    tokio::select! {
+        biased;
+        // Close before `served` is dropped, so the peer gets this code.
+        _ = shutdown.cancelled() => connection.close_for_shutdown(),
+        _ = &mut served => {}
+    }
+}
+
+async fn serve_quic_stream(
+    ctx: Arc<ConnectionContext>,
+    peer_addr: SocketAddr,
+    connection: &QuicConnection,
+) {
+    let exporter = match connection.exporter() {
+        Ok(exporter) => exporter,
+        Err(e) => {
+            tracing::warn!(?peer_addr, %e, "TLS exporter unavailable; closing connection");
+            return;
+        }
+    };
+    // The stream appears with the client's first bytes.
+    match tokio::time::timeout(ctx.auth_init_timeout, connection.accept_stream()).await {
+        Ok(Ok(stream)) => {
+            handle_connection(ctx, peer_addr, TcpFramer::new(stream), exporter).await;
+        }
+        Ok(Err(e)) => tracing::debug!(?peer_addr, %e, "quic stream not opened"),
+        Err(_) => tracing::debug!(?peer_addr, "quic stream not opened in time"),
     }
 }
 

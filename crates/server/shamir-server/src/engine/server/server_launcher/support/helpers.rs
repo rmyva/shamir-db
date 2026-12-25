@@ -137,6 +137,8 @@ pub(super) enum AcceptPath {
     TcpPlain,
     /// `kind=ws + profile=tls_exporter`: native WSS, binding_mode 0x01.
     WsNative,
+    /// `kind=quic + profile=tls_exporter`: QUIC, binding_mode 0x01.
+    QuicTlsExporter,
     /// `kind=ws + profile=tls_no_export`: browser WSS, binding_mode 0x02
     /// with mandatory Origin allowlist.
     WsBrowser(BrowserOriginPolicy),

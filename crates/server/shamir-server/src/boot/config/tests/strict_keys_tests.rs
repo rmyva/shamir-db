@@ -273,3 +273,22 @@ fn check_refuses_a_half_present_tls_pair() {
         .to_string();
     assert!(message.contains("half-present"), "{message}");
 }
+
+#[test]
+fn a_quic_listener_is_always_encrypted() {
+    let quic = |profile: &str| {
+        let listener = format!(
+            "    {{\n        kind: quic\n        addr: 127.0.0.1:7340\n        profile: {profile}\n    }}"
+        );
+        let config: Config = ktav::from_str(&config_with_listeners(&[listener])).expect("parse");
+        assert_eq!(config.listeners[0].kind, ListenerKind::Quic);
+        config.validate()
+    };
+    quic("tls_exporter").expect("the native profile");
+    let plain = quic("plain").expect_err("no plaintext QUIC").to_string();
+    assert!(plain.contains("always encrypted"), "{plain}");
+    let browser = quic("tls_no_export")
+        .expect_err("the browser profile is not served yet")
+        .to_string();
+    assert!(browser.contains("not implemented"), "{browser}");
+}
