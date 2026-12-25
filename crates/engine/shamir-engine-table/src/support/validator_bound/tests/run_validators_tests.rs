@@ -97,6 +97,28 @@ impl RecordValidator for TrapValidator {
     }
 }
 
+/// The bridge's shape for a validator that got no place in the pool.
+struct BusyValidator;
+
+#[async_trait]
+impl RecordValidator for BusyValidator {
+    async fn validate(
+        &self,
+        _new: Option<&dyn RecordFields>,
+        _old: Option<&dyn RecordFields>,
+        _ctx: &ValidatorCtx<'_>,
+    ) -> Validation {
+        let mut v = Validation::default();
+        let mut fault = shamir_query_types::wire::WireFault::code(WireFaultCode::ServerBusy);
+        fault.repo =
+            Some(shamir_engine_validator::validator::wasm_record_validator::INVOCATION_FAULT_REPO);
+        v.errors
+            .push(shamir_query_types::validator::ValidationError(fault));
+        v.stop = true;
+        v
+    }
+}
+
 // ── Helpers ─────────────────────────────────────────────────────────────
 
 /// Build a minimal `TableManager` with a `ValidatorRegistry` and the
@@ -459,6 +481,44 @@ async fn trap_validator_fails_closed() {
         }
         other => panic!("expected Invocation, got: {other:?}"),
     }
+}
+
+/// A full pool is "busy", not an invalid validator or a rejected record.
+#[tokio::test]
+async fn busy_validator_is_not_reported_as_invalid() {
+    let reg = Arc::new(ValidatorRegistry::new());
+    let id = RecordId::system("val_busy");
+    reg.register(
+        id,
+        "val_busy",
+        Arc::new(BusyValidator) as Arc<dyn RecordValidator>,
+    )
+    .unwrap();
+
+    let bindings = vec![ValidatorBinding {
+        validator_id: id,
+        ops: smallvec![WriteOp::Insert],
+        priority: 1000,
+    }];
+    let tm = build_table_with_validators(bindings, reg).await;
+
+    let result = tm
+        .run_validators_qv(
+            WriteOp::Insert,
+            None,
+            None,
+            &Actor::System,
+            None,
+            super::super::validator_db::ValidatorFkCtx {
+                repo: 0,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ValidatorFailure::Busy { id: busy }) if busy == id),
+        "got: {result:?}"
+    );
 }
 
 /// No registry set (None) → `Ok(())` regardless of bindings.

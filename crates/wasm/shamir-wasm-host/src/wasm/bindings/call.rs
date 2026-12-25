@@ -3,11 +3,11 @@ use super::super::wasm_function::{read_guest_mem, write_bytes_to_guest, HostStat
 use crate::builtin::scalar_call::{
     prepare_scalar, scalar_input_fuel, MAX_SCALAR_ARG_BYTES, MAX_SCALAR_NAME_BYTES,
 };
+use crate::runtime::context::decode_guest_value;
 use crate::runtime::context::{FnBatch, FnCtx};
 use crate::runtime::error::FunctionError;
 use crate::runtime::params::Params;
 use shamir_lang::api::CompileLimits;
-use shamir_types::types::value::QueryValue;
 use std::sync::atomic::Ordering;
 
 // ── Async host import: scalar_call ────────────────────────────────────
@@ -88,7 +88,7 @@ pub(in crate::wasm) fn host_scalar_call(
 /// typed-prefix interpretation is confined to `LegacyPrefixed` in
 /// `shamir-types` and never runs on guest input.
 pub(crate) fn decode_guest_params(bytes: &[u8]) -> Result<Params, wasmtime::Error> {
-    let params_value = QueryValue::from_bytes(bytes)
+    let params_value = decode_guest_value(bytes)
         .map_err(|e| wasmtime::Error::msg(format!("params decode error: {e}")))?;
     Params::from_value(params_value)
         .map_err(|e| wasmtime::Error::msg(format!("params not a map: {e}")))

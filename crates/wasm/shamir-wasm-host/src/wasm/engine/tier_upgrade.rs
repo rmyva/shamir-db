@@ -53,6 +53,10 @@ pub(in crate::wasm) struct FunctionShared {
 }
 
 impl FunctionShared {
+    pub(in crate::wasm) fn engine(&self) -> &Arc<WasmEngine> {
+        &self.engine
+    }
+
     /// Seeds the slot cell with the creation-time slot.
     pub(in crate::wasm) fn new(
         engine: Arc<WasmEngine>,

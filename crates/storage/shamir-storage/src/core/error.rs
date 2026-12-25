@@ -115,6 +115,11 @@ pub enum DbError {
     #[error("Validator invalid: {0}")]
     ValidatorInvalid(String),
 
+    /// No capacity to run a validator right now; the write was not made and
+    /// may be retried. Wire code `server_busy`.
+    #[error("server busy: {0}")]
+    ServerBusy(String),
+
     /// An implicit SET lookup found a committed target row that is absent from
     /// the transaction snapshot. The engine may retry this narrowly-scoped
     /// stale-snapshot upsert race from a fresh implicit transaction.
@@ -334,6 +339,7 @@ impl DbError {
             DbError::DuplicateKey(_) => Some("unique_violation"),
             DbError::VersionConflict(_) => Some("version_conflict"),
             DbError::Conflict(_) => Some("tx_conflict"),
+            DbError::ServerBusy(_) => Some("server_busy"),
             DbError::IndexDrainInProgress(_) => Some("index_drain_in_progress"),
             DbError::ResyncRequired { .. } => Some("resync_required"),
             DbError::SubscriptionCatalogue(_) => Some("subscription_catalogue_invalid"),

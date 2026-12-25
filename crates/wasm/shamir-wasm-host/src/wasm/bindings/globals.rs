@@ -1,6 +1,6 @@
 use super::super::wasm_function::{read_guest_mem, write_value_to_guest, HostState};
+use crate::runtime::context::decode_guest_value;
 use crate::runtime::{FunctionError, GlobalsQuotaError};
-use shamir_types::types::value::QueryValue;
 use std::future::Future;
 
 /// Host implementation of `global_set(key_ptr, key_len, val_ptr, val_len)`.
@@ -57,7 +57,7 @@ pub(in crate::wasm) fn host_global_set(
         )));
     }
 
-    let value = QueryValue::from_bytes(&val_bytes)
+    let value = decode_guest_value(&val_bytes)
         .map_err(|e| wasmtime::Error::msg(format!("global_set: value decode error: {e}")))?;
 
     caller

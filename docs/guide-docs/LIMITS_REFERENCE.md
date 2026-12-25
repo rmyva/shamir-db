@@ -81,3 +81,18 @@ Logical-dump import identities and ACL inventories each have inline `4096` guard
 
 - No total-size cap for ordinary offline backup/restore was established in the reviewed sources; seed limits above apply only to the seed format.
 - Minimum glibc/OS for the Linux release binary is not verified from the workflow; see [operator facts](./guide/operator-facts.md).
+
+## Function calls (WASM)
+
+Fixed values of one engine; there is no server setting for them.
+
+| Limit | Value | When it is exceeded |
+|---|---|---|
+| Root calls running at once | 64 | the call waits within its deadline, then `server_busy` |
+| Nested calls running at once | 32 (free root places are used too) | `server_busy` at once |
+| Validators running at once | 32 | the write waits within the deadline, then `server_busy` |
+| Memory of all live instances | 2 GiB | `server_busy` |
+| Memory of one instance | 64 MiB | the guest's allocation fails |
+| Batch scratchpad (`batch_put`) | 16384 keys, 64 MiB, 1 MiB per value | the call fails |
+| Value handed to the server (result, host imports) | 1,000,000 elements, 256 levels | the call fails |
+| Stack of one call | 4 MiB, of which the guest may use 512 KiB | |

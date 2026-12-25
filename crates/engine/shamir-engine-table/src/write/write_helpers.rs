@@ -47,6 +47,10 @@ pub(super) fn validator_failure_to_db_error(
         ValidatorFailure::Missing { id } => shamir_storage::error::DbError::ValidatorInvalid(
             format!("validator {} not found in registry (fail-closed)", id),
         ),
+        ValidatorFailure::Busy { id } => shamir_storage::error::DbError::ServerBusy(format!(
+            "validator {} could not run, retry the write",
+            id
+        )),
         ValidatorFailure::Invocation { id, reason } => {
             shamir_storage::error::DbError::ValidatorInvalid(format!(
                 "validator {} invocation failed: {}",

@@ -562,6 +562,16 @@ impl TableManager {
             // and only on the invocation codes (Validation / UnknownFieldId).
             if result.stop && result.errors.len() == 1 {
                 let fault = &result.errors[0].0;
+                if fault.repo
+                    == Some(
+                        shamir_engine_validator::validator::wasm_record_validator::INVOCATION_FAULT_REPO,
+                    )
+                    && fault.code == shamir_query_types::wire::WireFaultCode::ServerBusy
+                {
+                    return Err(ValidatorFailure::Busy {
+                        id: binding.validator_id,
+                    });
+                }
                 if fault.path.is_none()
                     && fault.repo
                         == Some(

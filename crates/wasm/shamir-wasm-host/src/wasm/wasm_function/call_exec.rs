@@ -1,4 +1,6 @@
-use crate::runtime::context::{FnBatch, FnCtx};
+use crate::runtime::context::{
+    busy, decode_guest_value, CallClass, FnBatch, FnCtx, InstanceLimits,
+};
 use crate::runtime::contract::ShamirFunction;
 use crate::runtime::error::{FnResult, FunctionError};
 use crate::runtime::params::Params;
@@ -18,99 +20,6 @@ use super::metrics::{resolve, CallMetricsEntry};
 use super::state::HostState;
 #[cfg(test)]
 use crate::wasm::fuel::FuelObserver;
-
-/// Maximum MessagePack nesting depth accepted in a guest result payload.
-/// `QueryValue::from_bytes` descends recursively; without a cap a guest
-/// could return an arbitrarily deep payload and overflow the worker stack.
-/// 256 is far above any legitimate result and matches the scale of
-/// `FnCtx::DEFAULT_DEPTH_LIMIT` for stored-call recursion.
-const MAX_RESULT_NESTING: usize = 256;
-
-/// Maximum container nesting depth of one MessagePack value, or `None` when
-/// the bytes are malformed (the caller lets `from_bytes` report that).
-fn msgpack_max_depth(bytes: &[u8]) -> Option<usize> {
-    let mut stack: Vec<u64> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        while stack.last() == Some(&0) {
-            stack.pop();
-        }
-        let b = bytes[i];
-        i += 1;
-        // (bytes to skip for scalars / length-prefixed payloads, container count)
-        let (skip, count) = match b {
-            0x00..=0x7f | 0xc0 | 0xc2..=0xc3 | 0xe0..=0xff => (0, None),
-            0x80..=0x8f => (0, Some(((b & 0x0f) as u64) * 2)),
-            0x90..=0x9f => (0, Some((b & 0x0f) as u64)),
-            0xa0..=0xbf => ((b & 0x1f) as usize, None),
-            0xc4 | 0xd9 => (read_msgpack_len(bytes, &mut i, 1)? as usize, None),
-            0xc5 | 0xda => (read_msgpack_len(bytes, &mut i, 2)? as usize, None),
-            0xc6 | 0xdb => (read_msgpack_len(bytes, &mut i, 4)? as usize, None),
-            // ext payloads carry one extra byte for the ext type tag.
-            0xc7 => (read_msgpack_len(bytes, &mut i, 1)? as usize + 1, None),
-            0xc8 => (read_msgpack_len(bytes, &mut i, 2)? as usize + 1, None),
-            0xc9 => (read_msgpack_len(bytes, &mut i, 4)? as usize + 1, None),
-            0xca => (4, None),
-            0xcb => (8, None),
-            0xcc => (1, None),
-            0xcd => (2, None),
-            0xce => (4, None),
-            0xcf => (8, None),
-            0xd0 => (1, None),
-            0xd1 => (2, None),
-            0xd2 => (4, None),
-            0xd3 => (8, None),
-            0xd4 => (2, None),
-            0xd5 => (3, None),
-            0xd6 => (5, None),
-            0xd7 => (9, None),
-            0xd8 => (17, None),
-            0xdc => (0, Some(read_msgpack_len(bytes, &mut i, 2)?)),
-            0xdd => (0, Some(read_msgpack_len(bytes, &mut i, 4)?)),
-            0xde => (0, Some(read_msgpack_len(bytes, &mut i, 2)? * 2)),
-            0xdf => (0, Some(read_msgpack_len(bytes, &mut i, 4)? * 2)),
-            0xc1 => return None,
-        };
-        match count {
-            Some(c) => {
-                // The container element itself is consumed by its parent;
-                // its own count is then consumed by its children.
-                if let Some(top) = stack.last_mut() {
-                    *top -= 1;
-                }
-                stack.push(c);
-                if stack.len() > MAX_RESULT_NESTING {
-                    return Some(stack.len());
-                }
-            }
-            None => {
-                let end = i.checked_add(skip)?;
-                if end > bytes.len() {
-                    return None;
-                }
-                i = end;
-                if let Some(top) = stack.last_mut() {
-                    *top -= 1;
-                }
-            }
-        }
-    }
-    Some(stack.len())
-}
-
-/// Reads a big-endian `width`-byte length field at `*i`, advancing it.
-fn read_msgpack_len(bytes: &[u8], i: &mut usize, width: usize) -> Option<u64> {
-    let end = *i + width;
-    if end > bytes.len() {
-        return None;
-    }
-    let mut value = 0_u64;
-    for &byte in &bytes[*i..end] {
-        value = (value << 8) | u64::from(byte);
-    }
-    *i = end;
-    Some(value)
-}
 
 /// Make a CPU-bound guest hand the worker back at every epoch tick and trap
 /// it once `deadline` is spent: fuel alone neither yields nor bounds time.
@@ -205,10 +114,25 @@ impl ShamirFunction for WasmFunction {
         // pure-CPU guest is bounded by the per-Store epoch deadline below, and the whole request — across all
         // nested `ctx.call` invocations — is additionally bounded by a
         // top-level wall-clock `timeout` (see the depth-0 call site).
-        let deadline = limits.wall_clock_deadline;
-        let limiter = StoreLimitsBuilder::new()
-            .memory_size(limits.max_memory_bytes)
-            .build();
+        // A place in the pool before an instance; the wait comes out of the
+        // call's own deadline. Declared before the Store: released after it.
+        let gate = Arc::clone(self.shared.engine().call_gate());
+        let class = if ctx.is_validator() {
+            CallClass::Validator
+        } else if depth == 0 {
+            CallClass::Root
+        } else {
+            CallClass::Nested
+        };
+        let queued = Instant::now();
+        let _place = gate.admit(class, limits.wall_clock_deadline).await?;
+        let deadline = limits.wall_clock_deadline.saturating_sub(queued.elapsed());
+        let limiter = InstanceLimits::new(
+            StoreLimitsBuilder::new()
+                .memory_size(limits.max_memory_bytes)
+                .build(),
+            Some(gate),
+        );
         let state = HostState {
             limits: limiter,
             batch: batch_ctx,
@@ -279,7 +203,13 @@ impl ShamirFunction for WasmFunction {
                     .instance_pre
                     .instantiate_async(&mut *store)
                     .await
-                    .map_err(|e| map_wasm_error(e, "instantiation failed"))?;
+                    .map_err(|e| {
+                        if store.data().limits.budget_refused {
+                            busy("the memory budget of instances is spent")
+                        } else {
+                            map_wasm_error(e, "instantiation failed")
+                        }
+                    })?;
 
                 let memory = instance
                     .get_memory(&mut *store, "memory")
@@ -334,7 +264,7 @@ impl ShamirFunction for WasmFunction {
                         Err(_) => {
                             return Err(FunctionError::Compute(format!(
                                 "wasm request exceeded wall-clock deadline ({}s)",
-                                deadline.as_secs_f64()
+                                limits.wall_clock_deadline.as_secs_f64()
                             )));
                         }
                     }
@@ -358,16 +288,13 @@ impl ShamirFunction for WasmFunction {
                 Ok(out)
             }
             .await;
-            let out = raw?;
-            if let Some(depth) = msgpack_max_depth(&out) {
-                if depth > MAX_RESULT_NESTING {
-                    return Err(FunctionError::Compute(format!(
-                        "result decode error: nesting depth {depth} exceeds \
-                         the limit {MAX_RESULT_NESTING}"
-                    )));
-                }
+            // A guest usually traps on a refused `memory.grow`: that is the
+            // server being busy, not the guest being wrong.
+            if raw.is_err() && accounted.store().data().limits.budget_refused {
+                return Err(busy("the memory budget of instances is spent"));
             }
-            QueryValue::from_bytes(&out)
+            let out = raw?;
+            decode_guest_value(&out)
                 .map_err(|e| FunctionError::Compute(format!("result decode error: {e}")))
             // `accounted` drops here on every path (success, `?`, or future
             // cancellation) and settles (refunds unused fuel) exactly once.
@@ -479,6 +406,7 @@ pub(in crate::wasm) fn map_wasm_error(e: wasmtime::Error, context: &str) -> Func
             FunctionError::FuelExhausted => FunctionError::FuelExhausted,
             FunctionError::AggregateFuelExhausted => FunctionError::AggregateFuelExhausted,
             FunctionError::Interrupted => FunctionError::Interrupted,
+            FunctionError::Busy(m) => FunctionError::Busy(m.clone()),
             // A gateway refusal keeps BOTH its server-minted code and (with
             // the historical `trap:` prefix the raw host-import error used to
             // get) its rendered message, so a nested stored call's refusal
