@@ -1,11 +1,12 @@
 use shamir_query_types::batch::{BatchError, VisibilityState, VisibilityWait};
 
-use crate::access::{Action, Actor, ResourcePath};
+use crate::access::Actor;
 
 use crate::shamir_db::ShamirDb;
 
 impl ShamirDb {
-    /// Read-only reconciliation with explicit repository READ authorization.
+    /// Read-only reconciliation, open to whoever may read the dictionary of the
+    /// repository: a user of one table waits for their own write.
     /// cancel-safe: yes - authorization and lookup are read-only; observation
     /// owns only the gate's temporary waiter, never a transaction or snapshot.
     pub async fn wait_for_visibility(
@@ -16,16 +17,9 @@ impl ShamirDb {
         version: u64,
         wait: VisibilityWait,
     ) -> Result<VisibilityState, BatchError> {
-        self.authorize_access(
-            &actor,
-            &ResourcePath::Store {
-                db: db.into(),
-                store: repo.into(),
-            },
-            Action::Read,
-        )
-        .await
-        .map_err(|e| BatchError::query_coded("", "access_denied", e.to_string()))?;
+        self.authorize_dictionary_read(&actor, db, repo)
+            .await
+            .map_err(|e| BatchError::query_coded("", "access_denied", e.to_string()))?;
         let database = self
             .get_db(db)
             .ok_or_else(|| BatchError::query_coded("", "unknown_db", "database not found"))?;

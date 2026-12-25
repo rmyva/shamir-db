@@ -68,7 +68,9 @@ pub(crate) fn build_like_regex(pattern: &str, case_insensitive: bool) -> Result<
         }
     }
     regex_str.push('$');
+    // As in SQL, `%` and `_` match a line break too.
     RegexBuilder::new(&regex_str)
+        .dot_matches_new_line(true)
         .size_limit(10 * 1024 * 1024)
         .build()
         .map_err(|e| format!("invalid LIKE/ILIKE pattern: {e}"))

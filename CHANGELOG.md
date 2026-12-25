@@ -16,6 +16,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Multi-line text in `like`, and waiting for one's own write
+- Fixed: `%` and `_` of `like` and `ilike` did not match a line break, so rows
+  with multi-line text were silently missing from reads and left out of updates
+  and deletes. They now match it, as in SQL. A condition under `not` matches
+  correspondingly fewer rows. `regex` is unchanged.
+- Fixed: `WaitForVisibility` was refused to a user who has rights on a table but
+  not `r` on its repository. It now needs `r` on the repository, or `r` or `w`
+  on one of its tables.
+
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
   or of an older format) came back empty after a restart, or with only the
