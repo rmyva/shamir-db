@@ -123,8 +123,10 @@ export interface ConnectOptions {
   transport?: SessionTransport;
   /**
    * TLS options. `ca`: PEM CA certificate(s) trusted for the server
-   * certificate, used by 'tcp' and 'ws-native' only (setting it with the
-   * browser-profile or the 'tcp-plain' transport throws). Trust = `rejectUnauthorized`
+   * certificate, used by 'tcp', 'ws-native' and, in Node, 'ws-browser' (a
+   * browser and 'tcp-plain' refuse it). In Node on 'ws-browser',
+   * `rejectUnauthorized: false` is refused unless the host is loopback.
+   * Trust = `rejectUnauthorized`
    * (default true) plus `ca`; on top of that, every session handshake
    * verifies the server's Ed25519 `identity_sig` and the optional
    * `trustedPin` above — a mismatch throws `ServerIdentityChangedError`.

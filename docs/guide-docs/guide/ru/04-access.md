@@ -56,11 +56,17 @@ const alice = await connect({
   port: 7331,
   username: 'alice',
   password: 'alice-password',
-  tls: { rejectUnauthorized: false },
+  tls: { ca: serverCa }, // ваш CA; для публичного сертификата не нужно
   origin: 'https://127.0.0.1',
   trustedPin: serverPin, // SHA256 ключа сервера, полученный из доверенного источника
 });
 ```
+
+Для своего центра сертификации передайте его сертификат (PEM) в `tls.ca`; для
+публично доверенного сертификата `tls` не нужен. В Node на транспорте по
+умолчанию (`ws-browser`) `rejectUnauthorized: false` принимается только для
+loopback-адресов; `transport: 'tcp'` и `'ws-native'` привязывают сессию к
+TLS-каналу.
 
 ### Роли
 

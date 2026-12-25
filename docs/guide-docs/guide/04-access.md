@@ -56,11 +56,16 @@ const alice = await connect({
   port: 7331,
   username: 'alice',
   password: 'alice-password',
-  tls: { rejectUnauthorized: false },
+  tls: { ca: serverCa }, // your CA; omit for a public certificate
   origin: 'https://127.0.0.1',
   trustedPin: serverPin, // SHA256 of the server key, obtained from a trusted source
 });
 ```
+
+With a private CA pass its certificate (PEM) in `tls.ca`; for a publicly trusted
+certificate leave `tls` out. In Node, `rejectUnauthorized: false` on the default
+transport (`ws-browser`) is accepted for loopback hosts only; `transport: 'tcp'`
+and `'ws-native'` bind the session to the TLS channel.
 
 ### Roles
 

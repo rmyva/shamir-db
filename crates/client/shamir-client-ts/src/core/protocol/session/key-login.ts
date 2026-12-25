@@ -162,7 +162,7 @@ export async function openKeyLoginSession(
       );
     }
     // The server is verified; the grant carries the dictionaries.
-    raiseFrameLimit(link.socket);
+    raiseFrameLimit(framer, link.socket);
     const proofs = await signKeyLoginProofs(platform, verified, hello, options.credentialKey, sessionKey);
     framer.send(encodeKeyLoginProofsFrame({ challengeId: challengeFrame.challenge.challengeId, proofs }));
     const grantFrame = decodeKeyLoginGrantFrame(await framer.recvLoginReply('after the proof'));

@@ -227,6 +227,12 @@ export class CleanReceiveCloseError extends Error {
 
 export const MAX_FRAME_SIZE_DEFAULT = 16 * 1024 * 1024;
 
+/** Bytes of unread frames held before and after the server is verified. */
+const PRE_AUTH_QUEUE_BYTES = 64 * 1024;
+const QUEUE_BYTES = 4 * MAX_FRAME_SIZE_DEFAULT;
+/** Charged per queued frame, so that empty frames count too. */
+const QUEUED_FRAME_COST = 64;
+
 /**
  * A promise-based duplex over a `Socket` that speaks the
  * `[u32_be length][payload]` framing. Inbound frames are queued so a
@@ -242,15 +248,22 @@ export class WsFramer {
   private closed = false;
   private closeErr: Error | null = null;
   private sawPartialFrame = false;
+  private queuedBytes = 0;
+  private queueLimit = PRE_AUTH_QUEUE_BYTES;
 
   constructor(socket: Socket) {
     this.socket = socket;
 
     socket.onMessage((data: Uint8Array) => {
+      if (this.closed) return;
       try {
         this.onBinary(data);
       } catch (e) {
+        // The peer broke the framing: drop what it sent and hang up.
+        this.inbox.length = 0;
+        this.queuedBytes = 0;
         this.fail(e instanceof Error ? e : new Error(String(e)));
+        void this.socket.close().catch(() => undefined);
       }
     });
 
@@ -274,6 +287,12 @@ export class WsFramer {
         `length prefix mismatch: declared=${declared} actual=${body.length}`,
       );
     }
+    if (body.length > MAX_FRAME_SIZE_DEFAULT) {
+      throw new Error(`frame too large: ${body.length} bytes`);
+    }
+    if (!this.waiters.length && this.queuedBytes + body.length + QUEUED_FRAME_COST > this.queueLimit) {
+      throw new Error(`too many unread frames: over ${this.queueLimit} bytes`);
+    }
     // Copy out of the shared buffer so later messages cannot alias it.
     const frame = body.slice();
     const waiter = this.waiters.shift();
@@ -281,6 +300,7 @@ export class WsFramer {
       waiter.resolve(frame);
     } else {
       this.inbox.push(frame);
+      this.queuedBytes += frame.length + QUEUED_FRAME_COST;
     }
   }
 
@@ -291,6 +311,11 @@ export class WsFramer {
     while (this.waiters.length > 0) {
       this.waiters.shift()!.reject(err);
     }
+  }
+
+  /** The server is verified: allow the larger queue of an open session. */
+  markAuthenticated(): void {
+    this.queueLimit = QUEUE_BYTES;
   }
 
   /** The next login reply; a clean close there is the server refusing it. */
@@ -326,7 +351,10 @@ export class WsFramer {
   /** Receive the next inbound frame payload (length prefix stripped). */
   recv(): Promise<Uint8Array> {
     const queued = this.inbox.shift();
-    if (queued) return Promise.resolve(queued);
+    if (queued) {
+      this.queuedBytes -= queued.length + QUEUED_FRAME_COST;
+      return Promise.resolve(queued);
+    }
     if (this.closed) {
       return Promise.reject(this.closeErr ?? new Error('connection closed'));
     }
