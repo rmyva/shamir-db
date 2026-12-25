@@ -16,9 +16,14 @@
 //! test binaries need no fixture crate at runtime; the lineage test below
 //! keeps the mirror in check.
 
+use crate::adapter::{SearchOpts, VectorAdapter};
+use crate::hnsw_adapter::{HnswAdapter, HnswConfig};
 use crate::quant_meta::QuantMeta;
 use crate::sq8::Sq8Quantizer;
 use shamir_bench_utils::vector_data::{Lcg as BenchLcg, LCG_INC, LCG_MULT};
+use shamir_index_core::kind::{VectorMetric, VectorQuantization};
+use shamir_types::types::record_id::RecordId;
+use std::sync::atomic::Ordering;
 
 /// `from_quantizer` ↔ `to_quantizer` round-trips the params exactly.
 #[test]
@@ -575,4 +580,42 @@ fn rv_bench_utils_a7605ff1_lcg_lineage_matches_bench_utils() {
             );
         }
     }
+}
+
+// Old code: `s * s` overflowed, the fit "succeeded" and every distance was 0.
+#[test]
+fn try_fit_refuses_a_range_that_overflows() {
+    let training = vec![vec![0.0f32, 1.0], vec![1e30, 2.0]];
+    assert!(Sq8Quantizer::try_fit(&training, 2).is_none());
+    assert!(Sq8Quantizer::try_fit(&[vec![0.0, 1.0]], 2).is_some());
+}
+
+// Old code: the adapter switched to a u8 graph whose distances were all NaN.
+#[tokio::test]
+async fn adapter_with_an_outlier_stays_on_f32() {
+    let adapter = HnswAdapter::new_with_quantization(
+        2,
+        VectorMetric::L2,
+        HnswConfig::default(),
+        Some(VectorQuantization::Sq8),
+    );
+    let mut items: Vec<(RecordId, Vec<f32>)> = (1..=300u16)
+        .map(|n| {
+            let mut id = [0u8; 16];
+            id[..2].copy_from_slice(&n.to_be_bytes());
+            (RecordId(id), vec![f32::from(n), 1.0])
+        })
+        .collect();
+    items.push((RecordId([0xff; 16]), vec![1e30, 1.0]));
+    adapter.upsert_batch(&items).await.unwrap();
+    while adapter.state.fit_in_flight.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+    assert!(!adapter.is_quantized());
+    assert!((0..=items.len()).all(|i| !adapter.test_vectors_u8_contains(i)));
+    let hits = adapter
+        .search(&[1.0, 1.0], 1, SearchOpts::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(hits[0].0, items[0].0);
 }

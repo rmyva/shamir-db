@@ -305,16 +305,11 @@ impl TableManager {
         }
     }
 
-    /// gap#1 (update branch): stage a vector DELETE for every vector backend
-    /// whose embedding field the update REMOVES — `old` carried a vector at
-    /// the backend's field path, `new` does not. Mirrors the non-tx
-    /// `plan_update`'s `else`-branch tombstone (which the tx path otherwise
-    /// loses): without this, a tx UPDATE that drops the embedding field
-    /// leaves the old vector live in the graph (a ghost that also survives
-    /// restart, since no `DeltaOp::Delete` is appended). A backend where
-    /// `new` still carries a vector contributes nothing here — the staged
-    /// insert (`stage_vectors`) replaces it at promote time.
-    pub(crate) async fn stage_vector_deletes_on_update<Old, New>(
+    /// The update side of `stage_vectors`: stage only what changed. A new
+    /// or different vector is staged; a removed one is staged as a delete
+    /// (gap#1: it would otherwise stay live in the graph); an equal one
+    /// leaves the graph and the delta log alone.
+    pub(crate) async fn stage_vectors_on_update<Old, New>(
         &self,
         rid: RecordId,
         old: &Old,
@@ -326,10 +321,13 @@ impl TableManager {
     {
         let token = self.table_token();
         for backend in self.index2_registry.all_backends().await {
-            if backend.staged_vector(rid, old).await.is_some()
-                && backend.staged_vector(rid, new).await.is_none()
-            {
-                tx.stage_vector_delete(token, rid);
+            let before = backend.staged_vector(rid, old).await;
+            match backend.staged_vector(rid, new).await {
+                Some(after) if before.as_ref() != Some(&after) => {
+                    tx.stage_vector(token, rid, after)
+                }
+                None if before.is_some() => tx.stage_vector_delete(token, rid),
+                _ => {}
             }
         }
     }

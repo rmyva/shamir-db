@@ -241,17 +241,25 @@ impl HnswAdapter {
         // moves cleanly into the closure; we get back an `Arc<Sq8Quantizer>`.
         // This same path serves the compaction (VR-6) re-fit, which reuses
         // `try_fit_and_rebuild` verbatim, so both fit sites are covered.
-        let quantizer_arc =
-            match tokio::task::spawn_blocking(move || Arc::new(Sq8Quantizer::fit(&training, dim)))
-                .await
-            {
-                Ok(q) => q,
-                Err(e) => {
-                    return Err(VectorError::Internal(format!(
-                        "Sq8Quantizer::fit spawn_blocking join error: {e}"
-                    )))
-                }
-            };
+        let quantizer_arc = match tokio::task::spawn_blocking(move || {
+            Sq8Quantizer::try_fit(&training, dim)
+        })
+        .await
+        {
+            Ok(Some(q)) => Arc::new(q),
+            Ok(None) => {
+                // The index stays on f32; the next write does not retry.
+                self.state.fit_refused.store(true, Ordering::Release);
+                return Err(VectorError::Internal(
+                    "SQ8 refused: the value range overflows f32".into(),
+                ));
+            }
+            Err(e) => {
+                return Err(VectorError::Internal(format!(
+                    "Sq8Quantizer::fit spawn_blocking join error: {e}"
+                )))
+            }
+        };
         let dist = ShamirDistU8::new(Arc::clone(&quantizer_arc), metric);
 
         // Quantize the snapshot and CLAIM each internal into vectors_u8.
@@ -329,9 +337,11 @@ impl HnswAdapter {
             match result {
                 Ok(h) => (h, Ok(())),
                 Err(e) => {
+                    // Nothing is published yet: drop the claimed codes.
+                    self.state.vectors_u8.clear_sync();
                     return Err(VectorError::Internal(format!(
                         "fit spawn_blocking join error: {e}"
-                    )))
+                    )));
                 }
             }
         };

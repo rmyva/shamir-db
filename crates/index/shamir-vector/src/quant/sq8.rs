@@ -81,6 +81,16 @@ impl Sq8Quantizer {
     /// Panics if `vectors` is empty, if `dim == 0`, or if any training
     /// vector's length disagrees with `dim`.
     pub fn fit(vectors: &[Vec<f32>], dim: usize) -> Self {
+        Self::try_fit(vectors, dim).expect("Sq8Quantizer::fit: the value range overflows f32")
+    }
+
+    /// [`Self::fit`], but `None` when scales, their squares or the sums the
+    /// distance kernels take over them overflow `f32`.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::fit`] on an empty set, `dim == 0` or a wrong length.
+    pub fn try_fit(vectors: &[Vec<f32>], dim: usize) -> Option<Self> {
         assert!(!vectors.is_empty(), "Sq8Quantizer::fit: empty training set");
         assert!(dim > 0, "Sq8Quantizer::fit: dim must be > 0");
         for v in vectors {
@@ -122,14 +132,26 @@ impl Sq8Quantizer {
             min_sq_sum += mins[i] * mins[i];
         }
 
-        Self {
+        // Largest values the bilinear and squared sums can reach.
+        let code_sum: f32 = scales_sq.iter().map(|s| s * 255.0 * 255.0).sum();
+        let value_sum: f32 = mins
+            .iter()
+            .zip(&maxs)
+            .map(|(lo, hi)| lo.abs().max(hi.abs()).powi(2))
+            .sum();
+        let finite = [code_sum, value_sum, min_sq_sum]
+            .iter()
+            .chain(&scales)
+            .chain(&min_scale)
+            .all(|x| x.is_finite());
+        finite.then_some(Self {
             mins,
             scales,
             scales_sq,
             min_scale,
             min_sq_sum,
             dim,
-        }
+        })
     }
 
     /// Quantize an f32 vector to u8 codes.

@@ -59,6 +59,8 @@ pub(crate) struct HnswState {
     /// Release-published only after graph, codes, and quantizer are available.
     pub(super) is_fitted: AtomicBool,
     pub(crate) fit_in_flight: Arc<AtomicBool>,
+    /// The training set overflowed SQ8: no further fit is scheduled.
+    pub(super) fit_refused: AtomicBool,
     pub(super) migrated_pre_flip: AtomicUsize,
     pub(super) next_id_at_flip: AtomicUsize,
     #[cfg(test)]
@@ -144,6 +146,7 @@ impl HnswAdapter {
                 quantizer: std::sync::OnceLock::new(),
                 is_fitted: AtomicBool::new(false),
                 fit_in_flight: Arc::new(AtomicBool::new(false)),
+                fit_refused: AtomicBool::new(false),
                 migrated_pre_flip: AtomicUsize::new(0),
                 next_id_at_flip: AtomicUsize::new(usize::MAX),
                 #[cfg(test)]
@@ -313,6 +316,7 @@ impl HnswAdapter {
                 quantizer: std::sync::OnceLock::new(),
                 is_fitted: AtomicBool::new(false),
                 fit_in_flight: Arc::new(AtomicBool::new(false)),
+                fit_refused: AtomicBool::new(false),
                 migrated_pre_flip: AtomicUsize::new(0),
                 next_id_at_flip: AtomicUsize::new(usize::MAX),
                 #[cfg(test)]
@@ -389,6 +393,7 @@ impl HnswAdapter {
                 },
                 is_fitted: AtomicBool::new(true),
                 fit_in_flight: Arc::new(AtomicBool::new(false)),
+                fit_refused: AtomicBool::new(false),
                 migrated_pre_flip: AtomicUsize::new(next_id),
                 next_id_at_flip: AtomicUsize::new(usize::MAX),
                 #[cfg(test)]

@@ -266,7 +266,7 @@ pub(super) async fn rederive_index2_ops_post_stage(
                                         // for a tx (HNSW embeddings route through
                                         // tx.staged_vectors instead), so the posting
                                         // loop above contributes nothing for it.
-                                        // Mirror stage_vector_deletes_on_update +
+                                        // Mirror stage_vectors_on_update +
                                         // stage_vectors from table_manager_tx_ops:
                                         // if old carried a vector and new does not,
                                         // stage a delete; otherwise stage the new.

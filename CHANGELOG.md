@@ -16,6 +16,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Vector indexes and rows they cannot take
+- Fixed: one row with an empty list, a list of another length or a number
+  outside `f32` could leave the vector index failed after a restart, with every
+  similarity query refused. Rows already stored this way are now left out of
+  the index, counted in the log, and the index opens.
+- Breaking: an insert, or an update of the indexed field, with a value that is
+  not a list of exactly `vector_dim` finite numbers is refused. A row without
+  the field, or with null, is accepted as before.
+- Fixed: every update of a row indexed its unchanged vector again.
+- Fixed: with `sq8`, a very large coordinate could make searches return
+  arbitrary rows. Such an index now stays on `f32`.
+
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
   or of an older format) came back empty after a restart, or with only the

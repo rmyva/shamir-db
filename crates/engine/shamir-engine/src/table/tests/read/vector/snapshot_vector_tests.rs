@@ -442,14 +442,9 @@ async fn snapshot_vector_nonfinite_batch_uses_total_order_before_topk() {
             .await
             .unwrap();
         ids.sort_unstable();
-        // Place NaN between infinity and finite candidates in RecordId order.
-        // partial_cmp treating NaN as equal can truncate away the best row.
-        let vectors = [
-            [f32::INFINITY, 0.0],
-            [f32::NAN, 0.0],
-            [1.0, 0.0],
-            [0.0, 1.0],
-        ];
+        // Two finite vectors whose L2 distance overflows stand before the
+        // finite ones in RecordId order: they tie at infinity.
+        let vectors = [[f32::MAX, 0.0], [-f32::MAX, 0.0], [1.0, 0.0], [0.0, 1.0]];
         for (position, (id, vector)) in ids.iter().zip(&vectors).enumerate() {
             table
                 .update_tx(

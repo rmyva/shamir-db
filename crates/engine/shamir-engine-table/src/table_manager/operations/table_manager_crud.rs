@@ -125,7 +125,10 @@ impl TableManager {
         rec: &InnerValue,
     ) -> DbResult<()> {
         for backend in backends {
-            let ops = backend.plan_insert(*rid, rec).await.map_err(Self::io_err)?;
+            let ops = backend
+                .plan_insert_tx(*rid, rec, None)
+                .await
+                .map_err(Self::io_err)?;
             shamir_index::apply_index_ops(&ops, &self.info_store, backend.as_ref())
                 .await
                 .map_err(Self::io_err)?;
@@ -141,7 +144,7 @@ impl TableManager {
     ) -> DbResult<()> {
         for backend in self.index2_registry.all_backends().await {
             let ops = backend
-                .plan_update(*rid, old, new)
+                .plan_update_tx(*rid, old, new, None)
                 .await
                 .map_err(Self::io_err)?;
             shamir_index::apply_index_ops(&ops, &self.info_store, backend.as_ref())

@@ -18,9 +18,10 @@ use shamir_index::vector::vector_backend::VectorBackend;
 use shamir_index::vector::{SearchOpts, VectorAdapter as _};
 
 use shamir_storage::error::{DbError, DbResult};
-use shamir_storage::types::RecordKey;
+use shamir_storage::types::{KvOp, RecordKey};
 use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::InnerValue;
 
 use crate::read::dispatch::paged::numeric_page;
 use crate::read::execution::candidate_set::index2_shortcut_eligible;
@@ -294,6 +295,24 @@ impl TableManager {
 
             if let Some(candidates) = candidate_rids {
                 let n_candidates = candidates.len();
+                // An update that keeps its vector stages none, yet may change
+                // what the residual sees: merge every row the tx has written.
+                let mut written: Vec<(RecordId, Vec<f32>)> = Vec::new();
+                if let Some(staging) = tx.and_then(|t| t.write_set.get(&table_token)) {
+                    for op in staging.iter_ops() {
+                        let KvOp::Set(key, bytes) = op else { continue };
+                        let Some(id) = RecordId::try_from_bytes(&key) else {
+                            continue;
+                        };
+                        let row = InnerValue::from_bytes(&bytes).map_err(|e| {
+                            DbError::Codec(format!("Failed to decode staged record: {e}"))
+                        })?;
+                        if let Some(vector) = backend.staged_vector(id, &row).await {
+                            written.push((id, vector));
+                        }
+                    }
+                }
+                let written = (!written.is_empty()).then_some(written.as_slice());
 
                 // Downcast the vector backend to access HnswAdapter.
                 let vb_opt = backend.as_any().downcast_ref::<VectorBackend>();
@@ -333,7 +352,7 @@ impl TableManager {
                                     &fvq.query,
                                     k,
                                     ranked,
-                                    staged,
+                                    written,
                                     residual_cb.as_ref(),
                                     ctx,
                                     tx,
@@ -368,7 +387,7 @@ impl TableManager {
                                     &fvq.query,
                                     k,
                                     ranked,
-                                    staged,
+                                    written,
                                     residual_cb.as_ref(),
                                     ctx,
                                     tx,
@@ -601,7 +620,7 @@ impl TableManager {
 
         // #427 (VR-5, @sh adversarial-review finding) — an UPDATE-in-tx that
         // changes an ALREADY-committed row's embedding (without removing the
-        // field) does NOT stage a vector delete (`stage_vector_deletes_on_update`
+        // field) does NOT stage a vector delete (`stage_vectors_on_update`
         // only stages a delete when the NEW record has no embedding at all —
         // `table_manager_tx_ops.rs`), so the row's OLD version is still in the
         // committed HNSW graph and can appear in `ranked` via
