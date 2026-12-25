@@ -240,7 +240,7 @@ await client.waitForVisibility('shop', 'main', receipt.commit_version, { mode: '
 
 Отклонённый `txExecute`, успевший что-то накопить, оставляет транзакции только откат: следующие `txExecute` и `txCommit` отвечают `tx_rollback_only` (не повторяемо, действие `rollback_and_restart`) — вызовите `txRollback` и начните заново. `db.tx` откатывает сам.
 
-`tx_id` транзакции — всегда `bigint`, и для малых значений (сравнивайте с `7n`; `JSON.stringify` без своего преобразования на нём падает). `abort_code` — всегда `number`.
+`tx_id` транзакции — всегда `bigint`, и для малых значений (сравнивайте с `7n`; `JSON.stringify` без своего преобразования на нём падает). `abort_code` — всегда `number`. `snapshot_version`, `commit_version` и `commitVersion` пуша подписки — тоже всегда `bigint` (сравнивайте с `9n`, не с `9`), как и `visible_through` и `blocking_version` состояния `pending`. Квитанции внутри сырого `value` под-батча или `forEach` не преобразуются: там те же поля могут быть `number`.
 
 `txCommit` делает одну попытку и разрешается только для закоммиченной транзакции: `aborted` и `indeterminate` — `ShamirDbError` с исходом в `error.transaction`. Если ответа нет (`RequestTimeoutError`, `ConnectionClosedError`), исход неизвестен: повторять вслепую нельзя.
 

@@ -248,7 +248,7 @@ describe('numeric dial bridge: reply projection', () => {
     expect(decodeDbReply(reply, undefined)).toEqual({
       kind: 'visibility_observed',
       version: 7,
-      visibility: { state: 'pending', visible_through: 8, blocking_version: 9, reason: 'timeout' },
+      visibility: { state: 'pending', visible_through: 8n, blocking_version: 9n, reason: 'timeout' },
     });
   });
 
@@ -396,8 +396,8 @@ describe('numeric dial bridge: reply projection', () => {
       materialized: true,
       visibility: {
         state: 'pending',
-        visible_through: 3,
-        blocking_version: 4,
+        visible_through: 3n,
+        blocking_version: 4n,
         reason: 'timeout',
       },
     });

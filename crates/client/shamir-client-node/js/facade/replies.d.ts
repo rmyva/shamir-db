@@ -3,7 +3,8 @@
  *
  * Declared here, not taken from `@shamir/client`: that peer is optional.
  * Integers are `number` while exact, else `bigint` (`U64`); `tx_id` of a
- * transaction is always a `bigint`. Field names are the ones of the wire.
+ * transaction, `snapshot_version`, the commit version and the positions of a
+ * `VisibilityState` are always a `bigint`. Field names are the ones of the wire.
  */
 
 import type { FieldFault } from '../wrapper.js';
@@ -20,12 +21,10 @@ export interface Row {
 /** A position that is not visible yet is `pending`. */
 export type VisibilityState =
   | { state: 'visible' }
-  | { state: 'pending'; reason: 'timeout' | 'reopen_required'; visible_through: U64; blocking_version: U64 };
-
-/** As `VisibilityState`, with exact `bigint` positions. */
-export type SettledVisibility =
-  | { state: 'visible' }
   | { state: 'pending'; reason: 'timeout' | 'reopen_required'; visible_through: bigint; blocking_version: bigint };
+
+/** The visibility of a receipt or of `db.tx`. */
+export type SettledVisibility = VisibilityState;
 
 export interface TransactionInfo {
   /** An identifier over the whole u64 range: a `bigint`, also when small. */
@@ -39,9 +38,10 @@ export interface TransactionInfo {
   abort_code?: number;
   /** A published commit error; the status stays `committed`. */
   error?: string;
-  snapshot_version?: U64;
+  /** A position over the whole u64 range: a `bigint`, also when small. */
+  snapshot_version?: bigint;
   /** Absent when aborted. */
-  commit_version?: U64;
+  commit_version?: bigint;
   materialized: boolean;
   /** Present exactly when committed. */
   visibility?: VisibilityState;
@@ -54,14 +54,12 @@ export interface CommittedTransaction extends TransactionInfo {
 
 /** A committed transaction whose positions are exact `bigint`s (receipts, `db.tx`). */
 export interface SettledTransaction extends CommittedTransaction {
-  snapshot_version?: bigint;
-  commit_version?: bigint;
   visibility: SettledVisibility;
 }
 
 export interface TxOpened {
   tx_handle: U64;
-  snapshot_version: U64;
+  snapshot_version: bigint;
   isolation: string;
 }
 
@@ -171,7 +169,7 @@ export type PushData =
       op: 'put' | 'delete';
       key: unknown;
       value?: unknown;
-      commitVersion: U64;
+      commitVersion: bigint;
       sourceOrdinal: U64;
       incarnation?: Uint8Array;
       code?: undefined;

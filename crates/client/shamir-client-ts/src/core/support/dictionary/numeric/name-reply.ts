@@ -17,6 +17,7 @@ import { REQUEST_DEPTH_BUDGET } from '../../wire-dict/primitives/slice-depth.js'
 import { WireWriter } from '../../wire-dict/primitives/writer.js';
 import type { DictionaryCache } from '../dictionary-cache.js';
 import { setNamed } from '../field-map.js';
+import { keepBigInt } from '../../../visibility/positions.js';
 import { planBatch, type AliasPlan, type BatchPlan, type PushPlan } from './request-plan.js';
 import { adminRecord, typedRecord } from './service-records.js';
 
@@ -241,7 +242,7 @@ export class ReplyNamer {
     if (repo === undefined) {
       throw new ShamirDbError('decode', `push names the unknown source ${data.sourceOrdinal}`);
     }
-    return {
+    return keepBigInt({
       variant: data.variant,
       table: data.table,
       op: data.op,
@@ -250,7 +251,7 @@ export class ReplyNamer {
       commitVersion: data.commitVersion,
       sourceOrdinal: data.sourceOrdinal,
       ...(data.incarnation === undefined ? {} : { incarnation: data.incarnation }),
-    };
+    }, ['commitVersion']);
   }
 
   async batch(plan: BatchPlan, results: unknown): Promise<void> {
