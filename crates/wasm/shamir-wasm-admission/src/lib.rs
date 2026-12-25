@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Module admission for S.H.A.M.I.R. wasm functions: one `wasmparser` pass that
+//! Module admission for ShamirDB wasm functions: one `wasmparser` pass that
 //! parses, validates the admitted feature set, scans the import allowlist and
 //! the structure, and (under [`AdmissionPolicy::Admission`]) enforces the
 //! numeric caps and the export contract.
