@@ -32,7 +32,7 @@ Dependabot expands a single `*` only) plus `vendor/hnsw_rs`, and excludes
 `crates/client/shamir-client-ts` (pure TypeScript, no `Cargo.toml` — kept out so the
 `crates/client/*` glob doesn't try to load it). Crates live in layer folders
 `crates/<group>/<crate>/` (names do not change; at most 7 crates per group). The
-default workspace ships **45 crates** (including the `shamir-client-node`
+default workspace ships **46 crates** (including the `shamir-client-node`
 napi-rs binding, a regular member; MSVC-only on Windows) plus the vendored
 `vendor/hnsw_rs` member:
 
