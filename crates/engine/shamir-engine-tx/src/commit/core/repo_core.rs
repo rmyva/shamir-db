@@ -15,6 +15,7 @@ use crate::tx::commit::rename_fence::RenameFenceView;
 use crate::tx::test_seams::JournalPublishHook;
 #[cfg(any(test, feature = "test-util"))]
 use crate::tx::test_seams::TableInitHook;
+use arc_swap::ArcSwap;
 use shamir_collections::TFxMap;
 use shamir_query_types::batch::VisibilityWait;
 use shamir_storage::error::DbResult;
@@ -63,6 +64,8 @@ pub struct RepoCore {
     /// Name token to the highest version written under it by a table that no
     /// longer holds the name; see [`RepoCore::retire_names`].
     pub(crate) retired_names: Arc<OnceLock<TFxMap<u64, u64>>>,
+    /// The same for tables removed since the open; see [`RepoCore::free_name`].
+    pub(crate) freed_names: Arc<ArcSwap<TFxMap<u64, u64>>>,
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub journal_publish_hook: Arc<arc_swap::ArcSwapOption<JournalPublishHook>>,
@@ -122,6 +125,7 @@ impl RepoCore {
             cold_opens: Arc::new(ColdOpenTasks::new()),
             wal_segment_bytes,
             retired_names: Arc::new(OnceLock::new()),
+            freed_names: Arc::default(),
             #[cfg(any(test, feature = "test-util"))]
             journal_publish_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
             #[cfg(any(test, feature = "test-util"))]

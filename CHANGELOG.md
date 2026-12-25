@@ -39,6 +39,14 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - The text of the client's connect timeout now says that the server did not
   answer.
 
+### Writes not yet moved into the table store
+- Fixed: an online export failed with an I/O error, and a replica seed or the
+  catalogue check could fail, when several rows were committed just before it.
+- Fixed: after a table without a store id (created by an early build) was renamed
+  or dropped and a new table took its name, a late write of the old table could
+  appear in the new one.
+- A table rename copies rows only after the write-ahead log is on disk.
+
 ### A new directory survives a power loss
 - On Linux a folder that had just been created (the data directory, a database
   or repository, the WAL, the folder of a new table or index inside the storage

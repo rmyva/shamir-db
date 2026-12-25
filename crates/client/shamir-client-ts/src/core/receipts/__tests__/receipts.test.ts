@@ -37,7 +37,7 @@ function pendingReceipt(alias: string, repo: string | null, version: bigint): Al
     alias,
     repo,
     transaction: {
-      tx_id: 1,
+      tx_id: 1n,
       status: 'committed',
       commit_version: version,
       materialized: true,

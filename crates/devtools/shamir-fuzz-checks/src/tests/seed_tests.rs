@@ -4,6 +4,7 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::thread::Builder;
 
 use crate::data::{numbers, record};
 use crate::decode::{grant, push, request, response, subscription_data};
@@ -107,7 +108,13 @@ fn admit_module_seeds() {
 
 #[test]
 fn compile_seeds() {
-    replay("compile", compile::check);
+    // The server compiles on a thread with this stack; a test thread has 2 MiB.
+    Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| replay("compile", compile::check))
+        .expect("the compiler thread starts")
+        .join()
+        .expect("every compile seed holds");
 }
 
 #[test]

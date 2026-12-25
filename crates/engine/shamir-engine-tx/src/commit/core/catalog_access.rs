@@ -109,9 +109,38 @@ impl RepoCore {
         }
     }
 
+    /// Call before `name` is removed from the running repository. The journal
+    /// may still hold writes of a table without a store id, which resolve by
+    /// name; a later table of that name must not receive them.
+    pub fn free_name(&self, name: &str) {
+        if !self.catalog.has_table(name) || self.catalog.table_incarnation(name).is_some() {
+            return;
+        }
+        // Without a gate nothing was written since the open.
+        if let Some(gate) = self.initialized_tx_gate() {
+            let upto = gate.version_allocation_high_water_mark();
+            self.freed_names.rcu(|freed| {
+                let mut freed = TFxMap::clone(freed);
+                freed.insert(table_token_for(name), upto);
+                freed
+            });
+        }
+    }
+
+    /// Whether a write of `version` that records no incarnation belongs to a
+    /// removed table whose name now holds one with a store id.
+    pub(crate) fn name_freed(&self, token: u64, version: u64) -> bool {
+        let freed = self.freed_names.load();
+        freed.get(&token).is_some_and(|&upto| version <= upto)
+            && self
+                .catalog
+                .token_name_for(token)
+                .is_some_and(|name| self.catalog.table_incarnation(&name).is_some())
+    }
+
     /// The tables of `entry` that were replaced since it was written. An
     /// entry that records no incarnation (version 4) names only those whose
-    /// name was retired at or after its version.
+    /// name was retired or freed at or after its version.
     pub fn replaced_tables(&self, entry: &WalEntryV2) -> TFxSet<u64> {
         let mut replaced: TFxSet<u64> = entry
             .ops
@@ -126,7 +155,8 @@ impl RepoCore {
                 _ => None,
             })
             .collect();
-        if let Some(retired) = self.retired_names.get() {
+        let retired = self.retired_names.get();
+        if retired.is_some() || !self.freed_names.load().is_empty() {
             let recorded: TFxSet<u64> = entry
                 .ops
                 .iter()
@@ -145,7 +175,10 @@ impl RepoCore {
                     .filter_map(WalOpV2::table_token)
                     .filter(|token| {
                         !recorded.contains(token)
-                            && retired.get(token).is_some_and(|&upto| version <= upto)
+                            && (retired
+                                .and_then(|retired| retired.get(token))
+                                .is_some_and(|&upto| version <= upto)
+                                || self.name_freed(*token, version))
                     }),
             );
         }
