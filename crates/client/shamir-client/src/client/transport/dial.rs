@@ -15,6 +15,7 @@ use shamir_transport_tcp::tls::{
 };
 
 use super::binding::ChannelBinding;
+use super::tls_trust::parse_server_name;
 use super::write_sink::WriteSink;
 use crate::client::session::entry::{PHASE_QUIC, PHASE_TCP, PHASE_TLS};
 use crate::client::{effective_timeout, DEFAULT_CONNECT_TIMEOUT};
@@ -73,6 +74,8 @@ pub(crate) async fn dial_quic(
     phase: Option<&AtomicU8>,
 ) -> Result<Dialed<ReadHalf<QuicStream>>, ClientError> {
     mark_phase(phase, PHASE_QUIC);
+    // The same error as over TCP for a name that is none.
+    parse_server_name(server_name)?;
     let limit = effective_timeout(connect_timeout, Some(DEFAULT_CONNECT_TIMEOUT));
     let dial = shamir_transport_quic::connect(addr, server_name);
     let connected = match limit {

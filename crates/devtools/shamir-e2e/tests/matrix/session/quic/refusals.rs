@@ -73,3 +73,26 @@ async fn the_limit_per_address_applies_to_quic() {
     second.close().await;
     matrix.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invalid_server_name_is_the_same_error_as_over_tcp() {
+    let matrix = boot().await;
+    let named = |addr| {
+        let mut named = options(addr);
+        named.server_name = "not a name".into();
+        named
+    };
+
+    let over_tcp = Client::connect(named(matrix.tcp))
+        .await
+        .err()
+        .expect("tcp refuses");
+    let over_quic = Client::connect_quic(named(matrix.quic))
+        .await
+        .err()
+        .expect("quic refuses");
+
+    assert!(matches!(over_tcp, ClientError::Tls { .. }), "{over_tcp:?}");
+    assert_eq!(over_tcp.to_string(), over_quic.to_string());
+    matrix.shutdown().await;
+}

@@ -6,7 +6,7 @@ import type {
   WebTransportLike,
   WebTransportStreamLike,
 } from '../../../core/types/connection.js';
-import { FrameReader } from './frame-reader.js';
+import { FrameReader, type FrameReaderState } from './frame-reader.js';
 
 /** How long `close` waits for the last writes before it drops the session. */
 const CLOSE_GRACE_MS = 2000;
@@ -136,7 +136,14 @@ export class WebTransportSocket implements Socket {
           this.finish(truncated());
           return;
         }
-        const state = frames.push(value);
+        let state: FrameReaderState;
+        try {
+          state = frames.push(value);
+        } catch (error) {
+          // Not a truncated record: the reader refused what it was given.
+          this.finish(asError(error));
+          return;
+        }
         if (state !== 'open') {
           this.finish(state === 'trailing' ? new Error('bytes after close marker') : undefined);
         }

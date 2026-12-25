@@ -4,9 +4,10 @@ use futures_util::FutureExt;
 use quinn::crypto::rustls::QuicClientConfig;
 use shamir_transport_tcp::tls::{make_client_config_app_authenticated, AppLayerServerAuth};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
 
-use super::support::{listener, pair, streams};
-use crate::limits;
+use super::support::{listener, pair, streams, TicketCounter};
+use crate::{connect, limits};
 
 #[tokio::test]
 async fn both_ends_export_the_same_channel_binding() {
@@ -40,6 +41,8 @@ async fn early_data_is_refused() {
     let mut tls = (*base).clone();
     tls.alpn_protocols = vec![limits::ALPN.to_vec()];
     tls.enable_early_data = true;
+    let tickets = Arc::new(TicketCounter::default());
+    tls.resumption = rustls::client::Resumption::store(tickets.clone());
     let crypto = QuicClientConfig::try_from(tls).expect("quic client config");
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("endpoint");
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
@@ -64,6 +67,7 @@ async fn early_data_is_refused() {
         let mut reply = [0u8; 2];
         client_stream.read_exact(&mut reply).await.expect("read");
     }
+    assert_eq!(tickets.issued(), 0, "a session ticket was issued");
 }
 
 /// Write, then close: nothing is lost, also past the flow-control window.
@@ -116,9 +120,68 @@ async fn a_server_shutdown_close_reads_as_end_of_stream() {
 }
 
 #[tokio::test]
-async fn a_loaded_listener_validates_the_address_and_still_connects() {
-    let (mut listener, addr) = listener();
-    listener.retry_threshold = 0;
-    let (client, server) = pair(&listener, addr).await;
-    let _streams = streams(&client, &server).await;
+async fn only_an_attempt_with_a_validated_address_is_accepted() {
+    let (listener, addr) = listener();
+    let accept = async {
+        let incoming = listener.accept().await.expect("incoming");
+        assert!(incoming.address_validated(), "the Retry was skipped");
+        incoming.handshake().await.expect("server handshake")
+    };
+    let (client, server) = tokio::join!(connect(addr, "localhost"), accept);
+    let _streams = streams(&client.expect("client handshake"), &server).await;
+}
+
+/// The owner of a server's connection waits for the peer, not a detached task.
+#[tokio::test]
+async fn finishing_waits_until_the_peer_has_the_bytes() {
+    let (listener, addr) = listener();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    let (done, finished) = oneshot::channel::<()>();
+    let (stopped, frozen) = oneshot::channel::<()>();
+    // The client has a runtime of its own: while that is not driven, it
+    // acknowledges nothing.
+    let client = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("client runtime");
+        let (client, mut stream) = runtime.block_on(async {
+            let client = connect(addr, "localhost").await.expect("connect");
+            let mut stream = client.open_stream().await.expect("open");
+            stream.write_all(b"x").await.expect("write");
+            stream.read_exact(&mut [0u8; 1]).await.expect("go");
+            (client, stream)
+        });
+        stopped.send(()).expect("server alive");
+        resumed.recv().expect("resume");
+        let reply = runtime.block_on(async {
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await.expect("read");
+            // Keeps acknowledging until the server is done.
+            let _ = finished.await;
+            reply
+        });
+        drop(client);
+        reply
+    });
+    let incoming = listener.accept().await.expect("incoming");
+    let server = incoming.handshake().await.expect("server handshake");
+    let mut server_stream = server.accept_stream().await.expect("accept");
+    server_stream.read_exact(&mut [0u8; 1]).await.expect("read");
+    let delivery = server_stream.delivery();
+    server_stream.write_all(b"g").await.expect("go");
+    frozen.await.expect("client stopped");
+    server_stream.write_all(b"reply").await.expect("write");
+    drop(server_stream);
+
+    let mut finishing = Box::pin(server.finish(Some(delivery), false, false));
+    assert!(
+        (&mut finishing).now_or_never().is_none(),
+        "finished while the peer had acknowledged nothing"
+    );
+
+    resume.send(()).expect("client alive");
+    finishing.await;
+    done.send(()).expect("client alive");
+    assert_eq!(client.await.expect("client"), b"reply");
 }

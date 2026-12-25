@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use shamir_transport_ipc::IpcListener;
 use shamir_transport_quic::{
-    QuicConnection, QuicError, QuicIncoming, QuicListener, QuicStream, Refusal,
+    Delivery, QuicConnection, QuicError, QuicIncoming, QuicListener, QuicStream, Refusal,
 };
 use shamir_transport_tcp::tls::extract_tls_exporter;
 use shamir_transport_ws::browser::{validate_origin, BrowserOriginPolicy};
@@ -277,9 +277,14 @@ pub(super) async fn accept_loop_ipc(
 /// How long a stopping QUIC listener waits for its closes to be sent.
 const QUIC_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
+/// How long a stopping server waits for a connection to deliver its replies;
+/// within the shutdown's connection drain budget.
+const QUIC_STOP_WAIT: Duration = Duration::from_secs(6);
+
 /// QUIC accept loop — `binding_mode = TlsExporter`, or with `origins` the
 /// browser profile over WebTransport (`TlsNoExport`). Slots are reserved before
-/// the handshake, as on TCP; the listener answers Retry under load.
+/// the handshake, as on TCP, for validated addresses only (the listener answers
+/// every other with a Retry).
 pub(super) async fn accept_loop_quic(
     listener: QuicListener,
     ctx: Arc<ConnectionContext>,
@@ -342,8 +347,10 @@ pub(super) async fn accept_loop_quic(
     listener.drain(QUIC_CLOSE_GRACE).await;
 }
 
-/// One QUIC connection: handshake, the client's stream, the protocol. A server
-/// shutdown closes the connection with its code.
+/// One QUIC connection: handshake, the client's stream, the protocol, then the
+/// wait for the peer to have the replies, all under the connection's slots. A
+/// server shutdown stops the reading as over TCP and closes with its code once
+/// the replies are delivered.
 async fn serve_quic(
     ctx: Arc<ConnectionContext>,
     incoming: QuicIncoming,
@@ -371,18 +378,33 @@ async fn serve_quic(
             }
         }
     };
-    let served = async {
-        match &origins {
-            None => serve_quic_stream(ctx, peer_addr, &connection).await,
-            Some(origins) => serve_webtransport(ctx, peer_addr, &connection, origins).await,
+    let mut delivery = None;
+    {
+        let served = async {
+            match &origins {
+                None => serve_quic_stream(ctx, peer_addr, &connection, &mut delivery).await,
+                Some(origins) => {
+                    serve_webtransport(ctx, peer_addr, &connection, origins, &mut delivery).await
+                }
+            }
+        };
+        tokio::pin!(served);
+        // Dropping `served` cancels the work before the login; the request
+        // loop, a task of its own, sees the drain signal and flushes.
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {}
+            _ = &mut served => {}
         }
+    }
+    let overdue = async {
+        shutdown.cancelled().await;
+        tokio::time::sleep(QUIC_STOP_WAIT).await;
     };
-    tokio::pin!(served);
+    let finished = connection.finish(delivery, origins.is_some(), shutdown.is_cancelled());
     tokio::select! {
-        biased;
-        // Close before `served` is dropped, so the peer gets this code.
-        _ = shutdown.cancelled() => connection.close_for_shutdown(),
-        _ = &mut served => {}
+        () = finished => {}
+        () = overdue => connection.close_for_shutdown(),
     }
 }
 
@@ -390,6 +412,7 @@ async fn serve_quic_stream(
     ctx: Arc<ConnectionContext>,
     peer_addr: SocketAddr,
     connection: &QuicConnection,
+    delivery: &mut Option<Delivery>,
 ) {
     let exporter = match connection.exporter() {
         Ok(exporter) => exporter,
@@ -400,7 +423,8 @@ async fn serve_quic_stream(
     };
     // The stream appears with the client's first bytes.
     match tokio::time::timeout(ctx.auth_init_timeout, connection.accept_stream()).await {
-        Ok(Ok(stream)) => {
+        Ok(Ok(mut stream)) => {
+            *delivery = Some(stream.delivery());
             handle_connection(ctx, peer_addr, TcpFramer::new(stream), exporter).await;
         }
         Ok(Err(e)) => tracing::debug!(?peer_addr, %e, "quic stream not opened"),
@@ -416,10 +440,12 @@ async fn serve_webtransport(
     peer_addr: SocketAddr,
     connection: &QuicConnection,
     origins: &BrowserOriginPolicy,
+    delivery: &mut Option<Delivery>,
 ) {
     let session = open_webtransport(peer_addr, connection, origins);
     match tokio::time::timeout(ctx.auth_init_timeout, session).await {
-        Ok(Ok(Some((stream, origin)))) => {
+        Ok(Ok(Some((mut stream, origin)))) => {
+            *delivery = Some(stream.delivery());
             let ctx = Arc::new(ctx.with_origin(origin));
             let framer = TcpFramer::new(stream);
             handle_connection(ctx, peer_addr, framer, BROWSER_CHANNEL_BINDING).await;

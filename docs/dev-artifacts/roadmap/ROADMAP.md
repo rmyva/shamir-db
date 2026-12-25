@@ -36,7 +36,7 @@ Future features beyond v1 spec. Не нормативные, не binding обе
 
 ### v1.2
 
-- **TRANSPORT_QUIC.md** — native-профиль QUIC ✅ в сервере и Rust-клиенте, см. [`../../guide-docs/client-server-protocol-spec/TRANSPORT_QUIC.md`](../../guide-docs/client-server-protocol-spec/TRANSPORT_QUIC.md). Открыто: Node-binding, браузерный профиль (WebTransport) на сервере, мультиплексирование по потокам.
+- **TRANSPORT_QUIC.md** — QUIC ✅: сервер (native и браузерный профиль WebTransport), Rust-клиент, Node-пакет, TypeScript-клиент, см. [`../../guide-docs/client-server-protocol-spec/TRANSPORT_QUIC.md`](../../guide-docs/client-server-protocol-spec/TRANSPORT_QUIC.md). Открыто: мультиплексирование по потокам, миграция адреса, репликация по QUIC.
 - **TRANSPORT_UDP.md** — UDP datagram binding (для embedded sensors / WireGuard-style overlay). Mandatory L1 (HMAC) per packet.
 - ~~Unix socket transport~~ — ✅ **shipped**, см. [`../../guide-docs/client-server-protocol-spec/TRANSPORT_UNIX.md`](../../guide-docs/client-server-protocol-spec/TRANSPORT_UNIX.md). Реализовано как SCRAM + ticket resume (не "no SCRAM" как планировалось изначально в этой строке) — OS-level file permissions / DACL ограничивают, кто может дойти до auth_init, SCRAM всё ещё аутентифицирует конкретного DB-пользователя после этого. Покрывает Unix domain socket И Windows Named Pipe одним wire-значением `transport_kind`.
 

@@ -9,6 +9,7 @@ use quinn::{ConnectionError, ReadError, RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
+use crate::channel::delivery::{Delivery, Tail, Unacknowledged};
 use crate::limits;
 
 /// `true` once the peer has everything (or the connection is gone).
@@ -17,7 +18,7 @@ type Drain = Pin<Box<dyn Future<Output = bool> + Send + Sync + 'static>>;
 enum Shutdown {
     Open,
     Draining(Drain),
-    /// Given up waiting; `Drop` keeps the connection a while longer.
+    /// Given up waiting; the last bytes are waited for after `Drop`.
     Unacknowledged,
     Done,
 }
@@ -26,8 +27,9 @@ enum Shutdown {
 ///
 /// Shutdown ends the send side and completes once the peer acknowledged every
 /// byte, so that closing the connection afterwards loses nothing; it gives up
-/// after [`limits::SHUTDOWN_WAIT`]. A stream dropped before the
-/// acknowledgement keeps draining for [`limits::DRAIN_ON_DROP`].
+/// after [`limits::SHUTDOWN_WAIT`]. A dropped stream hands what is left to its
+/// [`Delivery`]; without one (a client) a detached task keeps the connection for
+/// up to [`limits::DRAIN_ON_DROP`].
 pub struct QuicStream {
     send: SendStream,
     recv: RecvStream,
@@ -35,6 +37,8 @@ pub struct QuicStream {
     /// Of a WebTransport session: dropped once the bytes are delivered, which
     /// ends the session.
     session: Option<oneshot::Sender<()>>,
+    /// Takes over on `Drop`, see [`Self::delivery`].
+    report: Option<oneshot::Sender<Tail>>,
 }
 
 impl QuicStream {
@@ -44,6 +48,7 @@ impl QuicStream {
             recv,
             shutdown: Shutdown::Open,
             session: None,
+            report: None,
         }
     }
 
@@ -56,6 +61,14 @@ impl QuicStream {
         let mut stream = Self::new(send, recv);
         stream.session = Some(session);
         stream
+    }
+
+    /// Leave the wait for the last bytes, after this stream is dropped, to the
+    /// returned value.
+    pub fn delivery(&mut self) -> Delivery {
+        let (report, dropped) = oneshot::channel();
+        self.report = Some(report);
+        Delivery(dropped)
     }
 }
 
@@ -126,18 +139,26 @@ impl AsyncWrite for QuicStream {
 
 impl Drop for QuicStream {
     fn drop(&mut self) {
-        if matches!(self.shutdown, Shutdown::Done) {
+        let unacknowledged = (!matches!(self.shutdown, Shutdown::Done)).then(|| {
+            let _ = self.send.finish();
+            // The future holds the connection open until the peer has the bytes.
+            let stopped = self.send.stopped();
+            Box::pin(async move {
+                let _ = stopped.await;
+            }) as Unacknowledged
+        });
+        let mut tail = Tail::new(unacknowledged, self.session.take());
+        if let Some(report) = self.report.take() {
+            match report.send(tail) {
+                Ok(()) => return,
+                Err(unclaimed) => tail = unclaimed,
+            }
+        }
+        if tail.is_empty() {
             return;
         }
-        let _ = self.send.finish();
-        // The future holds the connection open until the peer has the bytes.
-        let stopped = self.send.stopped();
-        let session = self.session.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _session = session;
-                let _ = tokio::time::timeout(limits::DRAIN_ON_DROP, stopped).await;
-            });
+            runtime.spawn(async move { tail.acknowledged().await });
         }
     }
 }

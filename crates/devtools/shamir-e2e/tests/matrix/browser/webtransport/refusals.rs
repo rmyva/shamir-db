@@ -4,8 +4,7 @@
 use futures::FutureExt;
 use quinn::VarInt;
 use shamir_server::config::Config;
-use shamir_transport_tcp::write_frame;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use web_transport_proto::http::StatusCode;
 
 use super::client::{closed_with, connect, login, quic, AWAIT, PATH};
@@ -98,7 +97,11 @@ async fn a_stream_of_no_session_closes_the_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hostile_bytes_end_the_connection_and_leave_the_server_serving() {
-    let matrix = boot().await;
+    // Far beyond the waits below: the server must refuse, not time out.
+    let matrix = boot_with(|config: &mut Config| {
+        config.security.connection.auth_init_timeout_ms = 600_000;
+    })
+    .await;
 
     // Instead of a CONNECT request: a HEADERS frame declaring 1 GiB.
     let connection = quic(matrix.quic_browser).await;
@@ -112,7 +115,8 @@ async fn hostile_bytes_end_the_connection_and_leave_the_server_serving() {
     // On the session's stream: a frame that declares 16 MiB before the login.
     let session = connect(matrix.quic_browser, PATH, Some(BROWSER_ORIGIN)).await;
     let mut stream = session.stream().await;
-    write_frame(&mut stream, b"\xc1\xc1\xc1")
+    stream
+        .write_all(&[0x01, 0x00, 0x00, 0x00])
         .await
         .expect("write");
     let mut reply = Vec::new();

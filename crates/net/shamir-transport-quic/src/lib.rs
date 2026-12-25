@@ -21,7 +21,7 @@ pub mod limits;
 mod tests;
 mod webtransport;
 
-pub use channel::{QuicConnection, QuicStream};
+pub use channel::{Delivery, QuicConnection, QuicStream};
 pub use endpoint::{connect, QuicIncoming, QuicListener};
 pub use error::QuicError;
 pub use webtransport::{Refusal, WebTransportRequest};

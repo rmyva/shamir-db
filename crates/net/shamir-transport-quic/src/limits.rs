@@ -18,10 +18,6 @@ pub const IDLE_TIMEOUT_MILLIS: u32 = 30_000;
 /// How often a quiet connection is pinged.
 pub const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
-/// With this many handshakes open, an unvalidated address must answer a Retry
-/// first.
-pub const RETRY_HANDSHAKE_THRESHOLD: usize = 64;
-
 /// Connection attempts held before the accept loop takes them.
 pub const MAX_INCOMING: usize = 1024;
 
@@ -37,6 +33,10 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 /// How long a dropped stream that was not acknowledged keeps its connection.
 pub const DRAIN_ON_DROP: Duration = Duration::from_secs(5);
+
+/// How long a browser client, having been sent everything, is given to end the
+/// session itself.
+pub const SESSION_LINGER: Duration = Duration::from_secs(2);
 
 /// Close code of an ordinary end.
 pub const CLOSE_NORMAL: u32 = 0;

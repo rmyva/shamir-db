@@ -16,36 +16,24 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
-### QUIC in the Node package
-- New: the `shamir-client` package connects to a `kind: quic,
-  profile: tls_exporter` listener: `connectQuic`, `connectKeyQuic` and
+### QUIC
+- New: a `kind: quic` listener (UDP) serves the same login, messages and limits
+  as TCP+TLS over one QUIC stream. `profile: tls_exporter` is for native
+  clients; `profile: tls_no_export` serves browsers over WebTransport at
+  `/shamir/v1/browser`, with the same required `Origin` allowlist as the browser
+  WebSocket. No 0-RTT, no address migration, no fallback to TCP. Every new
+  connection costs one extra round trip (the server validates the address).
+- New, Rust client: `connect_quic`, `connect_key_quic` and `reconnect_quic`.
+  The shell takes `transport: quic` in a profile.
+- New, Node package `shamir-client`: `connectQuic`, `connectKeyQuic` and
   `reconnectQuic` (also on an exported `ReconnectState`), with the options and
-  errors of the TCP calls. A blocked UDP path ends in `ConnectTimeoutError`;
-  there is no fallback to TCP.
-
-### QUIC for browsers: server
-- New: `kind: quic, profile: tls_no_export` serves browsers over WebTransport at
-  `/shamir/v1/browser`, with the same required `Origin` allowlist, login and
-  limits as the browser WebSocket. It was refused at start before.
-
-### QUIC in the TypeScript client
-- Added: `transport: 'webtransport'` for password login, key login and
-  reconnect, over WebTransport to a `kind: quic, profile: tls_no_export`
-  listener, with optional `webTransport.serverCertificateHashes` and
+  errors of the TCP calls. A blocked UDP path ends in `ConnectTimeoutError`.
+- New, TypeScript client: `transport: 'webtransport'` for password login, key
+  login and reconnect, with optional `webTransport.serverCertificateHashes` and
   `webTransport.implementation`. Where the runtime has no `WebTransport` (Node),
   the call rejects with `WebTransportUnavailableError`.
 - Breaking (TypeScript types only): `SessionTransport` has the new value
   `'webtransport'`, so a `switch` over all its values needs the case.
-
-### QUIC: server and Rust client
-- New: a `kind: quic` listener (`profile: tls_exporter`, UDP) serves the same
-  login, messages and limits as TCP+TLS over one QUIC stream. The Rust client
-  has `connect_quic`, `connect_key_quic` and `reconnect_quic`; the shell takes
-  `transport: quic` in a profile. No 0-RTT, no fallback to TCP. The browser
-  profile is not there yet.
-
-  `transport: quic` in a profile. No 0-RTT, no fallback to TCP. The Node
-  option is not there yet.
 - Breaking: `TransportKind` in `shamir-connect` and `ListenerKind` in the server
   have a new variant.
 - The text of the client's connect timeout now says that the server did not

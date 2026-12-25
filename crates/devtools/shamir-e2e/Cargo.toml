@@ -37,7 +37,7 @@ url = "2"
 tokio-util = "0.7"
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-util", "time", "net"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-util", "time", "net", "sync"] }
 wat = "1.226"
 zeroize = "1.8"
 
