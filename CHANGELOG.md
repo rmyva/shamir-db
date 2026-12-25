@@ -127,9 +127,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `state.kind` never matched. A failed operation carries `fault`, not `detail`.
   No run-time change.
 - Fixed: integers of replies declared as `number` can be `bigint`: query
-  statistics, pagination counters, `estimated_rows`, `execution_time_us`, and
-  the `tx_id` and `abort_code` of a transaction (these two are a `bigint` also
-  when small). `abort_code` was declared a `string`.
+  statistics, pagination counters, `estimated_rows` and `execution_time_us`.
+  `abort_code` was declared a `string`; the form of the integers of a
+  transaction is described above.
 - Fixed: `batch.execute(client, db)` and `ApplicationMigrationClient` did not
   type-check with the client of the Node package. `execute` now returns the
   reply type of the client it is given.
