@@ -16,6 +16,7 @@ use crate::query::batch::fk::child_rows::{
 use crate::query::batch::BatchResolver;
 use crate::repo::fk_reverse_cache::ReverseFkEntry;
 use crate::table::TableManager;
+use shamir_engine_table::RowBudget;
 
 /// A new key for one child row.
 pub(super) struct KeyChange {
@@ -58,7 +59,15 @@ pub(crate) async fn plan_fk_on_update(
         changes: Vec::new(),
         waiting: Vec::new(),
         seen: Default::default(),
+        budget: RowBudget::of(tx),
     };
+    // The rows of the command are held all the while.
+    for (_, bytes) in rows {
+        planner
+            .budget
+            .charge(bytes.len())
+            .map_err(|e| rule.too_large(&e))?;
+    }
     planner.begin(parent, set, rows).await?;
     while let Some(next) = planner.waiting.pop() {
         planner.children_of(next).await?;
@@ -77,6 +86,8 @@ struct Planner<'a> {
     waiting: Vec<Rekeyed>,
     /// Keys already followed, by table and field: references may form a ring.
     seen: shamir_collections::TFxSet<(String, u64, QueryValue)>,
+    /// Bytes of the rows the command and its actions change.
+    budget: RowBudget,
 }
 
 impl Planner<'_> {
@@ -199,6 +210,9 @@ impl Planner<'_> {
             let stored = scalar_to_inner(&key).unwrap_or(InnerValue::Null);
             let mut left = Keys::default();
             for row in holding {
+                self.budget
+                    .charge(row.size)
+                    .map_err(|e| self.rule.too_large(&e))?;
                 left.extend(row.held.iter().map(|&number| old[number].clone()));
                 self.changes.push(KeyChange {
                     table: child.clone(),

@@ -310,6 +310,10 @@ pub struct TxContext {
     /// Used for max-lifetime enforcement at commit time.
     pub started_at: std::time::Instant,
 
+    /// Payload limit set by the owner of the transaction; see
+    /// [`staged_limit`](Self::staged_limit).
+    staged_limit: Option<usize>,
+
     /// Unique-index guards recorded at stage time, re-validated under
     /// `commit_lock` (closes the tx-concurrent unique-violation hole).
     /// Each entry: the deterministic unique-index key this tx intends to
@@ -515,6 +519,7 @@ impl TxContext {
             referenced_interner_ids: TFxMap::default(),
             version_provider: None,
             started_at: std::time::Instant::now(),
+            staged_limit: None,
             unique_guards: Vec::new(),
             predicate_set: crate::predicate_set::PredicateSet::new(),
             footprint_tokens: TFxSet::default(),
@@ -537,6 +542,25 @@ impl TxContext {
             batch_mark: None,
             rollback_only: false,
         }
+    }
+
+    /// Set the payload limit (`max_tx_bytes`); `usize::MAX` means none set.
+    pub fn set_staged_limit(&mut self, limit: usize) -> &mut Self {
+        self.staged_limit = (limit != usize::MAX).then_some(limit);
+        self
+    }
+
+    /// Bytes of rows one write may hold on top of what is staged: the limit
+    /// set by the owner, else the size of a journal frame.
+    pub fn staged_limit(&self) -> usize {
+        self.staged_limit.unwrap_or(shamir_wal::MAX_FRAME_BYTES)
+    }
+
+    /// Bytes of the staged rows alone (keys and values of `write_set`).
+    pub fn staged_row_bytes(&self) -> usize {
+        self.write_set.values().fold(0usize, |total, staging| {
+            total.saturating_add(staging.staged_bytes())
+        })
     }
 
     /// Mark this tx as an implicit batch tx (F4b-1). See [`implicit`](Self::implicit).

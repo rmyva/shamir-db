@@ -57,6 +57,11 @@ impl Rule<'_> {
         }
     }
 
+    /// The refusal of more rows than the transaction may hold.
+    pub(super) fn too_large(&self, error: &DbError) -> BatchError {
+        BatchError::query_coded(self.alias, "tx_too_large", error.to_string())
+    }
+
     /// Every foreign key of the repository that refers to `parent`, from the
     /// cached map; the first call after a schema change rebuilds it.
     pub(super) async fn references(
@@ -129,7 +134,8 @@ impl Rule<'_> {
                 let held = held_probes(&bytes, &probes)
                     .map_err(|e| self.error(&format!("{level} scan failed"), &e))?;
                 if !held.is_empty() {
-                    found.push(ChildRow { id, held });
+                    let size = bytes.len();
+                    found.push(ChildRow { id, size, held });
                     if first_only {
                         break;
                     }
@@ -142,11 +148,11 @@ impl Rule<'_> {
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(|e| self.error(&format!("{level} scan failed"), &e))?;
             for (id, row) in batch {
-                let held = row_bytes(row)
-                    .and_then(|bytes| held_probes(&bytes, &probes))
+                let (size, held) = row_bytes(row)
+                    .and_then(|bytes| Ok((bytes.len(), held_probes(&bytes, &probes)?)))
                     .map_err(|e| self.error(&format!("{level} scan failed"), &e))?;
                 if !held.is_empty() {
-                    found.push(ChildRow { id, held });
+                    found.push(ChildRow { id, size, held });
                     if first_only {
                         return Ok(found);
                     }
@@ -167,6 +173,8 @@ pub(super) struct Probe<'a> {
 /// A child row and the numbers of the probes it holds.
 pub(super) struct ChildRow {
     pub(super) id: RecordId,
+    /// Bytes of the stored row, for the limit on what an action rewrites.
+    pub(super) size: usize,
     pub(super) held: SmallVec<[usize; 2]>,
 }
 

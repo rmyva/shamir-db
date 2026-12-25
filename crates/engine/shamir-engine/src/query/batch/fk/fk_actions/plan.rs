@@ -13,6 +13,7 @@ use crate::query::batch::fk::fk_restrict::check_references;
 use crate::query::batch::BatchResolver;
 use crate::repo::fk_reverse_cache::ReverseFkEntry;
 use crate::table::TableManager;
+use shamir_engine_table::RowBudget;
 
 /// Deepest chain of cascades. Real ones have two or three levels.
 pub(crate) const CASCADE_DEPTH_LIMIT: usize = 32;
@@ -58,7 +59,15 @@ pub(crate) async fn plan_cascade(
         on_path: Vec::new(),
         deleted: Default::default(),
         nulled: Default::default(),
+        budget: RowBudget::of(tx),
     };
+    // The rows of the command are held all the while.
+    for (_, bytes) in rows {
+        planner
+            .budget
+            .charge(bytes.len())
+            .map_err(|e| rule.too_large(&e))?;
+    }
     let references = rule.references(resolver, parent).await?;
     on_heap(|| planner.level(parent, &references, rows, 0)).await?;
     Ok(CascadePlan {
@@ -77,6 +86,8 @@ struct Planner<'a> {
     /// Rows already planned: two ways may lead to one row.
     deleted: shamir_collections::TFxSet<(String, RecordId)>,
     nulled: shamir_collections::TFxSet<(String, RecordId, IdPath)>,
+    /// Bytes of the rows the command and its actions change.
+    budget: RowBudget,
 }
 
 impl Planner<'_> {
@@ -163,6 +174,9 @@ impl Planner<'_> {
         let mut deleted = Vec::new();
         let mut nulled = Vec::new();
         for row in holding {
+            self.budget
+                .charge(row.size)
+                .map_err(|e| self.rule.too_large(&e))?;
             let held = || row.held.iter().map(|&number| probes[number].0);
             // A deleted row has no keys left to empty.
             if held().any(|reference| reference.on_delete == FkAction::Cascade) {

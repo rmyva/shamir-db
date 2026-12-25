@@ -436,6 +436,12 @@ impl ReadVisibilityScope for ExecScope {
     fn cancel_handle(&self) -> Option<&CancelHandle> {
         self.cancel.as_deref()
     }
+
+    fn check_running(&self) -> Result<(), DbError> {
+        // Io carries the typed refusal through `DbResult`.
+        self.check()
+            .map_err(|error| DbError::Io(std::io::Error::other(error)))
+    }
 }
 
 impl ReadByteMeter for ScopeRowMeter<'_> {

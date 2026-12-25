@@ -40,7 +40,7 @@ pub enum DbError {
     /// The journal entry of one transaction is longer than a journal frame may
     /// be. Refused before anything is queued: nothing was written.
     #[error(
-        "transaction too large: its journal entry has {bytes} bytes, the limit is {limit}; \
+        "transaction too large: {bytes} bytes, the limit is {limit}; \
          nothing was written, split it into smaller ones"
     )]
     TransactionTooLarge { bytes: usize, limit: usize },
