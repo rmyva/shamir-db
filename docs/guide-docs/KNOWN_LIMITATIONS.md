@@ -540,9 +540,12 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   first; **do not create secondary indexes there**. A missing follower repo
   causes backoff with `ReplError::UnknownFollowerRepo`
   (`crates/server/shamir-sync/src/sync/replication/follower_loop`). An
-  event touching a missing table is rejected with `UnknownTable` before version
-  allocation; the follower loop stops with `ApplyRejected` without advancing
-  the bookmark across that event. Sources:
+  event touching a missing table, an indexed table or a table without a version
+  store is rejected before version allocation; the subscription stops in the
+  state `schema_refused`, without quarantine and without advancing the
+  bookmark, and continues on `Resume` after the schema is repaired.
+  `CREATE INDEX` on a subscribed repository is refused; the check is not
+  atomic with a subscription being created at the same moment. Sources:
   `crates/engine/shamir-engine/src/tx/apply_replicated.rs`,
   `crates/server/shamir-sync/src/sync/replication/follower_loop`.
 - **Journal pulls preserve settled version order; cold recovery reconciles
@@ -671,12 +674,13 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   `quarantined` marker (plus the `resync_from_receipt` baseline), so plain
   admin `Resume` — and even `Pause`/`SetProfile` — of a quarantined
   subscription are refused with the typed `resync_required` error; the
-  the procedure is to DROP the quarantined subscription, install a replacement
+  quarantined subscription itself cannot be dropped, and its data directory
+  stays quarantined; the procedure is to install a replacement
   seed with the real installer — into a NEW follower data directory (the
   installer refuses an existing ordinary destination repository/database) —
   which creates a FRESH paused subscription bound to the new `seed_receipt`,
   then `Resume` that fresh row, per the
-  runbook, or drop the subscription. Runtime clean-horizon checkpoints
+  runbook. Runtime clean-horizon checkpoints
   bound the retained local WAL; retention enforcement follows the configured
   refusal or conservative GAP policy. PR4 cold reconciliation means an
   unclean crash alone no longer implies reseeding: a seed is needed when the

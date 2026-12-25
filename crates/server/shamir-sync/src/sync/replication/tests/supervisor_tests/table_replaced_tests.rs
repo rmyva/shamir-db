@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use shamir_db::access::{principal64_from_username, Actor};
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::ddl::alter_subscription;
+use shamir_query_builder::ddl::{alter_subscription, create_index};
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
@@ -503,4 +503,93 @@ async fn a_hello_that_failed_at_start_is_asked_again() {
     assert_eq!(item_ids(&follower).await, old, "two tables were mixed");
     assert_eq!(hellos.load(Ordering::Acquire), 2);
     sup.stop_all().await;
+}
+
+async fn items_table_index(db: &ShamirDb, create: bool) {
+    let table = db
+        .get_db("app")
+        .expect("database")
+        .get_repo("main")
+        .expect("repo")
+        .get_table("items")
+        .await
+        .expect("table");
+    if create {
+        table.create_index("by_id", &["id"]).await.expect("index");
+    } else {
+        assert!(table.drop_index("by_id", None).await.expect("drop index"));
+    }
+}
+
+#[tokio::test]
+async fn an_event_refused_for_the_schema_stops_without_quarantine() {
+    let leader = build_db().await;
+    put(&leader, "row-1").await;
+
+    let follower = build_db().await;
+    // The index predates the subscription, so creating it is allowed.
+    field_scope(&follower, "app", "main", &["id"]).await;
+    items_table_index(&follower, true).await;
+    create_profile_and_subscription(&follower).await;
+    let source_db = Arc::clone(&leader);
+    let sup = supervisor(&follower, move || {
+        Arc::new(InProcessReplSource::new((*source_db).clone()))
+    });
+    sup.reconcile().await;
+
+    wait_for_sub_state(&follower, "schema_refused").await;
+    let message = status_message(&follower).await;
+    assert!(
+        message.contains("table 'items'") && message.contains("index 'by_id'"),
+        "{message}"
+    );
+    // Not quarantined: reads are served.
+    assert!(item_ids(&follower).await.is_empty());
+    assert_eq!(bookmark(&follower).await, 0);
+
+    items_table_index(&follower, false).await;
+    alter(
+        &follower,
+        alter_subscription("sub_a").resume().build().unwrap(),
+    )
+    .await;
+    sup.notify_changed().await;
+    wait_for_ids(&follower, &item_ids(&leader).await).await;
+    sup.stop_all().await;
+}
+
+#[tokio::test]
+async fn create_index_is_refused_on_a_subscribed_repository() {
+    async fn index_batch(db: &ShamirDb) -> Batch {
+        let (resolver, scope) = field_scope(db, "app", "main", &["id"]).await;
+        let mut batch = Batch::new();
+        batch.id(3);
+        batch.scopes([scope]);
+        batch.create_index(
+            "index",
+            create_index("by_id", "items")
+                .repo("main")
+                .field("id")
+                .build(&*resolver)
+                .expect("index op"),
+        );
+        batch
+    }
+
+    let plain = build_db().await;
+    let batch = index_batch(&plain).await;
+    plain
+        .execute_as(owner(), "app", &batch.build())
+        .await
+        .expect("a repository without a subscription takes the index");
+
+    let follower = build_db().await;
+    create_profile_and_subscription(&follower).await;
+    let batch = index_batch(&follower).await;
+    let error = follower
+        .execute_as(owner(), "app", &batch.build())
+        .await
+        .expect_err("an index on a replicated table is refused");
+    let error = format!("{error:?}");
+    assert!(error.contains("replication_destination_bound"), "{error}");
 }

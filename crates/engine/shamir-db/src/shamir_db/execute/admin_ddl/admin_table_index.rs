@@ -7,7 +7,7 @@ use crate::types::value::QueryValue;
 use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
-use super::helpers::{admin_result, db_error_to_batch};
+use super::helpers::{admin_result, db_error_to_batch, repl_guard_error_to_batch};
 use super::scope_pin::NameHeld;
 
 impl ShamirAdminExecutor {
@@ -443,6 +443,22 @@ impl ShamirAdminExecutor {
                 ),
             ));
         }
+
+        // A replicated table cannot carry an index: the next event would stop
+        // the subscription.
+        self.shamir
+            .ensure_destinations_unbound(&self.db_name, Some(&op.repo), "CREATE INDEX on")
+            .await
+            .map_err(|error| match error {
+                // Table rights do not reveal the replication configuration.
+                crate::DbError::ReplicationDestinationBound { .. } => BatchError::query_coded(
+                    "",
+                    "replication_destination_bound",
+                    "cannot CREATE INDEX: the repository is the destination of a replication \
+                     subscription, and a replicated table cannot carry an index",
+                ),
+                other => repl_guard_error_to_batch(other),
+            })?;
 
         // IdPath segments are published field ids — reverse-resolve each
         // through the table's dictionary (a nameless id is corruption).

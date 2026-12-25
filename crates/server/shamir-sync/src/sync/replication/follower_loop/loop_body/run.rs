@@ -1,17 +1,9 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use shamir_connect::common::msgpack_extent;
 use shamir_db::engine::tx::apply_replicated::ApplyRejectReason;
-use shamir_db::engine::tx::{
-    ApplyOutcome, ApplyPolicy, ChangelogEvent, RecordChange, ReplicatedEvent,
-};
+use shamir_db::engine::tx::{ApplyOutcome, ApplyPolicy, ReplicatedEvent};
 use shamir_db::ShamirDb;
-use shamir_query_types::wire::codec::wire_decode;
-use shamir_query_types::wire::preflight::raw_cursor::MAX_RAW_WIRE_DEPTH;
-use shamir_query_types::wire::replicated::{
-    ReplicatedChangeOp as WireChangeOp, ReplicatedEvent as WireReplicatedEvent,
-};
 use shamir_query_types::wire::{ReplResponse, WireFaultCode};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -25,12 +17,14 @@ use crate::replication::source::seed::terminal::{
 };
 use crate::replication::source::{leader_epoch_of, PullClaim, ReplSource};
 
-use super::config::FollowerLoopConfig;
-use super::metrics::{self, sleep_backoff, INITIAL_BACKOFF_MS};
+use crate::replication::follower_loop::config::FollowerLoopConfig;
+use crate::replication::follower_loop::metrics::{self, sleep_backoff, INITIAL_BACKOFF_MS};
 use shamir_server_security::observability::StreamState;
 
+use super::decode::decode_events_strict;
+
 #[cfg(test)]
-use super::test_hooks::{apply_park_wait, IdentityStoreOverride};
+use crate::replication::follower_loop::test_hooks::{apply_park_wait, IdentityStoreOverride};
 
 /// Default pull batch size (REPLICATION §6.1 `pull_limit`). Each pull returns
 /// up to this many events; a larger batch amortises the per-pull overhead,
@@ -54,49 +48,6 @@ const IDLE_BACKOFF_MS: u64 = 50;
 /// also small enough that, under the capped exponential backoff (200 ms →
 /// 30 s), a genuinely stuck loop surfaces within minutes.
 pub(crate) const STALL_VISIBILITY_THRESHOLD: usize = 10;
-
-/// Decode exactly one numeric Pull event payload and preserve loop refusal.
-pub(super) fn decode_events_strict(bytes: &[u8]) -> Result<Vec<ReplicatedEvent>, ReplError> {
-    if msgpack_extent::depth_exceeds(bytes, msgpack_extent::DEFAULT_MAX_INPUT, MAX_RAW_WIRE_DEPTH) {
-        return Err(ReplError::Decode(
-            "replication event nesting exceeds wire depth limit".into(),
-        ));
-    }
-    let wire_events: Vec<WireReplicatedEvent> =
-        wire_decode(bytes).map_err(|error| ReplError::Decode(error.to_string()))?;
-    wire_events
-        .into_iter()
-        .map(|event| -> Result<ReplicatedEvent, ReplError> {
-            let table_incarnations = event.table_incarnations().ok_or_else(|| {
-                ReplError::Decode("one table with two incarnations in an event".into())
-            })?;
-            Ok(ReplicatedEvent {
-                event: ChangelogEvent {
-                    repo: event.repo,
-                    commit_version: event.commit_version,
-                    tx_id: event.tx_id,
-                    actor: event.actor,
-                    timestamp_ns: event.timestamp_ns,
-                    changes: event
-                        .changes
-                        .into_iter()
-                        .map(|change| RecordChange {
-                            table: change.table,
-                            key: bytes::Bytes::from(change.key),
-                            op: match change.op {
-                                WireChangeOp::Put => shamir_db::engine::tx::ChangeOp::Put,
-                                WireChangeOp::Delete => shamir_db::engine::tx::ChangeOp::Delete,
-                            },
-                            value: change.value.map(bytes::Bytes::from),
-                        })
-                        .collect(),
-                    table_incarnations,
-                },
-                field_bindings: event.field_bindings,
-            })
-        })
-        .collect()
-}
 
 /// Run the follower replication pull-loop for one `(db, repo)` against
 /// `source`, applying events to `db` (the follower's local `ShamirDb`).
@@ -135,7 +86,7 @@ pub async fn run_follower_loop(
     .await
 }
 
-pub(super) async fn run_follower_loop_internal(
+pub(in crate::replication::follower_loop) async fn run_follower_loop_internal(
     db: Arc<ShamirDb>,
     source: Arc<dyn ReplSource>,
     cfg: FollowerLoopConfig,

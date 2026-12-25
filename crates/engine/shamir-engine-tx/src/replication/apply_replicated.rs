@@ -64,8 +64,12 @@ pub enum ApplyOutcome {
 /// Permanent incompatibilities detected before allocating a local version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyRejectReason {
-    UnknownTable,
-    NoMvccStore,
+    UnknownTable {
+        table: String,
+    },
+    NoMvccStore {
+        table: String,
+    },
     IndexedTable {
         table: String,
         index: String,
@@ -78,6 +82,25 @@ pub enum ApplyRejectReason {
     TableReplaced {
         table: String,
     },
+}
+
+impl ApplyRejectReason {
+    /// What the operator has to repair when the follower's schema, not the
+    /// event, is at fault; `None` for damaged or missing data.
+    pub fn follower_schema_refusal(&self) -> Option<String> {
+        match self {
+            Self::UnknownTable { table } => Some(format!(
+                "table '{table}' does not exist on this node; create it, then resume"
+            )),
+            Self::IndexedTable { table, index } => Some(format!(
+                "table '{table}' on this node has the index '{index}'; drop the index, then resume"
+            )),
+            Self::NoMvccStore { table } => Some(format!(
+                "table '{table}' on this node has no version store; drop and re-create it, then resume"
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// Follower-side trust policy for [`apply_replicated_batch`] (#1199). See
@@ -137,13 +160,15 @@ async fn prepare_event(
         return Ok(Err(ApplyOutcome::Skipped));
     }
 
-    if event
+    if let Some(change) = event
         .changes
         .iter()
-        .any(|change| !repo.has_table(&change.table))
+        .find(|change| !repo.has_table(&change.table))
     {
         return Ok(Err(ApplyOutcome::Rejected {
-            reason: ApplyRejectReason::UnknownTable,
+            reason: ApplyRejectReason::UnknownTable {
+                table: change.table.clone(),
+            },
         }));
     }
 
@@ -210,7 +235,7 @@ async fn prepare_event(
             Ok(table) => table,
             Err(DbError::NotFound(_)) => {
                 return Ok(Err(ApplyOutcome::Rejected {
-                    reason: ApplyRejectReason::UnknownTable,
+                    reason: ApplyRejectReason::UnknownTable { table: table_name },
                 }));
             }
             Err(error) => return Err(error),
@@ -261,7 +286,7 @@ async fn prepare_event(
             .unwrap_or(false);
         if !has_mvcc {
             return Ok(Err(ApplyOutcome::Rejected {
-                reason: ApplyRejectReason::NoMvccStore,
+                reason: ApplyRejectReason::NoMvccStore { table: table_name },
             }));
         }
         prepared.push(PreparedTable {

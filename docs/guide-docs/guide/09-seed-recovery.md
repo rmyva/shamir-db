@@ -32,7 +32,9 @@ REFUSED with the same typed `resync_required` error, as is a plain
 
 1. See the quarantine via status/list (reads and local pulls of the covered
    repos are refused; Pause/SetProfile/Resume are refused too).
-2. `DROP` the quarantined subscription (deletes the row and its marker).
+2. Leave the old subscription as it is: `DROP` of a quarantined subscription
+   is refused, and this version has no way to lift the quarantine in the old
+   data directory.
 3. Install the replacement seed with the real installer
    (`replication-seed-export` / `-install`; the export refuses a repository
    without a single committed write) — install it into a NEW follower
