@@ -194,7 +194,9 @@ jobs:
   fast:
     name: fast tier (draft PRs)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A change deep in the storage crates rebuilds nearly everything: about 30
+    # minutes of compilation with a cold cache, before 12 minutes of tests.
+    timeout-minutes: 60
     needs: [plan, affected]
     if: needs.plan.outputs.full != 'true'
     steps:
