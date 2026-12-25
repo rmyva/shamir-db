@@ -133,6 +133,7 @@ export {
   SessionAuthError,
   ReconnectRequiredError,
   ConnectionLostError,
+  WebTransportUnavailableError,
   ShamirServerError,
   ShamirAbortError,
   isOutcomeUnknown,

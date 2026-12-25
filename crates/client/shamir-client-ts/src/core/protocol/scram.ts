@@ -36,6 +36,8 @@ export const TRANSPORT_KIND_WS = 0x02;
  * TRANSPORT_UNIX.md; one wire value covers both Unix domain socket and
  * Windows Named Pipe). */
 export const TRANSPORT_KIND_UNIX = 0x03;
+/** Transport tag for QUIC and WebTransport (TransportKind::Quic). */
+export const TRANSPORT_KIND_QUIC = 0x04;
 /** Binding mode for the browser path (BindingMode::TlsNoExport). */
 export const BINDING_MODE_TLS_NO_EXPORT = 0x02;
 /** Binding mode for local IPC — no TLS at all (BindingMode::None). Same

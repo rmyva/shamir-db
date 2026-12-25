@@ -264,6 +264,9 @@ export class RequestChannel {
         } catch (err) {
           throw new ConnectionLostError(err, false);
         }
+        // Back-pressure: the next request waits until this one was taken.
+        const drained = this.framer.drained();
+        if (drained !== undefined) await drained;
       };
       const run = this.sendChain.then(op, op); // never poison the chain
       this.sendChain = run.then(() => undefined, () => undefined);

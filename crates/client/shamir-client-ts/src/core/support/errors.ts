@@ -433,10 +433,15 @@ export class ShamirTimeoutError extends Error {
    */
   readonly phase: 'request' | 'connect' | 'handshake';
 
-  constructor(phase: 'request' | 'connect' | 'handshake', timeoutMs: number, unknownOutcome = false) {
+  constructor(
+    phase: 'request' | 'connect' | 'handshake',
+    timeoutMs: number,
+    unknownOutcome = false,
+    hint?: string,
+  ) {
     super(
       phase === 'connect'
-        ? `connection attempt timed out after ${timeoutMs}ms`
+        ? `connection attempt timed out after ${timeoutMs}ms${hint === undefined ? '' : `: ${hint}`}`
         : phase === 'handshake'
           ? `handshake timed out after ${timeoutMs}ms`
           : `request timed out after ${timeoutMs}ms (no server response)`,
@@ -446,6 +451,19 @@ export class ShamirTimeoutError extends Error {
     this.unknownOutcome = unknownOutcome;
     this.retryable = !unknownOutcome;
     Object.setPrototypeOf(this, ShamirTimeoutError.prototype);
+  }
+}
+
+/** `transport: 'webtransport'` in a runtime without `WebTransport`. */
+export class WebTransportUnavailableError extends Error {
+  readonly code = 'webtransport_unavailable';
+  readonly retryable = false;
+  constructor() {
+    super("transport 'webtransport' needs WebTransport, and this runtime has none: "
+      + 'in Node use the Node package (shamir-client) and its `quic` connection, '
+      + 'or pass an implementation in `webTransport.implementation`');
+    this.name = 'WebTransportUnavailableError';
+    Object.setPrototypeOf(this, WebTransportUnavailableError.prototype);
   }
 }
 

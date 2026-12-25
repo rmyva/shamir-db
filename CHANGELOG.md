@@ -16,6 +16,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### QUIC in the TypeScript client
+- Added: `transport: 'webtransport'` for password login, key login and
+  reconnect, over WebTransport to a `kind: quic, profile: tls_no_export`
+  listener, with optional `webTransport.serverCertificateHashes` and
+  `webTransport.implementation`. Where the runtime has no `WebTransport` (Node),
+  the call rejects with `WebTransportUnavailableError`.
+- Breaking (TypeScript types only): `SessionTransport` has the new value
+  `'webtransport'`, so a `switch` over all its values needs the case.
+
 ### Stop during the start
 - Fixed: a stop (`docker stop`, SIGTERM) that came while the server was starting
   was lost in a container, and the server ran until it was killed. The stop is

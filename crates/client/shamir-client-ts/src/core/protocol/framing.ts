@@ -318,6 +318,11 @@ export class WsFramer {
     this.socket.send(buf);
   }
 
+  /** See {@link Socket.drained}; `undefined` where the socket has none. */
+  drained(): Promise<void> | undefined {
+    return this.socket.drained?.();
+  }
+
   /** Receive the next inbound frame payload (length prefix stripped). */
   recv(): Promise<Uint8Array> {
     const queued = this.inbox.shift();

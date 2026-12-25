@@ -19,6 +19,7 @@ import { hmac } from '@noble/hashes/hmac';
 import argon2 from 'argon2-browser';
 import type { Platform, Socket, Argon2Params } from '../core/support/platform.js';
 import { ARGON2_VERSION_13 } from '../core/protocol/scram.js';
+import { dialWebTransport } from './connect/webtransport/dial.js';
 
 class BrowserSocket implements Socket {
   private readonly ws: WebSocket;
@@ -132,6 +133,8 @@ export const BrowserPlatform: Platform = {
       ws.addEventListener('error', onError, { once: true });
     });
   },
+
+  openWebTransport: dialWebTransport,
 };
 
 // Re-export equalBytes for tests.

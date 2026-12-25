@@ -9,6 +9,7 @@
 import type {
   NativeSessionEndpoint,
   SessionLink,
+  WebTransportSessionEndpoint,
 } from '../protocol/session/endpoint.js';
 import type { RestFetch } from '../protocol/rest/client.js';
 
@@ -26,6 +27,11 @@ export interface Socket {
   onClose(handler: (err?: Error) => void): void;
   /** Close the socket gracefully. */
   close(): Promise<void>;
+  /**
+   * OPTIONAL write back-pressure: resolves once what was sent has been taken,
+   * or the socket has ended. Never rejects.
+   */
+  drained?(): Promise<void> | undefined;
 }
 
 /** Argon2id cost parameters as received in a SCRAM challenge. */
@@ -88,6 +94,15 @@ export interface Platform {
    */
   openNativeLink?(
     endpoint: NativeSessionEndpoint,
+    opts: { connectTimeoutMs: number },
+  ): Promise<SessionLink>;
+  /**
+   * Open a WebTransport session and its one bidirectional stream. OPTIONAL;
+   * rejects with `WebTransportUnavailableError` where the runtime has none.
+   * `connectTimeoutMs <= 0` disables the bound.
+   */
+  openWebTransport?(
+    endpoint: WebTransportSessionEndpoint,
     opts: { connectTimeoutMs: number },
   ): Promise<SessionLink>;
   /**

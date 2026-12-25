@@ -22,6 +22,7 @@ import { MAX_FRAME_SIZE_DEFAULT } from '../core/protocol/framing.js';
 import { ShamirDbError } from '../core/support/errors.js';
 import { argon2idNode } from './connect/argon2-node.js';
 import { pinnedRestFetch } from './connect/rest-fetch.js';
+import { dialWebTransport } from './connect/webtransport/dial.js';
 
 export class NodeSocket implements Socket {
   private readonly ws: WebSocket;
@@ -122,6 +123,8 @@ export const NodePlatform: Platform = {
   },
 
   openIpcSocket,
+
+  openWebTransport: dialWebTransport,
 
   restFetch: pinnedRestFetch,
 };

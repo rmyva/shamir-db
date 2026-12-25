@@ -10,7 +10,7 @@ import { WsFramer } from '../framing.js';
 import { normalizeUsername } from '../scram.js';
 import { withConnectTimeout, withHandshakeTimeout } from '../../client/api/internals.js';
 import { DEFAULT_CONNECT_TIMEOUT_MS } from '../../types/connection.js';
-import type { SessionTransport } from '../../types/connection.js';
+import type { SessionTransport, WebTransportOptions } from '../../types/connection.js';
 import { ipcBinding } from './binding.js';
 import { ServerIdentityChangedError } from '../../support/errors.js';
 import {
@@ -43,6 +43,7 @@ import {
   endpointFromOptions,
   raiseFrameLimit,
   requireServerPin,
+  webOriginOf,
 } from './open.js';
 
 /**
@@ -69,7 +70,7 @@ export interface KeyLoginOpenOptions {
    * answer to it (defaults via {@link canonicalAuthorityFor}).
    */
   canonicalAuthority?: string;
-  /** Transcript origin (web origin; ws-browser only). */
+  /** Transcript origin (web origin; browser profiles only). */
   origin?: string;
   /** Session audience; defaults to SESSION_AUDIENCE ('shamir-db'). */
   audience?: string;
@@ -85,8 +86,9 @@ export interface KeyLoginConnectOptions extends KeyLoginOpenOptions {
   port: number;
   transport?: SessionTransport;
   tls?: { rejectUnauthorized?: boolean; ca?: string | Uint8Array };
+  webTransport?: WebTransportOptions;
   /**
-   * Origin header / transcript origin. For ws-browser it defaults to the
+   * Origin header / transcript origin. For browser profiles it defaults to the
    * page origin in a browser, else `https://${host}`; ignored for native
    * transports.
    */
@@ -208,7 +210,7 @@ export async function openKeyLoginConnect(
   return withHandshakeTimeout(opts.handshakeTimeoutMs, async (dialed) => {
     const link = await dialEndpoint(platform, endpoint, opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
     dialed(link.socket);
-    const origin = endpoint.kind === 'ws-browser' ? (opts.origin ?? endpoint.origin) : undefined;
+    const origin = webOriginOf(endpoint);
     return openKeyLoginSession(platform, link, {
       username: opts.username,
       kid: opts.kid,

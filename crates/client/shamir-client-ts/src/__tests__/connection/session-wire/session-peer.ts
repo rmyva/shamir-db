@@ -35,6 +35,8 @@ import {
 } from '../../../session-wire/reconnect.js';
 import type { DictionarySnapshot } from '../../../core/support/dictionary/dictionary-cache.js';
 import { NodeIpcSocket } from '../../../platform/node.js';
+import { dialWebTransport } from '../../../platform/connect/webtransport/dial.js';
+import type { WebTransportConstructor } from '../../../core/types/connection.js';
 
 // ── fake socket ──────────────────────────────────────────────────────────────
 
@@ -203,6 +205,8 @@ export interface FakeClientOptions {
   /** Connect without a deadline of the caller. */
   defaultRequestTimeout?: true;
   transport?: 'ws-browser' | 'ipc';
+  /** Carry the session over `webtransport`: the fake implementation in front of the peer. */
+  webTransport?: (peer: FakePeerSocket) => WebTransportConstructor;
   platformOverrides?: Partial<Platform>;
   normalizedUser?: string;
 }
@@ -237,6 +241,7 @@ export async function openFakeSessionClient(opts: FakeClientOptions = {}): Promi
 
   const socket = new FakePeerSocket();
   const platform = testPlatform(socket, {
+    ...(opts.webTransport ? { openWebTransport: dialWebTransport } : {}),
     ...(opts.platformOverrides ?? {}),
     ...(transport === 'ipc' ? { ipc: true } : {}),
   });
@@ -311,7 +316,14 @@ export async function openFakeSessionClient(opts: FakeClientOptions = {}): Promi
   };
   const client = transport === 'ipc'
     ? await ShamirClient.reconnectLocal(platform, { ...common, addr: '\\\\.\\pipe\\shamir-test' })
-    : await ShamirClient.reconnect(platform, { ...common, host: 'shamir.test', port: 443 });
+    : await ShamirClient.reconnect(platform, {
+      ...common,
+      host: 'shamir.test',
+      port: 443,
+      ...(opts.webTransport
+        ? { transport: 'webtransport' as const, webTransport: { implementation: opts.webTransport(socket) } }
+        : {}),
+    });
   // Kept for a resume, so `close` only closes: this peer answers no logout.
   client.reconnectState();
 

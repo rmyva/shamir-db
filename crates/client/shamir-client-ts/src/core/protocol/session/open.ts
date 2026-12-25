@@ -17,6 +17,7 @@ import type {
   ConnectOptions as ScramConnectOptions,
   ConnectLocalOptions,
   SessionTransport,
+  WebTransportOptions,
 } from '../../types/connection.js';
 import { browserWsBinding, ipcBinding } from './binding.js';
 import type { ChannelBinding } from './binding.js';
@@ -26,6 +27,7 @@ import {
   ServerIdentityChangedError,
   SessionAuthError,
   ShamirDbError,
+  WebTransportUnavailableError,
   type PendingRotation,
 } from '../../support/errors.js';
 import {
@@ -227,7 +229,7 @@ export function verifyAuthOkIdentity(
  * Open-policy for a session: pin, session audience, and transcript origin.
  * `audience` defaults to SESSION_AUDIENCE ('shamir-db'); it must match the
  * server's `SessionSettings.audience`. `origin` is the web origin bound into
- * the activation transcript (ws-browser only).
+ * the activation transcript (ws-browser and webtransport only).
  */
 export interface SessionOpenPolicy {
   trustedPin?: Uint8Array;
@@ -350,7 +352,13 @@ export interface EndpointOptions {
   port: number;
   transport?: SessionTransport;
   tls?: { rejectUnauthorized?: boolean; ca?: string | Uint8Array };
+  webTransport?: WebTransportOptions;
   origin?: string;
+}
+
+/** The web origin of a browser-profile endpoint; native transports have none. */
+export function webOriginOf(endpoint: SessionEndpoint): string | undefined {
+  return endpoint.kind === 'ws-browser' || endpoint.kind === 'webtransport' ? endpoint.origin : undefined;
 }
 
 function hostForUrl(host: string): string {
@@ -434,6 +442,23 @@ function pageOrigin(): string | undefined {
 /** Map connect/resume options to a transport endpoint. */
 export function endpointFromOptions(opts: EndpointOptions): SessionEndpoint {
   const transport = opts.transport;
+  if (opts.webTransport !== undefined && transport !== 'webtransport') {
+    throw new Error("webTransport options are only valid with transport 'webtransport'");
+  }
+  if (transport === 'webtransport') {
+    if (opts.tls !== undefined) {
+      throw new Error(
+        "tls options are not valid with transport 'webtransport': the runtime verifies the certificate "
+          + '(see webTransport.serverCertificateHashes)',
+      );
+    }
+    return {
+      kind: 'webtransport',
+      url: `https://${hostForUrl(opts.host)}:${opts.port}/shamir/v1/browser`,
+      origin: opts.origin ?? pageOrigin() ?? `https://${hostForUrl(opts.host)}`,
+      ...opts.webTransport,
+    };
+  }
   if (transport === undefined || transport === 'ws-browser') {
     if (opts.tls?.ca !== undefined) {
       throw new Error("tls.ca is only supported with transport 'tcp' or 'ws-native'");
@@ -490,6 +515,9 @@ export async function dialEndpoint(
       );
       return { socket, binding: browserWsBinding() };
     }
+    case 'webtransport':
+      if (!platform.openWebTransport) throw new WebTransportUnavailableError();
+      return platform.openWebTransport(endpoint, { connectTimeoutMs });
     case 'tcp':
     case 'tcp-plain':
     case 'ws-native':
@@ -520,9 +548,9 @@ export async function openScramSession(
       opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
     );
     dialed(link.socket);
-    // Activation transcript origin: a web origin, ws-browser only. `opts.origin`
-    // is ignored for native transports (see ConnectOptions.origin docs).
-    const origin = endpoint.kind === 'ws-browser' ? endpoint.origin : undefined;
+    // Activation transcript origin: a web origin, browser profiles only.
+    // `opts.origin` is ignored for native transports (see ConnectOptions.origin).
+    const origin = webOriginOf(endpoint);
     return openSession(platform, link, opts.username, opts.password, {
       trustedPin: opts.trustedPin,
       acceptNewHost: opts.acceptNewHost,
@@ -600,7 +628,7 @@ export interface ReconnectState {
 export interface ReconnectSessionOptions extends ReconnectState {
   /** Session audience; defaults to SESSION_AUDIENCE ('shamir-db'). */
   audience?: string;
-  /** Transcript origin (web origin; ws-browser only). */
+  /** Transcript origin (web origin; browser profiles only). */
   origin?: string;
   /** Raw server public key, checked in addition to `trustedPin`. */
   expectedServerIdentityKey?: Uint8Array;
@@ -616,8 +644,9 @@ export interface ReconnectOptions extends ReconnectSessionOptions {
   port: number;
   transport?: SessionTransport;
   tls?: { rejectUnauthorized?: boolean; ca?: string | Uint8Array };
+  webTransport?: WebTransportOptions;
   /**
-   * Origin header / transcript origin. For ws-browser it defaults to the
+   * Origin header / transcript origin. For browser profiles it defaults to the
    * endpoint origin (page origin in a browser, else `https://${host}`);
    * ignored for native transports.
    */
@@ -789,9 +818,9 @@ export async function openReconnectConnect(
   return withHandshakeTimeout(opts.handshakeTimeoutMs, async (dialed) => {
     const link = await dialEndpoint(platform, endpoint, opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
     dialed(link.socket);
-    // Transcript origin is a web origin: ws-browser only (server
-    // SessionSettings.origin is web-origin-only); native transports get undefined.
-    const origin = endpoint.kind === 'ws-browser' ? (opts.origin ?? endpoint.origin) : undefined;
+    // Transcript origin is a web origin (server SessionSettings.origin is
+    // web-origin-only); native transports get undefined.
+    const origin = webOriginOf(endpoint);
     return openReconnectSession(platform, link, { ...opts, origin });
   });
 }
