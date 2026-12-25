@@ -100,6 +100,29 @@ describe('ws-browser certificate check (Node)', () => {
   });
 });
 
+describe('a text message on the browser WebSocket', () => {
+  // `new Uint8Array("9999")` would allocate what the digits name.
+  it('is not taken for a frame', async () => {
+    const listeners = new Map<string, (ev: unknown) => void>();
+    vi.stubGlobal('WebSocket', class {
+      binaryType = '';
+      addEventListener(type: string, h: (ev: unknown) => void) {
+        listeners.set(type, h);
+      }
+      removeEventListener() {}
+    });
+    const { BrowserPlatform } = await import('../browser.js');
+    const opening = BrowserPlatform.openSocket('wss://db.example/x', {});
+    listeners.get('open')!({});
+    const socket = await opening;
+    const messages: Uint8Array[] = [];
+    socket.onMessage((data) => messages.push(data));
+    listeners.get('message')!({ data: '9999' });
+    listeners.get('message')!({ data: new Uint8Array([1]).buffer });
+    expect(messages).toEqual([new Uint8Array([1])]);
+  });
+});
+
 describe('WsFramer limits', () => {
   function fakePeer() {
     let deliver: (data: Uint8Array) => void = () => {};

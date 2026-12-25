@@ -647,3 +647,30 @@ async fn subscription_handle_drop_removes_from_registry() {
     drop(handle);
     assert!(!lifecycle.subs.contains(&7));
 }
+
+// Old code put the server's text into the error as it came.
+#[tokio::test]
+async fn an_envelope_code_is_cut_and_cleaned() {
+    let state = make_state();
+    let rx = register(&state, 11);
+    let (mut writer, reader) = tokio::io::duplex(4096);
+    let task = tokio::spawn(reader_task(
+        reader,
+        state.clone(),
+        make_guard(&state),
+        make_hooks(),
+    ));
+    let hostile = format!("bad\u{1b}[2J\n{}", "x".repeat(200));
+    // Longer than a fixstr: str8.
+    let mut frame = vec![0x93, 0x02, 11, 0xd9, hostile.len() as u8];
+    frame.extend_from_slice(hostile.as_bytes());
+    write_frame(&mut writer, &frame).await.expect("write_frame");
+    writer.shutdown().await.expect("shutdown");
+    task.await.expect("reader_task panicked");
+    match rx.await.unwrap().unwrap_err() {
+        ClientError::Server { code, .. } => {
+            assert_eq!(code, format!("bad??2J?{}", "x".repeat(56)));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}

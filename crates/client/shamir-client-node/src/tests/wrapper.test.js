@@ -536,6 +536,9 @@ test('the questions about an error have the TypeScript meaning', async () => {
   assert.ok(wrapper.isOutcomeUnknown(new wrapper.ConnectionClosedError('peer eof')));
   assert.ok(wrapper.isOutcomeUnknown(new wrapper.ServerEnvelopeError('application_error')));
   assert.ok(!wrapper.isOutcomeUnknown(new wrapper.ServerEnvelopeError('rate_limited')));
+  // A code this client does not know may follow the execution.
+  assert.ok(wrapper.isOutcomeUnknown(new wrapper.ServerEnvelopeError('code_of_a_newer_server')));
+  assert.ok(!wrapper.isOutcomeUnknown(new wrapper.ServerEnvelopeError('session_expired')));
   assert.ok(wrapper.isOutcomeUnknown(db('wal_outcome_unknown')));
   assert.ok(!wrapper.isOutcomeUnknown(db('validation')));
   assert.ok(wrapper.isVersionConflict(db('version_conflict')));

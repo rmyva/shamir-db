@@ -465,6 +465,12 @@ Semantics:
 - **Trailing frames.** Any frames already in-flight (or already in the early buffer)
   MAY still arrive at the client after `UnsubscribeOp` is sent. Clients MUST tolerate
   this.
+- **Closed marks.** Once the application closes a subscription, the Rust,
+  Node and TypeScript clients discard its late frames. A frame for a `sub`
+  that is not registered yet is held: at most 256 per `sub`, 1,024 frames and
+  32 MiB of data per connection; further ones are dropped. The latest 1,024
+  closed ids are remembered, until the connection ends or the id is
+  registered again.
 - **Terminal marker.** The definitive end of the subscription stream is the `closed`
   push (which the bridge emits on its way out). Frames arriving *after* `closed` for
   the same `sub` are protocol violations.

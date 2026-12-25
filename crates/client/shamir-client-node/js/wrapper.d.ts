@@ -228,7 +228,7 @@ export declare class ServerEnvelopeError extends Error {
   readonly code: string;
   /** `rate_limited`: refused before execution. */
   readonly retryable: boolean;
-  /** The request may have run (`application_error`, `internal_error`). */
+  /** The request may have run: any code but the ones sent before execution. */
   readonly unknownOutcome: boolean;
 }
 

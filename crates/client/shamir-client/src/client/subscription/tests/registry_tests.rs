@@ -4,7 +4,10 @@ use shamir_collections::TFxSet;
 use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::client::subscription::{SubscriptionHandle, EARLY_BUFFER_CAP, EARLY_BUFFER_TOTAL_CAP};
+use crate::client::subscription::{
+    logs_drop, SubscriptionHandle, CLOSED_MARKS_CAP, EARLY_BUFFER_BYTES_CAP, EARLY_BUFFER_CAP,
+    EARLY_BUFFER_TOTAL_CAP,
+};
 use crate::client::transport::{HookPoint, Lifecycle};
 use crate::error::CloseCause;
 
@@ -313,4 +316,73 @@ async fn route_registration_shutdown_stress_terminates_current_handles_once() {
         assert_eq!(handle.termination(), Some(CloseCause::PeerEof));
     }
     assert_no_residue(&state);
+}
+
+fn sized(id: u64, bytes: usize) -> PushEnvelope {
+    PushEnvelope {
+        data: Some(vec![0; bytes]),
+        ..envelope(id, 0)
+    }
+}
+
+// Old code: a dropped handle left no entry, so its late events filled the
+// early budget for the rest of the connection.
+#[tokio::test]
+async fn late_events_of_dropped_handles_do_not_use_the_early_budget() {
+    let state = Lifecycle::new();
+    for id in 1..=4u64 {
+        drop(register(&state, id));
+        for seq in 0..EARLY_BUFFER_CAP as u64 {
+            state.subs.route(envelope(id, seq));
+        }
+    }
+    assert_eq!(state.subs.early_total(), 0);
+    state.subs.route(envelope(50, 7));
+    let mut handle = register(&state, 50);
+    assert_eq!(handle.next().await.expect("early event").seq, 7);
+
+    // A new registration of a closed number replaces the mark.
+    let mut again = register(&state, 1);
+    state.subs.route(envelope(1, 9));
+    assert_eq!(again.next().await.expect("live event").seq, 9);
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+#[tokio::test]
+async fn closed_marks_are_bounded_and_the_oldest_goes_first() {
+    let state = Lifecycle::new();
+    for id in 0..=CLOSED_MARKS_CAP as u64 {
+        drop(register(&state, id));
+    }
+    assert_eq!(state.subs.marks_held(), CLOSED_MARKS_CAP);
+    assert!(!state.subs.contains(&0));
+    assert!(state.subs.contains(&1));
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+// Old code bounded only the number of events, not their bytes.
+#[tokio::test]
+async fn the_early_budget_counts_bytes() {
+    let state = Lifecycle::new();
+    let half = EARLY_BUFFER_BYTES_CAP / 2;
+    state.subs.route(sized(1, half));
+    state.subs.route(sized(2, half));
+    assert_eq!(state.subs.early_bytes(), EARLY_BUFFER_BYTES_CAP);
+    state.subs.route(sized(3, 1));
+    assert!(!state.subs.contains(&3));
+    assert_eq!(state.subs.early_total(), 2);
+    drop(register(&state, 1));
+    assert_eq!(state.subs.early_bytes(), half);
+    state.subs.route(sized(3, 1));
+    assert!(state.subs.contains(&3));
+    state.shutdown(CloseCause::PeerEof);
+    assert_eq!(state.subs.early_bytes(), 0);
+}
+
+#[test]
+fn dropped_pushes_are_logged_ever_more_rarely() {
+    let logged: Vec<usize> = (1..=20).filter(|n| logs_drop(*n)).collect();
+    assert_eq!(logged, [1, 2, 4, 8, 16]);
 }

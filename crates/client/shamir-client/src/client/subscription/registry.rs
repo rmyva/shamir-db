@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use shamir_collections::THasher;
@@ -22,6 +22,21 @@ pub(crate) const EARLY_BUFFER_CAP: usize = 256;
 /// registration.
 pub(crate) const EARLY_BUFFER_TOTAL_CAP: usize = 1024;
 
+/// Bytes of `data` held by all early buffers together; two of the largest frames.
+pub(crate) const EARLY_BUFFER_BYTES_CAP: usize = 32 * 1024 * 1024;
+
+/// Closed-subscription marks kept per connection; the oldest goes first.
+pub(crate) const CLOSED_MARKS_CAP: usize = 1024;
+
+/// Whether the `n`-th dropped push gets a log line: the 1st, 2nd, 4th, 8th, ...
+pub(crate) fn logs_drop(n: usize) -> bool {
+    n.is_power_of_two()
+}
+
+fn data_len(env: &PushEnvelope) -> usize {
+    env.data.as_ref().map_or(0, Vec::len)
+}
+
 /// Per-subscription routing state. One map entry per subscription id, so
 /// every transition is a single atomic per-key operation.
 enum RouteState {
@@ -33,6 +48,8 @@ enum RouteState {
         sender: PushSender,
         terminal: oneshot::Sender<CloseCause>,
     },
+    /// The handle was dropped: late pushes are discarded, outside the budget.
+    Closed,
 }
 
 /// Lock-free subscription registry (RV-CLIENT-B80C0D09): replaces the
@@ -42,7 +59,8 @@ enum RouteState {
 /// State machine per id: absent -> `Early` (first push before registration)
 /// -> `Live` (registration, which flushes the early buffer in order before
 /// any later push can be routed, because both run under the same entry
-/// guard) -> absent (stale-checked handle drop, or shutdown drain).
+/// guard) -> `Closed` (stale-checked handle drop; a new registration replaces it,
+/// and only [`CLOSED_MARKS_CAP`] marks are kept) -> absent (shutdown drain).
 ///
 /// The aggregate early budget is an exact counter reserved with a CAS loop
 /// and released by exactly the path that removes the buffered items.
@@ -58,6 +76,11 @@ enum RouteState {
 pub(crate) struct SubscriptionRegistry {
     map: scc::HashMap<u64, RouteState, THasher>,
     early_total: AtomicUsize,
+    early_bytes: AtomicUsize,
+    /// Ids of the latest marks; the slot being overwritten names the mark to evict.
+    marks: Box<[AtomicU64]>,
+    mark_cursor: AtomicUsize,
+    dropped_full: AtomicUsize,
     closed: Arc<ClosedState>,
 }
 
@@ -68,23 +91,60 @@ impl SubscriptionRegistry {
         Self {
             map: scc::HashMap::with_hasher(THasher::default()),
             early_total: AtomicUsize::new(0),
+            early_bytes: AtomicUsize::new(0),
+            marks: (0..CLOSED_MARKS_CAP)
+                .map(|_| AtomicU64::new(u64::MAX))
+                .collect(),
+            mark_cursor: AtomicUsize::new(0),
+            dropped_full: AtomicUsize::new(0),
             closed,
         }
     }
 
-    /// Reserve one slot of the aggregate early budget.
-    fn reserve(&self) -> bool {
-        self.early_total
+    /// Reserve one slot and `bytes` of the aggregate early budget.
+    fn reserve(&self, bytes: usize) -> bool {
+        let slot = self
+            .early_total
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < EARLY_BUFFER_TOTAL_CAP).then_some(count + 1)
             })
-            .is_ok()
+            .is_ok();
+        if !slot {
+            return false;
+        }
+        let room = self
+            .early_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(bytes)
+                    .filter(|total| *total <= EARLY_BUFFER_BYTES_CAP)
+            })
+            .is_ok();
+        if !room {
+            self.early_total.fetch_sub(1, Ordering::AcqRel);
+        }
+        room
     }
 
-    fn release(&self, count: usize) {
-        if count != 0 {
-            let old = self.early_total.fetch_sub(count, Ordering::AcqRel);
-            debug_assert!(old >= count, "early-buffer reservation underflow");
+    fn release(&self, items: &VecDeque<PushEnvelope>) {
+        if items.is_empty() {
+            return;
+        }
+        let bytes: usize = items.iter().map(data_len).sum();
+        let old = self.early_total.fetch_sub(items.len(), Ordering::AcqRel);
+        let old_bytes = self.early_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        debug_assert!(
+            old >= items.len() && old_bytes >= bytes,
+            "early-buffer reservation underflow"
+        );
+    }
+
+    /// Record a new mark and drop the one it pushes out of the ring.
+    fn remember_closed(&self, id: u64) {
+        let slot = self.mark_cursor.fetch_add(1, Ordering::Relaxed) % CLOSED_MARKS_CAP;
+        let evicted = self.marks[slot].swap(id, Ordering::AcqRel);
+        if evicted != id {
+            self.map
+                .remove_if_sync(&evicted, |state| matches!(state, RouteState::Closed));
         }
     }
 
@@ -92,7 +152,13 @@ impl SubscriptionRegistry {
         match sender.try_send(env) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(env)) => {
-                tracing::warn!("client mpsc full for sub={}; dropping push", env.sub);
+                let dropped = self.dropped_full.fetch_add(1, Ordering::Relaxed) + 1;
+                if logs_drop(dropped) {
+                    tracing::warn!(
+                        "client mpsc full for sub={}; {dropped} pushes dropped on this connection",
+                        env.sub
+                    );
+                }
             }
             // Consumer dropped — SubscriptionHandle::Drop has or will clean
             // up the registry entry.
@@ -116,6 +182,7 @@ impl SubscriptionRegistry {
 
     fn route_apply(&self, env: PushEnvelope) {
         let id = env.sub;
+        let bytes = data_len(&env);
         match self.map.entry_sync(id) {
             scc::hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
                 RouteState::Live { sender, .. } => self.send(sender, env),
@@ -124,7 +191,7 @@ impl SubscriptionRegistry {
                         tracing::debug!(
                             "reader_task: early buffer full for sub {id}; push dropped"
                         );
-                    } else if self.reserve() {
+                    } else if self.reserve(bytes) {
                         items.push_back(env);
                     } else {
                         tracing::debug!(
@@ -132,9 +199,10 @@ impl SubscriptionRegistry {
                         );
                     }
                 }
+                RouteState::Closed => {}
             },
             scc::hash_map::Entry::Vacant(entry) => {
-                if self.reserve() {
+                if self.reserve(bytes) {
                     entry.insert_entry(RouteState::Early(VecDeque::from([env])));
                 } else {
                     tracing::debug!(
@@ -155,7 +223,7 @@ impl SubscriptionRegistry {
             .map
             .remove_if_sync(&id, |state| matches!(state, RouteState::Early(_)))
         {
-            self.release(items.len());
+            self.release(&items);
         }
     }
 
@@ -203,7 +271,7 @@ impl SubscriptionRegistry {
                 // for this id waits for the guard, so buffered pushes always
                 // precede later live pushes.
                 if let RouteState::Early(buffered) = std::mem::replace(entry.get_mut(), live) {
-                    self.release(buffered.len());
+                    self.release(&buffered);
                     for env in buffered {
                         self.send(sender, env);
                     }
@@ -222,24 +290,39 @@ impl SubscriptionRegistry {
         }
     }
 
-    /// Remove the live route of `id` only if it is still `owner`'s channel,
-    /// resolving its termination channel with `cause` when given.
+    /// Retire the live route of `id` only if it is still `owner`'s channel.
+    /// With a `cause` (closed client) the entry is removed and its termination
+    /// channel resolved; without one a closed mark stays.
     pub(crate) fn remove_owned(
         &self,
         id: u64,
         owner: &PushSender,
         cause: Option<CloseCause>,
     ) -> bool {
-        self.map
-            .remove_if_sync(&id, |state| {
-                matches!(state, RouteState::Live { sender, .. } if sender.same_channel(owner))
-            })
-            .map(|(_, state)| {
-                if let (RouteState::Live { terminal, .. }, Some(cause)) = (state, cause) {
+        let scc::hash_map::Entry::Occupied(mut entry) = self.map.entry_sync(id) else {
+            return false;
+        };
+        if !matches!(entry.get(), RouteState::Live { sender, .. } if sender.same_channel(owner)) {
+            return false;
+        }
+        match cause {
+            Some(cause) => {
+                if let (_, RouteState::Live { terminal, .. }) = entry.remove_entry() {
                     let _ = terminal.send(cause);
                 }
-            })
-            .is_some()
+            }
+            None => {
+                *entry.get_mut() = RouteState::Closed;
+                drop(entry);
+                self.remember_closed(id);
+                // A drain that passed this key before the mark leaves it to us.
+                if self.closed.is_closed() {
+                    self.map
+                        .remove_if_sync(&id, |state| matches!(state, RouteState::Closed));
+                }
+            }
+        }
+        true
     }
 
     /// Terminal drain: resolves every termination channel with `cause`,
@@ -255,7 +338,8 @@ impl SubscriptionRegistry {
                     let (dummy, _) = oneshot::channel();
                     let _ = std::mem::replace(terminal, dummy).send(cause.clone());
                 }
-                RouteState::Early(items) => self.release(items.len()),
+                RouteState::Early(items) => self.release(items),
+                RouteState::Closed => {}
             }
             false
         });
@@ -318,6 +402,21 @@ impl SubscriptionRegistry {
             true
         });
         sum
+    }
+
+    #[cfg(test)]
+    pub(crate) fn early_bytes(&self) -> usize {
+        self.early_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn marks_held(&self) -> usize {
+        let mut held = 0;
+        self.map.iter_sync(|_, state| {
+            held += usize::from(matches!(state, RouteState::Closed));
+            true
+        });
+        held
     }
 
     #[cfg(test)]

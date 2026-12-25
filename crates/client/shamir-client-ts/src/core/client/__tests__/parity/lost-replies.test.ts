@@ -207,6 +207,7 @@ describe('session envelope errors', () => {
     ['session_expired', false, false],
     ['rate_limited', true, false],
     ['application_error', false, true],
+    ['code_of_a_newer_server', false, true],
   ] as const) {
     it(`${code} is a ShamirServerError`, async () => {
       const s = await session();

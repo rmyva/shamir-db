@@ -11,10 +11,12 @@
  *
  * Bounds (report 451 §3): the early buffer keeps the per-sub cap of
  * 256 frames AND gains an aggregate cap of 1,024 buffered frames
- * across all subs; both drop NEW, mirroring the Rust client, and both
- * overflow paths are observable via `earlyDropped` / the
- * `onOverflow` hook. `clear()` detaches every handler (handlers wake
- * their waiters) and drops all buffers exactly once.
+ * across all subs, plus 32 MiB of data; all drop NEW, mirroring the Rust
+ * client, and are observable via `earlyDropped` / the `onOverflow` hook.
+ * An unregistered sub id keeps a mark (the latest 1,024): its late frames
+ * are discarded outside the budget until it is registered again.
+ * `clear()` detaches every handler (handlers wake their waiters) and drops
+ * all buffers and marks exactly once.
  *
  * PLATFORM-AGNOSTIC.
  */
@@ -52,6 +54,12 @@ const EARLY_BUFFER_CAP = 256;
 /** Aggregate cap across ALL subs' early buffers (drop NEW). */
 const EARLY_BUFFER_AGGREGATE_CAP = 1024;
 
+/** Bytes of `data` held by all early buffers together. */
+const EARLY_BUFFER_BYTES_CAP = 32 * 1024 * 1024;
+
+/** Closed-subscription marks kept; the oldest goes first. */
+const CLOSED_MARKS_CAP = 1024;
+
 function isDetachable(handler: SubscriptionHandler): handler is Exclude<SubscriptionHandler, (ev: SubscriptionEvent) => void> {
   return typeof handler !== 'function';
 }
@@ -62,6 +70,13 @@ export class SubscriptionRouter {
 
   /** Buffers frames that arrived before the handler was registered. */
   private earlyBuffer = new Map<SubId, SubscriptionEvent[]>();
+
+  /** Frames and data bytes held in `earlyBuffer`. */
+  private earlyFrames = 0;
+  private earlyBytes = 0;
+
+  /** Unregistered sub ids, oldest first. */
+  private closedSubs = new Set<SubId>();
 
   /** Set once no further push can arrive. */
   private ended: { error: Error | undefined } | undefined;
@@ -85,13 +100,14 @@ export class SubscriptionRouter {
   register(subId: SubId, handler: SubscriptionHandler): void {
     const id = normalizeSubId(subId);
     const previous = this.handlers.get(id);
+    this.closedSubs.delete(id);
     this.handlers.set(id, handler);
     if (previous !== undefined && previous !== handler) {
       this.detach(id, previous);
     }
     const buffered = this.earlyBuffer.get(id);
     if (buffered) {
-      this.earlyBuffer.delete(id);
+      this.dropEarly(id);
       for (const ev of buffered) {
         // A handler may terminate itself mid-flush (e.g. a queued
         // terminal frame) — stop instead of double-registering it.
@@ -119,12 +135,17 @@ export class SubscriptionRouter {
     }
   }
 
-  /** Unregister a subscription handler (drops only THIS sub's buffer). */
+  /** Unregister a subscription handler: drops its buffer and marks the id closed. */
   unregister(subId: SubId): void {
     const id = normalizeSubId(subId);
     const handler = this.handlers.get(id);
     this.handlers.delete(id);
-    this.earlyBuffer.delete(id);
+    this.dropEarly(id);
+    this.closedSubs.delete(id);
+    this.closedSubs.add(id);
+    if (this.closedSubs.size > CLOSED_MARKS_CAP) {
+      this.closedSubs.delete(this.closedSubs.values().next().value!);
+    }
     if (handler !== undefined) this.detach(id, handler);
   }
 
@@ -142,23 +163,25 @@ export class SubscriptionRouter {
       this.deliver(handler, ev);
       return true;
     }
+    if (this.closedSubs.has(sub)) return true;
     // Buffer early pushes (server may push before the handler registers).
-    let buf = this.earlyBuffer.get(sub);
-    if (!buf) {
-      buf = [];
-      this.earlyBuffer.set(sub, buf);
-    }
-    if (buf.length >= EARLY_BUFFER_CAP || this.earlyBufferedTotal() >= EARLY_BUFFER_AGGREGATE_CAP) {
+    // The limits are checked before an entry is created.
+    const buf = this.earlyBuffer.get(sub);
+    const bytes = ev.data?.length ?? 0;
+    if (
+      (buf?.length ?? 0) >= EARLY_BUFFER_CAP
+      || this.earlyFrames >= EARLY_BUFFER_AGGREGATE_CAP
+      || this.earlyBytes + bytes > EARLY_BUFFER_BYTES_CAP
+    ) {
       // Bounded backstop: drop NEW (mirrors the Rust client), observable.
       this.earlyDroppedCount += 1;
-      // eslint-disable-next-line no-console
-      console.warn(
-        `SubscriptionRouter: early buffer full for sub=${String(sub)}, dropping push`,
-      );
       this.onOverflow?.(sub, this.earlyDroppedCount);
       return true;
     }
-    buf.push(ev);
+    if (buf) buf.push(ev);
+    else this.earlyBuffer.set(sub, [ev]);
+    this.earlyFrames += 1;
+    this.earlyBytes += bytes;
     return true;
   }
 
@@ -174,6 +197,9 @@ export class SubscriptionRouter {
       this.detach(id, handler);
     }
     this.earlyBuffer.clear();
+    this.earlyFrames = 0;
+    this.earlyBytes = 0;
+    this.closedSubs.clear();
   }
 
   private deliver(handler: SubscriptionHandler, ev: SubscriptionEvent): void {
@@ -185,10 +211,12 @@ export class SubscriptionRouter {
     if (isDetachable(handler)) handler.onDetached?.(error);
   }
 
-  private earlyBufferedTotal(): number {
-    let total = 0;
-    for (const buf of this.earlyBuffer.values()) total += buf.length;
-    return total;
+  private dropEarly(id: SubId): void {
+    const buf = this.earlyBuffer.get(id);
+    if (buf === undefined) return;
+    this.earlyBuffer.delete(id);
+    this.earlyFrames -= buf.length;
+    for (const ev of buf) this.earlyBytes -= ev.data?.length ?? 0;
   }
 }
 
