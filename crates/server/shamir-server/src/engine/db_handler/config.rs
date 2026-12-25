@@ -143,6 +143,8 @@ impl TxLimitsCap {
 pub struct CursorLimitsCap {
     pub max_cursors_per_session: usize,
     pub idle_timeout_secs: u64,
+    /// Total life of a cursor, fetched or not.
+    pub max_lifetime_secs: u64,
     pub max_cursor_page_size: u32,
 }
 
@@ -151,6 +153,7 @@ impl CursorLimitsCap {
     pub const UNLIMITED: Self = Self {
         max_cursors_per_session: usize::MAX,
         idle_timeout_secs: u64::MAX,
+        max_lifetime_secs: u64::MAX,
         max_cursor_page_size: u32::MAX,
     };
 
@@ -161,6 +164,7 @@ impl CursorLimitsCap {
     pub const DEFAULT: Self = Self {
         max_cursors_per_session: 16,
         idle_timeout_secs: 60,
+        max_lifetime_secs: 600,
         max_cursor_page_size: 10_000,
     };
 }

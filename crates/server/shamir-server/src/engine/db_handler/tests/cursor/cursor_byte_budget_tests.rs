@@ -890,6 +890,7 @@ async fn register_failure_does_not_leak_stale_cursor_page_bytes() {
         CursorLimitsCap {
             max_cursors_per_session: cap as usize,
             idle_timeout_secs: u64::MAX,
+            max_lifetime_secs: u64::MAX,
             max_cursor_page_size: u32::MAX,
         },
     )

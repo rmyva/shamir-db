@@ -24,6 +24,7 @@
 //! `condition: Filter`.
 
 use regex::{Regex, RegexBuilder};
+use shamir_collections::TSet;
 
 use crate::query::filter::{Filter, FilterValue};
 
@@ -78,6 +79,52 @@ pub(crate) fn build_like_regex(pattern: &str, case_insensitive: bool) -> Result<
 /// beyond this are rejected before ever reaching a regex builder.
 pub const MAX_FILTER_PATTERN_LENGTH: usize = 64 * 1024;
 
+/// Most different patterns one request may carry.
+pub const MAX_FILTER_PATTERNS: usize = 64;
+/// Most bytes of different patterns one request may carry.
+pub const MAX_FILTER_PATTERNS_BYTES: usize = 128 * 1024;
+
+/// Kind of a pattern: equal text compiles to another program for each.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PatternKind {
+    Regex,
+    Like,
+    ILike,
+}
+
+/// Patterns seen so far in one request; equal ones count and compile once.
+#[derive(Default)]
+pub struct PatternBudget {
+    seen: TSet<(PatternKind, String)>,
+    bytes: usize,
+}
+
+impl PatternBudget {
+    fn admit(&mut self, kind: PatternKind, pattern: &str) -> Result<(), String> {
+        if pattern.len() > MAX_FILTER_PATTERN_LENGTH {
+            return compile_pattern(kind, pattern);
+        }
+        let key = (kind, pattern.to_string());
+        if self.seen.contains(&key) {
+            return Ok(());
+        }
+        if self.seen.len() >= MAX_FILTER_PATTERNS {
+            return Err(format!(
+                "a request may use at most {MAX_FILTER_PATTERNS} different patterns"
+            ));
+        }
+        if self.bytes + pattern.len() > MAX_FILTER_PATTERNS_BYTES {
+            return Err(format!(
+                "the patterns of a request exceed the {MAX_FILTER_PATTERNS_BYTES} byte cap"
+            ));
+        }
+        compile_pattern(kind, pattern)?;
+        self.bytes += pattern.len();
+        self.seen.insert(key);
+        Ok(())
+    }
+}
+
 /// One entry of the combined `Filter`/`FilterValue` pattern-walk stack.
 enum PatternNode<'a> {
     Filter(&'a Filter),
@@ -93,26 +140,38 @@ enum PatternNode<'a> {
 /// recursion) — mirrors `check_filter_depth`'s traversal shape so this
 /// checker cannot itself stack-overflow on a pathologically deep tree.
 pub fn check_filter_patterns(filter: &Filter) -> Result<(), String> {
-    let mut stack: Vec<PatternNode<'_>> = vec![PatternNode::Filter(filter)];
-    walk_patterns(&mut stack)
+    check_filter_patterns_within(filter, &mut PatternBudget::default())
 }
 
-pub fn check_filter_value_patterns(value: &FilterValue) -> Result<(), String> {
-    let mut stack = vec![PatternNode::Value(value)];
-    walk_patterns(&mut stack)
+/// [`check_filter_patterns`] against the budget of the whole request.
+pub fn check_filter_patterns_within(
+    filter: &Filter,
+    budget: &mut PatternBudget,
+) -> Result<(), String> {
+    walk_patterns(&mut vec![PatternNode::Filter(filter)], budget)
+}
+
+pub fn check_filter_value_patterns(
+    value: &FilterValue,
+    budget: &mut PatternBudget,
+) -> Result<(), String> {
+    walk_patterns(&mut vec![PatternNode::Value(value)], budget)
 }
 
 pub fn check_select_expr_patterns(
     expr: &shamir_query_types::read::SelectExpr,
+    budget: &mut PatternBudget,
 ) -> Result<(), String> {
-    let mut stack = vec![PatternNode::SelectExpr(expr)];
-    walk_patterns(&mut stack)
+    walk_patterns(&mut vec![PatternNode::SelectExpr(expr)], budget)
 }
 
-fn walk_patterns(stack: &mut Vec<PatternNode<'_>>) -> Result<(), String> {
+fn walk_patterns(
+    stack: &mut Vec<PatternNode<'_>>,
+    budget: &mut PatternBudget,
+) -> Result<(), String> {
     while let Some(node) = stack.pop() {
         match node {
-            PatternNode::Filter(filter) => check_and_push_filter(filter, stack)?,
+            PatternNode::Filter(filter) => check_and_push_filter(filter, stack, budget)?,
             PatternNode::Value(value) => push_value_children(value, stack),
             PatternNode::SelectExpr(expr) => push_select_expr_children(expr, stack),
         }
@@ -124,6 +183,7 @@ fn walk_patterns(stack: &mut Vec<PatternNode<'_>>) -> Result<(), String> {
 fn check_and_push_filter<'a>(
     filter: &'a Filter,
     stack: &mut Vec<PatternNode<'a>>,
+    budget: &mut PatternBudget,
 ) -> Result<(), String> {
     match filter {
         Filter::And { filters } | Filter::Or { filters } => {
@@ -132,9 +192,9 @@ fn check_and_push_filter<'a>(
             }
         }
         Filter::Not { filter } => stack.push(PatternNode::Filter(filter)),
-        Filter::Like { pattern, .. } => check_like_pattern(pattern, false)?,
-        Filter::ILike { pattern, .. } => check_like_pattern(pattern, true)?,
-        Filter::Regex { pattern, .. } => check_regex_pattern(pattern)?,
+        Filter::Like { pattern, .. } => budget.admit(PatternKind::Like, pattern)?,
+        Filter::ILike { pattern, .. } => budget.admit(PatternKind::ILike, pattern)?,
+        Filter::Regex { pattern, .. } => budget.admit(PatternKind::Regex, pattern)?,
         Filter::Eq { value, .. }
         | Filter::Ne { value, .. }
         | Filter::Gt { value, .. }
@@ -241,15 +301,13 @@ fn push_select_expr_children<'a>(
     }
 }
 
-/// the SAME conversion `compile_filter` uses (`build_like_regex`), so
-/// "validates" and "will actually compile at execution time" can never
-/// drift apart.
-fn check_like_pattern(pattern: &str, case_insensitive: bool) -> Result<(), String> {
-    build_like_regex(pattern, case_insensitive).map(|_| ())
-}
-
-/// Validate a `Regex` pattern: length cap, then `Regex::new` — the SAME
-/// call `compile_filter` makes.
-fn check_regex_pattern(pattern: &str) -> Result<(), String> {
-    build_regex(pattern).map(|_| ())
+/// Validate one pattern with the SAME builder `compile_filter` uses, so
+/// "validates" and "will compile at execution time" cannot drift apart.
+fn compile_pattern(kind: PatternKind, pattern: &str) -> Result<(), String> {
+    match kind {
+        PatternKind::Regex => build_regex(pattern),
+        PatternKind::Like => build_like_regex(pattern, false),
+        PatternKind::ILike => build_like_regex(pattern, true),
+    }
+    .map(|_| ())
 }

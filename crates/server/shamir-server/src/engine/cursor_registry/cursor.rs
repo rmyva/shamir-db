@@ -313,6 +313,8 @@ pub struct Cursor {
     repo: String,
     /// Construction baseline for idle/deadline nanos (mirrors `InteractiveTx`).
     created_at: Instant,
+    /// Total life allowed; see [`Cursor::with_max_lifetime`].
+    max_lifetime: Duration,
     /// Nanos since `created_at` of the last activity bump.
     last_activity_nanos: AtomicU64,
     /// F-20 (#813): number of `FetchNext` calls currently in flight against
@@ -380,6 +382,7 @@ impl Cursor {
             db,
             repo,
             created_at: Instant::now(),
+            max_lifetime: Duration::MAX,
             last_activity_nanos: AtomicU64::new(0),
             in_flight: AtomicU32::new(0),
             terminal_arbitration: tokio::sync::Mutex::new(()),
@@ -529,15 +532,23 @@ impl Cursor {
         self.last_activity_nanos.store(elapsed, Ordering::Release);
     }
 
-    /// Whether this cursor has been idle longer than `idle_ttl` as of `now`.
-    /// Unlike `InteractiveTx::is_expired` a cursor has no separate absolute
-    /// deadline — its whole lifetime budget IS the idle TTL (a cursor being
-    /// actively paged through, however long that takes, is legitimate use;
-    /// only genuine abandonment should reap it).
+    /// Bound the total life of the cursor, however often it is fetched.
+    pub(crate) fn with_max_lifetime(mut self, max_lifetime: Duration) -> Self {
+        self.max_lifetime = max_lifetime;
+        self
+    }
+
+    /// Whether the total lifetime is over as of `now`.
+    pub(crate) fn is_past_lifetime(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created_at) >= self.max_lifetime
+    }
+
+    /// Whether this cursor is past its total lifetime, or has been idle
+    /// longer than `idle_ttl`, as of `now`.
     pub fn is_expired(&self, now: Instant, idle_ttl: Duration) -> bool {
         let elapsed_now = now.saturating_duration_since(self.created_at).as_nanos() as u64;
         let last = self.last_activity_nanos.load(Ordering::Acquire);
-        elapsed_now.saturating_sub(last) >= idle_ttl.as_nanos() as u64
+        elapsed_now.saturating_sub(last) >= idle_ttl.as_nanos() as u64 || self.is_past_lifetime(now)
     }
 }
 

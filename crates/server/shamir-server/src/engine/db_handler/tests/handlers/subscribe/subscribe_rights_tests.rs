@@ -21,6 +21,7 @@ use shamir_query_builder::batch::{Batch, SourceBuilder, Subscribe};
 use shamir_query_builder::cursor::create_cursor;
 use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::doc;
+use shamir_query_builder::filter::{eq, or, regex};
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::Insert;
 use shamir_query_types::batch::SubBatchOp;
@@ -262,4 +263,57 @@ async fn a_cursor_refusal_is_the_same_for_a_closed_and_an_absent_table() {
             WireFaultCode::UnknownTable,
         );
     }
+}
+
+#[tokio::test]
+async fn an_oversized_subscription_is_refused() {
+    let handler = ShamirDbHandler::new(database().await);
+    let conn = ConnectionServices::without_push(0);
+    let source = |table: String| SourceBuilder::table(TableRef::with_repo("main", table)).build();
+    let too_many = (0..65).map(|_| source("items".into())).collect::<Vec<_>>();
+    let too_long = vec![source("t".repeat(300 * 1024))];
+    for sources in [too_many, too_long] {
+        let mut batch = Batch::new();
+        batch.subscribe("s", Subscribe::sources(sources).build());
+        let request = DbRequest::Execute {
+            query_version: CURRENT_QUERY_LANG_VERSION,
+            db: "app".into(),
+            batch: batch.build(),
+        };
+        assert_fault(
+            send(&handler, &session(1, true), &conn, request).await,
+            WireFaultCode::Validation,
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_cursor_query_is_refused() {
+    let handler = ShamirDbHandler::new(database().await);
+    let (resolver, scope) = main_scope(handler.db()).await;
+    let conn = ConnectionServices::without_push(0);
+    let mut query = Query::with_repo("main", "items").build().expect("query");
+    query.r#where = Some(eq(resolver.as_ref(), "a", "x".repeat(300 * 1024)).expect("filter"));
+    let incarnation: [u8; 16] = scope.incarnation.try_into().expect("16 bytes");
+    let request = create_cursor("app", query, 1, "main", incarnation);
+    assert_fault(
+        send(&handler, &session(1, true), &conn, request).await,
+        WireFaultCode::Validation,
+    );
+}
+
+#[tokio::test]
+async fn a_cursor_query_is_held_to_the_pattern_limit() {
+    let handler = ShamirDbHandler::new(database().await);
+    let (resolver, scope) = main_scope(handler.db()).await;
+    let conn = ConnectionServices::without_push(0);
+    let patterns = (0..65).map(|i| regex(resolver.as_ref(), "a", format!("a{i}")).expect("filter"));
+    let mut query = Query::with_repo("main", "items").build().expect("query");
+    query.r#where = Some(or(patterns));
+    let incarnation: [u8; 16] = scope.incarnation.try_into().expect("16 bytes");
+    let request = create_cursor("app", query, 1, "main", incarnation);
+    assert_fault(
+        send(&handler, &session(1, true), &conn, request).await,
+        WireFaultCode::Validation,
+    );
 }

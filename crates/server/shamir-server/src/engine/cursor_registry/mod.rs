@@ -5,3 +5,4 @@ pub use cursor::{
 pub(crate) use cursor::{CursorActivity, CursorActivitySnapshot};
 
 mod cursor;
+pub(crate) mod retained_size;

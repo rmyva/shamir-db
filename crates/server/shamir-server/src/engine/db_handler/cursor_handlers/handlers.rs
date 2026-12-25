@@ -1,13 +1,17 @@
 //! `CreateCursor` wire handler.
 
+use std::time::Duration;
+
 use shamir_connect::server::session::Session;
 use shamir_db::query::batch::BatchError;
+use shamir_db::query::filter::{check_filter_patterns_within, PatternBudget};
 use shamir_db::query::read::{At, Pagination, ReadQuery, Temporal};
 use shamir_query_types::read::ScopeTable;
 use shamir_query_types::wire::CursorId;
 use shamir_types::types::common::{new_map, TMap};
 
 use crate::byte_budget::stash_serialized_response;
+use crate::cursor_registry::retained_size;
 use crate::cursor_registry::{Cursor, CursorActivity, CursorRegistryError, PaginationMode};
 
 use super::budget::{
@@ -117,6 +121,22 @@ impl ShamirDbHandler {
             Ok(incarnation) => incarnation,
             Err(e) => return error_response(&e),
         };
+
+        // The cursor keeps the query until it closes.
+        if !retained_size::fits(&query, retained_size::MAX_RETAINED_QUERY_BYTES) {
+            return crate::db_handler::db_error_response(
+                "validation",
+                "the query of a cursor is too large to be kept",
+            );
+        }
+
+        let mut patterns = PatternBudget::default();
+        let having = query.group_by.as_ref().and_then(|g| g.having.as_ref());
+        for filter in query.r#where.iter().chain(having) {
+            if let Err(message) = check_filter_patterns_within(filter, &mut patterns) {
+                return crate::db_handler::db_error_response("validation", message);
+            }
+        }
 
         // CR-A3: reject page_size == 0 and over-cap requests only after the
         // target table has passed the availability and Read-ACL gates.
@@ -563,6 +583,7 @@ impl ShamirDbHandler {
         // existing linearization point. Safe fields only — no bearer token,
         // prefix, query literal or row data ever enters `CursorActivity`.
         .with_dictionary(dictionary)
+        .with_max_lifetime(Duration::from_secs(self.cursor_limits.max_lifetime_secs))
         .with_table(authorized_config.store_id, authorized_registration)
         .with_activity(CursorActivity {
             session_handle: session.activity_handle(),

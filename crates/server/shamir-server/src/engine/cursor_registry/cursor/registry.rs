@@ -300,6 +300,10 @@ impl CursorRegistry {
             return Err(CursorRegistryError::CursorOwnershipMismatch);
         }
         let lease = FetchLease(Arc::clone(&arc));
+        // Refused here; the reaper frees it (the lease is dropped on return).
+        if arc.is_past_lifetime(Instant::now()) {
+            return Err(CursorRegistryError::CursorExpired);
+        }
         Ok((arc, lease))
     }
 

@@ -16,6 +16,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Limits of subscriptions, cursors and patterns
+- Breaking: one subscription may name at most 64 sources and take at most
+  256 KiB encoded; the query of a cursor at most 256 KiB. Larger ones are
+  refused with `validation`. Before, the server kept them without a limit.
+- Breaking: a cursor now ends 10 minutes after it was opened, however often it
+  is fetched (`cursor_expired`); `security.cursors.max_lifetime_secs` sets it.
+- Breaking: one request may use at most 64 different `regex`/`like`/`ilike`
+  patterns of 128 KiB in total; equal ones count once.
+
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
   or of an older format) came back empty after a restart, or with only the
