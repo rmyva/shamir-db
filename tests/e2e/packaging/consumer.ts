@@ -104,7 +104,26 @@ export async function checkMatrix(): Promise<void> {
   const nextPlain: ShamirClient = await plain.reconnectPlain({ host: '127.0.0.1', port: 1 });
   const nextLocal: ShamirClient = await local.reconnectLocal({ addr: 'shamir.sock' });
 
+  const quic: ShamirClient = await ShamirClient.connectQuic({
+    host: '127.0.0.1',
+    port: 1,
+    serverName: 'localhost',
+    username: 'u',
+    password: 'p',
+  });
+  const byKeyQuic: ShamirClient = await ShamirClient.connectKeyQuic({
+    ...key,
+    host: '127.0.0.1',
+    port: 1,
+    serverName: 'localhost',
+  });
+  const nextQuic: ShamirClient = await quic.reconnectQuic({ host: '127.0.0.1', port: 1, serverName: 'localhost' });
+  const resumed: ShamirClient = await quic
+    .reconnectState()
+    .reconnectQuic({ host: '127.0.0.1', port: 1, serverName: 'localhost' });
+
   console.log(ws, plain, local, byKey, byKeyLocal, next, nextPlain, nextLocal);
+  console.log(quic, byKeyQuic, nextQuic, resumed);
 }
 
 // Password change and server identity: type-level only, never called.

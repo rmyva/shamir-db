@@ -1,10 +1,10 @@
 /**
  * Connection-matrix server helper.
  *
- * Spawns the prebuilt `shamir-server` with FIVE listeners at once (TCP+TLS,
+ * Spawns the prebuilt `shamir-server` with SIX listeners at once (TCP+TLS,
  * WebSocket+TLS, browser-profile WebSocket+TLS (path /shamir/v1/browser,
- * Origin allowlist), plain loopback TCP, local IPC) so one process serves every
- * napi connection variant, and the HTTPS REST listener.
+ * Origin allowlist), QUIC, plain loopback TCP, local IPC) so one process serves
+ * every napi connection variant, and the HTTPS REST listener.
  * Separate from helpers/server.js so the shared single-listener server used
  * by the other suites stays untouched.
  */
@@ -28,7 +28,7 @@ const { ADMIN_USER, ADMIN_PASSWORD } = require('./server');
 
 const HOST = '127.0.0.1';
 const BROWSER_ORIGIN = 'https://shamir.test';
-const LISTENER_COUNT = 5;
+const LISTENER_COUNT = 6;
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 
 /**
@@ -44,6 +44,7 @@ function readBoundListeners(logs, ipcAddr) {
   const ipcBound = complete.some((l) => /kind="?unix"?/i.test(l) && l.includes(ipcAddr));
   const tcp = [];
   const ws = [];
+  const quic = [];
   for (const line of complete) {
     const addr = /local_addr=([^\s,]+)/.exec(line);
     if (!addr) continue;
@@ -56,19 +57,22 @@ function readBoundListeners(logs, ipcAddr) {
     const k = kind[1].toLowerCase();
     if (k === 'tcp') tcp.push(entry);
     else if (k === 'ws') ws.push(entry);
+    else if (k === 'quic') quic.push(entry);
   }
   const tcpTls = tcp.find((e) => e.profile === 'tlsexporter');
   const tcpPlain = tcp.find((e) => e.profile === 'plain');
   const wsTls = ws.find((e) => e.profile === 'tlsexporter');
   const wsBrowser = ws.find((e) => e.profile === 'tlsnoexport');
+  const quicTls = quic.find((e) => e.profile === 'tlsexporter');
   // The REST line is logged before the stream listeners bind.
   const rest = /REST endpoint ready.*local_addr=\S*:(\d+)/.exec(lines.join('\n'));
-  if (!ipcBound || !tcpTls || !tcpPlain || !wsTls || !wsBrowser || !rest) return undefined;
+  if (!ipcBound || !tcpTls || !tcpPlain || !wsTls || !wsBrowser || !quicTls || !rest) return undefined;
   return {
     rest: Number(rest[1]),
     tcp: tcpTls.port,
     ws: wsTls.port,
     browser: wsBrowser.port,
+    quic: quicTls.port,
     plain: tcpPlain.port,
   };
 }
@@ -118,6 +122,11 @@ listeners: [
         browser_origin_allowlist: [
             ${BROWSER_ORIGIN}
         ]
+    }
+    {
+        kind: quic
+        addr: ${HOST}:0
+        profile: tls_exporter
     }
     {
         kind: tcp
@@ -190,7 +199,7 @@ async function readCert(dir) {
 
 /**
  * Start the multi-listener server. Returns
- * `{ host, ports: {tcp, ws, browser, plain, rest}, ipcAddr,
+ * `{ host, ports: {tcp, ws, browser, quic, plain, rest}, ipcAddr,
  *    browserOrigin, caPem, user, password, stop, logs }`.
  */
 async function startMatrixServer() {
