@@ -719,6 +719,7 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
             repo,
             table,
             apply,
+            accept_loss,
             pretty,
             json,
         }) => {
@@ -727,6 +728,7 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
                 repo,
                 table,
                 apply,
+                accept_loss,
                 pretty,
                 json,
             };

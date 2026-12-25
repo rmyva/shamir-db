@@ -25,7 +25,9 @@ use shamir_db::engine::repo::RepoConfig;
 use shamir_db::engine::table::TableConfig;
 use shamir_db::query::auth::CreateUserOp;
 use shamir_db::query::batch::BatchRequest;
-use shamir_db::{PortError, PortErrorKind, ShamirDb, UserAdminPort};
+use shamir_db::{
+    PortError, PortErrorKind, PrincipalInfo, PrincipalResolver, ShamirDb, UserAdminPort,
+};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
@@ -728,4 +730,41 @@ async fn drop_user_without_resolver_degrades_to_global_admin_only() {
         port.drop_calls.lock().unwrap().is_empty(),
         "the port must not be reached — the authorization gate must deny first"
     );
+}
+
+struct OneUser(u64);
+
+impl PrincipalResolver for OneUser {
+    fn resolve(&self, id: u64) -> Option<PrincipalInfo> {
+        self.list().into_iter().find(|p| p.principal64 == id)
+    }
+    fn list(&self) -> Vec<PrincipalInfo> {
+        vec![PrincipalInfo {
+            principal64: self.0,
+            name: "holder".to_string(),
+            user_id: [1; 16],
+            database: None,
+            superuser: false,
+        }]
+    }
+}
+
+/// A user who owns a database is not dropped; the port is never reached.
+#[tokio::test]
+async fn an_owner_of_objects_is_not_dropped() {
+    let shamir = setup().await;
+    make_db_owner(&shamir, Actor::User(1001)).await;
+    let port = Arc::new(RecordingPort::default());
+    let shamir = shamir
+        .with_user_admin_port(port.clone() as Arc<dyn UserAdminPort>)
+        .with_principal_resolver(Arc::new(OneUser(1001)));
+
+    let req = one_op(ddl::drop_user("holder").hmac("dummy").build().unwrap());
+    let error = shamir
+        .execute_as(Actor::System, "testdb", &req)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("1 database(s)"), "{error}");
+    assert!(port.drop_calls.lock().unwrap().is_empty());
 }

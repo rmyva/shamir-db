@@ -321,6 +321,10 @@ pub enum Subcmd {
         /// Apply repairs to unhealthy tables (default: read-only verify).
         #[arg(long)]
         apply: bool,
+        /// With `--apply`: repositories closed because a directory is gone
+        /// (filtered by `--db`/`--repo`) open empty of it at the next start.
+        #[arg(long, requires = "apply")]
+        accept_loss: bool,
         /// Emit pretty-printed JSON output (default: human-readable text).
         #[arg(long)]
         pretty: bool,

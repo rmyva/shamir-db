@@ -162,9 +162,6 @@ impl ShamirDb {
         )
         .await
         .map_err(|e| BatchError::query_coded("", "access_denied", e.to_string()))?;
-        if let Some(err) = tx_read_quarantine_refusal(self, db_name, "", repo_name) {
-            return Err(err);
-        }
         let db = self.get_db(db_name).ok_or_else(|| BatchError::QueryError {
             alias: String::new(),
             message: format!("Database '{}' not found", db_name),
@@ -177,6 +174,12 @@ impl ShamirDb {
             .authorize_access(&actor, &store, Action::Execute)
             .await
             .is_ok();
+        // After rights: a closed repository does not tell of its quarantine.
+        if open {
+            if let Some(err) = tx_read_quarantine_refusal(self, db_name, "", repo_name) {
+                return Err(err);
+            }
+        }
         let repo =
             db.get_repo(repo_name)
                 .filter(|_| open)

@@ -103,6 +103,8 @@ pub struct DoctorArgs {
     pub table: Option<String>,
     /// Apply repairs to unhealthy tables (default: read-only verify).
     pub apply: bool,
+    /// Accept the loss of missing repository directories.
+    pub accept_loss: bool,
     /// Emit pretty-printed JSON output.
     pub pretty: bool,
     /// Emit machine-readable JSON output.
@@ -307,6 +309,28 @@ pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorRep
                 repaired: 0,
                 failed: Vec::new(),
             });
+        }
+    }
+
+    for (db, repo, missing) in shamir
+        .lost_repositories()
+        .await
+        .context("read the catalogue")?
+    {
+        let chosen = args.db.as_ref().is_none_or(|name| *name == db)
+            && args.repo.as_ref().is_none_or(|name| *name == repo);
+        if args.apply && args.accept_loss && chosen {
+            shamir
+                .accept_repository_loss(&db, &repo)
+                .await
+                .with_context(|| format!("accept the loss of '{db}/{repo}'"))?;
+            eprintln!("'{db}/{repo}' opens at the next start without what was lost");
+        } else {
+            eprintln!(
+                "repository '{db}/{repo}' is not opened: '{}' is missing; restore it or run \
+                 `doctor --accept-loss --apply`",
+                missing.display()
+            );
         }
     }
 
