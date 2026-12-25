@@ -63,6 +63,7 @@ mod durability_export;
 mod export;
 #[path = "logging/lifecycle/mod.rs"]
 mod lifecycle;
+#[path = "logging/lifecycle/listener_health.rs"]
 mod listener_health;
 mod probe_runtime;
 mod visibility_export;
