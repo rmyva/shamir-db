@@ -19,6 +19,7 @@ use shamir_connect::server::rotation::ServerIdentityState;
 use shamir_connect::server::session::SessionStore;
 
 use shamir_transport_ipc::IpcListener;
+use shamir_transport_quic::QuicListener;
 use shamir_transport_tcp::listener::{
     bind_validated as bind_tcp, ListenerProfile as TcpListenerProfile,
 };
@@ -61,7 +62,7 @@ use crate::tls::{load_or_generate, subject_alts_from_addrs, LoadedTls};
 use crate::user_directory::FjallUserDirectory;
 
 use super::accept_loops::{
-    accept_loop_ipc, accept_loop_plain, accept_loop_tcp, accept_loop_ws_browser,
+    accept_loop_ipc, accept_loop_plain, accept_loop_quic, accept_loop_tcp, accept_loop_ws_browser,
     accept_loop_ws_native, WsAcceptParams,
 };
 use super::helpers::{browser_origin_policy_from, build_ctx, kdf_from_config, AcceptPath};
@@ -221,7 +222,7 @@ pub(super) async fn spawn_listeners(
         // REST side already attached.
         if let Some(rest) = config.security.rest_listener.as_ref().filter(|r| r.enabled) {
             let tls = RestTls {
-                config: tls_base,
+                config: Arc::clone(&tls_base),
                 certificate: &leaf_certificate,
             };
             let limits = (conn_limiter.clone(), per_ip_limiter.clone());
@@ -271,6 +272,11 @@ pub(super) async fn spawn_listeners(
                     BindingMode::TlsExporter,
                     AcceptPath::TcpTlsExporter,
                 ),
+                (ListenerKind::Quic, Some(ProfileKind::TlsExporter)) => (
+                    TransportKind::Quic,
+                    BindingMode::TlsExporter,
+                    AcceptPath::QuicTlsExporter,
+                ),
                 (ListenerKind::Tcp, Some(ProfileKind::Plain)) => {
                     (TransportKind::Tcp, BindingMode::None, AcceptPath::TcpPlain)
                 }
@@ -316,6 +322,22 @@ pub(super) async fn spawn_listeners(
                     let per_ip = per_ip_limiter.clone();
                     listener_tasks.push(spawn_settled(accept_loop_tcp(
                         listener, acceptor, ctx, token, limiter, per_ip,
+                    )));
+                    local_addr
+                }
+                AcceptPath::QuicTlsExporter => {
+                    let listener = QuicListener::bind(addr, &tls_base)
+                        .map_err(|e| BootError::Bind(format!("quic {addr}: {e}")))?;
+                    let local_addr = listener
+                        .local_addr()
+                        .map_err(|e| BootError::Bind(format!("local_addr: {e}")))?;
+                    tracing::info!(local_addr = %local_addr, kind = ?l.kind, profile = ?l.profile, "listener bound");
+                    let ctx = env.context(binding_mode, transport_kind, l, Some(local_addr));
+                    let token = shutdown_token.clone();
+                    let limiter = conn_limiter.clone();
+                    let per_ip = per_ip_limiter.clone();
+                    listener_tasks.push(spawn_settled(accept_loop_quic(
+                        listener, ctx, token, limiter, per_ip,
                     )));
                     local_addr
                 }

@@ -35,6 +35,7 @@ const PHASE_DNS: u8 = 0;
 pub(in crate::client) const PHASE_TCP: u8 = 1;
 pub(in crate::client) const PHASE_TLS: u8 = 2;
 pub(in crate::client) const PHASE_RECONNECT: u8 = 6;
+pub(in crate::client) const PHASE_QUIC: u8 = 7;
 
 pub(in crate::client) fn phase_name(phase: u8) -> &'static str {
     match phase {
@@ -45,6 +46,7 @@ pub(in crate::client) fn phase_name(phase: u8) -> &'static str {
         PHASE_KDF => "kdf",
         PHASE_KEY_LOGIN => "key_login",
         PHASE_RECONNECT => "reconnect",
+        PHASE_QUIC => "quic",
         _ => "unknown",
     }
 }

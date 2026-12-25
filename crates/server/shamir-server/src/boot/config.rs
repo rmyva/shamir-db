@@ -399,11 +399,11 @@ pub struct KdfConfig {
     pub argon2_version: u8,
 }
 
-/// One listener (TCP, WebSocket, or local IPC) the server should expose.
+/// One listener (TCP, WebSocket, QUIC, or local IPC) the server should expose.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenerConfig {
-    /// Wire protocol: native TCP, WebSocket, or local IPC.
+    /// Wire protocol: native TCP, WebSocket, QUIC, or local IPC.
     pub kind: ListenerKind,
     /// Socket address, e.g. `0.0.0.0:7331` or `127.0.0.1:7334`. Validated
     /// at [`Config::validate`] time, not at deserialization.
@@ -458,6 +458,8 @@ pub enum ListenerKind {
     Tcp,
     /// WebSocket-over-TLS (`wss://`).
     Ws,
+    /// QUIC v1 over UDP (spec TRANSPORT_QUIC.md). Always encrypted.
+    Quic,
     /// Local IPC — Unix domain socket (POSIX) or Windows Named Pipe,
     /// behind `shamir-transport-ipc`'s unified `IpcListener` (spec
     /// TRANSPORT_UNIX.md). `addr` is a filesystem path (Unix) or pipe name
@@ -811,6 +813,20 @@ fn validate_listener(idx: usize, l: &ListenerConfig) -> Result<(), ConfigError> 
             // path is ignored for TCP — but we don't reject Some(_), so
             // operators can keep one shared template if they like.
         }
+        ListenerKind::Quic => match profile {
+            ProfileKind::TlsExporter => {}
+            ProfileKind::Plain => {
+                return Err(ConfigError::Validation(format!(
+                    "listeners[{idx}] kind=quic is always encrypted; profile=plain is not allowed"
+                )));
+            }
+            ProfileKind::TlsNoExport => {
+                return Err(ConfigError::Validation(format!(
+                    "listeners[{idx}] kind=quic does not serve profile=tls_no_export yet \
+                     (the browser WebTransport profile is not implemented); use kind=ws for browsers"
+                )));
+            }
+        },
         ListenerKind::Unix => unreachable!("handled by the early return above"),
     }
 

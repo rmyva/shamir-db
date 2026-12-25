@@ -1,4 +1,4 @@
-//! Native TLS-TCP, WSS, and IPC SCRAM through the existing
+//! Native TLS-TCP, WSS, QUIC and IPC SCRAM through the existing
 //! SDK (`shamir-client`), verified-pin only
 //! (`docs/dev-artifacts/design/admin-shell.md` §3.2 R5a PR1, §6).
 //!
@@ -72,6 +72,8 @@ enum Transport {
     /// T1: fresh SCRAM over TLS TCP, application-pin validated.
     TlsTcp,
     NativeWss,
+    /// QUIC, pin validated as over TLS TCP.
+    Quic,
     /// T4: fresh SCRAM over local IPC (Unix socket / named pipe), no TLS.
     Ipc,
 }
@@ -130,7 +132,7 @@ impl Connection {
     ) -> Result<Connection, ShellError> {
         let username = profile.username.clone().ok_or(ShellError::InvalidProfile)?;
         match transport {
-            Transport::TlsTcp | Transport::NativeWss => {
+            Transport::TlsTcp | Transport::NativeWss | Transport::Quic => {
                 let (host, port) = profile.tls_address()?;
                 // SNI defaults to the profile host when absent.
                 let sni = match profile.sni.as_deref() {
@@ -193,7 +195,7 @@ impl Connection {
         password: Zeroizing<Vec<u8>>,
     ) -> Result<Client, ClientError> {
         match self.transport {
-            Transport::TlsTcp | Transport::NativeWss => {
+            Transport::TlsTcp | Transport::NativeWss | Transport::Quic => {
                 on_heap(|| self.connect_network(password)).await
             }
             Transport::Ipc => on_heap(|| self.connect_ipc(password)).await,
@@ -206,7 +208,7 @@ impl Connection {
     /// address is used — no fallback address, no retry. The password is
     /// moved into the options, never cloned.
     async fn connect_network(self, password: Zeroizing<Vec<u8>>) -> Result<Client, ClientError> {
-        let native_wss = self.transport == Transport::NativeWss;
+        let transport = self.transport;
         let start = tokio::time::Instant::now();
         let dial_deadline = start + DIAL_TIMEOUT;
         let auth_deadline = start + CONNECT_TOTAL;
@@ -239,10 +241,10 @@ impl Connection {
         // `HandshakeTimeout` (same budget, started at handshake begin) is
         // the typed primary outcome, this only fires if it cannot.
         tokio::time::timeout_at(auth_deadline, async {
-            if native_wss {
-                on_heap(|| Client::connect_ws(opts)).await
-            } else {
-                on_heap(|| Client::connect(opts)).await
+            match transport {
+                Transport::NativeWss => on_heap(|| Client::connect_ws(opts)).await,
+                Transport::Quic => on_heap(|| Client::connect_quic(opts)).await,
+                _ => on_heap(|| Client::connect(opts)).await,
             }
         })
         .await
@@ -273,6 +275,7 @@ fn classify(profile: &Profile) -> Result<Transport, ShellError> {
         ProfileTransport::TlsTcp => Transport::TlsTcp,
         ProfileTransport::Ipc => Transport::Ipc,
         ProfileTransport::NativeWss => Transport::NativeWss,
+        ProfileTransport::Quic => Transport::Quic,
         ProfileTransport::Plaintext => return Err(ShellError::Plaintext),
     })
 }
@@ -314,7 +317,7 @@ impl KeyConnection {
         credential: CredentialKey,
     ) -> Result<Client, ClientError> {
         match self.inner.transport {
-            Transport::TlsTcp | Transport::NativeWss => {
+            Transport::TlsTcp | Transport::NativeWss | Transport::Quic => {
                 on_heap(|| self.connect_key_network(credential)).await
             }
             Transport::Ipc => on_heap(|| self.connect_key_ipc(credential)).await,
@@ -323,7 +326,7 @@ impl KeyConnection {
 
     /// TLS TCP / native WSS key login; mirrors `Connection::connect_network`.
     async fn connect_key_network(self, credential: CredentialKey) -> Result<Client, ClientError> {
-        let native_wss = self.inner.transport == Transport::NativeWss;
+        let transport = self.inner.transport;
         let start = tokio::time::Instant::now();
         let dial_deadline = start + DIAL_TIMEOUT;
         let auth_deadline = start + CONNECT_TOTAL;
@@ -359,10 +362,10 @@ impl KeyConnection {
             new_options
         };
         tokio::time::timeout_at(auth_deadline, async {
-            if native_wss {
-                on_heap(|| Client::connect_key_ws(opts)).await
-            } else {
-                on_heap(|| Client::connect_key(opts)).await
+            match transport {
+                Transport::NativeWss => on_heap(|| Client::connect_key_ws(opts)).await,
+                Transport::Quic => on_heap(|| Client::connect_key_quic(opts)).await,
+                _ => on_heap(|| Client::connect_key(opts)).await,
             }
         })
         .await

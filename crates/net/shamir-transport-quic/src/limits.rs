@@ -1,0 +1,45 @@
+//! Bounds of a QUIC connection.
+
+use std::time::Duration;
+
+/// ALPN of the native profile.
+pub const ALPN: &[u8] = b"shamir/1";
+
+/// Bytes a peer may send ahead of the reader, per stream and per connection:
+/// what a slow reader can make the other side hold.
+pub const RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+
+/// Bytes sent and not yet acknowledged that are kept for retransmission.
+pub const SEND_WINDOW: u64 = 4 * 1024 * 1024;
+
+/// A connection with no packet from the peer for this long is dead.
+pub const IDLE_TIMEOUT_MILLIS: u32 = 30_000;
+
+/// How often a quiet connection is pinged.
+pub const KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+/// With this many handshakes open, an unvalidated address must answer a Retry
+/// first.
+pub const RETRY_HANDSHAKE_THRESHOLD: usize = 64;
+
+/// Connection attempts held before the accept loop takes them.
+pub const MAX_INCOMING: usize = 1024;
+
+/// Bytes buffered for one attempt not yet accepted.
+pub const INCOMING_BUFFER: u64 = 64 * 1024;
+
+/// Bytes buffered for all attempts not yet accepted.
+pub const INCOMING_BUFFER_TOTAL: u64 = 4 * 1024 * 1024;
+
+/// How long a shutdown waits for the last bytes to be acknowledged before it
+/// returns, so a dead path does not hold the caller.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a dropped stream that was not acknowledged keeps its connection.
+pub const DRAIN_ON_DROP: Duration = Duration::from_secs(5);
+
+/// Close code of an ordinary end.
+pub const CLOSE_NORMAL: u32 = 0;
+
+/// Close code of a server that is shutting down.
+pub const CLOSE_SHUTDOWN: u32 = 1;

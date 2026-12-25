@@ -223,6 +223,8 @@ KDF параметры включены **raw bytes** (не hash). Любое и
 transport_kind:
   0x01 = tcp
   0x02 = ws
+  0x03 = unix           (локальный IPC, см. TRANSPORT_UNIX.md)
+  0x04 = quic           (оба профиля, см. TRANSPORT_QUIC.md)
   (другие — резерв для future TRANSPORT_*.md)
 
 binding_mode:
@@ -247,6 +249,7 @@ binding_mode == 0x02 → bytes(32) all zeros (browser; ослабленный р
 - TCP plain listener: `binding_mode == 0x00`
 - WSS native listener: `binding_mode == 0x01`
 - WSS browser listener: `binding_mode == 0x02` (отдельный endpoint, см. TRANSPORT_WS.md)
+- QUIC listener, профиль `tls_exporter`: `binding_mode == 0x01` (см. TRANSPORT_QUIC.md)
 
 **MUST:** Server **обязан** reject `auth_init` где `binding_mode` не входит в listener policy **до challenge**. Login proof-verify не выполняет server-side Argon2id; этот порядок проверок не является запуском или защитой от server-side login KDF.
 
@@ -449,7 +452,7 @@ struct Session {
     permissions: SessionPermissions,        // см. §7.3 — snapshot at auth
     created_at_ns: u64,                     // unix nanos — для validity check (§7.5)
     last_activity: AtomicU64,
-    transport_kind: u8,                     // tcp=0x01, ws=0x02
+    transport_kind: u8,                     // tcp=0x01, ws=0x02, unix=0x03, quic=0x04
     binding_mode: u8,                       // см. §4.2
     channel_binding_at_auth: bytes(32),     // снят с auth
 }

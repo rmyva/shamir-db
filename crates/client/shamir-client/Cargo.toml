@@ -11,6 +11,7 @@ shamir-connect      = { path = "../../net/shamir-connect" }
 shamir-collections  = { path = "../../foundation/shamir-collections" }
 shamir-transport-tcp = { path = "../../net/shamir-transport-tcp" }
 shamir-transport-ipc = { path = "../../net/shamir-transport-ipc" }
+shamir-transport-quic = { path = "../../net/shamir-transport-quic" }
 shamir-query-types  = { path = "../../query/shamir-query-types" }
 shamir-query-builder = { path = "../../query/shamir-query-builder" }
 shamir-types        = { path = "../../foundation/shamir-types" }

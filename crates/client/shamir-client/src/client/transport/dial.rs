@@ -9,13 +9,14 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 use shamir_transport_ipc::IpcClientStream;
+use shamir_transport_quic::{QuicError, QuicStream};
 use shamir_transport_tcp::tls::{
     extract_tls_exporter, make_client_config_app_authenticated, AppLayerServerAuth,
 };
 
 use super::binding::ChannelBinding;
 use super::write_sink::WriteSink;
-use crate::client::session::entry::{PHASE_TCP, PHASE_TLS};
+use crate::client::session::entry::{PHASE_QUIC, PHASE_TCP, PHASE_TLS};
 use crate::client::{effective_timeout, DEFAULT_CONNECT_TIMEOUT};
 use crate::error::ClientError;
 
@@ -60,6 +61,44 @@ pub(crate) async fn dial_tcp_tls(
         write: WriteSink::Tls(write),
         binding: ChannelBinding::tcp_tls_exporter(exporter),
     })
+}
+
+/// QUIC connect (exporter-bound app-layer server auth) → the one stream →
+/// split. `connect_timeout` bounds the whole QUIC handshake: a blocked UDP
+/// path gives no answer. There is no fallback to another transport.
+pub(crate) async fn dial_quic(
+    addr: SocketAddr,
+    server_name: &str,
+    connect_timeout: Option<std::time::Duration>,
+    phase: Option<&AtomicU8>,
+) -> Result<Dialed<ReadHalf<QuicStream>>, ClientError> {
+    mark_phase(phase, PHASE_QUIC);
+    let limit = effective_timeout(connect_timeout, Some(DEFAULT_CONNECT_TIMEOUT));
+    let dial = shamir_transport_quic::connect(addr, server_name);
+    let connected = match limit {
+        None => dial.await,
+        Some(d) => tokio::time::timeout(d, dial)
+            .await
+            .map_err(|_| ClientError::ConnectTimeout(d))?,
+    };
+    let connection = connected.map_err(quic_error)?;
+    let exporter = connection.exporter().map_err(quic_error)?;
+    let stream = connection.open_stream().await.map_err(quic_error)?;
+
+    let (read, write) = split(stream);
+    Ok(Dialed {
+        read,
+        write: WriteSink::Quic(write),
+        binding: ChannelBinding::quic_tls_exporter(exporter),
+    })
+}
+
+/// The error a TCP dial gives for the same failure.
+fn quic_error(error: QuicError) -> ClientError {
+    if let Some(silent_for) = error.timed_out() {
+        return ClientError::ConnectTimeout(silent_for);
+    }
+    ClientError::Io(error.into_io())
 }
 
 /// Local IPC connect (no TLS) → split.

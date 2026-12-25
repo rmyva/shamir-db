@@ -25,6 +25,7 @@ pub fn listener_profile_name(kind: TransportKind) -> &'static str {
         TransportKind::Tcp => "tcp",
         TransportKind::WebSocket => "ws",
         TransportKind::Unix => "unix",
+        TransportKind::Quic => "quic",
     }
 }
 

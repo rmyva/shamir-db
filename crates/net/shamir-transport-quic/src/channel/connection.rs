@@ -1,0 +1,46 @@
+//! [`QuicConnection`]: an established connection and its one stream.
+
+use quinn::VarInt;
+use shamir_transport_tcp::tls::{EXPORTER_CONTEXT, EXPORTER_LABEL};
+
+use crate::channel::QuicStream;
+use crate::error::QuicError;
+use crate::limits;
+
+/// An established QUIC connection.
+#[derive(Debug, Clone)]
+pub struct QuicConnection {
+    pub(crate) inner: quinn::Connection,
+}
+
+impl QuicConnection {
+    /// The channel binding: same label, context and length as on TCP.
+    pub fn exporter(&self) -> Result<[u8; 32], QuicError> {
+        let mut out = [0u8; 32];
+        self.inner
+            .export_keying_material(&mut out, EXPORTER_LABEL, EXPORTER_CONTEXT)
+            .map_err(|_| QuicError::Exporter)?;
+        Ok(out)
+    }
+
+    /// Client side: open the connection's stream. The server sees it with the
+    /// first bytes written.
+    pub async fn open_stream(&self) -> Result<QuicStream, QuicError> {
+        let (send, recv) = self.inner.open_bi().await?;
+        Ok(QuicStream::new(send, recv))
+    }
+
+    /// Server side: the stream the client opened.
+    pub async fn accept_stream(&self) -> Result<QuicStream, QuicError> {
+        let (send, recv) = self.inner.accept_bi().await?;
+        Ok(QuicStream::new(send, recv))
+    }
+
+    /// Close because the server is shutting down.
+    pub fn close_for_shutdown(&self) {
+        self.inner.close(
+            VarInt::from_u32(limits::CLOSE_SHUTDOWN),
+            b"server shutting down",
+        );
+    }
+}

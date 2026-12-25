@@ -1,4 +1,5 @@
-//! Shared fixture: one live server with TCP+TLS, WebSocket, plain TCP and browser-profile WebSocket listeners.
+//! Shared fixture: one live server with TCP+TLS, WebSocket, plain TCP,
+//! browser-profile WebSocket, IPC and QUIC listeners.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -53,6 +54,7 @@ pub struct Matrix {
     /// Unix socket path (POSIX) or a Windows Named Pipe name derived from
     /// the fixture's own temp dir (unique per boot).
     pub ipc: String,
+    pub quic: SocketAddr,
     _temp: TempDir,
     cert_pem: Vec<u8>,
 }
@@ -163,6 +165,7 @@ fn make_config(temp: &TempDir) -> Config {
             listener(ListenerKind::Tcp, ProfileKind::Plain, None),
             browser_listener("/shamir/v1/browser".to_string()),
             ipc_listener(ipc_addr(temp)),
+            listener(ListenerKind::Quic, ProfileKind::TlsExporter, None),
         ],
         tls: TlsConfig {
             cert_path: data_dir.join("cert.pem"),
@@ -193,13 +196,20 @@ fn make_config(temp: &TempDir) -> Config {
 }
 
 pub async fn boot() -> Matrix {
+    boot_with(|_| {}).await
+}
+
+/// [`boot`] with the configuration adjusted by `adjust`.
+pub async fn boot_with(adjust: impl FnOnce(&mut Config)) -> Matrix {
     let guard = FlakeGuard::new("matrix server boot");
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let temp = TempDir::new().expect("tempdir");
+    let mut config = make_config(&temp);
+    adjust(&mut config);
     let launcher = ServerLauncher {
         node_mode: Default::default(),
-        config: make_config(&temp),
+        config,
         bootstrap: BootstrapMode::Password {
             username: USERNAME.into(),
             password: Zeroizing::new(PASSWORD.to_vec()),
@@ -214,6 +224,7 @@ pub async fn boot() -> Matrix {
     let ipc = handle.bound_ipc_paths[4]
         .clone()
         .expect("ipc listener bound");
+    let quic = handle.bound_addrs[5].expect("listener bound");
     let cert_pem = std::fs::read(temp.path().join("cert.pem")).expect("generated cert");
     guard.mark("fixture ready");
     Matrix {
@@ -223,6 +234,7 @@ pub async fn boot() -> Matrix {
         plain,
         ws_browser,
         ipc,
+        quic,
         _temp: temp,
         cert_pem,
     }

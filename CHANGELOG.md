@@ -16,6 +16,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### QUIC: server and Rust client
+- New: a `kind: quic` listener (`profile: tls_exporter`, UDP) serves the same
+  login, messages and limits as TCP+TLS over one QUIC stream. The Rust client
+  has `connect_quic`, `connect_key_quic` and `reconnect_quic`; the shell takes
+  `transport: quic` in a profile. No 0-RTT, no fallback to TCP. The browser
+  profile and the Node option are not there yet.
+- Breaking: `TransportKind` in `shamir-connect` and `ListenerKind` in the server
+  have a new variant.
+- The text of the client's connect timeout now says that the server did not
+  answer.
+
 ### Stop during the start
 - Fixed: a stop (`docker stop`, SIGTERM) that came while the server was starting
   was lost in a container, and the server ran until it was killed. The stop is

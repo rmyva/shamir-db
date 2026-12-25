@@ -1,0 +1,31 @@
+[package]
+name = "shamir-transport-quic"
+version = "0.1.0-alpha.1"
+publish = false
+edition = "2021"
+description = "ShamirDB QUIC transport binding: QUIC v1, one bidirectional stream, TLS exporter binding."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/shamir-db/shamir-db"
+
+[dependencies]
+shamir-transport-tcp = { path = "../shamir-transport-tcp" }
+
+# QUIC. Default features pull `ring`; aws-lc-rs is the workspace's crypto library.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+
+tokio = { version = "1", features = ["io-util", "net", "rt", "time"] }
+
+# Errors
+thiserror = "2.0"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+futures-util = "0.3"
+
+[lib]
+# Doctests are banned project-wide (slow: recompile-per-example).
+doctest = false
+
+[lints]
+workspace = true

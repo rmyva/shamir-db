@@ -209,6 +209,7 @@ pub(in crate::shell::connect) enum Transport {
     TlsTcp,
     Ipc,
     NativeWss,
+    Quic,
     Plaintext,
 }
 
@@ -225,6 +226,7 @@ impl Profile {
             "tls" | "tls-tcp" | "tcp-tls" => Ok(Transport::TlsTcp),
             "ipc" | "local" | "unix" | "pipe" => Ok(Transport::Ipc),
             "wss" | "native-wss" => Ok(Transport::NativeWss),
+            "quic" => Ok(Transport::Quic),
             _ => Err(ShellError::Unsupported),
         }
     }
