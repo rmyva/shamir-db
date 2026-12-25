@@ -112,6 +112,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+        if: github.ref_type != 'tag'  # a release build restores no shared cache
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
@@ -133,6 +134,7 @@ jobs:
         with:
           tool: nextest@0.9.137
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+        if: github.ref_type != 'tag'  # a release build restores no shared cache
       - run: ./scripts/test.sh --locked
         shell: bash
 
@@ -198,6 +200,7 @@ jobs:
         with:
           tool: nextest@0.9.137
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+        if: github.ref_type != 'tag'  # a release build restores no shared cache
       # bash on every runner (Git Bash on Windows). `-E 'kind(test)'` selects
       # ONLY integration test binaries (crates/*/*/tests/*.rs) — the nextest
       # filterset equivalent of cargo's `--test '*'` target selector; it
@@ -238,7 +241,7 @@ jobs:
           # no `engines` floor; `shamir-client-node`'s is `>=18`, so 22
           # satisfies both. Pinned for reproducibility.
           node-version: '22'
-          cache: npm
+          cache: ${{ github.ref_type != 'tag' && 'npm' || '' }}
           cache-dependency-path: crates/client/shamir-client-ts/package-lock.json
       - run: npm ci && npm run typecheck && npm test
         working-directory: crates/client/shamir-client-ts
@@ -357,28 +360,15 @@ jobs:
           # publish pipeline, is a separate, larger task — see the matching note
           # in CHANGELOG.md's "Versioning scheme" section.
       - name: Check CHANGELOG.md has appropriate content
-        # Strict form (F-31/#824): require the EXACT `## [${TAG_VERSION}]`
-        # heading for the tag being pushed, not merely SOME version heading
-        # or an `[Unreleased]` section. `TAG_VERSION` is recomputed here (not
-        # inherited from the first step above) because each `run:` block is a
-        # separate shell invocation — GitHub Actions does not persist plain
-        # shell variables across steps unless exported via `$GITHUB_ENV`.
-        # `grep -E` (not `-F`) is used because the `^` anchor needs regex
-        # semantics — `grep -F` treats the whole pattern as a literal string,
-        # so a leading `^` would match a literal caret character rather than
-        # anchoring to line-start. The version string's `.` characters are
-        # escaped (`\.`) so they match literal dots, not the regex
-        # metacharacter "any character" — real version strings (e.g.
-        # `0.1.0-alpha.1`) wouldn't collide with anything unintended even
-        # unescaped, but escaping costs nothing and is the honest fix.
+        # The exact `## [<version>]` heading of this tag at the start of a line
+        # (F-31/#824), compared as fixed text: no regex, nothing to escape.
         shell: bash
         run: |
           set -euo pipefail
 
           TAG_VERSION="${GITHUB_REF_NAME#v}"
-          TAG_VERSION_RE="$(printf '%s' "${TAG_VERSION}" | sed -E 's/\./\\\\./g')"
 
-          if grep -qE "^## \[${TAG_VERSION_RE}\]" CHANGELOG.md; then
+          if awk -v heading="## [${TAG_VERSION}]" 'index($0, heading) == 1 { found = 1 } END { exit !found }' CHANGELOG.md; then
             echo "OK: CHANGELOG.md has a heading for ${TAG_VERSION}"
           else
             echo "::error::CHANGELOG.md has no '## [${TAG_VERSION}]' heading — add release notes for this tag before pushing it"
@@ -482,10 +472,11 @@ jobs:
   # (the `id-token: write` permission below) — no key material, no extra
   # secrets, no KMS — so per the brief's criterion this is the
   # "straightforward" path (not the "key management / extra secrets" path
-  # that would warrant a TODO skip). For each archive it emits a `.sig`
-  # (signature), `.pem` (signing certificate), and `.bundle` (self-contained
-  # Sigstore bundle with cert + signature + Rekor tlog entry for offline
-  # verification via `cosign verify-blob --bundle <archive>.bundle <archive>`).
+  # that would warrant a TODO skip). For each archive it emits one `.bundle`
+  # (self-contained Sigstore bundle: certificate, signature and Rekor entry).
+  # cosign 3 writes nothing else: with its default signing config the
+  # `--output-signature` / `--output-certificate` files are not created.
+  # How to verify: `deploy/VERIFY.md`.
 
   sign:
     name: cosign sign (keyless)
@@ -517,8 +508,6 @@ jobs:
             echo "signing ${f}"
             cosign sign-blob --yes \
               --bundle "${f}.bundle" \
-              --output-signature "${f}.sig" \
-              --output-certificate "${f}.pem" \
               "${f}"
           done
           if [ "$found" != "1" ]; then
@@ -529,10 +518,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: signatures
-          path: |
-            *.bundle
-            *.sig
-            *.pem
+          path: '*.bundle'
           if-no-files-found: error
 
   # --------------------------------------------------------------------------
@@ -565,9 +551,9 @@ jobs:
         run: |
           set -euo pipefail
           VER="${GITHUB_REF_NAME#v}"
-          NOTES="$(awk -v ver="${VER}" '
-            $0 ~ "^## \\[" ver "\\]" { flag=1; next }
-            flag && $0 ~ "^## \\[" { flag=0 }
+          NOTES="$(awk -v heading="## [${VER}]" '
+            index($0, heading) == 1 { flag=1; next }
+            flag && index($0, "## [") == 1 { flag=0 }
             flag { print }
           ' CHANGELOG.md)"
           if [ -z "${NOTES}" ]; then
@@ -576,8 +562,8 @@ jobs:
           PREAMBLE="**Alpha preview of a single-node database — not for production data.**
           Experimental (may change or be removed): leader-follower replication, the
           storage-migration API (disabled by default), server-side Rust-to-WASM compilation.
-          No online backup, no point-in-time recovery, no in-place upgrade between alpha
-          versions — on-disk format, wire protocol and APIs may change incompatibly.
+          No point-in-time recovery (restoring an online backup needs a stopped server),
+          no in-place upgrade between alpha versions — on-disk format, wire protocol and APIs may change incompatibly.
           See docs/guide-docs/KNOWN_LIMITATIONS.md."
           printf '%s\n\n%s\n' "${PREAMBLE}" "${NOTES}" > release-notes.md
           echo "--- release notes ---"
@@ -604,5 +590,3 @@ jobs:
             artifacts/shamir-client-node-*.tgz.sha256
             artifacts/*.cdx.json
             artifacts/*.bundle
-            artifacts/*.sig
-            artifacts/*.pem

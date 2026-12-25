@@ -2,7 +2,10 @@
 
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -294,6 +297,100 @@ class LiveEvidenceInventoryTests(unittest.TestCase):
         self.assertIn("max-parallel: 1\n", block)
         self.assertIn("--release", block)
         self.assertNotIn("continue-on-error", block)
+
+
+def run_blocks(text):
+    """The dedented script of every `run: |` step in a job."""
+    scripts = []
+    for match in re.finditer(r"^( +)(?:- )?run: \|\n((?:\1 .*\n|\n)+)", text, re.M):
+        lines = match.group(2).splitlines()
+        indent = min(len(l) - len(l.lstrip()) for l in lines if l.strip())
+        scripts.append("\n".join(l[indent:] for l in lines) + "\n")
+    return scripts
+
+
+def without_comments(text):
+    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#")) + "\n"
+
+
+def release_reachable():
+    """release.yml and every local workflow or action it reaches."""
+    pending, seen = [".github/workflows/release.yml"], {}
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen[name] = read_workflow(os.path.join(ROOT, name))
+        for used in re.findall(r"^ *(?:- )?uses: \./(\S+)", seen[name], re.M):
+            pending.append(used if used.endswith(".yml") else used + "/action.yml")
+    return seen
+
+
+def cache_restores(text):
+    """Steps that could restore a shared cache in a build for a tag."""
+    off_on_tag = "github.ref_type != 'tag'"
+    found = []
+    for step in re.split(r"\n(?= *- )", without_comments(text)):
+        if re.search(r"uses: *(Swatinem/rust-cache|actions/cache|mozilla-actions/sccache)", step):
+            if not re.search(r"^ *(- )?if: " + re.escape(off_on_tag), step, re.M):
+                found.append(step.strip())
+        for value in re.findall(r"^ *cache: *(\S.*)$", step, re.M):
+            if off_on_tag not in value:
+                found.append(value)
+    return found
+
+
+class ReleaseSafetyTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_changelog_heading_check(self):
+        job = job_block(read_workflow(RELEASE), "version-consistency")
+        script = run_blocks(job)[-1]  # the CHANGELOG step is the job's last
+        cases = (
+            ("v0.1.0", "## [0.1.0] - 2026-12-31", True),
+            ("v0.1.0-alpha.2", "## [0.1.0-alpha.2] - 2026-12-31", True),
+            ("v0.1.0", "## [0x1x0] - 2026-12-31", False),
+            ("v0.1.0", "## [0.1.0-alpha.1] - 2026-07-26", False),
+            ("v0.1.0", "see the `## [0.1.0]` heading", False),
+        )
+        for tag, line, expected in cases:
+            with self.subTest(tag=tag, line=line), tempfile.TemporaryDirectory() as tmp:
+                with open(os.path.join(tmp, "CHANGELOG.md"), "w", newline="\n") as handle:
+                    handle.write("# Changelog\n\n%s\n" % line)
+                # The full path: a bare "bash" on Windows finds the WSL launcher first.
+                done = subprocess.run(
+                    [shutil.which("bash")],
+                    input=("GITHUB_REF_NAME=%s\n%s" % (tag, script)).encode("utf-8"),
+                    cwd=tmp,
+                    capture_output=True,
+                )
+                self.assertEqual(done.returncode == 0, expected, done.stdout + done.stderr)
+
+    def test_nothing_reached_by_a_release_tag_restores_a_cache(self):
+        reached = release_reachable()
+        self.assertIn(".github/workflows/package-artifacts.yml", reached)
+        self.assertIn(".github/actions/live-ts/action.yml", reached)
+        for name, text in reached.items():
+            self.assertEqual(cache_restores(text), [], name)
+
+    def test_self_hosted_workflows_run_from_master_and_not_for_pull_requests(self):
+        folder = os.path.join(ROOT, ".github", "workflows")
+        checked = []
+        for name in sorted(os.listdir(folder)):
+            code = without_comments(read_workflow(os.path.join(folder, name)))
+            own = [
+                job
+                for job in job_keys(code)
+                if re.search(r"runs-on:.*self-hosted", job_block(code, job))
+            ]
+            if not own:
+                continue
+            checked.append(name)
+            self.assertNotRegex(code, r"(?m)^  pull_request(_target)?:", name)
+            for job in own:
+                body = job_block(code, job)
+                self.assertRegex(body, r"(?m)^    if:.*github\.ref == 'refs/heads/master'", name)
+                self.assertNotIn("rust-cache", body, name)
+        self.assertEqual(checked, ["hot-path-ab.yml", "perf-gate.yml"])
 
 
 if __name__ == "__main__":

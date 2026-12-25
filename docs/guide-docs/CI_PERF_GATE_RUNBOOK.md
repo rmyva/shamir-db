@@ -200,6 +200,25 @@ which records 9 separate CI timing-margin flakes on hosted runners in this
 repo's own history. A self-hosted box gives comparable absolute numbers
 across runs, which an absolute-threshold gate depends on.
 
+### Security boundary (before any runner is registered)
+
+The repository is public. For a `pull_request` event GitHub takes the workflow
+files from the pull request itself, so a fork can add a workflow that names the
+runner's labels and runs its own code on the machine. Neither the
+`workflow_dispatch` trigger of `perf-gate`/`hot-path-ab` nor their
+`refs/heads/master` condition is a boundary against that. No runner is
+registered; register none until all of this holds:
+
+1. Settings → Actions → General → "Require approval for all external
+   contributors" (approval for first-time contributors only is not enough).
+2. The runner is ephemeral: registered with `--ephemeral` in a machine or VM
+   that is reimaged after every job, with no secrets and nothing else on it.
+3. The runner belongs to an organization runner group restricted to selected
+   workflows: `perf-gate.yml` and `hot-path-ab.yml` at `refs/heads/master`.
+   A repository-level runner cannot refuse other workflows.
+4. A fork's pull request is never approved without reading its changes under
+   `.github/`.
+
 ### What you need to do, in order
 
 #### 1. Provision a machine
@@ -223,21 +242,21 @@ your repo):
 
 - <https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners>
 
-The standard flow is:
+The standard flow (after the "Security boundary" steps) is:
 
 ```
 # Linux/macOS
-./config.sh --url https://github.com/<org>/<repo> --token <REGISTRATION_TOKEN>
+./config.sh --url https://github.com/<org> --runnergroup <GROUP> --ephemeral --token <REGISTRATION_TOKEN>
 ./run.sh
 
 # Windows
-./config.cmd --url https://github.com/<org>/<repo> --token <REGISTRATION_TOKEN>
+./config.cmd --url https://github.com/<org> --runnergroup <GROUP> --ephemeral --token <REGISTRATION_TOKEN>
 ./run.cmd
 ```
 
-Run it as a persistent service (GitHub's docs cover `svc.sh install` /
-the Windows service wrapper) so it survives a reboot, rather than leaving
-`run.sh`/`run.cmd` attached to an interactive terminal session.
+An ephemeral runner takes one job and unregisters. Do not install it as a
+persistent service on a long-lived machine: reimage and register it again for
+the next run.
 
 #### 3. Apply the `shamir-bench` label
 
@@ -286,8 +305,8 @@ auto-updates its own baseline).
 
 F-61 (#887) restricted `.github/workflows/perf-gate.yml` to
 `workflow_dispatch` only — it does NOT run automatically on PRs (this repo
-is public; see the workflow's own header comment for why an unattended
-`pull_request` trigger on a persistent self-hosted runner is unsafe here).
+is public). The manual trigger is not a security boundary; see "Security
+boundary" above. The job runs from `master` only and restores no cache.
 Trigger it manually instead: GitHub's Actions tab → "perf-gate" → "Run
 workflow" (or `gh workflow run perf-gate.yml` from a checkout with a
 registered runner). It should pick up on your registered runner, run

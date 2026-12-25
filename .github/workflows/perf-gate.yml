@@ -28,27 +28,18 @@ name: perf-gate
 # to make the queue go away; register the runner instead, per the
 # runbook.
 #
-# WHY MANUAL (workflow_dispatch) ONLY, NOT `pull_request` (F-61, #887):
-# this repository is PUBLIC (verified via `gh repo view` — not a future
-# concern, the current state). A `pull_request`-triggered workflow checks
-# out and executes the PR's OWN code — `cargo bench` compiles and runs
-# whatever `build.rs`/proc-macros/benches the PR supplies — and this job
-# runs on a PERSISTENT self-hosted machine, not a disposable per-job VM.
-# Any fork could open a PR against `master` and get arbitrary code
-# execution on that machine the moment a runner is registered against the
-# `shamir-bench` label. `workflow_dispatch` requires a maintainer (someone
-# with at least write access) to manually trigger a run — that is the
-# safety boundary for now. This is an intentional trade-off: the gate no
-# longer runs unattended on every PR, in exchange for not handing code
-# execution on a persistent machine to anonymous fork PRs. Do NOT add
-# `pull_request` back, and do NOT reach for `pull_request_target` as an
-# alternative — that trigger runs with the base repo's privileged token
-# while still able to check out untrusted PR code if misused, a
-# well-known WORSE version of this same vulnerability class. A stronger
-# mechanism (maintainer-approval-gated trusted workflow benchmarking an
-# immutable PR SHA, or a genuinely ephemeral no-secrets runner) may be
-# worth building later if unattended PR coverage becomes valuable again —
-# not implemented here.
+# WHY MANUAL (workflow_dispatch) ONLY, NOT `pull_request` (F-61, #887), AND
+# WHY THAT IS NOT THE SECURITY BOUNDARY (#2590): this repository is PUBLIC.
+# The trigger only keeps THIS file from running unattended. For a
+# `pull_request` event GitHub takes the workflow files from the pull request
+# itself, so a fork can add its own workflow that names our runner labels;
+# nothing written in this repository stops that. The master condition below
+# likewise only stops a run of another branch's code by mistake. Before any
+# runner is registered, the boundary must exist in the settings (runbook,
+# "Security boundary"): approval required for all outside contributors, an
+# ephemeral runner, and a runner group bound to these workflows on master.
+# Do NOT add `pull_request` or `pull_request_target`. No cache is restored on
+# the self-hosted job.
 
 on:
   workflow_dispatch:
@@ -106,7 +97,7 @@ permissions:
 jobs:
   perf-gate:
     name: performance gate (self-hosted)
-    if: github.event_name == 'workflow_dispatch' && inputs.job != 'scale-envelope'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.job != 'scale-envelope'
     # See the header comment above: this label has no runner registered
     # against it yet in this environment. That is expected until the
     # runbook's manual registration step is completed by a human operator.
@@ -114,7 +105,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
 
       # bash on every runner (Git Bash on Windows) — `./scripts/bench/bench_gate.sh`
       # is a bash script, same convention as `./scripts/test.sh` in ci.yml.

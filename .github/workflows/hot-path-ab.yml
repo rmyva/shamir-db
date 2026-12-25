@@ -32,11 +32,6 @@ on:
         type: choice
         options: ['5', '10']
         default: '5'
-  pull_request:
-    paths:
-      - 'scripts/bench/bench_ab*'
-      - 'scripts/bench/test_bench_ab.py'
-      - '.github/workflows/hot-path-ab.yml'
 
 permissions:
   contents: read
@@ -46,19 +41,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  selftest:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # copied from ci.yml
-        with:
-          persist-credentials: false
-      - name: Pure Python canned-data tests only
-        run: |
-          python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11+ required"'
-          python3 -m unittest discover -s scripts/bench -p 'test_bench_ab.py' -v
-
   compare:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     runs-on: ${{ inputs.runner == 'dedicated' && fromJSON('["self-hosted","linux","shamir-bench"]') || 'ubuntu-24.04' }}

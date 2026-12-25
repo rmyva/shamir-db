@@ -24,6 +24,7 @@ runs:
         fi
     - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
     - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+      if: github.ref_type != 'tag'  # a release build restores no shared cache
     # No `cache: npm` here: `tests/e2e/package-lock.json` is deliberately
     # gitignored (its only real dependency is a local `file:` path), and
     # setup-node fails outright on a cache-dependency-path that does not exist.
