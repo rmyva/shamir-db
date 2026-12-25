@@ -73,7 +73,7 @@ function receiptFrom(
   const parse = nested ? nestedPosition : position;
   const normalizeVis = nested ? normalizeNestedVisibility : normalizeVisibility;
   const visibility = normalizeVis(transaction.visibility);
-  const normalized: TransactionInfo = { ...transaction };
+  const normalized: TransactionInfo = { ...transaction, tx_id: parse(transaction.tx_id) };
   if (normalized.commit_version !== undefined) {
     normalized.commit_version = parse(normalized.commit_version);
   }

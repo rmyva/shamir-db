@@ -1,28 +1,30 @@
 בְּשֵׁם יהוה הָרַחֲמָן וְהַחַנּוּן
 
-# Этаж 2 — Durability и транзакции
+# Floor 2 — Durability and transactions
+
+[Русский](ru/02-durability.md)
 
 ## Migration note
 
 For the current query protocol version and required client/server upgrades, see [PR1c migration](./PR1C-MIGRATION.md).
 
-На этажах 0–1 мы не касались durability — всё работало из коробки.
-По умолчанию `buffered` подтверждает запись после локального write в WAL
-(страничный кеш ОС), а не после одной лишь записи в MemBuffer. Для файлового
-WAL это переживает падение процесса (`kill -9`), но не гарантирует сохранение
-хвоста при потере питания. Фоновый fsync имеет номинальный таймер 250 мс —
-**не жёсткий максимум**: задержки планировщика/накопителя и ошибки storage
-могут увеличить окно. Штатная остановка пытается долить данные; проверяйте
-результат shutdown и ошибки хранения.
+On floors 0–1 we did not touch durability — everything worked out of the box.
+By default `buffered` acknowledges a write after a local write to the WAL (the OS
+page cache), not after a write to the MemBuffer alone. For a file WAL this
+survives a process crash (`kill -9`), but it does not guarantee that the tail is
+kept on a power loss. The background fsync has a nominal 250 ms timer — **not a
+hard maximum**: scheduler or storage-device delays and storage errors can widen
+the window. An ordinary stop tries to flush the data; check the shutdown result
+and storage errors.
 
-Этот этаж — о том, как явно управлять надёжностью: от «synced-на-каждый
-коммит» до транзакционных батчей с изоляцией.
+This floor is about controlling reliability explicitly: from "synced on every
+commit" to transactional batches with isolation.
 
-## 1. Durability: `buffered` (дефолт) и `synced`
+## 1. Durability: `buffered` (default) and `synced`
 
-`durability.wal_commit` задаёт серверный default для всех открываемых и
-создаваемых репозиториев. `synced` на сервере нельзя ослабить клиентским
-`buffered`. Батч может усилить durability через `.durability('synced')`:
+`durability.wal_commit` sets the server default for all repositories that are
+opened or created. A client `buffered` cannot weaken `synced` on the server. A
+batch can strengthen durability with `.durability('synced')`:
 
 ```ts
 import { write } from '@shamir/client';
@@ -35,24 +37,24 @@ await db.batch()
   .run();
 ```
 
-| Уровень | Что происходит на файловом WAL | Переживает |
+| Level | What happens on a file WAL | Survives |
 |---|---|---|
-| `buffered` (default) | ack после локального WAL write | падение процесса; хвост до успешного fsync может исчезнуть при потере питания |
-| `synced` | ack после coalesced WAL fsync | падение процесса и потерю питания, если storage честно выполняет fsync |
+| `buffered` (default) | ack after a local WAL write | a process crash; the tail before a successful fsync may vanish on a power loss |
+| `synced` | ack after a coalesced WAL fsync | a process crash and a power loss, if the storage performs fsync honestly |
 
-`synced` синхронизирует WAL с байтами записи, а не требует синхронной
-материализации всех проекций. Конкурентные запросы объединяют fsync
-(coalesced group commit); задержка зависит от накопителя.
+`synced` synchronizes the WAL with the write's bytes; it does not require all
+projections to be materialized synchronously. Concurrent requests share fsync
+(coalesced group commit); the latency depends on the storage device.
 
-### Когда что
+### When to use which
 
-* **`buffered`** (дефолт) — допустима потеря ещё не fsync-нутого хвоста
-  при потере питания. Номинальные 250 мс фонового таймера не задают
-  максимальный RPO; storage errors могут задержать успешную синхронизацию.
-* **`synced`** — деньги, заказы, критичные ключи. Осознанный opt-in: «терять
-  нельзя даже при потере питания».
+* **`buffered`** (default) — losing a tail that was not yet fsynced on a power
+  loss is acceptable. The nominal 250 ms of the background timer do not set a
+  maximum RPO; storage errors can delay a successful synchronization.
+* **`synced`** — money, orders, critical keys. A deliberate opt-in: "must not lose
+  even on a power loss".
 
-### Серверная политика (PR1)
+### Server policy
 
 ```ktav
 durability: {
@@ -63,26 +65,27 @@ durability: {
 }
 ```
 
-Это defaults при отсутствующем блоке/полях. Неизвестные ключи ВНУТРИ блока
-и неверные значения enum отвергаются при parsing. Общего детектора опечаток
-имени верхнеуровневого блока нет. `wal_commit`: `buffered|synced`;
-`on_wal_retention_exceeded`: `refuse_writes|declare_gap`. Retention budget
-(1 GiB default) должен быть не меньше **2 × effective WAL segment size**,
-включая `SHAMIR_WAL_SEGMENT_MAX_BYTES`. Проверка выполняется до init.
-**До PR2 retention только parsed/validated: ни cap, ни overflow action ещё
-не enforced.** `declare_gap` выдаёт предупреждение при boot, не включает
-эвикцию. Режим `replication_serve: completed_reseed` разрешён (семантика
-и стоимость — в [Этаж 7](./07-operations.md)): отдаётся `min(confirmed, W)`
-— completed prefix без R-clamp; некорректный перезапуск консервативно
-увеличивает `history_epoch` и требует reseed.
+These are the defaults when the block or its fields are absent. Unknown keys
+INSIDE the block and wrong enum values are rejected at parsing. There is no
+general detector of typos in the name of a top-level block. `wal_commit`:
+`buffered|synced`; `on_wal_retention_exceeded`: `refuse_writes|declare_gap`. The
+retention budget (1 GiB default) must be at least **2 × effective WAL segment
+size**, including `SHAMIR_WAL_SEGMENT_MAX_BYTES`. The check runs before init.
+Over the cap, `refuse_writes` refuses new writes until the log has shrunk;
+`declare_gap` records a gap in the history and deletes the old log segments, so a
+replica that needed them must be seeded again. When a gap cannot be recorded
+safely, writes are refused in this mode too. The mode `replication_serve: completed_reseed` is allowed (semantics
+and cost are in [Floor 7](./07-operations.md)): `min(confirmed, W)` is served — a
+completed prefix without the R clamp; an incorrect restart conservatively
+increases `history_epoch` and requires a reseed.
 
-На in-memory/hybrid WAL нет persistence: commit tier игнорируется,
-предупреждение выдаётся один раз при открытии WAL. `synced` не превращает
-такие репозитории в долговечные.
+An in-memory/hybrid WAL has no persistence: the commit tier is ignored, and a
+warning is issued once when the WAL is opened. `synced` does not make such
+repositories durable.
 
-**Пер-репозиторная политика (S5c-X PR1b).** Помимо серверного default, репозиторий может задавать sparse override при `CREATE REPO` или менять его через `ALTER REPO`. Неуказанные поля наследуют серверную политику; `ALTER` — patch: переданные поля заменяются, остальные override остаются. Это настройка WAL репозитория, не per-batch настройка.
+**Per-repository policy.** Besides the server default, a repository can set a sparse override at `CREATE REPO` or change it with `ALTER REPO`. Unspecified fields inherit the server policy; `ALTER` is a patch: the passed fields are replaced, the other overrides stay. This is a setting of the repository's WAL, not a per-batch setting.
 
-Query-builder API (пример builder; это не wire-протокол):
+Query-builder API (a builder example; this is not the wire protocol):
 
 ```ts
 const create = ddl.createRepo('archive', { durability: { wal_commit: 'synced' } });
@@ -90,37 +93,39 @@ const alter = ddl.alterRepo('archive', { on_wal_retention_exceeded: 'refuse_writ
 const described = ddl.describeRepo('archive');
 ```
 
-Политика durability репозитория наследует серверные значения по умолчанию; sparse override задаётся при создании репозитория и изменяется через `ALTER REPO`. Rust DTO запроса всегда передаёт `wal_retention_max_bytes` десятичной строкой. TypeScript принимает положительные безопасные числа, `bigint` и канонические десятичные строки и нормализует значения выше `i64::MAX` в десятичный текст. В эффективном ответе значения до `i64::MAX` включительно передаются как native MessagePack integer и декодируются в TypeScript как `number` или `bigint` в зависимости от ширины wire integer; значения выше `i64::MAX` передаются строками. Неизвестные поля и значения отвергаются. Retention должен быть не меньше 2 × effective WAL segment size. `completed_reseed` — поддерживаемый режим репликационной отдачи (default по-прежнему `durable`; семантика и стоимость — в [Этаж 7](./07-operations.md)). На in-memory/hybrid WAL `wal_commit` игнорируется (не добавляет persistence); для репликации такие репозитории обслуживаются только с явным `completed_reseed`. Политика открытого репозитория применяется live через shared policy swap. `DESCRIBE REPO` показывает обе секции: эффективную `durability` и sparse `durability_override`; отсутствующий override в старой записи каталога читается как `None`. При старте persisted override имеет приоритет над серверным default.
+A repository's durability policy inherits the server defaults; a sparse override is set when the repository is created and changed with `ALTER REPO`. The Rust request DTO always sends `wal_retention_max_bytes` as a decimal string. TypeScript accepts positive safe numbers, `bigint` and canonical decimal strings, and normalizes values above `i64::MAX` to decimal text. In the effective reply, values up to and including `i64::MAX` are sent as native MessagePack integers and decoded in TypeScript as `number` or `bigint` depending on the width of the wire integer; values above `i64::MAX` are sent as strings. Unknown fields and values are rejected. Retention must be at least 2 × effective WAL segment size. `completed_reseed` is a supported replication serving mode (the default is still `durable`; semantics and cost are in [Floor 7](./07-operations.md)). On an in-memory/hybrid WAL `wal_commit` is ignored (it adds no persistence); for replication such repositories are served only with an explicit `completed_reseed`. The policy of an open repository is applied live through a shared policy swap. `DESCRIBE REPO` shows both sections: the effective `durability` and the sparse `durability_override`; a missing override in an old catalogue record reads as `None`. At start a persisted override takes priority over the server default.
 
-### Срок хранения журнала изменений
+### Change log retention
 
-Журнал changefeed (`__changelog__`) обрезается с начала: события старше 7 дней
-и самые старые сверх 1 ГиБ на репозиторий. Оба предела — поля того же
-override: `changelog_retention_max_age_secs` и `changelog_retention_max_bytes`.
+The changefeed log (`__changelog__`) is trimmed from the beginning: events older
+than 7 days and the oldest ones beyond 1 GiB per repository. Both limits are
+fields of the same override: `changelog_retention_max_age_secs` and
+`changelog_retention_max_bytes`.
 
 ```ts
 const alter = ddl.alterRepo('archive', { changelog_retention_max_age_secs: 86400 });
 ```
 
-Чтение с обрезанной версии возвращает `gap_at`; отставшей реплике нужен новый
-seed. Подробнее — [Этаж 8](./08-interconnect.md).
+A read from a trimmed version returns `gap_at`; a replica that has fallen behind
+needs a new seed. More in [Floor 8](./08-interconnect.md).
 
-### Durability и replication lag
+### Durability and replication lag
 
-`R` — **непрерывный префикс recoverability**, а не максимальная версия,
-когда-либо fsync-нутая. Durable Pull отдаёт не выше
-`min(confirmed, W, R)` (confirmed — подтверждение journal, W — settled bound
-коммитов в чтении). При нехватке R pull создаёт coalesced sync demand и
-ограниченно ждёт продвижения recoverability; при ошибке/таймауте остаётся
-старый безопасный bound. Это не обязательное ожидание следующего 250 мс tick
-и не ожидание follower на commit path. Локальный `buffered` ack может быть
-выше R: хвост ещё нельзя безопасно отдать follower с durable bookmark.
+`R` is the **contiguous prefix of recoverability**, not the highest version ever
+fsynced. Durable Pull serves no higher than `min(confirmed, W, R)` (confirmed —
+the journal confirmation, W — the settled bound of commits for reading). When R
+is too low, pull creates a coalesced sync demand and waits a bounded time for
+recoverability to advance; on an error or timeout the old safe bound stays. This
+is not a mandatory wait for the next 250 ms tick, and not a wait for a follower
+on the commit path. A local `buffered` ack can be above R: the tail cannot yet
+be safely served to a follower with a durable bookmark.
 
-`index_visibility` выбирает видимость индексов: `sync` ждёт синхронного обновления, `async` допускает отложенную видимость. Эти варианты отдельны от durability: запрос durability принимает только `buffered` или `synced`. Старые примеры с предыдущий параметр асинхронного обновления индексов следует мигрировать на `index_visibility: async`; см. [заметку PR1c](./PR1C-MIGRATION.md).
+`index_visibility` chooses index visibility: `sync` waits for a synchronous update, `async` allows delayed visibility. These options are separate from durability: a durability request accepts only `buffered` or `synced`. Old examples with the previous asynchronous index update parameter should be migrated to `index_visibility: async`; see the [PR1c note](./PR1C-MIGRATION.md).
 
+## 2. Transactions
 
-`.transactional()` оборачивает весь батч в MVCC-транзакцию.
-Все операции видят консистентный срез (snapshot) данных, коммит — атомарный.
+`.transactional()` wraps the whole batch in an MVCC transaction.
+All operations see a consistent snapshot of the data; the commit is atomic.
 
 ### Snapshot Isolation (SI)
 
@@ -135,66 +140,58 @@ const resp = await db.batch()
   .run();
 
 resp.transaction?.status;          // 'committed'
-resp.transaction?.tx_id;           // number
-resp.transaction?.commit_version;  // number
+resp.transaction?.tx_id;           // bigint
+resp.transaction?.commit_version;  // bigint
 ```
 
-`materialized: true` — проекции (data-store, индексы) успели
-построиться до ответа. Если `false` — коммит durable, но какие-то
-проекции отложены до recovery (данные появятся после рестарта).
+`materialized: true` — the projections (data store, indexes) were built before
+the reply. If `false`, the commit is durable, but some projections are deferred
+until recovery (the data appears after a restart).
 
-При аборте `resp.transaction?.status` равен `'aborted'`. Поле
-`resp.transaction?.reason` — не «просто debug-текст»: обычный план-аборт
-складывает туда `{:?}`-форму ошибки
-(`crates/engine/shamir-engine/src/query/batch/exec/batch_execute/transactional.rs`),
-но `skip_aborted` спецслучаем записывается как сам код — единственное такое
-исключение (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`).
-Стабильный машиночитаемый код упавшей операции вынесен отдельно в
-`resp.transaction?.abort_code`: это код план-аборта (например
-`call_in_tx_not_supported` или `skip_aborted`) и — теперь — код
-commit-time классификации: `tx_conflict`, `unique_violation`,
-`version_conflict`, `table_migrating`, `wal_retention_exceeded`,
-`commit_admission_refused`, `wal_requires_reopen`, `cancelled`
+On an abort `resp.transaction?.status` is `'aborted'`. The field
+`resp.transaction?.reason` is the label of the failed operation's fault, and
+`resp.transaction?.abort_code` is the numeric code of the same fault. Plan-stage
+abort labels are for example `call_in_tx_not_supported` or `skip_aborted`;
+commit-stage ones are `tx_conflict`, `unique_violation`, `version_conflict`,
+`table_migrating`, `wal_retention_exceeded`, `commit_admission_refused`,
+`wal_requires_reopen`, `tx_expired`
 (`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`).
-Классификации без стабильного слова (`Storage` без собственного `code`,
-`Expired`) по-прежнему оставляют `abort_code` пустым
+For `committed` and `indeterminate` outcomes `reason` and `abort_code` are absent
 (`crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs`).
-Для `committed` и `indeterminate` исходов `abort_code` отсутствует
-(там же: строки 79 и 126 — соответствующие конструкторы оставляют `None`).
 
-Тело `for_each` с собственным `transactional: true` разбирает исход коммита
-явно по `status`
+A `for_each` body with its own `transactional: true` handles the commit outcome
+explicitly by `status`
 (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`):
 
-* `aborted` на первой итерации — итерация падает с кодом из `abort_code`
-  (или `transaction_aborted`, если кода нет): коммита не было, поэтому пустой
-  результат не выдаётся за вычисленное значение. После уже закоммиченного
-  префикса запрос получает НЕ повторяемый `tx_conflict`, а
-  `transaction_aborted`: код причины остаётся в тексте
-  (`abort code tx_conflict`) вместе с числом закоммиченных итераций, потому что
-  повтор внешнего батча повторил бы закоммиченный префикс
+* `aborted` on the first iteration — the iteration fails with the code from
+  `abort_code` (or `transaction_aborted` if there is no code): there was no
+  commit, so an empty result is not passed off as a computed value. After an
+  already committed prefix the query gets not the retryable `tx_conflict` but
+  `transaction_aborted`: the cause code stays in the text
+  (`abort code tx_conflict`) together with the number of committed iterations,
+  because retrying the outer batch would repeat the committed prefix
   (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`);
-* `indeterminate` — итерация падает с кодом `wal_requires_reopen`: коммит МОГ
-  пройти (WAL-кадр, возможно, записан), поэтому цикл останавливается — иначе
-  результирующий список имел бы неизвестный префикс. Если известна
-  предпринятая версия коммита, ошибка типизирована (`WalOutcomeUnknown`, версия
-  в тексте); без версии текст берётся из `reason`/`error`. Клиент обязан сначала
-  согласовать исход (reopen и WAL replay), а не повторять слепо
+* `indeterminate` — the iteration fails with the code `wal_requires_reopen`: the
+  commit MAY have happened (the WAL frame may have been written), so the loop
+  stops — otherwise the resulting list would have an unknown prefix. If the
+  attempted commit version is known, the error is typed (`WalOutcomeUnknown`, the
+  version in the text); without a version the text is taken from
+  `reason`/`error`. The client must first reconcile the outcome (reopen and WAL
+  replay), not retry blindly
   (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`);
-* `committed` — результаты итерации добавляются в список; если же обязательный
-  синхронный flush после коммита не удался, цикл останавливается с кодом
-  `wal_durability` (коммит состоялся, код не похож на отмену)
-  (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`);
-* любой другой статус — отказ с фиксированным кодом `internal`
+* `committed` — the iteration's results are added to the list; if the mandatory
+  synchronous flush after the commit fails, the loop stops with the code
+  `wal_durability` (the commit took place; the code does not look like a
+  cancellation)
   (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`).
 
-Уже закоммиченный префикс при этом НЕ откатывается: каждая итерация коммитит
-свою собственную транзакцию, поэтому ошибка на поздней итерации означает
-«остановиться здесь», а не «отменить закоммиченное»
+The already committed prefix is NOT rolled back: each iteration commits its own
+transaction, so an error on a late iteration means "stop here", not "undo what
+was committed"
 (`crates/engine/shamir-engine/src/query/batch/exec/batch_execute/transactional.rs`
-возвращает метаданные как есть, а диспозицию выбирает вызывающий).
+returns the metadata as is, and the caller chooses the disposition).
 
-### Кросс-таблицная атомарность
+### Cross-table atomicity
 
 ```ts
 const resp = await db.batch()
@@ -206,8 +203,8 @@ const resp = await db.batch()
 resp.transaction?.status; // 'committed'
 ```
 
-Обе таблицы — один репозиторий → одна транзакция. Либо обе вставки
-закоммичены, либо ни одна.
+Both tables are in one repository → one transaction. Either both inserts are
+committed, or neither is.
 
 ### Serializable Snapshot Isolation (SSI)
 
@@ -220,17 +217,17 @@ const resp = await db.batch()
 resp.transaction?.status; // 'committed'
 ```
 
-`transactional()` — дефолт (SI). `transactional('serializable')` добавляет
-валидацию read-set'а на коммите: если конкурентная транзакция успела
-изменить данные, которые ты читал, — твой коммит abort с причиной
-`"tx_conflict"`. Ограничение: phantom-вставки конкурентных транзакций в
-диапазон потокового скана не детектируются
-(см. [`KNOWN_LIMITATIONS.md`](../KNOWN_LIMITATIONS.md) §1).
+`transactional()` is the default (SI). `transactional('serializable')` adds
+validation of the read set at commit: if a concurrent transaction has changed
+data that you read, your commit aborts with the reason `"tx_conflict"`.
+Limitation: phantom inserts by concurrent transactions into the range of a
+streaming scan are not detected
+(see [`KNOWN_LIMITATIONS.md`](../KNOWN_LIMITATIONS.md) §1).
 
-## 3. Нетранзакционные батчи — по-прежнему работают
+## 3. Non-transactional batches still work
 
-Без `.transactional()` — автокоммит каждой операции. Поле `transaction`
-в ответе отсутствует:
+Without `.transactional()` each operation is auto-committed. The `transaction`
+field is absent from the reply:
 
 ```ts
 const resp = await db.batch()
@@ -240,22 +237,22 @@ const resp = await db.batch()
 resp.transaction; // undefined
 ```
 
-## 4. Деструктивные операции и HMAC-gate
+## 4. Destructive operations and the HMAC gate
 
-`dropTable`, `dropDb`, `dropRepo`, `dropIndex`, `dropUser`, `dropGroup` —
-деструктивные операции. Они требуют **HMAC-тег** — не для аутентификации
-(транспорт уже TLS 1.3 + SCRAM), а как подтверждение намерения:
-«ты точно уверен?».
+`dropTable`, `dropDb`, `dropRepo`, `dropIndex`, `dropUser`, `dropGroup` are
+destructive operations. They require an **HMAC tag** — not for authentication
+(the transport is already TLS 1.3 + SCRAM) but as a confirmation of intent:
+"are you sure?".
 
-### Как работает
+### How it works
 
-1. Ключ = `SHA256("shamir-db hmac key v1\0" || session_id)` (без изменений).
-2. Канонический вход: `b"shamir-db hmac canonical v2\0" || op_tag:u16be || fields`; строки — `u32be` длина UTF-8 в байтах и байты (без нормализации), `u64`/`u16` — big-endian, `bool` — `00`/`01`, `Option<T>` — `00` для None или `01 || T` для Some, списки — `u32be` count и элементы в wire order, enum — `u8` variant index и payload. Digest-поля — SHA-256 точных wire-string bytes. Порядок и схема полей определены для каждого op tag; теги v1 на null-separated bytes не принимаются.
-3. HMAC-SHA256 → hex-тег → поле `"hmac"` в операции.
+1. Key = `SHA256("shamir-db hmac key v1\0" || session_id)` (unchanged).
+2. Canonical input: `b"shamir-db hmac canonical v2\0" || op_tag:u16be || fields`; strings are a `u32be` UTF-8 length in bytes followed by the bytes (no normalization), `u64`/`u16` are big-endian, `bool` is `00`/`01`, `Option<T>` is `00` for None or `01 || T` for Some, lists are a `u32be` count and the elements in wire order, an enum is a `u8` variant index and the payload. Digest fields are SHA-256 of the exact wire-string bytes. The order and layout of the fields are defined for each op tag; v1 tags over null-separated bytes are not accepted.
+3. HMAC-SHA256 → hex tag → the `"hmac"` field in the operation.
 
-Изменение касается только ephemeral HMAC tags: на диске ничего не меняется. В Batch ForEach подписывается сама операция с неразрешёнными template-значениями; после разрешения на каждую итерацию новая подпись не создаётся. Отдельного template signing API нет.
+The change concerns only ephemeral HMAC tags: nothing changes on disk. In Batch ForEach the operation itself is signed with its unresolved template values; no new signature is created for each iteration after resolution. There is no separate template signing API.
 
-TS-клиент скрывает механику — передай подключённый `client` как `signer`:
+The TS client hides the mechanics — pass the connected `client` as the `signer`:
 
 ```ts
 import { ddl, Batch } from '@shamir/client';
@@ -265,75 +262,76 @@ const resp = await Batch.create('drop')
   .add('d', ddl.dropTable(client, 'default', 'main', 'old_table'))
   .execute(client, 'default');
 
-// Или через bound-handle:
+// Or through a bound handle:
 const qr = await db.dropTable('main', 'old_table');
 qr.records[0]; // { dropped_table: 'old_table', existed: true }
 
-// Любую операцию с меткой (в том числе во вложенном пакете) подписывает
-// signOp(db, op); canonicalBatchOp открыт для особых случаев.
+// Any operation with a tag (including one inside a nested batch) is signed by
+// signOp(db, op); canonicalBatchOp is public for special cases.
 client.signOp('default', { drop_function: 'old_fn', if_exists: true });
 ```
 
-### Три состояния
+### Three states
 
-| Запрос | Результат |
+| Request | Result |
 |---|---|
-| Без HMAC | ошибка `hmac_required` |
-| HMAC неверный | ошибка `hmac_mismatch` |
-| HMAC верный (через `ddl.*` / `db.dropTable(...)`) | успех, `records: [{ dropped_table: "...", existed: true }]` |
+| Without HMAC | error `hmac_required` |
+| Wrong HMAC | error `hmac_mismatch` |
+| Correct HMAC (through `ddl.*` / `db.dropTable(...)`) | success, `records: [{ dropped_table: "...", existed: true }]` |
 
-**Без hmac-тега** работают: read-операции, `create_table`, `create_db`,
-`create_repo`, `create_index`. HMAC требуется для `drop_db`/`drop_repo`/
-`drop_table`/`drop_index`/`drop_user`/`drop_function`/`drop_validator`, для
-удаления публикаций, подписок и профилей репликации, для `set_retention` и
-`purge_history`, для операций доступа (`chmod`/`chown`/`chgrp`, группы,
-`grantRole`/`revokeRole`, `createUser`, `createScramUser`, `setSuperuser`,
-`setReplicator`, `kickSessions`) и миграций движка, а у `createFunction` и
-`createValidator` — при `replace`, `security: 'definer'` или `secret_grants`.
+**Without an hmac tag** these work: read operations, `create_table`, `create_db`,
+`create_repo`, `create_index`. HMAC is required for `drop_db`/`drop_repo`/
+`drop_table`/`drop_index`/`drop_user`/`drop_function`/`drop_validator`, for
+removing publications, subscriptions and replication profiles, for
+`set_retention` and `purge_history`, for access operations (`chmod`/`chown`/
+`chgrp`, groups, `grantRole`/`revokeRole`, `createUser`, `createScramUser`,
+`setSuperuser`, `setReplicator`, `kickSessions`) and engine migrations, and for
+`createFunction` and `createValidator` — with `replace`, `security: 'definer'`
+or `secret_grants`.
 
-В TS- и Node-билдерах подписант — первый аргумент `client`, у `dropFunction`,
-`dropValidator`, `createFunction` и `createValidator` — опция `signer: client`; в
-Rust — подписывающие билдеры и `Client::sign_op`.
+In the TS and Node builders the signer is the first argument `client`; for
+`dropFunction`, `dropValidator`, `createFunction` and `createValidator` it is the
+option `signer: client`; in Rust there are signing builders and
+`Client::sign_op`.
 
-### Тег привязан к цели
+### The tag is bound to its target
 
-HMAC вычисляется по конкретному db + repo + table + index. Подставить
-тег от таблицы A к таблице B → `hmac_mismatch`. Подделать без `session_id`
-— невозможно.
+The HMAC is computed over a specific db + repo + table + index. Substituting the
+tag of table A for table B → `hmac_mismatch`. Forging it without the
+`session_id` is impossible.
 
 ## 5. Graceful shutdown
 
-Сервер умеет штатно останавливаться:
+The server can stop in an orderly way:
 
-1. Прекратить приём новых соединений.
-2. Дождаться in-flight запросов (в пределах дедлайна).
-3. Долить все MemBuffer'ы на диск → fsync.
-4. Освободить файловые блокировки.
+1. Stop accepting new connections.
+2. Wait for in-flight requests (within the deadline).
+3. Flush all MemBuffers to disk → fsync.
+4. Release file locks.
 
-После **успешного clean shutdown** файлового репозитория подтверждённые
-записи долиты; unclean shutdown или ошибки storage не дают этой гарантии.
-In-memory/hybrid данные не сохраняются при перезапуске.
+After a **successful clean shutdown** of a file repository, acknowledged writes
+have been flushed; an unclean shutdown or storage errors do not give this
+guarantee. In-memory/hybrid data is not kept across a restart.
 
-Сигнал остановки: `Ctrl+C` на всех системах, `SIGTERM` на Unix, `systemctl stop`
-для службы systemd, остановка службы в Windows. Дедлайн — 30 секунд, он не
-настраивается. Подробности — на [этаже 7](./07-operations.md).
+Stop signal: `Ctrl+C` on all systems, `SIGTERM` on Unix, `systemctl stop` for a
+systemd service, stopping the service on Windows. The deadline is 30 seconds and
+is not configurable. Details are on [floor 7](./07-operations.md).
 
-## Что важно знать уже сейчас (дозированно)
+## What is worth knowing already (a small dose)
 
-* **Durability ≠ материализация.** На файловом WAL `synced` ждёт успешного fsync.
-  Вторичные индексы, HNSW-граф — проекции, восстанавливаемые из WAL при
-  crash recovery. См. сквозной принцип в README.
-* **Транзакция — один репозиторий.** Кросс-репо 2PC не поддерживается:
-  если батч ссылается на таблицы из разных репо → ошибка
-  `tx_cross_repo_not_supported`. Разноси такие операции в отдельные
-  батчи.
-* **`buffered`: power-loss окно не имеет жёсткого максимума 250 мс.**
-  Это номинальный таймер; ошибки storage и задержки могут растянуть окно.
-  Для критичных данных выбирайте файловое хранилище и `synced`.
+* **Durability ≠ materialization.** On a file WAL `synced` waits for a successful
+  fsync. Secondary indexes and the HNSW graph are projections restored from the
+  WAL during crash recovery. See the cross-cutting principle in the README.
+* **A transaction is one repository.** Cross-repository 2PC is not supported: if
+  a batch refers to tables of different repositories → the error
+  `tx_cross_repo_not_supported`. Split such operations into separate batches.
+* **`buffered`: the power-loss window has no hard maximum of 250 ms.** That is a
+  nominal timer; storage errors and delays can stretch the window. For critical
+  data choose a file store and `synced`.
 
-## Куда дальше
+## Where next
 
-| Упёрся в… | Поднимайся на |
+| You hit… | Go up to |
 |---|---|
-| «несколько хранилищ, бэкап, миграции» | [Этаж 3 — Хранилища](./03-storage.md) |
-| «пользователей много, нужны права» | [Этаж 4 — Доступ](./04-access.md) |
+| "several stores, backups, migrations" | [Floor 3 — Stores](./03-storage.md) |
+| "there are many users, I need rights" | [Floor 4 — Access](./04-access.md) |

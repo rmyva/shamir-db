@@ -1,7 +1,7 @@
 # shamir-metrics
 
 Fixed-bucket atomic histogram with a torn-free seqlock snapshot for
-S.H.A.M.I.R. (design: `docs/dev-artifacts/design/engine-metrics.md` §3).
+ShamirDB (design: `docs/dev-artifacts/design/engine-metrics.md` §3).
 
 A foundation leaf crate with **no production dependencies beyond `std`**, so
 every engine layer and future split crate can record into it without a cycle.

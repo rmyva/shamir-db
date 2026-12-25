@@ -1013,6 +1013,9 @@ jobs:
           echo "sha=$base" >> "$GITHUB_OUTPUT"
       - name: Fetch the RustSec advisory database
         run: git clone --depth 1 https://github.com/rustsec/advisory-db "$RUNNER_TEMP/advisory-db"
+      # The gate reads committed lockfiles only; nothing in a PR builds tools/fuzz.
+      - name: the fuzz lockfile is current
+        run: cargo metadata --locked --format-version 1 --manifest-path tools/fuzz/Cargo.toml > /dev/null
       - name: run dependency cooldown
         env:
           BASE_REF: ${{ steps.base.outputs.sha }}

@@ -1,0 +1,100 @@
+[package]
+name = "shamir-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: its own lockfile and toolchain (see the root `exclude`).
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+shamir-fuzz-checks = { path = "../../crates/devtools/shamir-fuzz-checks" }
+
+# The same patched copy the main workspace builds (vendor/hnsw_rs/VENDORED.md).
+[patch.crates-io]
+hnsw_rs = { path = "../../vendor/hnsw_rs" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "request"
+path = "fuzz_targets/decode/request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "response"
+path = "fuzz_targets/decode/response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "push"
+path = "fuzz_targets/decode/push.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grant"
+path = "fuzz_targets/decode/grant.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "subscription_data"
+path = "fuzz_targets/decode/subscription_data.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tcp_frame"
+path = "fuzz_targets/transport/tcp_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_head"
+path = "fuzz_targets/transport/http_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_view"
+path = "fuzz_targets/data/record_view.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "numbers"
+path = "fuzz_targets/data/numbers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admit_module"
+path = "fuzz_targets/wasm/admit_module.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compile"
+path = "fuzz_targets/wasm/compile.rs"
+test = false
+doc = false
+bench = false

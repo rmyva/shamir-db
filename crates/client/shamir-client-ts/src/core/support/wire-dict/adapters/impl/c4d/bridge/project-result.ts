@@ -26,6 +26,7 @@
  */
 
 import { wireFaultLabel } from '../../../../primitives/fault-codes.js';
+import { WireStrictError } from '../../../../primitives/errors.js';
 import { fieldFaults } from '../../../../../errors.js';
 import { structTable } from './lower-schema.js';
 
@@ -117,13 +118,32 @@ const TRANSACTION_INFO_OPTIONS: ReadonlySet<string> = new Set([
   'reason', 'abort_code', 'error', 'snapshot_version', 'commit_version', 'visibility',
 ]);
 
-/** Project the `TransactionInfo` adapter form (`visibility` is tagged). */
+/** Marks a `TransactionInfo` for a host that narrows integers (the Node package). */
+const TRANSACTION_INFO_MARK = Symbol.for('shamir.transactionInfo');
+
+/** `abort_code` is a small code: a `number`, anything wider is a malformed reply. */
+function abortCodeNumber(value: unknown): number {
+  const code = typeof value === 'bigint' || typeof value === 'number' ? Number(value) : NaN;
+  if (!Number.isSafeInteger(code) || code < 0) {
+    throw new WireStrictError('decode', 'TransactionInfo: abort_code is not a safe unsigned integer');
+  }
+  return code;
+}
+
+/**
+ * Project the `TransactionInfo` adapter form (`visibility` is tagged):
+ * `tx_id` is a `bigint`, `abort_code` a `number`.
+ */
 export function projectTransactionInfo(value: unknown): unknown {
   if (!isRecord(value)) return value;
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
     if (item === null && TRANSACTION_INFO_OPTIONS.has(key)) continue;
-    if (key === 'visibility') {
+    if (key === 'tx_id' && (typeof item === 'number' || typeof item === 'bigint')) {
+      out[key] = BigInt(item);
+    } else if (key === 'abort_code') {
+      out[key] = abortCodeNumber(item);
+    } else if (key === 'visibility') {
       out[key] = projectTaggedEnum('state', item);
     } else if (key === 'reason' || key === 'error') {
       // Numeric `WireFault` objects fold to the stable label string.
@@ -134,6 +154,8 @@ export function projectTransactionInfo(value: unknown): unknown {
       out[key] = item;
     }
   }
+  // Non-enumerable: invisible to comparisons and serialization.
+  Object.defineProperty(out, TRANSACTION_INFO_MARK, { value: true });
   return out;
 }
 

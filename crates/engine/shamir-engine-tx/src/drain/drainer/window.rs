@@ -2,9 +2,11 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use shamir_collections::TFxMap;
+use shamir_storage::error::DbResult;
 use shamir_wal::{WalEntryV2, WalOpV2};
 
 use super::Drainer;
+use crate::tx::commit::core::RepoCore;
 
 impl Drainer {
     /// Record that the commit path applied `(commit_version, table_token)`'s
@@ -121,6 +123,44 @@ impl Drainer {
     /// Total versions drained across the drainer's lifetime.
     pub fn drained_total(&self) -> u64 {
         self.drained_total.load(Ordering::Relaxed)
+    }
+
+    /// Cuts `entries` (ascending, all appended) to those whose WAL frames
+    /// survive a power loss: the store must not hold durably what the WAL
+    /// could still lose. `sync_wal` fsyncs the WAL now; otherwise the caller
+    /// waits for the WAL's own fsync. Run under `replaying`.
+    pub(super) async fn bound_to_durable_wal(
+        &self,
+        repo: &RepoCore,
+        entries: &mut Vec<Arc<WalEntryV2>>,
+        sync_wal: bool,
+    ) -> DbResult<()> {
+        let group = repo.wal_group().await?;
+        let mark = group.durability_mark();
+        if group.is_durable(mark) {
+            return Ok(());
+        }
+        if sync_wal {
+            group.sync_now().await?;
+            return Ok(());
+        }
+        let waiting = self.wal_wait_mark.load(Ordering::Relaxed);
+        if !group.is_durable(waiting) {
+            entries.clear();
+            return Ok(());
+        }
+        // A zero mark: nothing was waited for yet.
+        let through = match waiting {
+            0 => 0,
+            _ => self.wal_wait_version.load(Ordering::Relaxed),
+        };
+        if let Some(last) = entries.last() {
+            self.wal_wait_version
+                .store(last.commit_version, Ordering::Relaxed);
+            self.wal_wait_mark.store(mark, Ordering::Relaxed);
+        }
+        entries.retain(|entry| entry.commit_version <= through);
+        Ok(())
     }
 
     /// Offer a WAL entry to the drain window (called by the commit path

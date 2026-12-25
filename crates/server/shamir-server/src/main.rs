@@ -100,6 +100,23 @@ fn read_new_password(user: &str) -> Result<Zeroizing<Vec<u8>>, ReleaseError> {
     Ok(first)
 }
 
+/// `--yes`, or the word typed on a terminal; else no.
+fn confirm_key_replacement(assumed: bool) -> bool {
+    if assumed {
+        return true;
+    }
+    if !std::io::stdin().is_terminal() {
+        eprintln!("stdin is not a terminal: pass --yes to confirm");
+        return false;
+    }
+    eprintln!(
+        "replace the server identity key? Every client, shell profile and follower \
+         will refuse this server until it has the new pin. Type yes to continue:"
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "yes"
+}
+
 fn main() -> std::process::ExitCode {
     match run_main() {
         Ok(code) => std::process::ExitCode::from(code),
@@ -395,6 +412,7 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
             Subcmd::Restore { .. }
             | Subcmd::ReleaseQuarantine { .. }
             | Subcmd::RecoverSuperuser { .. }
+            | Subcmd::ReplaceServerKey { .. }
             | Subcmd::Backup { .. }
             | Subcmd::LogicalExport(_)
             | Subcmd::LogicalImport(_)
@@ -644,6 +662,21 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
                  password (the old password is the token)",
                 report.user
             );
+            return Ok((0, false));
+        }
+        Some(Subcmd::ReplaceServerKey { yes, actor }) => {
+            let replaced = shamir_server::server_key::run(
+                &config.data_dir,
+                &shamir_server::server_key::ReplaceServerKeyArgs { actor },
+                || confirm_key_replacement(yes),
+            );
+            let report = explained(replaced, &access)?;
+            if let Some(why) = &report.unrecorded {
+                eprintln!(
+                    "warning: the replacement is not complete in the server audit log: {why}"
+                );
+            }
+            println!("{report}");
             return Ok((0, false));
         }
         Some(Subcmd::AccessTree {

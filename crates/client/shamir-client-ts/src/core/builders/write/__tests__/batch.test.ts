@@ -480,7 +480,7 @@ describe('Batch — response type smoke', () => {
       execution_plan: [['u']],
       execution_time_us: 100,
       transaction: {
-        tx_id: 7,
+        tx_id: 7n,
         status: 'committed',
         visibility: { state: 'visible' },
         snapshot_version: 5,

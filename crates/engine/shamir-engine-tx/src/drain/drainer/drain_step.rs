@@ -52,11 +52,11 @@ impl Drainer {
     /// succeeded: `mark_durable(v)` -> A5 gate -> `wal.commit` -> crash seams.
     /// Stop at the first entry with a failed table (contiguity).
     pub async fn drain_step(&self, repo: &RepoCore) -> DbResult<usize> {
-        self.drain_step_with_cancel(repo, None).await
+        self.drain_step_with_cancel(repo, None, true).await
     }
 
     /// cancel-safe: NO — replay, durability and WAL finalization span awaits.
-    pub(super) async fn replay_locked(&self, repo: &RepoCore) -> DbResult<usize> {
+    pub(super) async fn replay_locked(&self, repo: &RepoCore, sync_wal: bool) -> DbResult<usize> {
         let gate = repo.tx_gate().await?;
         let mut unresolved_ceiling = u64::MAX;
         let mut blocked_by_unresolved = false;
@@ -192,6 +192,9 @@ impl Drainer {
             }
         }
 
+        // Nothing may reach the store ahead of its WAL frame.
+        self.bound_to_durable_wal(repo, &mut window_entries, sync_wal)
+            .await?;
         if window_entries.is_empty() {
             return Ok(0);
         }

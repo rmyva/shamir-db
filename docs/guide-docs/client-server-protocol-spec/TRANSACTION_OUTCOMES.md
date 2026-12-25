@@ -24,6 +24,10 @@ The response variant alone is not proof of success: inspect `status`, then
 
 (Source: `crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs`.)
 
+The TypeScript and Node clients give `tx_id` as a `bigint`, also when small, and
+`abort_code` as a `number`; a reply whose `abort_code` exceeds
+`Number.MAX_SAFE_INTEGER` is refused as malformed.
+
 ### Published commit with a durability error
 
 ```json

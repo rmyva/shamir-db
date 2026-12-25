@@ -26,6 +26,9 @@ pub use dispatch::{
     RestPendingRequest, RestReply, RestRequestHead, RestSessionVerifier, RestUnsupportedOperation,
     RestVerifyError, VerifiedRestSession,
 };
+#[cfg(feature = "testsupport")]
+#[doc(hidden)]
+pub use framing::testsupport;
 pub use framing::{HeadParseError, RequestHead};
 pub use route::{resolve_route, Route, RouteError};
 pub use server::{serve, tls13_http_config, RestServeError};

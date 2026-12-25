@@ -67,7 +67,7 @@ function fakeClient(captured: Captured[]) {
     }),
     txExecute: async (): Promise<BatchResponse> => okBatch,
     txCommit: async (): Promise<import('../../types/write/batch.js').TransactionInfo> => ({
-      tx_id: 0,
+      tx_id: 0n,
       status: 'committed',
       visibility: { state: 'visible' },
       materialized: true,
@@ -458,7 +458,7 @@ describe('Db.tx() (unit)', () => {
     },
   ) {
     const commitResp = overrides?.commitResponse ?? {
-      tx_id: 1,
+      tx_id: 1n,
       status: 'committed' as const,
       visibility: { state: 'visible' as const },
       materialized: true,
@@ -583,7 +583,7 @@ describe('Db.tx() (unit)', () => {
   it.each([true, false])('published durability error preserves metadata (materialized=%s)', async (materialized) => {
     const calls: TxCall[] = [];
     const info: import('../../types/write/batch.js').TransactionInfo = {
-      tx_id: 17,
+      tx_id: 17n,
       status: 'committed',
       visibility: { state: 'visible' },
       snapshot_version: 10,
@@ -612,7 +612,7 @@ describe('Db.tx() (unit)', () => {
     const calls: TxCall[] = [];
     const fc = fakeTxClient(calls, {
       commitResponse: {
-        tx_id: 1,
+        tx_id: 1n,
         status: 'aborted',
         reason: 'tx_conflict',
         materialized: false,

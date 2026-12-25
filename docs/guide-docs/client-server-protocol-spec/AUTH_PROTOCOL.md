@@ -412,7 +412,7 @@ typed server error.
 
 Файла `known_hosts` с integrity tag у клиентов нет: см. IMPLEMENTATION_GUIDE §7.
 
-6.4. **Server identity rotation** (не реализовано, см. §12.2): admin command `rotateServerIdentity` (§12.2). Поддерживает overlap-окно 7 дней (фиксировано) с подписью старым ключом перехода к новому.
+6.4. **Server identity rotation.** Плановая смена (admin command `rotateServerIdentity`, §12.2, overlap-окно 7 дней с подписью старым ключом) **не реализована**. Для украденного ключа есть офлайн-команда `shamir-server replace-server-key` (сервер остановлен): новый ключ без прежнего, без окна и без `rotation_proof`, версия ключа на единицу больше. Клиенты получают новый pin по отдельному каналу (IMPLEMENTATION_GUIDE §5.3).
 
 ### 6.5. Challenge rotation chain
 
@@ -728,8 +728,8 @@ HMAC key берётся из текущего session id (`derive_session_hmac_k
 ### 12.2. `rotateServerIdentity`
 
 > **Не реализовано.** Этой операции и флага `--identity-revoked` в сервере нет;
-> раздел описывает задуманный протокол. Что делать при утечке ключа —
-> IMPLEMENTATION_GUIDE §5.3.
+> раздел описывает задуманный протокол. При утечке ключа есть другая, офлайн-
+> команда `replace-server-key` без окна перекрытия — IMPLEMENTATION_GUIDE §5.3.
 
 ```
 Request:  { "rotateServerIdentity": {} }                  // нет параметров; window фиксировано 7 дней

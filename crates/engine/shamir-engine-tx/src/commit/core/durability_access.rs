@@ -140,22 +140,14 @@ impl RepoCore {
                             }
                             None => dir.join("shamirwal"),
                         };
-                        let wal_dir_for_blocking = wal_dir.clone();
-                        tokio::task::spawn_blocking(move || {
-                            std::fs::create_dir_all(&wal_dir_for_blocking)
-                        })
-                        .await
-                        .map_err(|e| DbError::Storage(format!("wal dir join: {e}")))?
-                        .map_err(|e| DbError::Storage(format!("wal dir create: {e}")))?;
                         // F6b: the WAL is a DIRECTORY of numbered segments
                         // (`NNNNNNNN.wal`), not a single `repo.wal`. The
                         // project is pre-release with an atomic flip (no
                         // dual-recovery bridge — `wal-refactor.md` §4.4), so
                         // there is no legacy `repo.wal` migration: `SegmentSet`
                         // simply owns `<name>.shamirwal/` and rotates/truncates
-                        // segments inside it. `create_dir_all` above already
-                        // made the dir; `SegmentSet::open` opens the first
-                        // active `00000000.wal`.
+                        // segments inside it. `SegmentSet::open` makes the dir
+                        // durably and opens the first active `00000000.wal`.
                         // F6c: the seal/rotate threshold is the
                         // `WAL_SEGMENT_MAX_BYTES` tunable (8 MiB), overridable
                         // per-process via `SHAMIR_WAL_SEGMENT_MAX_BYTES` (parsed

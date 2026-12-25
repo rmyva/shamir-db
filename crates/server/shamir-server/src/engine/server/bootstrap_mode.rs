@@ -230,6 +230,22 @@ pub enum Subcmd {
         actor: String,
     },
 
+    /// Replace a STOLEN server identity key (offline; the server for this
+    /// `data_dir` must be stopped). Stores a new key at once, without the old
+    /// one and without an overlap, and replaces the other secrets of
+    /// `server_meta` that can be replaced. Prints the new pin and what has to
+    /// be done next: every client, shell profile and follower needs the new
+    /// pin. Audited in the server audit log (`replace_server_key`, actor =
+    /// `--actor`). Run as root (Unix), it works as the owner of the data.
+    ReplaceServerKey {
+        /// Confirm without the question; required when stdin is not a terminal.
+        #[arg(long)]
+        yes: bool,
+        /// Audit actor recorded with the replacement.
+        #[arg(long, value_name = "NAME", default_value = "operator")]
+        actor: String,
+    },
+
     /// Render the Shomer access-control tree (resources + functions +
     /// principals) and exit. Offline by default (opens `data_dir` from
     /// `--config`; the server must be stopped). With `--connect` it

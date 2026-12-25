@@ -24,6 +24,7 @@ pub(super) use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub(super) use std::sync::{Arc, Mutex};
 
+use shamir_storage::durable_dir::open_dir_synced;
 pub(super) use shamir_storage::error::{DbError, DbResult};
 pub(super) use tokio::task::spawn_blocking;
 
@@ -214,7 +215,7 @@ impl SegmentSet {
     pub async fn open(dir: PathBuf, max_bytes: u64) -> DbResult<Self> {
         let scan_dir = dir.clone();
         let mut seqs: Vec<u64> = spawn_blocking(move || -> DbResult<Vec<u64>> {
-            std::fs::create_dir_all(&scan_dir)
+            open_dir_synced(&scan_dir)
                 .map_err(|e| wal_io_error(format!("SegmentSet create_dir {scan_dir:?}"), e))?;
             discover_segment_seqs(&scan_dir)
         })

@@ -1,0 +1,9 @@
+@entry validator require_name(
+    record: { name: string }?,
+    old_record: { name: string }?
+) -> Validation {
+    if (is_null(record)) { return record_error("record_required"); }
+    let current: { name: string } = unwrap(record);
+    if (current.name == "") { return reject("name", "name_empty"); }
+    return accept();
+}

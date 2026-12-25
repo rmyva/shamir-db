@@ -4,17 +4,42 @@ use super::atomic_batch_test_seam;
 use super::persist::persist_sync_all;
 use super::store::FjallStore;
 use crate::commit_window_park_seam;
+use crate::durable_dir::{open_dir_synced, sync_dir};
 use crate::error::{DbError, DbResult};
 use crate::types::{AtomicBatch, AtomicCommitOutcome, KvOp, RecordKey, Repo, Store};
 use async_trait::async_trait;
 use bytes::Bytes;
+use dashmap::DashSet;
 use fjall::{Database, Keyspace, KeyspaceCreateOptions};
-use std::path::Path;
+use shamir_collections::THasher;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::task;
 
 pub struct FjallRepo {
     db: Arc<Database>,
+    folders: Arc<KeyspaceFolders>,
+}
+
+/// `<db>/keyspaces` and the keyspaces whose folder entry in it is synced.
+/// Fjall syncs inside a keyspace folder, never the folder that holds it.
+struct KeyspaceFolders {
+    path: PathBuf,
+    synced: DashSet<String, THasher>,
+}
+
+impl KeyspaceFolders {
+    /// Open or create a keyspace; a folder not yet synced is durable on return.
+    fn open(&self, db: &Database, name: &str) -> DbResult<Keyspace> {
+        let keyspace = db
+            .keyspace(name, KeyspaceCreateOptions::default)
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        if !self.synced.contains(name) {
+            sync_dir(&self.path)?;
+            self.synced.insert(name.to_owned());
+        }
+        Ok(keyspace)
+    }
 }
 
 /// Mirrors fjall 3.1.10 `keyspace::name::is_valid_keyspace_name` (non-empty,
@@ -33,6 +58,7 @@ fn validate_store_name(name: &str) -> DbResult<()> {
 /// `persist(SyncAll)` on commit — all-or-nothing across keyspaces.
 struct FjallAtomicBatch {
     db: Arc<Database>,
+    folders: Arc<KeyspaceFolders>,
     ops: Vec<(String, KvOp)>,
 }
 
@@ -123,10 +149,24 @@ pub(super) fn exec_atomic_commit(
 
 impl FjallRepo {
     pub fn new(path: impl AsRef<Path>) -> DbResult<Self> {
-        let db = Database::builder(path.as_ref())
+        let path = path.as_ref();
+        open_dir_synced(path)?;
+        let db = Database::builder(path)
             .open()
             .map_err(|e| DbError::Storage(e.to_string()))?;
-        Ok(Self { db: Arc::new(db) })
+        // Also covers what a crash left unsynced before this open.
+        let folders = KeyspaceFolders {
+            path: path.join("keyspaces"),
+            synced: DashSet::with_hasher(THasher::default()),
+        };
+        sync_dir(&folders.path)?;
+        for name in db.list_keyspace_names() {
+            folders.synced.insert(name.to_string());
+        }
+        Ok(Self {
+            db: Arc::new(db),
+            folders: Arc::new(folders),
+        })
     }
 
     /// Dead once this repo and every store it handed out are dropped.
@@ -171,14 +211,13 @@ impl Repo for FjallRepo {
     async fn store_get<S: AsRef<str> + Send>(&self, name: S) -> DbResult<Arc<dyn Store>> {
         validate_store_name(name.as_ref())?;
         let db = self.db.clone();
+        let folders = self.folders.clone();
         let table_name = name.as_ref().to_string();
 
-        let keyspace = task::spawn_blocking(move || -> DbResult<Keyspace> {
-            db.keyspace(&table_name, KeyspaceCreateOptions::default)
-                .map_err(|e| DbError::Storage(e.to_string()))
-        })
-        .await
-        .map_err(|e| DbError::Internal(e.to_string()))??;
+        let keyspace =
+            task::spawn_blocking(move || -> DbResult<Keyspace> { folders.open(&db, &table_name) })
+                .await
+                .map_err(|e| DbError::Internal(e.to_string()))??;
 
         Ok(Arc::new(FjallStore {
             keyspace,
@@ -192,6 +231,7 @@ impl Repo for FjallRepo {
     async fn store_get_existing(&self, name: &str) -> DbResult<Option<Arc<dyn Store>>> {
         validate_store_name(name)?;
         let db = self.db.clone();
+        let folders = self.folders.clone();
         let name = name.to_string();
         // Fjall 3.1.13 exposes `keyspace_exists`, but its `keyspace` open
         // is still create-or-open and the two calls aren't atomic. Callers in
@@ -203,9 +243,7 @@ impl Repo for FjallRepo {
             if !db.keyspace_exists(&name) {
                 return Ok(None);
             }
-            db.keyspace(&name, KeyspaceCreateOptions::default)
-                .map(Some)
-                .map_err(|error| DbError::Storage(error.to_string()))
+            folders.open(&db, &name).map(Some)
         })
         .await
         .map_err(|error| DbError::Internal(error.to_string()))??;
@@ -223,6 +261,7 @@ impl Repo for FjallRepo {
     async fn store_delete<S: AsRef<str> + Send>(&self, name: S) -> DbResult<bool> {
         validate_store_name(name.as_ref())?;
         let db = self.db.clone();
+        let folders = self.folders.clone();
         let table_name = name.as_ref().to_string();
 
         task::spawn_blocking(move || -> DbResult<bool> {
@@ -232,6 +271,8 @@ impl Repo for FjallRepo {
 
             db.delete_keyspace(keyspace)
                 .map_err(|e| DbError::Storage(e.to_string()))?;
+            // A keyspace of this name gets a new folder.
+            folders.synced.remove(&table_name);
             Ok(true)
         })
         .await
@@ -261,6 +302,7 @@ impl Repo for FjallRepo {
     async fn begin_atomic_batch(&self) -> DbResult<Box<dyn AtomicBatch>> {
         Ok(Box::new(FjallAtomicBatch {
             db: self.db.clone(),
+            folders: self.folders.clone(),
             ops: Vec::new(),
         }))
     }
@@ -297,9 +339,16 @@ impl AtomicBatch for FjallAtomicBatch {
 
     async fn commit(mut self: Box<Self>) -> DbResult<AtomicCommitOutcome> {
         let db = self.db.clone();
+        let folders = self.folders.clone();
         let ops = std::mem::take(&mut self.ops);
-        task::spawn_blocking(move || exec_atomic_commit(&db, ops))
-            .await
-            .map_err(|e| DbError::Internal(e.to_string()))?
+        task::spawn_blocking(move || -> DbResult<AtomicCommitOutcome> {
+            // Names are validated when staged; a new folder is synced first.
+            for (name, _) in &ops {
+                folders.open(&db, name)?;
+            }
+            exec_atomic_commit(&db, ops)
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?
     }
 }

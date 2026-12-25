@@ -51,6 +51,64 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - The text of the client's connect timeout now says that the server did not
   answer.
 
+### A new directory survives a power loss
+- On Linux a folder that had just been created (the data directory, a database
+  or repository, the WAL, the folder of a new table or index inside the storage
+  backend) could vanish in a power cut, with a commit already acknowledged as
+  synced. The backend did not report it: the database opened and the table came
+  back empty. Each such folder is now synced into its parent before it is used,
+  and again when it is next opened; a failed sync of a new folder fails the
+  operation.
+
+### A write lost in a power cut stays lost
+- Fixed: with the default `buffered` durability, a write that was absent after a
+  power loss could appear again once later writes were made, and a transaction
+  over two tables could come back in part. The table store now receives a commit
+  only after the write-ahead log of that commit is on disk. No fsync is added per
+  commit; the background move into the store waits for the log's own fsync, so
+  it runs a fraction of a second later than before.
+
+### One form of `tx_id` and `abort_code` in the JavaScript clients
+- Breaking: in every reply of the TypeScript and Node clients `tx_id` of a
+  transaction is a `bigint`, also when small, and `abort_code` is a `number`.
+  Before, the Node client gave `7` or a `bigint` by size, and `abort_code` came
+  as a `bigint` from the TypeScript client, so `===` against a constant failed
+  without a word. Compare with `7n`, and convert `tx_id` before
+  `JSON.stringify`. A reply with an `abort_code` above
+  `Number.MAX_SAFE_INTEGER` is refused as malformed.
+
+### Documentation site
+- New: the sources of a documentation site (`website/`), built from
+  `docs/guide-docs/` in English and Russian, with search. CI builds it and checks
+  its links; it is not published yet.
+
+### Slow-query log
+- Fixed: a slow `Execute` that was refused or cancelled, for example
+  `server_busy` after waiting for the response budget, left no slow-query line.
+  Every `Execute` over the threshold now writes exactly one, and `outcome` names
+  the refusal.
+- Changed: `elapsed_us` of an `Execute` is measured from its arrival, so waits
+  count. A slow `AsOf` visibility timeout of `TxExecute` or a cursor request is
+  no longer logged as `ok`.
+
+### Replacing a stolen server identity key
+- Added: `shamir-server replace-server-key` (server stopped) for a copy of the
+  server identity key in the wrong hands. Before, only a new data directory got
+  a new key. It stores a new key at once, with no overlap with the old one, and
+  replaces `server_secret`, `lockout_secret` and the ticket key. Passwords,
+  login keys and data stay.
+- Breaking: after it, every client, shell profile and follower refuses the
+  server until it is given the new pin, which the command prints. Failed-login
+  counters and account lockouts start again.
+- The audit-log chain key is not replaced, and backups made earlier still hold
+  the old key.
+
+### Power-loss test
+- Added: a weekly Linux check that drops unsynced data under the running engine
+  and verifies what survives. Until now the crash tests only killed the process,
+  which cannot show a missing fsync. What it does not cover is listed in
+  `docs/guide-docs/KNOWN_LIMITATIONS.md`.
+
 ### Stop during the start
 - Fixed: a stop (`docker stop`, SIGTERM) that came while the server was starting
   was lost in a container, and the server ran until it was killed. The stop is

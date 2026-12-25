@@ -47,7 +47,7 @@ napi-rs binding, a regular member; MSVC-only on Windows) plus the vendored
 | `net` | `shamir-connect`, `shamir-transport-http`, `shamir-transport-ipc`, `shamir-transport-quic`, `shamir-transport-tcp`, `shamir-transport-ws` |
 | `server` | `shamir-server`, `shamir-server-security`, `shamir-sync` |
 | `client` | `shamir-client`, `shamir-client-node` (and the TypeScript package `shamir-client-ts`) |
-| `devtools` | `shamir-bench-utils`, `shamir-test-diag`, `shamir-e2e`, `shamir-scram-test-support` |
+| `devtools` | `shamir-bench-utils`, `shamir-test-diag`, `shamir-e2e`, `shamir-fuzz-checks`, `shamir-scram-test-support` |
 
 A new crate goes into the group of its layer; a group that would pass 7 crates is
 split by topic, not allowed to grow; a new group needs its line in `members`. CI selects crates by the nearest `Cargo.toml`,
@@ -61,6 +61,10 @@ per-test as a `[dev-dependencies]` entry, never a production dependency.
 `shamir-e2e` is test-only (`publish = false`): the client tests that boot a real server live there, so `shamir-client` carries no upward dev-dependencies.
 
 `shamir-scram-test-support` is test-only (`publish = false`): the shared v2 SCRAM test client used by `shamir-server` tests and `shamir-e2e`, so neither production code nor the `shamir-connect` API carries test-only additions.
+
+`shamir-fuzz-checks` is test-only (`publish = false`): the properties of the parsers of outside
+input, shared by the fuzz targets in `tools/fuzz` (own workspace, nightly, `fuzz-nightly.yml`) and
+the tests that replay their seeds.
 
 `shamir-wasm-admission` (`publish = false`) owns the runtime-free module admission
 pipeline — `admit_module`, the policy/limits/error/report types, `ModuleHash`, the

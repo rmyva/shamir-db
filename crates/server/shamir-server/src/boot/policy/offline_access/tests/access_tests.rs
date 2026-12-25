@@ -13,13 +13,14 @@ fn every_command_that_writes_a_data_directory_goes_through_the_entry() {
     let data = Path::new("data");
     let target = Path::new("fresh");
     let inside = Some(DataUse::Inside(data));
-    let cases: [(&[&str], Option<DataUse<'_>>); 17] = [
+    let cases: [(&[&str], Option<DataUse<'_>>); 18] = [
         (&["restore", "--from", "snap"], Some(DataUse::Replace(data))),
         (
             &["logical-import", "--input", "dump", "--target", "fresh"],
             Some(DataUse::Create(target)),
         ),
         (&["release-quarantine", "--user", "admin"], inside),
+        (&["replace-server-key"], Some(DataUse::Existing(data))),
         (&["doctor"], inside),
         (&["doctor", "--apply"], inside),
         (&["logical-export", "--db", "d", "--output", "out"], inside),

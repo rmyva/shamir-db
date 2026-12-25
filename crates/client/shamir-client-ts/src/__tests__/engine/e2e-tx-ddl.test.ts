@@ -168,6 +168,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
         .execute(client!, txDb));
       expect(ins.transaction).toBeDefined();
       expect(ins.transaction!.status).toBe('committed');
+      expect(typeof ins.transaction!.tx_id).toBe('bigint');
       expect(ins.transaction!.tx_id).toBeGreaterThan(0);
       expect(ins.transaction!.commit_version).toBeGreaterThan(0);
       expect(ins.results.ins.records.length).toBeGreaterThanOrEqual(1);

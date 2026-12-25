@@ -373,7 +373,7 @@ describe('numeric dial bridge: reply projection', () => {
       reason: { code: 34 },
       materialized: false,
     })).toEqual({
-      tx_id: 7,
+      tx_id: 7n,
       status: 'aborted',
       reason: 'cursor_expired',
       materialized: false,
@@ -390,7 +390,7 @@ describe('numeric dial bridge: reply projection', () => {
         reason: 'timeout',
       },
     })).toEqual({
-      tx_id: 7,
+      tx_id: 7n,
       status: 'committed',
       error: 'wal_durability',
       materialized: true,

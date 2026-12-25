@@ -1,22 +1,25 @@
 בְּשֵׁם יהוה הָרַחֲמָן וְהַחַנּוּן
 
-# Этаж 4 — Доступ: Shomer (юзеры, группы, права)
+[Русский](./ru/04-access.md)
 
-**Когда подниматься:** >1 типа пользователей.
+# Floor 4 — Access: Shomer (users, groups, rights)
 
-До этого этажа работал один bootstrap-админ — он может всё. Но продукт
-растёт: появляются обычные пользователи, аналитики, read-only боты.
-Нужно разграничить доступ.
+**When to climb here:** more than one type of user.
 
-**Shomer** (שׁוֹמֵר, «страж») — подсистема управления доступом ShamirDB.
-Модель — POSIX-style DAC: владелец, группа, mode-биты (`rwx`) на ресурсах
-в иерархическом дереве. Знакомая семантика `chmod`/`chown`/`chgrp`.
+Up to this floor a single bootstrap admin did all the work, and it can do
+everything. But the product grows: ordinary users, analysts and read-only bots
+appear. Access has to be separated.
 
-## 1. Пользователи
+**Shomer** (שׁוֹמֵר, "guard") is the access control subsystem of ShamirDB.
+The model is POSIX-style DAC: an owner, a group and mode bits (`rwx`) on
+resources in a hierarchical tree. The semantics of `chmod`/`chown`/`chgrp` are
+the familiar ones.
 
-### Создание
+## 1. Users
 
-Пользователь создаётся через `client.createScramUser`:
+### Creation
+
+A user is created with `client.createScramUser`:
 
 <!-- ts-declare serverPin: Uint8Array -->
 <!-- ts-declare ownerId: bigint -->
@@ -27,12 +30,11 @@ created.name;    // 'alice'
 created.user_id; // Uint8Array(16)
 ```
 
-Пользователю сервер присваивает случайный 64-битный `principal64`
-(проекция от 16-байтового `user_id`, НЕ hash от имени).
-Этот ID используется в `chown`, `addGroupMember`/`removeGroupMember` и
-т.д. Клиент не может вычислить его локально: нужно резолвить имя через
-`client.resolvePrincipal(username)` (реальный round-trip к серверному
-каталогу):
+The server assigns the user a random 64-bit `principal64` (a projection of the
+16-byte `user_id`, NOT a hash of the name). This ID is used in `chown`,
+`addGroupMember`/`removeGroupMember` and so on. The client cannot compute it
+locally: it has to resolve the name with `client.resolvePrincipal(username)` (a
+real round trip to the server catalogue):
 
 ```ts
 const ownerId = await client.resolvePrincipal('alice'); // bigint
@@ -41,10 +43,10 @@ await Batch.create('chown-db')
   .execute(client, 'mydb');
 ```
 
-### Подключение
+### Connecting
 
-Каждый пользователь подключается отдельно — SCRAM-аутентификация,
-TLS 1.3. Сессия привязана к principal:
+Each user connects separately: SCRAM authentication, TLS 1.3. The session is
+bound to the principal:
 
 ```ts
 import { connect } from '@shamir/client';
@@ -56,16 +58,16 @@ const alice = await connect({
   password: 'alice-password',
   tls: { rejectUnauthorized: false },
   origin: 'https://127.0.0.1',
-  trustedPin: serverPin, // SHA256 ключа сервера, полученный из доверенного источника
+  trustedPin: serverPin, // SHA256 of the server key, obtained from a trusted source
 });
 ```
 
-### Роли
+### Roles
 
-Роль — строковая метка на пользователе; объекта «роль» с набором разрешений
-нет (`CreateRole`/`DropRole` удалены). Метки задаются при создании
-пользователя (`roles`) и через `grantRole`/`revokeRole` (HMAC-gated — первым
-аргументом передаётся подключённый `client`):
+A role is a string label on a user; there is no "role" object with a set of
+permissions (`CreateRole`/`DropRole` are removed). Labels are set when the user
+is created (`roles`) and through `grantRole`/`revokeRole` (HMAC-gated: the
+connected `client` is passed as the first argument):
 
 ```ts
 import { admin, ddl, Batch } from '@shamir/client';
@@ -79,9 +81,10 @@ await Batch.create('revoke')
   .execute(client, 'default');
 ```
 
-Права на ресурсы задаются не ролями, а Shomer (owner/group/mode, §2–§5).
+Rights on resources are not set by roles. They are set by Shomer
+(owner/group/mode, §2–§5).
 
-### Интроспекция
+### Introspection
 
 ```ts
 const resp = await Batch.create('ls')
@@ -89,27 +92,27 @@ const resp = await Batch.create('ls')
   .execute(client, 'default');
 ```
 
-## 2. POSIX-режимы: `chmod`, `chown`, `chgrp`
+## 2. POSIX modes: `chmod`, `chown`, `chgrp`
 
-Каждый ресурс в дереве Shomer (database, store, table, function) несёт
-метаданные: **owner** (id пользователя), **group** (id группы), **mode**
-(9 бит `rwx|rwx|rwx`).
+Every resource in the Shomer tree (database, store, table, function) carries
+metadata: **owner** (a user id), **group** (a group id), **mode** (9 bits
+`rwx|rwx|rwx`).
 
-### Ресурсы и адресация
+### Resources and addressing
 
-Ресурс строится через `admin.ref*`:
+A resource is built with `admin.ref*`:
 
-| Ресурс | Вызов |
+| Resource | Call |
 |---|---|
-| База данных | `admin.refDatabase('mydb')` |
-| Репозиторий | `admin.refStore('mydb', 'main')` |
-| Таблица | `admin.refTable('mydb', 'main', 'users')` |
-| Функция | `admin.refFunction('my_fn')` |
-| Папка функций | `admin.refFunctionFolder(['reports', 'daily'])` |
-| Пространство имён функций | `admin.refFunctionNamespace()` |
-| Компилятор исходников (`compiler://`) | `admin.refCompiler()` |
+| Database | `admin.refDatabase('mydb')` |
+| Repository | `admin.refStore('mydb', 'main')` |
+| Table | `admin.refTable('mydb', 'main', 'users')` |
+| Function | `admin.refFunction('my_fn')` |
+| Function folder | `admin.refFunctionFolder(['reports', 'daily'])` |
+| Function namespace | `admin.refFunctionNamespace()` |
+| Source compiler (`compiler://`) | `admin.refCompiler()` |
 
-### chmod — сменить режим
+### chmod — change the mode
 
 ```ts
 import { admin, Batch } from '@shamir/client';
@@ -119,16 +122,16 @@ await Batch.create('chmod-tbl')
   .execute(client, 'ptest');
 ```
 
-`0o700` = `448` = `rwx------` (только владелец).
+`0o700` = `448` = `rwx------` (the owner only).
 
-| Примеры mode | Октал | Смысл |
+| Mode examples | Octal | Meaning |
 |---|---|---|
-| `rwxrwxrwx` | `0o777` (511) | полный доступ всем |
-| `rwx------` | `0o700` (448) | только владелец (дефолт новых объектов) |
-| `rwxr-x---` | `0o750` (488) | владелец — всё, группа — чтение и traversal |
-| `r--r--r--` | `0o444` (292) | все только читают |
+| `rwxrwxrwx` | `0o777` (511) | full access for everyone |
+| `rwx------` | `0o700` (448) | the owner only (default for new objects) |
+| `rwxr-x---` | `0o750` (488) | owner: everything, group: read and traversal |
+| `r--r--r--` | `0o444` (292) | everyone only reads |
 
-### chown — сменить владельца
+### chown — change the owner
 
 ```ts
 await Batch.create('chown-db')
@@ -136,38 +139,38 @@ await Batch.create('chown-db')
   .execute(client, 'default');
 ```
 
-`owner` — `principal64` пользователя (`await client.resolvePrincipal(name)`).
+`owner` is the user's `principal64` (`await client.resolvePrincipal(name)`).
 
-### chgrp — назначить группу
+### chgrp — assign a group
 
 ```ts
 await Batch.create('chgrp-tbl')
   .add('cg', admin.chgrp(client, admin.refTable('gtest', 'main', 'shared'), 3))
   .execute(client, 'gtest');
 
-// null — снять группу:
+// null — remove the group:
 await Batch.create('chgrp-remove')
   .add('cg', admin.chgrp(client, admin.refDatabase('mydb'), null))
   .execute(client, 'default');
 ```
 
-`group` — числовой ID группы. `null` — снять группу.
+`group` is the numeric ID of the group. `null` removes the group.
 
-### Что требует `r` вместе с `w`
+### What needs `r` together with `w`
 
-`r` и `w` — разные права, но запись, которая отвечает содержимым таблицы или
-зависит от него, требует оба:
+`r` and `w` are different rights, but a write whose reply contains the contents
+of the table, or depends on them, needs both:
 
-| Операция | Нужно |
+| Operation | Needs |
 |---|---|
 | `insert` | `w` |
-| `insert … on_conflict` | `w` и `r` |
-| `upsert` | `w`; без `r` ответ содержит только переданное значение |
-| `update`, `delete` | `w` и `r` |
+| `insert … on_conflict` | `w` and `r` |
+| `upsert` | `w`; without `r` the reply contains only the value that was passed |
+| `update`, `delete` | `w` and `r` |
 
-## 3. Группы
+## 3. Groups
 
-Группа — множество пользователей. Создаётся администратором:
+A group is a set of users. The administrator creates it:
 
 ```ts
 const resp = await Batch.create('mkgrp')
@@ -177,7 +180,7 @@ const resp = await Batch.create('mkgrp')
 const groupId = resp.results.mk.records[0].group_id;
 ```
 
-### Добавление и удаление участников
+### Adding and removing members
 
 ```ts
 await Batch.create('add-bob')
@@ -189,14 +192,14 @@ await Batch.create('rm-bob')
   .execute(client, 'gtest');
 ```
 
-Группа адресуется по имени или ID:
+A group is addressed by name or by ID:
 
-| Форма | Вызов |
+| Form | Call |
 |---|---|
-| по имени | `admin.groupName('devs')` |
-| по ID | `admin.groupId(1)` |
+| by name | `admin.groupName('devs')` |
+| by ID | `admin.groupId(1)` |
 
-### Удаление группы
+### Deleting a group
 
 ```ts
 await Batch.create('dropgrp')
@@ -204,15 +207,15 @@ await Batch.create('dropgrp')
   .execute(client, 'gtest');
 ```
 
-## 4. Как это работает вместе: типичный сценарий
+## 4. How it works together: a typical scenario
 
-**Задача:** дать разработчикам (bob) доступ к таблице `shared`,
-запретить остальным (carol).
+**Task:** give the developers (bob) access to the table `shared` and deny it to
+everyone else (carol).
 
 ```ts
 import { ddl, admin, Batch, connect } from '@shamir/client';
 
-// 1. Создать базу и таблицу (от имени admin)
+// 1. Create the database and the table (as admin)
 await Batch.create('setup-db')
   .add('mk', ddl.createDb('gtest'))
   .execute(client, 'default');
@@ -221,93 +224,94 @@ const gtest = client.db('gtest');
 await gtest.run(ddl.createRepo('main'));
 await gtest.run(ddl.createTable('shared', { repo: 'main' }));
 
-// 2. Создать группу
+// 2. Create the group
 const grpResp = await Batch.create('mkgrp')
   .add('mk', admin.createGroup(client, 'devs'))
   .execute(client, 'gtest');
 const groupId = grpResp.results.mk.records[0].group_id as number;
 
-// 3. Добавить bob в группу (bobPrincipalId = await client.resolvePrincipal('bob'))
+// 3. Add bob to the group (bobPrincipalId = await client.resolvePrincipal('bob'))
 await Batch.create('add-bob')
   .add('am', admin.addGroupMember(client, admin.groupName('devs'), bobPrincipalId))
   .execute(client, 'gtest');
 
-// 4. База и репозиторий приватны по умолчанию: открыть проход к таблице
+// 4. The database and the repository are private by default: open the path to the table
 await Batch.create('traverse')
   .add('db', admin.chmod(client, admin.refDatabase('gtest'), 0o755))
   .add('st', admin.chmod(client, admin.refStore('gtest', 'main'), 0o711))
   .execute(client, 'gtest');
 
-// 5. Назначить группе таблицу
+// 5. Assign the table to the group
 await Batch.create('chgrp')
   .add('cg', admin.chgrp(client, admin.refTable('gtest', 'main', 'shared'), groupId))
   .execute(client, 'gtest');
 
-// 6. Установить режим 0o750: owner rwx + group r-x + other ---
+// 6. Set mode 0o750: owner rwx + group r-x + other ---
 await Batch.create('chmod')
   .add('cm', admin.chmod(client, admin.refTable('gtest', 'main', 'shared'), 0o750))
   .execute(client, 'gtest');
 ```
 
-Результат:
+Result:
 
-| Пользователь | Доступ | Почему |
+| User | Access | Why |
 |---|---|---|
-| admin (owner) | ✅ разрешён | owner → bits `rwx` (0o700 portion) |
-| bob (member of `devs`) | ✅ разрешён | group → bits `r-x` (0o050 portion) |
-| carol (не в группе) | ❌ чтение — `unknown_table` (exit 5); запись — `access_denied` (exit 4) | other → bits `---` (0o000 portion) |
+| admin (owner) | ✅ allowed | owner → bits `rwx` (0o700 portion) |
+| bob (member of `devs`) | ✅ allowed | group → bits `r-x` (0o050 portion) |
+| carol (not in the group) | ❌ read: `unknown_table` (exit 5); write: `access_denied` (exit 4) | other → bits `---` (0o000 portion) |
 
-Отказ в доступе к таблице при **чтении данных** приходит кодом
-`unknown_table` — тем же, что и для отсутствующей таблицы, чтобы ACL не
-служил оракулом существования (подробнее — в `07-operations.md`, раздел про
-административный шелл). Тот же отказ для `DescribeTable` и `GetTableSchema`
-маскируется как `unknown_table` с фиксированным ответом table-unavailable
-для закрытой или отсутствующей таблицы. Проверка родительской базы остаётся
-отдельной: отказ `Database Read` по-прежнему даёт `access_denied`.
-**Запись и DDL** сохраняют свои правила отказа.
+A denial of access to a table when **reading data** arrives with the code
+`unknown_table`, the same as for a table that does not exist, so that the ACL
+does not serve as an existence oracle (details in `07-operations.md`, the
+section about the administrative shell). The same denial for `DescribeTable` and
+`GetTableSchema` is masked as `unknown_table` with a fixed table-unavailable
+reply for a closed or missing table. The check of the parent database stays
+separate: a denied `Database Read` still gives `access_denied`.
+**Writes and DDL** keep their own denial rules.
 
-### Права привязаны к таблице, а не к имени
+### Rights are bound to the table, not to the name
 
-Права переезжают вместе с таблицей при `rename_table`, а освободившееся имя
-остаётся без записи и потому открытым. Поэтому пакет запоминает, какую таблицу
-означало каждое имя в момент проверки прав. Если до выполнения операции таблицу
-удалили и создали заново или переименовали в это имя другую, операция не
-выполняется: отказ `access_denied` («the authorized table registration changed
-during the request»). То же для `drop_table`, `rename_table`, операций над
-индексами, настроек буфера и хранения истории, `describe_table`,
-`get_table_schema` и миграции движка. Повторный запрос проверит права заново. Пакет, который сам выполняет
-DDL, может менять свои имена: тогда права на новую таблицу под именем
-проверяются повторно. `create_table` с `if_not_exists` не даёт права читать уже
-существующую таблицу.
+Rights move together with the table on `rename_table`, and the freed name is
+left without a record and therefore open. For this reason a batch remembers
+which table each name meant at the moment of the rights check. If before the
+operation runs the table was dropped and created again, or another table was
+renamed to this name, the operation is not executed: the denial is
+`access_denied` ("the authorized table registration changed during the
+request"). The same holds for `drop_table`, `rename_table`, index operations,
+buffer and history retention settings, `describe_table`, `get_table_schema` and
+engine migration. A repeated request checks the rights again. A batch that runs
+DDL itself may change its own names: then the rights on the new table under the
+name are checked again. `create_table` with `if_not_exists` does not grant the
+right to read an already existing table.
 
-### Дефолт — приватный
+### The default is private
 
-Новые база, репозиторий, таблица, функция, папка функций и валидатор получают
-`mode: 0o700`: доступ есть только у создателя (и администратора), остальным он
-открывается через `chmod`/`chgrp`.
+A new database, repository, table, function, function folder and validator get
+`mode: 0o700`: only the creator (and the administrator) has access, and others
+are let in through `chmod`/`chgrp`.
 
-Открыты по умолчанию (`0o777`) пространство имён функций `fn://`, папки,
-существующие лишь как часть имени функции, и записи каталога, сохранённые без
-mode. Компилятор исходников `compiler://` — System, `0o700`, то есть только
-суперпользователь, пока доступ не выдан (см. ниже).
+Open by default (`0o777`) are the function namespace `fn://`, folders that exist
+only as part of a function name, and catalogue records saved without a mode. The
+source compiler `compiler://` is System, `0o700`, that is, the superuser only
+until access is granted (see below).
 
-Имя без записи каталога открыто, только пока под ним ничего не работает:
-например, пакет проверяет права до того, как сам создаст свою таблицу. Таблица
-или репозиторий, уже работающие на сервере без строки каталога (между
-регистрацией и записью строки, во время переименования, как назначение миграции
-движка), закрыты для всех, кроме суперпользователя. Исключение — регистрации
-через API движка (`DbInstance::create_table`, `DbInstance::add_repo`): строки у
-них не бывает, они открыты. Права есть только у объектов, созданных методами
-`ShamirDb` или запросами.
+A name without a catalogue record is open only while nothing runs under it: for
+example, a batch checks rights before it creates its table itself. A table or
+repository that already runs on the server without a catalogue row (between
+registration and the writing of the row, during a rename, as the target of an
+engine migration) is closed to everyone except the superuser. The exception is
+registrations through the engine API (`DbInstance::create_table`,
+`DbInstance::add_repo`): they never have a row, and they are open. Only objects
+created by `ShamirDb` methods or by queries have rights.
 
-### Какое право что открывает: исходники и правила схемы
+### Which right opens what: sources and schema rules
 
-Суперпользователь может всё перечисленное без выдачи прав.
+The superuser can do everything listed here without being granted rights.
 
-| Действие | Нужное право | Выдать | Отозвать |
+| Action | Required right | Grant | Revoke |
 |---|---|---|---|
-| Компилировать `lang = "shamir"` на сервере: `create_function`, `check_function` с полем `source` | `x` на `compiler://` (плюс `Create` на `fn://`, открытый по умолчанию) | `chown compiler://` пользователю; либо `chgrp` + `chmod 0o710` группе; либо `chmod 0o701` всем | `chown` обратно на `0` (System) или администратора; `chmod 0o700`; убрать из группы |
-| Менять правила схемы таблицы: `set_table_schema`, `add_schema_rule`, `remove_schema_rule` | быть владельцем таблицы (`Manage`); биты mode, в том числе `w` на данные, этого не дают; группе это право выдать нельзя | `chown` таблицы пользователю | `chown` таблицы другому владельцу или на `0` |
+| Compile `lang = "shamir"` on the server: `create_function`, `check_function` with the `source` field | `x` on `compiler://` (plus `Create` on `fn://`, open by default) | `chown compiler://` to the user; or `chgrp` + `chmod 0o710` to a group; or `chmod 0o701` to everyone | `chown` back to `0` (System) or the administrator; `chmod 0o700`; remove from the group |
+| Change the schema rules of a table: `set_table_schema`, `add_schema_rule`, `remove_schema_rule` | be the owner of the table (`Manage`); mode bits, including `w` on the data, do not give this; this right cannot be granted to a group | `chown` the table to the user | `chown` the table to another owner or to `0` |
 
 ```ts
 const aliceId = await client.resolvePrincipal('alice');
@@ -316,48 +320,49 @@ await Batch.create('grant')
   .add('t', admin.chown(client, admin.refTable('billing', 'main', 'invoices'), aliceId))
   .execute(client, 'billing');
 
-// отзыв
+// revoke
 await Batch.create('revoke')
   .add('c', admin.chown(client, admin.refCompiler(), 0))
   .add('t', admin.chown(client, admin.refTable('billing', 'main', 'invoices'), 0))
   .execute(client, 'billing');
 ```
 
-В оболочке: `chown compiler:// alice --yes`,
-`chown billing/main/invoices alice --yes`; в Rust-клиенте —
-`client.chown(db, res::compiler(), id)` и `res::table(..)`. Сами `chmod`,
-`chown` и `chgrp` по сети выполняет суперпользователь.
+In the shell: `chown compiler:// alice --yes`,
+`chown billing/main/invoices alice --yes`; in the Rust client:
+`client.chown(db, res::compiler(), id)` and `res::table(..)`. `chmod`, `chown`
+and `chgrp` themselves are executed over the network by the superuser.
 
-* **Группе это право не выдаётся.** `Manage` (правила схемы и прочие операции
-  владельца объекта) есть только у владельца и у суперпользователя: для него
-  нет бита mode, а владелец — всегда один пользователь (`chown` принимает
-  пользователя, не группу). `chgrp` с `chmod 0o770` открывает группе данные
-  таблицы, но не её правила. Причина: правила ограничивают пишущих, и право
-  группы на `w` позволяло бы им самим эти ограничения снимать.
-* Одно и то же правило действует для прямой операции и для миграции прикладной
-  схемы (`plan`, `apply`, возобновление прерванной). Менеджер базы без владения
-  таблицей не может через миграцию ни изменить, ни снять её правила; правила
-  таблицы, которую создаёт сама миграция, принадлежат её автору.
-* `foreign_key` требует владения и той таблицей, на которую он ссылается
-  (вставки проверяют её значения, `restrict` блокирует в ней удаления). Без
-  владения отказ `access_denied` одинаков для существующей, отсутствующей и
-  не имеющей индекса таблицы. `set_table_schema` заменяет правила целиком,
-  поэтому это касается и ключей, которые он сохраняет. То же для ключа в
-  `schema` у `create_table`.
-* Право на `compiler://` — только на язык `shamir`, компилируемый внутри
-  сервера. Rust-исходник запускает `cargo` на хосте, а проверка макросов — не
-  песочница: такой исходник и валидаторы из него по сети принимаются только от
-  суперпользователя. За ним же остаются загрузка готового `.wasm`,
-  `net_grants`, `secret_grants`, переименование, `alter_function`, привязка и
-  отвязка валидаторов.
-* Выдавайте право как право исполнять код: функция получателя, вызванная другим
-  пользователем, по умолчанию работает с правами вызывающего.
-* Интерактивная транзакция (`TxExecute`) эти операции принимает только от
-  суперпользователя.
+* **This right is not granted to a group.** `Manage` (schema rules and other
+  operations of the object's owner) belongs only to the owner and the superuser:
+  there is no mode bit for it, and the owner is always one user (`chown` accepts
+  a user, not a group). `chgrp` with `chmod 0o770` opens the table data to a
+  group, but not its rules. The reason: the rules restrict the writers, and a
+  group right based on `w` would let them lift these restrictions themselves.
+* The same rule applies to a direct operation and to an application schema
+  migration (`plan`, `apply`, resumption of an interrupted one). A database
+  manager who does not own the table can neither change nor remove its rules
+  through a migration; the rules of a table that the migration creates itself
+  belong to the author of the migration.
+* `foreign_key` also requires ownership of the table it references (inserts
+  check its values, `restrict` blocks deletes in it). Without ownership the
+  `access_denied` denial is the same for a table that exists, one that does not
+  and one without an index. `set_table_schema` replaces the rules as a whole,
+  so this also applies to the keys that it keeps. The same holds for a key in
+  the `schema` of `create_table`.
+* The right on `compiler://` covers only the `shamir` language, compiled inside
+  the server. Rust source runs `cargo` on the host, and the macro check is not a
+  sandbox: such source, and validators made from it, are accepted over the
+  network from the superuser only. The superuser also keeps the upload of a
+  ready `.wasm`, `net_grants`, `secret_grants`, renaming, `alter_function`, and
+  the binding and unbinding of validators.
+* Grant this right as a right to execute code: the grantee's function, called by
+  another user, works by default with the caller's rights.
+* An interactive transaction (`TxExecute`) accepts these operations from the
+  superuser only.
 
-## 5. Иерархия и traversal
+## 5. Hierarchy and traversal
 
-Ресурсы образуют дерево:
+Resources form a tree:
 
 ```
 /                              ← root
@@ -365,73 +370,75 @@ await Batch.create('revoke')
 │   └── <db>/                  ← Database
 │       └── <store>/           ← Store (repo)
 │           └── <table>/       ← Table
-│               ├── records    ← наследует mode таблицы
-│               └── indexes    ← наследует mode таблицы
+│               ├── records    ← inherits the table mode
+│               └── indexes    ← inherits the table mode
 ├── functions/                 ← FunctionNamespace
 │   └── <function>             ← Function
 ├── users/
 └── groups/
 ```
 
-Для доступа к глубокому ресурсу нужна `x` (execute/traverse) на каждом
-предке — как `x` на каталогах в POSIX. Чтобы отправлять пакеты, на саму базу
-нужна ещё и `r`: пользователю одной таблицы дайте `r-x` на базу, `--x` на
-репозиторий и права на таблицу. Этого хватает и для транзакции: `tx_commit`
-заново проверяет права, нужные её пакетам, и не требует `w` на базу.
-`tx_begin` и `call` требуют `x` на репозиторий; закрытый репозиторий отвечает
-так же, как отсутствующий.
+Access to a deep resource needs `x` (execute/traverse) on every ancestor, like
+`x` on directories in POSIX. To send batches, the database itself also needs
+`r`: give the user of one table `r-x` on the database, `--x` on the repository
+and the rights on the table. This is enough for a transaction too: `tx_commit`
+checks again the rights that its batches need, and does not require `w` on the
+database. `tx_begin` and `call` require `x` on the repository; a closed
+repository answers the same way as a missing one.
 
-Внешние ключи действуют от имени схемы: `cascade` и `set_null` меняют дочернюю
-таблицу без проверки прав пишущего на неё, а отказ `restrict` называет эту
-таблицу и поле.
+Foreign keys act on behalf of the schema: `cascade` and `set_null` change the
+child table without checking the writer's rights on it, and a `restrict` denial
+names that table and field.
 
-`admin.accessTree()` (этаж 3) показывает актуальное дерево с владельцами
-и режимами.
+`admin.accessTree()` (floor 3) shows the current tree with owners and modes.
 
-## 6. Бизнес-доступ через процедуры
+## 6. Business access through procedures
 
-Функции (WASM-процедуры, [этаж 5](./05-functions.md)) могут выполняться
-с правами **definer** (setuid): вызывается от имени владельца функции,
-а не вызывающего. Это позволяет:
+Functions (WASM procedures, [floor 5](./05-functions.md)) can run with
+**definer** rights (setuid): the function runs on behalf of its owner, not of
+the caller. This makes it possible to:
 
-* дать пользователю доступ к данным **только** через процедуру;
-* скрыть реализацию (private function → `other` не имеет `x`);
-* делегировать ограниченные права без раскрытия таблицы.
+* give a user access to data **only** through a procedure;
+* hide the implementation (a private function → `other` has no `x`);
+* delegate limited rights without exposing the table.
 
-Такая функция выполняется только в базе, для которой создана: вызов из другой
-базы получает `access_denied`. `chown` функции делает её `invoker` и снимает
-`setuid`, чтобы код прежнего владельца не заработал от имени нового.
+Such a function runs only in the database for which it was created: a call from
+another database gets `access_denied`. `chown` of a function makes it `invoker`
+and removes `setuid`, so that the previous owner's code does not start working
+on behalf of the new one.
 
-Глобальные переменные функций (`ctx.global_*`) общие на весь процесс и не
-разделены по владельцам: любой модуль читает и переписывает чужие ключи, а
-общий предел (64 МиБ и 16 384 записи) один модуль может занять целиком. Не
-держите в них то, что другим функциям видеть нельзя.
+The global variables of functions (`ctx.global_*`) are shared by the whole
+process and are not separated by owner: any module reads and overwrites the keys
+of others, and one module can take up the whole common limit (64 MiB and 16,384
+entries). Do not keep in them anything that other functions must not see.
 
-## Что важно знать уже сейчас (дозированно)
+## What is important to know now (in small doses)
 
-* **Имена полей общие на репозиторий.** Имена всех полей репозитория видны
-  каждому, кто может читать или писать хотя бы одну его таблицу (или читать сам
-  репозиторий); данные закрытых таблиц — нет. Номера полей маленькие и идут
-  подряд, поэтому скрыть часть имён одного словаря нельзя. Если секретны сами
-  имена, держите такие таблицы в отдельном репозитории.
-  * Клиенты читают словарь (`InternerDump`) и пополняют его (`InternerTouch`)
-    сами, superuser не нужен. Без прав на репозиторий и на его таблицы словарь
-    не выдаётся.
-  * Регистрация новых имён требует права записи на репозиторий или на любую его
-    таблицу. Такой пишущий может израсходовать лимит имён репозитория — так же,
-    как до числовых номеров мог это сделать, записывая строки.
-* **Shomer — DAC.** Доступ определяется owner/group/mode на ресурсах; для
-  «дать доступ нескольким людям» — группы. Роли — строковые метки на
-  пользователях; объекта «роль» с разрешениями нет.
-* **Admin обходит все проверки.** Bootstrap-админ (и любой
-  `Actor::System`) минует gate Shomer.
-* **`admin.accessTree()` — read-only.** Не меняет права, только показывает.
-* **Удаление пользователя (`admin.dropUser(client, username)`) — HMAC-gated**,
-  как и все деструктивные операции (этаж 2).
+* **Field names are shared per repository.** The names of all fields of a
+  repository are visible to everyone who can read or write at least one of its
+  tables (or read the repository itself); the data of closed tables is not.
+  Field numbers are small and consecutive, so some of the names of one
+  dictionary cannot be hidden. If the names themselves are secret, keep such
+  tables in a separate repository.
+  * Clients read the dictionary (`InternerDump`) and extend it
+    (`InternerTouch`) themselves; a superuser is not needed. Without rights on
+    the repository and on its tables the dictionary is not given out.
+  * Registering new names requires the write right on the repository or on any
+    of its tables. Such a writer can use up the repository's name limit, just as
+    it could by writing records before numeric field ids existed.
+* **Shomer is DAC.** Access is determined by owner/group/mode on resources; to
+  "give access to several people", use groups. Roles are string labels on users;
+  there is no "role" object with permissions.
+* **Admin bypasses all checks.** The bootstrap admin (and any `Actor::System`)
+  passes by the Shomer gate.
+* **`admin.accessTree()` is read-only.** It does not change rights, it only
+  shows them.
+* **Deleting a user (`admin.dropUser(client, username)`) is HMAC-gated**, like
+  all destructive operations (floor 2).
 
-## Куда дальше
+## Where to go next
 
-| Упёрся в… | Поднимайся на |
+| Stuck on… | Climb to |
 |---|---|
-| «логика переезжает в БД, нужны WASM-функции» | [Этаж 5 — Функции](./05-functions.md) |
-| «нужен полнотекстовый или векторный поиск» | [Этаж 6 — Поиск](./06-search.md) |
+| "the logic is moving into the DB, WASM functions are needed" | [Floor 5 — Functions](./05-functions.md) |
+| "full-text or vector search is needed" | [Floor 6 — Search](./06-search.md) |

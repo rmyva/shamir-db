@@ -1,7 +1,7 @@
 # Numeric Wire Semantics
 
 This document specifies how integer values are represented across the
-SHAMIR DB wire boundary (msgpack), focusing on the `u64` promotion contract.
+ShamirDB wire boundary (msgpack), focusing on the `u64` promotion contract.
 
 ## The `u64 > i64::MAX` contract (FG-1)
 

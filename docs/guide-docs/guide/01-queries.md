@@ -1,70 +1,73 @@
 בְּשֵׁם יהוה הָרַחֲמָן וְהַחַנּוּן
 
-# Этаж 1 — Запросы: фильтры, батчи, индексы
+# Floor 1 — Queries: filters, batches, indexes
 
-KV-хранилище с этажа 0 — уже работает. Но данные растут: нужны выборки
-по полям, диапазоны, сортировка, индексы. Этот этаж — именно об этом.
+[Русский](ru/01-queries.md)
 
-Примеры ниже используют TS-клиент `@shamir/client`. Подключение — как
-на этаже 0: `const db = client.db('default')`.
+The KV store from floor 0 already works. But the data grows: you need selection
+by fields, ranges, sorting, indexes. That is what this floor is about.
 
-## 1. Фильтры: `where`
+The examples below use the TS client `@shamir/client`. Connect as on floor 0:
+`const db = client.db('default')`.
 
-Каждый `db.query(table)` принимает необязательный `.where(filter.*)` —
-фильтр, построенный через билдер. Вот основные операции.
+## 1. Filters: `where`
 
-### Сравнения
+Each `db.query(table)` takes an optional `.where(filter.*)` — a filter built with
+the builder. Here are the main operations.
+
+### Comparisons
 
 ```ts
 import { filter } from '@shamir/client';
 
-// равно
+// equals
 const rows = await db.query('users').where(filter.eq('status', 'active')).rows();
 ```
 
-| Метод | Смысл | Пример |
+| Method | Meaning | Example |
 |---|---|---|
-| `filter.eq(f, v)` | равно | `filter.eq('status', 'active')` |
-| `filter.ne(f, v)` | не равно | `filter.ne('status', 'inactive')` |
-| `filter.gt(f, v)` | больше | `filter.gt('age', 18)` |
-| `filter.gte(f, v)` | больше или равно | `filter.gte('salary', 50000)` |
-| `filter.lt(f, v)` | меньше | `filter.lt('age', 65)` |
-| `filter.lte(f, v)` | меньше или равно | `filter.lte('score', 100)` |
+| `filter.eq(f, v)` | equals | `filter.eq('status', 'active')` |
+| `filter.ne(f, v)` | not equals | `filter.ne('status', 'inactive')` |
+| `filter.gt(f, v)` | greater than | `filter.gt('age', 18)` |
+| `filter.gte(f, v)` | greater than or equal | `filter.gte('salary', 50000)` |
+| `filter.lt(f, v)` | less than | `filter.lt('age', 65)` |
+| `filter.lte(f, v)` | less than or equal | `filter.lte('score', 100)` |
 
-Значение — строка, число, булев или `null` — Shamir сам приведёт тип.
+The value is a string, a number, a boolean or `null` — Shamir converts the type
+itself.
 
-### Проверка на null / существование поля
+### Checking for null / field existence
 
 ```ts
-// поле отсутствует или равно null
+// the field is absent or equals null
 db.query('users').where(filter.isNull('deleted_at'))
 
-// поле присутствует и не null
+// the field is present and not null
 db.query('users').where(filter.isNotNull('email'))
 ```
 
-`filter.isNull` — поле отсутствует или равно `null`. `filter.isNotNull` — поле
-присутствует и не null.
+`filter.isNull` — the field is absent or equals `null`. `filter.isNotNull` — the
+field is present and not null.
 
-### `in_` / `notIn` — список значений
+### `in_` / `notIn` — a list of values
 
 ```ts
-// поле входит в список
+// the field is in the list
 db.query('users').where(filter.in_('status', ['active', 'pending']))
 
-// поле не входит в список
+// the field is not in the list
 db.query('users').where(filter.notIn('status', ['banned']))
 ```
 
-### `between` — диапазон включительно с обоих концов
+### `between` — a range inclusive at both ends
 
 ```ts
 db.query('users').where(filter.between('age', 25, 35))
 ```
 
-Эквивалентно `age >= 25 AND age <= 35`. Обе границы включительны.
+Equivalent to `age >= 25 AND age <= 35`. Both bounds are inclusive.
 
-### `like` / `ilike` — шаблон строки
+### `like` / `ilike` — a string pattern
 
 ```ts
 // LIKE
@@ -74,25 +77,25 @@ db.query('users').where(filter.like('email', '%@example.com'))
 db.query('users').where(filter.ilike('email', '%@EXAMPLE.COM'))
 ```
 
-`%` — любая последовательность, `_` — один символ. `ilike` —
-регистронезависимый вариант.
+`%` is any sequence, `_` is one character. `ilike` is the case-insensitive
+variant.
 
-### `exists` / `notExists` — наличие поля у записи
+### `exists` / `notExists` — whether a record has the field
 
 ```ts
 db.query('users').where(filter.exists('email'))
 db.query('users').where(filter.notExists('temp'))
 ```
 
-### Комбинирование: `and`, `or`, `not`
+### Combining: `and`, `or`, `not`
 
 ```ts
-// AND через andWhere
+// AND through andWhere
 db.query('users')
   .where(filter.gte('age', 30))
   .andWhere(filter.lte('age', 50))
 
-// AND + OR — вложенные комбинаторы
+// AND + OR — nested combinators
 db.query('users').where(
   filter.and([
     filter.gte('age', 30),
@@ -108,35 +111,34 @@ db.query('users').where(
 db.query('users').where(filter.not(filter.eq('status', 'deleted')))
 ```
 
-Вложенность любая. `filter.and([...])` / `filter.or([...])` принимают массив,
-`filter.not(f)` — один фильтр.
+Any nesting depth is allowed. `filter.and([...])` / `filter.or([...])` take an
+array, `filter.not(f)` takes one filter.
 
-### Путь к полю: строка или массив
+### Field path: a string or an array
 
-`field` принимает **два формата**:
+`field` accepts **two formats**:
 
-* **Строка** — верхнее поле: `filter.eq('id', ...)` (частый случай).
-* **Массив** — вложенный путь: `filter.eq(['address', 'city'], 'NY')` →
+* **String** — a top-level field: `filter.eq('id', ...)` (the common case).
+* **Array** — a nested path: `filter.eq(['address', 'city'], 'NY')` →
   `record.address.city`.
 
-Для одноэлементного пути строка и массив — эквивалентны:
-`'id'` === `['id']`.
+For a one-element path a string and an array are equivalent: `'id'` === `['id']`.
 
 ```ts
 db.query('users').where(filter.eq(['address', 'city'], 'NY'))
 ```
 
-### Условные значения: `$cond`/`switch_case`
+### Conditional values: `$cond`/`switch_case`
 
-`filter.cond(ifFilter, then, orElse)` — тернарный оператор поверх
-`FilterValue`: если `ifFilter` истинен для строки, значением становится
-`then`, иначе — `orElse`. Ветки могут сами быть `$cond` (вложенность), что
-даёт switch-case поверх произвольного числа условий:
+`filter.cond(ifFilter, then, orElse)` is a ternary operator over `FilterValue`:
+if `ifFilter` is true for the row, the value becomes `then`, otherwise `orElse`.
+The branches can themselves be `$cond` (nesting), which gives a switch-case over
+any number of conditions:
 
 ```ts
 import { filter } from '@shamir/client';
 
-// tier по score: >=100 → vip, >=50 → regular, иначе newbie
+// tier by score: >=100 → vip, >=50 → regular, otherwise newbie
 db.query('users').where(
   filter.valueEq(
     filter.switchCase(
@@ -150,7 +152,7 @@ db.query('users').where(
   ),
 )
 
-// эквивалентный ручной cond()
+// the equivalent hand-written cond()
 filter.cond(
   filter.gte('score', 100),
   'vip',
@@ -158,30 +160,30 @@ filter.cond(
 )
 ```
 
-`filter.switchCase(cases, defaultValue)` — сахар над `cond()`: список пар
-`[условие, значение]` (первое истинное условие побеждает) плюс
-`defaultValue`, свёрнутый в цепочку вложенных `$cond` справа налево — так
-4+ ветки не требуют ручной вложенности скобок.
+`filter.switchCase(cases, defaultValue)` is sugar over `cond()`: a list of
+`[condition, value]` pairs (the first true condition wins) plus `defaultValue`,
+folded into a chain of nested `$cond` from right to left — so 4+ branches need no
+hand-nested parentheses.
 
-`filter.expr(op, args)` — арифметика/строки/логика/сравнение как значение
-(`$expr`), а не как условие фильтра:
+`filter.expr(op, args)` is arithmetic/strings/logic/comparison as a value
+(`$expr`), not as a filter condition:
 
 ```ts
-// age + score как значение (используется, например, внутри $cond-ветки
-// или как аргумент filter.gte/eq)
+// age + score as a value (used, for example, inside a $cond branch
+// or as an argument of filter.gte/eq)
 filter.expr('add', [filter.ref('age'), filter.ref('score')])
 ```
 
-**Где работает.** Условие `$cond` по полю строки работает там, где строка
-есть (`where`, `select`, агрегаты); в значениях записи — только сравнения
-значений, см. ниже. `$cond`/`$expr`/`$fn`/`$query`/`$param` вычисляются в
-`where`-фильтрах, в аргументах `$fn` (`filter.fn(name, args)`), в `when`,
-в `for_each`'s `over` — **и как значение внутри
-`INSERT`/`UPDATE`/`SET`(upsert)**: `write.insert(...)`/`.update().set(...)`/
-`write.upsert(...)` принимают любой `WriteValue` (Rust: `Doc::set(key, impl
-Into<FilterValue>)`), и на вставке/апдейте движок резолвит любой встроенный
-маркер `$query`/`$fn`/`$cond`/`$expr` к его РЕАЛЬНОМУ значению — вместо
-буквальной записи маркера-объекта как значения поля.
+**Where it works.** A `$cond` condition on a row field works where there is a row
+(`where`, `select`, aggregates); in record values only value comparisons work, see
+below. `$cond`/`$expr`/`$fn`/`$query`/`$param` are evaluated in `where` filters,
+in `$fn` arguments (`filter.fn(name, args)`), in `when`, in `for_each`'s `over`
+— **and as a value inside `INSERT`/`UPDATE`/`SET`(upsert)**:
+`write.insert(...)`/`.update().set(...)`/`write.upsert(...)` accept any
+`WriteValue` (Rust: `Doc::set(key, impl Into<FilterValue>)`), and on insert or
+update the engine resolves any embedded `$query`/`$fn`/`$cond`/`$expr` marker to
+its REAL value — instead of writing the marker object literally as the field
+value.
 
 ```ts
 import { filter, write } from '@shamir/client';
@@ -189,61 +191,61 @@ import { filter, write } from '@shamir/client';
 const resp = await db.batch()
   .add('user', db.query('users').where(filter.eq('name', 'alice')))
   .add('order', write.insert('orders', {
-    // owner резолвится в РЕАЛЬНОЕ имя первой записи `user` при вставке —
-    // не в буквальный объект { "$query": "@user", "path": "[0].name" }.
+    // owner resolves to the REAL name of the first `user` record at insert —
+    // not to the literal object { "$query": "@user", "path": "[0].name" }.
     owner: filter.queryRef('@user', '[0].name'),
-    // band резолвится к "vip"/"regular" по значению total (никакого поля
-    // записи не требуется — $cond/$expr внутри write-значения работают
-    // только со значениями/queryRef/param, НЕ с $ref на ещё
-    // не существующее поле того же документа — см. ограничение ниже).
+    // band resolves to "vip"/"regular" by the value of total (no record
+    // field is required — $cond/$expr inside a write value work only with
+    // values/queryRef/param, NOT with $ref to a field of the same
+    // document that does not exist yet — see the limitation below).
     band: filter.cond(filter.valueGte(100, 50), 'vip', 'regular'),
     total: 100,
   }))
   .run();
 ```
 
-**Что значение записи не может читать.** При вставке, `update`, `upsert`, в
-`bind` под-батча, в списке `for_each` и в параметрах вызова строки таблицы
-нет. Всё, что от неё зависит и раньше молча давало не то значение,
-отклоняется до выполнения батча (код `validation`):
+**What a record value cannot read.** On insert, `update`, `upsert`, in a
+sub-batch's `bind`, in the `for_each` list and in call parameters there is no
+table row. Anything that depends on a row and used to silently give the wrong
+value is rejected before the batch runs (code `validation`):
 
-1. условие `$cond` по полю (`filter.eq`, `filter.gte`, `filter.isNull` и т.п.)
-   — на любой глубине. Разрешены только сравнения значений (`filter.valueEq`,
-   `filter.valueGte`, …) над литералами, `$query` и `$param`, а также их
+1. a `$cond` condition on a field (`filter.eq`, `filter.gte`, `filter.isNull`,
+   etc.) — at any depth. Only value comparisons are allowed (`filter.valueEq`,
+   `filter.valueGte`, …) over literals, `$query` and `$param`, as well as their
    `and`/`or`/`not`;
-2. `$ref` внутри такого сравнения;
-3. `$ref` в параметре вызова (раньше функция получала `null`).
+2. `$ref` inside such a comparison;
+3. `$ref` in a call parameter (the function used to receive `null`).
 
-`$ref` в `insert`/`update`/`upsert` допустим только аргументом `$fn` и читает
-поле ТОГО ЖЕ записываемого документа:
-`{ name: 'EVE', low: filter.fn('strings/lower', [filter.ref('name')]) }`. Это не
-поле уже хранимой строки: в `update.set` видны только поля самого `set`. Если
-поля там нет или `$ref` стоит сам по себе, внутри `$expr` или в ветви `$cond`,
-операция завершается ошибкой.
+`$ref` in `insert`/`update`/`upsert` is allowed only as an argument of `$fn`, and
+it reads a field of the SAME document being written:
+`{ name: 'EVE', low: filter.fn('strings/lower', [filter.ref('name')]) }`. It is
+not a field of the already stored row: in `update.set` only the fields of the
+`set` itself are visible. If the field is not there, or `$ref` stands on its own,
+inside `$expr` or in a `$cond` branch, the operation fails with an error.
 
-Маркер, который не резолвится (например `$query`-реф на несуществующий
-алиас, или сам батч ссылается на такой алиас — что также ловится
-планировщиком ДО исполнения), — это явная ошибка (`BatchError`,
-код `malformed_marker`/`unbound_param` в зависимости от причины), а не
-молчаливая запись мусора в таблицу.
+A marker that does not resolve (for example a `$query` ref to a non-existent
+alias, or the batch itself referring to such an alias — which the planner also
+catches BEFORE execution) is an explicit error (`BatchError`, code
+`malformed_marker`/`unbound_param` depending on the cause), not garbage silently
+written to the table.
 
-**Зависимости внутри веток.** Ветка `$cond` (`then`/`else`) может ссылаться на
-результат другого запроса того же батча через `filter.queryRef`: планировщик
-находит такие ссылки внутри `$cond`/`$expr`/`$fn` в условиях, в `when` и в
-значениях записи и выполняет нужный запрос раньше.
+**Dependencies inside branches.** A `$cond` branch (`then`/`else`) can refer to
+the result of another query of the same batch through `filter.queryRef`: the
+planner finds such references inside `$cond`/`$expr`/`$fn` in conditions, in
+`when` and in record values, and runs the needed query first.
 
-**О производительности.** `$cond` и `$expr` вычисляются на каждой строке, поэтому
-они дороже плоского сравнения. Условие `$cond` компилируется один раз на запрос,
-а не на каждую строку. Вторичный индекс они не заменяют: для частых фильтров
-храните готовое значение в поле и индексируйте его.
+**About performance.** `$cond` and `$expr` are evaluated on every row, so they
+cost more than a flat comparison. A `$cond` condition is compiled once per query,
+not for each row. They do not replace a secondary index: for frequent filters
+store the ready value in a field and index it.
 
-## 2. Мульти-запросные батчи
+## 2. Multi-query batches
 
-Несколько операций — один round-trip. Алиасы — ключи в `.add(alias, ...)`;
-результаты вернутся в `resp.results[alias]`. Алиас в пакете один (`a` и `@a` —
-один и тот же): повтор отклоняется ошибкой `BatchAliasError`.
+Several operations — one round trip. Aliases are the keys in `.add(alias, ...)`;
+the results come back in `resp.results[alias]`. An alias is unique in a batch
+(`a` and `@a` are the same one): a repeat is rejected with `BatchAliasError`.
 
-### Независимые операции
+### Independent operations
 
 ```ts
 import { Query, write } from '@shamir/client';
@@ -258,12 +260,12 @@ resp.results.users.records;
 resp.results.orders.records;
 ```
 
-Чтения и записи вперемешку. Движок корректно упорядочит выполнение.
+Reads and writes can be mixed. The engine orders execution correctly.
 
-### Скрытие промежуточных результатов
+### Hiding intermediate results
 
-`.add(alias, op, { returnResult: false })` — операция выполнится, но результат
-не вернётся. Удобно для промежуточных записей:
+`.add(alias, op, { returnResult: false })` — the operation runs, but its result
+is not returned. Convenient for intermediate writes:
 
 ```ts
 const resp = await db.batch()
@@ -272,12 +274,13 @@ const resp = await db.batch()
   .run();
 
 resp.results.read.records; // ['Alice']
-// resp.results.setup — отсутствует
+// resp.results.setup — absent
 ```
 
-### Зависимые запросы: `filter.queryRef`
+### Dependent queries: `filter.queryRef`
 
-Один запрос может ссылаться на результат другого через `filter.queryRef('@alias', path)`.
+One query can refer to the result of another through
+`filter.queryRef('@alias', path)`.
 
 ```ts
 const resp = await db.batch()
@@ -287,24 +290,24 @@ const resp = await db.batch()
   ))
   .run();
 
-resp.results.user_orders.records; // заказы alice
-resp.execution_plan;               // [['user'], ['user_orders']] — два этапа
+resp.results.user_orders.records; // alice's orders
+resp.execution_plan;               // [['user'], ['user_orders']] — two stages
 ```
 
-`'[0].id'` — взять поле `id` из первой записи результата `user`. Планировщик
-автоматически выстроит этапы: `user` → `user_orders`.
+`'[0].id'` — take the field `id` from the first record of the result `user`. The
+planner builds the stages automatically: `user` → `user_orders`.
 
-Краткая запись `path` поддерживает навигацию по результату:
-`[0].field`, `[].field` (все элементы), `.count` / `.length`.
+The short `path` notation supports navigation in a result: `[0].field`,
+`[].field` (all elements), `.count` / `.length`.
 
-### `$query`/`queryRef` vs `after` — какое правило выбирать
+### `$query`/`queryRef` vs `after` — which to choose
 
-Одной фразой: **`queryRef` создаёт ребро зависимости сам по себе** (движок
-видит, что `user_orders` читает данные `user`, и automatически ставит его в
-следующий этап) — **`after` нужен только там, где нет потока данных**, но
-порядок всё равно важен. Классический случай — DDL перед DML: `create_table`
-не возвращает ничего, что `insert` мог бы прочитать через `queryRef`, так что
-единственный способ сказать «сначала создай таблицу» — явный `after`.
+In one sentence: **`queryRef` creates a dependency edge by itself** (the engine
+sees that `user_orders` reads the data of `user` and automatically puts it in the
+next stage) — **`after` is needed only where there is no data flow** but the order
+still matters. The classic case is DDL before DML: `create_table` returns nothing
+that `insert` could read through `queryRef`, so the only way to say "create the
+table first" is an explicit `after`.
 
 ```ts
 import { ddl, write, filter } from '@shamir/client';
@@ -312,7 +315,7 @@ import { ddl, write, filter } from '@shamir/client';
 const resp = await db.batch()
   .add('schema', ddl.createTable('users', { if_not_exists: true }))
   .add('seed', write.insert('users', [{ name: 'Alice', score: 100 }]), {
-    after: ['schema'], // порядок only — insert не читает результат create_table
+    after: ['schema'], // order only — insert does not read the result of create_table
   })
   .add('scored', db.query('users').where(
     filter.gt('score', filter.queryRef('@seed', '[0].score'))
@@ -320,52 +323,50 @@ const resp = await db.batch()
   .run();
 ```
 
-Три этапа: `schema` → `seed` → `scored`. Ребро `seed` → `schema` пришло из
-`after` (явный, `EdgeKind::Explicit`); ребро `scored` → `seed` пришло из
-`queryRef` (`EdgeKind::DataFlow`) — движок обнаружил его сам, без всякого
+Three stages: `schema` → `seed` → `scored`. The edge `seed` → `schema` came from
+`after` (explicit, `EdgeKind::Explicit`); the edge `scored` → `seed` came from
+`queryRef` (`EdgeKind::DataFlow`) — the engine found it itself, without any
 `after`.
 
-**Важно:** `after`-зависимость — это ТОЛЬКО порядок исполнения, не доступ к
-данным. `after: ['seed']` без `queryRef` гарантирует, что `seed` выполнится
-раньше, но ничего не даёт `scored` прочитать из результата `seed` — для этого
-нужен `filter.queryRef`. Если нужно и то, и другое (порядок И данные) —
-хватит одного `queryRef`: он сам одновременно и упорядочивает, и передаёт
-данные. `after` в таком случае избыточен.
+**Important:** an `after` dependency is ONLY the order of execution, not access to
+data. `after: ['seed']` without `queryRef` guarantees that `seed` runs earlier,
+but gives `scored` nothing to read from the result of `seed` — for that you need
+`filter.queryRef`. If you need both (order AND data), a single `queryRef` is
+enough: it both orders and passes data. `after` is redundant then.
 
-Для отладки `resp.execution_plan` (этапы) теперь сопровождается
-`resp.edge_provenance` — картой `alias -> dep_alias -> "explicit" |
-"data_flow" | "both"`, показывающей, каким именно механизмом появилось
-каждое ребро зависимости. Поле опущено на wire, если зависимостей нет.
+For debugging, `resp.execution_plan` (the stages) now comes with
+`resp.edge_provenance` — a map `alias -> dep_alias -> "explicit" | "data_flow" |
+"both"` showing which mechanism produced each dependency edge. The field is
+omitted on the wire if there are no dependencies.
 
-Батчи **не** исполняются параллельно потоками ОС внутри этапа — этапы
-`execution_plan` остаются логической группировкой независимых запросов,
-исполнение последовательное (см.
+Batches are **not** executed in parallel by OS threads within a stage — the stages
+of `execution_plan` remain a logical grouping of independent queries, and
+execution is sequential (see
 `docs/dev-artifacts/design/oql-01-stage-parallelism-adr.md`).
 
-### Условное исполнение: `when`/`switch`
+### Conditional execution: `when`/`switch`
 
-Каждый `.add(alias, op, { when: <Filter> })` — операция выполняется, только
-если `when` вычисляется в `true`. Без `when` (или `when` отсутствует) —
-поведение как раньше, op выполняется всегда. Это НЕ то же самое, что
-`$cond`/`switch_case` из §1 «Условные значения» — там условие выбирает
-одно из двух ЗНАЧЕНИЙ внутри уже выполняющегося запроса; `when` решает,
-выполнится ли САМА операция целиком (INSERT/UPDATE/DELETE/DDL/Call/
-под-батч) — см. ADR
+Each `.add(alias, op, { when: <Filter> })` — the operation runs only if `when`
+evaluates to `true`. Without `when` (or with `when` absent) the behaviour is as
+before: the op always runs. This is NOT the same as `$cond`/`switch_case` from §1
+"Conditional values" — there the condition chooses one of two VALUES inside a
+query that is already running; `when` decides whether the operation ITSELF runs at
+all (INSERT/UPDATE/DELETE/DDL/Call/sub-batch) — see the ADR
 `docs/dev-artifacts/design/oql-03-conditional-execution-adr.md`, Decision 1.
 
-`when`-условия на основе СРАВНЕНИЯ ПОЛЕЙ записи (`filter.eq`/`filter.gt`/
-`filter.gte`/`filter.lt`/`filter.lte`/`filter.ne`/`filter.fieldEq`) внутри
-`when` не имеют смысла: `when` не исполняется против реальной строки — там
-попросту нет записи, к чьему полю можно было бы обратиться. Использование
-одного из этих вариантов внутри `when` теперь **явно отклоняется на этапе
-планирования** (`BatchError::InvalidWhenFilter`), а не молча схлопывается в
-фиксированный результат.
+`when` conditions based on COMPARING record FIELDS (`filter.eq`/`filter.gt`/
+`filter.gte`/`filter.lt`/`filter.lte`/`filter.ne`/`filter.fieldEq`) make no sense
+inside `when`: `when` is not executed against a real row — there is simply no
+record whose field could be referred to. Using one of these variants inside `when`
+is now **explicitly rejected at the planning stage**
+(`BatchError::InvalidWhenFilter`), rather than silently collapsing into a fixed
+result.
 
-**Для сравнения значений внутри `when` используйте `filter.valueEq` /
-`filter.valueNe` / `filter.valueGt` / `filter.valueGte` / `filter.valueLt` /
-`filter.valueLte`** — сравнение ДВУХ независимо разрешаемых значений
-(`$query`/`$fn`/`$param`/литерал), без привязки к полю записи. Канонический
-сценарий «спиши со счёта, если баланс >= суммы» теперь работает напрямую:
+**To compare values inside `when`, use `filter.valueEq` / `filter.valueNe` /
+`filter.valueGt` / `filter.valueGte` / `filter.valueLt` / `filter.valueLte`** — a
+comparison of TWO independently resolved values (`$query`/`$fn`/`$param`/literal),
+not tied to a record field. The canonical scenario "debit the account if the
+balance >= the amount" now works directly:
 
 ```ts
 import { write, filter, Query } from '@shamir/client';
@@ -373,32 +374,31 @@ import { write, filter, Query } from '@shamir/client';
 const resp = await db.batch()
   .add('balance_check', Query.from('accounts').where(filter.eq('owner', 'alice')).build())
   .add('debit', write.insert('ledger', [{ kind: 'debit', amount: 40 }]), {
-    // balance_check[0].balance >= 40 — реальное сравнение по данным.
+    // balance_check[0].balance >= 40 — a real comparison on data.
     when: filter.valueGte(filter.queryRef('balance_check', '[0].balance'), 40),
   })
   .add('decline', write.insert('ledger', [{ kind: 'decline', amount: 40 }]), {
-    // Комплементарное условие: balance < 40.
+    // The complementary condition: balance < 40.
     when: filter.valueLt(filter.queryRef('balance_check', '[0].balance'), 40),
   })
   .run();
 
-resp.results.debit.skipped;   // false, если balance >= 40
-resp.results.decline.skipped; // true,  если balance >= 40
+resp.results.debit.skipped;   // false, if balance >= 40
+resp.results.decline.skipped; // true,  if balance >= 40
 ```
 
-`filter.isNull(field)` / `filter.isNotNull(field)` против заведомо
-отсутствующего в схеме поля остаются легитимным паттерном внутри `when`
-(проверка наличия/присутствия как guard, не сравнение значений).
+`filter.isNull(field)` / `filter.isNotNull(field)` against a field that is
+certainly absent from the schema remain a legitimate pattern inside `when` (a
+presence/absence check as a guard, not a comparison of values).
 
-### `switchCase` — несколько взаимоисключающих веток
+### `switchCase` — several mutually exclusive branches
 
-`batch.switchCase([...cases], defaultCase)` — синтаксический сахар:
-генерирует N `QueryEntry` с комплементарными `when`-фильтрами (`case1` →
-`AND(NOT case1, case2)` → ... → `default = NOT any_case`), гарантируя, что
-выполнится РОВНО одна ветка. Условия веток могут использовать
-`filter.valueGte`/`filter.valueEq`/etc. (сравнение значений) наравне с
-`isNull`/`isNotNull`-guard'ами — оба паттерна легитимны, выбор зависит от
-того, есть ли реальные данные для сравнения:
+`batch.switchCase([...cases], defaultCase)` is syntactic sugar: it generates N
+`QueryEntry` with complementary `when` filters (`case1` → `AND(NOT case1, case2)`
+→ ... → `default = NOT any_case`), guaranteeing that EXACTLY one branch runs. The
+branch conditions can use `filter.valueGte`/`filter.valueEq`/etc. (value
+comparison) as well as `isNull`/`isNotNull` guards — both patterns are
+legitimate, and the choice depends on whether there is real data to compare:
 
 <!-- ts-declare playerId: string -->
 ```ts
@@ -421,57 +421,56 @@ const handles = db.batch()
   );
 ```
 
-Пример с `isNull`/`isNotNull`-guard'ами (presence-check вместо сравнения
-значений) — см. `switch_three_branches_executes_exactly_one_over_real_wire`
-в `crates/devtools/shamir-e2e/tests/batch/when.rs`.
+For an example with `isNull`/`isNotNull` guards (a presence check instead of a
+value comparison) see `switch_three_branches_executes_exactly_one_over_real_wire`
+in `crates/devtools/shamir-e2e/tests/batch/when.rs`.
 
-### Каскадный skip
+### Cascading skip
 
-Если алиас `A` пропущен (`when` дал `false`), и алиас `B` имеет
-`DataFlow`/`Both`-зависимость от `A` (реальная ссылка через `queryRef`, или
-`A` упомянут в `when` самого `B`) — `B` тоже пропускается автоматически,
-статус `skipped`, БЕЗ ошибки «cannot resolve». Это соответствует обычной
-if/else-интуиции: код внутри непройденной ветки (включая всё, что читает
-её вывод) просто не выполняется.
+If alias `A` is skipped (`when` gave `false`), and alias `B` has a
+`DataFlow`/`Both` dependency on `A` (a real reference through `queryRef`, or `A`
+is mentioned in the `when` of `B` itself), then `B` is skipped automatically too,
+with status `skipped` and WITHOUT a "cannot resolve" error. This matches the usual
+if/else intuition: code inside a branch not taken (including everything that reads
+its output) simply does not run.
 
-**Чисто `after`-зависимость НЕ каскадируется** — `after` это порядок
-исполнения, не доступ к данным (см. §«`$query`/`queryRef` vs `after`»
-выше). Если `B after A` и `A` пропущен, `B` всё равно выполнится (если у
-`B` нет собственного `when` и нет `DataFlow`/`Both`-ребра на `A`) — просто
-без гарантии порядка, поскольку упорядочивать больше не с чем. Подробности
-— ADR `docs/dev-artifacts/design/oql-03-conditional-execution-adr.md`,
-Decision 2.
+**A purely `after` dependency does NOT cascade** — `after` is the order of
+execution, not access to data (see §"`$query`/`queryRef` vs `after`" above). If
+`B after A` and `A` is skipped, `B` still runs (if `B` has no `when` of its own and
+no `DataFlow`/`Both` edge to `A`) — just without an ordering guarantee, since there
+is nothing left to order against. Details in the ADR
+`docs/dev-artifacts/design/oql-03-conditional-execution-adr.md`, Decision 2.
 
-### `skipped`-статус в ответе
+### The `skipped` status in the reply
 
-`resp.results[alias].skipped` — булево поле (по умолчанию `false`,
-опущено на wire когда `false`). Три разных состояния алиаса не путать:
+`resp.results[alias].skipped` is a boolean field (`false` by default, omitted on
+the wire when `false`). Do not confuse the different states of an alias:
 
-- **выполнен, есть данные**: `skipped: false`, `records: [...]`.
-- **выполнен, 0 совпадений**: `skipped: false`, `records: []`,
-  `stats` присутствует (например `records_scanned > 0`).
-- **пропущен `when`-условием (свой или каскад)**: `skipped: true`,
-  `records: []`, `stats`/`pagination`/`explain` отсутствуют. Алиас всё
-  равно фигурирует в `resp.execution_plan`/`resp.edge_provenance`
-  (статические артефакты плана, не зависят от runtime-решения о skip).
-- **отфильтрован `returnResult: false` / `returnOnly`**: алиас вообще
-  ОТСУТСТВУЕТ в `resp.results` — не путать с `skipped: true`. Это два
-  независимых механизма: `when` решает, выполнится ли операция;
-  `returnResult`/`returnOnly` решает, попадёт ли её результат в ответ.
+- **executed, has data**: `skipped: false`, `records: [...]`.
+- **executed, 0 matches**: `skipped: false`, `records: []`, `stats` present (for
+  example `records_scanned > 0`).
+- **skipped by a `when` condition (its own or cascaded)**: `skipped: true`,
+  `records: []`, no `stats`/`pagination`/`explain`. The alias still appears in
+  `resp.execution_plan`/`resp.edge_provenance` (static artefacts of the plan,
+  independent of the runtime skip decision).
+- **filtered out by `returnResult: false` / `returnOnly`**: the alias is ABSENT
+  from `resp.results` altogether — do not confuse it with `skipped: true`. These
+  are two independent mechanisms: `when` decides whether the operation runs;
+  `returnResult`/`returnOnly` decides whether its result gets into the reply.
 
-### Циклы: `for_each`
+### Loops: `for_each`
 
-`for_each` — data-зависимый цикл внутри батча: `over` резолвится в список
-РОВНО ОДИН РАЗ до начала цикла (это может быть `$query`-колонка-реф,
-`$fn`-вызов, или литеральный массив), затем тело (`inner`, обычный
-под-батч со своим скоупом) исполняется по одному разу на каждый элемент
-списка, с текущим элементом, привязанным к именованному параметру
-(`bind_row`) — читается внутри тела через `$param <bind_row>`. См. ADR
+`for_each` is a data-dependent loop inside a batch: `over` resolves to a list
+EXACTLY ONCE before the loop starts (it can be a `$query` column ref, a `$fn`
+call, or a literal array), then the body (`inner`, an ordinary sub-batch with its
+own scope) runs once for each element of the list, with the current element bound
+to a named parameter (`bind_row`) — read inside the body through
+`$param <bind_row>`. See the ADR
 `docs/dev-artifacts/design/oql-04-loops-foreach-adr.md`.
 
-Рабочий пример (канонический сценарий, `$query`-колонка-реф как `over`) —
-лифтован из `for_each_over_query_column_ref_inserts_one_audit_row_per_order_over_real_wire`
-в `crates/devtools/shamir-e2e/tests/batch/for_each.rs`:
+A working example (the canonical scenario, a `$query` column ref as `over`) —
+lifted from `for_each_over_query_column_ref_inserts_one_audit_row_per_order_over_real_wire`
+in `crates/devtools/shamir-e2e/tests/batch/for_each.rs`:
 
 ```ts
 import { filter, write, Query } from '@shamir/client';
@@ -479,12 +478,12 @@ import { filter, write, Query } from '@shamir/client';
 const b = db.batch();
 b.transactional();
 
-// читаем id всех заказов клиента "alice" — реальный $query
+// read the ids of all orders of the customer "alice" — a real $query
 const ordersQ = b.add('orders_q', Query.from('orders').whereEq('customer_id', 'alice'));
-const overRef = b.handle('orders_q').column('order_id'); // $query-колонка-реф
+const overRef = b.handle('orders_q').column('order_id'); // a $query column ref
 
-// тело цикла: один INSERT в audit_log на каждый order_id, order_id
-// приходит из bind_row текущей итерации
+// loop body: one INSERT into audit_log per order_id, order_id
+// comes from the bind_row of the current iteration
 const body = db.batch();
 body.add('audit', write.insert('audit_log', [
   { order_id: filter.param('order_id'), note: 'audited' },
@@ -493,55 +492,52 @@ body.add('audit', write.insert('audit_log', [
 b.forEach('loop', overRef, 'order_id', body);
 
 const resp = await b.run();
-resp.results.loop.value; // список per-iteration результатов, по одному на order
+resp.results.loop.value; // list of per-iteration results, one per order
 ```
 
-Ключевые гарантии и ограничения:
+Key guarantees and limitations:
 
-- **`over` резолвится один раз, не на каждой итерации.** Если `over` —
-  вызов функции с недетерминированным результатом (`now()` и т.п.), он
-  вычисляется однократно до старта цикла — список элементов фиксирован
-  для всего цикла, а не пересчитывается на каждом шаге.
-- **Лимит итераций**: `BatchLimits.max_iterations` (по умолчанию `1000`).
-  Для динамического `over` (например `$query`-реф, число элементов
-  которого заранее неизвестно) превышение лимита — ошибка, возникающая
-  ДО итерации 0 (цикл не запускается частично).
-- **Семантика ошибок**: в транзакционном батче падение на любой итерации
-  откатывает ВЕСЬ батч (никаких частично применённых итераций). Вне
-  транзакции (autocommit) — исполнение останавливается на первой
-  упавшей итерации, но уже применённые предыдущие итерации НЕ
-  откатываются.
-- **Авторизация — пессимистичная.** Тело цикла авторизуется как единый
-  шаблон один раз: `for_each` с write-телом требует write-грант
-  независимо от реального числа итераций в рантайме (даже если итераций
-  окажется 0).
-- **Форма результата**: значение алиаса цикла — список per-iteration
-  результатов (одна карта на итерацию). Поэлементная адресация вида
-  `@loop[i].alias[j].field` сегодня НЕ реализована — сознательно
-  отложена (см. ADR, Decision 2); если она вам нужна прямо сейчас, читайте
-  `resp.results.loop.value` как обычный массив на стороне клиента.
-- **Репозиторий транзакции** определяется и по операциям внутри тела:
-  транзакционный батч может состоять из одного `for_each` или под-батча, а
-  таблицы разных репозиториев в теле дают ту же ошибку, что и снаружи.
-- **Тело участвует во внешней транзакции**: записи каждой итерации и
-  под-батча (без собственного `transactional`) принадлежат ей, и её откат
-  отменяет их все.
-- **Производительность (Phase F, честно, не для victory lap)**: `for_each`
-  несёт реальный оверхед на итерацию по сравнению с вручную написанным
-  плоским батчем — ~1.5–1.6x медленнее для тела из одной операции
-  (растёт слегка с ростом N, это не фиксированная стоимость, которая
-  амортизируется). Используйте `for_each`, когда N по-настоящему
-  data-зависимо/неизвестно на момент написания запроса; если N известно и
-  фиксировано заранее, вручную сгенерированный плоский батч будет быстрее.
+- **`over` resolves once, not on each iteration.** If `over` is a function call
+  with a non-deterministic result (`now()` and the like), it is evaluated once
+  before the loop starts — the list of elements is fixed for the whole loop and is
+  not recomputed at each step.
+- **Iteration limit**: `BatchLimits.max_iterations` (default `1000`). For a
+  dynamic `over` (for example a `$query` ref whose number of elements is not known
+  in advance) exceeding the limit is an error raised BEFORE iteration 0 (the loop
+  does not start partially).
+- **Error semantics**: in a transactional batch a failure on any iteration rolls
+  back the WHOLE batch (no partly applied iterations). Outside a transaction
+  (autocommit) execution stops at the first failed iteration, but the previous
+  iterations already applied are NOT rolled back.
+- **Authorization is pessimistic.** The loop body is authorized once as a single
+  template: a `for_each` with a write body requires a write grant regardless of
+  the real number of iterations at runtime (even if there turn out to be 0).
+- **Result shape**: the value of the loop alias is a list of per-iteration results
+  (one map per iteration). Element-wise addressing like `@loop[i].alias[j].field`
+  is NOT implemented today — deliberately deferred (see the ADR, Decision 2); if
+  you need it right now, read `resp.results.loop.value` as an ordinary array on the
+  client side.
+- **The transaction repository** is also determined by the operations inside the
+  body: a transactional batch may consist of a single `for_each` or sub-batch, and
+  tables of different repositories in the body give the same error as outside.
+- **The body takes part in the outer transaction**: the writes of each iteration
+  and sub-batch (without its own `transactional`) belong to it, and its rollback
+  undoes them all.
+- **Performance**: `for_each` carries a
+  real per-iteration overhead compared with a hand-written flat batch — about
+  1.5–1.6x slower for a one-operation body (it grows slightly with N; it is not a
+  fixed cost that amortizes). Use `for_each` when N is truly data-dependent or
+  unknown when the query is written; if N is known and fixed in advance, a
+  hand-generated flat batch will be faster.
 
-## 3. Вторичные индексы
+## 3. Secondary indexes
 
-Без индекса каждый `where` сканирует таблицу целиком (O(n)). Индекс
-ускоряет конкретные паттерны доступа. Создаётся через `ddl.createIndex`:
+Without an index each `where` scans the whole table (O(n)). An index speeds up
+specific access patterns. It is created with `ddl.createIndex`:
 
-### Обычный (hash) индекс
+### Regular (hash) index
 
-Ускоряет `filter.eq`-поиск по полю:
+Speeds up a `filter.eq` lookup by a field:
 
 ```ts
 import { ddl } from '@shamir/client';
@@ -549,12 +545,12 @@ import { ddl } from '@shamir/client';
 await db.run(ddl.createIndex('name_idx', 'users', [['name']]));
 ```
 
-После этого `filter.eq('name', 'Bob')` пойдёт через индекс — O(log n)
-вместо полного скана.
+After this `filter.eq('name', 'Bob')` goes through the index — O(log n) instead of
+a full scan.
 
-### Уникальный индекс
+### Unique index
 
-То же, что обычный, плюс constraint: дубль по полю → ошибка.
+The same as a regular one, plus a constraint: a duplicate in the field → an error.
 
 ```ts
 await db.run(ddl.createIndex('email_idx', 'users', [['email']], { unique: true }));
@@ -562,56 +558,56 @@ await db.run(ddl.createIndex('email_idx', 'users', [['email']], { unique: true }
 
 ### Get-or-create: `insert … on_conflict select`
 
-Если по уникальному индексу запись уже есть — вернуть существующую строку и
-ничего не писать; иначе — обычная вставка:
+If a record already exists under the unique index, return the existing row and
+write nothing; otherwise an ordinary insert:
 
 ```ts
 const result = await db.run(
   write.insert('tags', [{ name: 'gold' }]).onConflictSelect(['name']),
 );
-const rows = result.records; // строка с `_id`: новая или уже существующая
+const rows = result.records; // a row with `_id`: new or already existing
 ```
 
-`target` — ровно набор полей уникального индекса (или уникальное поле
-схемы); каждая запись обязана нести поля `target`. Дубликаты одного `target`
-внутри одной операции сводятся к первой записи, строки ответа идут в порядке
-ввода. При неявном исполнении конкурентная вставка того же нового `target`
-закрывается ограниченным серверным повтором (все получают один и тот же
-`_id`); внутри интерактивной транзакции конкурентный победитель роняет
-`commit` с `unique_violation`.
+`target` is exactly the set of fields of the unique index (or a unique schema
+field); each record must carry the `target` fields. Duplicates of one `target`
+within one operation collapse to the first record; the reply rows are in input
+order. With implicit execution a concurrent insert of the same new `target` is
+closed by a bounded server-side retry (everyone gets the same `_id`); inside an
+interactive transaction a concurrent winner makes `commit` fail with
+`unique_violation`.
 
-В Rust — `insert("tags").on_conflict_select(..)`. Отличие от `upsert`: тот
-меняет переданные поля существующей записи и оставляет остальные (`DO UPDATE`), а `on_conflict select` возвращает
-существующую строку и ничего не пишет (`DO SELECT`).
+In Rust — `insert("tags").on_conflict_select(..)`. The difference from `upsert`:
+that one changes the passed fields of the existing record and leaves the rest
+(`DO UPDATE`), while `on_conflict select` returns the existing row and writes
+nothing (`DO SELECT`).
 
-### Sorted-индекс (для диапазонов, сортировки, MIN/MAX)
+### Sorted index (for ranges, sorting, MIN/MAX)
 
-Ключевое отличие: **значения хранятся упорядоченно**. Это даёт O(log n)
-для:
+The key difference: **values are stored in order**. This gives O(log n) for:
 
-* диапазонов: `between`, `gt`/`gte`, `lt`/`lte` по одному полю;
-* `orderByAsc` / `orderByDesc` + `limit` — первые/последние K без полной сортировки;
-* `select.min` / `select.max` — O(1) из начала/конца индекса.
+* ranges: `between`, `gt`/`gte`, `lt`/`lte` on one field;
+* `orderByAsc` / `orderByDesc` + `limit` — the first or last K without a full sort;
+* `select.min` / `select.max` — O(1) from the start or end of the index.
 
 ```ts
 await db.run(ddl.createIndex('score_idx', 'users', [['score']], { sorted: true }));
 ```
 
-> `unique: true` + `sorted: true` одновременно — **запрещено**.
-> Sorted-индекс — только одно скалярное поле.
+> `unique: true` + `sorted: true` together is **forbidden**.
+> A sorted index is one scalar field only.
 
-### Какой индекс для какого запроса
+### Which index for which query
 
-| Паттерн запроса | Нужный индекс |
+| Query pattern | Index needed |
 |---|---|
-| `filter.eq('email', …)` | обычный или `unique` по `email` |
-| `filter.between('age', …)` | `sorted` по `age` |
-| `orderByDesc('score')` + `limit(10)` | `sorted` по `score` |
-| `select.min('score')`, `select.max('score')` | `sorted` по `score` |
+| `filter.eq('email', …)` | regular or `unique` on `email` |
+| `filter.between('age', …)` | `sorted` on `age` |
+| `orderByDesc('score')` + `limit(10)` | `sorted` on `score` |
+| `select.min('score')`, `select.max('score')` | `sorted` on `score` |
 
-## 4. Диапазоны, сортировка, лимиты
+## 4. Ranges, sorting, limits
 
-### BETWEEN + sorted-индекс
+### BETWEEN + sorted index
 
 ```ts
 const rows = await db.query('users')
@@ -619,8 +615,8 @@ const rows = await db.query('users')
   .rows();
 ```
 
-При наличии sorted-индекса по `age` — сканирование от 30 до 35,
-O(log n + K), где K — число попавших записей.
+With a sorted index on `age` — a scan from 30 to 35, O(log n + K), where K is the
+number of matching records.
 
 ### ORDER BY + LIMIT
 
@@ -632,24 +628,23 @@ const rows = await db.query('users')
   .rows();
 ```
 
-* `orderByAsc(field)` / `orderByDesc(field)` — сортировка по одному полю.
-* Порядок строк без явного `orderByAsc` / `orderByDesc` не является контрактом; если порядок важен, задайте сортировку явно.
-* Строки с равными значениями сортировки (и строки без значения) идут по идентификатору записи в направлении последнего элемента `ORDER BY`: по возрастанию для `ASC`, по убыванию для `DESC`. Порядок один и тот же с индексом и без него, в транзакции, при чтении на версию и в курсорах, поэтому соседние страницы не теряют и не повторяют строки. Группы `GROUP BY` идентификатора не имеют.
-* При sorted-индексе по `score` движок возьмёт 10 записей прямо
-  из индекса — без сортировки всей таблицы.
+* `orderByAsc(field)` / `orderByDesc(field)` — sorting by one field.
+* The order of rows without an explicit `orderByAsc` / `orderByDesc` is not a contract; if order matters, set the sorting explicitly.
+* Rows with equal sort values (and rows without a value) follow the record id in the direction of the last element of `ORDER BY`: ascending for `ASC`, descending for `DESC`. The order is the same with an index and without one, in a transaction, when reading at a version and in cursors, so neighbouring pages neither lose nor repeat rows. `GROUP BY` groups have no id.
+* With a sorted index on `score` the engine takes 10 records straight from the index — without sorting the whole table.
 
-### Что чтение отклоняет
+### What a read refuses
 
-Чтение не пропускает части запроса молча: неподдерживаемое сочетание — ошибка валидации.
+A read does not silently skip parts of a query: an unsupported combination is a validation error.
 
-* `history`: строки идут по версии (`order` самого `history`). `limit`, `offset` и `count_total` запроса применяются после `limit` из `history`. `ORDER BY`, `group_by`, `having`, агрегаты, `distinct`, keyset-пагинация и `explain` отклоняются.
-* `asOf`: `with_version` и `explain` отклоняются.
-* `history` и `asOf` не поддерживают векторный поиск.
-* `vector_similarity` без готового индекса, внутри `or`/`not`, а также в `delete`, `update`, `when` и подписке отклоняется (см. [06-search.md](./06-search.md)).
-* Вне `having` фильтр не может ссылаться на результат `select`; `_id` в фильтре недоступен. `computed` принимает `cmp` из `eq`, `ne`, `gt`, `gte`, `lt`, `lte` без `expr_args`.
-* Keyset-ключ — только индексируемые скаляры (не список, не объект, не `NaN`). Курсор с `explain` не создаётся.
-* Keyset-пагинация `after` требует `ORDER BY` с одним элементом на каждое значение ключа и не сочетается с `group_by`, агрегатами и `distinct`.
-* `ORDER BY` сгруппированного запроса называет поле группировки (или путь внутри него), выбранное поле или выбранный результат (`count`, `sum_price`, алиас клиента). `_id` у группы нет.
+* `history`: rows go by version (the `order` of `history` itself). The query's `limit`, `offset` and `count_total` are applied after the `limit` of `history`. `ORDER BY`, `group_by`, `having`, aggregates, `distinct`, keyset pagination and `explain` are refused.
+* `asOf`: `with_version` and `explain` are refused.
+* `history` and `asOf` do not support vector search.
+* `vector_similarity` without a ready index, inside `or`/`not`, and also in `delete`, `update`, `when` and a subscription is refused (see [06-search.md](./06-search.md)).
+* Outside `having` a filter cannot refer to a `select` result; `_id` is not available in a filter. `computed` takes `cmp` from `eq`, `ne`, `gt`, `gte`, `lt`, `lte` without `expr_args`.
+* A keyset key is only indexable scalars (not a list, not an object, not `NaN`). A cursor with `explain` is not created.
+* Keyset pagination `after` requires `ORDER BY` with one element for each key value and does not combine with `group_by`, aggregates or `distinct`.
+* The `ORDER BY` of a grouped query names a grouping field (or a path inside it), a selected field or a selected result (`count`, `sum_price`, a client alias). A group has no `_id`.
 
 ### MIN / MAX
 
@@ -666,22 +661,21 @@ const qr = await db.query('users')
 const { lo, hi } = qr.records[0];
 ```
 
-С sorted-индексом — O(1): берётся первая (min) и/или последняя (max)
-запись.
+With a sorted index — O(1): the first (min) and/or last (max) record is taken.
 
-### Постраничная навигация
+### Paging
 
 ```ts
 // LimitOffset
 const rows = await db.query('users')
   .limit(25)
-  .offset(25) // вторая страница
+  .offset(25) // second page
   .rows();
 
 // 1-based page helper
 const rows2 = await db.query('users').page(2, 25).rows();
 
-// С подсчётом общего числа записей
+// With a count of all records
 const qr = await db.query('users')
   .where(filter.gte('score', 50))
   .limit(25)
@@ -689,30 +683,30 @@ const qr = await db.query('users')
   .countTotal()
   .ex();
 
-const total = qr.pagination?.total_count; // нужно для пагинации UI
+const total = qr.pagination?.total_count; // needed for UI pagination
 ```
 
-`countTotal()` — вернуть общее число записей в ответе (нужно для
-пагинации UI). Результат — в `qr.pagination.total_count`.
+`countTotal()` — return the total number of records in the reply (needed for UI
+pagination). The result is in `qr.pagination.total_count`.
 
-## Что важно знать уже сейчас (дозированно)
+## What is worth knowing already (a small dose)
 
-* **Индекс — overlay.** Данные живут в MVCC-сторе; индекс лишь
-  ускоряет доступ. При crash он восстанавливается из WAL.
-* **`Query.from` и `Query.withRepo`.** `db.query('users')` → таблица
-  `users` в репозитории `main` (по умолчанию). Если нужна таблица
-  из другого репозитория: `Query.withRepo('hot', 'sessions')`.
-  Подробности — [этаж 3](./03-storage.md).
-* **`select` по умолчанию — `SELECT *`.** Опускай его, пока не нужны
-  агрегаты или проекции.
-* **FTS, vector, functional-индексы** — отдельный зоопарк, им посвящён
-  [этаж 6](./06-search.md). Здесь мы не касаемся `filter.fts`,
-  `filter.vectorSimilarity` и `filter.computed`.
+* **An index is an overlay.** The data lives in the MVCC store; an index only
+  speeds up access. After a crash it is restored from the WAL.
+* **`Query.from` and `Query.withRepo`.** `db.query('users')` → the table `users`
+  in the repository `main` (by default). If you need a table from another
+  repository: `Query.withRepo('hot', 'sessions')`. Details on
+  [floor 3](./03-storage.md).
+* **The default `select` is `SELECT *`.** Leave it out until you need aggregates
+  or projections.
+* **FTS, vector and functional indexes** are a separate zoo, covered by
+  [floor 6](./06-search.md). Here we do not touch `filter.fts`,
+  `filter.vectorSimilarity` or `filter.computed`.
 
-## Куда дальше
+## Where next
 
-| Упёрся в… | Поднимайся на |
+| You hit… | Go up to |
 |---|---|
-| «данные терять нельзя, нужны транзакции» | [Этаж 2 — Durability](./02-durability.md) |
-| «несколько хранилищ, бэкап, миграции» | [Этаж 3 — Хранилища](./03-storage.md) |
-| «нужен полнотекстовый или векторный поиск» | [Этаж 6 — Поиск](./06-search.md) |
+| "data must not be lost, I need transactions" | [Floor 2 — Durability](./02-durability.md) |
+| "several stores, backups, migrations" | [Floor 3 — Stores](./03-storage.md) |
+| "I need full-text or vector search" | [Floor 6 — Search](./06-search.md) |

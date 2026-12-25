@@ -4,7 +4,10 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import type { DdlOpStatus as NodeDdlOpStatus } from '../../../../../../shamir-client-node/js/wrapper.js';
+import type {
+  DdlOpStatus as NodeDdlOpStatus,
+  TransactionInfo as NodeTransactionInfo,
+} from '../../../../../../shamir-client-node/js/wrapper.js';
 import { numericResponseEnvelope } from '../../../support/wire-dict/__tests__/numeric-envelope.js';
 import { encodeDbResponse } from '../../../support/wire-dict/root/response.js';
 import { openFakeSessionClient, waitFor } from '../../../../__tests__/connection/session-wire/session-peer.js';
@@ -25,10 +28,12 @@ const DECLARED: [
   Same<Required<PaginationInfo>['total_count' | 'total_pages' | 'current_page' | 'page_size'], Int>,
   Same<Required<ExplainPlan>['estimated_rows'], Int>,
   Same<BatchResponse['execution_time_us'], Int>,
-  Same<TransactionInfo['tx_id'], Int>,
-  Same<Required<TransactionInfo>['abort_code'], Int>,
+  Same<TransactionInfo['tx_id'], bigint>,
+  Same<Required<TransactionInfo>['abort_code'], number>,
   Same<DdlOpStatus, NodeDdlOpStatus>,
-] = [true, true, true, true, true, true, true];
+  Same<NodeTransactionInfo['tx_id'], bigint>,
+  Same<Required<NodeTransactionInfo>['abort_code'], number>,
+] = [true, true, true, true, true, true, true, true, true];
 
 const OP_ID = '8DfbjXLth7APvt3qQPgtf';
 const ABOVE_SAFE = 9007199254740993n;

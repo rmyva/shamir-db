@@ -378,6 +378,15 @@ impl WalGroupCommit {
         .await
         .unwrap_or(false)
     }
+    /// Stands for every append written so far; see [`Self::is_durable`].
+    pub fn durability_mark(&self) -> u64 {
+        self.sync.written_generation.load(Ordering::Acquire)
+    }
+    /// Whether the appends under `mark` survive a power loss. A Mem sink has
+    /// no disk to wait for; a zero mark covers no append.
+    pub fn is_durable(&self, mark: u64) -> bool {
+        self.is_mem_sink() || mark == 0 || self.sync.covers(mark)
+    }
     pub fn max_committed_version(&self) -> u64 {
         self.sink.max_committed()
     }
