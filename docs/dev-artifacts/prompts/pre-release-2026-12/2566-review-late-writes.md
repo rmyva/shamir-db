@@ -19,3 +19,16 @@ Answer:
 5. Do the three new tests fail without the fix?
 
 Rules: change nothing, no git command that writes, no build and no test run (they run in CI). Report each finding with file and line, the exact sequence that shows it, and whether you proved it in the code or only suspect it. No findings is a valid answer. Leave out style.
+
+## Round 2 (sent to the same reviewer after its first report)
+
+Findings 1 and 2 of round 1 are repaired in `landing-i` (`a60af217f`). Finding 3 was answered: Phase A computes `replaced_tables` again after the manager is pinned; the reviewer agreed. Then, read in `landing-i`: does any of these give a wrong result, lose or resurrect a row, or fail, while committed rows are still only in the overlay?
+
+1. Migration coordinator (the copy and both catch-up phases).
+2. Vector and full-text snapshot, restore and rebuild.
+3. Vacuum, purge of history and garbage collection.
+4. `replay_to` and online backup.
+5. Replication apply, seed export and seed install, with the receipt and resume paths.
+6. Entries with only index or counter operations for a table that has a store id.
+
+Result: two older defects (a replayed commit gets the restart time; a cold read after cell pruning hides the overlay), both repaired in `landing-i` (`36d4c81d8`); the areas above found sound by reading. Left unchecked: the index undo log against the vector delta log, the receipt resume code in detail, the file capture of online backup.
