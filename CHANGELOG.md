@@ -17,6 +17,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### QUIC
+- A QUIC listener whose endpoint stopped is bound again by itself, with an
+  error line and `shamir_listener_failures_total`; after three failures in a
+  row `/readyz` answers 503. Before, QUIC stayed off until a restart.
+- Before login a QUIC connection holds at most 64 KiB of unread bytes (2 MiB
+  after it), and one `auth_init_timeout_ms` covers everything up to the first
+  frame. Only QUIC v1 is served.
+- The per-address connection limit (every transport) counts an IPv6 `/64` as
+  one host and `::ffff:a.b.c.d` as its IPv4 address. Breaking: clients in one
+  `/64` now share `max_active_connections_per_ip`.
 - New: a `kind: quic` listener (UDP) serves the same login, messages and limits
   as TCP+TLS over one QUIC stream. `profile: tls_exporter` is for native
   clients; `profile: tls_no_export` serves browsers over WebTransport at

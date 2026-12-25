@@ -355,7 +355,8 @@ pub struct ConnectionSecurity {
     /// global cap — without this, one IP can occupy the entire
     /// `max_active_connections` budget with slow-loris sockets and starve
     /// every legitimate client (audit §2a / top-5 #4). `0` = no per-IP
-    /// limit (mirrors `max_active_connections`'s convention).
+    /// limit (mirrors `max_active_connections`'s convention). One IPv6 `/64`
+    /// is one address.
     #[serde(default = "default_max_active_connections_per_ip")]
     pub max_active_connections_per_ip: usize,
 }

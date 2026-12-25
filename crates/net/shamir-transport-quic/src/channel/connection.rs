@@ -24,6 +24,13 @@ impl QuicConnection {
         Ok(out)
     }
 
+    /// Server side, once the peer has logged in: let it send
+    /// [`limits::RECEIVE_WINDOW`] bytes ahead of the reader.
+    pub fn lift_receive_window(&self) {
+        self.inner
+            .set_receive_window(VarInt::from_u32(limits::RECEIVE_WINDOW));
+    }
+
     /// Client side: open the connection's stream. The server sees it with the
     /// first bytes written.
     pub async fn open_stream(&self) -> Result<QuicStream, QuicError> {

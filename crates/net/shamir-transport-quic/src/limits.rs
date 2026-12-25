@@ -9,6 +9,13 @@ pub const ALPN: &[u8] = b"shamir/1";
 /// what a slow reader can make the other side hold.
 pub const RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 
+/// The connection's bound on a server until the login
+/// ([`QuicConnection::lift_receive_window`](crate::QuicConnection::lift_receive_window)).
+pub const PRE_LOGIN_RECEIVE_WINDOW: u32 = 64 * 1024;
+
+/// The only QUIC version served: v1 (RFC 9000).
+pub const QUIC_V1: u32 = 1;
+
 /// Bytes sent and not yet acknowledged that are kept for retransmission.
 pub const SEND_WINDOW: u64 = 4 * 1024 * 1024;
 

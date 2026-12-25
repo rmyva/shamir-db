@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::db_handler::ShamirDbHandler;
+use crate::observability::ListenerHealth;
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::argon2_semaphore::Argon2Semaphore;
@@ -96,6 +97,8 @@ pub(super) struct ListenerEnv<'a> {
 /// Listener results (in listener order) and their shared connection limiter.
 pub(super) struct SpawnedListeners {
     pub(super) conn_limiter: ConnLimiter,
+    /// Listeners that are down, for `/readyz`.
+    pub(super) listener_health: Arc<ListenerHealth>,
     pub(super) bound_addrs: Vec<Option<SocketAddr>>,
     pub(super) bound_ipc_paths: Vec<Option<String>>,
     /// Address of the REST listener, when one is enabled.
@@ -211,6 +214,7 @@ pub(super) async fn spawn_listeners(
 
     // Global cap on simultaneously-active connections — shared across
     // every listener.
+    let listener_health = Arc::new(ListenerHealth::default());
     let conn_limiter = ConnLimiter::new(config.security.connection.max_active_connections);
     // Per-source-IP cap — bounds a single attacker host to a small
     // fraction of the global cap (audit §2a / top-5 #4). `0` = off.
@@ -346,7 +350,13 @@ pub(super) async fn spawn_listeners(
                     let limiter = conn_limiter.clone();
                     let per_ip = per_ip_limiter.clone();
                     listener_tasks.push(spawn_settled(accept_loop_quic(
-                        listener, ctx, token, limiter, per_ip, None,
+                        listener,
+                        ctx,
+                        token,
+                        limiter,
+                        per_ip,
+                        None,
+                        listener_health.clone(),
                     )));
                     local_addr
                 }
@@ -368,6 +378,7 @@ pub(super) async fn spawn_listeners(
                         limiter,
                         per_ip,
                         Some(Arc::new(policy)),
+                        listener_health.clone(),
                     )));
                     local_addr
                 }
@@ -468,6 +479,7 @@ pub(super) async fn spawn_listeners(
         }
         Ok(()) => Ok(SpawnedListeners {
             conn_limiter,
+            listener_health,
             bound_addrs,
             bound_ipc_paths,
             rest_addr,

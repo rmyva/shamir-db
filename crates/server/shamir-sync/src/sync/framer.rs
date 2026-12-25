@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::{split, AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::time::{timeout_at, Instant};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -364,6 +365,8 @@ where
 pub struct TcpFramer<S> {
     r: ReadHalf<S>,
     w: WriteHalf<S>,
+    first_frame_by: Option<Instant>,
+    on_login: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<S> TcpFramer<S>
@@ -375,7 +378,25 @@ where
     /// `&mut` borrow across both directions.
     pub fn new(stream: S) -> Self {
         let (r, w) = split(stream);
-        Self { r, w }
+        Self {
+            r,
+            w,
+            first_frame_by: None,
+            on_login: None,
+        }
+    }
+
+    /// The first frame must be complete by `deadline`.
+    pub fn with_first_frame_deadline(mut self, deadline: Instant) -> Self {
+        self.first_frame_by = Some(deadline);
+        self
+    }
+
+    /// Run `hook` at `split`, which starts the request loop of an
+    /// authenticated peer.
+    pub fn with_on_login(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        self.on_login = Some(Box::new(hook));
+        self
     }
 }
 
@@ -387,9 +408,14 @@ where
     type Writer = TcpFrameWriter<S>;
 
     async fn read_frame_into(&mut self, max: usize, buf: &mut Vec<u8>) -> Result<(), FramerError> {
-        tcp_read_frame_into(&mut self.r, max, buf)
-            .await
-            .map_err(map_tcp_err)
+        let read = tcp_read_frame_into(&mut self.r, max, buf);
+        match self.first_frame_by.take() {
+            Some(deadline) => timeout_at(deadline, read)
+                .await
+                .map_err(|_| FramerError::Io("first frame deadline passed".into()))?,
+            None => read.await,
+        }
+        .map_err(map_tcp_err)
     }
 
     async fn write_frame_into(
@@ -410,6 +436,9 @@ where
         let _ = self.w.shutdown().await;
     }
     fn split(self) -> (Self::Reader, Self::Writer) {
+        if let Some(hook) = self.on_login {
+            hook();
+        }
         (TcpFrameReader(self.r), TcpFrameWriter(self.w))
     }
 }
