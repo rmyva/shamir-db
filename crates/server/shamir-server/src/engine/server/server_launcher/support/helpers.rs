@@ -139,6 +139,9 @@ pub(super) enum AcceptPath {
     WsNative,
     /// `kind=quic + profile=tls_exporter`: QUIC, binding_mode 0x01.
     QuicTlsExporter,
+    /// `kind=quic + profile=tls_no_export`: WebTransport for browsers,
+    /// binding_mode 0x02 with mandatory Origin allowlist.
+    WebTransport(BrowserOriginPolicy),
     /// `kind=ws + profile=tls_no_export`: browser WSS, binding_mode 0x02
     /// with mandatory Origin allowlist.
     WsBrowser(BrowserOriginPolicy),
@@ -152,7 +155,7 @@ pub(super) fn browser_origin_policy_from(
 ) -> Result<BrowserOriginPolicy, BootError> {
     if allowlist.is_empty() {
         return Err(BootError::Bind(
-            "browser_origin_allowlist must not be empty for tls_no_export ws listeners".into(),
+            "browser_origin_allowlist must not be empty for tls_no_export listeners".into(),
         ));
     }
     BrowserOriginPolicy::try_allow(allowlist.iter().cloned()).map_err(BootError::Bind)

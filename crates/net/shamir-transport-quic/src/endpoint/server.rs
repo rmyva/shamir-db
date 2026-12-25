@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use quinn::Endpoint;
 
-use super::tls::server_config;
+use super::tls::{server_config, webtransport_server_config};
 use crate::channel::QuicConnection;
 use crate::error::QuicError;
 use crate::limits;
@@ -22,7 +22,20 @@ pub struct QuicListener {
 impl QuicListener {
     /// Bind `addr` with the certificate of `tls`. Needs a tokio runtime.
     pub fn bind(addr: SocketAddr, tls: &rustls::ServerConfig) -> Result<Self, QuicError> {
-        let endpoint = Endpoint::server(server_config(tls)?, addr)?;
+        Self::with_config(addr, server_config(tls)?)
+    }
+
+    /// As [`Self::bind`] for browsers: ALPN `h3`, served with
+    /// [`QuicConnection::accept_webtransport`].
+    pub fn bind_webtransport(
+        addr: SocketAddr,
+        tls: &rustls::ServerConfig,
+    ) -> Result<Self, QuicError> {
+        Self::with_config(addr, webtransport_server_config(tls)?)
+    }
+
+    fn with_config(addr: SocketAddr, config: quinn::ServerConfig) -> Result<Self, QuicError> {
+        let endpoint = Endpoint::server(config, addr)?;
         Ok(Self {
             endpoint,
             handshakes: Arc::new(AtomicUsize::new(0)),

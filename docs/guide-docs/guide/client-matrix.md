@@ -23,10 +23,11 @@
 | `ws`, `profile: tls_no_export`, путь `/shamir/v1/browser`, Origin обязателен | 0x02 | сессия, reconnect |
 | `unix`, `profile: plain` | 0x00 | сессия, reconnect |
 | `quic`, `profile: tls_exporter` ([TRANSPORT_QUIC.md](../client-server-protocol-spec/TRANSPORT_QUIC.md)) | 0x01 | сессия, reconnect |
+| `quic`, `profile: tls_no_export` (WebTransport), путь `/shamir/v1/browser`, Origin обязателен | 0x02 | сессия, reconnect |
 
 Профиль принадлежит слушателю: клиент обязан прислать `binding_mode` своего слушателя.
 
-**Вне протокола намеренно:** вход по HTTP (SCRAM — дуплексный обмен, привязанный к соединению). mTLS не реализован. Браузерный профиль QUIC (WebTransport) сервер пока не обслуживает.
+**Вне протокола намеренно:** вход по HTTP (SCRAM — дуплексный обмен, привязанный к соединению). mTLS не реализован.
 
 ## Что умеют клиенты
 
@@ -52,11 +53,11 @@
 | Q1 | сессия × QUIC (`tls_exporter`) | да (тест: crates/devtools/shamir-e2e/tests/matrix/session/quic/session.rs) | нет | невозможно: в Node нет WebTransport | невозможно: нет exporter |
 | Q2 | вход по ключу × QUIC (`tls_exporter`) | да (тест: crates/devtools/shamir-e2e/tests/matrix/session/quic/session.rs) | нет | невозможно: в Node нет WebTransport | невозможно: нет exporter |
 | Q3 | reconnect × QUIC (`tls_exporter`) | да (тест: crates/devtools/shamir-e2e/tests/matrix/session/quic/resume.rs) | нет | невозможно: в Node нет WebTransport | невозможно: нет exporter |
-| Q4 | сессия × QUIC / WebTransport, браузерный профиль | нет | нет | невозможно: в Node нет WebTransport | да (без e2e) |
+| Q4 | сессия × QUIC / WebTransport, браузерный профиль | нет | нет | невозможно: в Node нет WebTransport | да (тест: crates/client/shamir-client-ts/src/platform/__tests__/live-browser/webtransport.test.ts) |
 | Q5 | вход по ключу × QUIC / WebTransport, браузерный профиль | нет | нет | невозможно: в Node нет WebTransport | да (без e2e) |
-| Q6 | reconnect × QUIC / WebTransport, браузерный профиль | нет | нет | невозможно: в Node нет WebTransport | да (без e2e) |
+| Q6 | reconnect × QUIC / WebTransport, браузерный профиль | нет | нет | невозможно: в Node нет WebTransport | да (тест: crates/client/shamir-client-ts/src/platform/__tests__/live-browser/webtransport.test.ts) |
 
-Из Node по QUIC: пакет `shamir-client` (napi) с `quic`; опция в нём ещё не добавлена. Браузерный профиль (Q4–Q6) сервер пока не обслуживает: клетки станут рабочими вместе с ним.
+Из Node по QUIC: пакет `shamir-client` (napi) с `quic`; опция в нём ещё не добавлена.
 
 Строки 7–10 (токен × REST, токен × WS native, токен × WS браузерный, вход по паролю → токен) удалены вместе с API-токенами.
 

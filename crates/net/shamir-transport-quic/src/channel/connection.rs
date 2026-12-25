@@ -6,6 +6,7 @@ use shamir_transport_tcp::tls::{EXPORTER_CONTEXT, EXPORTER_LABEL};
 use crate::channel::QuicStream;
 use crate::error::QuicError;
 use crate::limits;
+use crate::webtransport::WebTransportRequest;
 
 /// An established QUIC connection.
 #[derive(Debug, Clone)]
@@ -34,6 +35,13 @@ impl QuicConnection {
     pub async fn accept_stream(&self) -> Result<QuicStream, QuicError> {
         let (send, recv) = self.inner.accept_bi().await?;
         Ok(QuicStream::new(send, recv))
+    }
+
+    /// Server side of a browser listener: send the HTTP/3 settings and read the
+    /// client's session request. Anything but an extended CONNECT for
+    /// WebTransport closes the connection. The caller bounds it in time.
+    pub async fn accept_webtransport(&self) -> Result<WebTransportRequest, QuicError> {
+        WebTransportRequest::read(self.inner.clone()).await
     }
 
     /// Close because the server is shutting down.

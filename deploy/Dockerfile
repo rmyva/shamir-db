@@ -61,8 +61,8 @@ RUN test -r /usr/share/doc/shamir-server/THIRD-PARTY-LICENSES \
 
 # Convention ports — operator can remap with `-p`. 7331 = TCP+TLS,
 # 7332 = WSS native, 7333 = WSS browser, 9090 = observability HTTP,
-# 7331/udp = QUIC (when a `kind: quic` listener is configured).
-EXPOSE 7331 7331/udp 7332 7333 9090
+# 7331/udp = QUIC, 7333/udp = QUIC for browsers (when such a listener is configured).
+EXPOSE 7331 7331/udp 7332 7333 7333/udp 9090
 
 # Healthcheck talks to the same observability server the K8s liveness
 # probe would; works inside the container without external network.

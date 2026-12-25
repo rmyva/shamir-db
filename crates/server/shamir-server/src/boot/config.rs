@@ -813,20 +813,20 @@ fn validate_listener(idx: usize, l: &ListenerConfig) -> Result<(), ConfigError> 
             // path is ignored for TCP — but we don't reject Some(_), so
             // operators can keep one shared template if they like.
         }
-        ListenerKind::Quic => match profile {
-            ProfileKind::TlsExporter => {}
-            ProfileKind::Plain => {
+        ListenerKind::Quic => {
+            if profile == ProfileKind::Plain {
                 return Err(ConfigError::Validation(format!(
                     "listeners[{idx}] kind=quic is always encrypted; profile=plain is not allowed"
                 )));
             }
-            ProfileKind::TlsNoExport => {
+            let fixed = shamir_transport_ws::server::BROWSER_WS_PATH;
+            if profile == ProfileKind::TlsNoExport && l.path.as_deref().is_some_and(|p| p != fixed)
+            {
                 return Err(ConfigError::Validation(format!(
-                    "listeners[{idx}] kind=quic does not serve profile=tls_no_export yet \
-                     (the browser WebTransport profile is not implemented); use kind=ws for browsers"
+                    "listeners[{idx}] kind=quic serves browsers at {fixed} only; remove `path`"
                 )));
             }
-        },
+        }
         ListenerKind::Unix => unreachable!("handled by the early return above"),
     }
 
@@ -840,15 +840,14 @@ fn validate_listener(idx: usize, l: &ListenerConfig) -> Result<(), ConfigError> 
         )));
     }
     // 5. Browser endpoint: must have a non-empty Origin allowlist.
-    if l.kind == ListenerKind::Ws
-        && profile == ProfileKind::TlsNoExport
-        && l.browser_origin_allowlist.is_empty()
-    {
+    let browser = profile == ProfileKind::TlsNoExport
+        && matches!(l.kind, ListenerKind::Ws | ListenerKind::Quic);
+    if browser && l.browser_origin_allowlist.is_empty() {
         return Err(ConfigError::Validation(format!(
-            "listeners[{idx}] (ws + tls_no_export, browser endpoint) requires non-empty browser_origin_allowlist (spec §9)"
+            "listeners[{idx}] (tls_no_export, browser endpoint) requires non-empty browser_origin_allowlist (spec §9)"
         )));
     }
-    if l.kind == ListenerKind::Ws {
+    if browser || l.kind == ListenerKind::Ws {
         shamir_transport_ws::BrowserOriginPolicy::try_allow(
             l.browser_origin_allowlist.iter().cloned(),
         )

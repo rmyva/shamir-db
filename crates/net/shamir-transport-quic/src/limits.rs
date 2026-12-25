@@ -43,3 +43,25 @@ pub const CLOSE_NORMAL: u32 = 0;
 
 /// Close code of a server that is shutting down.
 pub const CLOSE_SHUTDOWN: u32 = 1;
+
+/// ALPN of the browser profile: WebTransport over HTTP/3.
+pub const H3_ALPN: &[u8] = b"h3";
+
+/// Bidirectional streams of a browser session: the CONNECT request and the
+/// session's one stream.
+pub const WEBTRANSPORT_BIDI_STREAMS: u32 = 2;
+
+/// Unidirectional streams of a browser session: HTTP/3 control, the two QPACK
+/// streams and one of a reserved type.
+pub const WEBTRANSPORT_UNI_STREAMS: u32 = 4;
+
+/// Browsers require the datagram extension of an HTTP/3 server. A datagram that
+/// arrives closes the connection.
+pub const WEBTRANSPORT_DATAGRAM_BUFFER: usize = 1500;
+
+// HTTP/3 error codes (RFC 9114 section 8.1).
+pub const H3_NO_ERROR: u32 = 0x100;
+pub const H3_GENERAL_PROTOCOL_ERROR: u32 = 0x101;
+pub const H3_STREAM_CREATION_ERROR: u32 = 0x103;
+pub const H3_CLOSED_CRITICAL_STREAM: u32 = 0x104;
+pub const H3_MESSAGE_ERROR: u32 = 0x10e;

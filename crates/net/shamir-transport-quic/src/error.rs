@@ -20,6 +20,12 @@ pub enum QuicError {
     Connection(#[from] quinn::ConnectionError),
     #[error("quic: TLS exporter unavailable")]
     Exporter,
+    #[error("webtransport settings: {0}")]
+    Settings(#[from] web_transport_proto::SettingsError),
+    #[error("webtransport request: {0}")]
+    Request(#[from] web_transport_proto::ConnectError),
+    #[error("webtransport: the stream does not belong to the session")]
+    NotTheSessionStream,
 }
 
 impl QuicError {

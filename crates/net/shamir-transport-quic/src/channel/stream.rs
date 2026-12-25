@@ -7,6 +7,7 @@ use std::task::{ready, Context, Poll};
 
 use quinn::{ConnectionError, ReadError, RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::oneshot;
 
 use crate::limits;
 
@@ -31,6 +32,9 @@ pub struct QuicStream {
     send: SendStream,
     recv: RecvStream,
     shutdown: Shutdown,
+    /// Of a WebTransport session: dropped once the bytes are delivered, which
+    /// ends the session.
+    session: Option<oneshot::Sender<()>>,
 }
 
 impl QuicStream {
@@ -39,7 +43,19 @@ impl QuicStream {
             send,
             recv,
             shutdown: Shutdown::Open,
+            session: None,
         }
+    }
+
+    /// The stream of a WebTransport session.
+    pub(crate) fn in_session(
+        send: SendStream,
+        recv: RecvStream,
+        session: oneshot::Sender<()>,
+    ) -> Self {
+        let mut stream = Self::new(send, recv);
+        stream.session = Some(session);
+        stream
     }
 }
 
@@ -55,6 +71,7 @@ fn is_orderly_close(error: &io::Error) -> bool {
     let code = close.error_code;
     code == VarInt::from_u32(limits::CLOSE_NORMAL)
         || code == VarInt::from_u32(limits::CLOSE_SHUTDOWN)
+        || code == VarInt::from_u32(limits::H3_NO_ERROR)
 }
 
 impl AsyncRead for QuicStream {
@@ -115,8 +132,10 @@ impl Drop for QuicStream {
         let _ = self.send.finish();
         // The future holds the connection open until the peer has the bytes.
         let stopped = self.send.stopped();
+        let session = self.session.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
+                let _session = session;
                 let _ = tokio::time::timeout(limits::DRAIN_ON_DROP, stopped).await;
             });
         }

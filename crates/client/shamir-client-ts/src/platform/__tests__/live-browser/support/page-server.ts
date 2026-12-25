@@ -49,7 +49,8 @@ const BUNDLED_HTML = `<!doctype html>
 const CSP = [
   "default-src 'self'",
   `script-src 'self' 'wasm-unsafe-eval' 'sha256-${createHash('sha256').update(IMPORT_MAP).digest('base64')}'`,
-  "connect-src 'self' wss://127.0.0.1:*",
+  // `https:` is WebTransport.
+  "connect-src 'self' wss://127.0.0.1:* https://127.0.0.1:*",
 ].join('; ');
 
 /** Compile the package as published into `outDir`. */
