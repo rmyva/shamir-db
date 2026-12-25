@@ -44,7 +44,7 @@ impl AsyncRead for CutReader<'_> {
         let mut len = self.rest.len();
         if self.state != 0 {
             let random = self.next_random();
-            if random % 5 == 0 {
+            if random.is_multiple_of(5) {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
