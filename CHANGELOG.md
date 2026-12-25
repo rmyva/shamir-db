@@ -72,6 +72,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   without a word. Compare with `7n`, and convert `tx_id` before
   `JSON.stringify`. A reply with an `abort_code` above
   `Number.MAX_SAFE_INTEGER` is refused as malformed.
+- Breaking: in the same way `snapshot_version` and `commit_version` are a
+  `bigint` in every reply of both clients, also when small: opened and committed
+  transactions, the transaction of a batch or an error, receipts, and the
+  `commitVersion` of a subscription push. Before, a small value came as a
+  `number` from the Node client and in places from the TypeScript client, and the
+  declared type was `number | bigint`. Compare with `9n`, not `9`.
+- Breaking (Node client): `visible_through` and `blocking_version` of a pending
+  visibility are always a `bigint`, as in the TypeScript client; a small value
+  came as a `number` before.
 
 ### Documentation site
 - New: the sources of a documentation site (`website/`), built from

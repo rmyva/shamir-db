@@ -934,6 +934,7 @@ const resp = await Batch.create('tx')
 resp.transaction.status;   // 'committed'
 resp.transaction.tx_id;    // bigint, also when small
 resp.transaction.abort_code; // number, only for an abort that has a code
+resp.transaction.commit_version; // bigint, also when small; so is snapshot_version
 ```
 
 ### Options
@@ -1196,7 +1197,7 @@ For multi-call (interactive) transactions where you need fine-grained control ov
 ```ts
 // Open a transaction scoped to a repo
 const opened = await client.txBegin('my_app', 'main');
-// opened.tx_handle (number | bigint), opened.snapshot_version, opened.isolation
+// opened.tx_handle (number | bigint), opened.snapshot_version (bigint), opened.isolation
 
 // Execute a batch inside the open transaction
 await client.txExecute('my_app', opened.tx_handle,
@@ -1206,7 +1207,7 @@ await client.txExecute('my_app', opened.tx_handle,
 // Commit: resolves only for a committed transaction; an aborted or
 // indeterminate one rejects with ShamirDbError (`error.transaction`).
 const info = await client.txCommit('my_app', opened.tx_handle);
-// info.status === 'committed', info.commit_version
+// info.status === 'committed', info.commit_version (bigint)
 
 // — or abort:
 // await client.txRollback('my_app', opened.tx_handle);

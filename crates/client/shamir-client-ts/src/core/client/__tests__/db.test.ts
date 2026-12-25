@@ -62,7 +62,7 @@ function fakeClient(captured: Captured[]) {
     },
     txBegin: async (): Promise<import('../client.js').TxOpened> => ({
       tx_handle: 0,
-      snapshot_version: 0,
+      snapshot_version: 0n,
       isolation: 'snapshot',
     }),
     txExecute: async (): Promise<BatchResponse> => okBatch,
@@ -462,7 +462,7 @@ describe('Db.tx() (unit)', () => {
       status: 'committed' as const,
       visibility: { state: 'visible' as const },
       materialized: true,
-      commit_version: 42,
+      commit_version: 42n,
     };
     return {
       execute: async (db: string, batch: object): Promise<BatchResponse> => {
@@ -479,7 +479,7 @@ describe('Db.tx() (unit)', () => {
         isolation?: string,
       ): Promise<import('../client.js').TxOpened> => {
         calls.push({ method: 'txBegin', args: [db, repo, isolation] });
-        return { tx_handle: 99, snapshot_version: 10, isolation: isolation ?? 'snapshot' };
+        return { tx_handle: 99, snapshot_version: 10n, isolation: isolation ?? 'snapshot' };
       },
       txExecute: async (
         db: string,
@@ -586,8 +586,8 @@ describe('Db.tx() (unit)', () => {
       tx_id: 17n,
       status: 'committed',
       visibility: { state: 'visible' },
-      snapshot_version: 10,
-      commit_version: 47,
+      snapshot_version: 10n,
+      commit_version: 47n,
       materialized,
       error: 'wal_durability',
     };

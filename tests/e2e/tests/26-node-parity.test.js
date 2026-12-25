@@ -83,6 +83,8 @@ module.exports = async function ({ test, assert, assertEq, assertDeepEq, assertT
     const receipt = await admin.txCommit(db, opened.tx_handle, { mode: 'strict' });
     assertEq(receipt.status, 'committed');
     assertEq(typeof receipt.tx_id, 'bigint');
+    assertEq(typeof opened.snapshot_version, 'bigint');
+    assertEq(typeof receipt.commit_version, 'bigint');
     const seen = await admin.waitForVisibility(db, 'main', receipt.commit_version, { mode: 'strict' });
     assertEq(seen.state, 'visible');
 
