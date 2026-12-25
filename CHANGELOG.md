@@ -16,6 +16,21 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Service installation
+- Breaking: `service install` refuses when the program, the configuration or a
+  folder above them can be changed by someone who is not an administrator. It
+  names each path and the reason. The configuration file must exist.
+- Breaking: the Windows service runs as `NT SERVICE\shamir-server`, not as
+  `LocalSystem`. `data_dir` (and `logging.file`, if set) must be absolute; other
+  folders the server writes to need a grant for that account. Reinstall an
+  existing service to move it.
+- Fixed: `--user` was silently ignored on macOS, BSD and Windows. It now takes
+  effect on macOS and FreeBSD and is refused where it cannot.
+- Fixed: paths with special characters are escaped in the unit, plist and rc
+  script.
+- Breaking: the Windows service no longer accepts `--bootstrap-password` on its
+  command line.
+
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
   or of an older format) came back empty after a restart, or with only the

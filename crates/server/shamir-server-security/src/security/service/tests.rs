@@ -7,6 +7,9 @@ use std::path::Path;
 
 use super::*;
 
+mod access_check_tests;
+mod unit_text_tests;
+
 #[test]
 fn systemd_unit_contains_execstart_and_sigterm() {
     let exe = Path::new("/usr/local/bin/shamir-server");
@@ -88,7 +91,7 @@ fn service_name_is_shamir_server() {
 fn launchd_plist_contains_label_and_paths() {
     let exe = Path::new("/opt/shamir/shamir-server");
     let config = Path::new("/etc/shamir/config.toml");
-    let plist = launchd_plist(exe, config);
+    let plist = launchd_plist(exe, config, None);
 
     assert!(plist.contains("<?xml version=\"1.0\""));
     assert!(plist.contains("<!DOCTYPE plist"));
@@ -108,7 +111,7 @@ fn launchd_plist_contains_label_and_paths() {
 fn rcd_script_contains_rcsubr_and_paths() {
     let exe = Path::new("/opt/shamir/shamir-server");
     let config = Path::new("/etc/shamir/config.toml");
-    let script = rcd_script(exe, config);
+    let script = rcd_script(exe, config, None);
 
     assert!(script.contains("#!/bin/sh"));
     assert!(script.contains("# PROVIDE: shamir_server"));
