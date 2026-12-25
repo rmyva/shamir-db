@@ -33,7 +33,11 @@ use crate::read::numeric_row::RowContract;
 use crate::table_manager::TableManager;
 
 /// Whether a row found by an index satisfies the whole condition.
-fn row_passes(filter: Option<&FilterNode>, bytes: &Bytes, ctx: &FilterContext<'_>) -> bool {
+pub(in crate::read) fn row_passes(
+    filter: Option<&FilterNode>,
+    bytes: &Bytes,
+    ctx: &FilterContext<'_>,
+) -> bool {
     let Some(filter) = filter else { return true };
     match shamir_types::record_view::RecordView::new(bytes) {
         Ok(view) => filter.matches(&view, ctx),
@@ -165,7 +169,7 @@ impl TableManager {
                                             Some((v, proj))
                                                 if mvcc
                                                     .live_version(id.as_bytes())
-                                                    .is_none_or(|hwm| hwm == v) =>
+                                                    .is_some_and(|hwm| hwm == v) =>
                                             {
                                                 // Posting is fresh — reconstruct the row.
                                                 let mut inner_map = new_map();
@@ -196,9 +200,21 @@ impl TableManager {
                                     // A `None` result means the record was deleted after the
                                     // posting was written — silently skip it (no phantom).
                                     if !fallback.is_empty() {
+                                        // A row may have several entries: take
+                                        // it once, and only if it still matches.
+                                        let mut taken: shamir_collections::TFxSet<RecordId> =
+                                            matched.iter().map(|(id, _)| *id).collect();
+                                        fallback.retain(|id| taken.insert(*id));
+                                        let filter = self
+                                            .compile_row_filter_opt(query.r#where.as_ref())
+                                            .await?;
                                         let recs = self.get_many(&fallback).await?;
                                         for (id, opt) in fallback.iter().zip(recs) {
-                                            if let Some(record) = opt {
+                                            if let Some(record) = opt.filter(|record| {
+                                                filter
+                                                    .as_ref()
+                                                    .is_none_or(|f| f.matches(record, ctx))
+                                            }) {
                                                 matched.push((*id, record));
                                             }
                                             // None → deleted record; skip to prevent phantom reads.

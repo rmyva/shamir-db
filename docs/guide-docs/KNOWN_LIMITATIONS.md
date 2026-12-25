@@ -77,6 +77,16 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   agree with each other or with one moment belong into a `snapshot` transaction.
   Sources: `crates/storage/shamir-tx/src/mvcc_store/write_receipt/cell_publish.rs`,
   `crates/storage/shamir-tx/src/gate/repo_tx_gate/core.rs`.
+- **`count(*)` over an indexed equality counts index entries.** With one `eq` or
+  `in` condition on a regular or unique index and nothing else, the rows are not
+  read. A count taken while rows change, or over an index that kept entries of
+  earlier values, can differ from the number of rows a `select` returns.
+  Recreating the index removes such entries. Source:
+  `crates/engine/shamir-engine-table/src/read/execution/dispatch.rs`.
+- **Search in a `pessimistic` transaction scans the table.** Vector, full-text
+  and functional conditions there do not use their index, and a vector search
+  holds shared locks on every row its other conditions admit (all rows when
+  there are none) until the transaction ends.
 - **Snapshot/Serializable table reads trade shortcuts for correctness.**
   Latest-state counter, secondary-index, MIN/MAX and sorted-order shortcuts
   are bypassed inside these transactions: reads scan the pinned MVCC snapshot

@@ -504,6 +504,23 @@ pub(in crate::read) fn contains_vector_similarity(
     }
 }
 
+/// Whether the condition holds a predicate an index2 backend answers.
+pub(in crate::read) fn needs_search_index(
+    filter: &shamir_engine_query::query::filter::Filter,
+) -> bool {
+    match filter {
+        shamir_engine_query::query::filter::Filter::VectorSimilarity { .. }
+        | shamir_engine_query::query::filter::Filter::Fts { .. }
+        | shamir_engine_query::query::filter::Filter::Computed { .. } => true,
+        shamir_engine_query::query::filter::Filter::And { filters }
+        | shamir_engine_query::query::filter::Filter::Or { filters } => {
+            filters.iter().any(needs_search_index)
+        }
+        shamir_engine_query::query::filter::Filter::Not { filter } => needs_search_index(filter),
+        _ => false,
+    }
+}
+
 /// Registered spelling of one field id (overlay ids through the snapshot).
 fn spelling(
     interner: &Interner,
