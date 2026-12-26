@@ -16,6 +16,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Fixed
+- Aborting (cancelling) a `CREATE FUNCTION`, `CREATE OR REPLACE` or function
+  rename caller mid-step no longer splits the operation (#2639): the per-name
+  DDL guards now move into the awaited catalogue-writer task, so the detached
+  writer finishes the catalogue writes, compensation, registry swap and
+  metadata moves as one unit while still holding the locks. Deterministic
+  facade tests abort the caller at each hook point (including a new rename
+  hook between the two catalogue writes), verify fail-closed reads in the
+  window plus catalogue/registry names, artifact identity and invocation
+  before and after a real restart.
+
 ### Server resource limits
 - Repository and process dictionary alerts now fire on the first evaluation
   showing at least 80% of either the name or byte quota. New repository gauges
