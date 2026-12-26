@@ -2,6 +2,7 @@ use crate::query::batch::authorized::table_unavailable;
 use crate::query::batch::executor_traits::BatchResolver;
 use crate::query::batch::{BatchError, BatchOp, QueryEntry};
 use crate::query::filter::FilterValue;
+use crate::query::filter::PatternBudget;
 use shamir_collections::{TFxSet, TMap};
 use shamir_query_types::batch::{
     data_reads_event, reads_event, BatchLimits, BatchTreeVisitor, LimitKind,
@@ -192,14 +193,19 @@ pub(in crate::query::batch) fn validate_abort_on_skip_scope(
 pub(in crate::query::batch) fn validate_executable_guards(
     queries: &TMap<OpSlot, QueryEntry>,
 ) -> Result<(), BatchError> {
+    let mut patterns = PatternBudget::default();
     for visit in BatchTreeVisitor::new(queries) {
         let alias = visit.op.0.to_string();
-        validate_entry_surfaces(visit.entry, &alias)?;
+        validate_entry_surfaces(visit.entry, &alias, &mut patterns)?;
     }
     Ok(())
 }
 
-fn validate_entry_surfaces(entry: &QueryEntry, alias: &str) -> Result<(), BatchError> {
+fn validate_entry_surfaces(
+    entry: &QueryEntry,
+    alias: &str,
+    budget: &mut PatternBudget,
+) -> Result<(), BatchError> {
     let mut filters: Vec<&Filter> = entry.when.iter().collect();
     let mut values: Vec<&FilterValue> = Vec::new();
     let mut expressions: Vec<&SelectExpr> = Vec::new();
@@ -235,10 +241,10 @@ fn validate_entry_surfaces(entry: &QueryEntry, alias: &str) -> Result<(), BatchE
         _ => {}
     }
     for filter in filters {
-        validate_filter_surface(alias, filter)?;
+        validate_filter_surface(alias, filter, budget)?;
     }
     for value in values {
-        validate_value_surface(alias, value)?;
+        validate_value_surface(alias, value, budget)?;
         map_row_form_result(alias, crate::query::filter::check_value_row_forms(value))?;
     }
     validate_row_forms(entry, alias)?;
@@ -246,7 +252,7 @@ fn validate_entry_surfaces(entry: &QueryEntry, alias: &str) -> Result<(), BatchE
     for expression in expressions {
         let depth = shamir_query_types::filter::check_select_expr_depth(expression);
         map_depth_result(alias, depth)?;
-        let patterns = crate::query::filter::check_select_expr_patterns(expression);
+        let patterns = crate::query::filter::check_select_expr_patterns(expression, budget);
         map_guard_result(alias, patterns)?;
     }
     refuse_event(entry, alias)
@@ -382,22 +388,33 @@ fn collect_read_surfaces<'a>(
     }
 }
 
-fn validate_filter_surface(alias: &str, filter: &Filter) -> Result<(), BatchError> {
+fn validate_filter_surface(
+    alias: &str,
+    filter: &Filter,
+    budget: &mut PatternBudget,
+) -> Result<(), BatchError> {
     map_depth_result(
         alias,
         shamir_query_types::filter::check_filter_depth(filter),
     )?;
-    map_guard_result(alias, crate::query::filter::check_filter_patterns(filter))
+    map_guard_result(
+        alias,
+        crate::query::filter::check_filter_patterns_within(filter, budget),
+    )
 }
 
-fn validate_value_surface(alias: &str, value: &FilterValue) -> Result<(), BatchError> {
+fn validate_value_surface(
+    alias: &str,
+    value: &FilterValue,
+    budget: &mut PatternBudget,
+) -> Result<(), BatchError> {
     map_depth_result(
         alias,
         shamir_query_types::filter::check_filter_value_depth(value),
     )?;
     map_guard_result(
         alias,
-        crate::query::filter::check_filter_value_patterns(value),
+        crate::query::filter::check_filter_value_patterns(value, budget),
     )
 }
 

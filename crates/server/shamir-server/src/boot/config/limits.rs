@@ -41,8 +41,8 @@ fn default_max_tx_bytes() -> usize {
 /// `crate::db_handler::config::CursorLimitsCap::DEFAULT` apply: 16 cursors
 /// per session, 60 s idle-timeout eviction. Each open cursor pins an MVCC
 /// snapshot (via `shamir_tx::SnapshotGuard`), so an unbounded per-session
-/// count or an unbounded idle window would let one client block GC
-/// indefinitely.
+/// count or lifetime would let one client block GC indefinitely. The idle
+/// timeout alone does not bound it: a client fetching slowly stays active.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CursorLimitsConfig {
@@ -55,6 +55,10 @@ pub struct CursorLimitsConfig {
     /// not a single round-trip. Default 60.
     #[serde(default = "default_cursor_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// Seconds a cursor may live in total, however often it is fetched.
+    /// Default 600.
+    #[serde(default = "default_cursor_max_lifetime_secs")]
+    pub max_lifetime_secs: u64,
     /// CR-A3: maximum `page_size` a `CreateCursor`/`FetchNext` request may
     /// request. `page_size == 0` is always rejected (it makes `has_more`
     /// compute `0 >= 0 → true` forever, looping the client indefinitely);
@@ -71,6 +75,7 @@ impl Default for CursorLimitsConfig {
         Self {
             max_cursors_per_session: default_max_cursors_per_session(),
             idle_timeout_secs: default_cursor_idle_timeout_secs(),
+            max_lifetime_secs: default_cursor_max_lifetime_secs(),
             max_cursor_page_size: default_max_cursor_page_size(),
         }
     }
@@ -82,6 +87,10 @@ fn default_max_cursors_per_session() -> usize {
 
 fn default_cursor_idle_timeout_secs() -> u64 {
     60
+}
+
+fn default_cursor_max_lifetime_secs() -> u64 {
+    600
 }
 
 fn default_max_cursor_page_size() -> u32 {

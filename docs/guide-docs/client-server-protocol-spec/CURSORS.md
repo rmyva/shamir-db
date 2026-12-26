@@ -65,7 +65,8 @@ client                                              server
 
 Idle-timeout eviction (implicit close with no client-initiated request) is enforced
 by a background reaper task (`crates/server/shamir-server/src/engine/cursor_registry`,
-`spawn_reaper_task`): a cursor idle longer than `security.cursors.idle_timeout_secs`
+`spawn_reaper_task`): a cursor older than `security.cursors.max_lifetime_secs` (default 600), or
+idle longer than `security.cursors.idle_timeout_secs`
 (default 60s) is evicted on the next sweep (default interval 5s), releasing its
 pinned MVCC snapshot. A `FetchNext` racing the reaper against a just-evicted cursor
 gets the wire-distinguishable `cursor_expired` (§6), not `cursor_not_found`.

@@ -701,6 +701,11 @@ impl Config {
                     .into(),
             ));
         }
+        if self.security.cursors.max_lifetime_secs == 0 {
+            return Err(ConfigError::Validation(
+                "security.cursors.max_lifetime_secs must be >= 1".into(),
+            ));
+        }
         if self.security.cursors.max_cursors_per_session == 0 {
             return Err(ConfigError::Validation(
                 "security.cursors.max_cursors_per_session must be >= 1 (zero would make every \

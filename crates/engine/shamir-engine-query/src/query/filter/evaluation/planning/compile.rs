@@ -5,6 +5,8 @@ use crate::query::filter::evaluation::filter_node::{CompactPath, CompareOp, Filt
 use crate::query::filter::evaluation::semantics::pattern_guard::{build_like_regex, build_regex};
 use crate::query::filter::evaluation::semantics::resolve::{filter_value_to_query, id_path_keys};
 use crate::query::filter::{Filter, FilterValue};
+use regex::Regex;
+use shamir_collections::TMap;
 use shamir_query_types::filter::ValueCompareOp;
 use shamir_query_types::read::{FieldTarget, IdPath, OutputSlot};
 use shamir_types::core::interner::Interner;
@@ -54,39 +56,63 @@ pub(crate) fn try_compile_filter_with_context(
 ) -> Result<FilterNode, String> {
     // Field paths are ID-native: compilation no longer consults the context
     // (no overlay, no interner). The signature is kept for call-site shape.
-    try_compile_filter_inner(filter)
+    try_compile_filter_inner(filter, &mut TMap::default())
 }
 
 pub fn try_compile_filter(filter: &Filter, _interner: &Interner) -> Result<FilterNode, String> {
     // Field paths are ID-native: the interner is no longer consulted during
     // compilation (kept in the signature for call-site compatibility).
-    try_compile_filter_inner(filter)
+    try_compile_filter_inner(filter, &mut TMap::default())
 }
 
-fn try_compile_filter_inner(filter: &Filter) -> Result<FilterNode, String> {
+/// Programs built so far for one filter: equal patterns share one.
+type Programs<'a> = TMap<(u8, &'a str), Regex>;
+
+fn try_compile_filter_inner<'a>(
+    filter: &'a Filter,
+    programs: &mut Programs<'a>,
+) -> Result<FilterNode, String> {
     match filter {
         Filter::And { filters } => Ok(FilterNode::And(
             filters
                 .iter()
-                .map(try_compile_filter_inner)
+                .map(|f| try_compile_filter_inner(f, programs))
                 .collect::<Result<Vec<_>, _>>()?,
         )),
         Filter::Or { filters } => Ok(FilterNode::Or(
             filters
                 .iter()
-                .map(try_compile_filter_inner)
+                .map(|f| try_compile_filter_inner(f, programs))
                 .collect::<Result<Vec<_>, _>>()?,
         )),
-        Filter::Not { filter } => Ok(FilterNode::Not(Box::new(try_compile_filter_inner(filter)?))),
+        Filter::Not { filter } => Ok(FilterNode::Not(Box::new(try_compile_filter_inner(
+            filter, programs,
+        )?))),
         Filter::Regex { field, pattern } => {
-            let regex = build_regex(pattern)?;
+            let regex = match programs.get(&(0, pattern.as_str())) {
+                Some(built) => built.clone(),
+                None => {
+                    let built = build_regex(pattern)?;
+                    programs.insert((0, pattern.as_str()), built.clone());
+                    built
+                }
+            };
             Ok(FilterNode::Regex {
                 field_path: compile_source_keys(field)?,
                 regex,
             })
         }
         Filter::Like { field, pattern } | Filter::ILike { field, pattern } => {
-            let regex = build_like_regex(pattern, matches!(filter, Filter::ILike { .. }))?;
+            let insensitive = matches!(filter, Filter::ILike { .. });
+            let key = (1 + u8::from(insensitive), pattern.as_str());
+            let regex = match programs.get(&key) {
+                Some(built) => built.clone(),
+                None => {
+                    let built = build_like_regex(pattern, insensitive)?;
+                    programs.insert(key, built.clone());
+                    built
+                }
+            };
             Ok(FilterNode::Like {
                 field_path: compile_source_keys(field)?,
                 regex,

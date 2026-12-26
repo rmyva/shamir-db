@@ -528,6 +528,7 @@ impl ServerLauncher {
         .with_cursor_limits(CursorLimitsCap {
             max_cursors_per_session: config.security.cursors.max_cursors_per_session,
             idle_timeout_secs: config.security.cursors.idle_timeout_secs,
+            max_lifetime_secs: config.security.cursors.max_lifetime_secs,
             max_cursor_page_size: config.security.cursors.max_cursor_page_size,
         })
         .with_byte_budget(byte_budget.clone())

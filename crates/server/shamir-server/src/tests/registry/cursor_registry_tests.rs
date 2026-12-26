@@ -547,3 +547,17 @@ async fn reaper_task_reaps_idle_cursor() {
     shutdown.cancel();
     let _ = reaper.handle.await;
 }
+
+/// A fetch renews the idle timer but not the total lifetime.
+#[tokio::test]
+async fn total_lifetime_ends_a_cursor_that_is_still_fetched() {
+    let reg = CursorRegistry::new();
+    let cursor = make_cursor(1).await.with_max_lifetime(Duration::ZERO);
+    reg.register(1, SID_A, cursor, 16).unwrap();
+    reg.get_owned(1, &SID_A).unwrap().bump_activity();
+
+    assert!(reg.get_owned_for_fetch(1, &SID_A).is_err());
+    let idle_ttl = Duration::from_secs(3600);
+    assert_eq!(reg.sweep_and_reap(Instant::now(), idle_ttl), 1);
+    assert!(reg.is_empty());
+}

@@ -113,6 +113,7 @@ async fn create_cursor_rejects_page_size_above_configured_max() {
         CursorLimitsCap {
             max_cursors_per_session: usize::MAX,
             idle_timeout_secs: u64::MAX,
+            max_lifetime_secs: u64::MAX,
             max_cursor_page_size: 10,
         },
     )
@@ -152,6 +153,7 @@ async fn fetch_next_rejects_page_size_above_configured_max() {
         CursorLimitsCap {
             max_cursors_per_session: usize::MAX,
             idle_timeout_secs: u64::MAX,
+            max_lifetime_secs: u64::MAX,
             max_cursor_page_size: 10,
         },
     )

@@ -30,7 +30,8 @@ pub use field_path_cache::{prescan_field_path_cache, FieldPathCache};
 pub use filter_node::{CompareOp, FilterNode};
 pub use index_range::predicate_to_index_range;
 pub use pattern_guard::{
-    check_filter_patterns, check_filter_value_patterns, check_select_expr_patterns,
+    check_filter_patterns, check_filter_patterns_within, check_filter_value_patterns,
+    check_select_expr_patterns, PatternBudget, MAX_FILTER_PATTERNS, MAX_FILTER_PATTERNS_BYTES,
     MAX_FILTER_PATTERN_LENGTH,
 };
 pub use query_ref_cache::{prescan_query_ref_cache, QueryRefCache};

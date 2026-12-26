@@ -194,6 +194,7 @@ async fn stream_cursor_idle_timeout_evicts_and_surfaces_cursor_expired() {
     let (handle, client, _temp) = boot(CursorLimitsConfig {
         max_cursors_per_session: 16,
         idle_timeout_secs: 1,
+        max_lifetime_secs: 600,
         max_cursor_page_size: 10_000,
     })
     .await;
@@ -262,6 +263,7 @@ async fn stream_cursor_per_session_cap_rejects_third_cursor_but_not_other_sessio
     let (handle, client, _temp) = boot(CursorLimitsConfig {
         max_cursors_per_session: 2,
         idle_timeout_secs: 60,
+        max_lifetime_secs: 600,
         max_cursor_page_size: 10_000,
     })
     .await;
@@ -361,6 +363,7 @@ async fn close_mid_stream_releases_the_cursor_slot() {
     let (handle, client, _temp) = boot(CursorLimitsConfig {
         max_cursors_per_session: 1,
         idle_timeout_secs: 60,
+        max_lifetime_secs: 600,
         max_cursor_page_size: 10_000,
     })
     .await;
@@ -413,6 +416,7 @@ async fn mid_pagination_error_best_effort_cancels_the_cursor() {
     let (handle, client, _temp) = boot(CursorLimitsConfig {
         max_cursors_per_session: 1,
         idle_timeout_secs: 60,
+        max_lifetime_secs: 600,
         max_cursor_page_size: 10_000,
     })
     .await;
