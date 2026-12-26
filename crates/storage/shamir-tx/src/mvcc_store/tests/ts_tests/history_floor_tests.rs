@@ -6,7 +6,7 @@ use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
 
 use crate::mvcc_store::{MvccStore, Retention};
-use crate::repo_tx_gate::RepoTxGate;
+use crate::repo_tx_gate::{RepoTxGate, SnapshotGuard};
 
 async fn write(mvcc: &MvccStore, value: &'static str) -> u64 {
     mvcc.set_versioned(
@@ -115,4 +115,183 @@ async fn age_counts_from_the_replacement() {
         "at the limit"
     );
     assert_eq!(mvcc.purge_below_ts(100_001).await.unwrap(), 1, "one above");
+}
+
+/// The value stored under the floor key `b"\x00F"`: what a restart would
+/// recover, before any in-memory clamp.
+async fn persisted_floor(history: &Arc<dyn Store>) -> Option<u64> {
+    let key: RecordKey = Bytes::from_static(&[0x00, b'F']).into();
+    let value = match history.get(key).await {
+        Ok(value) => value,
+        Err(DbError::NotFound(_)) => return None,
+        Err(error) => panic!("floor read failed: {error}"),
+    };
+    value.first_chunk::<8>().copied().map(u64::from_le_bytes)
+}
+
+/// Old code wrote the floor on every removal, so a current-only table paid
+/// an extra durable write per ordinary write. Now the first removal of a
+/// block reserves the whole block at once, and overwrites inside the
+/// block write nothing: the same `b"\x00F"` value stays on disk while the
+/// exact floor in memory advances.
+#[tokio::test]
+async fn current_only_reserves_the_floor_block_once() {
+    let history: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let (_, mvcc) = store_over(Arc::clone(&history), 0);
+    write(&mvcc, "v1").await;
+    assert!(
+        persisted_floor(&history).await.is_none(),
+        "no removal, no floor write"
+    );
+    write(&mvcc, "v2").await;
+    write(&mvcc, "v3").await;
+    // v1 is removed, replaced by v2: the first block is reserved.
+    assert_eq!(persisted_floor(&history).await, Some(1024));
+    assert_eq!(mvcc.history_floor().await.unwrap(), 2);
+    for value in ["v4", "v5", "v6", "v7", "v8"] {
+        write(&mvcc, value).await;
+    }
+    assert_eq!(mvcc.history_floor().await.unwrap(), 7);
+    assert_eq!(
+        persisted_floor(&history).await,
+        Some(1024),
+        "overwrites inside the block write nothing"
+    );
+
+    // The reservation survives a restart: what is gone stays refused, the
+    // newest version stays answerable.
+    let reopened = store_over(Arc::clone(&history), 0).1;
+    assert!(matches!(
+        reopened.pin_as_of(1).await,
+        Err(DbError::AsOfBelowHistoryFloor { .. })
+    ));
+    assert!(reopened.pin_as_of(8).await.is_ok(), "the current version");
+}
+
+/// The purge-through marker (#2628) is durable and monotone: a restart
+/// keeps it, and a lower or replayed purge cannot step it back.
+#[tokio::test]
+async fn purge_through_marker_is_monotone_across_a_restart() {
+    let history: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let (_, mvcc) = store_over(Arc::clone(&history), 0);
+    mvcc.record_purge_through(9).await.unwrap();
+
+    let reopened = store_over(Arc::clone(&history), 0).1;
+    assert_eq!(reopened.purge_through().await.unwrap(), 9);
+    reopened.record_purge_through(4).await.unwrap();
+    assert_eq!(
+        reopened.purge_through().await.unwrap(),
+        9,
+        "a lower marker does not step back"
+    );
+
+    let fresh = store_over(Arc::new(InMemoryStore::new()), 0).1;
+    assert_eq!(fresh.purge_through().await.unwrap(), 0, "never purged");
+}
+
+fn xorshift(seed: &mut u64) -> u64 {
+    let mut x = *seed;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *seed = x;
+    x
+}
+
+fn snapshot_at(model: &[Timeline], key: usize, at: u64) -> Option<Bytes> {
+    model[key]
+        .iter()
+        .rev()
+        .find(|(version, _)| *version <= at)
+        .and_then(|(_, value)| value.clone())
+}
+
+/// Deterministic random model (seeded xorshift, no wall clock): writes and
+/// deletes over a few keys while the test clock moves forward. The
+/// per-key [`Timeline`] snapshots are the oracle. The latest version is
+/// pinned and the guard is held through the next writes, then re-read
+/// against the oracle before it is replaced; sampled historical reads
+/// (newest first, so acceptance then refusal both occur) must either
+/// match the oracle exactly or be refused below the floor by type. Both
+/// paths must actually occur, or the model proves nothing.
+type Timeline = Vec<(u64, Option<Bytes>)>;
+
+#[tokio::test]
+async fn a_deterministic_write_and_delete_model_matches_the_reads() {
+    const KEYS: [&str; 3] = ["m0", "m1", "m2"];
+    let key_bytes: Vec<Bytes> = KEYS
+        .iter()
+        .map(|key| Bytes::from_static(key.as_bytes()))
+        .collect();
+    let (_, mvcc) = store_over(Arc::new(InMemoryStore::new()), 0);
+    let mut model: Vec<Timeline> = vec![Vec::new(); KEYS.len()];
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut held: Option<(u64, SnapshotGuard)> = None;
+    let (mut accepted, mut refused) = (0u32, 0u32);
+
+    for step in 1..=240u64 {
+        mvcc.set_test_now(step * 1000);
+        let random = xorshift(&mut seed);
+        let key = (random % KEYS.len() as u64) as usize;
+        let deleted = (random >> 8).is_multiple_of(4);
+        let record = RecordKey::from_slice(KEYS[key].as_bytes());
+        let value = Bytes::from(format!("v{step}"));
+        let version = if deleted {
+            mvcc.delete_versioned(record).await.unwrap()
+        } else {
+            mvcc.set_versioned(record, value.clone()).await.unwrap()
+        };
+        model[key].push((version, (!deleted).then_some(value)));
+
+        if step.is_multiple_of(24) {
+            // The held pin survived the writes since it was taken: its
+            // version still reads exactly what the oracle says.
+            if let Some((at, _)) = &held {
+                let expected: Vec<Option<Bytes>> = (0..KEYS.len())
+                    .map(|k| snapshot_at(&model, k, *at))
+                    .collect();
+                assert_eq!(
+                    mvcc.get_at_many(&key_bytes, *at).await.unwrap(),
+                    expected,
+                    "re-read of the held pin {at} at step {step}"
+                );
+            }
+            // Pin the latest and hold the guard through the next writes.
+            let pin = mvcc.pin_as_of(version).await.unwrap();
+            let expected: Vec<Option<Bytes>> = (0..KEYS.len())
+                .map(|k| snapshot_at(&model, k, version))
+                .collect();
+            assert_eq!(
+                mvcc.get_at_many(&key_bytes, version).await.unwrap(),
+                expected,
+                "pin of the latest at step {step}"
+            );
+            held = Some((version, pin));
+            // Sampled historical pins, newest first: the first samples are
+            // accepted, later ones fall below the floor and are refused.
+            for sample in (1..=version).rev().step_by(17) {
+                match mvcc.pin_as_of(sample).await {
+                    Ok(_pin) => {
+                        let expected: Vec<Option<Bytes>> = (0..KEYS.len())
+                            .map(|k| snapshot_at(&model, k, sample))
+                            .collect();
+                        assert_eq!(
+                            mvcc.get_at_many(&key_bytes, sample).await.unwrap(),
+                            expected,
+                            "accepted pin of {sample} at step {step}"
+                        );
+                        accepted += 1;
+                    }
+                    Err(DbError::AsOfBelowHistoryFloor { requested, floor }) => {
+                        assert_eq!(requested, sample);
+                        assert!(sample < floor, "refusal below the floor");
+                        refused += 1;
+                    }
+                    Err(error) => panic!("unexpected error: {error}"),
+                }
+            }
+        }
+    }
+    assert!(accepted > 0, "the model must accept some historical pins");
+    assert!(refused > 0, "the model must refuse some historical pins");
 }

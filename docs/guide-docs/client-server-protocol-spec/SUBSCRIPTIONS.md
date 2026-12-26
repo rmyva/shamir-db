@@ -79,6 +79,15 @@ from an earlier one reaches changes of the earlier table:
   incarnations were recorded hold. Resynchronize with `initial: true` and no
   `from_version`, or resume from a version after that change.
 
+The journal also keeps rows a `PurgeHistory` has already erased from the
+table's history. A subscriber without full rights resuming from before a
+table's purge cutoff does not receive those events: the server sends one
+terminal `Gap` frame naming the cutoff version and no event of the purged
+versions, whatever age the purge ran with and however long ago. A superuser
+keeps the full journal view. The cutoff is durable; it survives a restart.
+If the purge could not first drain the journal tail into history, it fails
+with an error and records no reply that understates what is still retained.
+
 ### 1.1. Volatility contract (normative)
 
 Subscriptions are **volatile by design**. They are an application-reactivity primitive,

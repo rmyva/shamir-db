@@ -160,8 +160,19 @@ pub struct MvccStore {
     pub(crate) superseded: SccHashMap<RecordKey, u64, THasher>,
     /// Taken only to count down a commit time several rows share.
     pub(crate) shared_time_lock: tokio::sync::Mutex<()>,
-    /// The floor of the history, see `history_floor.rs`.
+    /// The exact floor of the history, see `history_floor.rs`.
     pub(crate) history_floor: AtomicU64,
+    /// The floor value known to be on disk: a block ceiling for a
+    /// current-only table, the exact floor otherwise. Raised only after
+    /// the `transact` that stored it succeeded.
+    pub(crate) history_floor_ceiling: AtomicU64,
+    /// The durable purge-through marker (#2628), read once from the log;
+    /// delivered events read this cache, never a disk get.
+    pub(crate) purge_through_cache: tokio::sync::OnceCell<AtomicU64>,
+    /// Held only across the rare `transact` that persists a new floor
+    /// ceiling (sanctioned: never a per-record hot path; the crossing is
+    /// at most once per `FLOOR_BLOCK` versions).
+    pub(crate) history_floor_lock: tokio::sync::Mutex<()>,
     /// Whether the stored floor has been loaded.
     pub(crate) history_floor_loaded: AtomicBool,
 }
@@ -189,6 +200,9 @@ impl MvccStore {
             superseded: SccHashMap::with_hasher(THasher::default()),
             shared_time_lock: tokio::sync::Mutex::new(()),
             history_floor: AtomicU64::new(0),
+            history_floor_ceiling: AtomicU64::new(0),
+            purge_through_cache: tokio::sync::OnceCell::new(),
+            history_floor_lock: tokio::sync::Mutex::new(()),
             history_floor_loaded: AtomicBool::new(false),
         }
     }

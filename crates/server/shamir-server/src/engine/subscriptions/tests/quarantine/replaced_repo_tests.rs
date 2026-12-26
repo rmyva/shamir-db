@@ -15,7 +15,9 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::subscribe::SourceBuilder;
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::ddl;
 use shamir_query_builder::Query;
+use shamir_query_types::admin::PurgeScope;
 use shamir_query_types::batch::{BatchLimits, ExecPolicy, SubBatchOp};
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
 use shamir_query_types::subscribe::source::SubscriptionSource;
@@ -26,6 +28,7 @@ use shamir_query_types::subscription_wire::{
 use shamir_query_types::wire::WireFaultCode;
 use shamir_query_types::write::DVal;
 use shamir_query_types::TableRef;
+use shamir_types::types::record_id::RecordId;
 use tokio::sync::mpsc;
 
 use super::super::super::bridge::{
@@ -369,6 +372,16 @@ async fn parked_resume(
     actor: Actor,
     sources: Vec<SubscriptionSource>,
 ) -> (mpsc::Receiver<SubscriptionPush>, Arc<RequestActivationGate>) {
+    parked_resume_from(db, actor, sources, 1).await
+}
+
+/// [`parked_resume`] with an explicit `from_version`.
+async fn parked_resume_from(
+    db: &Arc<ShamirDb>,
+    actor: Actor,
+    sources: Vec<SubscriptionSource>,
+    from_version: u64,
+) -> (mpsc::Receiver<SubscriptionPush>, Arc<RequestActivationGate>) {
     let registry = Arc::new(SubscriptionRegistry::new());
     registry.try_reserve().unwrap();
     let ready = registry.reserve_pending_ready(11).expect("reserved");
@@ -383,7 +396,7 @@ async fn parked_resume(
             deliver: DeliverMode::Records,
             actor,
             push: Arc::new(Frames(sender)),
-            from_version: Some(1),
+            from_version: Some(from_version),
             initial: false,
             policy: ExecPolicy::EMBEDDED,
             registry,
@@ -416,6 +429,85 @@ async fn a_reader_is_given_the_changes_of_the_table_under_the_name() {
     gate.release(true);
 
     assert_eq!(user_id(&next(&mut frames).await), "first");
+}
+
+// A purged deleted row is no event for a restricted reader: one gap AT the
+// purge watermark (not a fail-closed guess), then Closed. Without the marker
+// the journal replay would hand the reader the body of the erased row. A
+// resume after the watermark is unaffected, and an unrestricted (System)
+// subscriber still receives the row's own journal event.
+#[tokio::test]
+async fn a_purged_deleted_row_is_a_gap_not_an_event_for_a_reader() {
+    let db = bridge_database().await;
+    let id = write_user(&db, "marked").await;
+    let table = db
+        .get_db("app")
+        .expect("database")
+        .get_repo("main")
+        .expect("repo")
+        .get_table("users")
+        .await
+        .expect("table");
+    assert!(table
+        .delete(RecordId::try_from_bytes(&id).expect("record id"))
+        .await
+        .expect("delete"));
+
+    let mut b = Batch::new();
+    b.id(3);
+    b.purge_history(
+        "ph",
+        ddl::purge_history("users", PurgeScope::OlderThanAge { age_secs: 0 })
+            .hmac("dummy")
+            .build()
+            .expect("build PurgeHistory"),
+    );
+    db.execute_as(Actor::System, "app", &b.build())
+        .await
+        .expect("purge");
+    let cutoff = db
+        .get_db("app")
+        .expect("database")
+        .get_repo("main")
+        .expect("repo")
+        .current_commit_version()
+        .await
+        .expect("commit version");
+    write_user(&db, "newer").await;
+
+    let sources = vec![SourceBuilder::table("users").build()];
+    let (mut frames, gate) = parked_resume(&db, reader(), sources).await;
+    gate.release(true);
+    let gap = next(&mut frames).await;
+    assert_eq!(gap.kind, PushKind::Gap);
+    assert!(gap.data.is_none());
+    // The gap sits exactly at the purge watermark, not at a guessed version.
+    assert_eq!(gap.gap_at, Some(cutoff));
+    // The stream then ends: Closed, or the sender closes — no event leaks.
+    let tail = tokio::time::timeout(WAIT, frames.recv())
+        .await
+        .expect("no hang");
+    assert!(
+        tail.as_ref().is_none_or(|p| p.kind == PushKind::Closed),
+        "expected Closed or a closed channel after the gap, got {tail:?}"
+    );
+
+    // A resume after the watermark never meets the purged versions.
+    let sources = vec![SourceBuilder::table("users").build()];
+    let (mut frames, gate) = parked_resume_from(
+        &db,
+        reader(),
+        sources,
+        gap.gap_at.expect("gap position") + 1,
+    )
+    .await;
+    gate.release(true);
+    assert_eq!(user_id(&next(&mut frames).await), "newer");
+
+    let sources = vec![SourceBuilder::table("users").build()];
+    let (mut frames, gate) = parked_resume(&db, Actor::System, sources).await;
+    gate.release(true);
+    assert_eq!(user_id(&next(&mut frames).await), "marked");
 }
 
 // A dropped table has no record, and an absent one reads as open: without the

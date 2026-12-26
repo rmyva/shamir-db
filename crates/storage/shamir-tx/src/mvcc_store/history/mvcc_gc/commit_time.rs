@@ -7,7 +7,6 @@ use shamir_storage::error::DbResult;
 use shamir_storage::types::{KvOp, RecordKey};
 
 use super::super::super::{ts_key, MvccStore};
-use super::history_floor::floor_op;
 use crate::version_codec::decode_version_key;
 
 /// The stored value of a commit time: the millis (u64 LE), followed for a
@@ -57,14 +56,17 @@ impl MvccStore {
     /// overlay; each commit time goes with its last row, in the same
     /// `transact`.
     ///
-    /// cancel-safe: yes — the one `transact` is the only durable step.
+    /// cancel-safe: yes — every durable step is one atomic `transact`: the
+    /// floor value first (its own), then the removals with the commit
+    /// times. A cancelled call leaves either both steps, only the floor
+    /// (which only ever over-refuses), or neither.
     pub(super) async fn remove_versions(&self, mut doomed: Vec<Doomed>) -> DbResult<usize> {
         if doomed.is_empty() {
             return Ok(0);
         }
-        // Raised before the removal is visible, stored together with it.
+        // Raised — and its value persisted — before the removal is visible.
         let replaced = doomed.iter().map(|d| d.replaced_by).max().unwrap_or(0);
-        let floor = self.raise_history_floor(replaced).await?;
+        self.raise_history_floor(replaced).await?;
         // A read pinned meanwhile keeps what it needs.
         let pinned = self.gate.scan_floor();
         doomed.retain(|d| d.replaced_by <= pinned);
@@ -145,13 +147,7 @@ impl MvccStore {
                 }
             }
         }
-        if let Some(floor) = floor {
-            ops.push(floor_op(floor));
-        }
         self.history.transact(ops).await?;
-        if let Some(floor) = floor {
-            self.settle_history_floor(floor).await?;
-        }
 
         for (ts, version) in gone_times {
             self.ts_index_remove(ts, version);

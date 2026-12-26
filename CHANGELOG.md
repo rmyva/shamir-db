@@ -16,6 +16,35 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Temporal reads answer whole or refuse
+- A historical read keeps its chosen version from the moment it is resolved
+  until the read ends: the version is pinned, so a version removed by
+  retention in between cannot be mistaken for "the row did not exist yet" —
+  the indexed keyset seek included. Below the kept history it is refused,
+  never silently incomplete.
+- A table that keeps only the current version records its history floor in
+  blocks of 1024 versions, and writes nothing extra while the floor advances
+  inside one block. After a restart the stored floor is a block ceiling: it
+  can stand above the exact floor, and a historical read of additional
+  versions inside that block is then conservatively refused instead of
+  answered incompletely.
+
+### #2613, #2628
+- Fixed: the `history()` documentation claimed deleted rows appear with
+  their past versions. `history()` covers live rows only; a deleted row's
+  past versions are visible only through `AsOf` reads.
+- Fixed: `asOfTimestamp` resolves to the newest version stamped not after
+  the given time, so with a server clock set back (NTP correction) changes
+  written in between, with later timestamps, can appear in the answer.
+  Documented in the OQL guide; prefer `asOfVersion`.
+- Fixed: `PurgeHistory` reported `purged: N` even when the log transfer of
+  the purge had failed, so the operator believed erased data was done.
+  It now returns an error when the transfer fails, and the purged version
+  is remembered as a durable per-table watermark so an ordinary
+  subscriber with `from_version` receives a gap marker instead of events
+  for rows that were deleted and purged (debug-level logs for subscribe
+  and unsubscribe).
+
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
   version fewer than asked for was kept. They count old versions only.

@@ -182,23 +182,36 @@ impl ShamirAdminExecutor {
         // reclaim, or mis-resolve the ts cutoff against) the undrained tail.
         // `drain_all` is the authoritative warm-drain (= generalized recovery)
         // and is idempotent / cheap when already caught up.
-        if let Some(repo) = self
+        let repo = self
             .shamir
             .get_db(&self.db_name)
             .and_then(|db| db.get_repo(&op.repo))
+            .ok_or_else(|| err("repository unavailable during purge".to_string()))?;
+        // #2613: a purge whose log transfer fails must not report success —
+        // the undrained tail would survive the purge. Fail closed.
+        if repo
+            .drainer()
+            .drain_all_detached(repo.core().clone(), None)
+            .await
+            .is_err()
         {
-            if let Err(e) = repo
-                .drainer()
-                .drain_all_detached(repo.core().clone(), None)
-                .await
-            {
-                log::warn!(
-                    "handle_purge_history: drain_all {}/{}: {e}",
-                    op.repo,
-                    op.purge_history
-                );
-            }
+            return Err(err(
+                "purge refused: journal tail drain failed, history is incomplete".to_string(),
+            ));
         }
+        // #2628: record the journal's commit-version high water as the
+        // table's purge-through marker BEFORE any version is removed, so a
+        // subscriber without full rights replaying at or below it is sent a
+        // gap instead of the purged rows' journal events. A purge that then
+        // fails leaves the marker conservative (a wider gap), never a leak;
+        // a marker that cannot be written fails the purge.
+        let high_water = repo
+            .current_commit_version()
+            .await
+            .map_err(|_| err("purge refused: commit high water unavailable".to_string()))?;
+        mvcc.record_purge_through(high_water)
+            .await
+            .map_err(|_| err("purge refused: purge marker could not be recorded".to_string()))?;
 
         // Resolve the cutoff from the scope. OlderThan is an
         // absolute epoch-millis; OlderThanAge is subtracted

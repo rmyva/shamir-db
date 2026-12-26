@@ -261,6 +261,16 @@ Compose the primitives:
    (`durability.changelog_retention_max_age_secs`,
    `durability.changelog_retention_max_bytes`). Until then a superuser can
    read the old values with `changes_since` and a new replica receives them.
+   An ordinary reader cannot: each `PurgeHistory` records the journal
+   version it covers as a durable per-table cutoff, and a subscriber
+   without full rights resuming from before that cutoff receives one
+   terminal `Gap` frame instead of the purged rows' events — even when the
+   purge ran with a nonzero age and even after a server restart. The
+   cutoff is written before any version is removed, so a purge that fails
+   part-way never widens what a reader can see. A superuser's journal view
+   is not restricted. `PurgeHistory` refuses with an error when the journal
+   tail cannot first be drained into history, so it never reports success
+   over an incomplete transfer.
    Three things delay the age limit: a replica that is pulling and has not
    read the versions yet, a journal hold of a replica's first load, and a
    repository that has had no write since the server started (its cut begins

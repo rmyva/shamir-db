@@ -616,7 +616,9 @@ impl TableManager {
 
     /// T4-history: the per-record version timeline.
     ///
-    /// Semantics: "the history of the records that currently match".
+    /// Semantics: "the history of the LIVE rows that currently match".
+    /// A deleted record contributes NO rows — its past versions are
+    /// visible only through `AsOf` reads.
     /// The matched record ids are resolved with the EXISTING
     /// current-state filter path (a streaming scan + the compiled
     /// `where` callback — the same machinery `read_collecting` uses,
@@ -651,13 +653,10 @@ impl TableManager {
         // ── 1. Resolve matched record ids (reuse the current-state
         //     filter path). We stream every record, apply the compiled
         //     `where` callback, and keep only the RecordIds of the
-        //     records that match RIGHT NOW. The current InnerValue is
-        //     kept too — `history_of` already returns the current
-        //     value, but having it lets us skip ids whose main value
-        //     vanished between the match and the history call (a
-        //     deleted record contributes only historical rows, which
-        //     is the documented semantics; we still ask history_of
-        //     for them).
+        //     records that match RIGHT NOW. Deleted records are not
+        //     matched by this scan, so `history()` covers live rows
+        //     only; a deleted record's past versions are visible only
+        //     through `AsOf` reads.
         let filter_cb: Option<FilterNode> =
             self.compile_row_filter_opt(query.r#where.as_ref()).await?;
 
