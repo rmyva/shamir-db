@@ -133,7 +133,10 @@ export class FakeSession implements WebTransportLike {
 }
 
 /** A constructor for `webTransport.implementation` and the sessions it made. */
-export function fakeTransport(config: FakeConfig = {}) {
+export function fakeTransport(config: FakeConfig = {}): {
+  Transport: new (url: string, init?: WebTransportInit) => FakeSession;
+  sessions: FakeSession[];
+} {
   const sessions: FakeSession[] = [];
   class Transport extends FakeSession {
     constructor(url: string, init?: WebTransportInit) {
