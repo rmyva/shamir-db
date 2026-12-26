@@ -222,6 +222,12 @@ jobs:
           python3 -I -m unittest discover -s scripts/bench -p 'test_bench_ab.py'
       - name: Run fixture collector tests
         run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
+      # The provenance tests run the shipped loader under Node in a sandbox;
+      # install Node explicitly instead of relying on the preinstalled runner
+      # version (same pinned action the ts/node jobs use; no new dependency).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: '22'
       - name: Run client package provenance tests
         run: python3 -I -m unittest discover -s packaging/clients -p 'test_*.py'
       - name: layout check
@@ -321,8 +327,14 @@ jobs:
           python3 -I -m unittest discover -s scripts/bench -p 'test_bench_ab.py'
       - name: Run fixture collector tests
         run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
+      # The provenance tests run the shipped loader under Node in a sandbox;
+      # install Node explicitly instead of relying on the preinstalled runner
+      # version (same pinned action the ts/node jobs use; no new dependency).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: '22'
       - name: Run client package provenance tests
-        run: python3 -I -m unittest discover -s packaging/clients -p test_client_packages.py
+        run: python3 -I -m unittest discover -s packaging/clients -p 'test_*.py'
       # FULL-tier layout check (same as the fast tier's; together the two
       # cover every PR and every master push).
       - name: layout check

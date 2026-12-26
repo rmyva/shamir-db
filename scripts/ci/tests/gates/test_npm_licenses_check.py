@@ -762,6 +762,25 @@ class AuditSelfCheckTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("unexpected", err)
 
+    def test_critical_severity_is_treated_as_the_fixture_advisory(self):
+        # The gate accepts high and critical alike; the boundary's upper
+        # tier must also read as a detection.
+        document = {"vulnerabilities": {kvc.FIXTURE_PACKAGE:
+                                        {"severity": "critical"}}}
+        code, out, _ = self.run_check(1, json.dumps(document))
+        self.assertEqual(code, 0)
+        self.assertIn("PASSED", out)
+        self.assertIn("advisory", out)
+
+    def test_moderate_severity_is_not_treated_as_the_fixture_advisory(self):
+        # Immediately below the high threshold: moderate must not pass,
+        # mirroring the low case on the other side of the boundary.
+        document = {"vulnerabilities": {kvc.FIXTURE_PACKAGE:
+                                        {"severity": "moderate"}}}
+        code, _, err = self.run_check(1, json.dumps(document))
+        self.assertEqual(code, 1)
+        self.assertIn("unexpected", err)
+
     def test_sub_high_severity_is_not_treated_as_the_fixture_advisory(self):
         document = {"vulnerabilities": {kvc.FIXTURE_PACKAGE:
                                         {"severity": "low"}}}
