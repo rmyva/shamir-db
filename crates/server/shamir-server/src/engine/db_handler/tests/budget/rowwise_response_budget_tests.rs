@@ -154,6 +154,14 @@ fn alice_session() -> Session {
     )
 }
 
+/// Alice fixture with a distinct session id: concurrent requests sharing
+/// one zeroed id would land on one reply-budget share (#2617).
+fn alice_session_with_id(id: u8) -> Session {
+    let mut session = alice_session();
+    session.session_id = [id; 32];
+    session
+}
+
 /// `app.main.items` holding ONE row whose 256-byte `pad` value cannot fit
 /// any tiny result cap, served by a handler whose OPERATOR cap
 /// (`query_limits.max_result_size_bytes`) is `result_cap` bytes; every other
@@ -234,6 +242,7 @@ async fn dispatch(handler: &ShamirDbHandler, mut batch: BatchRequest) -> DbRespo
 /// to the simulated writer instead of dropping it at scope exit.
 async fn dispatch_with_guard(
     handler: &ShamirDbHandler,
+    session: Session,
     mut batch: BatchRequest,
 ) -> (DbResponse, Vec<u8>, crate::byte_budget::ByteBudgetGuard) {
     declare_live_scopes(handler.db(), "app", &mut batch).await;
@@ -243,7 +252,6 @@ async fn dispatch_with_guard(
         batch,
     };
     let req_bytes = wire_encode(&req).expect("encode request");
-    let session = alice_session();
     let conn = ConnectionServices::without_push(0);
     run_with_guard_slot(async {
         let reply = handler
@@ -284,7 +292,7 @@ async fn concurrent_fixed_refusals_block_on_writer_reservations() {
     let probe_handler = seeded_handler(4096)
         .await
         .with_byte_budget(ByteBudget::new(Some(1 << 20)));
-    let (_, _, probe_guard) = dispatch_with_guard(&probe_handler, refusal()).await;
+    let (_, _, probe_guard) = dispatch_with_guard(&probe_handler, alice_session(), refusal()).await;
     let charge = probe_guard.bytes_reserved();
     drop(probe_guard);
     assert!(charge >= 2, "a numeric refusal charges at least two bytes");
@@ -305,7 +313,8 @@ async fn concurrent_fixed_refusals_block_on_writer_reservations() {
         assert!(guard.bytes_reserved() <= REFUSAL_ALLOWANCE);
     };
 
-    let (first, first_wire, first_guard) = dispatch_with_guard(&handler, refusal()).await;
+    let (first, first_wire, first_guard) =
+        dispatch_with_guard(&handler, alice_session_with_id(0xA1), refusal()).await;
     assert_refusal(&first, &first_wire, &first_guard);
     let first_charge = first_guard.bytes_reserved();
     assert_eq!(budget.used(), first_charge);
@@ -316,7 +325,8 @@ async fn concurrent_fixed_refusals_block_on_writer_reservations() {
     let second_handler = handler.clone();
     let second = AbortOnDropHandle::new(tokio::spawn(async move {
         let _ = second_started_tx.send(());
-        let result = dispatch_with_guard(&second_handler, refusal()).await;
+        let result =
+            dispatch_with_guard(&second_handler, alice_session_with_id(0xB2), refusal()).await;
         let _ = second_done_tx.send(());
         result
     }));
@@ -346,7 +356,8 @@ async fn concurrent_fixed_refusals_block_on_writer_reservations() {
     let third_handler = handler.clone();
     let third = AbortOnDropHandle::new(tokio::spawn(async move {
         let _ = third_started_tx.send(());
-        let result = dispatch_with_guard(&third_handler, refusal()).await;
+        let result =
+            dispatch_with_guard(&third_handler, alice_session_with_id(0xC3), refusal()).await;
         let _ = third_done_tx.send(());
         result
     }));

@@ -199,6 +199,42 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   history exists, recreation now gets a fresh store identity; the old
   physical history remains retained but is not reattached.
 
+### Memory budgets are shared, not first-come
+- Fixed: one account with 16 signed-in connections could hold the whole
+  256 MiB request-body budget, so large requests of other accounts were
+  refused. Charged request bodies now also count against the account's share
+  of the budget (1/16 of the cap): one account can no longer take the whole
+  ingress budget, and HTTPS REST requests are charged before their body is
+  read, the same as the stream transports.
+- Fixed: one session that stopped reading its replies could hold the whole
+  reply byte budget, so other sessions waited behind it. A session now gets a
+  bounded share of the reply budget (half of the cap) and a second session
+  still gets its reply in time. This is a per-session share, not a per-user
+  quota: one account spread over many sessions still holds a proportional
+  part of the budget.
+- Breaking: a configured `security.query_limits.max_inflight_response_bytes`
+  smaller than twice `max_result_size_bytes` is refused at boot with a
+  validation error. The old rule (at least one max-size response) let the
+  first session's reply occupy the whole budget for its lifetime; the new
+  rule keeps the other half available to competing sessions. Shipped
+  profiles (at least 4×) are unaffected, and an explicit `null` (unbounded)
+  stays accepted.
+- Fixed: a parked point read (`GetRecord`) and a cursor page fetch waited
+  without a deadline, so a stuck reader could hold them indefinitely. Both now
+  give up after a bounded wait instead of blocking the connection.
+- Fixed: when a finalized reply (a subscription acknowledgement in
+  particular) encoded larger than its upfront estimate, the difference was
+  added to the reply budget unconditionally — past the cap and past the
+  session's share. It is now charged only when both have room; a reply that
+  cannot fit is refused `server_busy`, removes this request's subscription
+  reservations (no grant is emitted for a subscription that no longer
+  exists), and stashes nothing. A batch with writes keeps its full
+  reservation from the start, so a committed write is never refused here.
+- Fixed: `$cond` filters in aggregate inputs, grouped projections and HAVING
+  could compile repeatedly. They now compile once per query. Converting
+  grouped results to numeric output slots no longer recompiles projection
+  filters.
+
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
   version fewer than asked for was kept. They count old versions only.
@@ -630,7 +666,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   repository before it answered. They are now stored once per background pass.
 - Fixed: a batch reserved its whole `max_result_size` out of the shared byte
   budget before it ran, so a few dozen batches shut out all others. A batch that
-  only reads, or only writes, now starts small and grows with its result. A read
+  only reads now starts small and grows with its result; a batch with any write
+  — including one nested in `for_each` — keeps its full reservation from the
+  start, so a committed write is never failed for the budget. A read
   whose result does not fit in the budget is answered `server_busy` at once.
 - Fixed: every idle repository woke 20 times a second; it now backs off to once
   in 10 seconds.

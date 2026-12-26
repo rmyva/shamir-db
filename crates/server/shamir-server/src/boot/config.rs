@@ -641,15 +641,18 @@ impl Config {
         validate_query_limit!(max_page_size, max_page_size, 1);
         validate_query_limit!(max_offset, max_offset, 0);
 
-        // RI-15: the global in-flight response-byte budget, if set, must be
-        // able to admit at least one max-size batch response — otherwise
-        // every batch that legitimately fills `max_result_size_bytes` would
-        // be permanently rejected by the budget gate.
+        // RI-15: the global in-flight response-byte budget, if set, must
+        // leave room for TWO max-size batch responses (#2617): one
+        // session's reply may legally hold a full `max_result_size_bytes`
+        // (its half of the budget), and the other half must still admit a
+        // competing request's reservation — otherwise the first reply
+        // starves everyone else for the budget's whole lifetime.
+        // The division form avoids overflow at huge byte values.
         if let Some(max_inflight) = self.security.query_limits.max_inflight_response_bytes {
             let max_result = self.security.query_limits.max_result_size_bytes;
-            if max_inflight < max_result {
+            if max_inflight / 2 < max_result {
                 return Err(ConfigError::Validation(format!(
-                    "security.query_limits.max_inflight_response_bytes ({max_inflight}) must be >= max_result_size_bytes ({max_result}) — otherwise no single max-size batch could ever be admitted"
+                    "security.query_limits.max_inflight_response_bytes ({max_inflight}) must be at least twice max_result_size_bytes ({max_result}) — one session's reply may hold a full max-size response, and the other half of the budget must still admit a competing request"
                 )));
             }
         }

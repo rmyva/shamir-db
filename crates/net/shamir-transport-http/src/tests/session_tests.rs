@@ -50,6 +50,9 @@ struct RestTestVerifier {
     clock: Arc<AtomicU64>,
     /// Signalled after each admission.
     admitted: Arc<Notify>,
+    /// Declared body lengths at or above this are refused by the ingress
+    /// charge (`admit_body` answers `None` → 503 before the body is read).
+    refuse_body_from: Option<usize>,
 }
 
 /// An admitted request: the family slot and the claimed nonce.
@@ -90,6 +93,14 @@ impl RestSessionVerifier for RestTestVerifier {
             permit,
             claim,
         }))
+    }
+
+    fn admit_body(&self, _handle: &SessionHandle, body_len: usize) -> Option<RestHeld> {
+        if self.refuse_body_from.is_some_and(|from| body_len >= from) {
+            None
+        } else {
+            Some(Box::new(()))
+        }
     }
 }
 
@@ -183,6 +194,17 @@ struct RestEnv {
 impl RestEnv {
     /// Boot a server over real stores for `audience`/`authority`.
     async fn start(audience: &str, authority: &str, limits: RestLimits) -> Self {
+        Self::start_refusing_bodies_from(audience, authority, limits, None).await
+    }
+
+    /// Same, with the verifier's ingress charge refusing declared bodies at
+    /// or above `refuse_body_from` bytes (503 before the body is read).
+    async fn start_refusing_bodies_from(
+        audience: &str,
+        authority: &str,
+        limits: RestLimits,
+        refuse_body_from: Option<usize>,
+    ) -> Self {
         let signer = HolderSigner::Ed25519(Ed25519Keypair::from_seed(&[0x41; 32]));
         let families = Arc::new(SessionFamilyStore::new());
         let nonces = Arc::new(RestNonceStore::new());
@@ -198,6 +220,7 @@ impl RestEnv {
             expected_audience: config.audience().to_owned(),
             clock: Arc::clone(&clock),
             admitted: Arc::clone(&admitted),
+            refuse_body_from,
         };
         let dispatcher = Arc::new(RecordingDispatcher::replying(REPLY.to_vec()));
         let verifier_dyn: Arc<dyn RestSessionVerifier> = Arc::new(verifier);
@@ -567,6 +590,28 @@ async fn refused_admission_answers_before_any_body_arrives() {
     env.stop().await;
 }
 
+/// CR #2597: a valid nonce and proof are not enough — a body whose ingress
+/// charge the verifier refuses is answered 503 before ANY body byte arrives
+/// (the connection sends only headers), and the dispatcher sees nothing.
+#[tokio::test]
+async fn refused_body_charge_answers_503_before_the_body_arrives() {
+    let env =
+        RestEnv::start_refusing_bodies_from(AUDIENCE, AUTHORITY, RestLimits::default(), Some(1024))
+            .await;
+    // Valid nonce, valid proof; the DECLARED length (2 KiB) is what the
+    // charge sees — the client never sends a body byte.
+    let body = vec![0xab; 2048];
+    let nonce = env.issue();
+    let fields = base_fields(&env, &env.handle, &nonce, 7, &body);
+    let proof = prove(&fields, &env.signer);
+    let headers = signed_headers(&env.handle, &nonce, &proof, 7, &body);
+    let head = http_request("POST", REST_REQUEST_PATH, &headers, b"");
+    let response = send(&env.server, &head).await;
+    assert_eq!(response.status, 503);
+    assert!(env.dispatcher.seen().is_empty());
+    env.stop().await;
+}
+
 /// Shutdown closes a connection whose body is still arriving, without a reply,
 /// and the server task ends.
 #[tokio::test]
@@ -614,6 +659,7 @@ async fn refused_connection_is_closed_before_tls() {
         expected_audience: AUDIENCE.to_owned(),
         clock: Arc::new(AtomicU64::new(NOW)),
         admitted: Arc::new(Notify::new()),
+        refuse_body_from: None,
     };
     let server = spawn_gated_server(
         RestServerConfig::new(AUTHORITY).unwrap(),

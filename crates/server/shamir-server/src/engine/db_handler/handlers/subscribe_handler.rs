@@ -631,10 +631,27 @@ pub(crate) fn finalize_reply(
                 ));
             }
             let mut guard = budget_guard;
+            // Checked reconciliation (#2617): an underestimate may only be
+            // charged while the cap and the session's reply-budget share
+            // have room — never unconditionally past them.
+            let mut budget_refused = false;
             if let Some(guard) = guard.as_mut() {
-                // Growth follows an estimate; the reply itself may be longer.
-                guard.grow_unchecked(bytes.len().saturating_sub(guard.bytes_reserved()));
-                guard.shrink_to(bytes.len());
+                let over = bytes.len().saturating_sub(guard.bytes_reserved());
+                if guard.grow_checked(over) {
+                    guard.shrink_to(bytes.len());
+                } else {
+                    budget_refused = true;
+                }
+            }
+            if budget_refused {
+                // The encoded reply cannot fit the budget: abort the
+                // activation (no Event/Closed, no claimable stream), never
+                // stash the refused bytes, and answer the budget refusal.
+                if let Some(held) = activation {
+                    held.abort();
+                }
+                drop(guard);
+                return Some(crate::engine::db_handler::activity::server_busy_response());
             }
             if let Some(guard) = guard {
                 crate::byte_budget::stash_guard(guard);

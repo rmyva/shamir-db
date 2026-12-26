@@ -444,6 +444,18 @@ where
         Ok(pending) => pending,
         Err(error) => return Some(refusal(error)),
     };
+    // The body's bytes are charged against the account's share of the shared
+    // ingress budget BEFORE the body is read (CR #2597); a refused charge
+    // answers 503 instead of reading an unbounded queue of bodies. A body
+    // past the size cap is not charged: the read below answers 413 for it.
+    let body_reservation = if body_len <= limits.max_body_bytes {
+        match verifier.admit_body(&handle, body_len) {
+            Some(reservation) => Some(reservation),
+            None => return Some(RestResponse::empty(RestStatus::ServiceUnavailable)),
+        }
+    } else {
+        None
+    };
 
     let read = tokio::select! {
         _ = shutdown.cancelled() => return None,
@@ -488,7 +500,10 @@ where
         Err(RestDispatchError::Internal) => RestResponse::empty(RestStatus::InternalServerError),
     };
     // The in-flight slot is the request's until the response is written.
+    // The body reservation is already spent: the body is fully read and
+    // dispatched, so it is released HERE, not held on the write path.
     response.retain.push(Box::new(session));
+    drop(body_reservation);
     Some(response)
 }
 

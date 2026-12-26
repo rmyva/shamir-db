@@ -1,12 +1,6 @@
-//! CR-A5 — behavioral tests for cursor `CreateCursor`/`FetchNext` responses
-//! routed through the RI-15 global in-flight response-byte budget, plus the
-//! new per-page byte-size cap (`query_limits.max_result_size_bytes`).
-//!
-//! Mirrors `byte_budget_exhaustion_tests.rs`'s harness style (real handler,
-//! real bounded `ByteBudget`, `run_with_guard_slot`/`take_stashed_guard`
-//! pairing scoped exactly like a real dispatch task, `tokio::spawn` +
-//! timeout to prove blocking/unblocking) but exercised through cursor calls
-//! instead of `Execute`.
+//! CR-A5 — cursor `CreateCursor`/`FetchNext` responses through the RI-15
+//! response-byte budget and the per-page size cap; harness style mirrors
+//! `byte_budget_exhaustion_tests.rs`, through cursor calls.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,12 +23,15 @@ use shamir_query_types::read::{OrderBy, ReadQuery};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
 
-use crate::byte_budget::{run_with_guard_slot, take_stashed_guard, ByteBudget, ByteBudgetGuard};
+use crate::byte_budget::{
+    run_with_guard_slot, take_stashed_guard, ByteBudget, ByteBudgetGuard, RESPONSE_BUDGET_WAIT,
+};
 use crate::db_handler::config::{CursorLimitsCap, QueryLimitsCap};
 use crate::db_handler::execute::ExecuteCtx;
 use crate::db_handler::handler::ShamirDbHandler;
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
+/// Alice fixture; `Session::new` zeroes the session id.
 fn alice_session() -> Session {
     Session::new(
         [0xAB; 16],
@@ -47,11 +44,16 @@ fn alice_session() -> Session {
     )
 }
 
-/// Build a handler over an in-memory `ShamirDb` with `n_rows` rows of a
-/// fixed-size padding string inserted into `app.main.items`, owned by
-/// `alice` (mirrors `byte_budget_exhaustion_tests.rs::build_handler`).
-/// `byte_budget`/`query_limits` are installed on the handler as-is (caller
-/// controls whether either gate is active).
+/// Alice fixture with a distinct session id: concurrent requests sharing
+/// one zeroed id would land on one reply-budget share (#2617).
+fn alice_session_with_id(id: u8) -> Session {
+    let mut session = alice_session();
+    session.session_id = [id; 32];
+    session
+}
+
+/// In-memory `ShamirDb` fixture (`app.main.items`, `n_rows` padded rows,
+/// owned by alice); budget/query limits installed as-is.
 async fn build_handler(
     n_rows: usize,
     byte_budget: ByteBudget,
@@ -232,10 +234,9 @@ fn fetch_next_req(cursor_id: CursorId, page_size: u32) -> DbRequest {
     }
 }
 
-/// Run `req` through the wire `handle()` entry point, scoped exactly like a
-/// real dispatch task (`run_with_guard_slot` + `take_stashed_guard`
-/// immediately after). Returns the decoded response plus whatever guard the
-/// handler stashed for it (`None` when the budget is unbounded).
+/// Run `req` through the wire `handle()` entry point, scoped like a real
+/// dispatch task; returns the decoded response plus the stashed guard
+/// (`None` when the budget is unbounded).
 async fn send_with_guard(
     handler: &ShamirDbHandler,
     session: &Session,
@@ -295,49 +296,35 @@ async fn measure_one_page_size(n_rows: usize, page_size: u32) -> usize {
         .len()
 }
 
-// ---------------------------------------------------------------------------
 // RI-15 global byte budget wired through cursor responses.
-// ---------------------------------------------------------------------------
 
-/// A bounded budget saturated by two large cursor pages (via `CreateCursor`)
-/// blocks a third concurrent `CreateCursor` until one guard releases — same
-/// shape as `byte_budget_exhaustion_tests::exhaustion_blocks_until_release`,
-/// exercised through the cursor path instead of `Execute`. `FetchNext`'s
-/// coverage of the SAME `enforce_page_budget` acquire path is exercised by
-/// `page_within_size_cap_is_accepted_and_still_acquires_budget`'s sibling
-/// tests below and by the too-large-page rejection tests, which run both
-/// `CreateCursor` and `FetchNext` through the identical helper.
+/// A bounded budget saturated by two large cursor pages blocks a third
+/// concurrent `CreateCursor` until one guard releases; `FetchNext` runs
+/// the identical `enforce_page_budget` helper below.
 #[tokio::test]
 async fn cursor_page_budget_blocks_until_release() {
-    // 50 rows / page_size 50 -> a single (exhausted) first page carrying all
-    // 50 rows, so `measure_one_page_size` reflects one "large page".
+    // 50 rows / page_size 50 -> one (exhausted) "large page" to measure.
     let one_page = measure_one_page_size(50, 50).await;
     assert!(one_page > 0, "sanity: page must be non-empty");
 
-    // Cap admits exactly 2 concurrent max-size pages (with a little slack
-    // so encoding jitter across identical queries can't flake it) — mirrors
-    // `byte_budget_exhaustion_tests::exhaustion_blocks_until_release`'s cap
-    // sizing exactly.
+    // Cap admits exactly 2 pages (with slack against encoding jitter);
+    // distinct session ids (#2617): one zeroed id would trip the share.
     let cap = one_page * 2 + one_page / 2;
     let budget = ByteBudget::new(Some(cap));
     let handler = Arc::new(build_handler(50, budget.clone(), QueryLimitsCap::UNLIMITED).await);
 
-    // Two "in-flight large pages" saturate the budget — each a SEPARATE
-    // CreateCursor over all 50 rows (page_size 50 -> has_more == false, so
-    // neither cursor is registered; this test only cares about the
-    // RESPONSE bytes each acquisition reserves, mirroring `execute()`'s own
-    // `measure_one_response_size` sizing rationale).
-    let session = alice_session();
+    let session_a = alice_session_with_id(0xA1);
     let (resp_a, guard_a) =
-        send_with_guard(&handler, &session, create_cursor_req(&handler, 50).await).await;
+        send_with_guard(&handler, &session_a, create_cursor_req(&handler, 50).await).await;
     assert!(matches!(resp_a, DbResponse::CursorPage { .. }));
     let guard_a = guard_a.expect("bounded budget must stash a guard");
     let first_size = wire_encode(&resp_a).expect("serialize first reply").len();
 
+    let session_b = alice_session_with_id(0xB2);
     let (resp_b, guard_b) =
-        send_with_guard(&handler, &session, create_cursor_req(&handler, 50).await).await;
+        send_with_guard(&handler, &session_b, create_cursor_req(&handler, 50).await).await;
     assert!(matches!(resp_b, DbResponse::CursorPage { .. }));
-    let guard_b = guard_b.expect("bounded budget must stash a guard");
+    let guard_b = guard_b.expect("a bounded budget stashes the writer's guard");
 
     let used = budget.used();
     assert!(
@@ -352,7 +339,7 @@ async fn cursor_page_budget_blocks_until_release() {
     let handler_clone = Arc::clone(&handler);
     let request = create_cursor_req(&handler, 50).await;
     let third = tokio::spawn(async move {
-        let session = alice_session();
+        let session = alice_session_with_id(0xC3);
         send_with_guard(&handler_clone, &session, request).await
     });
 
@@ -381,9 +368,7 @@ async fn cursor_page_budget_blocks_until_release() {
     );
 }
 
-/// A guard acquired for a cursor page is released after the simulated
-/// writer-task write-error path — mirrors
-/// `byte_budget_exhaustion_tests::release_on_simulated_write_error_recovers_budget`.
+/// A page guard is released on the simulated writer write-error path.
 #[tokio::test]
 async fn cursor_page_guard_released_on_simulated_write_error_recovers_budget() {
     let one_page = measure_one_page_size(50, 50).await;
@@ -398,15 +383,9 @@ async fn cursor_page_guard_released_on_simulated_write_error_recovers_budget() {
     let guard = guard.expect("bounded budget must stash a guard");
     assert!(budget.used() >= one_page);
 
-    // Simulate the writer task's error path: dropping the guard without any
-    // successful write ever having happened must still release the bytes.
+    // Drop the guard without any successful write: bytes still release.
     drop(guard);
-
-    assert_eq!(
-        budget.used(),
-        0,
-        "a guard dropped on the write-error path must still release its bytes"
-    );
+    assert_eq!(budget.used(), 0, "the write-error path must not leak");
 
     // Budget must be usable again immediately — no permanent leak.
     let (resp2, guard2) =
@@ -415,21 +394,12 @@ async fn cursor_page_guard_released_on_simulated_write_error_recovers_budget() {
     drop(guard2);
 }
 
-// ---------------------------------------------------------------------------
-// CR-B2 — upfront-reserve-then-shrink parity for the cursor path
-// (`enforce_page_budget` via `reserve_page_budget_upfront`).
-// ---------------------------------------------------------------------------
+// CR-B2 — upfront-reserve-then-shrink parity for the cursor path.
 
-/// With an ACTIVE per-page size cap (`max_result_size_bytes` <
-/// `usize::MAX`), `FetchNext` reserves upfront using that cap as the
-/// pessimistic estimate BEFORE running the pinned-version read for the
-/// page — mirrors `byte_budget_upfront_reserve_tests`'s proof for the
-/// `Execute` path, exercised through `FetchNext` instead.
-///
-/// A budget cap sized for exactly ONE page's upfront estimate: a second,
-/// concurrent `FetchNext` must block (its execution, not just its write)
-/// until the first page's guard is released — proving the reservation
-/// happens before the page is built, not after.
+/// With an ACTIVE per-page size cap, `FetchNext` reserves upfront using
+/// that cap as the pessimistic estimate BEFORE the pinned-version read. A
+/// cap sized for exactly ONE page's estimate: a second concurrent
+/// `FetchNext` must block at the reserve until the first guard releases.
 #[tokio::test]
 async fn fetch_next_upfront_reserve_blocks_second_page_before_it_completes() {
     let one_page = measure_one_page_size(50, 2).await;
@@ -448,8 +418,7 @@ async fn fetch_next_upfront_reserve_blocks_second_page_before_it_completes() {
     };
     let handler = Arc::new(build_handler(50, budget.clone(), query_limits).await);
 
-    // Open the cursor first (its own first page must fit the cap too, since
-    // CreateCursor goes through the identical `enforce_page_budget` gate).
+    // Open the cursor first (its own page goes through the same gate).
     let session = alice_session();
     let (resp0, guard0) =
         send_with_guard(&handler, &session, create_cursor_req(&handler, 2).await).await;
@@ -465,14 +434,9 @@ async fn fetch_next_upfront_reserve_blocks_second_page_before_it_completes() {
         other => panic!("expected CursorPage, got {other:?}"),
     };
     drop(guard0);
-    assert_eq!(
-        budget.used(),
-        0,
-        "the first page's guard must be released before the blocking assertions below"
-    );
+    assert_eq!(budget.used(), 0, "released before the blocking assertions");
 
-    // First FetchNext: hold its guard WITHOUT dropping it (simulates a page
-    // still in flight on the write path).
+    // First FetchNext: hold its guard (a page still in flight).
     let (resp1, guard1) = send_with_guard(&handler, &session, fetch_next_req(cursor_id, 2)).await;
     assert!(matches!(resp1, DbResponse::CursorPage { .. }));
     let guard1 = guard1.expect("bounded budget must stash a guard");
@@ -481,9 +445,7 @@ async fn fetch_next_upfront_reserve_blocks_second_page_before_it_completes() {
         "first FetchNext's (shrunk) reservation must still be held"
     );
 
-    // A second, concurrent FetchNext must now be blocked — its execution
-    // cannot proceed because the upfront acquire for its own page-size
-    // estimate cannot fit alongside the first (still-held) reservation.
+    // A second, concurrent FetchNext must block at its upfront reserve.
     let handler_clone = Arc::clone(&handler);
     let second = tokio::spawn(async move {
         let session = alice_session();
@@ -498,8 +460,7 @@ async fn fetch_next_upfront_reserve_blocks_second_page_before_it_completes() {
          the page is built, so this task would already have completed regardless of the tiny cap"
     );
 
-    // Releasing the first guard frees enough room for the second's upfront
-    // reservation to proceed.
+    // Releasing the first guard lets the second proceed.
     drop(guard1);
 
     let (resp2, guard2) = tokio::time::timeout(Duration::from_secs(5), second)
@@ -512,37 +473,86 @@ async fn fetch_next_upfront_reserve_blocks_second_page_before_it_completes() {
     assert_eq!(budget.used(), 0);
 }
 
-/// A budget nobody gives back refuses `FetchNext` with `server_busy`; the
-/// cursor keeps its place and the next call returns the page.
-#[tokio::test]
-async fn fetch_next_on_a_full_budget_is_refused_and_the_cursor_stays() {
+/// Keyed path for the FetchNext refusal scenarios.
+#[derive(Clone, Copy, PartialEq)]
+enum Gate {
+    Upfront,
+    Fallback,
+}
+
+/// #2617 - FetchNext refusal cases: BOTH keyed paths (upfront reserve with
+/// the size cap active; fallback acquire without) x BOTH saturations (the
+/// global cap; the session's own half-of-cap share). Each case keeps the
+/// bounded deadline; in the session-share case the other half stays free
+/// (a competitor session's page succeeds, budget under the cap).
+async fn run_fetch_refusal_case(gate: Gate, session_full: bool) {
     const CAP: usize = 1024 * 1024;
     let budget = ByteBudget::new(Some(CAP));
-    let query_limits = QueryLimitsCap {
-        max_result_size_bytes: CAP,
-        ..QueryLimitsCap::UNLIMITED
+    let query_limits = match gate {
+        Gate::Upfront => QueryLimitsCap {
+            max_result_size_bytes: CAP / 2,
+            ..QueryLimitsCap::UNLIMITED
+        },
+        Gate::Fallback => QueryLimitsCap::UNLIMITED,
     };
     let handler = build_handler(5, budget.clone(), query_limits).await;
-    let session = alice_session();
+    let session = alice_session_with_id(0xA1);
     let (first, guard) =
         send_with_guard(&handler, &session, create_cursor_req(&handler, 2).await).await;
     let DbResponse::CursorPage { cursor_id, .. } = first else {
         panic!("expected CursorPage, got {first:?}");
     };
     drop(guard);
-    let held = budget.acquire(CAP).await;
+
+    // Saturate: the whole cap, or the session's own half-of-cap share.
+    let hold = if session_full {
+        budget
+            .acquire_for_session(session.session_id, CAP / 2)
+            .await
+    } else {
+        budget.acquire(CAP).await
+    };
 
     tokio::time::pause();
-    let (refused, guard) = send_with_guard(&handler, &session, fetch_next_req(cursor_id, 2)).await;
+    let started = tokio::time::Instant::now();
+    let (refused, refused_guard) =
+        send_with_guard(&handler, &session, fetch_next_req(cursor_id, 2)).await;
+    let waited = started.elapsed();
     tokio::time::resume();
     let DbResponse::Error { fault } = refused else {
-        panic!("a full budget must refuse, got {refused:?}");
+        panic!("a saturated budget must refuse, got {refused:?}");
     };
     assert_eq!(crate::db_handler::db_fault_label(&fault), "server_busy");
-    assert!(guard.is_none(), "a refused page holds nothing");
+    assert!(
+        refused_guard.is_none() && waited >= RESPONSE_BUDGET_WAIT,
+        "refused after the bounded wait, took {waited:?}"
+    );
 
-    drop(held);
-    let (page, guard) = send_with_guard(&handler, &session, fetch_next_req(cursor_id, 2)).await;
+    // Witness: with only the SESSION saturated, the other half is free -
+    // a competitor's own cursor page succeeds (timeout-bounded) and the
+    // ledger stays under the cap.
+    if session_full {
+        assert_eq!(budget.used(), CAP / 2);
+        let other = alice_session_with_id(0xB2);
+        let (other_resp, other_guard) = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_with_guard(&handler, &other, create_cursor_req(&handler, 2).await),
+        )
+        .await
+        .expect("competitor page within the deadline");
+        assert!(matches!(other_resp, DbResponse::CursorPage { .. }));
+        drop(other_guard);
+        assert!(budget.used() < CAP);
+    }
+
+    // Retry after release: the cursor kept its place and serves the page.
+    drop(hold);
+    let (page, guard) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send_with_guard(&handler, &session, fetch_next_req(cursor_id, 2)),
+    )
+    .await
+    .expect("retry within the deadline");
     let DbResponse::CursorPage { page, has_more, .. } = page else {
         panic!("the cursor must stay, got {page:?}");
     };
@@ -550,6 +560,22 @@ async fn fetch_next_on_a_full_budget_is_refused_and_the_cursor_stays() {
     assert!(has_more, "the fifth row is still to come");
     drop(guard);
     assert_eq!(budget.used(), 0);
+}
+
+/// The UPFRONT reserve refuses on a full GLOBAL cap and on a full session
+/// share; both keep the bounded deadline.
+#[tokio::test]
+async fn upfront_fetch_refuses_on_global_and_session_saturation() {
+    run_fetch_refusal_case(Gate::Upfront, false).await;
+    run_fetch_refusal_case(Gate::Upfront, true).await;
+}
+
+/// The FALLBACK acquire refuses on the same two saturations, with the same
+/// witnesses and deadline.
+#[tokio::test]
+async fn fallback_fetch_refuses_on_global_and_session_saturation() {
+    run_fetch_refusal_case(Gate::Fallback, false).await;
+    run_fetch_refusal_case(Gate::Fallback, true).await;
 }
 
 /// After a `FetchNext` completes, `budget.used()` reflects the ACTUAL page
