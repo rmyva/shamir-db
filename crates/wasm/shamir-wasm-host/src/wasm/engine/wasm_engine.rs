@@ -2,6 +2,7 @@
 //! two-tier compilation pair (fast Winch + optimized Cranelift).
 
 use super::{TierOptions, TierStats};
+use crate::runtime::context::{CallGate, CallLimits};
 use crate::runtime::error::{FnResult, FunctionError};
 use crate::wasm::admission::AdmissionLimits;
 use crate::wasm::compile_cache::metrics::note_miss;
@@ -130,6 +131,8 @@ pub struct WasmEngine {
     compile_permits: Arc<Semaphore>,
     /// Admission gate caps this engine was built with.
     admission: AdmissionLimits,
+    /// Places and total memory of live instances, shared by both tiers.
+    call_gate: Arc<CallGate>,
     /// Cranelift engine without the incremental disk cache and without
     /// pooling, built on first use; the dry-run check compiles on it so it
     /// never writes the cache.
@@ -168,6 +171,16 @@ impl WasmEngine {
     /// Admission gate caps this engine was built with.
     pub fn admission_limits(&self) -> &AdmissionLimits {
         &self.admission
+    }
+
+    /// Replace the instance places and memory budget (before any call).
+    pub fn with_call_limits(mut self, limits: CallLimits) -> Self {
+        self.call_gate = Arc::new(CallGate::new(limits));
+        self
+    }
+
+    pub(crate) fn call_gate(&self) -> &Arc<CallGate> {
+        &self.call_gate
     }
 
     /// Creates an engine without a persistent compilation cache.
@@ -317,6 +330,7 @@ impl WasmEngine {
                 options.admission.max_concurrent_compiles.max(1),
             )),
             admission: options.admission,
+            call_gate: Arc::new(CallGate::new(CallLimits::default())),
             uncached_optimized: Arc::new(OnceLock::new()),
             #[cfg(test)]
             faults: Arc::new(TierFaults::default()),
@@ -348,6 +362,7 @@ impl WasmEngine {
         // Explicit Wasm execution stack budget shared by both tier engines
         // (Wasmtime default 512 KiB, below the 2 MiB async-stack ceiling).
         config.max_wasm_stack(Self::MAX_WASM_STACK_BYTES);
+        config.async_stack_size(Self::ASYNC_STACK_BYTES);
         config
     }
 
@@ -431,6 +446,12 @@ impl WasmEngine {
     /// Explicit Wasm execution stack budget shared by both tier engines
     /// (Wasmtime default 512 KiB, below the 2 MiB async-stack ceiling).
     pub const MAX_WASM_STACK_BYTES: usize = 512 * 1024;
+
+    /// Fiber stack of one call. The guest takes up to 512 KiB of it; the rest
+    /// (3.5 MiB) is what host imports run the engine on (query, filter,
+    /// validators, foreign keys). The same path is otherwise served by a
+    /// 2 MiB tokio worker, so this is more than one and a half of that.
+    pub const ASYNC_STACK_BYTES: usize = 4 * 1024 * 1024;
 
     /// Cadence at which the background task increments the engine epoch.
     /// A Store's epoch deadline is expressed in ticks; wall-clock ÷ this

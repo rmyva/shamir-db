@@ -121,6 +121,7 @@ pub fn contextualize_db_error(error: DbError, context: String) -> DbError {
         DbError::Function(_) => DbError::Function(context),
         DbError::ValidatorInvalid(_) => DbError::ValidatorInvalid(context),
         DbError::Conflict(_) => DbError::Conflict(context),
+        DbError::ServerBusy(_) => DbError::ServerBusy(context),
         DbError::VersionConflict(_) => DbError::VersionConflict(context),
         DbError::IndexDrainInProgress(_) => DbError::IndexDrainInProgress(context),
         DbError::AtomicBatchUnsupported(_) => DbError::AtomicBatchUnsupported(context),

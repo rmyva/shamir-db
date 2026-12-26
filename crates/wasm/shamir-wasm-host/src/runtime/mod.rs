@@ -5,6 +5,7 @@ pub(crate) mod fn_adapter;
 pub(crate) mod params;
 pub(crate) mod registry;
 
+pub use context::CallLimits;
 pub use context::{BatchContext, FnBatch, FnCtx, GlobalVars, GlobalsQuota, GlobalsQuotaError};
 pub use contract::ShamirFunction;
 pub use error::{FnResult, FunctionError};

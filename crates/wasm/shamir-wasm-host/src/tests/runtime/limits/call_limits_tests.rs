@@ -1,0 +1,179 @@
+//! Places and memory of instances, the batch scratchpad quota and the bounds
+//! on guest values.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use shamir_types::types::value::QueryValue;
+
+use crate::runtime::context::{
+    check_guest_payload, CallClass, MAX_GUEST_ELEMENTS, MAX_GUEST_NESTING,
+};
+use crate::{
+    BatchContext, CallLimits, FnBatch, FnCtx, FunctionError, GlobalsQuota, GlobalsQuotaError,
+    Params, ShamirFunction, WasmEngine, WasmFunction, WasmLimits,
+};
+
+/// Two pages of memory; answers `nil`.
+const NIL_WAT: &str = r#"
+(module
+  (memory (export "memory") 2)
+  (data (i32.const 1024) "\c0")
+  (func (export "shamir_alloc") (param i32) (result i32) (i32.const 2048))
+  (func (export "shamir_call") (param i32 i32) (result i64)
+    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const 1)))
+)
+"#;
+
+fn limits(places: usize, memory_bytes: usize) -> CallLimits {
+    CallLimits {
+        root: places,
+        nested: places,
+        validators: places,
+        memory_bytes,
+    }
+}
+
+fn engine(call_limits: CallLimits) -> Arc<WasmEngine> {
+    Arc::new(WasmEngine::new().unwrap().with_call_limits(call_limits))
+}
+
+fn nil_function(engine: &Arc<WasmEngine>, deadline: Duration) -> WasmFunction {
+    let limits = WasmLimits {
+        wall_clock_deadline: deadline,
+        ..WasmLimits::default()
+    };
+    WasmFunction::from_wat(Arc::clone(engine), NIL_WAT, limits).unwrap()
+}
+
+async fn call(function: &WasmFunction, ctx: &FnCtx) -> Result<QueryValue, FunctionError> {
+    function.call(ctx, &FnBatch::new(), &Params::new()).await
+}
+
+#[tokio::test]
+async fn full_pool_answers_busy_and_keeps_the_validator_reserve() {
+    let engine = engine(limits(1, usize::MAX));
+    let function = nil_function(&engine, Duration::from_secs(2));
+    let gate = engine.call_gate();
+    let held_root = gate.admit(CallClass::Root, Duration::ZERO).await.unwrap();
+
+    let error = call(&function, &FnCtx::new()).await.unwrap_err();
+    assert_eq!(error.code(), Some("server_busy"), "got {error}");
+    call(&function, &FnCtx::new().as_validator())
+        .await
+        .expect("validators have their own places");
+
+    drop(held_root);
+    call(&function, &FnCtx::new()).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn nested_call_never_waits_for_a_place() {
+    let engine = engine(limits(1, usize::MAX));
+    let gate = engine.call_gate();
+    let _root = gate.admit(CallClass::Root, Duration::ZERO).await.unwrap();
+    let _nested = gate.admit(CallClass::Nested, Duration::ZERO).await.unwrap();
+
+    // Paused time: a waiting implementation would advance the clock.
+    let before = tokio::time::Instant::now();
+    let refused = gate.admit(CallClass::Nested, Duration::from_secs(30)).await;
+    assert!(matches!(refused, Err(FunctionError::Busy(_))));
+    assert_eq!(before.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn memory_of_all_instances_is_bounded_and_returned() {
+    const TWO_PAGES: usize = 2 * 64 * 1024;
+
+    let small = engine(limits(4, TWO_PAGES - 1));
+    let function = nil_function(&small, Duration::from_secs(5));
+    let error = call(&function, &FnCtx::new()).await.unwrap_err();
+    assert_eq!(error.code(), Some("server_busy"), "got {error}");
+    assert_eq!(small.call_gate().memory_used(), 0);
+
+    let exact = engine(limits(4, TWO_PAGES));
+    let function = nil_function(&exact, Duration::from_secs(5));
+    call(&function, &FnCtx::new()).await.unwrap();
+    call(&function, &FnCtx::new()).await.unwrap();
+    assert_eq!(exact.call_gate().memory_used(), 0);
+}
+
+#[test]
+fn batch_put_quota_bounds_entries_bytes_and_one_value() {
+    let batch = BatchContext::with_quota(GlobalsQuota {
+        max_entries: 2,
+        max_bytes: 22,
+        max_value_bytes: 10,
+    });
+    let put = |key: &str, len| batch.try_put(key.to_string(), QueryValue::Null, len);
+
+    assert_eq!(
+        put("a", 11),
+        Err(GlobalsQuotaError::ValueTooLarge { len: 11, max: 10 })
+    );
+    put("a", 10).unwrap();
+    put("b", 10).unwrap();
+    assert_eq!(put("c", 0), Err(GlobalsQuotaError::Entries { max: 2 }));
+    // A replacement is charged for the difference only.
+    put("a", 10).unwrap();
+    put("a", 1).unwrap();
+    put("b", 10).unwrap();
+    assert!(batch.get("c").is_none());
+}
+
+#[test]
+fn guest_value_bounds_count_elements_and_depth() {
+    let array_of_nils = |n: u64| {
+        let mut bytes = vec![0xdd];
+        bytes.extend_from_slice(&u32::try_from(n).unwrap().to_be_bytes());
+        bytes.resize(bytes.len() + n as usize, 0xc0);
+        bytes
+    };
+    // The array itself is one element.
+    check_guest_payload(&array_of_nils(MAX_GUEST_ELEMENTS - 1)).unwrap();
+    assert!(check_guest_payload(&array_of_nils(MAX_GUEST_ELEMENTS)).is_err());
+
+    let nested = |depth: usize| {
+        let mut bytes = vec![0x91; depth];
+        bytes.push(0xc0);
+        bytes
+    };
+    check_guest_payload(&nested(MAX_GUEST_NESTING)).unwrap();
+    assert!(check_guest_payload(&nested(MAX_GUEST_NESTING + 1)).is_err());
+    check_guest_payload(&[]).unwrap();
+}
+
+#[tokio::test]
+async fn guest_batch_put_over_the_quota_is_refused() {
+    const WAT: &str = r#"
+(module
+  (import "shamir_host" "batch_put" (func $put (param i32 i32 i32 i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 1024) "ab\c0")
+  (func (export "shamir_alloc") (param i32) (result i32) (i32.const 2048))
+  (func (export "shamir_call") (param i32 i32) (result i64)
+    (call $put (i32.const 1024) (i32.const 1) (i32.const 1026) (i32.const 1))
+    (call $put (i32.const 1025) (i32.const 1) (i32.const 1026) (i32.const 1))
+    (i64.or (i64.shl (i64.const 1026) (i64.const 32)) (i64.const 1)))
+)
+"#;
+    let engine = Arc::new(WasmEngine::new().unwrap());
+    let function = WasmFunction::from_wat(engine, WAT, WasmLimits::default()).unwrap();
+    let context = Arc::new(BatchContext::with_quota(GlobalsQuota {
+        max_entries: 1,
+        ..GlobalsQuota::default()
+    }));
+
+    let error = function
+        .call(
+            &FnCtx::new(),
+            &FnBatch::with_context(Arc::clone(&context)),
+            &Params::new(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("quota"), "got {error}");
+    assert!(context.get("a").is_some());
+    assert!(context.get("b").is_none());
+}

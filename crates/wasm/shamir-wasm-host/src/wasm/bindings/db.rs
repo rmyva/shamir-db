@@ -2,6 +2,7 @@ use super::super::wasm_function::{
     read_guest_mem, write_bytes_to_guest, write_value_to_guest, HostState,
 };
 use crate::gateway::db_gateway::DbGatewayError;
+use crate::runtime::context::{check_guest_payload, decode_guest_value};
 use crate::runtime::error::FunctionError;
 use shamir_query_builder::shamir_query_types::batch::{BatchRequest, BatchResponse};
 use shamir_query_builder::shamir_query_types::wire::codec::wire_decode;
@@ -60,7 +61,7 @@ pub(in crate::wasm) fn host_db_get(
 
         let table = String::from_utf8(table_bytes)
             .map_err(|_| wasmtime::Error::msg("db_get: table name is not valid UTF-8"))?;
-        let key = QueryValue::from_bytes(&key_bytes)
+        let key = decode_guest_value(&key_bytes)
             .map_err(|e| wasmtime::Error::msg(format!("db_get: key decode error: {e}")))?;
 
         let gateway = db.ok_or_else(|| {
@@ -115,7 +116,7 @@ pub(in crate::wasm) fn host_db_insert(
 
         let table = String::from_utf8(table_bytes)
             .map_err(|_| wasmtime::Error::msg("db_insert: table name is not valid UTF-8"))?;
-        let doc = QueryValue::from_bytes(&doc_bytes)
+        let doc = decode_guest_value(&doc_bytes)
             .map_err(|e| wasmtime::Error::msg(format!("db_insert: doc decode error: {e}")))?;
 
         let gateway = db.ok_or_else(|| {
@@ -166,7 +167,7 @@ pub(in crate::wasm) fn host_db_query(
             if filter_bytes.is_empty() {
                 None
             } else {
-                Some(QueryValue::from_bytes(&filter_bytes).map_err(|e| {
+                Some(decode_guest_value(&filter_bytes).map_err(|e| {
                     wasmtime::Error::msg(format!("db_query: filter decode error: {e}"))
                 })?)
             };
@@ -208,6 +209,12 @@ pub(in crate::wasm) fn host_db_execute(
         }
         let gateway = db.ok_or_else(|| {
             wasmtime::Error::msg("db_execute: no db gateway (invoke via invoke_function_in_db)")
+        })?;
+        check_guest_payload(&req_bytes).map_err(|e| {
+            gateway_refusal(
+                "db_execute",
+                DbGatewayError::Execution(format!("execute: request refused: {e}")),
+            )
         })?;
         wire_decode::<BatchRequest>(&req_bytes).map_err(|e| {
             gateway_refusal(
@@ -385,6 +392,10 @@ pub(in crate::wasm) fn host_db_touch_fields(
             repo = state.repo.clone();
         }
         let gateway = db.ok_or_else(|| no_gateway("db_touch_fields"))?;
+
+        if check_guest_payload(&names_bytes).is_err() {
+            return write_out_buf(&mut caller, out_ptr, out_cap, &wire_fault_reply(0));
+        }
 
         match gateway.touch_fields(&repo, &names_bytes).await {
             Ok(payload) => write_out_buf(&mut caller, out_ptr, out_cap, &payload),

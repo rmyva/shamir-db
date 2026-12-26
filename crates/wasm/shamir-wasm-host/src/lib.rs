@@ -40,9 +40,9 @@ pub use gateway::{
     ResolvedPin, SharedMockDictionaryGateway,
 };
 pub use runtime::{
-    BatchContext, FnAdapter, FnBatch, FnCtx, FnResult, FunctionError, FunctionRegistry, GlobalVars,
-    GlobalsQuota, GlobalsQuotaError, Params, RegistryBinding, ResolvedStoredCall, ShamirFunction,
-    StoredCallResolver,
+    BatchContext, CallLimits, FnAdapter, FnBatch, FnCtx, FnResult, FunctionError, FunctionRegistry,
+    GlobalVars, GlobalsQuota, GlobalsQuotaError, Params, RegistryBinding, ResolvedStoredCall,
+    ShamirFunction, StoredCallResolver,
 };
 pub use wasm::{
     admission_rejection_totals, admit_module, call_metrics_snapshot, check_module,

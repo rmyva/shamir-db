@@ -148,6 +148,19 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   without rights on the repository.
 - Breaking: a user who owns objects is not dropped until they are handed over.
 
+### Function calls under load
+- Fixed: when too many functions ran at once, further calls failed with an
+  instantiation error and writes to tables with a WASM validator were refused as
+  if the validator were broken. A call now waits for a free place within its own
+  deadline, and a refusal carries the code `server_busy`, which may be retried.
+- Breaking: at most 64 root calls, 32 nested calls and 32 validators run at
+  once per engine, and all their instances share 2 GiB of memory. A nested call
+  that finds no free place is refused at once.
+- Breaking: the per-batch scratchpad written by a function is bounded (16384
+  keys, 64 MiB, 1 MiB per value), and every value a function hands to the server,
+  including its result, is limited to 1,000,000 elements and 256 levels.
+- The stack on which a function's database operations run is 4 MiB (was 2 MiB).
+
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
   or of an older format) came back empty after a restart, or with only the

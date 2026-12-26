@@ -445,6 +445,7 @@ impl TxError {
                 DbError::DuplicateKey(_)
                 | DbError::KeyExists(_)
                 | DbError::UniqueIndexCreationFailed(..) => WireFaultCode::UniqueViolation,
+                DbError::ServerBusy(_) => WireFaultCode::ServerBusy,
                 DbError::Conflict(_) | DbError::ImplicitSetSnapshotRace => {
                     WireFaultCode::TxConflict
                 }
