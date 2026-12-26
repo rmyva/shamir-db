@@ -1,0 +1,88 @@
+name: trial-check
+
+# Temporary: every compile and test error of the common wave in one run.
+# Lives only on the trial branch, never merged.
+on:
+  push:
+    branches: [check-j]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  lint:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+      - name: clippy, every error
+        run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
+
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            args: "@all --full"
+          - os: windows-latest
+            args: "@all"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
+      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b  # v2.89.0
+        with:
+          tool: nextest@0.9.137
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+      - name: tests, without stopping
+        shell: bash
+        run: ./scripts/test.sh ${{ matrix.args }} --locked
+
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
+      - run: cargo build --manifest-path tools/rust-guard/Cargo.toml --locked
+      - run: |
+          rc=0
+          tools/rust-guard/target/debug/rust-guard modules --repo . || rc=1
+          tools/rust-guard/target/debug/rust-guard orderings --repo . --pins .rust-guard/atomic_orderings.toml || rc=1
+          tools/rust-guard/target/debug/rust-guard layers --repo . || rc=1
+          exit $rc
+
+  ts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: '22'
+      - working-directory: crates/client/shamir-client-ts
+        run: npm ci
+      - working-directory: crates/client/shamir-client-ts
+        run: npm run typecheck && npm test
