@@ -574,8 +574,8 @@ async fn reversed_vacuum_completion_never_removes_a_newer_deferred_anchor() {
     // The OLDER writer's vacuum runs now: its stale anchor request must
     // not replace v1024, let alone remove it as "replaced by 1023".
     mvcc.vacuum_key(key.as_ref(), 1023).await.unwrap();
-    // An equal replay defers nothing either.
-    mvcc.vacuum_key(key.as_ref(), 1023).await.unwrap();
+    // An equal replay of the newer writer's own anchor defers nothing.
+    mvcc.vacuum_key(key.as_ref(), 1024).await.unwrap();
 
     // v1024 is still there and still answers.
     {
@@ -593,17 +593,52 @@ async fn reversed_vacuum_completion_never_removes_a_newer_deferred_anchor() {
     // The newer writer's vacuum removes v1024 with successor 1025 — its
     // ceiling reservation (2048) crosses the 1024 boundary in this batch.
     mvcc.vacuum_key(key.as_ref(), 1025).await.unwrap();
+    assert!(matches!(
+        history
+            .get(encode_version_key(key.as_ref(), 1024).into())
+            .await,
+        Err(DbError::NotFound(_))
+    ));
+    assert_eq!(
+        mvcc.history_floor().await.unwrap(),
+        1025,
+        "the exact in-memory floor is the true successor"
+    );
 
-    for last_committed in [0u64, 1025] {
-        let seed = last_committed.max(1);
+    // In-run, refusal is exact: only the removed version is refused.
+    assert!(matches!(
+        mvcc.pin_as_of(1024).await,
+        Err(shamir_storage::error::DbError::AsOfBelowHistoryFloor { .. })
+    ));
+    for version in [1025, 2047, 2048] {
+        assert!(
+            mvcc.pin_as_of(version).await.is_ok(),
+            "in-run, {version} is inside or above the block and accepted"
+        );
+    }
+
+    // After a reopen the stored ceiling stands verbatim (2048): every
+    // point below it is conservatively refused, the ceiling accepted.
+    for seed in [1u64, 1025] {
         let reopened = MvccStore::new(
             history.clone() as Arc<dyn Store>,
             Arc::new(RepoTxGate::new(seed, seed + 1)),
+        );
+        assert_eq!(
+            reopened.history_floor().await.unwrap(),
+            2048,
+            "recovered verbatim from storage"
         );
         assert!(matches!(
             reopened.pin_as_of(1024).await,
             Err(shamir_storage::error::DbError::AsOfBelowHistoryFloor { .. })
         ));
-        assert!(reopened.pin_as_of(1025).await.is_ok());
+        for version in [1025, 2047] {
+            assert!(matches!(
+                reopened.pin_as_of(version).await,
+                Err(shamir_storage::error::DbError::AsOfBelowHistoryFloor { .. })
+            ));
+        }
+        assert!(reopened.pin_as_of(2048).await.is_ok());
     }
 }

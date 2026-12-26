@@ -1,7 +1,7 @@
 use crate::mvcc_store::tests::gc::helpers::{
     archived_count, make_gate, make_mvcc, make_mvcc_with_gate,
 };
-use crate::mvcc_store::Retention;
+use crate::mvcc_store::{ts_key, Retention};
 use bytes::Bytes;
 use shamir_storage::types::RecordKey;
 
@@ -273,35 +273,74 @@ async fn purge_below_ts_through_never_exceeds_the_marker() {
     assert_eq!(mvcc.purge_through().await.unwrap(), v2, "monotone");
 }
 
-/// Unknown-ts version: a version whose ts-key is missing is NEVER
-/// purged (can't prove it's old enough).
+/// A later timestamp on another row cannot establish when this row was
+/// replaced.
 #[tokio::test]
 async fn purge_below_ts_keeps_unknown_ts_versions() {
-    use crate::mvcc_store::ts_key;
-
     let mvcc = make_mvcc();
     mvcc.set_retention(Retention::keep_history()).unwrap();
 
-    // v1, v2 (history archives v1; both get ts-keys via record_ts).
+    // v1@1_000 and v2@2_000 of `k`; an unrelated write at 2_100 proves the
+    // feed is alive but proves nothing about `k`'s replacement; v3@3_000.
     mvcc.set_test_now(1_000);
-    mvcc.set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v1"))
+    let v1 = mvcc
+        .set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v1"))
         .await
         .unwrap();
     mvcc.set_test_now(2_000);
-    mvcc.set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v2"))
+    let v2 = mvcc
+        .set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v2"))
+        .await
+        .unwrap();
+    mvcc.set_test_now(2_100);
+    mvcc.set_versioned(RecordKey::from(Bytes::from("other")), Bytes::from("o1"))
+        .await
+        .unwrap();
+    mvcc.set_test_now(3_000);
+    mvcc.set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v3"))
         .await
         .unwrap();
 
-    // Surgically remove v1's ts-key so its age becomes unknown.
-    let v1 = mvcc.version_of(b"k") - 1; // v1 is one below the current version
-    let _ = mvcc.history_store().remove(ts_key(v1).into()).await;
-
-    // Even an aggressive cutoff can't reclaim v1 — unknown age.
-    let deleted = mvcc.purge_below_ts(u64::MAX / 2).await.unwrap();
+    // Remove v2's ts-key: v1's replacement time is unknown, and v1's own
+    // time proves nothing (its age counts from its replacement). Without
+    // pre-cutoff proof, v1 stays even at an aggressive cutoff.
+    assert!(
+        mvcc.history_store()
+            .remove(ts_key(v2).into())
+            .await
+            .unwrap(),
+        "v2's ts-key must exist"
+    );
+    let deleted = mvcc.purge_below_ts(2_500).await.unwrap();
     assert_eq!(
         deleted, 0,
-        "unknown-ts version must be kept (can't prove it's old)"
+        "v1 without a known replacement stays (no pre-cutoff proof)"
     );
+    assert_eq!(mvcc.history_of(b"k").await.unwrap().len(), 3);
+
+    // Restore v2's timestamp and remove v1's own instead: the replacement
+    // is known again, so v1 is proven superseded and goes — its own missing
+    // timestamp must not keep it.
+    mvcc.history_store()
+        .set(
+            ts_key(v2).into(),
+            Bytes::copy_from_slice(&2_000u64.to_le_bytes()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        mvcc.history_store()
+            .remove(ts_key(v1).into())
+            .await
+            .unwrap(),
+        "v1's ts-key must exist"
+    );
+    let deleted = mvcc.purge_below_ts(2_500).await.unwrap();
+    assert_eq!(
+        deleted, 1,
+        "the known replacement supersedes v1 despite v1's own missing timestamp"
+    );
+    assert_eq!(mvcc.history_of(b"k").await.unwrap().len(), 2);
 
     mvcc.set_test_now(0);
 }

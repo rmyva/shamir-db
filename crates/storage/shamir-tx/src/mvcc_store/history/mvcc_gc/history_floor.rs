@@ -12,10 +12,12 @@
 //! counter, which proves nothing about this log's history.
 
 use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::{KvOp, RecordKey};
+use tokio::sync::OwnedMutexGuard;
 
 use super::super::super::MvccStore;
 use crate::repo_tx_gate::SnapshotGuard;
@@ -76,7 +78,7 @@ impl MvccStore {
                     Err(DbError::NotFound(_)) => 0,
                     Err(error) => return Err(error),
                 };
-                Ok(AtomicU64::new(version))
+                Ok(Arc::new(AtomicU64::new(version)))
             })
             .await?;
         Ok(cache.load(Ordering::Acquire))
@@ -90,25 +92,27 @@ impl MvccStore {
     /// after the durable write succeeded. The marker rides in a
     /// `transact`, not a plain `set`: a write-back buffer forwards a
     /// `transact` to the backing store immediately, while a `set` sits in
-    /// dirty memory that a killed process loses.
+    /// dirty memory that a killed process loses. The metadata task is
+    /// spawned owning the lock guard and the cache handle, so a cancelled
+    /// caller cannot release the lock early or skip the post-`transact`
+    /// publication — the task runs until the `transact` settles.
     pub async fn record_purge_through(&self, version: u64) -> DbResult<()> {
         if version == 0 {
             return Ok(());
         }
-        let _guard = self.history_floor_lock.lock().await;
+        let guard = Arc::clone(&self.history_floor_lock).lock_owned().await;
         if version <= self.purge_through().await? {
             return Ok(());
         }
-        self.history
-            .transact(vec![KvOp::Set(
-                purge_through_key(),
-                Bytes::copy_from_slice(&version.to_le_bytes()),
-            )])
-            .await?;
-        if let Some(cache) = self.purge_through_cache.get() {
-            cache.fetch_max(version, Ordering::Release);
-        }
-        Ok(())
+        let ops = vec![KvOp::Set(
+            purge_through_key(),
+            Bytes::copy_from_slice(&version.to_le_bytes()),
+        )];
+        let cache =
+            self.purge_through_cache.get().cloned().ok_or_else(|| {
+                DbError::Internal("purge-through cache not initialized".to_string())
+            })?;
+        self.persist_metadata(guard, ops, cache, version).await
     }
 
     /// The exact floor within this run; after a restart the recovered
@@ -145,15 +149,15 @@ impl MvccStore {
     /// the disk already covers the target, nothing is reserved and no lock
     /// is taken. Otherwise the metadata lock is HELD and returned with the
     /// target: the caller must put `floor_op(target)` into the SAME
-    /// `transact` as the removals and call [`Self::settle_history_floor`]
-    /// after it succeeded, so a never-crossing cancellation leaves the
-    /// disk value unchanged and a later removal persists the floor again.
-    /// The fence pairs with `pin_as_of` and happens before the caller's
-    /// `scan_floor`.
+    /// `transact` as the removals and pass the guard with the ops to
+    /// [`Self::persist_metadata`], whose owning task publishes only after
+    /// the `transact` settled — a cancelled caller cannot release the
+    /// lock early or leave the disk value unpublished. The fence pairs
+    /// with `pin_as_of` and happens before the caller's `scan_floor`.
     pub(super) async fn raise_history_floor(
         &self,
         to: u64,
-    ) -> DbResult<Option<(u64, tokio::sync::MutexGuard<'_, ()>)>> {
+    ) -> DbResult<Option<(u64, OwnedMutexGuard<()>)>> {
         if to == 0 {
             return Ok(None);
         }
@@ -176,7 +180,7 @@ impl MvccStore {
         if target() <= self.history_floor_ceiling.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let guard = self.history_floor_lock.lock().await;
+        let guard = Arc::clone(&self.history_floor_lock).lock_owned().await;
         // Another remover may have crossed while we waited for the lock;
         // the memory floor only ever grows, so recompute from it as is.
         let target = target();
@@ -186,11 +190,28 @@ impl MvccStore {
         Ok(Some((target, guard)))
     }
 
-    /// A removal `transact` that carried `floor_op(target)` succeeded: the
-    /// value is on disk, so later reserving may rely on it.
-    pub(super) fn settle_history_floor(&self, stored: u64) {
-        self.history_floor_ceiling
-            .fetch_max(stored, Ordering::Release);
+    /// Run one metadata `transact` in an OWNING task: the lock guard and
+    /// the cache handle move into it, so the lock stays held and the
+    /// post-`transact` publication happens even when the caller's future
+    /// is cancelled before the `transact` settles. A newer publication
+    /// can never overtake an older one on disk: the next caller waits for
+    /// the guard inside the task, not at submission time.
+    pub(super) async fn persist_metadata(
+        &self,
+        guard: OwnedMutexGuard<()>,
+        ops: Vec<KvOp>,
+        cache: Arc<AtomicU64>,
+        target: u64,
+    ) -> DbResult<()> {
+        let history = Arc::clone(&self.history);
+        tokio::spawn(async move {
+            let _guard = guard;
+            history.transact(ops).await?;
+            cache.fetch_max(target, Ordering::Release);
+            Ok(())
+        })
+        .await
+        .map_err(|error| DbError::Internal(format!("metadata worker: {error}")))?
     }
 
     /// Keep what a read as of `version` needs for as long as the guard lives.

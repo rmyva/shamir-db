@@ -7,6 +7,7 @@ use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::storage_membuffer::{MemBufferConfig, MemBufferStore};
 use shamir_storage::types::{RecordKey, Store};
 
+use crate::mvcc_store::tests::gc::test_stores::pausable_store::PausableStore;
 use crate::mvcc_store::{MvccStore, Retention};
 use crate::repo_tx_gate::{RepoTxGate, SnapshotGuard};
 
@@ -549,4 +550,103 @@ fn purge_marker_survives_a_write_back_buffer_without_a_flush() {
             Err(DbError::AsOfBelowHistoryFloor { .. })
         ));
     });
+}
+
+/// A cancelled floor/marker caller must leave the metadata lock HELD by
+/// the owning task until the `transact` settles, and the publication must
+/// still land. The pause store suspends the metadata task inside the
+/// batch; aborting the caller then proves the lock outlives it. Red on
+/// the old code: the guard lived in the caller's future, so the abort
+/// released the lock while the transaction was still in flight.
+#[tokio::test]
+async fn an_aborted_purge_caller_leaves_the_lock_with_the_metadata_task() {
+    let backing = Arc::new(PausableStore::new());
+    let buffered = Arc::new(MemBufferStore::new(
+        Arc::clone(&backing) as Arc<dyn Store>,
+        MemBufferConfig::default(),
+    ));
+    let mvcc = Arc::new(store_over(buffered as Arc<dyn Store>, 0).1);
+
+    backing.arm();
+    let caller = tokio::spawn({
+        let mvcc = Arc::clone(&mvcc);
+        async move { mvcc.record_purge_through(5).await }
+    });
+    backing.entered.notified().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(
+        mvcc.history_floor_lock.try_lock().is_err(),
+        "the owning metadata task still holds the lock"
+    );
+    backing.release();
+
+    // Once the metadata task finishes, a fresh caller gets the lock and
+    // the marker is durable on the bare backing — no flush, no dirty set.
+    drop(mvcc.history_floor_lock.lock().await);
+    assert_eq!(mvcc.purge_through().await.unwrap(), 5, "cache published");
+    mvcc.record_purge_through(9).await.unwrap();
+    mvcc.record_purge_through(4).await.unwrap();
+    drop(mvcc);
+    let reopened = store_over(Arc::clone(&backing) as Arc<dyn Store>, 0).1;
+    assert_eq!(reopened.purge_through().await.unwrap(), 9);
+}
+
+/// The same cancellation contract for a floor-bearing vacuum batch: the
+/// ceiling is published by the owning task (2 after the first vacuum),
+/// the second vacuum sees it and persists 3, and the reopened bare
+/// backing refuses the read inside the floor.
+#[tokio::test]
+async fn an_aborted_vacuum_caller_still_publishes_the_floor_ceiling() {
+    let backing = Arc::new(PausableStore::new());
+    let buffered = Arc::new(MemBufferStore::new(
+        Arc::clone(&backing) as Arc<dyn Store>,
+        MemBufferConfig::default(),
+    ));
+    let mvcc = Arc::new(store_over(buffered as Arc<dyn Store>, 0).1);
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    for value in ["v1", "v2", "v3", "v4"] {
+        write(&mvcc, value).await;
+    }
+    mvcc.set_retention(keep(Some(2), None)).unwrap();
+
+    backing.arm();
+    let caller = tokio::spawn({
+        let mvcc = Arc::clone(&mvcc);
+        async move { mvcc.vacuum_key(b"k", 4).await }
+    });
+    backing.entered.notified().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(
+        mvcc.history_floor_lock.try_lock().is_err(),
+        "the owning metadata task still holds the lock"
+    );
+    backing.release();
+
+    // Wait for the task through the lock itself, then check the ceiling.
+    drop(mvcc.history_floor_lock.lock().await);
+    assert_eq!(
+        mvcc.history_floor_ceiling
+            .load(std::sync::atomic::Ordering::Acquire),
+        2,
+        "the first vacuum's exact floor was published"
+    );
+
+    mvcc.set_retention(keep(Some(1), None)).unwrap();
+    mvcc.vacuum_key(b"k", 4).await.unwrap();
+    assert_eq!(
+        mvcc.history_floor_ceiling
+            .load(std::sync::atomic::Ordering::Acquire),
+        3
+    );
+    drop(mvcc);
+    let reopened = store_over(Arc::clone(&backing) as Arc<dyn Store>, 0).1;
+    let floor_key: RecordKey = Bytes::from_static(&[0x00, b'F']).into();
+    let floor = reopened.history.get(floor_key).await.unwrap();
+    assert_eq!(u64::from_le_bytes(floor.as_ref().try_into().unwrap()), 3);
+    assert!(matches!(
+        reopened.pin_as_of(2).await,
+        Err(DbError::AsOfBelowHistoryFloor { .. })
+    ));
 }

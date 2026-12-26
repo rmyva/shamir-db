@@ -605,44 +605,53 @@ impl MvccStore {
         cutoff_millis: u64,
         through: u64,
     ) -> DbResult<usize> {
-        // Phase 1: scan all history version entries, group by key.
-        // ts-keys ([TS_TAG][v_be], 9 bytes) are skipped: decode_version_key
-        // returns None for them (separator 0x00 != VERSION_SEP).
         // Snapshot once so both scans use the same retention boundary.
         let min_alive = self.gate.min_alive();
-        // The newest version committed before the cutoff: what is older than a
-        // row's newest version up to it was replaced before the cutoff. Clamped
-        // to the ceiling: a version above it stays this pass.
-        let before = match cutoff_millis.checked_sub(1) {
-            Some(last) => self
-                .version_at_or_before_ts(last)
-                .await?
-                .unwrap_or(0)
-                .min(through),
-            None => 0,
-        };
+
+        // Phase 1: one bounded pass. ts-keys ([TS_TAG][v_be], 9 bytes) are
+        // skipped: decode_version_key returns None for them (separator
+        // 0x00 != VERSION_SEP). Each scan batch's commit times are read in
+        // one `get_many` (a storage error propagates; a missing entry reads
+        // unknown and the version contributes no cut). Per key: the anchor
+        // (newest version below the floor), whether the key has another
+        // entry, and the newest version with a KNOWN commit time strictly
+        // below the cutoff — never the global ts-index, which a missing
+        // entry or a clock set back (later commits carrying earlier stamps)
+        // would misread. A later known replacement proves the older
+        // versions of the key superseded; without one, everything stays.
+        let mut anchors: TFxMap<Vec<u8>, (u64, bool, u64)> = TFxMap::default();
         let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
         futures::pin_mut!(stream);
-
-        // Per key: the anchor (newest version below the floor), whether the
-        // key has another entry, and its newest version up to `before`.
-        let mut anchors: TFxMap<Vec<u8>, (u64, bool, u64)> = TFxMap::default();
         while let Some(batch) = stream.next().await {
             // A long purge and a long read share the workers.
             tokio::task::yield_now().await;
-            for (phys_key, _value) in batch? {
-                if let Some((orig, version)) = decode_version_key(&phys_key) {
-                    let floor_v = if version < min_alive { version } else { 0 };
-                    let cut_v = if version <= before { version } else { 0 };
-                    anchors
-                        .entry(orig.to_vec())
-                        .and_modify(|(anchor, others, cut)| {
-                            *anchor = (*anchor).max(floor_v);
-                            *cut = (*cut).max(cut_v);
-                            *others = true;
-                        })
-                        .or_insert((floor_v, false, cut_v));
-                }
+            let batch = batch?;
+            let versions: Vec<_> = batch
+                .iter()
+                .filter_map(|(k, _)| decode_version_key(k))
+                .collect();
+            let keys: Vec<RecordKey> = versions.iter().map(|(_, v)| ts_key(*v).into()).collect();
+            let times = self.history.get_many(keys).await?;
+            for ((orig, version), time) in versions.into_iter().zip(times) {
+                let floor_v = if version < min_alive { version } else { 0 };
+                let cut_v = if version <= through
+                    && time
+                        .as_deref()
+                        .and_then(decode_commit_time)
+                        .is_some_and(|t| t < cutoff_millis)
+                {
+                    version
+                } else {
+                    0
+                };
+                anchors
+                    .entry(orig.to_vec())
+                    .and_modify(|(anchor, others, cut)| {
+                        *anchor = (*anchor).max(floor_v);
+                        *cut = (*cut).max(cut_v);
+                        *others = true;
+                    })
+                    .or_insert((floor_v, false, cut_v));
             }
         }
 

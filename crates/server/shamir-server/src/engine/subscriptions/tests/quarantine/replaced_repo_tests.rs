@@ -679,3 +679,43 @@ async fn a_dropped_table_leaves_the_other_repository_its_changes() {
     assert_eq!(user_id(&next(&mut frames).await), "kept");
     assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
 }
+
+// A journal gap reported by the SECOND repo routes through that repo's own
+// delivery gate: the rejected gap is retried, carries seq 0, and the stream
+// ends with Closed at the next sequence number — no event leaks through the
+// known-dropped range.
+#[tokio::test]
+async fn second_repo_journal_gap_retries_then_closes() {
+    let db = bridge_database().await;
+    let config =
+        RepoConfig::new("side", BoxRepoFactory::in_memory()).add_table(TableConfig::new("items"));
+    db.add_repo_as("app", config, Actor::User(principal64([0xAB; 16])))
+        .await
+        .unwrap();
+    write_row(&db, "side", "items", "kept").await;
+    db.get_db("app")
+        .unwrap()
+        .get_repo("side")
+        .unwrap()
+        .core()
+        .record_pending_changefeed_gap(1);
+    let sources = vec![
+        SourceBuilder::table("users").build(),
+        SourceBuilder::table(TableRef::with_repo("side", "items")).build(),
+    ];
+    let (sender, mut frames) = mpsc::channel(32);
+    let sink = Arc::new(RejectFirstGap(
+        sender,
+        std::sync::atomic::AtomicBool::new(false),
+    ));
+    let gate = parked_resume_sink(&db, Actor::System, sources, 1, sink).await;
+    gate.release(true);
+    let gap = next(&mut frames).await;
+    assert_eq!(gap.kind, PushKind::Gap);
+    assert_eq!(gap.gap_at, Some(1));
+    assert_eq!(gap.seq, 0);
+    assert!(gap.data.is_none());
+    let closed = next(&mut frames).await;
+    assert_eq!(closed.kind, PushKind::Closed);
+    assert_eq!(closed.seq, 1);
+}

@@ -161,9 +161,14 @@ impl MvccStore {
                 }
             }
         }
-        self.history.transact(ops).await?;
-        if let Some((target, _)) = floor {
-            self.settle_history_floor(target);
+        if let Some((target, guard)) = floor {
+            // Floor-bearing batch: the owning metadata task keeps the lock
+            // and publishes the disk marker even if this caller is
+            // cancelled mid-`transact`.
+            self.persist_metadata(guard, ops, self.history_floor_ceiling.clone(), target)
+                .await?;
+        } else {
+            self.history.transact(ops).await?;
         }
 
         for (ts, version) in gone_times {

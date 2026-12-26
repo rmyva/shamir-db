@@ -47,6 +47,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   accepted — instead of events for rows that were deleted and purged (debug-level
   logs for subscribe and unsubscribe). The same watermark limits
   reclamation: writes above it remain for a later purge.
+- Fixed: a cancelled purge or replay could leave stale history-floor or
+  subscription-cutoff values that overwrote newer ones. Purges now judge
+  supersession by same-row replacement timestamps.
 - Fixed: on a storage backend that applies a transaction operation by
   operation, a reclaimed version could land while its history-floor update
   did not. After a restart, reads inside the lost floor were answered

@@ -1,10 +1,9 @@
 //! #2613: a purge whose journal tail drain fails at the history application
 //! boundary is refused, and the same request succeeds after the fault is
 //! disarmed. The fault is a REAL store fault — data-keyed `transact` calls
-//! fail — not a task-local simulation, and the metadata keys (the purge
-//! marker, the floor) still go through, so the old `set`-only marker path
-//! would have answered success and is caught by the `purge_through() == 0`
-//! assertion on the refused attempt.
+//! fail, while the two-byte metadata keys still go through — and the marker
+//! is only written after the durability gate passes, so a refused purge
+//! leaves `purge_through()` at zero.
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,13 +16,11 @@ use shamir_query_builder::ddl;
 use shamir_query_builder::write::{doc, insert};
 use shamir_query_types::admin::PurgeScope;
 use shamir_storage::error::{DbError, DbResult};
-use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
 use shamir_tx::MvccStore;
 
 use crate::engine::repo::{BoxRepoFactory, RepoConfig};
-use crate::engine::table::table_manager::table_token_for;
-use crate::engine::table::TableConfig;
+use crate::engine::table::{table_token_for, TableConfig};
 use crate::shamir_db::dict_scope::field_scope;
 use crate::ShamirDb;
 
@@ -44,6 +41,7 @@ impl DrainFaultStore {
     }
 }
 
+#[async_trait::async_trait]
 impl Store for DrainFaultStore {
     async fn insert(&self, value: Bytes) -> DbResult<RecordKey> {
         self.inner.insert(value).await
@@ -123,17 +121,19 @@ async fn a_purge_refused_on_a_real_history_application_fault_succeeds_after_retr
     let repo = db.get_repo("main").expect("repo exists");
 
     // The background drainer must not drain the insert before the fault is
-    // in place; release any in-flight pass first, then hold new ones off.
-    if let Ok(guard) = repo.drainer().pause().acquire().await {
-        drop(guard);
-    }
+    // in place: switch it off first, then run one paused pass to drain any
+    // tail already in flight before the insert.
     repo.core()
         .background_drainer_disabled
         .store(true, Ordering::Release);
+    let guard = repo.drainer().pause().acquire().await.expect("drain pause");
+    drop(guard);
 
     // Force the table and its MvccStore, then write one row through the
     // real builder path so the journal has an undrained tail.
-    home.get_table("main", "rows").await.expect("table exists");
+    home.get_table("app", "main", "rows")
+        .await
+        .expect("table exists");
     let scope = field_scope(&home, "app", "main", &["marker"]).await;
     let mut batch = Batch::new();
     batch.scopes([scope.scope.clone()]);
@@ -185,7 +185,7 @@ async fn a_purge_refused_on_a_real_history_application_fault_succeeds_after_retr
     assert_eq!(
         faulty.purge_through().await.unwrap(),
         0,
-        "a refused purge records no marker: the old set-only marker would have leaked success"
+        "a refused purge records no marker: the marker is written only after the durability gate"
     );
 
     // Disarm and retry the SAME request: the drain now applies, durability
