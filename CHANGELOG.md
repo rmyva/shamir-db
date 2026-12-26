@@ -34,6 +34,40 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   window plus catalogue/registry names, artifact identity and invocation
   before and after a real restart.
 
+### Vector search during a quantization transition no longer stalls the runtime
+- Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered
+  vector searches scored the candidate rows inline on an async worker. On
+  runtimes with a single worker thread this stalled every other task until
+  the scan finished. The exact transition scoring now runs on the blocking
+  pool like the graph paths, with the same results.
+
+### Vector search after a quantization flip on small indexes
+- Fixed: a vector search on a small index (at most 256 live rows) could
+  return almost no committed rows if an SQ8 quantization fit completed
+  while the search was reading the pre-quantization buffer — the fit
+  drains that buffer after publication, so the search scored an emptied
+  set and only the transaction's own staged rows came back. The search now
+  re-checks the quantization flag after its scan and, when the flip has
+  happened, scores the live rows through the quantized route; staged rows
+  still merge on every route.
+
+### Vector index: replacements survive a restart
+- Fixed: when one transaction replaced a vector (deleted and re-added the
+  same row id), the durable delta log recorded the upsert before the
+  delete — the opposite of the order the live index applies. After a
+  restart that replayed the log, the row's replacement vector was deleted
+  and the row disappeared from vector search results. The delta log now
+  records explicit deletes first and admitted upserts last, matching the
+  live promotion order; a replay restores the replacement exactly.
+
+### Vector search during the SQ8 quantization transition
+- Fixed: the plain post-filter vector search over a quantized index
+  silently dropped rows with codes not yet transferred while a fit was
+  settling (on small indexes); the graph path additionally dropped rows
+  whose graph node was not built yet, at any `k`, and a mid-request retry
+  lost the transaction's staged vectors. Rows in the transition window are
+  now scored exactly, and staged rows merge on every route.
+
 ### Server resource limits
 - Repository and process dictionary alerts now fire on the first evaluation
   showing at least 80% of either the name or byte quota. New repository gauges
@@ -170,6 +204,26 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: every update of a row indexed its unchanged vector again.
 - Fixed: with `sq8`, a very large coordinate could make searches return
   arbitrary rows. Such an index now stays on `f32`.
+- Fixed: `f32` compaction of production indexes now fires when the deleted
+  ratio reaches the threshold and either the minimum live rows or the minimum
+  tombstones are present — the old live-count veto let deletion churn pile up
+  in the graph and in memory indefinitely.
+- Fixed: the commit-path trigger runs compaction and the background snapshot
+  under one shared reservation, so a racing trigger can no longer silently
+  drop the post-compaction snapshot. The reservation is not a success
+  guarantee: a snapshot that fails is left to the ordinary snapshot path.
+- Fixed: indexes configured for `sq8` quantization are skipped by the
+  background compaction trigger. The quantizer refits from the source while
+  the live set is scanned into the compaction target, and that fitting race
+  could lose vectors; such indexes keep their tombstones until a safe
+  compaction path exists.
+- Fixed: a filtered vector search over an `sq8` index missed rows whose
+  quantized code was missing; such rows now fall back to their `f32` vector.
+- Fixed: while an `sq8` index is still completing its fit (rows are being
+  migrated to quantized codes), a filtered search answered from the
+  partially built quantized graph and could miss rows that had no code or
+  no graph entry yet. During that window co-filter scores the allowed rows
+  directly instead of walking the incomplete graph.
 
 ### `update` and `delete` by condition are bounded
 - Fixed: one `update` or `delete` over a large table loaded every matching row

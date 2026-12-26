@@ -918,14 +918,14 @@ impl IndexBackend for VectorBackend {
         }
         let mut ops: Vec<snapshot::DeltaOp> = Vec::with_capacity(vecs.len() + deleted.len());
         let (admitted, refused) = split_admissible(vecs, self.adapter.load().adapter.dim());
+        // Live-promotion order (explicit deletes, refused, admitted upserts
+        // last): a RID deleted and re-added in one commit must replay as
+        // delete-then-upsert, else the replacement is dropped on replay.
+        for rid in deleted.iter().chain(&refused) {
+            ops.push(snapshot::DeltaOp::Delete(*rid));
+        }
         for (rid, vec) in admitted {
             ops.push(snapshot::DeltaOp::Upsert(rid, vec));
-        }
-        for rid in refused {
-            ops.push(snapshot::DeltaOp::Delete(rid));
-        }
-        for rid in deleted {
-            ops.push(snapshot::DeltaOp::Delete(*rid));
         }
         let keyspace = self.snapshot_keyspace();
         let idx = self.next_delta_idx.fetch_add(1, Ordering::AcqRel);

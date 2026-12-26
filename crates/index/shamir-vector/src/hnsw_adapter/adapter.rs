@@ -18,6 +18,8 @@
 //! the scheduled fit's error branch so tests assert the *diagnosed* phase.
 
 use super::config::{HnswConfig, ShamirDist};
+#[cfg(test)]
+use super::search::TestF32Gate;
 use crate::quantized_dist::ShamirDistU8;
 use crate::sq8::Sq8Quantizer;
 use arc_swap::ArcSwapOption;
@@ -38,6 +40,17 @@ pub(crate) struct FitTestHook {
     /// Last scheduled-fit failure as `(phase text, error)` — set in the
     /// `schedule_fit` error branch (test builds only).
     pub(crate) recorded_failure: std::sync::Mutex<Option<(&'static str, String)>>,
+}
+
+/// Test-only rendezvous gate for the transition scorer's blocking
+/// closure: `started` fires once the closure has STARTED on the blocking
+/// pool; `release` unblocks it via a std sync `recv_timeout` (bounded, so
+/// a lost release fails a phase instead of hanging). Compiles away in
+/// release builds.
+#[cfg(test)]
+pub(crate) struct TransitionBlockingGate {
+    pub(crate) started: tokio::sync::oneshot::Sender<()>,
+    pub(crate) release: std::sync::mpsc::Receiver<()>,
 }
 
 /// Shared mutable state for HnswAdapter; fitting owns an Arc clone so it
@@ -66,6 +79,15 @@ pub(crate) struct HnswState {
     pub(super) next_id_at_flip: AtomicUsize,
     #[cfg(test)]
     pub(super) fit_test_hook: std::sync::Mutex<Option<Arc<FitTestHook>>>,
+    /// Test-only instance pause gate for the SMALL f32 brute-force
+    /// branch of `search`: a request past the `quantized_active() == false`
+    /// dispatch parks here BEFORE the `vectors` scan. Per-adapter instance
+    /// (unlike the global `TEST_SEARCH_F32_GATE`) so concurrent tests never
+    /// contend. Compiles away in release builds.
+    #[cfg(test)]
+    pub(super) small_scan_gate: ArcSwapOption<TestF32Gate>,
+    #[cfg(test)]
+    pub(super) transition_gate: std::sync::Mutex<Option<TransitionBlockingGate>>,
 }
 
 pub struct HnswAdapter {
@@ -152,6 +174,10 @@ impl HnswAdapter {
                 next_id_at_flip: AtomicUsize::new(usize::MAX),
                 #[cfg(test)]
                 fit_test_hook: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                small_scan_gate: arc_swap::ArcSwapOption::empty(),
+                #[cfg(test)]
+                transition_gate: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -322,6 +348,10 @@ impl HnswAdapter {
                 next_id_at_flip: AtomicUsize::new(usize::MAX),
                 #[cfg(test)]
                 fit_test_hook: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                small_scan_gate: arc_swap::ArcSwapOption::empty(),
+                #[cfg(test)]
+                transition_gate: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -399,6 +429,10 @@ impl HnswAdapter {
                 next_id_at_flip: AtomicUsize::new(usize::MAX),
                 #[cfg(test)]
                 fit_test_hook: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                small_scan_gate: arc_swap::ArcSwapOption::empty(),
+                #[cfg(test)]
+                transition_gate: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -433,5 +467,57 @@ impl HnswAdapter {
             return 0.0;
         }
         self.state.deleted_count.load(Ordering::Relaxed) as f64 / next as f64
+    }
+
+    /// Test-only: install the small-branch scan gate on THIS
+    /// adapter. Returns the `Arc` so the test can poll `arrived` and release
+    /// via `notify`. Compiles away in release builds.
+    #[cfg(test)]
+    pub(crate) fn install_small_scan_gate(&self) -> Arc<TestF32Gate> {
+        let gate = Arc::new(TestF32Gate {
+            arrived: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        });
+        self.state.small_scan_gate.store(Some(Arc::clone(&gate)));
+        gate
+    }
+
+    /// Test-only: clear the small-branch scan gate (between phases).
+    #[cfg(test)]
+    pub(crate) fn clear_small_scan_gate(&self) {
+        self.state.small_scan_gate.store(None);
+    }
+
+    /// Test-only: install the transition-scorer rendezvous gate. Returns
+    /// the `started` receiver and the `release` sender halves.
+    #[cfg(test)]
+    pub(crate) fn install_transition_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started, rx_started) = tokio::sync::oneshot::channel();
+        let (tx_release, rx_release) = std::sync::mpsc::channel();
+        let gate = TransitionBlockingGate {
+            started,
+            release: rx_release,
+        };
+        *self
+            .state
+            .transition_gate
+            .lock()
+            .expect("transition gate lock") = Some(gate);
+        (rx_started, tx_release)
+    }
+
+    /// Test-only: clear the transition-scorer rendezvous gate.
+    #[cfg(test)]
+    pub(crate) fn clear_transition_gate(&self) {
+        *self
+            .state
+            .transition_gate
+            .lock()
+            .expect("transition gate lock") = None;
     }
 }

@@ -477,3 +477,513 @@ async fn delete_on_quantized_index_body() {
         "deleted rid(5) appeared in search results"
     );
 }
+
+// =========================================================================
+// pre-filter during fit catch-up: a pre-claim internal (u8 code absent,
+// f32 vector still resident) must be scored via the f32 fallback, not
+// silently dropped
+// =========================================================================
+
+#[test]
+fn prefilter_catchup_missing_code_falls_back_to_f32() {
+    run_graph_test(
+        "prefilter_catchup_missing_code_falls_back_to_f32",
+        prefilter_catchup_missing_code_falls_back_to_f32_body(),
+    );
+}
+
+async fn prefilter_catchup_missing_code_falls_back_to_f32_body() {
+    let dim = 8u32;
+    let adapter = HnswAdapter::new_with_quantization(
+        dim,
+        VectorMetric::L2,
+        HnswConfig {
+            max_elements: 10_000,
+            m: 16,
+            max_layer: 16,
+            ef_construction: 200,
+            ef_search: 64,
+        },
+        Some(VectorQuantization::Sq8),
+    );
+
+    // Cross the fit threshold so the adapter flips to the u8 path, then wait
+    // for full convergence (all claims done, f32 buffer drained).
+    let data = clustered(300, dim as usize, 10, 0.2, 0xCA7C41);
+    let items: Vec<(RecordId, Vec<f32>)> = data
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (rid(i as u64), v.clone()))
+        .collect();
+    adapter.upsert_batch(&items).await.unwrap();
+    crate::hnsw_adapter::await_fitted(&adapter).await;
+    assert!(adapter.is_quantized());
+
+    // Resolve rid(7)'s internal id BEFORE simulating the window.
+    let target_rid = rid(7);
+    let target_internal = {
+        let mut found: Option<usize> = None;
+        adapter.for_each_rid_to_internal(|r, internal| {
+            if r == target_rid {
+                found = Some(internal);
+            }
+        });
+        found.expect("rid(7) must resolve to an internal id")
+    };
+
+    // Deterministically recreate the catch-up window: post-flip, pre-claim
+    // (u8 code absent, f32 vector resident).
+    adapter.test_simulate_catchup_window(target_internal, data[7].clone());
+    assert!(
+        !adapter.test_vectors_u8_contains(target_internal),
+        "test setup: u8 code must be absent in the simulated window"
+    );
+
+    // Pre-filter over a candidate set containing the windowed candidate.
+    // Pre-fix the candidate was scored ONLY via `vectors_u8` and silently
+    // dropped (recall hole mid-catch-up); post-fix the f32 fallback scores it.
+    let candidates: Vec<RecordId> = (0..12u64).map(rid).collect();
+    let res = adapter
+        .search_prefilter(&data[7], 10, &candidates)
+        .await
+        .expect("search_prefilter");
+
+    assert!(
+        res.iter().any(|(r, _)| *r == target_rid),
+        "pre-filter dropped a fit catch-up candidate with a missing u8 code; \
+         the f32 fallback must score it"
+    );
+
+    // The fallback distance must be the exact f32 distance (L2 to itself = 0).
+    let d = res
+        .iter()
+        .find(|(r, _)| *r == target_rid)
+        .map(|(_, d)| *d)
+        .expect("target present");
+    assert_eq!(d, 0.0, "f32 fallback must yield the exact f32 distance");
+
+    // Neighbouring path must not change: results stay distance-sorted and
+    // restricted to the candidate set.
+    for w in res.windows(2) {
+        assert!(w[0].1 <= w[1].1, "pre-filter results must stay sorted");
+    }
+    for (r, _) in &res {
+        assert!(candidates.contains(r), "pre-filter leaked a non-candidate");
+    }
+}
+
+// =========================================================================
+// #2637 — co-filter during the SQ8 fit-transition window: while
+// `fit_in_flight` is raised (or the f32 graph is still resident) the u8
+// graph is INCOMPLETE, so co-filter must score the DISTINCT candidate
+// RIDs exactly via `search_prefilter` instead of walking the u8 graph
+// =========================================================================
+
+#[test]
+fn cofilter_catchup_transition_scores_candidates_exactly() {
+    run_graph_test(
+        "cofilter_catchup_transition_scores_candidates_exactly",
+        cofilter_catchup_transition_scores_candidates_exactly_body(),
+    );
+}
+
+async fn cofilter_catchup_transition_scores_candidates_exactly_body() {
+    let dim = 8u32;
+    let adapter = HnswAdapter::new_with_quantization(
+        dim,
+        VectorMetric::L2,
+        HnswConfig {
+            max_elements: 10_000,
+            m: 16,
+            max_layer: 16,
+            ef_construction: 200,
+            ef_search: 64,
+        },
+        Some(VectorQuantization::Sq8),
+    );
+
+    // Cross the fit threshold and wait for full convergence.
+    let data = clustered(300, dim as usize, 10, 0.2, 0xC0F177);
+    let items: Vec<(RecordId, Vec<f32>)> = data
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (rid(i as u64), v.clone()))
+        .collect();
+    adapter.upsert_batch(&items).await.unwrap();
+    crate::hnsw_adapter::await_fitted(&adapter).await;
+    assert!(adapter.is_quantized());
+
+    // Exclusion edge: tombstone rid(3) BEFORE the window — it must never
+    // surface, neither via the allow-set build nor via the exact scorer.
+    adapter.delete(rid(3)).await.unwrap();
+
+    // Resolve rid(7)'s internal id BEFORE simulating the window.
+    let target_rid = rid(7);
+    let target_internal = {
+        let mut found: Option<usize> = None;
+        adapter.for_each_rid_to_internal(|r, internal| {
+            if r == target_rid {
+                found = Some(internal);
+            }
+        });
+        found.expect("rid(7) must resolve to an internal id")
+    };
+
+    // Deterministically recreate the transition: code removed + f32 vector
+    // resident (the pre-claim hole), and the fit flag raised so the
+    // adapter presents as mid-catch-up. Post-fix the transition probe
+    // routes co-filter through the exact pre-filter; pre-fix the u8-graph
+    // path scored ONLY `vectors_u8` and silently dropped the candidate.
+    adapter.test_simulate_catchup_window(target_internal, data[7].clone());
+    let _fit_flag = adapter.test_force_fit_in_flight();
+    assert!(
+        !adapter.test_vectors_u8_contains(target_internal),
+        "test setup: u8 code must be absent in the simulated window"
+    );
+
+    // Edge: empty candidate set.
+    let res = adapter
+        .search_cofilter(&data[7], 10, None, &[])
+        .await
+        .unwrap();
+    assert!(
+        res.is_empty(),
+        "empty candidates must yield an empty result"
+    );
+
+    // Edge: k = 0.
+    let candidates: Vec<RecordId> = (0..12u64).map(rid).collect();
+    let res = adapter
+        .search_cofilter(&data[7], 0, None, &candidates)
+        .await
+        .unwrap();
+    assert!(res.is_empty(), "k = 0 must yield an empty result");
+
+    // LARGE candidate set (4097 rids, above [`PRE_FILTER_MAX_CANDIDATES`])
+    // — the tail (rid 300..4097) does not exist and must be skipped, and
+    // the windowed candidate is repeated: the exact route must keep exactly
+    // one scored entry per distinct LIVE rid (299 = 300 minus the deleted
+    // rid(3)). The graph path dedups via the internal allow-set; the exact
+    // route must hold the same invariant.
+    let mut big: Vec<RecordId> = (0..4097u64).map(rid).collect();
+    for _ in 0..16 {
+        big.push(target_rid);
+    }
+    let res = adapter
+        .search_cofilter(&data[7], 300, None, &big)
+        .await
+        .expect("search_cofilter in transition");
+
+    // Every live candidate scores exactly — nothing is dropped, nothing is
+    // invented: 299 results for 299 live candidate rids.
+    assert_eq!(
+        res.len(),
+        299,
+        "exact route must return every live candidate exactly once"
+    );
+
+    // The fit-catch-up candidate must be scored exactly (L2 to itself = 0)
+    // and rank first among the candidates.
+    assert_eq!(
+        res[0].0, target_rid,
+        "windowed candidate (exact f32 distance 0) must rank first"
+    );
+    assert_eq!(
+        res[0].1, 0.0,
+        "exact route must yield the true f32 distance"
+    );
+
+    // Dedup invariant: no rid may appear twice.
+    let mut seen = shamir_collections::TFxSet::<RecordId>::with_hasher(THasher::default());
+    for (r, _) in &res {
+        assert!(seen.insert(*r), "duplicate rid {r:?} in co-filter results");
+    }
+    // Sorted by distance ascending, restricted to the candidate set.
+    for w in res.windows(2) {
+        assert!(w[0].1 <= w[1].1, "co-filter results must stay sorted");
+    }
+    for (r, _) in &res {
+        assert!(big.contains(r), "co-filter leaked a non-candidate");
+    }
+    // Exclusion: the tombstoned rid must never surface.
+    assert!(
+        !res.iter().any(|(r, _)| *r == rid(3)),
+        "tombstoned rid(3) appeared in co-filter results"
+    );
+
+    // Second hole class — code RESIDENT but its u8 graph node still pending
+    // (claimed by the fitter, batch insert not yet run). Simulate by
+    // publishing a code for an EXTRA internal that has no graph node, via
+    // the test seam. Pre-fix the graph path scores only nodes it reaches
+    // and silently drops this row; the exact route scores the code.
+    let pending_internal = 10_000usize;
+    let pending_rid = rid(9000);
+    let pending_vec: Vec<f32> = (0..dim).map(|j| 9.0 + j as f32).collect();
+    let codes = adapter
+        .quantizer()
+        .expect("quantizer live")
+        .quantize(&pending_vec);
+    adapter.test_publish_pending_graph_node(pending_internal, pending_rid, codes);
+    big.push(pending_rid);
+
+    let res2 = adapter
+        .search_cofilter(&data[7], 300, None, &big)
+        .await
+        .expect("search_cofilter in transition (pending node)");
+    assert_eq!(
+        res2.len(),
+        300,
+        "pending-node row must join the 299 live candidates"
+    );
+    assert_eq!(res2[0].0, target_rid, "self hit still ranks first");
+    assert!(
+        res2.iter().any(|(r, _)| *r == pending_rid),
+        "a code resident without a graph node must be scored by the exact route",
+    );
+    let mut seen2 = shamir_collections::TFxSet::<RecordId>::with_hasher(THasher::default());
+    for (r, _) in &res2 {
+        assert!(seen2.insert(*r), "duplicate rid {r:?} with pending node");
+    }
+
+    // Drop the fit flag explicitly: the transition window closes and the
+    // graph path resumes. The synthetic row still has no graph node, so
+    // the graph path must not return it (it is unreachable by traversal).
+    drop(_fit_flag);
+    let res3 = adapter
+        .search_cofilter(&data[7], 1, None, &[pending_rid])
+        .await
+        .expect("search_cofilter post-transition");
+    assert!(
+        res3.is_empty(),
+        "graph path must not return a row whose graph node is absent"
+    );
+}
+
+#[test]
+fn cofilter_after_transition_returns_to_graph_path() {
+    run_graph_test(
+        "cofilter_after_transition_returns_to_graph_path",
+        cofilter_after_transition_returns_to_graph_path_body(),
+    );
+}
+
+async fn cofilter_after_transition_returns_to_graph_path_body() {
+    let dim = 8u32;
+    let adapter = HnswAdapter::new_with_quantization(
+        dim,
+        VectorMetric::L2,
+        HnswConfig {
+            max_elements: 10_000,
+            m: 16,
+            max_layer: 16,
+            ef_construction: 200,
+            ef_search: 64,
+        },
+        Some(VectorQuantization::Sq8),
+    );
+    let data = clustered(300, dim as usize, 10, 0.2, 0x5E771ED);
+    let items: Vec<(RecordId, Vec<f32>)> = data
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (rid(i as u64), v.clone()))
+        .collect();
+    adapter.upsert_batch(&items).await.unwrap();
+    crate::hnsw_adapter::await_fitted(&adapter).await;
+
+    // Unrestricted graph-path query outside the transition window: every
+    // live row as a candidate, ef 300 — the result must be nonempty, every
+    // hit must be a candidate, and no rid may appear twice (the internal
+    // allow-set dedups).
+    let candidates: Vec<RecordId> = (0..300u64).map(rid).collect();
+    let res = adapter
+        .search_cofilter(&data[0], 300, Some(300), &candidates)
+        .await
+        .expect("search_cofilter post-transition");
+    assert!(
+        !res.is_empty(),
+        "unrestricted graph-path co-filter returned no results"
+    );
+    for (r, _) in &res {
+        assert!(candidates.contains(r), "graph path leaked a non-candidate");
+    }
+    let mut seen = shamir_collections::TFxSet::<RecordId>::with_hasher(THasher::default());
+    for (r, _) in &res {
+        assert!(seen.insert(*r), "duplicate rid {r:?} in settled results");
+    }
+}
+
+// =========================================================================
+// #2637 follow-up — deterministic red regressions for BOTH fit-transition
+// retry arms of the exact scorer, via the `on_typed_miss` hook in
+// `search_prefilter_impl`. Each test mutates adapter state exactly at the
+// race point (no sleeps, no statistical racing) so the pre-fix behaviour —
+// silently dropping the candidate — fails the assertion every run.
+// =========================================================================
+
+#[test]
+fn prefilter_preflip_snapshot_rescores_u8_on_f32_miss() {
+    run_graph_test(
+        "prefilter_preflip_snapshot_rescores_u8_on_f32_miss",
+        prefilter_preflip_snapshot_rescores_u8_on_f32_miss_body(),
+    );
+}
+
+async fn prefilter_preflip_snapshot_rescores_u8_on_f32_miss_body() {
+    let dim = 8u32;
+    let adapter = HnswAdapter::new_with_quantization(
+        dim,
+        VectorMetric::L2,
+        HnswConfig {
+            max_elements: 10_000,
+            m: 16,
+            max_layer: 16,
+            ef_construction: 200,
+            ef_search: 64,
+        },
+        Some(VectorQuantization::Sq8),
+    );
+    let data = clustered(300, dim as usize, 10, 0.2, 0xFA11B4C6);
+    let items: Vec<(RecordId, Vec<f32>)> = data
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (rid(i as u64), v.clone()))
+        .collect();
+    adapter.upsert_batch(&items).await.unwrap();
+    crate::hnsw_adapter::await_fitted(&adapter).await;
+
+    let target = rid(7);
+    let candidates = [target, rid(4096)];
+
+    // Normal converged scoring — the reference the retry arm must match.
+    let baseline = adapter
+        .search_prefilter(&data[7], 1, &candidates)
+        .await
+        .expect("baseline prefilter");
+    assert_eq!(baseline.len(), 1, "noncandidate rid(4096) must be excluded");
+    assert_eq!(baseline[0].0, target);
+    let d0 = baseline[0].1;
+
+    // Present the PRE-flip snapshot to the scorer: `is_fitted` cleared, so
+    // `quantized_active()` reads false and the scorer commits to the f32
+    // arm. The record is post-fit: its f32 row is gone, its u8 code is
+    // present. The hook re-publishes `is_fitted` exactly at the race point
+    // (after the f32 read misses, before the flip re-check).
+    adapter.test_set_is_fitted(false);
+    let hook_fitted = std::cell::Cell::new(0u32);
+    let res = adapter.test_search_prefilter_impl(
+        &data[7],
+        1,
+        &candidates,
+        // One-shot: fires only for the resolved candidate (rid(4096) is
+        // skipped before any typed read).
+        |_internal| {
+            hook_fitted.set(hook_fitted.get() + 1);
+            adapter.test_set_is_fitted(true);
+        },
+    );
+    adapter.test_set_is_fitted(true);
+    assert_eq!(hook_fitted.get(), 1, "flip hook must fire exactly once");
+
+    // Pre-fix the f32 arm found nothing and returned an EMPTY result —
+    // the candidate was silently dropped mid-transition. Post-fix the
+    // flip re-check scores the resident u8 code with the SAME distance as
+    // the converged path.
+    assert_eq!(
+        res.expect("racing prefilter"),
+        baseline,
+        "f32-miss retry arm must rescore the u8 code; expected exactly the \
+         converged result [(rid(7), {d0})]"
+    );
+
+    // Neighbouring path: the public scorer on the restored (converged)
+    // adapter is unchanged.
+    let again = adapter
+        .search_prefilter(&data[7], 1, &candidates)
+        .await
+        .expect("post-restore prefilter");
+    assert_eq!(again, baseline);
+}
+
+#[test]
+fn prefilter_u8_claim_lands_between_reads_scores_retry() {
+    run_graph_test(
+        "prefilter_u8_claim_lands_between_reads_scores_retry",
+        prefilter_u8_claim_lands_between_reads_scores_retry_body(),
+    );
+}
+
+async fn prefilter_u8_claim_lands_between_reads_scores_retry_body() {
+    let dim = 8u32;
+    let adapter = HnswAdapter::new_with_quantization(
+        dim,
+        VectorMetric::L2,
+        HnswConfig {
+            max_elements: 10_000,
+            m: 16,
+            max_layer: 16,
+            ef_construction: 200,
+            ef_search: 64,
+        },
+        Some(VectorQuantization::Sq8),
+    );
+    let data = clustered(300, dim as usize, 10, 0.2, 0xB37AC0DE);
+    let items: Vec<(RecordId, Vec<f32>)> = data
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (rid(i as u64), v.clone()))
+        .collect();
+    adapter.upsert_batch(&items).await.unwrap();
+    crate::hnsw_adapter::await_fitted(&adapter).await;
+
+    let target = rid(7);
+    let candidates = [target, rid(4096)];
+    let internal = {
+        let mut found: Option<usize> = None;
+        adapter.for_each_rid_to_internal(|r, i| {
+            if r == target {
+                found = Some(i);
+            }
+        });
+        found.expect("rid(7) must resolve to an internal id")
+    };
+    let codes = adapter
+        .quantizer()
+        .expect("quantizer live")
+        .quantize(&data[7]);
+
+    // Stage the pre-claim window: u8 code absent, f32 vector restored
+    // (exactly the state a pre-flip internal presents mid-catch-up).
+    adapter.test_simulate_catchup_window(internal, data[7].clone());
+
+    // The hook plays the concurrent fitter's claim INSIDE the race window:
+    // after the first u8 read misses, BEFORE the f32 fallback reads — it
+    // publishes the code and removes the f32 row (what a winning claim
+    // does atomically). The scorer must reach the THIRD read (u8 retry)
+    // and score the just-published code.
+    let hook_fired = std::cell::Cell::new(0u32);
+    let res = adapter.test_search_prefilter_impl(&data[7], 1, &candidates, |i| {
+        hook_fired.set(hook_fired.get() + 1);
+        adapter.test_finish_claim(i, codes.clone());
+    });
+    assert_eq!(hook_fired.get(), 1, "claim hook must fire exactly once");
+
+    // Reference: the resulting state (code present, f32 gone) is the
+    // ordinary converged state — the public scorer on it defines the
+    // expected answer.
+    let baseline = adapter
+        .search_prefilter(&data[7], 1, &candidates)
+        .await
+        .expect("baseline prefilter");
+    assert_eq!(baseline.len(), 1, "noncandidate rid(4096) must be excluded");
+    assert_eq!(baseline[0].0, target);
+
+    // Pre-fix BOTH earlier shapes fail here: the single-u8-read scorer saw
+    // no code and dropped the candidate; a u8→f32 fallback WITHOUT the
+    // u8 retry also missed (the hook had already removed the f32 row).
+    // Only the full u8 → f32 → u8 retry reproduces the normal result.
+    assert_eq!(
+        res.expect("racing prefilter"),
+        baseline,
+        "u8 retry arm must score the code the concurrent claim published"
+    );
+}
