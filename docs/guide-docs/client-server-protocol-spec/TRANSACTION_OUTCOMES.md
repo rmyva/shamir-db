@@ -440,6 +440,7 @@ again. Serialized cursor page rejection is `cursor_page_too_large`, not
 | Code | Meaning / action |
 |---|---|
 | `as_of_future_version` | Requested version exceeds the repository allocation high-water mark; use an existing version or a consistent snapshot position. |
+| `as_of_below_history_floor` | The history the point needs has been removed (retention or purge); read a later version or time. |
 | `as_of_reopen_required` | Requested allocated version cannot settle because the repository requires reopen; reopen/reconcile before retrying. |
 
 Allocated AsOf positions above the contiguous completion watermark wait until

@@ -353,6 +353,7 @@ pub(in crate::query::batch) fn plan_abort_reason(error: &BatchError) -> Transact
                 "table_migrating" => Some(TransactionAbortReason::MigrationFrozen),
                 "tx_expired" => Some(TransactionAbortReason::TxExpired),
                 "as_of_future_version" => Some(TransactionAbortReason::AsOfFutureVersion),
+                "as_of_below_history_floor" => Some(TransactionAbortReason::AsOfBelowHistoryFloor),
                 "as_of_reopen_required" => Some(TransactionAbortReason::AsOfReopenRequired),
                 "visibility_future_version" => {
                     Some(TransactionAbortReason::VisibilityFutureVersion)
@@ -561,6 +562,9 @@ fn db_error_abort_reason(error: &shamir_storage::error::DbError) -> Option<Trans
             Some(TransactionAbortReason::InternerQuotaExceeded)
         }
         DbError::AsOfFutureVersion { .. } => Some(TransactionAbortReason::AsOfFutureVersion),
+        DbError::AsOfBelowHistoryFloor { .. } => {
+            Some(TransactionAbortReason::AsOfBelowHistoryFloor)
+        }
         DbError::AsOfReopenRequired { .. } => Some(TransactionAbortReason::AsOfReopenRequired),
         DbError::VisibilityFutureVersion { .. } => {
             Some(TransactionAbortReason::VisibilityFutureVersion)

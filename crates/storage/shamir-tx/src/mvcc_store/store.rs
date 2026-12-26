@@ -160,6 +160,10 @@ pub struct MvccStore {
     pub(crate) superseded: SccHashMap<RecordKey, u64, THasher>,
     /// Taken only to count down a commit time several rows share.
     pub(crate) shared_time_lock: tokio::sync::Mutex<()>,
+    /// The floor of the history, see `history_floor.rs`.
+    pub(crate) history_floor: AtomicU64,
+    /// Whether the stored floor has been loaded.
+    pub(crate) history_floor_loaded: AtomicBool,
 }
 
 impl MvccStore {
@@ -184,6 +188,8 @@ impl MvccStore {
             drain_exclusive: tokio::sync::Mutex::new(()),
             superseded: SccHashMap::with_hasher(THasher::default()),
             shared_time_lock: tokio::sync::Mutex::new(()),
+            history_floor: AtomicU64::new(0),
+            history_floor_loaded: AtomicBool::new(false),
         }
     }
 

@@ -238,12 +238,11 @@ async fn retention_count_only_keeps_last_n() {
     }
 
     // C1: 6 versions in the log. cur_v=v6 occupies idx 0 (skipped by guard).
-    // max_count=3 keeps idx 1,2 (v5, v4). v3..v1 (idx 3..5) reclaimed.
-    // Total: v6 (cur_v) + v5, v4 = 3.
+    // max_count=3 keeps three OLD versions (v5..v3). v2, v1 reclaimed.
     let hist = count_history_entries(&mvcc).await;
     assert_eq!(
-        hist, 3,
-        "C1: max_count=3 keeps current + 2 within window = 3"
+        hist, 4,
+        "max_count=3 keeps the current version and 3 old ones"
     );
 
     // The newest 3 are reachable via get_at.
@@ -640,6 +639,7 @@ async fn max_age_reclaims_old_versions() {
     mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("new1"))
         .await
         .unwrap();
+    mvcc.set_test_now(200_002);
     mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("new2"))
         .await
         .unwrap();
@@ -695,13 +695,11 @@ async fn min_count_floor_overrides_age() {
         .await
         .unwrap();
 
-    // C1: cur_v=v6 at idx 0 (sacred). min_count=3 protects idx 0..2, but idx 0
-    // is already sacred. v5(idx 1), v4(idx 2) protected by floor. v3..v1 past
-    // age cap and beyond floor → reclaimed. Total: v6 + v5 + v4 = 3.
+    // min_count=3 protects the old versions v5..v3; v2, v1 go.
     let hist = count_history_entries(&mvcc).await;
     assert_eq!(
-        hist, 3,
-        "C1: min_count=3 floor + current = 3 (v6 cur_v, v5, v4 floor), past age cap"
+        hist, 4,
+        "current + min_count=3 old versions, past the age cap"
     );
 }
 
@@ -793,20 +791,11 @@ async fn age_and_count_intersect_tighter_prunes() {
         .set_versioned(RecordKey::from(key3.clone()), Bytes::from("v3"))
         .await
         .unwrap();
-    // After v3: entries desc = [v2(ts=1), v1(ts=1)].
-    //   v2(idx0): within count (idx<1)? No. age: ts=1 < cutoff(40_001)? Yes.
-    //     Both drop → reclaim.
-    //   v1(idx1): beyond count. age drops. Both drop → reclaim.
-    // Wait — both reclaimed? Then hist=0. But v2 is idx0 < max_count=1? 0 < 1 = yes!
-    // Let me re-trace: max_count=1.
-    //   v2(idx0): idx<1? YES → keep (within count window).
-    //   v1(idx1): idx<1? No → count drops. age: ts=1<40001? Yes → age drops. → reclaim.
-    // hist == 1 (v2 kept by count, v1 reclaimed by both).
-    // C1: v3 (current, cur_v guard) = 1. v1, v2 both caps drop → reclaimed.
+    // v2 was replaced just now; v1 long ago and beyond the count: it goes.
     let hist_c = count_history_entries(&mvcc3).await;
     assert_eq!(
-        hist_c, 1,
-        "C1: phase (c): current survives (cur_v guard); v1, v2 beyond both caps → reclaimed"
+        hist_c, 2,
+        "phase (c): current and v2 survive; v1 is beyond both caps"
     );
 }
 
@@ -896,22 +885,21 @@ async fn unknown_ts_not_reclaimed_by_age() {
         .await
         .unwrap();
 
-    // Manually delete v1's ts entry — simulate a pre-T1c version with no ts.
-    let _ = mvcc.history_store().remove(ts_key(v1).into()).await;
-
-    // Advance the clock well past the age cap and write once more.
+    // v1's age is that of its replacement: drop v2's ts entry (unknown age).
+    let v2 = mvcc.version_of(&key);
     mvcc.set_test_now(10_000);
+    let _ = mvcc.history_store().remove(ts_key(v2).into()).await;
     mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("v3"))
         .await
         .unwrap();
+    mvcc.set_test_now(20_000);
+    mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("v4"))
+        .await
+        .unwrap();
 
-    // C1: v3 (current, cur_v guard) + v1 (unknown ts, kept) = 2.
-    // v2 (ts=1, age 10s > 1s) → reclaimed by age.
+    // Kept: v4 (current), v3 (just replaced), v1 (unknown age). v2 goes.
     let hist = count_history_entries(&mvcc).await;
-    assert_eq!(
-        hist, 2,
-        "C1: unknown-ts v1 kept + current v3 = 2; v2 reclaimed by age"
-    );
+    assert_eq!(hist, 3);
     // v1 is still reachable (its version entry survived).
     assert!(
         mvcc.get_at(&key, v1).await.unwrap().is_some(),

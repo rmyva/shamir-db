@@ -944,6 +944,13 @@
     "hex": "81006f"
   },
   {
+    "name": "wire-fault-as_of_below_history_floor",
+    "family": "errors",
+    "type": "WireFault",
+    "kind": "accept",
+    "hex": "810070"
+  },
+  {
     "name": "wire-fault-unknown_repo_scope-op",
     "family": "errors",
     "type": "WireFault",

@@ -371,6 +371,11 @@ fn every_code_round_trips_number_label_and_serde() {
             WireFaultCode::TransactionAborted,
         ),
         (111, "tx_rollback_only", WireFaultCode::TxRollbackOnly),
+        (
+            112,
+            "as_of_below_history_floor",
+            WireFaultCode::AsOfBelowHistoryFloor,
+        ),
     ];
     for &(n, label, code) in TABLE {
         assert_eq!(code as u64, n, "code {label}");

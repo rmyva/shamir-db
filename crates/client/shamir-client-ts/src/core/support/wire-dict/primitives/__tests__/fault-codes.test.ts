@@ -108,6 +108,7 @@ describe('shared WireFaultCode label table', () => {
       'unsupported_query_version',
       'transaction_aborted',
       'tx_rollback_only',
+      'as_of_below_history_floor',
     ]);
   });
 
@@ -172,7 +173,7 @@ describe('shared WireFaultCode label table', () => {
   });
 
   it('pins the maximum code and folds decoded numeric faults', () => {
-    expect(MAX_WIRE_FAULT_CODE).toBe(111);
+    expect(MAX_WIRE_FAULT_CODE).toBe(112);
     expect(wireFaultLabel({ code: 34 })).toBe('cursor_expired');
     expect(wireFaultLabel({ code: 38 })).toBe('unknown_db');
     expect(wireFaultLabel({ code: 41 })).toBe('cursor_not_found');
@@ -262,6 +263,7 @@ describe('shared WireFaultCode label table', () => {
     [109, 'unsupported_query_version'],
     [110, 'transaction_aborted'],
     [111, 'tx_rollback_only'],
+    [112, 'as_of_below_history_floor'],
   ] as const)('maps code %i to %s', (code, label) => {
     expect(WIRE_FAULT_CODE_LABELS[code]).toBe(label);
     expect(wireFaultLabelFromCode(code)).toBe(label);

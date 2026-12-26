@@ -16,6 +16,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### The history of a table tells what it no longer has
+- Fixed: `max_count` and `min_count` counted the current version, so one old
+  version fewer than asked for was kept. They count old versions only.
+- Fixed: the age of a version (`max_age_secs`, a purge older than a point) was
+  counted from the time it was written, so a value that had just been replaced
+  could go at once. It is counted from the time it was replaced.
+- Breaking: a read as of a version or a time whose history has been removed
+  answered without the rows, as if they had not existed. It is now refused with
+  `as_of_below_history_floor`, unless a snapshot holds that version. Each table
+  keeps this floor. A data directory written earlier opens with no floor: what
+  was removed before is not known, and the floor starts with the next removal.
+
 ### Long reads keep the rows updated under them
 - Fixed: a read outside a transaction that ran longer than about half a minute
   could silently leave out rows updated after it began: missing from the answer,

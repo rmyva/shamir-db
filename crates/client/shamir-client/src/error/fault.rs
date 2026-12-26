@@ -272,6 +272,7 @@ pub fn fault_words(code: WireFaultCode) -> &'static str {
             "the transaction was aborted"
         }
         WireFaultCode::TxRollbackOnly => "roll back the transaction and start again",
+        WireFaultCode::AsOfBelowHistoryFloor => "the as-of point is older than the kept history",
     }
 }
 

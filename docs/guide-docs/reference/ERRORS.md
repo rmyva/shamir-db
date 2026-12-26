@@ -121,3 +121,4 @@ The table is checked against the code by a test of `shamir-query-types`.
 | 109 | `unsupported_query_version` | Unsupported query language version |  | `check_availability` |
 | 110 | `transaction_aborted` | Transaction aborted |  | `refresh_state` |
 | 111 | `tx_rollback_only` | Roll back the transaction and start again |  | `rollback_and_restart` |
+| 112 | `as_of_below_history_floor` | As-of point is older than the kept history |  |  |

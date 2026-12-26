@@ -422,6 +422,19 @@ async fn temporal_lifecycle_e2e() {
         before_len,
         after_purge.len()
     );
+    // A point whose versions are gone is refused, not answered without the row.
+    let mut below = Batch::new();
+    below.id(7);
+    below.query("q", Query::from("users").as_of_version(v1));
+    let refused = shamir
+        .execute(
+            "testdb",
+            &below.try_build().expect("batch request encoding"),
+        )
+        .await
+        .expect_err("a read below the history floor is refused");
+    assert!(format!("{refused:?} {refused}").contains("history floor"));
+
     // The versions that survive must all have ts >= cutoff (25_000) OR be the
     // snapshot anchor. Concretely: v4 (ts=30_000) survives; v1/v2/v3 are gone
     // except possibly the anchor. So at most 2 rows remain (v4 + anchor).

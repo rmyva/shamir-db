@@ -564,6 +564,10 @@ async fn l5_vacuum_does_not_resurrect_from_cache() {
 
     let key = shamir_storage::types::RecordKey::from_slice(b"mykey");
 
+    mvcc.set_versioned(key.clone(), bytes::Bytes::from_static(b"val0"))
+        .await
+        .unwrap();
+
     // Write version 1.
     let _v1 = mvcc
         .set_versioned(key.clone(), bytes::Bytes::from_static(b"val1"))
@@ -584,14 +588,10 @@ async fn l5_vacuum_does_not_resurrect_from_cache() {
         "current version must be v2 after vacuum"
     );
 
-    // The history log should have only v2's entry (v1 was reclaimed).
+    // One old version (v1) stays beside the current one; val0 was reclaimed.
     let timeline = mvcc.history_of(&key).await.unwrap();
-    assert_eq!(
-        timeline.len(),
-        1,
-        "only one version should remain after vacuum (v1 reclaimed)"
-    );
-    assert_eq!(timeline[0].version, v2);
+    assert_eq!(timeline.len(), 2);
+    assert_eq!(timeline[1].version, v2);
 }
 
 // ============================================================================

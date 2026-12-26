@@ -146,8 +146,8 @@ async fn purge_below_ts_reclaims_only_older_than_cutoff() {
     // Before purge: two archived versions (v1, v2).
     assert_eq!(archived_count(&mvcc, b"k").await, 2);
 
-    // Cutoff at 1_500: v1 (ts=1_000) is older, v2 (ts=2_000) is newer.
-    let deleted = mvcc.purge_below_ts(1_500).await.unwrap();
+    // Cutoff at 2_500: v1 was replaced at 2_000, v2 at 3_000.
+    let deleted = mvcc.purge_below_ts(2_500).await.unwrap();
     assert_eq!(deleted, 1, "only v1 is older than the cutoff");
 
     // v2 survives; v1 is gone.
