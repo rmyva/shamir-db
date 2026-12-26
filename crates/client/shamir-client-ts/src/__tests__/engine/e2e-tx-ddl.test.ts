@@ -168,8 +168,10 @@ describe.skipIf(!SERVER_AVAILABLE)(
         .execute(client!, txDb));
       expect(ins.transaction).toBeDefined();
       expect(ins.transaction!.status).toBe('committed');
+      expect(typeof ins.transaction!.tx_id).toBe('bigint');
       expect(ins.transaction!.tx_id).toBeGreaterThan(0);
-      expect(ins.transaction!.commit_version).toBeGreaterThan(0);
+      expect(typeof ins.transaction!.commit_version).toBe('bigint');
+      expect(ins.transaction!.commit_version).toBeGreaterThan(0n);
       expect(ins.results.ins.records.length).toBeGreaterThanOrEqual(1);
 
       const readResp = br(await Batch.create('tx-si-1-read')
@@ -238,7 +240,8 @@ describe.skipIf(!SERVER_AVAILABLE)(
     it('itx: begin → execute(write) → commit, row visible after commit', async () => {
       const opened = await client!.txBegin(itxDb, 'main');
       expect(typeof opened.tx_handle).toBe('number');
-      expect(opened.snapshot_version).toBeGreaterThanOrEqual(0);
+      expect(typeof opened.snapshot_version).toBe('bigint');
+      expect(opened.snapshot_version).toBeGreaterThanOrEqual(0n);
       expect(opened.isolation).toBe('snapshot');
 
       let committed = false;
@@ -255,7 +258,8 @@ describe.skipIf(!SERVER_AVAILABLE)(
         const info = await client!.txCommit(itxDb, opened.tx_handle);
         committed = true;
         expect(info.status).toBe('committed');
-        expect(info.commit_version).toBeGreaterThan(0);
+        expect(typeof info.commit_version).toBe('bigint');
+        expect(info.commit_version).toBeGreaterThan(0n);
       } finally {
         if (!committed) {
           await client!.txRollback(itxDb, opened.tx_handle).catch(() => {});

@@ -26,7 +26,7 @@ use super::activity::server_busy_response;
 use super::admin::{check_destructive_hmacs, refused_admin_op};
 use super::config::NodeMode;
 use super::cursor_handlers::error_response;
-use super::handler::{abandon_with_session, SlowBatch};
+use super::handler::{abandon_with_session, SlowExecute};
 use super::handlers::backup_handlers;
 use super::operator_state::table_unavailable_response;
 use super::repo_audit;
@@ -96,6 +96,10 @@ impl<'a> ExecuteCtx<'a> {
         }
     }
 
+    pub(super) fn session(&self) -> &'a Session {
+        self.session
+    }
+
     /// The OPTIONAL transport request id.
     pub(super) fn client_rid(&self) -> Option<u32> {
         self.client_rid
@@ -119,12 +123,13 @@ impl ShamirDbHandler {
     ///
     /// cancel-safe: a write goes on when this future is dropped (and is asked to
     /// cancel); any other batch is dropped with it.
-    pub(super) async fn execute_with_rid(
+    pub(super) async fn execute_unlogged(
         &self,
         ctx: &ExecuteCtx<'_>,
         query_version: u32,
         db_name: &str,
         mut batch: BatchRequest,
+        slow: &mut SlowExecute<'_>,
     ) -> DbResponse {
         let session = ctx.session;
         let conn = ctx.conn;
@@ -415,7 +420,7 @@ impl ShamirDbHandler {
                 Err(()) => return server_busy_response(),
             };
             let exec_id = in_flight.id();
-            let started = std::time::Instant::now();
+            slow.registered(&in_flight);
             let cancel = std::sync::Arc::clone(in_flight.cancel_handle());
 
             // Listing is tracked but never parks behind the shared byte budget.
@@ -632,24 +637,6 @@ impl ShamirDbHandler {
                 } else {
                     match exec_result {
                         Ok(mut response) => {
-                            // Slow-query logging: WARN line for batches whose total
-                            // execution time exceeds the configured threshold. Useful
-                            // for spotting unindexed queries in production. Threshold
-                            // = 0 disables (e.g. in unit tests). R4b-1: the minted
-                            // [`RequestExecId`] and the OPTIONAL client `rid` ride
-                            // along (ids only — no token, no prefix, no new lines).
-                            // The pinned test seam overrides the measured
-                            // duration for the decision AND the field; the
-                            // response itself is untouched.
-                            self.warn_slow_batch(SlowBatch {
-                                measured_us: response.execution_time_us,
-                                db: db_name,
-                                user: &session.username,
-                                queries: batch.queries.len(),
-                                request_exec_id: exec_id.0,
-                                client_rid: in_flight.client_rid(),
-                                outcome: "ok",
-                            });
                             subpre::fill_subscribe_placeholders(&batch, &mut response);
                             // The bridges of this request die with the session:
                             // a revoked/kicked session stops its pushes.
@@ -683,16 +670,10 @@ impl ShamirDbHandler {
                             }
                         }
                         Err(e) => {
-                            self.warn_slow_batch(SlowBatch {
-                                measured_us: u64::try_from(started.elapsed().as_micros())
-                                    .unwrap_or(u64::MAX),
-                                db: db_name,
-                                user: &session.username,
-                                queries: batch.queries.len(),
-                                request_exec_id: exec_id.0,
-                                client_rid: in_flight.client_rid(),
-                                outcome: e.code().unwrap_or("error"),
-                            });
+                            let code = e
+                                .code()
+                                .unwrap_or_else(|| crate::db_handler::handler::error_code(&e));
+                            slow.engine_outcome = Some(code.to_owned());
                             typed_canonical_refusal = is_typed_canonical_refusal(&e);
                             if typed_canonical_refusal {
                                 table_unavailable_response()

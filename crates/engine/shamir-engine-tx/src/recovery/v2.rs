@@ -439,6 +439,11 @@ pub async fn recover_inflight_v2(repo: &RepoCore, permit: &RepoWritePermit) -> D
     let wal = Box::pin(repo.repo_wal()).await?;
     let mut entries = wal.recover().await?;
     entries.sort_by_key(|e| e.commit_version);
+    // A frame read back may still be only in the page cache (the process died,
+    // the machine did not): it must be on disk before replay stores its data.
+    if !entries.is_empty() {
+        repo.sync_wal().await?;
+    }
     let count = Box::pin(recover_entries(
         repo,
         permit,

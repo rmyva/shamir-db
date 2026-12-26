@@ -16,7 +16,7 @@
 - Порядок полей ниже — порядок на проводе. `bin32` — ровно 32 байта, `nil` —
   отсутствие Origin.
 - Транскрипт — доменный тег и поля с длинами в указанном порядке.
-- `binding profile` = `listener_profile` (`tcp`, `ws`, `unix`), `transport_kind`,
+- `binding profile` = `listener_profile` (`tcp`, `ws`, `unix`, `quic`), `transport_kind`,
   `binding_mode`, `tls_exporter_or_zeros` (нули, если экспортера нет).
 - `audience` — строка `shamir-db`.
 - **Origin** — значение, принятое сервером при WebSocket upgrade браузерного

@@ -63,6 +63,8 @@ mod durability_export;
 mod export;
 #[path = "logging/lifecycle/mod.rs"]
 mod lifecycle;
+#[path = "logging/lifecycle/listener_health.rs"]
+mod listener_health;
 mod probe_runtime;
 mod visibility_export;
 
@@ -82,6 +84,7 @@ pub use crate::security::backup_metrics::{install_backup_metrics_source, BackupM
 /// [`ObservabilityState::set_activity_source`].
 pub use export::activity::ActivityMetricsSnapshot;
 pub use export::activity::LoadMetricsSnapshot;
+pub use listener_health::ListenerHealth;
 
 pub use lifecycle::{
     BootProbe, ObservabilityHandle, ObservabilityShutdownOutcome, OBS_TASK_JOIN_TIMEOUT,
@@ -130,6 +133,7 @@ pub struct ObservabilityState {
     /// past shutdown and never reports a dropped server's mirrors.
     activity_source: ArcSwapOption<ActivitySource>,
     load_source: ArcSwapOption<LoadSource>,
+    listeners: ArcSwapOption<ListenerHealth>,
     /// Test seam (item #2008/6): one-shot park for ONE `/metrics` scrape
     /// inside the raced database sample.
     #[cfg(test)]
@@ -153,11 +157,23 @@ impl ObservabilityState {
             bound_addrs: ArcSwap::from_pointee(Vec::new()),
             activity_source: ArcSwapOption::empty(),
             load_source: ArcSwapOption::empty(),
+            listeners: ArcSwapOption::empty(),
             #[cfg(test)]
             metrics_park: std::sync::Mutex::new(None),
             #[cfg(test)]
             poller_park: std::sync::Mutex::new(None),
         })
+    }
+
+    /// `/readyz` is 503 while `health` has a listener down.
+    pub fn set_listener_health(&self, health: Arc<ListenerHealth>) {
+        self.listeners.store(Some(health));
+    }
+
+    /// Every listener is bound and none is down.
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+            && self.listeners.load().as_ref().is_none_or(|h| h.all_up())
     }
 
     #[cfg(test)]
@@ -662,7 +678,7 @@ async fn healthz() -> &'static str {
 }
 
 async fn readyz(State(s): State<AppState>) -> Response {
-    if s.state.ready.load(Ordering::Acquire) {
+    if s.state.is_ready() {
         (StatusCode::OK, "ready\n").into_response()
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "not ready\n").into_response()

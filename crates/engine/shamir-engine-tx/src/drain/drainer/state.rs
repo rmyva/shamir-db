@@ -41,6 +41,10 @@ pub struct Drainer {
     marker_floor: AtomicU64,
     /// Marker writes by this process (tests count them).
     marker_writes: AtomicU64,
+    /// A passive pass waits for the WAL's fsync to cover `wal_wait_mark`, then
+    /// may drain through `wal_wait_version`. Used under `replaying` only.
+    pub(super) wal_wait_mark: AtomicU64,
+    pub(super) wal_wait_version: AtomicU64,
     /// Passes of the background loop (tests count idle wake-ups).
     pub(super) background_passes: AtomicU64,
     /// pub(super): read directly by the `orphan_repair` modules
@@ -176,6 +180,8 @@ impl Drainer {
             drained_total: AtomicU64::new(0),
             marker_floor: AtomicU64::new(0),
             marker_writes: AtomicU64::new(0),
+            wal_wait_mark: AtomicU64::new(0),
+            wal_wait_version: AtomicU64::new(0),
             background_passes: AtomicU64::new(0),
             orphan_replay_attempts_total: AtomicU64::new(0),
             orphan_replay_failures_total: AtomicU64::new(0),

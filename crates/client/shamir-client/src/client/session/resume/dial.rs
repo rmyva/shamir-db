@@ -10,12 +10,14 @@ use shamir_types::core::own_frame::on_heap;
 
 use super::state::ReconnectState;
 use crate::client::session::client::Client;
-use crate::client::session::entry::{bound_handshake, phase_name, PHASE_RECONNECT, PHASE_TCP};
+use crate::client::session::entry::{
+    bound_handshake, phase_name, PHASE_QUIC, PHASE_RECONNECT, PHASE_TCP,
+};
 use crate::client::session::options::{
     effective_timeout, ReconnectLocalOptions, ReconnectOptions, DEFAULT_HANDSHAKE_TIMEOUT,
 };
 use crate::client::transport::{
-    dial_ipc, dial_tcp_plain, dial_tcp_tls, dial_ws_browser, dial_ws_native, Dialed,
+    dial_ipc, dial_quic, dial_tcp_plain, dial_tcp_tls, dial_ws_browser, dial_ws_native, Dialed,
     LifecycleHooks, WssTrust,
 };
 use crate::error::ClientError;
@@ -117,6 +119,26 @@ impl ReconnectState {
         let fut = async {
             let dialed = on_heap(|| dial_ipc(&opts.addr, opts.connect_timeout)).await?;
             self.resume_on(dialed, opts.request_timeout, &phase).await
+        };
+        bound_handshake(opts.handshake_timeout, &phase, fut).await
+    }
+
+    /// Resume over a QUIC listener; see [`Client::connect_quic`].
+    pub async fn reconnect_quic(&self, opts: ReconnectOptions) -> Result<Client, ClientError> {
+        let _ = default_provider().install_default();
+        let phase = Arc::new(AtomicU8::new(PHASE_QUIC));
+        let fut = async {
+            let dialed = on_heap(|| {
+                dial_quic(
+                    opts.addr,
+                    &opts.server_name,
+                    opts.connect_timeout,
+                    Some(phase.as_ref()),
+                )
+            })
+            .await?;
+            self.resume_on(dialed, opts.request_timeout, phase.as_ref())
+                .await
         };
         bound_handshake(opts.handshake_timeout, &phase, fut).await
     }

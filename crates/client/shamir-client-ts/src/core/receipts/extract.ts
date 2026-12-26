@@ -7,7 +7,7 @@
  * PLATFORM-AGNOSTIC.
  */
 
-import { normalizeVisibility, position } from '../visibility/positions.js';
+import { normalizeVisibility, pendingPositions, position } from '../visibility/positions.js';
 import type { TransactionInfo, VisibilityState } from '../types/write/batch.js';
 import type { AliasReceipt } from './types.js';
 
@@ -47,7 +47,7 @@ function normalizeNestedVisibility(value: unknown): VisibilityState {
   if (floor === MAX_U64 || blocker !== floor + 1n) {
     throw new Error('malformed transaction visibility metadata');
   }
-  return { state: 'pending', visible_through: floor, blocking_version: blocker, reason: v.reason };
+  return pendingPositions({ state: 'pending' as const, reason: v.reason }, floor, blocker);
 }
 
 /** Validate one receipt: committed with visibility, lossless u64
@@ -73,7 +73,7 @@ function receiptFrom(
   const parse = nested ? nestedPosition : position;
   const normalizeVis = nested ? normalizeNestedVisibility : normalizeVisibility;
   const visibility = normalizeVis(transaction.visibility);
-  const normalized: TransactionInfo = { ...transaction };
+  const normalized: TransactionInfo = { ...transaction, tx_id: parse(transaction.tx_id) };
   if (normalized.commit_version !== undefined) {
     normalized.commit_version = parse(normalized.commit_version);
   }

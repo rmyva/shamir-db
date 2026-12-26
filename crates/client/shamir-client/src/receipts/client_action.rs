@@ -562,10 +562,14 @@ impl ClientError {
                         )
                     )
             }
-            // The envelope also reports a failure after the dispatch.
+            // Only these envelope codes are sent before the dispatch; a code this
+            // client does not know may follow it.
             Self::Server { code, outcome } => {
                 *outcome == LostOutcome::Unknown
-                    && matches!(code.as_str(), "application_error" | "internal_error")
+                    && !matches!(
+                        code.as_str(),
+                        "session_expired" | "session_invalidated" | "rate_limited"
+                    )
             }
             Self::Tls { .. }
             | Self::Handshake { .. }

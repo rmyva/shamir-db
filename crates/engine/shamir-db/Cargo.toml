@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 [features]
 # Test-only raw TableManager handles are exposed through this opt-in feature
 # for integration tests/fixtures; never enable it in production dependencies.
-test-util = ["shamir-engine/test-util"]
+test-util = ["shamir-engine/test-util", "shamir-storage/test-util"]
 # Cascade backend feature flags from shamir-storage / shamir-engine all
 # the way through the facade. Default = all backends, so consumers
 # that didn't pick features explicitly see no change. Embedded
@@ -72,6 +72,7 @@ tempfile    = "3.10.1"         # curl gateway temp files for secrets
 sefer-alloc = { version = "0.2.1", features = ["production"], optional = true }
 
 [dev-dependencies]
+shamir-storage = { path = "../../storage/shamir-storage", default-features = false, features = ["test-util"] }
 bytes       = "1"
 # Paused time in tests.
 tokio       = { version = "1.49.0", features = ["full", "test-util"] }

@@ -40,6 +40,7 @@ shamir-tunables = { path = "../../foundation/shamir-tunables" }
 shamir-transport-tcp = { path = "../../net/shamir-transport-tcp" }
 shamir-transport-ws = { path = "../../net/shamir-transport-ws" }
 shamir-transport-ipc = { path = "../../net/shamir-transport-ipc" }
+shamir-transport-quic = { path = "../../net/shamir-transport-quic" }
 shamir-transport-http = { path = "../../net/shamir-transport-http" }
 shamir-collections = { path = "../../foundation/shamir-collections" }
 shamir-db = { path = "../../engine/shamir-db" }

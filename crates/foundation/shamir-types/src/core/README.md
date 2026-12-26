@@ -1,6 +1,6 @@
 # Core Abstractions
 
-This module contains fundamental abstractions used throughout S.H.A.M.I.R.:
+This module contains fundamental abstractions used throughout ShamirDB:
 
 - **Interning** (`interner/`) - String to compact binary ID mapping with dynamic sizing
 

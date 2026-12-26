@@ -16,7 +16,7 @@ full matrix (see `CLAUDE.md`'s "Compile / build / test policy"). Raw
 `./scripts/test.sh` (the `cargo-nextest` wrapper) is what CI runs.
 
 CI's jobs are `fmt`, `clippy`, `test`, `integration` (each an OS matrix
-across Ubuntu/Windows/macOS), `cooldown` (a supply-chain dependency-freshness
+across Ubuntu/Windows; macOS runs weekly), `cooldown` (a supply-chain dependency-freshness
 check) and the layout check; CI's `test`/`integration` steps invoke
 `./scripts/test.sh --locked` and `./scripts/test.sh --full --locked -E
 'kind(test)'`.
@@ -31,11 +31,45 @@ always fails it with "draft PR: full matrix not run, not merge-ready";
 
 ---
 
+## Workspace layout
+
+A Cargo workspace layered from the foundation upward; crates live in
+`crates/<group>/<crate>/`. The TypeScript client is managed by npm.
+
+| Group | Contents |
+|---|---|
+| `foundation` | types, collections, tunables, NUMA, private directories, process trees, metrics |
+| `storage` | store traits and backends, WAL, MVCC transactions |
+| `query` | wire DTOs, query builder and macros, function library, wire derive |
+| `index` | index model, index backends, vector backends |
+| `engine` | engine layers and the `shamir-db` facade |
+| `wasm` | WASM host, module admission, the `shamir` language compiler, SDK |
+| `net` | connection protocol and transports (TCP, WebSocket, HTTP, local IPC) |
+| `server` | `shamir-server`, server security, replication |
+| `client` | Rust client, Node binding, TypeScript client |
+| `devtools` | test and benchmark helpers |
+
+## Test commands
+
+CI runs these; see `CLAUDE.md`, "Centralised test entry point", for the scopes.
+
+```bash
+./scripts/test.sh                      # lib tests, all crates
+./scripts/test.sh -p shamir-engine     # one crate
+./scripts/test.sh @oracle -- watermark # named scope and name filter
+./scripts/test.sh --full               # lib, integration and end-to-end
+```
+
+The Node.js end-to-end suite has its own prerequisites:
+[tests/e2e/README.md](tests/e2e/README.md).
+
+---
+
 ## Why the pinned toolchain keeps local checks equal to CI
 
 The toolchain is **pinned** in [`rust-toolchain.toml`](rust-toolchain.toml)
-(currently `1.93.0`), and CI installs the *same* version
-(`dtolnay/rust-toolchain@1.93.0` in `ci.yml`).
+(currently `1.95.0`), and CI installs the *same* version
+(the `dtolnay/rust-toolchain` steps of `ci.yml`, pinned by commit with the version in a comment).
 
 This matters because `cargo clippy` is **version-specific**: every new `stable`
 release ships new lints. When CI tracked a moving `@stable`, fresh lints would
@@ -44,7 +78,7 @@ local clippy (an older toolchain) was green. Pinning removes the drift — local
 and CI lint identically.
 
 `rustup` auto-selects the pinned version inside this repo, so just run the
-commands above; you don't pass `+1.93.0`. If a component is missing:
+commands above; you don't pass `+1.95.0`. If a component is missing:
 
 ```bash
 rustup component add clippy rustfmt

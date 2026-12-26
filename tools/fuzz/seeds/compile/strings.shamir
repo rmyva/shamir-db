@@ -1,0 +1,7 @@
+@entry scalar s(x: string, y: bytes, i: i32) -> string {
+    let t = x + "é\u{301}" + slice(x, i, 2) + x[i];
+    let parts = strings::split(t, ",");
+    for (part in parts) { t = t + strings::concat(part, strings::upper(part)); }
+    if (len(y + y) > len(t) && validate::is_uuid(t)) { return parts[i]; }
+    return strings::pad_left(t, to_i64(i), "🦀");
+}

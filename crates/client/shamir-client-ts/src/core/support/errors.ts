@@ -433,10 +433,15 @@ export class ShamirTimeoutError extends Error {
    */
   readonly phase: 'request' | 'connect' | 'handshake';
 
-  constructor(phase: 'request' | 'connect' | 'handshake', timeoutMs: number, unknownOutcome = false) {
+  constructor(
+    phase: 'request' | 'connect' | 'handshake',
+    timeoutMs: number,
+    unknownOutcome = false,
+    hint?: string,
+  ) {
     super(
       phase === 'connect'
-        ? `connection attempt timed out after ${timeoutMs}ms`
+        ? `connection attempt timed out after ${timeoutMs}ms${hint === undefined ? '' : `: ${hint}`}`
         : phase === 'handshake'
           ? `handshake timed out after ${timeoutMs}ms`
           : `request timed out after ${timeoutMs}ms (no server response)`,
@@ -446,6 +451,19 @@ export class ShamirTimeoutError extends Error {
     this.unknownOutcome = unknownOutcome;
     this.retryable = !unknownOutcome;
     Object.setPrototypeOf(this, ShamirTimeoutError.prototype);
+  }
+}
+
+/** `transport: 'webtransport'` in a runtime without `WebTransport`. */
+export class WebTransportUnavailableError extends Error {
+  readonly code = 'webtransport_unavailable';
+  readonly retryable = false;
+  constructor() {
+    super("transport 'webtransport' needs WebTransport, and this runtime has none: "
+      + 'in Node use the Node package (shamir-client) and its `quic` connection, '
+      + 'or pass an implementation in `webTransport.implementation`');
+    this.name = 'WebTransportUnavailableError';
+    Object.setPrototypeOf(this, WebTransportUnavailableError.prototype);
   }
 }
 
@@ -465,26 +483,37 @@ export class ConnectionLostError extends Error {
   }
 }
 
-/** Envelope errors after which the request may have run. */
-const DISPATCHED_ENVELOPE_CODES: ReadonlySet<string> = new Set(['application_error', 'internal_error']);
+/** Envelope errors sent before the request runs; after any other it may have run. */
+const NOT_DISPATCHED_ENVELOPE_CODES: ReadonlySet<string> = new Set([
+  'session_expired', 'session_invalidated', 'rate_limited',
+]);
+
+/**
+ * A server's error word as it may reach a log or a terminal: cut to a code's
+ * length and alphabet.
+ */
+export function printableServerCode(raw: string): string {
+  return raw.slice(0, 64).replace(/[^A-Za-z0-9_.-]/g, '?');
+}
 
 /**
  * The server answered with a session-envelope error instead of a reply.
  * `code` is its word: `session_expired`, `session_invalidated` (log in or
  * reconnect again), `rate_limited` (refused before execution, retryable) or
- * `application_error` (failed after dispatch: a write's outcome is unknown).
+ * anything else, e.g. `application_error` (a write's outcome is unknown).
  */
 export class ShamirServerError extends Error {
   readonly code: string;
   readonly retryable: boolean;
   readonly unknownOutcome: boolean;
 
-  constructor(code: string, sentWrite = false) {
+  constructor(raw: string, sentWrite = false) {
+    const code = printableServerCode(raw);
     super(`protocol error: ${code}`);
     this.name = 'ShamirServerError';
     this.code = code;
     this.retryable = code === 'rate_limited';
-    this.unknownOutcome = sentWrite && DISPATCHED_ENVELOPE_CODES.has(code);
+    this.unknownOutcome = sentWrite && !NOT_DISPATCHED_ENVELOPE_CODES.has(code);
     Object.setPrototypeOf(this, ShamirServerError.prototype);
   }
 }

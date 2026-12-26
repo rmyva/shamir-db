@@ -16,6 +16,8 @@ use shamir_query_builder::write;
 use shamir_query_builder::Query;
 #[cfg(feature = "fjall")]
 use shamir_query_types::read::OpSlot;
+#[cfg(feature = "fjall")]
+use shamir_storage::durable_dir::synced_under;
 
 #[cfg(feature = "fjall")]
 #[cfg(feature = "fjall")]
@@ -247,4 +249,64 @@ async fn durable_repo_file_mirrors_db_repo_tree() {
         "durable repo directory must exist at {}",
         expected.display()
     );
+}
+
+/// A new repository, its tables and its WAL are durable in their parents before
+/// anything is acknowledged; reopening them creates nothing and syncs again.
+#[cfg(feature = "fjall")]
+#[tokio::test]
+async fn new_repository_directories_are_synced_and_existing_ones_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sys_path = root.join("meta");
+    let db_dir = root.join("appdb");
+    let repo_dir = db_dir.join("main");
+    let wal_dir = db_dir.join("main.shamirwal");
+    {
+        let shamir = ShamirDb::init(SystemStoreConfig::Fjall(sys_path.clone()))
+            .await
+            .unwrap();
+        shamir.create_db("appdb").await.unwrap();
+        let mut batch = Batch::new();
+        batch.id(1);
+        batch.create_repo("create", ddl::create_repo("main").tables(["items"]));
+        shamir
+            .execute("appdb", &batch.try_build().unwrap())
+            .await
+            .unwrap();
+        let repo = shamir.get_db("appdb").unwrap().get_repo("main").unwrap();
+        repo.repo_wal().await.unwrap();
+    }
+    let synced = synced_under(root);
+    for entry in [&sys_path, &db_dir, &repo_dir, &wal_dir] {
+        assert!(
+            synced
+                .iter()
+                .any(|sync| sync.new_entry.as_ref() == Some(entry)
+                    && Some(sync.dir.as_path()) == entry.parent()),
+            "{entry:?} is not durable in its parent: {synced:?}"
+        );
+    }
+    for store in [&sys_path, &repo_dir] {
+        let keyspaces = store.join("keyspaces");
+        assert!(
+            synced.iter().any(|sync| sync.dir == keyspaces),
+            "{keyspaces:?} is not synced: {synced:?}"
+        );
+    }
+
+    let reopened = reinit_with_retry(sys_path).await;
+    let repo = reopened.get_db("appdb").unwrap().get_repo("main").unwrap();
+    repo.repo_wal().await.unwrap();
+    let again = synced_under(root).split_off(synced.len());
+    assert!(
+        again.iter().all(|sync| sync.new_entry.is_none()),
+        "{again:?}"
+    );
+    for dir in [db_dir.clone(), repo_dir.join("keyspaces")] {
+        assert!(
+            again.iter().any(|sync| sync.dir == dir),
+            "{dir:?} is not synced at reopen: {again:?}"
+        );
+    }
 }

@@ -20,6 +20,7 @@ shamir-storage = { path = "../shamir-storage", default-features = false }
 log = "0.4"
 
 [dev-dependencies]
+shamir-storage = { path = "../shamir-storage", default-features = false, features = ["test-util"] }
 tokio = { version = "1.49.0", features = ["full", "test-util"] }
 tempfile = "3"
 bench-scale-tool = { workspace = true, features = ["async"] }

@@ -1,0 +1,6 @@
+@entry scalar s(x: i64) -> string {
+    let t: string = "a\u{e9}\n\t\"b\"";
+    let n: i64 = 9223372036854775807 - x % 7;
+    if (n > 0 && x != 3 || !(x < 2)) { return t; }
+    return "";
+}

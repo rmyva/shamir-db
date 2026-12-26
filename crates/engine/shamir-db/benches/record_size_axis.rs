@@ -1,7 +1,7 @@
 //! Record value-size axis benchmarks.
 //!
 //! Existing benches all use narrow records (~20 fields of small values),
-//! which leaves the behaviour of S.H.A.M.I.R. on records carrying real
+//! which leaves the behaviour of ShamirDB on records carrying real
 //! blobs (article text, base64 images, serialised state) completely unmeasured.
 //!
 //! Three concrete questions this bench answers:

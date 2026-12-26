@@ -19,6 +19,8 @@ export declare class ReconnectState {
   reconnect(opts: ReconnectOptions): Promise<ShamirClient>
   /** Same as `reconnect` over the native WebSocket listener. */
   reconnectWs(opts: ReconnectOptions): Promise<ShamirClient>
+  /** Same as `reconnect` over a QUIC listener. */
+  reconnectQuic(opts: ReconnectOptions): Promise<ShamirClient>
   /** Same as `reconnect` over plain loopback TCP. */
   reconnectPlain(opts: ReconnectPlainOptions): Promise<ShamirClient>
   /** Same as `reconnect` over local IPC. */
@@ -52,7 +54,7 @@ export declare class RestSession {
 
 /**
  * Connected, authenticated client (password or key login over TLS /
- * WebSocket / plain loopback / local IPC).
+ * WebSocket / QUIC / plain loopback / local IPC).
  */
 export declare class ShamirClient {
   /**
@@ -65,6 +67,12 @@ export declare class ShamirClient {
    * resolved address of `host` is tried.
    */
   static connectWs(opts: ConnectOptions): Promise<ShamirClient>
+  /**
+   * Same as `connect` over a QUIC listener (`kind: quic`, UDP). Only the
+   * first resolved address of `host` is tried; `connectTimeoutMs` bounds
+   * the QUIC handshake, and there is no fallback to TCP.
+   */
+  static connectQuic(opts: ConnectOptions): Promise<ShamirClient>
   /** SCRAM over plain TCP; the core refuses non-loopback addresses. */
   static connectPlain(opts: ConnectPlainOptions): Promise<ShamirClient>
   /** SCRAM over a Unix domain socket or Windows named pipe. */
@@ -73,6 +81,8 @@ export declare class ShamirClient {
   static connectKey(opts: ConnectKeyOptions): Promise<ShamirClient>
   /** Log in with an enrolled Ed25519 key over the native WebSocket listener. */
   static connectKeyWs(opts: ConnectKeyOptions): Promise<ShamirClient>
+  /** Log in with an enrolled Ed25519 key over a QUIC listener. */
+  static connectKeyQuic(opts: ConnectKeyOptions): Promise<ShamirClient>
   /** Log in with an enrolled Ed25519 key over plain loopback TCP. */
   static connectKeyPlain(opts: ConnectKeyPlainOptions): Promise<ShamirClient>
   /** Log in with an enrolled Ed25519 key over local IPC. */
@@ -99,6 +109,8 @@ export declare class ShamirClient {
   reconnect(opts: ReconnectOptions): Promise<ShamirClient>
   /** Same as `reconnect` over the native WebSocket listener. */
   reconnectWs(opts: ReconnectOptions): Promise<ShamirClient>
+  /** Same as `reconnect` over a QUIC listener. */
+  reconnectQuic(opts: ReconnectOptions): Promise<ShamirClient>
   /** Same as `reconnect` over plain loopback TCP. */
   reconnectPlain(opts: ReconnectPlainOptions): Promise<ShamirClient>
   /** Same as `reconnect` over local IPC. */
@@ -308,8 +320,8 @@ export interface ConnectKeyLocalOptions {
 }
 
 /**
- * Parameters of `ShamirClient.connectKey` / `connectKeyWs`: login with an
- * enrolled Ed25519 key instead of a password.
+ * Parameters of `ShamirClient.connectKey` / `connectKeyWs` / `connectKeyQuic`:
+ * login with an enrolled Ed25519 key instead of a password.
  *
  * The server identity pin is required: nothing is signed before the server
  * has proven that identity. A JavaScript `Buffer` cannot be wiped; only the
@@ -614,8 +626,8 @@ export interface ReconnectLocalOptions {
 }
 
 /**
- * Parameters of `client.reconnect` / `reconnectWs`. No credential is
- * needed: the session key held by the client proves the session.
+ * Parameters of `client.reconnect` / `reconnectWs` / `reconnectQuic`. No
+ * credential is needed: the session key held by the client proves the session.
  */
 export interface ReconnectOptions {
   /** Server host; only its first resolved address is used. */

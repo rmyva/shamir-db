@@ -1,8 +1,10 @@
 /** The steps the live test drives in this page; `example.js` is the code under test. */
 import {
   Batch,
+  connect,
   deleteBrowserKeyCredential,
   loadBrowserKeyCredential,
+  reconnect,
   write,
 } from '@shamir/client/browser';
 import * as app from './example.js';
@@ -11,7 +13,37 @@ let client;
 let subscription;
 let state;
 
+/** The options that select the QUIC listener, its certificate given by hash. */
+function overWebTransport(certificateHash) {
+  return {
+    transport: 'webtransport',
+    webTransport: {
+      serverCertificateHashes: [{ algorithm: 'sha-256', value: Uint8Array.from(certificateHash) }],
+    },
+  };
+}
+
 const steps = {
+  async signInWebTransport({ port, username, password, pin, certificateHash }) {
+    client = await connect({
+      host: location.hostname,
+      port,
+      username,
+      password,
+      trustedPin: Uint8Array.from(pin),
+      ...overWebTransport(certificateHash),
+    });
+    return { origin: location.origin, sessionIdLength: client.sessionId().length, pin: client.trustedPin() };
+  },
+
+  async resumeWebTransport({ port, certificateHash }) {
+    state = client.reconnectState();
+    const before = client.generation();
+    await client.close();
+    client = await reconnect({ host: location.hostname, port, ...state, ...overWebTransport(certificateHash) });
+    return { before, after: client.generation() };
+  },
+
   async signIn({ port, username, password, pin }) {
     client = await app.signIn({ port, username, password, trustedPin: Uint8Array.from(pin) });
     return { origin: location.origin, sessionIdLength: client.sessionId().length, pin: client.trustedPin() };

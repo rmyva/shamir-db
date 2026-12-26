@@ -9,5 +9,7 @@ mod functions_replication_export_tests;
 mod gate_tests;
 #[path = "lifecycle/handle_tests.rs"]
 mod handle_tests;
+#[path = "lifecycle/listener_health_tests.rs"]
+mod listener_health_tests;
 mod storage_export_tests;
 mod visibility_export_tests;

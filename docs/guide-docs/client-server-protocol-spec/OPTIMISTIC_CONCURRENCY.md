@@ -1,12 +1,12 @@
 # Optimistic Concurrency Control (CAS) — `with_version` / `expected_version`
 
 This document specifies the wire fields and error codes for optimistic-
-concurrency control (compare-and-set) in SHAMIR DB. It is the authoritative
+concurrency control (compare-and-set) in ShamirDB. It is the authoritative
 reference for the FG-2 feature.
 
 ## Overview
 
-SHAMIR DB provides a two-part optimistic-concurrency (CAS) contour:
+ShamirDB provides a two-part optimistic-concurrency (CAS) contour:
 
 1. **Read side** — `ReadQuery::with_version` requests per-record versions in
    `QueryResult::versions`.

@@ -33,8 +33,10 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq }) {
     });
     assert(ins.transaction, 'transaction info present');
     assertEq(ins.transaction.status, 'committed');
-    assert(ins.transaction.tx_id > 0, 'tx_id is positive');
-    assert(ins.transaction.commit_version > 0, 'commit_version is positive');
+    assertEq(typeof ins.transaction.tx_id, 'bigint');
+    assert(ins.transaction.tx_id > 0n, 'tx_id is positive');
+    assertEq(typeof ins.transaction.commit_version, 'bigint');
+    assert(ins.transaction.commit_version > 0n, 'commit_version is positive');
     assert(ins.results.ins.records.length >= 1, 'at least 1 inserted');
 
     // Read in a separate batch — after commit, the inserted record

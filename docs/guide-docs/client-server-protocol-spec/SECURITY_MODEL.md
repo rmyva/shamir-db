@@ -111,15 +111,22 @@ before user lookup or Argon2id and closed before any application bytes.
 
 ---
 
+**QUIC and WebTransport.** A `kind: quic` listener gives the same guarantees as
+TCP+TLS (`tls_exporter`) or browser WSS (`tls_no_export`), see
+[TRANSPORT_QUIC.md](TRANSPORT_QUIC.md). Only QUIC v1 and no 0-RTT are served; an
+address is validated (Retry) before it takes a connection slot. Before login a
+peer can have at most 64 KiB wait unread. Connection slots are counted per host
+(IPv6: `/64`).
+
 ## 3. Compromise Recovery (overview)
 
 Detailed runbooks — IMPLEMENTATION_GUIDE.md §5.
 
 | Утечка | Что атакующий получает | Высокоуровневое действие |
 |---|---|---|
-| `server_secret` | Possible enumeration precompute | Команды смены нет: IMPL §5.3 |
-| `lockout_secret` | Может вычислять lockout state keys offline (tracking attempts not modifying) | Команды смены нет: IMPL §5.3 |
-| `server_ed25519_priv` | Server impersonation | Команды смены нет: новый каталог данных и новый pin клиентам (IMPL §5.3) |
+| `server_secret` | Possible enumeration precompute | `replace-server-key` (IMPL §5.3) |
+| `lockout_secret` | Может вычислять lockout state keys offline (tracking attempts not modifying) | `replace-server-key` (IMPL §5.3) |
+| `server_ed25519_priv` | Server impersonation | `replace-server-key` и новый pin клиентам (IMPL §5.3) |
 | `audit_chain_key` | Может forge log entries | Команды смены нет: IMPL §5.3; записи с этим ключом считать недостоверными |
 | Audit log truncation (offline tampering) | Скрыть последние events | `last_audit_*` checkpoint в server_meta detects при startup verify |
 | DB users snapshot | Offline brute (Argon2id-bound) | Force password rotation всем |

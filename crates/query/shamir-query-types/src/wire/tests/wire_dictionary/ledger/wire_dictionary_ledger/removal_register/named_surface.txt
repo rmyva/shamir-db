@@ -273,7 +273,7 @@ crates/server/shamir-server/src/engine/db_handler/repo_admin/support/detached_au
 crates/server/shamir-server/src/engine/db_handler/repo_admin/support/export_gate.rs	-	to_vec_named	1	doc-comment	//! [`QueryValue`] via `rmp_serde::to_vec_named` →
 crates/server/shamir-server/src/engine/db_handler/repo_admin/support/refused_read_audit.rs	enqueue_refused_read_audit	to_vec_named	1	audit-details	let details = match rmp_serde::to_vec_named(&RefusedReadAuditDetails {
 crates/server/shamir-server/src/engine/db_handler/repo_admin/support/refused_read_audit.rs	enqueue_typed_read_audit	to_vec_named	1	audit-details	let details = match rmp_serde::to_vec_named(&TypedReadAuditDetails { db, repo, table }) {
-crates/server/shamir-server/src/engine/server_meta.rs	put	to_vec_named	1	server-meta	let bytes = rmp_serde::to_vec_named(value)
+crates/server/shamir-server/src/engine/server_meta.rs	encode	to_vec_named	1	server-meta	rmp_serde::to_vec_named(value)
 crates/server/shamir-server/src/engine/tables_registry.rs	-	to_vec_named	1	doc-comment	//! `rmp_serde::to_vec_named`. The on-disk structure is a map from
 crates/server/shamir-server/src/engine/tables_registry.rs	write_atomic	to_vec_named	1	tables-registry	let bytes = rmp_serde::to_vec_named(snapshot)?;
 crates/server/shamir-sync/src/sync/replication_seed/artifact/encoding/canonical.rs	decode_canonical_named	to_vec_named	1	seed-artifact	rmp_serde::to_vec_named(&canonical_node).map_err(|error| invalid(error.to_string()))?;

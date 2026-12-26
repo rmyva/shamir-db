@@ -79,6 +79,37 @@ async fn the_drainer_does_not_move_a_dropped_tables_rows_into_its_successor() {
     assert!(new.get(rid).await.is_err(), "the new table got an old row");
 }
 
+/// A table without a store id leaves entries that name no incarnation.
+#[tokio::test]
+async fn the_drainer_keeps_rows_of_a_table_without_an_id_out_of_its_successor() {
+    let repo = RepoInstance::new(
+        "test".into(),
+        BoxRepo::InMemory(Arc::new(InMemoryRepo::new())),
+        vec![TableConfig::new("t")],
+    );
+    let old = repo.get_table("t").await.unwrap();
+    let hold = repo.drainer().test_replaying_lock().await;
+    let (mut tx, _snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let rid = old
+        .insert_tx(&InnerValue::Str("old".into()), Some(&mut tx))
+        .await
+        .unwrap();
+    repo.commit_tx(tx).await.unwrap();
+    let new = create_again(&repo, "t").await;
+    let (mut tx, _snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let kept = new
+        .insert_tx(&InnerValue::Str("new".into()), Some(&mut tx))
+        .await
+        .unwrap();
+    repo.commit_tx(tx).await.unwrap();
+
+    drop(hold);
+    repo.drainer().drain_all(&repo.core).await.unwrap();
+
+    assert!(new.get(rid).await.is_err(), "the new table got an old row");
+    assert!(new.get(kept).await.is_ok());
+}
+
 #[tokio::test]
 async fn recovery_skips_a_replaced_tables_ops_and_keeps_untagged_entries() {
     let repo = repo_with_table();

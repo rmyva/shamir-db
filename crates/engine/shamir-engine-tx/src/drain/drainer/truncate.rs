@@ -253,12 +253,30 @@ impl Drainer {
         repo: &RepoCore,
         cancel: Option<&CancelHandle>,
     ) -> DbResult<usize> {
+        self.drain_passes(repo, cancel, true).await
+    }
+
+    /// Test seam: one background-loop drain, which never fsyncs the WAL.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub async fn drain_passive_for_test(&self, repo: &RepoCore) -> DbResult<usize> {
+        self.drain_passes(repo, None, false).await
+    }
+
+    /// `sync_wal`: an explicit drain fsyncs the WAL where it must; the
+    /// background loop drains only what the WAL's own fsync has covered.
+    async fn drain_passes(
+        &self,
+        repo: &RepoCore,
+        cancel: Option<&CancelHandle>,
+        sync_wal: bool,
+    ) -> DbResult<usize> {
         let gate = repo.tx_gate().await?;
         // Fixed at entry: a stream of writes must not keep this call running.
         let target = gate.last_committed().max(gate.orphan_max());
         let mut total = 0usize;
         loop {
-            let pass = self.drain_step_with_cancel(repo, cancel).await;
+            let pass = self.drain_step_with_cancel(repo, cancel, sync_wal).await;
             if cancel.is_some_and(CancelHandle::is_cancelled) {
                 return Err(Self::request_cancelled());
             }
@@ -292,6 +310,7 @@ impl Drainer {
         &self,
         repo: &RepoCore,
         cancel: Option<&CancelHandle>,
+        sync_wal: bool,
     ) -> DbResult<usize> {
         let _replay_guard = if let Some(cancel) = cancel {
             let _park = cancel.park(WaitState::Lock);
@@ -309,7 +328,7 @@ impl Drainer {
         };
         // After acquisition, replay may mutate durable state across awaits.
         // Finish this pass before observing another request cancellation.
-        self.replay_locked(repo).await
+        self.replay_locked(repo, sync_wal).await
     }
 
     fn request_cancelled() -> DbError {
@@ -457,7 +476,8 @@ impl Drainer {
                     // only, no new await point.
                     let tick_started = std::time::Instant::now();
                     log::debug!("drainer background loop: tick started");
-                    match AssertUnwindSafe(this.drain_all(&repo)).catch_unwind().await {
+                    let pass = this.drain_passes(&repo, None, false);
+                    match AssertUnwindSafe(pass).catch_unwind().await {
                         Ok(Ok(_)) => {}
                         Ok(Err(e)) => {
                             log::warn!("drainer background loop: drain_all failed: {e}");

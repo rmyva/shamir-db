@@ -19,6 +19,7 @@ import { hmac } from '@noble/hashes/hmac';
 import argon2 from 'argon2-browser';
 import type { Platform, Socket, Argon2Params } from '../core/support/platform.js';
 import { ARGON2_VERSION_13 } from '../core/protocol/scram.js';
+import { dialWebTransport } from './connect/webtransport/dial.js';
 
 class BrowserSocket implements Socket {
   private readonly ws: WebSocket;
@@ -29,6 +30,8 @@ class BrowserSocket implements Socket {
     this.ws = ws;
     ws.binaryType = 'arraybuffer';
     ws.addEventListener('message', (ev: MessageEvent) => {
+      // A text message is not a frame (and `new Uint8Array("9999")` allocates).
+      if (typeof ev.data === 'string') return;
       const bytes = new Uint8Array(ev.data as ArrayBuffer);
       for (const h of this.messageHandlers) h(bytes);
     });
@@ -112,8 +115,11 @@ export const BrowserPlatform: Platform = {
 
   async openSocket(
     url: string,
-    _opts: { rejectUnauthorized?: boolean; origin?: string },
+    opts: { rejectUnauthorized?: boolean; origin?: string; ca?: string | Uint8Array },
   ): Promise<Socket> {
+    if (opts.ca !== undefined) {
+      throw new Error('tls.ca is not supported in a browser: it verifies against its own certificate store');
+    }
     return new Promise((resolve, reject) => {
       // Browser WebSocket: TLS policy is enforced by the browser; no
       // rejectUnauthorized option (self-signed certs must be trusted at OS
@@ -132,6 +138,8 @@ export const BrowserPlatform: Platform = {
       ws.addEventListener('error', onError, { once: true });
     });
   },
+
+  openWebTransport: dialWebTransport,
 };
 
 // Re-export equalBytes for tests.

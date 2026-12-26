@@ -22,6 +22,9 @@ all-backends = ["fjall"]
 # is required by tests across the workspace.
 fjall  = ["dep:fjall"]
 
+# The directory-sync record that tests of dependent crates read.
+test-util = []
+
 [dependencies]
 # Foundation
 shamir-types       = { path = "../../foundation/shamir-types" }

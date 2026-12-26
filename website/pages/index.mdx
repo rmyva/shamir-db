@@ -1,0 +1,80 @@
+---
+title: ShamirDB
+description: A self-hosted document database written in Rust.
+template: splash
+hero:
+  title: One binary. Your documents, your search, your live updates.
+  tagline: ShamirDB is a self-hosted document database written in Rust. Transactions, full-text and vector search, change subscriptions and WebAssembly functions come in one server, and a query is an object, never a string.
+  actions:
+    - text: Quick start
+      link: /docs/start/quickstart/
+      icon: right-arrow
+    - text: When to use it
+      link: /when-to-use/
+      variant: secondary
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Alpha · one node · MIT or Apache-2.0
+
+## One query
+
+```ts
+const hits = await db.query('articles').where(
+  filter.and([
+    filter.vectorSimilarity('embedding', question, 10),
+    filter.eq('lang', 'en'),
+    filter.gte('year', 2020),
+  ]),
+).rows();
+```
+
+Vector search and ordinary filters in one query, on one copy of the data.
+
+## What you get
+
+<CardGrid>
+  <Card title="One server instead of four">
+    Documents, text search, vector search and live updates share one process and one copy of the data. The limit: it is one node. [Search](/docs/learn/06-search/)
+  </Card>
+  <Card title="A query is an object">
+    Nothing to concatenate, nothing to parse: queries are typed objects built in TypeScript or Rust. The limit: there is no SQL and no SQL tooling. [OQL reference](/docs/reference/oql/)
+  </Card>
+  <Card title="Several steps, one round trip">
+    Read, decide, loop and write in one batch, atomically if you ask. The limit: one transaction works in one repository. [Queries and batches](/docs/learn/01-queries/)
+  </Card>
+  <Card title="Your code runs beside the data">
+    WebAssembly functions from Rust or the built-in `shamir` language run in a sandbox with limits. The limit: uploading a module over the network is a superuser's job. [Functions](/docs/learn/05-functions/)
+  </Card>
+</CardGrid>
+
+## What it does not do
+
+- One node: no automatic failover, no sharding.
+- No SQL.
+- No encryption of data on disk. Connections are encrypted.
+- No format promises before the first release, which has not been made yet.
+
+[The full list of limitations](/limitations/)
+
+## How it is tested
+
+- The full run before a merge executes library and integration tests on Linux and Windows; macOS runs the whole workspace weekly.
+- The TypeScript and Node clients are tested live against a real server.
+- The TypeScript examples of the guide are type-checked against the client.
+- What is not covered is written down in the [list of limitations](/limitations/).
+
+[The runs are public](https://github.com/shamir-db/shamir-db/actions/workflows/ci.yml).
+
+## Try it
+
+There are no published binaries yet, so the server is built from source. The configuration file `db.ktav` is described in the quick start.
+
+```bash
+git clone https://github.com/shamir-db/shamir-db && cd shamir-db
+cargo build --release -p shamir-server
+printf '%s\n' 'change-me-admin' | ./target/release/shamir-server --config db.ktav --bootstrap-password-stdin
+```
+
+<LinkCard title="Quick start" href="/docs/start/quickstart/" description="From a build to the first stored value." />

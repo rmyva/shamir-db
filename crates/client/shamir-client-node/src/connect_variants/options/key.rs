@@ -2,8 +2,8 @@ use napi::bindgen_prelude::*;
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
-/// Parameters of `ShamirClient.connectKey` / `connectKeyWs`: login with an
-/// enrolled Ed25519 key instead of a password.
+/// Parameters of `ShamirClient.connectKey` / `connectKeyWs` / `connectKeyQuic`:
+/// login with an enrolled Ed25519 key instead of a password.
 ///
 /// The server identity pin is required: nothing is signed before the server
 /// has proven that identity. A JavaScript `Buffer` cannot be wiped; only the

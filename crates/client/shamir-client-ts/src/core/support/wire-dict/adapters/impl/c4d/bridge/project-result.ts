@@ -26,8 +26,10 @@
  */
 
 import { wireFaultLabel } from '../../../../primitives/fault-codes.js';
+import { WireStrictError } from '../../../../primitives/errors.js';
 import { fieldFaults } from '../../../../../errors.js';
 import { structTable } from './lower-schema.js';
+import { keepBigInt, pendingPositions, position } from '../../../../../../visibility/positions.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array);
@@ -104,6 +106,13 @@ export function projectTaggedEnum(tag: string, value: unknown): unknown {
   return out;
 }
 
+/** A `VisibilityState`: its positions are `bigint`. */
+function projectVisibility(value: unknown): unknown {
+  const state = projectTaggedEnum('state', value);
+  if (!isRecord(state) || state['state'] !== 'pending') return state;
+  return pendingPositions(state, position(state['visible_through']), position(state['blocking_version']));
+}
+
 /**
  * The Rust `Option` members of `TransactionInfo`
  * (`transaction_info.rs`): serde `skip_serializing_if = "Option::is_none"`
@@ -117,14 +126,32 @@ const TRANSACTION_INFO_OPTIONS: ReadonlySet<string> = new Set([
   'reason', 'abort_code', 'error', 'snapshot_version', 'commit_version', 'visibility',
 ]);
 
-/** Project the `TransactionInfo` adapter form (`visibility` is tagged). */
+/** `abort_code` is a small code: a `number`, anything wider is a malformed reply. */
+function abortCodeNumber(value: unknown): number {
+  const code = typeof value === 'bigint' || typeof value === 'number' ? Number(value) : NaN;
+  if (!Number.isSafeInteger(code) || code < 0) {
+    throw new WireStrictError('decode', 'TransactionInfo: abort_code is not a safe unsigned integer');
+  }
+  return code;
+}
+
+/**
+ * Project the `TransactionInfo` adapter form (`visibility` is tagged):
+ * `tx_id` and the versions are `bigint`, `abort_code` a `number`.
+ */
 export function projectTransactionInfo(value: unknown): unknown {
   if (!isRecord(value)) return value;
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
     if (item === null && TRANSACTION_INFO_OPTIONS.has(key)) continue;
-    if (key === 'visibility') {
-      out[key] = projectTaggedEnum('state', item);
+    if (key === 'tx_id' && (typeof item === 'number' || typeof item === 'bigint')) {
+      out[key] = BigInt(item);
+    } else if (key === 'snapshot_version' || key === 'commit_version') {
+      out[key] = position(item);
+    } else if (key === 'abort_code') {
+      out[key] = abortCodeNumber(item);
+    } else if (key === 'visibility') {
+      out[key] = projectVisibility(item);
     } else if (key === 'reason' || key === 'error') {
       // Numeric `WireFault` objects fold to the stable label string.
       out[key] = wireFaultLabel(item) ?? item;
@@ -134,7 +161,7 @@ export function projectTransactionInfo(value: unknown): unknown {
       out[key] = item;
     }
   }
-  return out;
+  return keepBigInt(out, ['tx_id', 'snapshot_version', 'commit_version']);
 }
 
 /** Project one decoded `QueryRecord` (a row, an id-byte record or a typed reply). */
@@ -281,10 +308,15 @@ export function projectDbReply(response: Record<string, unknown>): Record<string
       return { ...response, page: projectQueryResult(response['page']) };
     case 'record':
       return { ...response, record: projectRecord(response['record']) };
+    case 'tx_opened':
+      return keepBigInt(
+        { ...response, snapshot_version: position(response['snapshot_version']) },
+        ['snapshot_version'],
+      );
     case 'tx_committed':
       return { ...response, transaction: projectTransactionInfo(response['transaction']) };
     case 'visibility_observed':
-      return { ...response, visibility: projectTaggedEnum('state', response['visibility']) };
+      return { ...response, visibility: projectVisibility(response['visibility']) };
     case 'activity_page':
       return { ...response, page: projectActivityPage(response['page']) };
     case 'status':

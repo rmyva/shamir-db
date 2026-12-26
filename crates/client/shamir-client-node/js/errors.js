@@ -49,8 +49,10 @@ class ConnectionClosedError extends Error {
   }
 }
 
-/** Envelope errors after which the request may have run. */
-const DISPATCHED_ENVELOPE_CODES = new Set(['application_error', 'internal_error']);
+/** Envelope errors sent before the request runs; after any other it may have run. */
+const NOT_DISPATCHED_ENVELOPE_CODES = new Set([
+  'session_expired', 'session_invalidated', 'rate_limited',
+]);
 
 /** The server refused the request envelope; `code` is the server's. */
 class ServerEnvelopeError extends Error {
@@ -60,7 +62,7 @@ class ServerEnvelopeError extends Error {
     this.code = code;
     // Refused before execution.
     this.retryable = code === 'rate_limited';
-    this.unknownOutcome = unknownOutcome && DISPATCHED_ENVELOPE_CODES.has(code);
+    this.unknownOutcome = unknownOutcome && !NOT_DISPATCHED_ENVELOPE_CODES.has(code);
   }
 }
 

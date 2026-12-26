@@ -1,11 +1,12 @@
 use bytes::Bytes;
-use futures::stream::unfold;
+use futures::stream::{iter, unfold};
 use futures::{StreamExt, TryStreamExt};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::{KvOp, RecordKey};
 use shamir_tunables::store_defaults::HISTORY_SCAN_BATCH;
 #[cfg(test)]
 use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
+use std::iter::from_fn;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -704,7 +705,7 @@ impl MvccStore {
         // `TableManager::list_stream`) consume it via `.next()` without
         // pinning, matching the P1 `Pin<Box<dyn Stream>>` contract. A raw
         // `Unfold` over an async closure is NOT `Unpin`.
-        Box::pin(unfold(
+        let merged = unfold(
             StreamingGroupByState::Start {
                 history,
                 batch_size: batch,
@@ -770,8 +771,28 @@ impl MvccStore {
                     }
                 }
             },
-        ))
+        );
+        // The merge hands over a run of overlay-only winners whole.
+        Box::pin(merged.flat_map(move |rows| iter(split_batch(rows, batch))))
     }
+}
+
+/// `rows` in batches of at most `batch`; an error passes through.
+fn split_batch(
+    rows: DbResult<Vec<(Bytes, Bytes)>>,
+    batch: usize,
+) -> impl Iterator<Item = DbResult<Vec<(Bytes, Bytes)>>> {
+    let batch = batch.max(1);
+    let (mut whole, mut rest) = match rows {
+        Ok(rows) if rows.len() > batch => (None, rows.into_iter()),
+        fits => (Some(fits), Vec::new().into_iter()),
+    };
+    from_fn(move || {
+        whole.take().or_else(|| {
+            let next: Vec<_> = rest.by_ref().take(batch).collect();
+            (!next.is_empty()).then_some(Ok(next))
+        })
+    })
 }
 
 impl MvccStore {

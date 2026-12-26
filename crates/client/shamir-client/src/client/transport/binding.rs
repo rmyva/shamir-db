@@ -39,6 +39,15 @@ impl ChannelBinding {
         }
     }
 
+    /// QUIC, native profile: the TLS exporter of the QUIC connection.
+    pub(crate) fn quic_tls_exporter(exporter: [u8; 32]) -> Self {
+        Self {
+            transport: TransportKind::Quic,
+            mode: BindingMode::TlsExporter,
+            exporter,
+        }
+    }
+
     /// Plain TCP (loopback only): no TLS, zeroed channel binding.
     pub(crate) fn tcp_plain() -> Self {
         Self {

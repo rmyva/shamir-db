@@ -273,3 +273,42 @@ fn check_refuses_a_half_present_tls_pair() {
         .to_string();
     assert!(message.contains("half-present"), "{message}");
 }
+
+#[test]
+fn a_quic_listener_is_always_encrypted() {
+    let quic = |profile: &str, extra: &str| {
+        let listener = format!(
+            "    {{\n        kind: quic\n        addr: 127.0.0.1:7340\n        profile: {profile}\n{extra}    }}"
+        );
+        let config: Config = ktav::from_str(&config_with_listeners(&[listener])).expect("parse");
+        assert_eq!(config.listeners[0].kind, ListenerKind::Quic);
+        config.validate()
+    };
+    quic("tls_exporter", "").expect("the native profile");
+    let plain = quic("plain", "")
+        .expect_err("no plaintext QUIC")
+        .to_string();
+    assert!(plain.contains("always encrypted"), "{plain}");
+    let open = quic("tls_no_export", "")
+        .expect_err("a browser endpoint needs an origin allowlist")
+        .to_string();
+    assert!(open.contains("browser_origin_allowlist"), "{open}");
+    let allowlist = |origin: &str| {
+        format!("        browser_origin_allowlist: [\n            {origin}\n        ]\n")
+    };
+    quic("tls_no_export", &allowlist("https://app.example.com")).expect("the browser profile");
+    let app = allowlist("https://app.example.com");
+    quic(
+        "tls_no_export",
+        &format!("        path: /shamir/v1/browser\n{app}"),
+    )
+    .expect("the one path it serves");
+    let other_path = quic("tls_no_export", &format!("        path: /db\n{app}"))
+        .expect_err("another path would never be served")
+        .to_string();
+    assert!(other_path.contains("remove `path`"), "{other_path}");
+    let unsafe_origin = quic("tls_no_export", &allowlist("http://app.example.com"))
+        .expect_err("a never-safe origin")
+        .to_string();
+    assert!(unsafe_origin.contains("unsafe origin"), "{unsafe_origin}");
+}

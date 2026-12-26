@@ -16,6 +16,12 @@ Browser-path: WS binary + msgpack, SCRAM-Argon2id v2 + mandatory session activat
 1. Open `wss://{host}:{port}/shamir/v1/browser` (binary mode).
 2. Self-signed certs in e2e: `rejectUnauthorized: false` on the agent.
 
+## Connect over WebTransport (`transport: 'webtransport'`)
+1. Open a WebTransport session to `https://{host}:{port}/shamir/v1/browser` (HTTP/3, dedicated connection).
+2. The client opens exactly one bidirectional stream. It carries `[u32_be length][payload]` frames, cut anywhere; a zero length is the peer's close marker.
+3. `transport_kind` is `0x04` (QUIC), `binding_mode` `0x02`, exporter zeros, listener profile `quic`. The handshake and everything after it are as below.
+4. A second stream, a unidirectional stream or a datagram is a protocol error.
+
 ## SCRAM Handshake (4 messages, all msgpack-binary)
 
 ### msg1: auth_init → server
@@ -66,7 +72,7 @@ session layer verifies the Ed25519 `identity_sig` and the optional pin.
 || u32_be(time)
 || u32_be(parallelism)
 || u8(argon2_version)                     // 0x13
-|| u8(transport_kind)                     // 0x02 (ws)
+|| u8(transport_kind)                     // 0x02 (ws), 0x04 (quic)
 || u8(binding_mode)                       // 0x02 (tls_no_export)
 || zeros(32)                              // tls_exporter_or_zeros (browser = zeros)
 || u8(1)                                  // supported_version
@@ -95,7 +101,7 @@ The **`audience`** option (default `'shamir-db'`, `SESSION_AUDIENCE`) and the
 activation **`origin`** must match the server's `SessionSettings`
 (`audience`, `origin`). `origin` is the browser web origin (default
 `location.origin` in a browser, else `https://{host}`) and is present only for
-`ws-browser`; it is absent for the native/IPC transports. Identity-security failures (pin mismatch, invalid
+`ws-browser` and `webtransport`; it is absent for the native/IPC transports. Identity-security failures (pin mismatch, invalid
 `identity_sig`) throw `ServerIdentityChangedError` before activation;
 activation mismatches throw `SessionAuthError`.
 
@@ -221,9 +227,10 @@ interface ConnectOptions {
   trustedPin?: Uint8Array;        // SHA256(server_pub_key) pin
   audience?: string;              // default 'shamir-db'
   acceptNewHost?: boolean;        // trust-on-first-use, default false
-  transport?: 'ws-browser' | 'tcp' | 'tcp-plain' | 'ws-native';
+  transport?: 'ws-browser' | 'webtransport' | 'tcp' | 'tcp-plain' | 'ws-native';
+  webTransport?: { serverCertificateHashes?: { algorithm: 'sha-256'; value: Uint8Array }[]; implementation?: WebTransportConstructor };
   tls?: { rejectUnauthorized?: boolean; ca?: string | Uint8Array };
-  origin?: string;                // ws-browser Origin + activation transcript
+  origin?: string;                // browser profiles: Origin + activation transcript
   requestTimeoutMs?: number;      // default 35_000 (none for a long operation), 0 = none
   connectTimeoutMs?: number;      // default 10_000, 0 = none
   handshakeTimeoutMs?: number;    // whole login, default 30_000, 0 = none

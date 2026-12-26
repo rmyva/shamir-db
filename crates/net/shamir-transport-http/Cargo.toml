@@ -7,6 +7,10 @@ description = "ShamirDB session-authenticated HTTPS REST transport — ping and 
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/shamir-db/shamir-db"
 
+[features]
+# TEST-ONLY: `testsupport::read_request_head` for `shamir-fuzz-checks`.
+testsupport = []
+
 [dependencies]
 shamir-connect = { path = "../shamir-connect", default-features = false, features = ["server"] }
 

@@ -38,7 +38,19 @@ export type {
   ExplainPlan,
 } from './read/query.js';
 
-export type { ConnectOptions, ScramConnectOptions, ConnectLocalOptions, SessionTransport } from './connection.js';
+export type {
+  ConnectOptions,
+  ScramConnectOptions,
+  ConnectLocalOptions,
+  SessionTransport,
+  ReadableStreamLike,
+  WebTransportStreamLike,
+  WebTransportLike,
+  WebTransportHash,
+  WebTransportInit,
+  WebTransportConstructor,
+  WebTransportOptions,
+} from './connection.js';
 
 export type {
   WireValue,

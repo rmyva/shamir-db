@@ -48,7 +48,13 @@ function snapshot(value) {
   return value;
 }
 
-/** Integers that are exact as `number` become one; the rest stay `bigint`. */
+/** `@shamir/client` sets it: the members of an object that stay `bigint`. */
+const BIGINT_MEMBERS = Symbol.for('shamir.bigintMembers');
+
+/**
+ * Integers that are exact as `number` become one; the rest stay `bigint`, and
+ * so do the members `@shamir/client` names (ids and versions).
+ */
 function publicNumbers(value) {
   if (typeof value === 'bigint') {
     return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER)
@@ -57,7 +63,9 @@ function publicNumbers(value) {
   if (ArrayBuffer.isView(value)) return value;
   if (Array.isArray(value)) return value.map(publicNumbers);
   if (value !== null && typeof value === 'object') {
-    const out = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, publicNumbers(item)]));
+    const kept = value[BIGINT_MEMBERS];
+    const out = Object.fromEntries(Object.entries(value).map(([key, item]) =>
+      [key, kept?.includes(key) ? item : publicNumbers(item)]));
     // What the SDK attaches out of band (the checked grants) travels with it.
     for (const symbol of Object.getOwnPropertySymbols(value)) {
       Object.defineProperty(out, symbol, Object.getOwnPropertyDescriptor(value, symbol));

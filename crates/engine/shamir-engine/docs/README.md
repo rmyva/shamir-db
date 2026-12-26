@@ -1,7 +1,7 @@
 # `shamir-engine` crate
 
 The runtime engine for ShamirDB: database/repo/table managers, the index
-subsystem, and the SDBQL query layer (filter / read / write / batch / admin /
+subsystem, and the OQL query layer (filter / read / write / batch / admin /
 auth). DTOs live in `shamir-query-types`; this crate owns the executable
 behaviour (parsing, planning, execution, interner-aware filter compilation,
 index maintenance).
@@ -16,7 +16,7 @@ shamir-engine/src/
 ├── table/                    # TableManager + Table (low-level CRUD) + interner / counter / read+write executors
 ├── tx/                       # transaction pipeline: preparation, commit, drain, recovery, replication
 ├── validator/                # write validation
-└── query/                    # SDBQL query layer
+└── query/                    # OQL query layer
     ├── batch/                # BatchPlanner + execute_batch + $query reference resolver
     ├── read/                 # parser + exec pipeline (DTOs re-exported from shamir-query-types)
     ├── write/                # re-exports + execution glue (DTOs in shamir-query-types)

@@ -15,7 +15,7 @@ For a database that may hold PII, compliance regimes (GDPR Art. 32, SOC 2
 CC6.1) require **either** at-rest encryption **or** an explicit, documented
 decision that encryption is delegated to another layer. Silence on this point
 is itself the compliance gap, regardless of whether encryption exists. This
-document closes that silence for S.H.A.M.I.R. DB.
+document closes that silence for ShamirDB.
 
 ---
 
@@ -53,7 +53,7 @@ record confidentiality:
 
 Many embedded, single-binary database products — SQLite (default build),
 RocksDB, LevelDB — ship **without** built-in at-rest encryption and document
-the operator's responsibility to encrypt the volume instead. S.H.A.M.I.R. DB
+the operator's responsibility to encrypt the volume instead. ShamirDB
 follows that same model **deliberately**:
 
 * A database-level encryption layer would have to solve key management
@@ -347,7 +347,7 @@ real.
 
 #### Assessment for this system's typical field-name shapes
 
-In the typical S.H.A.M.I.R. DB workload, field names are **schema-like and
+In the typical ShamirDB workload, field names are **schema-like and
 generic** — `"email"`, `"name"`, `"created_at"`, `"address"`, `"user_id"`.
 This is true by construction: the database has a declarative-schema feature
 (`CreateTableOp.schema`, `crates/query/shamir-query-types/src/admin/types/db/table_ops.rs`

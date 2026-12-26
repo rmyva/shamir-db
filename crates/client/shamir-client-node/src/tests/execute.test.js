@@ -374,7 +374,7 @@ test('a transaction lowers its batches, names the rows and ends once', async () 
     reply({ kind: 'tx_rolled_back', tx_handle: 5n }),
   );
   const tx = await client.txBegin('shop', 'main', 'serializable');
-  assert.deepStrictEqual(tx, { tx_handle: 5, snapshot_version: 9, isolation: 'snapshot' });
+  assert.deepStrictEqual(tx, { tx_handle: 5, snapshot_version: 9n, isolation: 'snapshot' });
   const inside = await client.txExecute('shop', tx.tx_handle, Batch.create('r').add('r', await byId()).build());
   assert.deepStrictEqual(inside.results.r.records, [ROW]);
   await client.txRollback('shop', tx.tx_handle);
@@ -427,7 +427,7 @@ test('pushes are named and say how many a slow reader lost', async () => {
   assert.deepEqual(seen.map(p => [p.kind, p.seq, p.missed]), [['event', 0, 0], ['event', 3, 2], ['slow_consumer', 4, 0]]);
   assert.deepStrictEqual(seen[0].data, {
     variant: 'records', table: 'items', op: 'put', key: 'k', value: { id: 'a', min: 1 },
-    commitVersion: 4, sourceOrdinal: 0,
+    commitVersion: 4n, sourceOrdinal: 0,
   });
   assert.deepEqual(subscriptionCalls, [['open', 7n], ['close', 7n]]);
 });
@@ -458,7 +458,91 @@ test('an aborted commit rejects with its reason and outcome', async () => {
   }));
   await assert.rejects(() => client.txCommit('shop', 5), error =>
     error instanceof wrapper.ShamirDbError && error.code === 'tx_conflict' && error.retryable &&
-    error.transaction.status === 'aborted' && error.transaction.tx_id === 7);
+    error.transaction.status === 'aborted' && error.transaction.tx_id === 7n);
+});
+
+// The table the TypeScript client is tested against too.
+const INTEGERS = require('./golden/transaction-integers.json');
+
+const version = value => (value === null ? undefined : BigInt(value));
+const versions = row => ({
+  ...(row.snapshot_version === null ? {} : { snapshot_version: BigInt(row.snapshot_version) }),
+  ...(row.commit_version === null ? {} : { commit_version: BigInt(row.commit_version) }),
+});
+
+test('a transaction has one form of its integers', async () => {
+  const { reply } = await codec();
+  const aborted = row => reply({
+    kind: 'tx_committed',
+    transaction: {
+      tx_id: BigInt(row.tx_id), status: 'aborted', reason: { code: 15 }, materialized: false,
+      ...(row.abort_code === null ? {} : { abort_code: BigInt(row.abort_code) }),
+      ...versions(row),
+    },
+  });
+  for (const row of INTEGERS.accepted) {
+    const client = start(aborted(row));
+    await assert.rejects(() => client.txCommit('shop', 5), error => {
+      assert.equal(error.transaction.tx_id, BigInt(row.tx_id), row.name);
+      assert.equal(error.transaction.abort_code,
+        row.abort_code === null ? undefined : Number(row.abort_code), row.name);
+      assert.equal(error.transaction.snapshot_version, version(row.snapshot_version), row.name);
+      assert.equal(error.transaction.commit_version, version(row.commit_version), row.name);
+      return true;
+    });
+  }
+  for (const row of INTEGERS.refused) {
+    const client = start(aborted(row));
+    await assert.rejects(() => client.txCommit('shop', 5), /abort_code/, row.name);
+  }
+});
+
+test('an opened and a committed transaction give bigint versions', async () => {
+  const { reply } = await codec();
+  for (const row of INTEGERS.accepted.filter(r => r.commit_version !== null)) {
+    const client = start(
+      reply({
+        kind: 'tx_opened', tx_handle: 5n,
+        snapshot_version: BigInt(row.snapshot_version), isolation: 'snapshot',
+      }),
+      reply({
+        kind: 'tx_committed',
+        transaction: {
+          tx_id: BigInt(row.tx_id), status: 'committed', materialized: true, visibility: 'visible',
+          ...versions(row),
+        },
+      }),
+    );
+    const opened = await client.txBegin('shop', 'main');
+    assert.equal(opened.snapshot_version, version(row.snapshot_version), row.name);
+    const receipt = await client.txCommit('shop', 5);
+    assert.equal(receipt.snapshot_version, version(row.snapshot_version), row.name);
+    assert.equal(receipt.commit_version, version(row.commit_version), row.name);
+  }
+});
+
+test('a pending visibility has bigint positions', async () => {
+  const { reply } = await codec();
+  for (const floor of [9n, 9007199254740993n]) {
+    const visibility = {
+      variant: 'pending', visible_through: floor, blocking_version: floor + 1n, reason: 'timeout',
+    };
+    const expected = {
+      state: 'pending', visible_through: floor, blocking_version: floor + 1n, reason: 'timeout',
+    };
+    const client = start(
+      reply({
+        kind: 'tx_committed',
+        transaction: {
+          tx_id: 7n, status: 'committed', commit_version: floor + 1n, materialized: true, visibility,
+        },
+      }),
+      reply({ kind: 'visibility_observed', version: floor + 1n, visibility }),
+    );
+    const receipt = await client.txCommit('shop', 5);
+    assert.deepStrictEqual(receipt.visibility, expected);
+    assert.deepStrictEqual(await client.waitForVisibility('shop', 'main', floor + 1n, { mode: 'strict' }), expected);
+  }
 });
 
 test('a visibility timeout keeps its positions', async () => {
@@ -587,7 +671,7 @@ test('a REST session takes any stateless request and answers by name', async () 
 
 test('receipts are reachable from this package', async () => {
   const receipt = {
-    alias: 'w', repo: 'main', transaction: { commit_version: 3 },
+    alias: 'w', repo: 'main', transaction: { commit_version: 3n },
     visibility: { state: 'pending', reason: 'timeout', visible_through: 2n, blocking_version: 3n },
   };
   const observed = await wrapper.reconcileReceipts([receipt], async () => ({ state: 'visible' }));

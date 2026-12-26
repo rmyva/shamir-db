@@ -34,7 +34,7 @@ back-porting fixes to anything other than `master`, see the table below.
 
 ## Supported Versions
 
-S.H.A.M.I.R. DB has no versioned releases yet (no tags, no published binaries).
+ShamirDB has no versioned releases yet (no tags, no published binaries).
 Only the latest commit on `master` is supported.
 
 | Version | Supported |

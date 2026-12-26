@@ -296,6 +296,14 @@ class DeclaredEdgeAndPathRuleTest(unittest.TestCase):
         self.assertEqual(prose["crates"], [])
         self.assertFalse(prose["flags"]["ts"])
 
+    def test_fuzz_tool_is_outside_the_workspace_and_its_seeds_run_the_seed_tests(self):
+        packages = [pkg("shamir-fuzz-checks"), pkg("other")]
+        tool = select(["tools/fuzz/Cargo.toml", "tools/fuzz/fuzz_targets/data/numbers.rs"],
+                      packages, real_edges())
+        self.assertEqual("none", tool["scope"])
+        seeds = select(["tools/fuzz/seeds/numbers/edges"], packages, real_edges())
+        self.assertEqual(["shamir-fuzz-checks"], [c["name"] for c in seeds["crates"]])
+
     def test_browser_guide_alone_runs_the_ts_suite_that_pins_its_example(self):
         guide = "docs/guide-docs/client-server-protocol-spec/CLIENT_BROWSER.md"
         packages = [pkg("shamir-query-types", directory="crates/query/shamir-query-types")]
@@ -375,6 +383,8 @@ class DeclaredEdgeAndPathRuleTest(unittest.TestCase):
                  (["Cargo.lock"], "all", {"deny": True}),
                  (["crates/client/shamir-client-ts/package-lock.json"], "none", {"deny": True, "ts": True, "docs_only": False}),
                  (["scripts/ci/gates/npm_licenses_check.py"], "none", {"deny": True}),
+                 (["website/scripts/sync.mjs", "website/astro.config.mjs"], "none", {"ts": False, "node": False, "live": False}),
+                 (["website/package-lock.json"], "none", {"deny": True, "ts": False}),
                  (["deny.toml"], "none", {"deny": True}), (["clippy.toml"], "bounded", {}),
                  (["crates/client/shamir-client-ts/src/a.ts"], "none", {"ts": True, "docs_only": False}),
                  (["mystery/file.bin"], "all", {})]

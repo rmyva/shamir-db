@@ -2,6 +2,7 @@ use std::path::Path;
 
 use shamir_db::engine::meta::repo_identity::RepoIdentity;
 use shamir_db::engine::repo::{RepoInstance, SeedImageWriter, SeedReceipt, SeedTable};
+use shamir_db::storage::durable_dir::open_dir_synced;
 use shamir_db::{database_name_refusal_rule, ShamirDb, SystemStoreConfig};
 
 use crate::format_stamp::{check_data_dir, EpochPolicy, IgnoreSet, StampMode};
@@ -123,7 +124,10 @@ async fn install_inner(
     receipt.validate()?;
     // All destination mutation (including lock diagnostics and catalogue init)
     // follows verification. Lock outlives every handle, including on errors.
-    std::fs::create_dir_all(data_dir)?;
+    let new_data_dir = data_dir.to_owned();
+    tokio::task::spawn_blocking(move || open_dir_synced(&new_data_dir))
+        .await
+        .map_err(|e| invalid(e.to_string()))??;
     let data_dir = std::fs::canonicalize(data_dir)?;
     let _lock = crate::maintenance_lock::acquire(&data_dir)?;
     // Format-stamp gate (design 3.3: Writer — the install writes the target).

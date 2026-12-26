@@ -4,7 +4,7 @@ version = "0.1.0-alpha.1"
 publish = false
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Fixed-bucket atomic histogram with a torn-free seqlock snapshot for S.H.A.M.I.R."
+description = "Fixed-bucket atomic histogram with a torn-free seqlock snapshot for ShamirDB."
 
 [lib]
 # Doctests are banned project-wide — they recompile the crate per example and

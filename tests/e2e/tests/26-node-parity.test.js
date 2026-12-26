@@ -82,6 +82,9 @@ module.exports = async function ({ test, assert, assertEq, assertDeepEq, assertT
     assertEq(staged.results.ins.records.length, 1);
     const receipt = await admin.txCommit(db, opened.tx_handle, { mode: 'strict' });
     assertEq(receipt.status, 'committed');
+    assertEq(typeof receipt.tx_id, 'bigint');
+    assertEq(typeof opened.snapshot_version, 'bigint');
+    assertEq(typeof receipt.commit_version, 'bigint');
     const seen = await admin.waitForVisibility(db, 'main', receipt.commit_version, { mode: 'strict' });
     assertEq(seen.state, 'visible');
 
@@ -491,9 +494,11 @@ module.exports = async function ({ test, assert, assertEq, assertDeepEq, assertT
     const plain = { host: m.host, port: m.ports.plain, ...TIMEOUTS };
     const ipc = { addr: m.ipcAddr, ...TIMEOUTS };
     const browser = { ...tcp, port: m.ports.browser, caPem: m.caPem };
+    const quic = { ...tcp, port: m.ports.quic };
     const transports = [
       ['connectKey', tcp, 'reconnect', tcp],
       ['connectKeyWs', ws, 'reconnectWs', ws],
+      ['connectKeyQuic', quic, 'reconnectQuic', quic],
       ['connectKeyPlain', plain, 'reconnectPlain', plain],
       ['connectKeyLocal', ipc, 'reconnectLocal', ipc],
       ['connectKeyWsBrowser', { ...browser, origin: m.browserOrigin }, 'reconnectWsBrowser', browser],

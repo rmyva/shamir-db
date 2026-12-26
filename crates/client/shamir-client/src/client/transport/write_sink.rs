@@ -6,6 +6,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
 use shamir_transport_ipc::IpcClientStream;
+use shamir_transport_quic::QuicStream;
 
 use super::ws_stream::WsByteStream;
 
@@ -21,6 +22,7 @@ pub(crate) enum WriteSink {
     Ipc(WriteHalf<IpcClientStream>),
     Tcp(WriteHalf<TcpStream>),
     Ws(WriteHalf<WsByteStream<TlsStream<TcpStream>>>),
+    Quic(WriteHalf<QuicStream>),
     /// Test-only sink: the client→server half of an injected
     /// simplex/duplex pipe (P0 C1 `Client::for_test`).
     #[cfg(test)]
@@ -38,6 +40,7 @@ impl AsyncWrite for WriteSink {
             WriteSink::Ipc(w) => Pin::new(w).poll_write(cx, buf),
             WriteSink::Tcp(w) => Pin::new(w).poll_write(cx, buf),
             WriteSink::Ws(w) => Pin::new(w).poll_write(cx, buf),
+            WriteSink::Quic(w) => Pin::new(w).poll_write(cx, buf),
             #[cfg(test)]
             WriteSink::Test(w) => Pin::new(&mut **w).poll_write(cx, buf),
         }
@@ -49,6 +52,7 @@ impl AsyncWrite for WriteSink {
             WriteSink::Ipc(w) => Pin::new(w).poll_flush(cx),
             WriteSink::Tcp(w) => Pin::new(w).poll_flush(cx),
             WriteSink::Ws(w) => Pin::new(w).poll_flush(cx),
+            WriteSink::Quic(w) => Pin::new(w).poll_flush(cx),
             #[cfg(test)]
             WriteSink::Test(w) => Pin::new(&mut **w).poll_flush(cx),
         }
@@ -60,6 +64,7 @@ impl AsyncWrite for WriteSink {
             WriteSink::Ipc(w) => Pin::new(w).poll_shutdown(cx),
             WriteSink::Tcp(w) => Pin::new(w).poll_shutdown(cx),
             WriteSink::Ws(w) => Pin::new(w).poll_shutdown(cx),
+            WriteSink::Quic(w) => Pin::new(w).poll_shutdown(cx),
             #[cfg(test)]
             WriteSink::Test(w) => Pin::new(&mut **w).poll_shutdown(cx),
         }

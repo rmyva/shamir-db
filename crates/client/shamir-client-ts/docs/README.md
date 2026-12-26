@@ -1,6 +1,6 @@
 # @shamir/client
 
-Pure-TypeScript client for **S.H.A.M.I.R. Database** — one shared platform-agnostic core with thin Node.js and Browser adapters over WebSocket + MessagePack + SCRAM-Argon2id authentication. No native bindings required.
+Pure-TypeScript client for **ShamirDB** — one shared platform-agnostic core with thin Node.js and Browser adapters over WebSocket + MessagePack + SCRAM-Argon2id authentication. No native bindings required.
 
 Node IPC `connectLocal` is not available in the browser entry.
 
@@ -39,7 +39,7 @@ const client = await connect({
   port: 13760,
   username: 'admin',
   password: 'correct horse battery staple',
-  tls: { rejectUnauthorized: false }, // self-signed certs
+  tls: { rejectUnauthorized: false }, // loopback only; elsewhere pass `ca` (see Trust model)
   origin: 'https://127.0.0.1',
   acceptNewHost: true, // trust on first use; better: trustedPin (see Server identity)
 });
@@ -75,9 +75,9 @@ await client.close();
 
 ### Native transports (Node only): TCP+TLS and native WebSocket
 
-`connect()`, `connectWithKey()` and `reconnect()` accept `transport?: 'ws-browser' | 'tcp' | 'ws-native' | 'tcp-plain'`. The default stays `'ws-browser'` (the browser-profile WebSocket). `'tcp'` connects to a listener `kind: tcp, profile: tls_exporter`; `'ws-native'` connects to `wss://host:port/shamir/v1` (listener `kind: ws, profile: tls_exporter, path: /shamir/v1`, subprotocol `shamir-v1`, no Origin header). `'tcp-plain'` connects to a listener `kind: tcp, profile: plain` — plain TCP with no TLS, loopback only. A non-loopback host is refused client-side, before any socket is opened (same rule as the Rust `connect_plain`); `tls` options throw with this transport. The channel binding is `{ TCP, 0x00 }` with the zero exporter. For `'tcp'` and `'ws-native'` the channel binding is the real TLS exporter (label `EXPORTER-ShamirDB-AUTH-v1`). `changePassword` works over these sessions. `tls.ca` (PEM of the CA certificate to trust) is valid only for `'tcp'` and `'ws-native'`; `tls.rejectUnauthorized` defaults to `true`. Not supported in the browser entry.
+`connect()`, `connectWithKey()` and `reconnect()` accept `transport?: 'ws-browser' | 'webtransport' | 'tcp' | 'ws-native' | 'tcp-plain'` (for `'webtransport'` see [WebTransport](#webtransport-quic)). The default stays `'ws-browser'` (the browser-profile WebSocket). `'tcp'` connects to a listener `kind: tcp, profile: tls_exporter`; `'ws-native'` connects to `wss://host:port/shamir/v1` (listener `kind: ws, profile: tls_exporter, path: /shamir/v1`, subprotocol `shamir-v1`, no Origin header). `'tcp-plain'` connects to a listener `kind: tcp, profile: plain` — plain TCP with no TLS, loopback only. A non-loopback host is refused client-side, before any socket is opened (same rule as the Rust `connect_plain`); `tls` options throw with this transport. The channel binding is `{ TCP, 0x00 }` with the zero exporter. For `'tcp'` and `'ws-native'` the channel binding is the real TLS exporter (label `EXPORTER-ShamirDB-AUTH-v1`). `changePassword` works over these sessions. `tls.ca` (PEM of the CA certificate to trust) is valid for `'tcp'`, `'ws-native'` and, in Node, `'ws-browser'`; `tls.rejectUnauthorized` defaults to `true`. The native transports are not supported in the browser entry, and `tls.ca` is refused there.
 
-Trust model: TLS certificate verification (`rejectUnauthorized: true` plus `ca`) plus the server's Ed25519 identity. Every session handshake verifies `identity_sig`; pass `trustedPin` — the pin of a previous connection — to pin the server (recommended hardening); a mismatch throws `ServerIdentityChangedError` before any data flows. No unknown server is trusted by default: without `trustedPin`, `connect` / `connectLocal` throw `UnknownServerError` before any password-derived byte is sent. Its `presentedPin` is the pin the server presented: show it to the user, then retry with `trustedPin: error.presentedPin`, or pass `acceptNewHost: true` for trust-on-first-use. Key login and reconnect require the pin and have no trust-on-first-use. `reconnect` verifies the server's challenge signature, the pin/expected identity key, expiry, audience, binding mode and echoes before the holder proof is signed — see [Reconnect](#reconnect). See the [client matrix](../../../../docs/guide-docs/guide/client-matrix.md). Over `'tcp-plain'` and IPC (binding mode `0x00`) the channel binding enters the auth_message and activation transcript as the zero exporter; TLS-exporter transports (`'tcp'`, `'ws-native'`) bind the real exporter.
+Trust model: TLS certificate verification (`rejectUnauthorized: true` plus `ca`) plus the server's Ed25519 identity. The `'ws-browser'` profile is not bound to the TLS channel, so there the pin does not replace the certificate check: in Node, `rejectUnauthorized: false` on it is refused unless the host is loopback. Every session handshake verifies `identity_sig`; pass `trustedPin` — the pin of a previous connection — to pin the server (recommended hardening); a mismatch throws `ServerIdentityChangedError` before any data flows. No unknown server is trusted by default: without `trustedPin`, `connect` / `connectLocal` throw `UnknownServerError` before any password-derived byte is sent. Its `presentedPin` is the pin the server presented: show it to the user, then retry with `trustedPin: error.presentedPin`, or pass `acceptNewHost: true` for trust-on-first-use. Key login and reconnect require the pin and have no trust-on-first-use. `reconnect` verifies the server's challenge signature, the pin/expected identity key, expiry, audience, binding mode and echoes before the holder proof is signed — see [Reconnect](#reconnect). See the [client matrix](../../../../docs/guide-docs/guide/client-matrix.md). Over `'tcp-plain'` and IPC (binding mode `0x00`) the channel binding enters the auth_message and activation transcript as the zero exporter; TLS-exporter transports (`'tcp'`, `'ws-native'`) bind the real exporter.
 
 ```ts
 import { connect, reconnect } from '@shamir/client';
@@ -217,7 +217,7 @@ The **`audience`** option (default `'shamir-db'`) and the activation **`origin`*
 must match the server's `SessionSettings` (`audience`, `origin`). `origin` is
 the browser web origin (default: `location.origin` in a browser, else
 `https://${host}`) and is bound into the
-activation transcript for `ws-browser` only; it is absent for the native and
+activation transcript for `ws-browser` and `webtransport` only; it is absent for the native and
 IPC transports (`tcp`, `ws-native`, `tcp-plain`, `connectLocal`).
 
 ### Key login: `connectWithKey` (Ed25519 credential)
@@ -673,9 +673,58 @@ const resumed = await reconnect({
 
 **Notes:**
 - The browser entry point uses native `WebSocket` and `WebCrypto`/`argon2-browser`.
-- There is no `rejectUnauthorized` in browsers — self-signed certificates must be OS-trusted.
+- There is no `rejectUnauthorized` in browsers — self-signed certificates must be OS-trusted (with `'webtransport'`, `serverCertificateHashes` is the other way).
 - The server requires the `Origin` header to be in its `browser_origin_allowlist`; the same web origin is bound into the activation transcript.
 - The browser entry exports `connect` (SCRAM + activation), `connectWithKey`, `reconnect`, the browser-key helpers (`detectBrowserKeySupport`, `generateBrowserKeyCredential`, …), the REST client and wire/credential primitives; it never pulls in Node-only modules. Key login and reconnect never fall back silently: unsupported key environments yield the typed `BrowserKeySupport` failure and a lost/rejected reconnect yields `ReconnectRequiredError`.
+
+### WebTransport (QUIC)
+
+`transport: 'webtransport'` connects `connect`, `connectWithKey` and `reconnect`
+to the browser profile of a QUIC listener (`kind: quic, profile: tls_no_export`):
+WebTransport over HTTP/3, `https://host:port/shamir/v1/browser`. The server
+checks `Origin` as for the browser WebSocket. The session is the same as over
+`'ws-browser'`: one bidirectional stream with `[u32_be length][payload]` frames,
+binding mode `0x02`, the same login and messages. The server identity pin
+applies unchanged.
+
+```ts
+import { connect } from '@shamir/client/browser';
+
+const client = await connect({
+  host: 'db.example.com',
+  port: 443,
+  username: 'reader',
+  password: 's3cret',
+  trustedPin,
+  transport: 'webtransport',
+  // Only for a certificate the browser does not trust by its CA:
+  webTransport: { serverCertificateHashes: [{ algorithm: 'sha-256', value: certificateSha256 }] },
+});
+```
+
+- `webTransport.serverCertificateHashes`: SHA-256 of the DER certificate. The
+  browser accepts this only for an ECDSA certificate valid for less than two
+  weeks, and not every browser has the option.
+- `webTransport.implementation`: a `WebTransport` constructor used instead of
+  the global one. `tls` options are refused with this transport.
+- Without any implementation the call rejects with `WebTransportUnavailableError`
+  (`code: 'webtransport_unavailable'`).
+- A blocked UDP path ends in a `ShamirTimeoutError` of phase `'connect'`. There
+  is no fallback to another transport or to HTTP/2.
+- A second stream, a unidirectional stream or a datagram from the server ends
+  the session.
+- While the stream does not take a request, the next one waits unsent.
+
+**Node.** Node has no `WebTransport`, so from Node use the Node package
+(`shamir-client`) and its `quic` connection. Checked on 2026-12-25: the official
+Node v24.22.2 build (Windows x64) has no `node:quic`, also with
+`--experimental-quic` (`process.config.variables.node_use_quic` is `false`) and
+no global `WebTransport`. In Node's
+[`configure.py`](https://github.com/nodejs/node/blob/main/configure.py) QUIC is a
+build option `--experimental-quic`, off by default (v24.x, v26.x, main). The
+[`node:quic` documentation](https://nodejs.org/api/quic.html) marks the module
+"1.0 - Early development" and lists WebTransport helpers as not implemented
+(v26.x, main). This client uses nothing of it.
 
 ---
 
@@ -883,7 +932,9 @@ const resp = await Batch.create('tx')
   .execute(client, 'my_app');
 
 resp.transaction.status;   // 'committed'
-resp.transaction.tx_id;    // number | bigint
+resp.transaction.tx_id;    // bigint, also when small
+resp.transaction.abort_code; // number, only for an abort that has a code
+resp.transaction.commit_version; // bigint, also when small; so is snapshot_version
 ```
 
 ### Options
@@ -1146,7 +1197,7 @@ For multi-call (interactive) transactions where you need fine-grained control ov
 ```ts
 // Open a transaction scoped to a repo
 const opened = await client.txBegin('my_app', 'main');
-// opened.tx_handle (number | bigint), opened.snapshot_version, opened.isolation
+// opened.tx_handle (number | bigint), opened.snapshot_version (bigint), opened.isolation
 
 // Execute a batch inside the open transaction
 await client.txExecute('my_app', opened.tx_handle,
@@ -1156,7 +1207,7 @@ await client.txExecute('my_app', opened.tx_handle,
 // Commit: resolves only for a committed transaction; an aborted or
 // indeterminate one rejects with ShamirDbError (`error.transaction`).
 const info = await client.txCommit('my_app', opened.tx_handle);
-// info.status === 'committed', info.commit_version
+// info.status === 'committed', info.commit_version (bigint)
 
 // — or abort:
 // await client.txRollback('my_app', opened.tx_handle);
@@ -1202,7 +1253,7 @@ const bobClient = await connect({
   port: 13760,
   username: 'bob',
   password: 'password',
-  tls: { rejectUnauthorized: false },
+  tls: { rejectUnauthorized: false }, // loopback only
   trustedPin: client.trustedPin(), // the same server
 });
 await bobClient.close();
@@ -1249,7 +1300,7 @@ that name was written. An older server sends neither.
 
 ## Architecture
 
-The package has a platform-agnostic `core/` layer (types, client logic, builders) and two thin platform adapters (`platform/node.ts` → `ws` + `node:crypto`, `platform/browser.ts` → native `WebSocket` + `WebCrypto`). The entry points `index.ts` (Node) and `browser.ts` wire the shared `ShamirClient` to the appropriate platform. See [`TRANSPORT_SPEC.md`](./TRANSPORT_SPEC.md) for the wire protocol details.
+The package has a platform-agnostic `core/` layer (types, client logic, builders) and two thin platform adapters (`platform/node.ts` → `ws` + `node:crypto`, `platform/browser.ts` → native `WebSocket` + `WebCrypto`; both take `WebTransport` from `platform/connect/webtransport/`). The entry points `index.ts` (Node) and `browser.ts` wire the shared `ShamirClient` to the appropriate platform. See [`TRANSPORT_SPEC.md`](./TRANSPORT_SPEC.md) for the wire protocol details.
 
 ---
 

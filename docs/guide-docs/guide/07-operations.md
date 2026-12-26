@@ -232,7 +232,7 @@ identity запрещает даже первый контакт; отключе
 
 ## Session-only authentication
 
-Authentication is session-only: SCRAM-PIN v2 over TCP/TCP+TLS, native WSS, local IPC and the browser WSS profile `/shamir/v1/browser` (a `kind: ws` listener). Obsolete token, `kind: http` listener and `admin_ui` configuration is rejected at startup; old persisted `api_tokens` keyspaces and `server_meta.token_key` rows are ignored silently.
+Authentication is session-only: SCRAM-PIN v2 over TCP/TCP+TLS, native WSS, local IPC, QUIC (`kind: quic`) and the browser WSS profile `/shamir/v1/browser` (a `kind: ws` listener). Obsolete token, `kind: http` listener and `admin_ui` configuration is rejected at startup; old persisted `api_tokens` keyspaces and `server_meta.token_key` rows are ignored silently.
 
 The optional HTTPS REST listener serves stateless requests of a session that is already logged in. It is off by default:
 
@@ -309,6 +309,16 @@ shamir-server --config db.ktav recover-superuser --user <имя> --actor <кто
 
 Bootstrap создаёт только первого суперпользователя. Если в каталоге уже есть суперпользователь, а учётной записи с именем `--bootstrap-user` (по умолчанию `admin`) нет, сервер ничего не создаёт и пишет в WARN имена существующих.
 
+### Украден ключ личности сервера
+
+Если копия `server_meta` (или всего `data_dir`) попала в чужие руки, при остановленном сервере:
+
+```
+shamir-server --config db.ktav replace-server-key --actor <кто заменил>
+```
+
+Команда спрашивает подтверждение (ответ `yes`; без терминала нужен `--yes`), отказывает, пока сервер работает, и печатает старый и новый pin. Заменяются ключ личности (без окна перекрытия), `server_secret`, `lockout_secret` и ключ билетов; секреты на экран не выводятся. Дальше: запустить сервер и по отдельному каналу передать новый pin клиентам, в `pin` профилей оболочки и в `replication.upstream_pins` реплик. `audit_chain_key` не меняется, а резервные копии, снятые раньше, содержат прежний ключ: после `restore` команду надо повторить. Плановой смены ключа с окном перекрытия нет. Коды выхода: 0 — заменено, 1 — отказ. Подробно: IMPLEMENTATION_GUIDE.md §5.3 в `client-server-protocol-spec`.
+
 ### Офлайн-команды, запущенные от root или Administrator
 
 Каталогом данных управляет учётная запись службы: все имена внутри него — её. Поэтому офлайн-команда, запущенная с большими правами, в нём с этими правами не работает.
@@ -319,7 +329,7 @@ Bootstrap создаёт только первого суперпользова�
 
 | Команда | С чьими правами | Что нужно учётной записи службы |
 |---|---|---|
-| `doctor`, `access-tree` (без `--connect`), `release-quarantine`, `recover-superuser` | владелец `users/` (иначе владелец `data_dir`) | ничего сверх самих данных |
+| `doctor`, `access-tree` (без `--connect`), `release-quarantine`, `recover-superuser`, `replace-server-key` | владелец `users/` (иначе владелец `data_dir`) | ничего сверх самих данных |
 | `format-migrate` (и `--plan`) | то же | читать снимок `--from-backup` |
 | `logical-export`, `replication-seed-export` | то же | создать `--output` / `--out` |
 | `replication-seed-install` | то же; для ещё не созданного `data_dir` — тот, кто управляет родительским каталогом | читать `--artifact` |
@@ -395,6 +405,44 @@ Production-конфиг — `deploy/server.example.ktav` (все поля с
 объём RAM. Не копируй фрагменты отсюда: разбор и валидация этих файлов
 закреплены тестами (`reference_example_parses_and_validates` и соседние).
 
+### QUIC
+
+Слушатель QUIC работает поверх UDP, с теми же сертификатом и ключом, что и TCP. Порт может совпадать по номеру с TCP-слушателем:
+
+```
+listeners: [
+    {
+        kind: quic
+        addr: 0.0.0.0:7331
+        profile: tls_exporter
+    }
+]
+```
+
+- Откройте в firewall именно **UDP**-порт: правило для TCP 7331 его не открывает.
+- Docker: публикуйте с суффиксом, `-p 7331:7331/udp` (вместе с `-p 7331:7331`, если слушаете и TCP).
+- Если UDP по пути заблокирован, клиент получает таймаут соединения; перехода на TCP сам он не делает.
+- Каждое новое соединение сначала проверяет адрес клиента (Retry): это один лишний обмен, и подделанный адрес не занимает чужие пределы.
+- Миграция адреса выключена: смена адреса клиента (например, перепривязка NAT) обрывает соединение, дальше — reconnect.
+- Остановившийся QUIC-слушатель привязывается заново сам: в логе ошибка, растёт `shamir_listener_failures_total`; после трёх неудач подряд `/readyz` отвечает 503.
+- Предел соединений на адрес (`max_active_connections_per_ip`, все транспорты) считает сеть IPv6 /64 одним хостом, а `::ffff:a.b.c.d` — IPv4-адресом.
+- `profile: plain` для `kind: quic` отклоняется при старте.
+- Браузеры (WebTransport): `profile: tls_no_export` с непустым `browser_origin_allowlist`, те же правила, что у `ws`. Путь всегда `/shamir/v1/browser`. Сертификат должен быть доверенным для браузера (или передан клиентом по хэшу: ECDSA, срок меньше двух недель). Нужен отдельный UDP-порт от `tls_exporter`-слушателя:
+
+```
+    {
+        kind: quic
+        addr: 0.0.0.0:7333
+        profile: tls_no_export
+        browser_origin_allowlist: [
+            https://app.example.com
+        ]
+    }
+```
+- Оболочка: `transport: quic` в профиле.
+
+Подробности: [TRANSPORT_QUIC.md](../client-server-protocol-spec/TRANSPORT_QUIC.md).
+
 ### Секции конфига
 
 | Секция | Назначение |
@@ -403,7 +451,7 @@ Production-конфиг — `deploy/server.example.ktav` (все поля с
 | `logging` | Уровень логирования, slow-query threshold, файл |
 | `kdf_defaults` | Параметры Argon2id (memory, time, parallelism) |
 | `argon2_concurrent_max` | Лимит одновременно работающих серверных Argon2id KDF при создании пользователей. Обычный вход (проверка proof) не берёт permit вообще: серверный password KDF при нём не запускается; обычная смена пароля тоже. Исключение — первый вход по bootstrap-токену: он запускает ротацию credential, и она идёт вне гейта. Допускается не более `2 ×` этого значения задач (работающих и ожидающих; при максимальной capacity `1024` это `2 048`), остальные отклоняются сразу. Пул блокирующих потоков общий и по умолчанию равен 512, поэтому при значении выше 256 один backlog гейта больше пула и может оттеснить несвязанную блокирующую работу (WAL sync, HTTP-lookup verifier/snapshot). Отдельного пула нет. |
-| `listeners[]` | Сетевые endpoints (TCP / WebSocket, TLS-профили) |
+| `listeners[]` | Сетевые endpoints (TCP / WebSocket / QUIC, TLS-профили) |
 | `tls` | Пути к сертификату и ключу |
 | `security` | Таймауты, лимиты соединений, query limits |
 | `read_cache` | `max_bytes` — общий предел памяти всех кешей чтения (по умолчанию 536870912, `0` выключает); настройки буфера таблицы действуют под ним |
@@ -1109,6 +1157,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_connections_limit` | gauge | нет | Глобальный лимит соединений; 0 без ограничения | конфигурация | Проверить лимит |
 | `shamir_connections_rejected_total` | counter | нет | Отказы на глобальном лимите | прирост 0 | Проверить активность и limit |
 | `shamir_connections_rejected_per_ip_total` | counter | нет | Отказы на лимите одного адреса | прирост 0 | Клиенты за прокси, балансировщиком, NAT или мостом Docker приходят с одного адреса: поднять `max_active_connections_per_ip` или поставить 0 |
+| `shamir_listener_failures_total` | counter | `transport` | Остановки слушателя, после которых сервер заново привязывает тот же адрес (сейчас считает только QUIC) | прирост 0 | Проверить UDP-порт и лог сервера; после трёх неудач подряд `/readyz` отвечает 503 |
 | `shamir_inflight_response_bytes_used` | gauge | нет | Зарезервированные байты бюджета ответов, не RSS | не выше cap | Проверить ожидания и резервы batch |
 | `shamir_inflight_response_bytes_cap` | gauge | нет | Предел бюджета; −1 без ограничения | конфигурация | Проверить конфигурацию |
 | `shamir_response_budget_waiters` | gauge | нет | Ожидающие резервирование байтов | 0 | Проверить used/cap и result caps |
@@ -1457,9 +1506,15 @@ logging: {
 }
 ```
 
-Батч, выполняющийся дольше `slow_query_threshold_ms`, логируется на
-уровне WARN при любом исходе: `elapsed_us`, `db`, `user`, `queries`,
-`request_exec_id`, `client_rid`, `outcome` (`ok` или код ошибки). Запросы
+`Execute`, занявший дольше `slow_query_threshold_ms`, даёт ровно одну строку
+WARN при любом исходе: `elapsed_us`, `db`, `user`, `queries`,
+`request_exec_id`, `client_rid`, `outcome` (`ok` или код отказа, например
+`server_busy`, `cancelled`, `result_too_large`). Время считается от
+поступления запроса, вместе с ожиданиями (в том числе бюджета ответов).
+Если клиент отключился, не дождавшись ответа, `outcome` — `cancelled`; для
+записи это не значит, что она не применилась: она могла закончиться уже без
+клиента. У
+запроса, отклонённого до регистрации, нет `request_exec_id`. Запросы
 внутри интерактивной транзакции (`TxExecute`), открытие курсора и его
 страницы пишутся в тот же журнал с полем `request` (`tx_execute`,
 `create_cursor`, `fetch_next`); у `fetch_next` поле `db` пустое.

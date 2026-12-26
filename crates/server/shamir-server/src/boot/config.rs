@@ -355,7 +355,8 @@ pub struct ConnectionSecurity {
     /// global cap — without this, one IP can occupy the entire
     /// `max_active_connections` budget with slow-loris sockets and starve
     /// every legitimate client (audit §2a / top-5 #4). `0` = no per-IP
-    /// limit (mirrors `max_active_connections`'s convention).
+    /// limit (mirrors `max_active_connections`'s convention). One IPv6 `/64`
+    /// is one address.
     #[serde(default = "default_max_active_connections_per_ip")]
     pub max_active_connections_per_ip: usize,
 }
@@ -399,11 +400,11 @@ pub struct KdfConfig {
     pub argon2_version: u8,
 }
 
-/// One listener (TCP, WebSocket, or local IPC) the server should expose.
+/// One listener (TCP, WebSocket, QUIC, or local IPC) the server should expose.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenerConfig {
-    /// Wire protocol: native TCP, WebSocket, or local IPC.
+    /// Wire protocol: native TCP, WebSocket, QUIC, or local IPC.
     pub kind: ListenerKind,
     /// Socket address, e.g. `0.0.0.0:7331` or `127.0.0.1:7334`. Validated
     /// at [`Config::validate`] time, not at deserialization.
@@ -458,6 +459,8 @@ pub enum ListenerKind {
     Tcp,
     /// WebSocket-over-TLS (`wss://`).
     Ws,
+    /// QUIC v1 over UDP (spec TRANSPORT_QUIC.md). Always encrypted.
+    Quic,
     /// Local IPC — Unix domain socket (POSIX) or Windows Named Pipe,
     /// behind `shamir-transport-ipc`'s unified `IpcListener` (spec
     /// TRANSPORT_UNIX.md). `addr` is a filesystem path (Unix) or pipe name
@@ -811,6 +814,20 @@ fn validate_listener(idx: usize, l: &ListenerConfig) -> Result<(), ConfigError> 
             // path is ignored for TCP — but we don't reject Some(_), so
             // operators can keep one shared template if they like.
         }
+        ListenerKind::Quic => {
+            if profile == ProfileKind::Plain {
+                return Err(ConfigError::Validation(format!(
+                    "listeners[{idx}] kind=quic is always encrypted; profile=plain is not allowed"
+                )));
+            }
+            let fixed = shamir_transport_ws::server::BROWSER_WS_PATH;
+            if profile == ProfileKind::TlsNoExport && l.path.as_deref().is_some_and(|p| p != fixed)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "listeners[{idx}] kind=quic serves browsers at {fixed} only; remove `path`"
+                )));
+            }
+        }
         ListenerKind::Unix => unreachable!("handled by the early return above"),
     }
 
@@ -824,15 +841,14 @@ fn validate_listener(idx: usize, l: &ListenerConfig) -> Result<(), ConfigError> 
         )));
     }
     // 5. Browser endpoint: must have a non-empty Origin allowlist.
-    if l.kind == ListenerKind::Ws
-        && profile == ProfileKind::TlsNoExport
-        && l.browser_origin_allowlist.is_empty()
-    {
+    let browser = profile == ProfileKind::TlsNoExport
+        && matches!(l.kind, ListenerKind::Ws | ListenerKind::Quic);
+    if browser && l.browser_origin_allowlist.is_empty() {
         return Err(ConfigError::Validation(format!(
-            "listeners[{idx}] (ws + tls_no_export, browser endpoint) requires non-empty browser_origin_allowlist (spec §9)"
+            "listeners[{idx}] (tls_no_export, browser endpoint) requires non-empty browser_origin_allowlist (spec §9)"
         )));
     }
-    if l.kind == ListenerKind::Ws {
+    if browser || l.kind == ListenerKind::Ws {
         shamir_transport_ws::BrowserOriginPolicy::try_allow(
             l.browser_origin_allowlist.iter().cloned(),
         )

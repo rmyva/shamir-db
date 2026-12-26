@@ -50,3 +50,8 @@ devrust.cargo-target-bench/
 # python bytecode (scripts/ci)
 __pycache__/
 *.pyc
+
+# Documentation site: generated pages and build output (website/).
+/website/.astro/
+/website/dist/
+/website/src/content/docs/

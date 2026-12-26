@@ -364,6 +364,7 @@ export function listenerProfileName(transportKind: number): string {
     case 1: return 'tcp';
     case 2: return 'ws';
     case 3: return 'unix';
+    case 4: return 'quic';
     default: throw new RangeError(`unknown transport kind: ${transportKind}`);
   }
 }

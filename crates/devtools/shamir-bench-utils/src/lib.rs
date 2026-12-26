@@ -1,4 +1,4 @@
-//! Bench helpers for the S.H.A.M.I.R. workspace.
+//! Bench helpers for the ShamirDB workspace.
 //!
 //! The workspace's benches run on `bench-scale-tool` (a fixed-iteration
 //! harness — see the published `bench-scale-tool` crate), not Criterion. This crate

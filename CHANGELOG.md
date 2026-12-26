@@ -16,6 +16,141 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Clients: closed subscriptions, early events, server text
+- Events arriving for a closed subscription were held until the connection
+  ended and used up the room for early events, so later subscriptions lost
+  their first events. All clients now discard them. The room for early events
+  is also limited to 32 MiB of data, and the TypeScript client no longer
+  writes a console line for each dropped event; the Rust and Node clients log
+  a slow consumer's drops ever more rarely.
+- Breaking: an envelope error with a code the client does not know now leaves a
+  write's outcome unknown (it used to mean "not applied"). Only
+  `session_expired`, `session_invalidated` and `rate_limited` mean that.
+- The server's error word in client error messages is cut to 64 characters of
+  letters, digits, `_`, `-` and `.`.
+- A TCP frame arriving in very small pieces no longer costs the TypeScript
+  client time quadratic in their number.
+
+### TypeScript client: certificate check and WebSocket limits
+- Breaking (Node): on the default transport `ws-browser`,
+  `tls: { rejectUnauthorized: false }` is now refused unless the host is
+  loopback. That profile is not bound to the TLS channel, so with the check off
+  the server pin alone did not protect the session. Pass the CA certificate in
+  `tls.ca` (now accepted on `ws-browser` in Node), or use `transport: 'tcp'` or
+  `'ws-native'`.
+- A WebSocket peer could make the client hold far more memory than the 16 MiB
+  frame limit allows. Now a larger frame and too many unread frames (little
+  before login) end the connection, a framing error closes the socket, and Node
+  no longer offers compression. In a browser a message is checked only after the
+  browser has received it whole.
+
+### QUIC
+- A QUIC listener whose endpoint stopped is bound again by itself, with an
+  error line and `shamir_listener_failures_total`; after three failures in a
+  row `/readyz` answers 503. Before, QUIC stayed off until a restart.
+- Before login a QUIC connection holds at most 64 KiB of unread bytes (2 MiB
+  after it), and one `auth_init_timeout_ms` covers everything up to the first
+  frame. Only QUIC v1 is served.
+- The per-address connection limit (every transport) counts an IPv6 `/64` as
+  one host and `::ffff:a.b.c.d` as its IPv4 address. Breaking: clients in one
+  `/64` now share `max_active_connections_per_ip`.
+- New: a `kind: quic` listener (UDP) serves the same login, messages and limits
+  as TCP+TLS over one QUIC stream. `profile: tls_exporter` is for native
+  clients; `profile: tls_no_export` serves browsers over WebTransport at
+  `/shamir/v1/browser`, with the same required `Origin` allowlist as the browser
+  WebSocket. No 0-RTT, no address migration, no fallback to TCP. Every new
+  connection costs one extra round trip (the server validates the address).
+- New, Rust client: `connect_quic`, `connect_key_quic` and `reconnect_quic`.
+  The shell takes `transport: quic` in a profile.
+- New, Node package `shamir-client`: `connectQuic`, `connectKeyQuic` and
+  `reconnectQuic` (also on an exported `ReconnectState`), with the options and
+  errors of the TCP calls. A blocked UDP path ends in `ConnectTimeoutError`.
+- New, TypeScript client: `transport: 'webtransport'` for password login, key
+  login and reconnect, with optional `webTransport.serverCertificateHashes` and
+  `webTransport.implementation`. Where the runtime has no `WebTransport` (Node),
+  the call rejects with `WebTransportUnavailableError`.
+- Breaking (TypeScript types only): `SessionTransport` has the new value
+  `'webtransport'`, so a `switch` over all its values needs the case.
+- Breaking: `TransportKind` in `shamir-connect` and `ListenerKind` in the server
+  have a new variant.
+- The text of the client's connect timeout now says that the server did not
+  answer.
+
+### Writes not yet moved into the table store
+- Fixed: an online export failed with an I/O error, and a replica seed or the
+  catalogue check could fail, when several rows were committed just before it.
+- Fixed: after a table without a store id (created by an early build) was renamed
+  or dropped and a new table took its name, a late write of the old table could
+  appear in the new one.
+- A table rename copies rows only after the write-ahead log is on disk.
+
+### A new directory survives a power loss
+- On Linux a folder that had just been created (the data directory, a database
+  or repository, the WAL, the folder of a new table or index inside the storage
+  backend) could vanish in a power cut, with a commit already acknowledged as
+  synced. The backend did not report it: the database opened and the table came
+  back empty. Each such folder is now synced into its parent before it is used,
+  and again when it is next opened; a failed sync of a new folder fails the
+  operation.
+
+### A write lost in a power cut stays lost
+- Fixed: with the default `buffered` durability, a write that was absent after a
+  power loss could appear again once later writes were made, and a transaction
+  over two tables could come back in part. The table store now receives a commit
+  only after the write-ahead log of that commit is on disk. No fsync is added per
+  commit; the background move into the store waits for the log's own fsync, so
+  it runs a fraction of a second later than before.
+
+### One form of `tx_id` and `abort_code` in the JavaScript clients
+- Breaking: in every reply of the TypeScript and Node clients `tx_id` of a
+  transaction is a `bigint`, also when small, and `abort_code` is a `number`.
+  Before, the Node client gave `7` or a `bigint` by size, and `abort_code` came
+  as a `bigint` from the TypeScript client, so `===` against a constant failed
+  without a word. Compare with `7n`, and convert `tx_id` before
+  `JSON.stringify`. A reply with an `abort_code` above
+  `Number.MAX_SAFE_INTEGER` is refused as malformed.
+- Breaking: in the same way `snapshot_version` and `commit_version` are a
+  `bigint` in every reply of both clients, also when small: opened and committed
+  transactions, the transaction of a batch or an error, receipts, and the
+  `commitVersion` of a subscription push. Before, a small value came as a
+  `number` from the Node client and in places from the TypeScript client, and the
+  declared type was `number | bigint`. Compare with `9n`, not `9`.
+- Breaking (Node client): `visible_through` and `blocking_version` of a pending
+  visibility are always a `bigint`, as in the TypeScript client; a small value
+  came as a `number` before.
+
+### Documentation site
+- New: the sources of a documentation site (`website/`), built from
+  `docs/guide-docs/` in English and Russian, with search. CI builds it and checks
+  its links; it is not published yet.
+
+### Slow-query log
+- Fixed: a slow `Execute` that was refused or cancelled, for example
+  `server_busy` after waiting for the response budget, left no slow-query line.
+  Every `Execute` over the threshold now writes exactly one, and `outcome` names
+  the refusal.
+- Changed: `elapsed_us` of an `Execute` is measured from its arrival, so waits
+  count. A slow `AsOf` visibility timeout of `TxExecute` or a cursor request is
+  no longer logged as `ok`.
+
+### Replacing a stolen server identity key
+- Added: `shamir-server replace-server-key` (server stopped) for a copy of the
+  server identity key in the wrong hands. Before, only a new data directory got
+  a new key. It stores a new key at once, with no overlap with the old one, and
+  replaces `server_secret`, `lockout_secret` and the ticket key. Passwords,
+  login keys and data stay.
+- Breaking: after it, every client, shell profile and follower refuses the
+  server until it is given the new pin, which the command prints. Failed-login
+  counters and account lockouts start again.
+- The audit-log chain key is not replaced, and backups made earlier still hold
+  the old key.
+
+### Power-loss test
+- Added: a weekly Linux check that drops unsynced data under the running engine
+  and verifies what survives. Until now the crash tests only killed the process,
+  which cannot show a missing fsync. What it does not cover is listed in
+  `docs/guide-docs/KNOWN_LIMITATIONS.md`.
+
 ### Stop during the start
 - Fixed: a stop (`docker stop`, SIGTERM) that came while the server was starting
   was lost in a container, and the server ran until it was killed. The stop is
@@ -29,9 +164,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `state.kind` never matched. A failed operation carries `fault`, not `detail`.
   No run-time change.
 - Fixed: integers of replies declared as `number` can be `bigint`: query
-  statistics, pagination counters, `estimated_rows`, `execution_time_us`, and
-  the `tx_id` and `abort_code` of a transaction (these two are a `bigint` also
-  when small). `abort_code` was declared a `string`.
+  statistics, pagination counters, `estimated_rows` and `execution_time_us`.
+  `abort_code` was declared a `string`; the form of the integers of a
+  transaction is described above.
 - Fixed: `batch.execute(client, db)` and `ApplicationMigrationClient` did not
   type-check with the client of the Node package. `execute` now returns the
   reply type of the client it is given.

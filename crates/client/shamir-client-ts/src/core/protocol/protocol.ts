@@ -26,6 +26,7 @@ import {
   ChallengeLayoutError,
   ServerIdentityChangedError,
   UnknownServerError,
+  printableServerCode,
 } from '../support/errors.js';
 import { parseAuthDictionaries } from '../support/dictionary/dictionary-snapshot.js';
 import type { DictionarySnapshot } from '../support/dictionary/dictionary-cache.js';
@@ -359,7 +360,7 @@ export async function runHandshake(
       if (okDecoded !== null && typeof okDecoded === 'object' &&
           typeof (okDecoded as { error?: unknown }).error === 'string') {
         throw new Error(
-          `authentication failed: ${(okDecoded as { error: string }).error}`,
+          `authentication failed: ${printableServerCode((okDecoded as { error: string }).error)}`,
         );
       }
       throw new Error(`auth_ok: unexpected non-array response`);

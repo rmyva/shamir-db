@@ -99,6 +99,24 @@ class SatisfiedTests(unittest.TestCase):
                     nlc.satisfied(bad, self.allowed)
 
 
+class SiteExceptionTests(unittest.TestCase):
+    PACKAGES = {
+        "node_modules/@img/sharp-libvips-linux-x64": {"version": "1.0.0", "license": "LGPL-3.0-or-later"},
+        "node_modules/lightningcss": {"version": "1.0.0", "license": "MPL-2.0"},
+    }
+
+    def run_on(self, relative):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write(tmp, relative, lockfile(self.PACKAGES))
+            return run_main(["--root", tmp, str(path)])[0]
+
+    def test_site_lockfile_has_its_own_allowances(self):
+        self.assertEqual(self.run_on(nlc.SITE_LOCKFILE), 0)
+
+    def test_other_lockfiles_do_not_get_them(self):
+        self.assertEqual(self.run_on("client/package-lock.json"), 1)
+
+
 class CheckLockfileTests(unittest.TestCase):
     def check(self, packages, **kw):
         with tempfile.TemporaryDirectory() as tmp:

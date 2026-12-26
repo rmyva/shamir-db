@@ -8,7 +8,11 @@ use shamir_wal::{WalEntryV2, WalOpV2};
 use crate::tx::commit::core::RepoCore;
 
 #[derive(Default)]
-pub(crate) struct StagedIncarnations(TFxMap<u64, RecordId>);
+pub(crate) struct StagedIncarnations {
+    recorded: TFxMap<u64, RecordId>,
+    /// Tables batched by name only, with the last version batched.
+    by_name: TFxMap<u64, u64>,
+}
 
 impl StagedIncarnations {
     /// Records the incarnations of `entry`, leaving out its `replaced` tables.
@@ -28,11 +32,16 @@ impl StagedIncarnations {
                 continue;
             }
             if self
-                .0
+                .recorded
                 .insert(*table, *incarnation)
                 .is_some_and(|old| old != *incarnation)
             {
                 gone.push(*table);
+            }
+        }
+        for table in entry.ops.iter().filter_map(WalOpV2::table_token) {
+            if !replaced.contains(&table) && !self.recorded.contains_key(&table) {
+                self.by_name.insert(table, entry.commit_version);
             }
         }
         gone
@@ -41,8 +50,12 @@ impl StagedIncarnations {
     /// Whether `table` was replaced since its batch was collected. Ask after
     /// resolving the write target: a replaced incarnation never comes back.
     pub(crate) fn replaced_now(&self, repo: &RepoCore, table: u64) -> bool {
-        self.0
-            .get(&table)
-            .is_some_and(|incarnation| repo.table_replaced(table, *incarnation))
+        match self.recorded.get(&table) {
+            Some(incarnation) => repo.table_replaced(table, *incarnation),
+            None => self
+                .by_name
+                .get(&table)
+                .is_some_and(|version| repo.name_freed(table, *version)),
+        }
     }
 }

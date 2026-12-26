@@ -320,6 +320,12 @@ SDK даёт вход, переподключение в той же вклад�
 
 ---
 
+## 6a. WebTransport (QUIC)
+
+Тот же браузерный профиль доступен по QUIC: `transport: 'webtransport'` к слушателю `kind: quic, profile: tls_no_export` ([TRANSPORT_QUIC.md](TRANSPORT_QUIC.md) §2.1). Всё из §4 действует без изменений: `binding_mode = 0x02`, нули вместо exporter, `Origin`, reconnect только на браузерном endpoint. Для CSP источник сервера задаётся как `https://host:port` в `connect-src`. Сертификат, которому браузер не доверяет, принимается только по `serverCertificateHashes` (ECDSA, срок меньше двух недель). Нужны UDP до порта и браузер с `WebTransport`; перехода на WebSocket клиент сам не делает.
+
+---
+
 ## 7. Browser Compatibility
 
 | Feature | Min Browser |

@@ -2,6 +2,8 @@
 
 pub(crate) mod body;
 pub(crate) mod head;
+#[cfg(feature = "testsupport")]
+pub mod testsupport;
 
 pub(crate) use body::{read_body, BodyReadError};
 pub(crate) use head::{read_head, HeadReadError};

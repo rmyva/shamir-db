@@ -62,12 +62,12 @@ function fakeClient(captured: Captured[]) {
     },
     txBegin: async (): Promise<import('../client.js').TxOpened> => ({
       tx_handle: 0,
-      snapshot_version: 0,
+      snapshot_version: 0n,
       isolation: 'snapshot',
     }),
     txExecute: async (): Promise<BatchResponse> => okBatch,
     txCommit: async (): Promise<import('../../types/write/batch.js').TransactionInfo> => ({
-      tx_id: 0,
+      tx_id: 0n,
       status: 'committed',
       visibility: { state: 'visible' },
       materialized: true,
@@ -458,11 +458,11 @@ describe('Db.tx() (unit)', () => {
     },
   ) {
     const commitResp = overrides?.commitResponse ?? {
-      tx_id: 1,
+      tx_id: 1n,
       status: 'committed' as const,
       visibility: { state: 'visible' as const },
       materialized: true,
-      commit_version: 42,
+      commit_version: 42n,
     };
     return {
       execute: async (db: string, batch: object): Promise<BatchResponse> => {
@@ -479,7 +479,7 @@ describe('Db.tx() (unit)', () => {
         isolation?: string,
       ): Promise<import('../client.js').TxOpened> => {
         calls.push({ method: 'txBegin', args: [db, repo, isolation] });
-        return { tx_handle: 99, snapshot_version: 10, isolation: isolation ?? 'snapshot' };
+        return { tx_handle: 99, snapshot_version: 10n, isolation: isolation ?? 'snapshot' };
       },
       txExecute: async (
         db: string,
@@ -583,11 +583,11 @@ describe('Db.tx() (unit)', () => {
   it.each([true, false])('published durability error preserves metadata (materialized=%s)', async (materialized) => {
     const calls: TxCall[] = [];
     const info: import('../../types/write/batch.js').TransactionInfo = {
-      tx_id: 17,
+      tx_id: 17n,
       status: 'committed',
       visibility: { state: 'visible' },
-      snapshot_version: 10,
-      commit_version: 47,
+      snapshot_version: 10n,
+      commit_version: 47n,
       materialized,
       error: 'wal_durability',
     };
@@ -612,7 +612,7 @@ describe('Db.tx() (unit)', () => {
     const calls: TxCall[] = [];
     const fc = fakeTxClient(calls, {
       commitResponse: {
-        tx_id: 1,
+        tx_id: 1n,
         status: 'aborted',
         reason: 'tx_conflict',
         materialized: false,

@@ -109,8 +109,8 @@ export async function getDdlOpStatus(
 export interface TxOpened {
   /** Opaque handle for subsequent txExecute/txCommit/txRollback (`bigint` above 2^53). */
   tx_handle: number | bigint;
-  /** MVCC version the transaction's snapshot reads at. */
-  snapshot_version: number | bigint;
+  /** MVCC version the transaction's snapshot reads at; a `bigint`, also when small. */
+  snapshot_version: bigint;
   /** Effective isolation (`"snapshot"` | `"serializable"`). */
   isolation: string;
 }

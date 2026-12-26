@@ -94,6 +94,9 @@ docker run -d --name shamir-db \
 docker exec shamir-db cat /var/lib/shamir-db/bootstrap_token.txt
 ```
 
+A `kind: quic` listener listens on UDP: publish it with `-p 7331:7331/udp` (and
+open UDP in the firewall).
+
 The server drains for up to 30 seconds on stop, more than Docker's default 10,
 hence `--stop-timeout 60` (Kubernetes: `terminationGracePeriodSeconds: 60`).
 

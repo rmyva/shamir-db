@@ -14,12 +14,14 @@ pub enum HeadParseError {
 }
 
 /// A single raw header field.
+#[cfg_attr(feature = "testsupport", derive(Debug))]
 struct HeaderField {
     name: String,
     value: Vec<u8>,
 }
 
 /// Parsed HTTP/1.1 request head.
+#[cfg_attr(feature = "testsupport", derive(Debug))]
 pub struct RequestHead {
     method: String,
     target: String,

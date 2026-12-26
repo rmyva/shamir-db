@@ -42,7 +42,7 @@ const CV_PROOF_CREDENTIAL_RS: &str = include_str!("../connect_variants/proof/cre
 const CV_MOD_RS: &str = include_str!("../connect_variants/mod.rs");
 const CV_CONNECT_LOCAL_RS: &str = include_str!("../connect_variants/connect_local.rs");
 const CV_CONNECT_PLAIN_RS: &str = include_str!("../connect_variants/connect_plain.rs");
-const CV_CONNECT_WS_RS: &str = include_str!("../connect_variants/connect_ws.rs");
+const CV_CONNECT_HOSTED_RS: &str = include_str!("../connect_variants/connect_hosted.rs");
 const CV_CONNECT_WS_BROWSER_RS: &str = include_str!("../connect_variants/connect_ws_browser.rs");
 const CV_OPTIONS_MOD_RS: &str = include_str!("../connect_variants/options/mod.rs");
 const CV_OPTIONS_LOCAL_RS: &str = include_str!("../connect_variants/options/local.rs");
@@ -415,7 +415,7 @@ fn option_and_view_sources_never_derive_debug() {
         ("connect_variants/mod.rs", CV_MOD_RS),
         ("connect_variants/connect_local.rs", CV_CONNECT_LOCAL_RS),
         ("connect_variants/connect_plain.rs", CV_CONNECT_PLAIN_RS),
-        ("connect_variants/connect_ws.rs", CV_CONNECT_WS_RS),
+        ("connect_variants/connect_hosted.rs", CV_CONNECT_HOSTED_RS),
         ("connect_variants/options/mod.rs", CV_OPTIONS_MOD_RS),
         ("connect_variants/options/local.rs", CV_OPTIONS_LOCAL_RS),
         ("connect_variants/options/plain.rs", CV_OPTIONS_PLAIN_RS),

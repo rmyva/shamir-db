@@ -704,6 +704,8 @@ impl RepoInstance {
         // so holding it across the awaits below wedges a current-thread
         // runtime (#589 class).
         if let Some(mvcc) = self.core.catalog().mvcc_for_table(from) {
+            // Nothing may reach the store ahead of its WAL frame.
+            self.core.sync_wal().await?;
             // F-68 (#895) cluster D / task #124: timestamped before/after
             // around `drain_to_history` — this synchronously walks the overlay
             // and writes each drained version to `__history__`, the one

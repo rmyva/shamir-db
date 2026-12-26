@@ -293,8 +293,8 @@ export interface QueryResult {
 export type { VisibilityWait, VisibilityPendingReason, VisibilityState } from '../../visibility/types.js';
 /** Transaction metadata (present on transactional batches). */
 export interface TransactionInfo {
-  /** A `bigint` in decoded replies, also when small. */
-  tx_id: U64;
+  /** An identifier over the whole u64 range: a `bigint`, also when small. */
+  tx_id: bigint;
   /**
    * 'indeterminate': WAL outcome unknown after the frame was queued; reopen
    * and reconcile; never auto-retry or treat as rolled back.
@@ -309,12 +309,12 @@ export interface TransactionInfo {
    * its label. Absent when the abort has no code, and for
    * committed/indeterminate outcomes.
    */
-  abort_code?: U64;
+  abort_code?: number;
   /** Published commit error; status remains committed, never retry the writes. */
   error?: string;
-  /** Lossless wire dual: small integers decode as safe numbers; SDK normalizes to bigint. */
-  snapshot_version?: number | bigint;
-  commit_version?: number | bigint;
+  /** Positions over the whole u64 range: a `bigint`, also when small. */
+  snapshot_version?: bigint;
+  commit_version?: bigint;
   materialized: boolean;
   /** Required when committed; absent when aborted. Never defaults to visible. */
   visibility?: VisibilityState;

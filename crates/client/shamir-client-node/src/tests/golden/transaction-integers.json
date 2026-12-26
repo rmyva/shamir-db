@@ -1,0 +1,12 @@
+{
+  "accepted": [
+    { "name": "small", "tx_id": "7", "abort_code": "6", "snapshot_version": "9", "commit_version": "10" },
+    { "name": "above 2^53", "tx_id": "9007199254740993", "abort_code": "6", "snapshot_version": "9007199254740993", "commit_version": "9007199254740995" },
+    { "name": "largest", "tx_id": "18446744073709551615", "abort_code": "9007199254740991", "snapshot_version": "18446744073709551614", "commit_version": "18446744073709551615" },
+    { "name": "no code, no versions", "tx_id": "8", "abort_code": null, "snapshot_version": null, "commit_version": null }
+  ],
+  "refused": [
+    { "name": "abort_code 2^53", "tx_id": "7", "abort_code": "9007199254740992", "snapshot_version": null, "commit_version": null },
+    { "name": "abort_code above 2^53", "tx_id": "7", "abort_code": "9007199254740993", "snapshot_version": null, "commit_version": null }
+  ]
+}

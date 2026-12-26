@@ -1,0 +1,80 @@
+---
+title: ShamirDB
+description: Документная база данных на Rust для своего сервера.
+template: splash
+hero:
+  title: Один бинарник. Ваши документы, ваш поиск, ваши живые обновления.
+  tagline: ShamirDB — документная база данных на Rust для своего сервера. Транзакции, полнотекстовый и векторный поиск, подписки на изменения и WASM-функции в одном сервере, а запрос — это объект, а не строка.
+  actions:
+    - text: Быстрый старт
+      link: /ru/docs/start/quickstart/
+      icon: right-arrow
+    - text: Когда брать
+      link: /ru/when-to-use/
+      variant: secondary
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Альфа · один узел · MIT или Apache-2.0
+
+## Один запрос
+
+```ts
+const hits = await db.query('articles').where(
+  filter.and([
+    filter.vectorSimilarity('embedding', question, 10),
+    filter.eq('lang', 'en'),
+    filter.gte('year', 2020),
+  ]),
+).rows();
+```
+
+Векторный поиск и обычные фильтры в одном запросе, по одной копии данных.
+
+## Что вы получаете
+
+<CardGrid>
+  <Card title="Один сервер вместо четырёх">
+    Документы, поиск по словам, поиск по векторам и живые обновления работают в одном процессе с одной копией данных. Граница: это один узел. [Поиск](/ru/docs/learn/06-search/)
+  </Card>
+  <Card title="Запрос — это объект">
+    Нечего склеивать и нечего разбирать: запросы — типизированные объекты из TypeScript или Rust. Граница: SQL и инструментов вокруг него нет. [Справочник OQL](/ru/docs/reference/oql/)
+  </Card>
+  <Card title="Несколько шагов за одно обращение">
+    Прочитать, решить, повторить и записать одним пакетом, при желании атомарно. Граница: транзакция работает в одном репозитории. [Запросы и пакеты](/ru/docs/learn/01-queries/)
+  </Card>
+  <Card title="Ваш код рядом с данными">
+    WASM-функции на Rust или встроенном языке `shamir` выполняются в песочнице с ограничениями. Граница: загружать модуль по сети может только суперпользователь. [Функции](/ru/docs/learn/05-functions/)
+  </Card>
+</CardGrid>
+
+## Чего он не делает
+
+- Один узел: нет автоматического переключения при сбое и шардирования.
+- Нет SQL.
+- Нет шифрования данных на диске. Соединения шифруются.
+- Нет обещаний формата до первого выпуска, а его ещё не было.
+
+[Полный список ограничений](/ru/limitations/)
+
+## Как это проверяют
+
+- Полный прогон перед влитием выполняет библиотечные и интеграционные тесты на Linux и Windows; на macOS весь проект проверяется раз в неделю.
+- Клиенты TypeScript и Node проверяются вживую против настоящего сервера.
+- TypeScript-примеры руководства проверяются по типам клиента.
+- Что не проверено, записано в [списке ограничений](/ru/limitations/).
+
+[Прогоны открыты](https://github.com/shamir-db/shamir-db/actions/workflows/ci.yml).
+
+## Попробовать
+
+Готовых бинарников пока нет, сервер собирается из исходников. Файл настройки `db.ktav` описан в быстром старте.
+
+```bash
+git clone https://github.com/shamir-db/shamir-db && cd shamir-db
+cargo build --release -p shamir-server
+printf '%s\n' 'change-me-admin' | ./target/release/shamir-server --config db.ktav --bootstrap-password-stdin
+```
+
+<LinkCard title="Быстрый старт" href="/ru/docs/start/quickstart/" description="От сборки до первого сохранённого значения." />

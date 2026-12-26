@@ -2,191 +2,160 @@
 
 לכבוד הקדוש ברוך הוא — *for the glory of the Holy One, blessed be He*
 
-# S.H.A.M.I.R. Database
+# ShamirDB
 
 [![CI](https://github.com/shamir-db/shamir-db/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/shamir-db/shamir-db/actions/workflows/ci.yml)
 [![Supply-chain checks](https://github.com/shamir-db/shamir-db/actions/workflows/supply-chain.yml/badge.svg?branch=master)](https://github.com/shamir-db/shamir-db/actions/workflows/supply-chain.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust 1.95.0](https://img.shields.io/badge/rust-1.95.0-orange.svg)](rust-toolchain.toml)
 
-**S**ecure, **H**igh-performance, **A**synchronous, **M**odular, **I**nterconnected, **R**epository
+S.H.A.M.I.R.: Secure, High-performance, Asynchronous, Modular, Interconnected Repository. Not related to Shamir's Secret Sharing.
 
-An alpha, single-node document database server written in Rust — MVCC transactions over a WAL, interned field names, authenticated transports, WASM user functions, and built-in full-text and vector search in one binary.
+ShamirDB is a self-hosted document database written in Rust. One server binary keeps your records with ACID transactions, finds them by field, by words and by vector similarity, pushes changes to subscribed clients, and runs your WebAssembly functions next to the data. Queries are typed objects built in TypeScript or Rust: there is no query text to concatenate or parse. It is young: one node, no automatic failover, no SQL, and the first release has not been made yet.
 
-> **Status: alpha preview — not recommended for production data.** The public API, wire protocol, and on-disk format will change incompatibly before the first stable release, and there is no in-place upgrade path between pre-release versions (move data with logical export/import; `format-migrate` covers released format epochs only). Backups can be taken from a running server or offline; restoring needs a stopped server.
+*По-русски:* ShamirDB — документная база данных на Rust для своего сервера. Один бинарник хранит записи с ACID-транзакциями, ищет по полям, по словам и по близости векторов, сообщает клиентам об изменениях и выполняет ваши WASM-функции рядом с данными. Запрос — это объект, а не строка. Проект молодой: один узел, нет автоматического переключения при сбое, нет SQL, первый выпуск ещё не сделан.
 
-The repository is currently source-first: it provides a Cargo workspace, a server binary, Rust client crates, a TypeScript client, protocol specifications, and development documentation. Published binaries and stable release guarantees are not available yet.
+## Project status
 
-## 🧭 What S.H.A.M.I.R. is (and isn't)
+Alpha (`0.1.0-alpha.1`). **Not recommended for production data.** The API, the wire protocol and the on-disk format can change incompatibly before the first stable release, and there is no in-place upgrade between pre-release versions (move data with logical export and import). No binaries or packages are published: you build from source.
 
-S.H.A.M.I.R. is an alpha-stage, single-node Rust database for greenfield self-hosted applications and experiments. It combines transactional document storage, an authenticated network protocol, WASM user functions, and full-text and vector search in one server binary. It has not been validated for production workloads.
+## Is it for you?
 
-It is **not** a replacement for PostgreSQL, MySQL, MongoDB, SQLite, Redis, or Memcached, and does not claim to be one. Where it overlaps with them (table below), the overlap is in data model or deployment shape — not in maturity, ecosystem, tooling, or operational guarantees.
+| Fits | Does not fit (take instead) |
+|---|---|
+| your own server, TypeScript or Rust, one node | staying up when a node fails, sharding (PostgreSQL with replication, a distributed database) |
+| search by meaning next to ordinary data | SQL reports, BI tools, ready-made ORMs (PostgreSQL) |
+| an interface that updates itself, from the browser too | a database inside a mobile app or a single file (SQLite) |
+| access rules and checks enforced inside the server | an in-memory cache (Redis) |
+| experiments and new applications | data you cannot afford to lose before 1.0 (a mature system) |
 
-| System | Overlap with S.H.A.M.I.R. | Verdict |
-|---|---|---|
-| SQLite | Embeddable, transactional | Different shape — S.H.A.M.I.R. is primarily a network server with multi-user auth, WASM functions, and vector search; SQLite is a mature in-process SQL library with a long-term file-format guarantee S.H.A.M.I.R. does not offer |
-| MongoDB | Document data model, flexible schema | Partial overlap — no sharding/clustering, no aggregation-pipeline parity, alpha-stage query surface |
-| PostgreSQL / MySQL | Mature relational engines, decades of ecosystem/tooling, mature query optimizers | **Not a replacement** — no SQL, no comparable optimizer maturity, alpha-only guarantees |
-| Redis / Memcached | In-memory cache semantics, sub-millisecond hot-path latency | **Not a replacement** — S.H.A.M.I.R. is disk-durable transactional storage, not a cache |
+## Why ShamirDB
 
-**Alpha status.** See the [Project Status](#-project-status) section below and the [versioning/compatibility statement in CHANGELOG.md](CHANGELOG.md#versioning-scheme) — there is no supported in-place upgrade path between alpha releases yet. For a citation-backed list of current architectural limitations (transactions, schemas, indexes, subscriptions, replication, results, numbers), see [`docs/guide-docs/KNOWN_LIMITATIONS.md`](docs/guide-docs/KNOWN_LIMITATIONS.md).
+| Advantage | Its limit |
+|---|---|
+| **One server instead of four.** Documents, [text and vector search](docs/guide-docs/guide/06-search.md) and [live updates](docs/guide-docs/reference/OQL.md#live-queries) share one process and one copy of the data. | One node. Live delivery is best effort: a gap is announced, not repaired. |
+| **A query is an object.** There is no query text to inject into, and a value from outside is never taken for an expression. | No SQL and none of the tools around it. Never pass a whole filter that came from outside. |
+| **Several steps, one round trip.** Read, decide, loop and write in one [batch](docs/guide-docs/reference/OQL.md#batches), atomically if you ask. | A transaction works in one repository. |
+| **Your code runs beside the data.** [WebAssembly functions](docs/guide-docs/guide/05-functions.md) from Rust or the built-in `shamir` language, in a sandbox with limits. | Over the network, uploading modules and compiling Rust source are for superusers. |
 
----
+Also: [snapshot, serializable or pessimistic transactions](docs/guide-docs/reference/OQL.md#transactions) (`serializable` does not notice rows newly inserted into a scanned range), [owner, group and mode on databases, tables and functions](docs/guide-docs/guide/04-access.md), TLS 1.3 with SCRAM-Argon2id and a pinned server key, [online backup](docs/guide-docs/guide/07-operations.md) of a running server.
 
-*Русский эквивалент:*
+## A query
 
-S.H.A.M.I.R. — однонодовая база данных на Rust в стадии alpha для новых self-hosted приложений и экспериментов. Она объединяет транзакционное документное хранилище, аутентифицированный сетевой протокол, WASM-функции, полнотекстовый и векторный поиск в одном серверном бинарнике. Для production-нагрузок не валидирована.
-
-Это **не** замена PostgreSQL, MySQL, MongoDB, SQLite, Redis или Memcached, и проект на это не претендует. Пересечение с ними — в модели данных или форме развёртывания, а не в зрелости, экосистеме и эксплуатационных гарантиях.
-
-**Alpha-статус.** См. секцию [Project Status](#-project-status) ниже и [заявление о совместимости версий в CHANGELOG.md](CHANGELOG.md#versioning-scheme) — гарантированного пути обновления между alpha-версиями пока нет.
-
-## 🎯 Project Status
-
-**Version:** 0.1.0-alpha.1
-
-**Current Features:**
-- ✅ Feature-gated storage abstraction with the current durable Fjall backend
-- ✅ Key interning system (strings → u64 for memory efficiency)
-- ✅ Async streaming with batch generators
-- ✅ High-level Table engine with UserValue/InnerValue transformations
-- ✅ Multi-database / multi-repo system store with durable metadata
-- ✅ Batch query API (MessagePack/QueryValue): WHERE / SELECT / GROUP BY / ORDER BY / LIMIT / pagination
-- ✅ Cross-query references (`filter.queryRef('@alias', '[].field')`)
-- ✅ Admin DDL (Create/Drop Db / Repo / Table / Index, List)
-- ✅ Auth ops (Create/Drop User, Grant / Revoke Role)
-- ✅ Secondary indexes + query planner
-- ✅ Wire protocol: TLS 1.3 + SCRAM-Argon2id; Ed25519 server-identity pinning in every client; TLS-exporter channel binding over native TCP and WebSocket in the Rust, Node and TypeScript (Node.js) clients. Browsers have no access to the exporter, so the browser profile has no channel binding
-- ✅ Transports: TCP, WebSocket (native + browser), local IPC (Unix socket / Windows named pipe)
-- ✅ Reconnecting to a live session without the password: every request and reconnect is signed with the session's holder key (no bearer tokens)
-- ✅ Audit log with HMAC chain (authentication events and a few administrative operations such as `ALTER REPO`; most DDL and access changes are not yet audited)
-- ✅ ACID Transactions: single-batch + **interactive multi-call** (`begin → execute* → commit/rollback`) Snapshot Isolation (SI) + Serializable (SSI) with **read-set validation guarding point/match-scan reads against concurrent writes** (see [`docs/guide-docs/KNOWN_LIMITATIONS.md`](docs/guide-docs/KNOWN_LIMITATIONS.md#1-transactions) for the streaming-scan phantom-protection scope cut — full SSI predicate/range locking over a stream is not yet covered), crash recovery via WAL V2
-- ✅ MVCC versioned reads, history store GC, max-tx-lifetime enforcement, interactive-tx idle/lifetime reaper + per-tx staging budget
-- ✅ Broad workspace test coverage, including property tests for the version codec and SSI read-set validation
-- ✅ Online backup of a running server (on request or on a schedule), offline `backup` / `restore` CLI (sha256 manifest, server must be stopped) and `doctor` integrity check
-
-**Experimental (may change incompatibly or be removed):**
-- 🧪 Leader→follower async replication — not for production data; schema is not replicated, no reseed or failover; see [KNOWN_LIMITATIONS](docs/guide-docs/KNOWN_LIMITATIONS.md#5-replication)
-- 🧪 Storage-engine migration API — disabled by default; source frozen for writes (`table_migrating`), `in_memory` destination only; not crash-safe
-- 🧪 Server-side Rust→WASM compilation — development only (needs a toolchain and a repository checkout on the host)
-
-**Not available yet:** point-in-time recovery, in-place upgrades between alpha versions, published binaries/packages, comparative benchmarks.
-
-**Planned Features (see [docs/dev-artifacts/roadmap/ROADMAP.md](docs/dev-artifacts/roadmap/ROADMAP.md)):**
-- 🔜 Browser WASM client (Argon2id in Web Worker)
-- 🔜 QUIC transport
-- 🔜 Post-quantum hybrid handshake
-
-## 🏗️ Architecture
-
-Cargo workspace, layered from foundation upward. The default workspace currently contains 44 Rust crates (including the `shamir-client-node` napi-rs binding) and the TypeScript client is managed by npm.
-
-```
-crates/
-├── foundation/   # shamir-types, shamir-collections, tunables, numa, private-dir, proc-tree
-├── storage/      # shamir-storage (Store/Repo traits and backends), shamir-wal, shamir-tx
-├── query/        # shamir-query-types (wire DTOs), shamir-query-builder (+ macros), shamir-funclib
-├── index/        # shamir-index-core, shamir-index, shamir-vector
-├── engine/       # shamir-engine (+ query, validator), shamir-db (top-level facade)
-├── wasm/         # shamir-wasm-host, shamir-wasm-admission, shamir-sdk (+ macros)
-├── net/          # shamir-connect, shamir-transport-* (TCP, WebSocket, HTTP, local IPC)
-├── server/       # shamir-server: binary, listeners, access control, audit
-├── client/       # shamir-client, shamir-client-node (napi), shamir-client-ts
-└── devtools/     # shamir-bench-utils, shamir-test-diag, shamir-e2e
-```
-
-Documentation:
-- **[docs/guide-docs/architecture/LOGIC_FLOW.md](docs/guide-docs/architecture/LOGIC_FLOW.md)** — view from above: how a request travels through the crates
-- **[docs/guide-docs/architecture/ARCHITECTURE.md](docs/guide-docs/architecture/ARCHITECTURE.md)** — DB internals (storage, types, indexes)
-- **[docs/guide-docs/client-server-protocol-spec/](docs/guide-docs/client-server-protocol-spec/README.md)** — wire protocol (auth, session, transports)
-- **[docs/guide-docs/guide/](docs/guide-docs/guide/README.md)** — progressive user and operator guide
-- **[docs/dev-artifacts/roadmap/](docs/dev-artifacts/roadmap/ROADMAP.md)** — production hardening, server plan, feature roadmap
-- **[docs/dev-artifacts/ops/](docs/dev-artifacts/ops/)** — capacity planning, perf tuning
-
-## 🚀 Quick Start
-
-Start with the [five-minute server and TypeScript client walkthrough](docs/guide-docs/guide/00-quickstart.md). For a local build:
-
-```bash
-cargo build --workspace
-cargo run -p shamir-server -- --help
-```
-
-A query is an object made by a typed builder, not a string (`db` is `client.db('shop')`):
+`db` is `client.db('shop')`; the second request uses the result of the first in one round trip:
 
 ```ts
-const rows = await db.query('orders')
+import { filter } from '@shamir/client';
+
+const open = await db.query('orders')
   .where(filter.eq('state', 'open'))
   .andWhere(filter.gt('total', 100))
   .orderByDesc('total')
   .limit(20)
   .rows();
+
+const resp = await db.batch()
+  .add('user', db.query('users').where(filter.eq('email', 'ann@example.com')))
+  .add('orders', db.query('orders').where(
+    filter.eq('user_id', filter.queryRef('@user', '[0]._id')),
+  ))
+  .run();
+console.log(open, resp.results.orders.records);
 ```
 
-Everything that can be asked and changed is listed in the [OQL](docs/guide-docs/reference/OQL.md) and [DDL](docs/guide-docs/reference/DDL.md) references.
+## Quick start
 
-## 📦 Storage Backends
-
-| Backend | Status | Notes |
-|---------|--------|-------|
-| **Fjall** | ✅ Supported | Durable LSM-style backend used by the server |
-
-## 🧪 Testing
-
-Tests run through the `cargo-nextest` wrapper — raw `cargo test` is blocked
-by a perimeter guard in `.cargo/config.toml` (see `CLAUDE.md`'s "Centralised
-test entry point" section for why).
+Build the server (Rust 1.95.0) and save the configuration as `db.ktav` (on Windows use absolute paths with forward slashes):
 
 ```bash
-# Full workspace test sweep (lib tests, all crates — fastest signal)
-./scripts/test.sh
-
-# Specific crate
-./scripts/test.sh -p shamir-engine
-./scripts/test.sh -p shamir-server
+cargo build --release -p shamir-server
 ```
 
-The repository's required pre-commit checks are documented in [CONTRIBUTING.md](CONTRIBUTING.md). The Node.js end-to-end suite has separate prerequisites; see [tests/e2e/README.md](tests/e2e/README.md).
+```ktav
+data_dir: /tmp/shamir-quickstart
 
-## 📊 Performance
+kdf_defaults: {
+    memory_kb: 19456
+    time: 2
+    parallelism: 1
+    argon2_version: 19
+}
 
-- **Benchmarks**: no comparative benchmarks against other databases have been published; internal benchmarks live under `crates/*/*/benches/` and are host-specific, not a performance claim
-- **Interning**: field names are stored as interned `u64` ids (size reduction depends on the schema; not yet measured)
-- **Streaming**: bounds wire/client-side memory for unsorted result streams; `ORDER BY`/`GROUP BY`/`DISTINCT` queries and cursor bookmarks still materialize/sort the full matching set server-side before the first page returns (see [`docs/guide-docs/KNOWN_LIMITATIONS.md`](docs/guide-docs/KNOWN_LIMITATIONS.md#6-results))
-- **Scale envelope**: unique/sorted/FTS/functional/vector `CREATE INDEX` blocks writers for the whole backfill (a sorted index took 20.6 s to build at 1M rows; the unique, FTS, functional and vector builds have not been re-measured at that size) and FTS/functional indexes are rebuilt on every restart — see [`docs/guide-docs/KNOWN_LIMITATIONS.md`](docs/guide-docs/KNOWN_LIMITATIONS.md) §11
+listeners: [
+    {
+        kind: ws
+        addr: 127.0.0.1:7333
+        path: /shamir/v1/browser
+        profile: tls_no_export
+        browser_origin_allowlist: [
+            https://127.0.0.1
+        ]
+    }
+]
 
-## 🤝 Contributing
+tls: {
+    cert_path: /tmp/shamir-quickstart/cert.pem
+    key_path:  /tmp/shamir-quickstart/key.pem
+}
+```
 
-Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before making changes. For security vulnerabilities, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+```bash
+printf '%s\n' 'change-me-admin' | ./target/release/shamir-server --config db.ktav --bootstrap-password-stdin
+```
 
-## 📚 Documentation
+Build the TypeScript client and add it to your project:
 
-- [Documentation index](docs/README.md)
-- [Guided usage documentation](docs/guide-docs/guide/README.md)
-- [Architecture](docs/guide-docs/architecture/ARCHITECTURE.md)
-- [Client/server protocol](docs/guide-docs/client-server-protocol-spec/README.md)
-- [Roadmap](docs/dev-artifacts/roadmap/ROADMAP.md)
-- [Security model and data protection](docs/guide-docs/security/data-protection.md)
+```bash
+(cd crates/client/shamir-client-ts && npm ci && npm run build)
+npm i /path/to/shamir-db/crates/client/shamir-client-ts   # in your project
+```
 
-## 📝 License
+```ts
+import { connect, ddl, filter, write } from '@shamir/client';
 
-Licensed under either of
+const client = await connect({
+  host: '127.0.0.1',
+  port: 7333,
+  username: 'admin',
+  password: 'change-me-admin',
+  tls: { rejectUnauthorized: false }, // local development only
+  origin: 'https://127.0.0.1',
+  acceptNewHost: true, // trust this server's key on first contact; otherwise pass `trustedPin`
+});
+const db = client.db('default');
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
-  http://www.apache.org/licenses/LICENSE-2.0)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or
-  http://opensource.org/licenses/MIT)
+await db.run(ddl.createTable('books', { repo: 'main' }));
+await db.run(write.insert('books', [{ title: 'Walden', year: 1854 }]));
+console.log(await db.query('books').where(filter.lt('year', 1900)).rows());
+await client.close();
+```
 
-at your option.
+Next: the [step-by-step guide](docs/guide-docs/guide/00-quickstart.md), the [OQL](docs/guide-docs/reference/OQL.md) and [DDL](docs/guide-docs/reference/DDL.md) references, the [Rust](docs/guide-docs/guide/rust-client.md) and [Node](docs/guide-docs/guide/node-client.md) clients. The server binary also has a shell client (`shamir-server shell`).
 
-### Contribution
+## What it does not do
 
-Unless you explicitly state otherwise, any contribution intentionally
-submitted for inclusion in the work by you, as defined in the Apache-2.0
-license, shall be dual licensed as above, without any additional terms or
-conditions.
+The full list, with references to the code, is in [known limitations](docs/guide-docs/KNOWN_LIMITATIONS.md). The main ones:
 
----
+- One write node: no failover, no sharding. Replication is experimental and not for production data.
+- No SQL, no `JOIN` (use a batch), no transactions across repositories.
+- **No encryption at rest.** Connections are encrypted; encrypt the volume yourself.
+- By default an acknowledged write survives a process crash but not a power loss; ask for [`synced`](docs/guide-docs/guide/02-durability.md) to survive that.
+- No point-in-time recovery; restoring a backup needs a stopped server.
+- The audit log covers sign-in events and a few administrative operations only.
+- No long-running memory test and no full-disk test.
+- No comparative benchmarks. One internal run (2026-12-06, hosted-Linux CI runner, not repeated; embedded engine without server or network, built with `opt-level = 1`, not the release profile) loaded 1,000,000 rows in 27 s and fully scanned them in 0.66 s. Details: [§11](docs/guide-docs/KNOWN_LIMITATIONS.md#11-scale-and-performance-envelope).
 
-**Made with ❤️ in Rust**
+## How it is tested
+
+Young, tested hard, not yet proven. [CI](.github/workflows/ci.yml) runs library and integration tests of the affected crates on Linux and Windows before a merge, with a weekly macOS run; live tests of the TypeScript and Node clients against a real server when a change reaches them; a test that kills the server process and checks that acknowledged writes survive; loom model checks; and tests that inject disk errors.
+
+## Documentation and contributing
+
+- [Documentation index](docs/README.md), [protocol specification](docs/guide-docs/client-server-protocol-spec/README.md), [security and data protection](docs/guide-docs/security/data-protection.md), [roadmap](docs/dev-artifacts/roadmap/ROADMAP.md)
+- [CONTRIBUTING.md](CONTRIBUTING.md) has the workspace layout and the checks to run. Report security problems as [SECURITY.md](SECURITY.md) says, not in a public issue.
+
+## License
+
+Licensed under either of the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or the MIT license ([LICENSE-MIT](LICENSE-MIT)) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
