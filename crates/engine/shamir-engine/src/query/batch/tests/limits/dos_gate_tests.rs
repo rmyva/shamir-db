@@ -47,7 +47,7 @@ use shamir_storage::error::{DbError, DbResult};
 /// Intern `fields` in `repo`'s own dictionary (FK1 §B: allocation happens
 /// against the owning repository) and publish the returned ids as a builder
 /// scope — no guessed fixture ids before a data write is lowered.
-async fn interned_scope(
+pub(super) async fn interned_scope(
     repo: &RepoInstance,
     table: &str,
     fields: &[&str],
@@ -171,8 +171,8 @@ impl<R: BatchResolver> BatchResolver for OpPathSlowResolver<R> {
 
 /// Plain repo-backed resolver for the transactional tests below (every
 /// table lives in the single `RepoInstance`).
-struct RepoResolver {
-    repo: RepoInstance,
+pub(super) struct RepoResolver {
+    pub(super) repo: RepoInstance,
 }
 
 #[async_trait::async_trait]
@@ -190,7 +190,7 @@ impl BatchResolver for RepoResolver {
 }
 
 /// Count the rows currently committed in `table` (fresh scan).
-async fn count_rows(repo: &RepoInstance, table: &str) -> usize {
+pub(super) async fn count_rows(repo: &RepoInstance, table: &str) -> usize {
     let tbl = repo.get_table(table).await.unwrap();
     let stream = tbl.list_stream(64);
     futures::pin_mut!(stream);

@@ -17,8 +17,8 @@ use crate::table_manager::TableManager;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::filter::Filter;
 use shamir_engine_query::query::read::{
-    exec, ExplainPlan, GroupBy, PlanType, QueryResult, QueryStats, ReadQuery, Select, SelectItem,
-    Temporal,
+    exec, CorruptRecordRef, ExplainPlan, GroupBy, PlanType, QueryResult, QueryStats, ReadQuery,
+    Select, SelectItem, Temporal,
 };
 
 use shamir_query_types::batch::ResultEncoding;
@@ -593,9 +593,9 @@ impl TableManager {
                 .try_plan_index_scan(filter, interner)
                 .filter(|(index, ..)| !keyset || index.kind() == EqIndexKind::Hash)
             {
-                // Opt #2.5 (1000×-class): `count(*) WHERE indexed_eq`
-                // collapses to `BTreeSet::len()` of the index lookup —
-                // no record materialisation. Eligible when:
+                // Opt #2.5: `count(*) WHERE indexed_eq` reads only the
+                // postings of the index lookup — not the whole table.
+                // Eligible when:
                 //   - the WHERE is fully covered by the index (no residual)
                 //   - select is exactly one CountAll item
                 //   - no group_by, order_by, distinct, count_total, pagination
@@ -609,7 +609,17 @@ impl TableManager {
                     && query.select.items.len() == 1
                 {
                     if let SelectItem::CountAll { alias: _ } = &query.select.items[0] {
+                        // #2616: a posting whose row is gone (deleted
+                        // behind the index's back between the lookups)
+                        // is a stale entry, not a match: every counted
+                        // row is read and rechecked against the
+                        // condition. An empty answer stays a zero count
+                        // through the index, with its stats.
+                        let check = self.compile_row_filter_opt(query.r#where.as_ref()).await?;
                         let mut total: u64 = 0;
+                        // Rows the postings name that no longer decode: not
+                        // counted, but reported like any corrupt row.
+                        let mut corrupt: Vec<CorruptRecordRef> = Vec::new();
                         let mut index_usable = true;
                         // Equal members (1, 1.0) share postings, so several
                         // sets count their union.
@@ -621,7 +631,12 @@ impl TableManager {
                             // and fall through to the full-scan tail, which
                             // recomputes the count correctly.
                             match self.lookup_equal(idx_name, values).await? {
-                                Some(ids) if lookup_sets.len() == 1 => total = ids.len() as u64,
+                                Some(ids) if lookup_sets.len() == 1 => {
+                                    let (live, _, found) =
+                                        self.count_live(&ids, check.as_ref(), ctx).await?;
+                                    total = live;
+                                    corrupt = found;
+                                }
                                 Some(ids) => union.extend(ids.iter().copied()),
                                 None => {
                                     index_usable = false;
@@ -637,7 +652,13 @@ impl TableManager {
                             let SelectItem::CountAll { alias } = &query.select.items[0] else {
                                 unreachable!("count shortcut guards a single CountAll item");
                             };
-                            total += union.len() as u64;
+                            if lookup_sets.len() > 1 {
+                                let ids: Vec<RecordId> = union.iter().copied().collect();
+                                let (live, _, found) =
+                                    self.count_live(&ids, check.as_ref(), ctx).await?;
+                                total = live;
+                                corrupt.extend(found);
+                            }
                             let row =
                                 aggregate_slot_row_qv(*alias, &QueryValue::Int(total as i64), ctx)?;
                             return Ok(QueryResult::with_stats(
@@ -648,7 +669,8 @@ impl TableManager {
                                     records_returned: 1,
                                     execution_time_us: start.elapsed().as_micros() as u64,
                                 },
-                            ));
+                            )
+                            .with_corrupt_records(corrupt));
                         }
                     }
                 }

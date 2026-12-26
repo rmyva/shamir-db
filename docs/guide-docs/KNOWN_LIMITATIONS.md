@@ -88,11 +88,12 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   agree with each other or with one moment belong into a `snapshot` transaction.
   Sources: `crates/storage/shamir-tx/src/mvcc_store/write_receipt/cell_publish.rs`,
   `crates/storage/shamir-tx/src/gate/repo_tx_gate/core.rs`.
-- **`count(*)` over an indexed equality counts index entries.** With one `eq` or
-  `in` condition on a regular or unique index and nothing else, the rows are not
-  read. A count taken while rows change, or over an index that kept entries of
-  earlier values, can differ from the number of rows a `select` returns.
-  Recreating the index removes such entries. Source:
+- **`count(*)` over an indexed equality reads the rows it counts, not the whole
+  table.** With one `eq` or `in` condition on a regular or unique index and
+  nothing else, only the postings of the index lookup are read and checked
+  against the condition, so a row deleted or changed at that moment is not
+  counted. Other aggregate answers taken while rows change can still differ
+  from a later `select`. Source:
   `crates/engine/shamir-engine-table/src/read/execution/dispatch.rs`.
 - **Search in a `pessimistic` transaction scans the table.** Vector, full-text
   and functional conditions there do not use their index, and a vector search

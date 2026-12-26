@@ -149,11 +149,25 @@ impl ExecutionDeadline {
     /// other op failure. No cancel-safety surface is involved.
     pub fn check(&self) -> Result<(), BatchError> {
         match &self.inner {
-            Some(d) if Instant::now() >= d.deadline => Err(BatchError::ExecutionTimedOut {
+            Some(d) if self.expired(d) => Err(BatchError::ExecutionTimedOut {
                 budget_secs: d.budget_secs,
             }),
             _ => Ok(()),
         }
+    }
+
+    /// The single expiry predicate: the wall-clock deadline, plus (test
+    /// builds only) the task-local viewed-rows trigger — no duplicated
+    /// error construction, one place reports `ExecutionTimedOut`.
+    fn expired(&self, d: &DeadlineInner) -> bool {
+        let wall_clock = Instant::now() >= d.deadline;
+        #[cfg(test)]
+        let viewed = VIEWED_ROWS_FOR_TEST
+            .try_with(|viewed| viewed.load(std::sync::atomic::Ordering::Relaxed) > 0)
+            .unwrap_or(false);
+        #[cfg(not(test))]
+        let viewed = false;
+        wall_clock || viewed
     }
 }
 
@@ -173,4 +187,45 @@ pub(in crate::query::batch) fn warn_if_op_slow(alias: &str, elapsed: std::time::
     if elapsed > SLOW_OP_WARN_THRESHOLD {
         log::warn!("batch op '{alias}' took {elapsed:?} to execute (exceeds the {SLOW_OP_WARN_THRESHOLD:?} slow-op logging threshold)");
     }
+}
+
+// Test-only task-local counter of rows the production row meter examined,
+// scoped only around the `execute_batch` future a mid-collection timeout
+// test drives. Other tasks see no scope, so `try_with` fails there and
+// expiry stays wall-clock-only.
+#[cfg(test)]
+tokio::task_local! {
+    static VIEWED_ROWS_FOR_TEST: std::sync::Arc<std::sync::atomic::AtomicU64>;
+}
+
+/// Test-only: run `fut` with a fresh viewed-rows counter in scope, and
+/// hand the counter back so the test can assert how far execution read.
+#[cfg(test)]
+pub(in crate::query::batch) async fn with_viewed_rows_scope_for_test<F>(
+    fut: F,
+) -> (F::Output, std::sync::Arc<std::sync::atomic::AtomicU64>)
+where
+    F: std::future::Future,
+{
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let out = VIEWED_ROWS_FOR_TEST
+        .scope(std::sync::Arc::clone(&counter), fut)
+        .await;
+    (out, counter)
+}
+
+/// Test-only: the production row meter reports `rows` examined rows. Outside
+/// a test scope this is a no-op.
+#[cfg(test)]
+pub(crate) fn note_viewed_row_for_test(rows: u64) {
+    let _ = VIEWED_ROWS_FOR_TEST.try_with(|viewed| {
+        viewed.fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// Test-only: whether the current task runs inside a viewed-rows scope, so
+/// the row meter must be created even without metrics or a byte budget.
+#[cfg(test)]
+pub(crate) fn viewed_row_scope_active_for_test() -> bool {
+    VIEWED_ROWS_FOR_TEST.try_with(|_| true).unwrap_or(false)
 }

@@ -17,6 +17,13 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### Fixed
+- `SELECT count(*) WHERE indexed_field = value` no longer counts postings
+  whose row was deleted or whose stored bytes no longer decode between the
+  index lookup and the count's row read (#2616): every candidate row is read,
+  validated and rechecked against the condition, undecodable rows are skipped
+  and reported in `corrupt_records` like on every other read path, and the
+  rows actually examined (rejects included) are recorded in the row metrics
+  instead of a hardcoded zero.
 - Aborting (cancelling) a `CREATE FUNCTION`, `CREATE OR REPLACE` or function
   rename caller mid-step no longer splits the operation (#2639): the per-name
   DDL guards now move into the awaited catalogue-writer task, so the detached
@@ -138,7 +145,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: in a `pessimistic` transaction, vector, full-text and functional search
   did not see the transaction's own inserts, changes and deletions. It now
   answers as in a `snapshot` transaction, by scanning the table.
-- Documented: `count(*)` answered by an index counts its entries.
+- Fixed: `count(*)` answered by an equality index counted its entries, so a
+  row deleted at that moment still raised the count, and a count of zero could
+  stay above zero. Each counted row is now read and checked against the
+  condition; a count through the index stays a count through the index.
 
 ### Multi-line text in `like`, and waiting for one's own write
 - Fixed: `%` and `_` of `like` and `ilike` did not match a line break, so rows

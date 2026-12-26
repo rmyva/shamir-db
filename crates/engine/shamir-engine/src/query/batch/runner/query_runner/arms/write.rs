@@ -13,6 +13,10 @@ use super::super::fk_isolation::{
 };
 use crate::query::batch::receipts::write_result_to_query_result_with_encoding;
 use crate::query::batch::{BatchError, BatchOp};
+// Test builds only: the row meter feeds the deterministic deadline trigger
+// of the mid-collection timeout test. Production scans keep their behavior.
+#[cfg(test)]
+use crate::query::filter::read_budget::ReadByteMeter;
 use crate::query::read::QueryResult;
 impl<'a> QueryRunner<'a> {
     pub(in crate::query::batch::runner::query_runner) async fn run_insert_arm(
@@ -237,6 +241,12 @@ impl<'a> QueryRunner<'a> {
             wait,
         } = arm;
         // The scan for the rows stops at the deadline and on cancellation.
+        // (test builds only) the row meter counts the examined collection
+        // rows and feeds the deterministic deadline trigger.
+        #[cfg(test)]
+        let meter = crate::query::batch::exec_scope::ScopeRowMeter::new(self.scope, None);
+        #[cfg(test)]
+        let ctx = ctx.with_row_byte_meter(meter.as_ref().map(|m| m as &dyn ReadByteMeter));
         let ctx = ctx.with_read_visibility_scope(self.scope);
         let BatchOp::Update(op) = &entry.op else {
             unreachable!()
@@ -470,6 +480,12 @@ impl<'a> QueryRunner<'a> {
             wait,
         } = arm;
         // The scan for the rows stops at the deadline and on cancellation.
+        // (test builds only) the row meter counts the examined collection
+        // rows and feeds the deterministic deadline trigger.
+        #[cfg(test)]
+        let meter = crate::query::batch::exec_scope::ScopeRowMeter::new(self.scope, None);
+        #[cfg(test)]
+        let ctx = ctx.with_row_byte_meter(meter.as_ref().map(|m| m as &dyn ReadByteMeter));
         let ctx = ctx.with_read_visibility_scope(self.scope);
         let BatchOp::Delete(op) = &entry.op else {
             unreachable!()
