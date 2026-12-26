@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use crate::boot::config::Config;
 pub use crate::security::service::*;
 
+#[cfg(windows)]
+pub use super::windows_service;
+
 /// Install the OS service for the server configured by `config`.
 pub fn install(config: &Path, user: Option<&str>) -> anyhow::Result<()> {
     let writes = if cfg!(windows) {
