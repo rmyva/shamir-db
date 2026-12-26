@@ -15,6 +15,7 @@ use shamir_connect::server::rate_limit::RateLimiter;
 use shamir_connect::server::rotation::ServerIdentityState;
 use shamir_connect::server::session::SessionStore;
 
+use crate::byte_budget::ByteBudget;
 use crate::connection::session::dict::DictionaryProvider;
 use crate::connection::support::refusal_audit::RefusalAudit;
 use crate::connection::support::request_budget::RequestBudget;
@@ -93,6 +94,11 @@ pub struct ConnectionContext {
     pub refusal_audit: RefusalAudit,
     /// Bytes of request bodies held after the login.
     pub request_budget: RequestBudget,
+    /// Server-wide budget on in-flight reply bytes (RI-15); pushes reserve
+    /// under the same session share as replies (see `MpscPushSink`).
+    /// Default is [`ByteBudget::unbounded()`] until the launcher hands
+    /// out the process-wide instance.
+    pub response_budget: ByteBudget,
     /// Per-listener task scope and shutdown signals.
     pub tasks: crate::connection::ConnTasks,
 }
@@ -156,6 +162,7 @@ impl ConnectionContext {
             dictionary_frame_budget,
             refusal_audit: RefusalAudit::default(),
             request_budget: RequestBudget::default(),
+            response_budget: ByteBudget::unbounded(),
             tasks,
         })
     }

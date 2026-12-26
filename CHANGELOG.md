@@ -17,6 +17,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### Fixed
+- Subscription pushes waiting to be written now count in the reply byte
+  budget, under the same per-session share as replies. Before, the queued
+  frames of a connection were limited only by their number (#2638).
 - `shamir-server service install` on Windows now refuses to install, with a
   clear error and no change to the system, when the log file would be named
   like the server program or the configuration file, including the default

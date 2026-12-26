@@ -76,9 +76,12 @@ This reference separates fixed implementation ceilings from configurable default
 - **Dictionary dump:** `handle_interner_dump` builds the snapshot and copies
   names into the receipt before full reply accounting. The reply limit is not
   a bound on peak memory during that work.
-- **Subscription pushes:** the bounded writer queue can refuse a push, but
-  `WriterMsg::Push` carries no reply `ByteBudgetGuard`. The in-flight reply
-  byte budget does not cap aggregate queued push bytes.
+- **Subscription pushes:** a queued push holds its exact framed bytes in the
+  in-flight reply byte budget, under the session's reply share, until its
+  write ends; a refusal is the existing back-pressure. Not charged: a frame
+  being retried after a refusal (at most one per subscription, for at most
+  495 ms of retry sleep) and the temporary copy made while framing it.
+  A push larger than the share is never admitted and closes the subscription.
 
 ## Format and export-specific limits
 

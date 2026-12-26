@@ -176,6 +176,7 @@ pub(super) fn build_ctx(
     auth_init_timeout: Duration,
     meta: &Arc<ServerMetaStore>,
     db: &Arc<ShamirDb>,
+    response_budget: &ByteBudget,
     tasks: ConnTasks,
 ) -> Arc<ConnectionContext> {
     let max_in_flight = shamir_tunables::instance_defaults::CONN_MAX_IN_FLIGHT;
@@ -185,7 +186,7 @@ pub(super) fn build_ctx(
     // the post-auth frame minus the grant envelope. The trait is not
     // named here — coercion into the ConnectionContext field type applies.
     let dictionary_provider = DictionarySnapshotService::new(db.clone());
-    ConnectionContext::new(
+    let mut ctx = ConnectionContext::new(
         identity.clone(),
         secrets.clone(),
         kdf,
@@ -207,7 +208,13 @@ pub(super) fn build_ctx(
         Some(Arc::new(dictionary_provider)),
         DICTIONARY_FRAME_BUDGET,
         tasks,
-    )
+    );
+    // The context comes back as a fresh `Arc` with refcount 1, so the
+    // install cannot race another holder.
+    Arc::get_mut(&mut ctx)
+        .expect("a fresh context holds the only reference")
+        .response_budget = response_budget.clone();
+    ctx
 }
 
 /// Run one connection task until it ends or the server shuts down. Dropping the

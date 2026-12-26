@@ -90,12 +90,13 @@ fn encode_prereserved<T: Serialize>(val: &T) -> Result<Vec<u8>, rmp_serde::encod
 }
 
 /// Wrap an already-serialized payload into a length-prefixed buffer.
-pub(crate) fn prereserve_frame(payload: &[u8]) -> Vec<u8> {
-    let len = payload.len() as u32;
+/// `None` when the payload does not fit the wire's `u32` prefix.
+pub(crate) fn prereserve_frame(payload: &[u8]) -> Option<Vec<u8>> {
+    let len = u32::try_from(payload.len()).ok()?;
     let mut buf = Vec::with_capacity(4 + payload.len());
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(payload);
-    buf
+    Some(buf)
 }
 
 /// Message sent from dispatch tasks to the writer task.
@@ -114,12 +115,21 @@ pub(crate) fn prereserve_frame(payload: &[u8]) -> Vec<u8> {
 /// bytes occupy memory on the write path, and releases unconditionally on
 /// every exit from the writer's match arm. `None` when the budget is
 /// unbounded or this reply never went through `execute` (e.g. `Ping`).
+///
+/// `Push` carries the SAME kind of reservation (always present, a no-op
+/// guard when the budget is unbounded): the subscription bridge reserved
+/// the push's exact framed bytes under the authenticated session's
+/// reply-budget share BEFORE the message entered this queue, and the
+/// writer drops the guard after the awaited write. Teardown drops any
+/// still-queued message whole, so the guard releases the reserved bytes
+/// even when the frame is never written.
 pub(crate) enum WriterMsg {
     /// Write these bytes and keep running.
     Reply(Vec<u8>, Option<ByteBudgetGuard>),
     /// Write these bytes, then shut down the connection.
     ReplyAndClose(Vec<u8>, Option<ByteBudgetGuard>),
-    Push(Vec<u8>),
+    /// Write these server-initiated bytes, keeping the writer alive.
+    Push(Vec<u8>, ByteBudgetGuard),
 }
 
 struct CloseSubscriptionsOnDrop(Arc<SubscriptionRegistry>);
@@ -211,20 +221,29 @@ async fn run_request_loop<R, W>(
 
     // This connection's own request-budget view, stamped with the account it
     // authenticates as BEFORE the first frame is charged (CR #2597). A gone
-    // family closes the stream without a reply.
+    // family closes the stream without a reply. The snapshot's session key
+    // also stamps the push sink — pushes reserve under the SAME reply-budget
+    // share as replies (see `MpscPushSink`).
     let mut request_budget = ctx.request_budget.clone();
-    match ctx
+    let session_key: [u8; 32] = match ctx
         .session
         .family_store
         .snapshot_for_handle(&session.handle)
     {
-        Some(snapshot) => request_budget.set_holder(&snapshot.user_id),
+        Some(snapshot) => {
+            request_budget.set_holder(&snapshot.user_id);
+            *snapshot.internal_identity.as_bytes()
+        }
         None => return,
-    }
+    };
 
     // Build a ConnectionServices with a real push channel so subscription
     // bridges can send server-initiated frames to this connection's writer.
-    let push_sink = Arc::new(MpscPushSink::new(tx.clone()));
+    let push_sink = Arc::new(MpscPushSink::new(
+        tx.clone(),
+        ctx.response_budget.clone(),
+        session_key,
+    ));
     let registry = Arc::new(SubscriptionRegistry::new());
     // Close immediately after the registry, so unwinding the loop closes it too.
     let _close_subscriptions_on_drop = CloseSubscriptionsOnDrop(Arc::clone(&registry));

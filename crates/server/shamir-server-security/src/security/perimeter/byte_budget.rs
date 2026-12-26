@@ -297,6 +297,46 @@ impl ByteBudget {
         self.acquire_keyed(Some(session), bytes).await
     }
 
+    /// Synchronous STRICT variant of [`Self::acquire_for_session`]: reserve
+    /// `bytes` for one session under its reply-budget share, or `None`
+    /// immediately — never waiting, and with NO admission escape hatches:
+    /// a reservation past the cap or past `session_share(cap)` is refused
+    /// even from a drained budget or a zero ledger line (unlike the
+    /// waiting paths, whose escapes keep a blocking gate from wedging; a
+    /// nonwaiting caller answers a refusal instead).
+    /// Unbounded budget: a guard holding nothing, for ANY `bytes`.
+    /// `bytes == 0`: a guard holding nothing, harmless even when a prior
+    /// oversized reply already pushed `used` past the cap.
+    pub fn try_acquire_for_session(
+        &self,
+        session: [u8; 32],
+        bytes: usize,
+    ) -> Option<ByteBudgetGuard> {
+        let Some(cap) = self.inner.cap else {
+            return Some(ByteBudgetGuard {
+                inner: None,
+                bytes: 0,
+                session: None,
+            });
+        };
+        if bytes == 0 {
+            return Some(ByteBudgetGuard {
+                inner: Some(self.inner.clone()),
+                bytes: 0,
+                session: Some(session),
+            });
+        }
+        if self.inner.try_admit(bytes, cap, Some(session), true) {
+            Some(ByteBudgetGuard {
+                inner: Some(self.inner.clone()),
+                bytes,
+                session: Some(session),
+            })
+        } else {
+            None
+        }
+    }
+
     async fn acquire_keyed(&self, session: Option<[u8; 32]>, bytes: usize) -> ByteBudgetGuard {
         let Some(cap) = self.inner.cap else {
             // Unbounded — no accounting needed, no waiting.
