@@ -58,10 +58,26 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   when the server was killed, letting a restarted server replay purged
   rows' events to subscribers. It now reaches the backing store before any
   version is removed.
+- Fixed: cancelling an in-flight reclamation could leave the reclaimed
+  row's stale copy visible in the overlay or its record cell behind, so a
+  later sweep could resurrect a deleted row on a current read. The whole
+  removal — storage batch, timestamp index, overlay and cell cleanup —
+  now runs as one owned task that survives cancellation, and a tombstone
+  is only reclaimed once no older undrained copy of its row remains.
+- Fixed: `PurgeHistory` judged a version's age by the newest timestamp
+  anywhere in its row's history, so a clock set back could reclaim a
+  version whose own replacement was newer than the cutoff. A version is
+  now removed only when its IMMEDIATE successor's timestamp proves the
+  cutoff; unknown or too-recent successors keep the version.
 - Fixed: a subscription `Gap` frame could be dropped when the client's
   queue was momentarily full and did not advance the stream. Gaps are now
   required frames: retried with backpressure and delivered once, in
   sequence.
+
+- Fixed: a low-level dropped table could be recreated without a store ID
+  and attach to the old registration's retained history. When that legacy
+  history exists, recreation now gets a fresh store identity; the old
+  physical history remains retained but is not reattached.
 
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old

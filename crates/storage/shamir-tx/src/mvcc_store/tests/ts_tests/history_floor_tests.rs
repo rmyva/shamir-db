@@ -650,3 +650,63 @@ async fn an_aborted_vacuum_caller_still_publishes_the_floor_ceiling() {
         Err(DbError::AsOfBelowHistoryFloor { .. })
     ));
 }
+
+/// A cancelled sweep must not leave reclaimed data visible in the overlay:
+/// the whole removal — locks, `transact`, ts-index and overlay cleanup —
+/// runs in the owned task. After the aborted sweep the durable v1 is gone
+/// and so is its overlay copy; the second sweep then takes the lone
+/// tombstone, and nothing of the row answers a current read. Red without
+/// the owned task: the aborted caller never runs the overlay cleanup, and
+/// the surviving v1 overlay entry resolves as the newest version.
+#[tokio::test]
+async fn cancelled_sweep_cannot_resurrect_a_deleted_row() {
+    let backing = Arc::new(PausableStore::new());
+    let buffered = Arc::new(MemBufferStore::new(
+        Arc::clone(&backing) as Arc<dyn Store>,
+        MemBufferConfig::default(),
+    ));
+    let mvcc = Arc::new(store_over(buffered as Arc<dyn Store>, 0).1);
+    let v1 = write(&mvcc, "v1").await;
+    mvcc.delete_versioned(RecordKey::from_slice(b"k"))
+        .await
+        .unwrap();
+    assert!(
+        mvcc.overlay.get(b"k", v1).is_some(),
+        "v1 sits in the overlay"
+    );
+    assert_eq!(mvcc.ts_index_len(), 2);
+
+    backing.arm();
+    let caller = tokio::spawn({
+        let mvcc = mvcc.clone();
+        async move { mvcc.vacuum_superseded(RecordKey::from_slice(b"k")).await }
+    });
+    backing.entered.notified().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    backing.release();
+    // The owned task's barrier: once we can take the metadata lock, its
+    // `transact` and cleanup have settled.
+    drop(mvcc.history_floor_lock.lock().await);
+
+    // v1 is reclaimed everywhere, without any reopen in between.
+    assert!(
+        mvcc.overlay.get(b"k", v1).is_none(),
+        "the overlay copy went with the removal, in the owned task"
+    );
+    let history = mvcc.history_of(b"k").await.unwrap();
+    assert_eq!(history.len(), 1, "only the tombstone is left");
+    assert!(history[0].value.is_empty(), "it is the tombstone");
+    assert_eq!(mvcc.ts_index_len(), 1);
+    assert!(mvcc.get_current_bytes(b"k").await.unwrap().is_none());
+
+    // The second sweep takes the lone tombstone and forgets the cell.
+    mvcc.vacuum_superseded(RecordKey::from_slice(b"k"))
+        .await
+        .unwrap();
+    assert_eq!(mvcc.cell_count(), 0);
+    assert_eq!(mvcc.overlay_len(), 0);
+    assert_eq!(mvcc.ts_index_len(), 0);
+    assert!(mvcc.history_of(b"k").await.unwrap().is_empty());
+    assert!(mvcc.get_current_bytes(b"k").await.unwrap().is_none());
+}

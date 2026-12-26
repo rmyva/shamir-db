@@ -404,3 +404,73 @@ async fn purge_below_ts_zero_cutoff_reclaims_nothing() {
 
     mvcc.set_test_now(0);
 }
+
+// ========================================================================
+// T4-purge — the immediate successor proves a version's age
+// ========================================================================
+
+/// Shared fixture: one key written four times with the clock ROLLING BACK
+/// at the third write (ts: 1000, 2500, 2000, 3000 — versions 1..4), then
+/// `purge_below_ts(cutoff)`, returning the surviving versions.
+async fn rolled_back_timeline_purged(cutoff: u64, drop_ts_of_v2: bool) -> Vec<u64> {
+    let mvcc = make_mvcc();
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    for ts in [1_000u64, 2_500, 2_000, 3_000] {
+        mvcc.set_test_now(ts);
+        mvcc.set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v"))
+            .await
+            .unwrap();
+    }
+    if drop_ts_of_v2 {
+        // Simulate a lost commit time: the successor's age is unknown.
+        assert!(mvcc.history_store().remove(ts_key(2).into()).await.unwrap());
+    }
+    let purged = mvcc.purge_below_ts(cutoff).await.unwrap();
+    assert_eq!(
+        purged,
+        1 + usize::from(!drop_ts_of_v2 && cutoff > 2_500),
+        "v2 always goes; v1 joins only when the wider cutoff proves it"
+    );
+    mvcc.history_of(b"k")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.version)
+        .collect()
+}
+
+/// Known successor times: with cutoff 2500 the rollback (v3@2000 < 2500)
+/// proves v2's age, and ONLY v2 goes — v1's successor (v2@2500) is not
+/// below the cutoff, so v1 stays. The old max-eligible-cut rule removed
+/// v1 too, skipping its not-old-enough successor.
+#[tokio::test]
+async fn purge_removes_only_the_version_whose_successor_proves_the_cutoff() {
+    assert_eq!(
+        rolled_back_timeline_purged(2_500, false).await,
+        vec![1, 3, 4],
+        "v2 goes (successor v3@2000 < cutoff); v1 stays (successor v2@2500)"
+    );
+}
+
+/// Control with a cutoff one above the rollback: v1 and v2 both have
+/// successors strictly below 2501, so exactly they go.
+#[tokio::test]
+async fn purge_with_a_wider_cutoff_takes_both_proven_versions() {
+    assert_eq!(
+        rolled_back_timeline_purged(2_501, false).await,
+        vec![3, 4],
+        "v1 and v2 are proven by their successors"
+    );
+}
+
+/// A MISSING successor time (v2's commit time lost) keeps its
+/// predecessor: v1 stays even though a later version of the key is old
+/// enough — a clock rolled back may not skip an unprovable successor.
+#[tokio::test]
+async fn purge_keeps_a_version_when_its_successor_time_is_missing() {
+    assert_eq!(
+        rolled_back_timeline_purged(2_500, true).await,
+        vec![1, 3, 4],
+        "v1 is kept: v2's time is unknown; only v2 goes (v3@2000 proves it)"
+    );
+}

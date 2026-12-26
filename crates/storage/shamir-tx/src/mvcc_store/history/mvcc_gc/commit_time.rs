@@ -50,6 +50,10 @@ pub(super) struct Doomed {
     pub(super) time: Option<Bytes>,
     /// Reads below this version would miss the removed one (`0`: none would).
     pub(super) replaced_by: u64,
+    /// Forget the row's cell after the removal: a lone tombstone whose row
+    /// is fully gone. The owned task runs it with the cleanup, so a
+    /// cancelled caller cannot leave the cell behind.
+    pub(super) forget: bool,
 }
 
 impl MvccStore {
@@ -189,6 +193,9 @@ impl MvccStore {
             if let Some((row, version)) = decode_version_key(&entry.phys) {
                 if version <= durable {
                     self.overlay.remove(row, version);
+                    if entry.forget {
+                        self.forget_cell(row, version);
+                    }
                 }
             }
         }

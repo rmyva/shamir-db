@@ -148,12 +148,12 @@ impl MvccStore {
     /// ceiling for a current-only table, the exact floor otherwise. When
     /// the disk already covers the target, nothing is reserved and no lock
     /// is taken. Otherwise the metadata lock is HELD and returned with the
-    /// target: the caller must put `floor_op(target)` into the SAME
-    /// `transact` as the removals and pass the guard with the ops to
-    /// [`Self::persist_metadata`], whose owning task publishes only after
-    /// the `transact` settled — a cancelled caller cannot release the
-    /// lock early or leave the disk value unpublished. The fence pairs
-    /// with `pin_as_of` and happens before the caller's `scan_floor`.
+    /// target: the caller puts `floor_op(target)` FIRST in the removals'
+    /// `transact`, publishes the ceiling with `fetch_max` once it
+    /// succeeded, and keeps the guard until the owned removal task's
+    /// cleanup is done — a cancelled caller cannot release the lock
+    /// early or leave the disk value unpublished. The fence pairs with
+    /// `pin_as_of` and happens before the caller's `scan_floor`.
     pub(super) async fn raise_history_floor(
         &self,
         to: u64,

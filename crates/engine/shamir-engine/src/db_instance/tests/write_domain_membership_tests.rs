@@ -4,15 +4,145 @@ use crate::db_instance::db_instance::DbInstance;
 use crate::repo::{repo_token, BoxRepo, BoxRepoFactory, RepoConfig, RepoInstance, RepoWriteDomain};
 use crate::table::TableConfig;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use bytes::Bytes;
+use futures::Stream;
+use shamir_storage::error::DbResult;
 use shamir_storage::storage_in_memory::InMemoryRepo;
+use shamir_storage::types::{KvOp, RecordKey, Store};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use shamir_wal::{WalDurability, WalEntryV2, WalOpV2};
 
 use crate::table::table_manager::table_token_for;
+
+struct PausingTransactStore {
+    inner: Arc<dyn Store>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    completed: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl Store for PausingTransactStore {
+    async fn insert(&self, value: Bytes) -> DbResult<RecordKey> {
+        self.inner.insert(value).await
+    }
+
+    async fn set(&self, key: RecordKey, value: Bytes) -> DbResult<bool> {
+        self.inner.set(key, value).await
+    }
+
+    async fn get(&self, key: RecordKey) -> DbResult<Bytes> {
+        self.inner.get(key).await
+    }
+
+    async fn remove(&self, key: RecordKey) -> DbResult<bool> {
+        self.inner.remove(key).await
+    }
+
+    async fn transact(&self, ops: Vec<KvOp>) -> DbResult<()> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        let result = self.inner.transact(ops).await;
+        self.completed.notify_one();
+        result
+    }
+
+    fn iter_stream(
+        &self,
+        batch_size: usize,
+    ) -> Pin<Box<dyn Stream<Item = DbResult<Vec<(RecordKey, Bytes)>>> + Send>> {
+        self.inner.iter_stream(batch_size)
+    }
+
+    fn scan_prefix_stream(
+        &self,
+        prefix: Bytes,
+        batch_size: usize,
+    ) -> Pin<Box<dyn Stream<Item = DbResult<Vec<(RecordKey, Bytes)>>> + Send>> {
+        self.inner.scan_prefix_stream(prefix, batch_size)
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn recreated_idless_table_does_not_reuse_history_with_a_live_old_worker() {
+    let db = db_with_repo().await;
+    db.create_table("r", "t").await.unwrap();
+    let old_table = db.get_table("r", "t").await.unwrap();
+    let old_mvcc = old_table.mvcc_store().unwrap();
+    let old_history = Arc::clone(old_mvcc.history_store());
+    let repo = db.get_repo("r").unwrap();
+    let gate = repo.tx_gate().await.unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let completed = Arc::new(tokio::sync::Notify::new());
+    let pausing: Arc<dyn Store> = Arc::new(PausingTransactStore {
+        inner: old_history.clone(),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        completed: Arc::clone(&completed),
+    });
+    let old_worker_mvcc = Arc::new(shamir_tx::MvccStore::new(pausing, gate));
+    let caller = tokio::spawn({
+        let mvcc = Arc::clone(&old_worker_mvcc);
+        async move { mvcc.record_purge_through(5).await }
+    });
+    entered.notified().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    // The first registration is ID-less; its worker owns the detached
+    // MvccStore, which we drop to prove the publication outlives it.
+    assert!(repo.table_config("t").unwrap().store_id.is_none());
+    drop(old_worker_mvcc);
+    drop(old_mvcc);
+    drop(old_table);
+
+    let old_names = repo.mapped_table_store_names("t").unwrap();
+    assert!(db.drop_table("r", "t").await.unwrap());
+    db.create_table("r", "t").await.unwrap();
+    let new_names = repo.mapped_table_store_names("t").unwrap();
+    assert_ne!(
+        old_names.2, new_names.2,
+        "the stale history gets a fresh ID"
+    );
+    let new_table = db.get_table("r", "t").await.unwrap();
+    let new_mvcc = new_table.mvcc_store().unwrap();
+    assert_eq!(new_mvcc.purge_through().await.unwrap(), 0);
+    new_mvcc.record_purge_through(9).await.unwrap();
+
+    release.notify_one();
+    completed.notified().await;
+    let legacy_marker = old_history
+        .get(Bytes::from_static(&[0x00, b'P']).into())
+        .await
+        .unwrap();
+    assert_eq!(
+        u64::from_le_bytes(legacy_marker.as_ref().try_into().unwrap()),
+        5,
+        "the detached worker still published its marker"
+    );
+    assert_eq!(new_mvcc.purge_through().await.unwrap(), 9);
+    let raw_marker = new_mvcc
+        .history_store()
+        .get(Bytes::from_static(&[0x00, b'P']).into())
+        .await
+        .unwrap();
+    assert_eq!(
+        u64::from_le_bytes(raw_marker.as_ref().try_into().unwrap()),
+        9,
+        "the new backing carries its own marker, not just the cache"
+    );
+    assert!(new_mvcc.history_of(b"t").await.unwrap().is_empty());
+
+    // Reopening the live registration retains its new store ID.
+    let retained_names = repo.mapped_table_store_names("t").unwrap();
+    db.create_table("r", "t").await.unwrap();
+    assert_eq!(repo.mapped_table_store_names("t").unwrap(), retained_names);
+}
 
 #[tokio::test(flavor = "current_thread")]
 async fn recovery_waits_for_write_domain_before_replaying_wal() {

@@ -195,14 +195,15 @@ Wire shape: `crates/query/shamir-query-types/src/admin/types/db/retention.rs`:
      drained into `history` before the purge scans it, so the purge cannot
      miss the freshest versions. A failed drain refuses the purge with an
      error — the reply never reports success over an incomplete transfer.
-  2. **Reclaim superseded values.** An old value goes only when a later
-     version of the SAME row has a known commit timestamp strictly before
-     the cutoff and within the purge's version ceiling — that timestamp
-     proves the value was replaced, so everything older than it goes. A
-     missing own timestamp does not protect a value; without such a later
-     proof (the replacement's timestamp missing, or a clock set back
-     interleaving earlier stamps) the value is retained, and a value
-     replaced exactly at the cutoff stays. The live current rows always
+  2. **Reclaim superseded values.** An old value goes only when the
+     IMMEDIATE next version of the SAME row has a known commit timestamp
+     strictly before the cutoff and within the purge's version ceiling —
+     that successor alone proves the value was replaced. A successor
+     whose timestamp is missing, or not strictly before the cutoff (a
+     value replaced exactly at the cutoff, or a clock set back
+     interleaving earlier stamps) keeps the value even when a later
+     version of the row is old enough — age can never skip an unproven
+     successor. The live current rows always
      stay, as do versions pinned by a live snapshot and the single anchor
      kept so the oldest pinned read can still resolve. One exception: a
      deleted row's lone tombstone is judged by its OWN deletion timestamp
@@ -258,8 +259,10 @@ Compose the primitives:
    `older_than_age: { age_secs: 0 }` computes the same cutoff from the
    server clock, but there is NO guarantee that age zero purges everything:
    the live current version stays, a value replaced exactly at the cutoff
-   stays, a value with no later same-row timestamp proving it superseded
-   before the cutoff stays, and versions pinned by a live snapshot or an
+   stays, a value whose IMMEDIATE next same-row version has no timestamp
+   or one not strictly before the cutoff stays (even when a still later
+   version is old enough — a clock reversal cannot skip a successor), and
+   versions pinned by a live snapshot or an
    online backup stay. A reply of
    `purged: 0` is therefore NOT proof of erasure; check the residuals of
    steps 4–7 instead.
