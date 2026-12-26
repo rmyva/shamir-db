@@ -196,7 +196,8 @@ Wire shape: `crates/query/shamir-query-types/src/admin/types/db/retention.rs`:
      miss the freshest versions. A failed drain refuses the purge with an
      error — the reply never reports success over an incomplete transfer.
   2. **Reclaim superseded values, in one run per row.** A value goes
-     only when the IMMEDIATE next version of the SAME row has a known
+     only when the IMMEDIATE next version of the SAME row AMONG THE
+     VERSIONS THE LOG STILL HOLDS has a known
      commit timestamp strictly before the cutoff and within the purge's
      version ceiling — that successor alone proves the value was
      replaced. The purge removes a RUN of versions from the oldest one
