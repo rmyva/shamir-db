@@ -158,6 +158,34 @@ impl Grant {
     }
 }
 
+/// Lexical equality of two paths: per-component on Windows (so `/` and `\`,
+/// and ASCII letter case, do not matter), exact elsewhere. No filesystem is
+/// consulted by default; if the spellings differ on Windows, two existing
+/// files are compared canonically, which also recognises links and short
+/// names. Aliases of files that do not exist yet stay unrecognised.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let lexical = |a: &Path, b: &Path| {
+        if cfg!(windows) {
+            let mut right = b.components();
+            a.components().all(|x| {
+                right.next().is_some_and(|y| {
+                    x.as_os_str()
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(y.as_os_str().as_encoded_bytes())
+                })
+            }) && right.next().is_none()
+        } else {
+            a == b
+        }
+    };
+    if !lexical(a, b) && cfg!(windows) {
+        if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            return a == b;
+        }
+    }
+    lexical(a, b)
+}
+
 /// What the account may write: the data directory and the log. A log next to
 /// the config or the program is granted as a file, so the account cannot
 /// change those folders.
@@ -181,14 +209,34 @@ pub fn windows_grants(
             data_dir.display()
         );
     }
+    if writes
+        .log_file
+        .as_deref()
+        .is_some_and(|log| !log.is_absolute())
+    {
+        anyhow::bail!("set `logging.file` to an absolute path");
+    }
+    // The implicit default log and the startup-error sidecar are grant
+    // targets too, so the whole plan is compared, not only `logging.file`.
+    let log = writes
+        .log_file
+        .clone()
+        .unwrap_or_else(|| config.with_file_name("shamir-server.log"));
+    let startup_errors = config.with_extension("startup-error.log");
+    if [log.as_path(), startup_errors.as_path()]
+        .into_iter()
+        .any(|file| same_path(file, exe) || same_path(file, config))
+    {
+        anyhow::bail!(
+            "a log file may not be named like the program or the \
+             configuration: choose another `logging.file`"
+        );
+    }
     let mut grants = vec![Grant {
         path: data_dir.to_path_buf(),
         directory: true,
     }];
     match writes.log_file.as_deref() {
-        Some(log) if !log.is_absolute() => {
-            anyhow::bail!("set `logging.file` to an absolute path")
-        }
         Some(log) => {
             let parent = log
                 .parent()
@@ -199,12 +247,12 @@ pub fn windows_grants(
             });
         }
         None => grants.push(Grant {
-            path: config.with_file_name("shamir-server.log"),
+            path: log,
             directory: false,
         }),
     }
     grants.push(Grant {
-        path: config.with_extension("startup-error.log"),
+        path: startup_errors,
         directory: false,
     });
     Ok(grants)

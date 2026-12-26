@@ -120,6 +120,54 @@ fn windows_grants_leave_the_program_and_config_folders_unwritable() {
 }
 
 #[test]
+fn a_log_named_like_the_program_or_config_is_refused() {
+    let exe = root().join("bin").join("shamir-server.exe");
+    let config = root().join("etc").join("server.ktav");
+    for log in [exe.clone(), config.clone()] {
+        assert!(
+            windows_grants(&exe, &config, &writes("data", Some(log))).is_err(),
+            "a grant on the program or the configuration must be refused"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_log_with_windows_letter_case_is_refused_too() {
+    let exe = root().join("bin").join("shamir-server.exe");
+    let config = root().join("etc").join("server.ktav");
+    let upper = root().join("etc").join("SERVER.KTAV");
+    assert!(windows_grants(&exe, &config, &writes("data", Some(upper))).is_err());
+    assert!(same_path(Path::new(r"C:\A"), Path::new(r"c:\a")));
+    assert!(same_path(Path::new(r"C:\a\b"), Path::new("C:/a/b")));
+    assert!(!same_path(Path::new(r"C:\a"), Path::new(r"C:\b")));
+}
+
+#[test]
+fn a_default_log_named_like_the_config_is_refused() {
+    let exe = root().join("bin").join("shamir-server.exe");
+    let config = root().join("etc").join("shamir-server.log");
+    assert!(
+        windows_grants(&exe, &config, &writes("data", None)).is_err(),
+        "the implicit default log would collide with the configuration"
+    );
+}
+
+#[test]
+fn a_log_with_its_own_name_still_gets_its_grant() {
+    let exe = root().join("bin").join("shamir-server.exe");
+    let config = root().join("etc").join("server.ktav");
+    let beside = root().join("etc").join("shamir-server.log");
+    let grants = windows_grants(&exe, &config, &writes("data", Some(beside.clone()))).unwrap();
+    assert_eq!(
+        (grants[1].path.clone(), grants[1].directory),
+        (beside, false)
+    );
+    let grants = windows_grants(&exe, &config, &writes("data", None)).unwrap();
+    assert_eq!(grants[1].path, config.with_file_name("shamir-server.log"));
+}
+
+#[test]
 fn the_grant_names_the_service_account() {
     let grant = Grant {
         path: root(),

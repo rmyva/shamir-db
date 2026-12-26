@@ -481,6 +481,83 @@ class WorkflowSigningTests(unittest.TestCase):
         )
 
 
+class ReleaseRefusalTests(unittest.TestCase):
+    """#2595: the github-release publish is preceded by a `gh release view`
+    guard that refuses to replace an existing release and, just as
+    importantly, refuses to publish when it cannot tell whether the release
+    exists (lookup error != "release not found"). The real run block is
+    executed against a stub `gh` shell function; no network is touched."""
+
+    @staticmethod
+    def refusal_script():
+        scripts = run_blocks(job_block(read_workflow(RELEASE), "github-release"))
+        guards = [s for s in scripts if "gh release view" in s]
+        assert len(guards) == 1, (
+            "the github-release job must have exactly one `gh release view` guard block"
+        )
+        return guards[0]
+
+    def run_refusal(self, gh_exit, gh_stderr):
+        stderr = gh_stderr.replace("'", "")
+        stub = (
+            "gh() {\n"
+            '  printf "%s\\n" "$*" >> gh_calls.log\n'
+            "  printf '%s\\n' '" + stderr + "' >&2\n"
+            "  return " + str(gh_exit) + "\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            script = stub + self.refusal_script()
+            # A bare "bash" on Windows finds the WSL launcher first; run with
+            # cwd=tmp and a timeout like the other workflow-script tests.
+            done = subprocess.run(
+                [shutil.which("bash")],
+                input=("export GITHUB_REF_NAME=v0.1.0 GITHUB_REPOSITORY=shamir-db/shamir-db\n"
+                       + script).encode("utf-8"),
+                cwd=tmp,
+                capture_output=True,
+                timeout=120,
+            )
+            calls = []
+            log = os.path.join(tmp, "gh_calls.log")
+            if os.path.exists(log):
+                with open(log, encoding="utf-8") as handle:
+                    calls = handle.read().splitlines()
+            return done, calls
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_existing_release_refuses_with_error_annotation(self):
+        done, calls = self.run_refusal(0, "release v0.1.0 exists")
+        self.assertNotEqual(done.returncode, 0)
+        out = done.stdout.decode("utf-8", "replace")
+        self.assertIn("already exists", out)
+        self.assertIn("::error::release v0.1.0 already exists", out)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_absent_release_allows_publishing(self):
+        done, calls = self.run_refusal(1, "release not found")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(calls, ["release view v0.1.0 --repo shamir-db/shamir-db"])
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_lookup_error_fails_closed(self):
+        done, calls = self.run_refusal(1, "gh: auth: token expired")
+        self.assertNotEqual(done.returncode, 0)
+        out = done.stdout.decode("utf-8", "replace")
+        self.assertIn("cannot tell whether the release exists", out)
+        self.assertIn("token expired", out)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_stub_argv_pins_the_lookup_arguments(self):
+        # The absent-release case already asserts the exact argv; here it is
+        # repeated as its own named contract so a silent flag change fails a
+        # dedicated test.
+        done, calls = self.run_refusal(1, "release not found")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].split(), ["release", "view", "v0.1.0", "--repo", "shamir-db/shamir-db"])
+
+
 def run_blocks(text):
     """The dedented script of every `run: |` step in a job."""
     scripts = []
@@ -564,6 +641,39 @@ class ReleaseSafetyTest(unittest.TestCase):
                 )
                 self.assertEqual(done.returncode == 0, expected, done.stdout + done.stderr)
 
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_release_notes_extract_only_the_exact_tag_section(self):
+        job = job_block(read_workflow(RELEASE), "github-release")
+        scripts = [s for s in run_blocks(job) if "release-notes.md" in s]
+        assert len(scripts) == 1, "exactly one run block should write release-notes.md"
+        changelog = (
+            "# Changelog\n"
+            "\n"
+            "## [0x1x0] - 2026-01-01\n"
+            "wrong-0x1x0-body\n"
+            "\n"
+            "## [0.1.0] - 2026-12-31\n"
+            "correct-010-body\n"
+            "\n"
+            "## [0.1.01] - 2026-02-02\n"
+            "wrong-0101-body\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "CHANGELOG.md"), "w", newline="\n") as handle:
+                handle.write(changelog)
+            done = subprocess.run(
+                [shutil.which("bash")],
+                input=("GITHUB_REF_NAME=v0.1.0\n%s" % scripts[0]).encode("utf-8"),
+                cwd=tmp,
+                capture_output=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            with open(os.path.join(tmp, "release-notes.md"), encoding="utf-8") as handle:
+                notes = handle.read()
+        self.assertIn("correct-010-body", notes)
+        for wrong in ("wrong-0x1x0-body", "wrong-0101-body"):
+            self.assertNotIn(wrong, notes)
+
     def test_dependabot_sections_keep_their_directories_and_triggers(self):
         config = read_workflow(os.path.join(ROOT, ".github", "dependabot.yml"))
         blocks = config[config.index("updates:") :].split("  - package-ecosystem:")
@@ -610,6 +720,20 @@ class ReleaseSafetyTest(unittest.TestCase):
                 self.assertRegex(body, r"(?m)^    if:.*github\.ref == 'refs/heads/master'", name)
                 self.assertNotIn("rust-cache", body, name)
         self.assertEqual(checked, ["hot-path-ab.yml", "perf-gate.yml"])
+
+    def test_tool_dependency_checks_cover_both_tools_in_both_jobs(self):
+        # #2595: tools/fuzz and tools/rust-guard carry their own manifests and
+        # lockfiles; the CI deny gate and the supply-chain audit must check
+        # both, so an advisory on a tool-only dependency cannot slip through.
+        deny = without_comments(job_block(read_workflow(CI), "deny"))
+        for tool in ("fuzz", "rust-guard"):
+            self.assertIn(
+                "cargo deny --manifest-path tools/%s/Cargo.toml check advisories\n" % tool,
+                deny)
+
+        audit = without_comments(job_block(read_workflow(SUPPLY_CHAIN), "audit"))
+        for tool in ("fuzz", "rust-guard"):
+            self.assertIn("cargo audit --file tools/%s/Cargo.lock\n" % tool, audit)
 
     def test_npm_audit_is_wired_into_deny_and_periodic_audit(self):
         # #2593: the npm audit gate runs both per-PR (ci.yml `deny`, inside the
