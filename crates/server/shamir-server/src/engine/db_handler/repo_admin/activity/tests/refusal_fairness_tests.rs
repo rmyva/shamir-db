@@ -22,6 +22,7 @@ use shamir_connect::server::audit_chain::{
 };
 use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_query_types::admin::activity::{CancelOutcome, RequestExecId};
+use shamir_test_diag::FlakeGuard;
 
 use crate::db_handler::repo_audit::{
     enqueue_cancel_refusal_audit, enqueue_refused_read_audit, enqueue_typed_read_audit,
@@ -580,6 +581,7 @@ async fn refused_read_flood_cannot_consume_another_principals_share() {
 async fn refused_read_coalesces_repeats_but_not_other_principals_or_keys() {
     // Round 1 spawned each refused read independently, even after an earlier
     // append completed; the gated first append makes this fail on that code.
+    let guard = FlakeGuard::new("refused_read_coalesces_repeats_but_not_other_principals_or_keys");
     let appender = GatedAppender::default();
     appender.release_all();
     let appender = Arc::new(appender);
@@ -618,6 +620,8 @@ async fn refused_read_coalesces_repeats_but_not_other_principals_or_keys() {
         ("app", "repo", "table"),
         "denied",
     );
+    // One job at a time: a finished job frees its slot on a blocking worker, and
+    // an admission that meets that release is refused without waiting, by design.
     let other_principal = enqueue_refused_read_audit(
         &queue,
         &writer,
@@ -626,6 +630,17 @@ async fn refused_read_coalesces_repeats_but_not_other_principals_or_keys() {
         ("app", "repo", "table"),
         "denied",
     );
+    let other_principal_admitted = other_principal.is_some();
+    guard.note(
+        "other_principal_admitted",
+        other_principal_admitted.to_string(),
+    );
+    if let Some(job) = other_principal {
+        tokio::time::timeout(TIMEOUT, job)
+            .await
+            .expect("independent append timed out")
+            .unwrap();
+    }
     let other_key = enqueue_refused_read_audit(
         &queue,
         &writer,
@@ -634,17 +649,19 @@ async fn refused_read_coalesces_repeats_but_not_other_principals_or_keys() {
         ("app", "repo", "other-table"),
         "denied",
     );
-    let all_admitted = other_principal.is_some() && other_key.is_some();
-    for job in [other_principal, other_key].into_iter().flatten() {
+    let other_key_admitted = other_key.is_some();
+    guard.note("other_key_admitted", other_key_admitted.to_string());
+    if let Some(job) = other_key {
         tokio::time::timeout(TIMEOUT, job)
             .await
             .expect("independent append timed out")
             .unwrap();
     }
+    guard.note("dropped", queue.dropped_count().to_string());
     assert!(first_admitted, "the first matching event is appended");
     assert!(repeat.is_none(), "a drained-writer repeat is coalesced");
     assert!(
-        all_admitted,
+        other_principal_admitted && other_key_admitted,
         "different principal and key append independently"
     );
     let recorded = appender.recorded();
