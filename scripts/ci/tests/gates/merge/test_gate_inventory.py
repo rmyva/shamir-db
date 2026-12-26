@@ -284,6 +284,14 @@ class LiveEvidenceInventoryTests(unittest.TestCase):
                     self.assertNotIn("CARGO_PROFILE_", job_block(read_workflow(path), job))
         self.assertIn("run_live: ${{ steps.select.outputs.run_live }}", job_block(ci, "affected"))
 
+    def test_the_fast_tier_has_time_for_a_cold_storage_rebuild(self):
+        # A change deep in the storage crates recompiles nearly everything,
+        # about 30 minutes cold before the tests: half an hour cut the run off.
+        block = job_block(read_ci(), "fast")
+        minutes = re.search(r"^    timeout-minutes: (\d+)$", block, re.M)
+        self.assertIsNotNone(minutes)
+        self.assertGreaterEqual(int(minutes.group(1)), 60)
+
     def test_macos_runs_only_in_its_own_workflow_one_job_at_a_time(self):
         # macOS runs only on workflow_dispatch/schedule (owner decision
         # 2026-12-14); jobs queued together lose the few macOS machines.

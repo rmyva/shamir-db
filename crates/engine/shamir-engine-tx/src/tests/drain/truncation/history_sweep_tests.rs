@@ -70,3 +70,34 @@ async fn the_commit_log_does_not_grow_with_the_commits() {
     HistorySweep::default().run_slice(&repo.core).await;
     assert_eq!(repo.tx_gate().await.unwrap().commit_log_len(), 0);
 }
+
+/// #2615 — a reader that still validates keeps the records above its snapshot;
+/// they go with the round after it ends.
+#[tokio::test]
+async fn the_commit_log_keeps_what_a_live_snapshot_still_validates_against() {
+    let repo = RepoInstance::new(
+        "sweep_log_held".into(),
+        BoxRepo::InMemory(Arc::new(InMemoryRepo::new())),
+        Vec::new(),
+    );
+    repo.add_table_for_test(TableConfig::new("t"));
+    let table = repo.get_table("t").await.unwrap();
+    let (reader, reader_snapshot) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
+    for value in 0..20 {
+        let (mut tx, _snapshot) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
+        table
+            .insert_tx(&InnerValue::Int(value), Some(&mut tx))
+            .await
+            .unwrap();
+        repo.commit_tx(tx).await.unwrap();
+    }
+
+    HistorySweep::default().run_slice(&repo.core).await;
+    let kept = repo.tx_gate().await.unwrap().commit_log_len();
+    assert!(kept >= 20, "the reader needs every record above it: {kept}");
+
+    drop(reader);
+    drop(reader_snapshot);
+    HistorySweep::default().run_slice(&repo.core).await;
+    assert_eq!(repo.tx_gate().await.unwrap().commit_log_len(), 0);
+}
