@@ -1,0 +1,108 @@
+//! #2640 — a failed history `transact` must never cost a committed value
+//! through the superseded-row sweep.
+//!
+//! A failed write bumps the row's cell to the attempted version before the
+//! log write; the compensating cleanup removes that version's keys, but the
+//! cell keeps the phantom version and the row is noted superseded. The
+//! sweep then hands the phantom to `vacuum_scan` as `keep_from`; once the
+//! durable watermark has skipped past the aborted version every guard
+//! drops and the last committed value was reclaimed. Each test seeds a
+//! committed value, injects a failed `history.transact` (single write,
+//! batch, delete), reads, commits a filler row so the sweep stops
+//! deferring, sweeps `k` with no live snapshot, reads and reopens.
+use crate::mvcc_store::tests::gc::helpers::make_gate;
+use crate::mvcc_store::tests::gc::test_stores::make_failing_history_mvcc;
+use crate::mvcc_store::MvccStore;
+use bytes::Bytes;
+use shamir_storage::types::RecordKey;
+use std::sync::atomic::Ordering;
+
+/// Which write path fails.
+enum Failed {
+    Single,
+    Batch,
+    Delete,
+}
+
+/// Seed `k` = `b"v5"` at frozen time 1, inject the failing write, assert
+/// the committed value reads immediately, then sweep `k` and assert it
+/// still reads in the live store and after a reopen.
+async fn sweep_after_failed(failed: Failed) {
+    let (mvcc, history) = make_failing_history_mvcc(make_gate());
+    mvcc.set_test_now(1);
+    let k = RecordKey::from(Bytes::from_static(b"k"));
+    mvcc.set_versioned(k.clone(), Bytes::from_static(b"v5"))
+        .await
+        .unwrap();
+
+    history.fail_set.store(true, Ordering::Relaxed);
+    let result = match failed {
+        Failed::Single => {
+            mvcc.set_versioned(k.clone(), Bytes::from_static(b"v6"))
+                .await
+        }
+        Failed::Batch => {
+            mvcc.set_versioned_many(vec![
+                (
+                    RecordKey::from(Bytes::from_static(b"o")),
+                    Bytes::from_static(b"o"),
+                ),
+                (k.clone(), Bytes::from_static(b"v6")),
+            ])
+            .await
+        }
+        Failed::Delete => mvcc.delete_versioned(k.clone()).await,
+    };
+    assert!(result.is_err(), "the injected fault must fail the write");
+    history.fail_set.store(false, Ordering::Relaxed);
+    assert_eq!(
+        mvcc.get_current(k.clone()).await.unwrap().as_deref(),
+        Some(&b"v5"[..]),
+        "immediately after the failed write the committed value must read"
+    );
+
+    mvcc.set_versioned(
+        RecordKey::from(Bytes::from_static(b"o")),
+        Bytes::from_static(b"o"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mvcc.get_current(RecordKey::from(Bytes::from_static(b"o")))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&b"o"[..])
+    );
+
+    mvcc.set_test_now(40_000);
+    mvcc.vacuum_superseded(k.clone()).await.unwrap();
+    assert_eq!(
+        mvcc.get_current(k.clone()).await.unwrap().as_deref(),
+        Some(&b"v5"[..]),
+        "the sweep must not reclaim the committed value behind the \
+         phantom cell version"
+    );
+
+    let reopened = MvccStore::new(mvcc.history_store().clone(), make_gate());
+    assert_eq!(
+        reopened.get_current(k).await.unwrap().as_deref(),
+        Some(&b"v5"[..]),
+        "after a reopen the committed value must still be there"
+    );
+}
+
+#[tokio::test]
+async fn sweep_after_failed_single_write_keeps_committed_value() {
+    sweep_after_failed(Failed::Single).await;
+}
+
+#[tokio::test]
+async fn sweep_after_failed_batch_keeps_committed_value() {
+    sweep_after_failed(Failed::Batch).await;
+}
+
+#[tokio::test]
+async fn sweep_after_failed_delete_keeps_committed_value() {
+    sweep_after_failed(Failed::Delete).await;
+}

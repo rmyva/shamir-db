@@ -363,6 +363,18 @@ impl MvccStore {
         // Sort descending by version (newest first) so `idx` ranks by recency.
         entries.sort_by_key(|b| std::cmp::Reverse(b.0));
 
+        // #2640 — a failed `history.transact` leaves the cell on an attempted
+        // version whose keys the compensating cleanup removed, so `keep_from`
+        // can name a version absent from the scan; every guard below then
+        // drops the last committed value. Floor `keep_from` at the highest
+        // version actually present at or below it (entries are sorted
+        // descending, so the first match is the newest).
+        let keep_from = entries
+            .iter()
+            .map(|(v, _)| *v)
+            .find(|v| *v <= keep_from)
+            .unwrap_or(keep_from);
+
         // The anchor serves explicit snapshots or the completion floor when
         // current is above min_alive, even with no registered snapshots.
         // If already kept by the count window, no extra entry is kept.
