@@ -9,6 +9,14 @@ runs:
     - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
       with:
         node-version: '22'
+    # Live self-check of this audit (needs the registry): it runs the same
+    # audit command against a fixture lockfile with a known vulnerable
+    # PRODUCTION dependency, and fails the job when npm audit does not flag
+    # it. A registry/network failure is reported as inconclusive, never as
+    # a pass — the production audit below fails closed on it anyway.
+    - name: known-vulnerable lockfile versions (audit self-check)
+      shell: bash
+      run: python3 -I "$GITHUB_ACTION_PATH/known_vuln_lockfile_check.py"
     - name: npm audit
       shell: bash
       run: |

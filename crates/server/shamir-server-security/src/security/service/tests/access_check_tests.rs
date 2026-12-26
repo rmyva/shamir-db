@@ -4,6 +4,8 @@ use std::path::Path;
 
 #[cfg(windows)]
 use shamir_private_dir::{AccessEntry, EntryKind, ObjectAccess};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use super::super::*;
 
@@ -45,14 +47,27 @@ fn the_chain_runs_from_the_file_to_the_root() {
 #[cfg(unix)]
 #[test]
 fn a_world_writable_folder_is_refused_by_name() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("server.ktav");
     std::fs::write(&file, "").unwrap();
+    let path = dir.path().display().to_string();
+    let prefix = format!("{path} ");
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     let error = check_install_paths(&file, &file).unwrap_err().to_string();
-    assert!(error.contains(&dir.path().display().to_string()), "{error}");
+    assert!(
+        error
+            .lines()
+            .any(|line| line.trim_start().starts_with(&prefix)),
+        "{error}"
+    );
+    let meta = std::fs::metadata(dir.path()).unwrap();
+    assert!(unix_objection(0, meta.gid(), meta.mode(), Role::ProgramDir).is_some());
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let meta = std::fs::metadata(dir.path()).unwrap();
+    assert_eq!(
+        unix_objection(0, meta.gid(), meta.mode(), Role::ProgramDir),
+        None
+    );
 }
 
 #[cfg(windows)]
