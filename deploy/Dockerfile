@@ -35,7 +35,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
 
-RUN useradd --system --no-create-home --uid 1000 --user-group shamir
+RUN useradd --system --no-create-home --uid 10001 --user-group shamir
 RUN mkdir -p /usr/share/doc/shamir-server \
  && cp /usr/share/doc/ca-certificates/copyright /usr/share/doc/shamir-server/ca-certificates-copyright \
  && cp /usr/share/doc/curl/copyright /usr/share/doc/shamir-server/curl-copyright \

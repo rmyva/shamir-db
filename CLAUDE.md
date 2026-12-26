@@ -467,7 +467,7 @@ CI is segmented into two tiers to keep the shared runner pool responsive
   compiles selected lib test binaries once per OS in `test-build`, then packs
   them for the lib `test` job. Integration builds its selected targets in place.
   Windows runs that archive on two machines (`--partition hash:<n>/2`).
-* **Alert rules.** The composite action `.github/actions/alert-rules` runs
+* **Alert rules.** The composite action `.github/actions/gates/alert-rules` runs
   `promtool check rules` over `deploy/alerts/*.rules.yml` from a digest-pinned
   `prom/prometheus` image in the `fast` and `fmt` jobs, only when
   `deploy/alerts/**` changed since the base (manual dispatch and the weekly
