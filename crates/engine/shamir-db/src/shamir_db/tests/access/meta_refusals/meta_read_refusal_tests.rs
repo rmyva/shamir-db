@@ -110,35 +110,36 @@ fn minimal_validator_wasm_b64() -> String {
 
 #[tokio::test]
 /// Kills removal of list_indexes' authorize_access, its only per-table gate.
-async fn list_indexes_acl_denial_kills_missing_list_authorize() {
+/// Guide 04-access.md: the read refusal for an unreadable table comes as
+/// `unknown_table`, like a missing table, so the ACL is not an existence
+/// oracle.
+async fn list_indexes_acl_denial_masks_as_unknown_table() {
     let db = setup().await;
     table_acl(&db, TABLE).await;
+    let (code, _) = attempted(&db, Actor::User(READER), &index_req(TABLE)).await;
     assert_eq!(
-        attempted(&db, Actor::User(READER), &index_req(TABLE))
-            .await
-            .0
-            .as_deref(),
-        Some("access_denied")
+        code.as_deref(),
+        Some("unknown_table"),
+        "an unreadable table must read as unknown_table, not access_denied"
     );
 }
 
 #[tokio::test]
-/// The guide's unreadable≈missing rule is NOT implemented on these admin endpoints today.
-async fn list_indexes_unreadable_existing_and_missing_are_distinguishable() {
+/// An unreadable (closed) table is not told from a missing one: same code
+/// and same message (guide 04-access.md).
+async fn list_indexes_unreadable_and_missing_are_indistinguishable() {
     let db = setup().await;
     table_acl(&db, TABLE).await;
+    let unreadable = attempted(&db, Actor::User(READER), &index_req(TABLE)).await;
+    let missing = attempted(&db, Actor::User(READER), &index_req("missing")).await;
     assert_eq!(
-        attempted(&db, Actor::User(READER), &index_req(TABLE))
-            .await
-            .0
-            .as_deref(),
-        Some("access_denied")
+        unreadable.0.as_deref(),
+        Some("unknown_table"),
+        "an unreadable table must read as unknown_table, not access_denied"
     );
     assert_eq!(
-        attempted(&db, Actor::User(READER), &index_req("missing"))
-            .await
-            .0,
-        None
+        unreadable, missing,
+        "closed and missing tables must share the refusal code and message"
     );
 }
 

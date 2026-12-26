@@ -19,9 +19,12 @@
 //!   `mode = 0o750`, `group = Some(group_id)` (members are a real
 //!   permission class). `set_resource_meta` can update only the owner.
 
+use crate::engine::repo::{BoxRepoFactory, RepoConfig};
+use crate::engine::table::TableConfig;
 use crate::query::admin::GroupRef;
 use crate::shamir_db::{PrincipalInfo, PrincipalResolver, ShamirDb};
 use crate::DbError;
+use shamir_tx::RepoTxGate;
 use shamir_types::access::{
     principal64_from_username, Action, Actor, Mode, ResourceMeta, ResourcePath,
 };
@@ -32,6 +35,11 @@ use std::sync::Arc;
 /// resolution resolves to a real (if synthetic) owner in tests that don't
 /// have a real directory wired.
 struct MockResolver;
+
+const DB: &str = "testdb";
+const REPO: &str = "main";
+const TABLE: &str = "items";
+const OWNER: u64 = 7;
 
 impl PrincipalResolver for MockResolver {
     fn resolve(&self, _principal64_val: u64) -> Option<PrincipalInfo> {
@@ -599,6 +607,336 @@ async fn non_owner_non_superuser_denied_group_ops_on_foreign_group() {
         .drop_group_as(gid, &stranger)
         .await
         .expect_err("a non-owner, non-Manage(Root) actor must be denied drop_group_as");
+}
+
+// #2630 — every change of rights moves the catalogue pair subscriptions
+// re-check (`catalogue_gate` → last_committed + visible_floor, what
+// `rights.rs` compares).
+
+async fn catalogue(shamir: &ShamirDb) -> Arc<RepoTxGate> {
+    shamir
+        .catalogue_gate()
+        .await
+        .expect("the in-memory system repo always has a catalogue gate")
+}
+
+/// A chmod of Root moves the pair.
+#[tokio::test]
+async fn chmod_moves_catalogue_positions() {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    let gate = catalogue(&shamir).await;
+    let before = [gate.last_committed(), gate.visible_floor()];
+
+    shamir
+        .set_resource_meta(
+            &ResourcePath::Root,
+            &ResourceMeta {
+                owner: Actor::System,
+                group: None,
+                mode: 0o700,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_ne!(
+        [gate.last_committed(), gate.visible_floor()],
+        before,
+        "chmod must move the catalogue positions"
+    );
+}
+
+/// A chown of Root moves the pair.
+#[tokio::test]
+async fn chown_moves_catalogue_positions() {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    let gate = catalogue(&shamir).await;
+    let before = [gate.last_committed(), gate.visible_floor()];
+    let owner = Actor::User(principal64_from_username("bob"));
+
+    shamir
+        .set_resource_meta(
+            &ResourcePath::Root,
+            &ResourceMeta {
+                owner: owner.clone(),
+                group: None,
+                mode: 0o755,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_ne!(
+        [gate.last_committed(), gate.visible_floor()],
+        before,
+        "chown must move the catalogue positions"
+    );
+    assert_eq!(
+        shamir
+            .resource_meta(&ResourcePath::Root)
+            .await
+            .unwrap()
+            .owner,
+        owner
+    );
+}
+
+/// Real table rights: every mutation moves the pair AND toggles the
+/// reader's effective `Read`. Owner stays `User(OWNER)`; the reader
+/// (`User(8)`) reaches the table only through other/group bits and
+/// ancestor traversal.
+#[tokio::test]
+async fn table_rights_changes_move_positions_and_toggle_effective_read() {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    shamir.create_db(DB).await.unwrap();
+    let config =
+        RepoConfig::new(REPO, BoxRepoFactory::in_memory()).add_table(TableConfig::new(TABLE));
+    shamir.add_repo(DB, config).await.unwrap();
+    let gid = shamir.create_group("devs").await.unwrap();
+    let gate = catalogue(&shamir).await;
+    let path = ResourcePath::table(DB, REPO, TABLE);
+    let reader = Actor::User(8);
+    let owner = Actor::User(OWNER);
+    // Ancestors open for traversal (other-Execute) before the snapshot.
+    for path in [ResourcePath::database(DB), ResourcePath::store(DB, REPO)] {
+        shamir
+            .set_resource_meta(
+                &path,
+                &ResourceMeta {
+                    owner: Actor::System,
+                    group: None,
+                    mode: 0o755,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let before = [gate.last_committed(), gate.visible_floor()];
+    macro_rules! rights_write {
+        ($path:expr, $owner:expr, $group:expr, $mode:expr, $moved:expr, $readable:expr) => {{
+            shamir
+                .set_resource_meta(
+                    &$path,
+                    &ResourceMeta {
+                        owner: $owner,
+                        group: $group,
+                        mode: $mode,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_ne!(
+                [gate.last_committed(), gate.visible_floor()],
+                $moved,
+                "rights write must move the catalogue positions"
+            );
+            assert_eq!(
+                shamir
+                    .authorize_access(&reader, &path, Action::Read)
+                    .await
+                    .is_ok(),
+                $readable,
+                "effective table read must {}",
+                if $readable { "be granted" } else { "be denied" }
+            );
+        }};
+    }
+
+    // Owner-only table: the reader is out.
+    rights_write!(path, owner.clone(), None, 0o700, before, false);
+    let after_deny = [gate.last_committed(), gate.visible_floor()];
+
+    // Mode-only chmod (owner and group untouched) grants other-read.
+    rights_write!(path, owner.clone(), None, 0o755, after_deny, true);
+    let after_grant = [gate.last_committed(), gate.visible_floor()];
+
+    // Database loses other-Execute: traversal dies, the table is unreadable.
+    rights_write!(
+        ResourcePath::database(DB),
+        Actor::System,
+        None,
+        0o644,
+        after_grant,
+        false
+    );
+    let after_db_cut = [gate.last_committed(), gate.visible_floor()];
+    rights_write!(
+        ResourcePath::database(DB),
+        Actor::System,
+        None,
+        0o755,
+        after_db_cut,
+        true
+    );
+    let after_db_back = [gate.last_committed(), gate.visible_floor()];
+
+    // The same for the store.
+    rights_write!(
+        ResourcePath::store(DB, REPO),
+        Actor::System,
+        None,
+        0o644,
+        after_db_back,
+        false
+    );
+    let after_store_cut = [gate.last_committed(), gate.visible_floor()];
+    rights_write!(
+        ResourcePath::store(DB, REPO),
+        Actor::System,
+        None,
+        0o755,
+        after_store_cut,
+        true
+    );
+    let after_store_back = [gate.last_committed(), gate.visible_floor()];
+
+    // Mode 0o740 without a group: the reader is out. Membership of the
+    // unassigned group moves the pair but grants nothing; assigning the
+    // group to the table does.
+    rights_write!(path, owner.clone(), None, 0o740, after_store_back, false);
+    let after_0740 = [gate.last_committed(), gate.visible_floor()];
+
+    shamir.add_group_member(gid, 8).await.unwrap();
+    let after_member = [gate.last_committed(), gate.visible_floor()];
+    assert_ne!(
+        after_member, after_0740,
+        "membership add must move the positions"
+    );
+    assert!(
+        shamir
+            .authorize_access(&reader, &path, Action::Read)
+            .await
+            .is_err(),
+        "membership alone must not grant the unassigned group's read"
+    );
+
+    rights_write!(path, owner, Some(gid), 0o740, after_member, true);
+    let after_chgrp = [gate.last_committed(), gate.visible_floor()];
+    assert!(
+        shamir
+            .authorize_access(&reader, &path, Action::Read)
+            .await
+            .is_ok(),
+        "a group member must read the group-granted table"
+    );
+
+    shamir.remove_group_member(gid, 8).await.unwrap();
+    let after_remove = [gate.last_committed(), gate.visible_floor()];
+    assert_ne!(
+        after_remove, after_chgrp,
+        "membership removal must move the positions"
+    );
+    assert!(
+        shamir
+            .authorize_access(&reader, &path, Action::Read)
+            .await
+            .is_err(),
+        "a removed member must lose the group grant"
+    );
+
+    shamir.add_group_member(gid, 8).await.unwrap();
+    let after_readd = [gate.last_committed(), gate.visible_floor()];
+    assert_ne!(
+        after_readd, after_remove,
+        "re-added membership must move the positions"
+    );
+    assert!(
+        shamir
+            .authorize_access(&reader, &path, Action::Read)
+            .await
+            .is_ok(),
+        "a re-added member must read again"
+    );
+
+    shamir.drop_group(gid).await.unwrap();
+    assert_ne!(
+        [gate.last_committed(), gate.visible_floor()],
+        after_readd,
+        "dropping the granting group must move the positions"
+    );
+    assert!(
+        shamir
+            .authorize_access(&reader, &path, Action::Read)
+            .await
+            .is_err(),
+        "dropping the group must revoke the group grant"
+    );
+}
+
+/// A group membership change moves the pair, and a further change moves it
+/// again.
+#[tokio::test]
+async fn group_membership_changes_move_catalogue_positions() {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    let gid = shamir.create_group("team").await.unwrap();
+    let gate = catalogue(&shamir).await;
+
+    let before = [gate.last_committed(), gate.visible_floor()];
+    shamir.add_group_member(gid, 7).await.unwrap();
+    let mid = [gate.last_committed(), gate.visible_floor()];
+    assert_ne!(mid, before, "membership add must move the positions");
+
+    shamir.remove_group_member(gid, 7).await.unwrap();
+    assert_ne!(
+        [gate.last_committed(), gate.visible_floor()],
+        mid,
+        "membership removal must move the positions again"
+    );
+}
+
+/// Reading rights never moves the pair.
+#[tokio::test]
+async fn rights_reads_leave_catalogue_positions_frozen() {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    let gid = shamir.create_group("readers").await.unwrap();
+    shamir.add_group_member(gid, 3).await.unwrap();
+    let gate = catalogue(&shamir).await;
+    let before = [gate.last_committed(), gate.visible_floor()];
+
+    assert_eq!(
+        shamir
+            .resource_meta(&ResourcePath::Root)
+            .await
+            .unwrap()
+            .owner,
+        Actor::System
+    );
+    assert_eq!(shamir.group_members(gid).await.unwrap(), vec![3]);
+
+    assert_eq!(
+        [gate.last_committed(), gate.visible_floor()],
+        before,
+        "rights reads must not move the catalogue positions"
+    );
+}
+
+/// A refused rights write (the Root self-lockout guardrail, owner mode
+/// 0o600 clears owner-Execute) leaves the pair frozen.
+#[tokio::test]
+async fn refused_rights_write_leaves_catalogue_positions_frozen() {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    let gate = catalogue(&shamir).await;
+    let before = [gate.last_committed(), gate.visible_floor()];
+    let stranger = Actor::User(principal64_from_username("mallory"));
+
+    let err = shamir
+        .set_resource_meta(
+            &ResourcePath::Root,
+            &ResourceMeta {
+                owner: stranger,
+                group: None,
+                mode: 0o600,
+            },
+        )
+        .await
+        .expect_err("clearing owner-Execute on Root for a non-System owner must be refused");
+    assert!(matches!(err, DbError::Validation(_)));
+
+    assert_eq!(
+        [gate.last_committed(), gate.visible_floor()],
+        before,
+        "a refused rights write must not move the catalogue positions"
+    );
 }
 
 /// `create_group_as` still requires `Manage(Root)` regardless of who's
