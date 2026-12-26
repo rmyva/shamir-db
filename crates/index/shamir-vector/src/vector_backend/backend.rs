@@ -264,12 +264,17 @@ impl VectorBackend {
         new: &dyn RecordRef,
     ) -> Result<bool, IndexError> {
         let path = self.ipath();
-        if old.is_some_and(|o| o.materialize_at(&path) == new.materialize_at(&path)) {
-            return Ok(false);
-        }
         let dim = self.adapter.load().adapter.dim();
-        refuse_bad_vector(new, &path, dim, &self.descriptor.name)?;
-        Ok(true)
+        let after = row_vector(new, &path, dim);
+        if matches!(after, RowVector::Refused(_)) {
+            if old.is_some_and(|o| o.materialize_at(&path) == new.materialize_at(&path)) {
+                return Ok(false);
+            }
+            refuse_bad_vector(new, &path, dim, &self.descriptor.name)?;
+        }
+        let before = old.map(|o| row_vector(o, &path, dim));
+        let before = before.filter(|v| !matches!(v, RowVector::Refused(_)));
+        Ok(before.as_ref() != Some(&after) && (after != RowVector::Absent || before.is_some()))
     }
 
     /// Stored rows left out of the index by the admission rule.
@@ -495,10 +500,7 @@ impl IndexBackend for VectorBackend {
         _rid: RecordId,
         rec: &(dyn RecordRef + Sync + '_),
     ) -> Option<Vec<f32>> {
-        match row_vector(rec, &self.ipath(), self.adapter.load().adapter.dim()) {
-            RowVector::Admitted(vector) => Some(vector),
-            _ => None,
-        }
+        self.vector_of(rec)
     }
 
     async fn lookup(&self, query: IndexQuery) -> Result<IndexResult, IndexError> {

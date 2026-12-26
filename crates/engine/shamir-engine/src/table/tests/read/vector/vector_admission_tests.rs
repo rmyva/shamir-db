@@ -43,6 +43,7 @@ async fn direct_insert_refuses_wrong_length_and_nested_but_admits_the_dim_valid_
             "{result:?}"
         );
         assert_eq!(tbl.count().await.unwrap(), 0);
+        assert!(tbl.is_proven_empty().await.unwrap());
     }
 
     let rid = tbl
@@ -73,6 +74,7 @@ async fn insert_many_with_a_bad_row_stores_nothing() {
         "{result:?}"
     );
     assert_eq!(tbl.count().await.unwrap(), 0);
+    assert!(tbl.is_proven_empty().await.unwrap());
 
     let ok = tbl.insert_many(&values[..1]).await.unwrap();
     assert_eq!(ok.len(), 1);
@@ -183,7 +185,16 @@ async fn updates_of_another_field_stage_no_vector() {
     let emb = field_id(&tbl, "embedding").await;
     let tag = field_id(&tbl, "tag").await;
     let rid = tbl
-        .insert(&vec_record(emb, &[0.0, 1.0], tag, "t"))
+        .insert(&{
+            let mut rec = vec_record(emb, &[0.0, 1.0], tag, "t");
+            if let InnerValue::Map(m) = &mut rec {
+                m.insert(
+                    InternerKey::new(emb),
+                    InnerValue::List(vec![InnerValue::Int(0), InnerValue::Int(1)]),
+                );
+            }
+            rec
+        })
         .await
         .unwrap();
     let token = tbl.table_token();

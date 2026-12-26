@@ -294,9 +294,10 @@ async fn rv_index_da21c946_overflow_suppresses_later_fit_attempts() {
     );
     let _hook = install_fit_test_hook(&adapter);
     adapter
-        .upsert(rid(256), &vec8(256))
+        .upsert(rid(128), &vec8(256))
         .await
         .expect("upsert past refused fit");
+    assert_eq!(adapter.len(), 256);
     assert!(
         !adapter.state.fit_in_flight.load(Ordering::Acquire),
         "a refused fit must not schedule a retry that would park at the hook"

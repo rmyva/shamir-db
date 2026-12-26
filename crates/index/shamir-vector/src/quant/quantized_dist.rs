@@ -306,7 +306,7 @@ impl Distance<u8> for ShamirDistU8 {
                 if na_sq < 1e-18 || nb_sq < 1e-18 {
                     return 1.0;
                 }
-                let denom = (na_sq * nb_sq).sqrt();
+                let denom = na_sq.sqrt() * nb_sq.sqrt();
                 (1.0 - dot / denom).max(0.0)
             }
         }
@@ -447,7 +447,8 @@ impl<'a> RescoreCtx<'a> {
                 if self.q_norm < 1e-18 || nb_sq < 1e-18 {
                     return 1.0;
                 }
-                (1.0 - dot / (self.q_norm * nb_sq).sqrt()).max(0.0)
+                let denom = self.q_norm.sqrt() * nb_sq.sqrt();
+                (1.0 - dot / denom).max(0.0)
             }
         }
     }

@@ -237,11 +237,17 @@ async fn unchanged_update_leaves_the_graph_alone_but_a_change_tombstones() {
             .deleted_count()
     };
     backend
-        .plan_insert_tx(rid(1), &row(list(&[1.0, 0.0, 0.0])), None)
+        .plan_insert_tx(rid(1), &row(int_list(&[1, 0, 0])), None)
         .await
         .unwrap();
     assert_eq!(deleted(), 0);
+    let int_row = row(int_list(&[1, 0, 0]));
     let same = row(list(&[1.0, 0.0, 0.0]));
+    backend
+        .plan_update_tx(rid(1), &int_row, &same, None)
+        .await
+        .unwrap();
+    assert_eq!(deleted(), 0);
     for n in 0..3 {
         let mut next = same.clone();
         if let InnerValue::Map(fields) = &mut next {
@@ -253,6 +259,32 @@ async fn unchanged_update_leaves_the_graph_alone_but_a_change_tombstones() {
             .unwrap();
     }
     assert_eq!(deleted(), 0);
+
+    let legacy = row(InnerValue::Str("legacy".into()));
+    backend
+        .plan_update_tx(rid(1), &legacy, &legacy, None)
+        .await
+        .unwrap();
+    assert_eq!(deleted(), 0);
+
+    let short_a = row(list(&[1.0]));
+    let short_b = row(list(&[1.0, 2.0]));
+    assert!(backend
+        .plan_update_tx(rid(1), &short_a, &short_b, None)
+        .await
+        .is_err());
+    assert!(backend
+        .plan_update_tx(rid(1), &short_b, &short_a, None)
+        .await
+        .is_err());
+    let content_a = row(list(&[1.0, 3.0]));
+    let content_b = row(list(&[1.0, 4.0]));
+    assert!(backend
+        .plan_update_tx(rid(1), &content_a, &content_b, None)
+        .await
+        .is_err());
+    assert_eq!(deleted(), 0);
+
     let changed = row(list(&[0.0, 1.0, 0.0]));
     backend
         .plan_update_tx(rid(1), &same, &changed, None)
