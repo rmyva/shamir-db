@@ -112,7 +112,11 @@ impl MvccStore {
             // protects readers mid-registration. old_v itself is not deleted.
             let prev_anchor = self.swap_vacuum_anchor(key, old_v);
             if let Some(deferred) = prev_anchor {
-                if !pinned && deferred != old_v && deferred > 0 {
+                // Only a version this write superseded goes: a deferred
+                // anchor >= old_v belongs to a LATER writer whose vacuum
+                // has not run yet (out-of-order completion), and removing
+                // it with `replaced_by = old_v` would lower the floor.
+                if !pinned && deferred < old_v && deferred > 0 {
                     // RV-TX-088DE4B5: one batched transact on the write hot path.
                     self.remove_versions(vec![Doomed {
                         phys: encode_version_key(key, deferred),

@@ -545,3 +545,65 @@ async fn a_stop_before_any_removal_keeps_the_version_readable() {
         "nothing was removed, so nothing is refused"
     );
 }
+
+/// Out-of-order writer completion (finding: reversed vacuum order) must
+/// not lower the floor. Two writers complete backwards: the vacuum of the
+/// older write runs after the vacuum of the newer one. The deferred anchor
+/// only ever moves forward, so the stale vacuum defers nothing and the
+/// version the newer writer deferred survives; the newer vacuum then
+/// removes it with the correct successor, crossing the 1024 reservation
+/// boundary in the same removal.
+#[tokio::test]
+async fn reversed_vacuum_completion_never_removes_a_newer_deferred_anchor() {
+    let history = Arc::new(InMemoryStore::new());
+    let gate = Arc::new(RepoTxGate::new(1022, 1));
+    let mvcc = MvccStore::new(history.clone() as Arc<dyn Store>, gate);
+    // Keep everything on write so the vacuums below are explicit calls.
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    let key = RecordKey::from(Bytes::from_static(b"ooo_key"));
+    for value in [b"v1".as_slice(), b"v2", b"v3"] {
+        mvcc.set_versioned(key.clone(), Bytes::copy_from_slice(value))
+            .await
+            .unwrap();
+    }
+    mvcc.set_retention(Retention::current_only()).unwrap();
+
+    // The NEWER writer vacuums first: it defers v1024 as its anchor and
+    // has nothing older of its own to remove.
+    mvcc.vacuum_key(key.as_ref(), 1024).await.unwrap();
+    // The OLDER writer's vacuum runs now: its stale anchor request must
+    // not replace v1024, let alone remove it as "replaced by 1023".
+    mvcc.vacuum_key(key.as_ref(), 1023).await.unwrap();
+    // An equal replay defers nothing either.
+    mvcc.vacuum_key(key.as_ref(), 1023).await.unwrap();
+
+    // v1024 is still there and still answers.
+    {
+        let reopened = MvccStore::new(
+            history.clone() as Arc<dyn Store>,
+            Arc::new(RepoTxGate::new(1024, 1)),
+        );
+        assert_eq!(
+            reopened.get_at(b"ooo_key", 1024).await.unwrap(),
+            Some(Bytes::from_static(b"v2")),
+            "the deferred v1024 survived the stale vacuum"
+        );
+    }
+
+    // The newer writer's vacuum removes v1024 with successor 1025 — its
+    // ceiling reservation (2048) crosses the 1024 boundary in this batch.
+    mvcc.vacuum_key(key.as_ref(), 1025).await.unwrap();
+
+    for last_committed in [0u64, 1025] {
+        let seed = last_committed.max(1);
+        let reopened = MvccStore::new(
+            history.clone() as Arc<dyn Store>,
+            Arc::new(RepoTxGate::new(seed, seed + 1)),
+        );
+        assert!(matches!(
+            reopened.pin_as_of(1024).await,
+            Err(shamir_storage::error::DbError::AsOfBelowHistoryFloor { .. })
+        ));
+        assert!(reopened.pin_as_of(1025).await.is_ok());
+    }
+}

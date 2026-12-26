@@ -308,13 +308,17 @@ impl MvccStore {
         self.publish_cell_sync(key, version, false);
     }
 
-    /// A10 vacuum anchor deferral: atomically set the cell's `vacuum_anchor`
-    /// to `new_anchor` and return the PREVIOUS value. Uses the sync `entry`
-    /// API (per-entry exclusive lock) so the read-and-swap is race-free
-    /// against concurrent vacuum calls on the same key. If the cell is
-    /// absent (cold-start or evicted), returns `None` and does nothing —
-    /// the deferred-anchor optimisation only applies when the cell is
-    /// resident.
+    /// A10 vacuum anchor deferral: set the cell's `vacuum_anchor` to
+    /// `new_anchor` when it advances the deferred version, and return the
+    /// REPLACED value. Uses the sync `entry` API (per-entry exclusive
+    /// lock) so the read-and-swap is race-free against concurrent vacuum
+    /// calls on the same key. Out-of-order writer completion supplies a
+    /// stale `new_anchor` (`new_anchor <= prev`, nothing to defer): the
+    /// call returns `None` and keeps the anchor — the caller must not
+    /// remove a deferred version its own write did not supersede. If the
+    /// cell is absent (cold-start or evicted), returns `None` and does
+    /// nothing — the deferred-anchor optimisation only applies when the
+    /// cell is resident.
     pub(crate) fn swap_vacuum_anchor(&self, key: &[u8], new_anchor: u64) -> Option<u64> {
         // Inline-cheap for the 16-byte `RecordId` shape; builds the cell map's
         // `RecordKey` entry key without the prior `Bytes` heap copy.
@@ -322,6 +326,9 @@ impl MvccStore {
             scc::hash_map::Entry::Occupied(mut e) => {
                 let cell = e.get_mut();
                 let prev = cell.vacuum_anchor;
+                if new_anchor <= prev {
+                    return None;
+                }
                 cell.vacuum_anchor = new_anchor;
                 Some(prev)
             }

@@ -192,8 +192,18 @@ impl ShamirAdminExecutor {
             .get_db(&self.db_name)
             .and_then(|db| db.get_repo(&op.repo))
             .ok_or_else(|| err("repository unavailable during purge".to_string()))?;
-        // #2613: a purge whose log transfer fails must not report success —
-        // the undrained tail would survive the purge. Fail closed.
+        // #2613: capture the journal's commit high water (settled commits and
+        // orphans alike) BEFORE the drain, then require the drain to have
+        // carried it into history: a purge may only reclaim what is already
+        // durable, otherwise a failed or lagging transfer would purge above
+        // what the journal replay still owes readers. Fail closed.
+        let gate = repo
+            .tx_gate()
+            .await
+            .map_err(|_| err("purge refused: commit gate unavailable".to_string()))?;
+        let target = gate.last_committed().max(gate.orphan_max());
+        // A purge whose log transfer fails must not report success — the
+        // undrained tail would survive the purge. Fail closed.
         let drained = repo
             .drainer()
             .drain_all_detached(repo.core().clone(), None)
@@ -206,21 +216,20 @@ impl ShamirAdminExecutor {
         } else {
             drained
         };
-        if drained.is_err() {
+        if drained.is_err() || gate.durable_watermark() < target {
             return Err(err(
                 "purge refused: journal tail drain failed, history is incomplete".to_string(),
             ));
         }
-        // #2628: record the journal's commit-version high water as the
-        // table's purge-through marker BEFORE any version is removed, so a
-        // subscriber without full rights replaying at or below it is sent a
-        // gap instead of the purged rows' journal events. A purge that then
-        // fails leaves the marker conservative (a wider gap), never a leak;
-        // a marker that cannot be written fails the purge.
-        let high_water = repo
-            .current_commit_version()
-            .await
-            .map_err(|_| err("purge refused: commit high water unavailable".to_string()))?;
+        // #2628: record the captured high water as the table's purge-through
+        // marker BEFORE any version is removed, so a subscriber without full
+        // rights replaying at or below it is sent a gap instead of the purged
+        // rows' journal events. No resample: the marker, the durability check
+        // and the reclamation ceiling all use the same captured `target`, so
+        // a commit landing later is never reclaimed above the marker. A purge
+        // that then fails leaves the marker conservative (a wider gap), never
+        // a leak; a marker that cannot be written fails the purge.
+        let high_water = target;
         mvcc.record_purge_through(high_water)
             .await
             .map_err(|_| err("purge refused: purge marker could not be recorded".to_string()))?;
