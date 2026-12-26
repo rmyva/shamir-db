@@ -346,3 +346,39 @@ async fn nested_status_lowers_to_the_payload_map_not_the_outer_slot() {
         envelope.subscriptions
     );
 }
+
+// #2613: a purge whose journal tail drain fails must be refused, not
+// answered with a success row — the undrained tail would survive the purge.
+// The fault is injected through the `FAIL_PURGE_DRAIN` task-local; the same
+// request without the scope still succeeds.
+#[tokio::test]
+async fn a_purge_with_a_failed_journal_drain_is_refused() {
+    let home = home().await;
+    let mut b = Batch::new();
+    b.id(3);
+    b.purge_history(
+        "ph",
+        ddl::purge_history(
+            "rows",
+            shamir_query_types::admin::PurgeScope::OlderThanAge { age_secs: 0 },
+        )
+        .hmac("dummy")
+        .build()
+        .expect("build PurgeHistory"),
+    );
+
+    let failed = super::super::admin_retention::FAIL_PURGE_DRAIN
+        .scope((), home.execute("app", &request(&b)))
+        .await;
+    assert!(
+        failed.is_err(),
+        "the injected drain failure must refuse the purge"
+    );
+
+    // Control: without the scope the drain succeeds and the purge answers.
+    let ok = home.execute("app", &request(&b)).await;
+    assert!(
+        ok.is_ok(),
+        "the same purge succeeds without the fault: {ok:?}"
+    );
+}

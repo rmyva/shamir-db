@@ -596,6 +596,11 @@ async fn rv_tx_3fc2fa1d_age_vacuum_keeps_versions_when_timestamp_get_fails() {
         .await
         .unwrap();
     mvcc.gc_overlay_to(2);
+    // Advance now beyond the replacement (10_000) plus the 1s age window,
+    // so v1 is due by age and only the failing ts lookup keeps it — the
+    // success retry below can then reclaim it. Age counts from the
+    // replacement, not from the version's own write.
+    mvcc.set_test_now(12_000);
     history.fail_timestamp_get.store(true, Ordering::Relaxed);
     mvcc.set_retention(Retention {
         max_age_secs: Some(1),

@@ -340,7 +340,7 @@ pub(crate) async fn activate_subscriptions(
                         sub_id,
                     )),
                 ));
-                tracing::info!(
+                tracing::debug!(
                     sub_id,
                     from_version = ?op.from_version,
                     initial = op.initial,
@@ -368,7 +368,7 @@ pub(crate) async fn activate_subscriptions(
                         *slot,
                         SubscriptionResultValue::Unsubscribe(UnsubscribeGrant::new(op.unsubscribe)),
                     ));
-                    tracing::info!(
+                    tracing::debug!(
                         sub_id = op.unsubscribe,
                         "unsubscribe of this batch's own unacked reservation: echo only"
                     );
@@ -380,7 +380,7 @@ pub(crate) async fn activate_subscriptions(
                     SubscriptionResultValue::Unsubscribe(UnsubscribeGrant::new(op.unsubscribe)),
                 ));
                 if removed {
-                    tracing::info!(sub_id = op.unsubscribe, "subscription deactivated");
+                    tracing::debug!(sub_id = op.unsubscribe, "subscription deactivated");
                 }
             }
             _ => {}

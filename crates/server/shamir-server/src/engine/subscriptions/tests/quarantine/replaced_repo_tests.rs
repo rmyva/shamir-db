@@ -15,7 +15,9 @@ use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::subscribe::SourceBuilder;
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::ddl;
 use shamir_query_builder::Query;
+use shamir_query_types::admin::PurgeScope;
 use shamir_query_types::batch::{BatchLimits, ExecPolicy, SubBatchOp};
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
 use shamir_query_types::subscribe::source::SubscriptionSource;
@@ -26,6 +28,7 @@ use shamir_query_types::subscription_wire::{
 use shamir_query_types::wire::WireFaultCode;
 use shamir_query_types::write::DVal;
 use shamir_query_types::TableRef;
+use shamir_types::types::record_id::RecordId;
 use tokio::sync::mpsc;
 
 use super::super::super::bridge::{
@@ -43,6 +46,25 @@ impl PushSink for Frames {
         self.0
             .try_send(decode_push(&frame).unwrap())
             .map_err(|_| PushRejected)
+    }
+}
+
+/// Rejects the FIRST gap frame once, then accepts everything — a slow
+/// consumer's transient backpressure.
+struct RejectFirstGap(
+    mpsc::Sender<SubscriptionPush>,
+    std::sync::atomic::AtomicBool,
+);
+
+impl PushSink for RejectFirstGap {
+    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+        let decoded = decode_push(&frame).unwrap();
+        let first_gap = decoded.kind == PushKind::Gap
+            && !self.1.swap(true, std::sync::atomic::Ordering::SeqCst);
+        if first_gap {
+            return Err(PushRejected);
+        }
+        self.0.try_send(decoded).map_err(|_| PushRejected)
     }
 }
 
@@ -369,10 +391,34 @@ async fn parked_resume(
     actor: Actor,
     sources: Vec<SubscriptionSource>,
 ) -> (mpsc::Receiver<SubscriptionPush>, Arc<RequestActivationGate>) {
+    parked_resume_from(db, actor, sources, 1).await
+}
+
+/// [`parked_resume`] with an explicit `from_version`.
+async fn parked_resume_from(
+    db: &Arc<ShamirDb>,
+    actor: Actor,
+    sources: Vec<SubscriptionSource>,
+    from_version: u64,
+) -> (mpsc::Receiver<SubscriptionPush>, Arc<RequestActivationGate>) {
+    let (sender, frames) = mpsc::channel(32);
+    let sink = Arc::new(Frames(sender));
+    let gate = parked_resume_sink(db, actor, sources, from_version, sink).await;
+    (frames, gate)
+}
+
+/// [`parked_resume_from`] with a caller-supplied push sink (a flaky one, to
+/// exercise retries).
+async fn parked_resume_sink(
+    db: &Arc<ShamirDb>,
+    actor: Actor,
+    sources: Vec<SubscriptionSource>,
+    from_version: u64,
+    push: Arc<dyn PushSink>,
+) -> Arc<RequestActivationGate> {
     let registry = Arc::new(SubscriptionRegistry::new());
     registry.try_reserve().unwrap();
     let ready = registry.reserve_pending_ready(11).expect("reserved");
-    let (sender, frames) = mpsc::channel(32);
     let gate = Arc::new(RequestActivationGate::new());
     tokio::spawn(bridge_task_gated(
         BridgeTask {
@@ -382,8 +428,8 @@ async fn parked_resume(
             sources,
             deliver: DeliverMode::Records,
             actor,
-            push: Arc::new(Frames(sender)),
-            from_version: Some(1),
+            push,
+            from_version: Some(from_version),
             initial: false,
             policy: ExecPolicy::EMBEDDED,
             registry,
@@ -397,7 +443,7 @@ async fn parked_resume(
         .await
         .expect("attached in time")
         .expect("attached");
-    (frames, gate)
+    gate
 }
 
 async fn drop_users(db: &ShamirDb) {
@@ -416,6 +462,138 @@ async fn a_reader_is_given_the_changes_of_the_table_under_the_name() {
     gate.release(true);
 
     assert_eq!(user_id(&next(&mut frames).await), "first");
+}
+
+// A purged deleted row is no event for a restricted reader: one gap AT the
+// purge watermark (not a fail-closed guess), then Closed. Without the marker
+// the journal replay would hand the reader the body of the erased row. A
+// resume after the watermark is unaffected, and an unrestricted (System)
+// subscriber still receives the row's own journal event.
+#[tokio::test]
+async fn a_purged_deleted_row_is_a_gap_not_an_event_for_a_reader() {
+    let db = bridge_database().await;
+    let id = write_user(&db, "marked").await;
+    let table = db
+        .get_db("app")
+        .expect("database")
+        .get_repo("main")
+        .expect("repo")
+        .get_table("users")
+        .await
+        .expect("table");
+    assert!(table
+        .delete(RecordId::try_from_bytes(&id).expect("record id"))
+        .await
+        .expect("delete"));
+
+    let mut b = Batch::new();
+    b.id(3);
+    b.purge_history(
+        "ph",
+        ddl::purge_history("users", PurgeScope::OlderThanAge { age_secs: 0 })
+            .hmac("dummy")
+            .build()
+            .expect("build PurgeHistory"),
+    );
+    db.execute_as(Actor::System, "app", &b.build())
+        .await
+        .expect("purge");
+    let cutoff = db
+        .get_db("app")
+        .expect("database")
+        .get_repo("main")
+        .expect("repo")
+        .current_commit_version()
+        .await
+        .expect("commit version");
+    write_user(&db, "newer").await;
+
+    let sources = vec![SourceBuilder::table("users").build()];
+    let (mut frames, gate) = parked_resume(&db, reader(), sources).await;
+    gate.release(true);
+    let gap = next(&mut frames).await;
+    assert_eq!(gap.kind, PushKind::Gap);
+    assert!(gap.data.is_none());
+    // The gap sits exactly at the purge watermark, not at a guessed version.
+    assert_eq!(gap.gap_at, Some(cutoff));
+    // The stream then ends: Closed, or the sender closes — no event leaks.
+    let tail = tokio::time::timeout(WAIT, frames.recv())
+        .await
+        .expect("no hang");
+    assert!(
+        tail.as_ref().is_none_or(|p| p.kind == PushKind::Closed),
+        "expected Closed or a closed channel after the gap, got {tail:?}"
+    );
+
+    // A resume after the watermark never meets the purged versions.
+    let sources = vec![SourceBuilder::table("users").build()];
+    let (mut frames, gate) = parked_resume_from(
+        &db,
+        reader(),
+        sources,
+        gap.gap_at.expect("gap position") + 1,
+    )
+    .await;
+    gate.release(true);
+    assert_eq!(user_id(&next(&mut frames).await), "newer");
+
+    let sources = vec![SourceBuilder::table("users").build()];
+    let (mut frames, gate) = parked_resume(&db, Actor::System, sources).await;
+    gate.release(true);
+    assert_eq!(user_id(&next(&mut frames).await), "marked");
+}
+
+// The purged-history gap is a required frame: a sink that rejects it once is
+// retried until it lands, and the sequence advanced exactly once for the one
+// gap. The old `try_push` swallowed the rejection — the gap was lost, the
+// reader left with no signal and no end.
+#[tokio::test]
+async fn a_rejected_purge_gap_is_retried_and_the_stream_advances_and_closes() {
+    let db = bridge_database().await;
+    let id = write_user(&db, "marked").await;
+    let table = db
+        .get_db("app")
+        .expect("database")
+        .get_repo("main")
+        .expect("repo")
+        .get_table("users")
+        .await
+        .expect("table");
+    assert!(table
+        .delete(RecordId::try_from_bytes(&id).expect("record id"))
+        .await
+        .expect("delete"));
+    let mut b = Batch::new();
+    b.id(3);
+    b.purge_history(
+        "ph",
+        ddl::purge_history("users", PurgeScope::OlderThanAge { age_secs: 0 })
+            .hmac("dummy")
+            .build()
+            .expect("build PurgeHistory"),
+    );
+    db.execute_as(Actor::System, "app", &b.build())
+        .await
+        .expect("purge");
+
+    let (sender, mut frames) = mpsc::channel(32);
+    let sink = Arc::new(RejectFirstGap(
+        sender,
+        std::sync::atomic::AtomicBool::new(false),
+    ));
+    let sources = vec![SourceBuilder::table("users").build()];
+    let gate = parked_resume_sink(&db, reader(), sources, 1, sink).await;
+    gate.release(true);
+
+    // The rejected gap was retried and delivered, as the first frame, with
+    // the stream's first sequence number.
+    let gap = next(&mut frames).await;
+    assert_eq!(gap.kind, PushKind::Gap);
+    assert_eq!(gap.seq, 0);
+    // Then the stream ends with Closed at the next sequence number.
+    let closed = next(&mut frames).await;
+    assert_eq!(closed.kind, PushKind::Closed);
+    assert_eq!(closed.seq, gap.seq + 1);
 }
 
 // A dropped table has no record, and an absent one reads as open: without the
@@ -500,4 +678,44 @@ async fn a_dropped_table_leaves_the_other_repository_its_changes() {
 
     assert_eq!(user_id(&next(&mut frames).await), "kept");
     assert_ends_with(&mut frames, WireFaultCode::UnknownTable).await;
+}
+
+// A journal gap reported by the SECOND repo routes through that repo's own
+// delivery gate: the rejected gap is retried, carries seq 0, and the stream
+// ends with Closed at the next sequence number — no event leaks through the
+// known-dropped range.
+#[tokio::test]
+async fn second_repo_journal_gap_retries_then_closes() {
+    let db = bridge_database().await;
+    let config =
+        RepoConfig::new("side", BoxRepoFactory::in_memory()).add_table(TableConfig::new("items"));
+    db.add_repo_as("app", config, Actor::User(principal64([0xAB; 16])))
+        .await
+        .unwrap();
+    write_row(&db, "side", "items", "kept").await;
+    db.get_db("app")
+        .unwrap()
+        .get_repo("side")
+        .unwrap()
+        .core()
+        .record_pending_changefeed_gap(1);
+    let sources = vec![
+        SourceBuilder::table("users").build(),
+        SourceBuilder::table(TableRef::with_repo("side", "items")).build(),
+    ];
+    let (sender, mut frames) = mpsc::channel(32);
+    let sink = Arc::new(RejectFirstGap(
+        sender,
+        std::sync::atomic::AtomicBool::new(false),
+    ));
+    let gate = parked_resume_sink(&db, Actor::System, sources, 1, sink).await;
+    gate.release(true);
+    let gap = next(&mut frames).await;
+    assert_eq!(gap.kind, PushKind::Gap);
+    assert_eq!(gap.gap_at, Some(1));
+    assert_eq!(gap.seq, 0);
+    assert!(gap.data.is_none());
+    let closed = next(&mut frames).await;
+    assert_eq!(closed.kind, PushKind::Closed);
+    assert_eq!(closed.seq, 1);
 }

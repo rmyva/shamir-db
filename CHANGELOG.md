@@ -121,6 +121,72 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   worker keeps its permit until it exits. Waiting for a permit and waiting for
   compilation to finish each have an independent `max_compile_time` limit.
 
+### Temporal reads answer whole or refuse
+- A historical read keeps its chosen version from the moment it is resolved
+  until the read ends: the version is pinned, so a version removed by
+  retention in between cannot be mistaken for "the row did not exist yet" —
+  the indexed keyset seek included. Below the kept history it is refused,
+  never silently incomplete.
+- A table that keeps only the current version records its history floor in
+  blocks of 1024 versions, and writes nothing extra while the floor advances
+  inside one block. After a restart the persisted block ceiling is used
+  directly as the floor: it can stand above the exact removal point, so
+  until the version count catches up an explicit `AsOf` read of a point
+  inside the last partially-used block — even one the previous run
+  answered — may be refused. `Latest` reads are unaffected.
+
+### #2613, #2628
+- Fixed: the `history()` documentation claimed deleted rows appear with
+  their past versions. `history()` covers live rows only; a deleted row's
+  past versions are visible only through `AsOf` reads.
+- Fixed: `asOfTimestamp` resolves to the newest version stamped not after
+  the given time, so with a server clock set back (NTP correction) changes
+  written in between, with later timestamps, can appear in the answer.
+  Documented in the OQL guide; prefer `asOfVersion`.
+- Fixed: `PurgeHistory` reported `purged: N` even when the log transfer of
+  the purge had failed, so the operator believed erased data was done.
+  It now returns an error when the transfer fails, and the purged version
+  is remembered as a durable per-table watermark so an ordinary
+  subscriber with `from_version` receives a required `Gap` frame at that
+  watermark — retried like an event frame, ending in `Closed` once
+  accepted — instead of events for rows that were deleted and purged (debug-level
+  logs for subscribe and unsubscribe). The same watermark limits
+  reclamation: writes above it remain for a later purge.
+- Fixed: a cancelled purge or replay could leave stale history-floor or
+  subscription-cutoff values that overwrote newer ones. Purges now judge
+  supersession by same-row replacement timestamps.
+- Fixed: on a storage backend that applies a transaction operation by
+  operation, a reclaimed version could land while its history-floor update
+  did not. After a restart, reads inside the lost floor were answered
+  incompletely instead of refused; the durable order now holds there too.
+- Fixed: the purge watermark could sit in a write-back buffer and be lost
+  when the server was killed, letting a restarted server replay purged
+  rows' events to subscribers. It now reaches the backing store before any
+  version is removed.
+- Fixed: cancelling an in-flight reclamation could leave the reclaimed
+  row's stale copy visible in the overlay or its record cell behind, so a
+  later sweep could resurrect a deleted row on a current read. The whole
+  removal — storage batch, timestamp index, overlay and cell cleanup —
+  now runs as one owned task that survives cancellation, and a tombstone
+  is only reclaimed once no older undrained copy of its row remains.
+- Fixed: `PurgeHistory` judged a version's age by the newest timestamp
+  anywhere in its row's history, so a clock set back could reclaim a
+  version whose own replacement was newer than the cutoff. A version is
+  now removed only when its IMMEDIATE successor's timestamp proves the
+  cutoff, and a purge removes one unbroken run from the oldest version,
+  stopping at the first version that has to stay — while the history, the
+  cutoff and the protections are unchanged, repeating the same purge
+  cannot cut deeper through the gap an earlier purge left.
+- Fixed: a subscription `Gap` frame could be dropped when the client's
+  queue was momentarily full and did not advance the stream. Gaps are now
+  required frames: retried with backpressure and delivered once, in
+  sequence.
+
+- Fixed: a low-level dropped table could be recreated without a store ID
+  and attach to the old registration's retained history. When that legacy
+  history exists, recreation now gets a fresh store identity; the old
+  physical history remains retained but is not reattached.
+
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
   version fewer than asked for was kept. They count old versions only.

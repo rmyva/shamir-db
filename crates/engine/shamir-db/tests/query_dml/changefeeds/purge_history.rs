@@ -111,61 +111,14 @@ async fn update_record(shamir: &ShamirDb, db: &str, table: &str, name: &str, new
         .unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Test 1: OlderThanAge removes only versions older than the computed cutoff
-// ---------------------------------------------------------------------------
-
-/// `PurgeHistory` with `OlderThanAge { age_secs: 50 }` removes exactly one
-/// version (v1@ts=1_000) while keeping later versions (v2, v3 @ts=100_000).
-///
-/// Clock control: `set_test_now(N)` with N > 0 freezes the store clock at N ms
-/// (N == 0 restores the real clock, which is the sentinel). We use ts=1_000 for
-/// the old write and ts=100_000 for the new writes. The purge is executed with
-/// the clock frozen at 100_000, giving cutoff = 100_000 - 50_000 = 50_000.
-/// Only v1 @ts=1_000 < 50_000 is purged; v2 @ts=100_000 is kept.
-///
-/// Would fail if purge_below_ts did not remove v1, or if it also removed v2/v3.
-///
-/// NOTE: The MvccStore key for a record is the msgpack-serialised record-id
-/// (an opaque byte sequence), NOT the raw field string "alice". Therefore
-/// `history_of(b"alice")` would scan the wrong key prefix and return empty
-/// — the assertion on `purged` via the execute result is the load-bearing
-/// check here. The post-purge history scan is performed at the store level
-/// and would be vacuous; we rely solely on the execute response count.
-#[tokio::test]
-async fn purge_older_than_age_removes_old_versions() {
-    let shamir = setup_shamir().await;
-
-    // Enable keep-history retention BEFORE any writes so the auto-vacuum on
-    // each set_versioned call returns early (max_count == None && max_age_secs
-    // == None → nothing to reclaim).
-    let mvcc = get_mvcc(&shamir, "testdb", "main", "users").await;
-    mvcc.set_retention(shamir_tx::Retention::keep_history())
-        .unwrap();
-
-    // v1: freeze clock at 1_000 ms (> 0 so the frozen-clock path is used;
-    // 0 is the "use real clock" sentinel and must NOT be passed here).
-    mvcc.set_test_now(1_000);
-    insert_record(&shamir, "testdb", "users", "alice").await;
-
-    // v2, v3: advance frozen clock to 100_000 ms.
-    mvcc.set_test_now(100_000);
-    update_record(&shamir, "testdb", "users", "alice", 31).await; // v2
-    update_record(&shamir, "testdb", "users", "alice", 32).await; // v3
-
-    // Freeze clock at 100_000 ms for the execute call so OlderThanAge
-    // resolution is deterministic:
-    //   cutoff = clock (100_000) - age_secs*1000 (50_000) = 50_000 ms
-    // => v1 @ts=1_000 < 50_000  → eligible for purge
-    // => v2 @ts=100_000 >= 50_000 → kept
-    // => v3 (current, in main) → never touched by purge_below_ts
-    mvcc.set_test_now(100_000);
-
+/// Run one `PurgeHistory` op through the builder and return the reply's
+/// `purged` count. Reply row: `[purge_history, repo, purged]`.
+async fn run_purge(shamir: &ShamirDb, id: u64, scope: PurgeScope) -> u64 {
     let mut b = Batch::new();
-    b.id(3);
+    b.id(id);
     b.purge_history(
         "ph",
-        ddl::purge_history("users", PurgeScope::OlderThanAge { age_secs: 50 })
+        ddl::purge_history("users", scope)
             .hmac("dummy")
             .build()
             .expect("build PurgeHistory"),
@@ -174,20 +127,74 @@ async fn purge_older_than_age_removes_old_versions() {
         .execute("testdb", &b.try_build().expect("batch request encoding"))
         .await
         .unwrap();
-
-    // Result shape: { "purge_history": "users", "repo": "main", "purged": N }
     let rec = &resp.results[&OpSlot(0)].records[0];
     assert_eq!(crate::row_util::admin_get_str(rec, 0), Some("users"));
     assert_eq!(crate::row_util::admin_get_str(rec, 1), Some("main"));
-    let purged = crate::row_util::admin_get_u64(rec, 2).expect("purged is u64");
-    // At least 1 version (v1@ts=1_000) must have been purged.
-    // If purge_below_ts were broken (e.g., skipped all entries), purged == 0
-    // and the test fails.
-    assert!(
-        purged >= 1,
-        "expected at least 1 version purged (v1@ts=1_000 < cutoff 50_000), got {}",
-        purged
+    crate::row_util::admin_get_u64(rec, 2).expect("purged is u64")
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: OlderThanAge removes only versions older than the computed cutoff
+// ---------------------------------------------------------------------------
+
+/// `PurgeHistory` with `OlderThanAge { age_secs: 50 }` keeps the read
+/// boundary and applies a STRICT cutoff. v1@ts=1_000 was replaced at
+/// ts=100_000 by v2 (v3 shares that commit time). At now=100_000 the cutoff
+/// is 50_000 and v1, the newest version at or before cutoff-1, stays
+/// (purged = 0). At now=150_000 the cutoff is 100_000 — equality with the
+/// replacement — and still nothing goes: `before` queries cutoff-1, so v2
+/// is excluded. At now=150_001 the cutoff is 100_001 and exactly v1 goes
+/// (purged = 1). The moving cutoff also proves the ENGINE clock
+/// (set_test_now) drives the OlderThanAge resolution, not a wall clock.
+///
+/// Clock control: `set_test_now(N)` with N > 0 freezes the store clock at N ms
+/// (N == 0 restores the real clock, which is the sentinel).
+///
+/// NOTE: The MvccStore key for a record is the msgpack-serialised record-id
+/// (an opaque byte sequence), NOT the raw field string "alice". Therefore
+/// `history_of(b"alice")` would scan the wrong key prefix and return empty
+/// — the assertion on `purged` via the execute result is the load-bearing
+/// check here.
+#[tokio::test]
+async fn purge_older_than_age_removes_old_versions() {
+    let shamir = setup_shamir().await;
+
+    // Enable keep-history retention BEFORE any writes so the auto-vacuum on
+    // each write keeps every version.
+    let mvcc = get_mvcc(&shamir, "testdb", "main", "users").await;
+    mvcc.set_retention(shamir_tx::Retention::keep_history())
+        .unwrap();
+
+    // v1 at frozen ts=1_000 (> 0 so the frozen-clock path is used; 0 is the
+    // "use real clock" sentinel and must NOT be passed here).
+    mvcc.set_test_now(1_000);
+    insert_record(&shamir, "testdb", "users", "alice").await;
+
+    // v2, v3 share the replacement commit time ts=100_000.
+    mvcc.set_test_now(100_000);
+    update_record(&shamir, "testdb", "users", "alice", 31).await; // v2
+    update_record(&shamir, "testdb", "users", "alice", 32).await; // v3
+
+    // Original frozen clock: cutoff = 100_000 - 50_000 = 50_000. v1 is the
+    // newest version at or before cutoff-1 — the read boundary is kept.
+    mvcc.set_test_now(100_000);
+    let purged = run_purge(&shamir, 3, PurgeScope::OlderThanAge { age_secs: 50 }).await;
+    assert_eq!(purged, 0, "strict cutoff keeps the read boundary");
+
+    // Equality with the replacement (cutoff 100_000): `before` queries
+    // cutoff-1, so v2@100_000 is excluded — equality purges nothing.
+    mvcc.set_test_now(150_000);
+    let purged = run_purge(&shamir, 4, PurgeScope::OlderThanAge { age_secs: 50 }).await;
+    assert_eq!(
+        purged, 0,
+        "at the replacement timestamp equality purges nothing (strict cutoff)"
     );
+
+    // +1ms: cutoff 100_001, exactly v1 goes; v2 stays as the snapshot
+    // anchor, not as a time boundary.
+    mvcc.set_test_now(150_001);
+    let purged = run_purge(&shamir, 5, PurgeScope::OlderThanAge { age_secs: 50 }).await;
+    assert_eq!(purged, 1, "past the replacement exactly v1 goes");
 
     // Restore real clock.
     mvcc.set_test_now(0);
@@ -197,14 +204,16 @@ async fn purge_older_than_age_removes_old_versions() {
 // Test 2: OlderThan absolute timestamp removes the right versions
 // ---------------------------------------------------------------------------
 
-/// `PurgeHistory` with `OlderThan { timestamp: 50_000 }` removes only the
-/// version written at ts=1_000 (frozen clock) and keeps the one at ts=100_000.
+/// `PurgeHistory` with `OlderThan { timestamp: T }` applies a STRICT cutoff:
+/// at T=50_000 nothing goes (v1@ts=1_000 is the newest version at or before
+/// cutoff-1 — the kept read boundary); at T=100_000, equality with v1's
+/// replacement (v2@ts=100_000), still nothing goes — `before` queries
+/// cutoff-1, so v2 is excluded; at T=100_001 exactly v1 goes (v2 stays as
+/// the snapshot anchor, v3 is current).
 ///
 /// NOTE: `OlderThan` uses the supplied timestamp directly — the store clock is
 /// irrelevant. We still freeze the clock during writes so record_ts records the
-/// controlled values (1_000 and 100_000) rather than the real wall clock.
-///
-/// Would fail if the absolute-cutoff path in the execute arm is broken.
+/// controlled values (1_000, 100_000, 200_000) rather than the real wall clock.
 #[tokio::test]
 async fn purge_older_than_absolute_timestamp() {
     let shamir = setup_shamir().await;
@@ -239,34 +248,26 @@ async fn purge_older_than_absolute_timestamp() {
 
     // Absolute cutoff = 50_000 ms.
     // History contains v1 @ts=1_000 and v2 @ts=100_000 (v3 is in main).
-    // Anchor = v2 (largest version < min_alive) → v2 is kept.
-    // => v1 @ts=1_000 < 50_000 AND NOT anchor → purged
-    // => v2 @ts=100_000 >= 50_000 → kept regardless (also the anchor)
-    let mut b = Batch::new();
-    b.id(10);
-    b.purge_history(
-        "ph",
-        ddl::purge_history("users", PurgeScope::OlderThan { timestamp: 50_000 })
-            .hmac("dummy")
-            .build()
-            .expect("build PurgeHistory"),
+    // => v1 is the newest version at or before cutoff-1: the read anchor is
+    //    kept, so NOTHING is purged.
+    let purged = run_purge(&shamir, 10, PurgeScope::OlderThan { timestamp: 50_000 }).await;
+    assert_eq!(
+        purged, 0,
+        "v1 is the newest version at or before the cutoff and is kept"
     );
-    let resp = shamir
-        .execute("testdb", &b.try_build().expect("batch request encoding"))
-        .await
-        .unwrap();
 
-    let rec = &resp.results[&OpSlot(0)].records[0];
-    assert_eq!(crate::row_util::admin_get_str(rec, 0), Some("users"));
-    assert_eq!(crate::row_util::admin_get_str(rec, 1), Some("main"));
-    let purged = crate::row_util::admin_get_u64(rec, 2).expect("purged is u64");
-    // v1 @ts=1_000 must have been purged.
-    // If purge_below_ts's ts-predicate path were broken, purged == 0.
-    assert!(
-        purged >= 1,
-        "expected at least 1 version purged (v1@ts=1_000 < cutoff 50_000), got {}",
-        purged
+    // Equality with v1's replacement (v2@ts=100_000): `before` queries
+    // cutoff-1, so v2@100_000 is excluded — equality purges nothing.
+    let purged = run_purge(&shamir, 11, PurgeScope::OlderThan { timestamp: 100_000 }).await;
+    assert_eq!(
+        purged, 0,
+        "at the replacement timestamp equality purges nothing (strict cutoff)"
     );
+
+    // +1ms: cutoff 100_001, exactly v1 goes; v2 stays as the snapshot
+    // anchor, not as a time boundary.
+    let purged = run_purge(&shamir, 12, PurgeScope::OlderThan { timestamp: 100_001 }).await;
+    assert_eq!(purged, 1, "past the replacement exactly v1 goes");
 }
 
 // ---------------------------------------------------------------------------
