@@ -645,7 +645,12 @@ one) and compares the result with `"alice@foo.com"`.
 * **Filtered ANN** (`and(vectorSimilarity, predicate)`): automatic selection of
   pre/post/co-filter by static thresholds (see §7).
 * **The dimension is fixed.** `vector_dim` is set when the index is created and
-  does not change. All records must have a vector of the same dimension.
+  does not change. A row may bring a list of exactly `vector_dim` numbers, each
+  finite as `f32`; a row without the field, or with null, is stored and not
+  indexed. An insert, or an update of that field, with any other value is refused
+  with a validation error naming the index. Such rows stored by an earlier
+  version are left out of the index and counted in the log.
+  With `sq8`, data whose value range overflows `f32` arithmetic stays on `f32`.
 * **The vector index** survives a crash through snapshot v3 + delta log +
   rebuild fallback (§9). **A `ranked` FTS index reads all rows on every table
   open** (it counts documents and their lengths; a restart costs

@@ -283,7 +283,11 @@ impl HnswAdapter {
     }
 
     pub(crate) fn schedule_fit(&self) {
-        if self.quantization.is_none() || self.is_quantized() || self.live_count() < FIT_THRESHOLD {
+        if self.quantization.is_none()
+            || self.is_quantized()
+            || self.state.fit_refused.load(Ordering::Acquire)
+            || self.live_count() < FIT_THRESHOLD
+        {
             return;
         }
         if self

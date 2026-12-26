@@ -4,6 +4,7 @@
 //! turnstile (stage L3b) — promotion IS maintenance.
 
 use crate::adapter::{VectorAdapter, VectorError};
+use crate::admission::split_admissible;
 use crate::hnsw_adapter::HnswAdapter;
 use crate::snapshot::{self, SnapshotError, SnapshotManifest};
 use crate::vector_backend::backend::VectorBackend;
@@ -789,7 +790,9 @@ impl VectorBackend {
                 t.fail("overlapping mutation to the same RID inside one generation".into());
             }
         }
-        for &rid in deleted {
+        // A vector the graph would refuse must not hold the chunk forever.
+        let (vecs, refused) = split_admissible(vecs, lease.slot().adapter.dim());
+        for &rid in deleted.iter().chain(&refused) {
             if let Some(t) = &target {
                 // Ghost-race guard ordering + insert_sync: see `plan_update`.
                 if let Some(hnsw) = t.adapter.as_hnsw_adapter() {
@@ -803,10 +806,10 @@ impl VectorBackend {
                 t.mirror_delete(rid).await;
             }
         }
-        let res = lease.slot().adapter.apply_committed_vectors(vecs).await;
+        let res = lease.slot().adapter.apply_committed_vectors(&vecs).await;
         res.map_err(ve)?;
         if let Some(t) = &target {
-            t.mirror_committed(vecs).await;
+            t.mirror_committed(&vecs).await;
         }
         lease.finish();
         Ok(())

@@ -15,6 +15,7 @@ pub mod vector_backend;
 
 pub use quant::adapter;
 pub use quant::adapter::{SearchOpts, VectorAdapter};
+pub use quant::admission;
 pub use quant::brute_force;
 pub use quant::quant_meta;
 pub use quant::quantized_dist;

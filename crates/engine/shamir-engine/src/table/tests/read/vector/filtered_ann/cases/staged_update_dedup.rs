@@ -12,7 +12,7 @@ use super::prefilter_cofilter::{commit_cluster, path_label};
 /// ALREADY-COMMITTED row (same rid) must not produce a DUPLICATE entry in the
 /// pre-filter path's result: the row's OLD version is still in the committed
 /// HNSW graph (an embedding-value UPDATE does not stage a vector delete —
-/// `stage_vector_deletes_on_update` only stages one when the new record has
+/// `stage_vectors_on_update` only stages one when the new record has
 /// NO embedding at all), while the NEW version is in `tx.staged_vectors`. The
 /// merge must deduplicate by RecordId, with the staged (tx-visible) version
 /// winning — not double-count the rid.
