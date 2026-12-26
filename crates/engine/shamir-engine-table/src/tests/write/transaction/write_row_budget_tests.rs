@@ -47,23 +47,23 @@ impl ReadByteMeter for Viewed {
     }
 }
 
-/// Cancelled after `allowed` checks.
-struct CancelAfter {
-    allowed: u64,
-    checks: AtomicU64,
+/// Cancelled at the first check after at least one row was examined,
+/// so the write always stops between portions (0 < examined < ROWS).
+struct CancelAfterViewed<'a> {
+    viewed: &'a Viewed,
 }
 
-impl ReadVisibilityScope for CancelAfter {
+impl ReadVisibilityScope for CancelAfterViewed<'_> {
     fn read_visibility_budget(&self) -> Duration {
         Duration::from_secs(1)
     }
     fn check_running(&self) -> Result<(), DbError> {
-        if self.checks.fetch_add(1, Ordering::Relaxed) < self.allowed {
-            return Ok(());
+        if self.viewed.0.load(Ordering::Relaxed) > 0 {
+            return Err(DbError::Io(std::io::Error::other(
+                shamir_tx::RequestCancelled,
+            )));
         }
-        Err(DbError::Io(std::io::Error::other(
-            shamir_tx::RequestCancelled,
-        )))
+        Ok(())
     }
 }
 
@@ -166,6 +166,56 @@ async fn update_and_delete_over_the_limit_are_refused_early() {
     assert_eq!(tbl.count().await.unwrap(), ROWS as usize);
 }
 
+/// With no staged bytes left, an unconditional update and a whole-table
+/// delete are refused before anything is staged, and the table keeps all
+/// of its rows.
+#[tokio::test]
+async fn unconditional_update_and_delete_over_the_limit_stage_nothing() {
+    let tbl = table().await;
+    let interner = tbl.interner().get().await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+
+    let mut transaction = tx(0);
+    let op = update(interner, None);
+    let result = tbl
+        .execute_update_tx(&op, &ctx, &mut transaction, None, &Actor::System, 0)
+        .await;
+    assert!(
+        matches!(result, Err(DbError::TransactionTooLarge { .. })),
+        "{result:?}"
+    );
+    assert!(!transaction.write_set.contains_key(&tbl.table_token()));
+
+    let mut transaction = tx(0);
+    let op = write::delete("t")
+        .where_(every_row(interner)[0].clone())
+        .build()
+        .unwrap();
+    let result = tbl
+        .execute_delete_tx(&op, &ctx, &mut transaction, None, &Actor::System, 0)
+        .await;
+    assert!(
+        matches!(result, Err(DbError::TransactionTooLarge { .. })),
+        "{result:?}"
+    );
+    assert!(!transaction.write_set.contains_key(&tbl.table_token()));
+
+    let untouched = tbl
+        .select_rows_for_write(
+            Some(&Filter::Lt {
+                field: field_target(interner, "n"),
+                value: FilterValue::Int(0),
+            }),
+            &ctx,
+            &tx(usize::MAX),
+        )
+        .await
+        .unwrap();
+    assert!(untouched.is_empty());
+    assert_eq!(tbl.count().await.unwrap(), ROWS as usize);
+}
+
 #[tokio::test]
 async fn a_cancelled_request_stops_the_collecting() {
     let tbl = table().await;
@@ -174,10 +224,7 @@ async fn a_cancelled_request_stops_the_collecting() {
 
     for filter in every_row(interner) {
         let viewed = Viewed::default();
-        let scope = CancelAfter {
-            allowed: 1,
-            checks: AtomicU64::new(0),
-        };
+        let scope = CancelAfterViewed { viewed: &viewed };
         let ctx = FilterContext::new(interner, &refs)
             .with_row_byte_meter(Some(&viewed))
             .with_read_visibility_scope(&scope);
@@ -188,7 +235,11 @@ async fn a_cancelled_request_stops_the_collecting() {
             .await;
         assert!(matches!(result, Err(DbError::Io(_))), "{result:?}");
         assert!(!tx.write_set.contains_key(&tbl.table_token()));
-        assert!(viewed.0.load(Ordering::Relaxed) < ROWS as u64);
+        let examined = viewed.0.load(Ordering::Relaxed);
+        assert!(
+            examined > 0 && examined < ROWS as u64,
+            "examined {examined} of {ROWS} rows"
+        );
     }
 }
 
