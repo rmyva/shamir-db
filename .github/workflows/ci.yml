@@ -322,7 +322,7 @@ jobs:
       - name: Run fixture collector tests
         run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
       - name: Run client package provenance tests
-        run: python3 -I -m unittest discover -s packaging/clients -p test_client_packages.py
+        run: python3 -I -m unittest discover -s packaging/clients -p 'test_*.py'
       # FULL-tier layout check (same as the fast tier's; together the two
       # cover every PR and every master push).
       - name: layout check

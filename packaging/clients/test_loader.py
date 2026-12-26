@@ -19,7 +19,7 @@ class LoaderTests(unittest.TestCase):
 
     def test_only_node_builtins_and_local_files_are_required(self):
         names = re.findall(r"""require(?:\.resolve)?\(\s*['"]([^'"]+)['"]""", self.source)
-        self.assertTrue(names)
+        self.assertIn("./shamir-client.win32-x64-msvc.node", names)
         foreign = [n for n in names if n not in ("fs", "child_process") and not n.startswith("./")]
         self.assertEqual(foreign, [])
         self.assertNotRegex(self.source, r"""['"]shamir-client-""")
