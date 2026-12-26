@@ -436,6 +436,15 @@ entries). Do not keep in them anything that other functions must not see.
 * **Deleting a user (`admin.dropUser(client, username)`) is HMAC-gated**, like
   all destructive operations (floor 2).
 
+**Replicator and repository rights.** An account with the `replicator` flag and
+`r` on a repository receives the whole change stream of that repository: every
+table, whatever the mode of the table. Grant it only to a replica that may hold
+all of that data.
+
+**Dropping a user.** A user who still owns databases, repositories, tables,
+functions, function folders, groups or validators is not dropped. The refusal
+says how many of each kind; change their owner (`chown`) first.
+
 ## Where to go next
 
 | Stuck on… | Climb to |

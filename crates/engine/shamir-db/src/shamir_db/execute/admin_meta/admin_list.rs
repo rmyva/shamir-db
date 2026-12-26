@@ -111,6 +111,8 @@ impl ShamirAdminExecutor {
                 )))
             }
             ListOp::Indexes { table, repo } => {
+                // One answer for a closed table and for a missing one.
+                let unavailable = || err_code("unknown_table", "table is unavailable".to_string());
                 self.shamir
                     .authorize_access(
                         &self.actor,
@@ -118,15 +120,12 @@ impl ShamirAdminExecutor {
                         Action::List,
                     )
                     .await
-                    .map_err(err_access)?;
+                    .map_err(|_| unavailable())?;
                 let db = self
                     .shamir
                     .get_db(&self.db_name)
                     .ok_or_else(|| err(format!("Database '{}' not found", self.db_name)))?;
-                let tm = db
-                    .get_table(repo, table)
-                    .await
-                    .map_err(|e| err(e.to_string()))?;
+                let tm = db.get_table(repo, table).await.map_err(|_| unavailable())?;
                 // S5c-X F1 (Round 6): index-name resolution through the engine's
                 // read-only interner view — no &Interner escape.
                 let names = tm

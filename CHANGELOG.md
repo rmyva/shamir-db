@@ -137,6 +137,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: a word repeated in a query was read from the index once per repeat.
   A ranked search now holds one word's entries at a time.
 
+### Catalogue and access rules
+- Fixed: a disk repository whose store or journal directory was gone was created
+  empty at start and served as if it held no rows. It now stays closed, with the
+  reason in the log, and the others open. `doctor --apply --accept-loss` accepts
+  the loss. Repositories created earlier open as before.
+- Breaking: `List Indexes` answers `unknown_table` for a table closed to the
+  caller, as for a missing one (it answered `access_denied`).
+- Fixed: beginning a transaction told of a repository's quarantine to a caller
+  without rights on the repository.
+- Breaking: a user who owns objects is not dropped until they are handed over.
+
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
   or of an older format) came back empty after a restart, or with only the

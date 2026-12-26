@@ -99,6 +99,13 @@ impl ShamirDb {
             .map(|t| (t.name.clone(), t.enable_indexes, t.store_id))
             .collect::<Vec<_>>();
 
+        if let Some(missing) = self.lost_directory(db_name, &repo_name).await? {
+            return Err(DbError::Validation(format!(
+                "repository '{db_name}/{repo_name}' is closed: '{}' is missing",
+                missing.display()
+            )));
+        }
+
         // Opened privately, registered once its rows are durable.
         // A `Some` override is resolved against the server-default policy
         // HERE (not at next boot) so the running repo immediately runs the

@@ -446,7 +446,20 @@ impl ServerLauncher {
             let default_db = on_heap(|| super::helpers::ensure_default_database(&shamir))
                 .await
                 .map_err(|e| LaunchFailure::after_lock(e, &config.data_dir, &mut data_dir_lock))?;
-            if !default_db.has_repo("main") {
+            // A `main` closed for a lost directory is not created anew.
+            let main_lost = shamir
+                .lost_repositories()
+                .await
+                .map_err(|e| {
+                    LaunchFailure::after_lock(
+                        BootError::ShamirDbInit(format!("catalogue: {e}")),
+                        &config.data_dir,
+                        &mut data_dir_lock,
+                    )
+                })?
+                .iter()
+                .any(|(db, repo, _)| db == "default" && repo == "main");
+            if !default_db.has_repo("main") && !main_lost {
                 // A dropped `default.main` may have left a directory behind.
                 let path = on_heap(|| shamir.unused_repository_dir(&default_main_path))
                     .await

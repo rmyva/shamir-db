@@ -123,6 +123,7 @@ fn doctor_parses_the_manual_tokens() {
             repo,
             table,
             apply,
+            accept_loss: _,
             pretty,
             json,
         }) => {
