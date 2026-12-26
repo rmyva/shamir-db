@@ -5,6 +5,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use shamir_collections::{TFxMap, TFxSet};
 use shamir_storage::error::DbResult;
 use shamir_storage::types::{KvOp, RecordKey};
+#[cfg(test)]
+use std::future::Future;
 
 use super::super::super::{ts_key, MvccStore};
 use super::history_floor::floor_op;
@@ -116,7 +118,25 @@ impl MvccStore {
         let _count_down = if shared.is_empty() {
             None
         } else {
-            Some(self.shared_time_lock.lock().await)
+            #[cfg(test)]
+            {
+                // Test rendezvous: signal only when the poll came back
+                // PENDING — a queued worker, demonstrably behind another.
+                let mut lock = std::pin::pin!(self.shared_time_lock.lock());
+                let guard = std::future::poll_fn(|cx| match lock.as_mut().poll(cx) {
+                    std::task::Poll::Ready(guard) => std::task::Poll::Ready(guard),
+                    std::task::Poll::Pending => {
+                        self.shared_time_lock_contention.notify_one();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                Some(guard)
+            }
+            #[cfg(not(test))]
+            {
+                Some(self.shared_time_lock.lock().await)
+            }
         };
         // Rows of shared times that are still there: a second removal of the
         // same row must not count twice.

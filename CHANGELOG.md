@@ -68,7 +68,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   anywhere in its row's history, so a clock set back could reclaim a
   version whose own replacement was newer than the cutoff. A version is
   now removed only when its IMMEDIATE successor's timestamp proves the
-  cutoff; unknown or too-recent successors keep the version.
+  cutoff, and a purge removes one unbroken run from the oldest version,
+  stopping at the first version that has to stay — while the history, the
+  cutoff and the protections are unchanged, repeating the same purge
+  cannot cut deeper through the gap an earlier purge left.
 - Fixed: a subscription `Gap` frame could be dropped when the client's
   queue was momentarily full and did not advance the stream. Gaps are now
   required frames: retried with backpressure and delivered once, in

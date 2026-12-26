@@ -246,15 +246,24 @@ async fn cancelled_shared_countdown_keeps_last_row_serialized() {
             "the owned task keeps the shared-time lock while paused"
         );
 
-        // The second remover waits for the lock, before the release.
-        let mut second = pin!(mvcc.vacuum_superseded(row("b")));
-        assert!(
-            futures::poll!(second.as_mut()).is_pending(),
-            "serialized behind the cancelled sweep"
-        );
+        // The second remover waits for the lock, before the release: its
+        // owned worker polls the shared countdown lock and fires the
+        // contention rendezvous only when that poll came back PENDING —
+        // it is demonstrably queued behind the cancelled sweep. The
+        // timeout keeps a regression from hanging the suite.
+        let second = tokio::spawn({
+            let mvcc = Arc::clone(&mvcc);
+            async move { mvcc.vacuum_superseded(row("b")).await }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mvcc.shared_time_lock_contention.notified(),
+        )
+        .await
+        .expect("the second remover reached the contested countdown");
 
         backing.release();
-        second.await.unwrap();
+        second.await.unwrap().unwrap();
 
         assert!(!time_is_stored(&mvcc, shared).await, "the last row took it");
         assert!(mvcc.overlay.get(b"a", shared).is_none());

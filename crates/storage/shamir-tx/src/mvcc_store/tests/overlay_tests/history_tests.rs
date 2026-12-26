@@ -1,9 +1,11 @@
 use crate::mvcc_store::tests::gc::helpers::{
     archived_count, make_gate, make_mvcc, make_mvcc_with_gate,
 };
-use crate::mvcc_store::{ts_key, Retention};
+use crate::mvcc_store::{ts_key, MvccStore, Retention};
+use crate::repo_tx_gate::RepoTxGate;
 use bytes::Bytes;
 use shamir_storage::types::RecordKey;
+use std::sync::Arc;
 
 // ========================================================================
 // T4-history — history_of
@@ -411,7 +413,9 @@ async fn purge_below_ts_zero_cutoff_reclaims_nothing() {
 
 /// Shared fixture: one key written four times with the clock ROLLING BACK
 /// at the third write (ts: 1000, 2500, 2000, 3000 — versions 1..4), then
-/// `purge_below_ts(cutoff)`, returning the surviving versions.
+/// `purge_below_ts(cutoff)` run THREE times: once, again identically in
+/// the same instance, and once more after reopening the same history with
+/// a fresh store. Returns the surviving versions.
 async fn rolled_back_timeline_purged(cutoff: u64, drop_ts_of_v2: bool) -> Vec<u64> {
     let mvcc = make_mvcc();
     mvcc.set_retention(Retention::keep_history()).unwrap();
@@ -425,13 +429,25 @@ async fn rolled_back_timeline_purged(cutoff: u64, drop_ts_of_v2: bool) -> Vec<u6
         // Simulate a lost commit time: the successor's age is unknown.
         assert!(mvcc.history_store().remove(ts_key(2).into()).await.unwrap());
     }
+    // A purge removes a run from the oldest version and stops at the
+    // first version that has to stay: the count is the SAME on every
+    // identical invocation, and a repeat never removes more.
+    let expected = usize::from(cutoff > 2_500 && !drop_ts_of_v2) * 2;
     let purged = mvcc.purge_below_ts(cutoff).await.unwrap();
-    assert_eq!(
-        purged,
-        1 + usize::from(!drop_ts_of_v2 && cutoff > 2_500),
-        "v2 always goes; v1 joins only when the wider cutoff proves it"
-    );
-    mvcc.history_of(b"k")
+    assert_eq!(purged, expected, "first purge");
+    let purged = mvcc.purge_below_ts(cutoff).await.unwrap();
+    assert_eq!(purged, 0, "an identical repeat removes nothing more");
+
+    let history = mvcc.history_store().clone();
+    drop(mvcc);
+    // A gate seeded at the real watermark (4), not a fresh one: a fresh
+    // gate's watermark zero would protect every version vacuously.
+    let reopened = MvccStore::new(history, Arc::new(RepoTxGate::new(4, 1)));
+    let purged = reopened.purge_below_ts(cutoff).await.unwrap();
+    assert_eq!(purged, 0, "the same purge after a reopen removes nothing");
+
+    reopened
+        .history_of(b"k")
         .await
         .unwrap()
         .into_iter()
@@ -439,21 +455,24 @@ async fn rolled_back_timeline_purged(cutoff: u64, drop_ts_of_v2: bool) -> Vec<u6
         .collect()
 }
 
-/// Known successor times: with cutoff 2500 the rollback (v3@2000 < 2500)
-/// proves v2's age, and ONLY v2 goes — v1's successor (v2@2500) is not
-/// below the cutoff, so v1 stays. The old max-eligible-cut rule removed
-/// v1 too, skipping its not-old-enough successor.
+/// Known successor times with cutoff 2500: v1's successor (v2@2500) is
+/// NOT below the cutoff, so the run stops at v1 — NOTHING goes, not even
+/// v2 whose own successor (v3@2000) would prove it. The old
+/// next-surviving-version rule removed v2 and left a hole; a second
+/// identical purge then removed v1 through that hole. Now the answer is
+/// stable across repeats and reopens.
 #[tokio::test]
-async fn purge_removes_only_the_version_whose_successor_proves_the_cutoff() {
+async fn purge_stops_at_the_first_version_that_has_to_stay() {
     assert_eq!(
         rolled_back_timeline_purged(2_500, false).await,
-        vec![1, 3, 4],
-        "v2 goes (successor v3@2000 < cutoff); v1 stays (successor v2@2500)"
+        vec![1, 2, 3, 4],
+        "the run stops at v1; no hole is made"
     );
 }
 
 /// Control with a cutoff one above the rollback: v1 and v2 both have
-/// successors strictly below 2501, so exactly they go.
+/// successors strictly below 2501, so exactly the proven run goes and the
+/// same purge stays inert afterwards, including after a reopen.
 #[tokio::test]
 async fn purge_with_a_wider_cutoff_takes_both_proven_versions() {
     assert_eq!(
@@ -463,14 +482,46 @@ async fn purge_with_a_wider_cutoff_takes_both_proven_versions() {
     );
 }
 
-/// A MISSING successor time (v2's commit time lost) keeps its
-/// predecessor: v1 stays even though a later version of the key is old
-/// enough — a clock rolled back may not skip an unprovable successor.
+/// A proven prefix (v1@1000, proven by v2@2000) is removed; the run then
+/// stops at v2, whose successor v3@2500 is not strictly below the cutoff.
+/// No hole: v2 stays between the proven past and the staying present.
 #[tokio::test]
-async fn purge_keeps_a_version_when_its_successor_time_is_missing() {
+async fn purge_removes_a_proven_prefix_then_stops_at_a_too_recent_successor() {
+    let mvcc = make_mvcc();
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    for ts in [1_000u64, 2_000, 2_500, 3_000] {
+        mvcc.set_test_now(ts);
+        mvcc.set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        mvcc.purge_below_ts(2_500).await.unwrap(),
+        1,
+        "v1 goes (its successor v2@2000 proves it)"
+    );
+    assert_eq!(
+        mvcc.purge_below_ts(2_500).await.unwrap(),
+        0,
+        "the run stopped at v2 (v3@2500 is not below the cutoff)"
+    );
+    let versions: Vec<u64> = mvcc
+        .history_of(b"k")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.version)
+        .collect();
+    assert_eq!(versions, vec![2, 3, 4], "no hole after the proven prefix");
+}
+
+/// A MISSING successor time (v2's commit time lost) stops the run at v1:
+/// nothing goes, on any invocation, before or after a reopen.
+#[tokio::test]
+async fn purge_keeps_everything_when_its_successor_time_is_missing() {
     assert_eq!(
         rolled_back_timeline_purged(2_500, true).await,
-        vec![1, 3, 4],
-        "v1 is kept: v2's time is unknown; only v2 goes (v3@2000 proves it)"
+        vec![1, 2, 3, 4],
+        "v1 is kept: v2's time is unknown; the run stops and makes no hole"
     );
 }

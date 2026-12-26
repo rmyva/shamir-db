@@ -4,7 +4,6 @@ use crate::repo::{DurabilityPolicy, ReleasedTable, RepoConfig, RepoInstance, Rep
 use dashmap::DashMap;
 use shamir_funclib::scalar_resolver::UserScalarLayer;
 use shamir_storage::error::{DbError, DbResult};
-use shamir_storage::types::Repo;
 use shamir_types::types::common::THasher;
 use shamir_types::types::value::InnerValue;
 use std::collections::BTreeSet;
@@ -319,39 +318,6 @@ impl DbInstance {
             repo.write_domain().admit().await.map_err(|e| {
                 DbError::Internal(format!("repository write admission failed: {e}"))
             })?;
-        // An ID-less recreation must not attach to physical history left by
-        // a dropped registration. Preserve only the registered table's
-        // store ID — the caller's own options (e.g. `enable_indexes`)
-        // always win; the registered entry's other options are NOT
-        // inherited. Otherwise probe the mapped legacy history name
-        // without creating it, and allocate a fresh incarnation only when
-        // stale history is actually present. A truly new/cold registration
-        // stays ID-less and keeps legacy setup rules.
-        let config = if config.store_id.is_none() {
-            if let Some(existing) = repo.table_config(&config.name) {
-                if let Some(id) = existing.store_id {
-                    config.with_store_id(id)
-                } else {
-                    config
-                }
-            } else {
-                let history_name = crate::table::table_store_names(&config.name, None).history;
-                if repo
-                    .core()
-                    .repo()
-                    .store_get_existing(&history_name)
-                    .await?
-                    .is_some()
-                {
-                    config.with_new_store_id()
-                } else {
-                    config
-                }
-            }
-        } else {
-            config
-        };
-        config.validate_store_name()?;
         repo.add_table_admitted(config, &permit).await
     }
 

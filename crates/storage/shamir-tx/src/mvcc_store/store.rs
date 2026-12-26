@@ -128,6 +128,11 @@ pub struct MvccState {
     pub(crate) history_floor_lock: Arc<tokio::sync::Mutex<()>>,
     /// Whether the stored floor has been loaded.
     pub(crate) history_floor_loaded: AtomicBool,
+    /// Test-only rendezvous: fired when a remover's poll of the shared
+    /// countdown lock came back PENDING, proving it is queued behind
+    /// another worker.
+    #[cfg(test)]
+    pub(crate) shared_time_lock_contention: tokio::sync::Notify,
 }
 
 impl std::ops::Deref for MvccStore {
@@ -166,6 +171,8 @@ impl MvccStore {
                 purge_through_cache: tokio::sync::OnceCell::new(),
                 history_floor_lock: Arc::new(tokio::sync::Mutex::new(())),
                 history_floor_loaded: AtomicBool::new(false),
+                #[cfg(test)]
+                shared_time_lock_contention: tokio::sync::Notify::new(),
             }),
         }
     }

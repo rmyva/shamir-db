@@ -195,19 +195,26 @@ Wire shape: `crates/query/shamir-query-types/src/admin/types/db/retention.rs`:
      drained into `history` before the purge scans it, so the purge cannot
      miss the freshest versions. A failed drain refuses the purge with an
      error — the reply never reports success over an incomplete transfer.
-  2. **Reclaim superseded values.** An old value goes only when the
-     IMMEDIATE next version of the SAME row has a known commit timestamp
-     strictly before the cutoff and within the purge's version ceiling —
-     that successor alone proves the value was replaced. A successor
-     whose timestamp is missing, or not strictly before the cutoff (a
-     value replaced exactly at the cutoff, or a clock set back
-     interleaving earlier stamps) keeps the value even when a later
-     version of the row is old enough — age can never skip an unproven
-     successor. The live current rows always
-     stay, as do versions pinned by a live snapshot and the single anchor
-     kept so the oldest pinned read can still resolve. One exception: a
-     deleted row's lone tombstone is judged by its OWN deletion timestamp
-     and can itself be removed when it is old enough and nothing needs it.
+  2. **Reclaim superseded values, in one run per row.** A value goes
+     only when the IMMEDIATE next version of the SAME row has a known
+     commit timestamp strictly before the cutoff and within the purge's
+     version ceiling — that successor alone proves the value was
+     replaced. The purge removes a RUN of versions from the oldest one
+     and STOPS at the first version that has to stay: no gap is made, so
+     no evidence has to be kept between purges. While the history, the
+     cutoff and the protections (live snapshots, the anchor, current
+     rows) stay unchanged, repeating the same purge removes nothing more;
+     a changed cutoff, a new write, or a lifted protection can justify a
+     new run. A successor whose timestamp is missing, or
+     not strictly before the cutoff (a value replaced exactly at the
+     cutoff, or a clock set back interleaving earlier stamps) keeps the
+     value and ends the run, even when a later version of the row is old
+     enough — age can never skip an unproven successor. The live current
+     rows always stay, as do versions pinned by a live snapshot and the
+     single anchor kept so the oldest pinned read can still resolve. One
+     exception: a deleted row's lone tombstone is judged by its OWN
+     deletion timestamp and can itself be removed when it is old enough
+     and nothing needs it.
      Rows sharing a commit carry the same commit time; that time is removed
      only with the last version using it.
   3. **Overlay prune.** A reclaimed version also leaves the in-memory
@@ -261,8 +268,9 @@ Compose the primitives:
    the live current version stays, a value replaced exactly at the cutoff
    stays, a value whose IMMEDIATE next same-row version has no timestamp
    or one not strictly before the cutoff stays (even when a still later
-   version is old enough — a clock reversal cannot skip a successor), and
-   versions pinned by a live snapshot or an
+   version is old enough — a clock reversal cannot skip a successor), the
+   purge stops at that first staying version instead of leaving a gap,
+   and versions pinned by a live snapshot or an
    online backup stay. A reply of
    `purged: 0` is therefore NOT proof of erasure; check the residuals of
    steps 4–7 instead.

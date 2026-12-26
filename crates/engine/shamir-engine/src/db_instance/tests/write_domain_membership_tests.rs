@@ -12,7 +12,7 @@ use bytes::Bytes;
 use futures::Stream;
 use shamir_storage::error::DbResult;
 use shamir_storage::storage_in_memory::InMemoryRepo;
-use shamir_storage::types::{KvOp, RecordKey, Store};
+use shamir_storage::types::{KvOp, RecordKey, Repo, Store};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use shamir_wal::{WalDurability, WalEntryV2, WalOpV2};
@@ -68,8 +68,40 @@ impl Store for PausingTransactStore {
     }
 }
 
+/// Which admitted registration API recreates the table.
+#[derive(Clone, Copy)]
+enum Recreation {
+    /// `DbInstance::create_table`.
+    Checked,
+    /// `RepoInstance::add_table_admitted` under a hand-held permit.
+    Admitted,
+    /// `RepoInstance::add_table_prepared_admitted`.
+    PreparedAdmitted,
+}
+
+/// The paused-publication regression, for EVERY recreation API: the old
+/// registration is ID-less and its detached metadata worker still holds a
+/// paused marker-5 publication. Recreation must hand the fresh incarnation
+/// a NEW store identity, whose own marker is independent; the old worker
+/// still publishes 5 into the retained legacy history after the caller was
+/// cancelled. Red on any path that reattaches the legacy history.
 #[tokio::test(flavor = "current_thread")]
-async fn recreated_idless_table_does_not_reuse_history_with_a_live_old_worker() {
+async fn recreated_idless_table_does_not_reuse_history_with_a_live_old_worker_checked() {
+    recreated_table_ignores_stale_history_with_a_live_old_worker(Recreation::Checked).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn recreated_idless_table_does_not_reuse_history_with_a_live_old_worker_admitted() {
+    recreated_table_ignores_stale_history_with_a_live_old_worker(Recreation::Admitted).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn recreated_idless_table_does_not_reuse_history_with_a_live_old_worker_prepared() {
+    recreated_table_ignores_stale_history_with_a_live_old_worker(Recreation::PreparedAdmitted)
+        .await;
+}
+
+async fn recreated_table_ignores_stale_history_with_a_live_old_worker(way: Recreation) {
     let db = db_with_repo().await;
     db.create_table("r", "t").await.unwrap();
     let old_table = db.get_table("r", "t").await.unwrap();
@@ -103,12 +135,34 @@ async fn recreated_idless_table_does_not_reuse_history_with_a_live_old_worker() 
 
     let old_names = repo.mapped_table_store_names("t").unwrap();
     assert!(db.drop_table("r", "t").await.unwrap());
-    db.create_table("r", "t").await.unwrap();
+
+    match way {
+        Recreation::Checked => db.create_table("r", "t").await.unwrap(),
+        Recreation::Admitted => {
+            let permit = repo.write_domain().admit().await.unwrap();
+            repo.add_table_admitted(TableConfig::new("t"), &permit)
+                .await
+                .unwrap();
+            drop(permit);
+        }
+        Recreation::PreparedAdmitted => {
+            let permit = repo.write_domain().admit().await.unwrap();
+            repo.add_table_prepared_admitted(TableConfig::new("t"), &permit, |table| async move {
+                let _ = table;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            drop(permit);
+        }
+    }
+
     let new_names = repo.mapped_table_store_names("t").unwrap();
     assert_ne!(
         old_names.2, new_names.2,
         "the stale history gets a fresh ID"
     );
+    // The admission permit is gone before any normal lookup.
     let new_table = db.get_table("r", "t").await.unwrap();
     let new_mvcc = new_table.mvcc_store().unwrap();
     assert_eq!(new_mvcc.purge_through().await.unwrap(), 0);
@@ -142,6 +196,34 @@ async fn recreated_idless_table_does_not_reuse_history_with_a_live_old_worker() 
     let retained_names = repo.mapped_table_store_names("t").unwrap();
     db.create_table("r", "t").await.unwrap();
     assert_eq!(repo.mapped_table_store_names("t").unwrap(), retained_names);
+}
+
+/// Control — the closest existing catalog-load path: a STARTUP constructor
+/// over a backing whose legacy history already carries a purge marker
+/// reads it as-is, with no identity rewrite and no re-registered ID.
+#[tokio::test(flavor = "current_thread")]
+async fn startup_catalogued_load_reads_retained_history_without_identity_rewrite() {
+    let backing = Arc::new(InMemoryRepo::new());
+    let history = backing.store_get("__history__t").await.unwrap();
+    history
+        .transact(vec![KvOp::Set(
+            Bytes::from_static(&[0x00, b'P']).into(),
+            Bytes::copy_from_slice(&7u64.to_le_bytes()),
+        )])
+        .await
+        .unwrap();
+    let repo = RepoInstance::new(
+        "legacy".into(),
+        BoxRepo::InMemory(backing),
+        vec![TableConfig::new("t")],
+    );
+    let table = repo.get_table("t").await.unwrap();
+    let mvcc = table.mvcc_store().unwrap();
+    assert_eq!(mvcc.purge_through().await.unwrap(), 7, "retained history");
+    assert!(
+        repo.table_config("t").unwrap().store_id.is_none(),
+        "a legacy catalogued load keeps its identity"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

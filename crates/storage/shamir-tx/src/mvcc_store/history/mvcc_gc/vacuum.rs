@@ -632,7 +632,7 @@ impl MvccStore {
         // here: a version's age is proven by its IMMEDIATE successor in
         // the second scan, never by a global ts-index that a missing
         // entry or a clock set back would misread.
-        let mut anchors: TFxMap<Vec<u8>, (u64, bool, Option<Doomed>)> = TFxMap::default();
+        let mut anchors: TFxMap<Vec<u8>, (u64, bool, bool, Option<Doomed>)> = TFxMap::default();
         let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {
@@ -643,25 +643,26 @@ impl MvccStore {
                 let floor_v = if version < min_alive { version } else { 0 };
                 anchors
                     .entry(orig.to_vec())
-                    .and_modify(|(anchor, others, _)| {
+                    .and_modify(|(anchor, others, _, _)| {
                         *anchor = (*anchor).max(floor_v);
                         *others = true;
                     })
-                    .or_insert((floor_v, false, None));
+                    .or_insert((floor_v, false, false, None));
             }
         }
 
         // Phase 2: ascending over the physical version keys (big-endian
         // versions), so the versions of a key arrive in version order,
-        // each batch's commit times in one bounded `get_many`. A version
-        // goes only when the time of its IMMEDIATE successor is known and
-        // strictly below the cutoff: the pending candidate of a key is
-        // discharged against the next version of that key, which must
-        // prove the cutoff — even a protected version (current, anchor,
-        // at or above the floor) proves its predecessor without being
-        // removed itself. A lone tombstone keeps its own eligibility
-        // rules. The last version of a key has no successor and is never
-        // flushed at the end of the scan.
+        // each batch's commit times in one bounded `get_many`. A purge
+        // removes, per row, only a RUN of versions from the oldest one: a
+        // version goes when the time of its IMMEDIATE successor is known
+        // and strictly below the cutoff, and the run STOPS at the first
+        // version that has to stay — no gap is made, so no replacement
+        // evidence has to be kept across purges. Even a protected version
+        // (current, anchor, at or above the floor) proves its predecessor
+        // without being removed itself. A lone tombstone keeps its own
+        // eligibility rules. The last version of a key has no successor
+        // and is never flushed at the end of the scan.
         let mut deleted = 0usize;
         let mut doomed: Vec<Doomed> = Vec::with_capacity(MAINT_SCAN_BATCH);
         let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
@@ -681,12 +682,18 @@ impl MvccStore {
                 versions.iter().map(|(_, v, _)| ts_key(*v).into()).collect();
             let times = self.history.get_many(ts_keys).await?;
             for ((orig, version, empty), time) in versions.into_iter().zip(times) {
-                let Some((anchor, others, pending)) = anchors.get_mut(orig) else {
+                let Some((anchor, others, stopped, pending)) = anchors.get_mut(orig) else {
                     continue;
                 };
+                // The run for this row already stopped at a version that
+                // has to stay: nothing later may go, or a gap would open.
+                if *stopped {
+                    continue;
+                }
                 // Discharge the pending candidate against THIS version:
                 // only a known successor time strictly below the cutoff
-                // proves the candidate's age.
+                // proves the candidate's age. An unproven successor stops
+                // the run and keeps the candidate.
                 if let Some(mut earlier) = pending.take() {
                     if time
                         .as_deref()
@@ -695,6 +702,8 @@ impl MvccStore {
                     {
                         earlier.replaced_by = version;
                         doomed.push(earlier);
+                    } else {
+                        *stopped = true;
                     }
                 }
                 // A deleted row of which only the tombstone is left.
@@ -725,7 +734,8 @@ impl MvccStore {
                         replaced_by: 0,
                         forget: true,
                     });
-                } else if version < min_alive
+                } else if !*stopped
+                    && version < min_alive
                     && version != *anchor
                     && version != self.current_version(orig)
                 {
@@ -737,6 +747,11 @@ impl MvccStore {
                         replaced_by: 0,
                         forget: false,
                     });
+                } else if !dead {
+                    // A protected version has to stay: it authorized its
+                    // pending predecessor above, and it ends the run —
+                    // nothing after it may go without making a hole.
+                    *stopped = true;
                 }
                 if doomed.len() >= MAINT_SCAN_BATCH {
                     deleted += self.remove_versions(std::mem::take(&mut doomed)).await?;
