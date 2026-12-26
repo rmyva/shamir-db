@@ -22,6 +22,7 @@ the familiar ones.
 A user is created with `client.createScramUser`:
 
 <!-- ts-declare serverPin: Uint8Array -->
+<!-- ts-declare serverCa: string -->
 <!-- ts-declare ownerId: bigint -->
 <!-- ts-declare bobPrincipalId: bigint -->
 ```ts
