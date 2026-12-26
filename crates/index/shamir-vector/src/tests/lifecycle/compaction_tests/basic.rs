@@ -2,13 +2,23 @@
 
 use crate::adapter::VectorAdapter;
 use crate::hnsw_adapter::{HnswAdapter, HnswConfig};
-use crate::vector_backend::AdapterSlot;
+use crate::snapshot;
+use crate::vector_backend::{AdapterSlot, VectorBackend};
 use shamir_collections::TFxSet;
-use shamir_index_core::kind::{VectorMetric, VectorQuantization};
+use shamir_index_core::backend::IndexBackend;
+use shamir_index_core::descriptor::IndexDescriptor;
+use shamir_index_core::kind::{
+    IndexKind, VectorBackendRef, VectorConfig, VectorMetric, VectorQuantization,
+};
+use shamir_storage::storage_in_memory::InMemoryStore;
+use shamir_storage::types::Store;
+use shamir_types::core::interner::{Interner, TouchInd};
 use shamir_types::types::common::THasher;
 use shamir_types::types::record_id::RecordId;
+use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub(in crate::tests) fn rid(n: u16) -> RecordId {
     let bytes = (n as u128).to_be_bytes();
@@ -712,4 +722,94 @@ async fn stress_concurrent_mutations_during_quantized_compaction() {
             r
         );
     }
+}
+
+/// #2636 regression — the `IndexBackend::trigger_snapshot_check` trait call
+/// (the production engine commit path) must run compaction FIRST, and the
+/// compaction threshold must fire on a SMALL graph: nine tombstones out of
+/// twelve nodes is above `min_live = 8` in deleted count, while the live
+/// count (3) is far below the old `live_count() < min_live` veto. On the old
+/// code the trigger was a no-op here: no compaction ran (tombstones stayed
+/// in the graph) and no snapshot manifest was ever written. Now the compaction
+/// reserves `snapshot_in_flight` before its spawn and its nested
+/// post-compaction snapshot awaits inline under that reservation, so the
+/// manifest exists and the tombstones are gone once the trigger returns its
+/// single spawned task.
+#[tokio::test]
+async fn trait_snapshot_trigger_runs_compaction_on_small_churned_graph() {
+    const ID: u32 = 44;
+    const HANG: Duration = Duration::from_secs(10);
+    let interner = Interner::new();
+    let intern = |s: &str| match interner.touch_ind(s).unwrap() {
+        TouchInd::Exists(k) | TouchInd::New(k) => k.id(),
+    };
+    let info_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let desc = IndexDescriptor::new(
+        ID,
+        format!("vec_idx_{ID}"),
+        intern(&format!("vec_idx_{ID}")),
+        SmallVec::new(),
+        IndexKind::Vector(Box::new(VectorConfig {
+            dim: 3,
+            metric: VectorMetric::L2,
+            backend: VectorBackendRef::InProcessHnsw {
+                ef_construct: 200,
+                m: 16,
+            },
+            quantization: None,
+        })),
+    );
+    let adapter: Arc<dyn VectorAdapter> = Arc::new(HnswAdapter::new(
+        3,
+        VectorMetric::L2,
+        HnswConfig {
+            max_elements: 64,
+            ..Default::default()
+        },
+    ));
+    let backend = VectorBackend::new(desc, vec![intern("embedding")], adapter, None);
+    backend.set_compaction_thresholds_for_test(0.5, 8);
+
+    // Churn: 12 inserts, then 9 deletes — deleted 9 > min_live 8, live 3 < 8.
+    for k in 0..12u16 {
+        let a = backend.adapter_arc();
+        a.upsert(rid(k), &random_vec(3, k as u64)).await.unwrap();
+    }
+    for k in 0..9u16 {
+        let a = backend.adapter_arc();
+        a.delete(rid(k)).await.unwrap();
+    }
+    let hnsw = backend.adapter_arc().as_hnsw_adapter().unwrap();
+    assert_eq!(hnsw.deleted_count(), 9);
+    assert_eq!(hnsw.live_count(), 3);
+
+    // The production engine commit call — ONE trait method, both triggers.
+    backend.trigger_snapshot_check(&info_store);
+
+    // HANG DETECTOR ONLY: wait for the spawned compaction (which now holds
+    // the `snapshot_in_flight` reservation and runs its post-compaction
+    // snapshot inline) to finish.
+    let idle = tokio::time::timeout(HANG, async {
+        while backend.compaction_in_flight_for_test() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(idle.is_ok(), "compaction task hung");
+    assert!(
+        !backend.snapshot_in_flight_for_test(),
+        "common reservation must be cleared after compaction"
+    );
+
+    // The nested post-compaction snapshot landed: a manifest exists.
+    let keyspace = format!("__vec_snap__{ID}");
+    snapshot::read_manifest(&info_store, &keyspace)
+        .await
+        .expect("post-compaction snapshot manifest missing");
+
+    // The live adapter is the compacted target: tombstones are gone, all
+    // live vectors survived.
+    let hnsw = backend.adapter_arc().as_hnsw_adapter().unwrap();
+    assert_eq!(hnsw.deleted_count(), 0, "tombstones must be compacted away");
+    assert_eq!(hnsw.live_count(), 3, "live vectors must survive compaction");
 }

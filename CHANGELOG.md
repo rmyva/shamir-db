@@ -149,6 +149,14 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: every update of a row indexed its unchanged vector again.
 - Fixed: with `sq8`, a very large coordinate could make searches return
   arbitrary rows. Such an index now stays on `f32`.
+- Fixed: a small vector index that accumulated more tombstoned (deleted) rows
+  than the compaction minimum never compacted — the old live-count condition
+  vetoed compaction no matter how much deletion churn had piled up, so deleted
+  rows stayed in the graph and in memory indefinitely. Compaction now fires
+  once the accumulated tombstones exceed the minimum, and the commit-path
+  trigger runs compaction and the background snapshot together without one
+  starving the other: the post-compaction snapshot is guaranteed to be written
+  instead of being silently lost to a racing trigger.
 
 ### `update` and `delete` by condition are bounded
 - Fixed: one `update` or `delete` over a large table loaded every matching row
