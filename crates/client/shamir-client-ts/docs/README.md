@@ -39,7 +39,7 @@ const client = await connect({
   port: 13760,
   username: 'admin',
   password: 'correct horse battery staple',
-  tls: { rejectUnauthorized: false }, // self-signed certs
+  tls: { rejectUnauthorized: false }, // loopback only; elsewhere pass `ca` (see Trust model)
   origin: 'https://127.0.0.1',
   acceptNewHost: true, // trust on first use; better: trustedPin (see Server identity)
 });
@@ -75,9 +75,9 @@ await client.close();
 
 ### Native transports (Node only): TCP+TLS and native WebSocket
 
-`connect()`, `connectWithKey()` and `reconnect()` accept `transport?: 'ws-browser' | 'webtransport' | 'tcp' | 'ws-native' | 'tcp-plain'` (for `'webtransport'` see [WebTransport](#webtransport-quic)). The default stays `'ws-browser'` (the browser-profile WebSocket). `'tcp'` connects to a listener `kind: tcp, profile: tls_exporter`; `'ws-native'` connects to `wss://host:port/shamir/v1` (listener `kind: ws, profile: tls_exporter, path: /shamir/v1`, subprotocol `shamir-v1`, no Origin header). `'tcp-plain'` connects to a listener `kind: tcp, profile: plain` — plain TCP with no TLS, loopback only. A non-loopback host is refused client-side, before any socket is opened (same rule as the Rust `connect_plain`); `tls` options throw with this transport. The channel binding is `{ TCP, 0x00 }` with the zero exporter. For `'tcp'` and `'ws-native'` the channel binding is the real TLS exporter (label `EXPORTER-ShamirDB-AUTH-v1`). `changePassword` works over these sessions. `tls.ca` (PEM of the CA certificate to trust) is valid only for `'tcp'` and `'ws-native'`; `tls.rejectUnauthorized` defaults to `true`. Not supported in the browser entry.
+`connect()`, `connectWithKey()` and `reconnect()` accept `transport?: 'ws-browser' | 'webtransport' | 'tcp' | 'ws-native' | 'tcp-plain'` (for `'webtransport'` see [WebTransport](#webtransport-quic)). The default stays `'ws-browser'` (the browser-profile WebSocket). `'tcp'` connects to a listener `kind: tcp, profile: tls_exporter`; `'ws-native'` connects to `wss://host:port/shamir/v1` (listener `kind: ws, profile: tls_exporter, path: /shamir/v1`, subprotocol `shamir-v1`, no Origin header). `'tcp-plain'` connects to a listener `kind: tcp, profile: plain` — plain TCP with no TLS, loopback only. A non-loopback host is refused client-side, before any socket is opened (same rule as the Rust `connect_plain`); `tls` options throw with this transport. The channel binding is `{ TCP, 0x00 }` with the zero exporter. For `'tcp'` and `'ws-native'` the channel binding is the real TLS exporter (label `EXPORTER-ShamirDB-AUTH-v1`). `changePassword` works over these sessions. `tls.ca` (PEM of the CA certificate to trust) is valid for `'tcp'`, `'ws-native'` and, in Node, `'ws-browser'`; `tls.rejectUnauthorized` defaults to `true`. The native transports are not supported in the browser entry, and `tls.ca` is refused there.
 
-Trust model: TLS certificate verification (`rejectUnauthorized: true` plus `ca`) plus the server's Ed25519 identity. Every session handshake verifies `identity_sig`; pass `trustedPin` — the pin of a previous connection — to pin the server (recommended hardening); a mismatch throws `ServerIdentityChangedError` before any data flows. No unknown server is trusted by default: without `trustedPin`, `connect` / `connectLocal` throw `UnknownServerError` before any password-derived byte is sent. Its `presentedPin` is the pin the server presented: show it to the user, then retry with `trustedPin: error.presentedPin`, or pass `acceptNewHost: true` for trust-on-first-use. Key login and reconnect require the pin and have no trust-on-first-use. `reconnect` verifies the server's challenge signature, the pin/expected identity key, expiry, audience, binding mode and echoes before the holder proof is signed — see [Reconnect](#reconnect). See the [client matrix](../../../../docs/guide-docs/guide/client-matrix.md). Over `'tcp-plain'` and IPC (binding mode `0x00`) the channel binding enters the auth_message and activation transcript as the zero exporter; TLS-exporter transports (`'tcp'`, `'ws-native'`) bind the real exporter.
+Trust model: TLS certificate verification (`rejectUnauthorized: true` plus `ca`) plus the server's Ed25519 identity. The `'ws-browser'` profile is not bound to the TLS channel, so there the pin does not replace the certificate check: in Node, `rejectUnauthorized: false` on it is refused unless the host is loopback. Every session handshake verifies `identity_sig`; pass `trustedPin` — the pin of a previous connection — to pin the server (recommended hardening); a mismatch throws `ServerIdentityChangedError` before any data flows. No unknown server is trusted by default: without `trustedPin`, `connect` / `connectLocal` throw `UnknownServerError` before any password-derived byte is sent. Its `presentedPin` is the pin the server presented: show it to the user, then retry with `trustedPin: error.presentedPin`, or pass `acceptNewHost: true` for trust-on-first-use. Key login and reconnect require the pin and have no trust-on-first-use. `reconnect` verifies the server's challenge signature, the pin/expected identity key, expiry, audience, binding mode and echoes before the holder proof is signed — see [Reconnect](#reconnect). See the [client matrix](../../../../docs/guide-docs/guide/client-matrix.md). Over `'tcp-plain'` and IPC (binding mode `0x00`) the channel binding enters the auth_message and activation transcript as the zero exporter; TLS-exporter transports (`'tcp'`, `'ws-native'`) bind the real exporter.
 
 ```ts
 import { connect, reconnect } from '@shamir/client';
@@ -1253,7 +1253,7 @@ const bobClient = await connect({
   port: 13760,
   username: 'bob',
   password: 'password',
-  tls: { rejectUnauthorized: false },
+  tls: { rejectUnauthorized: false }, // loopback only
   trustedPin: client.trustedPin(), // the same server
 });
 await bobClient.close();

@@ -16,6 +16,19 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### TypeScript client: certificate check and WebSocket limits
+- Breaking (Node): on the default transport `ws-browser`,
+  `tls: { rejectUnauthorized: false }` is now refused unless the host is
+  loopback. That profile is not bound to the TLS channel, so with the check off
+  the server pin alone did not protect the session. Pass the CA certificate in
+  `tls.ca` (now accepted on `ws-browser` in Node), or use `transport: 'tcp'` or
+  `'ws-native'`.
+- A WebSocket peer could make the client hold far more memory than the 16 MiB
+  frame limit allows. Now a larger frame and too many unread frames (little
+  before login) end the connection, a framing error closes the socket, and Node
+  no longer offers compression. In a browser a message is checked only after the
+  browser has received it whole.
+
 ### QUIC
 - New: a `kind: quic` listener (UDP) serves the same login, messages and limits
   as TCP+TLS over one QUIC stream. `profile: tls_exporter` is for native

@@ -1112,7 +1112,9 @@ read cache.
 - The browser profile (`tls_no_export`) cannot bind a session to TLS: browsers
   offer no TLS exporter. The server identity is still verified against the pin;
   use a CA-verified certificate
-  (`docs/guide-docs/client-server-protocol-spec/CLIENT_BROWSER.md` §4).
+  (`docs/guide-docs/client-server-protocol-spec/CLIENT_BROWSER.md` §4). The
+  TypeScript client in Node refuses `rejectUnauthorized: false` on this profile
+  for a non-loopback host.
 - No at-rest encryption (`security/data-protection.md`); the audit log covers
   authentication events and a few administrative operations (such as
   `ALTER REPO`); most DDL and access changes are not in it.

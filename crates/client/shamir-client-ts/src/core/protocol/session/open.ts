@@ -134,10 +134,11 @@ export function requireServerPin(trustedPin: Uint8Array | undefined, call: strin
 }
 
 /**
- * The server is verified: lift the IPC reader's pre-login 4 KiB frame limit
- * (TRANSPORT_UNIX.md §2) before the grant; other sockets have no such limit.
+ * The server is verified: lift the framer's pre-login queue limit and the IPC
+ * reader's 4 KiB frame limit (TRANSPORT_UNIX.md §2) before the grant.
  */
-export function raiseFrameLimit(socket: Socket): void {
+export function raiseFrameLimit(framer: WsFramer, socket: Socket): void {
+  framer.markAuthenticated();
   (socket as unknown as { markAuthenticated?: () => void }).markAuthenticated?.();
 }
 
@@ -290,7 +291,7 @@ export async function openSession(
       },
     });
     // The grant carries the dictionaries.
-    raiseFrameLimit(link.socket);
+    raiseFrameLimit(framer, link.socket);
 
     // --- mandatory activation exchange (before the request loop) ---
     const challengeFrame = decodeActivationChallengeFrame(await framer.recvLoginReply('after the proof'));
@@ -460,14 +461,14 @@ export function endpointFromOptions(opts: EndpointOptions): SessionEndpoint {
     };
   }
   if (transport === undefined || transport === 'ws-browser') {
-    if (opts.tls?.ca !== undefined) {
-      throw new Error("tls.ca is only supported with transport 'tcp' or 'ws-native'");
-    }
     return {
       kind: 'ws-browser',
       url: `wss://${hostForUrl(opts.host)}:${opts.port}/shamir/v1/browser`,
       origin: opts.origin ?? pageOrigin() ?? `https://${hostForUrl(opts.host)}`,
-      tls: { rejectUnauthorized: opts.tls?.rejectUnauthorized ?? true },
+      tls: {
+        rejectUnauthorized: opts.tls?.rejectUnauthorized ?? true,
+        ...(opts.tls?.ca === undefined ? {} : { ca: opts.tls.ca }),
+      },
     };
   }
   if (transport === 'tcp-plain') {
@@ -510,6 +511,7 @@ export async function dialEndpoint(
         platform.openSocket(endpoint.url, {
           rejectUnauthorized: endpoint.tls?.rejectUnauthorized ?? true,
           origin: endpoint.origin,
+          ...(endpoint.tls?.ca === undefined ? {} : { ca: endpoint.tls.ca }),
         }),
         connectTimeoutMs,
       );
@@ -760,7 +762,7 @@ export async function openReconnectSession(
     }
 
     // The server is verified; the grant carries the dictionaries.
-    raiseFrameLimit(link.socket);
+    raiseFrameLimit(framer, link.socket);
     // Only now sign.
     const { proof } = await createReconnectProof(platform, challenge, options.holder);
     framer.send(encodeReconnectProofFrame({ proof }));

@@ -73,7 +73,7 @@ export interface Platform {
    */
   openSocket(
     url: string,
-    opts: { rejectUnauthorized?: boolean; origin?: string },
+    opts: { rejectUnauthorized?: boolean; origin?: string; ca?: string | Uint8Array },
   ): Promise<Socket>;
   /**
    * Open a local-IPC connection (Unix domain socket / Windows Named Pipe,

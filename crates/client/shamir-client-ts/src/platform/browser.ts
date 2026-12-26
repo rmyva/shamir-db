@@ -30,6 +30,8 @@ class BrowserSocket implements Socket {
     this.ws = ws;
     ws.binaryType = 'arraybuffer';
     ws.addEventListener('message', (ev: MessageEvent) => {
+      // A text message is not a frame (and `new Uint8Array("9999")` allocates).
+      if (typeof ev.data === 'string') return;
       const bytes = new Uint8Array(ev.data as ArrayBuffer);
       for (const h of this.messageHandlers) h(bytes);
     });
@@ -113,8 +115,11 @@ export const BrowserPlatform: Platform = {
 
   async openSocket(
     url: string,
-    _opts: { rejectUnauthorized?: boolean; origin?: string },
+    opts: { rejectUnauthorized?: boolean; origin?: string; ca?: string | Uint8Array },
   ): Promise<Socket> {
+    if (opts.ca !== undefined) {
+      throw new Error('tls.ca is not supported in a browser: it verifies against its own certificate store');
+    }
     return new Promise((resolve, reject) => {
       // Browser WebSocket: TLS policy is enforced by the browser; no
       // rejectUnauthorized option (self-signed certs must be trusted at OS

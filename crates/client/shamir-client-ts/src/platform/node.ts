@@ -19,6 +19,7 @@ import { createConnection, type Socket as NetSocket } from 'node:net';
 import WebSocket from 'ws';
 import type { Platform, Socket } from '../core/support/platform.js';
 import { MAX_FRAME_SIZE_DEFAULT } from '../core/protocol/framing.js';
+import { isLoopbackHost } from '../core/protocol/session/open.js';
 import { ShamirDbError } from '../core/support/errors.js';
 import { argon2idNode } from './connect/argon2-node.js';
 import { pinnedRestFetch } from './connect/rest-fetch.js';
@@ -101,13 +102,25 @@ export const NodePlatform: Platform = {
 
   async openSocket(
     url: string,
-    opts: { rejectUnauthorized?: boolean; origin?: string },
+    opts: { rejectUnauthorized?: boolean; origin?: string; ca?: string | Uint8Array },
   ): Promise<Socket> {
+    // This profile binds no TLS channel: the certificate is the only proof of
+    // who is at the other end, so only a loopback peer may skip it.
+    if (opts.rejectUnauthorized === false && !isLoopbackHost(new URL(url).hostname)) {
+      throw new ShamirDbError(
+        'invalid_request',
+        "tls.rejectUnauthorized: false is loopback-only on transport 'ws-browser': pass tls.ca, "
+          + "or use transport 'tcp' or 'ws-native'",
+      );
+    }
     return new Promise((resolve, reject) => {
       // `ws` takes subprotocols as the 2nd argument (not an options field).
       const ws = new WebSocket(url, ['shamir-v1'], {
         rejectUnauthorized: opts.rejectUnauthorized ?? true,
         origin: opts.origin,
+        ...(opts.ca === undefined ? {} : { ca: typeof opts.ca === 'string' ? opts.ca : Buffer.from(opts.ca) }),
+        perMessageDeflate: false,
+        maxPayload: MAX_FRAME_SIZE_DEFAULT + 4,
       });
       const onOpen = () => {
         ws.off('error', onError);
