@@ -312,6 +312,10 @@ async fn strict_growth_and_zero_charges_leave_no_ledger_entry() {
     let session = [0x0A; 32];
     let mut guard = budget.acquire_for_session(session, 0).await;
     assert_eq!(budget.used(), 0, "a zero-byte reservation holds nothing");
+    assert!(
+        !budget.inner.sessions.contains_sync(&session),
+        "a zero-byte acquisition must not open a ledger entry"
+    );
     assert!(guard.grow_checked(0), "zero growth is a no-op");
     assert_eq!(budget.used(), 0);
     // Share = 4: one byte past it refuses STRICTLY, even from a zero line.

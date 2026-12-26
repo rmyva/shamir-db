@@ -773,7 +773,10 @@ async fn charged_frames_bound_to_the_account_share() {
         1,
         "the charged frame must be refused BEFORE dispatch"
     );
-    let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+    tokio::time::timeout(Duration::from_secs(5), join)
+        .await
+        .expect("the closed connection's task must end within the bound")
+        .expect("the connection task must not panic");
 
     // Release the share; an INDEPENDENT login (fresh connection, injected
     // budget, empty share ledger) then admits the same charged frame.
