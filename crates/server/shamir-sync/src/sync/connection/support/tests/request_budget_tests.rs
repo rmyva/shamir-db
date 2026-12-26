@@ -203,8 +203,8 @@ async fn cancelling_a_global_wait_restores_the_account_share() {
     drop(waiting);
 
     drop(held);
-    let admitted = Box::pin(request.admit_for(alice, BIG));
-    let Poll::Ready(Ok(Some(guard))) = admitted.poll(&mut cx) else {
+    let mut admitted = Box::pin(request.admit_for(alice, BIG));
+    let Poll::Ready(Ok(Some(guard))) = admitted.as_mut().poll(&mut cx) else {
         panic!("the released budget must admit the account immediately");
     };
     assert_eq!(bytes.used(), BIG);

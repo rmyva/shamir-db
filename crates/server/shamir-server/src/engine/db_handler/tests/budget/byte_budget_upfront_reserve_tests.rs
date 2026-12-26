@@ -27,6 +27,7 @@ use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
+use shamir_query_types::filter::FilterValue;
 use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
@@ -767,13 +768,22 @@ async fn a_second_session_gets_its_reply_while_the_first_holds_its_share() {
     assert_eq!(budget.used(), 0);
 }
 
-/// A write reserves its FULL `max_result_size` estimate BEFORE any effect. With the session one
-/// byte into its share, a small pure write must refuse `server_busy` after
-/// the paused deadline — the old code started the write at the 64 KiB
-/// floor and grew only after committing. The earlier read stays intact,
-/// and the write succeeds once the byte is released.
+/// A write reserves its FULL `max_result_size` estimate BEFORE any effect.
+/// Parameterized over a plain write and the SAME write nested in a
+/// one-iteration ForEach body (`BatchTreeVisitor` sees nested writes the
+/// same way, so both variants need the full reservation up front). With the
+/// session one byte into its share, the write must refuse `server_busy`
+/// after the paused deadline — the old floor-reservation policy started the
+/// write small and grew only after committing. The earlier read stays
+/// intact, and the write succeeds once the byte is released.
 #[tokio::test]
-async fn a_pure_write_reserves_full_before_effects() {
+async fn a_write_reserves_full_before_effects_plain_and_nested() {
+    for nested in [false, true] {
+        run_write_reservation_witness(nested).await;
+    }
+}
+
+async fn run_write_reservation_witness(nested: bool) {
     const CAP: usize = 256 * 1024;
     const MAX_RESULT: usize = 128 * 1024;
     let budget = ByteBudget::new(Some(CAP));
@@ -798,7 +808,7 @@ async fn a_pure_write_reserves_full_before_effects() {
 
     // Prepare the write batch (write admission + dictionary fence) BEFORE
     // the clock pause: only the budget wait may run under the pause.
-    let prepared_write = write_batch(&handler).await;
+    let prepared_write = write_batch(&handler, nested).await;
 
     tokio::time::pause();
     let started = tokio::time::Instant::now();
@@ -835,7 +845,7 @@ async fn a_pure_write_reserves_full_before_effects() {
                 &ExecuteCtx::new(&alice, &conn, None),
                 CURRENT_QUERY_LANG_VERSION,
                 "app",
-                write_batch(&handler).await,
+                write_batch(&handler, nested).await,
             )
             .await
     })
@@ -844,18 +854,35 @@ async fn a_pure_write_reserves_full_before_effects() {
     assert_eq!(select_record_count(&handler, &alice).await, 2);
 }
 
-/// Small one-row insert over the live scope, built fresh per attempt.
-async fn write_batch(handler: &ShamirDbHandler) -> shamir_query_builder::BatchRequest {
+/// Small one-row insert over the live scope, built fresh per attempt. With
+/// `nested`, the SAME insert is wrapped in a one-iteration ForEach body
+/// (scopes declared on the child; `Batch::for_each` lifts them to the
+/// outer root per §B.6).
+async fn write_batch(
+    handler: &ShamirDbHandler,
+    nested: bool,
+) -> shamir_query_builder::BatchRequest {
     let (dict, scope) = seed_dict_and_scope(handler.db(), &["id", "pad"]).await;
-    let mut b = Batch::new();
-    b.scopes([scope]);
-    b.try_insert(
-        "w1",
-        insert("items").row(doc! { "id" => "w1", "pad" => "p" }),
-        &dict,
-    )
-    .expect("insert registers");
-    b.build()
+    let insert_row = || insert("items").row(doc! { "id" => "w1", "pad" => "p" });
+    if !nested {
+        let mut b = Batch::new();
+        b.scopes([scope.clone()]);
+        b.try_insert("w1", insert_row(), &dict)
+            .expect("insert registers");
+        return b.build();
+    }
+    let mut body = Batch::new();
+    body.scopes([scope.clone()]);
+    body.try_insert("w1", insert_row(), &dict)
+        .expect("insert registers");
+    let mut outer = Batch::new();
+    outer.for_each(
+        "loop",
+        FilterValue::Array(vec![FilterValue::Int(1)]),
+        0,
+        body.build(),
+    );
+    outer.build()
 }
 
 /// Number of records the SELECT-all batch returns at its first result slot.

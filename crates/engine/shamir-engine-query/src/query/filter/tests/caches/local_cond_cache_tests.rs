@@ -20,11 +20,13 @@ use shamir_types::core::interner::Interner;
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::{InnerValue, QueryValue};
 
+use crate::query::filter::compile::{reset_test_cond_compiles, test_cond_compiles};
 use crate::query::filter::cond_cache::{compile_cond_cached, new_local_cond_cache};
 use crate::query::filter::eval::resolve_filter_query;
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::{Cond, Filter, FilterValue};
 use crate::query::read::QueryResult;
+use shamir_collections::THasher;
 use shamir_query_types::read::{FieldTarget, OpSlot};
 
 fn empty_refs() -> TMap<OpSlot, QueryResult> {
@@ -319,4 +321,92 @@ fn compile_cond_cached_distinct_conditions_get_distinct_nodes() {
     let node_b2 = compile_cond_cached(&cache, &cond_b.condition, &interner).unwrap();
     assert!(std::sync::Arc::ptr_eq(&node_a, &node_a2));
     assert!(std::sync::Arc::ptr_eq(&node_b, &node_b2));
+}
+
+/// #2599 overlay bypass: with a NONEMPTY `with_read_overlay` context, an
+/// ORDINARY `resolve_filter_query` `$cond` (no aggregate, no prebuilt
+/// cache) must still use the context-local cache: ZERO compiles before the
+/// first row, exactly ONE compile on the first row, and still ONE after
+/// many rows straddling the threshold (both branches evaluated). A
+/// neighbouring plain context on the same fixture compiles its own entry
+/// once. The compile oracle counts actual `try_compile_filter_inner` calls.
+#[test]
+fn overlay_resolve_reuses_one_compiled_cond_across_rows() {
+    reset_test_cond_compiles();
+    let interner = Interner::new();
+    interner.touch_ind("score").unwrap();
+    let score_id = interner.touch_ind("score").unwrap().into_key().id();
+
+    // NONEMPTY overlay: without it `with_read_overlay` is a no-op and the
+    // context never enters the overlay mode under test.
+    let overlay = scc::HashMap::with_hasher(THasher::default());
+    overlay.insert_sync("score".to_string(), score_id).unwrap();
+
+    let fv = FilterValue::Cond {
+        cond: Box::new(make_score_cond(&interner)),
+    };
+    let refs = empty_refs();
+    let overlay_ctx = FilterContext::new(&interner, &refs).with_read_overlay(&overlay);
+
+    // Before any row: nothing compiled, the local cache is empty.
+    assert_eq!(test_cond_compiles(), 0, "no compiles before the first row");
+    #[allow(clippy::disallowed_methods)] // O(N) ack: test-only assertion, tiny N
+    let entries = overlay_ctx.local_cond_cache.len();
+    assert_eq!(entries, 0, "the local cache starts empty");
+
+    // First row: exactly ONE compile (the below-threshold branch).
+    let record = make_score_record(&interner, 40);
+    assert_eq!(
+        resolve_filter_query(&fv, &record, &overlay_ctx),
+        Some(QueryValue::Str("low".to_string())),
+        "the first overlay row resolves the below-threshold branch"
+    );
+    assert_eq!(
+        test_cond_compiles(),
+        1,
+        "the first row compiles the condition exactly once"
+    );
+
+    // Many rows straddling the threshold: both branches, still ONE compile.
+    for score in [0i64, 50, 51, 200] {
+        let expected = if score > 50 { "high" } else { "low" };
+        let record = make_score_record(&interner, score);
+        assert_eq!(
+            resolve_filter_query(&fv, &record, &overlay_ctx),
+            Some(QueryValue::Str(expected.to_string())),
+            "score={score} must resolve through the cached condition"
+        );
+    }
+    assert_eq!(
+        test_cond_compiles(),
+        1,
+        "overlay rows must reuse the ONE compiled condition, not recompile per row"
+    );
+    #[allow(clippy::disallowed_methods)] // O(N) ack: test-only assertion, tiny N
+    let entries = overlay_ctx.local_cond_cache.len();
+    assert_eq!(entries, 1, "exactly one cached entry after all rows");
+
+    // Neighbouring path that must not change: the PLAIN context (same
+    // fixture, no overlay) compiles and resolves its own entry once.
+    let plain = FilterContext::new(&interner, &refs);
+    let record = make_score_record(&interner, 10);
+    assert_eq!(
+        resolve_filter_query(&fv, &record, &plain),
+        Some(QueryValue::Str("low".to_string()))
+    );
+    assert_eq!(
+        test_cond_compiles(),
+        2,
+        "the plain context adds exactly one compile of its own"
+    );
+    let record = make_score_record(&interner, 80);
+    assert_eq!(
+        resolve_filter_query(&fv, &record, &plain),
+        Some(QueryValue::Str("high".to_string()))
+    );
+    assert_eq!(
+        test_cond_compiles(),
+        2,
+        "the plain context also reuses its compiled condition"
+    );
 }
