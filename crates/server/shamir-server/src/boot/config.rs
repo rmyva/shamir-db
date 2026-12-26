@@ -21,7 +21,7 @@
 //!     argon2_version: 19   # 0x13
 //! }
 //!
-//! argon2_concurrent_max: 64
+//! argon2_concurrent_max: 6
 //!
 //! # Memory of all read caches together; 0 turns read caching off.
 //! read_cache: {
@@ -132,7 +132,7 @@ pub struct Config {
     /// override them.
     #[serde(deserialize_with = "sections::kdf_defaults")]
     pub kdf_defaults: KdfConfig,
-    /// Server-wide cap on concurrent Argon2id derivations (spec §8 = 64).
+    /// Server-wide cap on concurrent Argon2id derivations (default: 6).
     #[serde(default = "default_argon2_max")]
     pub argon2_concurrent_max: u32,
     /// One entry per network endpoint the server should expose.
@@ -499,7 +499,7 @@ pub struct TlsConfig {
 }
 
 fn default_argon2_max() -> u32 {
-    64
+    6
 }
 
 fn default_auth_init_rate_per_second() -> u32 {

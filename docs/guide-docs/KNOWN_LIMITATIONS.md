@@ -223,6 +223,13 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
 
 ## 2. Schemas
 
+- **One writer can exhaust the shared field-name dictionary.** All tables in a
+  repository share durable names. Deleting rows or restarting does not reclaim
+  those names. At the name or UTF-8 byte limit, new names are refused for all
+  writers in that repository; exhausting the shared process budget affects all
+  repositories in the process. Existing names remain usable. Monitor
+  `ShamirInternerRepoNearCap` and `ShamirInternerProcessNearCap`.
+
 - **Rules given to `create_table` are enforced; earlier builds ignored
   them.** A table created with `schema` by an earlier build has no rules:
   apply them with `set_table_schema`. A new table has no index, so `unique`

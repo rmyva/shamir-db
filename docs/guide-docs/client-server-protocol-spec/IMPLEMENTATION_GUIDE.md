@@ -115,7 +115,7 @@ Session state — AUTH_PROTOCOL §7.2. Не персистентны. GC каж�
 
 ### 1.4. Restart warmup [NORMATIVE]
 
-В первые 60 секунд после старта server applies глобальный rate limit `RATE_LIMIT_AUTH_INIT_PER_SUBNET / 4 = 2.5/sec` пока in-memory state warmup'ится из persisted snapshots. Закрывает restart-replay window для distributed attackers.
+Первые 60 секунд для каждой подсети действует `max(1, floor(auth_init_rate_per_second / 4))` (по умолчанию 2/с). GC удаляет записи при простое более 5 минут. При восстановлении учитывается простой на момент снимка; загружается не более 8 192 подсетей. При заполнении лимитера новая подсеть получает обычный отказ (AUTH_PROTOCOL §8.6).
 
 ### 1.5. Memory quotas [NORMATIVE]
 
@@ -123,7 +123,7 @@ Session state — AUTH_PROTOCOL §7.2. Не персистентны. GC каж�
 
 - `MAX_TOTAL_SESSION_MEM_PER_SUBNET = 256 MB` — здесь описан **проектный** cap на (input + output буферы + parsed query state) для всех sessions от одного subnet (/24 IPv4, /64 IPv6). В коде его нет: ни настройки, ни учёта памяти по подсетям, ни native-обработчика, который отклонял бы новые sessions из подсети с `server_busy`. Не рассчитывайте на этот путь.
 - Backpressure policy «при 75% от cap отклонять non-critical operations и слать `Retry-After` header» также **не реализована**: такого живого поведения нет ни на одном listener.
-- `argon2_concurrent_max` (semaphore capacity) рекомендуется derive from RAM: `floor(available_ram_mb / (kdf_defaults.memory_kb / 1024 × 2.5))`. Valid range 1..=1024, default 64 (configured, not a hardcoded auth cap). Он ограничивает **только server-side SCRAM derivations при user creation** — login proof-verify не берёт permit.
+- `argon2_concurrent_max` (1..=1024) по умолчанию равен 6; явное значение не меняется. Для матриц при `memory_kb: 131072` нужно до 6 × 128 МиБ = 768 МиБ до накладных расходов; это не предел RSS. Лимит действует только при создании пользователей на сервере; проверка proof при входе не занимает разрешение.
 
 ## 2. Server Configuration
 

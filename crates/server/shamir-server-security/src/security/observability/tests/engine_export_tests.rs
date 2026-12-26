@@ -327,6 +327,10 @@ fn synthetic_snapshot() -> IndexMetricsSnapshot {
         interner_high_water: 13,
         tables_known: 65,
         tables_truncated: true,
+        interner_repo_names: 12,
+        interner_repo_logical_bytes: 2048,
+        interner_repo_max_names: 15,
+        interner_repo_max_bytes: 4096,
     }
 }
 
@@ -342,13 +346,13 @@ fn index_interner_export_renders_every_series_with_other_and_truncation() {
     let rendered = handle.render();
     // build: 3 kinds x (3 buckets + count + sum); rebuild: the torn regular
     // histogram is skipped, so 2 kinds x (3 buckets + count + sum); plus
-    // 1 named row + 1 (other) row + 2 interner gauges + 2 cardinality gauges
+    // 1 named row + 1 (other) row + 6 interner gauges + 2 cardinality gauges
     // + the 6 zero-touch process budget series.
     let samples: Vec<_> = rendered
         .lines()
         .filter(|line| !line.starts_with('#') && !line.is_empty())
         .collect();
-    assert_eq!(samples.len(), 37, "{rendered}");
+    assert_eq!(samples.len(), 41, "{rendered}");
 
     let entries = sample(
         &rendered,
@@ -383,6 +387,24 @@ fn index_interner_export_renders_every_series_with_other_and_truncation() {
         &["db=\"index_db\"", "repo=\"index_repo\""],
     );
     assert!(known.ends_with(" 65"), "known tables: {known}");
+    for (metric, expected) in [
+        ("shamir_interner_repo_names", 12),
+        ("shamir_interner_repo_logical_bytes", 2048),
+        ("shamir_interner_repo_max_names", 15),
+        ("shamir_interner_repo_max_bytes", 4096),
+    ] {
+        let line = sample(
+            &rendered,
+            metric,
+            &["db=\"index_db\"", "repo=\"index_repo\""],
+        );
+        assert_label_keys(line, &["db", "repo"]);
+        assert!(line.ends_with(&format!(" {expected}")), "{line}");
+    }
+    assert_eq!(
+        unlabelled_sample(&rendered, "shamir_interner_process_names"),
+        "shamir_interner_process_names 0"
+    );
     let names = sample(
         &rendered,
         "shamir_interner_names",
@@ -782,8 +804,7 @@ async fn table_cap_aggregates_into_other_with_companion_gauges() {
     );
 }
 
-/// The interner gauges export the live repo-interner state: rendered values
-/// equal `Interner::len()` and `InternerManager::persisted_high_water()`.
+/// Export the live map, persisted mark and repository admission state.
 #[tokio::test]
 async fn interner_gauges_match_repo_interner_state() {
     let shamir = boot_testdb(vec![TableConfig::new("users")]).await;
@@ -811,9 +832,21 @@ async fn interner_gauges_match_repo_interner_state() {
     let instance = shamir.get_db("testdb").expect("db exists");
     let repo = instance.get_repo("main").expect("repo exists");
     let interner_manager = repo.repo_interner().await.expect("repo interner");
-    let expected_names = interner_manager.get().await.expect("interner").len();
+    let interner = interner_manager.get().await.expect("interner");
+    let expected_names = interner.len();
+    let (charged_names, logical_bytes) = interner.quota_usage();
+    let limits = interner.quota_limits().expect("repository quota");
     let expected_high_water = interner_manager.persisted_high_water();
     let rendered = exporter_render(&shamir).await;
+    for (metric, expected) in [
+        ("shamir_interner_repo_names", charged_names),
+        ("shamir_interner_repo_logical_bytes", logical_bytes),
+        ("shamir_interner_repo_max_names", limits.max_names),
+        ("shamir_interner_repo_max_bytes", limits.max_bytes),
+    ] {
+        let line = sample(&rendered, metric, &["db=\"testdb\"", "repo=\"main\""]);
+        assert!(line.ends_with(&format!(" {expected}")), "{line}");
+    }
     let names = sample(
         &rendered,
         "shamir_interner_names",

@@ -517,7 +517,7 @@ Cost: один `u64 <=` compare per request — тривиально.
 | `MAX_PRE_AUTH_FRAME` | 4 KB | До auth_ok (включая admin commands ~4KB) |
 | `MAX_FRAME_SIZE_DATA` | 16 MB | Query/response, server tunable |
 | `USERNAME_MAX_BYTES` | 255 (после NFC + UsernameCaseMapped) |
-| `RATE_LIMIT_AUTH_INIT_PER_SUBNET` | 10/sec sliding | `/24 IPv4` или `/64 IPv6` (унифицировано с backoff) |
+| `RATE_LIMIT_AUTH_INIT_PER_SUBNET` | 10/sec по умолчанию, token bucket | `/24 IPv4` или `/64 IPv6` (унифицировано с backoff) |
 | `BACKOFF_BASE` | `100 ms × 2^(count-1)`, beginning at failure count 1 | per (subnet, username_hash), cap 30s |
 | `BACKOFF_RESET` | 5 минут неактивности |
 | `LOCKOUT_THRESHOLD` | 50 failures before one-hour active lock per retained (subnet, username_hash) pair; not a rolling hourly window |
@@ -526,7 +526,7 @@ Cost: один `u64 <=` compare per request — тривиально.
 | `KDF_MAX_TIME` | 8 |
 | `KDF_MAX_PARALLEL` | 8 |
 | `HANDSHAKE_TIMEOUT` | max(15s, kdf_time × 5) |
-| `ARGON2_CONCURRENT_MAX` | configured `argon2_concurrent_max` (default 64, valid 1..=1024) — caps **server-side user-creation KDF** only; login handshakes take no permit |
+| `ARGON2_CONCURRENT_MAX` | configured `argon2_concurrent_max` (default 6, valid 1..=1024) — caps **server-side user-creation KDF** only; login handshakes take no permit |
 | `MAX_CONNECTIONS_PER_IP` | 100 |
 
 8.1. **Argon2id semaphore** (`argon2_concurrent_max`) не применяется к login handshakes: proof-verify не выполняет server-side Argon2id и не берёт permit (burst ограничен connection cap + per-subnet `auth_init` rate limit). Permit берут только privileged server-side derivations — SCRAM-запись при user creation (admin `createUser`/`CreateScramUser`). Gate admission происходит до blocking pool: допускается не более `2 × capacity` derivations одновременно (работающие или ожидающие permit); сверх этого запрос немедленно получает `server_busy`, и работа в blocking pool не отправляется. Допущенный запрос ждёт permit до 3 секунд с момента admission, включая время в очереди blocking pool; это deadline ожидания permit, не жёсткий срок ответа или запроса. Бюджет фиксируется один раз при admission, но двумя отдельными пробами часов: одно чтение wall-clock даёт `admitted` и сам deadline (`admitted + 3 с`), и на этом же шаге проверяются переполнение и коллизия с сентинелом `u64::MAX` (`crates/server/shamir-server-security/src/security/user_directory/scram_gate.rs`), а монотонный якорь — это отдельный `Instant::now()` внутри `Argon2PermitBudget::at_admission`, снятый сразу после этого расчёта и перед CAS-резервированием слота (`scram_gate.rs:132,141-156`; `crates/net/shamir-connect/src/server/limits/argon2_semaphore.rs`). Эти два отсчёта — два соседних, а не один и тот же момент; сбой чтения часов или расчёта deadline на первом шаге отклоняет запрос до резервирования слота. При получении permit картина другая: часы читаются заново перед каждой попыткой (включая первую) и после успешной попытки, и по обоим остаткам от момента admission проверяется, не истёк ли бюджет — сбой чтения часов или истечение бюджета на этом шаге тоже даёт отказ (`argon2_semaphore.rs:220-297,336-354`). Каждый отказ увеличивает `shamir_argon2_busy_refusals_total` ровно один раз. Бюджет привязан к admission на обоих часах: вместе с wall-clock deadline при admission фиксируется монотонный `Instant`, и остаток ожидания равен меньшему из wall-clock остатка и монотонного остатка от момента admission, поэтому шаг wall-clock назад, пока задача стоит в очереди blocking pool, не восстанавливает истёкший бюджет, а шаг вперёд может только сократить ожидание. Bootstrap-создание superuser (explicit-password или random-token режим) и ротация bootstrap-token при первом token login — exceptional ungated derivations. Pre-state до proof занимает 1KB слот, не permit. Post-auth DB-отказ `server_busy` из-за занятого per-session in-flight slot — отдельный путь и Argon2 counter не трогает.
@@ -543,7 +543,7 @@ Cost: один `u64 <=` compare per request — тривиально.
 
 Trade-off: добавляет ~50ms latency per handshake. Acceptable — Argon2id уже занимает ~2с.
 
-8.6. **Restart warmup window**: первые 60 секунд после старта сервер applies глобальный rate limit `RATE_LIMIT_AUTH_INIT_PER_SUBNET / 4 = 2.5/sec` пока in-memory state warmup'ится из persisted snapshots. Закрывает restart-replay window для distributed attackers.
+8.6. **Restart warmup window**: первые 60 секунд после старта скорость для каждой подсети равна `max(1, floor(auth_init_rate_per_second / 4))`, по умолчанию 2/с. Лимитер хранит до 8 192 подсетей. При заполнении новая подсеть получает обычный отказ `rate_limited` (native: закрытие до первого кадра без ответа); известные подсети сохраняют свои счётчики.
 
 8.7. **Server clock requirements**: server MUST использовать synchronized clock (NTP с smoothed time источниками или PTP). Большие clock jumps (>5 секунд назад) могут invalidate live tickets; jumps вперёд могут expire active sessions. При detection clock anomaly (`abs(now - last_observed) > 5s`) — log warning event + рекомендуется manual `revokeAllTickets`.
 

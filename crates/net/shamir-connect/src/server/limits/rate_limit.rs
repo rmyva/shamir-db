@@ -62,12 +62,16 @@
 
 use crate::common::time::{ns, UnixNanos};
 use crate::server::lockout::Subnet;
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Spec §8 table: 10 auth_init / sec per subnet.
 pub const RATE_LIMIT_AUTH_INIT_PER_SECOND: u32 = 10;
+/// Maximum number of subnet buckets retained by the in-memory limiter.
+pub const MAX_TRACKED_SUBNETS: usize = 8192;
 /// Spec §8.6 warmup divisor.
 pub const WARMUP_DIVISOR: u32 = 4;
 /// Spec §8.6 warmup window.
@@ -150,8 +154,8 @@ pub enum RateLimitSnapshotError {
 /// State per subnet: `(tokens_remaining, last_refill_at_ns)`. Refill rate
 /// is `RATE_LIMIT_AUTH_INIT_PER_SECOND` (or `/4` during warmup).
 /// `FxHasher` for small fixed-size Subnet keys ([u8;3] for IPv4 /24,
-/// [u8;8] for IPv6 /64). DoS resistance for this map is moot — the
-/// limiter itself is what protects against DoS.
+/// [u8;8] for IPv6 /64). Reject unseen subnets at capacity rather
+/// than evicting active throttling state.
 type SubnetHasher = std::hash::BuildHasherDefault<rustc_hash::FxHasher>;
 
 /// Token-bucket rate limiter keyed by client subnet.
@@ -161,6 +165,8 @@ type SubnetHasher = std::hash::BuildHasherDefault<rustc_hash::FxHasher>;
 /// [`Self::with_snapshot_sink`] / [`Self::persist_snapshot`].
 pub struct InMemoryRateLimiter {
     buckets: DashMap<Subnet, BucketState, SubnetHasher>,
+    /// Includes pending inserts. DashMap publishes the buckets, not this counter.
+    tracked: AtomicUsize,
     /// Wall-clock at server-process start. Used to detect warmup window.
     startup_at_ns: u64,
     /// Configured base rate (tokens per second per subnet). Defaults to
@@ -215,6 +221,7 @@ impl InMemoryRateLimiter {
         };
         Self {
             buckets: DashMap::with_hasher(SubnetHasher::default()),
+            tracked: AtomicUsize::new(0),
             startup_at_ns,
             rate_per_sec,
             snapshot_sink: None,
@@ -232,7 +239,7 @@ impl InMemoryRateLimiter {
     /// Buckets that were already GC-eligible at snapshot time (idle >5 min)
     /// are discarded, matching what [`RateLimiter::gc`] would have produced.
     pub fn with_snapshot(snapshot: RateLimitSnapshot, startup_at_ns: u64) -> Self {
-        let limiter = Self::new(startup_at_ns);
+        let mut limiter = Self::new(startup_at_ns);
         limiter.rehydrate(snapshot, startup_at_ns);
         limiter
     }
@@ -264,8 +271,9 @@ impl InMemoryRateLimiter {
         } else {
             rate_per_sec
         };
-        let limiter = Self {
+        let mut limiter = Self {
             buckets: DashMap::with_hasher(SubnetHasher::default()),
+            tracked: AtomicUsize::new(0),
             startup_at_ns,
             rate_per_sec,
             snapshot_sink: Some(sink.clone()),
@@ -282,7 +290,7 @@ impl InMemoryRateLimiter {
 
     /// Number of distinct subnets currently tracked.
     pub fn tracked_subnets(&self) -> usize {
-        self.buckets.len()
+        self.tracked.load(Ordering::Relaxed)
     }
 
     /// Capture a point-in-time copy of every bucket for the snapshot path.
@@ -295,7 +303,7 @@ impl InMemoryRateLimiter {
     /// Panics when the system clock is invalid.
     pub fn snapshot(&self) -> RateLimitSnapshot {
         let captured_at_ns = UnixNanos::now().as_u64();
-        let mut buckets = Vec::with_capacity(self.buckets.len());
+        let mut buckets = Vec::with_capacity(self.tracked_subnets());
         for entry in self.buckets.iter() {
             buckets.push((*entry.key(), *entry.value()));
         }
@@ -322,12 +330,17 @@ impl InMemoryRateLimiter {
     /// every surviving bucket's `last_refill_at_ns` to `boot_at_ns` so the
     /// downtime grants no free refill. Idempotent; existing in-memory state
     /// is REPLACED (this is only called from constructors).
-    fn rehydrate(&self, snapshot: RateLimitSnapshot, boot_at_ns: u64) {
+    fn rehydrate(&mut self, snapshot: RateLimitSnapshot, boot_at_ns: u64) {
         // Use the snapshot's own clock for the GC freshness decision so the
         // result matches what `gc` would have produced at capture time.
         let cutoff = snapshot.captured_at_ns.saturating_sub(5 * ns::MINUTE);
         self.buckets.clear();
+        let tracked = self.tracked.get_mut();
+        *tracked = 0;
         for (subnet, mut bucket) in snapshot.buckets {
+            if *tracked == MAX_TRACKED_SUBNETS {
+                break;
+            }
             if bucket.last_refill_at_ns < cutoff {
                 continue; // would already have been GC'd at capture time
             }
@@ -335,7 +348,9 @@ impl InMemoryRateLimiter {
             // re-anchor refill to the fresh boot instant (no free refill
             // across downtime — see module docs).
             bucket.last_refill_at_ns = boot_at_ns;
-            self.buckets.insert(subnet, bucket);
+            if self.buckets.insert(subnet, bucket).is_none() {
+                *tracked += 1;
+            }
         }
     }
 
@@ -355,10 +370,9 @@ impl RateLimiter for InMemoryRateLimiter {
         let rate = self.effective_rate_per_sec(now_ns);
         let capacity = BucketState::capacity_at_rate(rate);
 
-        let mut decision = RateDecision::Allowed;
-        self.buckets
-            .entry(subnet)
-            .and_modify(|b| {
+        match self.buckets.entry(subnet) {
+            Entry::Occupied(mut entry) => {
+                let b = entry.get_mut();
                 // Refill: tokens += elapsed_ns × rate / 1e9 (in scaled units).
                 //
                 // Watermark advance is MAX-guarded (fetch_max pattern; the
@@ -374,7 +388,7 @@ impl RateLimiter for InMemoryRateLimiter {
                 // lets the stored watermark go backwards, so total refill
                 // across any out-of-order call sequence is bounded by the
                 // true wall-clock span. The shard write-lock held by
-                // `and_modify` makes this read-modify-write atomic; the
+                // `entry` makes this read-modify-write atomic; the
                 // max-guard supplies the cross-call ordering the lock
                 // alone does not.
                 let prior = b.last_refill_at_ns;
@@ -387,32 +401,49 @@ impl RateLimiter for InMemoryRateLimiter {
                 let cost = 1_000_000_000u64;
                 if b.micro_tokens >= cost {
                     b.micro_tokens -= cost;
-                    decision = RateDecision::Allowed;
+                    RateDecision::Allowed
                 } else {
                     let deficit = cost - b.micro_tokens;
                     let secs_to_wait = (deficit / (rate as u64)) / 1_000_000_000;
                     let secs_u32 = (secs_to_wait as u32).max(1);
-                    decision = RateDecision::RateLimited {
+                    RateDecision::RateLimited {
                         retry_after_secs: secs_u32,
+                    }
+                }
+            }
+            Entry::Vacant(entry) => {
+                if self
+                    .tracked
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n < MAX_TRACKED_SUBNETS).then_some(n + 1)
+                    })
+                    .is_err()
+                {
+                    return RateDecision::RateLimited {
+                        retry_after_secs: 1,
                     };
                 }
-            })
-            .or_insert_with(|| {
                 // First request from this subnet: bucket starts FULL.
                 let cost = 1_000_000_000u64;
-                BucketState {
+                entry.insert(BucketState {
                     micro_tokens: capacity - cost,
                     last_refill_at_ns: now_ns,
-                }
-            });
-
-        decision
+                });
+                RateDecision::Allowed
+            }
+        }
     }
 
     fn gc(&self, now_ns: u64) {
         // Drop buckets idle for >5 minutes.
         let cutoff = now_ns.saturating_sub(5 * ns::MINUTE);
-        self.buckets.retain(|_, b| b.last_refill_at_ns >= cutoff);
+        let mut removed = 0;
+        self.buckets.retain(|_, b| {
+            let idle = b.last_refill_at_ns < cutoff;
+            removed += usize::from(idle);
+            !idle
+        });
+        self.tracked.fetch_sub(removed, Ordering::Relaxed);
     }
 }
 
