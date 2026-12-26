@@ -303,6 +303,68 @@ async fn an_oversized_cursor_query_is_refused() {
     );
 }
 
+/// Exactly 64 sources are accepted: the cap is inclusive, not one below.
+#[tokio::test]
+async fn a_subscription_with_64_sources_is_accepted() {
+    let handler = ShamirDbHandler::new(database().await);
+    // A subscribe needs a push channel and a registry, or activation is a
+    // no-op and no grant is ever minted.
+    let (frames, _observed) = mpsc::channel(16);
+    let registry = Arc::new(SubscriptionRegistry::new());
+    let conn = ConnectionServices {
+        conn_id: 1,
+        push: Some(Arc::new(FrameSink(frames))),
+        extensions: Some(registry as Arc<dyn Any + Send + Sync>),
+    };
+    // Exactly at the 64-source cap (`MAX_SUBSCRIPTION_SOURCES`).
+    let source = SourceBuilder::table(TableRef::with_repo("main", "items")).build();
+    let mut batch = Batch::new();
+    batch.subscribe("s", Subscribe::sources(vec![source; 64]).build());
+    batch.scopes([main_scope(handler.db()).await.1]);
+    let request = DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: "app".into(),
+        batch: batch.build(),
+    };
+    let response = send(&handler, &session(1, true), &conn, request).await;
+    let DbResponse::Batch { response } = response else {
+        panic!("expected a Batch reply with subscribe grant, got {response:?}");
+    };
+    assert!(
+        response.results.values().any(|result| {
+            matches!(
+                result.value.as_ref(),
+                Some(shamir_query_types::read::query_result::QueryResultValue::Grant(
+                    shamir_query_types::subscription_wire::SubscriptionResultValue::Subscribe(grant)
+                )) if grant.sub.is_some() && grant.error.is_none()
+            )
+        }),
+        "expected successful subscribe grant, got {response:?}"
+    );
+}
+
+/// A 200 KiB query payload stays within the 256 KiB retained-query budget.
+#[tokio::test]
+async fn a_cursor_query_with_200_kib_payload_is_accepted() {
+    let handler = ShamirDbHandler::new(database().await);
+    let (resolver, scope) = main_scope(handler.db()).await;
+    let conn = ConnectionServices::without_push(0);
+    let mut query = Query::with_repo("main", "items").build().expect("query");
+    query.r#where = Some(eq(resolver.as_ref(), "a", "x".repeat(200 * 1024)).expect("filter"));
+    let incarnation: [u8; 16] = scope.incarnation.try_into().expect("16 bytes");
+    let encoded_len = wire_encode(&query).expect("encode query").len();
+    assert!(
+        encoded_len <= 256 * 1024,
+        "serialized query is {encoded_len} bytes"
+    );
+    let request = create_cursor("app", query, 1, "main", incarnation);
+    let response = send(&handler, &session(1, true), &conn, request).await;
+    assert!(
+        matches!(response, DbResponse::CursorPage { .. }),
+        "{response:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_cursor_query_is_held_to_the_pattern_limit() {
     let handler = ShamirDbHandler::new(database().await);
