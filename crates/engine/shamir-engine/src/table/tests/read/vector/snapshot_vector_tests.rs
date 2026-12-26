@@ -669,3 +669,59 @@ async fn snapshot_id_order_and_keyset_matrix() {
         }
     }
 }
+
+/// A pessimistic transaction answers a bare and a filtered vector search
+/// with the ordered scores a snapshot transaction answers: the mutation of
+/// the transaction, and only it, moves the rows between two hand-counted
+/// orderings. Similarities to the query vector `[1, 0]` under cosine fix
+/// the order: 1.0, 0.8, 0.6, 0.0, -1.0.
+#[tokio::test]
+async fn snapshot_vector_pessimistic_parity_of_ordered_scores() {
+    for isolation in [IsolationLevel::Snapshot, IsolationLevel::Pessimistic] {
+        for residual in [false, true] {
+            for mutation in ["insert", "update", "delete"] {
+                let (repo, table, ids) = fixture("cosine").await;
+                let (mut tx, _guard) = repo.begin_tx(isolation).await.unwrap();
+                match mutation {
+                    "insert" => {
+                        table
+                            .insert_tx(&row(&table, 9, &[0.6, 0.8], true).await, Some(&mut tx))
+                            .await
+                            .unwrap();
+                    }
+                    "update" => {
+                        assert!(table
+                            .update_tx(
+                                ids[1],
+                                &row(&table, 8, &[0.6, 0.8], false).await,
+                                Some(&mut tx),
+                            )
+                            .await
+                            .unwrap());
+                    }
+                    "delete" => {
+                        assert!(table.delete_tx(ids[1], Some(&mut tx)).await.unwrap());
+                    }
+                    _ => unreachable!(),
+                }
+                let expected: Vec<i64> = match (mutation, residual) {
+                    ("insert", false) => vec![0, 1, 9],
+                    ("insert", true) => vec![1, 9, 2],
+                    ("update", false) => vec![0, 8, 2],
+                    ("update", true) => vec![2, 3],
+                    ("delete", false) => vec![0, 2, 3],
+                    ("delete", true) => vec![2, 3],
+                    _ => unreachable!(),
+                };
+                let q = query(&table, residual, 3).await;
+                let result = read(&table, &q, Some(&tx)).await;
+                assert_eq!(
+                    scores(&result),
+                    expected,
+                    "{isolation:?} {mutation} residual={residual}: {:?}",
+                    result.records
+                );
+            }
+        }
+    }
+}

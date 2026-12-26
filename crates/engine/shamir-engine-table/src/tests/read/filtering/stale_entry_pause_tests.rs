@@ -184,10 +184,73 @@ async fn count_eq(table: &TableManager, value: i64) -> QueryResult {
     read(table, &query).await
 }
 
-/// The count fast path counts the entries of an equality index; an indexed
-/// delete in the pause window removes the entry, and the count follows.
+/// The count fast path counts the entries of an equality index. A delete
+/// in the pause window, behind the index's back, leaves a stale entry: the
+/// row it names is gone, and the count must not count it. The recheck reads
+/// the rows, so a zero answer stays zero and the index stats stay.
 #[tokio::test]
-async fn a_count_follows_an_indexed_delete_between_the_lookups() {
+async fn a_count_does_not_count_a_row_deleted_between_the_lookups() {
+    let fx = fixture().await;
+    fx.table.create_index("by_score", &["score"]).await.unwrap();
+    let gone = fx
+        .table
+        .insert(&row(&fx.table, 30, "a", "a").await)
+        .await
+        .unwrap();
+    let kept = fx
+        .table
+        .insert(&row(&fx.table, 30, "b", "b").await)
+        .await
+        .unwrap();
+    let moved = fx
+        .table
+        .insert(&row(&fx.table, 20, "c", "c").await)
+        .await
+        .unwrap();
+    let counted = count_eq(&fx.table, 30).await;
+    assert_eq!(value_of(&counted), 2);
+    assert!(
+        label(&counted).starts_with("idx_"),
+        "count through the index: {}",
+        label(&counted)
+    );
+    // A delete between two lookups, behind the index's back: the entry
+    // outlives the row and names it still.
+    remove(&fx, gone).await;
+    let counted = count_eq(&fx.table, 30).await;
+    assert_eq!(value_of(&counted), 1);
+    assert!(
+        label(&counted).starts_with("idx_"),
+        "count still through the index: {}",
+        label(&counted)
+    );
+    // The edge at the limit: the last row of a value goes, the entry
+    // stays, and the count is zero — through the index, not a scan.
+    remove(&fx, kept).await;
+    let counted = count_eq(&fx.table, 30).await;
+    assert_eq!(value_of(&counted), 0);
+    assert!(
+        label(&counted).starts_with("idx_"),
+        "zero through the index: {}",
+        label(&counted)
+    );
+    // The neighbour: the untouched value counts as before.
+    let other = count_eq(&fx.table, 20).await;
+    assert_eq!(value_of(&other), 1);
+    // A row that changed its value behind the index's back leaves the old
+    // entry and answers neither the old value nor an absent one.
+    overwrite(&fx, moved, 40, "c", "c").await;
+    let other = count_eq(&fx.table, 20).await;
+    assert_eq!(value_of(&other), 0);
+    let nothing = count_eq(&fx.table, 50).await;
+    assert_eq!(value_of(&nothing), 0);
+}
+
+/// The count's recheck itself, called directly: the posting is captured
+/// before the pause, the row it names is removed behind the index's back
+/// during the pause, and the live count answers after it.
+#[tokio::test]
+async fn count_live_skips_a_posting_whose_row_is_gone() {
     let fx = fixture().await;
     fx.table.create_index("by_score", &["score"]).await.unwrap();
     let gone = fx
@@ -199,29 +262,34 @@ async fn a_count_follows_an_indexed_delete_between_the_lookups() {
         .insert(&row(&fx.table, 30, "b", "b").await)
         .await
         .unwrap();
-    fx.table
-        .insert(&row(&fx.table, 20, "c", "c").await)
+    let interner = fx.table.interner().get().await.unwrap();
+    let score = interner.get_ind("score").unwrap().id();
+    let index = fx
+        .table
+        .plan_equality_index(&[score])
+        .expect("the hash index is planned");
+    let posting = fx
+        .table
+        .lookup_equal(index, &[InnerValue::Int(30)])
+        .await
+        .unwrap()
+        .expect("the index is ready");
+    assert_eq!(posting.len(), 2);
+    // The pause: the row goes, the entry stays.
+    remove(&fx, gone).await;
+    let filter = Filter::Eq {
+        field: field_target(interner, "score"),
+        value: FilterValue::Int(30),
+    };
+    let check = fx.table.compile_row_filter(&filter).await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+    let live = fx
+        .table
+        .count_live(&posting, Some(&check), &ctx)
         .await
         .unwrap();
-    let counted = count_eq(&fx.table, 30).await;
-    assert_eq!(value_of(&counted), 2);
-    assert!(
-        label(&counted).starts_with("idx_"),
-        "count through the index: {}",
-        label(&counted)
-    );
-    // A delete between two lookups, through the write path: the entry goes.
-    fx.table.delete(gone).await.unwrap();
-    let counted = count_eq(&fx.table, 30).await;
-    assert_eq!(value_of(&counted), 1);
-    assert!(
-        label(&counted).starts_with("idx_"),
-        "count still through the index: {}",
-        label(&counted)
-    );
-    // The neighbour: the untouched value counts as before.
-    let other = count_eq(&fx.table, 20).await;
-    assert_eq!(value_of(&other), 1);
+    assert_eq!(live, 1);
 }
 
 async fn lower_index(fx: &Fixture) {

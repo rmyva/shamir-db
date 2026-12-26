@@ -1,6 +1,8 @@
 //! How many rows a page needs, and fetching no more than that.
 
 use bytes::Bytes;
+use shamir_engine_query::query::filter::eval::FilterNode;
+use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::read::{exec, ReadQuery};
 use shamir_storage::error::DbResult;
 use shamir_tunables::store_defaults::FULL_SCAN_BATCH;
@@ -8,6 +10,7 @@ use shamir_types::record_view::RecordView;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
+use crate::read::planning::read_index_scan::row_passes;
 use crate::table_manager::TableManager;
 
 /// Smallest number of rows asked from the store at once.
@@ -69,5 +72,25 @@ impl TableManager {
             }
         }
         Ok(read)
+    }
+
+    /// Count the postings whose row still exists and passes the condition
+    /// (#2616): a posting left behind by a delete between the lookups is a
+    /// stale entry, not a match. Returns the number of live rows.
+    pub(crate) async fn count_live(
+        &self,
+        ids: &[RecordId],
+        check: Option<&FilterNode>,
+        ctx: &FilterContext<'_>,
+    ) -> DbResult<u64> {
+        let mut kept = 0usize;
+        self.visit_rows(ids, None, |_, bytes| {
+            if row_passes(check, &bytes, ctx) {
+                kept += 1;
+            }
+            kept
+        })
+        .await?;
+        Ok(kept as u64)
     }
 }

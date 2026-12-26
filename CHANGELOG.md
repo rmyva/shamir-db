@@ -138,7 +138,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: in a `pessimistic` transaction, vector, full-text and functional search
   did not see the transaction's own inserts, changes and deletions. It now
   answers as in a `snapshot` transaction, by scanning the table.
-- Documented: `count(*)` answered by an index counts its entries.
+- Fixed: `count(*)` answered by an equality index counted its entries, so a
+  row deleted at that moment still raised the count, and a count of zero could
+  stay above zero. Each counted row is now read and checked against the
+  condition; a count through the index stays a count through the index.
 
 ### Multi-line text in `like`, and waiting for one's own write
 - Fixed: `%` and `_` of `like` and `ilike` did not match a line break, so rows
