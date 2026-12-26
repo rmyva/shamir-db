@@ -87,8 +87,14 @@ async fn vr5_pessimistic_search_sees_staged_and_filters_residual() {
 
     let result = tbl.read_tx(&query, &ctx, Some(&tx)).await.unwrap();
 
-    let label = path_label(&result);
-    assert_eq!(label, "snapshot_vector_exact");
+    // The exact scan names no index and reads every row; the co-filter path
+    // over the live graph would report one.
+    assert_eq!(path_label(&result), "<none>");
+    let scanned = result.stats.as_ref().map(|s| s.records_scanned);
+    assert!(
+        scanned.is_some_and(|n| n >= 200),
+        "the exact scan must read the whole table, got {scanned:?}"
+    );
 
     let tags = tags_in_order(&result);
     assert_eq!(tags.len(), result.records.len(), "every result needs a tag");
