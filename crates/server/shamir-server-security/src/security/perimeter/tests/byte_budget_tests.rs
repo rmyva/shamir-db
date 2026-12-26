@@ -218,3 +218,70 @@ async fn refusable_growth_stays_inside_the_session_share() {
     drop((growth, guard));
     assert_eq!(budget.used(), 0);
 }
+
+/// A zero-byte keyed acquisition holds nothing, leaves no ledger line, and
+/// never disturbs the share: the full share stays available afterwards.
+#[test]
+fn zero_byte_keyed_acquisition_holds_nothing_and_leaves_no_line() {
+    let budget = ByteBudget::new(Some(8));
+    let session = [8u8; 32];
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(zero) = pin!(budget.acquire_for_session(session, 0)).poll(&mut cx) else {
+        panic!("a zero-byte reservation must be admitted");
+    };
+    assert_eq!(budget.used(), 0);
+    drop(zero);
+
+    // The whole share is still available: no phantom line shrank it.
+    let Poll::Ready(full) = pin!(budget.acquire_for_session(session, 4)).poll(&mut cx) else {
+        panic!("the share must be untouched by a zero-byte reservation");
+    };
+    drop(full);
+    assert_eq!(budget.used(), 0);
+}
+
+/// Strict growth refuses overflow instead of saturating: a `usize::MAX`
+/// growth charges nothing, keeps the guard's bytes intact, and leaves the
+/// share available for exact growth.
+#[tokio::test]
+async fn checked_growth_refuses_overflow_and_overshare() {
+    let budget = ByteBudget::new(Some(8));
+    let session = [9u8; 32];
+    let mut guard = budget.acquire_for_session(session, 4).await;
+    assert!(!guard.grow_checked(usize::MAX), "overflow must refuse");
+    assert_eq!(budget.used(), 4, "overflow charged nothing");
+    assert!(!guard.grow_checked(1), "growth past the share must refuse");
+    assert!(guard.grow_checked(0), "a zero-byte growth is a no-op");
+    assert_eq!(budget.used(), 4);
+}
+
+/// Strict growth from a zero line: zero-byte charges and a refused
+/// over-share growth leave NO session ledger entry — the whole share stays
+/// available to the same session afterwards.
+#[tokio::test]
+async fn strict_growth_and_zero_charges_leave_no_ledger_entry() {
+    let budget = ByteBudget::new(Some(8));
+    let session = [0x0A; 32];
+    let mut guard = budget.acquire_for_session(session, 0).await;
+    assert_eq!(budget.used(), 0, "a zero-byte reservation holds nothing");
+    assert!(guard.grow_checked(0), "zero growth is a no-op");
+    assert_eq!(budget.used(), 0);
+    // Share = 4: one byte past it refuses STRICTLY, even from a zero line.
+    assert!(!guard.grow_checked(5), "an over-share growth must refuse");
+    assert_eq!(budget.used(), 0, "a refused growth charges nothing");
+    // Direct ledger check: zero charges and refused growths left no entry.
+    assert!(
+        !budget.inner.sessions.contains_sync(&session),
+        "no session ledger entry may survive zero or refused charges"
+    );
+
+    // No ledger entry: the whole share is still available to this session.
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(full) = pin!(budget.acquire_for_session(session, 4)).poll(&mut cx) else {
+        panic!("the share must be untouched by zero and refused growths");
+    };
+    assert_eq!(budget.used(), 4);
+    drop(full);
+    drop(guard);
+    assert_eq!(budget.used(), 0);
+}

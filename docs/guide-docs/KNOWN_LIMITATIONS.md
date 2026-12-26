@@ -851,6 +851,10 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   batch with any
   write keeps its whole reservation from the start, so once a write's
   effects are committed its reply's extra bytes are counted, not refused.
+  A subscription acknowledgement whose encoded reply grows past the budget
+  is refused `server_busy` like any other reply: its subscription
+  reservations are removed and no grant is emitted, so the client never
+  sees grants for subscriptions that no longer exist.
   A per-session
   share is not a per-user quota: one account spread over many sessions
   still holds a proportional part of the budget. A client that does not read is

@@ -25,7 +25,9 @@ use shamir_query_types::read::query_result::QueryResultValue;
 use shamir_query_types::read::QueryResult;
 use shamir_query_types::wire::DbResponse;
 
-use crate::byte_budget::{run_with_guard_slot, take_stashed_serialized_response};
+use crate::byte_budget::{
+    run_with_guard_slot, take_stashed_guard, take_stashed_serialized_response, ByteBudget,
+};
 use crate::db_handler::subscribe_handler::{
     activate_subscriptions, encode_activation_reply, finalize_reply, with_projected_reply_slot,
     ActivationRequest,
@@ -222,4 +224,63 @@ async fn ack_one_byte_over_the_measured_limit_refuses_and_cleans_every_reservati
         0,
         "the refusal removes ALL of this request's reservations"
     );
+}
+
+/// CR #2617 — with the budget active, an activation ack whose encoded reply
+/// is ONE BYTE beyond its session's share refuses `server_busy` (not a size
+/// refusal): no guard, no serialized reply, no projected handoff is left
+/// behind, and the abort removes the subscription registration — no stale
+/// grant survives.
+#[tokio::test]
+async fn ack_one_byte_beyond_the_share_refuses_server_busy_and_cleans_up() {
+    let (db, registry, conn) = sub_db_with_cap(SubscriptionRegistry::new().cap()).await;
+    let (final_response, mut activation, encoded) = hold_granted_activation(&db, &conn).await;
+    assert_eq!(registry.count(), 1);
+
+    // Share = cap / 2 = `total - 1`: the estimate fills the session's
+    // share exactly, so the reply's one growth byte is one byte beyond it.
+    let budget = ByteBudget::new(Some(encoded.len() * 2 - 2));
+    let sid = [0x2A; 32];
+    let guard = budget.acquire_for_session(sid, encoded.len() - 1).await;
+    assert_eq!(
+        budget.used(),
+        encoded.len() - 1,
+        "the estimate is charged before finalization"
+    );
+
+    run_with_guard_slot(with_projected_reply_slot(|| async {
+        let refusal = finalize_reply(
+            &final_response,
+            Some(&mut activation),
+            false,
+            usize::MAX,
+            Some(guard),
+        );
+        let Some(DbResponse::Error { fault }) = refusal else {
+            panic!("one byte beyond the share must refuse, got {refusal:?}");
+        };
+        let (code, _) = crate::db_handler::db_fault_parts(&fault);
+        assert_eq!(code, "server_busy");
+        assert!(
+            take_stashed_serialized_response().is_none(),
+            "the refused reply is never stashed"
+        );
+        assert!(
+            crate::db_handler::subscribe_handler::take_projected_reply().is_none(),
+            "nothing is handed off to the reply assembly"
+        );
+        assert!(
+            take_stashed_guard().is_none(),
+            "a refused finalization leaves no writer guard"
+        );
+    }))
+    .await;
+
+    assert_eq!(
+        registry.count(),
+        0,
+        "the abort removes the registration: no stale grant survives"
+    );
+    // The refusal dropped the moved estimate guard: nothing is charged.
+    assert_eq!(budget.used(), 0);
 }

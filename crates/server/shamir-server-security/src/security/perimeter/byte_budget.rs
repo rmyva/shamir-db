@@ -138,6 +138,90 @@ impl Inner {
             }
         }
     }
+
+    /// The critical section shared by `try_cas` (initial admission) and
+    /// `ByteBudgetGuard::grow_checked` (strict reply growth): share check,
+    /// global CAS and charge under one `entry_sync` guard, so same-session
+    /// attempts cannot overshoot the share. `true` — with the bytes
+    /// charged — when admitted.
+    ///
+    /// `strict = false` (initial ADMISSION): the empty-budget escape admits
+    /// an oversized single request (`current == 0`), and a first
+    /// reservation while `mine == 0` may exceed the share.
+    /// `strict = true` (GROWTH): no escape hatches at all — `after > cap`
+    /// and `total > share` refuse even for a sole holder or a zero line;
+    /// growth is not admission, so an underestimated reply can never push
+    /// the cap or a share past their limits.
+    ///
+    /// Overflow refuses via `checked_add` instead of saturating. Under
+    /// loom the modeled `share_lock` keeps the real scc bucket lock from
+    /// straddling a scheduling point.
+    fn try_admit(&self, bytes: usize, cap: usize, session: Option<[u8; 32]>, strict: bool) -> bool {
+        let share = session.map(|_| session_share(cap));
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(after) = current.checked_add(bytes) else {
+                return false;
+            };
+            // Global gate. Admission may take the empty-budget escape (an
+            // oversized single request gets a turn); growth is strict.
+            if after > cap && (current != 0 || strict) {
+                return false;
+            }
+            match (session, share) {
+                (Some(key), Some(share)) => {
+                    #[cfg(loom)]
+                    let _share_critical = self.share_lock.lock().unwrap();
+                    let mut entry = self.sessions.entry_sync(key).or_insert(0);
+                    let mine = *entry.get();
+                    let Some(total) = mine.checked_add(bytes) else {
+                        return false;
+                    };
+                    // Share gate. Admission may take the zero-line escape;
+                    // growth is strict.
+                    if total > share && (mine != 0 || strict) {
+                        if mine == 0 {
+                            entry.remove_entry();
+                        }
+                        return false;
+                    }
+                    match self.used.compare_exchange_weak(
+                        current,
+                        after,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            // A zero-byte charge must not leave an empty
+                            // ledger line behind.
+                            if total == 0 {
+                                entry.remove_entry();
+                            } else {
+                                *entry.get_mut() = total;
+                            }
+                            return true;
+                        }
+                        Err(actual) => {
+                            if mine == 0 {
+                                entry.remove_entry();
+                            }
+                            current = actual;
+                            continue;
+                        }
+                    }
+                }
+                _ => match self.used.compare_exchange_weak(
+                    current,
+                    after,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => current = actual,
+                },
+            }
+        }
+    }
 }
 
 struct WaiterGuard<'a>(&'a AtomicUsize);
@@ -370,88 +454,20 @@ impl ByteBudget {
     /// Shared by both the pre-`Notify` fast-path attempt and the
     /// post-registration re-check in `acquire` so the CAS logic itself is
     /// not duplicated.
-    ///
-    /// A keyed acquire serializes share check, global CAS and charge under
-    /// one `entry_sync` guard, so same-session attempts cannot overshoot
-    /// the share. The only share escape is an oversized single reservation
-    /// while the session holds nothing (`mine == 0`).
     fn try_cas(
         &self,
         bytes: usize,
         cap: usize,
         session: Option<[u8; 32]>,
     ) -> Option<ByteBudgetGuard> {
-        let share = session.map(|_| session_share(cap));
-        let mut current = self.inner.used.load(Ordering::Acquire);
-        loop {
-            let after = current.saturating_add(bytes);
-            // Admit if there's room, OR if the budget is currently empty
-            // (current == 0) — guarantees an oversized request eventually
-            // gets a turn instead of deadlocking forever when `bytes > cap`.
-            let room = after <= cap || current == 0;
-            if !room {
-                return None;
-            }
-            match (session, share) {
-                (Some(key), Some(share)) => {
-                    #[cfg(loom)]
-                    let _share_critical = self.inner.share_lock.lock().unwrap();
-                    let mut entry = self.inner.sessions.entry_sync(key).or_insert(0);
-                    let mine = *entry.get();
-                    if mine != 0 && mine.saturating_add(bytes) > share {
-                        return None;
-                    }
-                    match self.inner.used.compare_exchange_weak(
-                        current,
-                        after,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            // A zero-byte keyed acquisition must not leave an
-                            // empty ledger line behind.
-                            let total = mine.saturating_add(bytes);
-                            if total == 0 {
-                                entry.remove_entry();
-                            } else {
-                                *entry.get_mut() = total;
-                            }
-                            return Some(ByteBudgetGuard {
-                                inner: Some(self.inner.clone()),
-                                bytes,
-                                session,
-                            });
-                        }
-                        Err(actual) => {
-                            if mine == 0 {
-                                entry.remove_entry();
-                            }
-                            current = actual;
-                            continue;
-                        }
-                    }
-                }
-                _ => {
-                    match self.inner.used.compare_exchange_weak(
-                        current,
-                        after,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            return Some(ByteBudgetGuard {
-                                inner: Some(self.inner.clone()),
-                                bytes,
-                                session: None,
-                            });
-                        }
-                        Err(actual) => {
-                            current = actual;
-                            continue;
-                        }
-                    }
-                }
-            }
+        if self.inner.try_admit(bytes, cap, session, false) {
+            Some(ByteBudgetGuard {
+                inner: Some(self.inner.clone()),
+                bytes,
+                session,
+            })
+        } else {
+            None
         }
     }
 
@@ -709,6 +725,35 @@ impl ByteBudgetGuard {
             inner.session_add(key, extra_bytes);
         }
         self.bytes += extra_bytes;
+    }
+
+    /// Checked growth (#2617): charge `extra_bytes` — the amount an encoded
+    /// reply exceeds its upfront estimate — only under STRICT limits: the
+    /// global cap is hard (a sole holder may NOT grow past it) and the
+    /// session's reply-budget share is hard (an oversized reservation is
+    /// refused even while the session holds nothing — growth is not
+    /// admission). `false`, with NOTHING charged, when the reply cannot
+    /// fit; the caller answers a budget refusal instead of growing past
+    /// the cap or the share.
+    ///
+    /// A no-op returning `true` when `self.inner` is `None` (unbounded
+    /// budget) or `extra_bytes == 0`.
+    pub fn grow_checked(&mut self, extra_bytes: usize) -> bool {
+        let Some(inner) = &self.inner else {
+            return true;
+        };
+        if extra_bytes == 0 {
+            return true;
+        }
+        let Some(cap) = inner.cap else {
+            return true;
+        };
+        if inner.try_admit(extra_bytes, cap, self.session, true) {
+            self.bytes += extra_bytes;
+            true
+        } else {
+            false
+        }
     }
 }
 

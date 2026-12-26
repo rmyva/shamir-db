@@ -27,7 +27,7 @@ use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
-use shamir_query_types::read::{FieldId, ScopeTable};
+use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 
@@ -765,6 +765,111 @@ async fn a_second_session_gets_its_reply_while_the_first_holds_its_share() {
     drop(filler);
     drop(held1);
     assert_eq!(budget.used(), 0);
+}
+
+/// A write reserves its FULL `max_result_size` estimate BEFORE any effect. With the session one
+/// byte into its share, a small pure write must refuse `server_busy` after
+/// the paused deadline — the old code started the write at the 64 KiB
+/// floor and grew only after committing. The earlier read stays intact,
+/// and the write succeeds once the byte is released.
+#[tokio::test]
+async fn a_pure_write_reserves_full_before_effects() {
+    const CAP: usize = 256 * 1024;
+    const MAX_RESULT: usize = 128 * 1024;
+    let budget = ByteBudget::new(Some(CAP));
+    let query_limits = QueryLimitsCap {
+        max_result_size_bytes: MAX_RESULT,
+        enforce_result_size: true,
+        ..QueryLimitsCap::UNLIMITED
+    };
+    let handler = build_handler(1, budget.clone(), query_limits).await;
+    let mut alice = alice_session();
+    alice.session_id = [0xAB; 32];
+
+    // One byte of the session's share held: the write's full 128 KiB
+    // reservation can no longer fit the share.
+    let held = budget.acquire_for_session(alice.session_id, 1).await;
+
+    // A pure READ starts small and succeeds beside the held byte.
+    let (read, read_guard) = execute_select_as(&handler, &alice).await;
+    assert!(matches!(read, DbResponse::Batch { .. }));
+    assert!(read_guard.is_some());
+    drop(read_guard);
+
+    // Prepare the write batch (write admission + dictionary fence) BEFORE
+    // the clock pause: only the budget wait may run under the pause.
+    let prepared_write = write_batch(&handler).await;
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let conn = ConnectionServices::without_push(0);
+    let refused = run_with_guard_slot(async {
+        handler
+            .execute_with_rid(
+                &ExecuteCtx::new(&alice, &conn, None),
+                CURRENT_QUERY_LANG_VERSION,
+                "app",
+                prepared_write,
+            )
+            .await
+    })
+    .await;
+    let waited = started.elapsed();
+    tokio::time::resume();
+    let DbResponse::Error { fault } = refused else {
+        panic!("a write without room for its full reservation must refuse before any effect, got {refused:?}");
+    };
+    assert_eq!(crate::db_handler::db_fault_label(&fault), "server_busy");
+    assert!(waited >= RESPONSE_BUDGET_WAIT, "refused after {waited:?}");
+    assert_eq!(budget.used(), 1, "the refusal charged nothing new");
+
+    // The seed row is untouched.
+    assert_eq!(select_record_count(&handler, &alice).await, 1);
+
+    // Release the held byte: the same write now succeeds and lands.
+    drop(held);
+    let written = run_with_guard_slot(async {
+        let conn = ConnectionServices::without_push(0);
+        handler
+            .execute_with_rid(
+                &ExecuteCtx::new(&alice, &conn, None),
+                CURRENT_QUERY_LANG_VERSION,
+                "app",
+                write_batch(&handler).await,
+            )
+            .await
+    })
+    .await;
+    assert!(matches!(written, DbResponse::Batch { .. }));
+    assert_eq!(select_record_count(&handler, &alice).await, 2);
+}
+
+/// Small one-row insert over the live scope, built fresh per attempt.
+async fn write_batch(handler: &ShamirDbHandler) -> shamir_query_builder::BatchRequest {
+    let (dict, scope) = seed_dict_and_scope(handler.db(), &["id", "pad"]).await;
+    let mut b = Batch::new();
+    b.scopes([scope]);
+    b.try_insert(
+        "w1",
+        insert("items").row(doc! { "id" => "w1", "pad" => "p" }),
+        &dict,
+    )
+    .expect("insert registers");
+    b.build()
+}
+
+/// Number of records the SELECT-all batch returns at its first result slot.
+async fn select_record_count(handler: &ShamirDbHandler, session: &Session) -> usize {
+    let (response, _) = execute_select_as(handler, session).await;
+    let DbResponse::Batch { response } = response else {
+        panic!("expected a batch reply");
+    };
+    response
+        .results
+        .get(&OpSlot(0))
+        .expect("the read has one result slot")
+        .records
+        .len()
 }
 
 /// Touch the fixture fields in the live repo interner (public fixture path,

@@ -92,6 +92,194 @@ pub struct SelectProjection {
         Option<Arc<shamir_collections::TFxMap<String, u64>>>,
 }
 
+/// The per-item metadata [`SelectProjection::new_with_context`] derives
+/// before any condition prescan.
+struct ProjectionItems {
+    is_all: bool,
+    fields: Vec<(Option<Vec<InternerKey>>, OutputSlot, String)>,
+    funcs: Vec<(OutputSlot, String, FilterValue)>,
+    output_keys: TMap<u64, String>,
+}
+
+/// Everything `SelectProjection::new_with_context` derives from the select
+/// items BEFORE any condition prescan: the `*`-combination validation,
+/// per-item labels and `FilterValue`s, the slot→label map, and the
+/// duplicate-slot check. Building the `FilterValue`s compiles nothing —
+/// the prescan (the only compilation step) stays with the caller, so the
+/// keys-only metadata path ([`select_output_keys_only`]) reuses this
+/// without compiling anything (#2599).
+fn project_select_items(
+    select: &Select,
+    interner: &Interner,
+    ctx: Option<&FilterContext<'_>>,
+) -> DbResult<ProjectionItems> {
+    let has_all = select.items.iter().any(|i| matches!(i, SelectItem::All));
+    if has_all && select.items.len() > 1 {
+        return Err(shamir_storage::error::DbError::Validation(format!(
+            "SELECT * cannot be combined with other projected columns or expressions \
+             (found {} additional item(s) alongside '*') — '*' has no defined merge \
+             semantics with named columns. Select only '*' for the whole record, or \
+             remove '*' and list the specific columns/expressions you want.",
+            select.items.len() - 1
+        )));
+    }
+    let is_all = select.items.is_empty() || has_all;
+    if is_all {
+        return Ok(ProjectionItems {
+            is_all: true,
+            fields: Vec::new(),
+            funcs: Vec::new(),
+            output_keys: new_map_wc(0),
+        });
+    }
+    let interner_overlay = ctx.and_then(|ctx| ctx.interner_overlay.clone());
+    let mut fields = Vec::new();
+    let mut funcs = Vec::new();
+    let mut output_keys: TMap<u64, String> = new_map_wc(select.items.len());
+    for item in &select.items {
+        match item {
+            SelectItem::Field {
+                path,
+                alias: alias_slot,
+            } => {
+                // F10: convert raw `u64` IDs to `InternerKey` ONCE at
+                // projection-build time so `project_value` avoids
+                // re-wrapping every segment per record.
+                // ID-native: source paths map straight onto lens
+                // keys; output labels derive from the registered
+                // spelling of the last path segment (never the slot
+                // number). Output-slot and record-identity targets
+                // are not addressable as a plain field source.
+                let interned = match path {
+                    FieldTarget::Source(path) => Some(
+                        path.segments()
+                            .iter()
+                            .map(|&id| InternerKey::new(id.get()))
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                };
+                let key = field_source_label(interner, interner_overlay.as_deref(), path)?;
+                fields.push((interned, *alias_slot, key.clone()));
+                // `alias` is a required `OutputSlot` (item ordinal on
+                // the wire); the derived label is presentation-only.
+                output_keys.insert(alias_slot.0, key.clone());
+            }
+            SelectItem::Function {
+                name,
+                args,
+                alias: alias_slot,
+            } => {
+                let key = name.clone();
+                let fv = FilterValue::FnCall {
+                    call: FnCall::complex(name.clone(), args.clone()),
+                };
+                output_keys.insert(alias_slot.0, key.clone());
+                funcs.push((*alias_slot, key, fv));
+            }
+            SelectItem::Expression {
+                expr,
+                alias: alias_slot,
+            } => {
+                // #1024: computed SELECT expressions are translated
+                // into the equivalent `FilterValue::Expr` tree
+                // (`SelectExpr::to_filter_value`) and pushed into the
+                // SAME `funcs` vec `SelectItem::Function` populates —
+                // reusing 100% of the existing, already-tested
+                // arithmetic/field-resolution evaluation logic
+                // (`resolve_filter_query`) instead of a bespoke
+                // evaluator. `SelectExpr` has no natural "name" like
+                // `Function`'s `name` field, so the no-alias default
+                // key is the literal `"expr"` — mirrors the wire
+                // item's own `#[serde(rename = "expr")]` tag
+                // (`SelectItem::Expression`, `read/select.rs`).
+                let key = "expr".to_string();
+                output_keys.insert(alias_slot.0, key.clone());
+                funcs.push((*alias_slot, key, expr.to_filter_value()));
+            }
+            // Aggregate / count items never project per record (the
+            // aggregate fold builds their values), but their derived
+            // output labels belong in the slot→label map so the
+            // numeric row contract (§6/§14) and ORDER BY / HAVING
+            // slot resolution see them like any other select item.
+            SelectItem::CountAll { alias: alias_slot } => {
+                output_keys.insert(alias_slot.0, "count".to_string());
+            }
+            SelectItem::Aggregate {
+                func,
+                field,
+                alias: alias_slot,
+                ..
+            } => {
+                let key = match field {
+                    AggregateField::Field(f) => format!(
+                        "{:?}_{}",
+                        func,
+                        path_spellings(interner, interner_overlay.as_deref(), f)?
+                    )
+                    .to_lowercase(),
+                    AggregateField::All => format!("{:?}", func).to_lowercase(),
+                };
+                output_keys.insert(alias_slot.0, key);
+            }
+            SelectItem::AggregateFn {
+                name,
+                field,
+                alias: alias_slot,
+                ..
+            } => {
+                let key = match field {
+                    AggregateField::Field(f) => format!(
+                        "{}_{}",
+                        name,
+                        path_spellings(interner, interner_overlay.as_deref(), f)?
+                    ),
+                    AggregateField::All => name.clone(),
+                };
+                output_keys.insert(alias_slot.0, key);
+            }
+            _ => {}
+        }
+    }
+
+    // Output identity is the numeric slot, not the derived label:
+    // two items (e.g. two unaliased expressions) may share the default
+    // label text while occupying distinct slots, and both must
+    // project. Only a genuinely duplicated slot is a plan error.
+    let mut seen_slots = shamir_types::types::common::new_set_wc(fields.len() + funcs.len());
+    let field_slots = fields.iter().map(|(_, slot, _)| slot);
+    let func_slots = funcs.iter().map(|(slot, _, _)| slot);
+    for slot in field_slots.chain(func_slots) {
+        if !seen_slots.insert(slot.0) {
+            return Err(shamir_storage::error::DbError::Validation(format!(
+                "SELECT projection declares output slot {} more than once",
+                slot.0
+            )));
+        }
+    }
+
+    Ok(ProjectionItems {
+        is_all: false,
+        fields,
+        funcs,
+        output_keys,
+    })
+}
+
+/// Slot → derived output label for one select, WITHOUT building the
+/// projection: no `FilterValue` is prescanned and no condition compiles
+/// (#2599). The `*`-combination and duplicate-slot validations run exactly
+/// as in [`SelectProjection::new_with_context`], so a refused select stays
+/// refused; `SELECT *` (and an empty select) yield an empty map, exactly
+/// like the projection's own output keys.
+pub fn select_output_keys_only(
+    select: &Select,
+    interner: &Interner,
+    ctx: Option<&FilterContext<'_>>,
+) -> DbResult<TMap<u64, String>> {
+    Ok(project_select_items(select, interner, ctx)?.output_keys)
+}
+
 impl SelectProjection {
     /// Build a reusable projection from a Select + Interner.
     ///
@@ -124,151 +312,18 @@ impl SelectProjection {
         // mirroring F-26 (#819)'s precedent of rejecting an ambiguous/
         // unsupported SELECT shape outright instead of guessing — this is a
         // validation error, not a best-effort merge.
-        let has_all = select.items.iter().any(|i| matches!(i, SelectItem::All));
-        if has_all && select.items.len() > 1 {
-            return Err(shamir_storage::error::DbError::Validation(format!(
-                "SELECT * cannot be combined with other projected columns or expressions \
-                 (found {} additional item(s) alongside '*') — '*' has no defined merge \
-                 semantics with named columns. Select only '*' for the whole record, or \
-                 remove '*' and list the specific columns/expressions you want.",
-                select.items.len() - 1
-            )));
-        }
-        let is_all = select.items.is_empty() || has_all;
-
         let interner_overlay = ctx.and_then(|ctx| ctx.interner_overlay.clone());
         let interner_overlay_ids = ctx.and_then(|ctx| ctx.interner_overlay_ids.clone());
-        let (fields, funcs, output_keys) = if is_all {
-            (Vec::new(), Vec::new(), new_map_wc(0))
-        } else {
-            let mut fields = Vec::new();
-            let mut funcs = Vec::new();
-            let mut output_keys: TMap<u64, String> = new_map_wc(select.items.len());
-            for item in &select.items {
-                match item {
-                    SelectItem::Field {
-                        path,
-                        alias: alias_slot,
-                    } => {
-                        // F10: convert raw `u64` IDs to `InternerKey` ONCE at
-                        // projection-build time so `project_value` avoids
-                        // re-wrapping every segment per record.
-                        // ID-native: source paths map straight onto lens
-                        // keys; output labels derive from the registered
-                        // spelling of the last path segment (never the slot
-                        // number). Output-slot and record-identity targets
-                        // are not addressable as a plain field source.
-                        let interned = match path {
-                            FieldTarget::Source(path) => Some(
-                                path.segments()
-                                    .iter()
-                                    .map(|&id| InternerKey::new(id.get()))
-                                    .collect::<Vec<_>>(),
-                            ),
-                            _ => None,
-                        };
-                        let key = field_source_label(interner, interner_overlay.as_deref(), path)?;
-                        fields.push((interned, *alias_slot, key.clone()));
-                        // `alias` is a required `OutputSlot` (item ordinal on
-                        // the wire); the derived label is presentation-only.
-                        output_keys.insert(alias_slot.0, key.clone());
-                    }
-                    SelectItem::Function {
-                        name,
-                        args,
-                        alias: alias_slot,
-                    } => {
-                        let key = name.clone();
-                        let fv = FilterValue::FnCall {
-                            call: FnCall::complex(name.clone(), args.clone()),
-                        };
-                        output_keys.insert(alias_slot.0, key.clone());
-                        funcs.push((*alias_slot, key, fv));
-                    }
-                    SelectItem::Expression {
-                        expr,
-                        alias: alias_slot,
-                    } => {
-                        // #1024: computed SELECT expressions are translated
-                        // into the equivalent `FilterValue::Expr` tree
-                        // (`SelectExpr::to_filter_value`) and pushed into the
-                        // SAME `funcs` vec `SelectItem::Function` populates —
-                        // reusing 100% of the existing, already-tested
-                        // arithmetic/field-resolution evaluation logic
-                        // (`resolve_filter_query`) instead of a bespoke
-                        // evaluator. `SelectExpr` has no natural "name" like
-                        // `Function`'s `name` field, so the no-alias default
-                        // key is the literal `"expr"` — mirrors the wire
-                        // item's own `#[serde(rename = "expr")]` tag
-                        // (`SelectItem::Expression`, `read/select.rs`).
-                        let key = "expr".to_string();
-                        output_keys.insert(alias_slot.0, key.clone());
-                        funcs.push((*alias_slot, key, expr.to_filter_value()));
-                    }
-                    // Aggregate / count items never project per record (the
-                    // aggregate fold builds their values), but their derived
-                    // output labels belong in the slot→label map so the
-                    // numeric row contract (§6/§14) and ORDER BY / HAVING
-                    // slot resolution see them like any other select item.
-                    SelectItem::CountAll { alias: alias_slot } => {
-                        output_keys.insert(alias_slot.0, "count".to_string());
-                    }
-                    SelectItem::Aggregate {
-                        func,
-                        field,
-                        alias: alias_slot,
-                        ..
-                    } => {
-                        let key = match field {
-                            AggregateField::Field(f) => format!(
-                                "{:?}_{}",
-                                func,
-                                path_spellings(interner, interner_overlay.as_deref(), f)?
-                            )
-                            .to_lowercase(),
-                            AggregateField::All => format!("{:?}", func).to_lowercase(),
-                        };
-                        output_keys.insert(alias_slot.0, key);
-                    }
-                    SelectItem::AggregateFn {
-                        name,
-                        field,
-                        alias: alias_slot,
-                        ..
-                    } => {
-                        let key = match field {
-                            AggregateField::Field(f) => format!(
-                                "{}_{}",
-                                name,
-                                path_spellings(interner, interner_overlay.as_deref(), f)?
-                            ),
-                            AggregateField::All => name.clone(),
-                        };
-                        output_keys.insert(alias_slot.0, key);
-                    }
-                    _ => {}
-                }
-            }
-
-            // Output identity is the numeric slot, not the derived label:
-            // two items (e.g. two unaliased expressions) may share the default
-            // label text while occupying distinct slots, and both must
-            // project. Only a genuinely duplicated slot is a plan error.
-            let mut seen_slots =
-                shamir_types::types::common::new_set_wc(fields.len() + funcs.len());
-            let field_slots = fields.iter().map(|(_, slot, _)| slot);
-            let func_slots = funcs.iter().map(|(slot, _, _)| slot);
-            for slot in field_slots.chain(func_slots) {
-                if !seen_slots.insert(slot.0) {
-                    return Err(shamir_storage::error::DbError::Validation(format!(
-                        "SELECT projection declares output slot {} more than once",
-                        slot.0
-                    )));
-                }
-            }
-
-            (fields, funcs, output_keys)
-        };
+        // Per-item derivation, validations included (see
+        // [`project_select_items`]); the prescan below is the only step
+        // that compiles, so a keys-only caller can reuse the same metadata
+        // without compiling anything (#2599).
+        let ProjectionItems {
+            is_all,
+            fields,
+            funcs,
+            output_keys,
+        } = project_select_items(select, interner, ctx)?;
 
         // #643 / F1 / F2: pre-scan every projected FilterValue once (at
         // query-compile time, NOT per record) for nested `$cond` conditions

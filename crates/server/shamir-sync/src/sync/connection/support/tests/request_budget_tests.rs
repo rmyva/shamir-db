@@ -1,5 +1,7 @@
 //! The shared budget of request bodies, at the admission and at the TCP reader.
 
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::io::{duplex, AsyncWriteExt};
@@ -136,4 +138,76 @@ fn try_admit_charges_without_waiting() {
     ));
     drop(first);
     assert!(request.try_admit_for(dave, BIG).unwrap().is_some());
+}
+
+/// CR #2597 — the share boundary is precise: a body of exactly the share is
+/// admitted, one byte beyond it is refused BEFORE the global gate, and an
+/// empty (uncharged) body bypasses without any charge even while the
+/// account sits at its share.
+#[tokio::test(start_paused = true)]
+async fn account_at_share_admits_exactly_and_one_byte_refuses() {
+    let (bytes, request) = budget(16 * BIG, Duration::from_secs(1));
+    let alice = [0x21_u8; 16];
+
+    let at_share = request.admit_for(alice, BIG).await.unwrap().unwrap();
+    assert_eq!(bytes.used(), BIG, "an at-share body is admitted exactly");
+    assert!(
+        matches!(
+            request.admit_for(alice, BIG + 1).await,
+            Err(FramerError::Busy)
+        ),
+        "one byte beyond the share refuses without waiting",
+    );
+    // Empty and largest-uncharged keyed bodies bypass: no charge, no wait.
+    assert!(request.admit_for(alice, 0).await.unwrap().is_none());
+    assert!(request
+        .admit_for(alice, UNCHARGED_REQUEST_BYTES)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(bytes.used(), BIG);
+    drop(at_share);
+    assert_eq!(bytes.used(), 0);
+    // `ShareLedger::charge` refuses `bytes > share` even on an empty line:
+    // the request path has NO oversized escape.
+    assert!(matches!(
+        request.admit_for(alice, BIG + 1).await,
+        Err(FramerError::Busy)
+    ));
+    assert_eq!(bytes.used(), 0);
+}
+
+/// CR #2597 — cancellation during the global wait restores the account:
+/// the share lease drops with the cancelled future, so nothing stays
+/// charged and the same account's next charge succeeds untouched.
+/// Deterministic polling (a manual single poll) proves the wait was
+/// entered and pending before cancellation.
+#[tokio::test]
+async fn cancelling_a_global_wait_restores_the_account_share() {
+    // cap 16 * BIG -> share = BIG exactly; the hog fills the whole cap, so
+    // any keyed charge parks on the global gate.
+    let (bytes, request) = budget(16 * BIG, Duration::from_secs(30));
+    let alice = [0x22_u8; 16];
+
+    let held = bytes.acquire(16 * BIG).await;
+
+    let mut cx = Context::from_waker(Waker::noop());
+    // Box::pin owns the future: dropping it cancels the wait and drops the
+    // already-charged share lease with it.
+    let mut waiting = Box::pin(request.admit_for(alice, BIG));
+    assert!(
+        waiting.as_mut().poll(&mut cx).is_pending(),
+        "the charge must park on the full global gate"
+    );
+    // Cancel: the lease drops with the future; the account is restored.
+    drop(waiting);
+
+    drop(held);
+    let admitted = Box::pin(request.admit_for(alice, BIG));
+    let Poll::Ready(Ok(Some(guard))) = admitted.poll(&mut cx) else {
+        panic!("the released budget must admit the account immediately");
+    };
+    assert_eq!(bytes.used(), BIG);
+    drop(guard);
+    assert_eq!(bytes.used(), 0);
 }

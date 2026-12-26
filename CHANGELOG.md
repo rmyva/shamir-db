@@ -39,11 +39,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: a parked point read (`GetRecord`) and a cursor page fetch waited
   without a deadline, so a stuck reader could hold them indefinitely. Both now
   give up after a bounded wait instead of blocking the connection.
-- Fixed: a `$cond` condition in an aggregate input — in particular under a
-  transaction-local interner overlay — was recompiled for every row of the
-  query, and the same recompilation hit a `$cond` inside a grouped
-  projection whenever no plan-local cache was prepared. It is compiled once
-  per query, however many rows or groups arrive.
+- Fixed: when a finalized reply (a subscription acknowledgement in
+  particular) encoded larger than its upfront estimate, the difference was
+  added to the reply budget unconditionally — past the cap and past the
+  session's share. It is now charged only when both have room; a reply that
+  cannot fit is refused `server_busy`, removes this request's subscription
+  reservations (no grant is emitted for a subscription that no longer
+  exists), and stashes nothing. A batch with writes keeps its full
+  reservation from the start, so a committed write is never refused here.
+- Fixed: `$cond` filters in aggregate inputs, grouped projections and HAVING
+  could compile repeatedly. They now compile once per query. Converting
+  grouped results to numeric output slots no longer recompiles projection
+  filters.
 
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
