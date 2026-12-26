@@ -622,6 +622,13 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   any more, `CancelOutcome` and `SessionAuthError.code` are literal unions, and
   casts written for the old loose types may no longer compile.
 
+### A failed write no longer costs the row's committed value
+- Fixed: when a single write, a batched write or a delete failed inside the
+  storage log, the background cleanup of old versions took the failed
+  version as the newest and destroyed the row's last committed value, in
+  memory and after a restart. The cleanup now never removes the newest
+  version the log actually holds for the row.
+
 ### Long reads and the runtime
 - Fixed: `DISTINCT`, `HAVING`, the ordering of `GROUP BY` keys and the sort of a
   history read held a runtime thread over many rows. They now yield or run on

@@ -1,2 +1,3 @@
 pub mod batch_abort_tests;
 pub mod error_tests;
+pub mod failed_write_vacuum_tests;
