@@ -690,6 +690,7 @@ impl ServerLauncher {
             handler: &handler,
             meta: &meta,
             handler_concrete: &handler_concrete,
+            response_budget: &byte_budget,
             conn_tasks: &conn_tasks,
         };
         let spawned = on_heap(|| spawn_listeners(&listener_env, &shutdown_token)).await;

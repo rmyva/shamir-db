@@ -83,7 +83,13 @@ pub(crate) async fn run_writer_task<W: FrameWriter>(
                     drop(budget_guard);
                     if !written { break; }
                 }
-                Some(WriterMsg::Push(bytes)) => if !write_in_time(writer, bytes).await { break; },
+                Some(WriterMsg::Push(bytes, budget_guard)) => {
+                    // RI-15: keep the push's reservation across the awaited
+                    // write; it drops here on either outcome.
+                    let written = write_in_time(writer, bytes).await;
+                    drop(budget_guard);
+                    if !written { break; }
+                }
                 Some(WriterMsg::ReplyAndClose(bytes, budget_guard)) => {
                     // Write error is ignored; the connection is closing.
                     // RI-15: release the budget guard after the attempted

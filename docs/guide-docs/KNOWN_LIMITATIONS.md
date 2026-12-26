@@ -513,6 +513,8 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   Ready, and Gap frames retain their serialized bytes for up to
   `SLOW_CONSUMER_THRESHOLD` attempts (100), with 5 ms between attempts:
   495 ms of retry sleep per frame, plus executor scheduling latency.
+  A frame under retry is outside the reply byte budget: at most one per
+  subscription, for that time.
   No event is silently dropped while the subscription stays open. On
   exhaustion the bridge attempts `slow_consumer`, then `closed` (both
   best-effort), and tears the subscription down; the client must reconcile

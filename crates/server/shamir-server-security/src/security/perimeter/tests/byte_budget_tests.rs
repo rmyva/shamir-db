@@ -337,3 +337,116 @@ async fn strict_growth_and_zero_charges_leave_no_ledger_entry() {
     drop(guard);
     assert_eq!(budget.used(), 0);
 }
+
+/// `try_acquire_for_session` is STRICT and never waits: no empty-budget
+/// escape past the cap, no zero-line escape past the share — `None` comes
+/// back immediately on every refusal, and a admitted reservation is a
+/// normal RAII guard.
+#[test]
+fn strict_try_acquire_for_session_refuses_without_escapes() {
+    let budget = ByteBudget::new(Some(8));
+    let session = [0x0Bu8; 32];
+
+    // Over-share from a ZERO line: the waiting keyed path admits this via
+    // its escape; the strict nonwaiting path must refuse, immediately.
+    assert!(
+        budget.try_acquire_for_session(session, 5).is_none(),
+        "an over-share reservation must refuse even from a zero line"
+    );
+    // Over-cap on a fully drained budget: no empty-budget escape either.
+    assert!(
+        budget.try_acquire_for_session(session, 100).is_none(),
+        "an over-cap reservation must refuse even while the budget is empty"
+    );
+    assert_eq!(budget.used(), 0, "every refusal must charge nothing");
+
+    // A fitting reservation is admitted as a plain RAII guard.
+    let guard = budget
+        .try_acquire_for_session(session, 4)
+        .expect("a fitting reservation must be admitted");
+    assert_eq!(guard.bytes_reserved(), 4);
+    assert_eq!(budget.used(), 4);
+    // Same-session growth past the share refuses without waiting.
+    assert!(budget.try_acquire_for_session(session, 1).is_none());
+    // Another session's fitting reservation is independent of the share.
+    let other = budget
+        .try_acquire_for_session([0x0Cu8; 32], 4)
+        .expect("another session must get its own share");
+    assert_eq!(budget.used(), 8);
+
+    drop(guard);
+    assert_eq!(budget.used(), 4, "the guard must release only its bytes");
+    drop(other);
+    assert_eq!(budget.used(), 0);
+}
+
+/// Unbounded and zero-byte cases are harmless: an unbounded budget admits
+/// anything without accounting, and a zero-byte charge holds nothing and
+/// leaves no session ledger line.
+#[test]
+fn strict_try_acquire_unbounded_and_zero_are_harmless() {
+    let session = [0x0Bu8; 32];
+
+    // Unbounded: no cap, no accounting, any bytes succeed immediately.
+    let unbounded = ByteBudget::unbounded();
+    let guard = unbounded
+        .try_acquire_for_session(session, usize::MAX)
+        .expect("an unbounded budget must admit anything");
+    assert_eq!(guard.bytes_reserved(), 0, "unbounded holds nothing");
+    assert_eq!(unbounded.used(), 0);
+    drop(guard);
+    assert_eq!(unbounded.used(), 0);
+
+    // Zero bytes on a bounded budget: admitted, holds nothing, and the
+    // session's full share stays available afterwards (no ledger line).
+    let budget = ByteBudget::new(Some(8));
+    let zero = budget
+        .try_acquire_for_session(session, 0)
+        .expect("a zero-byte reservation must be admitted");
+    assert_eq!(budget.used(), 0);
+    assert!(
+        !budget.inner.sessions.contains_sync(&session),
+        "a zero-byte charge must leave no ledger line"
+    );
+    let full = budget
+        .try_acquire_for_session(session, 4)
+        .expect("the full share must stay available after a zero charge");
+    assert_eq!(budget.used(), 4);
+    drop((zero, full));
+    assert_eq!(budget.used(), 0);
+}
+
+/// A saturated gate refuses strictly with no waiters and no ledger residue:
+/// three independent sessions fill the cap (share = cap / 2), a third is
+/// refused until room is released, and every drop cleans its line.
+#[test]
+fn strict_try_acquire_refuses_saturation_without_waiters_or_residue() {
+    let budget = ByteBudget::new(Some(12));
+    let (a, b, c) = ([0x0Bu8; 32], [0x0Cu8; 32], [0x0Du8; 32]);
+
+    let first = budget
+        .try_acquire_for_session(a, 6)
+        .expect("session A must get its share");
+    let second = budget
+        .try_acquire_for_session(b, 6)
+        .expect("session B must get its share");
+    assert_eq!(budget.used(), 12, "the cap is saturated");
+
+    // Saturated: over-cap and even one byte refuse, registering no waiter.
+    assert!(budget.try_acquire_for_session(c, 6).is_none());
+    assert!(budget.try_acquire_for_session(c, 1).is_none());
+    assert_eq!(budget.waiters(), 0, "a strict refusal must never wait");
+
+    drop(first);
+    let third = budget
+        .try_acquire_for_session(c, 6)
+        .expect("a release must free room for session C");
+    drop((second, third));
+    assert_eq!(budget.used(), 0);
+    for s in [a, b, c] {
+        assert!(
+            !budget.inner.sessions.contains_sync(&s),
+            "no ledger line may survive a fully released reservation"
+        );
+    }
+}

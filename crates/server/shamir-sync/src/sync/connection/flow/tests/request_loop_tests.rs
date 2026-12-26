@@ -549,9 +549,13 @@ async fn write_to_a_parked_peer(len: usize, reads_after: Option<Duration>) -> (D
     let (framer, mut peer) = duplex();
     let (_reader, mut writer) = framer.split();
     let budget = ByteBudget::new(Some(len));
+    let push_budget = ByteBudget::unbounded();
     let (tx, mut rx) = tokio::sync::mpsc::channel(PEER_CAPACITY + 1);
     for _ in 0..PEER_CAPACITY {
-        assert!(tx.try_send(WriterMsg::Push(framed(8))).is_ok());
+        let guard = push_budget
+            .try_acquire_for_session([0u8; 32], 0)
+            .expect("an unbounded push budget admits a no-op guard");
+        assert!(tx.try_send(WriterMsg::Push(framed(8), guard)).is_ok());
     }
     let guard = budget.acquire(len).await;
     assert!(tx
