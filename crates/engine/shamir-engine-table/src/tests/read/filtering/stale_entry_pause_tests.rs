@@ -7,13 +7,17 @@
 use std::sync::Arc;
 
 use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_query_builder::write::field_dictionary::{FieldResolver, LocalFieldDictionary};
+use shamir_query_builder::write::field_dictionary::LocalFieldDictionary;
 use shamir_query_builder::{ddl, filter as qf};
 use shamir_query_types::admin::types::CreateIndexOp;
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::select::Select;
-use shamir_query_types::read::{FieldId, IdPath, OutputSlot, QueryResult, ReadQuery, SelectItem};
+use shamir_query_types::read::{
+    AggFunc, AggregateField, FieldId, IdPath, OutputSlot, QueryRecord, QueryResult, ReadQuery,
+    SelectItem,
+};
+use shamir_query_types::write::DVal;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
 use shamir_tx::{MvccStore, RepoTxGate};
@@ -22,7 +26,7 @@ use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
-use crate::support::test_seams::test_support::filter_field_target::field_target;
+use crate::support::test_seams::test_support::filter_field_target::{field_target, id_path};
 use crate::TableManager;
 
 struct Fixture {
@@ -80,12 +84,17 @@ async fn row(table: &TableManager, score: i64, name: &str, about: &str) -> Inner
 /// Replace a row without telling the indexes: their entries keep the old
 /// values while the row already holds the new ones.
 async fn overwrite(fx: &Fixture, id: RecordId, score: i64, name: &str, about: &str) {
-    let bytes = row(&fx.table, score, name, about)
-        .await
-        .to_bytes()
-        .unwrap();
+    let bytes = row(&fx.table, score, name, about).await.to_bytes().unwrap();
     fx.mvcc
         .set_versioned(RecordKey::from_slice(id.as_bytes()), bytes)
+        .await
+        .unwrap();
+}
+
+/// Remove a row without telling the indexes: their entries outlive the row.
+async fn remove(fx: &Fixture, id: RecordId) {
+    fx.mvcc
+        .delete_versioned(RecordKey::from_slice(id.as_bytes()))
         .await
         .unwrap();
 }
@@ -106,7 +115,7 @@ fn label(result: &QueryResult) -> String {
 }
 
 /// `SELECT name WHERE score BETWEEN 20 AND 40` over the covering index.
-async fn covering(interner: &Interner) -> ReadQuery {
+fn covering(interner: &Interner) -> ReadQuery {
     ReadQuery::new("t")
         .select(Select::fields([field_target(interner, "name")]))
         .filter(Filter::Between {
@@ -136,10 +145,7 @@ async fn a_covering_read_after_a_reopen_compares_the_row_with_the_condition() {
         .await
         .unwrap();
     let interner = fx.table.interner().get().await.unwrap();
-    assert_eq!(
-        read(&fx.table, &covering(&interner)).await.records.len(),
-        2
-    );
+    assert_eq!(read(&fx.table, &covering(&interner)).await.records.len(), 2);
     // The entry still names the row by 30; the row says 90.
     overwrite(&fx, stale, 90, "b", "b").await;
     // The same stores again, a fresh engine: as after a restart.
@@ -198,24 +204,24 @@ async fn a_count_follows_an_indexed_delete_between_the_lookups() {
         .await
         .unwrap();
     let counted = count_eq(&fx.table, 30).await;
-    assert_eq!(counted.records.len(), 1);
+    assert_eq!(value_of(&counted), 2);
     assert!(
-        label(&counted).contains("by_score"),
+        label(&counted).starts_with("idx_"),
         "count through the index: {}",
         label(&counted)
     );
     // A delete between two lookups, through the write path: the entry goes.
     fx.table.delete(gone).await.unwrap();
     let counted = count_eq(&fx.table, 30).await;
-    assert_eq!(counted.records.len(), 1);
+    assert_eq!(value_of(&counted), 1);
     assert!(
-        label(&counted).contains("by_score"),
+        label(&counted).starts_with("idx_"),
         "count still through the index: {}",
         label(&counted)
     );
     // The neighbour: the untouched value counts as before.
     let other = count_eq(&fx.table, 20).await;
-    assert_eq!(other.records.len(), 1);
+    assert_eq!(value_of(&other), 1);
 }
 
 async fn lower_index(fx: &Fixture) {
@@ -309,4 +315,156 @@ async fn a_text_hit_is_checked_against_the_row() {
     overwrite(&fx, id, 1, "one", "two years alone").await;
     let result = read(&fx.table, &query).await;
     assert!(result.records.is_empty(), "{:?}", result.records);
+}
+
+// ─── min/max: sorted index walk, then the read of the named row ──────────────
+
+/// Replace a row without telling the sorted index: the entry keeps the old
+/// value while the row already holds the new one.
+async fn overwrite_score(fx: &Fixture, id: RecordId, score: i64) {
+    let mut map = new_map();
+    let interner = fx.table.interner().get().await.unwrap();
+    map.insert(interner.get_ind("score").unwrap(), InnerValue::Int(score));
+    let bytes = InnerValue::Map(map).to_bytes().unwrap();
+    fx.mvcc
+        .set_versioned(RecordKey::from_slice(id.as_bytes()), bytes)
+        .await
+        .unwrap();
+}
+
+async fn score_row(table: &TableManager, score: i64) -> InnerValue {
+    let interner = table.interner().get().await.unwrap();
+    let mut map = new_map();
+    map.insert(
+        interner.touch_ind("score").unwrap().into_key(),
+        InnerValue::Int(score),
+    );
+    InnerValue::Map(map)
+}
+
+async fn extreme(table: &TableManager, func: AggFunc) -> QueryResult {
+    let interner = table.interner().get().await.unwrap();
+    let mut query = ReadQuery::new("t");
+    query.select = Select {
+        items: vec![SelectItem::Aggregate {
+            func,
+            field: AggregateField::Field(id_path(interner, "score")),
+            input: None,
+            alias: OutputSlot(0),
+            distinct: false,
+        }],
+        distinct: false,
+    };
+    read(table, &query).await
+}
+
+fn value_of(result: &QueryResult) -> i64 {
+    match result.records.as_slice() {
+        [QueryRecord::Projection(values, _)] => match values.get(&OutputSlot(0)) {
+            Some(DVal::Int(v)) => *v,
+            other => panic!("expected Int at OutputSlot(0), got {other:?}"),
+        },
+        other => panic!("expected one projection record, got {other:?}"),
+    }
+}
+
+/// An entry the row still backs is answered by the index walk, for both
+/// directions, with the extreme values the rows hold.
+#[tokio::test]
+async fn an_intact_extreme_is_answered_by_the_sorted_index() {
+    let fx = fixture().await;
+    fx.table
+        .create_sorted_index("score_idx", &["score"])
+        .await
+        .unwrap();
+    for score in [1, 2, 3] {
+        fx.table
+            .insert(&score_row(&fx.table, score).await)
+            .await
+            .unwrap();
+    }
+    let min = extreme(&fx.table, AggFunc::Min).await;
+    assert_eq!(value_of(&min), 1);
+    assert!(label(&min).contains("_min"), "{}", label(&min));
+    let max = extreme(&fx.table, AggFunc::Max).await;
+    assert_eq!(value_of(&max), 3);
+    assert!(label(&max).contains("_max"), "{}", label(&max));
+}
+
+/// The entry says 1, the row says 5: the walk falls through to the scan,
+/// which answers 2 both when the row moved and when it is gone.
+#[tokio::test]
+async fn min_skips_a_row_that_left_its_entry_between_the_lookup_and_the_read() {
+    let fx = fixture().await;
+    fx.table
+        .create_sorted_index("score_idx", &["score"])
+        .await
+        .unwrap();
+    let low = fx
+        .table
+        .insert(&score_row(&fx.table, 1).await)
+        .await
+        .unwrap();
+    for score in [2, 3] {
+        fx.table
+            .insert(&score_row(&fx.table, score).await)
+            .await
+            .unwrap();
+    }
+    overwrite_score(&fx, low, 5).await;
+    let min = extreme(&fx.table, AggFunc::Min).await;
+    assert_eq!(value_of(&min), 2);
+    // The entry outlives the row: no "row not found", the scan answers 2.
+    remove(&fx, low).await;
+    let min = extreme(&fx.table, AggFunc::Min).await;
+    assert_eq!(value_of(&min), 2);
+}
+
+/// The entry says 3, the row says 0: the answer comes from the rows, and is
+/// 2 both when the row moved and when it is gone.
+#[tokio::test]
+async fn max_skips_a_row_that_left_its_entry_between_the_lookup_and_the_read() {
+    let fx = fixture().await;
+    fx.table
+        .create_sorted_index("score_idx", &["score"])
+        .await
+        .unwrap();
+    for score in [1, 2] {
+        fx.table
+            .insert(&score_row(&fx.table, score).await)
+            .await
+            .unwrap();
+    }
+    let high = fx
+        .table
+        .insert(&score_row(&fx.table, 3).await)
+        .await
+        .unwrap();
+    overwrite_score(&fx, high, 0).await;
+    let max = extreme(&fx.table, AggFunc::Max).await;
+    assert_eq!(value_of(&max), 2);
+    // The entry outlives the row: the scan answers 2, not an error.
+    remove(&fx, high).await;
+    let max = extreme(&fx.table, AggFunc::Max).await;
+    assert_eq!(value_of(&max), 2);
+}
+
+#[tokio::test]
+async fn an_extreme_of_an_empty_table_is_empty() {
+    let fx = fixture().await;
+    fx.table
+        .create_sorted_index("score_idx", &["score"])
+        .await
+        .unwrap();
+    let min = extreme(&fx.table, AggFunc::Min).await;
+    // An ungrouped aggregate answers one row, null over no rows.
+    match min.records.as_slice() {
+        [QueryRecord::Projection(values, _)] => {
+            assert!(
+                matches!(values.get(&OutputSlot(0)), Some(DVal::Null)),
+                "{values:?}"
+            )
+        }
+        other => panic!("expected one projection record, got {other:?}"),
+    }
 }
