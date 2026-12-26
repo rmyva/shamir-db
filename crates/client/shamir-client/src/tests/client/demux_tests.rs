@@ -645,7 +645,8 @@ async fn subscription_handle_drop_removes_from_registry() {
     let handle = SubscriptionHandle::new(7, rx, tx.downgrade(), lifecycle.subs.clone(), term_rx);
     assert!(lifecycle.subs.contains(&7));
     drop(handle);
-    assert!(!lifecycle.subs.contains(&7));
+    // No route is left, only the mark of the closed number.
+    assert_eq!(lifecycle.subs.marks_held(), 1);
 }
 
 // Old code put the server's text into the error as it came.

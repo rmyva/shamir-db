@@ -37,7 +37,9 @@ async function session(config: FakeConfig = {}, requestTimeoutMs = 30_000) {
   return { ...opened, transport: fake.sessions[0]! };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe('webtransport session', () => {
   it('runs a session over one stream cut into single bytes', async () => {
