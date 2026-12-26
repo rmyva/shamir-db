@@ -8,12 +8,10 @@ pins a PRODUCTION dependency with a published advisory (`vitest 1.6.1`,
 found by the supply-chain audit r10). Outcomes:
 
 * npm reports the advisory -> the audit works; the self-check passes.
-* npm exits green -> the audit misses a known vulnerable production
-  dependency; the self-check fails the job.
-* npm fails with a registry/network error -> the result is inconclusive; a
-  distinct warning says so (the production audit step fails closed on the
-  same runner anyway) — a network failure is never reported as a pass.
-* npm is unavailable -> skipped with a warning.
+* Everything else fails closed: a green exit (missed advisory), an
+  unexpected failure, an unavailable npm, a timeout or an unreachable
+  registry all fail the job — a registry/network failure gets a distinct
+  message (network, not an advisory) but is never a pass.
 
 Run as a step of the dependency-audit composite action (deny job and weekly
 supply-chain audit). Python 3 standard library only; `python3 -I` compatible.
@@ -95,8 +93,9 @@ def main(argv=None):
     parser.parse_args(argv)
     npm = shutil.which("npm")
     if npm is None:
-        print("::warning::audit self-check skipped: npm is not available")
-        return 0
+        print("::error::audit self-check FAILED: npm is not available — "
+              "the audit cannot be proven to work", file=sys.stderr)
+        return 1
     with tempfile.TemporaryDirectory(prefix="npm-audit-selfcheck-") as tmp:
         (Path(tmp) / "package.json").write_text(json.dumps(
             {"name": "audit-selfcheck", "version": "0.0.0",
@@ -107,21 +106,20 @@ def main(argv=None):
         try:
             completed = run_audit(tmp, npm)
         except subprocess.TimeoutExpired:
-            print("::warning::audit self-check inconclusive: npm audit "
-                  "timed out (network failure, not an advisory)",
+            print("::error::audit self-check FAILED: npm audit timed out "
+                  "(network failure, not an advisory) — fail closed",
                   file=sys.stderr)
-            return 0
+            return 1
     outcome = classify(completed)
     if outcome == "advisory":
         print(f"audit self-check PASSED: npm audit flags "
               f"{FIXTURE_PACKAGE}@{FIXTURE_VERSION} as a production advisory")
         return 0
     if outcome == "network":
-        print("::warning::audit self-check inconclusive: the npm registry is "
-              "unreachable (network failure, not an advisory); the "
-              "production audit step fails closed on the same condition",
+        print("::error::audit self-check FAILED: the npm registry is "
+              "unreachable (network failure, not an advisory) — fail closed",
               file=sys.stderr)
-        return 0
+        return 1
     if outcome == "clean":
         print(f"::error::audit self-check FAILED: npm audit reported no "
               f"advisory for {FIXTURE_PACKAGE}@{FIXTURE_VERSION} in "

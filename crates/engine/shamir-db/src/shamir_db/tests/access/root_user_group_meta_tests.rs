@@ -681,9 +681,12 @@ async fn chown_moves_catalogue_positions() {
     );
 }
 
-/// A real table chmod and chgrp each move the pair.
+/// Real table rights: every mutation moves the pair AND toggles the
+/// reader's effective `Read`. Owner stays `User(OWNER)`; the reader
+/// (`User(8)`) reaches the table only through other/group bits and
+/// ancestor traversal.
 #[tokio::test]
-async fn table_chmod_and_chgrp_move_catalogue_positions() {
+async fn table_rights_changes_move_positions_and_toggle_effective_read() {
     let shamir = ShamirDb::init_memory().await.unwrap();
     shamir.create_db(DB).await.unwrap();
     let config =
@@ -692,41 +695,171 @@ async fn table_chmod_and_chgrp_move_catalogue_positions() {
     let gid = shamir.create_group("devs").await.unwrap();
     let gate = catalogue(&shamir).await;
     let path = ResourcePath::table(DB, REPO, TABLE);
-
+    let reader = Actor::User(8);
+    let owner = Actor::User(OWNER);
+    // Ancestors open for traversal (other-Execute) before the snapshot.
+    for path in [ResourcePath::database(DB), ResourcePath::store(DB, REPO)] {
+        shamir
+            .set_resource_meta(
+                &path,
+                &ResourceMeta {
+                    owner: Actor::System,
+                    group: None,
+                    mode: 0o755,
+                },
+            )
+            .await
+            .unwrap();
+    }
     let before = [gate.last_committed(), gate.visible_floor()];
-    shamir
-        .set_resource_meta(
-            &path,
-            &ResourceMeta {
-                owner: Actor::User(OWNER),
-                group: None,
-                mode: 0o700,
-            },
-        )
-        .await
-        .unwrap();
+    macro_rules! rights_write {
+        ($path:expr, $owner:expr, $group:expr, $mode:expr, $moved:expr, $readable:expr) => {{
+            shamir
+                .set_resource_meta(
+                    &$path,
+                    &ResourceMeta {
+                        owner: $owner,
+                        group: $group,
+                        mode: $mode,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_ne!(
+                [gate.last_committed(), gate.visible_floor()],
+                $moved,
+                "rights write must move the catalogue positions"
+            );
+            assert_eq!(
+                shamir
+                    .authorize_access(&reader, &path, Action::Read)
+                    .await
+                    .is_ok(),
+                $readable,
+                "effective table read must {}",
+                if $readable { "be granted" } else { "be denied" }
+            );
+        }};
+    }
+
+    // Owner-only table: the reader is out.
+    rights_write!(path, owner.clone(), None, 0o700, before, false);
+    let after_deny = [gate.last_committed(), gate.visible_floor()];
+
+    // Mode-only chmod (owner and group untouched) grants other-read.
+    rights_write!(path, owner.clone(), None, 0o755, after_deny, true);
+    let after_grant = [gate.last_committed(), gate.visible_floor()];
+
+    // Database loses other-Execute: traversal dies, the table is unreadable.
+    rights_write!(
+        ResourcePath::database(DB),
+        Actor::System,
+        None,
+        0o644,
+        after_grant,
+        false
+    );
+    let after_db_cut = [gate.last_committed(), gate.visible_floor()];
+    rights_write!(
+        ResourcePath::database(DB),
+        Actor::System,
+        None,
+        0o755,
+        after_db_cut,
+        true
+    );
+    let after_db_back = [gate.last_committed(), gate.visible_floor()];
+
+    // The same for the store.
+    rights_write!(
+        ResourcePath::store(DB, REPO),
+        Actor::System,
+        None,
+        0o644,
+        after_db_back,
+        false
+    );
+    let after_store_cut = [gate.last_committed(), gate.visible_floor()];
+    rights_write!(
+        ResourcePath::store(DB, REPO),
+        Actor::System,
+        None,
+        0o755,
+        after_store_cut,
+        true
+    );
+    let after_store_back = [gate.last_committed(), gate.visible_floor()];
+
+    // Mode 0o740 without a group: the reader is out. Membership of the
+    // unassigned group moves the pair but grants nothing; assigning the
+    // group to the table does.
+    rights_write!(path, owner.clone(), None, 0o740, after_store_back, false);
+    let after_0740 = [gate.last_committed(), gate.visible_floor()];
+
+    shamir.add_group_member(gid, 8).await.unwrap();
+    let after_member = [gate.last_committed(), gate.visible_floor()];
     assert_ne!(
-        [gate.last_committed(), gate.visible_floor()],
-        before,
-        "table chmod must move the catalogue positions"
+        after_member, after_0740,
+        "membership add must move the positions"
+    );
+    assert!(
+        shamir
+            .authorize_access(&reader, &path, Action::Read)
+            .await
+            .is_err(),
+        "membership alone must not grant the unassigned group's read"
     );
 
-    let mid = [gate.last_committed(), gate.visible_floor()];
-    shamir
-        .set_resource_meta(
-            &path,
-            &ResourceMeta {
-                owner: Actor::User(OWNER),
-                group: Some(gid),
-                mode: 0o700,
-            },
-        )
-        .await
-        .unwrap();
+    rights_write!(path, owner, Some(gid), 0o740, after_member, true);
+    let after_chgrp = [gate.last_committed(), gate.visible_floor()];
+    assert!(
+        shamir
+            .authorize_access(&reader, &path, Action::Read)
+            .await
+            .is_ok(),
+        "a group member must read the group-granted table"
+    );
+
+    shamir.remove_group_member(gid, 8).await.unwrap();
+    let after_remove = [gate.last_committed(), gate.visible_floor()];
+    assert_ne!(
+        after_remove, after_chgrp,
+        "membership removal must move the positions"
+    );
+    assert!(
+        shamir
+            .authorize_access(&reader, &path, Action::Read)
+            .await
+            .is_err(),
+        "a removed member must lose the group grant"
+    );
+
+    shamir.add_group_member(gid, 8).await.unwrap();
+    let after_readd = [gate.last_committed(), gate.visible_floor()];
+    assert_ne!(
+        after_readd, after_remove,
+        "re-added membership must move the positions"
+    );
+    assert!(
+        shamir
+            .authorize_access(&reader, &path, Action::Read)
+            .await
+            .is_ok(),
+        "a re-added member must read again"
+    );
+
+    shamir.drop_group(gid).await.unwrap();
     assert_ne!(
         [gate.last_committed(), gate.visible_floor()],
-        mid,
-        "table chgrp must move the catalogue positions again"
+        after_readd,
+        "dropping the granting group must move the positions"
+    );
+    assert!(
+        shamir
+            .authorize_access(&reader, &path, Action::Read)
+            .await
+            .is_err(),
+        "dropping the group must revoke the group grant"
     );
 }
 

@@ -30,7 +30,21 @@ async fn three_repositories(root: &Path, legacy: bool) -> Vec<(String, Vec<Recor
                 panic!("the repository record is a map");
             };
             assert!(fields.shift_remove("on_disk").is_some());
+            // The save merges with the stored row, so the old shape is
+            // written as a fresh row: the catalogued one is removed first.
+            let name = row["repo_name"].as_str().unwrap();
+            db.system_store()
+                .remove_repository("a", name)
+                .await
+                .unwrap();
             db.system_store().save_repository_meta(&row).await.unwrap();
+            let rewritten = db
+                .system_store()
+                .load_repository_record("a", name)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(rewritten.get("on_disk").is_none());
         }
     }
     let rows = db.system_store().load_repositories().await.unwrap();

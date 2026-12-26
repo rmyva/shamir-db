@@ -81,7 +81,20 @@ async fn an_old_row_without_on_disk_opens_without_a_loss_check() {
     } else {
         panic!("the repository record is a map");
     }
+    // The save merges with the stored row, so the old shape is written as a
+    // fresh row: the catalogued one is removed first.
+    db.system_store()
+        .remove_repository("a", "main")
+        .await
+        .unwrap();
     db.system_store().save_repository_meta(&row).await.unwrap();
+    let rewritten = db
+        .system_store()
+        .load_repository_record("a", "main")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rewritten.get("on_disk").is_none());
     drop(db);
     wait_released(&store).await;
     let db = open(temp.path()).await;
