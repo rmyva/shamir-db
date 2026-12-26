@@ -754,7 +754,18 @@ impl MvccStore {
                     *stopped = true;
                 }
                 if doomed.len() >= MAINT_SCAN_BATCH {
-                    deleted += self.remove_versions(std::mem::take(&mut doomed)).await?;
+                    let given = doomed.len();
+                    let removed = self.remove_versions(std::mem::take(&mut doomed)).await?;
+                    deleted += removed;
+                    // A short batch had entries filtered out by a freshly
+                    // pinned historical read (remove_versions retains what
+                    // the new scan floor needs). The run has stopped
+                    // inside this batch — removing anything more would
+                    // keep older versions and drop later ones, leaving a
+                    // gap in the row's timeline.
+                    if removed < given {
+                        return Ok(deleted);
+                    }
                 }
             }
         }
