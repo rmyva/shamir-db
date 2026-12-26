@@ -180,6 +180,30 @@ impl TableManager {
         Ok(())
     }
 
+    pub(crate) async fn validate_vector_write(
+        &self,
+        old: Option<&InnerValue>,
+        new: &[InnerValue],
+    ) -> DbResult<()> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        for backend in self.index2_registry.all_backends().await {
+            let Some(vb) = backend
+                .as_any()
+                .downcast_ref::<shamir_index::vector::vector_backend::VectorBackend>()
+            else {
+                continue;
+            };
+            let old_dyn: Option<&dyn RecordRef> = old.map(|o| o as &dyn RecordRef);
+            for row in new {
+                vb.validate_write(old_dyn, row)
+                    .map_err(shamir_storage::error::DbError::from)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Collect index ops from all index2 backends for an insert.
     /// Does NOT apply — ops go into tx.index_write_set for deferred apply.
     ///

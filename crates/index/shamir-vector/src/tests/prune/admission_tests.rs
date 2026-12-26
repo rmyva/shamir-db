@@ -223,3 +223,40 @@ async fn promotion_leaves_a_bad_vector_out() {
     backend.promote_graph_batch(&vecs, &[]).await.unwrap();
     assert_eq!(backend.adapter.load().adapter.len(), 1);
 }
+
+#[tokio::test]
+async fn unchanged_update_leaves_the_graph_alone_but_a_change_tombstones() {
+    let backend = backend();
+    let deleted = || {
+        backend
+            .adapter
+            .load()
+            .adapter
+            .as_hnsw_adapter()
+            .unwrap()
+            .deleted_count()
+    };
+    backend
+        .plan_insert_tx(rid(1), &row(list(&[1.0, 0.0, 0.0])), None)
+        .await
+        .unwrap();
+    assert_eq!(deleted(), 0);
+    let same = row(list(&[1.0, 0.0, 0.0]));
+    for n in 0..3 {
+        let mut next = same.clone();
+        if let InnerValue::Map(fields) = &mut next {
+            fields.insert(InternerKey::new(FIELD + 1), InnerValue::Int(n));
+        }
+        backend
+            .plan_update_tx(rid(1), &same, &next, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(deleted(), 0);
+    let changed = row(list(&[0.0, 1.0, 0.0]));
+    backend
+        .plan_update_tx(rid(1), &same, &changed, None)
+        .await
+        .unwrap();
+    assert_eq!(deleted(), 1);
+}

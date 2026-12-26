@@ -25,6 +25,31 @@ use smallvec::SmallVec;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
+#[cfg(not(test))]
+type PostingList = Vec<(RecordId, FtsPostingValue)>;
+
+#[cfg(test)]
+struct PostingList {
+    entries: Vec<(RecordId, FtsPostingValue)>,
+    live: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for PostingList {
+    type Target = [(RecordId, FtsPostingValue)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+#[cfg(test)]
+impl Drop for PostingList {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Bytes of one FTS posting payload: `tf` and `doc_len`, each a fixed-width
 /// little-endian `u32`, in that field order.
 ///
@@ -127,6 +152,10 @@ pub struct FtsRankedBackend {
     high_water: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     posting_scans: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    posting_list_live: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    posting_list_peak: std::sync::atomic::AtomicUsize,
 }
 
 impl FtsRankedBackend {
@@ -146,6 +175,10 @@ impl FtsRankedBackend {
             high_water: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             posting_scans: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            posting_list_live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            posting_list_peak: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -173,6 +206,18 @@ impl FtsRankedBackend {
     #[cfg(test)]
     pub(crate) fn posting_scans(&self) -> usize {
         self.posting_scans
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn posting_list_live(&self) -> usize {
+        self.posting_list_live
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn posting_list_peak(&self) -> usize {
+        self.posting_list_peak
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -231,10 +276,7 @@ impl FtsRankedBackend {
         prefix
     }
 
-    async fn scan_token_with_values(
-        &self,
-        canonical: &[u8],
-    ) -> Result<Vec<(RecordId, FtsPostingValue)>, IndexError> {
+    async fn scan_token_with_values(&self, canonical: &[u8]) -> Result<PostingList, IndexError> {
         let identity = crate::model::identity::identity_bytes::identity_bytes(canonical);
         #[cfg(test)]
         self.posting_scans
@@ -289,7 +331,20 @@ impl FtsRankedBackend {
                 }
             }
         }
+        #[cfg(test)]
+        let results = self.track_posting_list(results);
         Ok(results)
+    }
+}
+
+impl FtsRankedBackend {
+    #[cfg(test)]
+    fn track_posting_list(&self, entries: Vec<(RecordId, FtsPostingValue)>) -> PostingList {
+        let live = Arc::clone(&self.posting_list_live);
+        let now = live.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.posting_list_peak
+            .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+        PostingList { entries, live }
     }
 }
 
@@ -507,7 +562,7 @@ impl IndexBackend for FtsRankedBackend {
                     let entries = self.scan_token_with_values(word).await?;
                     let idf_val = bm25::idf(total_docs, entries.len() as u64);
                     let mut both: TFxMap<RecordId, f64> = TFxMap::default();
-                    for (rid, posting) in &entries {
+                    for (rid, posting) in entries.iter() {
                         let score = f64::from(weight)
                             * bm25::term_score(
                                 &self.params,

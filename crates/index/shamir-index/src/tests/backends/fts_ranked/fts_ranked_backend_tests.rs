@@ -895,3 +895,40 @@ async fn rv_index_2606_too_many_distinct_words_validates_before_scans() {
     );
     assert_eq!(fts.posting_scans(), 0);
 }
+
+#[tokio::test]
+async fn rv_index_2606_one_thousand_word_doc_scans_each_word_once_with_single_live_list() {
+    let i = Interner::new();
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let fts = make_backend(&i, Arc::clone(&store));
+    let rid = RecordId::new();
+    let text: String = (0..1024)
+        .map(|n| format!("word{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    apply_insert(&fts, &store, rid, &make_rec(&i, &text)).await;
+    let mut scans = fts.posting_scans();
+    for mode in [FtsMode::AndAll, FtsMode::OrAny] {
+        let tokens: Vec<_> = (0..1024)
+            .map(|n| token_identity(&format!("word{n}")))
+            .collect();
+        let result = fts
+            .lookup(IndexQuery::Fts {
+                tokens,
+                mode,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        let ranked = match result {
+            IndexResult::Ranked(rows) => rows,
+            _ => panic!("expected Ranked"),
+        };
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].0, rid);
+        assert_eq!(fts.posting_scans(), scans + 1024);
+        assert_eq!(fts.posting_list_peak(), 1);
+        assert_eq!(fts.posting_list_live(), 0);
+        scans = fts.posting_scans();
+    }
+}
