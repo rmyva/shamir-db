@@ -30,6 +30,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   letters, digits, `_`, `-` and `.`.
 - A TCP frame arriving in very small pieces no longer costs the TypeScript
   client time quadratic in their number.
+- A synchronous exception from `onUnroutedFrame` or a subscription push
+  handler no longer stops the TypeScript client from reading subsequent
+  replies; before, it ended the read loop and could end the Node process.
 
 ### TypeScript client: certificate check and WebSocket limits
 - Breaking (Node): on the default transport `ws-browser`,

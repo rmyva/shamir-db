@@ -7,6 +7,11 @@ description = "ShamirDB QUIC transport binding: QUIC v1, one bidirectional strea
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/shamir-db/shamir-db"
 
+[features]
+# Exposes QuicListener::stop to dependent crates' regression tests only;
+# production builds never enable it.
+test-util = []
+
 [dependencies]
 shamir-transport-tcp = { path = "../shamir-transport-tcp" }
 
@@ -25,6 +30,7 @@ thiserror = "2.0"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+url = "2"
 futures-util = "0.3"
 
 [lib]

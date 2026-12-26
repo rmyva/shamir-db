@@ -432,6 +432,44 @@ test('pushes are named and say how many a slow reader lost', async () => {
   assert.deepEqual(subscriptionCalls, [['open', 7n], ['close', 7n]]);
 });
 
+// Old SDK router: a released subscription left no mark, so the 256 late pushes
+// of each of four subs filled the aggregate early budget; the first event of a
+// new subscription then never reached its handler. All routing is synchronous,
+// so on the old code the budget is exactly full when sub 50's frame arrives.
+test('late pushes of released subscriptions never starve a new one', async () => {
+  const client = await connected();
+  const router = client.subscriptions;
+  const drained = async (id, closes) => {
+    for (let i = 0; i < 1000; i += 1) {
+      if (subscriptionCalls.filter(([op, j]) => op === 'close' && j === id).length >= closes) {
+        return;
+      }
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.fail(`pump of ${id} never drained`);
+  };
+  for (let sub = 1; sub <= 4; sub += 1) {
+    router.register(sub, () => {});
+    router.unregister(sub);
+    // Synchronous: the pump of `register` cannot unregister in between.
+    for (let seq = 0; seq < 256; seq += 1) {
+      router.route({ push: 'event', sub, seq: BigInt(seq) });
+    }
+  }
+  router.route({ push: 'event', sub: 50n, seq: 7n });
+  const received = [];
+  router.register(50, ev => received.push(ev));
+  assert.equal(router.earlyDropped, 0, 'late pushes consumed the early budget');
+  assert.deepEqual(received.map(ev => Number(ev.seq)), [7]);
+  // The pumps end when the fake native runs out of pushes.
+  for (let sub = 1; sub <= 4; sub += 1) await drained(BigInt(sub), 2);
+  await drained(50n, 1);
+  assert.deepEqual(
+    subscriptionCalls.filter(([op]) => op === 'open').map(([, id]) => Number(id)),
+    [1, 2, 3, 4, 50],
+  );
+});
+
 test('a commit with no reply is an unknown outcome, never retryable', async () => {
   const client = start(new Error('request_timeout:unknown:request timed out after 1s'));
   await assert.rejects(() => client.txCommit('shop', 5), error =>

@@ -30,10 +30,16 @@ pub struct Session {
 
 /// A QUIC connection with ALPN `h3`.
 pub async fn quic(addr: SocketAddr) -> quinn::Connection {
+    quic_with_alpn(addr, b"h3").await
+}
+
+/// A QUIC connection with ALPN `alpn` (`h3` for the browser profile,
+/// `shamir_transport_quic::limits::ALPN` for the native one).
+pub async fn quic_with_alpn(addr: SocketAddr, alpn: &[u8]) -> quinn::Connection {
     let base = make_client_config_app_authenticated(AppLayerServerAuth::exporter_bound())
         .expect("client config");
     let mut tls = (*base).clone();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     let crypto = QuicClientConfig::try_from(tls).expect("quic client config");
     let mut endpoint =
         quinn::Endpoint::client("127.0.0.1:0".parse().expect("address")).expect("endpoint");

@@ -321,13 +321,64 @@ impl QuicFailures {
 /// the handshake, as on TCP, for validated addresses only (the listener answers
 /// every other with a Retry).
 pub(super) async fn accept_loop_quic(
-    mut listener: QuicListener,
+    listener: QuicListener,
     ctx: Arc<ConnectionContext>,
     shutdown: tokio_util::sync::CancellationToken,
     limiter: ConnLimiter,
     per_ip: PerIpLimiter,
     origins: Option<Arc<BrowserOriginPolicy>>,
     health: Arc<ListenerHealth>,
+) {
+    run_quic_listener(listener, &shutdown, health, |incoming| {
+        let peer_addr = incoming.remote_address();
+        let guard = match limiter.try_acquire() {
+            Some(g) => g,
+            None => {
+                tracing::debug!(
+                    ?peer_addr,
+                    active = limiter.active(),
+                    cap = limiter.cap(),
+                    "max_active_connections reached (quic), refusing",
+                );
+                incoming.refuse();
+                return;
+            }
+        };
+        let per_ip_guard = match per_ip.try_acquire(peer_addr.ip()) {
+            Some(g) => g,
+            None => {
+                tracing::debug!(
+                    ip = %peer_addr.ip(),
+                    active = per_ip.active(peer_addr.ip()),
+                    cap = per_ip.cap(),
+                    "max_active_connections_per_ip reached (quic), refusing",
+                );
+                incoming.refuse();
+                return;
+            }
+        };
+        let ctx = ctx.clone();
+        let shutdown = shutdown.clone();
+        let origins = origins.clone();
+        let tasks = ctx.tasks.clone();
+        tasks.spawn(async move {
+            let _guard = guard;
+            let _per_ip_guard = per_ip_guard;
+            serve_quic(ctx, incoming, shutdown, origins).await;
+        });
+    })
+    .await;
+}
+
+/// The shared QUIC loop body: hand every incoming attempt to `on_incoming`;
+/// a stopped, dead or panicking endpoint is reported through
+/// [`ListenerHealth`] and the same address is bound again, until shutdown.
+/// Drains the listener on exit.
+async fn run_quic_listener(
+    mut listener: QuicListener,
+    shutdown: &tokio_util::sync::CancellationToken,
+    health: Arc<ListenerHealth>,
+    mut on_incoming: impl FnMut(QuicIncoming),
 ) {
     let mut failures = QuicFailures {
         health,
@@ -359,42 +410,7 @@ pub(super) async fn accept_loop_quic(
                     continue;
                 };
                 failures.count = 0;
-                let peer_addr = incoming.remote_address();
-                let guard = match limiter.try_acquire() {
-                    Some(g) => g,
-                    None => {
-                        tracing::debug!(
-                            ?peer_addr,
-                            active = limiter.active(),
-                            cap = limiter.cap(),
-                            "max_active_connections reached (quic), refusing",
-                        );
-                        incoming.refuse();
-                        continue;
-                    }
-                };
-                let per_ip_guard = match per_ip.try_acquire(peer_addr.ip()) {
-                    Some(g) => g,
-                    None => {
-                        tracing::debug!(
-                            ip = %peer_addr.ip(),
-                            active = per_ip.active(peer_addr.ip()),
-                            cap = per_ip.cap(),
-                            "max_active_connections_per_ip reached (quic), refusing",
-                        );
-                        incoming.refuse();
-                        continue;
-                    }
-                };
-                let ctx = ctx.clone();
-                let shutdown = shutdown.clone();
-                let origins = origins.clone();
-                let tasks = ctx.tasks.clone();
-                tasks.spawn(async move {
-                    let _guard = guard;
-                    let _per_ip_guard = per_ip_guard;
-                    serve_quic(ctx, incoming, shutdown, origins).await;
-                });
+                on_incoming(incoming);
             }
         }
     }
@@ -795,3 +811,7 @@ pub(super) async fn accept_loop_ws_browser(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/metrics/quic_failure_tests.rs"]
+mod quic_failure_tests;
