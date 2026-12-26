@@ -230,6 +230,9 @@ impl TableManager {
         // write. No-op in every non-test build.
         fire_post_barrier_pre_write_test_hook().await;
 
+        self.validate_vector_write(None, std::slice::from_ref(value))
+            .await?;
+
         // 1. Validate unique indexes BEFORE write
         self.index_manager.validate_unique_for_create(value).await?;
 
@@ -342,6 +345,8 @@ impl TableManager {
         // F-48 test seam: parks strictly AFTER the flag read, BEFORE the
         // write. No-op in every non-test build.
         fire_post_barrier_pre_write_test_hook().await;
+
+        self.validate_vector_write(None, values).await?;
 
         // 1. Validate unique indexes for every value first. Two
         //    layers of check: persisted state (via
@@ -624,6 +629,9 @@ impl TableManager {
             Err(DbError::NotFound(_)) => None,
             Err(error) => return Err(error),
         };
+
+        self.validate_vector_write(old_value.as_ref(), std::slice::from_ref(value))
+            .await?;
 
         // 1. Validate unique indexes BEFORE write
         if let Some(ref old) = old_value {

@@ -15,7 +15,7 @@ use crate::query::read::hashable_query_value::HashableQueryValue;
 pub use crate::query::read::order::{
     apply_order_by_qv, apply_order_by_qv_with_ids, apply_order_by_topk, TopKHeap,
 };
-pub use crate::query::read::select_projection::SelectProjection;
+pub use crate::query::read::select_projection::{select_output_keys_only, SelectProjection};
 pub use crate::query::read::{Pagination, PaginationInfo, Select, SelectItem};
 use indexmap::IndexSet;
 use shamir_funclib::scalar_resolver::ScalarResolver;

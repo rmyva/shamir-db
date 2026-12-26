@@ -5,14 +5,11 @@ use shamir_funclib::agg::{Aggregator, DistinctWrapper};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::record_view::{RecordRef, RecordView};
-use shamir_types::types::common::{new_map_wc, TMap};
+use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::{InnerValue, QueryValue};
 
 use crate::query::filter::eval::resolve_filter_query;
-use crate::query::filter::{
-    prescan_cond_cache, prescan_field_path_cache, prescan_query_ref_cache, FilterContext,
-    FilterValue, FnCall,
-};
+use crate::query::filter::{FilterContext, FilterValue, FnCall};
 use crate::query::read::value_bytes::ValueBytes;
 use crate::query::read::{AggregateField, Select, SelectItem};
 use shamir_query_types::read::{FieldTarget, IdPath};
@@ -267,7 +264,7 @@ impl<'s> GroupState<'s> {
         input_ctx: &FilterContext<'_>,
     ) -> DbResult<()> {
         if self.rows == 0 {
-            self.first_row(bytes, interner, ctx)?;
+            self.first_row(bytes, ctx, input_ctx)?;
             let shell = self.shell_bytes;
             let firsts = &self.firsts;
             Self::charge(ctx, || {
@@ -353,11 +350,14 @@ impl<'s> GroupState<'s> {
     }
 
     /// Field projections and scalar functions of a group read its first row.
+    /// The `$cond` conditions of the scalar projections were prescanned at
+    /// query scope (`AggregateScan::new`), so `input_ctx` serves every group —
+    /// compilation stays once per query, not once per group (#2599).
     fn first_row(
         &mut self,
         bytes: &bytes::Bytes,
-        interner: &Interner,
         ctx: &FilterContext<'_>,
+        input_ctx: &FilterContext<'_>,
     ) -> DbResult<()> {
         for (key, path) in &self.field_slots {
             let value = first_field(bytes, path, ctx);
@@ -366,24 +366,6 @@ impl<'s> GroupState<'s> {
         if self.func_slots.is_empty() {
             return Ok(());
         }
-        let mut cond_cache = crate::query::filter::CondCache::new();
-        let mut field_path_cache = new_map_wc(0);
-        let mut query_ref_cache: TMap<_, _> = new_map_wc(0);
-        for (_, fv) in &self.func_slots {
-            prescan_cond_cache(fv, interner, &mut cond_cache);
-            prescan_field_path_cache(fv, interner, &mut field_path_cache);
-            prescan_query_ref_cache(fv, &mut query_ref_cache);
-        }
-        let fn_ctx = FilterContext::new(interner, ctx.resolved_refs)
-            .with_params(ctx.params)
-            .with_scalars(ctx.scalars.clone())
-            .with_producer_interner(ctx.producer_interner)
-            .with_producers(ctx.producers.clone())
-            .with_overlay_snapshot(ctx.interner_overlay.clone())
-            .with_overlay_ids_snapshot(ctx.interner_overlay_ids.clone())
-            .with_cond_cache(&cond_cache)
-            .with_field_path_cache(&field_path_cache)
-            .with_query_ref_cache(&query_ref_cache);
         for (key, fv) in &self.func_slots {
             let view = match RecordView::new(bytes) {
                 Ok(v) => Some(RowView::Lens(v)),
@@ -393,7 +375,7 @@ impl<'s> GroupState<'s> {
             };
             let value = view
                 .as_ref()
-                .and_then(|view| view.with_ref(|r| resolve_filter_query(fv, r, &fn_ctx)))
+                .and_then(|view| view.with_ref(|r| resolve_filter_query(fv, r, input_ctx)))
                 .unwrap_or(QueryValue::Null);
             self.firsts.push((key.clone(), value));
         }

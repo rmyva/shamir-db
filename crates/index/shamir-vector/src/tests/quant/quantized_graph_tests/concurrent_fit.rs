@@ -719,8 +719,130 @@ async fn search_cofilter_transient_none_retries_into_u8_path_body() {
          co-filter path."
     );
 
-    // `_gate_guard` drops here (and on any earlier panic/assert failure
-    // above), clearing the global gate unconditionally.
+    // -----------------------------------------------------------------
+    // #2637 — ordinary post-filter `search` transient-None retry probe,
+    // on the SAME gate (no competing global gates; the co-filter task has
+    // finished, so the gate has no other waiter). Deterministic replay on
+    // the settled adapter: present the adapter as PRE-flip, so a spawned
+    // `search` with staged vectors pauses at the gate inside the f32
+    // branch (len 300 > BRUTE_FORCE_MAX); while paused, flip the fit back,
+    // raise `fit_in_flight` (RAII) and cut a missing-code hole into
+    // rid(0). On release the retry must take the SAME routed decision as
+    // the main dispatch — exact pre-filter scoring over the live RIDs —
+    // and must merge the staged vectors (pre-fix the retry returned early
+    // and dropped BOTH the missing-code row and the staged row).
+    // -----------------------------------------------------------------
+    gate.arrived
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    adapter.test_set_is_fitted(false);
+
+    let query = data[0].clone();
+    let staged = vec![(rid(7777), data[0].clone())];
+    let adapter_search = Arc::clone(&adapter);
+    let search_handle = tokio::spawn(async move {
+        adapter_search
+            .search(&query, 10, SearchOpts::default(), Some(&staged))
+            .await
+    });
+
+    let reached = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !gate.arrived.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        reached.is_ok(),
+        "`search` retry probe did not reach the f32-gate within 5s"
+    );
+
+    // Mutate the world inside the paused window.
+    adapter.test_set_is_fitted(true);
+    let _flight = adapter.test_force_fit_in_flight();
+    let zero_internal = {
+        let mut found: Option<usize> = None;
+        adapter.for_each_rid_to_internal(|r, internal| {
+            if r == rid(0) {
+                found = Some(internal);
+            }
+        });
+        found.expect("rid(0) must resolve to an internal id")
+    };
+    adapter.test_simulate_catchup_window(zero_internal, data[0].clone());
+    assert!(
+        !adapter.test_vectors_u8_contains(zero_internal),
+        "test setup: rid(0)'s u8 code must be absent in the simulated window"
+    );
+
+    gate.notify.notify_one();
+
+    let retried = tokio::time::timeout(std::time::Duration::from_secs(10), search_handle)
+        .await
+        .expect("`search` retry probe hung past 10s after gate release")
+        .expect("`search` retry probe panicked");
+    let retried = retried.expect("#424/#2637: retry returned an error");
+
+    assert!(
+        retried.contains(&(rid(0), 0.0)),
+        "#2637: the transient-None retry must score the missing-code row \
+         exactly through the shared transition route (f32 fallback); \
+         pre-fix the retry ran the u8-only path and dropped it. Got {:?}",
+        retried
+    );
+    assert!(
+        retried.contains(&(rid(7777), 0.0)),
+        "#2637: the transient-None retry must merge the caller's staged \
+         vectors (pre-fix it returned before the staged merge). Got {:?}",
+        retried
+    );
+
+    // Still inside the flight window: park a SECOND co-filter request on
+    // the same gate (arrived reset, `is_fitted` cleared so it reaches the
+    // f32 branch), for the already-missing rid(0). Republish the fit and
+    // release with `fit_in_flight` still set — the co-filter retry must
+    // also take the exact transition route and score the missing-code row.
+    gate.arrived
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    adapter.test_set_is_fitted(false);
+
+    let query = data[0].clone();
+    let adapter_search = Arc::clone(&adapter);
+    let cofilter_handle = tokio::spawn(async move {
+        adapter_search
+            .search_cofilter(&query, 5, None, &[rid(0)])
+            .await
+    });
+
+    let reached = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !gate.arrived.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        reached.is_ok(),
+        "co-filter retry probe did not reach the f32-gate within 5s"
+    );
+
+    // Republish the fit; the flight flag is STILL held by `_flight`.
+    adapter.test_set_is_fitted(true);
+    gate.notify.notify_one();
+
+    let cofiltered = tokio::time::timeout(std::time::Duration::from_secs(10), cofilter_handle)
+        .await
+        .expect("co-filter retry probe hung past 10s after gate release")
+        .expect("co-filter retry probe panicked");
+    let cofiltered = cofiltered.expect("#2637: co-filter retry returned an error");
+    assert!(
+        cofiltered.contains(&(rid(0), 0.0)),
+        "#2637: the co-filter retry inside the flight window must score the \
+         missing-code row exactly; got {:?}",
+        cofiltered
+    );
+
+    // `_flight` RAII clears the flight flag; `_gate_guard` drops here (and
+    // on any earlier panic/assert failure above), clearing the global gate
+    // unconditionally.
 }
 
 // =========================================================================

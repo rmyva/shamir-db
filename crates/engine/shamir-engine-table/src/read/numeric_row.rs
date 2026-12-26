@@ -218,9 +218,10 @@ fn overlay_last_spelling(
 }
 
 /// Slot → label map for the numeric projection of one query: the derived
-/// output labels of the select items (built by the same `SelectProjection`
-/// the local paths project with, so labels match the name-keyed row maps
-/// exactly) plus the GROUP BY key slots and their labels.
+/// output labels of the select items (keys-only metadata — the SAME labels
+/// `SelectProjection` derives, so they match the name-keyed row maps
+/// exactly, but built without building the projection or compiling any
+/// projection `$cond`, #2599) plus the GROUP BY key slots and their labels.
 struct NumericRowKeys {
     slots: TMap<OutputSlot, String>,
     group_slots: Vec<(OutputSlot, String)>,
@@ -255,15 +256,17 @@ fn numeric_row_keys(
     interner: &Interner,
     ctx: &FilterContext<'_>,
 ) -> DbResult<NumericRowKeys> {
-    let proj = shamir_engine_query::query::read::exec::SelectProjection::new_with_context(
+    // #2599: keys-only metadata. A full SelectProjection prescans the
+    // projections' `$cond`s — compiling them again here, on top of the
+    // producing path's own preparation, broke the once-per-query counter.
+    let proj_labels = shamir_engine_query::query::read::exec::select_output_keys_only(
         select,
         interner,
-        ctx.scalars.clone(),
         Some(ctx),
     )?;
     let mut slots: TMap<OutputSlot, String> = new_map();
-    for (slot, label) in proj.output_keys() {
-        slots.insert(OutputSlot(*slot), label.clone());
+    for (slot, label) in proj_labels {
+        slots.insert(OutputSlot(slot), label);
     }
     let mut group_slots = Vec::new();
     if let Some(group_by) = group_by {
@@ -398,3 +401,7 @@ pub(crate) fn numeric_history_row(
     let keys = numeric_row_keys(select, None, interner, ctx)?;
     numeric_qv_row(&qv, &keys, None, ctx)
 }
+
+#[cfg(test)]
+#[path = "tests/numeric_row_tests.rs"]
+mod tests;

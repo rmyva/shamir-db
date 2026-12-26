@@ -413,12 +413,24 @@ impl VectorBackend {
         let ratio_threshold = f64::from_bits(ratio_bits);
         let min_live = self.compaction_min_live.load(Ordering::Acquire) as usize;
 
-        if hnsw.deleted_ratio() < ratio_threshold || hnsw.live_count() < min_live {
+        // #2636 — SQ8 data-loss guard: the deferred SQ8 fit can start while
+        // the live set is being scanned into the target, and a fit racing
+        // the scan can lose vectors; the production trigger cannot prove
+        // the scan finished fit-free, so it skips SQ8-configured graphs.
+        if hnsw.quantization_mode().is_some() {
             return;
         }
 
-        // Coordination: skip if snapshot in flight
-        if self.snapshot_in_flight.load(Ordering::Acquire) {
+        let deleted = hnsw.deleted_count();
+        let live = hnsw.live_count();
+        // #2636 — fire only on real deletion churn: nonzero deleted count,
+        // the ratio threshold reached, AND (enough live nodes OR enough
+        // tombstones). The old code fired on the ratio alone even with no
+        // tombstones, and vetoed a large tombstone pile via `min_live`.
+        if deleted == 0
+            || hnsw.deleted_ratio() < ratio_threshold
+            || (live < min_live && deleted < min_live)
+        {
             return;
         }
 
@@ -431,12 +443,26 @@ impl VectorBackend {
             return;
         }
 
+        // #2636 — `snapshot_in_flight` is the COMMON reservation for the
+        // whole compaction: CAS it BEFORE the spawn so no concurrent snapshot
+        // can dump the pre-cutover graph while the cutover runs, and the
+        // nested post-compaction snapshot cannot be starved by a racing
+        // trigger. The guard clears it on every exit of the task.
+        let snapshot_in_flight = Arc::clone(&self.snapshot_in_flight);
+        if self
+            .snapshot_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.compaction_in_flight.store(false, Ordering::Release);
+            return;
+        }
+
         let adapter_swap = Arc::clone(&self.adapter);
         let published = Arc::clone(&self.published);
         let compaction_in_flight = Arc::clone(&self.compaction_in_flight);
         let delta_count = Arc::clone(&self.delta_count);
         let applied_prefix = self.prune_boundary();
-        let snapshot_in_flight = Arc::clone(&self.snapshot_in_flight);
         #[cfg(test)]
         let fail_next_backfill = Arc::clone(&self.fail_next_backfill);
         #[cfg(test)]
@@ -444,8 +470,20 @@ impl VectorBackend {
         let info_store = Arc::clone(info_store);
         let keyspace = self.snapshot_keyspace();
 
+        // #2636 — BOTH drop-guards are constructed BEFORE the spawn: a task
+        // dropped by a shutting-down runtime before its first poll would
+        // never build guards created inside it, leaving both flags stuck
+        // `true` forever.
+        let flight_guard = CompactionFlightGuard(Arc::clone(&compaction_in_flight));
+        let snapshot_guard = SnapshotFlightGuard(Arc::clone(&snapshot_in_flight));
+
         tokio::spawn(async move {
-            let _flight_guard = CompactionFlightGuard(compaction_in_flight);
+            let _flight_guard = flight_guard;
+            let _snapshot_guard = snapshot_guard;
+            // Private fresh flag: the common reservation is already held by
+            // this task, so the nested post-compaction snapshot's own CAS
+            // runs against a fresh `false` and always succeeds.
+            let nested_reservation = Arc::new(AtomicBool::new(false));
             let res = run_background_compaction(
                 &adapter_swap,
                 &published,
@@ -453,7 +491,7 @@ impl VectorBackend {
                 &keyspace,
                 &delta_count,
                 &applied_prefix,
-                &snapshot_in_flight,
+                &nested_reservation,
                 #[cfg(test)]
                 &fail_next_backfill,
                 #[cfg(test)]
@@ -633,37 +671,34 @@ pub(crate) async fn run_background_compaction(
         return Err("compaction cutover publication lost the slot CAS".to_string());
     }
 
-    // Step 7: Force snapshot from new adapter. F7: the delta counter is NOT
-    // reset here — only the snapshot task resets it, AFTER snapshot success.
-    // Only trigger if no snapshot already in flight
+    // Step 7: Force snapshot from the new adapter. F7: the delta counter is
+    // NOT reset here — only the snapshot path resets it, AFTER success.
+    // #2636 — await INLINE under the caller's common reservation instead of
+    // spawning: the reservation guarantees no other snapshot or compaction
+    // runs concurrently, so the post-compaction dump cannot be starved by a
+    // racing trigger and lands before the reservation clears. The flag is
+    // still CASed so a direct test drive with the real shared flag skips
+    // when a snapshot is genuinely in flight (seam preserved).
     if snapshot_in_flight
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
         let flight_guard = SnapshotFlightGuard(Arc::clone(snapshot_in_flight));
-        let info_store = Arc::clone(info_store);
-        let keyspace = keyspace.to_string();
-        let adapter_for_snap = Arc::clone(&new_adapter_arc);
-        let applied_prefix = Arc::clone(applied_prefix);
-        let delta_count = Arc::clone(delta_count);
-        tokio::spawn(async move {
-            let _flight_guard = flight_guard;
-            let res =
-                run_background_snapshot(&info_store, &keyspace, &adapter_for_snap, &applied_prefix)
-                    .await;
-            match res {
-                Ok(()) => {
-                    delta_count.store(0, Ordering::Release);
-                }
-                Err(e) => {
-                    log::warn!(
-                        "vector post-compaction snapshot failed for keyspace {}: {}",
-                        keyspace,
-                        e
-                    );
-                }
+        let res =
+            run_background_snapshot(info_store, keyspace, &new_adapter_arc, applied_prefix).await;
+        match res {
+            Ok(()) => {
+                delta_count.store(0, Ordering::Release);
             }
-        });
+            Err(e) => {
+                log::warn!(
+                    "vector post-compaction snapshot failed for keyspace {}: {}",
+                    keyspace,
+                    e
+                );
+            }
+        }
+        drop(flight_guard);
     }
 
     Ok(())
@@ -890,6 +925,13 @@ impl VectorBackend {
     /// immediately (§5.6). The single-flight `AtomicBool` prevents two
     /// concurrent dumps from racing on the same keyspace.
     pub(super) fn trigger_snapshot_check_impl(&self, info_store: &Arc<dyn Store>) {
+        // #2636 — compaction first: the production snapshot trigger also
+        // offers the compaction trigger, so the engine's existing commit
+        // call runs both. When compaction fires it reserves
+        // `snapshot_in_flight` for its whole run, so the snapshot CAS below
+        // is a no-op until the compaction's inline post-compaction snapshot
+        // has landed.
+        self.trigger_compaction_check(info_store);
         let count = self.delta_count.load(Ordering::Acquire);
         if !self.snapshot_due(count, self.adapter.load().adapter.len()) {
             return;

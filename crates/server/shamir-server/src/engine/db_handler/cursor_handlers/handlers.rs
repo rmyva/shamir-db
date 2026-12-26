@@ -291,7 +291,7 @@ impl ShamirDbHandler {
         // only cares about the FINAL measured size of `response`, never
         // about when the reservation started, so moving the acquire earlier
         // changes nothing about the eventual shrink/grow math.
-        let Ok(budget_guard) = reserve_page_budget_upfront(self).await else {
+        let Ok(budget_guard) = reserve_page_budget_upfront(self, session).await else {
             return server_busy_response();
         };
 
@@ -540,7 +540,7 @@ impl ShamirDbHandler {
         // still has to clear `cursor_registry.register`, which can itself
         // fail and produce a DIFFERENT response; stashing here would leak
         // stale `CursorPage` bytes into that failure's wire response.
-        let bytes = match enforce_page_budget(self, &response, budget_guard).await {
+        let bytes = match enforce_page_budget(self, session, &response, budget_guard).await {
             Ok(bytes) => bytes,
             Err(e) => return error_response(&e),
         };

@@ -504,7 +504,8 @@ async fn a_sweep_obeys_the_count_and_the_age_of_the_retention() {
         sweep(mvcc).await;
     }
     let kept = by_count.history_of(b"a").await.unwrap().len();
-    assert_eq!(kept, 2, "the current version and one before it");
+    // max_count counts old versions: two old ones plus the current version.
+    assert_eq!(kept, 3, "two old versions plus the current one");
     assert_eq!(count_history_entries(&by_age).await, 8, "all are young");
 
     by_age.set_test_now(200_000);

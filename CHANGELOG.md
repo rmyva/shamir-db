@@ -31,6 +31,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   5-byte worst case) (#2625), so a single journal event that fits its real
   header is no longer refused as an empty page, and a full page that fits
   the budget is still returned as one whole encoding.
+
+- `shamir-server service install` on Windows now refuses to install, with a
+  clear error and no change to the system, when the log file would be named
+  like the server program or the configuration file, including the default
+  log name next to the configuration (#2594).
+- `shamir-server service install` on Windows no longer confuses folders that
+  differ only in capitalization or separator spelling: a data directory is
+  still refused when it really holds the program or configuration under
+  another spelling, while folders that merely look similar (a longer sibling
+  name or a deeper folder) are correctly treated as separate and stay
+  usable (#2594).
 - `SELECT count(*) WHERE indexed_field = value` no longer counts postings
   whose row was deleted or whose stored bytes no longer decode between the
   index lookup and the count's row read (#2616): every candidate row is read,
@@ -47,6 +58,40 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   hook between the two catalogue writes), verify fail-closed reads in the
   window plus catalogue/registry names, artifact identity and invocation
   before and after a real restart.
+
+### Vector search during a quantization transition no longer stalls the runtime
+- Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered
+  vector searches scored the candidate rows inline on an async worker. On
+  runtimes with a single worker thread this stalled every other task until
+  the scan finished. The exact transition scoring now runs on the blocking
+  pool like the graph paths, with the same results.
+
+### Vector search after a quantization flip on small indexes
+- Fixed: a vector search on a small index (at most 256 live rows) could
+  return almost no committed rows if an SQ8 quantization fit completed
+  while the search was reading the pre-quantization buffer — the fit
+  drains that buffer after publication, so the search scored an emptied
+  set and only the transaction's own staged rows came back. The search now
+  re-checks the quantization flag after its scan and, when the flip has
+  happened, scores the live rows through the quantized route; staged rows
+  still merge on every route.
+
+### Vector index: replacements survive a restart
+- Fixed: when one transaction replaced a vector (deleted and re-added the
+  same row id), the durable delta log recorded the upsert before the
+  delete — the opposite of the order the live index applies. After a
+  restart that replayed the log, the row's replacement vector was deleted
+  and the row disappeared from vector search results. The delta log now
+  records explicit deletes first and admitted upserts last, matching the
+  live promotion order; a replay restores the replacement exactly.
+
+### Vector search during the SQ8 quantization transition
+- Fixed: the plain post-filter vector search over a quantized index
+  silently dropped rows with codes not yet transferred while a fit was
+  settling (on small indexes); the graph path additionally dropped rows
+  whose graph node was not built yet, at any `k`, and a mid-request retry
+  lost the transaction's staged vectors. Rows in the transition window are
+  now scored exactly, and staged rows merge on every route.
 
 ### Server resource limits
 - Repository and process dictionary alerts now fire on the first evaluation
@@ -100,6 +145,110 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   collection through host-side admission and Wasmtime compilation. A timed-out
   worker keeps its permit until it exits. Waiting for a permit and waiting for
   compilation to finish each have an independent `max_compile_time` limit.
+
+### Temporal reads answer whole or refuse
+- A historical read keeps its chosen version from the moment it is resolved
+  until the read ends: the version is pinned, so a version removed by
+  retention in between cannot be mistaken for "the row did not exist yet" —
+  the indexed keyset seek included. Below the kept history it is refused,
+  never silently incomplete.
+- A table that keeps only the current version records its history floor in
+  blocks of 1024 versions, and writes nothing extra while the floor advances
+  inside one block. After a restart the persisted block ceiling is used
+  directly as the floor: it can stand above the exact removal point, so
+  until the version count catches up an explicit `AsOf` read of a point
+  inside the last partially-used block — even one the previous run
+  answered — may be refused. `Latest` reads are unaffected.
+
+### #2613, #2628
+- Fixed: the `history()` documentation claimed deleted rows appear with
+  their past versions. `history()` covers live rows only; a deleted row's
+  past versions are visible only through `AsOf` reads.
+- Fixed: `asOfTimestamp` resolves to the newest version stamped not after
+  the given time, so with a server clock set back (NTP correction) changes
+  written in between, with later timestamps, can appear in the answer.
+  Documented in the OQL guide; prefer `asOfVersion`.
+- Fixed: `PurgeHistory` reported `purged: N` even when the log transfer of
+  the purge had failed, so the operator believed erased data was done.
+  It now returns an error when the transfer fails, and the purged version
+  is remembered as a durable per-table watermark so an ordinary
+  subscriber with `from_version` receives a required `Gap` frame at that
+  watermark — retried like an event frame, ending in `Closed` once
+  accepted — instead of events for rows that were deleted and purged (debug-level
+  logs for subscribe and unsubscribe). The same watermark limits
+  reclamation: writes above it remain for a later purge.
+- Fixed: a cancelled purge or replay could leave stale history-floor or
+  subscription-cutoff values that overwrote newer ones. Purges now judge
+  supersession by same-row replacement timestamps.
+- Fixed: on a storage backend that applies a transaction operation by
+  operation, a reclaimed version could land while its history-floor update
+  did not. After a restart, reads inside the lost floor were answered
+  incompletely instead of refused; the durable order now holds there too.
+- Fixed: the purge watermark could sit in a write-back buffer and be lost
+  when the server was killed, letting a restarted server replay purged
+  rows' events to subscribers. It now reaches the backing store before any
+  version is removed.
+- Fixed: cancelling an in-flight reclamation could leave the reclaimed
+  row's stale copy visible in the overlay or its record cell behind, so a
+  later sweep could resurrect a deleted row on a current read. The whole
+  removal — storage batch, timestamp index, overlay and cell cleanup —
+  now runs as one owned task that survives cancellation, and a tombstone
+  is only reclaimed once no older undrained copy of its row remains.
+- Fixed: `PurgeHistory` judged a version's age by the newest timestamp
+  anywhere in its row's history, so a clock set back could reclaim a
+  version whose own replacement was newer than the cutoff. A version is
+  now removed only when its IMMEDIATE successor among the versions the
+  log still holds proves the cutoff, and a purge removes one unbroken run
+  from the oldest version, stopping at the first version that has to stay
+  — including when a fresh historical read makes an in-flight batch come
+  back short; while the history, the
+  cutoff and the protections are unchanged, repeating the same purge
+  cannot cut deeper through the gap an earlier purge left.
+- Fixed: a subscription `Gap` frame could be dropped when the client's
+  queue was momentarily full and did not advance the stream. Gaps are now
+  required frames: retried with backpressure and delivered once, in
+  sequence.
+
+- Fixed: a low-level dropped table could be recreated without a store ID
+  and attach to the old registration's retained history. When that legacy
+  history exists, recreation now gets a fresh store identity; the old
+  physical history remains retained but is not reattached.
+
+### Memory budgets are shared, not first-come
+- Fixed: one account with 16 signed-in connections could hold the whole
+  256 MiB request-body budget, so large requests of other accounts were
+  refused. Charged request bodies now also count against the account's share
+  of the budget (1/16 of the cap): one account can no longer take the whole
+  ingress budget, and HTTPS REST requests are charged before their body is
+  read, the same as the stream transports.
+- Fixed: one session that stopped reading its replies could hold the whole
+  reply byte budget, so other sessions waited behind it. A session now gets a
+  bounded share of the reply budget (half of the cap) and a second session
+  still gets its reply in time. This is a per-session share, not a per-user
+  quota: one account spread over many sessions still holds a proportional
+  part of the budget.
+- Breaking: a configured `security.query_limits.max_inflight_response_bytes`
+  smaller than twice `max_result_size_bytes` is refused at boot with a
+  validation error. The old rule (at least one max-size response) let the
+  first session's reply occupy the whole budget for its lifetime; the new
+  rule keeps the other half available to competing sessions. Shipped
+  profiles (at least 4×) are unaffected, and an explicit `null` (unbounded)
+  stays accepted.
+- Fixed: a parked point read (`GetRecord`) and a cursor page fetch waited
+  without a deadline, so a stuck reader could hold them indefinitely. Both now
+  give up after a bounded wait instead of blocking the connection.
+- Fixed: when a finalized reply (a subscription acknowledgement in
+  particular) encoded larger than its upfront estimate, the difference was
+  added to the reply budget unconditionally — past the cap and past the
+  session's share. It is now charged only when both have room; a reply that
+  cannot fit is refused `server_busy`, removes this request's subscription
+  reservations (no grant is emitted for a subscription that no longer
+  exists), and stashes nothing. A batch with writes keeps its full
+  reservation from the start, so a committed write is never refused here.
+- Fixed: `$cond` filters in aggregate inputs, grouped projections and HAVING
+  could compile repeatedly. They now compile once per query. Converting
+  grouped results to numeric output slots no longer recompiles projection
+  filters.
 
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
@@ -184,6 +333,26 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: every update of a row indexed its unchanged vector again.
 - Fixed: with `sq8`, a very large coordinate could make searches return
   arbitrary rows. Such an index now stays on `f32`.
+- Fixed: `f32` compaction of production indexes now fires when the deleted
+  ratio reaches the threshold and either the minimum live rows or the minimum
+  tombstones are present — the old live-count veto let deletion churn pile up
+  in the graph and in memory indefinitely.
+- Fixed: the commit-path trigger runs compaction and the background snapshot
+  under one shared reservation, so a racing trigger can no longer silently
+  drop the post-compaction snapshot. The reservation is not a success
+  guarantee: a snapshot that fails is left to the ordinary snapshot path.
+- Fixed: indexes configured for `sq8` quantization are skipped by the
+  background compaction trigger. The quantizer refits from the source while
+  the live set is scanned into the compaction target, and that fitting race
+  could lose vectors; such indexes keep their tombstones until a safe
+  compaction path exists.
+- Fixed: a filtered vector search over an `sq8` index missed rows whose
+  quantized code was missing; such rows now fall back to their `f32` vector.
+- Fixed: while an `sq8` index is still completing its fit (rows are being
+  migrated to quantized codes), a filtered search answered from the
+  partially built quantized graph and could miss rows that had no code or
+  no graph entry yet. During that window co-filter scores the allowed rows
+  directly instead of walking the incomplete graph.
 
 ### `update` and `delete` by condition are bounded
 - Fixed: one `update` or `delete` over a large table loaded every matching row
@@ -512,7 +681,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   repository before it answered. They are now stored once per background pass.
 - Fixed: a batch reserved its whole `max_result_size` out of the shared byte
   budget before it ran, so a few dozen batches shut out all others. A batch that
-  only reads, or only writes, now starts small and grows with its result. A read
+  only reads now starts small and grows with its result; a batch with any write
+  — including one nested in `for_each` — keeps its full reservation from the
+  start, so a committed write is never failed for the budget. A read
   whose result does not fit in the budget is answered `server_busy` at once.
 - Fixed: every idle repository woke 20 times a second; it now backs off to once
   in 10 seconds.

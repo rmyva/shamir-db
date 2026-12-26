@@ -209,6 +209,19 @@ async fn run_request_loop<R, W>(
     let semaphore = Arc::new(Semaphore::new(cap));
     let (tx, mut rx) = mpsc::channel::<WriterMsg>(cap);
 
+    // This connection's own request-budget view, stamped with the account it
+    // authenticates as BEFORE the first frame is charged (CR #2597). A gone
+    // family closes the stream without a reply.
+    let mut request_budget = ctx.request_budget.clone();
+    match ctx
+        .session
+        .family_store
+        .snapshot_for_handle(&session.handle)
+    {
+        Some(snapshot) => request_budget.set_holder(&snapshot.user_id),
+        None => return,
+    }
+
     // Build a ConnectionServices with a real push channel so subscription
     // bridges can send server-initiated frames to this connection's writer.
     let push_sink = Arc::new(MpscPushSink::new(tx.clone()));
@@ -345,7 +358,7 @@ async fn run_request_loop<R, W>(
         let mut frame_buf = Vec::new();
         let body_bytes;
         tokio::select! {
-            read_res = reader.read_frame_admitted(MAX_FRAME_SIZE_DEFAULT, &mut frame_buf, &ctx.request_budget) => {
+            read_res = reader.read_frame_admitted(MAX_FRAME_SIZE_DEFAULT, &mut frame_buf, &request_budget) => {
                 match read_res {
                     Ok(guard) => body_bytes = guard,
                     Err(e) => {

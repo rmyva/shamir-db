@@ -87,11 +87,11 @@ pub(super) fn boot_config(data_dir: std::path::PathBuf) -> Config {
         security: crate::config::SecurityConfig {
             query_limits: crate::config::QueryLimitsConfig {
                 // Generous test-only allowance: the real wire-path seed
-                // insert's serialized response is ~4.3 KiB, over the old
-                // 4096 fixture limit; the budget cap below is >= this max
-                // result size, so the hold-at-full-capacity logic is
-                // unchanged.
-                max_result_size_bytes: 16_384,
+                // insert's serialized response is ~4.3 KiB. The budget cap
+                // below stays at twice this max result size, the boot-time
+                // headroom the reply-budget share requires (#2617), so the
+                // hold-at-full-capacity logic is unchanged.
+                max_result_size_bytes: 8_192,
                 max_inflight_response_bytes: Some(16_384),
                 ..Default::default()
             },

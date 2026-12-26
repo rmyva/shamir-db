@@ -375,21 +375,29 @@ fn inflight_budget_below_result_cap_is_rejected() {
     let _message = err.to_string();
 }
 
-/// `max_inflight_response_bytes` set equal to or above
-/// `max_result_size_bytes` must pass validation.
+/// `max_inflight_response_bytes` at exactly twice `max_result_size_bytes`
+/// (the #2617 headroom: one session's reply may hold a full max-size
+/// response, the other half must admit a competing request) passes, one
+/// byte below is rejected, and a roomier value passes.
 #[test]
-fn inflight_budget_at_or_above_result_cap_is_accepted() {
+fn inflight_budget_keeps_two_max_result_responses_of_headroom() {
     let mut cfg = Config::from_file(&deploy_path("server.small.example.ktav"))
         .expect("server.small.example.ktav must parse");
     let result_cap = cfg.security.query_limits.max_result_size_bytes;
 
-    cfg.security.query_limits.max_inflight_response_bytes = Some(result_cap);
+    cfg.security.query_limits.max_inflight_response_bytes = Some(result_cap * 2 - 1);
+    let err = cfg.validate().expect_err(
+        "max_inflight_response_bytes below twice max_result_size_bytes must fail validation",
+    );
+    let _message = err.to_string();
+
+    cfg.security.query_limits.max_inflight_response_bytes = Some(result_cap * 2);
     cfg.validate()
-        .expect("max_inflight_response_bytes == max_result_size_bytes must pass validation");
+        .expect("max_inflight_response_bytes == 2 * max_result_size_bytes must pass validation");
 
     cfg.security.query_limits.max_inflight_response_bytes = Some(result_cap * 4);
     cfg.validate()
-        .expect("max_inflight_response_bytes > max_result_size_bytes must pass validation");
+        .expect("max_inflight_response_bytes > 2 * max_result_size_bytes must pass validation");
 }
 
 // =============== CR-A3: max_cursor_page_size validation ===============

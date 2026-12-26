@@ -40,13 +40,14 @@ use shamir_index_core::persistence::{load_index2_metadata, save_index2_metadata}
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
+use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
 use shamir_types::core::interner::{Interner, InternerKey, TouchInd};
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use smallvec::SmallVec;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 // ----------------------------------------------------------------------------
@@ -58,6 +59,10 @@ struct FailManifestStore {
     fail_once: AtomicBool,
     integrity_written: AtomicBool,
     keyspace: String,
+    /// When set, `remove` fails on call MAINT_SCAN_BATCH + 1 — the first
+    /// prune batch of `flip_generation` lands, the next Remove errors.
+    fail_prune_remove: AtomicBool,
+    remove_calls: AtomicUsize,
 }
 
 type RestoreStream = Pin<Box<dyn Stream<Item = DbResult<Vec<(RecordKey, Bytes)>>> + Send>>;
@@ -86,6 +91,12 @@ impl Store for FailManifestStore {
         self.inner.get(key).await
     }
     async fn remove(&self, key: RecordKey) -> DbResult<bool> {
+        let n = self.remove_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_prune_remove.load(Ordering::SeqCst) && n >= MAINT_SCAN_BATCH {
+            return Err(DbError::Storage(
+                "injected partial-prune Remove failure".into(),
+            ));
+        }
         self.inner.remove(key).await
     }
     fn iter_stream(&self, batch_size: usize) -> RestoreStream {
@@ -132,6 +143,8 @@ async fn sequential_metadata_failure_triggers_backend_rebuild_from_source_record
         fail_once: AtomicBool::new(true),
         integrity_written: AtomicBool::new(false),
         keyspace: keyspace.clone(),
+        fail_prune_remove: AtomicBool::new(false),
+        remove_calls: AtomicUsize::new(0),
     });
     let injected_store: Arc<dyn Store> = injected.clone();
     let active = snapshot::read_manifest(&info, &keyspace).await.unwrap();
@@ -173,6 +186,139 @@ async fn sequential_metadata_failure_triggers_backend_rebuild_from_source_record
     let top = topk_ids(&backend, &lcg_vec(DIM as usize, 42), 5).await;
     assert_eq!(top.len(), 5);
     assert!(top.iter().all(|record_id| expected_ids.contains(record_id)));
+}
+
+/// #2637 — a prune failure MID-`flip_generation` must not corrupt the open
+/// path. `flip_generation` publishes the new manifest FIRST, then prunes old
+/// chunks + absorbed deltas in `MAINT_SCAN_BATCH` (256) batches; with >256
+/// ops the first batch lands and the second fails. The manifest must stay
+/// live, restore must skip the absorbed deltas, and the allocator must seed
+/// at or above the boundary so the next append replays.
+#[tokio::test]
+async fn partial_prune_failure_leaves_valid_manifest_and_skips_absorbed_deltas() {
+    let i = Interner::new();
+    let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let index_id = 30;
+    let keyspace = format!("__vec_snap__{index_id}");
+    let adapter = HnswAdapter::new(DIM, VectorMetric::L2, HnswConfig::default());
+    for k in 0..10usize {
+        adapter
+            .upsert(rid(k), &lcg_vec(DIM as usize, k as u64 + 1))
+            .await
+            .unwrap();
+    }
+    snapshot::dump_snapshot(&adapter, &info, &keyspace)
+        .await
+        .unwrap();
+    let m0 = snapshot::read_manifest(&info, &keyspace).await.unwrap();
+
+    // 260 delta chunks (> 256 prune ops): chunk c upserts rid(1000+c); the
+    // SAME mutation goes into the live adapter so the gen-1 re-dump absorbs
+    // it. Prune list = 2 gen-0 chunks + sidecar + 260 deltas = 263 ops: batch
+    // 1 (chunks + sidecar + deltas 0..252) lands, batch 2 (253..259) fails.
+    const DELTAS: u64 = 260;
+    for c in 0..DELTAS {
+        let v = lcg_vec(DIM as usize, c + 1000);
+        adapter.upsert(rid(1000 + c as usize), &v).await.unwrap();
+        let op = snapshot::DeltaOp::Upsert(rid(1000 + c as usize), v);
+        snapshot::append_delta(&info, &keyspace, c, &[op])
+            .await
+            .unwrap();
+    }
+    snapshot::dump_snapshot_with_gen(&adapter, &info, &keyspace, m0.gen + 1)
+        .await
+        .unwrap();
+    let mut published = snapshot::read_manifest(&info, &keyspace).await.unwrap();
+    published.delta_applied_upto = DELTAS;
+    let injected_store: Arc<dyn Store> = Arc::new(FailManifestStore {
+        inner: Arc::clone(&info),
+        fail_once: AtomicBool::new(false),
+        integrity_written: AtomicBool::new(false),
+        keyspace: keyspace.clone(),
+        fail_prune_remove: AtomicBool::new(true),
+        remove_calls: AtomicUsize::new(0),
+    });
+    assert!(
+        snapshot::flip_generation(
+            &injected_store,
+            &keyspace,
+            m0.gen,
+            snapshot::OldGenerationChunks {
+                graph: m0.graph_chunks,
+                data: m0.data_chunks,
+                qgraph: m0.qgraph_chunks,
+                qdata: m0.qdata_chunks,
+            },
+            published.clone(),
+            DELTAS,
+        )
+        .await
+        .is_err(),
+        "the MAINT_SCAN_BATCH + 1 remove must fail"
+    );
+    // Published BEFORE pruning: new gen live with the absorption boundary.
+    let live = snapshot::read_manifest(&info, &keyspace).await.unwrap();
+    assert_eq!((live.gen, live.delta_applied_upto), (published.gen, DELTAS));
+
+    // Partial prune at the limit: delta 252 (inside batch 1) is pruned; the
+    // tail (253..259, proven by highest == 259) survives — the boundary skips
+    // it.
+    let delta_key =
+        |idx: u64| -> RecordKey { Bytes::from(format!("{keyspace}.delta.{idx:010}")).into() };
+    assert!(
+        matches!(info.get(delta_key(252)).await, Err(DbError::NotFound(_))),
+        "delta 252 is inside the first prune batch"
+    );
+    let hdi = || async {
+        snapshot::highest_delta_index(&info, &keyspace)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        hdi().await,
+        DELTAS - 1,
+        "the tail chunks of the interrupted prune must survive"
+    );
+    // Restore: snapshot path; absorbed deltas skipped.
+    let backend = make_backend(&i, index_id, DIM, VectorMetric::L2);
+    backend
+        .restore_on_open(Arc::clone(&info), Arc::clone(&data))
+        .await
+        .unwrap();
+    assert_eq!(backend.rebuild_count(), 0, "no rebuild fallback");
+    // Restored live vectors: no tombstones, exact membership — a replay of
+    // the surviving leftover chunks or a dropped absorbed delta would show
+    // up here.
+    let adapter = backend.adapter_arc();
+    let hnsw = adapter.as_hnsw_adapter().unwrap();
+    assert_eq!(hnsw.deleted_count(), 0);
+    assert_eq!(hnsw.live_count(), 10 + DELTAS as usize);
+    assert!(hnsw.contains_rid(&rid(5)) && hnsw.contains_rid(&rid(1000)));
+    let written_idx = backend
+        .append_vector_delta(&info, &[(rid(2000), lcg_vec(DIM as usize, 2000))], &[])
+        .await
+        .unwrap()
+        .expect("non-empty delta");
+    assert!(
+        written_idx >= live.delta_applied_upto,
+        "the allocator must seed at or above the boundary — a chunk landed \
+         below a surviving (already-absorbed) index would be skipped forever"
+    );
+    assert_eq!(hdi().await, written_idx);
+    let backend2 = make_backend(&i, index_id, DIM, VectorMetric::L2);
+    backend2.restore_on_open(info, data).await.unwrap();
+    assert_eq!(backend2.rebuild_count(), 0);
+    let adapter2 = backend2.adapter_arc();
+    let hnsw2 = adapter2.as_hnsw_adapter().unwrap();
+    assert_eq!(hnsw2.deleted_count(), 0);
+    assert_eq!(hnsw2.live_count(), 11 + DELTAS as usize);
+    assert!(
+        hnsw2.contains_rid(&rid(5))
+            && hnsw2.contains_rid(&rid(1000))
+            && hnsw2.contains_rid(&rid(2000)),
+        "the post-failure delta must be applied on reopen"
+    );
 }
 
 /// Vector dim used by the round-trip tests. Small enough to keep the test

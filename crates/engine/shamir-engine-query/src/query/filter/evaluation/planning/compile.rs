@@ -68,10 +68,49 @@ pub fn try_compile_filter(filter: &Filter, _interner: &Interner) -> Result<Filte
 /// Programs built so far for one filter: equal patterns share one.
 type Programs<'a> = TMap<(u8, &'a str), Regex>;
 
+// Test oracle for the compile-once-per-query guarantee (#2599): counts
+// every actual `try_compile_filter_inner` call on this thread. The
+// `test-util` public wrappers below expose it to dependent crates' tests
+// without widening these `pub(crate)` items (#2599: cross-crate
+// once-per-query regressions, e.g. the numeric row conversion).
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static TEST_COND_COMPILES: std::sync::atomic::AtomicUsize =
+        const { std::sync::atomic::AtomicUsize::new(0) };
+}
+
+/// Zero the compile oracle (call at the start of a regression test).
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) fn reset_test_cond_compiles() {
+    TEST_COND_COMPILES.with(|count| count.store(0, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Compilations since the last reset (test oracle only).
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) fn test_cond_compiles() -> usize {
+    TEST_COND_COMPILES.with(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `test-util` wrapper: zero the compile oracle from a dependent crate's
+/// tests (the oracle itself stays `pub(crate)`).
+#[cfg(any(test, feature = "test-util"))]
+pub fn reset_cond_compile_counter() {
+    reset_test_cond_compiles();
+}
+
+/// `test-util` wrapper: compilations since the last reset, from a
+/// dependent crate's tests.
+#[cfg(any(test, feature = "test-util"))]
+pub fn cond_compiles() -> usize {
+    test_cond_compiles()
+}
+
 fn try_compile_filter_inner<'a>(
     filter: &'a Filter,
     programs: &mut Programs<'a>,
 ) -> Result<FilterNode, String> {
+    #[cfg(any(test, feature = "test-util"))]
+    TEST_COND_COMPILES.with(|count| count.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     match filter {
         Filter::And { filters } => Ok(FilterNode::And(
             filters

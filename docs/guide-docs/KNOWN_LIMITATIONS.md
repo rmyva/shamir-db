@@ -863,7 +863,25 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   (`crates/server/shamir-server-security/src/security/perimeter/byte_budget.rs`) makes a request wait for
   room, up to 30 s; a request that gets none is refused with `server_busy`
   before anything of it runs, and can be sent again. A reply holds its share
-  until it is written to the client. A client that does not read is
+  until it is written to the client. One session never holds
+  more than half of the cap at once (#2617), so a session that stops
+  reading its replies cannot take the whole budget — the other half stays
+  available to every other session. The boot refuses a configured cap below
+  twice `max_result_size_bytes` — a smaller cap would let the first reply
+  occupy the whole budget for its lifetime; the shipped profiles sit at 4×
+  or more, and an explicit `null` (unbounded) stays accepted. With that
+  headroom in place the share is never smaller than one max-size reply, so
+  refusable growth past the share fails the batch for the budget, and a
+  batch with any
+  write keeps its whole reservation from the start, so once a write's
+  effects are committed its reply's extra bytes are counted, not refused.
+  A subscription acknowledgement whose encoded reply grows past the budget
+  is refused `server_busy` like any other reply: its subscription
+  reservations are removed and no grant is emitted, so the client never
+  sees grants for subscriptions that no longer exist.
+  A per-session
+  share is not a per-user quota: one account spread over many sessions
+  still holds a proportional part of the budget. A client that does not read is
   disconnected after 30 s plus the time its reply takes at 128 KiB/s, so
   several slow readers of very long replies can still make others wait. An
   operator who genuinely needs unbounded behavior can still opt back in by
@@ -918,6 +936,16 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   request can take many times its size; one request is bounded by the value
   count (`LIMITS_REFERENCE.md`), the sum of concurrent ones below 64 KiB each
   or dense in values is not bounded by the 256 MiB.
+- **The per-account share of the request budget is charged per connection's
+  account.** The share (16 MiB) bounds what one
+  account's sessions hold together, but it amounts to a de-facto per-user
+  quota on large request bodies: an account with more than one oversized body
+  in flight is refused with `server_busy` while a smaller account is not.
+  The stream
+  transports close the connection when the share or the budget refuses a
+  body; HTTP answers 503 before the body is read. A reply's bytes are not
+  share-bounded the same way: once a write's effects are committed, its
+  reply's extra bytes are counted, not refused.
 
 ## 7. Numbers
 

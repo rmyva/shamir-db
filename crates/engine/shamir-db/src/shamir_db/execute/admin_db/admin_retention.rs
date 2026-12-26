@@ -15,6 +15,11 @@ use super::admin_dispatch::ShamirAdminExecutor;
 use super::helpers::{admin_result, apply_table_retention, db_error_to_batch, resolve_table_mvcc};
 use super::scope_pin::NameHeld;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static FAIL_PURGE_DRAIN: ();
+}
+
 impl ShamirAdminExecutor {
     /// `list_journal_holds`. One record: the repository and one row per hold,
     /// `[id, account, follower_id, node_id, floor, expires_in_secs]`, with
@@ -182,23 +187,52 @@ impl ShamirAdminExecutor {
         // reclaim, or mis-resolve the ts cutoff against) the undrained tail.
         // `drain_all` is the authoritative warm-drain (= generalized recovery)
         // and is idempotent / cheap when already caught up.
-        if let Some(repo) = self
+        let repo = self
             .shamir
             .get_db(&self.db_name)
             .and_then(|db| db.get_repo(&op.repo))
-        {
-            if let Err(e) = repo
-                .drainer()
-                .drain_all_detached(repo.core().clone(), None)
-                .await
-            {
-                log::warn!(
-                    "handle_purge_history: drain_all {}/{}: {e}",
-                    op.repo,
-                    op.purge_history
-                );
-            }
+            .ok_or_else(|| err("repository unavailable during purge".to_string()))?;
+        // #2613: capture the journal's commit high water (settled commits and
+        // orphans alike) BEFORE the drain, then require the drain to have
+        // carried it into history: a purge may only reclaim what is already
+        // durable, otherwise a failed or lagging transfer would purge above
+        // what the journal replay still owes readers. Fail closed.
+        let gate = repo
+            .tx_gate()
+            .await
+            .map_err(|_| err("purge refused: commit gate unavailable".to_string()))?;
+        let target = gate.last_committed().max(gate.orphan_max());
+        // A purge whose log transfer fails must not report success — the
+        // undrained tail would survive the purge. Fail closed.
+        let drained = repo
+            .drainer()
+            .drain_all_detached(repo.core().clone(), None)
+            .await;
+        #[cfg(test)]
+        let drained = if FAIL_PURGE_DRAIN.try_with(|_| ()).is_ok() {
+            Err(shamir_storage::error::DbError::Internal(
+                "injected drain failure".into(),
+            ))
+        } else {
+            drained
+        };
+        if drained.is_err() || gate.durable_watermark() < target {
+            return Err(err(
+                "purge refused: journal tail drain failed, history is incomplete".to_string(),
+            ));
         }
+        // #2628: record the captured high water as the table's purge-through
+        // marker BEFORE any version is removed, so a subscriber without full
+        // rights replaying at or below it is sent a gap instead of the purged
+        // rows' journal events. No resample: the marker, the durability check
+        // and the reclamation ceiling all use the same captured `target`, so
+        // a commit landing later is never reclaimed above the marker. A purge
+        // that then fails leaves the marker conservative (a wider gap), never
+        // a leak; a marker that cannot be written fails the purge.
+        let high_water = target;
+        mvcc.record_purge_through(high_water)
+            .await
+            .map_err(|_| err("purge refused: purge marker could not be recorded".to_string()))?;
 
         // Resolve the cutoff from the scope. OlderThan is an
         // absolute epoch-millis; OlderThanAge is subtracted
@@ -210,8 +244,12 @@ impl ShamirAdminExecutor {
                 .clock_millis()
                 .saturating_sub(age_secs.saturating_mul(1000)),
         };
+        // The same captured high water gates both the marker and the
+        // reclamation: nothing above it is removed, so a commit that
+        // lands between marker write and removal is never reclaimed above
+        // the marker (#2628).
         let purged = mvcc
-            .purge_below_ts(cutoff)
+            .purge_below_ts_through(cutoff, high_water)
             .await
             .map_err(|e| err(e.to_string()))?;
         Ok(admin_result(mpack!({

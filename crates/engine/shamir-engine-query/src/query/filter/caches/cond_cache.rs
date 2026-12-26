@@ -156,6 +156,14 @@ impl CondCache {
         self.slots.is_empty()
     }
 
+    /// Prescan every nested `$cond` of a row-matched `Filter` (a HAVING
+    /// clause) into this cache, once at query scope (#2599): `row_context`
+    /// resets the per-row local cache for every group, so the prepared
+    /// cache must carry the compiled conditions instead.
+    pub(crate) fn prescan_having(&mut self, having: &Filter, interner: &Interner) {
+        prescan_filter(having, interner, self);
+    }
+
     fn content_key(&self, condition: &Filter) -> String {
         self.content_key_computations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

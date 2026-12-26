@@ -287,7 +287,7 @@ fn old_rescore_reference(
             if na_sq < 1e-18 || nb_sq < 1e-18 {
                 return 1.0;
             }
-            (1.0 - dot / (na_sq * nb_sq).sqrt()).max(0.0)
+            (1.0 - dot / (na_sq.sqrt() * nb_sq.sqrt())).max(0.0)
         }
     }
 }
@@ -543,4 +543,47 @@ fn query_norm_stack_no_cross_thread_contamination() {
     drop(_g); // pop before join
 
     handle.join().unwrap();
+}
+
+#[test]
+fn cosine_sqrt_per_norm_survives_large_scale_ranking() {
+    let s = (1u64 << 26) as f32;
+    let x = vec![255.0 * s, 0.0];
+    let y = vec![s, s];
+    let z = vec![0.0, 255.0 * s];
+    let train = vec![x.clone(), y.clone(), z.clone()];
+    let q = Arc::new(Sq8Quantizer::try_fit(&train, 2).expect("representable training range"));
+    let dist = ShamirDistU8::new(Arc::clone(&q), VectorMetric::Cosine);
+
+    let qx = q.quantize(&x);
+    let qy = q.quantize(&y);
+    let qz = q.quantize(&z);
+    let dx = dist.eval(&qx, &qx);
+    let dy = dist.eval(&qx, &qy);
+    let dz = dist.eval(&qx, &qz);
+    assert!(dx.abs() < 1e-6, "self distance ~0, got {dx}");
+    assert!(
+        (dy - (1.0 - std::f32::consts::FRAC_1_SQRT_2)).abs() < 1e-6,
+        "y distance must be 1-1/sqrt(2), got {dy}"
+    );
+    assert!((dz - 1.0).abs() < 1e-6, "z distance must be ~1, got {dz}");
+    assert!(dx < dy && dy < dz, "rank x<y<z broken: {dx}, {dy}, {dz}");
+
+    let ctx = RescoreCtx::new(VectorMetric::Cosine, &q, &x);
+    let rx = ctx.score(&qx);
+    let ry = ctx.score(&qy);
+    let rz = ctx.score(&qz);
+    assert!(rx.abs() < 1e-6, "rescore self distance ~0, got {rx}");
+    assert!(
+        (ry - (1.0 - std::f32::consts::FRAC_1_SQRT_2)).abs() < 1e-6,
+        "rescore y distance must be 1-1/sqrt(2), got {ry}"
+    );
+    assert!(
+        (rz - 1.0).abs() < 1e-6,
+        "rescore z distance must be ~1, got {rz}"
+    );
+    assert!(
+        rx < ry && ry < rz,
+        "rescore rank x<y<z broken: {rx}, {ry}, {rz}"
+    );
 }

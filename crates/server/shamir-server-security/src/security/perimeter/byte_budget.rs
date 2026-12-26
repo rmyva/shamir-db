@@ -59,6 +59,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use shamir_collections::THasher;
 use shamir_tx::{CancelHandle, WaitState};
 use tokio::sync::Notify;
 
@@ -77,17 +78,150 @@ pub const RESPONSE_BUDGET_WAIT: Duration = Duration::from_secs(30);
 /// What a batch reserves before it runs; the rest follows what it produces.
 pub const RESULT_BUDGET_FLOOR: usize = 64 * 1024;
 
+/// One session may hold at most half of the reply budget at once (#2617):
+/// a hog that never reads its replies cannot starve every other session —
+/// the other half stays available. A single oversized reservation (a reply
+/// larger than the share) is admitted while the session holds nothing
+/// else, so the gate cannot wedge. A per-session share is not a per-user
+/// quota: one account spread over many sessions still holds a
+/// proportional part of the budget.
+pub fn session_share(cap: usize) -> usize {
+    (cap / 2).max(1)
+}
+
 /// Shared state behind [`ByteBudget`]'s `Arc`. Split out so [`ByteBudget`]
 /// itself can be a cheap `Clone` (just bumps the `Arc` refcount).
 struct Inner {
     /// Bytes currently reserved by outstanding [`ByteBudgetGuard`]s.
     used: AtomicUsize,
     waiters: AtomicUsize,
+    /// Per-session bytes reserved, for the reply-budget share (#2617),
+    /// keyed by the full session id. `entry_sync` serializes same-session
+    /// share check, global CAS and charge; lines are removed at zero.
+    sessions: scc::HashMap<[u8; 32], usize, THasher>,
+    /// Under loom only: a modeled lock serializing keyed critical sections,
+    /// so a real (non-modeled) scc bucket lock is never held while the loom
+    /// scheduler switches threads — a second contender entering the same
+    /// bucket would block on an OS primitive loom cannot explore.
+    #[cfg(loom)]
+    share_lock: loom::sync::Mutex<()>,
     /// Hard cap in bytes. `None` = unbounded (preserves pre-RI-15
     /// behavior: `acquire` always succeeds immediately).
     cap: Option<usize>,
     /// Wakes every waiter parked in `acquire` when bytes are released.
     notify: Notify,
+}
+
+impl Inner {
+    /// Charge `bytes` to a session's ledger line (no share check — callers
+    /// enforce the share before charging).
+    fn session_add(&self, session: [u8; 32], bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut entry = self.sessions.entry_sync(session).or_insert(0);
+        *entry.get_mut() = entry.get().saturating_add(bytes);
+    }
+
+    /// Give `bytes` of a session's ledger line back; the line is removed at
+    /// zero so ended sessions leave no residue.
+    fn session_sub(&self, session: [u8; 32], bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(mut entry) = self.sessions.get_sync(&session) {
+            let held = entry.get().saturating_sub(bytes);
+            if held == 0 {
+                entry.remove_entry();
+            } else {
+                *entry.get_mut() = held;
+            }
+        }
+    }
+
+    /// The critical section shared by `try_cas` (initial admission) and
+    /// `ByteBudgetGuard::grow_checked` (strict reply growth): share check,
+    /// global CAS and charge under one `entry_sync` guard, so same-session
+    /// attempts cannot overshoot the share. `true` — with the bytes
+    /// charged — when admitted.
+    ///
+    /// `strict = false` (initial ADMISSION): the empty-budget escape admits
+    /// an oversized single request (`current == 0`), and a first
+    /// reservation while `mine == 0` may exceed the share.
+    /// `strict = true` (GROWTH): no escape hatches at all — `after > cap`
+    /// and `total > share` refuse even for a sole holder or a zero line;
+    /// growth is not admission, so an underestimated reply can never push
+    /// the cap or a share past their limits.
+    ///
+    /// Overflow refuses via `checked_add` instead of saturating. Under
+    /// loom the modeled `share_lock` keeps the real scc bucket lock from
+    /// straddling a scheduling point.
+    fn try_admit(&self, bytes: usize, cap: usize, session: Option<[u8; 32]>, strict: bool) -> bool {
+        let share = session.map(|_| session_share(cap));
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(after) = current.checked_add(bytes) else {
+                return false;
+            };
+            // Global gate. Admission may take the empty-budget escape (an
+            // oversized single request gets a turn); growth is strict.
+            if after > cap && (current != 0 || strict) {
+                return false;
+            }
+            match (session, share) {
+                (Some(key), Some(share)) => {
+                    #[cfg(loom)]
+                    let _share_critical = self.share_lock.lock().unwrap();
+                    let mut entry = self.sessions.entry_sync(key).or_insert(0);
+                    let mine = *entry.get();
+                    let Some(total) = mine.checked_add(bytes) else {
+                        return false;
+                    };
+                    // Share gate. Admission may take the zero-line escape;
+                    // growth is strict.
+                    if total > share && (mine != 0 || strict) {
+                        if mine == 0 {
+                            entry.remove_entry();
+                        }
+                        return false;
+                    }
+                    match self.used.compare_exchange_weak(
+                        current,
+                        after,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            // A zero-byte charge must not leave an empty
+                            // ledger line behind.
+                            if total == 0 {
+                                entry.remove_entry();
+                            } else {
+                                *entry.get_mut() = total;
+                            }
+                            return true;
+                        }
+                        Err(actual) => {
+                            if mine == 0 {
+                                entry.remove_entry();
+                            }
+                            current = actual;
+                            continue;
+                        }
+                    }
+                }
+                _ => match self.used.compare_exchange_weak(
+                    current,
+                    after,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => current = actual,
+                },
+            }
+        }
+    }
 }
 
 struct WaiterGuard<'a>(&'a AtomicUsize);
@@ -124,6 +258,9 @@ impl ByteBudget {
             inner: Arc::new(Inner {
                 used: AtomicUsize::new(0),
                 waiters: AtomicUsize::new(0),
+                sessions: scc::HashMap::with_hasher(THasher::default()),
+                #[cfg(loom)]
+                share_lock: loom::sync::Mutex::new(()),
                 cap,
                 notify: Notify::new(),
             }),
@@ -148,11 +285,25 @@ impl ByteBudget {
     /// (`max_inflight_response_bytes >= max_result_size_bytes`) is what
     /// actually keeps this case from happening in practice.
     pub async fn acquire(&self, bytes: usize) -> ByteBudgetGuard {
+        self.acquire_keyed(None, bytes).await
+    }
+
+    /// Reserve `bytes` for one session (#2617) under its reply-budget
+    /// share: admitted while the session's own reservations fit
+    /// `session_share(cap)` — or as a single oversized reservation while
+    /// the session holds nothing else. Otherwise it waits like
+    /// [`Self::acquire`].
+    pub async fn acquire_for_session(&self, session: [u8; 32], bytes: usize) -> ByteBudgetGuard {
+        self.acquire_keyed(Some(session), bytes).await
+    }
+
+    async fn acquire_keyed(&self, session: Option<[u8; 32]>, bytes: usize) -> ByteBudgetGuard {
         let Some(cap) = self.inner.cap else {
             // Unbounded — no accounting needed, no waiting.
             return ByteBudgetGuard {
                 inner: None,
                 bytes: 0,
+                session: None,
             };
         };
 
@@ -165,10 +316,9 @@ impl ByteBudget {
         // "lock-free CAS-loop fast path" description. Restructured so the
         // `Notified` future is only constructed on the FIRST CAS failure,
         // right before actually needing to park.
-        if let Some(guard) = self.try_cas(bytes, cap) {
+        if let Some(guard) = self.try_cas(bytes, cap, session) {
             return guard;
         }
-
         // Count each contended acquire once, across retries and until return or drop.
         let _waiter = WaiterGuard::new(&self.inner.waiters);
         loop {
@@ -196,10 +346,9 @@ impl ByteBudget {
             // Re-check the CAS once more now that we're registered as a
             // waiter — state may have changed between the previous attempt
             // and this registration.
-            if let Some(guard) = self.try_cas(bytes, cap) {
+            if let Some(guard) = self.try_cas(bytes, cap, session) {
                 return guard;
             }
-
             // Still no room — park until a release notifies us (the
             // `enable()` above guarantees we don't miss a release that
             // happened between the CAS failure and this await), then retry
@@ -217,6 +366,19 @@ impl ByteBudget {
         tokio::time::timeout(wait, self.acquire(bytes)).await.ok()
     }
 
+    /// [`Self::acquire_for_session`] bounded by `wait`: `None` when the
+    /// session's share did not free up in time (caller answers `server_busy`).
+    pub async fn acquire_for_session_within(
+        &self,
+        session: [u8; 32],
+        bytes: usize,
+        wait: Duration,
+    ) -> Option<ByteBudgetGuard> {
+        tokio::time::timeout(wait, self.acquire_for_session(session, bytes))
+            .await
+            .ok()
+    }
+
     /// Reserve bytes as in [`Self::acquire`], or return `None` if cancelled.
     /// Cancellation observed before returning a reservation takes precedence:
     /// any guard obtained in the race is dropped and its bytes released.
@@ -228,6 +390,27 @@ impl ByteBudget {
         bytes: usize,
         handle: &CancelHandle,
     ) -> Option<ByteBudgetGuard> {
+        self.acquire_keyed_cancellable(None, bytes, handle).await
+    }
+
+    /// [`Self::acquire_for_session`] that also gives up when the request is
+    /// cancelled, as [`Self::acquire_cancellable`] does.
+    pub async fn acquire_for_session_cancellable(
+        &self,
+        session: [u8; 32],
+        bytes: usize,
+        handle: &CancelHandle,
+    ) -> Option<ByteBudgetGuard> {
+        self.acquire_keyed_cancellable(Some(session), bytes, handle)
+            .await
+    }
+
+    async fn acquire_keyed_cancellable(
+        &self,
+        session: Option<[u8; 32]>,
+        bytes: usize,
+        handle: &CancelHandle,
+    ) -> Option<ByteBudgetGuard> {
         if handle.is_cancelled() {
             return None;
         }
@@ -235,9 +418,10 @@ impl ByteBudget {
             return Some(ByteBudgetGuard {
                 inner: None,
                 bytes: 0,
+                session: None,
             });
         };
-        if let Some(guard) = self.try_cas(bytes, cap) {
+        if let Some(guard) = self.try_cas(bytes, cap, session) {
             return (!handle.is_cancelled()).then_some(guard);
         }
 
@@ -250,7 +434,7 @@ impl ByteBudget {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(guard) = self.try_cas(bytes, cap) {
+            if let Some(guard) = self.try_cas(bytes, cap, session) {
                 return (!handle.is_cancelled()).then_some(guard);
             }
 
@@ -270,33 +454,20 @@ impl ByteBudget {
     /// Shared by both the pre-`Notify` fast-path attempt and the
     /// post-registration re-check in `acquire` so the CAS logic itself is
     /// not duplicated.
-    fn try_cas(&self, bytes: usize, cap: usize) -> Option<ByteBudgetGuard> {
-        let mut current = self.inner.used.load(Ordering::Acquire);
-        loop {
-            let after = current.saturating_add(bytes);
-            // Admit if there's room, OR if the budget is currently empty
-            // (current == 0) — guarantees an oversized request eventually
-            // gets a turn instead of deadlocking forever when `bytes > cap`.
-            if after <= cap || current == 0 {
-                match self.inner.used.compare_exchange_weak(
-                    current,
-                    after,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        return Some(ByteBudgetGuard {
-                            inner: Some(self.inner.clone()),
-                            bytes,
-                        });
-                    }
-                    Err(actual) => {
-                        current = actual;
-                        continue;
-                    }
-                }
-            }
-            return None;
+    fn try_cas(
+        &self,
+        bytes: usize,
+        cap: usize,
+        session: Option<[u8; 32]>,
+    ) -> Option<ByteBudgetGuard> {
+        if self.inner.try_admit(bytes, cap, session, false) {
+            Some(ByteBudgetGuard {
+                inner: Some(self.inner.clone()),
+                bytes,
+                session,
+            })
+        } else {
+            None
         }
     }
 
@@ -320,6 +491,8 @@ impl ByteBudget {
             extra: AtomicUsize::new(0),
             ceiling,
             refusable,
+            session: base.session,
+            share: base.session.map(|_| session_share(cap)),
         }))
     }
 
@@ -348,6 +521,9 @@ pub struct BudgetGrowth {
     extra: AtomicUsize,
     ceiling: usize,
     refusable: bool,
+    session: Option<[u8; 32]>,
+    /// The session's share when keyed; refusable growth refuses past it.
+    share: Option<usize>,
 }
 
 impl BudgetGrowth {
@@ -361,6 +537,9 @@ impl BudgetGrowth {
         if !self.refusable {
             self.inner.used.fetch_add(need, Ordering::AcqRel);
             self.extra.fetch_add(need, Ordering::AcqRel);
+            if let Some(key) = self.session {
+                self.inner.session_add(key, need);
+            }
             return true;
         }
         // Doubling keeps the number of budget updates logarithmic.
@@ -377,17 +556,54 @@ impl BudgetGrowth {
             if after > self.cap && current > mine {
                 return false;
             }
-            match self.inner.used.compare_exchange_weak(
-                current,
-                after,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    self.extra.fetch_add(bytes, Ordering::AcqRel);
-                    return true;
+            match (self.session, self.share) {
+                // Refusable growth must also stay inside the session's
+                // reply-budget share (#2617). Share check, global CAS and
+                // charge all happen under one `entry_sync` guard, so
+                // competing same-session growths cannot overshoot the
+                // share between check and charge.
+                (Some(key), Some(share)) => {
+                    let mut entry = self.inner.sessions.entry_sync(key).or_insert(0);
+                    let held = *entry.get();
+                    if held != 0 && held.saturating_add(bytes) > share {
+                        return false;
+                    }
+                    match self.inner.used.compare_exchange_weak(
+                        current,
+                        after,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            *entry.get_mut() = held.saturating_add(bytes);
+                            self.extra.fetch_add(bytes, Ordering::AcqRel);
+                            return true;
+                        }
+                        Err(actual) => {
+                            if held == 0 {
+                                entry.remove_entry();
+                            }
+                            current = actual;
+                        }
+                    }
                 }
-                Err(actual) => current = actual,
+                _ => {
+                    match self.inner.used.compare_exchange_weak(
+                        current,
+                        after,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.extra.fetch_add(bytes, Ordering::AcqRel);
+                            if let Some(key) = self.session {
+                                self.inner.session_add(key, bytes);
+                            }
+                            return true;
+                        }
+                        Err(actual) => current = actual,
+                    }
+                }
             }
         }
     }
@@ -398,6 +614,9 @@ impl Drop for BudgetGrowth {
         let extra = self.extra.swap(0, Ordering::AcqRel);
         if extra > 0 {
             self.inner.used.fetch_sub(extra, Ordering::AcqRel);
+            if let Some(key) = self.session {
+                self.inner.session_sub(key, extra);
+            }
             self.inner.notify.notify_waiters();
         }
     }
@@ -414,6 +633,8 @@ impl Drop for BudgetGrowth {
 pub struct ByteBudgetGuard {
     inner: Option<Arc<Inner>>,
     bytes: usize,
+    /// Ledger key when this reservation was taken under a session share.
+    session: Option<[u8; 32]>,
 }
 
 impl Drop for ByteBudgetGuard {
@@ -421,6 +642,9 @@ impl Drop for ByteBudgetGuard {
         if let Some(inner) = &self.inner {
             if self.bytes > 0 {
                 inner.used.fetch_sub(self.bytes, Ordering::AcqRel);
+                if let Some(key) = self.session {
+                    inner.session_sub(key, self.bytes);
+                }
             }
             // Broadcast: every currently-parked `acquire` re-checks the CAS.
             // Cheap even with zero waiters (Notify short-circuits).
@@ -468,6 +692,9 @@ impl ByteBudgetGuard {
         }
         let delta = self.bytes - new_bytes;
         inner.used.fetch_sub(delta, Ordering::AcqRel);
+        if let Some(key) = self.session {
+            inner.session_sub(key, delta);
+        }
         inner.notify.notify_waiters();
         self.bytes = new_bytes;
     }
@@ -494,7 +721,39 @@ impl ByteBudgetGuard {
             return;
         }
         inner.used.fetch_add(extra_bytes, Ordering::AcqRel);
+        if let Some(key) = self.session {
+            inner.session_add(key, extra_bytes);
+        }
         self.bytes += extra_bytes;
+    }
+
+    /// Checked growth (#2617): charge `extra_bytes` — the amount an encoded
+    /// reply exceeds its upfront estimate — only under STRICT limits: the
+    /// global cap is hard (a sole holder may NOT grow past it) and the
+    /// session's reply-budget share is hard (an oversized reservation is
+    /// refused even while the session holds nothing — growth is not
+    /// admission). `false`, with NOTHING charged, when the reply cannot
+    /// fit; the caller answers a budget refusal instead of growing past
+    /// the cap or the share.
+    ///
+    /// A no-op returning `true` when `self.inner` is `None` (unbounded
+    /// budget) or `extra_bytes == 0`.
+    pub fn grow_checked(&mut self, extra_bytes: usize) -> bool {
+        let Some(inner) = &self.inner else {
+            return true;
+        };
+        if extra_bytes == 0 {
+            return true;
+        }
+        let Some(cap) = inner.cap else {
+            return true;
+        };
+        if inner.try_admit(extra_bytes, cap, self.session, true) {
+            self.bytes += extra_bytes;
+            true
+        } else {
+            false
+        }
     }
 }
 

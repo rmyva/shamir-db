@@ -456,6 +456,16 @@ The server keeps old versions only if the table has a
 [retention](DDL.md#retention) that says so; by default it keeps the current one. A point
 older than the kept history is refused with `as_of_below_history_floor`.
 
+`asOfTimestamp` resolves to the greatest version whose recorded commit
+timestamp is not later than the requested time. If the server clock was set
+back (NTP correction, manual change), commits written before the rollback
+carry later timestamps, so a requested time inside the rolled-back window
+also makes those intervening commits visible — the answer can be newer than
+expected. Versions are the exact, rollback-proof form — prefer `asOfVersion`
+when in doubt. `history()` lists the versions of the
+rows that exist now; a deleted row's past versions appear only in an
+`AsOf` read.
+
 ```ts
 const before = await db.query('prices').where(filter.eq('sku', 'A1')).asOfVersion(120).rows();
 const changes = await db.query('prices').where(filter.eq('sku', 'A1')).history({ limit: 10 }).rows();

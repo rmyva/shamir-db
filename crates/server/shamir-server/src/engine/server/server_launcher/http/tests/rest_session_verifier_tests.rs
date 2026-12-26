@@ -19,6 +19,7 @@ use shamir_connect::server::rest_nonce::transcript::{
 };
 use shamir_connect::server::session::{Session, SessionPermissions, SessionStore};
 use shamir_connect::server::user_record::UserRecord;
+use shamir_sync::connection::RequestBudget;
 use shamir_transport_http::{
     RestRequestHead, RestSessionVerifier, RestVerifyError, VerifiedRestSession,
 };
@@ -497,4 +498,82 @@ fn a_user_missing_from_the_directory_is_rejected() {
         fixture.verifier.admit(request, NOW).err(),
         Some(RestVerifyError::Unauthorized)
     );
+}
+
+/// CR #2597 — HTTP charges the request body's bytes against the account's
+/// share BEFORE the body is read: the first charge is admitted, a charge
+/// beyond the share is refused without reading, and release restores it.
+#[test]
+fn admit_body_charges_the_account_share_before_the_body() {
+    // Share = cap / 16 = 16 MiB. Two 10 MiB bodies exceed it together.
+    const BIG_BODY: usize = 10 * 1024 * 1024;
+    let fixture = build();
+    let handle = fixture.grant.handle;
+
+    let first = fixture
+        .verifier
+        .admit_body(&handle, BIG_BODY)
+        .expect("the first body fits the account's share");
+    // The account's share is spent: refused without reading the body.
+    assert!(
+        fixture.verifier.admit_body(&handle, BIG_BODY).is_none(),
+        "a share-spent account must be refused"
+    );
+    // Another account's body is unaffected (no holder to resolve here — a
+    // distinct store would resolve its own user id, so only the refusal of
+    // the SAME account is asserted).
+    drop(first);
+    fixture
+        .verifier
+        .admit_body(&handle, BIG_BODY)
+        .expect("release restores the share");
+
+    // A small body is uncharged: accepted without a reservation.
+    assert!(fixture.verifier.admit_body(&handle, 128).is_some());
+    // An unknown handle has no account to charge: refused.
+    let stranger = SessionHandle::from_bytes([0x07_u8; 32]);
+    assert!(fixture.verifier.admit_body(&stranger, BIG_BODY).is_none());
+}
+
+/// CR #2597 — the REST body charge competes on the SAME per-account share
+/// ledger the stream transports use (`RequestBudget::default()`'s process
+/// statics): a stream connection of the same account holding its share
+/// refuses the REST charge; another account, or a released share, is
+/// unaffected.
+#[tokio::test]
+async fn admit_body_shares_the_account_ledger_with_the_stream_budget() {
+    const BIG_BODY: usize = 10 * 1024 * 1024;
+    let fixture = build();
+    let handle = fixture.grant.handle;
+    let user_id = fixture
+        .families
+        .snapshot_for_handle(&handle)
+        .expect("live rest session")
+        .user_id;
+
+    // A stream connection of the SAME account holds its share first — via
+    // the same charge path a stream frame takes, not the try shortcut.
+    let mut stream_budget = RequestBudget::default();
+    stream_budget.set_holder(&user_id);
+    let held = stream_budget.admit(BIG_BODY).await.unwrap().unwrap();
+    assert!(
+        fixture.verifier.admit_body(&handle, BIG_BODY).is_none(),
+        "the account's share is spent by the stream holder"
+    );
+
+    // A DIFFERENT account's stream body is unaffected by alice's share.
+    let mut other_budget = RequestBudget::default();
+    let other_user = [0x98_u8; 16];
+    other_budget.set_holder(&other_user);
+    assert!(
+        other_budget.admit(BIG_BODY).await.unwrap().is_some(),
+        "another account still gets its share",
+    );
+
+    // Release restores alice's share for REST.
+    drop(held);
+    fixture
+        .verifier
+        .admit_body(&handle, BIG_BODY)
+        .expect("release restores the share");
 }

@@ -73,6 +73,7 @@ pub(crate) fn install_fit_test_hook(adapter: &HnswAdapter) -> Arc<super::adapter
         release: tokio::sync::Notify::new(),
         fail_before_publish: std::sync::atomic::AtomicBool::new(false),
         fail_after_publish: std::sync::atomic::AtomicBool::new(false),
+        fail_graph_build: std::sync::atomic::AtomicBool::new(false),
         recorded_failure: std::sync::Mutex::new(None),
     });
     *adapter.state.fit_test_hook.lock().expect("fit hook lock") = Some(Arc::clone(&hook));
@@ -313,6 +314,14 @@ impl HnswAdapter {
         // sets were claimed above so there is exactly one node per internal).
         let mut graph_batch_for_build: Vec<(usize, Vec<u8>)> = graph_batch_snapshot;
         graph_batch_for_build.append(&mut graph_batch_delta);
+        #[cfg(test)]
+        let fail_graph_build = self
+            .state
+            .fit_test_hook
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|h| h.fail_graph_build.swap(false, Ordering::AcqRel));
         let dist_for_build = dist.clone();
         let (hnsw_u8, build_result): (
             Arc<Hnsw<'static, u8, ShamirDistU8>>,
@@ -330,6 +339,11 @@ impl HnswAdapter {
                     .iter()
                     .map(|(internal, codes)| (codes, *internal))
                     .collect();
+                #[cfg(test)]
+                assert!(
+                    !fail_graph_build || batch.is_empty(),
+                    "injected graph-build failure"
+                );
                 hnsw.parallel_insert(&batch);
                 Arc::new(hnsw)
             })
@@ -703,8 +717,8 @@ impl HnswAdapter {
     // ------------------------------------------------------------------
 
     /// Post-fit quantized search on a SMALL index (exact brute-force over
-    /// dequantized u8 codes). Mirrors the `quantized_active() && len <=
-    /// QUANT_BRUTE_FORCE_MAX` branch of [`Self::search`].
+    /// dequantized u8 codes). The small route of the shared decision point
+    /// `search_quantized_routed` (#2637).
     ///
     /// `k` is the (already clamped) top-k; returns at most `k` pairs sorted
     /// ascending by distance. Tombstoned internals are skipped.
@@ -759,9 +773,9 @@ impl HnswAdapter {
         Ok(out)
     }
 
-    /// Post-fit quantized search on a LARGE index (u8 HNSW graph traversal
-    /// + exact f32 rescore). Mirrors the `quantized_active() && len >
-    /// QUANT_BRUTE_FORCE_MAX` branch of [`Self::search`].
+    /// Post-fit quantized search on a LARGE index: u8 HNSW graph traversal and
+    /// exact f32 rescore. The large route of the shared decision point
+    /// `search_quantized_routed` (#2637).
     ///
     /// `ef` is the (already clamped) ef_search floor; the actual graph
     /// exploration uses `max(ef, overscan)` where `overscan = 16k+64`.

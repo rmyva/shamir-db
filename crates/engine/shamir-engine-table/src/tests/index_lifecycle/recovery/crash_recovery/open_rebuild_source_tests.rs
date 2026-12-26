@@ -189,6 +189,34 @@ async fn vector_index_without_a_snapshot_is_rebuilt_from_the_rows() {
     assert_eq!(nearest(&tbl).await, expected);
 }
 
+/// The table was empty and never snapshotted, so a reopen has nothing to
+/// rebuild and answers empty.
+#[tokio::test]
+async fn empty_table_without_a_snapshot_reopens_with_an_empty_vector_index() {
+    let stores = Stores::new();
+    let tbl = stores.open().await;
+    let emb = key_id(&tbl, "emb").await;
+    tbl.interner().persist().await.unwrap();
+    tbl.create_index_v2(&index_op("vec_idx", "vector", emb))
+        .await
+        .unwrap();
+    let id = backend(&tbl, true).await.descriptor().id;
+    assert_eq!(nearest(&tbl).await, Vec::<RecordId>::new());
+    assert_eq!(
+        tbl.index2_registry().state_of(id).await,
+        Some(IndexState::Ready)
+    );
+    drop(tbl);
+    let manifest = RecordKey::from_slice(format!("__vec_snap__{id}.manifest").as_bytes());
+    assert!(
+        stores.info.get(manifest).await.is_err(),
+        "no snapshot was ever taken"
+    );
+
+    let tbl = stores.open().await;
+    assert_eq!(nearest(&tbl).await, Vec::<RecordId>::new());
+}
+
 /// Red before #2569: the fallback of a damaged snapshot read the same empty
 /// store.
 #[tokio::test]

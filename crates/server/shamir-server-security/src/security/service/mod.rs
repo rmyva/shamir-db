@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use unit_text::{sh_word, systemd_word, xml_text};
 
-mod access_check;
+mod access;
 mod unit_text;
 
 #[cfg(windows)]
-pub use access_check::windows_objection;
-pub use access_check::{chain, check_install_paths, unix_objection, Role};
+pub use access::windows_objection;
+pub use access::{chain, check_install_paths, unix_objection, Role};
+use access::{contained_by, same_path};
 pub use unit_text::{check_user_name, definition_path, refuse_password_argument};
 
 /// The account of the Windows service: it exists only for this service.
@@ -173,7 +174,7 @@ pub fn windows_grants(
     if protected
         .iter()
         .flatten()
-        .any(|dir| dir.starts_with(data_dir))
+        .any(|dir| contained_by(dir, data_dir))
     {
         anyhow::bail!(
             "`data_dir` {} holds the program or the configuration: the service account \
@@ -181,30 +182,50 @@ pub fn windows_grants(
             data_dir.display()
         );
     }
+    if writes
+        .log_file
+        .as_deref()
+        .is_some_and(|log| !log.is_absolute())
+    {
+        anyhow::bail!("set `logging.file` to an absolute path");
+    }
+    // The implicit default log and the startup-error sidecar are grant
+    // targets too, so the whole plan is compared, not only `logging.file`.
+    let log = writes
+        .log_file
+        .clone()
+        .unwrap_or_else(|| config.with_file_name("shamir-server.log"));
+    let startup_errors = config.with_extension("startup-error.log");
+    if [log.as_path(), startup_errors.as_path()]
+        .into_iter()
+        .any(|file| same_path(file, exe) || same_path(file, config))
+    {
+        anyhow::bail!(
+            "a log file may not be named like the program or the \
+             configuration: choose another `logging.file`"
+        );
+    }
     let mut grants = vec![Grant {
         path: data_dir.to_path_buf(),
         directory: true,
     }];
     match writes.log_file.as_deref() {
-        Some(log) if !log.is_absolute() => {
-            anyhow::bail!("set `logging.file` to an absolute path")
-        }
         Some(log) => {
             let parent = log
                 .parent()
-                .filter(|p| !protected.iter().flatten().any(|dir| dir.starts_with(p)));
+                .filter(|p| !protected.iter().flatten().any(|dir| contained_by(dir, p)));
             grants.push(Grant {
                 path: parent.unwrap_or(log).to_path_buf(),
                 directory: parent.is_some(),
             });
         }
         None => grants.push(Grant {
-            path: config.with_file_name("shamir-server.log"),
+            path: log,
             directory: false,
         }),
     }
     grants.push(Grant {
-        path: config.with_extension("startup-error.log"),
+        path: startup_errors,
         directory: false,
     });
     Ok(grants)
