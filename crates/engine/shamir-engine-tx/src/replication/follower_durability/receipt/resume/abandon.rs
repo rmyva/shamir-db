@@ -46,11 +46,15 @@ use super::worker::ReceiptLease;
 
 const TX_STORE: &str = "__tx__";
 
-/// Worker entry (`ReceiptJobKind::Abandon`).
+/// Worker entry (`ReceiptJobKind::Abandon`). `confirmed: false` is the
+/// UNCONFIRMED-DROP form: ambiguous follower state refuses with the typed
+/// `DbError::ReplicationDestinationQuarantined` BEFORE any retirement work,
+/// so the caller keeps the subscription binding (fail closed).
 pub(crate) async fn run_abandon_receipt(
     repo: &RepoCore,
     info: Arc<dyn Store>,
     lease: &ReceiptLease,
+    confirmed: bool,
 ) -> DbResult<()> {
     // Same per-repo admission entry as the follower apply
     // (apply_replicated.rs): capture/seal blocks detach; a closed gate
@@ -109,6 +113,41 @@ pub(crate) async fn run_abandon_receipt(
     };
     let _marker = repo.marker_write_mutex().lock().await;
     let result = async {
+        // Finding 1: BOTH drop forms run this SAME serialized job. The
+        // unconfirmed form checks the ambiguity flags UNDER the write
+        // permit and returns WITHOUT any finish/retirement work: a HEALTHY
+        // follower keeps its binding and v3 provenance exactly like the old
+        // no-detach drop, an AMBIGUOUS one refuses with the typed
+        // quarantine error. Ambiguity = unresolved parked versions (a
+        // staged Prepared commit that failed before its atomic commit —
+        // `retire_parked()` removes only PROVEN-SETTLED guards, so any
+        // survivor is unresolved), a write reservation, or an outstanding
+        // v3 receipt. The `pause` Drop restores the entry reservation on
+        // every exit; the confirmed form owns the repair (or fails closed
+        // with `RepoRequiresReopen` when the ambiguity cannot be finished
+        // from the durable receipt).
+        if !confirmed {
+            if entered_with_reservation
+                || repo.write_domain().has_outstanding_reservation()
+                || v3
+                    .as_ref()
+                    .is_some_and(|v3| v3.outstanding_receipt.is_some())
+                || lease.retire_parked() > 0
+            {
+                return Err(DbError::ReplicationDestinationQuarantined {
+                    detail: format!(
+                        "repository '{}' still holds ambiguous follower state \
+                         (unresolved parked versions, a write reservation or an \
+                         outstanding receipt): DROP SUBSCRIPTION is refused — \
+                         re-send the drop with confirm_quarantine to release the \
+                         quarantine (local data stays in place; seed data is NOT \
+                         removed)",
+                        repo.name()
+                    ),
+                });
+            }
+            return Ok(());
+        }
         if v3_present {
             // A paused reservation is only legitimate while an outstanding
             // receipt pointer exists (it exists to protect that redo work).
@@ -315,17 +354,36 @@ async fn retire_follower_provenance(
             }
         }
         if cold::read_event(store.as_ref(), version).await?.is_none() {
-            if version == settled {
-                // Terminal unwritten allocation (pre-Prepared abort fix):
-                // it never staged — stop below it; do not certify it, do
-                // not block the detach.
-                break;
+            // Finding 3: a missing version may advance ONLY on exact
+            // durable evidence — a certified existing gap/cut (handled
+            // above) or a per-version proven-unwritten proof record. The
+            // old terminal-missing exception is REMOVED: an unexplained
+            // hole fails closed, never certified, never silently skipped.
+            match super::unwritten_proof::load_unwritten_proof(repo, version).await? {
+                Some(true) => {
+                    // Exact proven-unwritten evidence: cross as certified
+                    // coverage (the proof is durable and immutable; the id
+                    // can never be reused above the raised LCV floor).
+                    horizon = version;
+                    continue;
+                }
+                Some(false) => {
+                    return Err(DbError::Storage(format!(
+                        "journal hole at {version} below the settled suffix \
+                         {settled} on repo {} has a proof record for a \
+                         DIFFERENT version; refusing to certify or retire",
+                        repo.name()
+                    )));
+                }
+                None => {
+                    return Err(DbError::Storage(format!(
+                        "unaccounted journal hole at {version} below the \
+                         settled suffix {settled} on repo {}; refusing to \
+                         certify or retire",
+                        repo.name()
+                    )));
+                }
             }
-            return Err(DbError::Storage(format!(
-                "unaccounted journal hole at {version} below the settled \
-                 suffix {settled} on repo {}; refusing to certify or retire",
-                repo.name()
-            )));
         }
         horizon = version;
     }

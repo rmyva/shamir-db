@@ -397,6 +397,7 @@ impl ShamirDb {
     ///   every destination still bound by ANOTHER subscription's durable
     ///   row (no stealing), for BOTH forms (a healthy drop must still
     ///   detach an interrupted apply), even on the absent-row retry.
+    ///
     /// The caller abandons `.1` repos after quiescence, before the catalogue
     /// delete.
     pub(crate) async fn ensure_drop_allowed(
@@ -457,6 +458,44 @@ impl ShamirDb {
             },
             detach,
         ))
+    }
+
+    /// Finding 1: BOTH drop forms detach every last-owner target through the
+    /// SAME serialized receipt-worker `Abandon` job (`RepoInstance::
+    /// abandon_replication`), invoked AFTER the subscription quiesce and
+    /// BEFORE the catalogue delete. Confirmed runs the full repair/detach;
+    /// unconfirmed detaches only a HEALTHY follower — the job's preflight
+    /// refuses ambiguous follower state (unresolved parked versions, a write
+    /// reservation, an outstanding receipt) with the typed
+    /// [`DbError::ReplicationDestinationQuarantined`] and the binding
+    /// survives (fail closed).
+    pub(crate) async fn abandon_drop_targets(
+        &self,
+        name: &str,
+        confirm_quarantine: bool,
+        targets: &[(String, String)],
+    ) -> DbResult<()> {
+        for (db, repo_name) in targets {
+            let Some(repo) = self
+                .get_db(db)
+                .and_then(|database| database.get_repo(repo_name))
+            else {
+                continue;
+            };
+            // Finding 1: BOTH forms run the SAME serialized receipt-worker
+            // job — admission and the authoritative ambiguity flags are
+            // checked INSIDE the job. A typed quarantine refusal maps to
+            // the standard unconfirmed-DROP error for this target.
+            if let Err(error) = repo.abandon_replication(confirm_quarantine).await {
+                return Err(match error {
+                    DbError::ReplicationDestinationQuarantined { .. } => {
+                        quarantined_error(name, db, repo_name)
+                    }
+                    other => other,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Remove from `keys` every destination still bound by ANOTHER

@@ -9,6 +9,12 @@ pub enum Phase {
     /// Fires before the Prepared batch is staged: the chunk guards are still
     /// UNARMED, so an injected failure settles them as unwritten.
     BeforePrepared,
+    /// Finding 1: fires AFTER the Prepared batch staged (`on_staged` armed
+    /// the guards) and IMMEDIATELY BEFORE its atomic commit. An injected
+    /// failure here is WAL-free ambiguity with NO durable receipt pointer and
+    /// NO reservation — only the PARKED armed guards prove the interruption,
+    /// which is exactly the state the guarded Abandon job must refuse.
+    PreparedStaged,
     Prepared,
     Materialized,
     Checkpointed,

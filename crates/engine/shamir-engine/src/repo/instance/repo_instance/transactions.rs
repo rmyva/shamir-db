@@ -183,9 +183,16 @@ impl RepoInstance {
     /// advanced only at a durable pause point; a retry is idempotent.
     /// cancel-safe: partial — cancelling the caller leaves the worker
     /// running the abandonment to its next durable pause point.
-    pub async fn abandon_replication(&self) -> DbResult<()> {
+    ///
+    /// `confirmed: false` (unconfirmed DROP) runs the preflight INSIDE the
+    /// same serialized job: unresolved parked versions, a write reservation
+    /// or an outstanding receipt refuse with the typed
+    /// `DbError::ReplicationDestinationQuarantined` before any retirement.
+    pub async fn abandon_replication(&self, confirmed: bool) -> DbResult<()> {
         let info_store = self.tx_info_store().await?;
-        self.core.submit_abandon_receipt(info_store).await
+        self.core
+            .submit_abandon_receipt(info_store, confirmed)
+            .await
     }
 
     /// Run a single non-tx write as an implicit single-op BATCH transaction.

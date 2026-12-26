@@ -510,16 +510,52 @@ async fn apply_fresh(
                     if !matches!(error, DbError::Storage(_)) || attempt >= 3 {
                         // Finding (pre-Prepared guard hang): park ONLY once
                         // the Prepared batch was submitted (guards armed —
-                        // WAL-free ambiguity). Unsubmitted guards are
-                        // provably unwritten: dropping them aborts both
-                        // trackers and the repo keeps serving.
-                        let parked: Vec<_> = if submitted {
-                            guards.drain(0..end - start).collect()
+                        // WAL-free ambiguity).
+                        let mut parked: Vec<_> = guards.drain(0..end - start).collect();
+                        if submitted {
+                            lease.park(parked);
                         } else {
-                            drop(guards.drain(0..end - start));
-                            Vec::new()
-                        };
-                        lease.park(parked);
+                            // Finding 3: proven-unwritten pre-submission
+                            // allocations. The guards are ARMED BEFORE the
+                            // proof commit's await points: any interruption
+                            // (cancel/panic) fail-closes through the
+                            // reopen-on-drop Drop — no unproven abort. On
+                            // durable proof success each guard is settled
+                            // EXPLICITLY via `settle_proven_unwritten`
+                            // (abort + disarm; never a blind drop of armed
+                            // guards); on proof failure they stay ARMED and
+                            // PARKED — fail closed.
+                            let versions: Vec<u64> =
+                                parked.iter().map(|guard| guard.version()).collect();
+                            for guard in parked.iter_mut() {
+                                guard.visibility_started_without_wal();
+                            }
+                            match resume::unwritten_proof::record_unwritten_proof(
+                                repo, permit, &versions,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    // The durable proof IS the unwritten
+                                    // evidence: settle both trackers Aborted
+                                    // and disarm (no reopen obligation).
+                                    for guard in parked {
+                                        guard.settle_proven_unwritten();
+                                    }
+                                }
+                                Err(proof_error) => {
+                                    lease.park(parked);
+                                    log::error!(
+                                        "receipt worker: unwritten-proof \
+                                         persistence failed ({proof_error}); \
+                                         parking {} armed guards and failing \
+                                         closed",
+                                        versions.len()
+                                    );
+                                    return Err(error);
+                                }
+                            }
+                        }
                         // Paused reservation (PR6b-2c): only when a receipt
                         // is OUTSTANDING — the parked guards alone do not
                         // justify rejecting ordinary admission repo-wide. A

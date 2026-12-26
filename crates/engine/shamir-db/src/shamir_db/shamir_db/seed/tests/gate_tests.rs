@@ -785,6 +785,7 @@ fn shared_paused_subscription_drop_preserves_last_owner_receipt() {
     let rt = runtime();
     rt.block_on(async {
         let home = ShamirDb::init_memory().await.unwrap();
+        home.create_db("app").await.unwrap();
         home.add_repo(
             "app",
             RepoConfig::new(

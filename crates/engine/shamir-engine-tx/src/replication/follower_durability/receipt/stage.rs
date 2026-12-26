@@ -461,7 +461,7 @@ pub(crate) async fn commit_prepared(
     let id = receipt_id(&plan.receipt);
     let batch = stage_prepared_batch(repo, permit, plan, old).await?;
     on_staged();
-    let outcome = batch.commit().await?;
+    let outcome = submit_prepared_commit(repo, batch).await?;
     if let AtomicCommitOutcome::Uncertain { detail } = outcome {
         // Reconcile by reading back — never blindly re-apply.
         let bookmark = load_bookmark_v3(info).await?;
@@ -497,6 +497,26 @@ pub(crate) async fn commit_prepared(
         repo.name()
     );
     Ok(())
+}
+
+/// Finding 1: the Prepared SUBMISSION boundary. The test seam and the real
+/// commit share THIS branch, so an injected failure is the actual plain
+/// `Err` of the submission — the guards are already ARMED (via `on_staged`)
+/// and the commit never lands, parking them with NO durable receipt pointer
+/// and NO reservation: the exact ambiguous state only the parked guards
+/// witness.
+async fn submit_prepared_commit(
+    _repo: &RepoCore,
+    batch: Box<dyn AtomicBatch>,
+) -> DbResult<AtomicCommitOutcome> {
+    #[cfg(any(test, feature = "test-util"))]
+    if super::super::test_seam::take_fail_after(
+        _repo.name(),
+        super::super::test_seam::Phase::PreparedStaged,
+    ) {
+        return Err(DbError::Storage("injected".into()));
+    }
+    batch.commit().await
 }
 
 /// Segment `receipt.ops` into per-event table groups using `ops_per_event`

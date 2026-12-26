@@ -67,8 +67,12 @@ pub(crate) enum ReceiptJobKind {
     /// Prepared/Materialized receipt from the LOCAL durable receipt only
     /// (no upstream events, no offered-identity check), then durably
     /// retire the follower v3 provenance. Serialized with applies through
-    /// this worker and the repository write domain.
-    Abandon,
+    /// this worker and the repository write domain. `confirmed: false`
+    /// adds the unconfirmed-DROP preflight: ambiguous follower state
+    /// (unresolved parked versions, a write reservation, an outstanding
+    /// receipt) refuses the job with the typed quarantine error instead of
+    /// retiring anything.
+    Abandon { confirmed: bool },
 }
 
 /// The worker's lease: parked guards, the paused reservation, and the idle
@@ -369,10 +373,11 @@ pub(crate) async fn receipt_handler(mut state: ReceiptJobState) {
                 )
                 .await
             }
-            ReceiptJobKind::Abandon => run_abandon_receipt(
+            ReceiptJobKind::Abandon { confirmed } => run_abandon_receipt(
                 &job.payload.repo,
                 Arc::clone(&job.payload.info),
                 state.lease(),
+                confirmed,
             )
             .await
             .map(|()| ApplyOutcome::Skipped),

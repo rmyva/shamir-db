@@ -16,6 +16,21 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Replication detach (confirmed/unconfirmed drop) durability
+- Fixed: the UNCONFIRMED drop no longer silently skips detachment of a
+  destination it is the last owner of: confirmed and unconfirmed drops now
+  route the detachment through the SAME serialized receipt-worker abandon
+  job. The unconfirmed form refuses ambiguous follower state (unresolved
+  parked versions, a write reservation, an outstanding receipt) with the
+  typed `replication_destination_quarantined` error and keeps the binding;
+  a healthy destination keeps its old no-detach behavior.
+- Fixed: allocations proven never written (a follower batch that fails
+  before its Prepared commit) now record durable exact per-version proof
+  (with a non-regressing version floor, so the ids are never reused), and
+  the abandonment certifies such holes only from that proof — an
+  unexplained journal hole fails the drop closed instead of being silently
+  skipped.
+
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
   version fewer than asked for was kept. They count old versions only.

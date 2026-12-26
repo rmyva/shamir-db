@@ -4,7 +4,6 @@
 //! (`Manage` on [`ResourcePath::Root`]); introspection requires `List`.
 
 use crate::access::{Action, Actor, ResourcePath};
-use crate::engine::meta::repl::bookmark_v3::load_bookmark_v3;
 use crate::engine::table::TableManager;
 use crate::query::admin::{
     AlterSubscriptionOp, CreatePublicationOp, CreateReplicationProfileOp, CreateSubscriptionOp,
@@ -13,7 +12,6 @@ use crate::query::admin::{
 use crate::query::batch::BatchError;
 use crate::query::read::{QueryRecord, QueryResult, QueryStats};
 use crate::repl_binding::pending::PENDING_STATE;
-use crate::repl_binding::validate::quarantined_error;
 use crate::repl_binding::{row_is_quarantined, SubscriptionBinding, SUBSCRIPTION_BINDING_VERSION};
 use crate::types::value::QueryValue;
 use crate::DbError;
@@ -529,34 +527,19 @@ impl ShamirAdminExecutor {
         self.shamir
             .quiesce_subscription_lease_locked(&name, &_control)
             .await;
-        // Detach EVERY target: confirmed always abandons; unconfirmed is
-        // refused when the target holds a reservation or outstanding receipt.
-        for (db, repo_name) in &detach_targets {
-            let Some(repo) = self
-                .shamir
-                .get_db(db)
-                .and_then(|database| database.get_repo(repo_name))
-            else {
-                continue;
-            };
-            if op.confirm_quarantine {
-                repo.abandon_replication()
-                    .await
-                    .map_err(|e| err(e.to_string()))?;
-                continue;
-            }
-            let info = repo.tx_info_store().await.map_err(|e| err(e.to_string()))?;
-            if repo.write_domain().has_outstanding_reservation()
-                || load_bookmark_v3(&info)
-                    .await
-                    .map_err(|e| err(e.to_string()))?
-                    .is_some_and(|v| v.outstanding_receipt.is_some())
-            {
-                return Err(repl_guard_error_to_batch(quarantined_error(
-                    &name, db, repo_name,
-                )));
-            }
-        }
+        // Detach EVERY last-owner target through the SAME serialized
+        // receipt-worker Abandon job (after quiescence, before the delete):
+        // confirmed always detaches; unconfirmed detaches only a HEALTHY
+        // follower — the authoritative guards (parked versions, reservation,
+        // outstanding receipt) run INSIDE the job, refusing with the typed
+        // `replication_destination_quarantined`.
+        self.shamir
+            .abandon_drop_targets(&name, op.confirm_quarantine, &detach_targets)
+            .await
+            .map_err(|e| match e {
+                DbError::ReplicationDestinationQuarantined { .. } => repl_guard_error_to_batch(e),
+                other => err(other.to_string()),
+            })?;
 
         let del_op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new("subscriptions"),

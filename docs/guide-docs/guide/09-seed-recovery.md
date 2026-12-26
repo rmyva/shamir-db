@@ -50,8 +50,15 @@ REFUSED with the same typed `resync_required` error, as is a plain
      ordinary one. Its data stays on disk and reads as ordinary data, but
      nothing proves it current — dropping is not a repair; verify against
      the source.
-   A failed drop retains the row and the quarantine; retry the confirmed
-   drop.
+   A failed drop keeps the row or not depending on WHERE it failed: a
+   refusal by the engine BEFORE the catalogue delete (ambiguous follower
+   state, unexplained journal hole) keeps the row — fix the reported
+   condition (retry with reopen when the message calls for it), verify the
+   subscription status with `ListSubscriptions`/`ReplicationStatus`, and
+   retry the confirmed drop. A failure of the post-delete flush/claim-refresh
+   leaves the row possibly ALREADY absent: verify the status the same way,
+   and retry the confirmed drop either way (the confirmed form is idempotent
+   over the absent row).
 3. Install the replacement seed with the real installer
    (`replication-seed-export` / `-install`; the export refuses a repository
    without a single committed write) — the NEW SEED TARGET is still a NEW

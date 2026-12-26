@@ -5,6 +5,7 @@ pub(crate) mod abandon;
 pub mod activation;
 pub(crate) mod identity;
 pub(crate) mod lookup;
+pub(crate) mod unwritten_proof;
 pub mod worker;
 
 pub(crate) use lookup::{lookup, match_offered, tail_events};

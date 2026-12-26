@@ -285,8 +285,14 @@ impl RepoCore {
     /// SAME serialized receipt worker and await the oneshot reply. Cancelling
     /// the caller drops only the receiver — the worker keeps running the
     /// abandonment to its next durable pause point, and a retry is idempotent
-    /// (the durable metadata is the progress authority).
-    pub async fn submit_abandon_receipt(&self, info: Arc<dyn Store>) -> DbResult<()> {
+    /// (the durable metadata is the progress authority). `confirmed: false`
+    /// runs the unconfirmed-DROP preflight inside the job: ambiguous
+    /// follower state refuses with the typed quarantine error.
+    pub async fn submit_abandon_receipt(
+        &self,
+        info: Arc<dyn Store>,
+        confirmed: bool,
+    ) -> DbResult<()> {
         self.receipt_worker_installed().await?;
         let lifecycle = self.worker_lifecycle.as_ref().ok_or_else(|| {
             DbError::Internal(format!("receipt worker for repo {} shut down", self.name()))
@@ -295,7 +301,7 @@ impl RepoCore {
             repo: self.clone(),
             info,
             events: Vec::new(),
-            kind: ReceiptJobKind::Abandon,
+            kind: ReceiptJobKind::Abandon { confirmed },
         };
         let reply = lifecycle
             .lifecycle()
