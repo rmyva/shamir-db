@@ -49,6 +49,31 @@ fn unicode_mixed() {
 }
 
 #[test]
+fn unicode_keeps_attached_accent() {
+    let t = UnicodeTokenizer;
+    assert_eq!(t.tokenize("caf\u{0301}e"), vec!["caf\u{0301}e"]);
+    assert_eq!(t.tokenize("caf\u{0301}es"), vec!["caf\u{0301}es"]);
+    assert_eq!(
+        t.tokenize("caf\u{0301}e, tr\u{0301}es bien"),
+        vec!["caf\u{0301}e", "tr\u{0301}es", "bien"]
+    );
+}
+
+#[test]
+fn unicode_drops_unattached_accent() {
+    // A stress mark with no word to attach to starts nothing and joins
+    // nothing: it stays a separator, as before.
+    let t = UnicodeTokenizer;
+    assert_eq!(t.tokenize("\u{0301}abc"), vec!["abc"]);
+    assert_eq!(
+        t.tokenize("ab\u{0301}\u{0301}cd"),
+        vec!["ab\u{0301}\u{0301}cd"]
+    );
+    assert_eq!(t.tokenize("ab \u{0301} cd"), vec!["ab", "cd"]);
+    assert!(t.tokenize("\u{0301}").is_empty());
+}
+
+#[test]
 fn rv_index_605eec5d_golden_token_hash() {
     assert_eq!(
         token_identity("hello"),

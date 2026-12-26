@@ -67,13 +67,8 @@ impl TableManager {
             .downcast_ref::<VectorBackend>()
             .ok_or_else(|| DbError::Internal("vector backend type mismatch".into()))?;
         let adapter = vb.adapter_arc();
-        let expected_dim = adapter.dim();
-        if fvq.query.len() != expected_dim as usize {
-            return Err(DbError::Internal(format!(
-                "dimension mismatch: expected {expected_dim}, got {}",
-                fvq.query.len(),
-            )));
-        }
+        shamir_index::vector::adapter::VectorError::validate_query(adapter.dim(), &fvq.query)
+            .map_err(|e| DbError::Validation(e.to_string()))?;
         let hnsw = adapter.as_hnsw_adapter().ok_or_else(|| {
             DbError::Internal("snapshot vector scoring requires HNSW adapter".into())
         })?;
@@ -219,6 +214,19 @@ impl TableManager {
             Ok(None) => return Err(no_vector_index()),
         };
         let backend = &lease.backend;
+
+        // Validate the query vector (dimension + finiteness) before any
+        // empty-return or scoring path in the filtered scan.
+        let filter_adapter = backend
+            .as_any()
+            .downcast_ref::<VectorBackend>()
+            .ok_or_else(|| DbError::Internal("vector backend type mismatch".into()))?
+            .adapter_arc();
+        shamir_index::vector::adapter::VectorError::validate_query(
+            filter_adapter.dim(),
+            &fvq.query,
+        )
+        .map_err(|e| DbError::Validation(e.to_string()))?;
 
         // Compile the residual predicate once (reused across retry iterations).
         let residual_cb: Option<FilterNode> =
@@ -694,7 +702,7 @@ impl TableManager {
             Err(_) => return ranked,
         };
         ranked.extend(scored);
-        ranked.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
         ranked.truncate(k as usize);
         ranked
     }

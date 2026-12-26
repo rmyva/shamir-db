@@ -495,12 +495,7 @@ impl VectorAdapter for HnswAdapter {
         opts: SearchOpts,
         staged: Option<&[(RecordId, Vec<f32>)]>,
     ) -> Result<Vec<(RecordId, f32)>, VectorError> {
-        if query.len() as u32 != self.dim {
-            return Err(VectorError::DimMismatch {
-                expected: self.dim,
-                got: query.len() as u32,
-            });
-        }
+        VectorError::validate_query(self.dim, query)?;
 
         // Validate every staged vector before distance evaluation.
         if let Some(staged) = staged {
@@ -713,7 +708,7 @@ impl VectorAdapter for HnswAdapter {
         }
 
         // Sort by distance ascending, truncate to k.
-        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| a.1.total_cmp(&b.1));
         results.truncate(k as usize);
 
         Ok(results)

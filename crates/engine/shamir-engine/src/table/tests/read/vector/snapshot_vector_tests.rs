@@ -414,20 +414,53 @@ async fn snapshot_vector_empty_residual_still_validates_dimension() {
         let ctx = FilterContext::new(interner, &refs);
         let scope = scope(&table, &["embedding", "score"]).await;
         for k in [0, 1] {
-            let q = Query::from("t")
-                .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
-                .build()
-                .expect("fixture query lowers through scope")
-                .filter(filter::and([
-                    filter::vector_similarity(&*scope, "embedding", vec![1.0], k).unwrap(),
-                    filter::eq(&*scope, "score", -1).unwrap(),
-                ]));
-            let result = table.read_tx(&q, &ctx, Some(&tx)).await;
-            assert!(
-                matches!(&result, Err(DbError::Internal(message))
-                    if message.contains("dimension mismatch: expected 2, got 1")),
-                "empty residual must not hide invalid dimensions: {result:?}",
-            );
+            for bad in [
+                vec![1.0],
+                Vec::new(),
+                vec![1.0, 0.0, 1.0],
+                vec![f32::NAN, 0.0],
+            ] {
+                // Filtered shape with an empty residual.
+                let q = Query::from("t")
+                    .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+                    .build()
+                    .expect("fixture query lowers through scope")
+                    .filter(filter::and([
+                        filter::vector_similarity(&*scope, "embedding", bad.clone(), k).unwrap(),
+                        filter::eq(&*scope, "score", -1).unwrap(),
+                    ]));
+                let result = table.read_tx(&q, &ctx, Some(&tx)).await;
+                assert!(
+                    matches!(&result, Err(DbError::Validation(_))),
+                    "empty residual must not hide an invalid query: {result:?}",
+                );
+
+                // The same query outside a transaction (committed data).
+                let result = table.read_tx(&q, &ctx, None).await;
+                assert!(
+                    matches!(&result, Err(DbError::Validation(_))),
+                    "committed read must refuse an invalid query: {result:?}",
+                );
+
+                // Bare shape, no residual predicate at all.
+                let q = Query::from("t")
+                    .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+                    .build()
+                    .expect("fixture query lowers through scope")
+                    .filter(
+                        filter::vector_similarity(&*scope, "embedding", bad.clone(), k).unwrap(),
+                    );
+                let result = table.read_tx(&q, &ctx, Some(&tx)).await;
+                assert!(
+                    matches!(&result, Err(DbError::Validation(_))),
+                    "bare read must refuse an invalid query: {result:?}",
+                );
+                let result = table.read_tx(&q, &ctx, None).await;
+                assert!(
+                    matches!(&result, Err(DbError::Validation(_))),
+                    "bare committed read must refuse an invalid query: {result:?}",
+                );
+            }
         }
     }
 }

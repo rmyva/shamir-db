@@ -11,6 +11,16 @@ fn rid(n: usize) -> RecordId {
 }
 
 #[test]
+fn push_topk_orders_nan_and_signed_zero_by_total_cmp() {
+    for (first, second) in [(f32::NAN, 1.0), (0.0, -0.0)] {
+        let mut heap = std::collections::BinaryHeap::new();
+        super::push_topk(&mut heap, 1, rid(1), first);
+        super::push_topk(&mut heap, 1, rid(2), second);
+        assert_eq!(heap.pop().unwrap().rid, rid(2));
+    }
+}
+
+#[test]
 fn publications_share_untouched_chunks_and_keep_old_snapshots() {
     let mut work = BruteWork::default();
     for i in 0..(CHUNK_LEN * 3) {

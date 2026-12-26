@@ -685,6 +685,19 @@ pub(super) fn ve(e: VectorError) -> IndexError {
     IndexError::Backend(e.to_string())
 }
 
+/// Map a QUERY-side `VectorError` to a client-visible validation error.
+/// The engine's core `backend.rs` search path unwraps `Db` payloads, so a
+/// validation failure must surface as `IndexError::from(DbError::Validation)`
+/// — not as the internal `Backend` form `ve` produces.
+pub(super) fn query_ve(e: VectorError) -> IndexError {
+    match e {
+        VectorError::DimMismatch { .. } | VectorError::NonFiniteQuery => {
+            IndexError::from(shamir_storage::error::DbError::Validation(e.to_string()))
+        }
+        other => ve(other),
+    }
+}
+
 impl VectorBackend {
     /// Test seam (stage L3b): arm the one-shot fired when a promote has to
     /// WAIT at the turnstile; the test owns the receiver. Cross-crate (the

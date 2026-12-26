@@ -513,7 +513,7 @@ impl IndexBackend for VectorBackend {
                     .adapter
                     .search(&vec, k, opts, None)
                     .await
-                    .map_err(ve)?;
+                    .map_err(super::maintenance::query_ve)?;
                 Ok(IndexResult::Ranked(results))
             }
             _ => Err(IndexError::Backend(
@@ -537,7 +537,7 @@ impl IndexBackend for VectorBackend {
                     .adapter
                     .search(&vec, k, opts, staged_vectors)
                     .await
-                    .map_err(ve)?;
+                    .map_err(super::maintenance::query_ve)?;
                 Ok(IndexResult::Ranked(results))
             }
             _ => Err(IndexError::Backend(
