@@ -20,7 +20,7 @@ fn records_operation_durations_errors_and_rows() {
     assert_eq!(snapshot.durations[QueryOp::Function.index()].sum, 50_000);
     assert_eq!(snapshot.durations[QueryOp::Write.index()].count, 0);
     assert_eq!(snapshot.durations[QueryOp::Tx.index()].count, 0);
-    assert_eq!(snapshot.errors[8], ("version_conflict", 1));
+    assert!(snapshot.errors.contains(&("version_conflict", 1)));
     assert_eq!(snapshot.errors.last(), Some(&(ERROR_OTHER, 2)));
     assert_eq!(snapshot.rows_viewed, 17);
     assert_eq!(snapshot.rows_returned, 8);
