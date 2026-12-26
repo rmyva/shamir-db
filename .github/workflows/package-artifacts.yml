@@ -379,6 +379,9 @@ jobs:
           node-version: '22'
           cache: ${{ github.ref_type != 'tag' && 'npm' || '' }}
           cache-dependency-path: crates/client/shamir-client-node/package-lock.json
+      - name: Capture the checked-in node loader as the trusted reference
+        shell: bash
+        run: cp crates/client/shamir-client-node/native/index.js "$RUNNER_TEMP/node-loader-reference.js"
       - name: Build the release binding
         working-directory: crates/client/shamir-client-node
         run: npm ci && npm run build
@@ -391,7 +394,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           mv shamir-client-*.tgz 'shamir-client-node-x86_64-pc-windows-msvc-${{ env.PACKAGE_TAG }}.tgz'
           python -I packaging/clients/client_packages.py record --file 'shamir-client-node-x86_64-pc-windows-msvc-${{ env.PACKAGE_TAG }}.tgz' --tag '${{ env.PACKAGE_TAG }}' --revision "$(git rev-parse HEAD)"
-          python -I packaging/clients/client_packages.py verify --kind node --file 'shamir-client-node-x86_64-pc-windows-msvc-${{ env.PACKAGE_TAG }}.tgz' --tag '${{ env.PACKAGE_TAG }}' --revision "$(git rev-parse HEAD)"
+          python -I packaging/clients/client_packages.py verify --kind node --file 'shamir-client-node-x86_64-pc-windows-msvc-${{ env.PACKAGE_TAG }}.tgz' --tag '${{ env.PACKAGE_TAG }}' --revision "$(git rev-parse HEAD)" --node-loader-reference "$RUNNER_TEMP/node-loader-reference.js"
       - name: Upload native node tarball artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -416,7 +419,7 @@ jobs:
           name: client-ts-package
       - name: Re-verify the tarball provenance
         shell: bash
-        run: python -I packaging/clients/client_packages.py verify --kind node --file 'shamir-client-node-x86_64-pc-windows-msvc-${{ env.PACKAGE_TAG }}.tgz' --tag '${{ env.PACKAGE_TAG }}' --revision "$(git rev-parse HEAD)"
+        run: python -I packaging/clients/client_packages.py verify --kind node --file 'shamir-client-node-x86_64-pc-windows-msvc-${{ env.PACKAGE_TAG }}.tgz' --tag '${{ env.PACKAGE_TAG }}' --revision "$(git rev-parse HEAD)" --node-loader-reference crates/client/shamir-client-node/native/index.js
       - name: Install the tarball outside the checkout, load the native binding, type-check a consumer
         shell: bash
         run: |

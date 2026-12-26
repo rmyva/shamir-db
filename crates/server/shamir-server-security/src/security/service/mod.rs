@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use unit_text::{sh_word, systemd_word, xml_text};
 
-mod access_check;
+mod access;
 mod unit_text;
 
 #[cfg(windows)]
-pub use access_check::windows_objection;
-pub use access_check::{chain, check_install_paths, unix_objection, Role};
+pub use access::windows_objection;
+pub use access::{chain, check_install_paths, unix_objection, Role};
+use access::{contained_by, same_path};
 pub use unit_text::{check_user_name, definition_path, refuse_password_argument};
 
 /// The account of the Windows service: it exists only for this service.
@@ -158,34 +159,6 @@ impl Grant {
     }
 }
 
-/// Lexical equality of two paths: per-component on Windows (so `/` and `\`,
-/// and ASCII letter case, do not matter), exact elsewhere. No filesystem is
-/// consulted by default; if the spellings differ on Windows, two existing
-/// files are compared canonically, which also recognises links and short
-/// names. Aliases of files that do not exist yet stay unrecognised.
-fn same_path(a: &Path, b: &Path) -> bool {
-    let lexical = |a: &Path, b: &Path| {
-        if cfg!(windows) {
-            let mut right = b.components();
-            a.components().all(|x| {
-                right.next().is_some_and(|y| {
-                    x.as_os_str()
-                        .as_encoded_bytes()
-                        .eq_ignore_ascii_case(y.as_os_str().as_encoded_bytes())
-                })
-            }) && right.next().is_none()
-        } else {
-            a == b
-        }
-    };
-    if !lexical(a, b) && cfg!(windows) {
-        if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            return a == b;
-        }
-    }
-    lexical(a, b)
-}
-
 /// What the account may write: the data directory and the log. A log next to
 /// the config or the program is granted as a file, so the account cannot
 /// change those folders.
@@ -201,7 +174,7 @@ pub fn windows_grants(
     if protected
         .iter()
         .flatten()
-        .any(|dir| dir.starts_with(data_dir))
+        .any(|dir| contained_by(dir, data_dir))
     {
         anyhow::bail!(
             "`data_dir` {} holds the program or the configuration: the service account \
@@ -240,7 +213,7 @@ pub fn windows_grants(
         Some(log) => {
             let parent = log
                 .parent()
-                .filter(|p| !protected.iter().flatten().any(|dir| dir.starts_with(p)));
+                .filter(|p| !protected.iter().flatten().any(|dir| contained_by(dir, p)));
             grants.push(Grant {
                 path: parent.unwrap_or(log).to_path_buf(),
                 directory: parent.is_some(),

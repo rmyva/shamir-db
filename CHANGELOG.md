@@ -21,6 +21,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   clear error and no change to the system, when the log file would be named
   like the server program or the configuration file, including the default
   log name next to the configuration (#2594).
+- `shamir-server service install` on Windows no longer confuses folders that
+  differ only in capitalization or separator spelling: a data directory is
+  still refused when it really holds the program or configuration under
+  another spelling, while folders that merely look similar (a longer sibling
+  name or a deeper folder) are correctly treated as separate and stay
+  usable (#2594).
 - `SELECT count(*) WHERE indexed_field = value` no longer counts postings
   whose row was deleted or whose stored bytes no longer decode between the
   index lookup and the count's row read (#2616): every candidate row is read,
