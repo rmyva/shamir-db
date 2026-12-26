@@ -4,9 +4,7 @@
 //! (computed-field resolution, interning utilities) and the
 //! index-backed lookup helpers used by execute_update / execute_delete.
 
-use crate::table_manager::TableManager;
-use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::filter::{Filter, FilterValue};
+use shamir_engine_query::query::filter::FilterValue;
 use shamir_engine_validator::validator::{TransformSpec, ValidatorFailure};
 use shamir_funclib::registry::ScalarRegistry;
 use shamir_funclib::scalar_resolver::{ScalarResolver, UserScalarLayer};
@@ -16,7 +14,6 @@ use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::rejected_fault::RejectedFault;
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::common::{new_map, TMap};
-use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -348,57 +345,6 @@ pub(super) fn intern_via_layered<'a>(
             .try_touch_sync(key)
             .map_err(shamir_types::codecs::CodecError::from)?;
         Ok(shamir_types::core::interner::InternerKey::new(id))
-    }
-}
-
-impl TableManager {
-    /// **Opt C (write-path index planning).** Try to satisfy `filter`
-    /// via an index lookup the same way `read` does — same candidates
-    /// (equality, range, `like` prefix, `or` of them), same check of the
-    /// whole filter.
-    ///
-    /// Returns:
-    ///   - `Ok(Some(records))` — index plan applied, returns the
-    ///     matching records (each checked against the whole filter)
-    ///   - `Ok(None)` — no index plan applies, caller must do a scan
-    ///   - `Err(_)` — actual storage / planner error
-    ///
-    /// Used by `execute_update` and `execute_delete` to short-circuit
-    /// the previous always-scan behaviour when a covering index exists.
-    pub(super) async fn lookup_records_via_index(
-        &self,
-        filter: &Filter,
-        ctx: &FilterContext<'_>,
-    ) -> DbResult<Option<Vec<(RecordId, InnerValue)>>> {
-        let interner = self.interner().get().await?;
-        let Some(mut id_vec) = self.index_candidates(filter, interner).await? else {
-            return Ok(None);
-        };
-        // Rows are written in id order, as a scan meets them.
-        id_vec.sort_unstable();
-
-        // The whole filter, not only what the index leaves open: the rows are
-        // read after the lookup and are about to be changed or deleted.
-        let callback = self.compile_row_filter(filter).await?;
-
-        // NOTE (audit 3c-C2): stale index entries (id present in index but
-        // absent from data_store) are silently skipped via `let … else {
-        // continue }`. The old per-`get` loop propagated NotFound as an
-        // error; now a stale pointer degrades gracefully. This path is not
-        // cheaply unit-reachable without manually corrupting the info_store
-        // behind the IndexManager's back (requires raw Store + IndexManager
-        // cross-layer setup heavier than justified for a guard-scope fix).
-        let mut result = Vec::with_capacity(id_vec.len());
-        // FINAL-A: use the seam-level get_many (reads from the log when
-        // an MvccStore is attached) instead of the raw data_store path.
-        let records = self.get_many(&id_vec).await?;
-        for (id, record_opt) in id_vec.into_iter().zip(records) {
-            let Some(record) = record_opt else { continue };
-            if callback.matches(&record, ctx) {
-                result.push((id, record));
-            }
-        }
-        Ok(Some(result))
     }
 }
 

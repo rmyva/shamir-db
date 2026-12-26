@@ -607,6 +607,11 @@ pub(super) fn row_error(alias: &str, error: &DbError) -> BatchError {
     if is_request_cancelled(error) {
         return BatchError::Cancelled;
     }
+    if let DbError::Io(io) = error {
+        if let Some(refusal) = io.get_ref().and_then(|e| e.downcast_ref::<BatchError>()) {
+            return refusal.clone();
+        }
+    }
     write_error(alias, error)
 }
 

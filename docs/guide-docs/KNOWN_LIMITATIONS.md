@@ -39,6 +39,17 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
 
 ## 1. Transactions
 
+- **One `update` or `delete` cannot change more rows than a transaction holds.**
+  The rows are collected in memory before anything is staged; past
+  `max_tx_bytes` (else 64 MiB) of row bytes the statement is refused with
+  `tx_too_large`, a `delete` included. There is no streaming mass write: split
+  the work by a narrower condition. The limit is checked per statement against
+  the rows already staged; inserts and upserts are not stopped by it before the
+  commit or the end of the interactive step. The deadline and cancellation are
+  checked between scan batches of 1000 rows, not during the foreign-key scans
+  or while the changes are staged. Sources:
+  `crates/engine/shamir-engine-table/src/write/update/select_rows.rs`,
+  `crates/engine/shamir-engine-table/src/write/update/row_budget.rs`.
 - **Write acknowledgements wait for contiguous settlement, not just their own
   projection.** For a transaction that allocates a version and ordinary
   non-transactional writes, the visibility wait requires W to reach that version:

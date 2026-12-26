@@ -236,6 +236,8 @@ impl<'a> QueryRunner<'a> {
             ctx,
             wait,
         } = arm;
+        // The scan for the rows stops at the deadline and on cancellation.
+        let ctx = ctx.with_read_visibility_scope(self.scope);
         let BatchOp::Update(op) = &entry.op else {
             unreachable!()
         };
@@ -467,6 +469,8 @@ impl<'a> QueryRunner<'a> {
             ctx,
             wait,
         } = arm;
+        // The scan for the rows stops at the deadline and on cancellation.
+        let ctx = ctx.with_read_visibility_scope(self.scope);
         let BatchOp::Delete(op) = &entry.op else {
             unreachable!()
         };

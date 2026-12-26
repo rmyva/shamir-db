@@ -13,6 +13,7 @@ use shamir_types::types::value::InnerValue;
 
 use crate::record_cow::RecordCow;
 use crate::table_manager::TableManager;
+use crate::write::update::RowBudget;
 
 const SCAN_BATCH: usize = 1000;
 
@@ -49,35 +50,77 @@ impl TableManager {
                 .map_err(|e| DbError::Codec(format!("select_rows_for_write: serialize: {e}")))
         };
 
-        let via_index = match filter {
-            Some(filter) => self.lookup_records_via_index(filter, ctx).await?,
+        let candidates = match filter {
+            Some(filter) => {
+                let interner = self.interner().get().await?;
+                self.index_candidates(filter, interner).await?
+            }
             None => None,
         };
+        let token = self.table_token();
+        let staging = tx.write_set.get(&token);
+        // A staged row is judged by its staged value, below.
+        let is_staged = |id: &RecordId| {
+            staging.is_some_and(|staging| staging.staged_op(id.as_bytes()).is_some())
+        };
+        // Refused before anything is staged, and before the rest is read.
+        let mut budget = RowBudget::of(tx);
         let mut rows: Vec<(RecordId, Bytes)> = Vec::new();
-        if let Some(found) = via_index {
-            for (id, tree) in found {
-                rows.push((id, encoded(tree)?));
+        let viewed = |count: usize| {
+            if let Some(meter) = ctx.row_byte_meter {
+                meter.viewed(count as u64);
+            }
+        };
+        if let Some(mut ids) = candidates {
+            // Rows are written in id order, as a scan meets them.
+            ids.sort_unstable();
+            // The whole filter, not only what the index leaves open. An index
+            // entry without a row is skipped.
+            for chunk in ids.chunks(SCAN_BATCH) {
+                ctx.check_running()?;
+                let records = self.get_many(chunk).await?;
+                viewed(chunk.len());
+                for (id, record) in chunk.iter().zip(records) {
+                    let Some(record) = record else { continue };
+                    if is_staged(id) {
+                        continue;
+                    }
+                    if let Some(callback) = &callback {
+                        if !callback.matches(&record, ctx) {
+                            continue;
+                        }
+                    }
+                    let bytes = encoded(record)?;
+                    budget.charge(bytes.len())?;
+                    rows.push((*id, bytes));
+                }
             }
         } else {
             let stream = self.list_stream(SCAN_BATCH);
             futures::pin_mut!(stream);
             while let Some(batch) = stream.next().await {
-                for (id, row) in batch? {
+                ctx.check_running()?;
+                let batch = batch?;
+                viewed(batch.len());
+                for (id, row) in batch {
+                    if is_staged(&id) {
+                        continue;
+                    }
                     let bytes = match row {
                         RecordCow::Borrowed(bytes) => bytes,
                         RecordCow::Owned(tree) => encoded(tree)?,
                     };
                     if matches(&bytes) {
+                        budget.charge(bytes.len())?;
                         rows.push((id, bytes));
                     }
                 }
             }
         }
 
-        // Both ways above read stored rows only.
-        let token = self.table_token();
-        if let Some(staging) = tx.write_set.get(&token) {
-            rows.retain(|(id, _)| staging.staged_op(id.as_bytes()).is_none());
+        // Both ways above took stored rows only; the staged ones are counted
+        // by the budget from the start.
+        if staging.is_some() {
             rows.extend(crate::tx_scan_overlay::staged_only_matches(
                 Some(tx),
                 token,

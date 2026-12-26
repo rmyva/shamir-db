@@ -6,6 +6,7 @@ use std::time::Duration;
 use shamir_funclib::scalar_resolver::ScalarResolver;
 use shamir_query_types::batch::{BatchLimits, VisibilityWait};
 use shamir_query_types::read::OpSlot;
+use shamir_storage::error::DbError;
 use shamir_tx::{CancelHandle, OVERLAY_ID_BASE};
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::common::TMap;
@@ -360,6 +361,14 @@ impl<'a> FilterContext<'a> {
     pub fn with_read_visibility_scope(mut self, scope: &'a dyn ReadVisibilityScope) -> Self {
         self.read_visibility_scope = Some(scope);
         self
+    }
+
+    /// Fails once the enclosing execution is cancelled or out of time.
+    pub fn check_running(&self) -> Result<(), DbError> {
+        match self.read_visibility_scope {
+            Some(scope) => scope.check_running(),
+            None => Ok(()),
+        }
     }
 
     /// Borrow cancellation for the read visibility wait, if supplied.

@@ -97,6 +97,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: with `sq8`, a very large coordinate could make searches return
   arbitrary rows. Such an index now stays on `f32`.
 
+### `update` and `delete` by condition are bounded
+- Fixed: one `update` or `delete` over a large table loaded every matching row
+  into server memory before any size limit applied.
+- Breaking: a statement whose matching rows (with the child rows of foreign-key
+  actions and the rows already staged) exceed `max_tx_bytes`, or 64 MiB, is now
+  refused with `tx_too_large`, also a `delete` that used to succeed. Split it by
+  a narrower condition.
+- Fixed: the scan of such a statement now stops at the execution deadline and
+  on cancellation.
+
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
   or of an older format) came back empty after a restart, or with only the
