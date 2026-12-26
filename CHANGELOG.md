@@ -16,6 +16,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### A fresh data directory does not pay for an index migration it does not need
+- Fixed: first start now initializes the index identity version directly for
+  tables with empty metadata. Previously it entered the blocking migration
+  even when there were no indexes. Existing and interrupted migrations still
+  rebuild on open.
+
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
   version fewer than asked for was kept. They count old versions only.

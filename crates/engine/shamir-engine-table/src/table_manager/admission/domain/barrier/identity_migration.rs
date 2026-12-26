@@ -139,6 +139,17 @@ impl TableManager {
         if !need {
             return Ok(false);
         }
+        if self
+            .info_store
+            .iter_stream(1)
+            .next()
+            .await
+            .transpose()?
+            .is_none()
+        {
+            shamir_index::persistence::save_index_identity_version(&self.info_store).await?;
+            return Ok(false);
+        }
         self.run_base_identity_migration(permit, false).await?;
         Ok(true)
     }
