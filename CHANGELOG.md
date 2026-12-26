@@ -16,6 +16,21 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Clients: closed subscriptions, early events, server text
+- Events arriving for a closed subscription were held until the connection
+  ended and used up the room for early events, so later subscriptions lost
+  their first events. All clients now discard them. The room for early events
+  is also limited to 32 MiB of data, and the TypeScript client no longer
+  writes a console line for each dropped event; the Rust and Node clients log
+  a slow consumer's drops ever more rarely.
+- Breaking: an envelope error with a code the client does not know now leaves a
+  write's outcome unknown (it used to mean "not applied"). Only
+  `session_expired`, `session_invalidated` and `rate_limited` mean that.
+- The server's error word in client error messages is cut to 64 characters of
+  letters, digits, `_`, `-` and `.`.
+- A TCP frame arriving in very small pieces no longer costs the TypeScript
+  client time quadratic in their number.
+
 ### TypeScript client: certificate check and WebSocket limits
 - Breaking (Node): on the default transport `ws-browser`,
   `tls: { rejectUnauthorized: false }` is now refused unless the host is

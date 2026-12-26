@@ -41,8 +41,9 @@ export class PlainFrameSocket implements Socket {
 
   private drain(): void {
     while (this.buffered >= PREFIX_LEN) {
-      const head = this.chunks[0].length >= PREFIX_LEN ? this.chunks[0] : Buffer.concat(this.chunks, PREFIX_LEN);
-      const declared = head.readUInt32BE(0);
+      // A prefix split over chunks is joined once, not again on every later chunk.
+      if (this.chunks[0].length < PREFIX_LEN) this.chunks = [Buffer.concat(this.chunks, this.buffered)];
+      const declared = this.chunks[0].readUInt32BE(0);
       if (declared === 0) {
         const trailing = this.buffered - PREFIX_LEN;
         this.chunks = trailing > 0 ? [Buffer.concat(this.chunks, this.buffered).subarray(PREFIX_LEN)] : [];

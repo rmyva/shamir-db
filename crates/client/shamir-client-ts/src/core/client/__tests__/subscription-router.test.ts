@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { SubscriptionRouter } from '../subscription-router.js';
 import { SubscriptionHandle } from '../subscription-handle.js';
 import type { PushEnvelope, SubId } from '../../types/stream/subscribe.js';
@@ -226,5 +226,61 @@ describe('SubscriptionRouter — numeric routing and bounds (report 451 §3)', (
     });
     expect(seen).toHaveLength(1);
     expect(seen[0].kind).toBe('closed');
+  });
+});
+
+describe('SubscriptionRouter, late events and the early budget', () => {
+  const sizeOf = (router: SubscriptionRouter): number =>
+    (router as unknown as { earlyBuffer: Map<SubId, unknown> }).earlyBuffer.size;
+
+  // Old code: a dropped sub left no mark, its late events filled the budget.
+  it('discards late events of unregistered subs outside the budget', () => {
+    const router = new SubscriptionRouter();
+    for (let sub = 1; sub <= 4; sub += 1) {
+      router.register(sub, () => {});
+      router.unregister(sub);
+      for (let seq = 0; seq < 256; seq += 1) router.route({ push: 'event', sub, seq });
+    }
+    router.route({ push: 'event', sub: 50, seq: 7 });
+    const received: SubscriptionEvent[] = [];
+    router.register(50, (ev) => received.push(ev));
+    expect(received.map((ev) => ev.seq)).toEqual([7]);
+    // A new registration of a closed number takes the mark away.
+    router.register(1, (ev) => received.push(ev));
+    router.route({ push: 'event', sub: 1, seq: 9 });
+    expect(received.map((ev) => ev.seq)).toEqual([7, 9]);
+  });
+
+  it('keeps the latest 1024 marks', () => {
+    const router = new SubscriptionRouter();
+    for (let sub = 0; sub <= 1024; sub += 1) router.unregister(sub);
+    router.route({ push: 'event', sub: 1, seq: 0 });
+    expect(sizeOf(router)).toBe(0);
+    router.route({ push: 'event', sub: 0, seq: 0 });
+    expect(sizeOf(router)).toBe(1);
+  });
+
+  // Old code created the entry before it looked at the limit.
+  it('creates no entry past the aggregate limit and writes no console line', () => {
+    const router = new SubscriptionRouter();
+    const warn = vi.spyOn(console, 'warn');
+    for (let sub = 0; sub < 10_000; sub += 1) router.route({ push: 'event', sub, seq: 0 });
+    expect(sizeOf(router)).toBe(1024);
+    expect(router.earlyDropped).toBe(10_000 - 1024);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('counts data bytes in the budget', () => {
+    const router = new SubscriptionRouter();
+    const half = new Uint8Array(16 * 1024 * 1024);
+    router.route({ push: 'event', sub: 1, seq: 0, data: half });
+    router.route({ push: 'event', sub: 2, seq: 0, data: half });
+    router.route({ push: 'event', sub: 3, seq: 0, data: new Uint8Array(1) });
+    expect(sizeOf(router)).toBe(2);
+    router.register(1, () => {});
+    router.route({ push: 'event', sub: 3, seq: 1, data: new Uint8Array(1) });
+    expect(sizeOf(router)).toBe(2);
+    expect(router.earlyDropped).toBe(1);
   });
 });

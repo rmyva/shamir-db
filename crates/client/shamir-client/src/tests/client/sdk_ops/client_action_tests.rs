@@ -488,3 +488,16 @@ fn a_refusal_before_the_challenge_is_retryable() {
     assert!(!refused("login refused after the proof").is_retryable());
     assert!(!refused("login refused at session admission").is_retryable());
 }
+
+// Old code read every unlisted envelope code as "nothing was applied".
+#[test]
+fn an_unknown_envelope_code_leaves_a_write_in_doubt() {
+    let refused = |code: &str| ClientError::Server {
+        code: code.into(),
+        outcome: LostOutcome::Unknown,
+    };
+    assert!(refused("code_of_a_newer_server").is_outcome_unknown());
+    for code in ["session_expired", "session_invalidated", "rate_limited"] {
+        assert!(!refused(code).is_outcome_unknown(), "{code}");
+    }
+}
