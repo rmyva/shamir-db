@@ -26,6 +26,14 @@ use crate::dispatch::{
 use crate::framing::{read_body, read_head, BodyReadError, HeadReadError, RequestHead};
 use crate::route::{resolve_route, Route, RouteError};
 
+/// #2617 reservation-lifetime regressions: driven through the REAL
+/// `process_request` over a duplex pipe, child of this module so the
+/// private request/response types stay test-visible without widening any
+/// production visibility.
+#[cfg(test)]
+#[path = "tests/session_tests.rs"]
+mod reservation_lifetime;
+
 /// How long to keep reading (discarding) after the response so an
 /// still-uploading client can receive it.
 const LINGER_TIMEOUT: Duration = Duration::from_millis(500);

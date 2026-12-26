@@ -206,16 +206,64 @@ async fn a_session_waiting_past_its_share_is_refused_after_the_deadline() {
 
 #[tokio::test]
 async fn refusable_growth_stays_inside_the_session_share() {
+    // cap 400, share 200: a below-share base of 100 may grow to exactly the
+    // share (but one byte beyond it refuses and charges nothing); the
+    // hog's own next byte then WAITS while the competitor fits its half;
+    // releasing the competitor and the growth restores the hog's exact
+    // remaining 100, and everything drains.
     let budget = ByteBudget::new(Some(400));
     let hog = [6u8; 32];
-    let guard = budget.acquire_for_session(hog, 200).await;
+    let competitor = [7u8; 32];
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let guard = budget.acquire_for_session(hog, 100).await;
     let growth = budget.growth(&guard, 400, true).expect("bounded");
+
+    // Incremental growth exactly up to the session's share is admitted.
+    assert!(growth.cover(200), "growth up to the share must be admitted");
+    assert_eq!(budget.used(), 200, "growth charged up to the share");
+
+    // Old over-share check restored: growth one byte (and ten bytes)
+    // beyond the share refuses and charges NOTHING.
+    assert!(!growth.cover(201), "one byte past the share must refuse");
+    assert!(!growth.cover(210), "ten bytes past the share must refuse");
+    assert_eq!(budget.used(), 200, "refused growth charged nothing");
+
+    // The hog's own next BYTE now waits (the share is fully occupied).
+    // Owning Box::pin: dropping it cancels the wait and releases the lease.
+    // Mutation note: a missing session-ledger charge leaves `mine` at the
+    // base 100 (NOT 0) - then 100 + 1 <= 200 admits, this pending
+    // assertion fails, and the mutation is caught.
+    let mut waiting = Box::pin(budget.acquire_for_session(hog, 1));
     assert!(
-        !growth.cover(210),
-        "growth past the session's share refuses"
+        waiting.as_mut().poll(&mut cx).is_pending(),
+        "a share-spent session's next byte must wait"
     );
-    assert!(growth.cover(200));
-    drop((growth, guard));
+    assert_eq!(budget.used(), 200);
+    drop(waiting);
+
+    // The competitor still fits its half of the cap while the hog waits.
+    // Manual poll: on a regression the failure is prompt, not a hang.
+    let mut other = Box::pin(budget.acquire_for_session(competitor, 200));
+    let Poll::Ready(other) = other.as_mut().poll(&mut cx) else {
+        panic!("the competitor's half must be admitted without waiting");
+    };
+    assert_eq!(budget.used(), 400);
+
+    // Releasing the competitor and the growth restores the hog's EXACT
+    // original remaining capacity (share 200 - base 100 = 100): a separate
+    // acquisition of exactly those 100 bytes admits, and everything drains.
+    drop(other);
+    drop(growth);
+    let mut exact = Box::pin(budget.acquire_for_session(hog, 100));
+    let Poll::Ready(extra) = exact.as_mut().poll(&mut cx) else {
+        panic!("the release must restore the session's exact remaining capacity");
+    };
+    assert_eq!(budget.used(), 200, "100 base + 100 exact remaining");
+
+    drop(extra);
+    drop(exact);
+    drop(guard);
     assert_eq!(budget.used(), 0);
 }
 
@@ -264,6 +312,10 @@ async fn strict_growth_and_zero_charges_leave_no_ledger_entry() {
     let session = [0x0A; 32];
     let mut guard = budget.acquire_for_session(session, 0).await;
     assert_eq!(budget.used(), 0, "a zero-byte reservation holds nothing");
+    assert!(
+        !budget.inner.sessions.contains_sync(&session),
+        "a zero-byte acquisition must not open a ledger entry"
+    );
     assert!(guard.grow_checked(0), "zero growth is a no-op");
     assert_eq!(budget.used(), 0);
     // Share = 4: one byte past it refuses STRICTLY, even from a zero line.
