@@ -72,6 +72,21 @@ EXCEPTIONS: dict[str, tuple[str, ...]] = {
     "argparse": ("Python-2.0",),
 }
 
+# Allowances of the documentation site lockfile alone. Its tree builds static
+# pages and is no part of the server or the client packages. A key ending in `*`
+# is a name prefix.
+SITE_LOCKFILE = "website/package-lock.json"
+SITE_EXCEPTIONS: dict[str, tuple[str, ...]] = {
+    # libvips, prebuilt, behind Astro's optional image processor.
+    "@img/sharp-*": ("LGPL-3.0-or-later",),
+    # CSS transformer of the Vite build.
+    "lightningcss*": ("MPL-2.0",),
+    # BlueOak-1.0.0 is permissive.
+    "common-ancestor-path": ("BlueOak-1.0.0",),
+    "lru-cache": ("BlueOak-1.0.0",),
+    "sax": ("BlueOak-1.0.0",),
+}
+
 _TOKEN = re.compile(r"\(|\)|[A-Za-z0-9][A-Za-z0-9.+\-]*")
 
 
@@ -148,7 +163,14 @@ def package_name(key: str) -> str:
     return key.split("node_modules/")[-1]
 
 
-def check_lockfile(path: Path) -> tuple[int, int, list[str]]:
+def _site_allowances(name: str) -> tuple[str, ...]:
+    for key, licenses in SITE_EXCEPTIONS.items():
+        if name == key or (key.endswith("*") and name.startswith(key[:-1])):
+            return licenses
+    return ()
+
+
+def check_lockfile(path: Path, site: bool = False) -> tuple[int, int, list[str]]:
     """Returns (runtime packages, dev packages, violation lines) of one lockfile."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -177,7 +199,8 @@ def check_lockfile(path: Path) -> tuple[int, int, list[str]]:
             violations.append("%s: license field is not a non-empty string: %r" % (label, lic))
             continue
         try:
-            ok = satisfied(lic, _allowed_set(EXCEPTIONS.get(name, ())))
+            extra = EXCEPTIONS.get(name, ()) + (_site_allowances(name) if site else ())
+            ok = satisfied(lic, _allowed_set(extra))
         except ExpressionError as exc:
             violations.append("%s: %s" % (label, exc))
             continue
@@ -228,7 +251,8 @@ def main(argv: list[str] | None = None) -> int:
     total_runtime = total_dev = 0
     violations: list[str] = []
     for lockfile in lockfiles:
-        runtime, dev, found = check_lockfile(lockfile)
+        site = lockfile.resolve() == (root / SITE_LOCKFILE).resolve()
+        runtime, dev, found = check_lockfile(lockfile, site)
         total_runtime += runtime
         total_dev += dev
         violations.extend(found)

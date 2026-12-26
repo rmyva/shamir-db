@@ -318,6 +318,12 @@ impl WalEntryV2 {
         }
     }
 
+    /// Wall-clock milliseconds of the commit, if the entry carries them.
+    pub fn committed_at_ms(&self) -> Option<u64> {
+        let event = self.event.as_ref()?;
+        Some(event.timestamp_ns / 1_000_000).filter(|ms| *ms > 0)
+    }
+
     /// Builder-style setter for the journal-event header. The commit pipeline
     /// stamps this BEFORE persisting the entry so the journal event stays
     /// derivable from the WAL alone (S5c-X I1).

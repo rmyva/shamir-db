@@ -506,6 +506,11 @@ pub trait IndexBackend: Send + Sync {
     /// is never pruned. Default no-op: only backends with a delta log care.
     fn mark_delta_applied(&self, _idx: u64) {}
 
+    /// The vector this backend holds for `row`; `None` for other backends.
+    fn vector_of(&self, _row: &(dyn RecordRef + Sync)) -> Option<Vec<f32>> {
+        None
+    }
+
     /// V2.3 (#402) — check whether the accumulated delta-log mutations have
     /// crossed the snapshot threshold and, if so, kick off a single-flight
     /// background snapshot (dump + generation flip + prune). Called by the

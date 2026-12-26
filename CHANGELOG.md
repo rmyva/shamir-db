@@ -16,6 +16,135 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Long reads keep the rows updated under them
+- Fixed: a read outside a transaction that ran longer than about half a minute
+  could silently leave out rows updated after it began: missing from the answer,
+  and from counts and sums. The same held for a read as of a version, and a row
+  rewritten twice during a short read could be left out too. Old versions now
+  stay while a read that needs them is running.
+- Fixed: the memory held by commit records of serializable transactions grew
+  until a restart.
+- Fixed: `shamir_gc_runs_total` and `shamir_gc_entries_deleted_total` stayed at
+  zero.
+
+### Search indexes rebuilt at open see the rows
+- Fixed: a vector index without a usable snapshot (never written yet, damaged,
+  or of an older format) came back empty after a restart, or with only the
+  latest changes. Queries answered without an error.
+- Fixed: ranked full-text search gave other scores, and could give another
+  order, after a restart.
+- Fixed: after a crash, a row recovered from the journal could be missing from
+  vector search and from the ranked statistics.
+- Fixed: the same for a regular or unique index that the open builds itself,
+  after an interrupted rename or a format upgrade. An interrupted rename could
+  also leave the index built over the wrong fields.
+- A unique index that this repair finds holding duplicate values no longer
+  keeps the repository from opening: writes of its fields are refused and the
+  log names it. Remove the duplicates, drop the index and create it again.
+- A restart after a clean stop repeats none of this repair; after a crash it
+  runs once for the writes not yet covered.
+- Nothing to do for search indexes: they are rebuilt correctly at the next
+  open. A regular or unique index already damaged this way has to be created
+  again.
+
+### Indexes forget a write lost in a power cut
+- Fixed: after a power loss, two rows could share a unique value. With the
+  default `buffered` durability the index could keep the changes of a delete or
+  update that did not survive: the old row was back, but not in the index.
+- Fixed in the same way: the unique value of a lost insert was refused as taken,
+  and a vector search could miss a row or rank a lost one.
+- Fixed: the change journal could serve an event of a lost write, and after a
+  second power loss the repository could refuse to open.
+- Creating, renaming, dropping or repairing an index, and renaming a table, now
+  wait for the write-ahead log to reach the disk first. A table rename could
+  store a write the log had not, and leave its unique value taken.
+- Repositories written by an earlier version open as before; damage already in
+  them is not repaired (create the index again).
+- Unsupported: opening a repository with a build from before this change after
+  this one has written to it, and then with this one again. As before,
+  pre-release versions have no in-place upgrade or downgrade.
+
+### Writes not yet moved into the table store
+- Fixed: an online export failed with an I/O error, and a replica seed or the
+  catalogue check could fail, when several rows were committed just before it.
+- Fixed: after a table without a store id (created by an early build) was renamed
+  or dropped and a new table took its name, a late write of the old table could
+  appear in the new one.
+- A table rename copies rows only after the write-ahead log is on disk.
+- Fixed: a read of the state at a point in time, made right after a
+  transaction, could return the state before it, or fail with "no committed
+  version" on a new table.
+- Fixed: after a restart, transactions still in the write-ahead log were given
+  the time of the restart, so a read of the state at an earlier time missed
+  them, and history kept by age was kept too long.
+- Fixed, for programs that embed the engine and call its history collection: a
+  repeated read could return the value before the last commit.
+
+### A new directory survives a power loss
+- On Linux a folder that had just been created (the data directory, a database
+  or repository, the WAL, the folder of a new table or index inside the storage
+  backend) could vanish in a power cut, with a commit already acknowledged as
+  synced. The backend did not report it: the database opened and the table came
+  back empty. Each such folder is now synced into its parent before it is used,
+  and again when it is next opened; a failed sync of a new folder fails the
+  operation.
+
+### A write lost in a power cut stays lost
+- Fixed: with the default `buffered` durability, a write that was absent after a
+  power loss could appear again once later writes were made, and a transaction
+  over two tables could come back in part. The table store now receives a commit
+  only after the write-ahead log of that commit is on disk. No fsync is added per
+  commit; the background move into the store waits for the log's own fsync, so
+  it runs a fraction of a second later than before.
+
+### One form of `tx_id` and `abort_code` in the JavaScript clients
+- Breaking: in every reply of the TypeScript and Node clients `tx_id` of a
+  transaction is a `bigint`, also when small, and `abort_code` is a `number`.
+  Before, the Node client gave `7` or a `bigint` by size, and `abort_code` came
+  as a `bigint` from the TypeScript client, so `===` against a constant failed
+  without a word. Compare with `7n`, and convert `tx_id` before
+  `JSON.stringify`. A reply with an `abort_code` above
+  `Number.MAX_SAFE_INTEGER` is refused as malformed.
+
+### Documentation site
+- New: the sources of a documentation site (`website/`), built from
+  `docs/guide-docs/` in English and Russian, with search. CI builds it and checks
+  its links; it is not published yet.
+
+### Slow-query log
+- Fixed: a slow `Execute` that was refused or cancelled, for example
+  `server_busy` after waiting for the response budget, left no slow-query line.
+  Every `Execute` over the threshold now writes exactly one, and `outcome` names
+  the refusal.
+- Changed: `elapsed_us` of an `Execute` is measured from its arrival, so waits
+  count. A slow `AsOf` visibility timeout of `TxExecute` or a cursor request is
+  no longer logged as `ok`.
+
+### Replacing a stolen server identity key
+- Added: `shamir-server replace-server-key` (server stopped) for a copy of the
+  server identity key in the wrong hands. Before, only a new data directory got
+  a new key. It stores a new key at once, with no overlap with the old one, and
+  replaces `server_secret`, `lockout_secret` and the ticket key. Passwords,
+  login keys and data stay.
+- Breaking: after it, every client, shell profile and follower refuses the
+  server until it is given the new pin, which the command prints. Failed-login
+  counters and account lockouts start again.
+- The audit-log chain key is not replaced, and backups made earlier still hold
+  the old key.
+
+### Power-loss test
+- Added: a weekly Linux check that drops unsynced data under the running engine
+  and verifies what survives. Until now the crash tests only killed the process,
+  which cannot show a missing fsync. What it does not cover is listed in
+  `docs/guide-docs/KNOWN_LIMITATIONS.md`.
+
+### Idle write threads
+- Changed: each store that had written kept its own write thread until it was
+  closed, about two per table, so a database with 1000 tables held about 2000
+  threads, almost all asleep. A write thread now ends after 10 s without a write
+  and the next write starts a new one. A store that could not start its thread
+  refused writes until it was reopened; the next write now tries again.
+
 ### Stop during the start
 - Fixed: a stop (`docker stop`, SIGTERM) that came while the server was starting
   was lost in a container, and the server ran until it was killed. The stop is

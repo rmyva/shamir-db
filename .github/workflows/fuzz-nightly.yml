@@ -1,0 +1,138 @@
+name: fuzz-nightly
+
+# Coverage-guided fuzzing of the parsers of outside input (tools/fuzz). Not a
+# required check: pull requests replay the seeds as ordinary tests
+# (shamir-fuzz-checks). How to repeat a crash: docs/dev-artifacts/design/fuzzing.md.
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: One fuzz target, or all
+        type: choice
+        default: all
+        options:
+          - all
+          - admit_module
+          - compile
+          - grant
+          - http_head
+          - numbers
+          - push
+          - record_view
+          - request
+          - response
+          - subscription_data
+          - tcp_frame
+      minutes:
+        description: Minutes per target (1 to 300)
+        type: string
+        default: "10"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  plan:
+    name: fuzz plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+      minutes: ${{ steps.plan.outputs.minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - id: plan
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target || 'all' }}
+          MINUTES: ${{ inputs.minutes || '10' }}
+        run: |
+          if ! [[ "$MINUTES" =~ ^[0-9]{1,3}$ ]] || (( 10#$MINUTES < 1 || 10#$MINUTES > 300 )); then
+            echo "::error::minutes must be 1 to 300"
+            exit 1
+          fi
+          if [ "$TARGET" = all ]; then
+            targets=$(ls tools/fuzz/seeds -I .gitattributes | jq -Rnc '[inputs]')
+          else
+            targets=$(jq -nc --arg t "$TARGET" '[$t]')
+          fi
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "minutes=$((10#$MINUTES))" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    env:
+      TARGET: ${{ matrix.target }}
+      MINUTES: ${{ needs.plan.outputs.minutes }}
+      # The guard in .cargo/config.toml lets only nextest run binaries.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: env
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+        with:
+          workspaces: tools/fuzz
+      # The nightly of tools/fuzz/rust-toolchain.toml, installed by rustup.
+      - name: install the pinned toolchain
+        working-directory: tools/fuzz
+        run: rustup toolchain install
+      # `cargo fuzz` has no --locked: a stale lock would resolve versions that
+      # never passed the cooldown gate.
+      - name: the lockfile is current
+        run: cargo metadata --locked --format-version 1 --manifest-path tools/fuzz/Cargo.toml > /dev/null
+      - name: install cargo-fuzz
+        working-directory: tools/fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: restore the corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: tools/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: fuzz
+        working-directory: tools/fuzz
+        shell: bash
+        run: |
+          mkdir -p "corpus/$TARGET"
+          cargo fuzz run --fuzz-dir . "$TARGET" "corpus/$TARGET" "seeds/$TARGET" -- \
+            -max_total_time=$((MINUTES * 60)) -max_len=65536 -timeout=60
+      - name: save the corpus
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: tools/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      - name: write the command that repeats a crash
+        if: failure()
+        shell: bash
+        run: |
+          dir="tools/fuzz/artifacts/$TARGET"
+          [ -d "$dir" ] || exit 0
+          {
+            echo "commit $GITHUB_SHA"
+            echo "cd tools/fuzz"
+            for file in "$dir"/*; do
+              echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=env cargo fuzz run --fuzz-dir . $TARGET artifacts/$TARGET/$(basename "$file")"
+            done
+          } > repeat.txt
+          mv repeat.txt "$dir/repeat.txt"
+      - name: upload the crash
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: tools/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

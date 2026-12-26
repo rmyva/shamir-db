@@ -1,0 +1,105 @@
+name: power-loss
+
+# Weekly and on demand; not a required check. The real engine runs on LazyFS,
+# which keeps everything not yet fsync'd in its own memory: killing it is a
+# power cut. Harness: crates/devtools/shamir-e2e/examples/power_loss.
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Workload seed (empty = the fixed default)
+        type: string
+        default: ''
+  schedule:
+    - cron: '17 3 * * 6'
+
+permissions:
+  contents: read
+
+jobs:
+  power-loss:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LAZYFS_COMMIT: 3edad01aa936b81fed9bd64e47e725fc5ef6c977
+      # The two downloads LazyFS's build would fetch by tag (v3.7.1, v1.10.0).
+      TOML11_COMMIT: dcfe39a783a94e8d52c885e5883a6fbb21529019
+      SPDLOG_COMMIT: 76fb40d95455f249bd70824ecfcae7a8f0930fa3
+      SHAMIR_POWER_LOSS_SEED: ${{ inputs.seed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+
+      - name: Install FUSE
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake libfuse3-dev fuse3
+
+      - name: Build LazyFS from pinned commits
+        run: |
+          fetch() {
+            git init -q "$2"
+            git -C "$2" fetch -q --depth 1 "$1" "$3"
+            git -C "$2" checkout -q FETCH_HEAD
+            test "$(git -C "$2" rev-parse HEAD)" = "$3"
+          }
+          src="$RUNNER_TEMP/lazyfs"
+          deps="$src/libs/libpcache/build/_deps"
+          fetch https://github.com/dsrhaslab/lazyfs.git "$src" "$LAZYFS_COMMIT"
+          fetch https://github.com/ToruNiina/toml11.git "$deps/toml-src" "$TOML11_COMMIT"
+          fetch https://github.com/gabime/spdlog.git "$deps/spdlog-src" "$SPDLOG_COMMIT"
+          cmake -S "$src/libs/libpcache" -B "$src/libs/libpcache/build" \
+            -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+            -DFETCHCONTENT_SOURCE_DIR_TOML="$deps/toml-src" \
+            -DFETCHCONTENT_SOURCE_DIR_SPDLOG="$deps/spdlog-src"
+          cmake --build "$src/libs/libpcache/build" -j "$(nproc)"
+          cmake -S "$src/lazyfs" -B "$src/lazyfs/build" -DLAZYFS_BUILD_TESTS=OFF
+          cmake --build "$src/lazyfs/build" -j "$(nproc)"
+          echo "SHAMIR_POWER_LOSS_LAZYFS=$src/lazyfs/build/lazyfs" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$src/libs/libpcache/build" >> "$GITHUB_ENV"
+
+      - name: Build the harness
+        run: cargo build --locked -p shamir-e2e --example power_loss
+
+      - name: Cut the power
+        run: |
+          export SHAMIR_POWER_LOSS_DIR="$RUNNER_TEMP/power-loss"
+          rc=0
+          target/debug/examples/power_loss > power-loss.log 2>&1 || rc=$?
+          cat power-loss.log
+          test "$rc" -eq 0
+          grep -qx 'POWER-LOSS: PASSED' power-loss.log
+
+      # The control: the same run with fsync ignored in the writer must lose
+      # acknowledged writes, or the step above proves nothing.
+      - name: The check fails when fsync is ignored
+        run: |
+          cat > "$RUNNER_TEMP/nofsync.c" <<'C'
+          int fsync(int fd) { (void)fd; return 0; }
+          int fdatasync(int fd) { (void)fd; return 0; }
+          C
+          gcc -shared -fPIC -o "$RUNNER_TEMP/nofsync.so" "$RUNNER_TEMP/nofsync.c"
+          export SHAMIR_POWER_LOSS_DIR="$RUNNER_TEMP/power-loss-control"
+          export SHAMIR_POWER_LOSS_PRELOAD="$RUNNER_TEMP/nofsync.so"
+          rc=0
+          target/debug/examples/power_loss > control.log 2>&1 || rc=$?
+          cat control.log
+          test "$rc" -ne 0
+          grep -q '^POWER-LOSS VIOLATION:' control.log
+
+      - name: Pack the directory of a failed run
+        if: failure()
+        run: |
+          tar -czf power-loss.tar.gz --ignore-failed-read \
+            --exclude='*/mnt' -C "$RUNNER_TEMP" power-loss power-loss-control || true
+
+      - name: Upload the directory of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: power-loss
+          path: |
+            power-loss.tar.gz
+            power-loss.log
+            control.log

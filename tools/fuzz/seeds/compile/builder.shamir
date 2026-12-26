@@ -1,0 +1,7 @@
+@entry procedure p() -> i64 {
+    let b = batch_read(batch(), "u", "users", { role: "admin" });
+    let resp = db_execute(request(b));
+    let rows: [{ id: i64 }]? = response_rows(resp, "u");
+    if (is_null(rows)) { return 0; }
+    return to_i64(len(unwrap(rows)));
+}

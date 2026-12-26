@@ -277,7 +277,13 @@ impl RepoInstance {
             .write_domain
             .debug_check_permit(permit);
         // Round-11 (stack layout): see `recover_v2_inflight`.
-        Box::pin(crate::tx::recovery::recover_inflight_v2(&self.core, permit)).await
+        let entries = Box::pin(crate::tx::recovery::recover_inflight_v2_entries(
+            &self.core, permit,
+        ))
+        .await?;
+        // Only here, at the open: see `repair_replayed_index_state`.
+        Box::pin(self.core.repair_replayed_index_state(permit, &entries)).await?;
+        Ok(entries.len())
     }
 
     /// F6b (I2): flush every per-table `history` version-log to disk WITHOUT

@@ -22,6 +22,7 @@ use crate::buffer_config;
 use crate::retention_config;
 use crate::support::model::table::Table;
 use crate::{InternerManager, PersistRegistry, RecordCounter};
+use shamir_engine_repo::meta::recovery_marker::load_refresh_mark;
 use shamir_engine_repo::{RepoWriteDomain, RepoWritePermit};
 use shamir_index::base_index::index_manager::IndexManager;
 use shamir_index::base_index::sorted_index_manager::SortedIndexManager;
@@ -153,8 +154,16 @@ impl TableManager {
         write_domain: Arc<RepoWriteDomain>,
         permit: &RepoWritePermit,
     ) -> DbResult<Self> {
-        Self::open_with_domain_admitted(name, data_store, info_store, write_domain, permit, None)
-            .await
+        Self::open_with_domain_admitted(
+            name,
+            data_store,
+            info_store,
+            write_domain,
+            permit,
+            None,
+            None,
+        )
+        .await
     }
 
     /// The open/create body behind `create_with_domain_admitted`. The
@@ -171,6 +180,7 @@ impl TableManager {
         write_domain: Arc<RepoWriteDomain>,
         permit: &RepoWritePermit,
         mvcc: Option<Arc<shamir_tx::MvccStore>>,
+        repo_interner: Option<InternerManager>,
     ) -> DbResult<Self> {
         write_domain.debug_check_permit(permit);
         // Recovery and rebuilds below may take long and touch this table alone.
@@ -181,7 +191,10 @@ impl TableManager {
                 mvcc.set_retention(policy).map_err(DbError::Validation)?;
             }
         }
-        let interner = InternerManager::new(Arc::clone(&info_store));
+        // Open-time recovery interns names: it needs the dictionary the
+        // table will serve with.
+        let interner =
+            repo_interner.unwrap_or_else(|| InternerManager::new(Arc::clone(&info_store)));
         let counter = Arc::new(RecordCounter::new_with_domain(
             Arc::clone(&info_store),
             Arc::clone(&write_domain),
@@ -313,7 +326,16 @@ impl TableManager {
             #[cfg(any(test, feature = "test-util"))]
             verify_call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             identity_migrated_this_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            index2_built_this_open: Arc::default(),
+            base_needs_refresh: Arc::default(),
         };
+
+        // What an earlier open left to do (it stopped before the repair).
+        let pending = load_refresh_mark(&mgr.info_store).await?;
+        if pending.base {
+            mgr.base_needs_refresh
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
 
         // Resolve covering-index included_fields string paths to interned ids.
         // The sorted_indexes manager loads definitions from disk with
@@ -560,6 +582,18 @@ impl TableManager {
             // state. Without this, a second crash before the next
             // `save_index2_metadata` would leave `Building` on disk and force
             // a redundant re-backfill on the NEXT reopen (correct but wasteful).
+            // Before `Ready` is stored: the backfill above may lack the rows
+            // that only the WAL holds.
+            if !recovered_building_ids.is_empty() {
+                mgr.mark_needs_refresh(|mark| {
+                    for &id in &recovered_building_ids {
+                        if !mark.index2.contains(&id) {
+                            mark.index2.push(id);
+                        }
+                    }
+                })
+                .await?;
+            }
             if !recovered_building_ids.is_empty() || !failed_recovery_ids.is_empty() {
                 if let Err(e) = shamir_index::persistence::save_index2_metadata(
                     &mgr.index2_registry,
@@ -646,8 +680,22 @@ impl TableManager {
                 if recovered_building_ids.contains(&id) || failed_recovery_ids.contains(&id) {
                     continue;
                 }
+                let is_vector = matches!(
+                    b.descriptor().kind,
+                    shamir_index::kind::IndexKind::Vector(_)
+                );
+                let stale = pending.stale_vectors.contains(&id);
+                if stale {
+                    log::warn!(
+                        "vector index '{}' (id={id}) of table '{}' failed to restore before: \
+                         building it from all rows",
+                        b.descriptor().name,
+                        mgr.name
+                    );
+                    mgr.discard_vector_snapshot(id).await?;
+                }
                 let info = Arc::clone(&mgr.info_store);
-                let data = Arc::clone(mgr.table.data_store());
+                let data = mgr.index_rebuild_rows();
                 // R0-D (#1013): a failed `restore_on_open` must NOT leave the
                 // backend registered as if recovery succeeded. Before this
                 // fix, the code logged a warning and moved on — the backend
@@ -670,9 +718,30 @@ impl TableManager {
                         mgr.save_index2_identity_failure(id, reason.clone()).await?;
                     }
                     mgr.index2_registry.set_failed(id, reason).await;
+                    if is_vector {
+                        log::error!(
+                            "vector index {id} of table '{}' misses writes until it restores; \
+                             the next open then builds it from all rows",
+                            mgr.name
+                        );
+                        mgr.mark_needs_refresh(|mark| {
+                            if !mark.stale_vectors.contains(&id) {
+                                mark.stale_vectors.push(id);
+                            }
+                        })
+                        .await?;
+                    }
+                } else if stale {
+                    mgr.mark_needs_refresh(|mark| mark.stale_vectors.retain(|&v| v != id))
+                        .await?;
                 }
             }
         }
+
+        // Read by `refresh_index2_after_replay`.
+        let mut built = recovered_building_ids;
+        built.extend(pending.index2);
+        let _ = mgr.index2_built_this_open.set(built);
 
         // Crash recovery is owned by the repo-level file WAL replay
         // (`RepoInstance::recover_v2_inflight`), which runs on repo open.

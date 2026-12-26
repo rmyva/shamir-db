@@ -399,3 +399,54 @@ async fn current_stream_overlay_above_floor_excluded() {
         vec![(Bytes::from_static(b"a"), Bytes::from_static(b"a-hist"))]
     );
 }
+
+/// Rows still in the overlay come in batches of the requested size too: a
+/// reader that asks for one row at a time refuses a larger page.
+#[tokio::test]
+async fn snapshot_stream_keeps_the_batch_size_with_rows_in_the_overlay() {
+    let gate = make_gate();
+    let mvcc = make_mvcc_with_gate(gate.clone());
+    put_history(&mvcc, b"c", 1, Bytes::from_static(b"c")).await;
+    for (version, key) in (2..).zip([b"a", b"b", b"d", b"e", b"f"]) {
+        mvcc.overlay().insert(
+            RecordKey::from(Bytes::from_static(key)),
+            version,
+            Bytes::from_static(key),
+        );
+    }
+    gate.publish_committed_max(10);
+
+    for batch in [1, 2] {
+        let stream = mvcc.snapshot_stream(batch, 10);
+        futures::pin_mut!(stream);
+        let mut keys = Vec::new();
+        while let Some(rows) = stream.next().await {
+            let rows = rows.unwrap();
+            assert!(!rows.is_empty() && rows.len() <= batch);
+            keys.extend(rows.into_iter().map(|(key, _)| key));
+        }
+        assert_eq!(keys, ["a", "b", "c", "d", "e", "f"]);
+    }
+}
+
+/// The first read of a key without a cell must not make the next one miss the
+/// newer value in the overlay.
+#[tokio::test]
+async fn a_repeated_cold_read_keeps_the_overlay_value() {
+    let gate = make_gate();
+    let mvcc = make_mvcc_with_gate(gate.clone());
+    put_history(&mvcc, b"k", 1, Bytes::from_static(b"old")).await;
+    mvcc.overlay().insert(
+        RecordKey::from(Bytes::from_static(b"k")),
+        5,
+        Bytes::from_static(b"new"),
+    );
+    gate.publish_committed_max(10);
+
+    for _ in 0..2 {
+        assert_eq!(
+            mvcc.get_current_bytes(b"k").await.unwrap(),
+            Some(Bytes::from_static(b"new"))
+        );
+    }
+}

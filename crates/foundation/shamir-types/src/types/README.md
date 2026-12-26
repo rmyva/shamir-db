@@ -1,6 +1,6 @@
 # Type Definitions
 
-Core data types used throughout S.H.A.M.I.R. database.
+Core data types used throughout ShamirDB.
 
 ## Modules
 
@@ -12,7 +12,7 @@ Core data types used throughout S.H.A.M.I.R. database.
 
 ## Collection Types (`common.rs`)
 
-S.H.A.M.I.R. uses FxHash-based ordered collections for predictable iteration:
+ShamirDB uses FxHash-based ordered collections for predictable iteration:
 
 ```rust
 pub type THasher = BuildHasherDefault<FxHasher>;
@@ -40,7 +40,7 @@ pub type TDashMap<K, V> = DashMap<K, V, THasher>;
 
 ## Value<Key> Enum
 
-The primary data representation in S.H.A.M.I.R.
+The primary data representation in ShamirDB
 
 ### Definition
 

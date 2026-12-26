@@ -1,5 +1,6 @@
 #![allow(deprecated)]
 
+use crate::durable_dir::{fail_next_sync_of, synced_under};
 use crate::storage_fjall::FjallRepo;
 use crate::tests::types_tests::{collect_stream, run_batch_store_tests};
 use crate::types::{KvOp, RecordKey, Repo, Store};
@@ -250,4 +251,53 @@ async fn test_fjall_deleted_cursor_no_truncation() {
     );
 
     fs::remove_dir_all(path).ok();
+}
+
+/// A new keyspace folder is synced before the call returns, on every path that
+/// creates one; an existing one costs nothing.
+#[tokio::test]
+async fn a_new_keyspace_folder_is_synced_and_an_existing_one_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let keyspaces = path.join("keyspaces");
+    let syncs = || {
+        synced_under(&keyspaces)
+            .iter()
+            .filter(|sync| sync.dir == keyspaces)
+            .count()
+    };
+
+    let repo = FjallRepo::new(&path).unwrap();
+    assert_eq!(syncs(), 1, "the folder of fjall's own keyspace");
+
+    repo.store_get("a").await.unwrap();
+    assert_eq!(syncs(), 2);
+    repo.store_get("a").await.unwrap();
+    repo.store_get_existing("a").await.unwrap();
+    assert_eq!(syncs(), 2);
+
+    let mut batch = repo.begin_atomic_batch().await.unwrap();
+    batch
+        .set("b", RecordKey::from_slice(b"k"), Bytes::from_static(b"v"))
+        .unwrap();
+    batch.commit().await.unwrap();
+    assert_eq!(syncs(), 3);
+
+    repo.store_delete("a").await.unwrap();
+    repo.store_get("a").await.unwrap();
+    assert_eq!(syncs(), 4, "a recreated keyspace has a new folder");
+}
+
+#[tokio::test]
+async fn a_failed_keyspace_sync_is_returned_and_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyspaces = dir.path().join("keyspaces");
+    let repo = FjallRepo::new(dir.path()).unwrap();
+
+    fail_next_sync_of(&keyspaces);
+    assert!(repo.store_get("a").await.is_err());
+
+    let before = synced_under(&keyspaces).len();
+    repo.store_get("a").await.unwrap();
+    assert_eq!(synced_under(&keyspaces).len(), before + 1);
 }

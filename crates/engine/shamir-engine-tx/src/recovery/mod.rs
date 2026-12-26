@@ -14,4 +14,4 @@ pub(crate) use staged_incarnations::StagedIncarnations;
 pub use v2::recover_inflight_v2_strict;
 #[cfg(all(debug_assertions, any(test, feature = "test-util")))]
 pub use v2::FAIL_HISTORY_SEED_TX_ID;
-pub use v2::{recover_inflight_v2, replay_v2_entry, replay_v2_op};
+pub use v2::{recover_inflight_v2, recover_inflight_v2_entries, replay_v2_entry, replay_v2_op};

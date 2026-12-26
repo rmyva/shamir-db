@@ -291,9 +291,12 @@ and later compacted into LSM segments.
   to disk (matches RocksDB's default). `flush()` overrides the trait
   no-op to call `Database::persist(PersistMode::SyncAll)`, which fsyncs
   the journal. The dedicated write worker (task #536) serializes
-  `insert` / `transact` commits onto one OS thread per store — Fjall's
+  `insert` / `transact` commits onto at most one OS thread per store — Fjall's
   per-Database journal-writer mutex already serializes writes, so this
-  loses no parallelism while removing the per-op `spawn_blocking` hop.
+  loses no parallelism while removing the per-op `spawn_blocking` hop. The
+  thread ends after 10 s without a job and the next job starts a new one.
+  It is not shared between stores: a throttled keyspace sleeps inside the
+  write and would hold up the others.
   `set` / `remove` stay on `spawn_blocking` because their embedded
   `contains_key` read benched a net regression when serialized.
 - **Atomicity**: `transact` commits via `Database::batch()` — an

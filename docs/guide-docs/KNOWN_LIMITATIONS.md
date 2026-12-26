@@ -1,6 +1,6 @@
 # Known Limitations
 
-S.H.A.M.I.R. is an alpha-stage database (see the [Project Status](../../README.md#-project-status)
+ShamirDB is an alpha-stage database (see the [Project Status](../../README.md#project-status)
 section in the root README). This document is a single, honest,
 citation-backed list of the architectural limitations known to exist in the
 current codebase. Every bullet cites the source file/line (or the
@@ -362,14 +362,14 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   conditions by `and`). Elsewhere rows are read one by one and are not ranked;
   their words are still compared as the field's `fts` index compares them.
   Words are compared as written, without word endings, on a field with no `fts`
-  index and in the filter of a live subscription.
+  index, in a `$cond` condition and in the filter of a live subscription.
 - **One vector index per table.** DDL refuses to create a second vector
   index on a table that already has one, regardless of field or
   dimension — `staged_vectors` in `TxContext` keys by table token (not
   index), and post-commit `promote_vectors` fans the same batch of
   vectors out to every vector backend on the table, so two indexes with
   different `dim` would cause a `DimMismatch` on promote. See
-  `docs/guide-docs/guide/06-search.md:151-160`.
+  `docs/guide-docs/guide/06-search.md:168-177`.
 - **No partial indexes, no TTL indexes, no geo indexes.**
 - **A crash during an index2 (`fts`/`functional`/`vector`) build always
   re-does the O(N) backfill on the next table open, even if the crash
@@ -519,7 +519,7 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   not affected. A rule of that kind added after a seed changes the digest, and
   the seeded follower stops with `seed_wrong_schema` (state `resync_required`);
   it could not be served at all before. Unseeded followers do not compare it.
-- **Upstream identity pinning.** `[replication].upstream_pins` maps a normalized upstream address (so `tcp://`, `tls://` and bare `host:port` identify the same key) to a list of 64-hex SHA256 hashes of the leader Ed25519 public key. Configured pins are the only durable, verified enrollment, and are checked before the password is proven (so is a learned one on reconnect). Without one, the first successful connection in each process is trusted (TOFU), logged at `warn` with a ready-to-paste enrollment line, then enforced for the rest of that process; learned pins are not persisted and must be re-learned after every restart. The leader logs its own identity pin at `info` on boot for out-of-band comparison. A key that does not match never receives the password proof and does not end the subscription: it is retried with back-off and shown at once in `status_message` (`leader key mismatch: ...`, with the presented key). If the leader's key really changed, confirm the new one out of band, set it in `upstream_pins` and restart the follower. There is no command that rotates the server identity key; a leader gets a new one only with a new data directory ([compromise recovery](client-server-protocol-spec/IMPLEMENTATION_GUIDE.md#53-утёк-ключ-личности-сервера-или-server_meta)). Sources: `crates/server/shamir-sync/src/sync/replication/transport/prod_factory.rs` and `crates/server/shamir-sync/src/sync/replication/transport/config/replication_config.rs`.
+- **Upstream identity pinning.** `[replication].upstream_pins` maps a normalized upstream address (so `tcp://`, `tls://` and bare `host:port` identify the same key) to a list of 64-hex SHA256 hashes of the leader Ed25519 public key. Configured pins are the only durable, verified enrollment, and are checked before the password is proven (so is a learned one on reconnect). Without one, the first successful connection in each process is trusted (TOFU), logged at `warn` with a ready-to-paste enrollment line, then enforced for the rest of that process; learned pins are not persisted and must be re-learned after every restart. The leader logs its own identity pin at `info` on boot for out-of-band comparison. A key that does not match never receives the password proof and does not end the subscription: it is retried with back-off and shown at once in `status_message` (`leader key mismatch: ...`, with the presented key). If the leader's key really changed, confirm the new one out of band, set it in `upstream_pins` and restart the follower. A leader's key is replaced only offline, with `replace-server-key` for a stolen key, without an overlap ([compromise recovery](client-server-protocol-spec/IMPLEMENTATION_GUIDE.md#53-утёк-ключ-личности-сервера-или-server_meta)). Sources: `crates/server/shamir-sync/src/sync/replication/transport/prod_factory.rs` and `crates/server/shamir-sync/src/sync/replication/transport/config/replication_config.rs`.
 - **Follower secondary indexes are unsupported and fail closed.** An event
   touching a table with any index (hash, unique, sorted, FTS, functional or
   vector) is rejected before any data or version is applied; the typed
@@ -942,8 +942,18 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   that step is only logged: the affected entries may be lost if the power fails
   before the directory reaches the disk. On Windows directory entries are not
   synced at all. There is no strict mode; run the manifest check again after a
-  suspected power loss. Survival of a real power loss is not covered by an
-  automatic test.
+  suspected power loss. Survival of a power loss by `backup` and `restore` is
+  not covered by an automatic test.
+
+- **What the power-loss test checks, and what it does not.** A weekly Linux job
+  (`power-loss.yml`, not a merge gate) runs the engine on a file system that
+  drops everything not fsync'd (LazyFS), cuts it at chosen points and reopens:
+  acknowledged `synced` writes are there, transactions are whole, indexes agree
+  with a scan, and with the default durability what survives is a prefix of the
+  writes. Not covered: a lost directory entry (the test file system keeps every
+  created, renamed and removed name, so a forgotten directory fsync stays
+  invisible), torn or reordered sectors, a drive that ignores flushes, the
+  network server, `backup`, `restore` and replication, and Windows and macOS.
 
 ## 10. Repo engines
 
@@ -1087,9 +1097,12 @@ read cache.
 - No at-rest encryption (`security/data-protection.md`); the audit log covers
   authentication events and a few administrative operations (such as
   `ALTER REPO`); most DDL and access changes are not in it.
-- No command changes the server identity key or the other server secrets; only
-  a new data directory gets new ones
+- A stolen server identity key is replaced offline with `replace-server-key`
   ([compromise recovery](client-server-protocol-spec/IMPLEMENTATION_GUIDE.md#5-compromise-recovery--detailed-runbooks)).
+  It has no overlap: every client, shell profile and follower needs the new pin.
+  A planned change with an overlap window has no command. `audit_chain_key` is
+  not replaced by any command (only a new data directory gets a new one), and a
+  backup made before the replacement brings the old key back on restore.
 - Keys in memory are not locked (`mlock` is not used); core dumps are disabled
   by the shipped systemd unit only.
 

@@ -37,7 +37,7 @@ function pendingReceipt(alias: string, repo: string | null, version: bigint): Al
     alias,
     repo,
     transaction: {
-      tx_id: 1,
+      tx_id: 1n,
       status: 'committed',
       commit_version: version,
       materialized: true,
@@ -381,7 +381,7 @@ describe('implicit batch receipts (VIS-5b)', () => {
       expect(receipts[0].alias).toBe('outer.w');
       expect(receipts[0].repo).toBeNull();
       expect(receipts[0].transaction.commit_version).toBe(MAX_U64);
-      expect(receipts[0].transaction.tx_id).toBe(7);
+      expect(receipts[0].transaction.tx_id).toBe(7n);
       expect(receipts[0].visibility).toEqual({ state: 'pending',
         visible_through: MAX_U64 - 1n, blocking_version: MAX_U64, reason: 'timeout' });
     } finally { await f.client.close(); }

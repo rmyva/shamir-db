@@ -103,6 +103,14 @@ pub struct RepoTxGate {
     /// only AFTER the registration (`entry_async` insert) has completed.
     active_snapshots_opening: AtomicU64,
 
+    /// Floors of the running scans, refcounted like `active_snapshots`. A
+    /// separate registry: a scan holds GC back, but is no transaction snapshot,
+    /// so it does not take the writers' targeted vacuum out of service.
+    scan_floors: Arc<scc::HashMap<u64, u64, THasher>>,
+    scan_floor_versions: Arc<scc::TreeIndex<u64, ()>>,
+    /// The opening barrier of the scans, see `active_snapshots_opening`.
+    scan_floors_opening: AtomicU64,
+
     /// PROPOSED (Phase C). Ring of recently-committed write footprints.
     /// Keyed by `commit_version` (monotonic), so a `range(snapshot..]`
     /// scan visits exactly the tx's conflict window. `scc::TreeIndex`

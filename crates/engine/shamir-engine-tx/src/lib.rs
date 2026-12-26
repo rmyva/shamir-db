@@ -54,7 +54,9 @@ pub use commit::pipeline::phase::commit_phases;
 pub use commit::release_interactive_tx_locks;
 pub use commit::release_pessimistic_locks;
 pub use commit::{commit_tx, wal_ops_from_tx, TxError as CommitError};
-pub use recovery::{recover_inflight_v2, replay_v2_entry, replay_v2_op};
+pub use recovery::{
+    recover_inflight_v2, recover_inflight_v2_entries, replay_v2_entry, replay_v2_op,
+};
 pub use replicated_event::ReplicatedEvent;
 pub use tx_outcome::{BackgroundCommitHandle, MaterializationState, TxOutcome};
 

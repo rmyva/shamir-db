@@ -1,0 +1,12 @@
+{
+  "accepted": [
+    { "name": "small", "tx_id": "7", "abort_code": "6" },
+    { "name": "tx_id above 2^53", "tx_id": "9007199254740993", "abort_code": "6" },
+    { "name": "largest tx_id", "tx_id": "18446744073709551615", "abort_code": "9007199254740991" },
+    { "name": "no code", "tx_id": "8", "abort_code": null }
+  ],
+  "refused": [
+    { "name": "abort_code 2^53", "tx_id": "7", "abort_code": "9007199254740992" },
+    { "name": "abort_code above 2^53", "tx_id": "7", "abort_code": "9007199254740993" }
+  ]
+}

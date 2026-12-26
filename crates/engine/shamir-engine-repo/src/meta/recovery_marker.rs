@@ -51,6 +51,55 @@ pub async fn save_last_committed_flushed(
     info_store.flush().await
 }
 
+/// Highest version proven applied to history and indexes; `None` if nothing is.
+pub async fn load_index_repaired_through(info_store: &Arc<dyn Store>) -> DbResult<Option<u64>> {
+    load_u64(info_store, MetaKey::IndexRepairedThrough).await
+}
+
+/// Call only once history and index changes through `version` are durable.
+pub async fn save_index_repaired_through(
+    info_store: &Arc<dyn Store>,
+    version: u64,
+) -> DbResult<()> {
+    save_u64(info_store, MetaKey::IndexRepairedThrough, version).await
+}
+
+/// Byte budget of the refresh mark.
+const MAX_REFRESH_MARK_BYTES: usize = 4096;
+
+/// Indexes of one table that lack rows, stored before anything that would
+/// make a later open forget it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshMark {
+    /// Regular and unique indexes built from the rows, not yet rebuilt after
+    /// the WAL replay.
+    pub base: bool,
+    /// The same for index2 backends.
+    pub index2: Vec<u32>,
+    /// Vector backends whose restore failed: their snapshot and delta log may
+    /// miss any later write, so the next open builds them from the rows.
+    pub stale_vectors: Vec<u32>,
+}
+
+pub async fn load_refresh_mark(info_store: &Arc<dyn Store>) -> DbResult<RefreshMark> {
+    let key = MetaKey::IndexNeedsRefresh.as_record_id();
+    match info_store.get(RecordKey::from_slice(key.as_bytes())).await {
+        Ok(bytes) => record_blob::decode(&bytes, MAX_REFRESH_MARK_BYTES).map_err(marker_error),
+        Err(DbError::NotFound(_)) => Ok(RefreshMark::default()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Store and flush the mark.
+pub async fn save_refresh_mark(info_store: &Arc<dyn Store>, mark: &RefreshMark) -> DbResult<()> {
+    let key = MetaKey::IndexNeedsRefresh.as_record_id();
+    let bytes = record_blob::encode(mark).map_err(marker_error)?;
+    info_store
+        .set(RecordKey::from_slice(key.as_bytes()), bytes.into())
+        .await?;
+    info_store.flush().await
+}
+
 /// Load the persisted snapshot of `next_tx_id`. Returns `Ok(None)`
 /// if never written. On repo open the gate seeds its counter from
 /// `max(this, max(WAL active txn_id))` so issued ids never collide.

@@ -1,6 +1,7 @@
 use super::repo_core::RepoCore;
 use crate::meta::recovery_marker;
 use crate::meta::repl::gate_provenance::with_follower_provenance as provenance_gate;
+use crate::repo::index_undo::load_index_undo_floor;
 use crate::repo::meta::repo_identity::repo_token;
 use crate::repo::RepoWritePermit;
 use crate::table::interner_manager::InternerManager;
@@ -68,7 +69,9 @@ impl RepoCore {
                 // separately on the open path.
                 let max_inflight = self.max_inflight_commit_version().await.unwrap_or(0);
                 let checkpoint = self.checkpoint_allocation_floor().await?;
-                let last_committed = marker.max(max_inflight).max(checkpoint);
+                // A version under the index undo floor must never be issued again.
+                let undo_floor = load_index_undo_floor(&info_store).await?;
+                let last_committed = marker.max(max_inflight).max(checkpoint).max(undo_floor);
                 let gate = provenance_gate(last_committed, next_tx_id, &info_store).await?;
                 // Best-effort: a WAL-init failure must NOT fail the gate
                 // init. The old contract (see commit_wal_init_failure tests)

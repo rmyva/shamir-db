@@ -86,6 +86,7 @@ impl MvccStore {
         //  • !vacuum_needs_scan ⇒ no accumulated versions from snapshot epochs.
         //  • is_current_only() ⇒ max_count == Some(0), no age axis, no min_count
         //    floor — every old version must go (eventually, after deferral).
+        //  • scan_floor() >= old_v ⇒ no running scan reads below old_v.
         let snapshots_empty = self.gate.active_snapshots_empty();
         let openings_in_flight = self.gate.snapshots_opening();
         let watermark = self.gate.completion().watermark();
@@ -103,12 +104,15 @@ impl MvccStore {
             if old_v == 0 {
                 return Ok(()); // append-only, no prior version
             }
+            // A running scan may still need the deferred version: it stays,
+            // and the sweep takes it later.
+            let pinned = self.gate.scan_floor() < old_v;
             // A10: atomically defer old_v. Since old_v <= W, it replaces the
             // previous anchor for fresh snapshots; the opening barrier also
             // protects readers mid-registration. old_v itself is not deleted.
             let prev_anchor = self.swap_vacuum_anchor(key, old_v);
             if let Some(deferred) = prev_anchor {
-                if deferred != old_v && deferred > 0 {
+                if !pinned && deferred != old_v && deferred > 0 {
                     // RV-TX-088DE4B5: one batched transact on the write hot path.
                     self.remove_versions(vec![Doomed {
                         phys: encode_version_key(key, deferred),
@@ -188,26 +192,32 @@ impl MvccStore {
     /// undrained successor exists in the journal alone, and a power loss could
     /// take it together with the version it replaced.
     ///
+    /// Returns the number of history versions removed.
+    ///
     /// cancel-safe: the note of the row is lost, no data is.
-    pub async fn vacuum_superseded(&self, row: RecordKey) -> DbResult<()> {
+    pub async fn vacuum_superseded(&self, row: RecordKey) -> DbResult<usize> {
         let newest = self.current_version(row.as_slice());
         if newest == 0 {
-            return Ok(());
+            return Ok(0);
         }
         let soon = self.now_millis().saturating_add(SWEEP_DELAY_MS);
         if newest > self.gate.durable_watermark() {
             self.look_again(row, soon);
-            return Ok(());
+            return Ok(0);
         }
         let looked = match self.vacuum_scan(row.as_slice(), newest).await {
-            Ok(None) => self.forget_deleted(row.as_slice(), newest).await,
+            Ok((None, removed)) => self
+                .forget_deleted(row.as_slice(), newest)
+                .await
+                .map(|(at, tombstones)| (at, removed + tombstones)),
             other => other,
         };
         match looked {
-            Ok(None) => Ok(()),
-            Ok(Some(at)) => {
-                self.look_again(row, at.max(soon));
-                Ok(())
+            Ok((again, removed)) => {
+                if let Some(at) = again {
+                    self.look_again(row, at.max(soon));
+                }
+                Ok(removed)
             }
             Err(error) => {
                 self.look_again(row, soon);
@@ -218,8 +228,9 @@ impl MvccStore {
 
     /// Forget a deleted row: once nothing older is left, no snapshot predates
     /// the removal and the age window has passed, its tombstone and cell go.
-    /// Returns when to look again, `None` when there is nothing to wait for.
-    async fn forget_deleted(&self, key: &[u8], newest: u64) -> DbResult<Option<u64>> {
+    /// Returns when to look again (`None` when there is nothing to wait for)
+    /// and the number of versions removed.
+    async fn forget_deleted(&self, key: &[u8], newest: u64) -> DbResult<(Option<u64>, usize)> {
         let gone = self
             .cells
             .read_sync(key, |_, c| {
@@ -227,19 +238,19 @@ impl MvccStore {
             })
             .unwrap_or(false);
         if !gone {
-            return Ok(None);
+            return Ok((None, 0));
         }
         if newest > self.gate.min_alive() || self.gate.snapshots_opening() {
-            return Ok(Some(0));
+            return Ok((Some(0), 0));
         }
         let time = self.history.get(ts_key(newest).into()).await.ok();
         if let Some(age) = self.retention().max_age_secs {
             let Some(ts) = time.as_deref().and_then(decode_commit_time) else {
-                return Ok(None);
+                return Ok((None, 0));
             };
             let until = ts.saturating_add(age.saturating_mul(1000));
             if until >= self.now_millis() {
-                return Ok(Some(until.saturating_add(1)));
+                return Ok((Some(until.saturating_add(1)), 0));
             }
         }
         let tombstone = encode_version_key(key, newest);
@@ -261,20 +272,22 @@ impl MvccStore {
                 }
                 // Something older (or newer) is there: it stays.
                 if version != newest || !value.is_empty() {
-                    return Ok(None);
+                    return Ok((None, 0));
                 }
                 found = true;
             }
         }
+        let mut removed = 0;
         if found {
-            self.remove_versions(vec![Doomed {
-                phys: tombstone,
-                time,
-            }])
-            .await?;
+            removed = self
+                .remove_versions(vec![Doomed {
+                    phys: tombstone,
+                    time,
+                }])
+                .await?;
         }
         self.forget_cell(key, newest);
-        Ok(None)
+        Ok((None, removed))
     }
 
     /// Drop the cell of a removed row, unless a writer has moved on meanwhile.
@@ -285,8 +298,8 @@ impl MvccStore {
 
     /// Reclaim the versions of `key` below `keep_from` that every cap drops.
     /// Returns the time in millis from which a version kept only for now can
-    /// go, `None` when nothing is left to wait for.
-    async fn vacuum_scan(&self, key: &[u8], keep_from: u64) -> DbResult<Option<u64>> {
+    /// go (`None` when nothing is left to wait for) and the number removed.
+    async fn vacuum_scan(&self, key: &[u8], keep_from: u64) -> DbResult<(Option<u64>, usize)> {
         let policy = self.retention();
         let snapshots_empty = self.gate.active_snapshots_empty();
         let mut look_again_at: Option<u64> = None;
@@ -418,7 +431,7 @@ impl MvccStore {
                 time,
             });
         }
-        self.remove_versions(doomed).await?;
+        let removed = self.remove_versions(doomed).await?;
 
         // L6: do not clear while completion-protected history may remain.
         // The flag is store-wide, so this key catching up is not sufficient:
@@ -429,7 +442,7 @@ impl MvccStore {
         {
             self.vacuum_needs_scan.store(false, Ordering::Release);
         }
-        Ok(look_again_at)
+        Ok((look_again_at, removed))
     }
 
     /// cancel-safe: NO — Phase 1 scans the history stream; Phase 2
@@ -684,8 +697,12 @@ impl MvccStore {
     /// walk is acceptable here — this is the off-hot-path GC prune.
     pub(crate) async fn prune_version_cache(&self) {
         let min_alive = self.gate.min_alive();
-        self.cells
-            .retain_sync(|_key, c| c.version >= min_alive || c.reserved_by != 0);
+        // A version not yet in history needs its cell: the drain writes older
+        // versions of the key first, and one of them would fill an empty cell.
+        let durable = self.gate.durable_watermark();
+        self.cells.retain_sync(|_key, c| {
+            c.version >= min_alive || c.version > durable || c.reserved_by != 0
+        });
     }
 
     /// cancel-safe: NO — delegates to `gc_below`, which is non-cancel-

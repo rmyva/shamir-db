@@ -236,6 +236,7 @@ impl TableManager {
         futures::pin_mut!(stream);
         while let Some(batch_result) = stream.next().await {
             let raw_batch = batch_result?;
+            self.write_domain.sync_wal().await?;
             let batch: Vec<(
                 shamir_types::types::record_id::RecordId,
                 shamir_types::types::value::InnerValue,

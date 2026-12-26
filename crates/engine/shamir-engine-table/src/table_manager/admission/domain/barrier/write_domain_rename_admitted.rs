@@ -19,6 +19,10 @@ impl TableManager {
         if regular_renames.is_empty() && unique_renames.is_empty() {
             return Ok(());
         }
+        // Stored before the tombstones can be cleared.
+        self.mark_needs_refresh(|mark| mark.base = true).await?;
+        self.base_needs_refresh
+            .store(true, std::sync::atomic::Ordering::Release);
 
         log::info!(
             "#997: recovering {} regular + {} unique in-progress hash RENAME(s)",
@@ -137,6 +141,7 @@ impl TableManager {
                                 permit,
                             )
                             .await;
+                        self.write_domain.sync_wal().await?;
                         self.index_manager
                             .drop_unique_index(new_id, None, Some(entry.new_name.as_str()))
                             .await?;
@@ -508,6 +513,7 @@ impl TableManager {
                     permit,
                 )
                 .await;
+            self.write_domain.sync_wal().await?;
 
             self.index_manager
                 .drop_unique_index(old_id, None, Some(old_name))
@@ -649,6 +655,7 @@ impl TableManager {
                     permit,
                 )
                 .await;
+            self.write_domain.sync_wal().await?;
             // #1067: thread op_id + the resolved string names down so the
             // terminal DdlOpStatus write (inside rename_index_sorted, before
             // its own tombstone clear) carries the caller's correlation id —
@@ -693,6 +700,7 @@ impl TableManager {
                     permit,
                 )
                 .await;
+            self.write_domain.sync_wal().await?;
 
             // #1066: `new_id` (interned above via `self.intern_string(new_name)`
             // at the top of this function) MUST be durable BEFORE anything

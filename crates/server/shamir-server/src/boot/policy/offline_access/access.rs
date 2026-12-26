@@ -48,6 +48,7 @@ pub(crate) fn data_use<'a>(command: Option<&'a Subcmd>, data_dir: &'a Path) -> O
         // it stays root only where nobody else controls the target's parent.
         Subcmd::Restore { .. } => Some(DataUse::Replace(data_dir)),
         Subcmd::LogicalImport(args) => Some(DataUse::Create(&args.target)),
+        Subcmd::ReplaceServerKey { .. } => Some(DataUse::Existing(data_dir)),
         // `backup` writes outside the data directory, but what it reads is
         // the server account's to rearrange.
         Subcmd::Backup { .. }
@@ -82,6 +83,7 @@ pub(crate) fn output_of(command: &Subcmd) -> Option<&Path> {
         | Subcmd::LogicalImport(_)
         | Subcmd::ReleaseQuarantine { .. }
         | Subcmd::RecoverSuperuser { .. }
+        | Subcmd::ReplaceServerKey { .. }
         | Subcmd::Doctor { .. }
         | Subcmd::AccessTree { .. }
         | Subcmd::ReplicationSeedInstall { .. }

@@ -1,0 +1,1 @@
+@entry scalar s() -> string { return "

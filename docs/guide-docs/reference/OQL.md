@@ -131,7 +131,7 @@ without one, so neighbouring pages neither lose nor repeat a row.
 
 **A read that cannot be answered as asked is refused**, never answered in part:
 for example `history` with `orderBy`, or a vector search inside `or`. The list is in
-[Floor 1, §4](../guide/01-queries.md#4-диапазоны-сортировка-лимиты).
+[Floor 1, §4](../guide/01-queries.md#4-ranges-sorting-limits).
 
 ### Pages
 

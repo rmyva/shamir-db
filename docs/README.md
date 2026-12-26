@@ -15,10 +15,11 @@ Two top-level categories:
 
 - [Quick Start](guide-docs/guide/00-quickstart.md) — run the server and make the first request.
 - [Guided documentation](guide-docs/guide/README.md) — progressive tour from basic queries to operations and interconnection.
+- [Rust client](guide-docs/guide/rust-client.md), [Node client](guide-docs/guide/node-client.md) and the [client matrix](guide-docs/guide/client-matrix.md).
 - [OQL reference](guide-docs/reference/OQL.md) — reading and writing data: every filter, expression, batch and transaction form.
 - [DDL reference](guide-docs/reference/DDL.md) — databases, tables, indexes, schema rules, functions and rights.
-- [Architecture](guide-docs/architecture/ARCHITECTURE.md) — storage, execution, transactions, indexes, and security boundaries.
-- [Logic flow](guide-docs/architecture/LOGIC_FLOW.md) — how a request moves through the system.
+- [Error codes](guide-docs/reference/ERRORS.md) — the codes the server answers with.
+- [Known limitations](guide-docs/KNOWN_LIMITATIONS.md) — what the project does not do yet.
 - [Protocol specification](guide-docs/client-server-protocol-spec/README.md) — authentication, sessions, subscriptions, and transports.
 - [Security and data protection](guide-docs/security/data-protection.md) — current guarantees and limitations.
 - [Compatibility policy](guide-docs/COMPATIBILITY_POLICY.md) — protocol, storage-format and proposed release policy, separated from observed facts.
@@ -30,12 +31,15 @@ Two top-level categories:
 ## By topic
 
 - `guide-docs/guide/` — progressive user and operator guide.
-- `guide-docs/reference/` — OQL and DDL references.
-- `guide-docs/architecture/` — DB internals (storage, types, indexes, transactions).
+- `guide-docs/reference/` — OQL, DDL and error-code references.
+- `guide-docs/architecture/` — the seed format (`SEED_FORMAT.md`).
 - `guide-docs/client-server-protocol-spec/` — wire protocol specification.
 - `guide-docs/security/` — security model and data-protection guarantees.
 - `guide-docs/COMPATIBILITY_POLICY.md` and `guide-docs/LIMITS_REFERENCE.md` — compatibility facts/proposals and hard limits.
 - `guide-docs/guide/first-release-boundaries.md` and `operator-facts.md` — first-release and operator references.
+- `guide-docs/CI_PERF_GATE_RUNBOOK.md`, `follower-journal-durability.md` and `runtime-orphan-repair.md` — CI performance gate, replica journal and orphan repair notes.
+- `native-code.md` — where the project uses native code.
+- `checkpoints/` — session snapshots of the development work.
 - `dev-artifacts/design/` — design decisions and implementation plans.
 - `dev-artifacts/ops/` — operating, capacity, and performance guidance.
 - `dev-artifacts/audits/` — security, performance, and architecture reviews.
@@ -44,6 +48,8 @@ Two top-level categories:
 - `dev-artifacts/prompts/` — briefs used to delegate work to sub-agents (prompt-first discipline).
 - `dev-artifacts/packaging/` — how the project presents itself: positioning, website plan, quick start draft.
 - `dev-artifacts/research/` — investigation notes that informed design decisions.
+- `dev-artifacts/reports/` — reports on finished work.
+- `dev-artifacts/dev/` — developer notes.
 - `dev-artifacts/roadmap/` — planned work and known gaps.
 - `dev-artifacts/release-1/` — plan of the first release: versioning and migrations, backup, export, observability.
 - `dev-artifacts/pre-transactional/` — notes from before the transactional engine existed.

@@ -3683,6 +3683,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "shamir-fuzz-checks"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "bytes",
+ "num-bigint",
+ "rust_decimal",
+ "shamir-engine-query",
+ "shamir-funclib",
+ "shamir-index-core",
+ "shamir-lang",
+ "shamir-query-types",
+ "shamir-transport-http",
+ "shamir-transport-tcp",
+ "shamir-types",
+ "shamir-wasm-admission",
+ "tokio",
+]
+
+[[package]]
 name = "shamir-index"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -4000,6 +4019,7 @@ dependencies = [
  "futures",
  "log",
  "moka",
+ "parking_lot 0.13.0",
  "rmp-serde",
  "scc",
  "serde",

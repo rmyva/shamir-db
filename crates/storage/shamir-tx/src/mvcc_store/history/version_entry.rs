@@ -574,9 +574,11 @@ impl MvccStore {
             // rare on the hot read path.
             match (hist_v, ov_v) {
                 (Some(h), Some(o)) => {
-                    // Seed the cell from history's max (the durable anchor);
-                    // the overlay value, if newer, wins in resolve_read below.
-                    self.seed_version(RecordKey::from_slice(key), h).await;
+                    // The cell names the newest version: seeded with an older
+                    // one it would hide the overlay from the next read.
+                    if h >= o {
+                        self.seed_version(RecordKey::from_slice(key), h).await;
+                    }
                     h.max(o)
                 }
                 (Some(h), None) => {
@@ -675,7 +677,8 @@ impl MvccStore {
         batch: usize,
         at_version: u64,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
-        self.snapshot_stream_impl(batch, at_version, false, ChunkBounds::unbounded())
+        let pin = self.gate.pin_scan(|| at_version);
+        self.snapshot_stream_impl(batch, pin, false, ChunkBounds::unbounded())
     }
 
     /// Task #2200 — range-bounded twin of
@@ -717,7 +720,8 @@ impl MvccStore {
         lo: Option<Bytes>,
         hi: Option<Bytes>,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
-        self.snapshot_stream_impl(batch, at_version, false, ChunkBounds::bounded(lo, hi))
+        let pin = self.gate.pin_scan(|| at_version);
+        self.snapshot_stream_impl(batch, pin, false, ChunkBounds::bounded(lo, hi))
     }
 
     /// Shared implementation behind [`current_stream`](Self::current_stream)
@@ -731,12 +735,8 @@ impl MvccStore {
         batch: usize,
         include_tombstones: bool,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
-        self.snapshot_stream_impl(
-            batch,
-            self.gate.last_committed(),
-            include_tombstones,
-            ChunkBounds::unbounded(),
-        )
+        let pin = self.gate.pin_scan(|| self.gate.last_committed());
+        self.snapshot_stream_impl(batch, pin, include_tombstones, ChunkBounds::unbounded())
     }
 
     /// Look up the latest committed version for `key` in the in-memory cache.

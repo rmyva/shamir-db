@@ -2,7 +2,7 @@
 //!
 //! Holds the per-server long-lived state:
 //! - `server_secret` (anti-enumeration HKDF IKM, rotated)
-//! - `lockout_secret` (separate, NEVER rotated)
+//! - `lockout_secret` (separate; replaced only with a stolen identity key)
 //! - `audit_chain_key` (with `previous` for rotation overlap)
 //! - `ticket_key` (with optional previous + `rotated_at_ns`)
 //! - Ed25519 server identity seed (current + optional previous + version)
@@ -327,8 +327,7 @@ impl ServerMetaStore {
     // -----------------------------------------------------------------
 
     fn put<T: Serialize>(&self, key: &str, value: &T) -> Result<(), MetaError> {
-        let bytes = rmp_serde::to_vec_named(value)
-            .map_err(|e| MetaError::Encoding(format!("rmp encode {key}: {e}")))?;
+        let bytes = encode(key, value)?;
         self.meta.insert(key.as_bytes(), bytes.as_slice())?;
         Ok(())
     }
@@ -683,6 +682,45 @@ impl ServerMetaStore {
         self.persist()
     }
 
+    /// For a stolen copy of this store: a new identity key (version + 1, no
+    /// previous key, no overlap), `server_secret`, `lockout_secret` and ticket
+    /// key, in one atomic durable batch. The audit-chain key stays, the
+    /// retained history verifies with it alone. Returns the new key version.
+    pub(crate) fn replace_stolen_keys(&self, now_ns: u64) -> Result<u64, MetaError> {
+        let _guard = self.write_lock.lock();
+        let prior: PersistedIdentity = self
+            .get(KEY_IDENTITY)?
+            .ok_or_else(|| missing(KEY_IDENTITY))?;
+        let identity = PersistedIdentity {
+            current_seed: fresh_key()?,
+            previous_seed: None,
+            rotation_until_ns: None,
+            current_version: prior.current_version.saturating_add(1),
+        };
+        let secrets = PersistedSecrets {
+            server_secret: fresh_key()?,
+            server_secret_previous: None,
+            server_secret_rotated_at_ns: now_ns,
+            lockout_secret: fresh_key()?,
+        };
+        let ticket = PersistedTicket {
+            ticket_key: fresh_key()?,
+            ticket_key_previous: None,
+            ticket_key_rotated_at_ns: now_ns,
+        };
+        let mut batch = self.db.batch().durability(Some(PersistMode::SyncAll));
+        for (key, bytes) in [
+            (KEY_IDENTITY, encode(KEY_IDENTITY, &identity)?),
+            (KEY_SECRETS, encode(KEY_SECRETS, &secrets)?),
+            (KEY_TICKET, encode(KEY_TICKET, &ticket)?),
+        ] {
+            batch.insert(&self.meta, key.as_bytes(), bytes.as_slice());
+        }
+        batch.commit()?;
+        self.persist()?;
+        Ok(identity.current_version)
+    }
+
     /// Background-task callback after the 7-day overlap completes.
     pub fn finalize_identity_rotation(&self) -> Result<(), MetaError> {
         let _guard = self.write_lock.lock();
@@ -891,6 +929,17 @@ impl ServerMetaStore {
     }
 }
 // Helpers
+fn encode<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>, MetaError> {
+    rmp_serde::to_vec_named(value)
+        .map_err(|e| MetaError::Encoding(format!("rmp encode {key}: {e}")))
+}
+
+fn fresh_key() -> Result<Zeroizing<Vec<u8>>, MetaError> {
+    let mut key = Zeroizing::new(vec![0u8; 32]);
+    try_random_bytes(&mut key)?;
+    Ok(key)
+}
+
 fn missing(key: &str) -> MetaError {
     MetaError::Encoding(format!("server_meta key missing: {key}"))
 }

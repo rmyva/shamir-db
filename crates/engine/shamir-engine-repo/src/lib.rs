@@ -3,6 +3,7 @@
 //! `shamir-engine` facade at `shamir_engine::repo::*`.
 
 pub mod gate_visibility;
+pub mod index_undo;
 pub mod journal;
 pub mod meta;
 pub(crate) mod record_blob;

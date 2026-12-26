@@ -94,6 +94,17 @@ pub async fn reconcile_with_hook(
     // certified through the bookmark's clean horizon instead of becoming a
     // recovery GAP.
     super::receipt_recovery::complete_outstanding_receipt(repo, &info, permit).await?;
+    // An event of a lost commit above the recovered version would be served,
+    // and would refuse a later open once its version is used again.
+    if !follower_provenance {
+        let stale = events_in_range(store.as_ref(), h, u64::MAX, JOURNAL_BATCH_SIZE).await?;
+        if !stale.is_empty() {
+            for event in &stale {
+                delete_event(store.as_ref(), event.commit_version).await?;
+            }
+            flush_journal(store.as_ref()).await?;
+        }
+    }
     if h <= j {
         if let Some(coverage) = repo.wal_group().await?.coverage_observer() {
             coverage.certify_exclusive_open(h);

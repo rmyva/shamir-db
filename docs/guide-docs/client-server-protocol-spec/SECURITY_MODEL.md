@@ -117,9 +117,9 @@ Detailed runbooks — IMPLEMENTATION_GUIDE.md §5.
 
 | Утечка | Что атакующий получает | Высокоуровневое действие |
 |---|---|---|
-| `server_secret` | Possible enumeration precompute | Команды смены нет: IMPL §5.3 |
-| `lockout_secret` | Может вычислять lockout state keys offline (tracking attempts not modifying) | Команды смены нет: IMPL §5.3 |
-| `server_ed25519_priv` | Server impersonation | Команды смены нет: новый каталог данных и новый pin клиентам (IMPL §5.3) |
+| `server_secret` | Possible enumeration precompute | `replace-server-key` (IMPL §5.3) |
+| `lockout_secret` | Может вычислять lockout state keys offline (tracking attempts not modifying) | `replace-server-key` (IMPL §5.3) |
+| `server_ed25519_priv` | Server impersonation | `replace-server-key` и новый pin клиентам (IMPL §5.3) |
 | `audit_chain_key` | Может forge log entries | Команды смены нет: IMPL §5.3; записи с этим ключом считать недостоверными |
 | Audit log truncation (offline tampering) | Скрыть последние events | `last_audit_*` checkpoint в server_meta detects при startup verify |
 | DB users snapshot | Offline brute (Argon2id-bound) | Force password rotation всем |

@@ -1,0 +1,7 @@
+@entry scalar s(x: [i64], w: [string], i: i32) -> [string] {
+    let a = push(x, 1) + slice(x, i, 2) + set_at(x, i, 3);
+    let b = sort(reverse(a));
+    for (n in b) { if (n > 0) { return reverse(sort(w)); } }
+    const r: { q: i64 } = { q: 1 };
+    return keys(r) + push(w, reverse("ab"));
+}

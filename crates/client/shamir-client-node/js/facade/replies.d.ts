@@ -2,8 +2,8 @@
  * The shapes of what the client returns; re-exported by `wrapper.d.ts`.
  *
  * Declared here, not taken from `@shamir/client`: that peer is optional.
- * Integers are `number` while exact, else `bigint` (`U64`). Field names are the
- * ones of the wire.
+ * Integers are `number` while exact, else `bigint` (`U64`); `tx_id` of a
+ * transaction is always a `bigint`. Field names are the ones of the wire.
  */
 
 import type { FieldFault } from '../wrapper.js';
@@ -28,14 +28,15 @@ export type SettledVisibility =
   | { state: 'pending'; reason: 'timeout' | 'reopen_required'; visible_through: bigint; blocking_version: bigint };
 
 export interface TransactionInfo {
-  tx_id: U64;
+  /** An identifier over the whole u64 range: a `bigint`, also when small. */
+  tx_id: bigint;
   status: 'committed' | 'aborted' | 'indeterminate';
   /** Stable code of an abort. */
   reason?: string;
   /** Per-field refusals behind `reason`. */
   faults?: readonly FieldFault[];
   /** Numeric code of the operation that aborted. */
-  abort_code?: U64;
+  abort_code?: number;
   /** A published commit error; the status stays `committed`. */
   error?: string;
   snapshot_version?: U64;

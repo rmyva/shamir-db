@@ -82,6 +82,7 @@ impl TableManager {
                         permit,
                     )
                     .await;
+                self.write_domain.sync_wal().await?;
                 // R0-C (#1010): cross-family name-uniqueness preflight, done WHILE
                 // holding `ddl_admission` (via the barrier above) — see
                 // `any_index_exists`'s doc and `create_index_v2`'s matching check for
@@ -181,6 +182,7 @@ impl TableManager {
                 permit,
             )
             .await;
+        self.write_domain.sync_wal().await?;
         self.create_unique_index_body(name, paths, permit).await
     }
 
@@ -411,6 +413,7 @@ impl TableManager {
                 permit,
             )
             .await;
+        self.write_domain.sync_wal().await?;
         let op_id_str = op_id.map(|id| id.to_string());
         // #1069: pass index_name so IndexManager can write terminal status BEFORE tombstone clear
         self.index_manager
@@ -435,6 +438,7 @@ impl TableManager {
                 permit,
             )
             .await;
+        self.write_domain.sync_wal().await?;
         let op_id_str = op_id.map(|id| id.to_string());
         // #1069: pass index_name so IndexManager can write terminal status BEFORE tombstone clear
         self.index_manager
@@ -463,6 +467,7 @@ impl TableManager {
                 permit,
             )
             .await;
+        self.write_domain.sync_wal().await?;
         let Some(backend) = self.index2_registry.get_by_name(name_key.id()).await else {
             return Ok(false);
         };

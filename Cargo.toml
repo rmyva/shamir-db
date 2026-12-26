@@ -25,7 +25,7 @@ resolver = "2"
 # `cargo build -p shamir-client-node` or `napi build` from `npm`.
 # `shamir-client-ts` is a pure-TypeScript package (no Cargo.toml); exclude it
 # so the `crates/client/*` glob does not try to load it as a workspace member.
-exclude = ["crates/client/shamir-client-ts", "tools/rust-guard"]
+exclude = ["crates/client/shamir-client-ts", "tools/fuzz", "tools/rust-guard"]
 
 [workspace.dependencies]
 # Published on crates.io (https://crates.io/crates/bench-scale-tool, repo

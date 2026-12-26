@@ -1,7 +1,7 @@
 # shamir-numa
 
 NUMA-topology abstraction and per-node replicated read-mostly state for
-S.H.A.M.I.R.
+ShamirDB
 
 On a multi-socket (NUMA) server, a memory access costs ~2× more and shares a
 contended interconnect when it crosses a socket boundary (Hennessy & Patterson

@@ -1,0 +1,29 @@
+[package]
+name = "shamir-fuzz-checks"
+version = "0.1.0-alpha.1"
+publish = false
+edition = "2021"
+description = "Properties of the parsers of outside input, shared by the fuzz targets (tools/fuzz) and the tests that replay their seeds. Test-only."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/shamir-db/shamir-db"
+
+[dependencies]
+shamir-types = { path = "../../foundation/shamir-types" }
+shamir-query-types = { path = "../../query/shamir-query-types" }
+shamir-funclib = { path = "../../query/shamir-funclib" }
+shamir-engine-query = { path = "../../engine/shamir-engine-query" }
+shamir-index-core = { path = "../../index/shamir-index-core" }
+shamir-transport-tcp = { path = "../../net/shamir-transport-tcp" }
+shamir-transport-http = { path = "../../net/shamir-transport-http", features = ["testsupport"] }
+shamir-wasm-admission = { path = "../../wasm/shamir-wasm-admission" }
+shamir-lang = { path = "../../wasm/shamir-lang" }
+tokio = { version = "1", features = ["io-util", "rt", "time"] }
+bytes = "1.11.0"
+num-bigint = "0.4"
+rust_decimal = "1.40.0"
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true

@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,12 +44,21 @@ pub(super) struct DurableStores {
     pub(super) observed_format_epoch: u64,
 }
 
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(io::Error::other)?
+}
+
 pub(super) async fn open(
     config: &Config,
     bootstrap: &BootstrapMode,
 ) -> Result<DurableStores, BootError> {
     // 1. Durable stores.
-    data_dir::ensure(&config.data_dir)?;
+    let root = config.data_dir.clone();
+    blocking(move || data_dir::ensure(&root)).await?;
     let backup = resolve_backup(config)?;
 
     // Single-instance guard: acquire an advisory OS file lock on
@@ -120,6 +130,9 @@ pub(super) async fn open(
         tracing::warn!(%why, "the restore is not in the server audit log");
     }
 
+    let root = config.data_dir.clone();
+    blocking(move || data_dir::create_stores(&root)).await?;
+
     let meta = Arc::new(
         ServerMetaStore::open_or_init(config.data_dir.join("server_meta"))
             .map_err(|e| BootError::ServerMeta(e.to_string()))?,
@@ -187,6 +200,10 @@ pub(super) async fn open(
     } else {
         recover_audit()
     }?;
+
+    // Every server store is open, and nothing has been acknowledged yet.
+    let root = config.data_dir.clone();
+    blocking(move || data_dir::sync_stores(&root)).await?;
 
     // Hoisted from step 2 below (CR-A6): the TTL sweep now also needs
     // `kdf_for_bootstrap` to rotate an expired-and-unused token's SCRAM

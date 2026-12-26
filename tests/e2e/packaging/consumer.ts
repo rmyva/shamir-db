@@ -201,6 +201,9 @@ export async function checkResults(client: ShamirClient): Promise<void> {
   const reply: BatchResponse = await client.execute('db', {});
   const ids: (string | undefined)[] = reply.results.r.records.map((row) => row._id);
   const status: 'committed' | 'aborted' | 'indeterminate' | undefined = reply.transaction?.status;
+  // One form each: no `number | bigint` for the caller to tell apart.
+  const txId: bigint | undefined = reply.transaction?.tx_id;
+  const abortCode: number | undefined = reply.transaction?.abort_code;
   const touched: BatchResponse = await client.executeWithTouch('db', {});
 
   const tx = await client.txBegin('db', 'main');
@@ -247,7 +250,7 @@ export async function checkResults(client: ShamirClient): Promise<void> {
 
   console.log(ids, status, touched, pending, version, visible, restReply, restKind, more, rows);
   console.log(changed, found, ran, aliases, settled, serverVersion, opId, users, shapes);
-  console.log(backupStage, labels);
+  console.log(backupStage, labels, txId, abortCode);
 }
 
 void check();

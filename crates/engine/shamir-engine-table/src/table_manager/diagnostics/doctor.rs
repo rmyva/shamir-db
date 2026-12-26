@@ -604,6 +604,7 @@ impl TableManager {
                 permit,
             )
             .await;
+        self.write_domain.sync_wal().await?;
 
         self.rebuild_indexes_for_repair(&regular_defs, &unique_defs, &sorted_defs)
             .await?;

@@ -1,5 +1,6 @@
-//! Removal of old row versions while the repository runs.
+//! Removal of old row versions and commit records while the repository runs.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -35,6 +36,15 @@ impl Default for HistorySweep {
 }
 
 impl HistorySweep {
+    /// The drainer's sweep: nothing is due yet when it starts, so its first
+    /// round comes one period later. `default` runs a round at once.
+    pub fn deferred() -> Self {
+        Self {
+            next_round: Instant::now() + ROUND,
+            due: Vec::new(),
+        }
+    }
+
     /// Rows of the current round still wait for a slice.
     pub fn has_due(&self) -> bool {
         !self.due.is_empty()
@@ -50,6 +60,11 @@ impl HistorySweep {
                 return;
             }
             self.next_round = started + ROUND;
+            repo.tx_metrics().on_gc_run(0);
+            // No open snapshot validates against a record at or below this.
+            if let Some(gate) = repo.initialized_tx_gate() {
+                gate.prune_commit_log_below(gate.min_alive());
+            }
             for store in repo.catalog().mvcc_snapshot() {
                 let rows = store.take_superseded();
                 if !rows.is_empty() {
@@ -63,12 +78,19 @@ impl HistorySweep {
                 continue;
             };
             while let Some(row) = rows.pop() {
-                if let Err(error) = store.vacuum_superseded(row).await {
-                    log::warn!(
-                        "repository '{}': old row versions stay for now: {error}",
-                        repo.name()
-                    );
-                    return;
+                match store.vacuum_superseded(row).await {
+                    Ok(removed) => {
+                        repo.tx_metrics()
+                            .gc_entries_deleted
+                            .fetch_add(removed as u64, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "repository '{}': old row versions stay for now: {error}",
+                            repo.name()
+                        );
+                        return;
+                    }
                 }
                 if started.elapsed() >= SLICE {
                     return;

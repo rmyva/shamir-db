@@ -52,11 +52,20 @@
 //!   concurrent point-reads at pseudo-random keys across the 256 MiB corpus.
 //!   Measures cold-cache read throughput under contention (MUST show no
 //!   regression — reads are untouched).
+//! - `one_db/<op>/stores_<n>/writers_<m>` — `m` concurrent `insert` or
+//!   `transact` calls spread over `n` stores of one database (#2552). A filter
+//!   starting with `one_db` runs only these and skips the large seed. Public
+//!   API only, so this file also builds against older revisions.
+//! - `throttle_scenario` — run alone by that argument: a bulk load throttles
+//!   store A while store B gets paced small inserts; prints B's latency and
+//!   A's total time, and fails if A was never throttled.
 
 use bench_scale_tool::Harness;
 use bytes::Bytes;
-use shamir_storage::types::{RecordKey, Repo, Store};
+use shamir_storage::types::{KvOp, RecordKey, Repo, Store};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Value size per record. 2 KiB × 128k records ≈ 256 MiB total corpus.
 const RECORD_SIZE: usize = 2 * 1024;
@@ -199,8 +208,231 @@ fn bench_write_insert(h: &mut Harness, store: Arc<dyn Store>) {
     });
 }
 
+/// Small values: the matrix measures dispatch, not the disk.
+const MATRIX_VALUE: usize = 256;
+
+/// Ops in one `transact` call of the matrix.
+const BATCH_OPS: u64 = 4;
+
+fn bench_one_db(h: &mut Harness, stores: usize, writers: usize, transact: bool) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo = shamir_storage::storage_fjall::FjallRepo::new(dir.path()).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let handles: Vec<Arc<dyn Store>> = rt.block_on(async {
+        let mut handles = Vec::with_capacity(stores);
+        for i in 0..stores {
+            handles.push(repo.store_get(format!("s{i}")).await.unwrap());
+        }
+        handles
+    });
+    std::mem::forget(dir);
+    let handles = Arc::new(handles);
+    let value = Bytes::from(vec![7u8; MATRIX_VALUE]);
+    let op = if transact { "transact" } else { "insert" };
+    let mut next: u64 = 0;
+    h.bench_async(
+        &format!("one_db/{op}/stores_{stores}/writers_{writers}"),
+        move || {
+            let handles = Arc::clone(&handles);
+            let value = value.clone();
+            let base = next;
+            next = next.wrapping_add(writers as u64);
+            async move {
+                let mut tasks = Vec::with_capacity(writers);
+                for j in 0..writers as u64 {
+                    let n = base.wrapping_add(j);
+                    let store = Arc::clone(&handles[(n % handles.len() as u64) as usize]);
+                    let value = value.clone();
+                    tasks.push(tokio::spawn(async move {
+                        if transact {
+                            let ops = (0..BATCH_OPS)
+                                .map(|i| {
+                                    let key = (n * BATCH_OPS + i).to_be_bytes();
+                                    KvOp::Set(RecordKey::from_slice(&key), value.clone())
+                                })
+                                .collect();
+                            store.transact(ops).await.unwrap();
+                        } else {
+                            std::hint::black_box(store.insert(value).await.unwrap());
+                        }
+                    }));
+                }
+                for task in tasks {
+                    task.await.unwrap();
+                }
+            }
+        },
+    );
+}
+
+fn register_one_db(h: &mut Harness) {
+    for transact in [false, true] {
+        for stores in [1, 8, 64] {
+            for writers in [1, 32] {
+                bench_one_db(h, stores, writers, transact);
+            }
+        }
+    }
+}
+
+// --- `throttle_scenario`: does a throttled store delay another store? (#2552) ---
+
+/// Bulk load of store A: values, ops per batch, batches in flight.
+const LOAD_VALUE: usize = 16 * 1024;
+const LOAD_BATCH: usize = 256;
+const LOAD_WRITERS: u64 = 2;
+/// Total bulk load unless `STORE_A_MIB` says otherwise.
+const LOAD_MIB: u64 = 4096;
+/// Store B is offered one small insert per period.
+const PACE: Duration = Duration::from_millis(5);
+/// fjall halts a throttled writer in steps of this length.
+const STALL: Duration = Duration::from_millis(100);
+const MIN_STALLS: usize = 3;
+const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Counts fjall's own "Halting writes" messages (4+ sealed memtables).
+struct HaltCounter(AtomicU64);
+
+impl log::Log for HaltCounter {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target().starts_with("fjall")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata())
+            && record.args().to_string().starts_with("Halting writes")
+        {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static HALTS: HaltCounter = HaltCounter(AtomicU64::new(0));
+
+fn percentile(sorted: &[Duration], percent: usize) -> u128 {
+    let rank = (sorted.len() * percent).div_ceil(100).max(1);
+    sorted[rank - 1].as_micros()
+}
+
+/// Returns the write time of every batch this loader sent.
+async fn load(
+    store: Arc<dyn Store>,
+    pool: Bytes,
+    next: Arc<AtomicU64>,
+    batches: u64,
+) -> Vec<Duration> {
+    let mut times = Vec::new();
+    loop {
+        let batch = next.fetch_add(1, Ordering::Relaxed);
+        if batch >= batches {
+            return times;
+        }
+        // Random keys and value offsets, the same for both revisions.
+        let mut rng = SEED ^ (batch + 1);
+        let ops = (0..LOAD_BATCH)
+            .map(|_| {
+                let mut key = [0u8; 16];
+                key[..8].copy_from_slice(&next_rand(&mut rng).to_be_bytes());
+                key[8..].copy_from_slice(&next_rand(&mut rng).to_be_bytes());
+                let at = next_rand(&mut rng) as usize % (pool.len() - LOAD_VALUE);
+                KvOp::Set(RecordKey::from_slice(&key), pool.slice(at..at + LOAD_VALUE))
+            })
+            .collect();
+        let start = Instant::now();
+        store.transact(ops).await.unwrap();
+        times.push(start.elapsed());
+    }
+}
+
+/// Latency is taken from the slot the insert was due in, so a stall also
+/// counts against the inserts it held back.
+async fn paced_inserts(store: Arc<dyn Store>, done: Arc<AtomicBool>) -> Vec<Duration> {
+    let value = Bytes::from(vec![7u8; MATRIX_VALUE]);
+    let mut latencies = Vec::new();
+    let start = Instant::now();
+    let mut due = start;
+    while !done.load(Ordering::Acquire) {
+        tokio::time::sleep_until(due.into()).await;
+        store.insert(value.clone()).await.unwrap();
+        latencies.push(due.elapsed());
+        due += PACE;
+    }
+    latencies
+}
+
+fn throttle_scenario() {
+    log::set_logger(&HALTS).unwrap();
+    log::set_max_level(log::LevelFilter::Debug);
+    let mib = std::env::var("STORE_A_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(LOAD_MIB);
+    let batches = mib * 1024 * 1024 / (LOAD_BATCH * LOAD_VALUE) as u64;
+    let mut rng = SEED;
+    let pool: Vec<u8> = (0..4 * 1024 * 1024)
+        .flat_map(|_| next_rand(&mut rng).to_le_bytes())
+        .collect();
+    let pool = Bytes::from(pool);
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let repo = shamir_storage::storage_fjall::FjallRepo::new(dir.path()).unwrap();
+        let a = repo.store_get("a").await.unwrap();
+        let b = repo.store_get("b").await.unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let paced = tokio::spawn(paced_inserts(b, Arc::clone(&done)));
+        let next = Arc::new(AtomicU64::new(0));
+        let start = Instant::now();
+        let loaders: Vec<_> = (0..LOAD_WRITERS)
+            .map(|_| {
+                let (a, pool, next) = (Arc::clone(&a), pool.clone(), Arc::clone(&next));
+                tokio::spawn(load(a, pool, next, batches))
+            })
+            .collect();
+        let mut writes = Vec::new();
+        for loader in loaders {
+            writes.extend(loader.await.unwrap());
+        }
+        let total = start.elapsed();
+        done.store(true, Ordering::Release);
+        let mut latencies = paced.await.unwrap();
+        latencies.sort_unstable();
+        writes.sort_unstable();
+        let stalls = writes.iter().filter(|t| **t >= STALL).count();
+        println!(
+            "throttle seed={SEED:#x} a_batches={batches} a_total_ms={} a_batch_p50_us={} \
+             a_batch_max_us={} a_stalls={stalls} fjall_halts={} b_samples={} b_p50_us={} \
+             b_p99_us={} b_max_us={}",
+            total.as_millis(),
+            percentile(&writes, 50),
+            percentile(&writes, 100),
+            HALTS.0.load(Ordering::Relaxed),
+            latencies.len(),
+            percentile(&latencies, 50),
+            percentile(&latencies, 99),
+            percentile(&latencies, 100),
+        );
+        assert!(
+            stalls >= MIN_STALLS,
+            "store A was not throttled ({stalls} writes of {STALL:?} or more): raise STORE_A_MIB"
+        );
+    });
+}
+
 fn main() {
+    if std::env::args().any(|arg| arg == "throttle_scenario") {
+        throttle_scenario();
+        return;
+    }
     let mut h = Harness::new("storage_fjall_write_worker", env!("CARGO_MANIFEST_DIR"));
+    register_one_db(&mut h);
+    if std::env::args().any(|arg| arg.starts_with("one_db")) {
+        h.run();
+        return;
+    }
 
     // One big shared corpus for reads + set-contention; a separate store for
     // insert so its fresh-key growth doesn't perturb the read corpus.

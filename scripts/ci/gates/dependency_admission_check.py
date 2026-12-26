@@ -35,7 +35,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
-LOCKS = ("Cargo.lock", "tools/rust-guard/Cargo.lock")
+LOCKS = ("Cargo.lock", "tools/fuzz/Cargo.lock", "tools/rust-guard/Cargo.lock")
 EXCEPTIONS_FILE = "cooldown-exceptions.toml"
 CONFIG_FILE = "cooldown.toml"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"

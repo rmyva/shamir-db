@@ -1,19 +1,21 @@
 בְּשֵׁם יהוה הָרַחֲמָן וְהַחַנּוּן
 
-# Этаж 6 — Поиск: полнотекстовый, векторный / embeddings
+[Русский](./ru/06-search.md)
 
-**Когда подниматься:** нужен поиск / AI-фичи.
+# Floor 6 — Search: full-text, vector / embeddings
 
-До этого этажа запросы к ShamirDB — точные совпадения (`filter.eq`), диапазоны
-(`filter.between`), шаблоны (`filter.like`). Но реальные продукты требуют:
-«найди документы со словом *rust* и *world*» или «найди записи, похожие
-на этот вектор». Этот этаж — про два специализированных вида поиска:
-**FTS** (full-text search) и **vector similarity** (ANN через HNSW).
+**When to climb here:** search or AI features are needed.
 
-## 1. FTS-индекс: создание
+Up to this floor, queries to ShamirDB are exact matches (`filter.eq`), ranges
+(`filter.between`) and patterns (`filter.like`). But real products ask: "find
+the documents with the words *rust* and *world*" or "find the records that are
+similar to this vector". This floor is about two specialised kinds of search:
+**FTS** (full-text search) and **vector similarity** (ANN through HNSW).
 
-FTS-индекс строится по текстовому полю и ускоряет поиск по словам
-(токенам). Создаётся через `ddl.createIndex` с `index_type: 'fts'`:
+## 1. FTS index: creation
+
+An FTS index is built on a text field and speeds up search by words (tokens). It
+is created with `ddl.createIndex` with `index_type: 'fts'`:
 
 <!-- ts-declare q: number[] -->
 ```ts
@@ -27,24 +29,24 @@ await Batch.create('mk-fts')
   .execute(client, 'my_app');
 ```
 
-Ключевые опции:
+Key options:
 
-| Поле | Описание | Значения |
+| Field | Description | Values |
 |---|---|---|
-| `index_type` | тип индекса | `'fts'` |
-| `fts_tokenizer` | алгоритм токенизации | `'whitespace'`, `'unicode'`, `'stemmed_en'`, `'ngram3'`, … |
-| `fts_language` | подсказка языка (reserved) | строка, пока не влияет на `whitespace` |
+| `index_type` | index type | `'fts'` |
+| `fts_tokenizer` | tokenization algorithm | `'whitespace'`, `'unicode'`, `'stemmed_en'`, `'ngram3'`, … |
+| `fts_language` | language hint (reserved) | a string; for now it does not affect `whitespace` |
 
-### Токенайзеры
+### Tokenizers
 
-| Токенайзер | Значение | Как работает |
+| Tokenizer | Value | How it works |
 |---|---|---|
-| **Whitespace** | `'whitespace'` | Разбивает по пробелам → lowercase. Быстро, просто. |
-| **Unicode** | `'unicode'` | Unicode-aware границы слов (буквы/цифры vs punctuation). |
-| **Ngram** | `'ngram2'` … `'ngram9'` | Скользящее окно по символам. Для CJK-языков и substring-search. |
-| **Full (stemming)** | `'stemmed_en'`, `'stemmed_ru'`, … | Полный pipeline: whitespace → lowercase → **stopwords** → **Snowball stemming**. 18 языков. |
+| **Whitespace** | `'whitespace'` | Splits on spaces → lowercase. Fast and simple. |
+| **Unicode** | `'unicode'` | Unicode-aware word boundaries (letters/digits vs punctuation). |
+| **Ngram** | `'ngram2'` … `'ngram9'` | A sliding window over characters. For CJK languages and substring search. |
+| **Full (stemming)** | `'stemmed_en'`, `'stemmed_ru'`, … | The full pipeline: whitespace → lowercase → **stopwords** → **Snowball stemming**. 18 languages. |
 
-Пример stemmed-индекса:
+An example of a stemmed index:
 
 ```ts
 await Batch.create('mk-stemmed')
@@ -55,20 +57,20 @@ await Batch.create('mk-stemmed')
   .execute(client, 'my_app');
 ```
 
-При stemmed-токенизации:
-* слово `"running"` → stem `"run"` → токен хешируется → posting entry.
-* стоп-слова (`"the"`, `"a"`, `"is"`, …) удаляются.
-* запрос `"was running"` → токены `["run"]` (was — стоп-слово).
+With stemmed tokenization:
+* the word `"running"` → stem `"run"` → the token is hashed → a posting entry.
+* stopwords (`"the"`, `"a"`, `"is"`, …) are removed.
+* the query `"was running"` → tokens `["run"]` (was is a stopword).
 
-### Поддерживаемые языки стемминга
+### Supported stemming languages
 
 English, Russian, Arabic, Danish, Dutch, Finnish, French, German,
 Greek, Hungarian, Italian, Norwegian, Portuguese, Romanian, Spanish,
-Swedish, Tamil, Turkish. Стоп-словые списки кураторованы для EN и RU.
+Swedish, Tamil, Turkish. Stopword lists are curated for EN and RU.
 
-## 2. FTS-запрос
+## 2. FTS query
 
-### AND-режим (все токены должны быть)
+### AND mode (all tokens must be present)
 
 ```ts
 import { filter } from '@shamir/client';
@@ -78,10 +80,11 @@ const rows = await db.query('posts')
   .rows();
 ```
 
-Строка `"hello world"` токенизируется тем же токенайзером, что и индекс,
-и движок ищет записи, содержащие **оба** токена.
+The string `"hello world"` is tokenized by the same tokenizer as the index, and
+the engine looks for records that contain **both** tokens.
 
-Ответ с BM25-ранжированием (FTS-индекс использует `index2_ranked`; структура ответа — MessagePack на проводе):
+The reply with BM25 ranking (the FTS index uses `index2_ranked`; the reply
+structure is MessagePack on the wire):
 
 ```
 {
@@ -96,21 +99,22 @@ const rows = await db.query('posts')
 }
 ```
 
-Записи идут от самой релевантной (Okapi BM25, k1=1.2, b=0.75). Сама оценка в
-ответ не входит.
+Records come from the most relevant one (Okapi BM25, k1=1.2, b=0.75). The score
+itself is not part of the reply.
 
-Рядом с другими условиями `fts` тоже отвечает по индексу, если они соединены
-через `and`: слова ищет индекс, остальные условия проверяются на найденных
-записях, порядок остаётся по релевантности. Если условий `fts` несколько, порядок
-задаёт первое.
+Next to other conditions `fts` is also answered by the index if they are joined
+with `and`: the index searches for the words, the other conditions are checked
+on the records found, and the order stays by relevance. If there are several
+`fts` conditions, the first one sets the order.
 
-> **Без индекса слова сравниваются буквально.** Под `or` и `not`, внутри
-> транзакции и рядом с `vectorSimilarity` таблица просматривается без индекса
-> `fts`: окончания не учитываются (`captains` не найдёт `captain`), и записи не
-> ранжируются. Так же буквально `fts` сравнивает в условии `$cond` и в фильтре
-> живой подписки, даже если индекс есть.
+> **Outside the index, records are not ranked.** Under `or` and `not`, inside a
+> transaction and next to `vectorSimilarity` the table is read row by row: words
+> are compared as the `fts` index of the field compares them, but the records
+> are not ranked. `fts` compares literally (without word endings: `captains`
+> does not find `captain`) on a field without an `fts` index, in a `$cond`
+> condition and in the filter of a live subscription.
 
-### OR-режим (хотя бы один токен)
+### OR mode (at least one token)
 
 ```ts
 const rows = await db.query('posts')
@@ -118,29 +122,30 @@ const rows = await db.query('posts')
   .rows();
 ```
 
-Вернёт записи с `"apple"` ИЛИ `"banana"`.
+It returns the records with `"apple"` OR `"banana"`.
 
 ### Brute-force fallback
 
-Если FTS-индекс **не** создан, `filter.fts` всё равно работает — движок
-сканирует таблицу и проверяет каждую запись. Это медленно (O(n)), но
-работает для прототипирования. При появлении индекса — автоматически
-переключается на индексный путь.
+If an FTS index is **not** created, `filter.fts` still works: the engine scans
+the table and checks every record. This is slow (O(n)), but works for
+prototyping. When an index appears, the query switches to the index path
+automatically.
 
-## 3. BM25-ранжирование
+## 3. BM25 ranking
 
-FTS-индекс использует алгоритм **Okapi BM25** для ранжирования:
+The FTS index uses the **Okapi BM25** algorithm for ranking:
 
-* **TF** (term frequency) — сколько раз токен встречается в документе.
-* **IDF** (inverse document frequency) — редкость токена по корпусу.
-* **Doc length normalisation** — более короткие документы получают бонус.
+* **TF** (term frequency): how many times the token occurs in the document.
+* **IDF** (inverse document frequency): how rare the token is in the corpus.
+* **Doc length normalisation**: shorter documents get a bonus.
 
-Статистика (`doc_count`, `sum_doc_len`) обновляется атомарно при каждой
-записи. Результаты отсортированы по убыванию оценки.
+The statistics (`doc_count`, `sum_doc_len`) are updated atomically on every
+write. They are counted again from the rows each time the table is opened, so a
+restart does not change the scores. The results are sorted by descending score.
 
-## 4. Vector-индекс: создание
+## 4. Vector index: creation
 
-Для поиска «ближайших соседей» по embeddings — HNSW-индекс:
+For a "nearest neighbours" search over embeddings there is the HNSW index:
 
 ```ts
 import { ddl, Batch } from '@shamir/client';
@@ -154,54 +159,53 @@ await Batch.create('mk-vec')
   .execute(client, 'my_app');
 ```
 
-| Поле | Описание | Значения |
+| Field | Description | Values |
 |---|---|---|
-| `index_type` | тип индекса | `'vector'` |
-| `vector_dim` | размерность вектора | число (default: 384) |
-| `vector_metric` | метрика расстояния | `'cosine'` (default), `'l2'`, `'dot'` |
-| `vector_quantization` | скалярное квантование (V5.2) | `'sq8'` (opt-in; см. §8) |
+| `index_type` | index type | `'vector'` |
+| `vector_dim` | vector dimension | a number (default: 384) |
+| `vector_metric` | distance metric | `'cosine'` (default), `'l2'`, `'dot'` |
+| `vector_quantization` | scalar quantization (V5.2) | `'sq8'` (opt-in; see §8) |
 
-> **Одна таблица — один vector-индекс.** На данный момент DDL отказывает в
-> создании второго vector-индекса на таблицу, где уже есть vector-индекс,
-> независимо от поля или размерности. Причина — инфраструктурная:
-> `staged_vectors` в `TxContext` ключуется по **токену таблицы** (а не
-> индекса), а post-commit `promote_vectors` разносит один и тот же батч
-> векторов по **всем** vector-backend'ам таблицы — два индекса с разной `dim`
-> привели бы к `DimMismatch` и провалу промоута. Пока этот конвейер не
-> переработан под per-index keying, ограничение держится на уровне DDL
-> (внятная ошибка валидации вместо молчаливого падения на коммите). Полная
-> поддержка мульти-vector-index — в `docs/dev-artifacts/BACKLOG.md`.
+> **One table has one vector index.** At present DDL refuses to create a second
+> vector index on a table that already has one, regardless of the field or the
+> dimension. The reason is in the infrastructure: `staged_vectors` in
+> `TxContext` is keyed by the **table token** (not the index), and the
+> post-commit `promote_vectors` delivers the same batch of vectors to **all**
+> vector backends of the table, so two indexes with a different `dim` would lead
+> to `DimMismatch` and a failed promotion. Until this pipeline is reworked for
+> per-index keying, the restriction is held at the DDL level (a clear
+> validation error instead of a silent failure at commit). Full support of
+> multiple vector indexes is in `docs/dev-artifacts/BACKLOG.md`.
 
 
-### Метрики
+### Metrics
 
-| Метрика | Формула | Когда |
+| Metric | Formula | When |
 |---|---|---|
-| `cosine` | косинусное сходство | embeddings (NLP, vision) — наиболее частый |
-| `l2` | евклидово расстояние | пространственные координаты, физические величины |
-| `dot` | скалярное произведение | преднормализованные векторы |
+| `cosine` | cosine similarity | embeddings (NLP, vision), the most frequent |
+| `l2` | Euclidean distance | spatial coordinates, physical quantities |
+| `dot` | dot product | pre-normalised vectors |
 
-> `dot` трактуется как inner-product similarity (выше = ближе). Все три
-> метрики мапятся HNSW-адаптером внутренне.
+> `dot` is treated as inner-product similarity (higher = closer). All three
+> metrics are mapped internally by the HNSW adapter.
 
-Вычисления используют **SIMD**: AVX-512F (16-lane FMA), AVX2+FMA
+The computations use **SIMD**: AVX-512F (16-lane FMA), AVX2+FMA
 (8-lane), NEON (aarch64), scalar fallback.
 
-### Двухуровневый поиск (exact vs approximate)
+### Two-level search (exact vs approximate)
 
-Адаптер автоматически выбирает путь по числу векторов:
+The adapter chooses the path automatically by the number of vectors:
 
-* **≤ 256 векторов** (`BRUTE_FORCE_MAX`) — exact brute-force KNN
-  (точный, O(n)). Гарантия 100% recall.
-* **> 256 векторов** — HNSW (approximate nearest neighbor):
-  * `ef_construction: 200`, `M: 16` — параметры графа при постройке.
-  * `ef_search: 50` — ширина исследования графа при поиске (build-time
-    default; переопределяется per-query — см. §6).
-  * Top-k ограничен 10 000 (`MAX_TOPK`, защита от DoS).
-  * Мягкое удаление (tombstones) — `delete` не перестраивает граф
-    (см. §11).
+* **≤ 256 vectors** (`BRUTE_FORCE_MAX`): exact brute-force KNN (precise,
+  O(n)). 100% recall is guaranteed.
+* **> 256 vectors**: HNSW (approximate nearest neighbor):
+  * `ef_construction: 200`, `M: 16` are the graph parameters at build time.
+  * `ef_search: 50` is the exploration width of the graph at search time
+    (build-time default; overridden per query, see §6).
+  * Top-k is limited to 10,000 (`MAX_TOPK`, protection against DoS).
+  * Soft deletion (tombstones): `delete` does not rebuild the graph (see §11).
 
-## 5. Vector-запрос: top-k ближайших
+## 5. Vector query: the top-k nearest
 
 ```ts
 import { filter } from '@shamir/client';
@@ -211,69 +215,76 @@ const rows = await db.query('docs')
   .rows();
 ```
 
-* Второй аргумент — вектор-запрос (массив float), той же размерности, что `vector_dim`.
-* Третий аргумент `k` — сколько ближайших соседей вернуть.
+* The second argument is the query vector (an array of floats), of the same
+  dimension as `vector_dim`.
+* The third argument `k` is how many nearest neighbours to return.
 
-Ответ упорядочен от ближайшего вектора к дальнему; сама оценка близости в него
-не входит. Путь помечен в
-`stats.index_used`:
+The reply is ordered from the nearest vector to the farthest; the similarity
+score itself is not part of it. The path is marked in `stats.index_used`:
 
 ```ts
-// bare vectorSimilarity → ранжированный индексный путь
-// в ответе батча: results.<alias>.stats.index_used === 'index2_ranked'
+// bare vectorSimilarity → ranked index path
+// in the batch reply: results.<alias>.stats.index_used === 'index2_ranked'
 ```
 
-### Где `vector_similarity` отклоняется
+### Where `vector_similarity` is rejected
 
-Предикат не проверяется по отдельной записи — на него отвечает только vector-индекс. Поэтому он допускается лишь в чтении, и только как весь `where` или один элемент его верхнего `and`. Ошибка валидации, а не строки «на авось»:
+The predicate is not checked on a single record: only the vector index answers
+it. For this reason it is allowed only in a read, and only as the whole `where`
+or as one element of its top-level `and`. The result is a validation error, not
+rows picked at random:
 
-* на поле нет готового vector-индекса (его нет или он ещё строится);
-* внутри `or` или `not`, два предиката в одном `and`;
-* чтение `asOf` / `history`;
-* `delete` и `update` (до чтения первой записи, в том числе до действий внешних ключей), `when`, фильтр подписки, `having`.
+* there is no ready vector index on the field (there is none, or it is still
+  being built);
+* inside `or` or `not`, or two such predicates in one `and`;
+* an `asOf` / `history` read;
+* `delete` and `update` (before the first record is read, and also before the
+  actions of foreign keys), `when`, a subscription filter, `having`.
 
-Готовый индекс без подходящих векторов даёт пустой ответ.
+A ready index with no suitable vectors gives an empty reply.
 
-## 6. Per-query `ef_search` и `oversample` (V1.1 / V3.1)
+## 6. Per-query `ef_search` and `oversample` (V1.1 / V3.1)
 
-Эти опции управляют компромиссом recall/latency **без перестройки индекса** —
-точка управления на каждый запрос.
+These options control the recall/latency trade-off **without rebuilding the
+index**: a control point for each query.
 
-### `ef_search` — ширина исследования HNSW
+### `ef_search` — HNSW exploration width
 
-Чем выше `ef_search`, тем больше кандидатов HNSW рассматривает на каждом слое
-графа → выше recall, но выше latency. Передаётся четвёртым аргументом
+The higher `ef_search`, the more candidates HNSW examines on each layer of the
+graph → higher recall, but higher latency. It is passed in the fourth argument
 `opts`:
 
 ```ts
-// узкий ef — быстро, возможен пропуск далёких соседей
+// narrow ef — fast, distant neighbours may be missed
 const fast = await db.query('docs')
   .where(filter.vectorSimilarity('embedding', q, 3, { efSearch: 16 }))
   .rows();
 
-// широкий ef — выше recall, дороже
+// wide ef — higher recall, more expensive
 const thorough = await db.query('docs')
   .where(filter.vectorSimilarity('embedding', q, 3, { efSearch: 256 }))
   .rows();
 ```
 
-Дефолты и ограничения:
+Defaults and limits:
 
-* `None` (не задан) → build-time default адаптера (`ef_search: 50`).
-* **Clamp server-side:** значение выше `MAX_EF_SEARCH` (10 000) не
-  rejected — оно молча ограничивается сверху. `ef_search = 999_999_999`
-  ведёт себя идентично `ef_search = 10_000`.
-* Неявный минимум — `max(ef_search, k)`: запрашивать `ef_search < k`
-  бессмысленно (нельзя вернуть k соседей, исследовав меньше k кандидатов).
+* `None` (not set) → the adapter's build-time default (`ef_search: 50`).
+* **Server-side clamp:** a value above `MAX_EF_SEARCH` (10,000) is not rejected;
+  it is silently capped. `ef_search = 999_999_999` behaves the same as
+  `ef_search = 10_000`.
+* The implicit minimum is `max(ef_search, k)`: asking for `ef_search < k` makes
+  no sense (k neighbours cannot be returned after examining fewer than k
+  candidates).
 
-Когда крутить: поднимай `ef_search`, если recall@10 на твоём датасете ниже
-целевого; опускай, если латентность важнее точности. SQ8-индексы (§8)
-обычно хотят чуть больший `ef_search` из-за lossy-дистанции на u8-графе.
+When to tune: raise `ef_search` if recall@10 on your dataset is below the
+target; lower it if latency matters more than accuracy. SQ8 indexes (§8)
+usually want a somewhat larger `ef_search` because of the lossy distance on the
+u8 graph.
 
-### Цепочечный builder `vs()`
+### The chain builder `vs()`
 
-Для fluent-стиля есть `vs()` с методами `.efSearch()` / `.oversample()`
-(иммутабельный, каждый метод возвращает свежий builder):
+For a fluent style there is `vs()` with the methods `.efSearch()` /
+`.oversample()` (immutable, each method returns a new builder):
 
 ```ts
 import { filter, vs } from '@shamir/client';
@@ -282,48 +293,47 @@ const f = vs('embedding', q, 10).efSearch(400).oversample(2).build();
 const rows = await db.query('docs').where(f).rows();
 ```
 
-### `oversample` — расширение кандидатов для filtered ANN
+### `oversample` — widening of candidates for filtered ANN
 
-`oversample` — множитель candidate-widening для **filtered ANN** (§7):
-движок запрашивает `k′ = k × oversample` кандидатов, применяет residual-
-предикат и при недостатке `k` выживших — ретраит с удвоенным `k′`
-(до `MAX_TOPK`).
+`oversample` is the candidate-widening multiplier for **filtered ANN** (§7): the
+engine asks for `k′ = k × oversample` candidates, applies the residual predicate
+and, if fewer than `k` survive, retries with a doubled `k′` (up to `MAX_TOPK`).
 
-* Дефолт (`None` для filtered ANN) → `2.0` (`DEFAULT_OVERSAMPLE`).
-* Clamp снизу: `< 1.0` поднимается до `1.0` (`MIN_OVERSAMPLE`).
-* На **bare** `vectorSimilarity` (без `and`) `oversample` принимается
-  на проводе, но не потребляется — расширяет только filtered-путь.
+* Default (`None` for filtered ANN) → `2.0` (`DEFAULT_OVERSAMPLE`).
+* Lower clamp: `< 1.0` is raised to `1.0` (`MIN_OVERSAMPLE`).
+* On a **bare** `vectorSimilarity` (without `and`) `oversample` is accepted on
+  the wire but not consumed: it widens only the filtered path.
 
 ```ts
-// bare — oversample принят, эффект отсутствует (нет residual-предиката)
+// bare — oversample is accepted, no effect (there is no residual predicate)
 await db.query('docs')
   .where(filter.vectorSimilarity('embedding', q, 2, { oversample: 3.0 }))
   .rows();
 ```
 
-### Rust-эквиваленты
+### Rust equivalents
 
-В Rust-клиенте (`shamir-query-builder`) те же опции доступны через
-отдельные конструкторы листьев:
+In the Rust client (`shamir-query-builder`) the same options are available
+through separate leaf constructors:
 
 ```rust
 use shamir_query_builder::filter;
 
-// ef_search только
+// ef_search only
 let f = filter::vector_similarity_ef("embedding", q.to_vec(), 10, 400);
 
-// ef_search + oversample вместе
+// ef_search + oversample together
 let f = filter::vector_similarity_opts(
     "embedding", q.to_vec(), 10, Some(400), Some(2.0),
 );
 ```
 
-## 7. Filtered ANN: `and(vectorSimilarity, предикат)` (V3.1 / V3.2)
+## 7. Filtered ANN: `and(vectorSimilarity, predicate)` (V3.1 / V3.2)
 
-Фильтрованный ANN — гибрид векторного поиска с обычным предикатом: «дай
-ближайшие k векторов СРЕДИ записей, удовлетворяющих фильтру». Форма
-запроса — ровно `and` с **одной** `vector_similarity` и одним или
-несколькими residual-предикатами:
+Filtered ANN is a hybrid of vector search and an ordinary predicate: "give the k
+nearest vectors AMONG the records that satisfy the filter". The form of the
+query is exactly `and` with **one** `vector_similarity` and one or several
+residual predicates:
 
 ```ts
 const rows = await db.query('docs')
@@ -333,53 +343,54 @@ const rows = await db.query('docs')
   ))
   .rows();
 
-// в ответе батча: results.<alias>.stats.index_used === 'filtered_vector_scan'
+// in the batch reply: results.<alias>.stats.index_used === 'filtered_vector_scan'
 ```
 
-Гарантии:
-* Каждая возвращённая запись прошла residual-предикат.
-* Если предикат ничего не матчит — запрос терминирует с 0 записей
-  (без бесконечного ретраита, без зависания).
-* `stats.index_used == 'filtered_vector_scan'` (в отличие от
-  `'index2_ranked'` у bare vector).
+Guarantees:
+* Every returned record has passed the residual predicate.
+* If the predicate matches nothing, the query terminates with 0 records
+  (no endless retry, no hang).
+* `stats.index_used == 'filtered_vector_scan'` (unlike `'index2_ranked'` for a
+  bare vector query).
 
-### Выбор пути по статическим порогам (V3.2)
+### Path selection by static thresholds (V3.2)
 
-Движок сам выбирает один из трёх внутренних путей в зависимости от
-селективности residual-предиката (см. `docs/dev-artifacts/design/vector-compaction.md`,
+The engine itself chooses one of three internal paths depending on the
+selectivity of the residual predicate (see
+`docs/dev-artifacts/design/vector-compaction.md`,
 `docs/dev-artifacts/benchmarks/vector/2026-07-05-filtered-ann.md`):
 
-| Путь | Когда выбирается | Как работает |
+| Path | When it is chosen | How it works |
 |---|---|---|
-| **pre-filter** | residual resolve'ится во вторичный индекс и кандидатов мало (≤ `PRE_FILTER_MAX_CANDIDATES` = 4096) | SIMD brute-force по разрешённому RID-множеству (exact) |
-| **post-filter** | индекса на residual нет ИЛИ кандидатов много | HNSW с `k′ = k × oversample`, затем residual-фильтр + ретраит |
-| **co-filter** | residual селективен умеренно (≤ `CO_FILTER_MAX_SELECTIVITY` = 0.20) | HNSW-обход с allow-set (graph traversal с reject'ом не-разрешённых узлов) |
+| **pre-filter** | the residual resolves to a secondary index and there are few candidates (≤ `PRE_FILTER_MAX_CANDIDATES` = 4096) | SIMD brute force over the allowed RID set (exact) |
+| **post-filter** | there is no index for the residual OR there are many candidates | HNSW with `k′ = k × oversample`, then the residual filter + retry |
+| **co-filter** | the residual is moderately selective (≤ `CO_FILTER_MAX_SELECTIVITY` = 0.20) | HNSW traversal with an allow-set (graph traversal that rejects nodes that are not allowed) |
 
-Эмпирические кроссоверы (n=10K, dim=128, из бенчмарка): pre-filter
-выигрывает до ~5–10% селективности, post-filter — на 10–25%, co-filter
-конкурентен только на ≥25–50%. Пороги статичны и подобраны на одном
-датасете (n=10K, dim=128); на нём co-filter в своей зоне (≤20%) был самым
-медленным путём — пороги требуют перекалибровки на больших n. **Клиенту выбирать путь не нужно** —
-планировщик делает это автоматически.
+Empirical crossovers (n=10K, dim=128, from the benchmark): pre-filter wins up to
+~5–10% selectivity, post-filter at 10–25%, co-filter is competitive only at
+≥25–50%. The thresholds are static and were chosen on one dataset (n=10K,
+dim=128); on it co-filter was the slowest path in its own zone (≤20%), and the
+thresholds need recalibration at a large n. **The client does not have to choose
+the path**: the planner does it automatically.
 
-### Oversample для filtered ANN
+### Oversample for filtered ANN
 
-Per-query `oversample` (§6) управляет шириной candidate-set именно на
-post-filter пути:
+The per-query `oversample` (§6) controls the width of the candidate set on the
+post-filter path:
 
 ```ts
-// более агрессивный oversample → выше recall при сильной селективности
+// a more aggressive oversample → higher recall under strong selectivity
 const f = filter.and(
   filter.vectorSimilarity('embedding', q, 3, { efSearch: 128 }),
   filter.eq('group', 'g1'),
 );
 ```
 
-## 8. SQ8-квантование (V5.2)
+## 8. SQ8 quantization (V5.2)
 
-`vector_quantization: 'sq8'` включает скалярное квантование: каждый `f32`
-компонент ужат до `u8` (256 уровней), адаптер держит u8-коды вместо
-полных векторов + два dual-graph режима.
+`vector_quantization: 'sq8'` turns on scalar quantization: every `f32`
+component is compressed to `u8` (256 levels), and the adapter keeps u8 codes
+instead of full vectors + two dual-graph modes.
 
 ```ts
 await Batch.create('mk-sq8')
@@ -392,166 +403,171 @@ await Batch.create('mk-sq8')
   .execute(client, 'my_app');
 ```
 
-### Deferred-fit (двухфазный переход)
+### Deferred fit (a two-phase transition)
 
-Адаптер не квантует сразу — он ждёт накопления данных:
+The adapter does not quantize at once: it waits for data to accumulate.
 
-* **Ниже `FIT_THRESHOLD` (256 векторов):** работает в f32 режиме (exact
-  brute-force, гарантия recall).
-* **На пороге 256:** quantizer обучается на текущем датасете (per-dim
-  `mins`/`scales`), строится u8 HNSW-граф, и адаптер переключается на
-  квантованный путь. После переключения f32-граф **освобождается**,
-  и память действительно экономится.
+* **Below `FIT_THRESHOLD` (256 vectors):** it works in f32 mode (exact brute
+  force, recall guaranteed).
+* **At the threshold of 256:** the quantizer is trained on the current dataset
+  (per-dim `mins`/`scales`), a u8 HNSW graph is built, and the adapter switches
+  to the quantized path. After the switch the f32 graph is **freed**, and memory
+  is really saved.
 
-> **Fit — одноразовый.** Quantizer обучается ровно ОДИН раз — на первых
-> 256 векторах, накопленных к моменту перехода порога, — и далее **не
-> переобучается** при дрейфе распределения. Если реальные данные со временем
-> уходят от того распределения, на котором квантователь фитился (другие
-> magnitudes, смещённые средние), точность u8-кодов падает — `mins`/`scales`
-> перестают покрывать актуальный диапазон, и lossy-дистанция деградирует.
-> На практике это ОК для статичных embedding-моделей (распределление
-> зафиксировано моделью); для дрейфующих доменов единственный рычаг сегодня —
-> дропнуть и пересоздать индекс (переобучение с нуля). Рефит «на ходу» — в
+> **The fit happens once.** The quantizer is trained exactly ONCE, on the first
+> 256 vectors accumulated by the time the threshold is crossed, and it is **not
+> retrained** afterwards when the distribution drifts. If the real data moves
+> away over time from the distribution the quantizer was fitted on (other
+> magnitudes, shifted means), the accuracy of the u8 codes drops: `mins`/`scales`
+> no longer cover the current range, and the lossy distance degrades. In
+> practice this is fine for static embedding models (the distribution is fixed
+> by the model); for drifting domains the only lever today is to drop and
+> recreate the index (training from scratch). An "on the fly" refit is in
 > `docs/dev-artifacts/BACKLOG.md`.
 
 
 ### Dequant-rescore
 
-Квантованная дистанция lossy, поэтому на каждом поиске: u8-граф
-возвращает overscan-кандидатов (`16k+64`), каждый кандидат
-**деквантуется** и переранжируется точной f32-дистанцией (`O(dim ·
-overscan)`). Это сохраняет recall, но делает sq8 ~3× медленнее f32 на
-малых n (n=1200) — кроссовер ожидается на больших датасетах.
+The quantized distance is lossy, so on every search the u8 graph returns
+overscan candidates (`16k+64`), and each candidate is **dequantized** and
+re-ranked by the exact f32 distance (`O(dim · overscan)`). This keeps recall,
+but makes sq8 ~3× slower than f32 at a small n (n=1200); the crossover is
+expected on large datasets.
 
-### Цифры (n=1200, dim=128, cosine)
+### Numbers (n=1200, dim=128, cosine)
 
-Из `docs/dev-artifacts/benchmarks/vector/2026-07-05-quantization.md` (QUICK mode,
-f32-граф освобождён post-fit):
+From `docs/dev-artifacts/benchmarks/vector/2026-07-05-quantization.md` (QUICK
+mode, f32 graph freed post-fit):
 
-| Метрика | f32 | sq8 |
+| Metric | f32 | sq8 |
 |---|---|---|
 | recall@10 | 1.000 (baseline) | **0.978** (≈ 2% drop) |
 | RSS footprint | ~9.4 MiB | **~2.9 MiB** (median ratio ~0.29) |
-| QPS (n=1200) | ~1400 | ~480 (~3× медленнее) |
+| QPS (n=1200) | ~1400 | ~480 (~3× slower) |
 
-Экономия памяти: sq8 занимает ≈ 25–44% от f32 footprint (медиана ~29%,
-теоретический предел 4× = 25%; разброс — аллокатор-фрагментация на
-Windows). Recall@10 ≈ 0.978 — в пределах ≤5% цели.
+Memory saving: sq8 takes ≈ 25–44% of the f32 footprint (median ~29%, the
+theoretical limit is 4× = 25%; the spread is allocator fragmentation on
+Windows). Recall@10 ≈ 0.978 is within the ≤5% target.
 
-> Когда включать sq8: индекс **в RAM** и экономия памяти важнее
-> пиковой QPS. На малых датасетах (< FIT_THRESHOLD) квантование
-> не активируется вообще — адаптер остаётся f32.
+> When to turn sq8 on: the index is **in RAM** and saving memory matters more
+> than peak QPS. On small datasets (< FIT_THRESHOLD) quantization is not
+> activated at all: the adapter stays f32.
 
-## 9. Персистентность и crash-recovery (V2.1–V2.4)
+## 9. Persistence and crash recovery (V2.1–V2.4)
 
-Векторный индекс — durable: граф переживает рестарт процесса и crash.
-Стек персистентности состоит из трёх слоёв.
+The vector index is durable: the graph survives a process restart and a crash.
+The persistence stack has three layers.
 
-### Снапшот (snapshot codec v2)
+### Snapshot (snapshot codec v3)
 
-Граф HNSW дампится в info_store в трёх видах записей под generation `N`:
+The HNSW graph is dumped to info_store as three kinds of records under
+generation `N`:
 
-* **Chunks** — файлы дампа `hnsw_rs` (`.graph` / `.data`), нарезанные на
-  ~1 MiB куски с per-chunk crc32.
-* **Sidecar** — `MetaEnvelope`-обёрнутый bincode: карты адаптера
-  (`rid_map`, `tombstones`, `vectors`), build-параметры, cross-section
-  crc32 и (v2) **`QuantMeta`** — замороженные параметры SQ8-квантизатора
-  (`mins`/`scales`/`dim`/`method`), чтобы после рестарта квантование
-  восстановилось без переобучения.
-* **Manifest** — единственный источник правды «какой generation живёт».
+* **Chunks**: the `hnsw_rs` dump files (`.graph` / `.data`), cut into pieces of
+  ~1 MiB with a crc32 per chunk.
+* **Sidecar**: a record in postcard format: the adapter maps (`rid_map`,
+  `tombstones`, `vectors`), the build parameters, a cross-section crc32 and
+  **`QuantMeta`**, the frozen parameters of the SQ8 quantizer
+  (`mins`/`scales`/`dim`/`method`), so that after a restart quantization is
+  restored without retraining.
+* **Manifest**: the single source of truth about which generation is live.
 
-`SNAPSHOT_FORMAT_VERSION` сейчас `2`; поддерживаются версии `[1, 2]`
-(back-compat со старыми снапшотами).
+`SNAPSHOT_FORMAT_VERSION` is now `3`; only version `3` is read. A snapshot in an
+older format is refused, and the index is built again from the table rows.
 
-### Delta-log + generation-flip
+### Delta log + generation flip
 
-Между снапшотами tx-мутации пишутся в delta-log (построчно).
-`delta_applied_upto` в manifest'е фиксирует, сколько delta-chunk'ов уже
-абсорбировано текущим generation. Порог — большее из 10 000 изменений и 5 %
-живых векторов: снимок переписывает все векторы, поэтому при фиксированном
-пороге запись на диск на одну вставку росла бы вместе с индексом. Цена — более
-долгое открытие после сбоя (проигрывается до 5 % индекса).
-`SHAMIR_VECTOR_SNAPSHOT_DELTA_THRESHOLD` задаёт порог как есть. При накоплении
-delta движок:
+Between snapshots, tx mutations are written to the delta log (row by row).
+`delta_applied_upto` in the manifest records how many delta chunks the current
+generation has already absorbed. The threshold is the larger of 10,000 changes
+and 5% of the live vectors: a snapshot rewrites all vectors, so with a fixed
+threshold the disk writes per insert would grow together with the index. The
+price is a longer open after a failure (up to 5% of the index is replayed).
+`SHAMIR_VECTOR_SNAPSHOT_DELTA_THRESHOLD` sets the threshold as is. When the
+delta accumulates, the engine:
 
-1. Дампит свежий снапшот (gen `N+1`).
-2. Атомарно инвертирует manifest через `flip_generation` (одна
-   `Store::transact`) → gen `N+1` становится live, поглощённые delta
-   (индекс `< new_delta_applied_upto`) прунятся.
+1. Dumps a fresh snapshot (gen `N+1`).
+2. Atomically flips the manifest through `flip_generation` (one
+   `Store::transact`) → gen `N+1` becomes live, and the absorbed deltas
+   (index `< new_delta_applied_upto`) are pruned.
 
-### Cold-start поведение
+### Cold-start behaviour
 
-При открытии таблицы (`VectorBackend::restore_on_open`) движок выбирает
-путь:
+When a table is opened (`VectorBackend::restore_on_open`) the engine chooses the
+path:
 
-* **Снапшот валиден** → `load_snapshot` восстанавливает граф из dump'а
-  за O(dump-size). Сканирование строк данных НЕ выполняется.
-  (n=100K, dim=128: load ~3.4с vs full-rebuild ~16.4с — **4.8× быстрее**.)
-* **Снапшот отсутствует/повреждён** → `rebuild`: полный O(rows × dim)
-  scan data-store + re-insert каждого вектора в свежий граф.
+* **The snapshot is valid** → `load_snapshot` restores the graph from the dump
+  in O(dump-size). The data rows are NOT scanned.
+  (n=100K, dim=128: load ~3.4 s vs full rebuild ~16.4 s, **4.8× faster**.)
+* **The snapshot is missing or damaged** → `rebuild`: a full O(rows × dim) scan
+  of the last committed version of the table's rows + re-insert of every vector
+  into a fresh graph. Rows that reach the table only while the journal is
+  replayed after a crash are added right after the replay.
 
-Crash-safety (V2.4): любая порча снапшота (truncated chunk → crc mismatch,
-garbage manifest, `hnsw_rs` version mismatch) маршрутизируется в
-warn+rebuild без abort'а open'а. Это проверяется двумя РАЗНЫМИ тестами
+Crash safety (V2.4): any damage of the snapshot (truncated chunk → crc mismatch,
+garbage manifest, `hnsw_rs` version mismatch) is routed to warn+rebuild without
+aborting the open. This is checked by two DIFFERENT tests
 (`crates/index/shamir-vector/src/tests/lifecycle/crash_recovery_tests.rs`):
-fidelity — снапшот-дамп и загрузка одного и того же графа возвращают
-ИДЕНТИЧНЫХ соседей и дистанции (детерминированная проверка, нулевой допуск);
-и quality — recall@10 свежепостроенного графа (3K векторов, не 10K) против
-brute-force ground truth, порог ≥ 0.90. Порог подтверждён кросс-платформенным
-прогоном (`.github/workflows/hnsw-recall-matrix.yml`, вручную запускаемый) —
-60 прогонов (20 × Linux/macOS/Windows) дали минимум 0.968, максимум 0.998.
+fidelity: dumping and loading a snapshot of the same graph return IDENTICAL
+neighbours and distances (a deterministic check with zero tolerance); and
+quality: recall@10 of a freshly built graph (3K vectors, not 10K) against
+brute-force ground truth, threshold ≥ 0.90. The threshold is confirmed by a
+cross-platform run (`.github/workflows/hnsw-recall-matrix.yml`, started
+manually): 60 runs (20 × Linux/macOS/Windows) gave a minimum of 0.968 and a
+maximum of 0.998.
 
-## 10. Транзакции и FTS/Vector
+## 10. Transactions and FTS/Vector
 
-Индексы FTS и Vector — **проекции** (overlay), как и обычные индексы.
-Внутри транзакции:
+FTS and Vector indexes are **projections** (overlay), like ordinary indexes.
+Inside a transaction:
 
-* Вставленные записи немедленно видны векторному поиску **внутри tx**
+* Inserted records are immediately visible to vector search **inside the tx**
   (staged vectors).
-* При коммите — векторы промотируются в HNSW-граф.
-* При rollback — staged vectors отбрасываются.
+* At commit the vectors are promoted into the HNSW graph.
+* At rollback the staged vectors are discarded.
 
-Delta-log (§9) пишется **только** на tx-commit path (`apply_committed_vectors`).
-Non-tx мутации (прямой CRUD, репликация) применяются напрямую в live-
-адаптер и попадают в персистентность только через следующий снапшот /
-rebuild при crash.
+The delta log (§9) is written **only** on the tx-commit path
+(`apply_committed_vectors`). Non-tx mutations (direct CRUD, replication) are
+applied straight to the live adapter and reach persistence only through the next
+snapshot / a rebuild after a crash.
 
-## 11. Компакция tombstone (V4.2)
+## 11. Tombstone compaction (V4.2)
 
-Удаление вектора — soft: internal id помечается в `deleted` (`scc::HashMap`),
-а HNSW-граф продолжает хранить мёртвый узел. Со временем доля tombstone
-растёт, ухудшая recall и раздувая memory footprint.
+Deleting a vector is soft: the internal id is marked in `deleted`
+(`scc::HashMap`), and the HNSW graph keeps the dead node. Over time the share of
+tombstones grows, which degrades recall and inflates the memory footprint.
 
-### Когда срабатывает
+### When it runs
 
-Фоновая компакция триггерится после ack-пути мутации, если:
+Background compaction is triggered after the ack path of a mutation if:
 
-* `deleted_ratio() >= VECTOR_COMPACTION_RATIO_THRESHOLD` (**0.30**), И
-* `live_count() >= VECTOR_COMPACTION_MIN_LIVE` (**1000**) — tiny-индексы
-  не компактируются (оверхед не оправдан).
+* `deleted_ratio() >= VECTOR_COMPACTION_RATIO_THRESHOLD` (**0.30**), AND
+* `live_count() >= VECTOR_COMPACTION_MIN_LIVE` (**1000**): tiny indexes are not
+  compacted (the overhead is not justified).
 
-### Что происходит
+### What happens
 
-1. Строится **свежий** `HnswAdapter` без tombstone'ов (rebuild-aside).
-2. На время постройки каждая hot-path мутация **double-write'ится**
-   в новый адаптер (`compaction_target`, lock-free `ArcSwapOption`,
-   ~0 ns overhead когда компакция не идёт).
-3. Live-set из старого адаптера backfill'ится в новый с семантикой
-   `INSERT-IF-ABSENT` (double-write-значения новее — не перезаписываются).
-4. Атомарный swap через `ArcSwap<AdapterSlot>` (RCU) — новый адаптер
-   становится live без блокировки читателей.
-5. Форс-снапшот от нового адаптера + сброс `delta_count`.
+1. A **fresh** `HnswAdapter` without tombstones is built (rebuild-aside).
+2. While it is being built, every hot-path mutation is **double-written** to the
+   new adapter (`compaction_target`, lock-free `ArcSwapOption`, ~0 ns overhead
+   when no compaction is running).
+3. The live set of the old adapter is backfilled into the new one with
+   `INSERT-IF-ABSENT` semantics (double-written values are newer and are not
+   overwritten).
+4. An atomic swap through `ArcSwap<AdapterSlot>` (RCU): the new adapter becomes
+   live without blocking readers.
+5. A forced snapshot from the new adapter + reset of `delta_count`.
 
-Single-flight: одновременно идёт **либо** компакция, **либо** фоновый
-снапшот (координация через `compaction_in_flight` / `snapshot_in_flight`
+Single-flight: **either** a compaction **or** a background snapshot runs at a
+time (coordinated through the `compaction_in_flight` / `snapshot_in_flight`
 `AtomicBool`).
 
-## 12. Полный пример: FTS + vector вместе
+## 12. A full example: FTS + vector together
 
 ```ts
 import { ddl, write, filter, Batch } from '@shamir/client';
 
-// Создание таблицы + двух индексов
+// Create the table + two indexes
 await Batch.create('setup')
   .add('mk-table', ddl.createTable('articles', { repo: 'main' }))
   .add('fts-idx', ddl.createIndex('title_fts', 'articles', [['title']], {
@@ -565,7 +581,7 @@ await Batch.create('setup')
   }))
   .execute(client, 'my_app');
 
-// Вставка данных
+// Insert data
 await Batch.create('insert')
   .add('a1', write.insert('articles', [
     { title: 'Rust programming language', embedding: [1.0, 0.0, 0.0] },
@@ -575,21 +591,21 @@ await Batch.create('insert')
   ]))
   .execute(client, 'my_app');
 
-// Поиск по тексту
+// Search by text
 const textRows = await db.query('articles')
   .where(filter.fts('title', 'programming', 'and'))
   .rows();
 
-// Поиск по вектору
+// Search by vector
 const vecRows = await db.query('articles')
   .where(filter.vectorSimilarity('embedding', [0.9, 0.1, 0.0], 2))
   .rows();
 ```
 
-## 13. Functional-индекс (бонус)
+## 13. Functional index (a bonus)
 
-Третий вид `index2` — functional: индекс по **результату функции** над
-полем. Пример: case-insensitive поиск по email:
+The third kind of `index2` is functional: an index on the **result of a
+function** over a field. Example: case-insensitive search by email:
 
 ```ts
 await Batch.create('mk-func-idx')
@@ -600,7 +616,7 @@ await Batch.create('mk-func-idx')
   .execute(client, 'my_app');
 ```
 
-Запрос через computed-фильтр:
+A query through a computed filter:
 
 ```ts
 const rows = await db.query('users')
@@ -608,40 +624,40 @@ const rows = await db.query('users')
   .rows();
 ```
 
-Движок применяет `lower(email)` к каждой записи (или через индекс, если
-он есть) и сравнивает результат с `"alice@foo.com"`.
+The engine applies `lower(email)` to each record (or uses the index, if there is
+one) and compares the result with `"alice@foo.com"`.
 
-## Что важно знать уже сейчас (дозированно)
+## What is important to know now (in small doses)
 
-* **FTS без индекса — работает, но медленно.** Создай индекс, как только
-  данных становится больше нескольких сотен записей.
-* **HNSW — approximate.** Recall@10 на 1K векторах — наблюдаемый диапазон
-  90–100% (60 прогонов, 3 платформы: 58 × 100%, 2 × 90%,
-  `.github/workflows/hnsw-recall-matrix.yml` запуск 38074322496; тест —
-  `recall_at_10_on_1k_vectors`, один запрос). Для exact KNN
-  на малых данных (≤256) — автоматический brute-force.
-* **SQ8-квантование** (`vector_quantization: 'sq8'`) занимает 25–44% RAM от
-  f32 (измерено на n=1200) при ~2% loss recall@10 — включай, если индекс в
-  RAM и память важнее
-  пиковой QPS (см. §8).
-* **Per-query `efSearch` / `oversample`** — точка управления recall /
-  latency без перестройки индекса (см. §6). `efSearch` clamp'ится до
-  `MAX_EF_SEARCH` (10 000).
-* **Filtered ANN** (`and(vectorSimilarity, предикат)`) — автоматический
-  выбор pre/post/co-filter по статическим порогам (см. §7).
-* **Размерность — fixed.** `vector_dim` задаётся при создании индекса и
-  не меняется. Все записи должны иметь вектор той же размерности.
-* **Vector-индекс** переживает crash через snapshot v2 + delta-log +
-  rebuild-fallback (§9). **FTS-индекс `ranked` при каждом открытии таблицы
-  читает все строки** (считает документы и их длины; рестарт стоит
-  O(rows × индексов)). Функциональный индекс при открытии не
-  перестраивается: его записи лежат на диске. Компакция tombstone (§11) предотвращает деградацию
-  recall от накопленных удалений.
-* **Оценка в ответ не входит.** Видно только порядок: лучшие записи первыми.
+* **FTS without an index works, but slowly.** Create an index as soon as there
+  are more than a few hundred records.
+* **HNSW is approximate.** Recall@10 on 1K vectors: the observed range is
+  90–100% (60 runs, 3 platforms: 58 × 100%, 2 × 90%,
+  `.github/workflows/hnsw-recall-matrix.yml` run 38074322496; the test is
+  `recall_at_10_on_1k_vectors`, one query). For exact KNN on small data (≤256)
+  brute force is used automatically.
+* **SQ8 quantization** (`vector_quantization: 'sq8'`) takes 25–44% of the RAM of
+  f32 (measured at n=1200) with ~2% loss of recall@10: turn it on if the index
+  is in RAM and memory matters more than peak QPS (see §8).
+* **Per-query `efSearch` / `oversample`** are the recall / latency control point
+  without rebuilding the index (see §6). `efSearch` is clamped to
+  `MAX_EF_SEARCH` (10,000).
+* **Filtered ANN** (`and(vectorSimilarity, predicate)`): automatic selection of
+  pre/post/co-filter by static thresholds (see §7).
+* **The dimension is fixed.** `vector_dim` is set when the index is created and
+  does not change. All records must have a vector of the same dimension.
+* **The vector index** survives a crash through snapshot v3 + delta log +
+  rebuild fallback (§9). **A `ranked` FTS index reads all rows on every table
+  open** (it counts documents and their lengths; a restart costs
+  O(rows × indexes)). A functional index is not rebuilt at open: its records are
+  on disk. Tombstone compaction (§11) prevents recall from degrading because of
+  accumulated deletions.
+* **The score is not part of the reply.** Only the order is visible: the best
+  records come first.
 
-## Куда дальше
+## Where to go next
 
-| Упёрся в… | Поднимайся на |
+| Stuck on… | Climb to |
 |---|---|
-| «выкатываю в прод, нужны метрики и сервис» | [Этаж 7 — Эксплуатация](./07-operations.md) |
-| «нужна децентрализация / P2P» | [Этаж 8 — Interconnect](./08-interconnect.md) |
+| "I am rolling out to production, metrics and a service are needed" | [Floor 7 — Operations](./07-operations.md) |
+| "decentralisation / P2P is needed" | [Floor 8 — Interconnect](./08-interconnect.md) |

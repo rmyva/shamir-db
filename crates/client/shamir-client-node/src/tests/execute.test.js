@@ -458,7 +458,34 @@ test('an aborted commit rejects with its reason and outcome', async () => {
   }));
   await assert.rejects(() => client.txCommit('shop', 5), error =>
     error instanceof wrapper.ShamirDbError && error.code === 'tx_conflict' && error.retryable &&
-    error.transaction.status === 'aborted' && error.transaction.tx_id === 7);
+    error.transaction.status === 'aborted' && error.transaction.tx_id === 7n);
+});
+
+// The table the TypeScript client is tested against too.
+const INTEGERS = require('./golden/transaction-integers.json');
+
+test('a transaction has one form of tx_id and abort_code', async () => {
+  const { reply } = await codec();
+  const aborted = row => reply({
+    kind: 'tx_committed',
+    transaction: {
+      tx_id: BigInt(row.tx_id), status: 'aborted', reason: { code: 15 }, materialized: false,
+      ...(row.abort_code === null ? {} : { abort_code: BigInt(row.abort_code) }),
+    },
+  });
+  for (const row of INTEGERS.accepted) {
+    const client = start(aborted(row));
+    await assert.rejects(() => client.txCommit('shop', 5), error => {
+      assert.equal(error.transaction.tx_id, BigInt(row.tx_id), row.name);
+      assert.equal(error.transaction.abort_code,
+        row.abort_code === null ? undefined : Number(row.abort_code), row.name);
+      return true;
+    });
+  }
+  for (const row of INTEGERS.refused) {
+    const client = start(aborted(row));
+    await assert.rejects(() => client.txCommit('shop', 5), /abort_code/, row.name);
+  }
 });
 
 test('a visibility timeout keeps its positions', async () => {

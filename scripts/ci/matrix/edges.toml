@@ -125,6 +125,13 @@ flags = ["ts"]
 reason = "TypeScript ListActivity wire tests read the JSON vector transcribed from the Rust builder golden"
 
 [[edge]]
+paths = ["crates/client/shamir-client-node/src/tests/golden/transaction-integers.json"]
+crates = []
+propagate = "tests"
+flags = ["ts"]
+reason = "the TypeScript client is tested against the transaction table of the Node client"
+
+[[edge]]
 paths = ["crates/query/shamir-query-types/test-vectors/**"]
 crates = []
 propagate = "tests"
@@ -336,3 +343,9 @@ paths = ["docs/guide-docs/guide/07-operations.md"]
 crates = ["shamir-server"]
 propagate = "tests"
 reason = "shell tests of shamir-server read headings and examples of the operations guide"
+
+[[edge]]
+paths = ["tools/fuzz/seeds/**"]
+crates = ["shamir-fuzz-checks"]
+propagate = "tests"
+reason = "the seed tests of shamir-fuzz-checks replay the fuzz corpus"

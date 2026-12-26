@@ -8,23 +8,13 @@ use shamir_query_types::read::ScopeTable;
 use shamir_query_types::wire::CursorId;
 use shamir_types::core::own_frame::on_heap;
 
+use super::super::activity::InFlightRequest;
 use super::super::config::SlowQueryConfig;
 use super::super::execute::ExecuteCtx;
 use super::core::{DbResponse, ShamirDbHandler};
 use super::export_activity::ExportActivityProjection;
 use crate::boot::config::diagnostics::logical::export_online::OnlineExport;
 use shamir_db::engine::db_instance::logical_export::MaintenanceGate;
-
-/// One finished batch, as the slow-query line names it.
-pub(in crate::engine::db_handler) struct SlowBatch<'a> {
-    pub(in crate::engine::db_handler) measured_us: u64,
-    pub(in crate::engine::db_handler) db: &'a str,
-    pub(in crate::engine::db_handler) user: &'a str,
-    pub(in crate::engine::db_handler) queries: usize,
-    pub(in crate::engine::db_handler) request_exec_id: u64,
-    pub(in crate::engine::db_handler) client_rid: Option<u32>,
-    pub(in crate::engine::db_handler) outcome: &'a str,
-}
 
 /// Boot metadata captured at server launch (see `with_operator_boot`).
 /// `pub(in crate::engine::db_handler)` on purpose (= `pub(in crate::engine::db_handler)`): only
@@ -139,24 +129,78 @@ impl ShamirDbHandler {
         }
         measured
     }
+}
 
-    /// WARN line of a batch over the threshold, whatever its outcome.
-    pub(in crate::engine::db_handler) fn warn_slow_batch(&self, batch: SlowBatch<'_>) {
-        let elapsed_us = self.slow_query_elapsed(batch.measured_us);
-        if self.slow_query.threshold_us == 0 || elapsed_us <= self.slow_query.threshold_us {
+/// The slow-query line of one `Execute`, written once: by [`Self::finish`], or
+/// on drop when the waiter went away first.
+pub(in crate::engine::db_handler) struct SlowExecute<'a> {
+    handler: &'a ShamirDbHandler,
+    started: Instant,
+    db: &'a str,
+    user: &'a str,
+    queries: usize,
+    client_rid: Option<u32>,
+    /// `None` when the batch was refused before it was registered.
+    request_exec_id: Option<u64>,
+    /// The engine's own code, more exact than the reply's.
+    pub(in crate::engine::db_handler) engine_outcome: Option<String>,
+    written: bool,
+}
+
+impl SlowExecute<'_> {
+    /// The batch got its activity row: name its ids from now on.
+    pub(in crate::engine::db_handler) fn registered(&mut self, row: &InFlightRequest) {
+        self.request_exec_id = Some(row.id().0);
+        self.client_rid = row.client_rid();
+    }
+
+    fn finish(mut self, response: &DbResponse) {
+        let outcome = self
+            .engine_outcome
+            .take()
+            .unwrap_or_else(|| outcome_label(response));
+        self.write(&outcome);
+    }
+
+    fn write(&mut self, outcome: &str) {
+        self.written = true;
+        let measured = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let elapsed_us = self.handler.slow_query_elapsed(measured);
+        let threshold_us = self.handler.slow_query.threshold_us;
+        if threshold_us == 0 || elapsed_us <= threshold_us {
             return;
         }
         tracing::warn!(
             elapsed_us = elapsed_us,
-            threshold_us = self.slow_query.threshold_us,
-            db = batch.db,
-            user = batch.user,
-            queries = batch.queries,
-            request_exec_id = batch.request_exec_id,
-            client_rid = ?batch.client_rid,
-            outcome = batch.outcome,
+            threshold_us = threshold_us,
+            db = self.db,
+            user = self.user,
+            queries = self.queries,
+            request_exec_id = self.request_exec_id,
+            client_rid = ?self.client_rid,
+            outcome = outcome,
             "slow query",
         );
+    }
+}
+
+impl Drop for SlowExecute<'_> {
+    fn drop(&mut self) {
+        if !self.written {
+            self.write(if std::thread::panicking() {
+                "internal_error"
+            } else {
+                "cancelled"
+            });
+        }
+    }
+}
+
+fn outcome_label(response: &DbResponse) -> String {
+    match response {
+        DbResponse::Error { fault } => crate::db_handler::db_fault_label(fault),
+        DbResponse::AsOfVisibilityTimeout { .. } => "as_of_visibility_timeout".to_string(),
+        _ => "ok".to_string(),
     }
 }
 
@@ -178,10 +222,7 @@ impl ShamirDbHandler {
         if self.slow_query.threshold_us == 0 || elapsed_us <= self.slow_query.threshold_us {
             return;
         }
-        let outcome = match response {
-            DbResponse::Error { fault } => crate::db_handler::db_fault_label(fault),
-            _ => "ok".to_string(),
-        };
+        let outcome = outcome_label(response);
         tracing::warn!(
             elapsed_us = elapsed_us,
             threshold_us = self.slow_query.threshold_us,
@@ -193,6 +234,32 @@ impl ShamirDbHandler {
             outcome = outcome.as_str(),
             "slow query",
         );
+    }
+
+    /// [`Self::execute_unlogged`] plus its slow-query line, timed from the
+    /// arrival so that every wait counts.
+    pub(in crate::engine::db_handler) async fn execute_with_rid(
+        &self,
+        ctx: &ExecuteCtx<'_>,
+        query_version: u32,
+        db_name: &str,
+        batch: BatchRequest,
+    ) -> DbResponse {
+        let mut slow = SlowExecute {
+            handler: self,
+            started: Instant::now(),
+            db: db_name,
+            user: &ctx.session().username,
+            queries: batch.queries.len(),
+            client_rid: ctx.client_rid(),
+            request_exec_id: None,
+            engine_outcome: None,
+            written: false,
+        };
+        let response =
+            on_heap(|| self.execute_unlogged(ctx, query_version, db_name, batch, &mut slow)).await;
+        slow.finish(&response);
+        response
     }
 
     pub(in crate::engine::db_handler) async fn tx_execute_timed(

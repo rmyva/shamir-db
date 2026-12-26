@@ -1,12 +1,11 @@
-use super::worker::WriteWorker;
+use super::worker::WorkerSettings;
 use super::*;
 use crate::error::DbError;
 use crate::types::{AtomicCommitOutcome, KvOp, RecordKey, Repo, Store};
 use bytes::Bytes;
 use fjall::{Database, KeyspaceCreateOptions};
-use futures::StreamExt;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -78,40 +77,26 @@ async fn rv_storage_cc5c79ba_names_use_utf8_byte_boundaries_without_filtering() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rv_storage_0a9e3a41_spawn_failure_is_cached_and_preserves_source() {
+async fn rv_storage_0a9e3a41_spawn_failure_preserves_source_and_is_retried() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Database::builder(dir.path()).open().unwrap());
     let keyspace = db
         .keyspace("worker-failure", KeyspaceCreateOptions::default)
         .unwrap();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let calls = Arc::clone(&attempts);
-    let store = Arc::new(FjallStore {
+    let settings = WorkerSettings::default();
+    settings.probe.fail_spawns.store(2, Ordering::SeqCst);
+    let store = FjallStore {
         keyspace,
         db,
         worker: std::sync::OnceLock::new(),
-        spawn_worker: Some(Box::new(move |_, _| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "injected spawn failure",
-            ))
-        })),
-    });
+        worker_settings: settings.clone(),
+    };
     let key = RecordKey::from_slice(b"not-written");
     let (insert, transact) = tokio::join!(
         store.insert(Bytes::from_static(b"value")),
         store.transact(vec![KvOp::Set(key.clone(), Bytes::from_static(b"value"))]),
     );
-    for err in [
-        insert.unwrap_err(),
-        transact.unwrap_err(),
-        store.insert(Bytes::new()).await.unwrap_err(),
-        store
-            .transact(vec![KvOp::Remove(key.clone())])
-            .await
-            .unwrap_err(),
-    ] {
+    for err in [insert.unwrap_err(), transact.unwrap_err()] {
         let DbError::Io(err) = err else {
             panic!("expected Io error")
         };
@@ -125,9 +110,10 @@ async fn rv_storage_0a9e3a41_spawn_failure_is_cached_and_preserves_source() {
         assert_eq!(original.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(original.to_string(), "injected spawn failure");
     }
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    store.insert(Bytes::from_static(b"later")).await.unwrap();
+    assert_eq!(settings.probe.threads.borrow().started, 1);
+    // The refused jobs were answered, not left for the next thread.
     assert!(matches!(store.get(key).await, Err(DbError::NotFound(_))));
-    assert!(store.iter_stream(10).next().await.is_none());
 }
 
 #[test]
@@ -137,29 +123,23 @@ fn rv_storage_0a9e3a41_concurrent_first_use_spawns_one_worker() {
     let keyspace = db
         .keyspace("worker-success", KeyspaceCreateOptions::default)
         .unwrap();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let calls = Arc::clone(&attempts);
-    let store = Arc::new(FjallStore {
+    let settings = WorkerSettings::default();
+    let store = FjallStore {
         keyspace,
         db,
         worker: std::sync::OnceLock::new(),
-        spawn_worker: Some(Box::new(move |keyspace, db| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            WriteWorker::spawn(keyspace, db)
-        })),
-    });
-    let barrier = Arc::new(std::sync::Barrier::new(8));
+        worker_settings: settings.clone(),
+    };
+    let barrier = std::sync::Barrier::new(8);
     std::thread::scope(|scope| {
         for _ in 0..8 {
-            let store = Arc::clone(&store);
-            let barrier = Arc::clone(&barrier);
-            scope.spawn(move || {
+            scope.spawn(|| {
                 barrier.wait();
-                assert!(store.worker().is_ok());
+                futures::executor::block_on(store.insert(Bytes::from_static(b"v"))).unwrap();
             });
         }
     });
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(settings.probe.threads.borrow().started, 1);
 }
 
 #[test]

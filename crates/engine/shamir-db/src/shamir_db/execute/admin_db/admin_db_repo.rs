@@ -9,13 +9,26 @@ use crate::engine::table::TableConfig;
 use crate::query::batch::BatchError;
 use crate::query::read::QueryResult;
 use crate::types::value::QueryValue;
+#[cfg(feature = "fjall")]
+use shamir_storage::durable_dir::open_dir_synced;
 use shamir_types::mpack;
+#[cfg(feature = "fjall")]
+use std::path::Path;
 
 use super::admin_db_schema_migration::{
     schema_migration_lifecycle_code, schema_migration_lifecycle_refusal_message,
 };
 use super::admin_dispatch::ShamirAdminExecutor;
 use super::helpers::{admin_result, repl_guard_error_to_batch, validate_name_component};
+
+/// The directory of a database, durable before a repository goes into it.
+#[cfg(feature = "fjall")]
+async fn create_db_dir(db_dir: &Path) -> std::io::Result<()> {
+    let db_dir = db_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || open_dir_synced(&db_dir))
+        .await
+        .map_err(std::io::Error::other)?
+}
 
 impl ShamirAdminExecutor {
     pub(super) async fn handle_create_db(
@@ -367,7 +380,7 @@ impl ShamirAdminExecutor {
                 match self.shamir.data_root() {
                     Some(root) => {
                         let db_dir = root.join(&self.db_name);
-                        tokio::fs::create_dir_all(&db_dir).await.map_err(|e| {
+                        create_db_dir(&db_dir).await.map_err(|e| {
                             err(format!(
                                 "failed to create repo directory '{}': {}",
                                 db_dir.display(),
@@ -396,7 +409,7 @@ impl ShamirAdminExecutor {
                 match self.shamir.data_root() {
                     Some(root) => {
                         let db_dir = root.join(&self.db_name);
-                        tokio::fs::create_dir_all(&db_dir).await.map_err(|e| {
+                        create_db_dir(&db_dir).await.map_err(|e| {
                             err(format!(
                                 "failed to create repo directory '{}': {}",
                                 db_dir.display(),

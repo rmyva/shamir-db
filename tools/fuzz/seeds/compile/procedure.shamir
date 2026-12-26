@@ -1,0 +1,6 @@
+@entry procedure p(key: i64) -> i64 {
+    let user: { id: i64, name: string }? = db_get("users", key);
+    let rows: [{ id: i64 }] = db_query("users", null);
+    if (is_null(user)) { return 0; }
+    return to_i64(len(rows));
+}

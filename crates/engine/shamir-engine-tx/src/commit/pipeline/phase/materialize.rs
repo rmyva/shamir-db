@@ -6,6 +6,7 @@ use shamir_storage::error::DbError;
 use shamir_tunables::instance_defaults::INTERNER_CHECKPOINT_INTERVAL;
 use shamir_tx::{RepoTxGate, TxContext, VectorDeltaAck};
 
+use crate::repo::index_undo::record_vector_rows;
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::maybe_crash;
 use crate::tx::commit_phases::{
@@ -209,7 +210,7 @@ pub(in crate::tx) async fn materialize(
             .into_iter()
             .map(|(token, ops)| async move {
                 let res = retry_materialize(MATERIALIZE_ATTEMPTS, || {
-                    apply_index_batch(repo, token, &ops, tx_id, commit_version)
+                    apply_index_batch(repo, token, &ops, tx_id, commit_version, true)
                 })
                 .await;
                 (token, res)
@@ -709,6 +710,7 @@ pub(crate) async fn apply_vector_delta_batch(
     vecs: &[(shamir_types::types::record_id::RecordId, Vec<f32>)],
     deleted: &[shamir_types::types::record_id::RecordId],
     _tx_id: u64,
+    commit_version: u64,
 ) -> Result<(Vec<VectorDeltaAck>, Vec<shamir_tx::VectorPromoteTicket>), DbError> {
     // Test-only failure injection (#426, VR-4 variant A): simulate a
     // persistent PRE-publish delta-append error for a specific tx so the
@@ -736,6 +738,14 @@ pub(crate) async fn apply_vector_delta_batch(
         // transaction, or two txs can wait in opposite orders and deadlock.
         let mut backends = tbl.index2_registry().all_backends().await;
         backends.sort_by_key(|b| shamir_index::IndexBackend::descriptor(b.as_ref()).id);
+        // The rows go on record before their chunk (see `repo::index_undo`).
+        if repo.has_persistent_wal() && !(vecs.is_empty() && deleted.is_empty()) {
+            repo.note_index_undo(commit_version, token, tbl.name(), &info_store)
+                .await?;
+            let mut rows: Vec<_> = vecs.iter().map(|(rid, _)| *rid).collect();
+            rows.extend_from_slice(deleted);
+            record_vector_rows(&info_store, commit_version, rows).await?;
+        }
         for backend in backends {
             // V2.3 (#402) — durable delta-log append + snapshot trigger.
             // The delta chunk captures the vectors just promoted AND the
